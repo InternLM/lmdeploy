@@ -64,6 +64,28 @@ def instance():
     return obj, sender
 
 
+def test_batch_routed_experts_start_len():
+    obj, sender = instance()
+    configs = [GenerationConfig(routed_experts_start_len=start) for start in (0, 2)]
+    with pytest.raises(ValueError, match='prompt length'):
+        asyncio.run(obj.async_batch_infer([1, 2], [[1], [2]], configs))
+    assert not sender.batches
+
+    receive = sender.async_recv
+    routes = np.arange(3)
+
+    async def with_routes(resp, **kwargs):
+        response = await receive(resp, **kwargs)
+        if response.type == ResponseType.FINISH:
+            response.data['routed_experts'] = routes
+        return response
+
+    sender.async_recv = with_routes
+    outputs = asyncio.run(obj.async_batch_infer([1, 2], [[1, 1], [2, 2]], configs))
+    assert [out.routed_experts.tolist() for out in outputs] == [[0, 1, 2], [2]]
+    assert not sender.sessions
+
+
 def test_complete_batch_queued_and_results_ordered():
     async def run():
         obj, sender = instance()

@@ -141,7 +141,7 @@ class EngineInstance(EngineInstanceBase):
         """Destructor."""
         self.engine.req_manager.senders.pop(self.req_sender.sender_id, None)
 
-    def _get_extra_outputs(self, resp: Response, num_all_ids: int):
+    def _get_extra_outputs(self, resp: Response, num_all_ids: int, routed_experts_start_len: int = 0):
         """Get extra outputs."""
         outputs = dict(routed_experts=None)
         routed_experts = resp.data.get('routed_experts', None) if resp.data else None
@@ -154,10 +154,11 @@ class EngineInstance(EngineInstanceBase):
                     logger.warning(f'Expected number of routed_experts: {num_expected_experts}, '
                                    f'but got {routed_experts.shape[0]}')
                     routed_experts = routed_experts[:num_expected_experts]
+                routed_experts = routed_experts[routed_experts_start_len:]
                 key = ray.get(_SHARED_STORE.put.remote(routed_experts))
                 outputs['routed_experts'] = key
             else:
-                outputs['routed_experts'] = routed_experts
+                outputs['routed_experts'] = routed_experts[routed_experts_start_len:]
         return outputs
 
     async def _async_try_add_session(self, session_id: int):
@@ -205,6 +206,8 @@ class EngineInstance(EngineInstanceBase):
             vocab_size = self.engine.vocab_size
             if any(not 0 <= token_id < vocab_size for token_id in gen_config.logprob_extra_token_ids):
                 raise ValueError(f'logprob_extra_token_ids must be in [0, {vocab_size})')
+        if gen_config.routed_experts_start_len > len(input_ids):
+            raise ValueError('routed_experts_start_len must not exceed the prompt length')
         sampling_param = SamplingParam.from_gen_config(gen_config=gen_config)
         session_added = False
         try:
@@ -228,14 +231,16 @@ class EngineInstance(EngineInstanceBase):
             if notify_add_msg_func is not None:
                 notify_add_msg_func()
 
-            async with aclosing(self._async_stream_response(resp, len(input_ids), session_id)) as stream:
+            response_stream = self._async_stream_response(resp, len(input_ids), session_id,
+                                                         gen_config.routed_experts_start_len)
+            async with aclosing(response_stream) as stream:
                 async for output in stream:
                     yield output
         finally:
             if session_added:
                 await self.async_end(session_id)
 
-    async def _async_stream_response(self, resp, prompt_ids_len, session_id):
+    async def _async_stream_response(self, resp, prompt_ids_len, session_id, routed_experts_start_len):
         """Decode a registered request's responses without owning its
         session."""
         output_offset = 0
@@ -272,7 +277,7 @@ class EngineInstance(EngineInstanceBase):
 
                 num_ids = len(token_ids)
                 num_all_ids = prompt_ids_len + output_offset + num_ids
-                extra_outputs = self._get_extra_outputs(resp, num_all_ids)
+                extra_outputs = self._get_extra_outputs(resp, num_all_ids, routed_experts_start_len)
                 routed_experts = extra_outputs.get('routed_experts', None)
 
                 logger.debug(f'session[{session_id}] finish: num_out_ids={num_ids}.')
@@ -318,7 +323,8 @@ class EngineInstance(EngineInstanceBase):
         count = len(session_ids)
         if len(set(session_ids)) != count:
             raise ValueError('session_ids must be unique')
-        configs = [GenerationConfig() for _ in session_ids] if gen_configs is None else gen_configs
+        configs = ([GenerationConfig() for _ in session_ids]
+                   if gen_configs is None else [replace(cfg) for cfg in gen_configs])
         adapters = [None] * count if adapter_names is None else adapter_names
         media = [None] * count if multimodals is None else multimodals
         if any(len(items) != count for items in (input_ids, configs, adapters, media)):
@@ -334,7 +340,8 @@ class EngineInstance(EngineInstanceBase):
                 raise ValueError('each input must contain 1..max_input_len tokens')
             if any(not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < self.engine.vocab_size for i in ids):
                 raise ValueError('input token ids must be integers within the vocabulary')
-            cfg = replace(cfg)
+            if cfg.routed_experts_start_len > len(ids):
+                raise ValueError('routed_experts_start_len must not exceed the prompt length')
             if cfg.logprob_start_len >= len(ids):
                 raise ValueError('logprob_start_len must identify a source position within input_ids')
             if cfg.with_cache or cfg.preserve_cache or cfg.migration_request is not None:
@@ -352,10 +359,11 @@ class EngineInstance(EngineInstanceBase):
         registration = asyncio.gather(*(self.req_sender.async_recv(resp) for resp in added))
         collectors = []
 
-        async def collect(resp, prompt_length, session_id):
+        async def collect(resp, prompt_length, session_id, routed_experts_start_len):
             tokens = []
             logprobs = []
-            async with aclosing(self._async_stream_response(resp, prompt_length, session_id)) as stream:
+            response_stream = self._async_stream_response(resp, prompt_length, session_id, routed_experts_start_len)
+            async with aclosing(response_stream) as stream:
                 async for output in stream:
                     original_status = output.status
                     if output_processor is not None and original_status in (ResponseType.SUCCESS, ResponseType.FINISH):
@@ -403,8 +411,8 @@ class EngineInstance(EngineInstanceBase):
             if failed:
                 raise RuntimeError(f'Batch session registration failed: {failed}')
             responses = self.req_sender.batched_send_async([RequestType.ADD_MESSAGE] * count, messages)
-            collectors = [asyncio.create_task(collect(resp, len(ids), sid))
-                          for resp, ids, sid in zip(responses, input_ids, session_ids, strict=True)]
+            collectors = [asyncio.create_task(collect(resp, len(ids), sid, cfg.routed_experts_start_len))
+                          for resp, ids, sid, cfg in zip(responses, input_ids, session_ids, configs, strict=True)]
             return await asyncio.gather(*collectors)
         finally:
             # A caller cancellation must not interrupt release acknowledgements.
