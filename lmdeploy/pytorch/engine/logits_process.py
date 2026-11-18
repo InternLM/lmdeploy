@@ -262,6 +262,7 @@ class SamplingInputs:
     max_num_logprobs: None | int = None
     # sorted union of requested candidate ids for input-logprob rows
     logprob_extra_token_ids: None | torch.LongTensor = None
+    return_token_ranks: bool = False
     all_ids: None | torch.Tensor = None
     num_ignore_eos: torch.Tensor = None
     batch_size: int = 0

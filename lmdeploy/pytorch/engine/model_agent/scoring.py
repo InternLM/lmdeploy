@@ -68,3 +68,75 @@ def compute_input_ce_loss(logits: torch.Tensor,
         first_tok = input_ids[:1].long()
         ce_loss[0] += torch.nn.functional.cross_entropy(prev_last_logit.float(), first_tok, reduction='sum')
     return ce_loss
+
+
+@torch.inference_mode()
+def compact_token_scores(logits, targets, num_logprobs=0, extra_token_ids=None,
+                         normalize=True, return_ranks=False):
+    """Reduce one bounded logits tile to requested scores and strict ranks.
+
+    Projection keeps the model's dtype. Normalization is FP32 over the entire vocabulary. Rank is one plus the number of
+    strictly greater raw logits, so every member of a tie has the same rank.
+    """
+    from ..logits_process import _torch_topk
+
+    indices = targets[:, None].long()
+    if num_logprobs > 0:
+        _, top_indices = _torch_topk(logits, min(num_logprobs, logits.shape[-1]), dim=-1)
+        indices = torch.cat((indices, top_indices), dim=-1)
+    if extra_token_ids is not None:
+        extra = extra_token_ids.to(device=logits.device, dtype=torch.long)
+        indices = torch.cat((indices, extra[None].expand(logits.shape[0], -1)), dim=-1)
+    vals = logits.gather(-1, indices).float()
+    ranks = None
+    if return_ranks:
+        # Iterate compact columns, not rows or vocabulary entries. A [rows,V,K]
+        # broadcast would multiply peak storage by the candidate count.
+        ranks = torch.stack([(logits > vals[:, i:i + 1]).sum(-1) + 1
+                             for i in range(vals.shape[1])], dim=-1)
+    if normalize:
+        vals = vals - torch.logsumexp(logits.float(), dim=-1, keepdim=True)
+    return vals, indices.to(torch.int32), ranks
+
+
+@torch.inference_mode()
+def project_token_scores(hidden_states, targets, get_logits, num_logprobs=0,
+                         extra_token_ids=None, normalize=True, return_ranks=False,
+                         prev_logits=None, boundary_target=None, save_last=False,
+                         chunk_size=128):
+    """Project and immediately reduce at most ``chunk_size`` hidden rows.
+
+    Returns compact values/ids/ranks and at most one unnormalized boundary logit row. No full prompt-by-vocabulary
+    tensor is allocated or returned. The last hidden row is reserved as carry when its target is in the next prefill
+    chunk; the caller supplies that target with the next chunk.
+    """
+    if chunk_size <= 0:
+        raise ValueError('chunk_size must be positive')
+    num_rows = hidden_states.shape[0]
+    if targets.numel() != num_rows - int(save_last):
+        raise ValueError('targets must match scored hidden rows')
+    parts = []
+    carry = None
+    if prev_logits is not None:
+        parts.append(compact_token_scores(prev_logits, boundary_target, num_logprobs,
+                                           extra_token_ids, normalize, return_ranks))
+    for start in range(0, num_rows, chunk_size):
+        end = min(start + chunk_size, num_rows)
+        logits = get_logits(hidden_states[start:end][None])[0]
+        if save_last and end == num_rows:
+            carry = logits[-1:].clone()
+            logits = logits[:-1]
+        if logits.shape[0]:
+            parts.append(compact_token_scores(logits, targets[start:start + logits.shape[0]],
+                                               num_logprobs, extra_token_ids, normalize, return_ranks))
+        del logits
+    if parts:
+        vals = torch.cat([p[0] for p in parts])
+        indices = torch.cat([p[1] for p in parts])
+        ranks = torch.cat([p[2] for p in parts]) if return_ranks else None
+    else:
+        width = 1 + num_logprobs + (0 if extra_token_ids is None else extra_token_ids.numel())
+        vals = hidden_states.new_empty((0, width), dtype=torch.float32)
+        indices = hidden_states.new_empty((0, width), dtype=torch.int32)
+        ranks = indices.new_empty((0, width), dtype=torch.long) if return_ranks else None
+    return vals, indices, ranks, carry

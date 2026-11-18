@@ -78,6 +78,7 @@ class SamplingParam:
     logprob_start_len: int = -1
     # Token IDs whose scores must be returned regardless of top-k selection.
     logprob_extra_token_ids: tuple[int, ...] | None = None
+    return_token_ranks: bool = False
     return_routed_experts: bool = False
 
     # ngram
@@ -176,6 +177,7 @@ class SamplingParam:
             out_ce_loss=gen_config.return_ppl,
             num_logprobs=logprobs,
             logprob_start_len=gen_config.logprob_start_len,
+            return_token_ranks=gen_config.return_token_ranks,
             logprob_extra_token_ids=(tuple(gen_config.logprob_extra_token_ids)
                                if gen_config.logprob_extra_token_ids is not None else None),
             return_routed_experts=gen_config.return_routed_experts,
@@ -227,6 +229,8 @@ class SequenceMeta:
     compact_prefill_checkpoint_stride: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
+    # The model can restore both state and private KV inside its last prompt block.
+    prefix_cache_save_prompt_tail: bool = False
 
 
 class SequenceManager:

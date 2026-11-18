@@ -95,8 +95,8 @@ class UniExecutor(ExecutorBase):
         """Receive weights through checkpoint-engine CUDA IPC."""
         return self.model_agent.update_weights_from_ipc(request, reject_reason)
 
-    def warmup(self):
-        self.model_agent.warmup()
+    def warmup(self, before_cache: bool = False):
+        self.model_agent.warmup(before_cache=before_cache)
 
     def start(self, forward_event: asyncio.Event):
         """Start engine loop."""

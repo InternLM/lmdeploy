@@ -871,3 +871,24 @@ def test_decode_publication_preserves_blocks_used_by_prefetched_forward():
     # after both temporary copy pins and Store leases have been released.
     refs = scheduler.block_manager.allocator.get_ref_count(prefetched_blocks[1])
     assert (refs > 0).all()
+
+
+def test_mixed_decode_candidate_uses_pending_decode_range():
+    scheduler = _scheduler(store=False, speculative=False, alignment=64, interval=64, save_first=False)
+    seq = scheduler.add_session(1).add_sequence(list(range(62)))
+    prefill = scheduler.add_session(2).add_sequence(list(range(65)))
+    for current in (seq, prefill):
+        scheduler.state_manager.allocate(current)
+        scheduler.block_manager.allocate(current, prealloc_size=2)
+    seq.update_token_ids([62], mode=UpdateTokenMode.PREFILL)
+    inputs = SimpleNamespace(is_dummy=False, is_chunk=False, num_decode_requests=1)
+    batch_id, plan = scheduler.decode_checkpoints.prepare([seq, prefill], inputs, SimpleNamespace(max_q_seqlen=1))
+    assert plan[0].tolist() == [0] and plan[1].tolist() == [64]
+    seq.update_token_ids([63], mode=UpdateTokenMode.DECODE)
+    seq.update_token_ids([64], mode=UpdateTokenMode.DECODE)
+    scheduler.decode_checkpoints.finish(batch_id, torch.ones(1, dtype=torch.bool))
+    assert seq.prefix_cache.last_decode_save_step == 64
+    consumer = scheduler.add_session(3).add_sequence(list(range(65)))
+    scheduler.block_trie.match(consumer)
+    assert consumer.num_history_ids == 64
+    assert consumer.prefix_cache.restore.node is seq.prefix_cache.decode_checkpoint_node

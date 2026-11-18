@@ -176,8 +176,8 @@ class ExecutorBase:
         """Build cache engine."""
         raise NotImplementedError('Not Implemented.')
 
-    def warmup(self):
-        """warmup."""
+    def warmup(self, before_cache: bool = False):
+        """Warm private state before allocation or ordinary paths afterward."""
         raise NotImplementedError('Not Implemented.')
 
     async def sleep(self, level: int = 1):
@@ -580,6 +580,7 @@ class ExecutorBase:
         if self.misc_config.empty_init:
             logger.info('Skip building KV cache and warming up model during empty init.')
             return
+        self.warmup(before_cache=True)
         logger.info(f'Building CacheEngine with config: \n{self.cache_config}.')
         if self.specdecode_config:
             if spec_cache_config := self.specdecode_config.cache_config:

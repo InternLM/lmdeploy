@@ -398,9 +398,9 @@ class MPExecutor(ExecutorBase):
         results = self.collective_rpc('update_weights_from_ipc', args=(request, reject_reason))
         return self._reduce_worker_status(results, 'update_weights_from_ipc')
 
-    def warmup(self):
-        """Build cache engine."""
-        self.collective_rpc('warmup')
+    def warmup(self, before_cache: bool = False):
+        """Warm the selected allocation phase on all workers."""
+        self.collective_rpc('warmup', args=(before_cache,))
 
     async def sleep(self, level: int = 1):
         """Sleep."""

@@ -250,12 +250,19 @@ class EngineLoop:
                 vals = compact.vals[offset:end]
                 indices = compact.indices[offset:end]
                 own = set(_requested_ids(msg))
-                if len(own) < len(extra_ids):
-                    keep = list(range(num_base_cols))
-                    keep += [num_base_cols + k for k, token_id in enumerate(extra_ids) if token_id in own]
-                    keep = torch.tensor(keep, device=vals.device)
-                    vals, indices = vals.index_select(1, keep), indices.index_select(1, keep)
+                params = getattr(msg, 'sampling_param', None)
+                own_base_cols = min(num_base_cols, 1 + getattr(params, 'num_logprobs', num_base_cols - 1))
+                keep = list(range(own_base_cols))
+                keep += [num_base_cols + k for k, token_id in enumerate(extra_ids) if token_id in own]
+                keep = torch.tensor(keep, device=vals.device)
+                vals, indices = vals.index_select(1, keep), indices.index_select(1, keep)
                 msg.resp._input_logprobs.extend(zip(vals.tolist(), indices.tolist(), strict=True))
+                if getattr(params, 'return_token_ranks', False):
+                    ranks = compact.ranks[offset:end].index_select(1, keep)
+                    if msg.resp._input_token_ranks is None:
+                        msg.resp._input_token_ranks = []
+                    msg.resp._input_token_ranks.extend(dict(zip(ids, row, strict=True))
+                                                     for ids, row in zip(indices.tolist(), ranks.tolist(), strict=True))
             offset = end
 
     @staticmethod
@@ -275,6 +282,10 @@ class EngineLoop:
             resp_type = out.resp.type
         else:
             resp_type = ResponseType.SUCCESS
+        extra = {}
+        ranks = getattr(out.resp, '_input_token_ranks', None)
+        if ranks is not None and resp_type == ResponseType.FINISH:
+            extra['token_ranks'] = ranks
         response_reqs(self.req_manager,
                       out.resp,
                       resp_type,
@@ -284,7 +295,8 @@ class EngineLoop:
                                 req_metrics=out.req_metrics,
                                 routed_experts=out.routed_experts,
                                 logprobs=logprobs,
-                                ce_loss=out.ce_loss))
+                                ce_loss=out.ce_loss,
+                                **extra))
 
     @staticmethod
     def _update_logprobs(step_outputs: list[InferOutput]):

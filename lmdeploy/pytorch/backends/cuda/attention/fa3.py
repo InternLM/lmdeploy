@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections.abc import Hashable
 from dataclasses import dataclass
+from itertools import accumulate
 
 import torch
 
@@ -19,6 +20,14 @@ class FA3AttentionMetadata:
 
     scheduler_metadata: torch.Tensor = None
     max_kv_seqlen: int = None
+
+
+@dataclass
+class FA3PagedAttentionMetadata(TritonAttentionMetadata):
+    """Independent packed layout, including its physical page geometry."""
+
+    page_size: int = 0
+    num_tokens: int = 0
 
 
 def _get_meta_flashattn(
@@ -83,7 +92,8 @@ def _build_fa3_metadata(batch_size: int,
                         block_size: int | None = None,
                         max_seqlen_q: int | None = None,
                         max_seqlen_k: int | None = None,
-                        has_softcap: bool = False) -> FA3AttentionMetadata:
+                        has_softcap: bool = False,
+                        num_splits: int = 0) -> FA3AttentionMetadata:
     """Build scheduler metadata from one selected FA3 implementation."""
     if block_size is None:
         block_size = step_context.model_config.block_size
@@ -109,6 +119,7 @@ def _build_fa3_metadata(batch_size: int,
         causal=causal,
         window_size=_normalize_sliding_window(sliding_window),
         has_softcap=has_softcap,
+        num_splits=num_splits,
     )
     return FA3AttentionMetadata(
         scheduler_metadata=scheduler_metadata,
@@ -169,11 +180,12 @@ class FA3AttentionMetaBuilder(CudaAttentionMetaBuilder[torch.Tensor | None, FA3A
     sliding_window: tuple[int, int]
     causal: bool
     has_softcap: bool
+    num_splits: int = 0
 
     @property
     def key(self) -> Hashable:
         return (type(self), self.num_heads, self.num_kv_heads, self.head_size, self.v_head_size, self.sliding_window,
-                self.causal, self.has_softcap)
+                self.causal, self.has_softcap, self.num_splits)
 
     @staticmethod
     def _needs_scheduler(step_context, sequence_metadata) -> bool:
@@ -195,6 +207,7 @@ class FA3AttentionMetaBuilder(CudaAttentionMetaBuilder[torch.Tensor | None, FA3A
             sliding_window=self.sliding_window,
             causal=self.causal,
             has_softcap=self.has_softcap,
+            num_splits=self.num_splits,
         )
 
     def apply_legacy_metadata(self, attn_metadata, metadata: FA3AttentionMetadata) -> None:
@@ -217,6 +230,7 @@ class FA3AttentionMetaBuilder(CudaAttentionMetaBuilder[torch.Tensor | None, FA3A
             sliding_window=self.sliding_window,
             causal=self.causal,
             has_softcap=self.has_softcap,
+            num_splits=self.num_splits,
             max_seqlen_q=graph_meta.decode_query_len,
             max_seqlen_k=graph_meta.num_blocks * graph_meta.block_size,
         )
@@ -238,6 +252,7 @@ class FA3AttentionMetaBuilder(CudaAttentionMetaBuilder[torch.Tensor | None, FA3A
             sliding_window=self.sliding_window,
             causal=self.causal,
             has_softcap=self.has_softcap,
+            num_splits=self.num_splits,
             max_seqlen_q=graph_meta.decode_query_len,
             max_seqlen_k=graph_meta.num_blocks * graph_meta.block_size,
         )
@@ -263,6 +278,8 @@ class FA3Impl(TritonAttentionImpl):
     - Standard single-token decoding with paged attention
     """
 
+    supports_paged_prefill = True
+
     def __init__(
         self,
         num_heads: int,
@@ -274,9 +291,15 @@ class FA3Impl(TritonAttentionImpl):
         sliding_window: tuple[int, int] | None = None,
         logit_softcapping: float = 0.0,
         causal: bool = True,
+        paged_prefill: bool = False,
+        num_splits: int = 0,
         **kwargs,
     ):
         assert alibi is False, 'alibi not supported for FA3'
+        if num_splits < 0 or (num_splits and not paged_prefill):
+            raise ValueError('A fixed nonnegative split policy requires the all-paged FA3 path.')
+        self.paged_prefill = paged_prefill
+        self.num_splits = num_splits
         super().__init__(
             num_heads=num_heads,
             head_size=head_size,
@@ -296,6 +319,41 @@ class FA3Impl(TritonAttentionImpl):
         self.flash_attn_varlen_func_v3 = flash_attn_varlen_func
         self.flash_attn_with_kvcache_v3 = flash_attn_with_kvcache
 
+    def build_paged_metadata(self, history_lengths, query_lengths, block_offsets, page_size):
+        """Build a packed paged layout, including mixed prefill and decode.
+
+        Host lengths are authoritative. The caller selects the corresponding page-table rows before this call; no global
+        sequence metadata is edited.
+        """
+        if not self.paged_prefill:
+            raise ValueError('Independent paged layouts require paged_prefill.')
+        if (len(history_lengths) != len(query_lengths) or len(query_lengths) != block_offsets.shape[0]
+                or any(h < 0 for h in history_lengths) or any(q <= 0 for q in query_lengths)
+                or page_size not in (16, 32, 64, 128, 256)):
+            raise ValueError('Invalid packed attention lengths or page size.')
+        totals = tuple(h + q for h, q in zip(history_lengths, query_lengths))
+        if max(totals, default=0) > block_offsets.shape[1] * page_size:
+            raise ValueError('KV history exceeds the supplied page-table capacity.')
+        device = block_offsets.device
+        lengths = torch.tensor(query_lengths, dtype=torch.int32, device=device)
+        kv_lengths = torch.tensor(totals, dtype=torch.int32, device=device)
+        cu = torch.tensor((0, *accumulate(query_lengths)), dtype=torch.int32, device=device)
+        max_q = max(query_lengths, default=0)
+        bound = block_offsets.shape[1] * page_size
+        scheduler = None
+        if query_lengths:
+            scheduler = _get_meta_flashattn(
+                len(query_lengths), max_q, bound, self.num_heads, self.num_kv_heads,
+                self.head_size, kv_lengths, headdim_v=self.v_head_size, page_size=page_size,
+                cu_seqlens_q=cu, causal=self.causal, num_splits=self.num_splits,
+                window_size=self.sliding_window, has_softcap=self.logit_softcapping > 0)
+        return FA3PagedAttentionMetadata(
+            page_size=page_size, num_tokens=sum(query_lengths),
+            is_decoding=all(q == 1 for q in query_lengths), block_offsets=block_offsets.to(torch.int32),
+            q_start_loc=cu[:-1], q_seqlens=lengths, kv_seqlens=kv_lengths,
+            cu_seqlens_q=cu, max_q_seqlen=max_q, max_kv_seqlen=bound,
+            scheduler_metadata=scheduler)
+
     def get_step_metadata_provider(self):
         """Describe metadata required by this selected implementation."""
         return FA3AttentionMetaBuilder(
@@ -306,11 +364,12 @@ class FA3Impl(TritonAttentionImpl):
             sliding_window=self.sliding_window,
             causal=self.causal,
             has_softcap=self.logit_softcapping > 0,
+            num_splits=self.num_splits,
         )
 
     def supports_piecewise_cuda_graph(self) -> bool:
         """Return whether this selected implementation supports PCG."""
-        return True
+        return not self.paged_prefill
 
     def _get_scheduler_metadata(self, attn_metadata: TritonAttentionMetadata):
         kernel_metadata = self.get_step_kernel_metadata(attn_metadata)
@@ -401,6 +460,7 @@ class FA3Impl(TritonAttentionImpl):
             causal=self.causal,
             window_size=sliding_window,
             softcap=self.logit_softcapping,
+            num_splits=self.num_splits,
         )
         return attn_output
 
@@ -567,6 +627,7 @@ class FA3Impl(TritonAttentionImpl):
             causal=self.causal,
             window_size=sliding_window,
             softcap=self.logit_softcapping,
+            num_splits=self.num_splits,
         )
 
         # Inverse-rotate output back to original domain
@@ -614,6 +675,28 @@ class FA3Impl(TritonAttentionImpl):
         Returns:
             Attention output tensor.
         """
+        if self.paged_prefill:
+            if (not isinstance(attn_metadata, FA3PagedAttentionMetadata)
+                    or attn_metadata.page_size != k_cache.shape[1]
+                    or attn_metadata.page_size != v_cache.shape[1]
+                    or attn_metadata.num_tokens != query.shape[0]):
+                raise ValueError('Packed attention rows and cache geometry must match its metadata.')
+            if attn_metadata.quant_policy != QuantPolicy.NONE:
+                raise NotImplementedError('Packed paged FA3 currently requires unquantized KV.')
+            if query.shape[0] == 0:
+                return query.new_empty((0, self.num_heads, self.v_head_size))
+            max_q = attn_metadata.max_q_seqlen
+            if max_q is None:
+                raise ValueError('Packed paged FA3 requires an explicit maximum query length.')
+            if key is not None and value is not None:
+                self._fill_kv_cache_impl(key, value, k_cache, v_cache, attn_metadata, max_q)
+            return self.flash_attn_with_kvcache_v3(
+                query, k_cache, v_cache, cache_seqlens=attn_metadata.kv_seqlens,
+                page_table=attn_metadata.block_offsets, cu_seqlens_q=attn_metadata.cu_seqlens_q,
+                max_seqlen_q=max_q, scheduler_metadata=attn_metadata.scheduler_metadata,
+                softmax_scale=self.scale, causal=self.causal, window_size=self.sliding_window,
+                softcap=self.logit_softcapping, num_splits=self.num_splits)
+
         # Shared preparation
         max_q_seqlen = self._get_max_q_seqlen(query, attn_metadata)
 

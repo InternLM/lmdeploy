@@ -1,0 +1,155 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Cross-MUDD with the frozen XTuner fusion and reduction boundaries."""
+
+import torch
+import triton
+from torch.nn import functional as F
+
+from .cross_reductions import (
+    cross_mix_3,
+    cross_mix_5,
+    cross_norm,
+    gelu_pad3,
+    gelu_pad5,
+)
+from .cross_shared import cross_mix_shared
+from .source_pair import self2_gelu
+from .source_reductions import stats3, stats5
+
+
+def cross_scores(current, reciprocal, weights, materialize_projection):
+    projection_rows = 8192 if materialize_projection else 2048
+    x = current.reshape(-1, 4096).contiguous()
+    n = len(x)
+    sources = weights.static_logits.shape[-1]
+    width = sources * 4
+    norm = torch.empty_like(x)
+    cross_norm[(triton.cdiv(n * 4096, 1024),)](
+        x,
+        reciprocal.contiguous(),
+        weights.router_norm + 1.0,
+        norm,
+        n * 4096,
+        XBLOCK=1024,
+        num_warps=4,
+        enable_fp_fusion=True,
+    )
+    router_w1 = weights.router_w1
+    if materialize_projection:
+        router_w1 = weights.padded_router_w1
+        if router_w1 is None:
+            router_w1 = F.pad(weights.router_w1, (0, 0, 0, -width % 8))
+    hidden_parts = []
+    for part in norm.split(projection_rows):
+        pad = x.new_zeros((projection_rows, 4096))
+        pad[: len(part)] = part
+        if materialize_projection:
+            raw = F.linear(pad, router_w1)
+            h = x.new_empty((projection_rows, width))
+            {3: gelu_pad3, 5: gelu_pad5}[sources][
+                (triton.cdiv(h.numel(), 512),)
+            ](raw, h, h.numel(), XBLOCK=512, num_warps=8, enable_fp_fusion=True)
+        else:
+            h = F.linear(pad, weights.router_w1)
+            self2_gelu[(triton.cdiv(h.numel(), 256),)](
+                h, h.numel(), XBLOCK=256, num_warps=4, enable_fp_fusion=True
+            )
+        hidden_parts.append(h[: len(part)])
+    hidden = torch.cat(hidden_parts).contiguous()
+    parts = []
+    for part in hidden.split(projection_rows):
+        pad = x.new_zeros((projection_rows, width))
+        pad[: len(part)] = part
+        parts.append(F.linear(pad, weights.router_w2)[: len(part)])
+    scores = torch.cat(parts).contiguous()
+    return scores.view(n, 4, sources)
+
+
+def cross_route(spec, weights, current, bank, streams, reciprocal):
+    x = current.reshape(-1, 4096)
+    n = len(x)
+    scores = cross_scores(current, reciprocal, weights, spec.materialize_projection)
+    temp = torch.empty((4, n, 4096), device=x.device, dtype=torch.float32)
+    out = torch.empty((4, n, 4096), device=x.device, dtype=x.dtype)
+    S = len(bank)
+    banks = [z.contiguous() for z in bank]
+    ss = weights.source_norm + 1.0
+    pw = weights.post_norm + 1.0
+    mx = x.new_empty((n, 4), dtype=torch.float32)
+    tot = torch.empty_like(mx)
+    {3: stats3, 5: stats5}[S][(triton.cdiv(n * 4, 128),)](
+        scores,
+        weights.static_logits,
+        mx,
+        tot,
+        n * 4,
+        XBLOCK=128,
+        num_warps=4,
+        enable_fp_fusion=True,
+    )
+    front = (
+        [banks[0], banks[2], banks[1], ss, scores, weights.static_logits, mx, tot, ss, ss]
+        if S == 3
+        else [
+            banks[0],
+            banks[2],
+            banks[4],
+            banks[3],
+            banks[1],
+            ss,
+            scores,
+            weights.static_logits,
+            mx,
+            tot,
+            ss,
+            ss,
+            ss,
+            ss,
+        ]
+    )
+    tail = [
+        streams[0].contiguous(),
+        weights.gate,
+        pw[0],
+        streams[1].contiguous(),
+        pw[1],
+        streams[2].contiguous(),
+        pw[2],
+        streams[3].contiguous(),
+        pw[3],
+    ]
+    kernel = cross_mix_3 if S == 3 else cross_mix_5
+    if S == 3 and all(
+        streams[0].data_ptr() == v.data_ptr() and streams[0].stride() == v.stride()
+        for v in streams[1:]
+    ):
+        cross_mix_shared[(n,)](
+            *front,
+            streams[0].contiguous(),
+            weights.gate,
+            *pw.unbind(),
+            *temp.unbind(),
+            *out.unbind(),
+            n,
+            4096,
+            XBLOCK=1,
+            R0_BLOCK=(512 if spec.materialize_projection else 1024),
+            num_warps=8,
+            enable_fp_fusion=True,
+        )
+    else:
+        kernel[(n,)](
+            *front,
+            *tail,
+            *temp.unbind(),
+            *out.unbind(),
+            n,
+            4096,
+            XBLOCK=1,
+            R0_BLOCK=1024,
+            num_warps=8,
+            enable_fp_fusion=True,
+        )
+    return tuple(z.view_as(current) for z in out.unbind())

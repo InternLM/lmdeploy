@@ -1,0 +1,15 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from torch import Tensor
+
+from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.backends.concept_injection import ConceptInjectionBuildSpec
+from lmdeploy.pytorch.models.patch import get_build_model_context
+
+
+class ConceptInjection:
+    def __init__(self):
+        self.impl = get_backend().build_op(
+            ConceptInjectionBuildSpec(), enable_deterministic=get_build_model_context().enable_deterministic)
+
+    def __call__(self, hidden: Tensor, weight: Tensor, diagonal: Tensor) -> Tensor:
+        return self.impl.forward(hidden, weight, diagonal)

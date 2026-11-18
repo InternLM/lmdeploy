@@ -1,0 +1,366 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from collections.abc import Iterable
+
+import torch
+from torch import nn
+
+from lmdeploy.pytorch.backends.concept_state import ConceptState
+from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec
+from lmdeploy.pytorch.configurations.ncp import uses_xtuner, validate_ncp_config, validate_ncp_geometry
+from lmdeploy.pytorch.distributed import get_dist_manager
+from lmdeploy.pytorch.models.patch import get_build_model_context
+from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
+from lmdeploy.pytorch.models.utils.model import DeployModelMixin
+from lmdeploy.pytorch.nn.concept_state import ConceptStateOperator
+from lmdeploy.pytorch.nn.embedding import ParallelEmbedding
+from lmdeploy.pytorch.nn.gated_delta import GatedDeltaChunkWorkspace
+from lmdeploy.pytorch.nn.mudd import CrossMudd
+from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
+
+from .layers import NCPLayer, NCPNorm, make_linear, make_parameter
+from .routing import NCPConceptInjection, NCPCrossRoute, NCPRoutes
+
+
+class NCPStack(nn.Module):
+    """Encoder, Predictor or Decoder parameter tree; routes have unique
+    owners."""
+
+    def __init__(self, config, stage, source_counts, dtype, device):
+        super().__init__()
+        self.stage = stage
+        self.use_xtuner = uses_xtuner(config)
+        self.block_size = config.self_mudd_block_size
+        self.cross_eps = config.cross_mudd_epsilon
+        self.cross_operator = CrossMudd(CrossMuddBuildSpec(self.cross_eps))
+        depth = getattr(config, f'{stage}_layers')
+        offset = dict(encoder=0, predictor=config.encoder_layers,
+                      decoder=config.encoder_layers + config.predictor_layers)[stage]
+        clock = 'concept' if stage == 'predictor' else 'text'
+        self.layers = nn.ModuleList(
+            NCPLayer(config, index, dtype, device, layer_id=offset + index, clock=clock) for index in range(depth))
+        self.final_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'zero_centered', dtype, device,
+                                  row_block_size=0 if self.use_xtuner else 512)
+        self.cross_route_groups = nn.ModuleList(
+            nn.ModuleList(NCPCrossRoute(config, count, dtype, device, stage) for _ in range(depth))
+            for count in source_counts)
+        self.concept_routes = (nn.ModuleList(NCPConceptInjection(config, dtype, device) for _ in range(depth))
+                               if stage == 'decoder' else None)
+
+
+    def forward(self, rows, self_routes, row_layout, gdn_metadata, mla_metadata, state_caches,
+                block_caches, workspace, source_banks=(), aligned_concepts=None):
+        """Execute one packed stage and retain only its exported depth sources.
+
+        Banks are aligned to these positions by the caller. They are normalized once here; learned per-layer scales
+        remain inside each Cross-MUDD route.
+        """
+        if row_layout.stage != self.stage or rows.ndim != 2 or len(rows) != row_layout.num_rows:
+            raise ValueError('Stage inputs and row layout differ.')
+        if len(self_routes) != len(self.layers) or len(source_banks) != len(self.cross_route_groups):
+            raise ValueError('Stage route groups do not match the configured layers/banks.')
+        for bank, group in zip(source_banks, self.cross_route_groups):
+            if len(bank) != group[0].num_sources or any(source.shape != rows.shape for source in bank):
+                raise ValueError('Cross-MUDD banks must be aligned to the current stage positions.')
+        if self.stage == 'decoder' and (aligned_concepts is None or aligned_concepts.shape != rows.shape):
+            raise ValueError('Decoder requires a concept aligned to every text position.')
+        if not len(rows):
+            sources = (rows,) * (1 + len(self.layers) // self.block_size) if self.stage != 'decoder' else ()
+            return rows, sources
+        if not self.use_xtuner:
+            source_banks = tuple(tuple(source * self.cross_operator.inverse_rms(source) for source in bank)
+                               for bank in source_banks)
+        history = (rows,)
+        streams = (rows,) * 4
+        for index, layer in enumerate(self.layers):
+            current = layer(streams, row_layout, gdn_metadata, mla_metadata, state_caches, block_caches, workspace)
+            streams = self_routes[index](current, history)
+            if source_banks:
+                reciprocal = self.cross_operator.inverse_rms(current)
+                for group, bank in zip(self.cross_route_groups, source_banks):
+                    streams = group[index](current, bank, streams, reciprocal)
+            if self.concept_routes is not None:
+                delta = self.concept_routes[index](aligned_concepts)
+                streams = tuple(stream + delta for stream in streams)
+            if (index + 1) % self.block_size == 0:
+                history = (*history, current)
+        return self.final_norm(streams[3]), history if self.stage != 'decoder' else ()
+
+
+class NCPModel(nn.Module):
+    """Three independently clocked stages and shared concept parameters."""
+
+    def __init__(self, config, dtype, device):
+        super().__init__()
+        self.config = config
+        self.concept_state = ConceptStateOperator()
+        # EOS also serves as the tokenizer's padding ID. Do not zero that row
+        # when loading a checkpoint: its learned embedding must be retained.
+        self.embed_tokens = ParallelEmbedding(config.vocab_size, config.hidden_size, padding_idx=None,
+                                              dtype=dtype, device=device, is_tp=False)
+        self.encoder = NCPStack(config, 'encoder', (), dtype, device)
+        self.predictor = NCPStack(config, 'predictor', (config.encoder_cross_num_sources,), dtype, device)
+        self.decoder = NCPStack(config, 'decoder',
+                                (config.encoder_cross_num_sources, config.predictor_cross_num_sources), dtype, device)
+        self.mudd = NCPRoutes(config, dtype, device)
+        self.prediction_heads = make_linear(config.hidden_size, config.num_codebooks * config.codebook_size,
+                                            dtype, device, bias=True)
+        self.codebooks = make_parameter((config.num_codebooks, config.codebook_size,
+                                         config.hidden_size // config.num_codebooks), dtype, device)
+        self.fusion_encoder_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'standard', dtype, device)
+        self.fusion_repeated_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'standard', dtype, device)
+        self.fusion_alpha = make_parameter((), dtype, device)
+        build_ctx = get_build_model_context()
+        max_requests = max(1, build_ctx.max_batch_size)
+        max_rows = min(4096, max(128, max_requests, build_ctx.max_prefill_token_num))
+        self.gdn_workspace = GatedDeltaChunkWorkspace(self.encoder.layers[0].attention.gdn.spec,
+                                                     config.hidden_size, max_requests, max_rows, dtype, device)
+
+
+    def forward(self, hidden, metadata, concept_metadata, gdn_metadata, mla_metadata, state_caches, block_caches):
+        """Advance both clocks once for one bounded, packed execution phase."""
+        from .concept import predict_concept
+        from .metadata import NCPRowLayout
+        layouts = tuple(NCPRowLayout.build(metadata, stage) for stage in ('encoder', 'predictor', 'decoder'))
+        encoded, encoder_bank = self.encoder(
+            hidden, self.mudd.routes['encoder'], layouts[0], gdn_metadata[0], mla_metadata[0],
+            state_caches, block_caches, self.gdn_workspace)
+        concept_state = ConceptState(*(state_caches[name] for name in (
+            'encoder_pool', 'encoder_bank_pool', 'latest_concept', 'latest_predictor_bank')))
+        pooled, pooled_bank = self.concept_state.pool(encoded, encoder_bank, concept_state, concept_metadata)
+        predicted, predictor_bank = self.predictor(
+            pooled, self.mudd.routes['predictor'], layouts[1], gdn_metadata[1], mla_metadata[1],
+            state_caches, block_caches, self.gdn_workspace, (pooled_bank,))
+        concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, layouts[1])
+        aligned, aligned_bank = self.concept_state.align(concepts, predictor_bank, concept_state, concept_metadata)
+        decoder_input = self.fusion_encoder_norm(encoded) + self.fusion_alpha * self.fusion_repeated_norm(aligned)
+        decoded, _ = self.decoder(
+            decoder_input, self.mudd.routes['decoder'], layouts[2], gdn_metadata[0], mla_metadata[0],
+            state_caches, block_caches, self.gdn_workspace, (encoder_bank, aligned_bank), aligned)
+        return decoded
+
+
+class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
+    """LMDeploy-owned NCP structure and complete, shard-aware weight loading.
+
+    Packed phases use framework-owned state and pages for both clocks. No HF model or vLLM runtime is constructed or
+    imported by this class.
+    """
+
+    supports_lora = False
+
+    def __init__(self, config, ctx_mgr, dtype=None, device=None):
+        super().__init__()
+        validate_ncp_config(config)
+        if device is None or torch.device(device).type == 'cuda':
+            validate_ncp_geometry(config)
+        dtype = dtype or torch.bfloat16
+        if dtype != torch.bfloat16:
+            raise ValueError('NCP currently requires BF16 model parameters.')
+        dist_config = get_dist_manager().current_config()
+        if any(getattr(dist_config, key) != 1 for key in ('tp', 'attn_tp', 'mlp_tp', 'ep', 'dcp')):
+            raise ValueError('NCP currently requires TP=EP=DCP=1.')
+        build_context = get_build_model_context()
+        if build_context.quant_config.quant_method is not None:
+            raise ValueError('NCP quantized weights are not supported.')
+        if build_context.fp32_lm_head:
+            raise ValueError('NCP requires a BF16 LM head for the current numerical contract.')
+        self.config = config
+        self.ctx_mgr = ctx_mgr
+        self.use_xtuner = uses_xtuner(config)
+        scaled = getattr(config, 'rope_parameters', None) or getattr(config, 'rope_scaling', None)
+        if scaled and not self.use_xtuner:
+            raise ValueError('NCP YaRN requires numerical_reference=xtuner.')
+        self.rotary = None
+        if self.use_xtuner:
+            from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding_from_config
+            with torch.device(device if device is not None else torch.get_default_device()):
+                self.rotary = build_rotary_embedding_from_config(config, device)
+            if self.rotary.inv_freq.shape != (32,) or self.rotary.inv_freq.dtype != torch.float32:
+                raise ValueError('NCP YaRN requires exactly 32 FP32 rotary frequencies.')
+        self.model = NCPModel(config, dtype, device)
+        self.lm_head = make_linear(config.hidden_size, config.vocab_size, dtype, device)
+        self.requires_grad_(False)
+        self._weight_targets = self._build_weight_targets()
+        self._loaded_names = None
+        self._weights_ready = False
+
+    def _build_weight_targets(self):
+        """Map original checkpoint names to their single registered storage."""
+        targets = {name: (name, None) for name, _ in self.named_parameters()}
+        size = self.config.codebook_size
+        for suffix in ('weight', 'bias'):
+            target = f'model.prediction_heads.{suffix}'
+            del targets[target]
+            for index in range(self.config.num_codebooks):
+                targets[f'model.prediction_heads.{index}.{suffix}'] = (target, slice(index * size, (index + 1) * size))
+        del targets['model.codebooks']
+        for index in range(self.config.num_codebooks):
+            targets[f'model.codebooks.{index}'] = ('model.codebooks', index)
+        return targets
+
+    def begin_weight_load(self):
+        """Begin a complete checkpoint load, discarding any unfinished shard
+        accounting."""
+        self._loaded_names = set()
+        self._weights_ready = False
+
+    @torch.no_grad()
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        """Consume a shard; update_weights validates the complete checkpoint.
+
+        A new load invalidates readiness until all source parameters arrive. Heads and codebooks are copied directly
+        into registered packed storage, so reloads cannot leave a stale concatenated copy behind.
+        """
+        if self._loaded_names is None:
+            self.begin_weight_load()
+        parameters = dict(self.named_parameters())
+        loaded_targets = set()
+        for name, weight in weights:
+            if self.use_xtuner and name == 'model.concept_vq_pred_norm.weight':
+                # Auxiliary training loss target. Validate once across all shards.
+                if (name in self._loaded_names or weight.is_meta or weight.dtype != torch.bfloat16
+                        or tuple(weight.shape) != (self.config.hidden_size,)):
+                    raise ValueError(f'Invalid auxiliary NCP loss parameter: {name}')
+                self._loaded_names.add(name)
+                continue
+            if name not in self._weight_targets:
+                raise ValueError(f'Unexpected NCP checkpoint parameter: {name}')
+            if name in self._loaded_names:
+                raise ValueError(f'Duplicate NCP checkpoint parameter: {name}')
+            target_name, index = self._weight_targets[name]
+            parameter = parameters[target_name]
+            destination = parameter if index is None else parameter[index]
+            if tuple(destination.shape) != tuple(weight.shape):
+                raise ValueError(f'NCP shape mismatch for {name}: expected {tuple(destination.shape)}, '
+                                 f'got {tuple(weight.shape)}')
+            if weight.is_meta or parameter.is_meta:
+                raise ValueError(f'NCP cannot load meta tensors: {name}')
+            if weight.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(f'Unsupported NCP checkpoint dtype for {name}: {weight.dtype}')
+            # Preserve exported GDN gate and XTuner convolution masters. Build
+            # the BF16 convolution view only after the checkpoint is complete.
+            if (self.use_xtuner and name.endswith('.conv1d.weight')
+                    or name.endswith(('.attention.A_log', '.attention.dt_bias'))):
+                parameter.data = weight.to(device=parameter.device, copy=True)
+            elif index is None:
+                load_weight(parameter, weight)
+            else:
+                default_weight_loader(destination, weight)
+            self._loaded_names.add(name)
+            loaded_targets.add(target_name)
+        return loaded_targets
+
+    def update_weights(self):
+        """Finish the framework's complete checkpoint load, including
+        reloads."""
+        if self._loaded_names is None and self._weights_ready:
+            return
+        missing = self._weight_targets.keys() - (self._loaded_names or set())
+        if missing:
+            sample = ', '.join(sorted(missing)[:8])
+            raise ValueError(f'Incomplete NCP checkpoint: {len(missing)} parameters missing ({sample})')
+        if self.use_xtuner:
+            for group in self.model.decoder.cross_route_groups:
+                for route in group:
+                    route.prepare_router_projection()
+            for stack in (self.model.encoder, self.model.predictor, self.model.decoder):
+                for layer in stack.layers:
+                    if hasattr(layer.attention, 'conv1d'):
+                        attention = layer.attention
+                        master = attention.conv1d.weight.detach()
+                        attention.convolution_weight = master.to(dtype=attention.in_proj.weight.dtype)
+        self._loaded_names = None
+        self._weights_ready = True
+
+    def support_cuda_graph(self, **kwargs):
+        """Host phase and dual-clock state plans currently execute eagerly."""
+        return False
+
+    def get_stateful_warmup_plans(self, max_batch_size, max_prefill_tokens):
+        from lmdeploy.pytorch.model_inputs import StatefulWarmupPlan
+        rows = self.model.gdn_workspace.max_rows
+        batch = min(max_batch_size, rows)
+        # Warm the largest execution phase, then the request-parallel state
+        # update path, including a concept clock advance after four tokens.
+        return (StatefulWarmupPlan(1, min(rows, max_prefill_tokens), 4),
+                StatefulWarmupPlan(batch, 64, 4))
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def get_logits(self, hidden_states):
+        """Project selected hidden rows without modifying recurrent state."""
+        if not self._weights_ready:
+            raise RuntimeError('NCP requires a complete weight load before computing logits.')
+        return self.lm_head(hidden_states)
+
+    def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None, context=None):
+        from .metadata import NCPMetadata
+        context = context or self.ctx_mgr.current_context()
+        if context.sequence_info is None:
+            raise ValueError('NCP requires authoritative host sequence metadata.')
+        metadata = NCPMetadata.build(context.sequence_info, self.config.chunk_size, context.is_dummy)
+        return dict(input_ids=context.input_ids, position_ids=context.position_ids,
+                    past_key_values=past_key_values, attn_metadata=context.attn_metadata,
+                    ncp_metadata=metadata, state_caches=context.named_state_caches,
+                    block_caches=context.block_caches, inputs_embeds=inputs_embeds,
+                    sequence_info=context.sequence_info,
+                    block_offsets=context.block_offsets, kernel_block_size=context.cache_config.kernel_block_size,
+                    is_dummy=context.is_dummy)
+
+    def forward(self, input_ids=None, position_ids=None, past_key_values=None, attn_metadata=None,
+                inputs_embeds=None, ncp_metadata=None, sequence_info=None, state_caches=None, block_caches=None,
+                block_offsets=None, kernel_block_size=64, is_dummy=False,
+                **kwargs):
+        from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
+
+        from .metadata import build_concept_metadata, iter_ncp_phases
+        if not self._weights_ready:
+            raise RuntimeError('NCP requires a complete weight load before execution.')
+        if ncp_metadata is None or sequence_info is None:
+            raise ValueError('NCP execution requires host sequence metadata from StepContext.')
+        if is_dummy:
+            # DP padding must retain output geometry without
+            # writing real or reserved request slots and cache pages.
+            count = input_ids.numel() if inputs_embeds is None else inputs_embeds.numel() // self.config.hidden_size
+            return self.model.embed_tokens.weight.new_zeros((1, count, self.config.hidden_size))
+        if state_caches is None or block_caches is None or block_offsets is None:
+            raise ValueError('NCP execution requires framework-owned state caches and KV pages.')
+        count = ncp_metadata.text.num_tokens
+        if inputs_embeds is not None:
+            flat = inputs_embeds.reshape(-1, self.config.hidden_size)
+        elif input_ids is not None:
+            flat = input_ids.flatten()
+        else:
+            raise ValueError('NCP requires token IDs or embeddings.')
+        if len(flat) != count:
+            raise ValueError('NCP packed input rows disagree with sequence metadata.')
+        result = None
+        budget = self.model.gdn_workspace.max_rows
+        for phase in iter_ncp_phases(sequence_info, budget):
+            whole = phase.covers_input(count)
+            if whole:
+                selected, metadata = flat, ncp_metadata
+                pages = block_offsets
+            else:
+                indices = torch.tensor(phase.input_indices, device=flat.device, dtype=torch.long)
+                selected, metadata = flat.index_select(0, indices), phase.metadata
+                requests = torch.tensor(phase.request_indices, device=flat.device, dtype=torch.long)
+                pages = block_offsets.index_select(0, requests)
+            stages = (metadata.text, metadata.concept)
+            gdn = tuple(GatedDeltaChunkMetadata.build(stage.history_lengths, stage.query_offsets,
+                                                      stage.state_ids, flat.device) for stage in stages)
+            layers = (self.model.encoder.layers[3].attention, self.model.predictor.layers[3].attention)
+            mla = tuple(layer.prepare_metadata(stage, pages, kernel_block_size // divisor, self.rotary)
+                        for layer, stage, divisor in zip(layers, stages, (1, 4)))
+            hidden = selected if inputs_embeds is not None else self.model.embed_tokens(selected)
+            concept_metadata = build_concept_metadata(metadata, flat.device)
+            output = self.model(hidden, metadata, concept_metadata, gdn, mla, state_caches, block_caches)
+            if whole:
+                return output.unsqueeze(0)
+            if result is None:
+                result = output.new_empty((count, self.config.hidden_size))
+            result.index_copy_(0, indices, output)
+        if result is None:
+            result = self.model.embed_tokens.weight.new_empty((0, self.config.hidden_size))
+        return result.unsqueeze(0)

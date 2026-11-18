@@ -193,3 +193,57 @@ class CausalConv1d(nn.Module):
     def forward(self, x: torch.Tensor, conv_state: torch.Tensor, gated_delta_meta: GatedDeltaMeta):
         """forward."""
         return self.causal_conv1d_func(x, self.weight, self.bias, conv_state, gated_delta_meta)
+
+
+class GatedDeltaChunkWorkspace(nn.Module):
+    """Fixed capacity scratch shared by sequential layers on one forward
+    stream.
+
+    Allocate while building the model, before the executor samples free memory for KV. Buffers are not checkpoint
+    parameters or request-owned state.
+    """
+    def __init__(self, spec, hidden_size, max_requests, max_rows, dtype, device):
+        super().__init__()
+        if max_requests < 1 or max_rows < 1:
+            raise ValueError('GDN workspace capacities must be positive.')
+        self.max_requests, self.max_rows = max_requests, max_rows
+        self.max_replay_rows = max_rows + 63 * max_requests
+        h, k, v = spec.num_value_heads, spec.key_head_dim, spec.value_head_dim
+        d = 2 * spec.num_key_heads * k + h * v
+        self.replay_shapes = ((h, k), (h, k), (h, v), (h,), (h,))
+        self.replay_dtypes = (dtype, dtype, dtype, torch.float32, dtype)
+        def buffer(name, shape, dt=dtype, zero=False):
+            factory = torch.zeros if zero else torch.empty
+            self.register_buffer(name, factory(shape, dtype=dt, device=device), persistent=False)
+        buffer('projection_input', (8192, hidden_size), zero=True)
+        buffer('raw', (max_rows, d))
+        buffer('convolved', (max_rows, d))
+        buffer('conv_state', (max_requests, d, spec.conv_kernel_size))
+        buffer('boundary', (max_requests, h, k, v), torch.float32)
+        buffer('initial_state', (max_requests, h, k, v), torch.float32)
+        buffer('core', (max(128, max_rows), h, v))
+        buffer('finish_z', (max(128, max_rows), h * v))
+        for i, (shape, dt) in enumerate(zip(self.replay_shapes, self.replay_dtypes)):
+            buffer(f'replay_{i}', (self.max_replay_rows, *shape), dt)
+            buffer(f'chunk_{i}', (self.max_replay_rows, *shape), dt)
+
+    @property
+    def nbytes(self):
+        return sum(t.numel() * t.element_size() for t in self.buffers())
+
+    def replay(self, count):
+        return tuple(getattr(self, f'replay_{i}')[:count] for i in range(5))
+
+    def chunk(self, count):
+        return tuple(getattr(self, f'chunk_{i}')[:count] for i in range(5))
+
+
+class GatedDeltaChunk:
+    """Build and call the backend's explicit boundary/tail GDN operation."""
+    def __init__(self, spec):
+        self.spec = spec
+        self.impl = get_backend().build_op(spec,
+                                           enable_deterministic=get_build_model_context().enable_deterministic)
+
+    def __call__(self, q, k, v, weights, state, metadata, workspace, gate_rows):
+        return self.impl.forward(q, k, v, weights, state, metadata, workspace, gate_rows)

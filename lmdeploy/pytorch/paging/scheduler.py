@@ -96,6 +96,7 @@ class Scheduler:
         seq_meta = seq_meta or SequenceMeta(self.cache_config.block_size)
         seq_meta.enable_prefix_caching = self.cache_config.enable_prefix_caching
         seq_meta.enable_mooncake_store = cache_config.use_mooncake_store
+        seq_meta.prefix_cache_save_prompt_tail = cache_config.prefix_cache_save_prompt_tail
         seq_meta.prefill_save_alignment = (
             cache_config.prefill_save_alignment
             if self.is_ssm and (cache_config.enable_prefix_caching or cache_config.num_store_state_caches) else 0)
@@ -364,7 +365,8 @@ class Scheduler:
                  is_prefill: bool,
                  prealloc_size: int = 0,
                  allow_long_prefill: bool = True,
-                 prefer_long_prefill: bool = False):
+                 prefer_long_prefill: bool = False,
+                 reserved_decode_tokens: int = 0):
         """Select the next prefill batch.
 
         Decode capacity is admitted by :meth:`schedule_running`.
@@ -385,6 +387,7 @@ class Scheduler:
             num_running=self.num_running(),
             turn_policy=turn_policy,
             prealloc_size=prealloc_size,
+            reserved_decode_tokens=reserved_decode_tokens,
         )
         return SchedulerOutput(
             running=running,

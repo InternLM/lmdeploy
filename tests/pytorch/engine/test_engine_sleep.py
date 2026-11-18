@@ -285,3 +285,24 @@ def test_engine_instance_new_request_after_sleep_returns_cancel(event_loop):
     assert len(outputs) == 1
     assert outputs[0].status == ResponseType.CANCEL
     assert engine.req_manager._loop_task is None
+
+
+def test_ncp_weight_update_requires_completed_cache_drain(event_loop):
+    engine, _ = _build_sleeping_test_engine(event_loop)
+    engine.cache_config = SimpleNamespace(prefix_cache_save_prompt_tail=True)
+    engine._cache_drained = False
+    received = []
+    engine.executor.update_params = received.append
+    engine.executor.update_weights_from_ipc = lambda request, reason: (not reason, reason)
+    engine._weights_update_lock = None
+    ok, reason = event_loop.run_until_complete(engine.update_weights_from_ipc(None))
+    assert not ok and 'Sleep the engine' in reason
+    with pytest.raises(RuntimeError, match='Sleep the engine'):
+        engine.update_params(1)
+    event_loop.run_until_complete(engine.sleep())
+    engine.wakeup(['weights'])
+    engine.update_params(2)
+    engine.wakeup(['kv_cache'])
+    with pytest.raises(RuntimeError, match='Sleep the engine'):
+        engine.update_params(3)
+    assert received == [2]

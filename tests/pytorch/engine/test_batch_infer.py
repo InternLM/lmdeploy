@@ -1,0 +1,212 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from lmdeploy.messages import GenerationConfig, ResponseType
+from lmdeploy.pytorch.engine.engine_instance import EngineInstance
+from lmdeploy.pytorch.engine.request import RequestType
+
+
+class Sender:
+    sender_id = 0
+
+    def __init__(self):
+        self.sessions = set()
+        self.batches = []
+        self.gate = None
+        self.registration_gate = None
+        self.fail = False
+
+    def is_loop_alive(self):
+        return True
+
+    def batched_send_async(self, kinds, data):
+        self.batches.append((list(kinds), data))
+        out = []
+        for kind, item in zip(kinds, data):
+            sid = item['session_id']
+            status = ResponseType.SUCCESS
+            if kind == RequestType.ADD_SESSION:
+                if sid in self.sessions:
+                    status = ResponseType.SESSION_REPEAT
+                else:
+                    self.sessions.add(sid)
+            elif kind == RequestType.END_SESSION:
+                self.sessions.discard(sid)
+            out.append(SimpleNamespace(kind=kind, sid=sid, type=status, data=item, step=0))
+        return out
+
+    async def async_recv(self, resp, **kwargs):
+        if resp.kind == RequestType.ADD_SESSION and self.registration_gate is not None:
+            await self.registration_gate.wait()
+        if resp.kind == RequestType.ADD_MESSAGE:
+            if self.gate is not None:
+                await self.gate.wait()
+            if self.fail:
+                raise RuntimeError('receiver failed')
+            await asyncio.sleep(0)
+            resp.step += 1
+            resp.type = ResponseType.SUCCESS if resp.step == 1 else ResponseType.FINISH
+            resp.data = dict(token_ids=np.array([resp.sid] * resp.step))
+        return resp
+
+
+def instance():
+    sender = Sender()
+    obj = EngineInstance.__new__(EngineInstance)
+    obj.req_sender = sender
+    obj.max_input_len = 32
+    obj._enable_transfer_obj_ref = False
+    obj.engine = SimpleNamespace(vocab_size=100, req_manager=SimpleNamespace(senders={0: sender}))
+    return obj, sender
+
+
+def test_complete_batch_queued_and_results_ordered():
+    async def run():
+        obj, sender = instance()
+        configs = [GenerationConfig(max_new_tokens=n) for n in [2, 3, 4]]
+        out = await obj.async_batch_infer([9, 3, 7], [[1], [2], [3]], configs)
+        assert [x.token_ids for x in out] == [[9, 9], [3, 3], [7, 7]]
+        assert all(x.status == ResponseType.FINISH for x in out)
+        assert not sender.sessions
+        assert [b[0][0] for b in sender.batches] == [
+            RequestType.ADD_SESSION, RequestType.ADD_MESSAGE, RequestType.END_SESSION]
+        assert [x['sampling_param'].max_new_tokens for x in sender.batches[1][1]] == [2, 3, 4]
+        assert len(sender.batches[1][0]) == 3
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['registration', 'generation'])
+def test_cancel_releases_owned_sessions(phase):
+    async def run():
+        obj, sender = instance()
+        sender.gate = asyncio.Event()
+        if phase == 'registration':
+            sender.registration_gate = asyncio.Event()
+        task = asyncio.create_task(obj.async_batch_infer([1, 2], [[3], [4]]))
+        for _ in range(10):
+            await asyncio.sleep(0)
+        task.cancel()
+        if sender.registration_gate:
+            sender.registration_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not sender.sessions
+        sender.gate.set()
+        await obj.async_batch_infer([1, 2], [[3], [4]])
+        assert not sender.sessions
+    asyncio.run(run())
+
+
+def test_exception_cleans_batch_and_preserves_existing_sessions():
+    async def run():
+        obj, sender = instance()
+        sender.fail = True
+        with pytest.raises(RuntimeError, match='receiver failed'):
+            await obj.async_batch_infer([1, 2], [[3], [4]])
+        assert not sender.sessions
+        sender.sessions.add(8)
+        with pytest.raises(RuntimeError, match='registration failed'):
+            await obj.async_batch_infer([8, 9], [[3], [4]])
+        assert sender.sessions == {8}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(('ids', 'tokens'), [([1, 1], [[2], [3]]), ([1], [[]]), ([1], [[100]]), ([1, 2], [[1]])])
+def test_invalid_batch_does_not_enqueue(ids, tokens):
+    obj, sender = instance()
+    with pytest.raises(ValueError):
+        asyncio.run(obj.async_batch_infer(ids, tokens))
+    assert sender.batches == []
+
+
+def test_repeated_cancellation_waits_for_cleanup():
+    async def run():
+        obj, sender = instance()
+        sender.gate = asyncio.Event()
+        end_started = asyncio.Event()
+        end_finish = asyncio.Event()
+        receive = sender.async_recv
+
+        async def delayed(resp, **kwargs):
+            if resp.kind == RequestType.END_SESSION:
+                end_started.set()
+                await end_finish.wait()
+            return await receive(resp, **kwargs)
+
+        sender.async_recv = delayed
+        task = asyncio.create_task(obj.async_batch_infer([1], [[2]]))
+        for _ in range(10):
+            await asyncio.sleep(0)
+        task.cancel()
+        await end_started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        end_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not sender.sessions
+    asyncio.run(run())
+
+
+def test_engine_shutdown_releases_only_batch_owned_sessions():
+    async def run():
+        obj, sender = instance()
+        sender.sessions.add(99)
+        sender.is_loop_alive = lambda: False
+        obj.engine.end_session = sender.sessions.discard
+        await obj.async_batch_infer([1, 2], [[3], [4]])
+        assert sender.sessions == {99}
+        assert all(RequestType.END_SESSION not in kinds for kinds, _ in sender.batches)
+    asyncio.run(run())
+
+
+def test_batch_keeps_scoring_and_generation_separate():
+    obj, sender = instance()
+    cfg = GenerationConfig(max_new_tokens=0, logprobs=0, logprob_start_len=0)
+    with pytest.raises(ValueError, match='separate batches'):
+        asyncio.run(obj.async_batch_infer([1, 2], [[1], [2]], [cfg, GenerationConfig()]))
+    assert not sender.batches
+
+
+def test_batch_rejects_scoring_start_outside_prompt():
+    obj, sender = instance()
+    cfg = GenerationConfig(max_new_tokens=0, logprobs=0, logprob_start_len=2)
+    with pytest.raises(ValueError, match='source position'):
+        asyncio.run(obj.async_batch_infer([1], [[2, 3]], [cfg]))
+    assert not sender.batches
+
+
+@pytest.mark.parametrize('mode', ['stop', 'error', 'cancel', 'bad_return'])
+def test_public_output_processor_releases_all_owned_sessions(mode):
+    async def run():
+        obj, sender = instance()
+        cancelled = []
+        async def cancel(sid):
+            cancelled.append(sid)
+        obj.async_cancel = cancel
+        async def process(sid, output):
+            if mode == 'error':
+                raise RuntimeError('processor failed')
+            if mode == 'cancel':
+                raise asyncio.CancelledError
+            if mode == 'bad_return':
+                return None
+            output.status = ResponseType.FINISH
+            return output
+        if mode == 'stop':
+            output = await obj.async_batch_infer([9, 3], [[1], [2]], output_processor=process)
+            assert [item.token_ids for item in output] == [[9], [3]]
+            assert sorted(cancelled) == [3, 9]
+        else:
+            expected = {'error': RuntimeError, 'cancel': asyncio.CancelledError, 'bad_return': TypeError}[mode]
+            with pytest.raises(expected):
+                await obj.async_batch_infer([9, 3], [[1], [2]], output_processor=process)
+        assert not sender.sessions
+        # A following batch reuses the same IDs without inheriting cleanup state.
+        await obj.async_batch_infer([9, 3], [[1], [2]])
+    asyncio.run(run())

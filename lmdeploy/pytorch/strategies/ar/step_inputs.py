@@ -17,7 +17,7 @@ from typing import Any
 import torch
 from torch.profiler import record_function
 
-from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
+from lmdeploy.pytorch.engine.logits_process import SamplingInputs, SamplingInputsDelta
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 
 from ..base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
@@ -52,19 +52,23 @@ def merge_sampling_delta(
     if all_ids0 is None and all_ids1 is None:
         all_ids = None
     else:
-        max_len0 = 0 if all_ids0 is None else all_ids0.size(1)
-        max_len1 = 0 if all_ids1 is None else all_ids1.size(1)
+        # Reindex may leave a [0, old_history_length] tensor. Empty requests
+        # must not determine the history width of a newly admitted request.
+        max_len0 = all_ids0.size(1) if all_ids0 is not None and all_ids0.size(0) else 0
+        max_len1 = all_ids1.size(1) if all_ids1 is not None and all_ids1.size(0) else 0
         max_len = max(max_len0, max_len1)
         all_ids = torch.full((batch_size, max_len),
                              pad_token_id,
                              dtype=torch.int64,
                              device=num_ignore_eos.device)
-        if all_ids0 is not None:
+        # Match ARSamplingStrategy: histories are left padded, so appending
+        # the next sampled token never inserts padding inside a sequence.
+        if max_len0:
             bs0 = all_ids0.size(0)
-            all_ids[:bs0, :max_len0] = all_ids0
-        if all_ids1 is not None:
+            all_ids[:bs0, -max_len0:] = all_ids0
+        if max_len1:
             bs1 = all_ids1.size(0)
-            all_ids[-bs1:, :max_len1] = all_ids1
+            all_ids[-bs1:, -max_len1:] = all_ids1
 
     return SamplingInputsDelta(
         num_ignore_eos=num_ignore_eos,
@@ -112,6 +116,34 @@ def _reindex_model_inputs(inputs: ModelInputs, delta: ModelInputsDelta) -> Model
 class ARStepInputs(StepInputs):
     """AR paradigm step inputs."""
     _pad_token_id: int = field(repr=False, default=0)
+
+    def prepare_mixed(self, inputs: ModelInputs, stopping_criteria: StoppingCriteria,
+                      sampling_inputs: SamplingInputs):
+        """Use worker-owned decode tokens/counters; host prefetch is one step
+        stale."""
+        count = inputs.num_decode_requests
+        if self.model_inputs is None or count != len(self.model_inputs.seq_length):
+            raise ValueError('Mixed prefill decode count differs from retained worker requests.')
+        fresh = sampling_inputs.get_delta()
+        fresh = SamplingInputsDelta(
+            num_ignore_eos=fresh.num_ignore_eos[count:],
+            random_offsets=fresh.random_offsets[count:] if fresh.random_offsets is not None else None,
+            all_ids=fresh.all_ids[count:] if fresh.all_ids is not None else None)
+        sampling_inputs.update_delta(merge_sampling_delta(self.sampling_delta, fresh, self._pad_token_id))
+        stopping_criteria = type(stopping_criteria)(num_appendable_ids=torch.cat([
+            self.stopping_criteria.num_appendable_ids, stopping_criteria.num_appendable_ids[count:]]))
+        return merge_model_inputs(self.model_inputs, inputs, mixed=True), stopping_criteria
+
+    def finish_mixed(self, inputs: ModelInputs, extra_inputs: ExtraInputs, stopping_criteria: StoppingCriteria,
+                     sampling_delta: SamplingInputsDelta, next_token_ids: torch.Tensor, model_metas: Any,
+                     extra_outputs: ExtraOutputs):
+        """Advance each request once and replace the persistent decode
+        batch."""
+        self.model_inputs = get_model_inputs_next_decoding(inputs, next_token_ids, max_q_seqlen=1,
+                                                          model_metas=model_metas)
+        self.extra_inputs = extra_inputs
+        self.stopping_criteria = stopping_criteria.clone() if stopping_criteria is not None else None
+        self.sampling_delta = step_sampling_delta(sampling_delta, next_token_ids)
 
     @record_function('StepInputs.merge_prefill')
     def merge_prefill(

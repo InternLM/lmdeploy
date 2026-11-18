@@ -20,6 +20,11 @@ REMOVED_MODEL_MAP = {
     'MllamaForConditionalGeneration': 'mllama',
 }
 
+# NCP
+MODULE_MAP.update({
+    'NCPQwen35V3ForCausalLM': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.ncp.NCPForCausalLM',
+})
+
 # llama
 MODULE_MAP.update({
     'LlamaForCausalLM': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.llama.LlamaForCausalLM',

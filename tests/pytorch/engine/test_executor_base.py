@@ -173,8 +173,8 @@ class _RecordingExecutor(ExecutorBase):
     def build_cache_engine(self):
         self.calls.append('build_cache_engine')
 
-    def warmup(self):
-        self.calls.append('warmup')
+    def warmup(self, before_cache=False):
+        self.calls.append('warmup_before_cache' if before_cache else 'warmup')
 
 
 def test_finalize_sparse_mla_cache_policy_before_executor_build():
@@ -206,6 +206,7 @@ def test_init_warms_up_model_by_default():
         'build_model',
         'update_configs',
         'build_graph_runner',
+        'warmup_before_cache',
         'build_cache_engine',
         'warmup',
     ]
@@ -682,3 +683,22 @@ def test_checkpoint_alignment_uses_effective_block_size(option):
     executor = ExecutorBase('', model, cache, None, DistConfig(), SimpleNamespace(memdecode_config=None))
     with pytest.raises(ValueError, match=f'{option} must be a multiple of block_size'):
         executor.update_configs()
+
+
+@pytest.mark.parametrize('before_cache', [False, True])
+def test_warmup_phase_reaches_executor_workers(before_cache):
+    from lmdeploy.pytorch.engine.executor.base_worker import WorkerWrapperBase
+    from lmdeploy.pytorch.engine.executor.mp_executor import MPExecutor
+    from lmdeploy.pytorch.engine.executor.uni_executor import UniExecutor
+
+    calls = []
+    agent = SimpleNamespace(warmup=lambda **kwargs: calls.append(kwargs))
+    for cls in (WorkerWrapperBase, UniExecutor):
+        cls.warmup(SimpleNamespace(model_agent=agent), before_cache=before_cache)
+    assert calls == [dict(before_cache=before_cache)] * 2
+
+    for cls in (MPExecutor, RayExecutor):
+        rpc = []
+        target = SimpleNamespace(collective_rpc=lambda name, args=(): rpc.append((name, args)))
+        cls.warmup(target, before_cache=before_cache)
+        assert rpc == [('warmup', (before_cache,))]

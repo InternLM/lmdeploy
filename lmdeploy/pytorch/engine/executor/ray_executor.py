@@ -433,9 +433,9 @@ class RayExecutor(ExecutorBase):
         results = self.collective_rpc('destroy_weights_update_group', (request, ))
         return self._reduce_worker_status(results, 'destroy_weights_update_group')
 
-    def warmup(self):
-        """Build cache engine."""
-        self.collective_rpc('warmup')
+    def warmup(self, before_cache: bool = False):
+        """Warm the selected allocation phase on all workers."""
+        self.collective_rpc('warmup', (before_cache,))
 
     async def sleep(self, level: int = 1):
         """Sleep."""

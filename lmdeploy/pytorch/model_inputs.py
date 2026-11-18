@@ -218,6 +218,60 @@ class ModelInputsDelta:
         return ret
 
 
+@dataclass(frozen=True)
+class StatefulWarmupPlan:
+    """Run a real prompt and continuations against private warmup caches."""
+    batch_size: int
+    prefill_tokens: int
+    decode_steps: int = 4
+
+    def __post_init__(self):
+        if self.batch_size < 1 or self.prefill_tokens < 1 or self.decode_steps < 0:
+            raise ValueError('Stateful warmup requires positive batch/prompt sizes and nonnegative decode steps.')
+
+
+@dataclass(frozen=True)
+class SequenceInfo:
+    """Immutable host lengths and slot identities for models with multiple
+    clocks.
+
+    InputsMaker is authoritative for prefill/recompute. The worker advances these integers with persistent decode
+    inputs, without reading CUDA tensors back.
+    """
+    history_lengths: tuple[int, ...]
+    query_lengths: tuple[int, ...]
+    prompt_lengths: tuple[int, ...]
+    state_ids: tuple[int, ...]
+
+    def __post_init__(self):
+        size = len(self.history_lengths)
+        if any(len(values) != size for values in (self.query_lengths, self.prompt_lengths, self.state_ids)):
+            raise ValueError('SequenceInfo fields must have equal batch sizes.')
+        for values in (self.history_lengths, self.query_lengths, self.prompt_lengths, self.state_ids):
+            if not isinstance(values, tuple) or any(type(value) is not int or value < 0 for value in values):
+                raise ValueError('SequenceInfo requires non-negative host integer tuples.')
+
+    def advance(self, next_query_length=None):
+        queries = self.query_lengths
+        if next_query_length is not None:
+            queries = tuple(next_query_length if length else 0 for length in queries)
+        return SequenceInfo(tuple(h + q for h, q in zip(self.history_lengths, self.query_lengths)),
+                            queries, self.prompt_lengths, self.state_ids)
+
+    def select(self, indices):
+        indices = tuple(int(index) for index in indices)
+        if any(index < 0 or index >= len(self.query_lengths) for index in indices):
+            raise ValueError('SequenceInfo index is out of range.')
+        return SequenceInfo(*(tuple(values[index] for index in indices)
+                              for values in (self.history_lengths, self.query_lengths,
+                                             self.prompt_lengths, self.state_ids)))
+
+    def merge(self, other):
+        return SequenceInfo(self.history_lengths + other.history_lengths,
+                            self.query_lengths + other.query_lengths,
+                            self.prompt_lengths + other.prompt_lengths, self.state_ids + other.state_ids)
+
+
 @dataclass
 class ModelInputs:
     """Input of the model."""
@@ -233,6 +287,10 @@ class ModelInputs:
     local_adapter_ids: torch.Tensor | None = None
     vision_inputs: VisionModelInputs | None = None
     model_metas: list[dict[str, Any]] | None = None
+    sequence_info: SequenceInfo | None = None
+    # Persistent decode requests prepended by the worker to this prefill payload.
+    # Host tensors describe only the prefill suffix until worker preparation.
+    num_decode_requests: int = 0
     dp_meta: DPMeta | None = None
     enable_microbatch: bool = False
     is_dummy: bool = False
@@ -276,6 +334,9 @@ class ModelInputs:
         if step_seqlens is None:
             step_seqlens = self.seq_length
 
+        if self.sequence_info is not None and step_seqlens is not self.seq_length:
+            raise ValueError('Host sequence clocks currently require ordinary AR decode steps.')
+
         if input_ids.dim() == 1:
             input_ids = input_ids[None, :]
 
@@ -292,6 +353,7 @@ class ModelInputs:
         return self.clone(
             input_ids=input_ids,
             history_lengths=self.history_lengths + step_seqlens,
+            sequence_info=self.sequence_info.advance() if self.sequence_info is not None else None,
             max_kv_seqlen=self.max_kv_seqlen + self.max_q_seqlen,
             sum_kv_seqlen=self.sum_kv_seqlen + self.max_q_seqlen * self.seq_length.numel(),
             logits_indices=None,
@@ -378,6 +440,7 @@ class StepContext:
     attn_metadata: Any = None
     kv_quant_policy: QuantPolicy = QuantPolicy.NONE
     model_metas: list[dict[str, Any]] | None = None
+    sequence_info: SequenceInfo | None = None
     dp_meta: DPMeta | None = None
     enable_microbatch: bool = False
     # for draft model
@@ -469,6 +532,7 @@ class StepContext:
             vision_inputs=inputs.vision_inputs,
             kv_quant_policy=kv_quant_policy,
             model_metas=inputs.model_metas,
+            sequence_info=inputs.sequence_info,
             dp_meta=inputs.dp_meta,
             enable_microbatch=inputs.enable_microbatch,
             state_caches=state_caches,
@@ -580,6 +644,7 @@ class BuildModelContext:
     tie_word_embeddings: bool = False
     num_spec_tokens: int = 0
     max_batch_size: int = 0
+    max_prefill_token_num: int = 0
     spec_model_ctx: SpecModelBuildContext = field(default_factory=SpecModelBuildContext)
 
     @property

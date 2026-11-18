@@ -112,6 +112,9 @@ def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
         return None
     input_shift = max(seq.prefill_input_shift, seq._seq_meta.prefix_cache_token_lookahead)
     step = (seq.input_end_pos - max(1, input_shift)) // alignment * alignment
+    if step <= 0 and seq._seq_meta.prefix_cache_save_prompt_tail and seq.input_end_pos > seq.block_size:
+        # Short prompts have no aligned checkpoint. Leave one query token for logits.
+        step = seq.input_end_pos - max(1, input_shift)
     if step <= 0:
         return None
 
@@ -167,8 +170,9 @@ def limit_long_context_checkpoint(seq: 'SchedulerSequence', limit: int) -> int:
     if alignment and seq._seq_meta.enable_prefix_caching and not seq._seq_meta.prefill_save_last_only:
         # Matching leaves at least one input for logits, so an identical prompt
         # can reuse the preceding aligned state instead of its final state.
-        step = ((seq.input_end_pos - 1) // alignment) * alignment
-        if seq.num_history_ids < step and seq.is_prefix_cache_boundary_safe(step):
+        step = get_last_prefill_save_step(seq) if seq._seq_meta.prefix_cache_save_prompt_tail else (
+            (seq.input_end_pos - 1) // alignment * alignment)
+        if step is not None and seq.num_history_ids < step and seq.is_prefix_cache_boundary_safe(step):
             stride = seq._seq_meta.compact_prefill_checkpoint_stride
             if not stride or (step - seq.num_history_ids) % stride:
                 limit = min(limit, step - seq.num_history_ids)

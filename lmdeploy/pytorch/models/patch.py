@@ -249,6 +249,9 @@ def add_adapters(model: torch.nn.Module,
                  dtype: torch.dtype = torch.float16,
                  device: torch.device = None):
     """Add adapters."""
+    target = model.get_model() if hasattr(model, 'get_model') else model
+    if hasattr(target, 'validate_adapters'):
+        target.validate_adapters(adapters)
     from peft import PeftConfig
     from peft.tuners.lora import LoraConfig
     from transformers.modeling_utils import load_state_dict

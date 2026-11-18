@@ -98,25 +98,13 @@ def _input_logprob_model_inputs(input_ids, indices):
                        seq_logit_length=None if indices is None else torch.tensor([len(indices)]))
 
 
-def test_get_input_logits_projects_only_selected_rows():
-    vocab_size = 8
+def test_get_input_hidden_states_selects_rows_without_projection():
     hidden = torch.arange(18, dtype=torch.float32).reshape(1, 6, 3)
     inputs = _input_logprob_model_inputs([0, 1, 2, 3, 4, 5], [0, 1, 3, 4])
     agent = BaseModelAgent.__new__(BaseModelAgent)
-    agent.model_config = SimpleNamespace(vocab_size=vocab_size)
-    calls = []
-
-    def get_logits(values):
-        calls.append(values.shape[1])
-        torch.testing.assert_close(values[0], hidden[0, [0, 1, 3, 4]])
-        return torch.arange(values.shape[1] * vocab_size, dtype=torch.float32).reshape(
-            1, values.shape[1], vocab_size)
-
-    agent.get_logits = get_logits
-    output = agent._get_input_logits(hidden, inputs)
-
-    assert calls == [4]
-    assert output.shape == (4, vocab_size)
+    agent.get_logits = lambda _: pytest.fail('selection must not allocate logits')
+    output = agent._get_input_hidden_states(hidden, inputs)
+    torch.testing.assert_close(output, hidden[0, [0, 1, 3, 4]])
 
 
 def test_prefill_input_logprobs_helper_is_semantic():
@@ -141,7 +129,7 @@ def test_prefill_input_logprobs_helper_is_semantic():
 
 
 @pytest.mark.parametrize('return_logits', [False, True])
-def test_async_forward_returns_only_input_logits_without_sampling_policy(
+def test_async_forward_defers_input_logits_without_sampling_policy(
         return_logits):
     vocab_size = 8
     hidden = torch.arange(9, dtype=torch.float32).reshape(1, 3, 3)
@@ -165,9 +153,9 @@ def test_async_forward_returns_only_input_logits_without_sampling_policy(
 
     output = asyncio.run(agent._async_model_forward(inputs, return_logits=return_logits))
 
-    assert calls == [2]
-    assert 'input_logits' not in output
-    assert output['logits'].shape == (2, vocab_size)
+    assert calls == []
+    assert 'logits' not in output
+    torch.testing.assert_close(output['input_hidden_states'], hidden[0, [1, 2]])
 
 
 def test_async_forward_requires_complete_prefill_input_logprob_metadata():
@@ -233,6 +221,7 @@ def test_input_compaction_matches_shared_reference(mode, num_logprobs):
     inputs = _input_logprob_model_inputs([0, 1, 2], [0, 1])
     input_logits = torch.tensor([[0.1, 0.2, 0.3, 0.4], [1.0, 0.5, -0.5, -1.0]])
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.get_logits = lambda hidden: hidden
     agent.misc_config = SimpleNamespace(logprobs_mode=mode)
 
     outputs = agent._get_outputs_with_logprobs(input_logits, inputs, num_logprobs, model_metas=[{'meta': 1}])
@@ -256,6 +245,7 @@ def test_input_compaction_reuses_previous_chunk_last_logit_for_cross_chunk_targe
     first_inputs.is_last_chunk = False
     first_logits = torch.arange(24, dtype=torch.float32).reshape(3, 8)
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.get_logits = lambda hidden: hidden
     agent.misc_config = SimpleNamespace(logprobs_mode='raw_logits')
     agent._prev_chunk_last_logit = None
 
@@ -285,6 +275,7 @@ def test_input_compaction_accepts_empty_pre_boundary_chunk():
     inputs.is_last_chunk = False
     input_logits = torch.empty((0, 8))
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.get_logits = lambda hidden: hidden
     agent.misc_config = SimpleNamespace(logprobs_mode='raw_logits')
     agent._prev_chunk_last_logit = None
 
@@ -297,6 +288,7 @@ def test_input_compaction_accepts_empty_pre_boundary_chunk():
 
 def test_input_logprobs_append_requested_token_ids():
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.get_logits = lambda hidden: hidden
     agent.misc_config = SimpleNamespace(logprobs_mode=None)
     inputs = _input_logprob_model_inputs([5, 1, 2, 3], [0, 1, 2])
     logits = torch.arange(3 * 8, dtype=torch.float32).reshape(3, 8)
@@ -730,7 +722,7 @@ def _make_minimal_build_agent(target_layer_ids, mask_token_id=99):
     )
     agent.need_output = False
     agent.strategy_factory = None
-    agent.cache_config = SimpleNamespace(max_batches=4)
+    agent.cache_config = SimpleNamespace(max_batches=4, max_prefill_token_num=2048)
     agent.spec_agent = spec_agent
     return agent
 
@@ -754,6 +746,7 @@ def test_model_agent_dflash_layers_flow_through_build_context(monkeypatch):
 
     assert captured['model_config'] is agent.model_config
     assert captured['device'] == torch.device('cpu')
+    assert captured['build_model_ctx'].max_prefill_token_num == 2048
     spec_model_ctx = captured['build_model_ctx'].spec_model_ctx
     assert spec_model_ctx.target_aux_hidden_state_layers == (1, 3, 5)
     assert spec_model_ctx.speculative_mask_token_id == 99
@@ -1804,8 +1797,9 @@ class TestModelAgentWakeup:
         model_agent.memdecode_agent = None
         model_agent.build_cache_engine = lambda: events.append('build_cache_engine')
 
-        def _warmup():
-            events.append(('warmup', model_agent.state.is_sleeping, model_agent.state.to_wakeup.is_set()))
+        def _warmup(before_cache=False):
+            events.append(('warmup_before_cache' if before_cache else 'warmup',
+                           model_agent.state.is_sleeping, model_agent.state.to_wakeup.is_set()))
 
         model_agent.warmup = _warmup
 
@@ -1814,6 +1808,7 @@ class TestModelAgentWakeup:
         assert model_agent.state.is_sleeping is False
         assert model_agent.state.to_wakeup.is_set()
         assert events == [
+            ('warmup_before_cache', True, False),
             'build_cache_engine',
             ('warmup', True, False),
         ]

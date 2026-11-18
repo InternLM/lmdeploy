@@ -42,16 +42,18 @@ def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor,
         num_ignored_history=inputs.num_ignored_history.clone(),
         max_q_seqlen=max_q_seqlen,
         max_kv_seqlen=inputs.max_kv_seqlen + max_q_seqlen,
-        sum_kv_seqlen=inputs.sum_kv_seqlen + inputs.seq_length.numel() * inputs.max_q_seqlen,
+        sum_kv_seqlen=inputs.sum_kv_seqlen + inputs.seq_length.numel() * max_q_seqlen,
         local_adapter_ids=inputs.local_adapter_ids,
         model_metas=model_metas,
+        is_dummy=inputs.is_dummy,
+        sequence_info=inputs.sequence_info.advance(max_q_seqlen) if inputs.sequence_info is not None else None,
         state_offsets=state_offsets,
         mrope_pos_ids=mrope_pos_ids,
         ssm_state_meta=ssm_state_meta,
     )
 
 
-def merge_model_inputs(inputs: ModelInputs, other: ModelInputs) -> ModelInputs:
+def merge_model_inputs(inputs: ModelInputs, other: ModelInputs, *, mixed: bool = False) -> ModelInputs:
     """Merge model inputs."""
 
     def __try_pad_block_offsets(block_offsets: torch.Tensor, target_size: int):
@@ -65,7 +67,14 @@ def merge_model_inputs(inputs: ModelInputs, other: ModelInputs) -> ModelInputs:
             block_offsets = torch.cat([block_offsets, pad_tensor], dim=1)
         return block_offsets
 
-    assert inputs.is_decoding and other.is_decoding, 'Only support merge in decoding.'
+    if mixed:
+        if (not inputs.is_decoding or other.is_decoding or other.logits_indices is not None
+                or inputs.vision_inputs is not None or other.vision_inputs is not None
+                or inputs.ssm_state_meta is not None or other.ssm_state_meta is not None
+                or (other.is_chunk and not other.is_last_chunk)):
+            raise ValueError('Mixed AR merge requires decode and final text-generation prefill inputs.')
+    else:
+        assert inputs.is_decoding and other.is_decoding, 'Only support merge in decoding.'
     input_ids = torch.cat([inputs.input_ids, other.input_ids], dim=-1)
     seq_length = torch.cat([inputs.seq_length, other.seq_length], dim=0)
     history_lengths = torch.cat([inputs.history_lengths, other.history_lengths], dim=0)
@@ -86,6 +95,10 @@ def merge_model_inputs(inputs: ModelInputs, other: ModelInputs) -> ModelInputs:
     model_metas = None
     if inputs.model_metas is not None and other.model_metas is not None:
         model_metas = inputs.model_metas + other.model_metas
+
+    if (inputs.sequence_info is None) != (other.sequence_info is None):
+        raise ValueError('Cannot merge batches with different host sequence metadata contracts.')
+    sequence_info = (inputs.sequence_info.merge(other.sequence_info) if inputs.sequence_info is not None else None)
 
     # ssm
     state_offsets = None
@@ -108,13 +121,16 @@ def merge_model_inputs(inputs: ModelInputs, other: ModelInputs) -> ModelInputs:
         seq_length=seq_length,
         history_lengths=history_lengths,
         block_offsets=block_offsets,
-        is_decoding=inputs.is_decoding,
+        is_decoding=not mixed,
+        num_decode_requests=len(inputs.seq_length) if mixed else 0,
         num_ignored_history=num_ignored_history,
         max_q_seqlen=max(inputs.max_q_seqlen, other.max_q_seqlen),
         max_kv_seqlen=max(inputs.max_kv_seqlen, other.max_kv_seqlen),
         sum_kv_seqlen=inputs.sum_kv_seqlen + other.sum_kv_seqlen,
         local_adapter_ids=local_adapter_ids,
         model_metas=model_metas,
+        is_dummy=inputs.is_dummy,
+        sequence_info=sequence_info,
         state_offsets=state_offsets,
         ssm_state_meta=ssm_state_meta,
         mrope_pos_ids=mrope_pos_ids,
@@ -152,10 +168,19 @@ def index_select_model_inputs(inputs: ModelInputs,
     """Index select model inputs by indices."""
     assert inputs.is_decoding, 'Only support index_select in decoding.'
 
-    if len(indices) == len(inputs.seq_length):
-        # we will not change the order of indices
-        # so same length means no change
+    sequence_info = inputs.sequence_info
+    if sequence_info is not None and indice_cpu is None:
+        if indices.device.type != 'cpu':
+            raise ValueError('Reindexing host sequence metadata requires host indices.')
+        indice_cpu = indices.tolist()
+    identity = (indice_cpu is not None and len(indice_cpu) == len(inputs.seq_length)
+                and all(index == row for row, index in enumerate(indice_cpu)))
+    if identity:
+        # Preserve the no-copy path only when host indices prove the order is
+        # unchanged. Equal batch sizes alone also allow real permutations.
         indices = Ellipsis
+    elif sequence_info is not None:
+        sequence_info = sequence_info.select(indice_cpu)
 
     # required inputs
     input_ids = inputs.input_ids[..., indices]
@@ -165,9 +190,9 @@ def index_select_model_inputs(inputs: ModelInputs,
         block_offsets = inputs.block_offsets[indices]
     if num_ignored_history is None:
         num_ignored_history = inputs.num_ignored_history[indices]
-    max_q_seqlen = max_q_seqlen or inputs.max_q_seqlen
-    max_kv_seqlen = max_kv_seqlen or inputs.max_kv_seqlen
-    sum_kv_seqlen = sum_kv_seqlen or inputs.sum_kv_seqlen
+    max_q_seqlen = inputs.max_q_seqlen if max_q_seqlen is None else max_q_seqlen
+    max_kv_seqlen = inputs.max_kv_seqlen if max_kv_seqlen is None else max_kv_seqlen
+    sum_kv_seqlen = inputs.sum_kv_seqlen if sum_kv_seqlen is None else sum_kv_seqlen
 
     # lora adapter ids
     local_adapter_ids = inputs.local_adapter_ids
@@ -210,6 +235,8 @@ def index_select_model_inputs(inputs: ModelInputs,
         sum_kv_seqlen=sum_kv_seqlen,
         local_adapter_ids=local_adapter_ids,
         model_metas=model_metas,
+        is_dummy=inputs.is_dummy,
+        sequence_info=sequence_info,
         state_offsets=state_offsets,
         ssm_state_meta=(inputs.ssm_state_meta.index_select(indices) if inputs.ssm_state_meta is not None else None),
         target_hidden_states=target_hidden_states,

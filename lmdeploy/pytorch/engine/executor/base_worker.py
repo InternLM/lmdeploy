@@ -148,9 +148,9 @@ class WorkerWrapperBase:
         """Tear down a previously initialized weights-update process group."""
         return self.model_agent.destroy_weights_update_group(request)
 
-    def warmup(self):
+    def warmup(self, before_cache: bool = False):
         """warmup."""
-        self.model_agent.warmup()
+        self.model_agent.warmup(before_cache=before_cache)
 
     async def sleep(self, level: int = 1):
         """Sleep."""

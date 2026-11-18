@@ -201,7 +201,10 @@ class _PrefillReorderer:
         wait_age = max(0.0, now - seq.arrive_time)
         age_credit = int(wait_age // prefill._long_prefill_aging_seconds_per_chunk)
         age_adjusted_chunks = info.estimated_long_chunks - age_credit
-        return age_adjusted_chunks, info.estimated_long_chunks, seq.arrive_time
+        # A partial prefix checkpoint can split even a short prompt just before
+        # its last token. Equal chunk counts can then hide very different costs.
+        remaining = seq.num_token_ids if seq._seq_meta.prefix_cache_save_prompt_tail else 0
+        return age_adjusted_chunks, info.estimated_long_chunks, remaining, seq.arrive_time
 
     def _split_by_prefill_kind(self, waiting: SeqList):
         """Split waiting requests into normal/final and non-final long
@@ -916,12 +919,15 @@ class _PrefillScheduler:
         num_running: int,
         turn_policy: _PrefillTurnPolicy,
         prealloc_size: int = 0,
+        reserved_decode_tokens: int = 0,
     ):
-        """Select and activate one prefill batch."""
+        """Select prefills within the token budget left by retained decode."""
+        if not 0 <= reserved_decode_tokens <= self.cache_config.max_prefill_token_num:
+            raise ValueError('Reserved decode rows exceed the forward token budget.')
         self.last_schedule_had_pending_lookup = False
         max_batches = self.scheduler_config.max_batches - num_ready - num_running
         running: SeqList = []
-        batch_prefill_tokens = 0
+        batch_prefill_tokens = reserved_decode_tokens
 
         if max_batches <= 0 or not waiting:
             return running
@@ -941,7 +947,7 @@ class _PrefillScheduler:
                 evictable_waiting=evictable_waiting,
                 prealloc_size=prealloc_size,
                 batch_prefill_tokens=batch_prefill_tokens,
-                batch_has_prefill=bool(running),
+                batch_has_prefill=bool(running) or reserved_decode_tokens > 0,
                 turn_policy=turn_policy,
             ).run()
 

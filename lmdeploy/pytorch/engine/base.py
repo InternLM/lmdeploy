@@ -46,6 +46,10 @@ class EngineBase:
 
 class EngineInstanceBase:
 
+    async def async_batch_infer(self, session_ids, input_ids, gen_configs=None, **kwargs):
+        """Atomically submit messages on supported in-process engines."""
+        raise NotImplementedError('Atomic batch submission requires an in-process PyTorch engine.')
+
     async def async_end(self, session_id: int):
         """End the given session."""
         raise NotImplementedError('This method is not implemented.')

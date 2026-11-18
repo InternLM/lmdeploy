@@ -38,6 +38,8 @@ class Attention(nn.Module):
         mla_index_topk: int | None = None,
         learnable_sink: bool = False,
         block_sparse_size: int = 1,
+        paged_prefill: bool = False,
+        num_splits: int = 0,
         **kwargs,
     ):
         super().__init__()
@@ -64,9 +66,14 @@ class Attention(nn.Module):
                 mla_index_topk=mla_index_topk,
                 learnable_sink=learnable_sink,
                 block_sparse_size=block_sparse_size,
+                paged_prefill=paged_prefill,
+                num_splits=num_splits,
             ),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
+
+        if (paged_prefill or num_splits) and not self.impl.supports_paged_prefill:
+            raise NotImplementedError('The selected attention backend does not support paged prefill/split control.')
 
         if alibi:
             self.alibi_ready = False
@@ -77,6 +84,11 @@ class Attention(nn.Module):
         # of 1.0 for now. Kernels accept scale tensors to stay general.
         self.register_buffer('k_scale', torch.ones((), dtype=torch.float32, device=scale_device))
         self.register_buffer('v_scale', torch.ones((), dtype=torch.float32, device=scale_device))
+
+    def build_paged_metadata(self, history_lengths, query_lengths, block_offsets, page_size):
+        """Build an independent packed sequence layout without changing
+        StepContext."""
+        return self.impl.build_paged_metadata(history_lengths, query_lengths, block_offsets, page_size)
 
     def _lazy_init(self, device):
         """Lazy init."""

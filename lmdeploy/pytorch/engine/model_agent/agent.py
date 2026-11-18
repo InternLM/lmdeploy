@@ -29,7 +29,7 @@ from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_r
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
-from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk
+from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput, KVConnectorRole, build_kv_connector
 from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
@@ -57,7 +57,7 @@ from .dp_utils import DistGatherScalar, DPForwardMeta, GatheredDPForwardMeta
 from .inputs_maker import build_inputs_maker
 from .kv_connector import finish_kv_connector_step, start_kv_connector_save, start_kv_connector_step
 from .profiler import AgentProfiler
-from .scoring import compute_input_ce_loss
+from .scoring import compute_input_ce_loss, project_token_scores
 
 logger = get_logger('lmdeploy')
 
@@ -83,10 +83,12 @@ class SleepWakeupState:
 class BatchedLogProbs:
     vals: torch.Tensor
     indices: torch.Tensor
+    ranks: torch.Tensor | None = None
 
     def to_cpu(self):
         """To cpu."""
-        return BatchedLogProbs(vals=self.vals.cpu().detach(), indices=self.indices.cpu().detach())
+        return BatchedLogProbs(vals=self.vals.cpu().detach(), indices=self.indices.cpu().detach(),
+                               ranks=None if self.ranks is None else self.ranks.cpu().detach())
 
     def to_numpy(self):
         """To numpy."""
@@ -94,7 +96,8 @@ class BatchedLogProbs:
             np_vals = self.vals
         else:
             np_vals = self.vals.detach().numpy()
-        return BatchedLogProbs(vals=np_vals, indices=self.indices.detach().numpy())
+        return BatchedLogProbs(vals=np_vals, indices=self.indices.detach().numpy(),
+                               ranks=None if self.ranks is None else self.ranks.detach().numpy())
 
     def to_tensor(self):
         """To tensor."""
@@ -102,7 +105,8 @@ class BatchedLogProbs:
             vals = self.vals
         else:
             vals = torch.from_numpy(self.vals)
-        return BatchedLogProbs(vals=vals, indices=torch.from_numpy(self.indices))
+        return BatchedLogProbs(vals=vals, indices=torch.from_numpy(self.indices),
+                               ranks=None if self.ranks is None else torch.from_numpy(self.ranks))
 
 
 @dataclass
@@ -198,6 +202,19 @@ def cache_swapping(cache_engine: CacheEngine, swap_in_map: dict, swap_out_map: d
         cache_engine.swap_event.wait()
 
 
+def _reset_request_state(inputs: ModelInputs, model_config: ModelConfig, state_cache_engine: StateCacheEngine):
+    """Reset declared non-indexed state before a fresh or recomputed prefix."""
+    if not getattr(model_config, 'state_cache_reset_on_start', False) or inputs.is_dummy:
+        return
+    info = inputs.sequence_info
+    if info is None:
+        raise ValueError('State reset requires authoritative host sequence metadata.')
+    slots = [slot for slot, history, count in zip(info.state_ids, info.history_lengths, info.query_lengths)
+             if history == 0 and count > 0]
+    if slots:
+        state_cache_engine.reset_slots(slots)
+
+
 def _restore_cache_checkpoint(inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None,
                               cache_engine: CacheEngine, state_cache_engine: StateCacheEngine) -> None:
     """Restore one-forward KV and state checkpoints before model execution."""
@@ -268,6 +285,7 @@ def model_forward(
             # afterward so that synchronization does not absorb copy latency;
             # forward-stream ordering still keeps every model consumer behind
             # the restore.
+            _reset_request_state(inputs, model_config, state_cache_engine)
             _restore_cache_checkpoint(inputs, cache_inputs, cache_engine, state_cache_engine)
             model_metas = model.update_model_metas(
                 past_key_values=cache_engine.gpu_cache,
@@ -394,6 +412,7 @@ class BaseModelAgent:
         self.need_output = rank % self.dist_config.attn_tp == 0
 
         self.patched_model = None
+        self._stateful_warmup_done = False
         self.cache_engine = None
         self.block_cache_plan = None
         self.compact_state_plan = None
@@ -539,16 +558,52 @@ class BaseModelAgent:
             torch.cuda.synchronize()
             logger.debug('Warmup prefill done.')
 
-    def warmup(self):
-        """warmup."""
+    def _get_stateful_warmup_plans(self):
+        model = self.patched_model.get_model()
+        if not hasattr(type(model), 'get_stateful_warmup_plans'):
+            return ()
+        return model.get_stateful_warmup_plans(self.cache_config.max_batches,
+                                              self.cache_config.max_prefill_token_num)
+
+    def _warmup_stateful(self, plans):
+        from .warmup import run_stateful_warmup
+
+        model = self.patched_model.get_model()
+
+        def forward(inputs, cache, state):
+            return model_forward(model, inputs, self.model_config, cache, state, stream=self.stream)
+
+        logger.debug('Warming stateful model with private caches: %s', plans)
+        run_stateful_warmup(model, self.model_config, self.cache_config, self.block_cache_plan,
+                           plans, forward, self.cache_stream)
+
+    def warmup(self, before_cache: bool = False):
+        """Warm private state before live allocation, then ordinary graph
+        paths.
+
+        Executors and cache wakeup call both phases in order. Stateful models run only in the first phase; their scratch
+        pools must be released before the configured live KV/state capacity is allocated. Other models retain their
+        regular post-allocation dummy and graph warmup.
+        """
         from lmdeploy.pytorch.envs import skip_warmup
         if skip_warmup:
             if self.rank == 0:
                 logger.warning('Engine warmup is skipped. Set LMDEPLOY_SKIP_WARMUP=0 to enable warmup.')
             return
+        plans = self._get_stateful_warmup_plans()
+        if before_cache:
+            if not plans:
+                return
+            if self.cache_engine is not None or self.state_cache_engine is not None:
+                raise RuntimeError('Stateful warmup must run before live cache allocation.')
+            self._stateful_warmup_done = False
+        elif plans and not self._stateful_warmup_done:
+            raise RuntimeError('Stateful warmup must complete before live cache allocation.')
+
         warmup_start = time.perf_counter()
         if self.rank == 0:
-            logger.info('Starting engine warmup. This may take a while...')
+            logger.info('Starting engine warmup%s. This may take a while...',
+                        ' before cache allocation' if before_cache else '')
 
         with self.all_context(), torch.cuda.stream(self.stream):
             max_batches = self.cache_config.max_batches
@@ -560,31 +615,35 @@ class BaseModelAgent:
                 group = self.dist_ctx.cpu_group
                 dist.barrier(group=group)
 
-            self._warmup_prefill()
+            if before_cache:
+                self._warmup_stateful(plans)
+                self._stateful_warmup_done = True
+            else:
+                if not plans:
+                    self._warmup_prefill()
 
-            # warmup decoding(with cuda graph)
-            capture_batch_sizes = self.patched_model.get_capture_batch_sizes()
-            capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
-            if self.cache_config.role == EngineRole.Prefill:
-                # do not warmup decoding for prefill engine
-                capture_batch_sizes = []
-            for num_tokens in tqdm(capture_batch_sizes, desc='Warming up decoding', disable=self.rank != 0):
-                inputs = self.inputs_strategy.make_dummy(num_tokens,
-                                                         is_decoding=True,
-                                                         device='cuda',
-                                                         vocab_size=self.model_config.vocab_size,
-                                                         meta=self.make_dummy_meta)
-                if dp > 1:
-                    num_tokens = inputs.input_ids.numel()
-                    inputs.build_dp_meta([num_tokens] * world_size)
-                    inputs.dp_meta.dp_is_decoding = True
-                logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
-                self._forward_impl(inputs)
-                torch.cuda.synchronize()
-                logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
+                # Stateful warmup uses private eager buffers, never graph padding.
+                capture_batch_sizes = [] if plans else self.patched_model.get_capture_batch_sizes()
+                capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
+                if self.cache_config.role == EngineRole.Prefill:
+                    # do not warmup decoding for prefill engine
+                    capture_batch_sizes = []
+                for num_tokens in tqdm(capture_batch_sizes, desc='Warming up decoding', disable=self.rank != 0):
+                    inputs = self.inputs_strategy.make_dummy(num_tokens,
+                                                             is_decoding=True,
+                                                             device='cuda',
+                                                             vocab_size=self.model_config.vocab_size,
+                                                             meta=self.make_dummy_meta)
+                    if dp > 1:
+                        num_tokens = inputs.input_ids.numel()
+                        inputs.build_dp_meta([num_tokens] * world_size)
+                        inputs.dp_meta.dp_is_decoding = True
+                    logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
+                    self._forward_impl(inputs)
+                    torch.cuda.synchronize()
+                    logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
-            # warmup draft model
-            self.spec_agent.warmup(max_batches, self.model_config)
+                self.spec_agent.warmup(max_batches, self.model_config)
         elapsed_seconds = time.perf_counter() - warmup_start
         if self.rank == 0:
             logger.info(f'Engine warmup completed in {elapsed_seconds:.2f} seconds.')
@@ -601,14 +660,14 @@ class BaseModelAgent:
         output['hidden_states'] = hidden_states
         return output
 
-    def _get_input_logits(self, hidden_states: torch.Tensor, inputs: ModelInputs):
-        """Project the selected scoring rows with at most one lm-head call."""
+    def _get_input_hidden_states(self, hidden_states: torch.Tensor, inputs: ModelInputs):
+        """Select scoring rows without allocating vocabulary logits."""
         if not self._is_prefill_input_logprobs(inputs):
             return None
         logits_indices = inputs.logits_indices
         flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
         selected_hidden = flat_hidden.index_select(0, logits_indices)
-        return self.get_logits(selected_hidden[None])[0]
+        return selected_hidden
 
     @staticmethod
     def _is_prefill_input_logprobs(inputs: ModelInputs | None) -> bool:
@@ -630,9 +689,8 @@ class BaseModelAgent:
 
         ret = await self.async_forward(inputs, cache_inputs=cache_inputs)
         if self._is_prefill_input_logprobs(inputs):
-            # This is the only lm-head projection for scoring: return before
-            # the ordinary all/sampling-logits projection below.
-            ret['logits'] = self._get_input_logits(ret['hidden_states'][0], inputs)
+            # Scoring projects bounded tiles after target selection.
+            ret['input_hidden_states'] = self._get_input_hidden_states(ret['hidden_states'][0], inputs)
             return ret
 
         if not return_logits:
@@ -657,45 +715,33 @@ class BaseModelAgent:
 
     def _get_outputs_with_logprobs(
         self,
-        input_logits: torch.Tensor | None,
+        input_hidden_states: torch.Tensor | None,
         inputs: ModelInputs,
         num_logprobs: int,
         model_metas: list[dict[str, Any]] | None,
         logprob_extra_token_ids: torch.Tensor | None = None,
+        return_token_ranks: bool = False,
     ):
-        """Build the scoring-only output without generation modifiers."""
+        """Build bounded scoring-only output without generation modifiers."""
         input_logprobs = None
-        if input_logits is not None:
+        if input_hidden_states is not None:
             source_indices = inputs.logits_indices
             input_ids = inputs.input_ids.flatten()
+            prev_logits = None
+            save_last = False
             if inputs.is_chunk:
-                prev_chunk_last_logit = None if inputs.is_first_chunk else self._prev_chunk_last_logit
-                if source_indices.numel() > 0 and not inputs.is_last_chunk:
-                    self._prev_chunk_last_logit = input_logits[-1:].clone()
-                    input_logits = input_logits[:-1]
-                    source_indices = source_indices[:-1]
-                else:
-                    self._prev_chunk_last_logit = None
-            else:
-                prev_chunk_last_logit = None
-
-            targets = input_ids.index_select(0, source_indices + 1)
-            if prev_chunk_last_logit is not None:
-                input_logits = torch.cat([prev_chunk_last_logit, input_logits], dim=0)
-                targets = torch.cat([input_ids[:1], targets])
-            if self.misc_config.logprobs_mode == 'raw_logprobs':
-                input_logits = input_logits.log_softmax(dim=-1)
-            target_indices = targets[:, None]
-            vals = input_logits.gather(-1, target_indices)
-            if num_logprobs > 0:
-                topk_vals, topk_indices = _torch_topk(input_logits, num_logprobs, dim=-1)
-                vals = torch.cat([vals, topk_vals], dim=-1)
-                target_indices = torch.cat([target_indices, topk_indices], dim=-1)
-            if logprob_extra_token_ids is not None:
-                cand_indices = logprob_extra_token_ids.to(input_logits.device)[None].expand(input_logits.size(0), -1)
-                vals = torch.cat([vals, input_logits.gather(-1, cand_indices)], dim=-1)
-                target_indices = torch.cat([target_indices, cand_indices], dim=-1)
-            input_logprobs = BatchedLogProbs(vals=vals, indices=target_indices.to(torch.int32))
+                prev_logits = None if inputs.is_first_chunk else self._prev_chunk_last_logit
+                save_last = source_indices.numel() > 0 and not inputs.is_last_chunk
+            target_sources = source_indices[:-1] if save_last else source_indices
+            targets = input_ids.index_select(0, target_sources + 1)
+            vals, indices, ranks, carry = project_token_scores(
+                input_hidden_states, targets, self.get_logits, num_logprobs,
+                logprob_extra_token_ids, normalize=self.misc_config.logprobs_mode == 'raw_logprobs',
+                return_ranks=return_token_ranks, prev_logits=prev_logits,
+                boundary_target=input_ids[:1], save_last=save_last)
+            if inputs.is_chunk:
+                self._prev_chunk_last_logit = carry
+            input_logprobs = BatchedLogProbs(vals=vals, indices=indices, ranks=ranks)
 
         batch_size = inputs.seq_length.numel()
         device = inputs.input_ids.device
@@ -1088,6 +1134,9 @@ class BaseModelAgent:
                 delta,
             )
 
+        if getattr(inputs, 'num_decode_requests', 0):
+            inputs, stopping_criteria = self.step_inputs.prepare_mixed(inputs, stopping_criteria, sampling_inputs)
+
         if ssm_state_access_id is not None:
             if inputs.is_dummy or inputs.ssm_state_meta is None:
                 raise ValueError('Compact access identity requires real compact model inputs.')
@@ -1164,9 +1213,11 @@ class BaseModelAgent:
             model_metas = output.get('model_metas')
             connector_output = finish_kv_connector_step(self.kv_connector, connector_step)
             if self.need_output:
-                output = self._get_outputs_with_logprobs(output.get('logits'), inputs,
+                output = self._get_outputs_with_logprobs(output.get('input_hidden_states'), inputs,
                                                          sampling_inputs.max_num_logprobs, model_metas,
-                                                         logprob_extra_token_ids=sampling_inputs.logprob_extra_token_ids)
+                                                         logprob_extra_token_ids=sampling_inputs.logprob_extra_token_ids,
+                                                         return_token_ranks=getattr(sampling_inputs,
+                                                                                   'return_token_ranks', False))
             else:
                 output = BatchedOutputs(next_token_ids=None, stopped=None)
             if self.need_output or connector_output is not None or ssm_state_access_id is not None:
@@ -1263,7 +1314,10 @@ class BaseModelAgent:
                 self._push_output(batched_output)
 
         sampling_delta = sampling_inputs.get_delta()
-        if need_update_inputs:
+        if getattr(inputs, 'num_decode_requests', 0):
+            self.step_inputs.finish_mixed(inputs, extra_inputs, stopping_criteria, sampling_delta,
+                                          next_token_ids, model_metas, extra_outputs)
+        elif need_update_inputs:
             self.step_inputs.step_decode(
                 inputs,
                 extra_inputs,
@@ -1508,8 +1562,11 @@ class BaseModelAgent:
                                             tie_word_embeddings=self.model_config.tie_word_embeddings,
                                             num_spec_tokens=self.spec_agent.num_spec_tokens,
                                             max_batch_size=self.cache_config.max_batches,
+                                            max_prefill_token_num=self.cache_config.max_prefill_token_num,
                                             spec_model_ctx=spec_model_ctx)
         patched_model = build_patched_model(self.model_config, device=device, build_model_ctx=build_model_ctx)
+        if hasattr(patched_model, 'validate_adapters'):
+            patched_model.validate_adapters(adapters)
         logger.debug(msg_with_rank(rank, 'loading weights.'))
         if not self.misc_config.empty_init:
             load_model_weights(patched_model, model_path, device=device)
@@ -1521,6 +1578,7 @@ class BaseModelAgent:
 
     def build_model(self):
         """Build model api."""
+        self._stateful_warmup_done = False
         with self.all_context():
             self._build_model()
             self.spec_agent.build_model(self.misc_config.empty_init,
@@ -2150,6 +2208,7 @@ class BaseModelAgent:
                 self._rebuild_models_after_level2_sleep()
 
         if 'kv_cache' in tags:
+            self.warmup(before_cache=True)
             self.build_cache_engine()
             self.warmup()
             self.state.is_sleeping = False
@@ -2167,6 +2226,7 @@ class BaseModelAgent:
         if self.memdecode_agent is not None:
             self.memdecode_agent.release()
         self.patched_model = None
+        self._stateful_warmup_done = False
         self.cache_engine = None
         self.block_cache_plan = None
         self.state_cache_engine = None

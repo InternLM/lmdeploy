@@ -166,6 +166,9 @@ class ModelWeightLoader:
     ):
         """Load model weights implementation."""
         assert hasattr(model, 'load_weights')
+        begin_load = getattr(model, 'begin_weight_load', None)
+        if begin_load is not None:
+            begin_load()
         paths = self._shard_paths
         _, rank = get_world_rank()
         disable_tqdm = rank != 0

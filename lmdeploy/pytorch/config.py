@@ -190,6 +190,8 @@ class CacheConfig:
     role: EngineRole = EngineRole.Hybrid
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
+    # The model can restore both state and private KV inside its last prompt block.
+    prefix_cache_save_prompt_tail: bool = False
 
     def __post_init__(self):
         """Post init."""
@@ -585,6 +587,10 @@ class ModelConfig:
     state_cache_specs: list[StateCacheSpec] = field(default_factory=list)
     # Model/backend storage contract, not a runtime feature toggle.
     state_cache_is_indexed: bool = False
+    # Internal model capabilities, not user-facing scheduling options.
+    supports_mixed_prefill: bool = False
+    requires_sequence_info: bool = False
+    state_cache_reset_on_start: bool = False
     use_standard_kv_cache: bool = True
 
     # A model can reject generic prefix-cache reuse when its auxiliary state
@@ -592,6 +598,8 @@ class ModelConfig:
     # default supported behavior; a non-empty reason is surfaced before model
     # weights are built.
     prefix_caching_unsupported_reason: str | None = None
+    # Some model-specific kernels support only the checkpoint's declared position range.
+    max_supported_session_len: int | None = None
 
     # check env for model-device combination
     check_env_func: Callable = _default_check_env
@@ -672,6 +680,12 @@ class ModelConfig:
         # update quantization config
         hf_config = _patch_quantization_config(hf_config, model_format=model_format)
 
+        fp32_lm_head = False
+        if hf_overrides is not None:
+            logger.warning(f'Overriding HF config with {hf_overrides}')
+            fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
+            override_hf_config(hf_config, hf_overrides)
+
         model_config = cls.from_hf_config(
             hf_config,
             pretrained_model_name_or_path,
@@ -682,10 +696,8 @@ class ModelConfig:
             num_spec_tokens=num_spec_tokens,
             device_type=device_type,
         )
-        fp32_lm_head = False
-        if hf_overrides is not None:
-            logger.warning(f'Overriding HF config with {hf_overrides}')
-            fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
+        if hf_overrides and model_config.hf_config is not hf_config:
+            # A custom builder may return its own model-facing configuration.
             override_hf_config(model_config.hf_config, hf_overrides)
 
         # for fp32 head

@@ -32,6 +32,24 @@ class BaseModelMetaProcessor:
 
 class DeployModelMixin:
 
+    supports_lora = True
+
+    def validate_adapters(self, adapters):
+        """Reject adapters when explicit weight operations bypass LoRA
+        hooks."""
+        if adapters and not self.supports_lora:
+            raise ValueError(f'{type(self).__name__} does not support LoRA adapters.')
+
+    def get_stateful_warmup_plans(self, max_batch_size, max_prefill_tokens):
+        """Opt into real prefill/decode warmup with framework-owned scratch
+        caches.
+
+        Empty plans preserve the regular graph-runner dummy warmup path. Nonempty plans run before live cache allocation
+        at initialization and cache wakeup, using private temporary pools. Stateful warmup currently requires eager
+        execution and non-indexed state.
+        """
+        return ()
+
     def forward(self, *args, **kwargs):
         """Forward of model."""
         raise NotImplementedError('Not Implemented')

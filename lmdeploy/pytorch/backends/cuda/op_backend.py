@@ -39,12 +39,16 @@ class CudaOpsBackend(DefaultOpsBackend):
         from ..blockedf8_modules import LinearBlockedF8BuildSpec
         from ..causal_conv1d import CausalConv1dBuildSpec
         from ..compressor import V4CompressorBuildSpec
+        from ..concept_injection import ConceptInjectionBuildSpec
+        from ..concept_state import ConceptStateBuildSpec
         from ..flash_attention import FlashAttentionBuildSpec
+        from ..gated_delta_chunk import GatedDeltaChunkBuildSpec
         from ..gated_delta_rule import GatedDeltaMetaBuildSpec, GatedDeltaRuleBuildSpec
         from ..hc_prepost import HCPrePostBuildSpec
         from ..indexer import V4IndexerBuildSpec
         from ..kda import KdaBuildSpec
         from ..lora import LoRABuildSpec
+        from ..mla_projection import MLAProjectionBuildSpec
         from ..moe import (
             FusedMoEBlockedF8BuildSpec,
             FusedMoEBuildSpec,
@@ -54,12 +58,39 @@ class CudaOpsBackend(DefaultOpsBackend):
             FusedMoEW8A8BuildSpec,
         )
         from ..moe_router import RouterGemmBuildSpec, RouterNoauxTCBuildSpec
+        from ..mudd import CrossMuddBuildSpec, SelfMuddBuildSpec
         from ..multinomial_sampling import MultinomialSamplingBuildSpec
         from ..norm import RMSNormBuildSpec
+        from ..norm_linear import ChunkedRMSNormBuildSpec, NormLinearBuildSpec
         from ..nsa import NSAIndexFP8BuildSpec
         from ..qmodules import LinearW8A8BuildSpec, RMSNormW8A8BuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
+        from ..residual_mlp import ResidualMLPBuildSpec
         from ..static_fp8_modules import LinearStaticF8BuildSpec
+        if isinstance(spec, SelfMuddBuildSpec):
+            from .mudd import CudaSelfMuddImpl
+            return cast(ImplT, CudaSelfMuddImpl(spec))
+        if isinstance(spec, CrossMuddBuildSpec):
+            from .mudd import CudaCrossMuddImpl
+            return cast(ImplT, CudaCrossMuddImpl(spec))
+        if isinstance(spec, ConceptStateBuildSpec):
+            from .concept_state import CudaConceptStateImpl
+            return cast(ImplT, CudaConceptStateImpl())
+        if isinstance(spec, MLAProjectionBuildSpec):
+            from .mla_projection import CudaMLAProjectionImpl
+            return cast(ImplT, CudaMLAProjectionImpl())
+        if isinstance(spec, ResidualMLPBuildSpec):
+            from .residual_mlp import CudaResidualMLPImpl
+            return cast(ImplT, CudaResidualMLPImpl())
+        if isinstance(spec, ConceptInjectionBuildSpec):
+            from .concept_injection import CudaConceptInjectionImpl
+            return cast(ImplT, CudaConceptInjectionImpl())
+        if isinstance(spec, NormLinearBuildSpec):
+            from .norm_linear import CudaNormLinearImpl
+            return cast(ImplT, CudaNormLinearImpl())
+        if isinstance(spec, ChunkedRMSNormBuildSpec):
+            from .norm_linear import CudaChunkedRMSNormImpl
+            return cast(ImplT, CudaChunkedRMSNormImpl(spec))
         if isinstance(spec, SiluAndMulBuildSpec):
             from .activation import TritonSiluAndMulImpl
             return cast(ImplT, TritonSiluAndMulImpl(spec.inplace))
@@ -148,6 +179,9 @@ class CudaOpsBackend(DefaultOpsBackend):
         if isinstance(spec, GatedDeltaMetaBuildSpec):
             from .gated_delta_rule import CudaGatedDeltaMetaImpl
             return cast(ImplT, CudaGatedDeltaMetaImpl(indexed_state=spec.indexed_state))
+        if isinstance(spec, GatedDeltaChunkBuildSpec):
+            from .gated_delta_chunk import CudaGatedDeltaChunkImpl
+            return cast(ImplT, CudaGatedDeltaChunkImpl(spec))
         if isinstance(spec, GatedDeltaRuleBuildSpec):
             from .gated_delta_rule import CudaGatedDeltaRuleImpl
             return cast(ImplT, CudaGatedDeltaRuleImpl(indexed_state=spec.indexed_state))

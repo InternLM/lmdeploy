@@ -7,7 +7,7 @@ from torch.profiler import record_function
 
 from lmdeploy.pytorch.compact_state import SSMStateMetadata
 from lmdeploy.pytorch.config import ModelConfig
-from lmdeploy.pytorch.model_inputs import ModelInputs
+from lmdeploy.pytorch.model_inputs import ModelInputs, SequenceInfo
 
 from .model_agent import ExtraInputs
 
@@ -17,6 +17,7 @@ class MakeDummyMeta:
     """Make dummy meta for model inputs strategy."""
     # Add any fields needed for making dummy inputs
     use_ssm: bool = False
+    requires_sequence_info: bool = False
     use_mrope: bool = False
     compact_bank_width: int = 0
 
@@ -74,6 +75,9 @@ def make_dummy_inputs(batch_size: int,
         sum_kv_seqlen=num_tokens,
         local_adapter_ids=local_adapter_ids,
         is_dummy=True,
+        sequence_info=(SequenceInfo((0,) * batch_size, (max_q_seqlen,) * batch_size,
+                                    (max_q_seqlen,) * batch_size, (0,) * batch_size)
+                       if meta.requires_sequence_info else None),
         state_offsets=state_offsets,
         ssm_state_meta=compact,
         mrope_pos_ids=mrope_pos_ids,
@@ -86,6 +90,7 @@ class ModelInputsStrategy(ABC):
         """Create make dummy meta."""
         return MakeDummyMeta(
             use_ssm=len(model_config.states_shapes) > 0,
+            requires_sequence_info=getattr(model_config, 'requires_sequence_info', False),
             use_mrope=model_config.use_mrope,
         )
 

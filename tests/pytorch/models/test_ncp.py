@@ -1,0 +1,337 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+import json
+
+import pytest
+import torch
+from safetensors.torch import save_file
+from transformers import PretrainedConfig
+
+from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
+from lmdeploy.pytorch.model_inputs import BuildModelContext
+from lmdeploy.pytorch.models.ncp import NCPForCausalLM
+from lmdeploy.pytorch.models.ncp.layers import NCPGatedDeltaNet, NCPMLAttention
+from lmdeploy.pytorch.models.patch import build_model_from_hf_config
+from lmdeploy.pytorch.weight_loader.model_weight_loader import load_model_weights, process_weights_after_loading
+
+
+def make_config(**updates):
+    values = dict(
+        model_type='ncp_qwen35_v3', architectures=['NCPQwen35V3ForCausalLM'],
+        auto_map={'AutoModelForCausalLM': 'modeling_ncp_qwen35_v3.NCPQwen35V3ForCausalLM'},
+        concept_merge_mode='raw_logits', chunk_size=4, shift_tokens=3, tie_word_embeddings=False,
+        branch_output_rmsnorm=True, attention_output_gate=False, hidden_size=16, intermediate_size=24,
+        vocab_size=32, encoder_layers=4, predictor_layers=4, decoder_layers=4, num_hidden_layers=12,
+        self_mudd_block_size=4, cross_mudd_block_size=4, num_codebooks=2, codebook_size=3,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=4, linear_value_head_dim=4,
+        linear_conv_kernel_dim=4, q_lora_rank=8, kv_lora_rank=8, num_attention_heads=2, num_key_value_heads=2,
+        qk_head_dim=4, qk_pos_emb_head_dim=4, v_head_dim=8, head_dim=8, encoder_cross_num_sources=2,
+        predictor_cross_num_sources=2, layernorm_epsilon=1e-6, mudd_epsilon=1e-6, cross_mudd_epsilon=1e-6,
+        concept_route_epsilon=1e-5, bos_token_id=None, eos_token_id=31, pad_token_id=31,
+    )
+    values.update(updates)
+    return PretrainedConfig.from_dict(values)
+
+
+def make_model(config=None, device='cpu', **kwargs):
+    return build_model_from_hf_config(config or make_config(), dtype=torch.bfloat16, device=device, **kwargs)
+
+
+def checkpoint_weights(model, seed=42):
+    """Expand packed storage into the original checkpoint's individual
+    tensors."""
+    generator = torch.Generator().manual_seed(seed)
+    weights = {}
+    for name, param in model.named_parameters():
+        data = torch.randn(param.shape, generator=generator).to(torch.bfloat16)
+        if name.startswith('model.prediction_heads.'):
+            suffix = name.rsplit('.', 1)[-1]
+            for index, part in enumerate(data.split(model.config.codebook_size)):
+                weights[f'model.prediction_heads.{index}.{suffix}'] = part.clone()
+        elif name == 'model.codebooks':
+            for index, part in enumerate(data):
+                weights[f'model.codebooks.{index}'] = part.clone()
+        else:
+            weights[name] = data
+    return weights
+
+
+def assert_packed(model, weights):
+    for suffix in ('weight', 'bias'):
+        expected = torch.cat([weights[f'model.prediction_heads.{i}.{suffix}']
+                              for i in range(model.config.num_codebooks)])
+        assert torch.equal(getattr(model.model.prediction_heads, suffix), expected)
+    expected = torch.stack([weights[f'model.codebooks.{i}'] for i in range(model.config.num_codebooks)])
+    assert torch.equal(model.model.codebooks, expected)
+
+
+def test_registry_structure_and_config():
+    config = make_config()
+    cfg = AutoModelConfigBuilder.build(config)
+    assert cfg.num_layers == 3
+    assert (cfg.head_dim, cfg.k_head_dim, cfg.v_head_dim) == (8, 8, 8)
+    assert cfg.prefix_caching_unsupported_reason
+    with pytest.raises(ValueError, match='CUDA'):
+        cfg.check_env_func('cpu')
+    model = make_model(config, device='meta')
+    assert isinstance(model, NCPForCausalLM)
+    assert all(not p.requires_grad for p in model.parameters())
+    names = [name for name, _ in model.named_parameters(remove_duplicate=False)]
+    assert len(names) == len(list(model.parameters()))
+    for stage in ('encoder', 'predictor', 'decoder'):
+        stack = getattr(model.model, stage)
+        assert isinstance(stack.layers[0].attention, NCPGatedDeltaNet)
+        assert isinstance(stack.layers[3].attention, NCPMLAttention)
+        assert model.model.mudd.routes[stage][-1].post_norm.shape == (1, 16)
+        assert model.model.mudd.routes[stage][0].post_norm.shape == (4, 16)
+    assert model.model.decoder.concept_routes[0].norm.eps == 1e-5
+    assert model.model.encoder.layers[0].input_norm.kind == 'zero_centered'
+    # Architecture-only resolution must work as well as remote-code auto_map.
+    config.auto_map = {}
+    assert isinstance(make_model(config, device='meta'), NCPForCausalLM)
+
+
+def test_framework_sharded_load_and_reload(tmp_path):
+    model = make_model()
+    weights = checkpoint_weights(model)
+    names = list(reversed(weights))
+    index = {}
+    for shard, subset in enumerate((names[::2], names[1::2])):
+        filename = f'model-{shard}.safetensors'
+        save_file({name: weights[name] for name in subset}, tmp_path / filename)
+        index.update(dict.fromkeys(subset, filename))
+    (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': index}))
+    model.load_weights([(names[0], weights[names[0]])])
+    with pytest.raises(ValueError, match='Incomplete NCP checkpoint'):
+        model.update_weights()
+    load_model_weights(model, str(tmp_path))
+    assert_packed(model, weights)
+    assert torch.equal(model.get_input_embeddings().weight, weights['model.embed_tokens.weight'])
+    assert torch.count_nonzero(model.get_input_embeddings().weight[31]) > 0
+    assert torch.equal(model.model.encoder.layers[0].input_norm.weight,
+                       weights['model.encoder.layers.0.input_norm.weight'])
+    storage = (model.model.codebooks.data_ptr(), model.model.prediction_heads.weight.data_ptr())
+    replacement = checkpoint_weights(model, seed=17)
+    first = next(iter(replacement))
+    model.load_weights([(first, replacement[first])])
+    with pytest.raises(RuntimeError, match='complete weight load'):
+        model.get_logits(torch.empty(1, 16, dtype=torch.bfloat16))
+    model.load_weights((name, weight) for name, weight in replacement.items() if name != first)
+    process_weights_after_loading(model)
+    assert_packed(model, replacement)
+    assert storage == (model.model.codebooks.data_ptr(), model.model.prediction_heads.weight.data_ptr())
+    with pytest.raises(ValueError, match='host sequence metadata'):
+        model(input_ids=torch.tensor([[1]]))
+
+
+def test_missing_and_duplicate_weights_across_shards():
+    model = make_model()
+    weights = checkpoint_weights(model)
+    name = 'model.prediction_heads.1.bias'
+    model.load_weights((key, value) for key, value in weights.items() if key != name)
+    with pytest.raises(ValueError, match='Incomplete NCP checkpoint: 1 parameters missing'):
+        process_weights_after_loading(model)
+    with pytest.raises(ValueError, match='Duplicate'):
+        model.load_weights([('model.codebooks.0', weights['model.codebooks.0'])])
+    model.load_weights([(name, weights[name])])
+    process_weights_after_loading(model)
+    assert model._weights_ready
+
+
+@pytest.mark.parametrize('case', ['unknown', 'shape', 'dtype', 'meta'])
+def test_invalid_weights(case):
+    model = make_model()
+    name = 'model.codebooks.0'
+    data = torch.zeros(3, 8, dtype=torch.bfloat16)
+    if case == 'unknown':
+        name = 'model.codebooks.99'
+    elif case == 'shape':
+        data = data[:2]
+    elif case == 'dtype':
+        data = data.long()
+    else:
+        data = data.to('meta')
+    with pytest.raises(ValueError):
+        model.load_weights([(name, data)])
+
+
+def test_gate_dtype_and_conv_dtype_are_distinct():
+    model = make_model()
+    weights = checkpoint_weights(model)
+    prefix = 'model.encoder.layers.0.attention.'
+    for suffix in ('A_log', 'dt_bias', 'conv1d.weight'):
+        weights[prefix + suffix] = weights[prefix + suffix].float() + 0.0001
+    model.load_weights(weights.items())
+    process_weights_after_loading(model)
+    attention = model.model.encoder.layers[0].attention
+    assert attention.A_log.dtype == attention.dt_bias.dtype == torch.float32
+    assert torch.equal(attention.A_log, weights[prefix + 'A_log'])
+    assert torch.equal(attention.dt_bias, weights[prefix + 'dt_bias'])
+    assert attention.conv1d.weight.dtype == torch.bfloat16
+    assert torch.equal(attention.conv1d.weight, weights[prefix + 'conv1d.weight'].bfloat16())
+
+
+@pytest.mark.parametrize('updates', [
+    {'concept_merge_mode': 'softmax'}, {'tie_word_embeddings': True}, {'hidden_size': 15},
+    {'encoder_cross_num_sources': 3}, {'shift_tokens': 0}, {'num_hidden_layers': 13},
+    {'quantization_config': {'quant_method': 'awq'}}, {'linear_num_value_heads': 3},
+])
+def test_unsupported_checkpoint(updates):
+    with pytest.raises(ValueError):
+        AutoModelConfigBuilder.build(make_config(**updates))
+
+
+def test_unsupported_build_options(monkeypatch):
+    monkeypatch.setattr('lmdeploy.pytorch.models.patch.BUILD_MODEL_CTX', BuildModelContext())
+    with pytest.raises(ValueError, match='TP=EP=1'):
+        AutoModelConfigBuilder.build(make_config(), tp=2)
+    with pytest.raises(ValueError, match='BF16 LM head'):
+        make_model(build_model_ctx=BuildModelContext(fp32_lm_head=True))
+    with pytest.raises(ValueError, match='BF16 model'):
+        build_model_from_hf_config(make_config(), dtype=torch.float16, device='meta')
+
+
+@pytest.mark.parametrize('update', [dict(rope_scaling=dict(rope_type='yarn', factor=32,
+                                                        original_max_position_embeddings=8192)),
+                                    dict(rope_parameters=dict(rope_type='yarn', factor=32,
+                                                             original_max_position_embeddings=8192)),
+                                    dict(cross_mudd_block_size=8), dict(self_mudd_block_size=8),
+                                    dict(encoder_layers=5), dict(predictor_layers=20)])
+def test_reject_unsupported_semantics_before_model_build(update):
+    from lmdeploy.pytorch.configurations.ncp import validate_ncp_config
+    with pytest.raises(ValueError):
+        validate_ncp_config(make_config(max_position_embeddings=8192, **update))
+
+
+def test_reject_lora_before_reading_adapter_files():
+    from lmdeploy.pytorch.models.patch import add_adapters
+    model = make_model(device='meta')
+    with pytest.raises(ValueError, match='does not support LoRA'):
+        add_adapters(model, {'test': '/nonexistent/adapter'})
+    model.validate_adapters({})
+
+
+def test_workspace_capacity_matches_execution_phase_limit():
+    from lmdeploy.pytorch.models.patch import BuildModelContext
+    model = make_model(device='meta', build_model_ctx=BuildModelContext(max_batch_size=64, max_prefill_token_num=32768))
+    assert model.model.gdn_workspace.max_rows == 4096
+    assert model.model.gdn_workspace.max_requests == 64
+    plans = model.get_stateful_warmup_plans(64, 32768)
+    assert [(p.batch_size, p.prefill_tokens, p.decode_steps) for p in plans] == [(1, 4096, 4), (64, 64, 4)]
+
+
+def test_cuda_geometry_rejected_before_parameter_allocation():
+    from lmdeploy.pytorch.configurations.ncp import validate_ncp_geometry
+    with pytest.raises(ValueError, match='hidden_size'):
+        validate_ncp_geometry(make_config())
+    with pytest.raises(ValueError, match='hidden_size'):
+        make_model(device='cuda')
+
+
+def make_xtuner_config():
+    from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config
+
+    cfg = make_config()
+    params = dict(rope_type='yarn', factor=32.0, beta_fast=32.0, beta_slow=1.0, truncate=True,
+                  mscale=1.0, mscale_all_dim=0.0, rope_theta=10000000., partial_rotary_factor=0.25,
+                  original_max_position_embeddings=8192, attention_factor=1.3465735902799727)
+    raw = cfg.to_dict()
+    raw.update(model_type=cfg.model_type, head_dim=256, qk_pos_emb_head_dim=64, mla_rotary_percent=1.,
+               max_position_embeddings=262144, rope_parameters=params,
+               numerical_reference='xtuner', rotary_base=10000000.)
+    return NCPQwen35Config.from_dict(raw)
+
+
+def test_xtuner_rotary_uses_effective_framework_config():
+    from lmdeploy.pytorch.configurations.ncp import validate_ncp_config
+    cfg = make_xtuner_config()
+    cfg.partial_rotary_factor = 0.125
+    with pytest.raises(ValueError, match='rotary width'):
+        validate_ncp_config(cfg)
+    cfg = make_xtuner_config()
+    del cfg.rope_parameters['rope_theta']
+    with pytest.raises(ValueError, match='frequency scale'):
+        validate_ncp_config(cfg)
+
+
+@pytest.mark.parametrize(('field', 'value'), [('predictor_layers', 12), ('concept_route_epsilon', 0.01)])
+def test_xtuner_cuda_route_geometry(field, value):
+    from lmdeploy.pytorch.configurations.ncp import validate_ncp_geometry
+    cfg = make_xtuner_config()
+    cfg.update(dict(hidden_size=4096, linear_num_key_heads=16, linear_num_value_heads=32,
+                    linear_key_head_dim=128, linear_value_head_dim=128, num_attention_heads=24,
+                    qk_head_dim=192, v_head_dim=256, q_lora_rank=1536, kv_lora_rank=512,
+                    encoder_layers=8, predictor_layers=16, decoder_layers=8))
+    validate_ncp_geometry(cfg)
+    setattr(cfg, field, value)
+    with pytest.raises(ValueError, match=field):
+        validate_ncp_geometry(cfg)
+
+
+def test_xtuner_model_selection_and_reloading():
+    cfg = make_xtuner_config()
+    model = make_model(cfg)
+    assert model.rotary.inv_freq.shape == (32,)
+    assert model.rotary.mscale == cfg.rope_parameters['attention_factor']
+    assert make_model().model.encoder.layers[0].residual_mlp is None
+    assert model.model.encoder.layers[0].residual_mlp is not None
+    weights = checkpoint_weights(model)
+    aux = 'model.concept_vq_pred_norm.weight'
+    weights[aux] = torch.zeros(cfg.hidden_size, dtype=torch.bfloat16)
+    for name, value in tuple(weights.items()):
+        if name.endswith(('.attention.A_log', '.attention.dt_bias', '.attention.conv1d.weight')):
+            weights[name] = value.float() + 0.000017
+    conv_key = 'model.encoder.layers.0.attention.conv1d.weight'
+    conv = model.model.encoder.layers[0].attention
+    for step in (0., 1.):
+        weights[conv_key] = weights[conv_key] + step
+        model.load_weights(weights.items())
+        model.update_weights()
+        assert conv.conv1d.weight.dtype == torch.float32
+        assert torch.equal(conv.conv1d.weight, weights[conv_key])
+        assert torch.equal(conv.convolution_weight, weights[conv_key].bfloat16())
+        assert conv.convolution_weight.dtype == torch.bfloat16
+    generation = {name: weight for name, weight in weights.items() if name != aux}
+    router = model.model.decoder.cross_route_groups[0][0]
+    name = 'model.decoder.cross_route_groups.0.0.router_w1.weight'
+    generation[name] = generation[name] + 1
+    model.begin_weight_load()
+    model.load_weights(generation.items())
+    model.update_weights()
+    rows = generation[name].size(0)
+    assert torch.equal(router.padded_router_w1[:rows], generation[name])
+    assert not router.padded_router_w1[rows:].count_nonzero()
+    model.load_weights([(aux, weights[aux])])
+    with pytest.raises(ValueError, match='Invalid auxiliary'):
+        model.load_weights([(aux, weights[aux])])
+
+
+@pytest.mark.parametrize('base', [0.0, 0.5, 1.0, float('inf'), float('nan')])
+def test_yarn_rejects_invalid_rotary_base(base):
+    from lmdeploy.pytorch.configurations.ncp import validate_ncp_config
+
+    config = make_xtuner_config()
+    config.rope_parameters['rope_theta'] = config.rotary_base = base
+    with pytest.raises(ValueError, match='rope_theta'):
+        validate_ncp_config(config)
+
+
+def test_xtuner_reloads_bf16_convolution_from_checkpoint(tmp_path):
+    model = make_model(make_xtuner_config())
+    weights = checkpoint_weights(model)
+    name = 'model.encoder.layers.0.attention.conv1d.weight'
+    conv = model.model.encoder.layers[0].attention
+    for step, dtype in enumerate((torch.bfloat16, torch.bfloat16, torch.float32, torch.bfloat16)):
+        weights[name] = torch.full_like(weights[name], 0.125 + step, dtype=dtype)
+        save_file(weights, tmp_path / 'model.safetensors')
+        load_model_weights(model, str(tmp_path))
+        assert dict(model.named_parameters())[name] is conv.conv1d.weight
+        assert conv.conv1d.weight.dtype == dtype
+        assert torch.equal(conv.convolution_weight, weights[name].bfloat16())
+        assert dict(conv.named_buffers())['convolution_weight'] is conv.convolution_weight
+        assert 'convolution_weight' not in conv.state_dict()
+
+
+def test_invalid_numerical_reference():
+    from lmdeploy.pytorch.configurations.ncp import validate_ncp_config
+    with pytest.raises(ValueError, match='numerical_reference'):
+        validate_ncp_config(make_config(numerical_reference='automatic'))

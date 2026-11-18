@@ -106,6 +106,12 @@ def _build_paged_attention(spec: PagedAttentionBuildSpec) -> TritonAttentionImpl
     )
     enable_fa3 = _enable_fa3(spec.alibi, spec.learnable_sink, spec.block_sparse_size, spec.head_dim)
 
+    if spec.paged_prefill or spec.num_splits:
+        if not enable_fa3 or spec.use_flash_mla:
+            raise NotImplementedError('Explicit paged prefill/split policy requires dense FA3 attention.')
+        from .fa3 import FA3Impl
+        return FA3Impl(paged_prefill=spec.paged_prefill, num_splits=spec.num_splits, **common_args)
+
     if spec.use_flash_mla is True:
         if spec.mla_index_topk is not None:
             if _envs.sparse_mla_backend == 'tilelang':

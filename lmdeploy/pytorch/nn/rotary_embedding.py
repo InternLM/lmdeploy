@@ -474,3 +474,19 @@ class FopeRotaryEmbedding(nn.Module):
     def forward(self, x: Tensor, position_ids: Tensor):
         """forward."""
         return self.impl.forward(x, position_ids, sin_coef=self.sin_coef, cos_coef=self.cos_coef)
+
+
+def partial_rotary(x, positions, width, base):
+    """Permute interleaved checkpoint coordinates before partial rotation.
+
+    The separate BF16 products and addition preserve the source rounding. This is not the fused rotary kernel's float32
+    multiply-add contract.
+    """
+    inv = 1.0 / (base ** (torch.arange(0, width, 2, device=x.device).float() / width))
+    phase = positions.float().unsqueeze(-1) * inv
+    phase = torch.cat((phase, phase), dim=-1).unsqueeze(-2)
+    part = x[..., :width]
+    part = torch.cat((part[..., 0::2], part[..., 1::2]), dim=-1)
+    first, second = part.chunk(2, dim=-1)
+    rotated = part * phase.cos().to(x.dtype) + torch.cat((-second, first), dim=-1) * phase.sin().to(x.dtype)
+    return torch.cat((rotated, x[..., width:]), dim=-1)

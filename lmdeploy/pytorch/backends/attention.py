@@ -132,6 +132,17 @@ T = TypeVar('T', bound=AttentionMetadata)
 class AttentionImpl(ABC, Generic[T]):
     """Attention implementation."""
 
+    supports_paged_prefill = False
+
+    def build_paged_metadata(self, history_lengths, query_lengths, block_offsets, page_size) -> T:
+        """Build an independent causal layout with per-request host lengths.
+
+        Backends accepting paged-prefill and explicit split counts must provide this contract. Other backends reject it
+        before any kernel is launched.
+        """
+        raise NotImplementedError(f'{type(self).__name__} does not support independent paged layouts.')
+
+
     def __init__(
         self,
         num_heads: int,
@@ -238,3 +249,5 @@ class PagedAttentionBuildSpec(BuildSpec[AttentionImpl[AttentionMetadata]]):
     mla_index_topk: int | None
     learnable_sink: bool
     block_sparse_size: int
+    paged_prefill: bool = False
+    num_splits: int = 0

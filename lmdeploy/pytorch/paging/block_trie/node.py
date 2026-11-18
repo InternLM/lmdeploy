@@ -36,6 +36,8 @@ class NodeStateCheckpoint:
     last_access_time: float = 0.0
     # Unified mode owns a physical immutable unit, not a reusable snapshot slot.
     state_reference: StateReference | None = None
+    # Full KV blocks recomputed by the producer, indexed by position in the prefix.
+    private_blocks: tuple[tuple[int, int], ...] = ()
 
 
 class Node:

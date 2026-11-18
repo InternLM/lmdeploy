@@ -132,6 +132,8 @@ class InputsMakerConfig:
     enable_prefix_caching: bool
     prefix_cache_decode_state_interval: int
     is_ssm: bool = False
+    requires_sequence_info: bool = False
+    enable_mixed_prefill: bool = False
     enable_decode_checkpoints: bool = False
     dp: int = 1
     spec_decoding: bool = False
@@ -161,6 +163,13 @@ class InputsMakerConfig:
             enable_prefix_caching=cache_config.enable_prefix_caching,
             prefix_cache_decode_state_interval=cache_config.prefix_cache_decode_state_interval,
             is_ssm=len(cache_config.states_shapes) > 0,
+            requires_sequence_info=getattr(model_config, 'requires_sequence_info', False),
+            enable_mixed_prefill=(getattr(model_config, 'supports_mixed_prefill', False)
+                                  and cache_config.role == EngineRole.Hybrid
+                                  and engine.dist_config.dp == 1
+                                  and engine.specdecode_config is None
+                                  and (not cache_config.enable_prefix_caching
+                                       or cache_config.prefix_cache_save_prompt_tail)),
             enable_decode_checkpoints=cache_config.enable_decode_checkpoints,
             dp=engine.dist_config.dp,
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
@@ -402,6 +411,8 @@ class _ForwardInputsTask:
         if self._can_retry_deferred_chunk():
             self._try_active_chunk()
 
+        self._merge_decode_work()
+
         # A non-decode payload satisfies the prefill side of the starvation
         # guard, so future do_prefill() calls can count decode rounds again.
         if self.result.inputs is not None and not self.result.inputs.is_decoding:
@@ -593,10 +604,23 @@ class _ForwardInputsTask:
             prealloc_size = 0
         else:
             prealloc_size = maker.engine_strategy.get_prealloc_size(True)
+        reserve = 0
+        if maker.can_mix_prefill() and maker.running_seqs:
+            reserve = min(sum(seq.status == MessageStatus.RUNNING for seq in maker.running_seqs),
+                          maker.config.max_prefill_token_num)
+        schedule_kwargs = dict(reserved_decode_tokens=reserve) if reserve else {}
         scheduler_output = self.scheduler.schedule(is_prefill=True,
                                                    prealloc_size=prealloc_size,
                                                    allow_long_prefill=allow_long_prefill,
-                                                   prefer_long_prefill=prefer_long_prefill)
+                                                   prefer_long_prefill=prefer_long_prefill,
+                                                   **schedule_kwargs)
+        # A whole-budget or non-final chunk must retain the existing exclusive
+        # lane. Never leave a long waiter stranded by a permanent decode reserve.
+        if reserve and not scheduler_output.running:
+            scheduler_output = self.scheduler.schedule(is_prefill=True,
+                                                        prealloc_size=prealloc_size,
+                                                        allow_long_prefill=allow_long_prefill,
+                                                        prefer_long_prefill=prefer_long_prefill)
         running = scheduler_output.running
         result = _ForwardInputsResult(running=running,
                                       swap_in_map=scheduler_output.swap_in_map,
@@ -689,6 +713,30 @@ class _ForwardInputsTask:
         extra_inputs = maker.model_agent_strategy.make_extra_inputs(running, inputs)
         return inputs, extra_inputs, cache_inputs
 
+    def _merge_decode_work(self):
+        """Admit retained decode into a final prefill's remaining token
+        budget."""
+        maker, result = self.maker, self.result
+        inputs = result.inputs
+        if not maker.can_mix_prefill(result.running) or not maker.running_seqs:
+            return
+        if (inputs is None or inputs.is_dummy or inputs.is_decoding
+                or (inputs.is_chunk and not inputs.is_last_chunk)):
+            return
+        if inputs.input_ids.numel() + len(maker.running_seqs) > maker.config.max_prefill_token_num:
+            return
+        delta, valid, invalid = maker.create_model_inputs_delta()
+        maker.to_evict_seqs = invalid
+        if not valid:
+            return
+        # _build_prefill_inputs already removed stopped/cancelled requests from
+        # the host view. Compose both selections against the worker's old order.
+        if result.delta is not None:
+            delta.indice_cpu = result.delta.indice_cpu[delta.indice_cpu]
+        inputs.num_decode_requests = len(valid)
+        result.delta = delta
+        result.running = valid + result.running
+
     def _need_logits(self):
         if self.maker.spec_decoding:
             return True
@@ -767,8 +815,8 @@ class InputsMakerAsync:
     forwards with no user-visible output; the final chunk is treated as normal
     prefill so it can merge into persistent decode state.
 
-    The current first-slice chunked-prefill policy intentionally uses separate
-    forwards instead of one mixed decode+prefill tensor batch.  After a
+    Models opting into mixed prefill prepend retained decode rows on the worker,
+    within the same scheduler token budget. Non-final chunks remain exclusive; after a
     non-final chunk, runnable decode is preferred and remains on the existing
     delta/CUDAGraph path; at most one eager non-final long chunk is sent after
     decode gets a chance to run.  Preserve chunk flags such as
@@ -840,6 +888,18 @@ class InputsMakerAsync:
             self.do_prefill = self.do_prefill_chunked
         else:
             self.do_prefill = self.do_prefill_default
+
+    def can_mix_prefill(self, prefills=None):
+        """Opt in only ordinary AR generation with request-owned legacy
+        state."""
+        if (not getattr(self.config, 'enable_mixed_prefill', False) or self.compact_state_manager is not None
+                or self.scheduler.has_kv_connector()):
+            return False
+        sequences = self.running_seqs + (list(self.scheduler.waiting) if prefills is None else prefills)
+        return all(seq.logprob_start_pos < 0 and seq.sampling_param.max_new_tokens > 0
+                   and not seq.return_logits and not seq.return_routed_experts and not seq.return_ce_loss
+                   and not seq.history_embeddings and not seq.history_multimodals.multimodals
+                   for seq in sequences)
 
     def _has_pending_last_long_context_chunk(self):
         """Check whether a running long context has only its final chunk
@@ -1309,6 +1369,16 @@ class InputsMakerAsync:
         steps = tuple(step if step % decode_state_interval == 0 else 0 for step in steps)
         return CacheCheckpointInputs(ssm_checkpoint_steps=steps) if any(steps) else None
 
+    def _set_sequence_info(self, inputs, sequences):
+        if not getattr(self.config, 'requires_sequence_info', False):
+            return
+        from lmdeploy.pytorch.model_inputs import SequenceInfo
+        inputs.sequence_info = SequenceInfo(
+            tuple(int(seq.num_history_ids) for seq in sequences),
+            tuple(inputs.seq_length.tolist()),
+            tuple(int(seq.input_end_pos) for seq in sequences),
+            tuple(int(seq.logical_state) for seq in sequences))
+
     @torch.inference_mode()
     @record_function('create_model_inputs')
     def create_model_inputs(self, messages: 'SeqList', is_prefill: bool):
@@ -1383,6 +1453,7 @@ class InputsMakerAsync:
             mrope_pos_ids = torch.as_tensor(np.concatenate(mrope_pos_ids)).T
             model_inputs.mrope_pos_ids = mrope_pos_ids
 
+        self._set_sequence_info(model_inputs, messages)
         return model_inputs
 
     @torch.inference_mode()
@@ -1450,6 +1521,7 @@ class InputsMakerAsync:
             mrope_pos_ids = torch.as_tensor(mrope_pos_ids).T
             model_inputs.mrope_pos_ids = mrope_pos_ids
 
+        self._set_sequence_info(model_inputs, [seq])
         return model_inputs
 
     @torch.inference_mode()
@@ -1558,7 +1630,7 @@ class InputsMakerAsync:
             self.long_context_chunker.update_step(inputs)
             return
 
-        if is_decoding:
+        if is_decoding or getattr(inputs, 'num_decode_requests', 0):
             self.running_seqs = running
         else:
             for seq in running:
@@ -1592,6 +1664,9 @@ class InputsMakerAsync:
             self._decode_count = 0
             return False
         if pending_last_chunk:
+            return True
+
+        if self.can_mix_prefill() and scheduler.num_ready() + scheduler.num_running() < self.config.max_batches:
             return True
 
         # force prefill if too many consecutive decode rounds

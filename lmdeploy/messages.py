@@ -124,6 +124,8 @@ class GenerationConfig:
             model-processed input after multimodal expansion. Rows are returned
             for tokens after this boundary. ``-1`` disables input logprobs
             while preserving generated-token logprobs.
+        return_token_ranks: Return strict raw-logit ranks with input-token scores.
+            Requires max_new_tokens=0 and logprob_start_len >= 0.
         logprob_extra_token_ids: Extra token ids whose logprobs are returned in
             every input-logprob row, in addition to the target and top-k
             entries. Requires ``logprob_start_len >= 0``. Useful for scoring a
@@ -204,6 +206,7 @@ class GenerationConfig:
     logprobs: int = None
     logprob_start_len: int = -1
     logprob_extra_token_ids: list[int] | None = None
+    return_token_ranks: bool = False
     response_format: dict | None = None
     logits_processors: list[LogitsProcessor] | None = None
     output_logits: Literal['all', 'generation'] = None
@@ -279,6 +282,8 @@ class GenerationConfig:
             raise ValueError('logprob_start_len must be greater than or equal to -1')
         if self.logprob_start_len >= 0 and (self.logprobs is None or self.logprobs < 0):
             raise ValueError('logprobs must be non-negative when logprob_start_len is non-negative')
+        if self.return_token_ranks and (self.logprob_start_len < 0 or self.max_new_tokens != 0):
+            raise ValueError('return_token_ranks requires scoring-only input logprobs')
         if self.logprob_extra_token_ids is not None:
             if self.logprob_start_len < 0:
                 raise ValueError('logprob_extra_token_ids requires logprob_start_len >= 0')
@@ -874,6 +879,8 @@ class EngineOutput:
         logprobs: the top logprobs for each output position. For a scoring-only
             input-logprob request, this internal field carries the complete
             ordered input-token rows on its terminal output.
+        token_ranks: Optional ranks aligned with scoring-only logprobs rows.
+            Ties have rank 1 + count(logit > target_logit).
         cache_block_ids: send cache blocks back for migration in
             Disaggregated LLM Serving when Prefill Engine is Done.
         req_metrics: request metrics information
@@ -889,6 +896,7 @@ class EngineOutput:
     req_metrics: RequestMetrics | None = None
     routed_experts: torch.Tensor = None
     ce_loss: float = None
+    token_ranks: list[dict[int, int]] | None = None
 
 
 @dataclass

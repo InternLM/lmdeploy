@@ -135,15 +135,16 @@ class ARSequenceStrategy(SequenceStrategy):
             num_tokens = delta.seq_length.tolist()
             is_decoding = delta.is_decoding
         else:
-            num_tokens = model_inputs.seq_length.tolist()
+            num_tokens = [1] * getattr(model_inputs, 'num_decode_requests', 0) + model_inputs.seq_length.tolist()
             is_decoding = model_inputs.is_decoding
         all_routed_experts = [None] * len(num_tokens)
         if batched_outputs.all_routed_experts is not None:
             all_routed_experts = batched_outputs.all_routed_experts.split(num_tokens, dim=0)
             all_routed_experts = [experts.numpy() for experts in all_routed_experts]
-        update_mode = UpdateTokenMode.DECODE if is_decoding else UpdateTokenMode.PREFILL
-        for token, msg, stop, model_meta, routed_experts in zip(next_token_ids, running, stopped, model_metas,
-                                                                all_routed_experts):
+        decode_count = (len(running) if is_decoding else getattr(model_inputs, 'num_decode_requests', 0))
+        for index, (token, msg, stop, model_meta, routed_experts) in enumerate(zip(
+                next_token_ids, running, stopped, model_metas, all_routed_experts)):
+            update_mode = UpdateTokenMode.DECODE if index < decode_count else UpdateTokenMode.PREFILL
             if msg.status != MessageStatus.RUNNING:
                 continue
             if update_mode == UpdateTokenMode.PREFILL and msg.sampling_param.max_new_tokens == 0:

@@ -210,6 +210,23 @@ class StateCacheEngine:
             mask_shape[slot_axis] = num_slots
             tensor.masked_fill_(slot_mask.view(mask_shape), 0)
 
+    def reset_slots(self, slot_ids: Sequence[int]) -> None:
+        """Clear only new request slots, including padding within their owning
+        storage.
+
+        Host IDs avoid CUDA boolean-index synchronization. Contiguous runs become bounded zero operations instead of
+        scanning the entire pool with a mask.
+        """
+        if self.compact_plan is not None:
+            raise RuntimeError('Compact inputs are read-only; slot reset is not allowed.')
+        slots = sorted(set(self._normalize_slot_ids(slot_ids)))
+        self._validate_slot_ids(slots, self.cache_config.num_state_caches)
+        if 0 in slots:
+            raise ValueError('The reserved zero state slot must not be reset by requests.')
+        for start, _, length in self._coalesce_copy_ranges(slots, slots):
+            for tensor, axis in self._slot_tensors:
+                tensor.narrow(axis, start, length).zero_()
+
     @staticmethod
     def _normalize_slot_ids(slot_ids: int | Sequence[int]) -> list[int]:
         """Normalize one or more host-side state-slot ids."""

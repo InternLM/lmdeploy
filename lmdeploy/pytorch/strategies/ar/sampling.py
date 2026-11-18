@@ -221,6 +221,7 @@ class ARSamplingStrategy(SamplingStrategy):
             logits_processors=logits_processors,
             max_num_logprobs=max_num_logprobs,
             logprob_extra_token_ids=logprob_extra_token_ids,
+            return_token_ranks=any(seq.sampling_param.return_token_ranks for seq in seqs),
             batch_size=batch_size,
             session_ctx=session_ctx,
             session_to_cleanup=session_to_cleanup,

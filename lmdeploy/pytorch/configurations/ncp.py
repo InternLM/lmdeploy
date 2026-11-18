@@ -1,0 +1,161 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+import math
+from functools import partial
+
+from .builder import AutoModelConfigBuilder
+from .default import DefaultModelConfigBuilder
+
+
+def uses_xtuner(config):
+    """Select arithmetic per model instance, including two engines in the same
+    process."""
+    reference = getattr(config, 'numerical_reference', 'megatron')
+    if reference not in ('megatron', 'xtuner'):
+        raise ValueError(f'Unsupported NCP numerical_reference: {reference!r}')
+    return reference == 'xtuner'
+
+
+def validate_ncp_rotary(config):
+    scaling = getattr(config, 'rope_scaling', None)
+    parameters = getattr(config, 'rope_parameters', None)
+    if parameters and scaling and parameters != scaling:
+        raise ValueError('NCP rope_parameters and rope_scaling disagree.')
+    params = parameters or scaling
+    if not params:
+        if uses_xtuner(config):
+            raise ValueError('NCP XTuner requires the YaRN configuration from the checkpoint.')
+        return
+    fixed = dict(rope_type='yarn', original_max_position_embeddings=8192, factor=32.0,
+                 beta_fast=32.0, beta_slow=1.0, truncate=True, mscale=1.0, mscale_all_dim=0.0)
+    if not isinstance(params, dict) or any(params.get(k) != v for k, v in fixed.items()):
+        raise ValueError('Unsupported NCP YaRN scaling parameters.')
+    from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_params, get_rope_theta
+    base = get_rope_theta(config)
+    if not isinstance(base, (int, float)) or not math.isfinite(base) or base <= 1:
+        raise ValueError('NCP YaRN rope_theta (rotary_base) must be finite and greater than one.')
+    width = config.qk_pos_emb_head_dim * config.mla_rotary_percent
+    fraction = build_rotary_params(config).get('partial_rotary_factor', 1.0)
+    if (config.max_position_embeddings != 262144 or base != config.rotary_base
+            or config.head_dim * fraction != width or width != 64
+            or not math.isclose(params.get('attention_factor', 0.0), 1.0 + 0.1 * math.log(32), rel_tol=1e-12)):
+        raise ValueError('Unsupported NCP YaRN rotary width, frequency scale or position window.')
+
+
+def validate_ncp_config(config):
+    """Validate the supported raw-logit NCP checkpoint architecture."""
+    expected = dict(model_type='ncp_qwen35_v3', concept_merge_mode='raw_logits', chunk_size=4,
+                    shift_tokens=3, tie_word_embeddings=False, branch_output_rmsnorm=True,
+                    attention_output_gate=False)
+    for name, value in expected.items():
+        if getattr(config, name, None) != value:
+            raise ValueError(f'NCP requires {name}={value!r}.')
+    if getattr(config, 'quantization_config', None):
+        raise ValueError('NCP quantized weights are not supported.')
+    uses_xtuner(config)
+    validate_ncp_rotary(config)
+    if config.self_mudd_block_size != 4 or config.cross_mudd_block_size != 4:
+        raise ValueError('NCP self and cross depth sources currently require blocks of four layers.')
+    for stage in ('encoder', 'predictor', 'decoder'):
+        depth = getattr(config, f'{stage}_layers')
+        if depth % 4 or depth > 16:
+            raise ValueError(f'NCP {stage} depth must be a multiple of four, at most sixteen layers.')
+    positive_fields = (
+        'hidden_size', 'intermediate_size', 'vocab_size', 'encoder_layers', 'predictor_layers',
+        'decoder_layers', 'self_mudd_block_size', 'cross_mudd_block_size', 'num_codebooks',
+        'codebook_size', 'linear_num_key_heads', 'linear_num_value_heads', 'linear_key_head_dim',
+        'linear_value_head_dim', 'linear_conv_kernel_dim', 'q_lora_rank', 'kv_lora_rank',
+        'num_attention_heads', 'qk_head_dim', 'qk_pos_emb_head_dim', 'v_head_dim',
+    )
+    for name in positive_fields:
+        value = getattr(config, name, None)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ValueError(f'NCP {name} must be a positive integer.')
+    if config.hidden_size % config.num_codebooks:
+        raise ValueError('NCP hidden_size must be divisible by num_codebooks.')
+    if config.linear_num_value_heads % config.linear_num_key_heads:
+        raise ValueError('NCP value heads must be divisible by key heads.')
+    if config.num_key_value_heads != config.num_attention_heads:
+        raise ValueError('NCP expanded MLA requires equal query and KV head counts.')
+    if config.num_hidden_layers != sum(getattr(config, f'{stage}_layers')
+                                       for stage in ('encoder', 'predictor', 'decoder')):
+        raise ValueError('NCP num_hidden_layers must equal the sum of the three stage depths.')
+    for stage in ('encoder', 'predictor'):
+        depth = getattr(config, f'{stage}_layers')
+        count = 1 + (depth + config.cross_mudd_block_size - 1) // config.cross_mudd_block_size
+        if getattr(config, f'{stage}_cross_num_sources') != count:
+            raise ValueError(f'NCP {stage} cross source count must be {count}.')
+
+
+def validate_ncp_geometry(config):
+    """Reject unsupported executable shapes before allocating model weights.
+
+    Small CPU/meta models remain useful for loader tests; CUDA execution uses the kernel geometry validated for this
+    checkpoint family.
+    """
+    expected = dict(hidden_size=4096, linear_conv_kernel_dim=4, linear_key_head_dim=128,
+                    linear_value_head_dim=128, linear_num_key_heads=16, linear_num_value_heads=32,
+                    num_attention_heads=24, qk_head_dim=192, qk_pos_emb_head_dim=64,
+                    v_head_dim=256, q_lora_rank=1536, kv_lora_rank=512,
+                    layernorm_epsilon=1e-6, mudd_epsilon=1e-6, cross_mudd_epsilon=1e-6)
+    if uses_xtuner(config):
+        # The CUDA depth reductions and final projections specialize these source counts.
+        expected.update(encoder_layers=8, predictor_layers=16, decoder_layers=8, concept_route_epsilon=1e-5)
+    for name, value in expected.items():
+        if getattr(config, name, None) != value:
+            raise ValueError(f'NCP CUDA execution requires {name}={value!r}.')
+    rotary_width = config.qk_pos_emb_head_dim * getattr(config, 'mla_rotary_percent', 1.0)
+    if (not math.isfinite(rotary_width) or rotary_width != int(rotary_width) or rotary_width <= 0
+            or rotary_width > config.qk_pos_emb_head_dim or int(rotary_width) % 2):
+        raise ValueError('NCP MLA rotary width must be an even integer within the positional head width.')
+    if not math.isfinite(config.rotary_base) or config.rotary_base <= 0:
+        raise ValueError('NCP rotary_base must be finite and positive.')
+
+
+def check_ncp_runtime(device, config=None):
+    """Check the CUDA dependencies used by NCP's explicit operator paths."""
+    if str(device).split(':')[0] != 'cuda':
+        raise ValueError('NCP execution currently requires CUDA.')
+    if config is not None:
+        validate_ncp_geometry(config)
+    from importlib.util import find_spec
+    for package in ('transformer_engine', 'fla', 'flash_attn_interface'):
+        if find_spec(package) is None:
+            raise ImportError(f'NCP execution requires {package}.')
+
+
+class NCPModelConfigBuilder(AutoModelConfigBuilder):
+    """Build NCP metadata without treating GDN layers as KV-cache layers."""
+
+    @classmethod
+    def condition(cls, hf_config):
+        return hf_config.model_type == 'ncp_qwen35_v3'
+
+    @classmethod
+    def build(cls, hf_config, model_path=None, tp=1, **kwargs):
+        validate_ncp_config(hf_config)
+        if kwargs.get('spec_method') is not None or kwargs.get('is_draft_model') or kwargs.get('num_spec_tokens', 0):
+            raise ValueError('NCP host sequence metadata currently supports ordinary AR execution only.')
+        if tp != 1 or kwargs.get('ep', 1) != 1:
+            raise ValueError('NCP currently requires one model replica per device (TP=EP=1).')
+        cfg = DefaultModelConfigBuilder.build(hf_config, model_path, tp=tp, **kwargs)
+        cfg.num_layers = sum(getattr(hf_config, f'{stage}_layers') // 4
+                             for stage in ('encoder', 'predictor', 'decoder'))
+        cfg.head_dim = hf_config.qk_head_dim + hf_config.qk_pos_emb_head_dim
+        cfg.k_head_dim = cfg.head_dim
+        cfg.v_head_dim = hf_config.v_head_dim
+        from lmdeploy.pytorch.models.ncp.cache import build_state_specs, validate_cache_config
+        cfg.state_cache_specs = build_state_specs(hf_config)
+        cfg.states_shapes = [((len(spec.layer_ids), *spec.shape) if spec.layer_ids is not None else spec.shape,
+                              spec.dtype) for spec in cfg.state_cache_specs]
+        cfg.state_cache_is_indexed = False
+        if getattr(hf_config, 'rope_parameters', None) or getattr(hf_config, 'rope_scaling', None):
+            cfg.max_supported_session_len = hf_config.max_position_embeddings
+        cfg.requires_sequence_info = True
+        cfg.supports_mixed_prefill = True
+        cfg.state_cache_reset_on_start = True
+        cfg.use_standard_kv_cache = False
+        cfg.update_cache_config_func = validate_cache_config
+        cfg.check_env_func = partial(check_ncp_runtime, config=hf_config)
+        if not uses_xtuner(hf_config):
+            cfg.prefix_caching_unsupported_reason = 'NCP prefix caching requires the XTuner numerical reference.'
+        return cfg

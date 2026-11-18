@@ -189,6 +189,13 @@ class Engine(EngineBase):
             specdecode_config=self.specdecode_config,
             trust_remote_code=trust_remote_code,
         )
+        model_limit = self.model_config.max_supported_session_len
+        if model_limit is not None:
+            if scheduler_config.max_session_len is None:
+                scheduler_config.max_session_len = model_limit
+            elif scheduler_config.max_session_len > model_limit:
+                raise ValueError(f'Requested session_len {scheduler_config.max_session_len} exceeds '
+                                 f'the supported model window {model_limit}.')
         self.executor.init()
 
         # strategies
@@ -236,6 +243,7 @@ class Engine(EngineBase):
         # Empty init deliberately omits weights and KV cache readiness. Keep
         # internal requests blocked until both resources have been completed.
         self._sleeping_tags = _SLEEPING_TAGS.copy() if self.misc_config.empty_init else set()
+        self._cache_drained = self.misc_config.empty_init
         if self._sleeping_tags:
             self._block_new_inputs()
         self._weights_update_lock: asyncio.Lock | None = None
@@ -492,22 +500,25 @@ class Engine(EngineBase):
                 continue
             # TODO: support 1 session n sequence
             sampling_param = req.data['sampling_param']
-            if len(sess.sequences) == 0:
+            msg = next(iter(sess.sequences.values()), None)
+            history_len = msg.num_valid_ids if msg is not None else 0
+            if history_len + len(req.data['token_ids']) > self.max_session_len:
+                self._response(req.resp, ResponseType.INPUT_LENGTH_ERROR)
+                continue
+            if msg is None:
                 migration_request = req.data.get('migration_request')
                 assert len(req.data['token_ids']) > 0, ('Empty input is not allowed.')
-                sess.add_sequence(req.data['token_ids'],
-                                  sampling_param=sampling_param,
-                                  adapter_name=req.data['adapter_name'],
-                                  multimodals=req.data.get('input_multimodals'),
-                                  input_embeddings=req.data.get('input_embeddings', ),
-                                  migration_request=migration_request,
-                                  resp_cache=req.data.get('with_cache'),
-                                  preserve_cache=req.data.get('preserve_cache'))
-                msg = next(iter(sess.sequences.values()))
+                msg = sess.add_sequence(req.data['token_ids'],
+                                        sampling_param=sampling_param,
+                                        adapter_name=req.data['adapter_name'],
+                                        multimodals=req.data.get('input_multimodals'),
+                                        input_embeddings=req.data.get('input_embeddings', ),
+                                        migration_request=migration_request,
+                                        resp_cache=req.data.get('with_cache'),
+                                        preserve_cache=req.data.get('preserve_cache'))
                 if migration_request:
                     self.migration_event.set()
             else:
-                msg = next(iter(sess.sequences.values()))
                 msg.update_token_ids(
                     req.data['token_ids'],
                     multimodals=req.data.get('input_multimodals'),
@@ -554,8 +565,17 @@ class Engine(EngineBase):
         else:
             self.executor.release()
 
+    def _prefix_cache_weight_update_error(self) -> str | None:
+        """Persisted NCP checkpoints belong to the weights that produced
+        them."""
+        if self.cache_config.prefix_cache_save_prompt_tail and not self._cache_drained:
+            return 'Sleep the engine before replacing weights with NCP prefix caching enabled.'
+        return None
+
     def update_params(self, request: Any):
         """Update params."""
+        if error := self._prefix_cache_weight_update_error():
+            raise RuntimeError(error)
         self.executor.update_params(request)
 
     def _get_weights_update_lock(self):
@@ -575,6 +595,7 @@ class Engine(EngineBase):
 
     async def update_weights_from_ipc(self, request: Any, reject_reason: str | None = None):
         """Receive weights through checkpoint-engine CUDA IPC."""
+        reject_reason = reject_reason or self._prefix_cache_weight_update_error()
         return await self._run_weights_update(self.executor.update_weights_from_ipc,
                                               request, reject_reason)
 
@@ -588,6 +609,8 @@ class Engine(EngineBase):
 
     async def update_weights_from_distributed(self, request: Any):
         """Receive weights through the disaggregated process group."""
+        if error := self._prefix_cache_weight_update_error():
+            raise RuntimeError(error)
         return await self._run_weights_update(self.executor.update_weights_from_distributed, request)
 
     async def destroy_weights_update_group(self, request: Any):
@@ -638,6 +661,7 @@ class Engine(EngineBase):
         self._cancel_and_end_all_sessions()
         await self.executor.sleep(level)
         self.scheduler.reset_cache_after_worker_drain()
+        self._cache_drained = True
         if self._engine_loop is not None:
             self._engine_loop.reset_runtime_state()
         logger.info('PyTorch engine entered sleep: level=%s, sleeping_tags=%s.', level, sorted(self._sleeping_tags))
@@ -647,6 +671,8 @@ class Engine(EngineBase):
         wakeup_tags = tags
         logger.info('PyTorch engine wakeup requested: tags=%s, sleeping_tags=%s.',
                     wakeup_tags, sorted(self._sleeping_tags))
+        if wakeup_tags is None or 'kv_cache' in wakeup_tags:
+            self._cache_drained = False
         self.executor.wakeup(wakeup_tags)
         if wakeup_tags is None:
             self._sleeping_tags.clear()

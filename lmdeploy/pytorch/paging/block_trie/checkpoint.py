@@ -256,7 +256,21 @@ class StateCheckpointIndex:
                     )
                 block_node = block_node.parent
 
-        return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.HIT, matched_block_ids=match_data.block_ids)
+        blocks = match_data.block_ids
+        if checkpoint.private_blocks:
+            blocks = blocks.copy()
+            for index, block in checkpoint.private_blocks:
+                blocks[index] = block
+        cursor = seq.prefix_cache.trie_cursor
+        if (cursor is not None and cursor.prefix_len and seq._seq_meta.prefix_cache_save_prompt_tail
+                and (checkpoint.private_blocks or seq.prefix_cache.recompute_overlap.trie_block_map)):
+            # Only the suffix will be appended on this hit. The receiver's existing
+            # prefix pages must already be the pages used to produce this state.
+            count = cursor.prefix_len // self.block_size
+            if not np.array_equal(seq.logical_blocks.get_real_blocks()[:count], blocks[:count]):
+                return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.REQUEST_MISMATCH,
+                                                   reason='retained KV pages differ from the checkpoint')
+        return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.HIT, matched_block_ids=blocks)
 
     def _remove_step_if_empty(self, adapter_name: str, step: int):
         """Drop an adapter step when no indexed checkpoint still owns it."""

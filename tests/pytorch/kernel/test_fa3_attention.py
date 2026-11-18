@@ -80,6 +80,7 @@ def test_fa3_prefill_uses_guarded_flatten_buffer_and_max_kv_seqlen():
     impl.sliding_window = None
     # Match the state of an initialized FA3Impl.
     impl.logit_softcapping = 0.0
+    impl.num_splits = 0
 
     q_seqlens = _make_prefill_seqlens()
     block_offsets = _make_recycled_block_offsets(device='cpu')
@@ -124,6 +125,7 @@ def test_fa3_speculative_decode_uses_normalized_disabled_softcap():
     impl.sliding_window = None
     # Match the state of an initialized FA3Impl.
     impl.logit_softcapping = 0.0
+    impl.num_splits = 0
     impl._step_meta_group = None
 
     captured = {}

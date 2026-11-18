@@ -402,6 +402,11 @@ class BlockTrie:
         """Apply a verified checkpoint hit to sequence state."""
         checkpoint = node.state_checkpoint
         step = checkpoint.step
+        if checkpoint.private_blocks:
+            # Preserve the canonical path for future publication by this branch.
+            canonical = checkpoint.exact_match_data.block_ids
+            seq.prefix_cache.recompute_overlap.trie_block_map.update(
+                (index, int(canonical[index])) for index, _ in checkpoint.private_blocks)
         new_blocks = matched_block_ids[initial_step // self.block_size:]
         self.allocator.update_access_time(new_blocks)
         self.allocator.add_ref_count(new_blocks, 1)
@@ -612,8 +617,10 @@ class BlockTrie:
             if child is not None and not self._node_matches_block(child, token_ids, extra_identity):
                 break
 
+            seq_meta = seq._seq_meta
             if (child is not None and (preserve_blocks
-                    or (seq._seq_meta.prefix_cache_checkpoint_block_size and end > seq.num_history_ids))):
+                    or ((seq_meta.prefix_cache_checkpoint_block_size or seq_meta.prefix_cache_save_prompt_tail)
+                        and end > seq.num_history_ids))):
                 # Prefill may still write this private suffix. Decode
                 # publication runs after the next forward was prefetched, so
                 # that forward may already read the old physical block table.

@@ -1,0 +1,234 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2026, NCP evaluation contributors
+# SPDX-License-Identifier: MIT
+#
+# Adapted from FLA 0.5.1 fla/ops/common/chunk_o.py.
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+"""Chunk-boundary GDN CUDA primitives with explicit BF16/FP32 boundaries.
+
+The output uses fma(state, scale, rounded(local * scale)). Do not replace this with generic fused recurrent decode or
+change the state orientation.
+"""
+from functools import lru_cache
+
+import torch
+import triton
+import triton.language as tl
+from fla.ops.utils.op import exp2
+
+
+@triton.jit
+def _mul_rn(x, y):
+    # PTX round-to-nearest multiplication cannot be reassociated into the
+    # following explicit FMA by LLVM's floating-point contraction pass.
+    return tl.inline_asm_elementwise(
+        'mul.rn.f32 $0, $1, $2;',
+        constraints='=f,f,f',
+        args=[x, y],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit(do_not_specialize=['T'])
+def _chunk_output_kernel(
+    q,
+    k,
+    v,
+    h,
+    g,
+    o,
+    cu_seqlens,
+    chunk_indices,
+    scale,
+    T,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    STATE_V_FIRST: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+):
+    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_b, i_h = i_bh // HV, i_bh % HV
+    if IS_VARLEN:
+        i_tg = i_t
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
+        T = eos - bos
+    else:
+        i_tg = i_b * tl.cdiv(T, BT) + i_t
+        bos = i_b * T
+    q += (bos * H + i_h // (HV // H)) * K
+    k += (bos * H + i_h // (HV // H)) * K
+    v += (bos * HV + i_h) * V
+    o += (bos * HV + i_h) * V
+    h += (i_tg * HV + i_h).to(tl.int64) * K * V
+    state = tl.zeros([BT, BV], dtype=tl.float32)
+    scores = tl.zeros([BT, BT], dtype=tl.float32)
+    for i_k in range(tl.cdiv(K, BK)):
+        p_q = tl.make_block_ptr(
+            q, (T, K), (H * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
+        )
+        p_k = tl.make_block_ptr(
+            k, (K, T), (1, H * K), (i_k * BK, i_t * BT), (BK, BT), (0, 1)
+        )
+        if STATE_V_FIRST:
+            p_h = tl.make_block_ptr(
+                h, (V, K), (K, 1), (i_v * BV, i_k * BK), (BV, BK), (1, 0)
+            )
+        else:
+            p_h = tl.make_block_ptr(
+                h, (K, V), (V, 1), (i_k * BK, i_v * BV), (BK, BV), (1, 0)
+            )
+        b_q = tl.load(p_q, boundary_check=(0, 1))
+        b_k = tl.load(p_k, boundary_check=(0, 1))
+        b_h = tl.load(p_h, boundary_check=(0, 1))
+        state += tl.dot(b_q, tl.trans(b_h)) if STATE_V_FIRST else tl.dot(b_q, b_h)
+        scores += tl.dot(b_q, b_k)
+    g += bos * HV + i_h
+    p_g = tl.make_block_ptr(g, (T,), (HV,), (i_t * BT,), (BT,), (0,))
+    b_g = tl.load(p_g, boundary_check=(0,))
+    state = state * exp2(b_g)[:, None]
+    scores = scores * exp2(b_g[:, None] - b_g[None, :])
+    rows = i_t * BT + tl.arange(0, BT)
+    valid = rows < T
+    causal = (rows[:, None] >= rows[None, :]) & (valid[:, None] & valid[None, :])
+    scores = tl.where(causal, scores, 0)
+    p_v = tl.make_block_ptr(
+        v, (T, V), (HV * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
+    )
+    p_o = tl.make_block_ptr(
+        o, (T, V), (HV * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
+    )
+    b_v = tl.load(p_v, boundary_check=(0, 1))
+    local = tl.dot(scores.to(b_v.dtype), b_v)
+    output = tl.fma(state, scale, _mul_rn(local, scale))
+    tl.store(p_o, output.to(p_o.dtype.element_ty), boundary_check=(0, 1))
+
+
+@lru_cache(maxsize=1)
+def _output_launcher():
+    """Retain source tile choices with an explicit final rounding boundary."""
+    return triton.autotune(
+        configs=[
+            triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=3),
+            triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=3),
+            triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=3),
+        ],
+        key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    )(_chunk_output_kernel)
+
+
+@triton.jit
+def _conv_update_kernel(x, state, weight, output, D: tl.constexpr, BLOCK: tl.constexpr):
+    d = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    batch = tl.program_id(1)
+    mask = d < D
+    p = state + (batch * D + d) * 4
+    a = tl.load(p + 1, mask, 0).to(tl.float32)
+    b = tl.load(p + 2, mask, 0).to(tl.float32)
+    c = tl.load(p + 3, mask, 0).to(tl.float32)
+    v = tl.load(x + batch * D + d, mask, 0).to(tl.float32)
+    w0 = tl.load(weight + d * 4, mask, 0).to(tl.float32)
+    w1 = tl.load(weight + d * 4 + 1, mask, 0).to(tl.float32)
+    w2 = tl.load(weight + d * 4 + 2, mask, 0).to(tl.float32)
+    w3 = tl.load(weight + d * 4 + 3, mask, 0).to(tl.float32)
+    result = a * w0
+    result = tl.fma(b, w1, result)
+    result = tl.fma(c, w2, result)
+    result = tl.fma(v, w3, result)
+    result = result * tl.sigmoid(result)
+    tl.store(output + batch * D + d, result, mask)
+    tl.store(p, a, mask)
+    tl.store(p + 1, b, mask)
+    tl.store(p + 2, c, mask)
+    tl.store(p + 3, v, mask)
+
+
+
+def conv_update(x, state, weight):
+    """Append one raw position using the prefill kernel's four-tap FMA
+    order."""
+    batch, _, channels = x.shape
+    if x.shape[1] != 1 or tuple(state.shape) != (batch, channels, 4) or weight.shape != (channels, 4):
+        raise ValueError('Chunk GDN convolution requires four taps and one new row per request.')
+    if not all(t.is_cuda and t.is_contiguous() and t.dtype == torch.bfloat16 for t in (x, state, weight)):
+        raise ValueError('Chunk GDN convolution requires contiguous BF16 CUDA inputs.')
+    output = torch.empty_like(x)
+    _conv_update_kernel[(triton.cdiv(channels, 128), batch)](
+        x, state, weight, output, channels, 128, num_warps=4, enable_fp_fusion=False)
+    return output, state
+
+
+def unit_l2(x):
+    """Use the validated fixed L2 launch, without changing FLA global state."""
+    from fla.modules.l2norm import l2norm_fwd_kernel
+    matrix = x.contiguous().view(-1, x.shape[-1])
+    rows, width = matrix.shape
+    if width != 128:
+        raise ValueError('Chunk GDN currently requires 128-wide key heads.')
+    output = torch.empty_like(matrix)
+    rstd = torch.empty(rows, dtype=torch.float32, device=x.device)
+    l2norm_fwd_kernel.fn[(triton.cdiv(rows, 32),)](
+        x=matrix, y=output, rstd=rstd, eps=1e-6, T=rows, D=width, BD=128,
+        NB=triton.cdiv(rows, 2048 * 32), BT=32, num_warps=4, num_stages=3)
+    return output.view(x.shape)
+
+
+def chunk_delta_rule(q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu):
+    """Explicit forward orchestration over FLA primitives; no method
+    patching."""
+    from fla.ops.gated_delta_rule.chunk import (
+        chunk_gated_delta_rule_fwd_h,
+        chunk_gated_delta_rule_fwd_intra,
+        chunk_local_cumsum,
+    )
+    from fla.ops.utils import prepare_chunk_indices
+    from fla.ops.utils.constant import RCP_LN2
+    if q.shape[-1] != 128 or v.shape[-1] != 128:
+        raise ValueError('Chunk GDN currently requires 128-wide key and value heads.')
+    chunk_indices = prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+    g = chunk_local_cumsum(g, chunk_size=64, scale=RCP_LN2,
+                          cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+    w, u, _ = chunk_gated_delta_rule_fwd_intra(k=k, v=v, g=g, beta=beta,
+                                              cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, chunk_size=64)
+    h, v_new, final = chunk_gated_delta_rule_fwd_h(
+        k=k, w=w, u=u, g=g, initial_state=initial_state, output_final_state=True,
+        cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, state_v_first=False, chunk_size=64)
+    output = torch.empty_like(v)
+    batch, tokens, heads, kd = q.shape
+    vh, vd = v.shape[-2:]
+    def grid(meta):
+        return (triton.cdiv(vd, meta['BV']), len(chunk_indices), batch * vh)
+    _output_launcher()[grid](q=q, k=k, v=v_new, h=h, g=g, o=output, cu_seqlens=cu_seqlens,
+                             chunk_indices=chunk_indices, scale=kd ** -0.5, T=tokens, H=heads,
+                             HV=vh, K=kd, V=vd, BT=64, STATE_V_FIRST=False, IS_VARLEN=True,
+                             enable_fp_fusion=False)
+    return output, final

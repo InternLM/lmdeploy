@@ -185,7 +185,10 @@ class StateCheckpointLifecycle:
             step = seq.num_valid_ids
         save_alignment = seq._seq_meta.prefill_save_alignment
         if save_alignment and step % save_alignment:
-            return -1
+            if not seq._seq_meta.prefix_cache_save_prompt_tail or step < self._block_size:
+                return -1
+            if step != seq.input_end_pos and step != get_last_prefill_save_step(seq):
+                return -1
         if seq._seq_meta.prefill_save_last_only and step != get_last_prefill_save_step(seq):
             return -1
         lookahead = seq._seq_meta.prefix_cache_token_lookahead
@@ -206,6 +209,12 @@ class StateCheckpointLifecycle:
         if node is None:
             return -1
 
+        # An identical prompt cannot use its final state for logits. If the preceding
+        # reusable checkpoint has the same trie anchor, keep it for identical prompts.
+        existing = node.state_checkpoint
+        if (seq._seq_meta.prefix_cache_save_prompt_tail and step == seq.input_end_pos and existing is not None
+                and existing.published and existing.step == get_last_prefill_save_step(seq)):
+            return -1
         try:
             slot = self._reserve_checkpoint(node, step, seq=seq)
         except MemoryError:
@@ -366,6 +375,7 @@ class StateCheckpointLifecycle:
         if checkpoint.pin_count > 0:
             raise RuntimeError('Cannot release a pinned SSM prefix-cache checkpoint.')
         self._unindex_checkpoint(node)
+        self._release_private_blocks(checkpoint)
         if checkpoint.frozen_block_id >= 0:
             self._allocator.free(np.array([checkpoint.frozen_block_id], dtype=np.int64))
         if checkpoint.slot < 0:
@@ -392,10 +402,11 @@ class StateCheckpointLifecycle:
         return self._evict_checkpoints(self._index.unique_nodes(), max_num_checkpoints)
 
     def evict_frozen_checkpoints(self, max_num_blocks: int):
-        """Evict checkpoints that each release one frozen KV block."""
+        """Evict checkpoints until enough owned KV blocks become free."""
         nodes = (node for node in self._index.unique_nodes()
-                 if node.state_checkpoint is not None and node.state_checkpoint.frozen_block_id >= 0)
-        return self._evict_checkpoints(nodes, max_num_blocks)
+                 if node.state_checkpoint is not None
+                 and (node.state_checkpoint.frozen_block_id >= 0 or node.state_checkpoint.private_blocks))
+        return self._evict_checkpoints(nodes, max_num_blocks, count_blocks=True)
 
     def discard_stale_index_entry(self, node: Node, key: StateCheckpointKey, reason: str):
         """Remove a stale index entry without releasing a valid checkpoint."""
@@ -431,6 +442,12 @@ class StateCheckpointLifecycle:
                      reason)
         return slot >= 0 or was_published
 
+    def _release_private_blocks(self, checkpoint: NodeStateCheckpoint):
+        if checkpoint.private_blocks:
+            blocks = np.fromiter((block for _, block in checkpoint.private_blocks), dtype=np.int64)
+            self._allocator.free(blocks)
+            checkpoint.private_blocks = ()
+
     @staticmethod
     def _find_checkpoint_node(seq: SchedulerSequence, step: int):
         """Find the attached trie anchor at a full-block step."""
@@ -463,7 +480,7 @@ class StateCheckpointLifecycle:
         prefix_cache.decode_checkpoint_node = None
         return True
 
-    def _evict_checkpoints(self, nodes: Iterable[Node], limit: int):
+    def _evict_checkpoints(self, nodes: Iterable[Node], limit: int, *, count_blocks: bool = False):
         if not self._state_checkpoints_enabled or limit <= 0:
             return 0
 
@@ -471,6 +488,7 @@ class StateCheckpointLifecycle:
                       if self._is_evictable_checkpoint(node)]
         heapq.heapify(candidates)
         evicted = 0
+        free_before = self._allocator.get_num_free_blocks() if count_blocks else 0
         while candidates and evicted < limit:
             _, _, node = heapq.heappop(candidates)
             if not self._is_evictable_checkpoint(node):
@@ -479,7 +497,7 @@ class StateCheckpointLifecycle:
             logger.debug('Evict SSM prefix-cache checkpoint: adapter=%s step=%s state_idx=%s block_id=%s',
                          node.adapter_name, checkpoint.step, checkpoint.slot, checkpoint.frozen_block_id)
             self.release_checkpoint(node)
-            evicted += 1
+            evicted = self._allocator.get_num_free_blocks() - free_before if count_blocks else evicted + 1
         return evicted
 
     def _reserve_checkpoint(self, node: Node, step: int, *, seq: SchedulerSequence | None = None):
@@ -530,6 +548,7 @@ class StateCheckpointLifecycle:
         logger.debug('Replace SSM prefix-cache checkpoint: adapter=%s step=%s state_idx=%s', node.adapter_name,
                      checkpoint.step, checkpoint.slot)
         self._unindex_checkpoint(node)
+        self._release_private_blocks(checkpoint)
         if not is_partial and checkpoint.frozen_block_id >= 0:
             self._allocator.free(np.array([checkpoint.frozen_block_id], dtype=np.int64))
             frozen_block_id = -1
@@ -556,6 +575,16 @@ class StateCheckpointLifecycle:
             return
 
         checkpoint.exact_match_data = self._snapshot_match_data(node, seq)
+        if seq._seq_meta.prefix_cache_save_prompt_tail:
+            # Match by the canonical trie path, but retain the complete KV pages this
+            # state actually consumed. They are immutable past positions for both clocks.
+            full_blocks = checkpoint.step // self._block_size
+            private = tuple((i, int(seq.logical_blocks[i]))
+                            for i, shared in seq.prefix_cache.recompute_overlap.trie_block_map.items()
+                            if i < full_blocks and seq.logical_blocks[i] != shared)
+            if private:
+                self._allocator.add_ref_count(np.fromiter((block for _, block in private), dtype=np.int64), 1)
+                checkpoint.private_blocks = private
         checkpoint.published = True
         checkpoint.last_access_time = time.perf_counter()
         try:
@@ -564,6 +593,7 @@ class StateCheckpointLifecycle:
             # Publication is transactional: the caller still owns an
             # unpublished reservation and may release its slot after rollback.
             self._unindex_checkpoint(node)
+            self._release_private_blocks(checkpoint)
             checkpoint.published = False
             checkpoint.exact_match_data = None
             checkpoint.last_access_time = 0.0
