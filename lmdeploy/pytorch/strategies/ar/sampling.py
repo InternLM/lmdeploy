@@ -53,7 +53,8 @@ def _get_num_ignore_eos(seqs: SeqList):
 class ARSamplingStrategy(SamplingStrategy):
     """Sampling strategy for autoregressive models."""
 
-    def __init__(self, pad_token_id: int) -> None:
+    def __init__(self, pad_token_id: int, *, seed_bits: int = 32) -> None:
+        self.seed_bits = seed_bits
         pad_token_id = 0 if pad_token_id is None else pad_token_id
         self.pad_token_id = pad_token_id
         self.session_to_cleanup = []
@@ -91,7 +92,10 @@ class ARSamplingStrategy(SamplingStrategy):
                 random_offsets[idx] = seq.num_valid_ids
                 response_formats[idx] = param.response_format
                 if param.random_seed is not None:
-                    random_seeds[idx] = param.random_seed & 0xffffffff
+                    bits = self.seed_bits
+                    seed = param.random_seed % (1 << bits)
+                    # torch.int64 carries a full 64-bit bit pattern as a signed integer.
+                    random_seeds[idx] = seed - (1 << 64) if seed >= (1 << 63) else seed
 
                 bw = param.bad_words
                 sw = param.stop_words

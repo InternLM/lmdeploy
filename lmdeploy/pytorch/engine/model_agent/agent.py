@@ -767,7 +767,8 @@ class BaseModelAgent:
         # record function does not support async function
         # so we can not decorate it on async_sampling_logits
         with record_function('sampling_logits'):
-            logits_processor = FusedLogitsProcessor(
+            processor_cls = self.model_config.logits_processor_cls or FusedLogitsProcessor
+            logits_processor = processor_cls(
                 sampling_inputs,
                 logprobs_mode=self.misc_config.logprobs_mode,
                 guided_decoding_manager=self.guided_decoding_manager,

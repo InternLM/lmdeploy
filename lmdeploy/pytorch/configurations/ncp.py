@@ -150,6 +150,8 @@ class NCPModelConfigBuilder(AutoModelConfigBuilder):
         cfg.state_cache_is_indexed = False
         if getattr(hf_config, 'rope_parameters', None) or getattr(hf_config, 'rope_scaling', None):
             cfg.max_supported_session_len = hf_config.max_position_embeddings
+        from lmdeploy.pytorch.models.ncp.sampling import NCPLogitsProcessor
+        cfg.logits_processor_cls = NCPLogitsProcessor
         cfg.requires_sequence_info = True
         cfg.supports_mixed_prefill = True
         cfg.state_cache_reset_on_start = True

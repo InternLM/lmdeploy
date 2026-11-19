@@ -386,6 +386,8 @@ class FusedLogitsProcessor:
         else:
             self.guided_processors = {}
 
+    _apply_temperature = staticmethod(_process_temperature_)
+
     async def _wait_stream_once(self):
         """Wait stream once."""
         stream = torch.cuda.current_stream()
@@ -485,7 +487,7 @@ class FusedLogitsProcessor:
 
         temperature = sampling_inputs.temperature
         if temperature is not None:
-            scores = _process_temperature_(scores, temperature)
+            scores = self._apply_temperature(scores, temperature)
 
         bad_words = sampling_inputs.bad_words
         if bad_words is not None:
