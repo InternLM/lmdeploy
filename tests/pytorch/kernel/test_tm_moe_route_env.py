@@ -55,3 +55,58 @@ def test_dense_override_keeps_grouped_kernel_independent(monkeypatch):
 
     assert envs.tm_kernel_state('w4a16') == 'off'
     assert envs.tm_kernel_state('moe_grouped') == 'auto'
+
+
+def test_mxfp4_route_off_raises_offline_valueerror(monkeypatch):
+    """Mxfp4=off: no fallback lane exists, the route demands offline
+    dequantization with a ValueError (not the triton fallback the W4A16 classes
+    take)."""
+    import lmdeploy.pytorch.backends.cuda.tm_moe_modules as tm_mod
+    import lmdeploy.pytorch.envs as envs
+
+    monkeypatch.setattr(envs, 'tm_kernel_state', lambda cls: 'off' if cls == 'mxfp4' else 'auto')
+    with pytest.raises(ValueError, match='off'):
+        tm_mod.tm_mxfp4_route(torch.bfloat16, hidden_dim=4096, ffn_dim=2880)
+
+
+def test_mxfp4_route_on_is_strict(monkeypatch):
+    """Mxfp4=on: a probe rejection raises instead of falling back; a passing
+    probe returns None (route served)."""
+    import lmdeploy.pytorch.backends.cuda.tm_moe_modules as tm_mod
+    import lmdeploy.pytorch.envs as envs
+
+    monkeypatch.setattr(envs, 'tm_kernel_state', lambda cls: 'on' if cls == 'mxfp4' else 'auto')
+    monkeypatch.setattr(tm_mod, 'turbomind_mxfp4_support_reason', lambda *a, **k: 'no family on this device')
+    with pytest.raises(RuntimeError, match='no fallback lane'):
+        tm_mod.tm_mxfp4_route(torch.bfloat16, hidden_dim=4096, ffn_dim=2880)
+
+    monkeypatch.setattr(tm_mod, 'turbomind_mxfp4_support_reason', lambda *a, **k: None)
+    assert tm_mod.tm_mxfp4_route(torch.bfloat16, hidden_dim=4096, ffn_dim=2880) is None
+
+
+def test_mxfp4_route_auto_probes(monkeypatch):
+    """Mxfp4=auto: same strictness, the probe decides."""
+    import lmdeploy.pytorch.backends.cuda.tm_moe_modules as tm_mod
+    import lmdeploy.pytorch.envs as envs
+
+    monkeypatch.setattr(envs, 'tm_kernel_state', lambda cls: 'auto')
+    monkeypatch.setattr(tm_mod, 'turbomind_mxfp4_support_reason',
+                        lambda *a, **k: 'no grouped GEMM family accepts mxfp4 dtype=torch.float16')
+    with pytest.raises(RuntimeError, match='dtype=torch.float16'):
+        tm_mod.tm_mxfp4_route(torch.float16, hidden_dim=4096, ffn_dim=2880)
+    monkeypatch.setattr(tm_mod, 'turbomind_mxfp4_support_reason', lambda *a, **k: None)
+    assert tm_mod.tm_mxfp4_route(torch.bfloat16, hidden_dim=4096, ffn_dim=2880) is None
+
+
+def test_other_kernel_classes_unaffected_by_mxfp4_off(monkeypatch):
+    """Flipping the mxfp4 class must not disturb the other classes' states."""
+    import lmdeploy.pytorch.envs as envs
+
+    states = {'mxfp4': 'off', 'w4a16': 'on', 'moe_grouped': 'auto', 'nvfp4': 'off', 'ct_fp8': 'on'}
+    monkeypatch.setattr(envs, 'tm_kernel_state', lambda cls: states[cls])
+    # tm_moe_route reads the legacy w4a16 module attribute directly; the
+    # assertion here is on the class map: the mxfp4 entry cannot shadow the
+    # legacy-env-backed classes.
+    assert 'w4a16' in envs._TM_KERNEL_CLASS_LEGACY_ENVS
+    assert envs._TM_KERNEL_CLASS_LEGACY_ENVS['w4a16'] == 'LMDEPLOY_W4A16_GEMM_BACKEND'
+    assert envs._TM_KERNEL_CLASS_LEGACY_ENVS['mxfp4'] is None
