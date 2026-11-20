@@ -368,6 +368,8 @@ def _torch_topk(x: torch.Tensor, k: int, dim: int = -1, largest: bool = True, so
 class FusedLogitsProcessor:
     """Custom logits processor."""
 
+    raw_logprobs_dtype = None
+
     def __init__(
         self,
         sampling_inputs: SamplingInputs,
@@ -443,7 +445,7 @@ class FusedLogitsProcessor:
             if self.logprobs_mode == 'raw_logits':
                 logprobs = scores.clone()
             elif self.logprobs_mode == 'raw_logprobs':
-                logprobs = scores.log_softmax(dim=-1)
+                logprobs = scores.log_softmax(dim=-1, dtype=self.raw_logprobs_dtype)
             else:
                 logprobs = None
 

@@ -29,6 +29,7 @@ from ..multimodal.data_type import ensure_multimodal_content_hashes
 from ..paging import Scheduler
 from ..strategies import build_strategy_factory
 from .base import EngineBase
+from .cache_engine import CacheWakeupError
 from .config_builder import ConfigBuilder
 from .engine_checker import EngineChecker
 from .executor import build_executor, get_distributed_executor_backend
@@ -668,16 +669,24 @@ class Engine(EngineBase):
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        wakeup_tags = tags
-        logger.info('PyTorch engine wakeup requested: tags=%s, sleeping_tags=%s.',
-                    wakeup_tags, sorted(self._sleeping_tags))
-        if wakeup_tags is None or 'kv_cache' in wakeup_tags:
+        requested = self._sleeping_tags if tags is None else self._sleeping_tags.intersection(tags)
+        logger.info('PyTorch engine wakeup requested: tags=%s, sleeping_tags=%s.', tags, sorted(self._sleeping_tags))
+        if 'weights' in requested:
+            self.executor.wakeup(['weights'])
+            self._sleeping_tags.discard('weights')
+        if 'kv_cache' in requested:
+            try:
+                self.executor.wakeup(['kv_cache'])
+            except CacheWakeupError:
+                # Workers confirmed that no live KV or recurrent state survived rollback.
+                self._cache_drained = True
+                raise
+            except Exception:
+                # A lost worker or failed rollback cannot authorize a weight replacement.
+                self._cache_drained = False
+                raise
             self._cache_drained = False
-        self.executor.wakeup(wakeup_tags)
-        if wakeup_tags is None:
-            self._sleeping_tags.clear()
-        else:
-            self._sleeping_tags.difference_update(wakeup_tags)
+            self._sleeping_tags.discard('kv_cache')
         # The engine would resume only when all sleep tags have been cleared.
         if not self._sleeping_tags:
             # enable ADD_MESSAGE and ADD_SESSION

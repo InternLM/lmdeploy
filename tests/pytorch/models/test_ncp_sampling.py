@@ -39,3 +39,26 @@ def test_seeded_ncp_top_p_boundary(batch, kept, expected):
     mask = filter_top_k_top_p(processed.clone(), None, inputs.top_p).isfinite()
     assert mask[0].nonzero().flatten().tolist() == kept
     assert proc.sampling(processed).tolist() == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='NCP sampling requires CUDA')
+def test_raw_logprobs_independent_of_batch_sampling():
+    row = torch.tensor([1., -1., 2., 3., -2., 4.], dtype=torch.bfloat16, device='cuda')
+    scores = torch.stack([row, row.flip(0)])
+    mixed_tokens = []
+    for ks, raw, seeds in [([1, 1], scores, [15, 19]), ([1, 3], scores, [15, 19]), ([3, 1], scores.flip(0), [19, 15])]:
+        top_k = torch.tensor(ks, device='cuda')
+        inputs = SamplingInputs(top_k=top_k, max_top_k=max(ks), has_greedy=True,
+                                random_seeds=torch.tensor(seeds, device='cuda'),
+                                random_offsets=torch.zeros_like(top_k),
+                                logits_processors=[None, None], max_num_logprobs=1)
+        proc = NCPLogitsProcessor(inputs, logprobs_mode='raw_logprobs')
+        processed, logprobs = asyncio.run(proc(raw.clone()))
+        ids = proc.sampling(processed)
+        values, indices = proc.compute_logprobs(logprobs, ids)
+        expected = raw.float().log_softmax(-1).gather(-1, indices.long())
+        torch.testing.assert_close(values, expected, atol=0, rtol=0)
+        assert ids[ks.index(1)].item() == 5
+        if 3 in ks:
+            mixed_tokens.append(ids[ks.index(3)].item())
+    assert mixed_tokens[0] == mixed_tokens[1]

@@ -2,7 +2,7 @@
 
 The in-process PyTorch `EngineInstance.async_batch_infer` interface accepts token IDs and one `GenerationConfig` per request. It creates fresh sessions, confirms registration, enqueues every message together, then collects results in input order. A submission can exceed `max_batch_size`: the existing scheduler controls admission and cache capacity. This guarantee is different from the concurrent, per-request submission of `pipeline(list)`.
 
-Use one persistent event loop for the engine. Session IDs must be unique within a batch and must not already exist. Scoring and generation use separate batches; await completion before switching modes on the same engine. The interface owns and ends its sessions, so cache preservation, migration, and continued chat sessions are excluded. Multiprocess engine wrappers do not implement this batch primitive.
+Use one persistent event loop for the engine. Session IDs must be unique within a batch and must not already exist. Concurrent submissions can share an engine when they all score or all generate. Await their completion before switching modes. An overlapping submission in the other mode raises `ValueError` before any sessions are registered. The interface owns and ends its sessions, so cache preservation, migration, and continued chat sessions are excluded. Multiprocess engine wrappers do not implement this batch primitive.
 
 ```python
 import asyncio

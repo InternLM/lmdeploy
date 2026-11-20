@@ -221,10 +221,12 @@ def test_input_compaction_matches_shared_reference(mode, num_logprobs):
     inputs = _input_logprob_model_inputs([0, 1, 2], [0, 1])
     input_logits = torch.tensor([[0.1, 0.2, 0.3, 0.4], [1.0, 0.5, -0.5, -1.0]])
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.need_output = True
     agent.get_logits = lambda hidden: hidden
     agent.misc_config = SimpleNamespace(logprobs_mode=mode)
 
-    outputs = agent._get_outputs_with_logprobs(input_logits, inputs, num_logprobs, model_metas=[{'meta': 1}])
+    outputs = agent._get_outputs_with_logprobs(input_logits, inputs, SamplingInputs(max_num_logprobs=num_logprobs),
+                                             model_metas=[{'meta': 1}])
     compact = outputs.logprobs
 
     reference = input_logits.log_softmax(-1) if mode == 'raw_logprobs' else input_logits
@@ -245,11 +247,13 @@ def test_input_compaction_reuses_previous_chunk_last_logit_for_cross_chunk_targe
     first_inputs.is_last_chunk = False
     first_logits = torch.arange(24, dtype=torch.float32).reshape(3, 8)
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.need_output = True
     agent.get_logits = lambda hidden: hidden
     agent.misc_config = SimpleNamespace(logprobs_mode='raw_logits')
     agent._prev_chunk_last_logit = None
 
-    first_outputs = agent._get_outputs_with_logprobs(first_logits, first_inputs, 0, model_metas=None)
+    sampling = SamplingInputs(max_num_logprobs=0)
+    first_outputs = agent._get_outputs_with_logprobs(first_logits, first_inputs, sampling, model_metas=None)
     assert first_outputs.logprobs.indices[:, 0].tolist() == [1, 2]
     torch.testing.assert_close(agent._prev_chunk_last_logit, first_logits[-1:])
 
@@ -259,7 +263,7 @@ def test_input_compaction_reuses_previous_chunk_last_logit_for_cross_chunk_targe
     final_inputs.is_last_chunk = True
     final_logits = torch.arange(100, 116, dtype=torch.float32).reshape(2, 8)
 
-    outputs = agent._get_outputs_with_logprobs(final_logits, final_inputs, 0, model_metas=None)
+    outputs = agent._get_outputs_with_logprobs(final_logits, final_inputs, sampling, model_metas=None)
     compact = outputs.logprobs
 
     expected_logits = torch.cat([first_logits[-1:], final_logits], dim=0)
@@ -275,11 +279,13 @@ def test_input_compaction_accepts_empty_pre_boundary_chunk():
     inputs.is_last_chunk = False
     input_logits = torch.empty((0, 8))
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.need_output = True
     agent.get_logits = lambda hidden: hidden
     agent.misc_config = SimpleNamespace(logprobs_mode='raw_logits')
     agent._prev_chunk_last_logit = None
 
-    outputs = agent._get_outputs_with_logprobs(input_logits, inputs, 2, model_metas=None)
+    outputs = agent._get_outputs_with_logprobs(input_logits, inputs, SamplingInputs(max_num_logprobs=2),
+                                              model_metas=None)
 
     assert outputs.logprobs.vals.shape == (0, 3)
     assert outputs.logprobs.indices.shape == (0, 3)
@@ -288,11 +294,13 @@ def test_input_compaction_accepts_empty_pre_boundary_chunk():
 
 def test_input_logprobs_append_requested_token_ids():
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.need_output = True
     agent.get_logits = lambda hidden: hidden
     agent.misc_config = SimpleNamespace(logprobs_mode=None)
     inputs = _input_logprob_model_inputs([5, 1, 2, 3], [0, 1, 2])
     logits = torch.arange(3 * 8, dtype=torch.float32).reshape(3, 8)
-    output = agent._get_outputs_with_logprobs(logits, inputs, 0, None, logprob_extra_token_ids=torch.tensor([4, 6]))
+    sampling = SamplingInputs(max_num_logprobs=0, logprob_extra_token_ids=torch.tensor([4, 6]))
+    output = agent._get_outputs_with_logprobs(logits, inputs, sampling, None)
     # columns: [target, *requested ids]
     torch.testing.assert_close(output.logprobs.indices, torch.tensor([[1, 4, 6], [2, 4, 6], [3, 4, 6]],
                                                                      dtype=torch.int32))
@@ -378,6 +386,7 @@ def test_ordinary_non_final_chunk_keeps_upstream_generated_logprob_row(monkeypat
     inputs.is_last_chunk = False
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.misc_config = SimpleNamespace(logprobs_mode='raw_logits')
+    agent.model_config = SimpleNamespace(logits_processor_cls=None)
     agent.guided_decoding_manager = None
     agent.spec_agent = SimpleNamespace(is_enabled=lambda: False)
     agent.agent_strategy = SimpleNamespace(post_sampling=lambda _i, _l, ids, extra: (ids, extra))
@@ -2225,3 +2234,14 @@ def test_update_routes_before_renaming(weight_update_agent, monkeypatch, entry, 
         for (actual_name, actual_tensor), (name, tensor) in zip(loaded[tag], expected_weights):
             assert actual_name == 'renamed.' + name
             torch.testing.assert_close(actual_tensor, tensor)
+
+
+@pytest.mark.parametrize(('rows', 'expected'), [(0, []), (129, [128, 1])])
+def test_non_output_scoring_worker_projects_without_reducing(rows, expected):
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.need_output = False
+    tiles = []
+    agent.get_logits = lambda hidden: tiles.append(hidden.shape[1])
+    output = agent._get_outputs_with_logprobs(torch.empty(rows, 4), None, None, None)
+    assert tiles == expected
+    assert output.next_token_ids is None and output.logprobs is None

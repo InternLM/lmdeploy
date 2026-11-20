@@ -17,9 +17,20 @@ from lmdeploy.pytorch.config import (
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
+from lmdeploy.pytorch.engine.cache_engine import CacheWakeupError
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
+
+
+def check_wakeup_results(results):
+    """Propagate worker failures, preserving whether all caches were
+    released."""
+    errors = [(rank, error) for rank, error in enumerate(results) if error is not None]
+    if errors:
+        rolled_back = all(isinstance(result, CacheWakeupError) for result in results)
+        error_type = CacheWakeupError if rolled_back else RuntimeError
+        raise error_type(' | '.join(f'rank {rank}: {error}' for rank, error in errors))
 
 
 class _WorkerCachePlanSizes(NamedTuple):

@@ -8,6 +8,7 @@ import torch
 
 from lmdeploy.messages import EngineOutput, ResponseType
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
+from lmdeploy.pytorch.engine.cache_engine import CacheWakeupError
 from lmdeploy.pytorch.engine.engine import Engine
 from lmdeploy.pytorch.engine.engine_instance import EngineInstance
 from lmdeploy.pytorch.engine.executor.mp_executor import MPExecutor
@@ -179,8 +180,8 @@ def test_engine_wakeup_all_delegates_warmup_to_executor_wakeup(event_loop):
     assert not engine.req_manager.is_request_blocked(RequestType.ADD_SESSION)
     assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
     assert engine._engine_loop.resumed
-    assert engine.executor.wakeup_calls == [None]
-    assert engine.events == [('wakeup', None), 'resume']
+    assert engine.executor.wakeup_calls == [['weights'], ['kv_cache']]
+    assert engine.events == [('wakeup', ['weights']), ('wakeup', ['kv_cache']), 'resume']
 
 
 @pytest.mark.parametrize('level', [1, 2])
@@ -249,8 +250,12 @@ def test_mp_executor_wakeup_waits_for_kv_cache():
     executor = MPExecutor.__new__(MPExecutor)
     calls = []
 
-    def _collective_rpc(method, args=None, return_mask=0xff):
+    executor.ret_bufs = [object()] * 3
+
+    def _collective_rpc(method, args=None, receiver_mask=None, return_mask=None):
+        assert receiver_mask == return_mask
         calls.append((method, args, return_mask))
+        return [None] * len(executor.ret_bufs)
 
     executor.collective_rpc = _collective_rpc
 
@@ -259,9 +264,9 @@ def test_mp_executor_wakeup_waits_for_kv_cache():
     executor.wakeup()
 
     assert calls == [
-        ('wakeup', (['weights'], ), 0),
-        ('wakeup', (['kv_cache'], ), 0xff),
-        ('wakeup', (None, ), 0xff),
+        ('wakeup', (['weights'], ), 7),
+        ('wakeup', (['kv_cache'], ), 7),
+        ('wakeup', (None, ), 7),
     ]
 
 
@@ -306,3 +311,39 @@ def test_ncp_weight_update_requires_completed_cache_drain(event_loop):
     with pytest.raises(RuntimeError, match='Sleep the engine'):
         engine.update_params(3)
     assert received == [2]
+
+
+@pytest.mark.parametrize('rolled_back', [True, False])
+def test_failed_cache_wakeup_preserves_pending_tag(event_loop, rolled_back):
+    engine, _ = _build_sleeping_test_engine(event_loop)
+    engine.cache_config = SimpleNamespace(prefix_cache_save_prompt_tail=True)
+    event_loop.run_until_complete(engine.sleep())
+    wake = engine.executor.wakeup
+
+    def fail(tags):
+        if tags == ['kv_cache']:
+            assert engine._cache_drained
+            raise (CacheWakeupError if rolled_back else RuntimeError)('injected failure')
+        wake(tags)
+
+    engine.executor.wakeup = fail
+    with pytest.raises(RuntimeError, match='injected failure'):
+        engine.wakeup()
+    assert engine._sleeping_tags == {'kv_cache'}
+    assert engine.req_manager.is_request_blocked(RequestType.ADD_SESSION)
+    assert bool(engine._prefix_cache_weight_update_error()) == (not rolled_back)
+    engine.executor.wakeup = wake
+    engine.wakeup()
+    assert engine.executor.wakeup_calls == [['weights'], ['kv_cache']]
+    assert engine._prefix_cache_weight_update_error()
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_SESSION)
+
+
+def test_mixed_worker_wakeup_status_keeps_weight_updates_blocked():
+    from lmdeploy.pytorch.engine.executor.base import check_wakeup_results
+
+    with pytest.raises(RuntimeError) as exc:
+        check_wakeup_results([None, CacheWakeupError('allocation failed')])
+    assert not isinstance(exc.value, CacheWakeupError)
+    with pytest.raises(CacheWakeupError):
+        check_wakeup_results([CacheWakeupError('allocation failed')] * 3)

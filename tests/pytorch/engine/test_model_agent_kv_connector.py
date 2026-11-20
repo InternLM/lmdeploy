@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import builtins
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -783,9 +784,52 @@ def test_wakeup_rebuilds_connector_with_kv_cache():
     agent.state = SimpleNamespace(is_sleeping=True)
     agent.dist_config = SimpleNamespace(dp=1)
     agent.build_cache_engine = lambda: events.append('build-cache')
-    agent.warmup = lambda: events.append('warmup')
+    agent.warmup = lambda before_cache=False: events.append('pre-warmup' if before_cache else 'warmup')
 
     agent.wakeup(tags=['kv_cache'])
 
-    assert events == ['build-cache', 'warmup']
+    assert events == ['pre-warmup', 'build-cache', 'warmup']
     assert agent.state.is_sleeping is False
+
+
+@pytest.mark.parametrize('failure', ['before_allocation', 'partial_allocation', 'after_allocation'])
+def test_failed_cache_wakeup_releases_worker_state(monkeypatch, failure):
+    from lmdeploy.pytorch.engine.cache_engine import CacheWakeupError
+
+    agent = _bare_model_agent()
+    agent.state = SimpleNamespace(is_sleeping=True)
+    agent.dist_config = SimpleNamespace(dp=1)
+    agent.cache_engine = agent.state_cache_engine = None
+    agent.spec_agent = SimpleNamespace(cache_engine=None)
+    agent.kv_connector = None
+    agent.shutdown_kv_connector = agent._shutdown_kv_connector
+    agent.reset_graph_runner = lambda: None
+    agent.reset_runtime_state = lambda: None
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+
+    allocations = []
+
+    def build():
+        agent.cache_engine = object()
+        if failure == 'partial_allocation':
+            temporary = torch.empty(1)
+            allocations.append(weakref.ref(temporary))
+            raise RuntimeError('injected failure')
+        agent.state_cache_engine = object()
+        agent.spec_agent.cache_engine = object()
+
+    def warmup(before_cache=False):
+        if (before_cache and failure == 'before_allocation') or (not before_cache and failure == 'after_allocation'):
+            raise RuntimeError('injected failure')
+
+    agent.build_cache_engine = build
+    agent.warmup = warmup
+    with pytest.raises(CacheWakeupError, match='injected failure') as exc:
+        agent.wakeup(['kv_cache'])
+    assert exc.value and all(ref() is None for ref in allocations)
+    assert agent.cache_engine is agent.state_cache_engine is agent.spec_agent.cache_engine is None
+    assert agent.state.is_sleeping
+    failure = None
+    agent.wakeup(['kv_cache'])
+    assert agent.cache_engine is not None and agent.state_cache_engine is not None
+    assert not agent.state.is_sleeping

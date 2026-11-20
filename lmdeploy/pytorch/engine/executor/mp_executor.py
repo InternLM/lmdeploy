@@ -18,7 +18,7 @@ from lmdeploy.pytorch.backends.selector import init_backend
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.utils import get_logger, try_import_deeplink
 
-from .base import ExecutorBase, _WorkerCachePlanSizes
+from .base import ExecutorBase, _WorkerCachePlanSizes, check_wakeup_results
 from .base_worker import WorkerWrapperBase
 from .dist_utils import find_available_port, setup_master_addr
 
@@ -408,8 +408,9 @@ class MPExecutor(ExecutorBase):
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        return_mask = 0xff if tags is None or 'kv_cache' in tags else 0
-        self.collective_rpc('wakeup', args=(tags, ), return_mask=return_mask)
+        workers = (1 << len(self.ret_bufs)) - 1
+        results = self.collective_rpc('wakeup', args=(tags, ), receiver_mask=workers, return_mask=workers)
+        check_wakeup_results(results)
 
     async def _prefetch_outputs(self):
         while True:

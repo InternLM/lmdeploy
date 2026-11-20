@@ -99,6 +99,14 @@ def compact_token_scores(logits, targets, num_logprobs=0, extra_token_ids=None,
     return vals, indices.to(torch.int32), ranks
 
 
+def iter_score_tiles(hidden_states, chunk_size=128):
+    """Yield the same bounded LM-head inputs on every vocabulary shard."""
+    if chunk_size <= 0:
+        raise ValueError('chunk_size must be positive')
+    for start in range(0, hidden_states.shape[0], chunk_size):
+        yield start, hidden_states[start:start + chunk_size]
+
+
 @torch.inference_mode()
 def project_token_scores(hidden_states, targets, get_logits, num_logprobs=0,
                          extra_token_ids=None, normalize=True, return_ranks=False,
@@ -110,8 +118,6 @@ def project_token_scores(hidden_states, targets, get_logits, num_logprobs=0,
     tensor is allocated or returned. The last hidden row is reserved as carry when its target is in the next prefill
     chunk; the caller supplies that target with the next chunk.
     """
-    if chunk_size <= 0:
-        raise ValueError('chunk_size must be positive')
     num_rows = hidden_states.shape[0]
     if targets.numel() != num_rows - int(save_last):
         raise ValueError('targets must match scored hidden rows')
@@ -120,10 +126,9 @@ def project_token_scores(hidden_states, targets, get_logits, num_logprobs=0,
     if prev_logits is not None:
         parts.append(compact_token_scores(prev_logits, boundary_target, num_logprobs,
                                            extra_token_ids, normalize, return_ranks))
-    for start in range(0, num_rows, chunk_size):
-        end = min(start + chunk_size, num_rows)
-        logits = get_logits(hidden_states[start:end][None])[0]
-        if save_last and end == num_rows:
+    for start, tile in iter_score_tiles(hidden_states, chunk_size):
+        logits = get_logits(tile.unsqueeze(0))[0]
+        if save_last and start + tile.shape[0] == num_rows:
             carry = logits[-1:].clone()
             logits = logits[:-1]
         if logits.shape[0]:

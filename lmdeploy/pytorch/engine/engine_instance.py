@@ -307,7 +307,7 @@ class EngineInstance(EngineInstanceBase):
         This in-process PyTorch API owns fresh sessions. It confirms all session registrations, enqueues all messages in
         one request-queue item, and only then awaits model outputs. Scheduler admission and active capacity stay
         unchanged; a batch may exceed that capacity. Existing sessions are never overwritten or ended. Invalid arguments
-        reject the batch before enqueue. Submit scoring-only and generation requests in separate batches.
+        reject the batch before enqueue. Concurrent batches on one engine must use the same scoring or generation mode.
 
         Each output contains all generated token ids (not only the last stream fragment), its terminal status, and
         compact scoring results when asked. Cancellation or an exception drains collectors and ends every session
@@ -354,6 +354,11 @@ class EngineInstance(EngineInstanceBase):
                                  with_cache=False, preserve_cache=False))
         if not count:
             return []
+        with self.engine.req_manager.batch_submission(scoring=scoring[0]):
+            return await self._run_batch(session_ids, input_ids, configs, messages, output_processor)
+
+    async def _run_batch(self, session_ids, input_ids, configs, messages, output_processor):
+        count = len(session_ids)
         added = self.req_sender.batched_send_async([RequestType.ADD_SESSION] * count,
                                                    [dict(session_id=sid) for sid in session_ids])
         registration = asyncio.gather(*(self.req_sender.async_recv(resp) for resp in added))

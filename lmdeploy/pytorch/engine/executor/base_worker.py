@@ -9,6 +9,7 @@ from lmdeploy.pytorch.devices import DeviceContext
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.distributed import DistContext
+from lmdeploy.pytorch.engine.cache_engine import CacheWakeupError
 from lmdeploy.pytorch.engine.model_agent import build_model_agent
 from lmdeploy.utils import get_logger
 
@@ -158,7 +159,13 @@ class WorkerWrapperBase:
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        self.model_agent.wakeup(tags)
+        try:
+            self.model_agent.wakeup(tags)
+        except CacheWakeupError as exc:
+            return CacheWakeupError(str(exc))
+        except Exception as exc:
+            return RuntimeError(f'{type(exc).__name__}: {exc}')
+        return None
 
     def get_input_processor(self):
         """Build cache engine."""

@@ -213,7 +213,7 @@ class GenerationConfig:
     logprobs: int = None
     logprob_start_len: int = -1
     logprob_extra_token_ids: list[int] | None = None
-    return_token_ranks: bool = False
+    return_token_ranks: bool = field(default=False, kw_only=True)
     response_format: dict | None = None
     logits_processors: list[LogitsProcessor] | None = None
     output_logits: Literal['all', 'generation'] = None

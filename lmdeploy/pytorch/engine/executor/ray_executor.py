@@ -22,7 +22,7 @@ from lmdeploy.pytorch.ray import RayContext, get_device_str
 from lmdeploy.pytorch.utils import wait_for_async_tasks
 from lmdeploy.utils import get_logger, try_import_deeplink
 
-from .base import ExecutorBase, _WorkerCachePlanSizes
+from .base import ExecutorBase, _WorkerCachePlanSizes, check_wakeup_results
 from .base_worker import WorkerWrapperBase
 from .dist_utils import find_available_port
 
@@ -449,7 +449,7 @@ class RayExecutor(ExecutorBase):
         """Wakeup."""
         if tags is None or 'kv_cache' in tags:
             self.update_configs()
-        self.collective_rpc('wakeup', (tags, ))
+        check_wakeup_results(self.collective_rpc('wakeup', (tags, )))
 
     def get_input_processor(self):
         """Build cache engine."""

@@ -3,6 +3,7 @@ import asyncio
 import enum
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -196,6 +197,24 @@ class RequestManager:
         # Sleep uses this admission gate to reject new inference work while
         # still allowing cleanup requests such as STOP_SESSION/END_SESSION.
         self._blocked_request_types: set[RequestType] = set()
+
+        self._active_batches = 0
+        self._batch_scoring = None
+
+    @contextmanager
+    def batch_submission(self, *, scoring: bool):
+        """Keep concurrent batch submissions on the same engine in one forward
+        mode."""
+        if self._active_batches and self._batch_scoring != scoring:
+            raise ValueError('wait for active scoring or generation batches to finish before switching modes')
+        self._batch_scoring = scoring
+        self._active_batches += 1
+        try:
+            yield
+        finally:
+            self._active_batches -= 1
+            if not self._active_batches:
+                self._batch_scoring = None
 
     async def prepare_send(self):
         if self._condition is None:

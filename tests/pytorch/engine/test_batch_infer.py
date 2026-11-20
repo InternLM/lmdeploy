@@ -7,7 +7,7 @@ import pytest
 
 from lmdeploy.messages import GenerationConfig, ResponseType
 from lmdeploy.pytorch.engine.engine_instance import EngineInstance
-from lmdeploy.pytorch.engine.request import RequestType
+from lmdeploy.pytorch.engine.request import RequestManager, RequestType
 
 
 class Sender:
@@ -60,7 +60,9 @@ def instance():
     obj.req_sender = sender
     obj.max_input_len = 32
     obj._enable_transfer_obj_ref = False
-    obj.engine = SimpleNamespace(vocab_size=100, req_manager=SimpleNamespace(senders={0: sender}))
+    manager = RequestManager()
+    manager.senders[0] = sender
+    obj.engine = SimpleNamespace(vocab_size=100, req_manager=manager)
     return obj, sender
 
 
@@ -232,3 +234,50 @@ def test_public_output_processor_releases_all_owned_sessions(mode):
         # A following batch reuses the same IDs without inheriting cleanup state.
         await obj.async_batch_infer([9, 3], [[1], [2]])
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('scoring_first', [False, True])
+def test_overlapping_batch_modes_share_engine_admission(scoring_first):
+    async def run():
+        first, sender = instance()
+        second, _ = instance()
+        second.engine = first.engine
+        second.req_sender = sender
+        sender.gate = asyncio.Event()
+        score = GenerationConfig(max_new_tokens=0, logprob_start_len=0, logprobs=0)
+        generate = GenerationConfig(max_new_tokens=1)
+        current, other = (score, generate) if scoring_first else (generate, score)
+
+        def submit(obj, sid, cfg):
+            return obj.async_batch_infer([sid], [[1, 2]], [cfg])
+
+        one = asyncio.create_task(submit(first, 1, current))
+        two = asyncio.create_task(submit(second, 2, current))
+        while sender.sessions != {1, 2}:
+            await asyncio.sleep(0)
+        before = len(sender.batches)
+        with pytest.raises(ValueError, match='before switching modes'):
+            await submit(second, 3, other)
+        assert len(sender.batches) == before
+
+        one.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await one
+        with pytest.raises(ValueError, match='before switching modes'):
+            await submit(first, 3, other)
+        sender.gate.set()
+        await two
+        await submit(first, 3, other)
+        assert not sender.sessions
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_generation_config_positional_response_format():
+    # The first 20 fields precede response_format in the public constructor.
+    prefix = [1, 0, False, 1., 0, 0., 1., 1., False, None, None, None, None, None, None, True, True, 0, 0, None]
+    fmt = {'type': 'json_object'}
+    cfg = GenerationConfig(*prefix, fmt, None, 'generation', return_token_ranks=True)
+    assert cfg.response_format == fmt
+    assert cfg.output_logits == 'generation'
+    assert cfg.return_token_ranks

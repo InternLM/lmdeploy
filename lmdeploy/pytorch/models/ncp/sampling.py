@@ -9,6 +9,7 @@ class NCPLogitsProcessor(FusedLogitsProcessor):
     decoding."""
 
     seed_bits = 64
+    raw_logprobs_dtype = torch.float32
 
     async def __call__(self, scores):
         if self.sampling_inputs.max_top_k != 1:

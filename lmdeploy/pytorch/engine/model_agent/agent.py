@@ -24,7 +24,7 @@ from lmdeploy.pytorch.config import BackendConfig, CacheConfig, MiscConfig, Mode
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
-from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
+from lmdeploy.pytorch.engine.cache_engine import CacheEngine, CacheWakeupError, StateCacheEngine
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
@@ -57,7 +57,7 @@ from .dp_utils import DistGatherScalar, DPForwardMeta, GatheredDPForwardMeta
 from .inputs_maker import build_inputs_maker
 from .kv_connector import finish_kv_connector_step, start_kv_connector_save, start_kv_connector_step
 from .profiler import AgentProfiler
-from .scoring import compute_input_ce_loss, project_token_scores
+from .scoring import compute_input_ce_loss, iter_score_tiles, project_token_scores
 
 logger = get_logger('lmdeploy')
 
@@ -717,12 +717,17 @@ class BaseModelAgent:
         self,
         input_hidden_states: torch.Tensor | None,
         inputs: ModelInputs,
-        num_logprobs: int,
+        sampling_inputs: SamplingInputs,
         model_metas: list[dict[str, Any]] | None,
-        logprob_extra_token_ids: torch.Tensor | None = None,
-        return_token_ranks: bool = False,
     ):
-        """Build bounded scoring-only output without generation modifiers."""
+        """Project on all vocabulary shards and reduce scores on the output
+        worker."""
+        if not self.need_output:
+            if input_hidden_states is not None:
+                for _, tile in iter_score_tiles(input_hidden_states):
+                    self.get_logits(tile.unsqueeze(0))
+            return BatchedOutputs(next_token_ids=None, stopped=None)
+
         input_logprobs = None
         if input_hidden_states is not None:
             source_indices = inputs.logits_indices
@@ -735,9 +740,9 @@ class BaseModelAgent:
             target_sources = source_indices[:-1] if save_last else source_indices
             targets = input_ids.index_select(0, target_sources + 1)
             vals, indices, ranks, carry = project_token_scores(
-                input_hidden_states, targets, self.get_logits, num_logprobs,
-                logprob_extra_token_ids, normalize=self.misc_config.logprobs_mode == 'raw_logprobs',
-                return_ranks=return_token_ranks, prev_logits=prev_logits,
+                input_hidden_states, targets, self.get_logits, sampling_inputs.max_num_logprobs,
+                sampling_inputs.logprob_extra_token_ids, normalize=self.misc_config.logprobs_mode == 'raw_logprobs',
+                return_ranks=sampling_inputs.return_token_ranks, prev_logits=prev_logits,
                 boundary_target=input_ids[:1], save_last=save_last)
             if inputs.is_chunk:
                 self._prev_chunk_last_logit = carry
@@ -1213,14 +1218,8 @@ class BaseModelAgent:
             start_kv_connector_save(self.kv_connector, connector_step)
             model_metas = output.get('model_metas')
             connector_output = finish_kv_connector_step(self.kv_connector, connector_step)
-            if self.need_output:
-                output = self._get_outputs_with_logprobs(output.get('input_hidden_states'), inputs,
-                                                         sampling_inputs.max_num_logprobs, model_metas,
-                                                         logprob_extra_token_ids=sampling_inputs.logprob_extra_token_ids,
-                                                         return_token_ranks=getattr(sampling_inputs,
-                                                                                   'return_token_ranks', False))
-            else:
-                output = BatchedOutputs(next_token_ids=None, stopped=None)
+            output = self._get_outputs_with_logprobs(output.get('input_hidden_states'), inputs,
+                                                    sampling_inputs, model_metas)
             if self.need_output or connector_output is not None or ssm_state_access_id is not None:
                 output.kv_connector_output = connector_output
                 output.ssm_state_access_id = ssm_state_access_id
@@ -2148,15 +2147,11 @@ class BaseModelAgent:
         device = 'cpu' if level == 1 else 'meta'
         # Stop producers of GPU work and wait for queued work before closing the
         # connector threads that still reference registered cache addresses.
-        self.shutdown_kv_connector()
-        self.cache_engine = None
-        self.state_cache_engine = None
-        self.reset_graph_runner()
+        self._release_runtime_caches()
         self.patched_model.get_model().to(device=device, non_blocking=True)
 
         spec_model = self.spec_agent.get_model()
         if spec_model is not None:
-            self.spec_agent.cache_engine = None
             spec_model.to(device=device, non_blocking=True)
 
         torch.cuda.synchronize()
@@ -2166,6 +2161,35 @@ class BaseModelAgent:
         self._update_params_ipc_event = None
         torch.cuda.empty_cache()
         self.state.to_sleep.clear()
+
+    def _release_runtime_caches(self):
+        self.shutdown_kv_connector()
+        self.reset_graph_runner()
+        self.cache_engine = None
+        self.state_cache_engine = None
+        self.spec_agent.cache_engine = None
+        self._stateful_warmup_done = False
+
+    def _run_cache_wakeup_phase(self, operation):
+        """Wait for peer allocations before entering forward collectives."""
+        error = None
+        try:
+            operation()
+        except Exception as exc:
+            # An allocation traceback can own partially constructed CUDA tensors.
+            error = f'{type(exc).__name__}: {exc}'
+        if dist.is_initialized() and self.dist_config.world_size > 1:
+            group = self.dist_ctx.cpu_group
+            errors = [None] * dist.get_world_size(group)
+            dist.all_gather_object(errors, error, group=group)
+            error = ' | '.join(f'rank {rank}: {msg}' for rank, msg in enumerate(errors) if msg)
+        if error:
+            raise RuntimeError(error)
+
+    def _rollback_cache_wakeup(self):
+        self._release_runtime_caches()
+        self.reset_runtime_state()
+        torch.cuda.empty_cache()
 
     def _rebuild_models_after_level2_sleep(self):
         """Rebuild models, cache bindings, and graph runners in that order."""
@@ -2198,7 +2222,7 @@ class BaseModelAgent:
         if 'weights' in tags:
             device = next(self.patched_model.get_model().parameters()).device
             assert device.type in ['cpu', 'meta']
-            spec_model =  self.spec_agent.get_model()
+            spec_model = self.spec_agent.get_model()
 
             if device.type == 'cpu':
                 self.patched_model.get_model().to(torch.cuda.current_device())
@@ -2209,9 +2233,13 @@ class BaseModelAgent:
                 self._rebuild_models_after_level2_sleep()
 
         if 'kv_cache' in tags:
-            self.warmup(before_cache=True)
-            self.build_cache_engine()
-            self.warmup()
+            try:
+                self._run_cache_wakeup_phase(partial(self.warmup, before_cache=True))
+                self._run_cache_wakeup_phase(self.build_cache_engine)
+                self._run_cache_wakeup_phase(self.warmup)
+            except Exception as exc:
+                self._run_cache_wakeup_phase(self._rollback_cache_wakeup)
+                raise CacheWakeupError(f'Cache wakeup rolled back: {exc}') from exc
             self.state.is_sleeping = False
             # wake up signal
             if self.dist_config.dp > 1:
