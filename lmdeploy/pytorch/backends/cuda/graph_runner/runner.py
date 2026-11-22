@@ -20,6 +20,7 @@ from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.strategies.base import StrategyFactoryBase
 
 from ...graph_runner import GraphRunner, is_preparing_prefill
+from .decode_cache import DecodeGraphCachePolicy
 from .full_graph import CUDASingleGraphRunner, build_decode_model_forward
 
 if TYPE_CHECKING:
@@ -138,7 +139,8 @@ class CUDAGraphRunner(GraphRunner):
         self._stage_graphs = (factory(min(cap, cache_config.max_prefill_token_num))
                               if factory and cap and not backend_config.eager_mode
                               and backend_config.device_type == 'cuda' else None)
-        self._decode_key_uses = {}
+        limit = getattr(model, 'decode_graph_limit', None)
+        self._decode_cache = DecodeGraphCachePolicy(limit, model.decode_graph_min_uses) if limit is not None else None
         self._prefill_cap = min(cap or 0, cache_config.max_prefill_token_num)
 
         # strategy factory
@@ -285,19 +287,25 @@ class CUDAGraphRunner(GraphRunner):
         _update_deepep_mode(step_context)
 
         if self._should_use_full_graph(step_context, kwargs):
-            # A dual-clock model has more possible graph shapes than common
-            # decode steps. Admit repeated shapes up to the model's plan budget.
-            limit = getattr(self.model, 'decode_graph_limit', None)
-            if limit is None:
+            if self._decode_cache is None:
                 return self._forward_full_graph(**kwargs)
             key = self.get_graph_key(**kwargs)
             if key in self._full_graph_runners:
+                self._decode_cache.hit(key)
                 return self._full_graph_runners[key].forward(**kwargs)
-            if len(self._full_graph_runners) < limit:
-                uses = self._decode_key_uses.get(key, 0) + 1
-                self._decode_key_uses[key] = uses
-                if is_preparing_prefill() or uses >= self.model.decode_graph_min_uses:
-                    return self._capture_full_graph(key, kwargs)
+            warmup = is_preparing_prefill()
+            admit, victim = self._decode_cache.admit(key, len(self._full_graph_runners), warmup)
+            if admit:
+                if victim is not None:
+                    # Graph replay is asynchronous. Retire its buffers before reusing the pool for capture.
+                    torch.cuda.synchronize(self.device)
+                    del self._full_graph_runners[victim]
+                    self._decode_cache.evicted(victim)
+                    if not self._full_graph_runners:
+                        self._full_graph_pool_handle = torch.cuda.graph_pool_handle()
+                output = self._capture_full_graph(key, kwargs)
+                self._decode_cache.captured(key, warmup)
+                return output
 
         if self._stage_graphs and not step_context.global_is_decoding() and not step_context.is_dummy:
             return self._forward_eager(**kwargs, stage_graphs=self._stage_graphs)
@@ -335,7 +343,8 @@ class CUDAGraphRunner(GraphRunner):
             self._full_graph_runners.clear()
             # A released CUDA allocator pool cannot be used to capture another graph.
             self._full_graph_pool_handle = torch.cuda.graph_pool_handle()
-        self._decode_key_uses.clear()
+        if self._decode_cache is not None:
+            self._decode_cache.clear()
         for graph in self._stage_graphs or ():
             graph.reset()
         if self._piecewise_graph_manager is not None:

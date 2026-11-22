@@ -6,6 +6,7 @@ import torch
 
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.backends.cuda.graph_runner import CUDAGraphRunner
+from lmdeploy.pytorch.backends.cuda.graph_runner.decode_cache import DecodeGraphCachePolicy
 from lmdeploy.pytorch.backends.graph_runner import GraphRunnerMeta
 from lmdeploy.pytorch.config import CacheConfig
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
@@ -65,7 +66,10 @@ def test_graph_runner_reset_clears_padding_batch_size(monkeypatch):
     runner = object.__new__(CUDAGraphRunner)
     runner._runner_meta = GraphRunnerMeta(padding_batch_size=1)
     runner._full_graph_runners = {'stale': object()}
-    runner._decode_key_uses = {'stale': 8}
+    runner._decode_cache = DecodeGraphCachePolicy(2, 2)
+    runner._decode_cache.captured(('stale',), False)
+    new_pool = object()
+    monkeypatch.setattr(torch.cuda, 'graph_pool_handle', lambda: new_pool)
     resets = []
     runner._stage_graphs = (SimpleNamespace(reset=lambda: resets.append(True)),)
     runner._piecewise_graph_manager = None
@@ -75,7 +79,9 @@ def test_graph_runner_reset_clears_padding_batch_size(monkeypatch):
 
     assert runner.get_meta().padding_batch_size is None
     assert runner._full_graph_runners == {}
-    assert runner._decode_key_uses == {}
+    assert runner._full_graph_pool_handle is new_pool
+    assert runner._decode_cache.admit(('new',), 2, False) == (False, None)
+    assert runner._decode_cache.admit(('new',), 2, False) == (False, None)
     assert resets == [True]
     runner._stage_graphs = (SimpleNamespace(get_capture_token_sizes=lambda: [4, 16]),)
     assert runner.get_prefill_warmup_token_sizes() == [4, 16]
@@ -100,3 +106,29 @@ def test_model_context_kwarg_does_not_collide_with_graph_routing(monkeypatch):
     )
 
     assert output is model_context
+
+
+def test_decode_graph_replacement_protects_warmup_and_recent_hits():
+    policy = DecodeGraphCachePolicy(capacity=2, min_uses=2)
+    warm, old, new = (1,), (2,), (3,)
+    assert policy.admit(warm, 0, True) == (True, None)
+    policy.captured(warm, True)
+    assert policy.admit(old, 1, False) == (False, None)
+    assert policy.admit(old, 1, False) == (True, None)
+    policy.captured(old, False)
+    assert policy.admit(new, 2, False) == (False, None)
+    policy.hit(old)
+    assert policy.admit(new, 2, False) == (False, None)
+    assert policy.admit(new, 2, False) == (True, old)
+    policy.evicted(old)
+    policy.captured(new, False)
+    policy.hit(warm)
+    assert policy.admit(old, 2, False) == (False, None)
+    assert policy.admit(old, 2, False) == (True, new)
+
+
+def test_decode_graph_unrelated_misses_age_out_old_candidates():
+    policy = DecodeGraphCachePolicy(capacity=2, min_uses=2)
+    for key in ((1,), (2,), (3,), (1,)):
+        assert policy.admit(key, 0, False) == (False, None)
+    assert policy.admit((1,), 0, False) == (True, None)
