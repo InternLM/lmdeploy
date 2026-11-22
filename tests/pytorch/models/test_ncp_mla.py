@@ -169,12 +169,12 @@ def test_backend_without_paged_contract_rejects_request(monkeypatch):
     with pytest.raises(NotImplementedError, match='selected attention backend'):
         module.Attention(2, 64, paged_prefill=True, num_splits=1)
 
-@pytest.mark.parametrize(('rows', 'positions'), [
-    (8192, (0, 8191, 8192, 262143)),
-    (2048, (0, 2047, 2048, 65535)),
+@pytest.mark.parametrize('positions', [
+    (0, 8191, 8192, 262143),
+    (0, 2047, 2048, 65535),
 ])
 @torch.inference_mode()
-def test_xtuner_yarn_long_positions(rows, positions):
+def test_xtuner_yarn_long_positions(positions):
     from test_ncp import make_xtuner_config
 
     from lmdeploy.pytorch.backends.mla_projection import MLAProjectionWeights
@@ -199,8 +199,8 @@ def test_xtuner_yarn_long_positions(rows, positions):
     operator = MLAProjection()
     pos = torch.tensor(positions, device='cuda')
     query, key = (weight(1, 4096).expand(len(pos), -1).contiguous() for _ in range(2))
-    unrotated = operator(query, key, torch.zeros_like(pos), rotary.inv_freq, 1.0, rows, weights)
-    rotated = operator(query, key, pos, rotary.inv_freq, rotary.mscale, rows, weights)
+    unrotated = operator(query, key, torch.zeros_like(pos), rotary.inv_freq, 1.0, weights)
+    rotated = operator(query, key, pos, rotary.inv_freq, rotary.mscale, weights)
 
     angles = (pos.float()[:, None] * rotary.inv_freq).repeat(1, 2)[:, None, :]
     for old, actual in zip(unrotated[:2], rotated[:2]):

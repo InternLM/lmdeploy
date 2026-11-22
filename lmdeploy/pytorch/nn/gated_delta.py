@@ -202,7 +202,7 @@ class GatedDeltaChunkWorkspace(nn.Module):
     Allocate while building the model, before the executor samples free memory for KV. Buffers are not checkpoint
     parameters or request-owned state.
     """
-    def __init__(self, spec, hidden_size, max_requests, max_rows, dtype, device):
+    def __init__(self, spec, max_requests, max_rows, dtype, device):
         super().__init__()
         if max_requests < 1 or max_rows < 1:
             raise ValueError('GDN workspace capacities must be positive.')
@@ -212,17 +212,14 @@ class GatedDeltaChunkWorkspace(nn.Module):
         d = 2 * spec.num_key_heads * k + h * v
         self.replay_shapes = ((h, k), (h, k), (h, v), (h,), (h,))
         self.replay_dtypes = (dtype, dtype, dtype, torch.float32, dtype)
-        def buffer(name, shape, dt=dtype, zero=False):
-            factory = torch.zeros if zero else torch.empty
-            self.register_buffer(name, factory(shape, dtype=dt, device=device), persistent=False)
-        buffer('projection_input', (8192, hidden_size), zero=True)
+        def buffer(name, shape, dt=dtype):
+            self.register_buffer(name, torch.empty(shape, dtype=dt, device=device), persistent=False)
         buffer('raw', (max_rows, d))
         buffer('convolved', (max_rows, d))
         buffer('conv_state', (max_requests, d, spec.conv_kernel_size))
         buffer('boundary', (max_requests, h, k, v), torch.float32)
         buffer('initial_state', (max_requests, h, k, v), torch.float32)
-        buffer('core', (max(128, max_rows), h, v))
-        buffer('finish_z', (max(128, max_rows), h * v))
+        buffer('core', (max_rows, h, v))
         for i, (shape, dt) in enumerate(zip(self.replay_shapes, self.replay_dtypes)):
             buffer(f'replay_{i}', (self.max_replay_rows, *shape), dt)
             buffer(f'chunk_{i}', (self.max_replay_rows, *shape), dt)
@@ -245,5 +242,5 @@ class GatedDeltaChunk:
         self.impl = get_backend().build_op(spec,
                                            enable_deterministic=get_build_model_context().enable_deterministic)
 
-    def __call__(self, q, k, v, weights, state, metadata, workspace, gate_rows):
-        return self.impl.forward(q, k, v, weights, state, metadata, workspace, gate_rows)
+    def __call__(self, q, k, v, weights, state, metadata, workspace):
+        return self.impl.forward(q, k, v, weights, state, metadata, workspace)

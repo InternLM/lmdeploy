@@ -15,6 +15,9 @@ class ConceptStateOperator:
         self.impl = get_backend().build_op(ConceptStateBuildSpec(),
             enable_deterministic=get_build_model_context().enable_deterministic)
 
+    def project_heads(self, hidden: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
+        return self.impl.project_heads(hidden, weight, bias)
+
     def pool(self, hidden: Tensor, sources: tuple[Tensor, ...], state: ConceptState,
              metadata: ConceptStateMetadata) -> tuple[Tensor, tuple[Tensor, ...]]:
         return self.impl.pool(hidden, sources, state, metadata)

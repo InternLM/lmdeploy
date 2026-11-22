@@ -113,7 +113,6 @@ def test_raw_logits_codebook_and_weight_reload():
     from test_ncp import checkpoint_weights, make_model
 
     from lmdeploy.pytorch.models.ncp.concept import predict_concept
-    from lmdeploy.pytorch.models.ncp.metadata import NCPRowLayout
     model = make_model()
     weights = checkpoint_weights(model)
     for index in range(2):
@@ -123,9 +122,9 @@ def test_raw_logits_codebook_and_weight_reload():
     model.load_weights(weights.items())
     model.update_weights()
     hidden = torch.zeros(3, 16, dtype=torch.bfloat16)
-    layout = NCPRowLayout('predictor', 3, 2048, 2048)
     def check():
-        output = predict_concept(hidden, model.model.prediction_heads, model.model.codebooks, layout)
+        output = predict_concept(hidden, model.model.prediction_heads, model.model.codebooks,
+                                 model.model.concept_state.project_heads)
         expected = torch.cat([weights[f'model.prediction_heads.{i}.bias'] @ weights[f'model.codebooks.{i}']
                               for i in range(2)]).expand_as(hidden)
         assert torch.equal(output, expected)

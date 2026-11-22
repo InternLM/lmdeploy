@@ -6,6 +6,12 @@ from ..concept_state import ConceptState, ConceptStateImpl, ConceptStateMetadata
 
 
 class CudaConceptStateImpl(ConceptStateImpl):
+    def project_heads(self, hidden: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
+        if not hidden.is_cuda:
+            return super().project_heads(hidden, weight, bias)
+        from lmdeploy.pytorch.kernels.cuda.packed_linear import packed_linear
+        return packed_linear(hidden, weight, bias)
+
     def pool(self, hidden: Tensor, sources: tuple[Tensor, ...], state: ConceptState,
              metadata: ConceptStateMetadata) -> tuple[Tensor, tuple[Tensor, ...]]:
         """Pool hidden and every Encoder source before replacing their

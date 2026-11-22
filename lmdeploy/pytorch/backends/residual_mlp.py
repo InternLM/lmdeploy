@@ -14,7 +14,7 @@ class ResidualMLPImpl(ABC):
 
     @abstractmethod
     def forward(self, attention: Tensor, residual: Tensor, attention_scale: Tensor, post_scale: Tensor,
-                mlp_scale: Tensor, fc1: Tensor, fc2: Tensor, rows: int, block: int) -> Tensor:
+                mlp_scale: Tensor, fc1: Tensor, fc2: Tensor, block: int) -> Tensor:
         """Apply the attention residual, SwiGLU MLP and final residual to [T,D]
         rows without mutating inputs."""
 

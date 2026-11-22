@@ -3,14 +3,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """XTuner Self-MUDD routing, preserving source-specific rounding.
 
-The text and concept reference matrices use different GEMM and reduction layouts. Padding never enters a temporal
-operator or request state.
+Text and concept routes keep their source-specific reduction and channel layouts.
 """
 
 import torch
 import triton
 from torch.nn import functional as F
 
+from ...packed_linear import packed_linear
+from ..router import project_concept_router
 from .final_projection import gelu3, mix3final
 from .source_pair import self2_gelu, self2_mix, self2_norm, self2_prob
 from .source_reductions import (
@@ -47,16 +48,12 @@ def _route_two_sources(spec, weights, current, history):
         num_warps=16,
         enable_fp_fusion=True,
     )
-    score_parts = []
-    for part in norm.split(spec.projection_rows):
-        padded = x.new_zeros((spec.projection_rows, 4096))
-        padded[: len(part)] = part
-        hidden = F.linear(padded, weights.router_w1)
-        self2_gelu[(triton.cdiv(hidden.numel(), 512),)](
-            hidden, hidden.numel(), XBLOCK=512, num_warps=4, enable_fp_fusion=True
-        )
-        score_parts.append(F.linear(hidden, weights.router_w2)[: len(part)])
-    scores = torch.cat(score_parts).contiguous()
+    project = packed_linear if spec.clock == 'text' else project_concept_router
+    hidden = project(norm, weights.router_w1)
+    self2_gelu[(triton.cdiv(hidden.numel(), 512),)](
+        hidden, hidden.numel(), XBLOCK=512, num_warps=4, enable_fp_fusion=True
+    )
+    scores = F.linear(hidden, weights.router_w2)
     probs = torch.empty_like(scores)
     self2_prob[(triton.cdiv(n * 8, 512),)](
         scores,
@@ -112,22 +109,18 @@ def _route_three_source_final(spec, weights, current, history):
     )
     weight = x.new_zeros((8, 4096))
     weight[:3] = weights.router_w1
-    parts = []
-    for part in norm.split(spec.projection_rows):
-        pad = x.new_zeros((spec.projection_rows, 4096))
-        pad[: len(part)] = part
-        raw = F.linear(pad, weight)
-        hidden = x.new_empty((spec.projection_rows, 3))
-        gelu3[(triton.cdiv(spec.projection_rows * 3, 128),)](
-            raw,
-            hidden,
-            spec.projection_rows * 3,
-            XBLOCK=128,
-            num_warps=4,
-            enable_fp_fusion=True,
-        )
-        parts.append(F.linear(hidden, weights.router_w2)[: len(part)])
-    scores = torch.cat(parts).contiguous()
+    project = packed_linear if spec.clock == 'text' else project_concept_router
+    raw = project(norm, weight)
+    hidden = x.new_empty((n, 3))
+    gelu3[(triton.cdiv(n * 3, 128),)](
+        raw,
+        hidden,
+        n * 3,
+        XBLOCK=128,
+        num_warps=4,
+        enable_fp_fusion=True,
+    )
+    scores = F.linear(hidden, weights.router_w2)
     temp = x.new_empty(x.shape, dtype=torch.float32)
     out = torch.empty_like(x)
     sw = weights.source_norm + 1.0
@@ -157,7 +150,7 @@ def _route_three_source_final(spec, weights, current, history):
 
 def _route_concept_sources(spec, weights, current, history):
     S, R = spec.num_sources, spec.compute_streams
-    assert spec.projection_rows == 2048 and S != 2
+    assert spec.clock == 'concept' and S != 2
     x = current.reshape(-1, 4096).contiguous()
     n = len(x)
     norm = torch.empty_like(x)
@@ -174,31 +167,26 @@ def _route_concept_sources(spec, weights, current, history):
         num_warps=16,
         enable_fp_fusion=True,
     )
-    score_parts = []
-    for part in norm.split(spec.projection_rows):
-        padded = x.new_zeros((spec.projection_rows, 4096))
-        padded[: len(part)] = part
-        if R == 4:
-            hidden = F.linear(padded, weights.router_w1)
-            block = 512 if S == 5 else 128
-            self2_gelu[(triton.cdiv(hidden.numel(), block),)](
-                hidden, hidden.numel(), XBLOCK=block, num_warps=4, enable_fp_fusion=True
-            )
-        else:
-            weight = x.new_zeros((8, 4096))
-            weight[:5] = weights.router_w1
-            raw = F.linear(padded, weight)
-            hidden = x.new_empty((spec.projection_rows, 5))
-            gelu5final[(triton.cdiv(hidden.numel(), 256),)](
-                raw,
-                hidden,
-                hidden.numel(),
-                XBLOCK=256,
-                num_warps=4,
-                enable_fp_fusion=True,
-            )
-        score_parts.append(F.linear(hidden, weights.router_w2)[: len(part)])
-    scores = torch.cat(score_parts).contiguous()
+    if R == 4:
+        hidden = project_concept_router(norm, weights.router_w1)
+        block = 512 if S == 5 else 128
+        self2_gelu[(triton.cdiv(hidden.numel(), block),)](
+            hidden, hidden.numel(), XBLOCK=block, num_warps=4, enable_fp_fusion=True
+        )
+    else:
+        weight = x.new_zeros((8, 4096))
+        weight[:5] = weights.router_w1
+        raw = F.linear(norm, weight)
+        hidden = x.new_empty((n, 5))
+        gelu5final[(triton.cdiv(hidden.numel(), 256),)](
+            raw,
+            hidden,
+            hidden.numel(),
+            XBLOCK=256,
+            num_warps=4,
+            enable_fp_fusion=True,
+        )
+    scores = F.linear(hidden, weights.router_w2)
     h = [z.contiguous() for z in history]
     sw = weights.source_norm + 1.0
     pw = weights.post_norm + 1.0

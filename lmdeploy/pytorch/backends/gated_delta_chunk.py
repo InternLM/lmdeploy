@@ -245,7 +245,7 @@ class GatedDeltaChunkWeights:
 
 class GatedDeltaChunkImpl(ABC):
     @abstractmethod
-    def forward(self, q, k, v, weights, state, metadata, workspace, gate_rows):
+    def forward(self, q, k, v, weights, state, metadata, workspace):
         """Run a complete GDN layer for packed new Q/K/V input rows [T, D].
 
         The operator projects the routed inputs and gates, appends the depthwise
@@ -259,8 +259,7 @@ class GatedDeltaChunkImpl(ABC):
         Incomplete chunks retain that boundary, while completed chunks publish
         a new S. Conv state, live tail rows/lengths and initialization flags are
         updated in the supplied slot views after successful layer execution.
-        ``gate_rows`` retains the validated padded projection shape, independent
-        of the current packed request lengths. Capacity is checked before writes.
+        Capacity is checked before writes. All projections consume only new rows.
         """
         raise NotImplementedError
 
@@ -274,3 +273,4 @@ class GatedDeltaChunkBuildSpec(BuildSpec[GatedDeltaChunkImpl]):
     value_head_dim: int
     conv_kernel_size: int
     norm_eps: float
+    clock: str = 'text'

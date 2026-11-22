@@ -24,15 +24,16 @@ class MLAProjectionWeights:
 class MLAProjectionImpl(ABC):
     @abstractmethod
     def forward(self, query: Tensor, key: Tensor, positions: Tensor, inv_freq: Tensor, factor: float,
-                rows: int, weights: MLAProjectionWeights) -> tuple[Tensor, Tensor, Tensor]:
+                weights: MLAProjectionWeights) -> tuple[Tensor, Tensor, Tensor]:
         """Read [T,D] BF16 streams, [T] positions and FP32 rotary frequencies.
 
         Return owned contiguous expanded Q, K and V [T,H,256]. The caller owns KV cache writes.
         """
 
     @abstractmethod
-    def output(self, hidden: Tensor, weight: Tensor, rows: int) -> Tensor:
-        """Project attention outputs with the same fixed GEMM rows."""
+    def project_output(self, hidden: Tensor, weight: Tensor) -> Tensor:
+        """Project packed attention rows [T, H*V] through the [D, H*V]
+        weight."""
 
 
 @dataclass(frozen=True)

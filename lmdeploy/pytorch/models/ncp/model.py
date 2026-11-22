@@ -113,7 +113,7 @@ class NCPModel(nn.Module):
         max_requests = max(1, build_ctx.max_batch_size)
         max_rows = min(4096, max(128, max_requests, build_ctx.max_prefill_token_num))
         self.gdn_workspace = GatedDeltaChunkWorkspace(self.encoder.layers[0].attention.gdn.spec,
-                                                     config.hidden_size, max_requests, max_rows, dtype, device)
+                                                     max_requests, max_rows, dtype, device)
 
 
     def forward(self, hidden, metadata, concept_metadata, gdn_metadata, mla_metadata, state_caches, block_caches):
@@ -130,7 +130,7 @@ class NCPModel(nn.Module):
         predicted, predictor_bank = self.predictor(
             pooled, self.mudd.routes['predictor'], layouts[1], gdn_metadata[1], mla_metadata[1],
             state_caches, block_caches, self.gdn_workspace, (pooled_bank,))
-        concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, layouts[1])
+        concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, self.concept_state.project_heads)
         aligned, aligned_bank = self.concept_state.align(concepts, predictor_bank, concept_state, concept_metadata)
         decoder_input = self.fusion_encoder_norm(encoded) + self.fusion_alpha * self.fusion_repeated_norm(aligned)
         decoded, _ = self.decoder(

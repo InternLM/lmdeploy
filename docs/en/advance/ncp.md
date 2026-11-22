@@ -77,9 +77,10 @@ buffers from the newly loaded BF16 or FP32 master weights.
 The model calls `nn` wrappers, which construct typed `BuildSpec` operators through
 the selected backend. Self/Cross-MUDD receive explicit tensor weights rather
 than model objects. Concept pooling/alignment receives four named state views
-and explicit row/slot metadata. Common bounded normalization and projection live
-in `norm_linear`, independently of MLA and GDN. Checkpoint keys and numerical
-rounding/padding are preserved when moving these operations between modules.
+and explicit row/slot metadata. MLP, MLA, GDN, router and concept-head projections consume the packed rows
+on their respective text or concept clock. The kernels retain their output-channel
+layout and normalization order. GEMM row counts follow the input and can affect
+BF16 rounding when requests are batched differently.
 
 `GatedDeltaChunk` includes projections, convolution, Q/K normalization, chunk
 state calculation and output normalization/gating/projection. It projects new

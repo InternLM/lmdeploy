@@ -124,19 +124,13 @@ def _mix(
         )
 
 
-def _final_projection(router_w1, normalized, projection_rows):
-    # The single-stream W1 stores BF16 to a padded, contiguous output before
-    # GELU. Keeping its physical layout also fixes the cuBLAS algorithm.
+def _final_projection(router_w1, normalized):
+    # Keep the BF16 materialization before GELU.
     width = router_w1.shape[0]
     weight = normalized.new_zeros((4096, triton.next_power_of_2(max(width, 8))))
     weight[:, :width].copy_(router_w1.T)
-    parts = []
-    for part in normalized.split(projection_rows):
-        padded = normalized.new_zeros((projection_rows, 4096))
-        padded[: len(part)].copy_(part)
-        projection = torch.mm(padded, weight)[: len(part), :width]
-        parts.append(F.gelu(projection.float()).to(normalized.dtype))
-    return torch.cat(parts) if len(parts) > 1 else parts[0]
+    projection = torch.mm(normalized, weight)[:, :width]
+    return F.gelu(projection.float()).to(normalized.dtype)
 
 
 def self_mudd_route(current, history, weights, spec):
@@ -144,7 +138,7 @@ def self_mudd_route(current, history, weights, spec):
     rows = len(x)
     sources, roles = spec.num_sources, spec.compute_streams
     width = sources * roles
-    text = spec.projection_rows == 8192
+    text = spec.clock == 'text'
     block = 4096 if text else 2048
     normalized = torch.empty_like(x)
     sums = x.new_empty(rows, dtype=torch.float32)
@@ -158,7 +152,7 @@ def self_mudd_route(current, history, weights, spec):
         num_warps=16 if text else 8,
     )
     if roles == 1:
-        hidden = _final_projection(weights.router_w1, normalized, spec.projection_rows)
+        hidden = _final_projection(weights.router_w1, normalized)
     else:
         hidden = x.new_empty((rows, width))
         _w1_gelu[(triton.cdiv(rows, 64), triton.cdiv(width, 16))](

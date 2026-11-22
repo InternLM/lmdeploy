@@ -1,0 +1,32 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+import pytest
+import torch
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('width', [12, 20])
+def test_concept_router_projection_independent_of_row_count(width):
+    from lmdeploy.pytorch.kernels.cuda.mudd.router import project_concept_router
+
+    gen = torch.Generator(device='cuda').manual_seed(91)
+    x = torch.randn(513, 4096, dtype=torch.bfloat16, device='cuda', generator=gen)
+    weight = torch.randn(width, 4096, dtype=x.dtype, device=x.device, generator=gen)
+    full = project_concept_router(x, weight)
+    for rows in (0, 1, 23, 129, 511):
+        actual = project_concept_router(x[:rows], weight)
+        torch.testing.assert_close(actual, full[:rows], rtol=0, atol=0)
+    expected = x.double() @ weight.double().T
+    torch.testing.assert_close(full.double(), expected, rtol=0.005, atol=0.002)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_packed_projection_adds_bias_before_rounding():
+    from lmdeploy.pytorch.kernels.cuda.packed_linear import packed_linear
+
+    x = torch.ones(7, 128, dtype=torch.bfloat16, device='cuda')
+    weight = x.new_zeros((80, 128))
+    weight[:, 0] = 1
+    weight[:, 1] = 1 / 256
+    bias = x.new_full((80,), 1 / 256)
+    expected = x.new_full((7, 80), 1 + 1 / 128)
+    torch.testing.assert_close(packed_linear(x, weight, bias), expected, rtol=0, atol=0)

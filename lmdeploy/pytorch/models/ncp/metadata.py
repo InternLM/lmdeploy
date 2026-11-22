@@ -83,30 +83,20 @@ class NCPMetadata:
 
 @dataclass(frozen=True)
 class NCPRowLayout:
-    """Stage GEMM rows derived once from host positions, not mutable globals.
-
-    A mixed early/mature batch keeps the stage's ordinary FC1 tile. FC2 never switches to the 64-row mature FC1 tile.
-    Canonical phase splitting belongs to the caller and must happen before stateful layers consume the rows.
-    """
+    """Packed rows selected on the stage clock for one execution phase."""
     stage: str
     num_rows: int
-    fc1_rows: int
-    fc2_rows: int
 
     @classmethod
     def build(cls, metadata: NCPMetadata, stage: str):
         if stage not in ('encoder', 'predictor', 'decoder'):
             raise ValueError('Unknown NCP stage.')
-        mature = {}
-        for request, history, count, cutoff in zip(metadata.text.request_indices, metadata.text.history_lengths,
-                                                   metadata.text.query_lengths, metadata.phase_cutoffs):
+        for history, count, cutoff in zip(metadata.text.history_lengths, metadata.text.query_lengths,
+                                          metadata.phase_cutoffs):
             if (history < cutoff < history + count) or (history >= cutoff and count != 1):
                 raise ValueError('Split NCP rows at phase boundaries before executing a stage.')
-            mature[request] = history >= cutoff and count == 1
         clock = metadata.concept if stage == 'predictor' else metadata.text
-        all_mature = bool(clock.request_indices) and all(mature[i] for i in clock.request_indices)
-        rows = 2048 if stage == 'predictor' else 512
-        return cls(stage, clock.num_tokens, 64 if all_mature else rows, rows)
+        return cls(stage, clock.num_tokens)
 
 
 @dataclass(frozen=True)

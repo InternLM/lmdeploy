@@ -17,7 +17,6 @@ class NCPSelfRoute(nn.Module):
         super().__init__()
         self.num_sources = 2 + index // config.self_mudd_block_size
         self.compute_streams = 1 if index == depth - 1 else 4
-        self.projection_rows = 2048 if stage == 'predictor' else 8192
         self.round_router_projection = self.compute_streams == 1 or (stage != 'predictor' and self.num_sources > 2)
         self.eps = config.mudd_epsilon
         width = self.compute_streams * self.num_sources
@@ -27,7 +26,7 @@ class NCPSelfRoute(nn.Module):
         self.router_w1 = make_linear(config.hidden_size, width, dtype, device)
         self.router_w2 = make_linear(width, width, dtype, device)
         self.static_weight = make_parameter((self.compute_streams, self.num_sources), dtype, device)
-        self.operator = SelfMudd(SelfMuddBuildSpec(self.num_sources, self.compute_streams, self.projection_rows,
+        self.operator = SelfMudd(SelfMuddBuildSpec(self.num_sources, self.compute_streams,
                                                   self.round_router_projection, self.eps, uses_xtuner(config),
                                                    clock='concept' if stage == 'predictor' else 'text'))
 

@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Parameter-free wrappers for bounded projection and normalization."""
+"""Parameter-free wrappers for packed projection and bounded normalization."""
 from torch import Tensor
 
 from lmdeploy.pytorch.backends import get_backend
@@ -8,15 +8,15 @@ from lmdeploy.pytorch.models.patch import get_build_model_context
 
 
 class NormLinear:
-    """Apply the NormLinearImpl padded projection contract."""
+    """Apply the NormLinearImpl packed projection contract."""
 
     def __init__(self):
         self.impl = get_backend().build_op(NormLinearBuildSpec(),
             enable_deterministic=get_build_model_context().enable_deterministic)
 
-    def __call__(self, x: Tensor, weight: Tensor, rows: int, norm_weight: Tensor | None = None,
+    def __call__(self, x: Tensor, weight: Tensor, norm_weight: Tensor,
                  eps: float = 1e-6) -> Tensor:
-        return self.impl.forward(x, weight, rows, norm_weight, eps)
+        return self.impl.forward(x, weight, norm_weight, eps)
 
 
 class ChunkedRMSNorm:

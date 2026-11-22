@@ -48,7 +48,6 @@ class SelfMuddBuildSpec(BuildSpec[SelfMuddImpl]):
     """Source/stream counts and the checkpoint's projection rounding policy."""
     num_sources: int
     compute_streams: int
-    projection_rows: int
     round_router_projection: bool
     eps: float
     use_xtuner_rounding: bool = False

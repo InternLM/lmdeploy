@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from torch import Tensor
+from torch.nn import functional as F
 
 from .base import BuildSpec
 
@@ -47,6 +48,11 @@ class ConceptState:
 
 class ConceptStateImpl(ABC):
     """Pool four text rows, then align and publish completed concept rows."""
+
+    def project_heads(self, hidden: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
+        """Project completed concept rows and add the head bias before BF16
+        rounding."""
+        return F.linear(hidden, weight, bias)
 
     @abstractmethod
     def pool(self, hidden: Tensor, sources: tuple[Tensor, ...], state: ConceptState,

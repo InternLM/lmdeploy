@@ -7,6 +7,8 @@ import torch
 import triton
 from torch.nn import functional as F
 
+from ...packed_linear import packed_linear
+from ..router import project_concept_router
 from .cross_reductions import (
     cross_mix_3,
     cross_mix_5,
@@ -20,7 +22,6 @@ from .source_reductions import stats3, stats5
 
 
 def cross_scores(current, reciprocal, weights, materialize_projection):
-    projection_rows = 8192 if materialize_projection else 2048
     x = current.reshape(-1, 4096).contiguous()
     n = len(x)
     sources = weights.static_logits.shape[-1]
@@ -36,34 +37,21 @@ def cross_scores(current, reciprocal, weights, materialize_projection):
         num_warps=4,
         enable_fp_fusion=True,
     )
-    router_w1 = weights.router_w1
     if materialize_projection:
         router_w1 = weights.padded_router_w1
         if router_w1 is None:
             router_w1 = F.pad(weights.router_w1, (0, 0, 0, -width % 8))
-    hidden_parts = []
-    for part in norm.split(projection_rows):
-        pad = x.new_zeros((projection_rows, 4096))
-        pad[: len(part)] = part
-        if materialize_projection:
-            raw = F.linear(pad, router_w1)
-            h = x.new_empty((projection_rows, width))
-            {3: gelu_pad3, 5: gelu_pad5}[sources][
-                (triton.cdiv(h.numel(), 512),)
-            ](raw, h, h.numel(), XBLOCK=512, num_warps=8, enable_fp_fusion=True)
-        else:
-            h = F.linear(pad, weights.router_w1)
-            self2_gelu[(triton.cdiv(h.numel(), 256),)](
-                h, h.numel(), XBLOCK=256, num_warps=4, enable_fp_fusion=True
-            )
-        hidden_parts.append(h[: len(part)])
-    hidden = torch.cat(hidden_parts).contiguous()
-    parts = []
-    for part in hidden.split(projection_rows):
-        pad = x.new_zeros((projection_rows, width))
-        pad[: len(part)] = part
-        parts.append(F.linear(pad, weights.router_w2)[: len(part)])
-    scores = torch.cat(parts).contiguous()
+        raw = packed_linear(norm, router_w1)
+        h = x.new_empty((n, width))
+        {3: gelu_pad3, 5: gelu_pad5}[sources][
+            (triton.cdiv(h.numel(), 512),)
+        ](raw, h, h.numel(), XBLOCK=512, num_warps=8, enable_fp_fusion=True)
+    else:
+        h = project_concept_router(norm, weights.router_w1)
+        self2_gelu[(triton.cdiv(h.numel(), 256),)](
+            h, h.numel(), XBLOCK=256, num_warps=4, enable_fp_fusion=True
+        )
+    scores = F.linear(h, weights.router_w2)
     return scores.view(n, 4, sources)
 
 

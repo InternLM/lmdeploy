@@ -1,9 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bounded zero-centered normalization and matrix projection."""
-import torch
-import torch.nn.functional as F
+"""Zero-centered normalization and matrix projection."""
 
 
 def zero_centered_rms_norm(x, weight, eps):
@@ -18,24 +16,12 @@ def zero_centered_rms_norm(x, weight, eps):
     return output.view(x.shape)
 
 
-def norm_linear(x, weight, rows, norm_weight=None, eps=1e-6):
-    """Use bounded GEMM shapes; normalize the padded latent before GEMM."""
+def norm_linear(x, weight, norm_weight, eps=1e-6):
+    """Project packed rows after zero-centered RMS normalization."""
     from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
-    outputs = []
-    for part in x.reshape(-1, x.shape[-1]).split(rows):
-        padded = F.pad(part, (0, 0, 0, rows - len(part))).contiguous()
-        if norm_weight is not None:
-            padded = zero_centered_rms_norm(padded, norm_weight, eps)
-        result = general_gemm(weight, padded, out_dtype=x.dtype)[0]
-        outputs.append(result[:len(part)].clone() if len(part) < rows else result)
-    return torch.cat(outputs) if len(outputs) > 1 else outputs[0]
 
-
-def padded_linear(x, weight, rows):
-    """Apply BF16 linear to fixed row tiles and return only the valid rows."""
-    parts = []
-    for part in x.reshape(-1, x.shape[-1]).split(rows):
-        padded = F.pad(part, (0, 0, 0, rows - len(part)))
-        result = F.linear(padded, weight)
-        parts.append(result if len(part) == rows else result[:len(part)].clone())
-    return torch.cat(parts) if len(parts) > 1 else parts[0]
+    matrix = x.reshape(-1, x.shape[-1])
+    if not matrix.shape[0]:
+        return x.new_empty((0, weight.shape[0]))
+    normalized = zero_centered_rms_norm(matrix, norm_weight, eps)
+    return general_gemm(weight, normalized, out_dtype=x.dtype)[0]

@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from ...packed_linear import packed_linear
 from ..router import _w2
 from .source_pair import self2_gelu
 
@@ -137,26 +138,17 @@ def _mix(
         )
 
 
-def _router_projection(weights, normalized, profile_rows):
-    # The single-stream W1 stores BF16 to a padded, contiguous output before
-    # GELU. Keeping its physical layout also fixes the cuBLAS algorithm.
+def _router_projection(weights, normalized):
+    # The GELU input retains the packed output-channel layout.
     width = weights.router_w1.shape[0]
-    weight = normalized.new_zeros((((width + 7) // 8) * 8, 4096)).T
-    weight[:, :width].copy_(weights.router_w1.T)
-    parts = []
-    for part in normalized.split(profile_rows):
-        padded = normalized.new_zeros((profile_rows, 4096))
-        padded[: len(part)].copy_(part)
-        projection = torch.mm(padded, weight)
-        self2_gelu[(triton.cdiv(projection.numel(), 512),)](
-            projection,
-            projection.numel(),
-            XBLOCK=512,
-            num_warps=4,
-            enable_fp_fusion=True,
-        )
-        parts.append(projection[: len(part), :width].contiguous())
-    return torch.cat(parts) if len(parts) > 1 else parts[0]
+    weight = weights.router_w1
+    if width % 8:
+        weight = torch.nn.functional.pad(weight, (0, 0, 0, -width % 8))
+    projection = packed_linear(normalized, weight)
+    self2_gelu[(triton.cdiv(projection.numel(), 512),)](
+        projection, projection.numel(), XBLOCK=512, num_warps=4, enable_fp_fusion=True
+    )
+    return projection[:, :width].contiguous()
 
 
 def route_text_sources(spec, weights, current, history):
@@ -177,7 +169,7 @@ def route_text_sources(spec, weights, current, history):
         block,
         num_warps=16,
     )
-    hidden = _router_projection(weights, normalized, spec.projection_rows)
+    hidden = _router_projection(weights, normalized)
     scores = torch.empty_like(hidden)
     _w2[(triton.cdiv(rows, 64), triton.cdiv(width, 16))](
         hidden,

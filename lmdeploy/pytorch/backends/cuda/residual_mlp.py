@@ -7,6 +7,6 @@ class CudaResidualMLPImpl(ResidualMLPImpl):
         from lmdeploy.pytorch.kernels.cuda.residual_rms_norm import input_rms
         return input_rms(hidden, weight, block)
 
-    def forward(self, attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, rows, block):
+    def forward(self, attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block):
         from lmdeploy.pytorch.kernels.cuda.residual_rms_norm import residual_mlp
-        return residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, rows, block)
+        return residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block)

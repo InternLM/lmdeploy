@@ -79,7 +79,7 @@ class NCPGatedDeltaNet(nn.Module):
         self.out_proj = make_linear(self.value_width, config.hidden_size, dtype, device)
         spec = GatedDeltaChunkBuildSpec(config.linear_num_key_heads, config.linear_num_value_heads,
                                        config.linear_key_head_dim, config.linear_value_head_dim,
-                                       config.linear_conv_kernel_dim, config.layernorm_epsilon)
+                                       config.linear_conv_kernel_dim, config.layernorm_epsilon, clock=clock)
         self.gdn = GatedDeltaChunk(spec)
 
 
@@ -93,8 +93,7 @@ class NCPGatedDeltaNet(nn.Module):
         convolution = self.convolution_weight if self.convolution_weight is not None else self.conv1d.weight
         weights = GatedDeltaChunkWeights(self.in_proj.weight, convolution.squeeze(1),
                                          self.A_log, self.dt_bias, self.out_norm.weight, self.out_proj.weight)
-        gate_rows = 2048 if self.clock == 'concept' else 8192
-        return self.gdn(q, k, v, weights, state, metadata, workspace, gate_rows)
+        return self.gdn(q, k, v, weights, state, metadata, workspace)
 
 
 @dataclass(frozen=True)
@@ -165,12 +164,11 @@ class NCPMLAttention(nn.Module):
         import torch.nn.functional as F
 
         c = self.config
-        rows = 2048 if self.clock == 'concept' else 8192
-        q_down = self.projection(q_input, self.q_down.weight, rows)
-        query = self.projection(q_down, self.q_up.weight, rows, self.q_norm.weight, self.q_norm.eps)
-        latent, key_pos = self.projection(k_input, self.kv_down.weight, rows).split(
+        q_down = self.q_down(q_input)
+        query = self.projection(q_down, self.q_up.weight, self.q_norm.weight, self.q_norm.eps)
+        latent, key_pos = self.kv_down(k_input).split(
             (c.kv_lora_rank, c.qk_pos_emb_head_dim), dim=-1)
-        kv = self.projection(latent, self.kv_up.weight, rows, self.kv_norm.weight, self.kv_norm.eps)
+        kv = self.projection(latent, self.kv_up.weight, self.kv_norm.weight, self.kv_norm.eps)
         query = query.reshape(-1, c.num_attention_heads, c.qk_head_dim + c.qk_pos_emb_head_dim)
         kv = kv.reshape(-1, c.num_attention_heads, c.qk_head_dim + c.v_head_dim)
         q_content, q_pos = query.split((c.qk_head_dim, c.qk_pos_emb_head_dim), dim=-1)
@@ -200,15 +198,14 @@ class NCPMLAttention(nn.Module):
                                            self.kv_down.weight, self.kv_norm.weight, self.kv_up.weight,
                                            self.q_content_norm.weight, self.k_content_norm.weight,
                                            self.q_pos_norm.weight, self.k_pos_norm.weight)
-            rows = 2048 if self.clock == 'concept' else 8192
             query, key, value = self.mla_projection(q_input, k_input, positions, metadata.inv_freq,
-                                                    metadata.attention_factor, rows, weights)
+                                                    metadata.attention_factor, weights)
         k_cache, v_cache = self.get_kv_caches(block_caches)
         output = self.attention(query, key, value, k_cache, v_cache, metadata.attention, inplace=False)
-        rows = 2048 if self.clock == 'concept' else 8192
+        hidden = output.flatten(-2)
         if self.mla_projection is not None:
-            return self.mla_projection.output(output.flatten(-2), self.out_proj.weight, rows)
-        return self.projection(output.flatten(-2), self.out_proj.weight, rows)
+            return self.mla_projection.project_output(hidden, self.out_proj.weight)
+        return self.out_proj(hidden)
 
     def get_block_cache_requests(self, context):
         page_size = context.geometry.kernel_block_size
@@ -249,31 +246,26 @@ class NCPLayer(nn.Module):
         self.self_attn_output_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'mudd', dtype, device)
         self.mlp_output_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'mudd', dtype, device)
 
-
     def forward_mlp(self, hidden, row_layout):
-        """Fused TE norm/FC1 arithmetic, then FP32 SwiGLU and bounded FC2."""
+        """Zero-centered TE norm and FC1, then FP32 SwiGLU and FC2 on the
+        packed rows."""
         if hidden.ndim != 2 or len(hidden) != row_layout.num_rows:
             raise ValueError('MLP inputs must match the selected stage rows.')
         if not len(hidden):
             return hidden
-        projected = self.projection(hidden, self.fc1.weight, row_layout.fc1_rows,
-                                self.post_norm.weight, self.post_norm.eps)
+        projected = self.projection(hidden, self.fc1.weight,
+                                    self.post_norm.weight, self.post_norm.eps)
         gate, up = projected.chunk(2, dim=-1)
         activated = (F.silu(gate.float()) * up.float()).to(hidden.dtype)
-        outputs = []
-        for part in activated.split(row_layout.fc2_rows):
-            padded = F.pad(part, (0, 0, 0, row_layout.fc2_rows - len(part)))
-            result = F.linear(padded, self.fc2.weight)
-            outputs.append(result[:len(part)].clone() if len(part) < row_layout.fc2_rows else result)
-        output = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
+        output = self.fc2(activated)
         return hidden + self.mlp_output_norm(output)
 
     def forward(self, streams, row_layout, gdn_metadata, mla_metadata, state_caches, block_caches, workspace):
         q, k, v, residual = streams
         if self.residual_mlp is not None:
             is_gdn = isinstance(self.attention, NCPGatedDeltaNet)
-            rows = 2048 if row_layout.stage == 'predictor' else 512
-            block = 4096 if is_gdn and rows == 512 else 2048
+            block = 4096 if is_gdn and row_layout.stage != 'predictor' else 2048
+
             def normalize(x):
                 return self.residual_mlp.normalize(x, self.input_norm.weight, block)
             q, k = normalize(q), normalize(k)
@@ -282,8 +274,8 @@ class NCPLayer(nn.Module):
             else:
                 output = self.attention(q, k, mla_metadata, block_caches)
             return self.residual_mlp(output, residual, self.self_attn_output_norm.weight,
-                                             self.post_norm.weight, self.mlp_output_norm.weight,
-                                             self.fc1.weight, self.fc2.weight, rows, block)
+                                     self.post_norm.weight, self.mlp_output_norm.weight,
+                                     self.fc1.weight, self.fc2.weight, block)
         if isinstance(self.attention, NCPGatedDeltaNet):
             output = self.attention(self.input_norm(q), self.input_norm(k), self.input_norm(v),
                                     gdn_metadata, state_caches, workspace)

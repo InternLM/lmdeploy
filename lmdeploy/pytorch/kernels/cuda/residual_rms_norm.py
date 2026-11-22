@@ -12,6 +12,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from .packed_linear import packed_linear
+
 
 @triton.jit
 def post_norm(
@@ -241,8 +243,7 @@ def input_rms(hidden, weight, block):
     return output
 
 
-def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, rows, block):
-    from .norm_linear import padded_linear
+def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block):
     from .packed_swiglu import swiglu
 
     n = len(residual)
@@ -253,8 +254,8 @@ def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc
     gamma = attention_scale + 1.0
     post_norm[(n,)](attention, residual, gamma, post_scale + 1.0, sums, normalized, n, 4096,
                     XBLOCK=1, R0_BLOCK=1024, num_warps=8, enable_fp_fusion=True)
-    activated = swiglu(padded_linear(normalized, fc1, rows))
-    projected = padded_linear(activated, fc2, rows)
+    activated = swiglu(packed_linear(normalized, fc1))
+    projected = packed_linear(activated, fc2)
     output = attention.clone()
     finish[(n,)](output, projected, residual, sums, gamma, mlp_scale + 1.0, n, 4096,
                  XBLOCK=1, R0_BLOCK=block, num_warps=16, enable_fp_fusion=True)

@@ -3,9 +3,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Packed MUDD controller projections and explicit softmax boundaries."""
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
+
+from ..packed_linear import packed_linear
+
+
+def project_concept_router(hidden, weight):
+    """Keep FP32 accumulation through W1 for unaligned concept router
+    widths."""
+    if weight.shape[0] % 8:
+        return packed_linear(hidden, weight, groups=8)
+    return F.linear(hidden, weight)
 
 
 @triton.jit

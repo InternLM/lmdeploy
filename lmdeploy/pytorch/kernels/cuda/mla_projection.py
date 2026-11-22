@@ -7,18 +7,15 @@ import torch
 import triton
 
 from . import mla_normalization as kernel
-from .norm_linear import padded_linear
+from .packed_linear import packed_linear
 
 
-def project_mla(q_input, k_input, positions, inv_freq, factor, rows, weights):
+def project_mla(q_input, k_input, positions, inv_freq, factor, weights):
     """Project packed BF16 rows and rotate only the positional 64
     coordinates."""
     n = len(q_input)
 
-    def linear(x, weight):
-        return padded_linear(x, weight, rows)
-
-    q_down = linear(q_input, weights.q_down).reshape(n, 1536).contiguous()
+    q_down = packed_linear(q_input, weights.q_down).reshape(n, 1536).contiguous()
     kernel.qnorm[(n,)](
         q_down,
         weights.q_norm + 1.0,
@@ -29,8 +26,8 @@ def project_mla(q_input, k_input, positions, inv_freq, factor, rows, weights):
         num_warps=16,
         enable_fp_fusion=True,
     )
-    qup = linear(q_down, weights.q_up).reshape(n, 6144).contiguous()
-    kv_down = linear(k_input, weights.kv_down).reshape(n, 576).contiguous()
+    qup = packed_linear(q_down, weights.q_up).reshape(n, 6144).contiguous()
+    kv_down = packed_linear(k_input, weights.kv_down).reshape(n, 576).contiguous()
     latent = kv_down.new_empty((n, 512))
     kernel.kvnorm[(n,)](
         kv_down,
@@ -42,9 +39,7 @@ def project_mla(q_input, k_input, positions, inv_freq, factor, rows, weights):
         num_warps=4,
         enable_fp_fusion=True,
     )
-    kvup = (
-        linear(latent, weights.kv_up).reshape(n, 10752).contiguous()
-    )
+    kvup = packed_linear(latent, weights.kv_up).reshape(n, 10752).contiguous()
     qp = qup.new_empty((n, 24, 64))
     kp = qup.new_empty((n, 1, 64))
     query = qup.new_empty((n, 24, 256))

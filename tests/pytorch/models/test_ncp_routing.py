@@ -17,16 +17,13 @@ def layout(histories, counts, stage, prompts=None):
     return NCPRowLayout.build(metadata, stage)
 
 
-@pytest.mark.parametrize('stage,tile', [('encoder', 512), ('predictor', 2048), ('decoder', 512)])
-def test_mlp_tiles_follow_selected_requests(stage, tile):
-    assert layout([0], [64], stage).fc1_rows == tile
-    assert layout([259], [1], stage, [256]).fc1_rows == 64
-    mixed = layout([259, 0], [1, 4], stage, [256, 64])
-    assert mixed.fc1_rows == mixed.fc2_rows == tile
-    # An early request with no new concept must not change predictor GEMM shape.
-    selected = layout([259, 0], [1, 1], stage, [256, 64])
-    assert selected.fc1_rows == (64 if stage == 'predictor' else tile)
-    assert layout([260], [1], stage, [256]).fc2_rows == tile
+@pytest.mark.parametrize('stage', ['encoder', 'predictor', 'decoder'])
+def test_stage_rows_follow_selected_clock(stage):
+    concept = stage == 'predictor'
+    assert layout([0], [64], stage).num_rows == (16 if concept else 64)
+    assert layout([259, 0], [1, 4], stage, [256, 64]).num_rows == (2 if concept else 5)
+    assert layout([259, 0], [1, 1], stage, [256, 64]).num_rows == (1 if concept else 2)
+    assert layout([260], [1], stage, [256]).num_rows == (0 if concept else 1)
     assert layout([0], [0], stage).num_rows == 0
 
 
@@ -37,8 +34,8 @@ def test_phase_crossing_is_rejected_before_layers(history, count, prompt):
 
 
 def test_long_prompt_cutoff_and_reorder():
-    assert layout([4095], [1], 'encoder', [4098]).fc1_rows == 512
-    assert layout([4096], [1], 'encoder', [4098]).fc1_rows == 64
+    assert layout([4095], [1], 'predictor', [4098]).num_rows == 1
+    assert layout([4096], [1], 'predictor', [4098]).num_rows == 0
     before = layout([259, 0], [1, 4], 'predictor', [256, 64])
     after = layout([0, 259], [4, 1], 'predictor', [64, 256])
     assert before == after
@@ -97,7 +94,7 @@ def test_depth_sources_bank_normalization_and_shared_reciprocal(stage, depth, co
     monkeypatch.setattr(router, 'shared_inverse_rms', reciprocal)
     rows = torch.zeros(3, 16)
     banks = tuple(tuple(torch.full_like(rows, j + 1) for j in range(n)) for n in counts)
-    row_layout = NCPRowLayout(stage, 3, 512, 512)
+    row_layout = NCPRowLayout(stage, 3)
     output, sources = stack(rows, routes, row_layout, None, None, None, None, None,
                              banks, torch.zeros_like(rows) if stage == 'decoder' else None)
     assert len(seen) == depth and torch.equal(output, torch.full_like(rows, depth))
@@ -109,7 +106,7 @@ def test_depth_sources_bank_normalization_and_shared_reciprocal(stage, depth, co
         assert all(a[1] == b[1] for a, b in zip(*calls))
     # Dummy work has no router, attention, normalization or state mutation.
     previous = len(reductions)
-    result, _ = stack(rows[:0], routes, NCPRowLayout(stage, 0, 512, 512), None, None, None, None, None,
+    result, _ = stack(rows[:0], routes, NCPRowLayout(stage, 0), None, None, None, None, None,
                        tuple(tuple(x[:0] for x in bank) for bank in banks), rows[:0] if stage == 'decoder' else None)
     assert result.shape == (0, 16) and len(reductions) == previous
 
@@ -152,29 +149,26 @@ def test_cross_router_zero_gate_and_normalized_weights(stage, sources):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA TE MLP')
-@pytest.mark.parametrize('stage,rows,mature',
-                         [('encoder', 513, False), ('predictor', 2049, False), ('decoder', 65, True)])
+@pytest.mark.parametrize('stage,rows',
+                         [('encoder', 513), ('predictor', 2049), ('decoder', 1)])
 @torch.inference_mode()
-def test_mlp_te_fc1_and_fixed_fc2(stage, rows, mature):
+def test_mlp_projects_packed_rows(stage, rows):
     from torch.nn import functional as F
     from transformer_engine.pytorch import LayerNormLinear
     layer = NCPLayer(make_config(hidden_size=128, intermediate_size=256), 0, torch.bfloat16, 'cuda',
                      layer_id=0, clock='text')
     for param in layer.parameters():
         param.uniform_(-0.1, 0.1)
-    tile = 2048 if stage == 'predictor' else 512
-    row_layout = NCPRowLayout(stage, rows, 64 if mature else tile, tile)
+    row_layout = NCPRowLayout(stage, rows)
     reference = LayerNormLinear(128, 512, eps=1e-6, bias=False, normalization='RMSNorm',
                                 params_dtype=torch.bfloat16, zero_centered_gamma=True, device='cuda').eval()
     reference.weight = layer.fc1.weight
     reference.layer_norm_weight = layer.post_norm.weight
     x = torch.randn(rows, 128, device='cuda', dtype=torch.bfloat16)
-    projected = torch.cat([reference(F.pad(part, (0, 0, 0, row_layout.fc1_rows - len(part))))[:len(part)]
-                           for part in x.split(row_layout.fc1_rows)])
+    projected = reference(x)
     gate, up = projected.chunk(2, -1)
     activated = (F.silu(gate.float()) * up.float()).to(x.dtype)
-    fc2 = torch.cat([F.linear(F.pad(part, (0, 0, 0, tile - len(part))), layer.fc2.weight)[:len(part)]
-                     for part in activated.split(tile)])
+    fc2 = F.linear(activated, layer.fc2.weight)
     expected = x + F.rms_norm(fc2, (128,), layer.mlp_output_norm.weight + 1.0, 1e-6)
     actual = layer.forward_mlp(x, row_layout)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

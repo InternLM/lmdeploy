@@ -59,7 +59,7 @@ def make_gdn_model(rows=256, requests=3):
     # executable NCP model. Build its parameter tree on CPU, then move it.
     model = make_model(config, device='cpu', build_model_ctx=context).cuda()
     model.model.gdn_workspace = GatedDeltaChunkWorkspace(
-        model.model.encoder.layers[0].attention.gdn.spec, 16, requests, rows, torch.bfloat16, 'cuda')
+        model.model.encoder.layers[0].attention.gdn.spec, requests, rows, torch.bfloat16, 'cuda')
     model_config = AutoModelConfigBuilder.build(config)
     model_config.dtype = torch.bfloat16
     cache = CacheConfig(requests, 64, 0, 8, kernel_block_size=64,
@@ -88,7 +88,7 @@ def make_gdn_model(rows=256, requests=3):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA GDN arithmetic')
 @torch.inference_mode()
-def test_full_prefill_matches_chunked_prefill_and_decode():
+def test_full_prefill_matches_chunked_prefill_and_decode(monkeypatch):
     model, cfg, cache, full_state = make_gdn_model()
     incremental = StateCacheEngine(cache, cfg)
     layer = model.model.encoder.layers[0].attention
@@ -96,11 +96,24 @@ def test_full_prefill_matches_chunked_prefill_and_decode():
     x = torch.randn(129, 16, generator=torch.Generator().manual_seed(87)).to(device='cuda', dtype=torch.bfloat16)
     full = layer(x, x * 2, x * 0.5, GatedDeltaChunkMetadata.build([0], [0, 129], [1], 'cuda'),
                  full_state.named_state_caches, workspace)
+    from lmdeploy.pytorch.kernels.cuda import packed_linear as kernel
+
+    projected_rows = {}
+    projection_weights = (*layer.in_proj.weight.split(layer.split_sizes), layer.out_proj.weight)
+    linear = kernel.packed_linear
+
+    def track_rows(input, weight, *args, **kwargs):
+        projected_rows[weight.data_ptr()] = input.shape[0]
+        return linear(input, weight, *args, **kwargs)
+
+    monkeypatch.setattr(kernel, 'packed_linear', track_rows)
     outputs, start = [], 0
     for count in [63, 1, 1, 1, 1, 60, 1, 1]:
         part = x[start:start + count]
         meta = GatedDeltaChunkMetadata.build([start], [0, count], [1], 'cuda')
         outputs.append(layer(part, part * 2, part * 0.5, meta, incremental.named_state_caches, workspace))
+        assert all(projected_rows[w.data_ptr()] == count for w in projection_weights)
+        projected_rows.clear()
         start += count
     torch.testing.assert_close(torch.cat(outputs), full, rtol=0, atol=0)
     a, b = layer.get_state_caches(full_state.named_state_caches), layer.get_state_caches(incremental.named_state_caches)
@@ -168,7 +181,7 @@ def test_model_forward_two_clocks_reorder_and_inactive_predictor():
 def test_workspace_overflow_and_invalid_slot_do_not_mutate_state():
     model, _, _, state = make_gdn_model()
     layer = model.model.encoder.layers[0].attention
-    small = GatedDeltaChunkWorkspace(layer.gdn.spec, 16, 1, 32, torch.bfloat16, 'cuda')
+    small = GatedDeltaChunkWorkspace(layer.gdn.spec, 1, 32, torch.bfloat16, 'cuda')
     pointers = [buffer.data_ptr() for buffer in small.buffers()]
     x = torch.zeros(33, 16, dtype=torch.bfloat16, device='cuda')
     before = state.allocation.pools[0].tensor.clone()

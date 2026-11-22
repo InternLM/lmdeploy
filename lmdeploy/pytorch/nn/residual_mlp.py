@@ -15,5 +15,5 @@ class ResidualMLP:
         return self.impl.normalize(hidden, weight, block)
 
     def __call__(self, attention: Tensor, residual: Tensor, attention_scale: Tensor, post_scale: Tensor,
-                 mlp_scale: Tensor, fc1: Tensor, fc2: Tensor, rows: int, block: int) -> Tensor:
-        return self.impl.forward(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, rows, block)
+                 mlp_scale: Tensor, fc1: Tensor, fc2: Tensor, block: int) -> Tensor:
+        return self.impl.forward(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block)
