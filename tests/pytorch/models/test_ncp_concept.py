@@ -209,3 +209,29 @@ def test_full_phase_requires_complete_input_in_original_order():
     split = phases((32768,), 4096)
     assert len(split) == 8
     assert all(not phase.covers_input(32768) for phase in split)
+
+
+def test_full_phase_reuses_metadata_without_packed_indices():
+    info = make_inputs([0, 12, 1], [0, 1, 4], [1, 2, 3]).sequence_info
+    meta = NCPMetadata.build(info)
+    phase, = iter_ncp_phases(info, 5, meta)
+    assert phase.metadata is meta and phase.covers_input(5)
+    assert phase.input_ranges is None and phase.input_indices == tuple(range(5))
+    assert meta.text.request_indices == (1, 2)
+
+
+@pytest.mark.parametrize('wanted', [
+    (range(7, 8), range(8, 9), range(19, 20)),
+    (range(2, 7), range(8, 8), range(10, 19)),
+    (range(0), range(0), range(0)),
+])
+def test_copy_selected_hidden_across_reordered_split_phases(wanted):
+    from itertools import accumulate
+    info = make_inputs([0, 256, 252], [8, 1, 11], [3, 1, 2], [256, 256, 256]).sequence_info
+    hidden = torch.arange(40).reshape(20, 2)
+    offsets = tuple(accumulate(map(len, wanted), initial=0))
+    result = hidden.new_full((offsets[-1], 2), -1)
+    for phase in iter_ncp_phases(info, 8, NCPMetadata.build(info)):
+        assert not phase.covers_input(len(hidden))
+        phase.copy_output_rows(hidden[list(phase.input_indices)], result, wanted, offsets)
+    assert torch.equal(result, torch.cat([hidden[r.start:r.stop] for r in wanted]))

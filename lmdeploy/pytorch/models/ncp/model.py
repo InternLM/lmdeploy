@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections.abc import Iterable
+from itertools import accumulate
 
 import torch
 from torch import nn
@@ -306,11 +307,11 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     block_caches=context.block_caches, inputs_embeds=inputs_embeds,
                     sequence_info=context.sequence_info,
                     block_offsets=context.block_offsets, kernel_block_size=context.cache_config.kernel_block_size,
-                    is_dummy=context.is_dummy)
+                    is_dummy=context.is_dummy, output_ranges=None)
 
     def forward(self, input_ids=None, position_ids=None, past_key_values=None, attn_metadata=None,
                 inputs_embeds=None, ncp_metadata=None, sequence_info=None, state_caches=None, block_caches=None,
-                block_offsets=None, kernel_block_size=64, is_dummy=False,
+                block_offsets=None, kernel_block_size=64, is_dummy=False, output_ranges=None,
                 **kwargs):
         from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
 
@@ -337,30 +338,53 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             raise ValueError('NCP packed input rows disagree with sequence metadata.')
         result = None
         budget = self.model.gdn_workspace.max_rows
-        for phase in iter_ncp_phases(sequence_info, budget):
+        for phase in iter_ncp_phases(sequence_info, budget, ncp_metadata):
             whole = phase.covers_input(count)
+            metadata = phase.metadata
             if whole:
-                selected, metadata = flat, ncp_metadata
-                pages = block_offsets
+                selected, pages = flat, block_offsets
             else:
-                indices = torch.tensor(phase.input_indices, device=flat.device, dtype=torch.long)
-                selected, metadata = flat.index_select(0, indices), phase.metadata
-                requests = torch.tensor(phase.request_indices, device=flat.device, dtype=torch.long)
-                pages = block_offsets.index_select(0, requests)
-            stages = (metadata.text, metadata.concept)
-            gdn = tuple(GatedDeltaChunkMetadata.build(stage.history_lengths, stage.query_offsets,
-                                                      stage.state_ids, flat.device) for stage in stages)
+                span = phase.input_slice
+                if span is None:
+                    indices = torch.tensor(phase.input_indices, device=flat.device, dtype=torch.long)
+                    selected = flat.index_select(0, indices)
+                else:
+                    selected = flat[span]
+                if phase.request_indices == tuple(range(len(block_offsets))):
+                    pages = block_offsets
+                else:
+                    requests = torch.tensor(phase.request_indices, device=flat.device, dtype=torch.long)
+                    pages = block_offsets.index_select(0, requests)
             layers = (self.model.encoder.layers[3].attention, self.model.predictor.layers[3].attention)
-            mla = tuple(layer.prepare_metadata(stage, pages, kernel_block_size // divisor, self.rotary)
-                        for layer, stage, divisor in zip(layers, stages, (1, 4)))
+            gdn, mla = [], []
+            for stage, layer, divisor in zip((metadata.text, metadata.concept), layers, (1, 4)):
+                if stage.num_tokens:
+                    gdn.append(GatedDeltaChunkMetadata.build(stage.history_lengths, stage.query_offsets,
+                                                             stage.state_ids, flat.device))
+                    mla.append(layer.prepare_metadata(stage, pages, kernel_block_size // divisor, self.rotary))
+                else:
+                    gdn.append(None)
+                    mla.append(None)
             hidden = selected if inputs_embeds is not None else self.model.embed_tokens(selected)
             concept_metadata = build_concept_metadata(metadata, flat.device)
             output = self.model(hidden, metadata, concept_metadata, gdn, mla, state_caches, block_caches)
             if whole:
                 return output.unsqueeze(0)
             if result is None:
-                result = output.new_empty((count, self.config.hidden_size))
-            result.index_copy_(0, indices, output)
+                if output_ranges is None:
+                    rows = count
+                else:
+                    offsets = tuple(accumulate(map(len, output_ranges), initial=0))
+                    rows = offsets[-1]
+                result = output.new_empty((rows, self.config.hidden_size))
+            if output_ranges is not None:
+                phase.copy_output_rows(output, result, output_ranges, offsets)
+            elif span is not None:
+                result[span].copy_(output)
+            else:
+                result.index_copy_(0, indices, output)
         if result is None:
             result = self.model.embed_tokens.weight.new_empty((0, self.config.hidden_size))
+        if output_ranges is not None:
+            return dict(hidden_states=result.unsqueeze(0), hidden_rows_selected=True)
         return result.unsqueeze(0)

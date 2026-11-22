@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from functools import partial
+from itertools import accumulate
 from multiprocessing.reduction import ForkingPickler
 from os import getenv
 from typing import Any
@@ -248,6 +249,7 @@ def model_forward(
     state_cache_engine: StateCacheEngine,
     stream: torch.cuda.Stream = None,
     cache_inputs: CacheCheckpointInputs | None = None,
+    output_ranges: tuple[range, ...] | None = None,
 ):
     """Perform model forward."""
     compact = inputs.ssm_state_meta
@@ -295,6 +297,8 @@ def model_forward(
                 past_key_values=cache_engine.gpu_cache,
                 context=context,
             )
+            if output_ranges is not None and 'output_ranges' in input_dict:
+                input_dict['output_ranges'] = output_ranges
             output = model(**input_dict)
             if not isinstance(output, dict):
                 output = dict(hidden_states=output)
@@ -687,13 +691,26 @@ class BaseModelAgent:
         if memdecode_agent is not None and return_logits:
             raise RuntimeError('MemDecode does not support returned prompt logits yet.')
 
-        ret = await self.async_forward(inputs, cache_inputs=cache_inputs)
-        if self._is_prefill_input_logprobs(inputs):
-            # Scoring projects bounded tiles after target selection.
-            ret['input_hidden_states'] = self._get_input_hidden_states(ret['hidden_states'][0], inputs)
+        # Only plain AR prefill may let a segmented model assemble selected rows.
+        # All-hidden consumers (speculation, MemDecode, explicit logits) keep their layout.
+        info = getattr(inputs, 'sequence_info', None)
+        scoring = self._is_prefill_input_logprobs(inputs)
+        kwargs = {}
+        if (info is not None and not inputs.is_decoding and not inputs.is_dummy and not return_logits
+                and memdecode_agent is None and not self.spec_agent.is_enabled()):
+            from lmdeploy.pytorch.strategies.ar.model_agent import ARModelAgentStrategy
+            if scoring:
+                kwargs['output_ranges'] = inputs.logit_ranges
+            elif isinstance(self.agent_strategy, ARModelAgentStrategy) and all(info.query_lengths):
+                kwargs['output_ranges'] = tuple(range(end - 1, end) for end in accumulate(info.query_lengths))
+        ret = await self.async_forward(inputs, cache_inputs=cache_inputs, **kwargs)
+        selected = ret.pop('hidden_rows_selected', False)
+        if scoring:
+            hidden = ret['hidden_states'][0]
+            ret['input_hidden_states'] = hidden if selected else self._get_input_hidden_states(hidden, inputs)
             return ret
 
-        if not return_logits:
+        if not return_logits and not selected:
             ret = self._postprocess_forward_output(ret, inputs)
 
         if memdecode_agent is not None:
@@ -1796,7 +1813,8 @@ class BaseModelAgent:
                 self.memdecode_agent.set_cache_config(self.cache_config)
                 self.memdecode_agent.build_cache_engine(self.cache_stream)
 
-    def _forward_impl(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None):
+    def _forward_impl(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None,
+                      output_ranges: tuple[range, ...] | None = None):
         output = model_forward(
             self.patched_model,
             inputs,
@@ -1805,10 +1823,12 @@ class BaseModelAgent:
             state_cache_engine=self.state_cache_engine,
             stream=self.stream,
             cache_inputs=cache_inputs,
+            output_ranges=output_ranges,
         )
         return output
 
-    async def async_forward(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None):
+    async def async_forward(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None,
+                            output_ranges: tuple[range, ...] | None = None):
         """Model forward.
 
         Args:
@@ -1816,7 +1836,8 @@ class BaseModelAgent:
             cache_inputs (CacheCheckpointInputs | None): One-forward cache
                 checkpoint operations.
         """
-        output = self._forward_impl(inputs, cache_inputs=cache_inputs)
+        kwargs = {} if output_ranges is None else dict(output_ranges=output_ranges)
+        output = self._forward_impl(inputs, cache_inputs=cache_inputs, **kwargs)
         await asyncio.sleep(0)
         return output
 

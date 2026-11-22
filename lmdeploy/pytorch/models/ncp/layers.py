@@ -148,11 +148,13 @@ class NCPMLAttention(nn.Module):
         StepContext."""
         self._get_attention(block_offsets.device)
         device = block_offsets.device
-        requests = torch.tensor(stage.request_indices, dtype=torch.long, device=device)
         positions = torch.tensor(tuple(position for history, count in zip(stage.history_lengths, stage.query_lengths)
                                        for position in range(history, history + count)),
                                  dtype=torch.long, device=device)
-        pages = block_offsets.index_select(0, requests)
+        pages = block_offsets
+        if stage.request_indices != tuple(range(len(pages))):
+            requests = torch.tensor(stage.request_indices, dtype=torch.long, device=device)
+            pages = pages.index_select(0, requests)
         attention = self.attention.build_paged_metadata(stage.history_lengths, stage.query_lengths, pages, page_size)
         if rotary is None:
             return NCPMLAMetadata(attention, positions)

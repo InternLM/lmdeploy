@@ -320,6 +320,9 @@ class ModelInputs:
     # -1 keeps the cursor, 0 resets to zero state, >0 reads a checkpoint.
     ssm_source_state_ids: torch.Tensor | None = None
 
+    # Packed source intervals on the host, including a possible cross-chunk scoring row.
+    logit_ranges: tuple[range, ...] | None = None
+
     def __post_init__(self):
         ids = self.ssm_source_state_ids
         if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
@@ -358,6 +361,7 @@ class ModelInputs:
             max_kv_seqlen=self.max_kv_seqlen + self.max_q_seqlen,
             sum_kv_seqlen=self.sum_kv_seqlen + self.max_q_seqlen * self.seq_length.numel(),
             logits_indices=None,
+            logit_ranges=None,
             seq_logit_length=None,
             mrope_pos_ids=mrope_pos_ids,
             ssm_state_meta=ssm_state_meta,

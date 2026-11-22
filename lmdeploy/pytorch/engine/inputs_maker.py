@@ -81,10 +81,11 @@ def fill_logits_indices(model_inputs: ModelInputs, messages: list['SchedulerSequ
     """
     if not any(msg.logprob_start_pos >= 0 for msg in messages):
         model_inputs.logits_indices = None
+        model_inputs.logit_ranges = None
         model_inputs.seq_logit_length = None
         return model_inputs
 
-    indices = []
+    ranges = []
     row_counts = []
     base = 0
     for msg, query_len in zip(messages, query_lengths, strict=True):
@@ -96,7 +97,7 @@ def fill_logits_indices(model_inputs: ModelInputs, messages: list['SchedulerSequ
         range_start = max(chunk_start, logprob_start) if logprob_start >= 0 else chunk_end
         range_end = min(chunk_end, input_end - 1)
         num_projected_rows = max(0, range_end - range_start)
-        indices.extend(range(base + range_start - chunk_start, base + range_end - chunk_start))
+        ranges.append(range(base + range_start - chunk_start, base + range_end - chunk_start))
 
         has_prev_chunk_logit = (logprob_start >= 0 and msg.input_start_pos < chunk_start
                                 and logprob_start < chunk_start and chunk_start < input_end)
@@ -112,7 +113,8 @@ def fill_logits_indices(model_inputs: ModelInputs, messages: list['SchedulerSequ
         row_counts.append(row_count)
         base += query_len
 
-    model_inputs.logits_indices = torch.tensor(indices, dtype=torch.long)
+    model_inputs.logit_ranges = tuple(ranges)
+    model_inputs.logits_indices = torch.tensor([row for span in ranges for row in span], dtype=torch.long)
     model_inputs.seq_logit_length = torch.tensor(row_counts, dtype=torch.long)
     return model_inputs
 

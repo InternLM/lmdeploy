@@ -191,7 +191,8 @@ def _route_concept_sources(spec, weights, current, history):
     sw = weights.source_norm + 1.0
     pw = weights.post_norm + 1.0
     out = x.new_empty((R, n, 4096))
-    scratch = x.new_empty((R, n, 4096), dtype=torch.float32)
+    if (S, R) != (4, 4):
+        scratch = x.new_empty((R, n, 4096), dtype=torch.float32)
     if R == 1:
         mix5final[(n,)](
             scores,

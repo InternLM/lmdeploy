@@ -2,7 +2,8 @@
 """Derive packed text and concept positions from authoritative host
 metadata."""
 from dataclasses import dataclass
-from itertools import accumulate
+from functools import cached_property
+from itertools import accumulate, chain
 
 import torch
 
@@ -19,11 +20,11 @@ class NCPStageMetadata:
     query_lengths: tuple[int, ...]
     state_ids: tuple[int, ...]
 
-    @property
+    @cached_property
     def query_offsets(self):
         return (0, *accumulate(self.query_lengths))
 
-    @property
+    @cached_property
     def num_tokens(self):
         return sum(self.query_lengths)
 
@@ -48,11 +49,7 @@ class NCPStageMetadata:
 @dataclass(frozen=True)
 class NCPMetadata:
     text: NCPStageMetadata
-    concept: NCPStageMetadata
-    carry_lengths: tuple[int, ...]
-    next_carry_lengths: tuple[int, ...]
     phase_cutoffs: tuple[int, ...]
-    concept_text_indices: tuple[int, ...]
 
     @classmethod
     def build(cls, info: SequenceInfo, chunk_size=4, is_dummy=False):
@@ -64,21 +61,45 @@ class NCPMetadata:
             raise ValueError('Active NCP requests require distinct, nonzero state slots.')
         text = NCPStageMetadata(active, tuple(info.history_lengths[i] for i in active),
                                 tuple(info.query_lengths[i] for i in active), ids)
-        carry = tuple(h % chunk_size for h in text.history_lengths)
-        new_counts = tuple((h + q) // chunk_size - h // chunk_size
-                           for h, q in zip(text.history_lengths, text.query_lengths))
-        selected = tuple(sorted((i for i, count in enumerate(new_counts) if count),
-                                key=lambda i: (new_counts[i] > 1, i)))
-        concept = NCPStageMetadata(tuple(active[i] for i in selected),
-                                   tuple(text.history_lengths[i] // chunk_size for i in selected),
-                                   tuple(new_counts[i] for i in selected), tuple(ids[i] for i in selected))
-        text_offsets = text.query_offsets
-        completion_indices = tuple(text_offsets[i] + chunk_size - carry[i] - 1 + j * chunk_size
-                                   for i, count in enumerate(new_counts) for j in range(count))
-        return cls(text, concept, carry,
-                   tuple((h + q) % chunk_size for h, q in zip(text.history_lengths, text.query_lengths)),
-                   tuple(max(256, info.prompt_lengths[i] // chunk_size * chunk_size) for i in active),
-                   completion_indices)
+        return cls(text, tuple(max(256, info.prompt_lengths[i] // 4 * 4) for i in active))
+
+    def fits_single_phase(self, max_rows):
+        """Check the workspace, causal cutoff and decode-first packed order."""
+        if not 0 < self.text.num_tokens <= max_rows:
+            return False
+        seen_prefill = False
+        for history, count, cutoff in zip(self.text.history_lengths, self.text.query_lengths, self.phase_cutoffs):
+            if count == 1:
+                if seen_prefill:
+                    return False
+            else:
+                if history + count > cutoff:
+                    return False
+                seen_prefill = True
+        return True
+
+    @cached_property
+    def concept(self):
+        text = self.text
+        counts = tuple((h % 4 + q) // 4 for h, q in zip(text.history_lengths, text.query_lengths))
+        selected = sorted((i for i, count in enumerate(counts) if count), key=lambda i: counts[i] > 1)
+        return NCPStageMetadata(tuple(text.request_indices[i] for i in selected),
+                                tuple(text.history_lengths[i] // 4 for i in selected),
+                                tuple(counts[i] for i in selected), tuple(text.state_ids[i] for i in selected))
+
+    @property
+    def carry_lengths(self):
+        return tuple(h % 4 for h in self.text.history_lengths)
+
+    @property
+    def next_carry_lengths(self):
+        return tuple((h + q) % 4 for h, q in zip(self.text.history_lengths, self.text.query_lengths))
+
+    @property
+    def concept_text_indices(self):
+        return tuple(row for start, length, carry in zip(self.text.query_offsets, self.text.query_lengths,
+                                                         self.carry_lengths)
+                     for row in range(start + 3 - carry, start + length, 4))
 
 
 @dataclass(frozen=True)
@@ -103,19 +124,54 @@ class NCPRowLayout:
 class NCPPhase:
     metadata: NCPMetadata
     request_indices: tuple[int, ...]
-    input_indices: tuple[int, ...]
+    input_ranges: tuple[range, ...] | None
+
+    @property
+    def input_indices(self):
+        if self.input_ranges is None:
+            return tuple(range(self.metadata.text.num_tokens))
+        return tuple(chain.from_iterable(self.input_ranges))
+
+    @property
+    def input_slice(self):
+        if self.input_ranges is None:
+            return slice(0, self.metadata.text.num_tokens)
+        if all(a.stop == b.start for a, b in zip(self.input_ranges, self.input_ranges[1:])):
+            return slice(self.input_ranges[0].start, self.input_ranges[-1].stop)
+        return None
+
+    def copy_output_rows(self, output, result, ranges, offsets):
+        """Copy requested intersections in caller order without staging full
+        hidden states."""
+        spans = []
+        source = 0
+        for request, rows in zip(self.request_indices, self.input_ranges):
+            wanted = ranges[request]
+            lo, hi = max(rows.start, wanted.start), min(rows.stop, wanted.stop)
+            if lo < hi:
+                src = source + lo - rows.start
+                dst = offsets[request] + lo - wanted.start
+                spans.append((src, dst, hi - lo))
+            source += len(rows)
+        if not spans:
+            return
+        if len(spans) == 1:
+            src, dst, length = spans[0]
+            result[dst:dst + length].copy_(output[src:src + length])
+            return
+        src = [i for start, _, length in spans for i in range(start, start + length)]
+        dst = [i for _, start, length in spans for i in range(start, start + length)]
+        indices = torch.tensor([src, dst], device=output.device, dtype=torch.long)
+        result.index_copy_(0, indices[1], output.index_select(0, indices[0]))
 
     def covers_input(self, num_tokens: int) -> bool:
-        """A full phase preserves packed order when requests stay in input
-        order.
-
-        Rows within each request are always consecutive and increasing.
-        """
-        return (len(self.input_indices) == num_tokens
+        if self.input_ranges is None:
+            return self.metadata.text.num_tokens == num_tokens
+        return (self.metadata.text.num_tokens == num_tokens
                 and self.request_indices == tuple(sorted(self.request_indices)))
 
 
-def iter_ncp_phases(info: SequenceInfo, max_rows: int):
+def iter_ncp_phases(info: SequenceInfo, max_rows: int, metadata: NCPMetadata | None = None):
     """Bound live rows and split each request at its established phase cutoff.
 
     A phase batches requests together; it is not a per-request model loop. Input indices restore the caller's packed
@@ -123,6 +179,9 @@ def iter_ncp_phases(info: SequenceInfo, max_rows: int):
     """
     if max_rows <= 0:
         raise ValueError('NCP phase row budget must be positive.')
+    if metadata is not None and metadata.fits_single_phase(max_rows):
+        yield NCPPhase(metadata, metadata.text.request_indices, None)
+        return
     consumed = [0] * len(info.query_lengths)
     offsets = (0, *accumulate(info.query_lengths))
     cutoffs = tuple(max(256, prompt // 4 * 4) for prompt in info.prompt_lengths)
@@ -140,14 +199,12 @@ def iter_ncp_phases(info: SequenceInfo, max_rows: int):
             remaining -= length
         parts.sort(key=lambda part: part[2] > 1)
         requests = tuple(part[0] for part in parts)
+        ranges = tuple(range(offsets[i] + position - info.history_lengths[i],
+                             offsets[i] + position - info.history_lengths[i] + length)
+                       for i, position, length in parts)
         sub = SequenceInfo(tuple(part[1] for part in parts), tuple(part[2] for part in parts),
-                            tuple(info.prompt_lengths[i] for i in requests), tuple(info.state_ids[i] for i in requests))
-        rows = tuple(row for i, position, length in parts
-                     for row in range(offsets[i] + position - info.history_lengths[i],
-                                      offsets[i] + position - info.history_lengths[i] + length))
-        yield NCPPhase(NCPMetadata.build(sub), requests, rows)
-
-
+                           tuple(info.prompt_lengths[i] for i in requests), tuple(info.state_ids[i] for i in requests))
+        yield NCPPhase(NCPMetadata.build(sub), requests, ranges)
 
 
 def build_concept_metadata(metadata: NCPMetadata, device):
