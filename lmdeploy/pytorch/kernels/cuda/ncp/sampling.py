@@ -10,6 +10,7 @@ from triton.language.extra.cuda import libdevice
 @triton.jit
 def _temperature_kernel(scores, stride, temps, vocab: tl.constexpr,
                         BLOCK: tl.constexpr):
+    """Apply row-wise temperature scaling to logits."""
     row = tl.program_id(0)
     temp = tl.load(temps + row)
     if temp != 0. and temp != 1.:
@@ -20,6 +21,7 @@ def _temperature_kernel(scores, stride, temps, vocab: tl.constexpr,
 
 
 def apply_temperature(scores: torch.Tensor, temperature: torch.Tensor):
+    """Scale scores in place using per-sequence temperatures."""
     rows, vocab = scores.shape
     _temperature_kernel[(rows, triton.cdiv(vocab,
                                            8192))](scores, scores.stride(0),
@@ -30,6 +32,7 @@ def apply_temperature(scores: torch.Tensor, temperature: torch.Tensor):
 @triton.jit
 def _gumbel_kernel(scores, stride, seeds, offsets, values, indices,
                    vocab: tl.constexpr, BLOCK: tl.constexpr):
+    """Compute seeded Gumbel-max candidates for a logits block."""
     row = tl.program_id(0)
     block = tl.program_id(1)
     ids = block * BLOCK + tl.arange(0, BLOCK)
@@ -51,6 +54,7 @@ def _gumbel_kernel(scores, stride, seeds, offsets, values, indices,
 
 def sample_gumbel(scores: torch.Tensor, seeds: torch.Tensor,
                   offsets: torch.Tensor):
+    """Sample token indices using seeded Gumbel-max scores."""
     rows, vocab = scores.shape
     blocks = triton.cdiv(vocab, 1024)
     values = scores.new_empty((rows, blocks))
@@ -66,6 +70,7 @@ def sample_gumbel(scores: torch.Tensor, seeds: torch.Tensor,
 
 def filter_top_k_top_p(scores: torch.Tensor, k: torch.Tensor | None,
                        p: torch.Tensor | None):
+    """Filter logits using per-row top-k and top-p constraints."""
     if k is None and p is None:
         return scores
     if scores.size(0) >= 8:
