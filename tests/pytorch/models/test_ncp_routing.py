@@ -148,6 +148,25 @@ def test_cross_router_zero_gate_and_normalized_weights(stage, sources):
     assert all(torch.equal(a, b) for a, b in zip(output, streams))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA MUDD')
+@pytest.mark.parametrize('stage,sources', [('predictor', 3), ('decoder', 3), ('decoder', 5)])
+def test_single_row_cross_scores_round_after_accumulation(stage, sources):
+    from lmdeploy.pytorch.kernels.cuda.mudd.xtuner.cross_route import cross_scores
+
+    route = NCPCrossRoute(make_config(hidden_size=4096), sources, torch.bfloat16, 'cuda', stage)
+    route.router_norm_weight.zero_()
+    route.router_w1.weight.zero_()
+    route.router_w1.weight[:, 0] = 1
+    route.router_w2.weight.zero_()
+    hidden = route.router_w2.weight.new_full((1, 4096), 8)
+    # GELU(8) rounds to 8 in BF16. After cancellation the W2 dot product
+    # lies just above the midpoint between 1 and the next BF16 value.
+    terms = hidden.new_tensor([1, 2**-8, 1, 2**-23, -1])
+    route.router_w2.weight[:, :5] = terms / 8
+    scores = cross_scores(hidden, hidden.new_ones((1, 1)), route._weights(), route.materialize_projection)
+    torch.testing.assert_close(scores, hidden.new_full((1, 4, sources), 1 + 2**-7), rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA TE MLP')
 @pytest.mark.parametrize('stage,rows',
                          [('encoder', 513), ('predictor', 2049), ('decoder', 1)])

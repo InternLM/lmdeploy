@@ -51,7 +51,8 @@ def cross_scores(current, reciprocal, weights, materialize_projection):
         self2_gelu[(triton.cdiv(h.numel(), 256),)](
             h, h.numel(), XBLOCK=256, num_warps=4, enable_fp_fusion=True
         )
-    scores = F.linear(h, weights.router_w2)
+    # Keep tensor-core accumulation when BLAS would select a single-row GEMV.
+    scores = packed_linear(h, weights.router_w2) if n == 1 else F.linear(h, weights.router_w2)
     return scores.view(n, 4, sources)
 
 
