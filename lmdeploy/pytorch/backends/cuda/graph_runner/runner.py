@@ -331,7 +331,10 @@ class CUDAGraphRunner(GraphRunner):
     def reset(self):
         """Remove all graphs to prevent hanging on exit."""
         super().reset()
-        self._full_graph_runners.clear()
+        if self._full_graph_runners:
+            self._full_graph_runners.clear()
+            # A released CUDA allocator pool cannot be used to capture another graph.
+            self._full_graph_pool_handle = torch.cuda.graph_pool_handle()
         self._decode_key_uses.clear()
         for graph in self._stage_graphs or ():
             graph.reset()
