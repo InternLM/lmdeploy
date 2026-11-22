@@ -7,6 +7,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from lmdeploy.pytorch.backends.attention import AttentionMetadata
+from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import (
+    PaddedTensorOutputAdapter,
+    eager_boundary,
+    get_piecewise_graph_execution,
+)
 from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
     GatedDeltaChunkState,
@@ -86,9 +91,16 @@ class NCPGatedDeltaNet(nn.Module):
     def get_state_caches(self, named_state_caches):
         return {name: named_state_caches.layer(name, self.layer_id) for name in GDN_STATE_NAMES}
 
+    @eager_boundary(adapter_factory=PaddedTensorOutputAdapter, reuse_bridge_after_next_step=True)
     def forward(self, q, k, v, metadata, state_caches, workspace):
         """Consume new Q/K/V rows against this layer's framework-owned
         state."""
+        execution = get_piecewise_graph_execution()
+        if execution is not None:
+            if metadata is None:
+                return torch.zeros_like(q)
+            n = execution.raw_tokens
+            q, k, v = q[:n], k[:n], v[:n]
         state = GatedDeltaChunkState.from_named(self.get_state_caches(state_caches))
         convolution = self.convolution_weight if self.convolution_weight is not None else self.conv1d.weight
         weights = GatedDeltaChunkWeights(self.in_proj.weight, convolution.squeeze(1),
@@ -186,7 +198,14 @@ class NCPMLAttention(nn.Module):
         key = torch.cat((norm(k_content, self.k_content_norm), k_pos.expand_as(q_pos)), dim=-1)
         return query.contiguous(), key.contiguous(), value.contiguous()
 
+    @eager_boundary(adapter_factory=PaddedTensorOutputAdapter, reuse_bridge_after_next_step=True)
     def forward(self, q_input, k_input, metadata, block_caches):
+        execution = get_piecewise_graph_execution()
+        if execution is not None:
+            if metadata is None:
+                return torch.zeros_like(q_input)
+            n = execution.raw_tokens
+            q_input, k_input = q_input[:n], k_input[:n]
         positions = metadata.positions
         if len(q_input) != len(positions) or q_input.shape != k_input.shape:
             raise ValueError('MLA inputs must match the selected clock positions.')

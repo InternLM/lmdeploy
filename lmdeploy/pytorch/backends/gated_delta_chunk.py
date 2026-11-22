@@ -40,6 +40,26 @@ class GatedDeltaSequenceBatch:
 
 
 @dataclass(frozen=True)
+class GatedDeltaDecodeMetadata:
+    """One chunk per active request; offsets select only its valid prefix."""
+    slots: torch.Tensor
+    offsets: torch.Tensor
+    last_rows: torch.Tensor
+    positions: torch.Tensor
+    chunk_indices: torch.Tensor
+    chunk_offsets: torch.Tensor
+
+    @classmethod
+    def build(cls, starts, state_ids, device):
+        lengths = tuple(h % 64 + 1 for h in starts)
+        offsets = torch.tensor((0, *accumulate(lengths)), device=device, dtype=torch.int32)
+        chunks = torch.arange(len(starts), device=device, dtype=torch.int32)
+        return cls(torch.tensor(state_ids, device=device), offsets, (offsets[1:] - 1).long(),
+                   torch.tensor(lengths, device=device) - 1, torch.stack((chunks, torch.zeros_like(chunks)), dim=1),
+                   torch.arange(len(starts) + 1, device=device, dtype=torch.int64))
+
+
+@dataclass(frozen=True)
 class GatedDeltaChunkMetadata:
     state_ids: torch.Tensor
     state_ids_cpu: tuple[int, ...]

@@ -193,3 +193,47 @@ def test_workspace_overflow_and_invalid_slot_do_not_mutate_state():
     assert torch.equal(before, state.allocation.pools[0].tensor)
     assert [buffer.data_ptr() for buffer in small.buffers()] == pointers
     assert small.nbytes == sum(t.numel() * t.element_size() for t in small.buffers())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA decode graph state')
+@torch.inference_mode()
+def test_decode_graph_refreshes_slots_and_chunk_boundaries():
+    from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
+
+    model, cfg, cache, reference = make_gdn_model()
+    replay = StateCacheEngine(cache, cfg)
+    layer = model.model.encoder.layers[0].attention
+    workspace = model.model.gdn_workspace
+    rng = torch.Generator().manual_seed(42)
+    x = torch.randn(125, 16, generator=rng).to('cuda', torch.bfloat16)
+    pre = GatedDeltaChunkMetadata.build([0, 0], [0, 62, 125], [1, 2], 'cuda')
+    for state in (reference, replay):
+        layer(x, x, x, pre, state.named_state_caches, workspace)
+    q = x[:2].clone()
+    plan = GatedDeltaDecodeMetadata.build([62, 63], [1, 2], 'cuda')
+
+    def run(state, metadata):
+        return layer(q, q, q, metadata, state.named_state_caches, workspace)
+
+    run(replay, plan)
+    ref = layer.get_state_caches(reference.named_state_caches)
+    dst = layer.get_state_caches(replay.named_state_caches)
+    for name in ref:
+        dst[name].copy_(ref[name])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run(replay, plan)
+    history = {1: 62, 2: 63}
+    for order in ([1, 2], [2, 1], [2, 1], [1, 2], [1, 2], [2, 1]):
+        starts = [history[i] for i in order]
+        q.copy_(x[starts])
+        current = GatedDeltaDecodeMetadata.build(starts, order, 'cuda')
+        for field in ('slots', 'offsets', 'last_rows', 'positions'):
+            getattr(plan, field).copy_(getattr(current, field))
+        expected = run(reference, GatedDeltaChunkMetadata.build(starts, [0, 1, 2], order, 'cuda'))
+        graph.replay()
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        for name in ref:
+            torch.testing.assert_close(dst[name], ref[name], atol=0, rtol=0)
+        for i in order:
+            history[i] += 1

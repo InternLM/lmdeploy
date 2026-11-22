@@ -46,11 +46,40 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         out_linear = F.linear if len(hidden) >= 128 else packed_linear
         return out_linear(hidden.flatten(-2), weights.output)
 
+    def _decode(self, q, k, v, weights, cache, plan, workspace):
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule, conv_update
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_decode import commit_decode_boundary, pack_decode_tail
+
+        slots = plan.slots
+        query, key, value, z, beta, alpha = self._project(q, k, v, weights)
+        raw = torch.cat((query, key, value), dim=-1)
+        convolved, conv_state = conv_update(raw.unsqueeze(1), cache.conv_state.index_select(0, slots),
+                                            weights.convolution)
+        values = self._prepare(convolved.flatten(0, 1), beta, alpha, weights)
+        tails = (cache.tail_query, cache.tail_key, cache.tail_value, cache.tail_decay, cache.tail_beta)
+        replay = workspace.replay(64 * len(slots))
+        for storage, new, packed in zip(tails, values, replay):
+            pack_decode_tail(storage, new, packed, slots, plan.offsets)
+        core, final = chunk_delta_rule(*(x.unsqueeze(0) for x in replay), cache.boundary_state.index_select(0, slots),
+                                      plan.offsets, None, plan.chunk_indices, plan.chunk_offsets)
+        result = self._finish(core[0].index_select(0, plan.last_rows), z, weights)
+        cache.conv_state.index_copy_(0, slots, conv_state)
+        commit_decode_boundary(cache.boundary_state, final, slots, plan.offsets)
+        for storage, new in zip(tails, values):
+            storage[slots, plan.positions] = new[0]
+        cache.tail_lengths.index_copy_(0, slots, ((plan.positions + 1) % 64).to(cache.tail_lengths.dtype))
+        cache.initialized.index_fill_(0, slots, True)
+        return result
+
     @torch.inference_mode()
     def forward(self, q, k, v, weights, cache, plan, workspace):
         from fla.modules.conv.triton.ops import causal_conv1d_fwd
 
         from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule, conv_update
+
+        from ..gated_delta_chunk import GatedDeltaDecodeMetadata
+        if isinstance(plan, GatedDeltaDecodeMetadata):
+            return self._decode(q, k, v, weights, cache, plan, workspace)
         w, spec = workspace, self.spec
         slots = plan.state_ids
         n, count = len(plan.starts), plan.num_tokens

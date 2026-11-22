@@ -133,10 +133,24 @@ class CUDAGraphRunner(GraphRunner):
         self._piecewise_graph_manager = _make_piecewise_graph_manager(model, model_config, cache_config,
                                                                       backend_config)
 
+        factory = getattr(model, 'create_prefill_stage_graphs', None)
+        cap = backend_config.piecewise_cudagraph_max_tokens
+        self._stage_graphs = (factory(min(cap, cache_config.max_prefill_token_num))
+                              if factory and cap and not backend_config.eager_mode
+                              and backend_config.device_type == 'cuda' else None)
+        self._decode_key_uses = {}
+        self._prefill_cap = min(cap or 0, cache_config.max_prefill_token_num)
+
         # strategy factory
         build_ctx = model.ctx_mgr.build_ctx
         strategy_factory: StrategyFactoryBase = build_ctx.strategy_factory
         self.cudagraph_strategy = strategy_factory.build_cudagraph_strategy()
+
+    def get_stateful_graph_samples(self):
+        samples = getattr(self.model, 'get_stateful_graph_samples', None)
+        if samples is None or self.backend_config.eager_mode:
+            return ()
+        return samples(self.cache_config.max_batches, self._prefill_cap)
 
     def check_enable_graph(self):
         """Check enable graph."""
@@ -212,6 +226,10 @@ class CUDAGraphRunner(GraphRunner):
 
     def get_prefill_warmup_token_sizes(self) -> list[int]:
         """Return extra single-batch token sizes needed by this runner."""
+        if self._stage_graphs:
+            # Weight refresh uses this query to decide whether startup graphs
+            # must be rebuilt on the currently active cache allocation.
+            return self._stage_graphs[0].get_capture_token_sizes()
         manager = self._piecewise_graph_manager
         if manager is None:
             return []
@@ -267,7 +285,22 @@ class CUDAGraphRunner(GraphRunner):
         _update_deepep_mode(step_context)
 
         if self._should_use_full_graph(step_context, kwargs):
-            return self._forward_full_graph(**kwargs)
+            # A dual-clock model has more possible graph shapes than common
+            # decode steps. Admit repeated shapes up to the model's plan budget.
+            limit = getattr(self.model, 'decode_graph_limit', None)
+            if limit is None:
+                return self._forward_full_graph(**kwargs)
+            key = self.get_graph_key(**kwargs)
+            if key in self._full_graph_runners:
+                return self._full_graph_runners[key].forward(**kwargs)
+            if len(self._full_graph_runners) < limit:
+                uses = self._decode_key_uses.get(key, 0) + 1
+                self._decode_key_uses[key] = uses
+                if is_preparing_prefill() or uses >= self.model.decode_graph_min_uses:
+                    return self._capture_full_graph(key, kwargs)
+
+        if self._stage_graphs and not step_context.global_is_decoding() and not step_context.is_dummy:
+            return self._forward_eager(**kwargs, stage_graphs=self._stage_graphs)
 
         descriptor = self._get_piecewise_graph_descriptor(step_context, kwargs)
         if descriptor is not None:
@@ -299,6 +332,9 @@ class CUDAGraphRunner(GraphRunner):
         """Remove all graphs to prevent hanging on exit."""
         super().reset()
         self._full_graph_runners.clear()
+        self._decode_key_uses.clear()
+        for graph in self._stage_graphs or ():
+            graph.reset()
         if self._piecewise_graph_manager is not None:
             self._piecewise_graph_manager.reset()
         _destroy_deepep_buffer()

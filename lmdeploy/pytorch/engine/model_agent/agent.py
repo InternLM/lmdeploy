@@ -625,6 +625,15 @@ class BaseModelAgent:
             else:
                 if not plans:
                     self._warmup_prefill()
+                elif hasattr(self.patched_model, 'get_stateful_graph_samples'):
+                    from .warmup import warmup_stateful_graphs
+                    samples = self.patched_model.get_stateful_graph_samples()
+                    def forward(inputs):
+                        return model_forward(self.patched_model, inputs, self.model_config, self.cache_engine,
+                                             self.state_cache_engine, stream=self.stream)
+                    if samples:
+                        with prefill_preparation_scope():
+                            warmup_stateful_graphs(samples, self.cache_engine, self.state_cache_engine, forward)
 
                 # Stateful warmup uses private eager buffers, never graph padding.
                 capture_batch_sizes = [] if plans else self.patched_model.get_capture_batch_sizes()

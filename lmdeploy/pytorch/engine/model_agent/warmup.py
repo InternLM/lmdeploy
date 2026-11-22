@@ -76,3 +76,52 @@ def run_stateful_warmup(
             # Allocation owners are local; graph capture is deliberately not
             # used, so no retained graph references outlive these buffers.
             del output, state, cache
+
+
+def warmup_stateful_graphs(samples, cache, state, forward):
+    """Borrow disjoint pages and slots while the worker is quiescent.
+
+    Capture uses live allocation addresses. Restore every borrowed entry before admitting requests, including on weight
+    refresh or cancellation.
+    """
+    from itertools import accumulate
+
+    page_size = cache.cache_config.kernel_block_size
+    blocks = cache.gpu_allocation.pools
+    states = state.allocation.pools
+    page_limit = min(pool.tensor.size(pool.entry_axis) for pool in blocks) - 1
+    slot_limit = min(pool.tensor.size(pool.entry_axis) for pool in states) - 1
+    layouts = []
+    for histories, counts, decoding in samples:
+        widths = tuple((h + q + page_size - 1) // page_size for h, q in zip(histories, counts))
+        if sum(widths) <= page_limit and len(widths) <= slot_limit:
+            layouts.append((histories, counts, decoding, widths))
+    if not layouts:
+        return
+    pages = max(sum(x[3]) for x in layouts)
+    slots = max(len(x[0]) for x in layouts)
+    borrowed = [pool.tensor.narrow(pool.entry_axis, 1, count)
+                for pools, count in ((blocks, pages), (states, slots)) for pool in pools]
+    saved = [view.clone() for view in borrowed]
+    try:
+        for view in borrowed:
+            view.zero_()
+        for histories, counts, decoding, widths in layouts:
+            batch = len(counts)
+            ids = tuple(range(1, batch + 1))
+            info = SequenceInfo(histories, counts, tuple(h + q for h, q in zip(histories, counts)), ids)
+            starts = tuple(accumulate(widths, initial=1))
+            table = [list(range(start, start + w)) + [0] * (max(widths) - w) for start, w in zip(starts, widths)]
+            device = borrowed[0].device
+            inputs = ModelInputs(input_ids=torch.zeros((1, sum(counts)), dtype=torch.long, device=device),
+                                 seq_length=torch.tensor(counts, device=device),
+                                 history_lengths=torch.tensor(histories, device=device),
+                                 block_offsets=torch.tensor(table, device=device), is_decoding=decoding,
+                                 num_ignored_history=torch.zeros(batch, dtype=torch.long, device=device),
+                                 max_q_seqlen=max(counts), max_kv_seqlen=max(info.prompt_lengths),
+                                 sum_kv_seqlen=sum(info.prompt_lengths), sequence_info=info,
+                                 state_offsets=torch.tensor(ids, device=device))
+            forward(inputs)
+    finally:
+        for dst, src in zip(borrowed, saved):
+            dst.copy_(src)

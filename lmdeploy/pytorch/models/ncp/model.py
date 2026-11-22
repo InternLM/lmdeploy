@@ -117,24 +117,26 @@ class NCPModel(nn.Module):
                                                      max_requests, max_rows, dtype, device)
 
 
-    def forward(self, hidden, metadata, concept_metadata, gdn_metadata, mla_metadata, state_caches, block_caches):
+    def forward(self, hidden, metadata, concept_metadata, gdn_metadata, mla_metadata, state_caches, block_caches,
+                stage_graphs=None):
         """Advance both clocks once for one bounded, packed execution phase."""
         from .concept import predict_concept
         from .metadata import NCPRowLayout
         layouts = tuple(NCPRowLayout.build(metadata, stage) for stage in ('encoder', 'predictor', 'decoder'))
-        encoded, encoder_bank = self.encoder(
+        encoder, predictor, decoder = stage_graphs or (self.encoder, self.predictor, self.decoder)
+        encoded, encoder_bank = encoder(
             hidden, self.mudd.routes['encoder'], layouts[0], gdn_metadata[0], mla_metadata[0],
             state_caches, block_caches, self.gdn_workspace)
         concept_state = ConceptState(*(state_caches[name] for name in (
             'encoder_pool', 'encoder_bank_pool', 'latest_concept', 'latest_predictor_bank')))
         pooled, pooled_bank = self.concept_state.pool(encoded, encoder_bank, concept_state, concept_metadata)
-        predicted, predictor_bank = self.predictor(
+        predicted, predictor_bank = predictor(
             pooled, self.mudd.routes['predictor'], layouts[1], gdn_metadata[1], mla_metadata[1],
             state_caches, block_caches, self.gdn_workspace, (pooled_bank,))
         concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, self.concept_state.project_heads)
         aligned, aligned_bank = self.concept_state.align(concepts, predictor_bank, concept_state, concept_metadata)
         decoder_input = self.fusion_encoder_norm(encoded) + self.fusion_alpha * self.fusion_repeated_norm(aligned)
-        decoded, _ = self.decoder(
+        decoded, _ = decoder(
             decoder_input, self.mudd.routes['decoder'], layouts[2], gdn_metadata[0], mla_metadata[0],
             state_caches, block_caches, self.gdn_workspace, (encoder_bank, aligned_bank), aligned)
         return decoded
@@ -148,6 +150,8 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
     """
 
     supports_lora = False
+    decode_graph_limit = 12
+    decode_graph_min_uses = 8
 
     def __init__(self, config, ctx_mgr, dtype=None, device=None):
         super().__init__()
@@ -273,9 +277,50 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         self._loaded_names = None
         self._weights_ready = True
 
+    def get_stateful_graph_samples(self, max_batch, prefill_cap):
+        if prefill_cap:
+            for rows in sorted({min(n, prefill_cap) for n in (1, 4, 16, 64, 256, 512, 768, 1024, prefill_cap)}):
+                yield (0,), (rows,), False
+        for history in ((64,), (67,), (62, 63)):
+            if len(history) <= max_batch:
+                yield history, (1,) * len(history), True
+
+    def create_prefill_stage_graphs(self, max_tokens):
+        from .prefill_graph import NCPStageGraph
+        return tuple(NCPStageGraph(stack, self.model.mudd.routes[stack.stage],
+                                   max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)))
+                     for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
+
     def support_cuda_graph(self, **kwargs):
-        """Host phase and dual-clock state plans currently execute eagerly."""
-        return False
+        data = kwargs.get('ncp_metadata')
+        if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
+            return False
+        return (kwargs['input_ids'].numel() == len(data.text.query_lengths) and
+                all(q == 1 for q in data.text.query_lengths) and min(data.text.history_lengths, default=0) > 0
+                and all(h > 0 for h in data.concept.history_lengths))
+
+    def get_cudagraph_extra_key(self, ncp_metadata, block_offsets, **kwargs):
+        from .decode_graph import page_capacity
+        return (ncp_metadata.text.num_tokens, ncp_metadata.concept.num_tokens, page_capacity(block_offsets.size(1)))
+
+    def make_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
+        graph_meta.step_meta_plan = None
+        return dict(ids=torch.empty_like(input_ids), step=None)
+
+    def fill_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
+        from .decode_graph import bind_decode, prepare_decode
+        buffers = graph_meta.input_buffers
+        buffers['ids'].copy_(input_ids)
+        step = prepare_decode(self, kwargs)
+        if buffers['step'] is None:
+            buffers['step'] = step
+        else:
+            bind_decode(buffers['step'], step)
+        return dict(kwargs, input_ids=buffers['ids'], decode_step=buffers['step'])
+
+    def update_context_cudagraph(self, graph_meta, context):
+        # Both attention clocks take their metadata from the bound decode step.
+        pass
 
     def get_stateful_warmup_plans(self, max_batch_size, max_prefill_tokens):
         from lmdeploy.pytorch.model_inputs import StatefulWarmupPlan
@@ -327,6 +372,9 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             return self.model.embed_tokens.weight.new_zeros((1, count, self.config.hidden_size))
         if state_caches is None or block_caches is None or block_offsets is None:
             raise ValueError('NCP execution requires framework-owned state caches and KV pages.')
+        if (step := kwargs.get('decode_step')) is not None:
+            hidden = self.model.embed_tokens(input_ids.flatten())
+            return self.model(hidden, *step, state_caches, block_caches).unsqueeze(0)
         count = ncp_metadata.text.num_tokens
         if inputs_embeds is not None:
             flat = inputs_embeds.reshape(-1, self.config.hidden_size)
@@ -367,7 +415,8 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     mla.append(None)
             hidden = selected if inputs_embeds is not None else self.model.embed_tokens(selected)
             concept_metadata = build_concept_metadata(metadata, flat.device)
-            output = self.model(hidden, metadata, concept_metadata, gdn, mla, state_caches, block_caches)
+            output = self.model(hidden, metadata, concept_metadata, gdn, mla, state_caches, block_caches,
+                                kwargs.get('stage_graphs'))
             if whole:
                 return output.unsqueeze(0)
             if result is None:

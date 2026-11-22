@@ -202,7 +202,25 @@ def unit_l2(x):
     return output.view(x.shape)
 
 
-def chunk_delta_rule(q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu):
+def _decode_chunk_state(k, w, u, g, initial, cu, chunk_offsets):
+    """Launch the same FLA state kernel with graph-owned, one-chunk offsets."""
+    from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+    batch, tokens, heads, width = k.shape
+    rows, value_heads, value_width = len(cu) - 1, u.shape[2], u.shape[-1]
+    h = k.new_empty(batch, rows, value_heads, width, value_width)
+    final = torch.empty_like(initial)
+    v_new = torch.empty_like(u)
+    def grid(meta):
+        return triton.cdiv(value_width, meta['BV']), rows * value_heads
+    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+        k=k, v=u, w=w, v_new=v_new, g=g, gk=None, h=h, h0=initial, ht=final, cu_seqlens=cu,
+        chunk_offsets=chunk_offsets, T=tokens, H=heads, HV=value_heads, K=width, V=value_width,
+        BT=64, STATE_V_FIRST=False)
+    return h, v_new, final
+
+
+def chunk_delta_rule(q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu,
+                     chunk_indices=None, chunk_offsets=None):
     """Explicit forward orchestration over FLA primitives; no method
     patching."""
     from fla.ops.gated_delta_rule.chunk import (
@@ -214,14 +232,18 @@ def chunk_delta_rule(q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu
     from fla.ops.utils.constant import RCP_LN2
     if q.shape[-1] != 128 or v.shape[-1] != 128:
         raise ValueError('Chunk GDN currently requires 128-wide key and value heads.')
-    chunk_indices = prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+    if chunk_indices is None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
     g = chunk_local_cumsum(g, chunk_size=64, scale=RCP_LN2,
                           cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     w, u, _ = chunk_gated_delta_rule_fwd_intra(k=k, v=v, g=g, beta=beta,
                                               cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, chunk_size=64)
-    h, v_new, final = chunk_gated_delta_rule_fwd_h(
-        k=k, w=w, u=u, g=g, initial_state=initial_state, output_final_state=True,
-        cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, state_v_first=False, chunk_size=64)
+    if chunk_offsets is None:
+        h, v_new, final = chunk_gated_delta_rule_fwd_h(
+            k=k, w=w, u=u, g=g, initial_state=initial_state, output_final_state=True,
+            cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, state_v_first=False, chunk_size=64)
+    else:
+        h, v_new, final = _decode_chunk_state(k, w, u, g, initial_state, cu_seqlens, chunk_offsets)
     output = torch.empty_like(v)
     batch, tokens, heads, kd = q.shape
     vh, vd = v.shape[-2:]

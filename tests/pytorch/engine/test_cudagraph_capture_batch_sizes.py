@@ -65,6 +65,9 @@ def test_graph_runner_reset_clears_padding_batch_size(monkeypatch):
     runner = object.__new__(CUDAGraphRunner)
     runner._runner_meta = GraphRunnerMeta(padding_batch_size=1)
     runner._full_graph_runners = {'stale': object()}
+    runner._decode_key_uses = {'stale': 8}
+    resets = []
+    runner._stage_graphs = (SimpleNamespace(reset=lambda: resets.append(True)),)
     runner._piecewise_graph_manager = None
     monkeypatch.setattr(cuda_graph_runner.get_deepep_state(), 'enabled', lambda: False)
 
@@ -72,6 +75,10 @@ def test_graph_runner_reset_clears_padding_batch_size(monkeypatch):
 
     assert runner.get_meta().padding_batch_size is None
     assert runner._full_graph_runners == {}
+    assert runner._decode_key_uses == {}
+    assert resets == [True]
+    runner._stage_graphs = (SimpleNamespace(get_capture_token_sizes=lambda: [4, 16]),)
+    assert runner.get_prefill_warmup_token_sizes() == [4, 16]
 
 
 def test_model_context_kwarg_does_not_collide_with_graph_routing(monkeypatch):
@@ -82,6 +89,7 @@ def test_model_context_kwarg_does_not_collide_with_graph_routing(monkeypatch):
     runner.ctx_mgr = SimpleNamespace(current_context=lambda: step_context)
     runner.enable_graph = lambda **kwargs: False
     runner._piecewise_graph_manager = None
+    runner._stage_graphs = None
     monkeypatch.setattr(cuda_graph_runner.get_deepep_state(), 'enabled', lambda: False)
 
     model_context = object()
