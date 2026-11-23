@@ -85,10 +85,11 @@ class Attention(nn.Module):
         self.register_buffer('k_scale', torch.ones((), dtype=torch.float32, device=scale_device))
         self.register_buffer('v_scale', torch.ones((), dtype=torch.float32, device=scale_device))
 
-    def build_paged_metadata(self, history_lengths, query_lengths, block_offsets, page_size):
+    def build_paged_metadata(self, history_lengths, query_lengths, block_offsets, page_size, *, decode_padding=0):
         """Build an independent packed sequence layout without changing
         StepContext."""
-        return self.impl.build_paged_metadata(history_lengths, query_lengths, block_offsets, page_size)
+        return self.impl.build_paged_metadata(history_lengths, query_lengths, block_offsets, page_size,
+                                              decode_padding=decode_padding)
 
     def _lazy_init(self, device):
         """Lazy init."""

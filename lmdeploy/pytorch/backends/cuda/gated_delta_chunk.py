@@ -48,7 +48,11 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
 
     def _decode(self, q, k, v, weights, cache, plan, workspace):
         from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule, conv_update
-        from lmdeploy.pytorch.kernels.cuda.gated_delta_decode import commit_decode_boundary, pack_decode_tail
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_decode import (
+            commit_decode_boundary,
+            pack_decode_tail,
+            store_decode_rows,
+        )
 
         slots = plan.slots
         query, key, value, z, beta, alpha = self._project(q, k, v, weights)
@@ -63,12 +67,12 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         core, final = chunk_delta_rule(*(x.unsqueeze(0) for x in replay), cache.boundary_state.index_select(0, slots),
                                       plan.offsets, None, plan.chunk_indices, plan.chunk_offsets)
         result = self._finish(core[0].index_select(0, plan.last_rows), z, weights)
-        cache.conv_state.index_copy_(0, slots, conv_state)
+        store_decode_rows(cache.conv_state, conv_state, slots)
         commit_decode_boundary(cache.boundary_state, final, slots, plan.offsets)
         for storage, new in zip(tails, values):
-            storage[slots, plan.positions] = new[0]
-        cache.tail_lengths.index_copy_(0, slots, ((plan.positions + 1) % 64).to(cache.tail_lengths.dtype))
-        cache.initialized.index_fill_(0, slots, True)
+            store_decode_rows(storage, new[0], slots, plan.positions)
+        store_decode_rows(cache.tail_lengths, (plan.positions + 1) % 64, slots)
+        store_decode_rows(cache.initialized, torch.ones_like(slots, dtype=torch.bool), slots)
         return result
 
     @torch.inference_mode()

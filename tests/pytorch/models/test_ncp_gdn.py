@@ -196,8 +196,9 @@ def test_workspace_overflow_and_invalid_slot_do_not_mutate_state():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA decode graph state')
+@pytest.mark.parametrize('padding', [0, 2])
 @torch.inference_mode()
-def test_decode_graph_refreshes_slots_and_chunk_boundaries():
+def test_decode_graph_refreshes_slots_and_chunk_boundaries(padding):
     from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
 
     model, cfg, cache, reference = make_gdn_model()
@@ -209,16 +210,18 @@ def test_decode_graph_refreshes_slots_and_chunk_boundaries():
     pre = GatedDeltaChunkMetadata.build([0, 0], [0, 62, 125], [1, 2], 'cuda')
     for state in (reference, replay):
         layer(x, x, x, pre, state.named_state_caches, workspace)
-    q = x[:2].clone()
-    plan = GatedDeltaDecodeMetadata.build([62, 63], [1, 2], 'cuda')
+    q = x[:2 + padding].clone()
+    dummies = [0] * padding
+    plan = GatedDeltaDecodeMetadata.build([62, 63] + dummies, [1, 2] + dummies, 'cuda')
 
-    def run(state, metadata):
-        return layer(q, q, q, metadata, state.named_state_caches, workspace)
+    def run(state, metadata, rows=q):
+        return layer(rows, rows, rows, metadata, state.named_state_caches, workspace)
 
     run(replay, plan)
     ref = layer.get_state_caches(reference.named_state_caches)
     dst = layer.get_state_caches(replay.named_state_caches)
     for name in ref:
+        ref[name][0].fill_(1)
         dst[name].copy_(ref[name])
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -226,13 +229,13 @@ def test_decode_graph_refreshes_slots_and_chunk_boundaries():
     history = {1: 62, 2: 63}
     for order in ([1, 2], [2, 1], [2, 1], [1, 2], [1, 2], [2, 1]):
         starts = [history[i] for i in order]
-        q.copy_(x[starts])
-        current = GatedDeltaDecodeMetadata.build(starts, order, 'cuda')
+        q[:2].copy_(x[starts])
+        current = GatedDeltaDecodeMetadata.build(starts + dummies, order + dummies, 'cuda')
         for field in ('slots', 'offsets', 'last_rows', 'positions'):
             getattr(plan, field).copy_(getattr(current, field))
-        expected = run(reference, GatedDeltaChunkMetadata.build(starts, [0, 1, 2], order, 'cuda'))
+        expected = run(reference, GatedDeltaChunkMetadata.build(starts, [0, 1, 2], order, 'cuda'), q[:2])
         graph.replay()
-        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        torch.testing.assert_close(out[:2], expected, atol=0, rtol=0)
         for name in ref:
             torch.testing.assert_close(dst[name], ref[name], atol=0, rtol=0)
         for i in order:

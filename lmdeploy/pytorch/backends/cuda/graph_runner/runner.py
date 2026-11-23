@@ -139,7 +139,10 @@ class CUDAGraphRunner(GraphRunner):
         self._stage_graphs = (factory(min(cap, cache_config.max_prefill_token_num))
                               if factory and cap and not backend_config.eager_mode
                               and backend_config.device_type == 'cuda' else None)
-        limit = getattr(model, 'decode_graph_limit', None)
+        decode_factory = getattr(model, 'create_decode_stage_graphs', None)
+        self._decode_stages = (decode_factory(self.get_capture_batch_sizes()) if decode_factory
+                               and not backend_config.eager_mode and backend_config.device_type == 'cuda' else None)
+        limit = None if self._decode_stages else getattr(model, 'decode_graph_limit', None)
         self._decode_cache = DecodeGraphCachePolicy(limit, model.decode_graph_min_uses) if limit is not None else None
         self._prefill_cap = min(cap or 0, cache_config.max_prefill_token_num)
 
@@ -152,6 +155,8 @@ class CUDAGraphRunner(GraphRunner):
         samples = getattr(self.model, 'get_stateful_graph_samples', None)
         if samples is None or self.backend_config.eager_mode:
             return ()
+        if self._decode_stages:
+            return samples(self.cache_config.max_batches, self._prefill_cap, self.get_capture_batch_sizes())
         return samples(self.cache_config.max_batches, self._prefill_cap)
 
     def check_enable_graph(self):
@@ -287,6 +292,9 @@ class CUDAGraphRunner(GraphRunner):
         _update_deepep_mode(step_context)
 
         if self._should_use_full_graph(step_context, kwargs):
+            if self._decode_stages:
+                with record_function('forward_decode_stages'):
+                    return self.model.make_output_buffers(self.model(**kwargs, decode_stages=self._decode_stages))
             if self._decode_cache is None:
                 return self._forward_full_graph(**kwargs)
             key = self.get_graph_key(**kwargs)
@@ -345,6 +353,8 @@ class CUDAGraphRunner(GraphRunner):
             self._full_graph_pool_handle = torch.cuda.graph_pool_handle()
         if self._decode_cache is not None:
             self._decode_cache.clear()
+        for graph in getattr(self, '_decode_stages', None) or ():
+            graph.reset()
         for graph in self._stage_graphs or ():
             graph.reset()
         if self._piecewise_graph_manager is not None:

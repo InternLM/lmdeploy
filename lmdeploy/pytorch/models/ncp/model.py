@@ -137,7 +137,7 @@ class NCPModel(nn.Module):
         aligned, aligned_bank = self.concept_state.align(concepts, predictor_bank, concept_state, concept_metadata)
         decoder_input = self.fusion_encoder_norm(encoded) + self.fusion_alpha * self.fusion_repeated_norm(aligned)
         decoded, _ = decoder(
-            decoder_input, self.mudd.routes['decoder'], layouts[2], gdn_metadata[0], mla_metadata[0],
+            decoder_input, self.mudd.routes['decoder'], layouts[2], gdn_metadata[2], mla_metadata[2],
             state_caches, block_caches, self.gdn_workspace, (encoder_bank, aligned_bank), aligned)
         return decoded
 
@@ -277,10 +277,20 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         self._loaded_names = None
         self._weights_ready = True
 
-    def get_stateful_graph_samples(self, max_batch, prefill_cap):
+    def create_decode_stage_graphs(self, sizes):
+        from .decode_graph import NCPDecodeStageGraph
+        return tuple(NCPDecodeStageGraph(stack, sizes) for stack in
+                     (self.model.encoder, self.model.predictor, self.model.decoder))
+
+    def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=()):
         if prefill_cap:
             for rows in sorted({min(n, prefill_cap) for n in (1, 4, 16, 64, 256, 512, 768, 1024, prefill_cap)}):
                 yield (0,), (rows,), False
+        if decode_sizes:
+            # All three stages advance; the warmup owner restores these borrowed slots/pages.
+            for size in decode_sizes:
+                yield (7,) * size, (1,) * size, True
+            return
         for history in ((64,), (67,), (62, 63)):
             if len(history) <= max_batch:
                 yield history, (1,) * len(history), True
@@ -352,7 +362,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     block_caches=context.block_caches, inputs_embeds=inputs_embeds,
                     sequence_info=context.sequence_info,
                     block_offsets=context.block_offsets, kernel_block_size=context.cache_config.kernel_block_size,
-                    is_dummy=context.is_dummy, output_ranges=None)
+                    is_dummy=context.is_dummy, is_decoding=context.global_is_decoding(), output_ranges=None)
 
     def forward(self, input_ids=None, position_ids=None, past_key_values=None, attn_metadata=None,
                 inputs_embeds=None, ncp_metadata=None, sequence_info=None, state_caches=None, block_caches=None,
@@ -372,9 +382,16 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             return self.model.embed_tokens.weight.new_zeros((1, count, self.config.hidden_size))
         if state_caches is None or block_caches is None or block_offsets is None:
             raise ValueError('NCP execution requires framework-owned state caches and KV pages.')
-        if (step := kwargs.get('decode_step')) is not None:
+        decode_stages = kwargs.get('decode_stages')
+        step = kwargs.get('decode_step')
+        if step is None and kwargs.get('is_decoding', False) and self.support_cuda_graph(
+                input_ids=input_ids, ncp_metadata=ncp_metadata, inputs_embeds=inputs_embeds):
+            from .decode_graph import prepare_decode
+            step = prepare_decode(self, dict(ncp_metadata=ncp_metadata, block_offsets=block_offsets,
+                                             kernel_block_size=kernel_block_size), decode_stages)
+        if step is not None:
             hidden = self.model.embed_tokens(input_ids.flatten())
-            return self.model(hidden, *step, state_caches, block_caches).unsqueeze(0)
+            return self.model(hidden, *step, state_caches, block_caches, decode_stages).unsqueeze(0)
         count = ncp_metadata.text.num_tokens
         if inputs_embeds is not None:
             flat = inputs_embeds.reshape(-1, self.config.hidden_size)
@@ -415,7 +432,8 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     mla.append(None)
             hidden = selected if inputs_embeds is not None else self.model.embed_tokens(selected)
             concept_metadata = build_concept_metadata(metadata, flat.device)
-            output = self.model(hidden, metadata, concept_metadata, gdn, mla, state_caches, block_caches,
+            output = self.model(hidden, metadata, concept_metadata, (gdn[0], gdn[1], gdn[0]),
+                                (mla[0], mla[1], mla[0]), state_caches, block_caches,
                                 kwargs.get('stage_graphs'))
             if whole:
                 return output.unsqueeze(0)

@@ -134,11 +134,12 @@ class AttentionImpl(ABC, Generic[T]):
 
     supports_paged_prefill = False
 
-    def build_paged_metadata(self, history_lengths, query_lengths, block_offsets, page_size) -> T:
+    def build_paged_metadata(self, history_lengths, query_lengths, block_offsets, page_size, *, decode_padding=0) -> T:
         """Build an independent causal layout with per-request host lengths.
 
-        Backends accepting paged-prefill and explicit split counts must provide this contract. Other backends reject it
-        before any kernel is launched.
+        For one-token decode, decode_padding adds query rows with zero KV length and no cache writes. Backends accepting
+        paged-prefill and explicit split counts must provide this contract. Other backends reject it before any kernel
+        is launched.
         """
         raise NotImplementedError(f'{type(self).__name__} does not support independent paged layouts.')
 

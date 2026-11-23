@@ -319,7 +319,7 @@ class FA3Impl(TritonAttentionImpl):
         self.flash_attn_varlen_func_v3 = flash_attn_varlen_func
         self.flash_attn_with_kvcache_v3 = flash_attn_with_kvcache
 
-    def build_paged_metadata(self, history_lengths, query_lengths, block_offsets, page_size):
+    def build_paged_metadata(self, history_lengths, query_lengths, block_offsets, page_size, *, decode_padding=0):
         """Build a packed paged layout, including mixed prefill and decode.
 
         Host lengths are authoritative. The caller selects the corresponding page-table rows before this call; no global
@@ -332,6 +332,13 @@ class FA3Impl(TritonAttentionImpl):
                 or page_size not in (16, 32, 64, 128, 256)):
             raise ValueError('Invalid packed attention lengths or page size.')
         totals = tuple(h + q for h, q in zip(history_lengths, query_lengths))
+        if decode_padding:
+            if decode_padding < 0 or not all(q == 1 for q in query_lengths):
+                raise ValueError('Only single-token decoding can pad independent cache rows.')
+            # A zero KV length skips the append and exposes no keys to FA3.
+            block_offsets = torch.nn.functional.pad(block_offsets, (0, 0, 0, decode_padding))
+            query_lengths = tuple(query_lengths) + (1,) * decode_padding
+            totals += (0,) * decode_padding
         if max(totals, default=0) > block_offsets.shape[1] * page_size:
             raise ValueError('KV history exceeds the supplied page-table capacity.')
         device = block_offsets.device

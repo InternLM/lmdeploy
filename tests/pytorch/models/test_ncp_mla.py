@@ -72,6 +72,17 @@ def test_paged_prefill_decode_history_reorder_and_fixed_split(page, monkeypatch)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert torch.equal(k, expected_k) and torch.equal(v, expected_v)
     assert scheduler_calls == forward_calls == [1] * 4
+    # Unused graph rows have queries but no KV history and cannot append into page zero.
+    meta = attention.build_paged_metadata([1], [1], table[:1], page, decode_padding=2)
+    assert meta.kv_seqlens.tolist() == [2, 0, 0]
+    q, new_k, new_v = [torch.randn(3, 24, 256, generator=generator).to('cuda', torch.bfloat16) for _ in range(3)]
+    expected_k[3, 1], expected_v[3, 1] = new_k[0], new_v[0]
+    actual = attention(q, new_k, new_v, k, v, meta, inplace=False)
+    dense_k, dense_v = (cache[table[:1].long()].flatten(1, 2) for cache in (expected_k, expected_v))
+    expected = flash_attn_with_kvcache(q[:1], dense_k, dense_v, cache_seqlens=meta.kv_seqlens[:1],
+                                       cu_seqlens_q=meta.cu_seqlens_q[:2], max_seqlen_q=1, causal=True, num_splits=1)
+    torch.testing.assert_close(actual[:1], expected, atol=0, rtol=0)
+    assert torch.equal(k, expected_k) and torch.equal(v, expected_v)
     before = k.clone()
     meta = attention.build_paged_metadata((), (), table[:0], page)
     empty = torch.empty(0, 24, 256, device='cuda', dtype=torch.bfloat16)

@@ -155,7 +155,7 @@ class NCPMLAttention(nn.Module):
                                        v_head_size=c.v_head_dim, paged_prefill=True, num_splits=1, device=device)
         return self.attention
 
-    def prepare_metadata(self, stage, block_offsets, page_size, rotary=None):
+    def prepare_metadata(self, stage, block_offsets, page_size, rotary=None, *, decode_padding=0):
         """Select this clock's requests without replacing global
         StepContext."""
         self._get_attention(block_offsets.device)
@@ -167,7 +167,10 @@ class NCPMLAttention(nn.Module):
         if stage.request_indices != tuple(range(len(pages))):
             requests = torch.tensor(stage.request_indices, dtype=torch.long, device=device)
             pages = pages.index_select(0, requests)
-        attention = self.attention.build_paged_metadata(stage.history_lengths, stage.query_lengths, pages, page_size)
+        if decode_padding:
+            positions = torch.nn.functional.pad(positions, (0, decode_padding))
+        attention = self.attention.build_paged_metadata(stage.history_lengths, stage.query_lengths, pages, page_size,
+                                                        decode_padding=decode_padding)
         if rotary is None:
             return NCPMLAMetadata(attention, positions)
         return NCPMLAMetadata(attention, positions, rotary.inv_freq, rotary.mscale)

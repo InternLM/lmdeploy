@@ -149,7 +149,8 @@ def test_prepare_inputs_preserves_graph_runner_contract():
     model = make_model(device='meta')
     inputs = make_inputs([0], [1], [1])
     attention = SimpleNamespace(block_offsets=inputs.block_offsets)
-    context = SimpleNamespace(sequence_info=inputs.sequence_info, is_dummy=False, input_ids=inputs.input_ids,
+    context = SimpleNamespace(sequence_info=inputs.sequence_info, is_dummy=False, global_is_decoding=lambda: False,
+                              input_ids=inputs.input_ids,
                               position_ids=torch.zeros(1, 1, dtype=torch.long), block_offsets=inputs.block_offsets,
                               block_caches=None, named_state_caches=None,
                               cache_config=SimpleNamespace(kernel_block_size=64),
