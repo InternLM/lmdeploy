@@ -117,12 +117,10 @@ class NCPModel(nn.Module):
                                                      max_requests, max_rows, dtype, device)
 
 
-    def forward(self, hidden, metadata, concept_metadata, gdn_metadata, mla_metadata, state_caches, block_caches,
+    def forward(self, hidden, layouts, concept_metadata, gdn_metadata, mla_metadata, state_caches, block_caches,
                 stage_graphs=None):
         """Advance both clocks once for one bounded, packed execution phase."""
         from .concept import predict_concept
-        from .metadata import NCPRowLayout
-        layouts = tuple(NCPRowLayout.build(metadata, stage) for stage in ('encoder', 'predictor', 'decoder'))
         encoder, predictor, decoder = stage_graphs or (self.encoder, self.predictor, self.decoder)
         encoded, encoder_bank = encoder(
             hidden, self.mudd.routes['encoder'], layouts[0], gdn_metadata[0], mla_metadata[0],
@@ -150,7 +148,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
     """
 
     supports_lora = False
-    decode_graph_limit = 12
+    decode_graph_limit = 96
     decode_graph_min_uses = 8
 
     def __init__(self, config, ctx_mgr, dtype=None, device=None):
@@ -277,23 +275,19 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         self._loaded_names = None
         self._weights_ready = True
 
-    def create_decode_stage_graphs(self, sizes):
-        from .decode_graph import NCPDecodeStageGraph
-        return tuple(NCPDecodeStageGraph(stack, sizes) for stack in
-                     (self.model.encoder, self.model.predictor, self.model.decoder))
+    @staticmethod
+    def get_default_decode_capture_sizes(max_batch):
+        from .decode_graph import text_capture_sizes
+        return text_capture_sizes(max_batch)
 
-    def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=()):
+    def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=None):
+        from .decode_graph import warmup_decode_samples
         if prefill_cap:
             for rows in sorted({min(n, prefill_cap) for n in (1, 4, 16, 64, 256, 512, 768, 1024, prefill_cap)}):
                 yield (0,), (rows,), False
-        if decode_sizes:
-            # All three stages advance; the warmup owner restores these borrowed slots/pages.
-            for size in decode_sizes:
-                yield (7,) * size, (1,) * size, True
-            return
-        for history in ((64,), (67,), (62, 63)):
-            if len(history) <= max_batch:
-                yield history, (1,) * len(history), True
+        if decode_sizes is None:
+            decode_sizes = self.get_default_decode_capture_sizes(max_batch)
+        yield from warmup_decode_samples(decode_sizes)
 
     def create_prefill_stage_graphs(self, max_tokens):
         from .prefill_graph import NCPStageGraph
@@ -309,19 +303,19 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                 all(q == 1 for q in data.text.query_lengths) and min(data.text.history_lengths, default=0) > 0
                 and all(h > 0 for h in data.concept.history_lengths))
 
-    def get_cudagraph_extra_key(self, ncp_metadata, block_offsets, **kwargs):
-        from .decode_graph import page_capacity
-        return (ncp_metadata.text.num_tokens, ncp_metadata.concept.num_tokens, page_capacity(block_offsets.size(1)))
+    def get_cudagraph_extra_key(self, ncp_metadata, kernel_block_size, **kwargs):
+        from .decode_graph import decode_key
+        return decode_key(ncp_metadata, kernel_block_size)
 
     def make_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
         graph_meta.step_meta_plan = None
-        return dict(ids=torch.empty_like(input_ids), step=None)
+        return dict(ids=input_ids.new_zeros((1, graph_meta.max_batchs)), step=None)
 
     def fill_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
         from .decode_graph import bind_decode, prepare_decode
         buffers = graph_meta.input_buffers
-        buffers['ids'].copy_(input_ids)
-        step = prepare_decode(self, kwargs)
+        buffers['ids'][:, :input_ids.numel()].copy_(input_ids)
+        step = prepare_decode(self, kwargs, graph_meta.max_batchs)
         if buffers['step'] is None:
             buffers['step'] = step
         else:
@@ -370,7 +364,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                 **kwargs):
         from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
 
-        from .metadata import build_concept_metadata, iter_ncp_phases
+        from .metadata import NCPRowLayout, build_concept_metadata, iter_ncp_phases
         if not self._weights_ready:
             raise RuntimeError('NCP requires a complete weight load before execution.')
         if ncp_metadata is None or sequence_info is None:
@@ -382,16 +376,15 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             return self.model.embed_tokens.weight.new_zeros((1, count, self.config.hidden_size))
         if state_caches is None or block_caches is None or block_offsets is None:
             raise ValueError('NCP execution requires framework-owned state caches and KV pages.')
-        decode_stages = kwargs.get('decode_stages')
         step = kwargs.get('decode_step')
         if step is None and kwargs.get('is_decoding', False) and self.support_cuda_graph(
                 input_ids=input_ids, ncp_metadata=ncp_metadata, inputs_embeds=inputs_embeds):
             from .decode_graph import prepare_decode
             step = prepare_decode(self, dict(ncp_metadata=ncp_metadata, block_offsets=block_offsets,
-                                             kernel_block_size=kernel_block_size), decode_stages)
+                                             kernel_block_size=kernel_block_size))
         if step is not None:
             hidden = self.model.embed_tokens(input_ids.flatten())
-            return self.model(hidden, *step, state_caches, block_caches, decode_stages).unsqueeze(0)
+            return self.model(hidden, *step, state_caches, block_caches).unsqueeze(0)
         count = ncp_metadata.text.num_tokens
         if inputs_embeds is not None:
             flat = inputs_embeds.reshape(-1, self.config.hidden_size)
@@ -432,7 +425,8 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     mla.append(None)
             hidden = selected if inputs_embeds is not None else self.model.embed_tokens(selected)
             concept_metadata = build_concept_metadata(metadata, flat.device)
-            output = self.model(hidden, metadata, concept_metadata, (gdn[0], gdn[1], gdn[0]),
+            layouts = tuple(NCPRowLayout.build(metadata, stage) for stage in ('encoder', 'predictor', 'decoder'))
+            output = self.model(hidden, layouts, concept_metadata, (gdn[0], gdn[1], gdn[0]),
                                 (mla[0], mla[1], mla[0]), state_caches, block_caches,
                                 kwargs.get('stage_graphs'))
             if whole:

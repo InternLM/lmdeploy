@@ -207,7 +207,7 @@ def iter_ncp_phases(info: SequenceInfo, max_rows: int, metadata: NCPMetadata | N
         yield NCPPhase(NCPMetadata.build(sub), requests, ranges)
 
 
-def build_concept_metadata(metadata: NCPMetadata, device):
+def build_concept_metadata(metadata: NCPMetadata, device, *, pad_text=0, pad_concept=0):
     """Negative indices address carry/latest state; nonnegative ones are new
     rows."""
     pools = [None] * metadata.concept.num_tokens
@@ -229,9 +229,14 @@ def build_concept_metadata(metadata: NCPMetadata, device):
         for i in range(count):
             relative = (carry + i + 1) // 4
             aligned.append(concept_offset + relative - 1 if relative else -slot - 1)
+    # Padding reads in-bounds rows and uses reserved slot zero for all state writes.
+    pools.extend([(0, 0, 0, 0)] * pad_concept)
+    pool_slots.extend([0] * pad_concept)
+    carry_rows.extend([(-4, -4, -4)] * pad_text)
+    aligned.extend([-1] * pad_text)
     def tensor(values):
         return torch.tensor(values, dtype=torch.int64, device=device)
     return ConceptStateMetadata(tensor(pools).reshape(-1, 4), tensor(pool_slots), tensor(carry_rows).reshape(-1, 3),
-               tensor(metadata.text.state_ids), tensor(aligned),
-               tensor(tuple(offset - 1 for offset in metadata.concept.query_offsets[1:])),
-               tensor(metadata.concept.state_ids))
+               tensor(metadata.text.state_ids + (0,) * pad_text), tensor(aligned),
+               tensor(tuple(offset - 1 for offset in metadata.concept.query_offsets[1:]) + (0,) * pad_concept),
+               tensor(metadata.concept.state_ids + (0,) * pad_concept))

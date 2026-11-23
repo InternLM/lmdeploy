@@ -28,6 +28,8 @@ def update_carry(inputs, carries, row_indices, slots, WIDTH: tl.constexpr,
     tail = tl.program_id(1)
     col = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(slots + request)
+    if slot == 0:
+        return
     index = tl.load(row_indices + request * 3 + tail)
     for source in tl.static_range(len(inputs)):
         dst = carries[source] + slot * CARRY_STRIDES[source][0] + tail * CARRY_STRIDES[source][1] + col
@@ -58,6 +60,8 @@ def update_latest(inputs, latest, last_rows, slots, WIDTH: tl.constexpr,
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     row = tl.load(last_rows + request)
     slot = tl.load(slots + request)
+    if slot == 0:
+        return
     for source in tl.static_range(len(inputs)):
         value = tl.load(inputs[source] + row * WIDTH + col, col < WIDTH, 0)
         tl.store(latest[source] + slot * LATEST_STRIDES[source] + col, value, col < WIDTH)
