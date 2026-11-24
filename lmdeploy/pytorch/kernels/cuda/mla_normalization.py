@@ -392,6 +392,9 @@ def kcontent(
     r0_numel,
     XBLOCK: tl.constexpr,
     R0_BLOCK: tl.constexpr,
+    scale_ptr=None,
+    KEY_STRIDE: tl.constexpr = 448,
+    WRITE_KEY: tl.constexpr = True,
 ):
     r0_numel = 192
     xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
@@ -405,7 +408,7 @@ def kcontent(
         r0_mask = r0_index < r0_numel
         r0_1 = r0_index
         tmp0 = tl.load(
-            in_ptr0 + (r0_1 + 448 * x0),
+            in_ptr0 + (r0_1 + KEY_STRIDE * x0),
             r0_mask & xmask,
             eviction_policy='evict_last',
             other=0.0,
@@ -416,12 +419,17 @@ def kcontent(
         tmp5 = _tmp4 + tmp3
         _tmp4 = tl.where(r0_mask & xmask, tmp5, _tmp4)
     tmp4 = tl.sum(_tmp4, 1)[:, None]
+    if scale_ptr is not None:
+        inverse = libdevice.rsqrt(tmp4 / 192.0 + 1.e-6)
+        tl.store(scale_ptr + tl.reshape(x0, (XBLOCK,)), tl.reshape(inverse, (XBLOCK,)), tl.reshape(xmask, (XBLOCK,)))
+    if not WRITE_KEY:
+        return
     for r0_offset in range(0, r0_numel, R0_BLOCK):
         r0_index = r0_offset + r0_base
         r0_mask = r0_index < r0_numel
         r0_1 = r0_index
         tmp6 = tl.load(
-            in_ptr0 + (r0_1 + 448 * x0),
+            in_ptr0 + (r0_1 + KEY_STRIDE * x0),
             r0_mask & xmask,
             eviction_policy='evict_first',
             other=0.0,

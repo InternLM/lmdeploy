@@ -121,6 +121,11 @@ class NCPModel(nn.Module):
                 stage_graphs=None):
         """Advance both clocks once for one bounded, packed execution phase."""
         from .concept import predict_concept
+        # Prepare from this forward's bound pages. Capture records preparation so
+        # replay uses the updated page table, row order, and lengths of each clock.
+        text_mla = self.encoder.layers[3].attention.prepare_compact_plan(mla_metadata[0], block_caches)
+        concept_mla = self.predictor.layers[3].attention.prepare_compact_plan(mla_metadata[1], block_caches)
+        mla_metadata = (text_mla, concept_mla, text_mla)
         encoder, predictor, decoder = stage_graphs or (self.encoder, self.predictor, self.decoder)
         encoded, encoder_bank = encoder(
             hidden, self.mudd.routes['encoder'], layouts[0], gdn_metadata[0], mla_metadata[0],
@@ -272,6 +277,8 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                         attention = layer.attention
                         master = attention.conv1d.weight.detach()
                         attention.convolution_weight = master.to(dtype=attention.in_proj.weight.dtype)
+                    elif layer.attention.content_key_weight is not None:
+                        layer.attention.prepare_key_projection()
         self._loaded_names = None
         self._weights_ready = True
 

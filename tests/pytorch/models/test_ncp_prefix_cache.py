@@ -68,7 +68,11 @@ def make_prefix_engine(monkeypatch, block_size, device='cpu'):
                                               (128, 191), (128, 192), (128, 193), (128, 257)])
 @pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason='requires CUDA cache storage'))])
-def test_prefix_fork_copies_both_clocks_and_complete_request_state(monkeypatch, block_size, step, device):
+@pytest.mark.parametrize('compact', [False, True], ids=['expanded', 'compact'])
+def test_prefix_fork_copies_both_clocks_and_complete_request_state(monkeypatch, block_size, step, device, compact):
+    # Exercise both physical layouts on the tiny synthetic model, independent of optional wheels.
+    from lmdeploy.pytorch.backends.cuda.mla_projection import CudaMLAProjectionImpl
+    monkeypatch.setattr(CudaMLAProjectionImpl, 'supports_compact', lambda self, dtype, config: compact)
     scheduler, maker, state, blocks, plan, allocation = make_prefix_engine(monkeypatch, block_size, device)
     lifecycle = scheduler.state_checkpoints
     prefix = list(range(step))
@@ -98,7 +102,8 @@ def test_prefix_fork_copies_both_clocks_and_complete_request_state(monkeypatch, 
 
     # Model-facing KV views are [layer, kernel page, position, head, dim].
     kv = dict(zip((spec.name for spec in plan.tensor_specs), allocation.tensor_views))
-    assert set(kv) == {'ncp_text_key', 'ncp_text_value', 'ncp_concept_key', 'ncp_concept_value'}
+    payloads = ('latent', 'scale') if compact else ('key', 'value')
+    assert set(kv) == {f'ncp_{clock}_{payload}' for clock in ('text', 'concept') for payload in payloads}
 
     def pages(name, block):
         start = block * pages_per_block

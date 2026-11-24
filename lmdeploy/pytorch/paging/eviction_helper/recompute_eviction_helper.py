@@ -99,7 +99,10 @@ class RecomputeEvictionHelper:
 
         if not has_free_state:
             return False
-        return self._try_make_block_capacity(num_required_blocks)
+        if self._try_make_block_capacity(num_required_blocks):
+            return True
+        missing = num_required_blocks - block_manager.get_num_free_gpu_blocks()
+        return self.block_trie.evict_recompute_overlap(seq, missing) >= missing
 
     def _reclaim_candidate(self, seq: SchedulerSequence) -> bool:
         """Release one eligible candidate's paging ownership."""

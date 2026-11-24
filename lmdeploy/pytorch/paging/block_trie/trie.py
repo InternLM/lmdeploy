@@ -618,7 +618,7 @@ class BlockTrie:
                 break
 
             seq_meta = seq._seq_meta
-            if (child is not None and (preserve_blocks
+            if (child is not None and (preserve_blocks or block_idx in trie_block_map
                     or ((seq_meta.prefix_cache_checkpoint_block_size or seq_meta.prefix_cache_save_prompt_tail)
                         and end > seq.num_history_ids))):
                 # Prefill may still write this private suffix. Decode
@@ -740,6 +740,49 @@ class BlockTrie:
             self.allocator.free(blocks)
         self._roots.clear()
         self._kv_lifecycle.leaves.clear()
+
+    def evict_recompute_overlap(self, seq: SchedulerSequence, num_blocks: int) -> int:
+        """Free shadowed trie pages behind the requesting sequence's active
+        leaf.
+
+        A private recompute may share its last page with the trie while its ancestors are cache-only duplicates. Normal
+        leaf eviction cannot reach them. Plan the whole cut first and keep every runtime page referenced.
+        """
+        overlap = seq.prefix_cache.recompute_overlap.trie_block_map
+        node = seq.prefix_cache.trie_cursor
+        if num_blocks <= 0 or not overlap or node not in self.leaves or not node.is_attached() or node.children:
+            return 0
+
+        cut = []
+        reclaimed = 0
+        while node.parent is not None:
+            idx = node.prefix_len // self.block_size - 1
+            checkpoint = node.state_checkpoint
+            if cut and len(node.children) != 1:
+                return 0
+            if (idx >= len(seq.logical_blocks) or self.state_checkpoints.is_pinned(node)
+                    or (checkpoint is not None and not checkpoint.published)):
+                return 0
+            refs = int(self.allocator.get_ref_count(node.block_id))
+            if refs == 1 and overlap.get(idx) == node.block_id:
+                reclaimed += 1
+            elif refs != 2 or node.block_id != seq.logical_blocks[idx]:
+                return 0
+            cut.append((idx, node))
+            node = node.parent
+            if reclaimed >= num_blocks:
+                break
+        if reclaimed < num_blocks:
+            return 0
+
+        for idx, leaf in cut:
+            self._kv_lifecycle.detach_leaf(leaf)
+            overlap.pop(idx, None)
+        self.allocator.free(np.array([leaf.block_id for _, leaf in cut]))
+        seq.prefix_cache.trie_cursor = node
+        if node.parent is not None and not node.children:
+            self.leaves.add(node)
+        return reclaimed
 
     def evict(self, max_num_blocks: int):
         """Evict checkpoint-frozen and trie-owned KV blocks.

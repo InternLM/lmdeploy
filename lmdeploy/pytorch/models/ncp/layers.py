@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NCP attention, normalization and MLP layers."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import nn
@@ -115,6 +115,9 @@ class NCPMLAMetadata:
     positions: torch.Tensor
     inv_freq: torch.Tensor | None = None
     attention_factor: float = 1.0
+    history_lengths: tuple[int, ...] = ()
+    query_lengths: tuple[int, ...] = ()
+    compact_plan: object | None = None
 
 
 class NCPMLAttention(nn.Module):
@@ -130,6 +133,8 @@ class NCPMLAttention(nn.Module):
         self.config = config
         self.cache_bindings = {}
         self.attention = None
+        self.compact_cache = False
+        self.register_buffer('content_key_weight', None, persistent=False)
         self.mla_projection = MLAProjection() if uses_xtuner(config) else None
         self.q_down = make_linear(c.hidden_size, c.q_lora_rank, dtype, device)
         self.q_norm = NCPNorm(c.q_lora_rank, c.layernorm_epsilon, 'zero_centered', dtype, device)
@@ -173,7 +178,16 @@ class NCPMLAttention(nn.Module):
                                                         decode_padding=decode_padding)
         if rotary is None:
             return NCPMLAMetadata(attention, positions)
-        return NCPMLAMetadata(attention, positions, rotary.inv_freq, rotary.mscale)
+        return NCPMLAMetadata(attention, positions, rotary.inv_freq, rotary.mscale,
+                              stage.history_lengths, stage.query_lengths)
+
+    def prepare_compact_plan(self, metadata, block_caches):
+        if metadata is None or not self.compact_cache:
+            return metadata
+        pages, _ = self.get_kv_caches(block_caches)
+        plan = self.mla_projection.impl.prepare_compact_plan(metadata.attention, pages.size(1),
+                                                            metadata.history_lengths, metadata.query_lengths)
+        return replace(metadata, compact_plan=plan) if plan is not None else metadata
 
     def project(self, q_input, k_input, positions):
         """Project only new positions; K and V both consume the routed K
@@ -222,6 +236,15 @@ class NCPMLAttention(nn.Module):
                                            self.kv_down.weight, self.kv_norm.weight, self.kv_up.weight,
                                            self.q_content_norm.weight, self.k_content_norm.weight,
                                            self.q_pos_norm.weight, self.k_pos_norm.weight)
+            if self.compact_cache:
+                if self.content_key_weight is None:
+                    self.prepare_key_projection()
+                latent, scale = self.get_kv_caches(block_caches)
+                output = self.mla_projection.impl.forward_compact(
+                    q_input, k_input, positions, metadata.inv_freq, metadata.attention_factor, weights,
+                    self.content_key_weight, latent, scale, metadata.attention,
+                    metadata.history_lengths, metadata.query_lengths, metadata.compact_plan)
+                return self.mla_projection.project_output(output.flatten(-2), self.out_proj.weight)
             query, key, value = self.mla_projection(q_input, k_input, positions, metadata.inv_freq,
                                                     metadata.attention_factor, weights)
         k_cache, v_cache = self.get_kv_caches(block_caches)
@@ -231,6 +254,17 @@ class NCPMLAttention(nn.Module):
             return self.mla_projection.project_output(hidden, self.out_proj.weight)
         return self.out_proj(hidden)
 
+    def prepare_key_projection(self):
+        """Extract the K-only projection for new decode rows; preserve captured
+        addresses on reload."""
+        c = self.config
+        matrix = self.kv_up.weight.view(c.num_attention_heads, c.qk_head_dim + c.v_head_dim, -1)
+        key = matrix[:, :c.qk_head_dim]
+        if self.content_key_weight is None:
+            self.content_key_weight = key.contiguous()
+        else:
+            self.content_key_weight.copy_(key)
+
     def get_block_cache_requests(self, context):
         page_size = context.geometry.kernel_block_size
         if page_size not in (64, 128, 256):
@@ -238,6 +272,13 @@ class NCPMLAttention(nn.Module):
         c = self.config
         width = page_size // 4 if self.clock == 'concept' else page_size
         prefix = f'ncp_{self.clock}'
+        self.compact_cache = (self.mla_projection is not None and
+                              self.mla_projection.impl.supports_compact(self.q_down.weight.dtype, c))
+        if self.compact_cache:
+            return (BlockCacheRequest(f'{prefix}_latent', (width, 1, c.kv_lora_rank + c.qk_pos_emb_head_dim),
+                                      self.q_down.weight.dtype, per_row_contiguous=True),
+                    BlockCacheRequest(f'{prefix}_scale', (width, c.num_attention_heads),
+                                      torch.float32, per_row_contiguous=True))
         return (BlockCacheRequest(f'{prefix}_key', (width, c.num_attention_heads,
                                                    c.qk_head_dim + c.qk_pos_emb_head_dim),
                                    self.q_down.weight.dtype, per_row_contiguous=True),
@@ -248,7 +289,8 @@ class NCPMLAttention(nn.Module):
         self.cache_bindings[binding.cache_name] = binding
 
     def get_kv_caches(self, block_caches):
-        bindings = [self.cache_bindings[f'ncp_{self.clock}_{kind}'] for kind in ('key', 'value')]
+        kinds = ('latent', 'scale') if self.compact_cache else ('key', 'value')
+        bindings = [self.cache_bindings[f'ncp_{self.clock}_{kind}'] for kind in kinds]
         return tuple(block_caches.row(binding.cache_name, binding.consumer_row) for binding in bindings)
 
 

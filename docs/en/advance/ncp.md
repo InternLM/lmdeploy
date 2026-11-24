@@ -33,6 +33,45 @@ same YaRN frequencies at its own concept positions. GDN retains checkpoint
 precision for its master parameters and prepares the BF16 convolution weight
 once per completed load. Quantization and LoRA are unsupported.
 
+### Hopper scaled FlashMLA
+
+For the BF16 XTuner NCP geometry, install the optional Hopper kernel from the same
+checkout as the engine. This wheel was built with CUDA 12.8 and PyTorch 2.10.0+cu128.
+It uses its own Python and operator namespaces so the ordinary FlashMLA package can coexist.
+
+Use the same LMDeploy checkout and revision selected for the engine. From the
+checkout root, fetch this wheel with Git LFS and verify its bytes against the
+pointer committed at HEAD. Reinstalling also handles a previous build with the
+same distribution version. Run the engine in a new Python process after installation.
+
+```bash
+set -e
+wheel=artifacts/wheels/ncp_flash_mla-1.0.0-cp310-abi3-linux_x86_64.whl
+git lfs pull --include="$wheel" --exclude=""
+expected=$(git show "HEAD:$wheel" | sed -n 's/^oid sha256://p')
+printf '%s  %s\n' "$expected" "$wheel" | sha256sum --check
+python -m pip install --no-index --no-deps --force-reinstall "./$wheel"
+```
+
+For offline installation, place the wheel for the selected revision at the same
+path and start with the checksum step. The [kernel source and build instructions](../../../artifacts/ncp_flash_mla/README.md)
+are part of this checkout.
+
+With the kernel installed, text and concept attention cache the normalized 512-wide
+latent, rotated 64-wide position key and 24 FP32 content scales in framework-owned
+pages. Cold prefill computes expanded attention with FA3. Decode reads compact pages.
+For a request with history, up to 128 new positions on its clock use native multi-query
+FlashMLA. With 64-position FlashMLA tiles and at least 8,192 cached positions, this
+extends to 160 new positions, or 192 for a single request with at least 32,768 cached
+positions. The other appends use FA3. When the active history and new rows fit in
+8,192 positions, the engine packs them by request for one right-aligned causal FA3 call.
+Otherwise it packs history into tiles of at most 8,192 positions, attends to each
+history tile without a mask, and combines it with causal attention on the new block
+using FP32 log-sum-exp. Only compact pages persist between chunks.
+Short concept pages contain 16 or 32 actual positions, and the same physical
+page identifiers apply to the latent and the scales. The expanded backend remains
+available without the optional package. See the [kernel build inputs](../../../artifacts/ncp_flash_mla/README.md).
+
 ## Local prefix caching
 
 With the XTuner numerical reference, set `enable_prefix_caching=True` on the

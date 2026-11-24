@@ -1,0 +1,1661 @@
+diff --git a/csrc/api/api.cpp b/csrc/api/api.cpp
+index fde82b3..416210a 100644
+--- a/csrc/api/api.cpp
++++ b/csrc/api/api.cpp
+@@ -2,14 +2,18 @@
+ 
+ #include <torch/csrc/stable/library.h>
+ 
++#include "dense_decode.h"
++#ifndef FLASH_MLA_DENSE_DECODE_ONLY
+ #include "sparse_fwd.h"
+ #include "sparse_decode.h"
+-#include "dense_decode.h"
+ #include "dense_fwd.h"
++#endif
+ 
+-STABLE_TORCH_LIBRARY(_flashmla_C, m) {
++STABLE_TORCH_LIBRARY(_ncp_flashmla_C, m) {
++    m.def("prepare_ncp_decode_pages(Tensor table, Tensor lengths, int page_size) -> (Tensor, Tensor)");
++    m.def("dense_decode_fwd(Tensor q, Tensor kcache, int head_size_v, Tensor seqlens_k, Tensor block_table, float softmax_scale, bool is_causal, Tensor(a)? tile_scheduler_metadata, Tensor(b)? num_splits, Tensor(c!)? out_, Tensor? k_content_scale=None, Tensor? query_lengths=None, bool prepared_pages=False, int? kv_length_hint=None) -> (Tensor(c!), Tensor, Tensor(a)?, Tensor(b)?)");
++#ifndef FLASH_MLA_DENSE_DECODE_ONLY
+     m.def("sparse_decode_fwd(Tensor q, Tensor kv, Tensor indices, Tensor? topk_length, Tensor? attn_sink, Tensor(a)? tile_scheduler_metadata, Tensor(b)? num_splits, Tensor? extra_kv, Tensor? extra_indices, Tensor? extra_topk_length, int d_v, float sm_scale, Tensor(c!)? out_) -> (Tensor(c!), Tensor, Tensor(a)?, Tensor(b)?)");
+-    m.def("dense_decode_fwd(Tensor q, Tensor kcache, int head_size_v, Tensor seqlens_k, Tensor block_table, float softmax_scale, bool is_causal, Tensor(a)? tile_scheduler_metadata, Tensor(b)? num_splits, Tensor(c!)? out_) -> (Tensor(c!), Tensor, Tensor(a)?, Tensor(b)?)");
+     m.def("sparse_prefill_fwd(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v, Tensor? attn_sink, Tensor? topk_length, Tensor(a!)? out_) -> Tensor[]");
+     m.def("dense_prefill_fwd(Tensor workspace_buffer, Tensor q, Tensor k, Tensor v, Tensor cumulative_seqlen_q, Tensor cumulative_seqlen_kv, Tensor(a!) o, Tensor(b!) lse, int mask_mode_code, float softmax_scale, int max_seqlen_q, int max_seqlen_kv, bool is_varlen) -> ()");
+ #ifdef FLASH_MLA_ENABLE_DENSE_BWD
+@@ -18,21 +22,25 @@ STABLE_TORCH_LIBRARY(_flashmla_C, m) {
+     // not compile fmha_cutlass_bwd_sm100.cu, matching the original 4-op library.
+     m.def("dense_prefill_bwd(Tensor(a!) workspace_buffer, Tensor d_o, Tensor q, Tensor k, Tensor v, Tensor o, Tensor lse, Tensor cumulative_seqlen_q, Tensor cumulative_seqlen_kv, Tensor(b!) dq, Tensor(c!) dk, Tensor(d!) dv, int mask_mode_code, float softmax_scale, int max_seqlen_q, int max_seqlen_kv, bool is_varlen) -> ()");
+ #endif
++#endif
+ }
+ 
+-STABLE_TORCH_LIBRARY_IMPL(_flashmla_C, CUDA, m) {
+-    m.impl("sparse_decode_fwd", TORCH_BOX(&sparse_attn_decode_interface));
++STABLE_TORCH_LIBRARY_IMPL(_ncp_flashmla_C, CUDA, m) {
++    m.impl("prepare_ncp_decode_pages", TORCH_BOX(&prepare_ncp_decode_pages));
+     m.impl("dense_decode_fwd", TORCH_BOX(&dense_attn_decode_interface));
++#ifndef FLASH_MLA_DENSE_DECODE_ONLY
++    m.impl("sparse_decode_fwd", TORCH_BOX(&sparse_attn_decode_interface));
+     m.impl("sparse_prefill_fwd", TORCH_BOX(&sparse_attn_prefill_interface));
+     m.impl("dense_prefill_fwd", TORCH_BOX(&FMHACutlassSM100FwdRun));
+ #ifdef FLASH_MLA_ENABLE_DENSE_BWD
+     m.impl("dense_prefill_bwd", TORCH_BOX(&FMHACutlassSM100BwdRun));
+ #endif
++#endif
+ }
+ 
+-// To enable vLLM to import vllm._flashmla_C as a python module
+-PyMODINIT_FUNC PyInit__flashmla_C() {
++// To enable vLLM to import vllm._ncp_flashmla_C as a python module
++PyMODINIT_FUNC PyInit__ncp_flashmla_C() {
+     static struct PyModuleDef module = {
+-        PyModuleDef_HEAD_INIT, "_flashmla_C", nullptr, 0, nullptr};
++        PyModuleDef_HEAD_INIT, "_ncp_flashmla_C", nullptr, 0, nullptr};
+     return PyModule_Create(&module);
+ }
+diff --git a/csrc/api/dense_decode.h b/csrc/api/dense_decode.h
+index d52ea8c..f5c7ccc 100644
+--- a/csrc/api/dense_decode.h
++++ b/csrc/api/dense_decode.h
+@@ -10,6 +10,32 @@
+ #include "smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.h"
+ #include "smxx/decode/combine/combine.h"
+ 
++// Capture a per-step page mapping. Different MLA layers own different KV buffers
++// but the same NCP clock addresses them with the same physical page numbers.
++static std::tuple<Tensor, Tensor> prepare_ncp_decode_pages(
++    const Tensor &table, const Tensor &lengths, int64_t width) {
++    STD_TORCH_CHECK(table.dim() == 2 && lengths.dim() == 1 && lengths.size(0) == table.size(0),
++                    "Expected [batch, pages] and [batch] tensors");
++    STD_TORCH_CHECK(table.scalar_type() == ScalarType::Int && lengths.scalar_type() == ScalarType::Int,
++                    "NCP page tables and visible lengths must be int32");
++    KU_CHECK_DEVICE(table);
++    KU_CHECK_DEVICE(lengths);
++    STD_TORCH_CHECK(table.get_device_index() == lengths.get_device_index(), "NCP page metadata device mismatch");
++    STD_TORCH_CHECK(table.stride(-1) == 1 && lengths.is_contiguous(), "Invalid NCP page metadata strides");
++    STD_TORCH_CHECK(width == 16 || width == 32 || width == 64, "Unsupported NCP page width");
++    const int batch = table.size(0), columns = table.size(1);
++    STD_TORCH_CHECK(batch > 0, "batch must be positive");
++    torch::stable::accelerator::DeviceGuard guard(table.get_device_index());
++    auto pages = torch::stable::new_empty(table, {batch, columns}, ScalarType::Int);
++    auto tiled = torch::stable::new_empty(lengths, {batch}, ScalarType::Int);
++    if (columns > 0) {
++        smxx::decode::prepare_single_query_pages(lengths.const_data_ptr<int>(), tiled.mutable_data_ptr<int>(),
++            table.const_data_ptr<int>(), pages.mutable_data_ptr<int>(), batch, table.stride(0),
++            columns, pages.stride(0), width, get_current_cuda_stream(table));
++    }
++    return {pages, tiled};
++}
++
+ static std::tuple<Tensor, Tensor, std::optional<Tensor>, std::optional<Tensor>>
+ dense_attn_decode_interface(
+     Tensor q,                                    // batch_size x seqlen_q x num_heads x head_size
+@@ -21,7 +47,11 @@ dense_attn_decode_interface(
+     bool is_causal,
+     std::optional<Tensor> tile_scheduler_metadata,    // num_sm_parts x (DecodingSchedMetaSize/4)
+     std::optional<Tensor> num_splits,                 // batch_size + 1
+-    const std::optional<Tensor> &out_
++    const std::optional<Tensor> &out_,
++    const std::optional<Tensor> &k_content_scale,
++    const std::optional<Tensor> &query_lengths,
++    bool prepared_pages,
++    const std::optional<int64_t> &kv_length_hint
+ ) {
+     // Check arch
+     Arch arch = Arch();
+@@ -64,10 +94,34 @@ dense_attn_decode_interface(
+     const int num_blocks = kcache.size(0);
+     const int page_block_size = kcache.size(1);
+     const int num_heads_k = kcache.size(2);
+-    STD_TORCH_CHECK(page_block_size == 64, "Currently page_block_size must be 64");
++    STD_TORCH_CHECK(page_block_size == 64 || (k_content_scale.has_value() && (page_block_size == 16 || page_block_size == 32)), "Unsupported dense decode page width");
+     STD_TORCH_CHECK(batch_size > 0, "batch size must be positive");
+     STD_TORCH_CHECK(num_heads_q % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+     
++    if (k_content_scale.has_value()) {
++        const Tensor &scale = *k_content_scale;
++        STD_TORCH_CHECK(q_dtype == ScalarType::BFloat16 && head_size_k == 576 &&
++                        seqlen_q_ori > 0 && num_heads_q > 0 && num_heads_k == 1,
++                        "NCP content scale requires BF16, Dqk=576, positive query length and one KV head");
++        KU_CHECK_DEVICE(scale);
++        STD_TORCH_CHECK(scale.get_device_index() == q.get_device_index() &&
++                        kcache.get_device_index() == q.get_device_index(),
++                        "k_content_scale, kcache and q must be on the same CUDA device");
++        KU_CHECK_DTYPE(scale, ScalarType::Float);
++        KU_CHECK_SHAPE(scale, num_blocks, page_block_size, num_heads_q);
++        KU_CHECK_CONTIGUOUS(scale);
++    }
++
++    if (query_lengths.has_value()) {
++        STD_TORCH_CHECK(k_content_scale.has_value(), "query_lengths requires scaled dense MLA");
++        const Tensor &lengths = *query_lengths;
++        KU_CHECK_DEVICE(lengths);
++        KU_CHECK_DTYPE(lengths, ScalarType::Int);
++        KU_CHECK_CONTIGUOUS(lengths);
++        KU_CHECK_SHAPE(lengths, batch_size);
++        STD_TORCH_CHECK(lengths.get_device_index() == q.get_device_index(), "query_lengths must be on q.device");
++    }
++
+     if (seqlen_q_ori == 1) { is_causal = false; }
+     
+     const int num_q_heads_per_hk = num_heads_q / num_heads_k;
+@@ -78,7 +132,28 @@ dense_attn_decode_interface(
+                 torch::stable::view(q, {batch_size, seqlen_q_ori, num_heads_k, num_q_heads_per_hk, head_size_k}),
+                 2, 3),
+             {batch_size, q_seq_per_hk, num_heads, head_size_k});
+-    int num_sm_parts = std::max(arch.num_sms / num_heads_k / cutlass::ceil_div(seqlen_q_ori*num_heads_q/num_heads_k, 64), 1);
++    const int query_tiles = cutlass::ceil_div(q_seq_per_hk, 64);
++    const int sms_per_head = arch.num_sms / num_heads_k;
++    int num_sm_parts = std::max(sms_per_head / query_tiles, 1);
++    if (kv_length_hint.has_value() && k_content_scale.has_value() && batch_size == 1 && seqlen_q_ori > 1) {
++        STD_TORCH_CHECK(*kv_length_hint >= 0, "kv_length_hint must be nonnegative");
++        // Require enough KV work per partition and at least 20% lower SM waves
++        // per partition to amortize the extra reduction. KV bounds stay on device.
++        const int base_waves = cutlass::ceil_div(query_tiles * num_sm_parts, sms_per_head);
++        const int64_t pages = std::min<int64_t>(*kv_length_hint / page_block_size, max_num_blocks_per_seq);
++        // Partial output and reduction traffic grow with the number of query tiles.
++        // Require at least 2 KV pages per 3 query tiles and 16 pages per split.
++        const int limit = pages * 3 < static_cast<int64_t>(query_tiles) * 2 ? 0 :
++            std::min<int64_t>(pages / 16, num_sm_parts * 5 + 1);
++        for (int splits = num_sm_parts + 1; splits <= limit; ++splits) {
++            const int waves = cutlass::ceil_div(query_tiles * splits, sms_per_head);
++            if (waves > 5) break;
++            if (5 * waves * num_sm_parts <= 4 * base_waves * splits) {
++                num_sm_parts = splits;
++                break;
++            }
++        }
++    }
+ 
+     KU_CHECK_SHAPE(q, batch_size, q_seq_per_hk, num_heads, head_size_k);
+     KU_CHECK_SHAPE(kcache, num_blocks, page_block_size, num_heads_k, head_size_k);
+@@ -93,9 +168,18 @@ dense_attn_decode_interface(
+     if (out_.has_value()) {
+         out = out_.value();
+         STD_TORCH_CHECK(out.scalar_type() == q_dtype, "out must have the same dtype as q");
+-        KU_CHECK_SHAPE(out, batch_size, num_heads, q_seq_per_hk, head_size_v);
+         KU_CHECK_CONTIGUOUS(out);
+         KU_CHECK_DEVICE(out);
++        STD_TORCH_CHECK(out.get_device_index() == q.get_device_index(), "out must be on q.device");
++        if (k_content_scale.has_value() && out.dim() == 4 &&
++            out.size(1) == seqlen_q_ori && out.size(2) == num_heads_q) {
++            KU_CHECK_SHAPE(out, batch_size, seqlen_q_ori, num_heads_q, head_size_v);
++            // One KV head: the public contiguous [B,Q,H,V] and internal
++            // [B,1,Q*H,V] layouts alias the same storage in the same order.
++            out = torch::stable::view(out, {batch_size, 1, q_seq_per_hk, head_size_v});
++        } else {
++            KU_CHECK_SHAPE(out, batch_size, num_heads, q_seq_per_hk, head_size_v);
++        }
+     } else {
+         out = torch::stable::new_empty(q, {batch_size, num_heads, q_seq_per_hk, head_size_v});
+     }
+@@ -103,6 +187,18 @@ dense_attn_decode_interface(
+     KU_CHECK_CONTIGUOUS(out);
+     KU_CHECK_CONTIGUOUS(lse);
+ 
++    Tensor kernel_seqlens = seqlens_k;
++    const bool single_query = k_content_scale.has_value() && seqlen_q_ori == 1 && !query_lengths.has_value();
++    Tensor safe_table = block_table;
++    STD_TORCH_CHECK(!prepared_pages || single_query, "Prepared pages require scaled single-query MLA");
++    if (single_query && !prepared_pages) {
++        kernel_seqlens = torch::stable::new_empty(q, {batch_size}, ScalarType::Int);
++        safe_table = torch::stable::new_empty(q, {batch_size, std::max(1, max_num_blocks_per_seq)}, ScalarType::Int);
++        smxx::decode::prepare_single_query_pages(seqlens_k.const_data_ptr<int>(), kernel_seqlens.mutable_data_ptr<int>(),
++            block_table.const_data_ptr<int>(), safe_table.mutable_data_ptr<int>(), batch_size, block_table.stride(0),
++            max_num_blocks_per_seq, safe_table.stride(0), page_block_size, get_current_cuda_stream(q));
++    }
++
+     if (!tile_scheduler_metadata.has_value()) {
+         tile_scheduler_metadata = torch::stable::new_empty(q, {num_sm_parts, sizeof(DecodingSchedMeta)/4}, ScalarType::Int);
+         num_splits = torch::stable::new_empty(q, {batch_size+1}, ScalarType::Int);
+@@ -111,17 +207,21 @@ dense_attn_decode_interface(
+     
+         GetDecodeSchedMetaParams get_sched_meta_params = {
+             batch_size, seqlen_q_ori,
+-            64,
++            (k_content_scale.has_value() && seqlen_q_ori == 1 && !single_query) ? page_block_size : 64,
+             5,
+             -1, -1,
+             nullptr, nullptr,
+-            const_cast<int*>(seqlens_k.const_data_ptr<int>()),
++            const_cast<int*>(kernel_seqlens.const_data_ptr<int>()),
+             (DecodingSchedMeta*)tile_scheduler_metadata->data_ptr(),
+             num_splits->mutable_data_ptr<int>(),
+             num_sm_parts,
+             get_current_cuda_stream(q)
+         };
+-        smxx::decode::run_get_decoding_sched_meta_kernel(get_sched_meta_params);
++        if (k_content_scale.has_value() && batch_size == 1 && seqlen_q_ori == 1) {
++            smxx::decode::run_single_request_sched_meta_kernel(get_sched_meta_params);
++        } else {
++            smxx::decode::run_get_decoding_sched_meta_kernel(get_sched_meta_params);
++        }
+     } else {
+         KU_CHECK_DTYPE(tile_scheduler_metadata, ScalarType::Int);
+         KU_CHECK_DTYPE(num_splits, ScalarType::Int);
+@@ -134,11 +234,12 @@ dense_attn_decode_interface(
+     }
+ 
+     // Set the sizes
+-    DenseAttnDecodeParams params;
++    NcpDenseAttnDecodeParams params;
+     params.b = batch_size;
+     params.s_q = seqlen_q_ori;
++    params.query_lengths = query_lengths.has_value() ? query_lengths->const_data_ptr<int>() : nullptr;
+     params.q_seq_per_hk = q_seq_per_hk;
+-    params.seqlens_k_ptr = const_cast<int*>(seqlens_k.const_data_ptr<int>());
++    params.seqlens_k_ptr = const_cast<int*>(kernel_seqlens.const_data_ptr<int>());
+     params.h_q = num_heads_q;
+     params.h_k = num_heads_k;
+     params.num_blocks = num_blocks;
+@@ -151,6 +252,7 @@ dense_attn_decode_interface(
+     // Set the pointers and strides.
+     params.q_ptr = q.data_ptr();
+     params.k_ptr = kcache.data_ptr();
++    params.k_content_scale = k_content_scale.has_value() ? k_content_scale->const_data_ptr<float>() : nullptr;
+     params.o_ptr = out.data_ptr();
+     params.softmax_lse_ptr = lse.mutable_data_ptr<float>();
+     // All stride are in elements, not bytes.
+@@ -164,67 +266,83 @@ dense_attn_decode_interface(
+     params.k_head_stride = kcache.stride(2);
+     params.o_head_stride = out.stride(1);
+ 
+-    params.block_table = const_cast<int*>(block_table.const_data_ptr<int>());
+-    params.block_table_batch_stride = block_table.stride(0);
++    params.block_table = const_cast<int*>(safe_table.const_data_ptr<int>());
++    params.block_table_batch_stride = safe_table.stride(0);
+     params.page_block_size = page_block_size;
+     
+     params.tile_scheduler_metadata_ptr = (DecodingSchedMeta*)tile_scheduler_metadata->data_ptr();
+     params.num_sm_parts = num_sm_parts;
+     params.num_splits_ptr = num_splits->mutable_data_ptr<int>();
+ 
+-    const int total_num_splits = batch_size + params.num_sm_parts;
+-    Tensor lse_accum = torch::stable::new_empty(q, {total_num_splits, num_heads, q_seq_per_hk}, ScalarType::Float);
+-    Tensor out_accum = torch::stable::new_empty(q, {total_num_splits, num_heads, q_seq_per_hk, head_size_v}, ScalarType::Float);
+-    KU_CHECK_CONTIGUOUS(lse_accum);
+-    KU_CHECK_CONTIGUOUS(out_accum);
+-    params.total_num_splits = total_num_splits;
+-    params.softmax_lseaccum_ptr = lse_accum.mutable_data_ptr<float>();
+-    params.oaccum_ptr = out_accum.mutable_data_ptr<float>();
++    // A single SM partition owns every request end-to-end. The mainloop
++    // writes O and LSE directly, even for an empty visible prefix.
++    const bool need_combine = single_query || !k_content_scale.has_value() || num_sm_parts > 1;
++    Tensor lse_accum, out_accum;
++    params.total_num_splits = 0;
++    params.softmax_lseaccum_ptr = nullptr;
++    params.oaccum_ptr = nullptr;
++    if (need_combine) {
++        params.total_num_splits = batch_size + num_sm_parts;
++        lse_accum = torch::stable::new_empty(q, {params.total_num_splits, num_heads, q_seq_per_hk}, ScalarType::Float);
++        out_accum = torch::stable::new_empty(q, {params.total_num_splits, num_heads, q_seq_per_hk, head_size_v}, ScalarType::Float);
++        params.softmax_lseaccum_ptr = lse_accum.mutable_data_ptr<float>();
++        params.oaccum_ptr = out_accum.mutable_data_ptr<float>();
++    }
+ 
+     params.stream = get_current_cuda_stream(q);
+ 
+     if (q_dtype == ScalarType::BFloat16) {
+-        sm90::run_flash_splitkv_mla_kernel<cutlass::bfloat16_t>(params);
++        if (single_query) {
++            sm90::run_ncp_single_query(params);
++        } else if (params.k_content_scale) {
++            sm90::multi_query::run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, true>(params);
++        } else {
++            sm90::multi_query::run_flash_splitkv_mla_kernel<cutlass::bfloat16_t>(params);
++        }
+     } else if (q_dtype == ScalarType::Half) {
+ #ifdef FLASH_MLA_DISABLE_FP16
+         STD_TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
+ #else
+-        sm90::run_flash_splitkv_mla_kernel<cutlass::half_t>(params);
++        sm90::multi_query::run_flash_splitkv_mla_kernel<cutlass::half_t>(params);
+ #endif
+     } else {
+         STD_TORCH_CHECK(false, "Unsupported dtype for dense MLA on SM90");
+     }
+ 
+-    CombineParams combine_params = {
+-        batch_size, seqlen_q_ori,
+-        num_heads_q, head_size_v,
++    if (need_combine) {
++        CombineParams combine_params = {
++            batch_size, seqlen_q_ori,
++            num_heads_q, head_size_v,
+ 
+-        params.softmax_lse_ptr,
+-        params.o_ptr,
+-        num_heads*q_seq_per_hk, num_heads_q,
+-        num_heads_q*seqlen_q_ori*head_size_v, num_heads_q*head_size_v, head_size_v,
++            params.softmax_lse_ptr,
++            params.o_ptr,
++            num_heads*q_seq_per_hk, num_heads_q,
++            num_heads_q*seqlen_q_ori*head_size_v, num_heads_q*head_size_v, head_size_v,
+ 
+-        params.softmax_lseaccum_ptr,
+-        params.oaccum_ptr,
+-        num_heads*q_seq_per_hk, num_heads_q,
+-        num_heads_q*seqlen_q_ori*head_size_v, num_heads_q*head_size_v, head_size_v,
++            params.softmax_lseaccum_ptr,
++            params.oaccum_ptr,
++            num_heads*q_seq_per_hk, num_heads_q,
++            num_heads_q*seqlen_q_ori*head_size_v, num_heads_q*head_size_v, head_size_v,
+ 
+-        params.tile_scheduler_metadata_ptr,
+-        params.num_splits_ptr,
+-        params.num_sm_parts,
++            params.tile_scheduler_metadata_ptr,
++            params.num_splits_ptr,
++            params.num_sm_parts,
+ 
+-        nullptr,
+-        get_current_cuda_stream(q)
+-    };
++            nullptr,
++            get_current_cuda_stream(q),
++            k_content_scale.has_value(),
++            single_query ? seqlens_k.const_data_ptr<int>() : nullptr
++        };
+ 
+-    if (q_dtype == ScalarType::BFloat16) {
+-        smxx::decode::run_flash_mla_combine_kernel<cutlass::bfloat16_t>(combine_params);
+-    } else if (q_dtype == ScalarType::Half) {
++        if (q_dtype == ScalarType::BFloat16) {
++            smxx::decode::run_flash_mla_combine_kernel<cutlass::bfloat16_t>(combine_params);
++        } else if (q_dtype == ScalarType::Half) {
+ #ifndef FLASH_MLA_DISABLE_FP16
+-        smxx::decode::run_flash_mla_combine_kernel<cutlass::half_t>(combine_params);
++            smxx::decode::run_flash_mla_combine_kernel<cutlass::half_t>(combine_params);
+ #endif
+-    } else {
+-        STD_TORCH_CHECK(false, "Unsupported tensor dtype for query");
++        } else {
++            STD_TORCH_CHECK(false, "Unsupported tensor dtype for query");
++        }
+     }
+ 
+     out = torch::stable::reshape(
+diff --git a/csrc/params.h b/csrc/params.h
+index 4433e8d..01eef90 100644
+--- a/csrc/params.h
++++ b/csrc/params.h
+@@ -16,7 +16,9 @@ struct __align__(4*8) DecodingSchedMeta {
+ };
+ static constexpr int DecodingSchedMetaSize = sizeof(DecodingSchedMeta);
+ 
+-struct DenseAttnDecodeParams { // TODO Change name to DenseAttnDecodeParams
++struct DenseAttnDecodeParams {
++    // Optional contiguous [physical_page, slot, query_head] inverse content RMS.
++    const float* __restrict__ k_content_scale; // TODO Change name to DenseAttnDecodeParams
+     using index_t = int64_t;
+ 
+     int b;              // batch size
+@@ -102,6 +104,10 @@ struct SparseAttnDecodeParams {
+     int num_sm_parts;
+ };
+ 
++struct NcpDenseAttnDecodeParams : DenseAttnDecodeParams {
++    const int* __restrict__ query_lengths;  // Valid rows per padded request, if supplied.
++};
++
+ struct CombineParams {
+     int b, s_q, h_q, d_v;
+ 
+@@ -122,6 +128,8 @@ struct CombineParams {
+     float* attn_sink;  // [h_q], may be nullptr
+ 
+     cudaStream_t stream;
++    bool return_empty_lse_neg_inf = false;
++    const int* single_query_lengths = nullptr; // Restore neutral LSE on unsplit empty requests.
+ };
+ 
+ struct GetDecodeSchedMetaParams {
+diff --git a/csrc/sm90/decode/dense/instantiations/bf16.cu b/csrc/sm90/decode/dense/instantiations/bf16.cu
+index 3a1dce9..4186650 100644
+--- a/csrc/sm90/decode/dense/instantiations/bf16.cu
++++ b/csrc/sm90/decode/dense/instantiations/bf16.cu
+@@ -1,8 +1,9 @@
+ #include "../splitkv_mla.cuh"
+ #include "../splitkv_mla.h"
+ 
+-namespace sm90 {
++namespace sm90::multi_query {
+ 
+-template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t>(DenseAttnDecodeParams &params);
++template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, false, false>(NcpDenseAttnDecodeParams &params);
++template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, true, false>(NcpDenseAttnDecodeParams &params);
+ 
+ }
+diff --git a/csrc/sm90/decode/dense/instantiations/fp16.cu b/csrc/sm90/decode/dense/instantiations/fp16.cu
+index bc6cd64..3b8816e 100644
+--- a/csrc/sm90/decode/dense/instantiations/fp16.cu
++++ b/csrc/sm90/decode/dense/instantiations/fp16.cu
+@@ -1,10 +1,10 @@
+ #include "../splitkv_mla.cuh"
+ #include "../splitkv_mla.h"
+ 
+-namespace sm90 {
++namespace sm90::multi_query {
+ 
+ #ifndef FLASH_MLA_DISABLE_FP16
+-template void run_flash_splitkv_mla_kernel<cutlass::half_t>(DenseAttnDecodeParams &params);
++template void run_flash_splitkv_mla_kernel<cutlass::half_t, false, false>(NcpDenseAttnDecodeParams &params);
+ #endif
+ 
+ }
+diff --git a/csrc/sm90/decode/dense/instantiations/ncp_single_query.cu b/csrc/sm90/decode/dense/instantiations/ncp_single_query.cu
+new file mode 100644
+index 0000000..bda6248
+--- /dev/null
++++ b/csrc/sm90/decode/dense/instantiations/ncp_single_query.cu
+@@ -0,0 +1,12 @@
++// Isolate the decode mainloop from the multi-query compilation unit.
++#define FLASH_MLA_NCP_SINGLE_QUERY
++#include "../splitkv_mla.cuh"
++#include "../splitkv_mla.h"
++
++namespace sm90 {
++
++void run_ncp_single_query(DenseAttnDecodeParams &params) {
++    run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, true>(params);
++}
++
++}
+diff --git a/csrc/sm90/decode/dense/splitkv_mla.cuh b/csrc/sm90/decode/dense/splitkv_mla.cuh
+index cdd5441..cd9e976 100644
+--- a/csrc/sm90/decode/dense/splitkv_mla.cuh
++++ b/csrc/sm90/decode/dense/splitkv_mla.cuh
+@@ -9,7 +9,13 @@
+ using namespace cute;
+ using cutlass::arch::NamedBarrier;
+ 
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+ namespace sm90 {
++using KernelParams = ::DenseAttnDecodeParams;
++#else
++namespace sm90::multi_query {
++using KernelParams = ::NcpDenseAttnDecodeParams;
++#endif
+ 
+ // Here we use MAX_INIT_VAL_SM to initialize sM, and MAX_INIT_VAL for masking
+ // The reason is that, we need to calculate new_max = max(sM(row_idx), cur_max*scale_softmax_log2)
+@@ -177,6 +183,43 @@ __forceinline__ __device__ void  qkt_gemm_one_tile_rQ(
+     warpgroup_fence_operand(const_cast<Tensor<Engine0, Layout0> &>(thr_mma_rQ_tile));
+ }
+ 
++// Each WGMMA accumulator lane owns two rows (query heads) and pairs of
++// adjacent columns (key slots). Apply the sidecar before accumulating RoPE.
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
++template<typename Fragment>
++#else
++template<bool SingleQuery, typename Fragment>
++#endif
++__forceinline__ __device__ void scale_content_scores(
++    Fragment &scores, const KernelParams &params, int page, int lane
++) {
++    const float* scale = params.k_content_scale + int64_t(page) * params.page_block_size * params.h_q;
++    CUTLASS_PRAGMA_UNROLL
++    for (int row = 0; row < 2; ++row) {
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
++        int head = blockIdx.x * Config::BLOCK_SIZE_M + get_AorC_row_idx(row, lane);
++        if (head < params.h_q) {
++#else
++        int q_row = blockIdx.x * Config::BLOCK_SIZE_M + get_AorC_row_idx(row, lane);
++        if (q_row < (SingleQuery ? params.h_q : params.q_seq_per_hk)) {
++            // Q is tiled over (query token, head); scales are indexed only by head.
++            int head = SingleQuery ? q_row : q_row % params.h_q;
++#endif
++            CUTLASS_PRAGMA_UNROLL
++            for (int i = row * 2; i < size(scores); i += 4) {
++                int slot = (i / 4) * 8 + (lane % 4) * 2;
++                if (slot < params.page_block_size) {
++                    scores(i)     *= scale[slot * params.h_q + head];
++                    scores(i + 1) *= scale[(slot + 1) * params.h_q + head];
++                } else {
++                    scores(i) = -INFINITY;
++                    scores(i + 1) = -INFINITY;
++                }
++            }
++        }
++    }
++}
++
+ // Pipelined TMA wait and Q K^T gemm
+ // In order to overlap memory copy (G->S copy for K) and computation, we divide both Q and K into tiles of shape (BLOCK_SIZE_M, 64), and (PAGE_BLOCK_SIZE, 64) respectively, and then do the computation as follows:
+ // - Wait for the 0-th tile to be ready using `barrier.wait()`
+@@ -200,6 +243,7 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
+     Tensor<Engine3, Layout3> &rQ8,	// The 8-th tile of Q. We store it separately to leave some room for storing sP1
+     TMABarrier* barriers,
+     bool &cur_phase,
++    const KernelParams &params, int physical_page,
+     int idx_in_warpgroup
+ ) {
+     Tensor sQ_tiled = flat_divide(sQ, Shape<Int<T::BLOCK_SIZE_M>, _64>{})(_, _, _0{}, _);	// (BLOCK_SIZE_M, 64, 9)
+@@ -233,11 +277,21 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
+         QKT_GEMM_ONE_TILE(5);
+         QKT_GEMM_ONE_TILE(6);
+         QKT_GEMM_ONE_TILE(7);
+-        QKT_GEMM_ONE_TILE(8);
++        if constexpr (!T::ScaleContent) { QKT_GEMM_ONE_TILE(8); }
+         QKT_GEMM_ONE_TILE(0);
+         QKT_GEMM_ONE_TILE(1);
+         QKT_GEMM_ONE_TILE(2);
+         QKT_GEMM_ONE_TILE(3);
++        if constexpr (T::ScaleContent) {
++            warpgroup_wait<0>();
++            warpgroup_fence_operand(rP);
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
++            scale_content_scores(rP, params, physical_page, idx_in_warpgroup);
++#else
++            scale_content_scores<T::SingleQuery>(rP, params, physical_page, idx_in_warpgroup);
++#endif
++            QKT_GEMM_ONE_TILE(8);
++        }
+         cur_phase ^= 1;
+     } else {
+         // In PHASE-2, warpgroup 0 calculates Q K^T for the last 5 tiles
+@@ -248,6 +302,15 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
+         QKT_GEMM_ONE_TILE(5);
+         QKT_GEMM_ONE_TILE(6);
+         QKT_GEMM_ONE_TILE(7);
++        if constexpr (T::ScaleContent) {
++            warpgroup_wait<0>();
++            warpgroup_fence_operand(rP);
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
++            scale_content_scores(rP, params, physical_page, idx_in_warpgroup);
++#else
++            scale_content_scores<T::SingleQuery>(rP, params, physical_page, idx_in_warpgroup);
++#endif
++        }
+         QKT_GEMM_ONE_TILE(8);
+         cur_phase ^= 1;
+     }
+@@ -338,6 +401,9 @@ __forceinline__ __device__ void wg0_bunch_0(
+     int rRightBorderForQSeq[2],
+     float scale_softmax_log2,
+     int start_token_idx,
++#ifndef FLASH_MLA_NCP_SINGLE_QUERY
++    bool mask_interior,
++#endif
+     int idx_in_warpgroup
+ ) {
+     // This piece of code is tightly coupled [Accumulate's layout](https://docs.nvidia.com/cuda/parallel-thread-execution/_images/wgmma-64N16-D.png)
+@@ -349,7 +415,11 @@ __forceinline__ __device__ void wg0_bunch_0(
+         float cur_max = MAX_INIT_VAL;
+         CUTLASS_PRAGMA_UNROLL
+         for (int i = local_row_idx ? 2 : 0; i < size(rP0); i += 4) {
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+             if constexpr (DO_OOB_FILLING) {
++#else
++            if (DO_OOB_FILLING || (mask_interior && start_token_idx + 64 > rRightBorderForQSeq[local_row_idx])) {
++#endif
+                 int token_idx = start_token_idx + (i/4)*8 + idx_in_warpgroup%4*2;
+                 rP0(i) = token_idx < rRightBorderForQSeq[local_row_idx] ? rP0(i) : MAX_INIT_VAL;
+                 rP0(i+1) = token_idx+1 < rRightBorderForQSeq[local_row_idx] ? rP0(i+1) : MAX_INIT_VAL;
+@@ -414,6 +484,9 @@ __forceinline__ __device__ void wg1_bunch_0(
+     Tensor<Engine5, Layout5> &rP1,	// ((2, 2, 8), 1, 1)
+     float scale_softmax_log2,
+     int start_token_idx,
++#ifndef FLASH_MLA_NCP_SINGLE_QUERY
++    bool mask_interior,
++#endif
+     int idx_in_warpgroup
+ ) {
+     CUTLASS_PRAGMA_UNROLL
+@@ -424,7 +497,11 @@ __forceinline__ __device__ void wg1_bunch_0(
+         float cur_max = MAX_INIT_VAL;
+         CUTLASS_PRAGMA_UNROLL
+         for (int i = local_row_idx ? 2 : 0; i < size(rP1); i += 4) {
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+             if constexpr (IS_BLK1_LAST || IS_BLK2_LAST) {
++#else
++            if (IS_BLK1_LAST || IS_BLK2_LAST || (mask_interior && start_token_idx + 64 > rRightBorderForQSeq[local_row_idx])) {
++#endif
+                 // Need to apply the mask when either this block is the last one, or
+                 // the next block is the last one (because of the causal mask)
+                 int token_idx = start_token_idx + (i/4)*8 + idx_in_warpgroup%4*2;
+@@ -758,7 +835,7 @@ __forceinline__ __device__ void wg0_subroutine(
+     TMABarrier barriers_K1[9],
+     bool &cur_phase_K0,
+     const TMAParams &tma_params,
+-    const DenseAttnDecodeParams &params,
++    const KernelParams &params,
+     int* block_table_ptr,
+     int seqlen_k,
+     int block_idx,
+@@ -775,7 +852,13 @@ __forceinline__ __device__ void wg0_subroutine(
+ 
+     Tensor rPb = make_tensor<T::InputT>(Shape<Shape<_2, _2, _2>, _1, _4>{});
+     // Calc P0 = softmax(P0)
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+     wg0_bunch_0<T, IS_BLK0_LAST||IS_BLK1_LAST>(rPb, rP0, rO0, sScale0, sM, rL, rRightBorderForQSeq, params.scale_softmax_log2, start_token_idx, idx_in_warpgroup);
++#else
++    wg0_bunch_0<T, IS_BLK0_LAST||IS_BLK1_LAST>(rPb, rP0, rO0, sScale0, sM, rL, rRightBorderForQSeq, params.scale_softmax_log2, start_token_idx,
++        !T::SingleQuery && T::ScaleContent && (params.query_lengths || (params.is_causal && params.h_q * params.page_block_size < 64)),
++        idx_in_warpgroup);
++#endif
+     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sScale0Ready);
+ 
+     // Issue rO0 += rPb @ sV0L
+@@ -813,7 +896,7 @@ __forceinline__ __device__ void wg0_subroutine(
+     // Issue P0 = Q @ K0^T
+     // Since TMAs for these 4 tiles are launched right after rO0 += rPb @ sV0L finishes, they should have already finished. Therefore, we issue the first 4 tiles to fill the pipeline.
+     if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
+-        warpgroup_cooperative_qkt_gemm<T, 0>(sQ, sK0, rP0, rQ8, barriers_K0, cur_phase_K0, idx_in_warpgroup);
++        warpgroup_cooperative_qkt_gemm<T, 0>(sQ, sK0, rP0, rQ8, barriers_K0, cur_phase_K0, params, nxt_block0_index, idx_in_warpgroup);
+     }
+ 
+     // Wait for rO0 += rPb @ sV1L, launch TMA
+@@ -824,7 +907,7 @@ __forceinline__ __device__ void wg0_subroutine(
+     
+     // Issue P0 = Q @ K0^T
+     if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
+-        warpgroup_cooperative_qkt_gemm<T, 2>(sQ, sK0, rP0, rQ8, barriers_K0, cur_phase_K0, idx_in_warpgroup);
++        warpgroup_cooperative_qkt_gemm<T, 2>(sQ, sK0, rP0, rQ8, barriers_K0, cur_phase_K0, params, nxt_block0_index, idx_in_warpgroup);
+     }
+     
+     // Wait for P0 = Q @ K0^T
+@@ -870,7 +953,7 @@ __forceinline__ __device__ void wg1_subroutine(
+     TMABarrier barriers_K1[9],
+     bool &cur_phase_K1,
+     const TMAParams &tma_params,
+-    const DenseAttnDecodeParams &params,
++    const KernelParams &params,
+     int* block_table_ptr,
+     int seqlen_k,
+     int block_idx,
+@@ -888,7 +971,13 @@ __forceinline__ __device__ void wg1_subroutine(
+ 
+     // Wait for rP1 and warpgroup 0, run bunch 1, notify warpgroup 0
+     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sScale0Ready);
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+     wg1_bunch_0<T, IS_BLK0_LAST, IS_BLK1_LAST, IS_BLK2_LAST>(rP1b, sScale1, rO1, sM, rL, rRightBorderForQSeq, sScale0, rP1, params.scale_softmax_log2, start_token_idx+T::PAGE_BLOCK_SIZE, idx_in_warpgroup);
++#else
++    wg1_bunch_0<T, IS_BLK0_LAST, IS_BLK1_LAST, IS_BLK2_LAST>(rP1b, sScale1, rO1, sM, rL, rRightBorderForQSeq, sScale0, rP1, params.scale_softmax_log2, start_token_idx+T::PAGE_BLOCK_SIZE,
++        !T::SingleQuery && T::ScaleContent && (params.query_lengths || (params.is_causal && params.h_q * params.page_block_size < 64)),
++        idx_in_warpgroup);
++#endif
+     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sScale1Ready);
+ 
+     // Save rPb to sP, and issue rO1 += rP1b @ sV1R
+@@ -934,7 +1023,7 @@ __forceinline__ __device__ void wg1_subroutine(
+ 
+     if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST && !IS_BLK2_LAST) {
+         // Issue rP1 = sQ @ sK1, wait
+-        warpgroup_cooperative_qkt_gemm<T, 1>(sQ, sK1, rP1, rQ8, barriers_K1, cur_phase_K1, idx_in_warpgroup);
++        warpgroup_cooperative_qkt_gemm<T, 1>(sQ, sK1, rP1, rQ8, barriers_K1, cur_phase_K1, params, nxt_block1_index, idx_in_warpgroup);
+     }
+     
+     // We put the `cute::warpgroup_wait<0>()` out of the `if` statement above, otherwise
+@@ -942,10 +1031,27 @@ __forceinline__ __device__ void wg1_subroutine(
+     // registers during the WGMMA pipeline, which results in `WARPGROUP.ARRIVE` and `WARPGROUP.DEPBAR.LE` being inserted in SASS and WGMMA instructions being serialized.
+     // This is also the reason why we put QK^T here, instead of the first operation in the loop
+     cute::warpgroup_wait<0>();
++#ifndef FLASH_MLA_NCP_SINGLE_QUERY
++}
++
++// Narrow pages are loaded into 64-column TMA tiles.  Causal suffix lengths
++// are in logical tokens, so subtract there before mapping back to a tile end.
++__forceinline__ __device__ int scaled_visible_end(
++    int tile_end, int page_width, int q_row, int valid_q, bool causal
++) {
++    if (q_row >= valid_q || tile_end <= 0) return 0;
++    if (!causal) return tile_end;
++    int last = tile_end - 1;
++    int visible = (last / 64) * page_width + last % 64 + 1 - (valid_q - 1 - q_row);
++    if (visible <= 0) return 0;
++    if (page_width == 64) return visible;
++    int last_logical = visible - 1;
++    return (last_logical / page_width) * 64 + last_logical % page_width + 1;
++#endif
+ }
+ 
+ // A helper function for determining the length of the causal mask for one q token
+-__forceinline__ __device__ int get_mask_len(const DenseAttnDecodeParams &params, int m_block_idx, int local_seq_q_idx) {
++__forceinline__ __device__ int get_mask_len(const KernelParams &params, int m_block_idx, int local_seq_q_idx) {
+     int global_seq_q_idx = m_block_idx*Config::BLOCK_SIZE_M + local_seq_q_idx;
+     if (global_seq_q_idx < params.q_seq_per_hk) {
+         int s_q_idx = global_seq_q_idx / params.q_head_per_hk;
+@@ -958,7 +1064,7 @@ __forceinline__ __device__ int get_mask_len(const DenseAttnDecodeParams &params,
+ 
+ template<typename T, typename TmaParams>
+ __global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
+-flash_fwd_splitkv_mla_kernel(__grid_constant__ const DenseAttnDecodeParams params, __grid_constant__ const TmaParams tma_params) {
++flash_fwd_splitkv_mla_kernel(__grid_constant__ const KernelParams params, __grid_constant__ const TmaParams tma_params) {
+     // grid shape: [
+     // 	num_m_blocks (=ceil_div(seqlen_q_ori*(num_q_heads//num_kv_heads))),
+     // 	num_kv_heads,
+@@ -1028,12 +1134,40 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const DenseAttnDecodeParams param
+         constexpr int kBlockN = T::PAGE_BLOCK_SIZE;
+         const int n_split_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_split_idx : 0;
+         int seqlen_k = __ldg(params.seqlens_k_ptr + batch_idx);
++#ifndef FLASH_MLA_NCP_SINGLE_QUERY
++        if constexpr (T::ScaleContent) {
++            // Single-query callers pass logical lengths. Each physical page
++            // occupies a 64-row TMA tile, with zero-filled trailing rows.
++            if ((T::SingleQuery || params.s_q == 1) && params.page_block_size < 64 && seqlen_k > 0) {
++                int last = seqlen_k - 1;
++                int shift = params.page_block_size == 16 ? 4 : 5;
++                seqlen_k = ((last >> shift) << 6) + (last & (params.page_block_size - 1)) + 1;
++            }
++        }
++#endif
+         const int start_block_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_block_idx : 0;
+         int end_block_idx = batch_idx == sched_meta.end_req_idx ? sched_meta.end_block_idx : cute::ceil_div(seqlen_k, kBlockN);
+         const bool is_no_split = batch_idx == sched_meta.begin_req_idx ? !sched_meta.is_first_req_splitted : (batch_idx == sched_meta.end_req_idx ? !sched_meta.is_last_req_splitted : true);
+         
+         int rRightBorderForQSeq[2];
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+         if (params.is_causal) {
++#else
++        if (!T::SingleQuery && T::ScaleContent && (params.is_causal || params.query_lengths)) {
++            int valid_q = params.query_lengths ? __ldg(params.query_lengths + batch_idx) : params.s_q;
++            int first_row = m_block_idx * T::BLOCK_SIZE_M;
++            int last_query = min(valid_q - 1, (first_row + T::BLOCK_SIZE_M - 1) / params.h_q);
++            int tile_end = first_row / params.h_q >= valid_q ? 0 :
++                scaled_visible_end(seqlen_k, params.page_block_size, last_query, valid_q, params.is_causal);
++            end_block_idx = min(end_block_idx, cute::ceil_div(tile_end, kBlockN));
++            CUTLASS_PRAGMA_UNROLL
++            for (int i = 0; i < 2; ++i) {
++                int query = (first_row + get_AorC_row_idx(i, idx_in_warpgroup)) / params.h_q;
++                rRightBorderForQSeq[i] = min(end_block_idx * kBlockN,
++                    scaled_visible_end(seqlen_k, params.page_block_size, query, valid_q, params.is_causal));
++            }
++        } else if (!T::SingleQuery && params.is_causal) {
++#endif
+             // The causal mask looks like:
+             // XXXX
+             // XXXX
+@@ -1078,8 +1212,16 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const DenseAttnDecodeParams param
+             Stride<_1>
+         >{});
+ 
++#ifndef FLASH_MLA_NCP_SINGLE_QUERY
++        // An entirely masked partition can have no valid block-table entry.
++        int first_page = start_block_idx < end_block_idx ? __ldg(block_table_ptr + start_block_idx) : 0;
++#endif
+         // Copy K0 and K1
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+         launch_kv_tiles_copy_tma<0, 9>(tma_gK(_, _, __ldg(block_table_ptr + start_block_idx)), sK0, tma_params.tma_K, barriers_K0, threadIdx.x);
++#else
++        launch_kv_tiles_copy_tma<0, 9>(tma_gK(_, _, first_page), sK0, tma_params.tma_K, barriers_K0, threadIdx.x);
++#endif
+         if (start_block_idx+1 < end_block_idx) {
+             launch_kv_tiles_copy_tma<4, 9>(tma_gK(_, _, __ldg(block_table_ptr + start_block_idx+1)), sK1, tma_params.tma_K, barriers_K1, threadIdx.x);
+             launch_kv_tiles_copy_tma<0, 4>(tma_gK(_, _, __ldg(block_table_ptr + start_block_idx+1)), sK1, tma_params.tma_K, barriers_K1, threadIdx.x);
+@@ -1106,20 +1248,54 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const DenseAttnDecodeParams param
+             // Warpgroup 0
+             Tensor rP0 = make_tensor<float>((typename T::rP0Layout){});
+             
+-            // NOTE We don't use the pipelined version of Q K^T here since it leads
+-            // to a slow-down (or even register spilling, thanks to the great NVCC)
+-            // Wait for K0
+-            CUTLASS_PRAGMA_UNROLL
+-            for (int i = 0; i < 9; ++i) {
+-                if (idx_in_warpgroup == 0)
+-                    barriers_K0[i].arrive_and_expect_tx(64*64*2);
+-                barriers_K0[i].wait(cur_phase_K0);
+-            }
+-            cur_phase_K0 ^= 1;
+-            
+-            // Issue P0 = Q @ K0^T, wait
+-            if (start_block_idx-16777216 < end_block_idx) {     // NOTE We use this `if` to prevent register spilling
+-                warpgroup_cooperative_qkt_gemm_no_pipeline<T>(sQ, sK0, rP0, idx_in_warpgroup);
++            {
++                // NOTE We don't use the pipelined version of Q K^T here since it leads
++                // to a slow-down (or even register spilling, thanks to the great NVCC)
++                // Wait for K0
++                CUTLASS_PRAGMA_UNROLL
++                for (int i = 0; i < 9; ++i) {
++                    if (idx_in_warpgroup == 0)
++                        barriers_K0[i].arrive_and_expect_tx(64*64*2);
++                    barriers_K0[i].wait(cur_phase_K0);
++                }
++                cur_phase_K0 ^= 1;
++
++                // Issue P0 = Q @ K0^T, wait
++                if (start_block_idx-16777216 < end_block_idx) {     // NOTE We use this `if` to prevent register spilling
++                    if constexpr (T::ScaleContent) {
++                        auto mma = typename T::TiledMMA_QK_sQ{};
++                        auto thr = mma.get_slice(idx_in_warpgroup);
++                        auto a = thr.partition_fragment_A(sQ);
++                        auto b = thr.partition_fragment_B(sK0);
++                        static_assert(size<2>(a) == 36);
++                        warpgroup_fence_operand(rP0);
++                        warpgroup_arrive();
++                        mma.accumulate_ = GMMA::ScaleOut::Zero;
++                        CUTLASS_PRAGMA_UNROLL
++                        for (int k = 0; k < 32; ++k) {
++                            cute::gemm(mma, a(_,_,k), b(_,_,k), rP0);
++                            mma.accumulate_ = GMMA::ScaleOut::One;
++                        }
++                        warpgroup_commit_batch();
++                        warpgroup_wait<0>();
++                        warpgroup_fence_operand(rP0);
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
++                        scale_content_scores(rP0, params, __ldg(block_table_ptr + start_block_idx), idx_in_warpgroup);
++#else
++                        scale_content_scores<T::SingleQuery>(rP0, params, first_page, idx_in_warpgroup);
++#endif
++                        warpgroup_fence_operand(rP0);
++                        warpgroup_arrive();
++                        CUTLASS_PRAGMA_UNROLL
++                        for (int k = 32; k < 36; ++k) {
++                            cute::gemm(mma, a(_,_,k), b(_,_,k), rP0);
++                        }
++                        warpgroup_commit_batch();
++                        warpgroup_fence_operand(rP0);
++                    } else {
++                        warpgroup_cooperative_qkt_gemm_no_pipeline<T>(sQ, sK0, rP0, idx_in_warpgroup);
++                    }
++                }
+             }
+             // We add a barrier here, making sure that previous writes to sM are visible to warpgroup 0
+             NamedBarrier::arrive_and_wait(128, NamedBarriers::sMInitialized);
+@@ -1152,7 +1328,7 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const DenseAttnDecodeParams param
+             
+             if (start_block_idx+1 < end_block_idx) {
+                 // Issue rP1 = sQ @ sK1, wait
+-                warpgroup_cooperative_qkt_gemm<T, 1>(sQ, sK1, rP1, rQ8, barriers_K1, cur_phase_K1, idx_in_warpgroup);
++                warpgroup_cooperative_qkt_gemm<T, 1>(sQ, sK1, rP1, rQ8, barriers_K1, cur_phase_K1, params, T::ScaleContent ? __ldg(block_table_ptr + start_block_idx + 1) : 0, idx_in_warpgroup);
+                 cute::warpgroup_wait<0>();
+             }
+ 
+@@ -1220,9 +1396,14 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const DenseAttnDecodeParams param
+         // Copy Q for the next batch
+         if (batch_idx+1 <= sched_meta.end_req_idx) {
+             launch_q_copy<T>(tma_params, batch_idx+1, m_block_idx, k_head_idx, sQ, barrier_Q);
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+         } else {
+             // Allow the next kernel (the combine kernel) to launch
+             // The next kernel MUST be the combine kernel
++#else
++        } else if (params.oaccum_ptr != nullptr) {
++            // Only a split-reduction consumer can overlap these final stores.
++#endif
+             cudaTriggerProgrammaticLaunchCompletion();
+         }
+ 
+@@ -1233,7 +1414,11 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const DenseAttnDecodeParams param
+             int i = threadIdx.x;
+             if (i < num_valid_seq_q) {
+                 float cur_L = sL_reduction_wksp[i];
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+                 gSoftmaxLse(i) = (cur_L == 0.0f || cur_L != cur_L) ? INFINITY : logf(cur_L) + sM(i) / (float)M_LOG2E;
++#else
++                gSoftmaxLse(i) = (cur_L == 0.0f || cur_L != cur_L) ? (T::ScaleContent ? -INFINITY : INFINITY) : logf(cur_L) + sM(i) / (float)M_LOG2E;
++#endif
+             }
+ 
+             cute::tma_store_wait<0>();
+@@ -1272,12 +1457,20 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const DenseAttnDecodeParams param
+ }
+ 
+ 
+-template<typename InputT>
+-void run_flash_splitkv_mla_kernel(DenseAttnDecodeParams &params) {
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
++template<typename InputT, bool ScaleContent>
++#else
++template<typename InputT, bool ScaleContent, bool SingleQuery>
++#endif
++void run_flash_splitkv_mla_kernel(KernelParams &params) {
+     FLASH_ASSERT(params.d == Config::HEAD_DIM_K);
+     FLASH_ASSERT(params.d_v == Config::HEAD_DIM_V);
+ 
+-    using T = Traits<InputT>;
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
++    using T = Traits<InputT, ScaleContent>;
++#else
++    using T = MultiQueryTraits<InputT, ScaleContent, SingleQuery>;
++#endif
+     auto shape_Q = make_shape(params.q_seq_per_hk, params.d, params.h_k, params.b);
+     auto tma_Q = cute::make_tma_copy(
+         SM90_TMA_LOAD{},
+@@ -1293,7 +1486,7 @@ void run_flash_splitkv_mla_kernel(DenseAttnDecodeParams &params) {
+             Shape<Int<T::BLOCK_SIZE_M>, Int<T::HEAD_DIM_K>>{}
+         )
+     );
+-    auto shape_K = make_shape(Int<T::PAGE_BLOCK_SIZE>{}, Int<T::HEAD_DIM_K>{}, params.h_k, params.num_blocks);
++    auto shape_K = make_shape(params.page_block_size, Int<T::HEAD_DIM_K>{}, params.h_k, params.num_blocks);
+     auto tma_K = cute::make_tma_copy(
+         SM90_TMA_LOAD{},
+         make_tensor(
+@@ -1346,7 +1539,11 @@ void run_flash_splitkv_mla_kernel(DenseAttnDecodeParams &params) {
+         smem_size,
+         params.stream,
+         mla_kernel_attributes,
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+         1
++#else
++        params.oaccum_ptr != nullptr ? 1u : 0u
++#endif
+     };
+     cudaLaunchKernelEx(&mla_kernel_config, mla_kernel, params, tma_params);
+     CHECK_CUDA_KERNEL_LAUNCH();
+diff --git a/csrc/sm90/decode/dense/splitkv_mla.h b/csrc/sm90/decode/dense/splitkv_mla.h
+index b2c50c8..80e8ab8 100644
+--- a/csrc/sm90/decode/dense/splitkv_mla.h
++++ b/csrc/sm90/decode/dense/splitkv_mla.h
+@@ -3,8 +3,13 @@
+ #include "params.h"
+ 
+ namespace sm90 {
++namespace multi_query {
+ 
+-template<typename InputT>
+-void run_flash_splitkv_mla_kernel(DenseAttnDecodeParams &params);
++template<typename InputT, bool ScaleContent = false, bool SingleQuery = false>
++void run_flash_splitkv_mla_kernel(NcpDenseAttnDecodeParams &params);
++
++}
++
++void run_ncp_single_query(DenseAttnDecodeParams &params);
+ 
+ }
+diff --git a/csrc/sm90/decode/dense/traits.h b/csrc/sm90/decode/dense/traits.h
+index 5f915a6..cc4626c 100644
+--- a/csrc/sm90/decode/dense/traits.h
++++ b/csrc/sm90/decode/dense/traits.h
+@@ -10,8 +10,20 @@
+ using TMABarrier = cutlass::arch::ClusterTransactionBarrier;
+ using namespace cute;
+ 
+-template<typename InputT_>
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
++template<typename InputT_, bool ScaleContent_ = false>
++#else
++template<typename InputT_, bool ScaleContent_ = false, bool SingleQuery_ = false>
++#endif
++#ifdef FLASH_MLA_NCP_SINGLE_QUERY
+ struct Traits {
++#else
++struct MultiQueryTraits {
++#endif
++    static constexpr bool ScaleContent = ScaleContent_;
++#ifndef FLASH_MLA_NCP_SINGLE_QUERY
++    static constexpr bool SingleQuery = SingleQuery_;
++#endif
+     using InputT = InputT_;
+     
+     static constexpr int BLOCK_SIZE_M = Config::BLOCK_SIZE_M;
+diff --git a/csrc/smxx/decode/combine/combine.cu b/csrc/smxx/decode/combine/combine.cu
+index 7f23874..43b555c 100644
+--- a/csrc/smxx/decode/combine/combine.cu
++++ b/csrc/smxx/decode/combine/combine.cu
+@@ -36,6 +36,11 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const CombineParams params) {
+     const int end_split_idx = __ldg(params.num_splits_ptr + batch_idx + 1);
+     const int my_num_splits = end_split_idx - start_split_idx;
+     if (my_num_splits <= 1) {
++        if (params.single_query_lengths && params.single_query_lengths[batch_idx] == 0) {
++            cudaGridDependencySynchronize();
++            if (lane_idx == 0)
++                params.lse[batch_idx * params.stride_lse_b + h_block_idx * BLOCK_SIZE_M + warp_idx] = -INFINITY;
++        }
+         return;
+     }
+     
+@@ -96,7 +101,8 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const CombineParams params) {
+ 
+         float global_lse = (sum_lse == 0.f || sum_lse == -INFINITY) ? INFINITY : log2f(sum_lse) + max_lse;
+         if (lane_idx == 0)
+-            gLse(warp_idx) = global_lse / (float)M_LOG2E;
++            gLse(warp_idx) = params.return_empty_lse_neg_inf && sum_lse == 0.f
++                ? -INFINITY : global_lse / (float)M_LOG2E;
+         
+         if (params.attn_sink != nullptr) {
+             int q_head_idx = h_block_idx*BLOCK_SIZE_M + warp_idx;
+diff --git a/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu b/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu
+index 083da60..bc33d69 100644
+--- a/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu
++++ b/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu
+@@ -106,6 +106,63 @@ get_mla_metadata_kernel(__grid_constant__ const GetDecodeSchedMetaParams params)
+     }
+ }
+ 
++// The singleton pipeline can prefetch its first page even for an empty
++// request. Keep the caller's page table immutable and map that read to page 0.
++// Only live columns are copied, including when a graph reserves a larger table.
++__global__ void prepare_single_query_pages_kernel(const int* lengths, int* tiled, const int* table, int* safe_table,
++        int64_t src_stride, int columns, int64_t dst_stride, int width) {
++    int row = blockIdx.x;
++    int length = lengths[row];
++    int shift = width == 16 ? 4 : (width == 32 ? 5 : 6);
++    int pages = min(columns, (max(length, 0) + width - 1) >> shift);
++    if (threadIdx.x == 0) {
++        int last = max(length - 1, 0);
++        tiled[row] = length <= 0 ? 0 : ((last >> shift) << 6) + (last & (width - 1)) + 1;
++        if (pages == 0) safe_table[row * dst_stride] = 0;
++    }
++    for (int col = threadIdx.x; col < pages; col += blockDim.x)
++        safe_table[row * dst_stride + col] = table[row * src_stride + col];
++}
++
++void prepare_single_query_pages(const int* lengths, int* tiled, const int* table, int* safe_table,
++    int b, int64_t src_stride, int columns, int64_t dst_stride, int width, cudaStream_t stream) {
++    prepare_single_query_pages_kernel<<<b,128,0,stream>>>(lengths,tiled,table,safe_table,src_stride,columns,dst_stride,width);
++    CHECK_CUDA_KERNEL_LAUNCH();
++}
++
++// A single request has no inter-request load balancing. Each thread can
++// derive its own split from the same length without a serial scan of SMs.
++__global__ void single_request_sched_meta_kernel(__grid_constant__ const GetDecodeSchedMetaParams params) {
++    const int part = blockIdx.x * blockDim.x + threadIdx.x;
++    if (part >= params.num_sm_parts) return;
++    const int length = *params.seqlens_k_ptr;
++    const int pages = cutlass::ceil_div(length, params.block_size_n);
++    const int work = max(pages, 1);
++    const int pages_per_split = cutlass::ceil_div(work + params.fixed_overhead_num_blocks, params.num_sm_parts);
++    const int splits = cutlass::ceil_div(work, pages_per_split);
++    DecodingSchedMeta meta{};
++    if (part < splits) {
++        meta.begin_req_idx = meta.end_req_idx = 0;
++        meta.begin_block_idx = part * pages_per_split;
++        meta.end_block_idx = min(meta.begin_block_idx + pages_per_split, pages);
++        meta.begin_split_idx = part;
++        meta.is_first_req_splitted = meta.is_last_req_splitted = splits > 1;
++    } else {
++        meta.begin_req_idx = 1;
++    }
++    params.tile_scheduler_metadata_ptr[part] = meta;
++    if (part == 0) {
++        params.num_splits_ptr[0] = 0;
++        params.num_splits_ptr[1] = splits;
++    }
++}
++
++void run_single_request_sched_meta_kernel(GetDecodeSchedMetaParams &params) {
++    constexpr int threads = 128;
++    single_request_sched_meta_kernel<<<cutlass::ceil_div(params.num_sm_parts, threads), threads, 0, params.stream>>>(params);
++    CHECK_CUDA_KERNEL_LAUNCH();
++}
++
+ void run_get_decoding_sched_meta_kernel(GetDecodeSchedMetaParams &params) {
+     int smem_size = sizeof(int) * (params.b*5+1);
+     CHECK_CUDA(cudaFuncSetAttribute(get_mla_metadata_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+diff --git a/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.h b/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.h
+index 0b1c288..f636915 100644
+--- a/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.h
++++ b/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.h
+@@ -4,6 +4,9 @@
+ 
+ namespace smxx::decode {
+ 
++void prepare_single_query_pages(const int* lengths, int* tiled, const int* table, int* safe_table,
++    int b, int64_t src_stride, int columns, int64_t dst_stride, int width, cudaStream_t stream);
++void run_single_request_sched_meta_kernel(GetDecodeSchedMetaParams &params);
+ void run_get_decoding_sched_meta_kernel(GetDecodeSchedMetaParams &params);
+ 
+ }
+diff --git a/flash_mla/__init__.py b/ncp_flash_mla/__init__.py
+similarity index 57%
+rename from flash_mla/__init__.py
+rename to ncp_flash_mla/__init__.py
+index 58d4fea..41541d5 100644
+--- a/flash_mla/__init__.py
++++ b/ncp_flash_mla/__init__.py
+@@ -4,14 +4,15 @@ import torch
+ from pathlib import Path
+ 
+ # Load the compiled extension so its STABLE_TORCH_LIBRARY registrations run.
+-# Operators are then available as torch.ops._flashmla_C.<op>. The glob matches
+-# the abi3 name (_flashmla_C.abi3.so) and the cpython-*.so name.
+-_so_files = list(Path(__file__).parent.glob("_flashmla_C*.so"))
+-assert len(_so_files) == 1, f"Expected one _flashmla_C*.so file, found {_so_files}"
++# Operators are then available as torch.ops._ncp_flashmla_C.<op>. The glob matches
++# the abi3 name (_ncp_flashmla_C.abi3.so) and the cpython-*.so name.
++_so_files = list(Path(__file__).parent.glob("_ncp_flashmla_C*.so"))
++assert len(_so_files) == 1, f"Expected one _ncp_flashmla_C*.so file, found {_so_files}"
+ torch.ops.load_library(_so_files[0])
+ 
+-from flash_mla.flash_mla_interface import (
++from .flash_mla_interface import (
+     get_mla_metadata,
++    prepare_ncp_decode_metadata,
+     flash_mla_with_kvcache,
+     flash_attn_varlen_func,
+     flash_attn_varlen_qkvpacked_func,
+@@ -21,6 +22,7 @@ from flash_mla.flash_mla_interface import (
+ 
+ __all__ = [
+     "get_mla_metadata",
++    "prepare_ncp_decode_metadata",
+     "flash_mla_with_kvcache",
+     "flash_attn_varlen_func",
+     "flash_attn_varlen_qkvpacked_func",
+diff --git a/flash_mla/flash_mla_interface.py b/ncp_flash_mla/flash_mla_interface.py
+similarity index 79%
+rename from flash_mla/flash_mla_interface.py
+rename to ncp_flash_mla/flash_mla_interface.py
+index a9a56ea..a90e485 100644
+--- a/flash_mla/flash_mla_interface.py
++++ b/ncp_flash_mla/flash_mla_interface.py
+@@ -3,10 +3,10 @@ import dataclasses
+ 
+ import torch
+ 
+-# torch.ops._flashmla_C is the op namespace registered by the compiled extension
++# torch.ops._ncp_flashmla_C is the op namespace registered by the compiled extension
+ # (loaded in __init__.py). Alias it to the old module name so the call sites below
+ # are unchanged.
+-flash_mla_cuda = torch.ops._flashmla_C
++flash_mla_cuda = torch.ops._ncp_flashmla_C
+ 
+ @dataclasses.dataclass
+ class FlashMLASchedMeta:
+@@ -36,21 +36,55 @@ class FlashMLASchedMeta:
+     tile_scheduler_metadata: Optional[torch.Tensor] = None   # (num_sm_parts, TileSchedulerMetaDataSize), dtype torch.int32.
+     num_splits: Optional[torch.Tensor] = None                # (1), dtype torch.int32.
+ 
++    kv_length_hint: Optional[int] = None
++
++
++class _NCPDecodeMetadata(FlashMLASchedMeta):
++    def __init__(self, table, lengths, page_size):
++        super().__init__()
++        self.block_table, self.tiled_lengths = flash_mla_cuda.prepare_ncp_decode_pages(
++            table, lengths, page_size)
++        self.page_size = page_size
++
++
++def prepare_ncp_decode_metadata(block_table: torch.Tensor, cache_seqlens: torch.Tensor,
++                                page_block_size: int) -> FlashMLASchedMeta:
++    """Prepare one NCP single-query phase for layers sharing a physical page map.
++
++    The input lengths count logical positions. All visible positions must be backed
++    by the supplied table. Pass this plan with block_table=None and cache_seqlens=None
++    to flash_mla_with_kvcache. Create a fresh plan after any request reorder, cache
++    remap, or clock advance. For CUDA Graph, capture preparation and all its consuming
++    layers together so replay refreshes the mapping and scheduling tensors in place.
++    """
++    return _NCPDecodeMetadata(block_table, cache_seqlens, page_block_size)
++
+ 
+ def get_mla_metadata(
+     *args,
++    kv_length_hint: Optional[int] = None,
+     **kwargs
+ ) -> Tuple[FlashMLASchedMeta, None]:
+     """
+     Returns an empty instance of FlashMLASchedMeta. The actual scheduling metadata will be generated during the first invocation of flash_mla_with_kvcache.
+ 
+     Arguments:
+-        This function does not need any arguments, but we keep *args and **kwargs to be compatible with the old interface.
++        kv_length_hint: Optional host-side logical KV length, including the suffix.
++            Used only to plan partitions for one scaled multi-query request. The
++            device cache lengths determine attention and causal bounds. A graph
++            retains the partition count selected at capture. Leave unset when
++            this length is not already available on the host.
++        Other positional and keyword arguments are kept for compatibility.
+ 
+     Return:
+         A tuple. Due to historical reasons, we return a tuple of (FlashMLASchedMeta, None) now. Only the first element is useful.
+     """
+-    return FlashMLASchedMeta(), None
++    if kv_length_hint is not None:
++        if type(kv_length_hint) is not int:
++            raise TypeError("kv_length_hint must be a host integer")
++        if kv_length_hint < 0:
++            raise ValueError("kv_length_hint must be nonnegative")
++    return FlashMLASchedMeta(kv_length_hint=kv_length_hint), None
+ 
+ 
+ def flash_mla_with_kvcache(
+@@ -70,10 +104,21 @@ def flash_mla_with_kvcache(
+     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
+     topk_length: Optional[torch.Tensor] = None,
+     extra_topk_length: Optional[torch.Tensor] = None,
+-    out: Optional[torch.Tensor] = None
++    out: Optional[torch.Tensor] = None,
++    k_content_scale: Optional[torch.Tensor] = None,
++    query_lengths: Optional[torch.Tensor] = None,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """
+     Arguments:
++        k_content_scale: Optional dense BF16 MQA sidecar. Store the
++            per-key, per-query-head inverse content RMS in contiguous FP32
++            [num_blocks, page_block_size, num_heads_q], using the same physical pages as k_cache.
++            Scales only the first 512 QK dimensions; the last 64 carry RoPE.
++            The default softmax scale in this mode is 1/sqrt(256).
++        query_lengths: Optional contiguous CUDA int32 [batch_size] for scaled dense MLA.
++            The first query_lengths[b] rows are valid, in [0, seq_len_q].
++            With causal=True, the valid rows are right-aligned to cache_seqlens[b].
++            Invalid or entirely masked rows return zero output and natural-log LSE -inf.
+         q: (batch_size, seq_len_q, num_heads_q, head_dim).
+         k_cache: (num_blocks, page_block_size, num_heads_k, head_dim).
+                 Different modes (including fp8/bf16, and sparsity) has different KV cache layouts. See comments below for details.
+@@ -111,11 +156,37 @@ def flash_mla_with_kvcache(
+     assert isinstance(sched_meta, FlashMLASchedMeta), "tile_scheduler_metadata must be of type FlashMLASchedMeta"
+     assert num_splits is None, "num_splits must be None"
+ 
++    prepared = isinstance(sched_meta, _NCPDecodeMetadata)
++    if prepared:
++        if (block_table is not None or cache_seqlens is not None or q.size(1) != 1
++                or k_content_scale is None or query_lengths is not None):
++            raise ValueError("A prepared NCP decode plan owns both page inputs and requires one scaled query")
++        if k_cache.size(1) != sched_meta.page_size or q.size(0) != sched_meta.tiled_lengths.numel():
++            raise ValueError("Batch size or page width differs from prepared NCP decode metadata")
++        if sched_meta.tiled_lengths.device != q.device:
++            raise ValueError("Prepared NCP decode metadata must be on the query device")
++        block_table, cache_seqlens = sched_meta.block_table, sched_meta.tiled_lengths
++
+     topk = indices_in_kvcache.shape[-1] if indices_in_kvcache is not None else None
+     extra_k_page_block_size = extra_k_cache.shape[1] if extra_k_cache is not None else None
+     extra_topk = extra_indices_in_kvcache.shape[-1] if extra_indices_in_kvcache is not None else None
++    if query_lengths is not None and k_content_scale is None:
++        raise ValueError("query_lengths requires scaled dense MLA")
++    if k_content_scale is not None and (indices is not None or is_fp8_kvcache):
++        raise ValueError("NCP content scale requires dense BF16 KV")
+     if softmax_scale is None:
+-        softmax_scale = q.shape[-1] ** (-0.5)
++        softmax_scale = 1 / 16 if k_content_scale is not None else q.shape[-1] ** (-0.5)
++
++    if k_content_scale is not None and (k_cache.size(0) == 0 or block_table.size(1) == 0):
++        shape = (*q.shape[:3], head_dim_v)
++        if out is None:
++            out = q.new_zeros(shape)
++        else:
++            if out.shape != shape or out.dtype != q.dtype or out.device != q.device or not out.is_contiguous():
++                raise ValueError("out must be contiguous [B,Q,H,V] on q.device with q.dtype")
++            out.zero_()
++        lse = q.new_full((q.size(0), q.size(2), q.size(1)), -float("inf"), dtype=torch.float32)
++        return out, lse
+ 
+     if not sched_meta.have_initialized:
+         # Sanity check. We only perform sanity check during the first invocation to save CPU time.
+@@ -167,12 +238,17 @@ def flash_mla_with_kvcache(
+         # Dense attention
+         assert indices_in_kvcache is None and attn_sink is None and extra_k_cache is None and extra_indices_in_kvcache is None and topk_length is None and extra_topk_length is None, "indices_in_kvcache, attn_sink, extra_k_cache, extra_indices_in_kvcache, topk_length and extra_topk_length must be None when dense attention is used."
+         assert block_table is not None and cache_seqlens is not None, "block_table and cache_seqlens must be provided when dense attention is used."
++        if k_content_scale is not None and q.size(1) != 1 and k_cache.size(1) in (16, 32):
++            # TMA zero-fills the remainder of each physical page in a 64-row tile.
++            width = k_cache.size(1)
++            last = (cache_seqlens - 1).clamp_min(0)
++            cache_seqlens = torch.where(cache_seqlens > 0, (last // width) * 64 + last % width + 1, 0)
+         out, lse, new_tile_scheduler_metadata, new_num_splits = flash_mla_cuda.dense_decode_fwd(
+             q, k_cache, head_dim_v,
+             cache_seqlens, block_table,
+             softmax_scale, causal,
+             sched_meta.tile_scheduler_metadata, sched_meta.num_splits,
+-            out
++            out, k_content_scale, query_lengths, prepared, sched_meta.kv_length_hint
+         )
+     sched_meta.tile_scheduler_metadata = new_tile_scheduler_metadata
+     sched_meta.num_splits = new_num_splits
+diff --git a/setup.py b/setup.py
+index d35400b..f18b7eb 100644
+--- a/setup.py
++++ b/setup.py
+@@ -26,8 +26,11 @@ def get_features_args():
+     features_args = [
+         "-DTORCH_TARGET_VERSION=0x020a000000000000",  # PyTorch >= 2.10 at runtime
+         "-DUSE_CUDA",
+-        "-DFLASH_MLA_ENABLE_DENSE_BWD",
+     ]
++    if is_flag_set("FLASH_MLA_DENSE_DECODE_ONLY"):
++        features_args.append("-DFLASH_MLA_DENSE_DECODE_ONLY")
++    else:
++        features_args.append("-DFLASH_MLA_ENABLE_DENSE_BWD")
+     if is_flag_set("FLASH_MLA_DISABLE_FP16"):
+         features_args.append("-DFLASH_MLA_DISABLE_FP16")
+     return features_args
+@@ -43,7 +46,7 @@ def get_arch_flags():
+     major, minor = map(int, nvcc_version_number.split('.'))
+     print(f'Compiling using NVCC {major}.{minor}')
+ 
+-    DISABLE_SM100 = is_flag_set("FLASH_MLA_DISABLE_SM100")
++    DISABLE_SM100 = is_flag_set("FLASH_MLA_DISABLE_SM100") or is_flag_set("FLASH_MLA_DENSE_DECODE_ONLY")
+     DISABLE_SM90 = is_flag_set("FLASH_MLA_DISABLE_SM90")
+     if major < 12 or (major == 12 and minor <= 8):
+         assert DISABLE_SM100, "sm100 compilation for Flash MLA requires NVCC 12.9 or higher. Please set FLASH_MLA_DISABLE_SM100=1 to disable sm100 compilation, or update your environment."    # TODO Implement this
+@@ -59,7 +62,7 @@ def get_nvcc_thread_args():
+     nvcc_threads = os.getenv("NVCC_THREADS") or "32"
+     return ["--threads", nvcc_threads]
+ 
+-subprocess.run(["git", "submodule", "update", "--init", "csrc/cutlass"])
++
+ 
+ this_dir = os.path.dirname(os.path.abspath(__file__))
+ 
+@@ -71,7 +74,7 @@ else:
+ ext_modules = []
+ ext_modules.append(
+     CUDAExtension(
+-        name="flash_mla._flashmla_C",
++        name="ncp_flash_mla._ncp_flashmla_C",
+         sources=[
+             # API
+             "csrc/api/api.cpp",
+@@ -83,7 +86,9 @@ ext_modules.append(
+             # sm90 dense decode
+             "csrc/sm90/decode/dense/instantiations/fp16.cu",
+             "csrc/sm90/decode/dense/instantiations/bf16.cu",
++            "csrc/sm90/decode/dense/instantiations/ncp_single_query.cu",
+ 
++        ] + ([] if is_flag_set("FLASH_MLA_DENSE_DECODE_ONLY") else [
+             # sm90 sparse decode
+             "csrc/sm90/decode/sparse_fp8/instantiations/model1_persistent_h64.cu",
+             "csrc/sm90/decode/sparse_fp8/instantiations/model1_persistent_h128.cu",
+@@ -112,7 +117,7 @@ ext_modules.append(
+             "csrc/sm100/decode/head64/instantiations/v32.cu",
+             "csrc/sm100/decode/head64/instantiations/model1.cu",
+             "csrc/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_decode_k512.cu",
+-        ],
++        ]),
+         extra_compile_args={
+             "cxx": cxx_args + get_features_args(),
+             "nvcc": [
+@@ -146,19 +151,10 @@ ext_modules.append(
+     )
+ )
+ 
+-try:
+-    cmd = ['git', 'rev-parse', '--short', 'HEAD']
+-    rev = '+' + subprocess.check_output(cmd).decode('ascii').rstrip()
+-except Exception as _:
+-    now = datetime.now()
+-    date_time_str = now.strftime("%Y-%m-%d-%H-%M-%S")
+-    rev = '+' + date_time_str
+-
+-
+ setup(
+-    name="flash_mla",
+-    version="1.0.0" + rev,
+-    packages=find_packages(include=['flash_mla']),
++    name="ncp_flash_mla",
++    version="1.0.0",
++    packages=find_packages(include=['ncp_flash_mla']),
+     ext_modules=ext_modules,
+     cmdclass={"build_ext": BuildExtension},
+     options={"bdist_wheel": {"py_limited_api": "cp310"}},
+diff --git a/tests/test_ncp_decode_metadata.py b/tests/test_ncp_decode_metadata.py
+new file mode 100644
+index 0000000..8b4d9b2
+--- /dev/null
++++ b/tests/test_ncp_decode_metadata.py
+@@ -0,0 +1,72 @@
++"""Single-query NCP page plans follow the current clock and replay inputs."""
++import pytest
++import torch
++
++from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata, prepare_ncp_decode_metadata
++
++pytestmark = pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
++    reason='The scaled dense FlashMLA kernel requires SM90.',
++)
++
++
++def attend(query, keys, scales, table, lengths, plan):
++    return flash_mla_with_kvcache(
++        query, keys, table, lengths, 512, plan,
++        softmax_scale=1 / 16, causal=True, k_content_scale=scales,
++    )
++
++
++@pytest.mark.parametrize('width', [16, 32, 64])
++def test_prepare_inside_graph(width):
++    torch.manual_seed(320 + width)
++    table = torch.tensor([[2, 0], [3, 1]], dtype=torch.int32, device='cuda')
++    lengths = torch.tensor([width + 3, width - 1], dtype=torch.int32, device='cuda')
++    query = torch.randn((2, 1, 24, 576), dtype=torch.bfloat16, device='cuda')
++    # Separate layer KV storage shares one clock's page map.
++    layers = [(torch.randn((4, width, 1, 576), dtype=torch.bfloat16, device='cuda'),
++               torch.rand((4, width, 24), device='cuda') + .5) for _ in range(2)]
++
++    def run():
++        plan = prepare_ncp_decode_metadata(table, lengths, width)
++        return [attend(query, keys, scales, None, None, plan) for keys, scales in layers]
++
++    run()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        outputs = run()
++
++    # Reorder page ownership at the same addresses, then expose an empty row
++    # with deliberately invalid physical pages. Neither stale splits nor stale
++    # page IDs may survive between graph invocations.
++    for pages, visible in [([[3, 1], [2, 0]], [width, width + 5]),
++                           ([[-1, -1], [1, 3]], [0, width + 1])]:
++        table.copy_(torch.tensor(pages, dtype=torch.int32))
++        lengths.copy_(torch.tensor(visible, dtype=torch.int32))
++        graph.replay()
++        for (actual, lse), (keys, scales) in zip(outputs, layers):
++            expected, expected_lse = attend(query, keys, scales, table, lengths, get_mla_metadata()[0])
++            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++            torch.testing.assert_close(lse, expected_lse, rtol=0, atol=0)
++            if visible[0] == 0:
++                assert actual[0].count_nonzero().item() == 0
++                assert torch.isneginf(lse[0]).all().item()
++
++
++def test_prepared_plan_owns_its_page_snapshot():
++    width = 64
++    table = torch.tensor([[0], [1]], dtype=torch.int32, device='cuda')
++    lengths = torch.tensor([17, 32], dtype=torch.int32, device='cuda')
++    query = torch.randn((2, 1, 24, 576), dtype=torch.bfloat16, device='cuda')
++    keys = torch.randn((2, width, 1, 576), dtype=torch.bfloat16, device='cuda')
++    scales = torch.ones((2, width, 24), device='cuda')
++    expected = attend(query, keys, scales, table, lengths, get_mla_metadata()[0])
++    plan = prepare_ncp_decode_metadata(table, lengths, width)
++    table.copy_(table.flip(0))
++    lengths.zero_()
++    got = attend(query, keys, scales, None, None, plan)
++    for actual, reference in zip(got, expected):
++        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
++    with pytest.raises(ValueError, match='owns'):
++        attend(query, keys, scales, table, lengths, plan)
++
+diff --git a/tests/test_ncp_dense_decode.py b/tests/test_ncp_dense_decode.py
+new file mode 100644
+index 0000000..9fb8035
+--- /dev/null
++++ b/tests/test_ncp_dense_decode.py
+@@ -0,0 +1,58 @@
++"""Dense decode with a per-position, per-query-head content scale on Hopper."""
++import pytest
++import torch
++
++from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata
++
++
++@pytest.mark.parametrize("heads,lengths,position_only", [
++    (24, [1, 63, 64, 65, 139, 251], False),
++    (24, [8193, 8171, 7179, 6689], False),
++    (72, [159, 193], False),
++    (24, [131, 79], True),
++])
++@pytest.mark.parametrize("width", [16,32,64])
++def test_scaled_decode(heads, lengths, position_only,width):
++    torch.manual_seed(41)
++    torch.backends.cuda.matmul.allow_tf32 = False
++    batch = len(lengths)
++    pages = (max(lengths) + width-1) // width
++    table = torch.randperm(batch * pages, device="cuda", dtype=torch.int32).view(batch, pages)
++    q = torch.randn(batch, 1, heads, 576, device="cuda", dtype=torch.bfloat16)
++    if position_only:
++        q[..., :512].zero_()
++    kv = torch.randn(batch * pages, width, 1, 576, device="cuda", dtype=q.dtype)
++    alpha = torch.rand(batch * pages, width, heads, device="cuda") * 1.5 + 0.35
++    lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
++    out_buf = torch.empty(batch, 1, heads, 512, device="cuda", dtype=q.dtype)
++    out, lse = flash_mla_with_kvcache(q, kv, table, lens, 512, *get_mla_metadata(),
++                                     causal=True, k_content_scale=alpha, out=out_buf)
++    assert out.data_ptr() == out_buf.data_ptr()
++    for i, length in enumerate(lengths):
++        keys = kv[table[i].long()].reshape(-1, 576)[:length].float()
++        a = alpha[table[i].long()].reshape(-1, heads)[:length]
++        content, pos = q[i, 0].float().split([512, 64], dim=-1)
++        scores = ((content @ keys[:, :512].T) * a.T + pos @ keys[:, 512:].T) / 16
++        expected = scores.softmax(-1) @ keys[:, :512]
++        torch.testing.assert_close(out[i, 0].float(), expected, rtol=.018, atol=.012)
++        torch.testing.assert_close(lse[i, :, 0], scores.logsumexp(-1), rtol=2e-4, atol=7e-4)
++
++
++def test_scale_contract_and_vanilla_decode():
++    torch.manual_seed(68)
++    q = torch.randn(2, 1, 24, 576, device="cuda", dtype=torch.bfloat16)
++    kv = torch.randn(4, 64, 1, 576, device="cuda", dtype=q.dtype)
++    table = torch.tensor([[1, 3], [0, 2]], device="cuda", dtype=torch.int32)
++    lens = torch.tensor([73, 125], device="cuda", dtype=torch.int32)
++    alpha = torch.ones(4, 64, 24, device="cuda")
++    meta = get_mla_metadata()
++    plain, plain_lse = flash_mla_with_kvcache(q, kv, table, lens, 512, *meta, softmax_scale=1/16)
++    scaled, lse = flash_mla_with_kvcache(q, kv, table, lens, 512, *meta, k_content_scale=alpha)
++    torch.testing.assert_close(scaled, plain, atol=.01, rtol=.01)
++    torch.testing.assert_close(lse, plain_lse, atol=.0005, rtol=.0002)
++    for invalid in (alpha.half(), alpha[:, :, :23], alpha.transpose(0, 1).contiguous().transpose(0, 1)):
++        with pytest.raises(RuntimeError):
++            flash_mla_with_kvcache(q, kv, table, lens, 512, *meta, k_content_scale=invalid)
++    with pytest.raises(ValueError):
++        flash_mla_with_kvcache(q, kv, table, lens, 512, *meta, k_content_scale=alpha,
++                               is_fp8_kvcache=True)
+diff --git a/tests/test_ncp_multi_query.py b/tests/test_ncp_multi_query.py
+new file mode 100644
+index 0000000..937d6d7
+--- /dev/null
++++ b/tests/test_ncp_multi_query.py
+@@ -0,0 +1,90 @@
++"""Hopper scaled MLA regression for causal row alignment, scale indexing and LSE."""
++import pytest
++import torch
++
++from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata
++
++
++@pytest.mark.parametrize("width", [16, 32, 64])
++@pytest.mark.parametrize("causal", [True, False])
++def test_multi_query_ragged_output_and_lse(width, causal):
++    generator = torch.Generator(device="cuda").manual_seed(2712)
++    batch, count, heads = 4, 17, 24
++    lengths = [65, 97, 130, 0]
++    query_lengths = [17, 4, 0, 0 if causal else 3]
++    pages = (max(lengths) + width - 1) // width
++    table = torch.randperm(batch * pages, device="cuda", dtype=torch.int32,
++                           generator=generator).view(batch, pages)
++    q = torch.randn(batch, count, heads, 576, generator=generator, device="cuda", dtype=torch.bfloat16)
++    cache = torch.randn(batch * pages, width, 1, 576, generator=generator,
++                        device="cuda", dtype=torch.bfloat16)
++    scales = .25 + 1.5 * torch.rand(batch * pages, width, heads, generator=generator, device="cuda")
++    out = torch.full((batch, count, heads, 512), torch.nan, device="cuda", dtype=q.dtype)
++    y, lse = flash_mla_with_kvcache(
++        q, cache, table, torch.tensor(lengths, device="cuda", dtype=torch.int32),
++        512, *get_mla_metadata(), query_lengths=torch.tensor(query_lengths, device="cuda", dtype=torch.int32),
++        causal=causal, k_content_scale=scales, out=out,
++    )
++    assert y.data_ptr() == out.data_ptr()
++    assert lse.shape == (batch, heads, count)
++    for index, (k_len, q_len) in enumerate(zip(lengths, query_lengths)):
++        active = q_len if k_len else 0
++        assert (y[index, active:] == 0).all()
++        assert torch.isneginf(lse[index, :, active:]).all()
++        if not active:
++            continue
++        # Evaluate in double precision to keep the reference independent of TF32 settings.
++        records = cache[table[index].long()].reshape(-1, 576)[:k_len].double()
++        alpha = scales[table[index].long()].reshape(-1, heads)[:k_len].double()
++        query = q[index, :active].double()
++        content = query[..., :512] @ records[:, :512].T
++        position = query[..., 512:] @ records[:, 512:].T
++        scores = (content * alpha.T + position) / 16
++        if causal:
++            visible = k_len - q_len + torch.arange(1, q_len + 1, device="cuda")
++            scores.masked_fill_(torch.arange(k_len, device="cuda") >= visible[:, None, None], -torch.inf)
++        expected = scores.softmax(-1) @ records[:, :512]
++        torch.testing.assert_close(y[index, :active].double(), expected, rtol=.018, atol=.013)
++        torch.testing.assert_close(lse[index, :, :active].double(), scores.logsumexp(-1).T,
++                                   rtol=2e-4, atol=7e-4)
++
++
++@pytest.mark.parametrize("count", [1, 7])
++def test_uniform_queries_and_optional_scale(count):
++    generator = torch.Generator(device="cuda").manual_seed(1417)
++    q = torch.randn(1, count, 24, 576, device="cuda", dtype=torch.bfloat16, generator=generator)
++    cache = torch.randn(2, 64, 1, 576, device="cuda", dtype=q.dtype, generator=generator)
++    table = torch.tensor([[1, 0]], device="cuda", dtype=torch.int32)
++    length = torch.tensor([79], device="cuda", dtype=torch.int32)
++    plain, plain_lse = flash_mla_with_kvcache(q, cache, table, length, 512, *get_mla_metadata(),
++                                             softmax_scale=1 / 16, causal=True)
++    scales = torch.ones(2, 64, 24, device="cuda")
++    scaled, scaled_lse = flash_mla_with_kvcache(q, cache, table, length, 512, *get_mla_metadata(),
++                                               k_content_scale=scales, causal=True)
++    torch.testing.assert_close(scaled, plain, atol=.012, rtol=.012)
++    torch.testing.assert_close(scaled_lse, plain_lse, atol=.0005, rtol=.0002)
++
++
++@pytest.mark.parametrize("width", [16, 64])
++def test_single_query_empty_page_table(width):
++    q = torch.zeros(2, 1, 24, 576, device="cuda", dtype=torch.bfloat16)
++    out = torch.full((2, 1, 24, 512), torch.nan, device=q.device, dtype=q.dtype)
++    for pages in (0, 1):
++        kv = torch.ones(pages, width, 1, 576, device=q.device, dtype=q.dtype)
++        scales = torch.ones(pages, width, 24, device=q.device)
++        # A finished request has no valid page or may carry an unused sentinel.
++        table = torch.full((2, pages), -17, dtype=torch.int32, device=q.device)
++        lengths = torch.zeros(2, dtype=torch.int32, device=q.device)
++        if pages:
++            lengths[1] = 1
++            table[1, 0] = 0
++        out.fill_(torch.nan)
++        result, lse = flash_mla_with_kvcache(q, kv, table, lengths, 512, *get_mla_metadata(),
++                                             k_content_scale=scales, causal=True, out=out)
++        assert result.data_ptr() == out.data_ptr()
++        assert result[0].eq(0).all() and lse[0].isneginf().all()
++        if pages:
++            assert result[1].eq(1).all() and lse[1].eq(0).all()
++            assert table[0, 0].item() == -17
++        else:
++            assert result[1].eq(0).all() and lse[1].isneginf().all()
+diff --git a/tests/test_ncp_schedule_hint.py b/tests/test_ncp_schedule_hint.py
+new file mode 100644
+index 0000000..75a7ab0
+--- /dev/null
++++ b/tests/test_ncp_schedule_hint.py
+@@ -0,0 +1,45 @@
++"""Partition hints select workspace at capture; device lengths control attention."""
++import pytest
++import torch
++
++from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata
++
++
++def test_kv_length_hint_graph_replay():
++    width, rows, capacity = 64, 192, 256
++    q = torch.zeros((1, rows, 24, 576), device="cuda", dtype=torch.bfloat16)
++    cache = torch.ones((capacity, width, 1, 576), device="cuda", dtype=q.dtype)
++    scales = torch.ones((capacity, width, 24), device=q.device)
++    table = torch.arange(capacity, device=q.device, dtype=torch.int32)[None, :]
++    lengths = torch.tensor([rows], device=q.device, dtype=torch.int32)
++
++    def attend(hint):
++        metadata = get_mla_metadata(kv_length_hint=hint)
++        out, lse = flash_mla_with_kvcache(q, cache, table, lengths, 512, *metadata,
++                                          k_content_scale=scales, causal=True)
++        return metadata[0].tile_scheduler_metadata, out, lse
++
++    short_plan = attend(rows)[0]
++    long_plan = attend(capacity * width)[0]
++    if torch.cuda.get_device_properties(q.device).multi_processor_count == 132:
++        assert short_plan.size(0) == 1 and long_plan.size(0) == 3
++
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        _, out, lse = attend(capacity * width)
++    for size in (rows, capacity * width, 0, rows + 7):
++        lengths.fill_(size)
++        graph.replay()
++        if size == 0:
++            assert out.eq(0).all() and lse.isneginf().all()
++        else:
++            visible = size - rows + torch.arange(1, rows + 1, device=q.device)
++            torch.testing.assert_close(lse, visible.float().log().expand_as(lse))
++            torch.testing.assert_close(out, torch.ones_like(out))
++
++
++def test_kv_length_hint_requires_host_integer():
++    with pytest.raises(TypeError):
++        get_mla_metadata(kv_length_hint=torch.tensor(4096, device="cuda"))
++    with pytest.raises(ValueError):
++        get_mla_metadata(kv_length_hint=-1)

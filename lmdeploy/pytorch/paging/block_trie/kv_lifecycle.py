@@ -86,12 +86,19 @@ class KVBlockLifecycle:
             return False, None
 
         evicted_blocks.append(leaf.block_id)
+        return True, self.detach_leaf(leaf)
+
+    def detach_leaf(self, leaf: Node):
+        """Remove trie metadata.
+
+        The caller releases the trie allocator ref.
+        """
         self.state_checkpoints.release_checkpoint(leaf)
         parent = leaf.parent
         if parent is not None:
             leaf.detach_leaf()
         self.leaves.discard(leaf)
-        return True, parent
+        return parent
 
     def _add_parent_leaf_candidate(self, candidate_heap: list[tuple[float, int, Node]], parent: Node):
         if not self._is_attached_leaf(parent) or parent in self.leaves:

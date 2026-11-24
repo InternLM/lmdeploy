@@ -10,7 +10,7 @@ from . import mla_normalization as kernel
 from .packed_linear import packed_linear
 
 
-def project_mla(q_input, k_input, positions, inv_freq, factor, weights):
+def project_mla(q_input, k_input, positions, inv_freq, factor, weights, *, compact=False, key_weight=None):
     """Project packed BF16 rows and rotate only the positional 64
     coordinates."""
     n = len(q_input)
@@ -39,7 +39,9 @@ def project_mla(q_input, k_input, positions, inv_freq, factor, weights):
         num_warps=4,
         enable_fp_fusion=True,
     )
-    kvup = packed_linear(latent, weights.kv_up).reshape(n, 10752).contiguous()
+    projection = weights.kv_up if key_weight is None else key_weight
+    kvup = packed_linear(latent, projection).reshape(n, -1).contiguous()
+    scales = latent.new_empty((n, 24), dtype=torch.float32) if compact else None
     qp = qup.new_empty((n, 24, 64))
     kp = qup.new_empty((n, 1, 64))
     query = qup.new_empty((n, 24, 256))
@@ -81,6 +83,9 @@ def project_mla(q_input, k_input, positions, inv_freq, factor, weights):
         key,
         n * 24,
         192,
+        scale_ptr=scales,
+        KEY_STRIDE=448 if key_weight is None else 192,
+        WRITE_KEY=key_weight is None,
         XBLOCK=64,
         R0_BLOCK=64,
         num_warps=16,
@@ -99,5 +104,8 @@ def project_mla(q_input, k_input, positions, inv_freq, factor, weights):
         num_warps=4,
         enable_fp_fusion=True,
     )
-    value = kvup.reshape(n, 24, 448)[:, :, 192:].contiguous()
+    value = kvup.reshape(n, 24, 448)[:, :, 192:].contiguous() if key_weight is None else None
+    if compact:
+        record = torch.cat((latent, key[:, 0, 192:]), dim=-1).contiguous()
+        return query, key, value, record, scales
     return query, key, value

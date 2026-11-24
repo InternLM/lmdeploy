@@ -48,5 +48,5 @@ repos:
 
 exclude: |
   (?x)(
-    ^cmake/.*\.patch$
+    ^(cmake|artifacts/ncp_flash_mla)/.*\.patch$
   )

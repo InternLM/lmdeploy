@@ -22,6 +22,18 @@ class MLAProjectionWeights:
 
 
 class MLAProjectionImpl(ABC):
+    def supports_compact(self, dtype, config) -> bool:
+        return False
+
+    def prepare_compact_plan(self, metadata, page_size, history, lengths):
+        return None
+
+    def forward_compact(self, query, key, positions, inv_freq, factor, weights, content_key_weight,
+                        pages, scales, metadata, history_lengths, query_lengths, compact_plan=None):
+        """Append compact records and attend over each request's visible
+        history."""
+        raise NotImplementedError
+
     @abstractmethod
     def forward(self, query: Tensor, key: Tensor, positions: Tensor, inv_freq: Tensor, factor: float,
                 weights: MLAProjectionWeights) -> tuple[Tensor, Tensor, Tensor]:

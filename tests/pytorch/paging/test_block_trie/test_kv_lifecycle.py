@@ -1,3 +1,8 @@
+import numpy as np
+
+from lmdeploy.pytorch.paging.block_trie.node import NodeStateCheckpoint
+
+
 def test_evict(block_trie, scheduler, num_gpu_blocks):
     block_mgr = scheduler.block_manager
     sess = scheduler.add_session(0)
@@ -46,3 +51,53 @@ def test_evict_prunes_stale_non_leaf_entry(block_trie, scheduler, num_gpu_blocks
     assert block_trie.evict(2) == 2
     assert len(block_trie.leaves) == 0
     assert block_mgr.get_num_free_gpu_blocks() == num_gpu_blocks
+
+
+def test_pressure_reclaims_shadowed_prefix_without_moving_runtime_pages(ssm_scheduler, block_size):
+    scheduler = ssm_scheduler
+    scheduler.seq_meta.prefix_cache_save_prompt_tail = True
+    trie = scheduler.block_trie
+    manager = scheduler.block_manager
+    prefix = [1] * (2 * block_size)
+    seed = scheduler.add_session(0).add_sequence(prefix)
+    manager.allocate(seed)
+    trie.allocate(seed)
+    manager.free(seed)
+
+    seq = scheduler.add_session(1).add_sequence(prefix + [2] * block_size)
+    manager.allocate(seq)
+    trie.allocate(seq)
+    pages = seq.logical_blocks[:3].copy()
+    leaf = seq.prefix_cache.trie_cursor
+    assert set(seq.prefix_cache.recompute_overlap.trie_block_map) == {0, 1}
+    # A second producer can follow the same identity while owning private KV throughout.
+    other = scheduler.add_session(2).add_sequence(prefix + [2] * block_size)
+    manager.allocate(other)
+    trie.allocate(other)
+    other_pages = other.logical_blocks[:3].copy()
+    assert other.prefix_cache.trie_cursor is leaf
+    assert np.all(other_pages != pages)
+    other.set_step(3 * block_size - 1)
+    assert trie.evict(2) == 0
+    free = manager.get_num_free_gpu_blocks()
+
+    # An additional reader or insufficient reclaimable space must leave the path intact.
+    ref = np.array([leaf.block_id])
+    trie.allocator.add_ref_count(ref, 1)
+    assert trie.evict_recompute_overlap(seq, 2) == 0
+    trie.allocator.free(ref)
+    leaf.parent.state_checkpoint = NodeStateCheckpoint(slot=-1, step=2 * block_size, published=True, pin_count=1)
+    assert trie.evict_recompute_overlap(seq, 2) == 0
+    leaf.parent.state_checkpoint = None
+    assert trie.evict_recompute_overlap(seq, 3) == 0
+    assert leaf.is_attached() and manager.get_num_free_gpu_blocks() == free
+
+    assert trie.evict_recompute_overlap(seq, 2) == 2
+    assert manager.get_num_free_gpu_blocks() == free + 2
+    assert not leaf.is_attached() and not seq.prefix_cache.recompute_overlap.trie_block_map
+    trie.allocate(seq)
+    np.testing.assert_array_equal(seq.logical_blocks[:3], pages)
+    np.testing.assert_array_equal(trie.allocator.get_ref_count(pages), [2, 2, 2])
+    trie.allocate(other)
+    np.testing.assert_array_equal(other.logical_blocks[:3], other_pages)
+    assert other.prefix_cache.trie_cursor is seq.prefix_cache.trie_cursor
