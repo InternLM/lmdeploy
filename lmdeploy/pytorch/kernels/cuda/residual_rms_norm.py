@@ -243,6 +243,25 @@ def input_rms(hidden, weight, block):
     return output
 
 
+def _down_project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Keep the BF16 down projection stable across changes in active row
+    count."""
+    rows = hidden.size(0)
+    groups = 4
+    out_features, in_features = weight.shape
+    if not 0 < rows < 1024 or out_features % groups:
+        return packed_linear(hidden, weight)
+    # A single GEMM can select a different K reduction at these row counts.
+    # Batch independent output-channel groups so each dot product spans the full K.
+    output = hidden.new_empty((rows, out_features))
+    group_width = out_features // groups
+    weights = weight.reshape(groups, group_width, in_features)
+    torch.bmm(hidden.expand(groups, -1, -1),
+              weights.transpose(1, 2),
+              out=output.view(rows, groups, group_width).transpose(0, 1))
+    return output
+
+
 def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block):
     from .packed_swiglu import swiglu
 
@@ -255,7 +274,7 @@ def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc
     post_norm[(n,)](attention, residual, gamma, post_scale + 1.0, sums, normalized, n, 4096,
                     XBLOCK=1, R0_BLOCK=1024, num_warps=8, enable_fp_fusion=True)
     activated = swiglu(packed_linear(normalized, fc1))
-    projected = packed_linear(activated, fc2)
+    projected = _down_project(activated, fc2)
     output = attention.clone()
     finish[(n,)](output, projected, residual, sums, gamma, mlp_scale + 1.0, n, 4096,
                  XBLOCK=1, R0_BLOCK=block, num_warps=16, enable_fp_fusion=True)

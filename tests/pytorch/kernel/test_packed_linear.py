@@ -30,3 +30,17 @@ def test_packed_projection_adds_bias_before_rounding():
     bias = x.new_full((80,), 1 / 256)
     expected = x.new_full((7, 80), 1 + 1 / 128)
     torch.testing.assert_close(packed_linear(x, weight, bias), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_residual_mlp_down_projection_across_prefill_splits():
+    from lmdeploy.pytorch.kernels.cuda.residual_rms_norm import _down_project
+
+    gen = torch.Generator(device='cuda').manual_seed(113)
+    x = torch.randn(1024, 12288, dtype=torch.bfloat16, device='cuda', generator=gen)
+    weight = torch.randn(4096, 12288, dtype=x.dtype, device=x.device, generator=gen)
+    full = _down_project(x, weight)
+    for start, rows in ((2, 1), (27, 16), (17, 64), (12, 128), (37, 255), (3, 256), (31, 288), (13, 336),
+                        (1, 511), (63, 576), (0, 1023)):
+        actual = _down_project(x[start:start + rows], weight)
+        torch.testing.assert_close(actual, full[start:start + rows], rtol=0, atol=0)
