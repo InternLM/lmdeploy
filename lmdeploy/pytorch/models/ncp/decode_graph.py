@@ -17,10 +17,13 @@ def text_capture_sizes(max_batch):
 
 
 def concept_capacity(rows):
+    """Round active Predictor rows up to a power of two, preserving zero."""
     return 1 << (rows - 1).bit_length() if rows else 0
 
 
 def page_capacity(columns):
+    """Round KV page-table width up to a power of two with at least 32
+    columns."""
     return max(32, 1 << (columns - 1).bit_length())
 
 
@@ -31,12 +34,16 @@ def _page_columns(stage, page_size):
 
 
 def decode_key(metadata, block_size):
+    """Extend the text batch key with concept rows and both KV page-table
+    widths."""
     # The framework already keys the graph by the text batch bucket.
     return (concept_capacity(metadata.concept.num_tokens), _page_columns(metadata.text, block_size),
             _page_columns(metadata.concept, block_size // 4))
 
 
 def warmup_decode_samples(sizes):
+    """Yield one-token decode samples spanning the text and concept capture
+    buckets."""
     # Keep room for serving-time captures, including wider page tables.
     remaining = 66
     for text in sizes:
@@ -69,6 +76,12 @@ def _prepare_clock(stage, attention, offsets, page_size, rotary, rows):
 
 
 def prepare_decode(model, inputs, text_capacity=None):
+    """Build row layouts, pooling indices and attention metadata for both
+    decode clocks.
+
+    Without a capture capacity each stage uses its live rows. During capture or replay, the text and concept layouts
+    include the padding required by their respective graph buckets.
+    """
     metadata = inputs['ncp_metadata']
     offsets = inputs['block_offsets']
     block = inputs['kernel_block_size']
@@ -93,6 +106,8 @@ def prepare_decode(model, inputs, text_capacity=None):
 
 
 def bind_decode(stable, current):
+    """Copy this step's routing and attention metadata into the captured
+    tensors."""
     _, old_concept, old_gdn, old_mla = stable
     _, concept, gdn, mla = current
     for field in fields(concept):

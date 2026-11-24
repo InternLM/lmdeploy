@@ -277,10 +277,13 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
 
     @staticmethod
     def get_default_decode_capture_sizes(max_batch):
+        """Return whole-model decode capture sizes in text requests."""
         from .decode_graph import text_capture_sizes
         return text_capture_sizes(max_batch)
 
     def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=None):
+        """Yield prefill lengths and paired text and concept decode warmup
+        samples."""
         from .decode_graph import warmup_decode_samples
         if prefill_cap:
             for rows in sorted({min(n, prefill_cap) for n in (1, 4, 16, 64, 256, 512, 768, 1024, prefill_cap)}):
@@ -290,12 +293,16 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         yield from warmup_decode_samples(decode_sizes)
 
     def create_prefill_stage_graphs(self, max_tokens):
+        """Create one prefill graph manager per stack using its own row
+        budget."""
         from .prefill_graph import NCPStageGraph
         return tuple(NCPStageGraph(stack, self.model.mudd.routes[stack.stage],
                                    max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)))
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
     def support_cuda_graph(self, **kwargs):
+        """Check that all text requests and active concept requests can use
+        whole-model decode."""
         data = kwargs.get('ncp_metadata')
         if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
             return False
@@ -304,14 +311,20 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                 and all(h > 0 for h in data.concept.history_lengths))
 
     def get_cudagraph_extra_key(self, ncp_metadata, kernel_block_size, **kwargs):
+        """Distinguish concept and page-table capacities within a text batch
+        bucket."""
         from .decode_graph import decode_key
         return decode_key(ncp_metadata, kernel_block_size)
 
     def make_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
+        """Allocate stable token IDs and defer state bindings until the first
+        graph fill."""
         graph_meta.step_meta_plan = None
         return dict(ids=input_ids.new_zeros((1, graph_meta.max_batchs)), step=None)
 
     def fill_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
+        """Fill captured token IDs and bind the live text and concept cache
+        metadata."""
         from .decode_graph import bind_decode, prepare_decode
         buffers = graph_meta.input_buffers
         buffers['ids'][:, :input_ids.numel()].copy_(input_ids)
@@ -323,10 +336,13 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         return dict(kwargs, input_ids=buffers['ids'], decode_step=buffers['step'])
 
     def update_context_cudagraph(self, graph_meta, context):
-        # Both attention clocks take their metadata from the bound decode step.
+        """Use the bound decode step as the source of attention metadata on
+        both clocks."""
         pass
 
     def get_stateful_warmup_plans(self, max_batch_size, max_prefill_tokens):
+        """Warm a full prefill phase and batched decode across a pooling
+        boundary."""
         from lmdeploy.pytorch.model_inputs import StatefulWarmupPlan
         rows = self.model.gdn_workspace.max_rows
         batch = min(max_batch_size, rows)
@@ -336,6 +352,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                 StatefulWarmupPlan(batch, 64, 4))
 
     def get_input_embeddings(self):
+        """Return the embedding module shared by packed text inputs."""
         return self.model.embed_tokens
 
     def get_logits(self, hidden_states):
@@ -345,6 +362,8 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         return self.lm_head(hidden_states)
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None, context=None):
+        """Bind packed inputs to engine-owned state slots and KV pages for this
+        step."""
         from .metadata import NCPMetadata
         context = context or self.ctx_mgr.current_context()
         if context.sequence_info is None:

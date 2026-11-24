@@ -12,6 +12,7 @@ from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 
 
 class NCPStageGraph:
+    """Capture and replay the graphable parts of one NCP prefill stage."""
     def __init__(self, stack, routes, max_tokens):
         self.stack = stack
         self.routes = routes
@@ -19,6 +20,7 @@ class NCPStageGraph:
         self.manager = PiecewiseGraphManager(self)
 
     def reset(self):
+        """Discard this stage's prepared graph plans."""
         self.manager.reset()
 
     def __call__(self, rows, routes, layout, gdn, mla, states, blocks, workspace, banks=(), aligned=None):
@@ -44,11 +46,15 @@ class NCPStageGraph:
         return hidden[:n], tuple(s[:n] for s in sources)
 
     def get_capture_token_sizes(self):
+        """Return capture sizes in text rows or, for the Predictor, concept
+        rows."""
         divisor = 4 if self.stack.stage == 'predictor' else 1
         sizes = (1, 4, 16, 64, 256 // divisor, 512 // divisor, 768 // divisor, 1024 // divisor, self.max_tokens)
         return sorted({n for n in sizes if n <= self.max_tokens})
 
     def get_piecewise_graph_descriptor(self, context, kwargs):
+        """Select the smallest capture bucket that fits this stage's packed
+        rows."""
         rows = len(kwargs['rows'])
         return next((n for n in self.get_capture_token_sizes() if rows <= n), None)
 
@@ -73,11 +79,15 @@ class NCPStageGraph:
         return padded
 
     def warmup(self, bucket, args):
+        """Warm stateless kernels before capture without advancing request
+        caches."""
         # Only warm stateless kernels. Live eager boundaries advance state
         # exactly once, when the graph builder materializes the first result.
         self._forward(args, self._inputs(bucket, args), dict.fromkeys(args['frame']))
 
     def build(self, bucket, args, bridges, stream):
+        """Trace the padded stage with live cache operations at graph
+        boundaries."""
         inputs = self._inputs(bucket, args)
         graph = trace_piecewise_cuda_graph(lambda *xs: self._forward(args, xs, args['frame']), inputs,
                                            warmup_iterations=0, bridge_pool=bridges,
@@ -85,6 +95,8 @@ class NCPStageGraph:
         return PiecewiseGraphBuild(plan=graph, output=graph.output)
 
     def replay(self, graph, args):
+        """Refresh the live input rows and replay with the current cache
+        bindings."""
         def bind(static):
             for dst, src in zip(static, args['inputs']):
                 dst[:len(src)].copy_(src)

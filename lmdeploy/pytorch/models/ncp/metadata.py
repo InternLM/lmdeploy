@@ -15,6 +15,8 @@ from .cache import GDN_CHUNK_SIZE
 
 @dataclass(frozen=True)
 class NCPStageMetadata:
+    """Describe packed queries, cached history and state slots on one NCP
+    clock."""
     request_indices: tuple[int, ...]
     history_lengths: tuple[int, ...]
     query_lengths: tuple[int, ...]
@@ -22,14 +24,18 @@ class NCPStageMetadata:
 
     @cached_property
     def query_offsets(self):
+        """Return packed query boundaries, including the final end offset."""
         return (0, *accumulate(self.query_lengths))
 
     @cached_property
     def num_tokens(self):
+        """Count new token rows across requests on this stage's clock."""
         return sum(self.query_lengths)
 
     @property
     def replay_rows(self):
+        """Count new rows and the partial GDN history chunks they must
+        replay."""
         return sum(q + h % GDN_CHUNK_SIZE for h, q in zip(self.history_lengths, self.query_lengths))
 
     def to_device(self, device):
@@ -48,11 +54,15 @@ class NCPStageMetadata:
 
 @dataclass(frozen=True)
 class NCPMetadata:
+    """Pair the text clock with per-request phase cutoffs and derive the
+    concept clock."""
     text: NCPStageMetadata
     phase_cutoffs: tuple[int, ...]
 
     @classmethod
     def build(cls, info: SequenceInfo, chunk_size=4, is_dummy=False):
+        """Select active requests and validate their state slots before packing
+        text rows."""
         if chunk_size != 4:
             raise ValueError('NCP concept grouping currently requires four text tokens.')
         active = () if is_dummy else tuple(i for i, q in enumerate(info.query_lengths) if q > 0)
@@ -80,6 +90,8 @@ class NCPMetadata:
 
     @cached_property
     def concept(self):
+        """Pack requests that complete a four-token group, with single-concept
+        queries first."""
         text = self.text
         counts = tuple((h % 4 + q) // 4 for h, q in zip(text.history_lengths, text.query_lengths))
         selected = sorted((i for i, count in enumerate(counts) if count), key=lambda i: counts[i] > 1)
@@ -89,14 +101,19 @@ class NCPMetadata:
 
     @property
     def carry_lengths(self):
+        """Count unpooled text rows per request before this step."""
         return tuple(h % 4 for h in self.text.history_lengths)
 
     @property
     def next_carry_lengths(self):
+        """Count text rows each request must carry into its next pooling
+        step."""
         return tuple((h + q) % 4 for h, q in zip(self.text.history_lengths, self.text.query_lengths))
 
     @property
     def concept_text_indices(self):
+        """Locate the last packed text row of each newly completed pooling
+        group."""
         return tuple(row for start, length, carry in zip(self.text.query_offsets, self.text.query_lengths,
                                                          self.carry_lengths)
                      for row in range(start + 3 - carry, start + length, 4))
@@ -110,6 +127,8 @@ class NCPRowLayout:
 
     @classmethod
     def build(cls, metadata: NCPMetadata, stage: str):
+        """Count rows on the selected stage clock for an already split
+        execution phase."""
         if stage not in ('encoder', 'predictor', 'decoder'):
             raise ValueError('Unknown NCP stage.')
         for history, count, cutoff in zip(metadata.text.history_lengths, metadata.text.query_lengths,
@@ -122,18 +141,23 @@ class NCPRowLayout:
 
 @dataclass(frozen=True)
 class NCPPhase:
+    """Map one execution phase back to requests and rows in the original packed
+    input."""
     metadata: NCPMetadata
     request_indices: tuple[int, ...]
     input_ranges: tuple[range, ...] | None
 
     @property
     def input_indices(self):
+        """List original packed row indices in phase execution order."""
         if self.input_ranges is None:
             return tuple(range(self.metadata.text.num_tokens))
         return tuple(chain.from_iterable(self.input_ranges))
 
     @property
     def input_slice(self):
+        """Return a slice for contiguous input rows, or None when a gather is
+        needed."""
         if self.input_ranges is None:
             return slice(0, self.metadata.text.num_tokens)
         if all(a.stop == b.start for a, b in zip(self.input_ranges, self.input_ranges[1:])):
@@ -165,6 +189,8 @@ class NCPPhase:
         result.index_copy_(0, indices[1], output.index_select(0, indices[0]))
 
     def covers_input(self, num_tokens: int) -> bool:
+        """Check whether the phase consumes the entire packed input in caller
+        order."""
         if self.input_ranges is None:
             return self.metadata.text.num_tokens == num_tokens
         return (self.metadata.text.num_tokens == num_tokens
