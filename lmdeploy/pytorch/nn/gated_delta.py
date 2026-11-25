@@ -207,36 +207,25 @@ class GatedDeltaChunkWorkspace(nn.Module):
         if max_requests < 1 or max_rows < 1:
             raise ValueError('GDN workspace capacities must be positive.')
         self.max_requests, self.max_rows = max_requests, max_rows
-        self.max_replay_rows = max_rows + 63 * max_requests
         h, k, v = spec.num_value_heads, spec.key_head_dim, spec.value_head_dim
         d = 2 * spec.num_key_heads * k + h * v
-        self.replay_shapes = ((h, k), (h, k), (h, v), (h,), (h,))
-        self.replay_dtypes = (dtype, dtype, dtype, torch.float32, dtype)
+
         def buffer(name, shape, dt=dtype):
             self.register_buffer(name, torch.empty(shape, dtype=dt, device=device), persistent=False)
+
         buffer('raw', (max_rows, d))
         buffer('convolved', (max_rows, d))
         buffer('conv_state', (max_requests, d, spec.conv_kernel_size))
-        buffer('boundary', (max_requests, h, k, v), torch.float32)
         buffer('initial_state', (max_requests, h, k, v), torch.float32)
-        buffer('core', (max_rows, h, v))
-        for i, (shape, dt) in enumerate(zip(self.replay_shapes, self.replay_dtypes)):
-            buffer(f'replay_{i}', (self.max_replay_rows, *shape), dt)
-            buffer(f'chunk_{i}', (self.max_replay_rows, *shape), dt)
 
     @property
     def nbytes(self):
         return sum(t.numel() * t.element_size() for t in self.buffers())
 
-    def replay(self, count):
-        return tuple(getattr(self, f'replay_{i}')[:count] for i in range(5))
-
-    def chunk(self, count):
-        return tuple(getattr(self, f'chunk_{i}')[:count] for i in range(5))
-
 
 class GatedDeltaChunk:
-    """Build and call the backend's explicit boundary/tail GDN operation."""
+    """Build and call the backend's chunk-prefill and recurrent-decode GDN
+    operation."""
     def __init__(self, spec):
         self.spec = spec
         self.impl = get_backend().build_op(spec,

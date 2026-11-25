@@ -147,15 +147,30 @@ def _output_launcher():
 
 
 @triton.jit
-def _conv_update_kernel(x, state, weight, output, D: tl.constexpr, BLOCK: tl.constexpr):
+def _conv_update_kernel(x, k, val, state, weight, output, slots, SLOT_STRIDE: tl.constexpr,
+                        KEY_WIDTH: tl.constexpr, VALUE_WIDTH: tl.constexpr,
+                        D: tl.constexpr, INDEXED: tl.constexpr, BLOCK: tl.constexpr):
     d = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     batch = tl.program_id(1)
     mask = d < D
-    p = state + (batch * D + d) * 4
+    slot = tl.load(slots + batch) if INDEXED else batch
+    p = state + slot.to(tl.int64) * SLOT_STRIDE + d * 4
+    writable = mask & (slot > 0) if INDEXED else mask
     a = tl.load(p + 1, mask, 0).to(tl.float32)
     b = tl.load(p + 2, mask, 0).to(tl.float32)
     c = tl.load(p + 3, mask, 0).to(tl.float32)
-    v = tl.load(x + batch * D + d, mask, 0).to(tl.float32)
+    if KEY_WIDTH:
+        # Projected heads are block aligned, so each program reads one of Q/K/V.
+        tile = tl.program_id(0)
+        if tile < KEY_WIDTH // BLOCK:
+            v = tl.load(x + batch * KEY_WIDTH + d)
+        elif tile < 2 * KEY_WIDTH // BLOCK:
+            v = tl.load(k + batch * KEY_WIDTH + d - KEY_WIDTH)
+        else:
+            v = tl.load(val + batch * VALUE_WIDTH + d - 2 * KEY_WIDTH)
+        v = v.to(tl.float32)
+    else:
+        v = tl.load(x + batch * D + d, mask, 0).to(tl.float32)
     w0 = tl.load(weight + d * 4, mask, 0).to(tl.float32)
     w1 = tl.load(weight + d * 4 + 1, mask, 0).to(tl.float32)
     w2 = tl.load(weight + d * 4 + 2, mask, 0).to(tl.float32)
@@ -166,25 +181,85 @@ def _conv_update_kernel(x, state, weight, output, D: tl.constexpr, BLOCK: tl.con
     result = tl.fma(v, w3, result)
     result = result * tl.sigmoid(result)
     tl.store(output + batch * D + d, result, mask)
-    tl.store(p, a, mask)
-    tl.store(p + 1, b, mask)
-    tl.store(p + 2, c, mask)
-    tl.store(p + 3, v, mask)
+    tl.store(p, a, writable)
+    tl.store(p + 1, b, writable)
+    tl.store(p + 2, c, writable)
+    tl.store(p + 3, v, writable)
 
 
 
-def conv_update(x, state, weight):
-    """Append one raw position using the prefill kernel's four-tap FMA
-    order."""
+def conv_update(x, state, weight, slots=None, *, key=None, value=None):
+    """Append one row per request.
+
+    Indexed updates leave padding slot zero untouched.
+    """
     batch, _, channels = x.shape
-    if x.shape[1] != 1 or tuple(state.shape) != (batch, channels, 4) or weight.shape != (channels, 4):
+    key_width = value_width = 0
+    if key is not None or value is not None:
+        if (key is None or value is None or key.shape != (batch, channels) or value.ndim != 2
+                or value.size(0) != batch or channels % 128 or value.size(1) % 128
+                or not all(t.is_contiguous() and t.dtype == x.dtype and t.device == x.device for t in (key, value))):
+            raise ValueError('Separated convolution inputs require contiguous, head-aligned Q, K, V projections.')
+        key_width, value_width = channels, value.size(1)
+        channels = 2 * key_width + value_width
+    if x.shape[1] != 1 or state.shape[1:] != (channels, 4) or weight.shape != (channels, 4):
         raise ValueError('Chunk GDN convolution requires four taps and one new row per request.')
-    if not all(t.is_cuda and t.is_contiguous() and t.dtype == torch.bfloat16 for t in (x, state, weight)):
-        raise ValueError('Chunk GDN convolution requires contiguous BF16 CUDA inputs.')
-    output = torch.empty_like(x)
+    if not all(t.device == x.device and t.is_cuda and t.dtype == torch.bfloat16 for t in (x, state, weight)):
+        raise ValueError('GDN convolution requires BF16 CUDA inputs on the same device.')
+    if not x.is_contiguous() or not weight.is_contiguous() or state.stride()[1:] != (4, 1):
+        raise ValueError('GDN convolution requires contiguous input rows, filters and state channels.')
+    if slots is None:
+        if state.size(0) != batch:
+            raise ValueError('Unindexed GDN convolution needs one state per input row.')
+    elif (slots.shape != (batch,) or slots.dtype not in (torch.int32, torch.int64)
+          or not slots.is_contiguous() or slots.device != x.device):
+        raise ValueError('Indexed GDN convolution needs one device slot per input row.')
+    output = x.new_empty(batch, 1, channels)
+    if batch == 0:
+        return output, state
     _conv_update_kernel[(triton.cdiv(channels, 128), batch)](
-        x, state, weight, output, channels, 128, num_warps=4, enable_fp_fusion=False)
+        x, key, value, state, weight, output, slots, state.stride(0), key_width, value_width,
+        channels, slots is not None, 128,
+        num_warps=4, enable_fp_fusion=False)
     return output, state
+
+
+@triton.jit
+def _gated_rms_norm_kernel(x, gate, weight, output, EPS: tl.constexpr, HEADS: tl.constexpr,
+                           WIDTH: tl.constexpr, GATE_STRIDE: tl.constexpr, ROWS: tl.constexpr,
+                           ROW_BLOCK: tl.constexpr):
+    rows = tl.program_id(0) * ROW_BLOCK + tl.arange(0, ROW_BLOCK)
+    cols = tl.arange(0, WIDTH)
+    mask = rows[:, None] < ROWS
+    offsets = rows[:, None] * WIDTH + cols[None, :]
+    values = tl.load(x + offsets, mask, 0.).to(tl.float32)
+    gain = 1. + tl.load(weight + cols).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(values * values, axis=1) / WIDTH + EPS)
+    # TE emits a BF16 normalized activation before the FP32 SiLU multiply.
+    norm = (values * inv_rms[:, None] * gain[None, :]).to(tl.bfloat16).to(tl.float32)
+    gate_rows = (rows // HEADS) * GATE_STRIDE + (rows % HEADS) * WIDTH
+    z = tl.load(gate + gate_rows[:, None] + cols[None, :], mask, 0.).to(tl.float32)
+    tl.store(output + offsets, norm * (z * tl.sigmoid(z)), mask)
+
+
+def gated_rms_norm(x, gate, weight, eps):
+    """Apply NCP zero-centered RMSNorm and the routed SiLU gate to decode
+    rows."""
+    tokens, heads, width = x.shape
+    if (not x.is_cuda or x.dtype != torch.bfloat16 or gate.dtype != x.dtype
+            or weight.dtype not in (torch.bfloat16, torch.float32) or gate.device != x.device
+            or weight.device != x.device):
+        raise ValueError('GDN gate needs BF16 activations and BF16 or FP32 weights on the same CUDA device.')
+    if (not x.is_contiguous() or gate.shape != (tokens, heads * width) or gate.stride(-1) != 1
+            or width != 128 or weight.shape != (width,) or not weight.is_contiguous()):
+        raise ValueError('Expected contiguous 128-wide GDN heads and a gate row per token.')
+    output = torch.empty_like(x)
+    rows = tokens * heads
+    if rows:
+        _gated_rms_norm_kernel[(triton.cdiv(rows, 4),)](
+            x, gate, weight, output, eps, heads, width, gate.stride(0), rows, 4,
+            num_warps=4, enable_fp_fusion=False)
+    return output
 
 
 def unit_l2(x):

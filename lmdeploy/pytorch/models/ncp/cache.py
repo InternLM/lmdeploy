@@ -6,13 +6,11 @@ from lmdeploy.messages import QuantPolicy
 from lmdeploy.pytorch.config import StateCacheSpec
 from lmdeploy.pytorch.disagg.config import EngineRole
 
-GDN_CHUNK_SIZE = 64
-GDN_STATE_NAMES = ('gdn_conv', 'gdn_boundary', 'gdn_tail_q', 'gdn_tail_k', 'gdn_tail_v',
-                   'gdn_tail_decay', 'gdn_tail_beta', 'gdn_tail_length', 'gdn_initialized')
+GDN_STATE_NAMES = ('gdn_conv', 'gdn_recurrent')
 
 
 def build_state_specs(config):
-    """Declare full request state; boundary S axes are [value_head, key,
+    """Declare full request state; recurrent S axes are [value_head, key,
     value]."""
     layers = []
     offset = 0
@@ -23,13 +21,10 @@ def build_state_specs(config):
     c = config
     heads, key, value = c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim
     channels = 2 * c.linear_num_key_heads * key + heads * value
-    shapes = ((channels, c.linear_conv_kernel_dim), (heads, key, value),
-              (GDN_CHUNK_SIZE, heads, key), (GDN_CHUNK_SIZE, heads, key), (GDN_CHUNK_SIZE, heads, value),
-              (GDN_CHUNK_SIZE, heads), (GDN_CHUNK_SIZE, heads), (), ())
-    dtypes = (torch.bfloat16, torch.float32, torch.bfloat16, torch.bfloat16, torch.bfloat16,
-              torch.float32, torch.bfloat16, torch.int32, torch.bool)
-    specs = [StateCacheSpec(name, shape, dtype, layer_ids=layers)
-             for name, shape, dtype in zip(GDN_STATE_NAMES, shapes, dtypes)]
+    specs = [
+        StateCacheSpec('gdn_conv', (channels, c.linear_conv_kernel_dim), torch.bfloat16, layer_ids=layers),
+        StateCacheSpec('gdn_recurrent', (heads, value, key), torch.bfloat16, layer_ids=layers),
+    ]
     specs.extend([
         StateCacheSpec('encoder_pool', (c.chunk_size - 1, c.hidden_size), torch.bfloat16),
         StateCacheSpec('encoder_bank_pool', (c.chunk_size - 1, c.encoder_cross_num_sources, c.hidden_size),

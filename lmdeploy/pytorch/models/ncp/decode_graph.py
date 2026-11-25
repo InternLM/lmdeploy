@@ -70,7 +70,7 @@ def _prepare_clock(stage, attention, offsets, page_size, rotary, rows):
         pages = torch.nn.functional.pad(pages, (0, width - pages.size(1)))
     pad = rows - stage.num_tokens
     padding = (0,) * pad
-    gdn = GatedDeltaDecodeMetadata.build(stage.history_lengths + padding, stage.state_ids + padding, offsets.device)
+    gdn = GatedDeltaDecodeMetadata(torch.tensor(stage.state_ids + padding, device=offsets.device))
     mla = attention.prepare_metadata(stage, pages, page_size, rotary, decode_padding=pad)
     return gdn, mla
 
@@ -116,8 +116,7 @@ def bind_decode(stable, current):
     for dst, src, old_attn, new_attn in zip(old_gdn[:2], gdn, old_mla, mla):
         if src is None:
             continue
-        for name in ('slots', 'offsets', 'last_rows', 'positions'):
-            getattr(dst, name).copy_(getattr(src, name))
+        dst.slots.copy_(src.slots)
         old_attn.positions.copy_(new_attn.positions)
         for name in ('kv_seqlens', 'block_offsets', 'scheduler_metadata'):
             value = getattr(new_attn.attention, name)

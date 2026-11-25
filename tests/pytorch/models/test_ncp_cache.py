@@ -63,12 +63,12 @@ def test_two_clocks_seven_text_rows_two_concepts():
 @pytest.mark.parametrize('history', [0, 1, 2, 3, 63, 64, 65, 66, 127, 128, 129, 4098, 4099])
 def test_clock_boundaries(history):
     meta = NCPMetadata.build(make_inputs([history], [1], [1]).sequence_info)
-    assert meta.text.replay_rows == history % 64 + 1
+    assert meta.text.num_tokens == 1
     assert meta.concept.num_tokens == ((history + 1) // 4 - history // 4)
     assert meta.next_carry_lengths == ((history + 1) % 4,)
     if meta.concept.num_tokens:
         assert meta.concept.history_lengths == (history // 4,)
-        assert meta.concept.replay_rows == (history // 4) % 64 + 1
+        assert meta.concept.num_tokens == 1
     else:
         tensors = meta.concept.to_device('cpu')
         assert tensors['position_ids'].shape == (0,)
@@ -322,12 +322,13 @@ def test_capacity_denial_does_not_allocate_partial_request_state():
     assert scheduler.block_manager.get_num_free_gpu_blocks() == cache.num_gpu_blocks
 
 
-def test_boundary_state_axes_with_unequal_key_and_value_dimensions():
+def test_recurrent_state_axes_with_unequal_key_and_value_dimensions():
     config = AutoModelConfigBuilder.build(make_config(linear_key_head_dim=3, linear_value_head_dim=5))
     specs = {spec.name: spec for spec in config.state_cache_specs}
-    assert specs['gdn_boundary'].shape == (4, 3, 5)
-    assert specs['gdn_tail_q'].shape == (64, 4, 3)
-    assert specs['gdn_tail_v'].shape == (64, 4, 5)
+    assert specs['gdn_recurrent'].shape == (4, 5, 3)
+    assert specs['gdn_recurrent'].dtype == torch.bfloat16
+    assert specs['gdn_recurrent'].layer_ids == specs['gdn_conv'].layer_ids
+    assert {name for name in specs if name.startswith('gdn_')} == {'gdn_conv', 'gdn_recurrent'}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA cache ownership test')
@@ -346,7 +347,7 @@ def test_cuda_inactive_predictor_reorder_dummy_and_error_cleanup():
             if self.fail:
                 raise RuntimeError('injected forward failure')
             layer = self.model.predictor.layers[0].attention
-            boundary = layer.get_state_caches(state_caches)['gdn_boundary']
+            boundary = layer.get_state_caches(state_caches)['gdn_recurrent']
             for slot, count in zip(ncp_metadata.concept.state_ids, ncp_metadata.concept.query_lengths):
                 state_caches['latest_concept'][slot].add_(count)
                 boundary[slot].add_(count)
@@ -358,7 +359,7 @@ def test_cuda_inactive_predictor_reorder_dummy_and_error_cleanup():
     inputs = maker.create_model_inputs(seqs, is_prefill=True).to_device('cuda')
     model_forward(consumer, inputs, config, blocks, state)
     slots = [seq.logical_state for seq in seqs]
-    boundary = consumer.model.predictor.layers[0].attention.get_state_caches(state.named_state_caches)['gdn_boundary']
+    boundary = consumer.model.predictor.layers[0].attention.get_state_caches(state.named_state_caches)['gdn_recurrent']
     inactive_before = boundary[[slots[0], slots[2]]].clone()
     decode = get_model_inputs_next_decoding(inputs, torch.tensor([1, 2, 3], device='cuda'), 1, None)
     decode = index_select_model_inputs(decode, torch.tensor([2, 0, 1], device='cuda'), np.array([2, 0, 1]))

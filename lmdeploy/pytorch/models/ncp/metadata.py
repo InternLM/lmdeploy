@@ -10,8 +10,6 @@ import torch
 from lmdeploy.pytorch.backends.concept_state import ConceptStateMetadata
 from lmdeploy.pytorch.model_inputs import SequenceInfo
 
-from .cache import GDN_CHUNK_SIZE
-
 
 @dataclass(frozen=True)
 class NCPStageMetadata:
@@ -31,12 +29,6 @@ class NCPStageMetadata:
     def num_tokens(self):
         """Count new token rows across requests on this stage's clock."""
         return sum(self.query_lengths)
-
-    @property
-    def replay_rows(self):
-        """Count new rows and the partial GDN history chunks they must
-        replay."""
-        return sum(q + h % GDN_CHUNK_SIZE for h, q in zip(self.history_lengths, self.query_lengths))
 
     def to_device(self, device):
         """Materialize positions without a CUDA-to-host length query."""
