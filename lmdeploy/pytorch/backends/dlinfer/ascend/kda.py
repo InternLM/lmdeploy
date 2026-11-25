@@ -68,7 +68,9 @@ class AscendKdaImpl(KdaImpl):
             write_slots = history.to(torch.int64) + (0 if prefill else 1)
         else:
             write_slots = read_slots if read_slots is not None else torch.zeros_like(state_ids)
-        recurrent_state[state_ids, write_slots.remainder(ring)].copy_(final_state)
+        # setitem, not .copy_() on the advanced-index result: that result is a
+        # copy, so the state was silently never stored.
+        recurrent_state[state_ids, write_slots.remainder(ring)] = final_state
 
 
     def forward(self, mixed_qkv, raw_gate, raw_beta, conv_weight, conv_bias,
@@ -107,31 +109,51 @@ class AscendKdaImpl(KdaImpl):
                 safe_gate=lower_bound is not None,
                 lower_bound=lower_bound if lower_bound is not None else -5.0)
             return output
-        initial, ring, read_slots = self._select_state(recurrent_state, state_ids, metadata)
+        if (recurrent_state.dim() == 5 and  # per-step ring pool
+                (metadata.is_decoding or metadata.is_multi_token_decoding)):
+            # Spec window: one KDA call per step, reusing the state buffer
+            # (inplace_final_state keeps it valid for the next step). The op's
+            # own 2-D state table would do it in one call but runs ~8x slower.
+            # Tokens are request-blocked (metadata.cu_seqlens = [0, steps,
+            # 2*steps, ...]) while each call yields [1, 1, reqs, ...] per step,
+            # so the outputs are interleaved with stack, not concatenated.
+            orig = q.shape
+            ids = state_ids.to(torch.int64).clamp_min(0)
+            reqs = ids.numel()
+            steps = orig[1] // reqs
+            ring = recurrent_state.size(1)
+            history = metadata.cache_seqlens.to(torch.int64)
+            window = torch.arange(
+                1, reqs + 1, device=q.device, dtype=torch.int32)
+            step_cu = torch.arange(
+                reqs + 1, device=q.device, dtype=torch.int32)
+            outs, padded = [], None
+            for step in range(steps):
+                if padded is None:
+                    initial = recurrent_state[ids, (history + step).remainder(ring)].contiguous()
+                    padded = torch.cat([torch.zeros_like(initial[:1]), initial], dim=0)
+                out, _ = self.recurrent_kda(
+                    q[:, step::steps].contiguous(),
+                    k[:, step::steps].contiguous(),
+                    v[:, step::steps].contiguous(),
+                    gate[:, step::steps].contiguous(),
+                    beta[:, step::steps].contiguous(),
+                    padded, cu_seqlens=step_cu, ssm_state_indices=window,
+                    A_log=a_log.reshape(-1).contiguous(),
+                    dt_bias=dt_bias.contiguous(),
+                    layout="BSND", scale=head_dim ** -0.5,
+                    output_final_state=False, inplace_final_state=True,
+                    state_v_first=True, use_qk_l2norm_in_kernel=True,
+                    use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+                    safe_gate=lower_bound is not None,
+                    lower_bound=lower_bound if lower_bound is not None else -5.0)
+                outs.append(out)
+                write = (history + step + 1).remainder(ring)
+                recurrent_state[ids, write] = padded[1:].to(
+                    recurrent_state.dtype)
+            return torch.stack(outs, dim=2).reshape(orig)
 
-        if metadata.is_decoding:
-            # Match vLLM-Ascend run_recurrent_kda: the operator owns Q/K
-            # normalization, safe-gate construction and beta sigmoid. A compact
-            # positive-index state bank keeps continuous batching semantics.
-            padded_state = torch.cat([torch.zeros_like(initial[:1]), initial], dim=0)
-            local_state_ids = torch.arange(
-                1, state_ids.numel() + 1, device=q.device, dtype=torch.int32)
-            output, _ = self.recurrent_kda(
-                q.contiguous(), k.contiguous(), v.contiguous(), gate.contiguous(),
-                beta.contiguous(), padded_state, cu_seqlens=cu,
-                ssm_state_indices=local_state_ids,
-                A_log=a_log.reshape(-1).contiguous(),
-                dt_bias=dt_bias.contiguous(),
-                layout="BSND", scale=head_dim ** -0.5,
-                output_final_state=False, inplace_final_state=True,
-                state_v_first=True, use_qk_l2norm_in_kernel=True,
-                use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True,
-                safe_gate=lower_bound is not None,
-                lower_bound=lower_bound if lower_bound is not None else -5.0)
-            final_state = padded_state[1:]
-            self._write_state(recurrent_state, state_ids, final_state, metadata,
-                              ring, read_slots, prefill=False)
-            return output
+        initial, ring, read_slots = self._select_state(recurrent_state, state_ids, metadata)
 
         if getattr(metadata, "has_initial_state", None) is not None:
             initial = initial.clone()

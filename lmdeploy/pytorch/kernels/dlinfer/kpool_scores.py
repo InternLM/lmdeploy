@@ -68,6 +68,7 @@ if _HAS_TRITON:
         table_stride_p: tl.constexpr,
         pools_per_block: tl.constexpr,
         head_dim: tl.constexpr,
+        rows_per_req: tl.constexpr,
         BLOCK_POOL: tl.constexpr,
         LOWEST: tl.constexpr,
     ):
@@ -93,8 +94,10 @@ if _HAS_TRITON:
                 # head_dim elements, so only within-page arithmetic is
                 # needed and the caller guarantees the span fits int32.
                 pages = pools // pools_per_block
-                blocks = tl.load(table_ptr + row * table_stride_r +
-                                 pages * table_stride_p, in_width, other=0)
+                # Speculative decode keeps one table row per request.
+                blocks = tl.load(table_ptr + (row // rows_per_req) *
+                                 table_stride_r + pages * table_stride_p,
+                                 in_width, other=0)
                 # Stale or foreign page ids must not fault the gather.
                 blocks = tl.minimum(tl.maximum(blocks, 0), num_blocks - 1)
                 offsets = (blocks[:, None] * cache_stride_b +
@@ -115,16 +118,20 @@ if _HAS_TRITON:
 
 def paged_kpool_topk_bf16(qbar: torch.Tensor, cache: torch.Tensor,
                           pool_lens: torch.Tensor,
-                          block_table: torch.Tensor, width: int, k: int):
+                          block_table: torch.Tensor, width: int, k: int,
+                          rows_per_req: int = 1):
     """Select the top ``k`` KPool groups of a fixed-shape decode batch.
 
     Args:
         qbar: ``[rows, head_dim]`` fp32 pooled queries (weighted head sum).
         cache: ``[pages, pools_per_block, 1, head_dim]`` bf16 pooled cache.
         pool_lens: ``[rows]`` device tensor of closed-pool counts.
-        block_table: ``[rows, table_width]`` device tensor of page ids.
+        block_table: ``[rows, table_width]`` device tensor of page ids, or
+            ``[rows // rows_per_req, table_width]`` when consecutive rows
+            share a request (speculative decode windows).
         width: static number of groups to scan (>= every real length).
         k: groups per row to select (already clamped to ``width``).
+        rows_per_req: rows of one request's decode window (1 = plain decode).
 
     Returns:
         ``(values, ids)`` with ``ids`` absolute group ids in
@@ -136,9 +143,12 @@ def paged_kpool_topk_bf16(qbar: torch.Tensor, cache: torch.Tensor,
         return None
     rows, head_dim = qbar.shape
     k = min(k, width)
+    rows_per_req = max(1, rows_per_req)
     if (rows == 0 or k <= 0 or qbar.dtype != torch.float32
             or cache.dtype != torch.bfloat16 or cache.dim() != 4
             or head_dim != cache.size(3)
+            or pool_lens.numel() != rows
+            or block_table.size(0) * rows_per_req != rows
             or pool_lens.device != qbar.device
             or block_table.device != qbar.device):
         return None
@@ -170,6 +180,7 @@ def paged_kpool_topk_bf16(qbar: torch.Tensor, cache: torch.Tensor,
             block_table.stride(1),
             pools_per_block=cache.size(1),
             head_dim=head_dim,
+            rows_per_req=max(1, rows_per_req),
             BLOCK_POOL=TRITON_POOL_CHUNK_SIZE,
             LOWEST=NEG_INF_SENTINEL,
         )
@@ -315,16 +326,27 @@ _UPDATE_DISABLED = False
 
 if _HAS_TRITON:
 
-    @triton.jit(do_not_specialize=['states', 'entries', 'bt_stride',
-                                   'tail_stride_r'])
+    @triton.jit(do_not_specialize=['entries', 'bt_stride', 'tail_stride_r',
+                                   'tail_stride_ring', 'ring_div'])
     def _kpool_update_kernel(
         keys_ptr, scores_ptr, tail_k_ptr, tail_s_ptr,
         state_ids_ptr, hist_ptr, cache_ptr, bt_ptr, ape_ptr,
-        states, entries, bt_stride, tail_stride_r,
+        entries, bt_stride, tail_stride_r, tail_stride_ring, ring_div,
+        steps: tl.constexpr,
         HD: tl.constexpr,
     ):
-        """One program per batch row; POOL=4 slots unrolled to mirror the
-        eager slot loop's sequential fp32 accumulation order exactly."""
+        """One program per batch row, its ``steps`` tokens in order; POOL=4
+        slots unrolled to mirror the eager slot loop's sequential fp32
+        accumulation order exactly.
+
+        Token ``step`` works on tail slot ``(hist + step) % ring_div`` of its
+        state's ring and writes ``(hist + step + 1) % ring_div``; the plain 3D
+        tail passes ``ring_div == 1`` with ``tail_stride_ring == 0``, which
+        collapses every offset to the old single-slot base.  Updated slots
+        carry in registers across steps: every step rewrites the whole slot
+        array, so the eager loop's re-gather reads back exactly these bf16
+        values.
+        """
         POOL: tl.constexpr = 4
         row = tl.program_id(0)
         d = tl.arange(0, HD)
@@ -333,80 +355,89 @@ if _HAS_TRITON:
         valid = sid >= 0
         safe = tl.maximum(sid, 0)
         h = tl.maximum(hist, 0)
-        prev_len = h % POOL
-        group = h // POOL
-        should_close = valid & (prev_len == POOL - 1)
-
         base = safe * tail_stride_r
-        k0 = tl.load(tail_k_ptr + base + 0 * HD + d)
-        k1 = tl.load(tail_k_ptr + base + 1 * HD + d)
-        k2 = tl.load(tail_k_ptr + base + 2 * HD + d)
-        k3 = tl.load(tail_k_ptr + base + 3 * HD + d)
-        s0 = tl.load(tail_s_ptr + base + 0 * HD + d)
-        s1 = tl.load(tail_s_ptr + base + 1 * HD + d)
-        s2 = tl.load(tail_s_ptr + base + 2 * HD + d)
-        s3 = tl.load(tail_s_ptr + base + 3 * HD + d)
-        new_k = tl.load(keys_ptr + row * HD + d)
-        new_s = tl.load(scores_ptr + row * HD + d)
-
+        first = base + (h % ring_div) * tail_stride_ring
+        k0 = tl.load(tail_k_ptr + first + 0 * HD + d)
+        k1 = tl.load(tail_k_ptr + first + 1 * HD + d)
+        k2 = tl.load(tail_k_ptr + first + 2 * HD + d)
+        k3 = tl.load(tail_k_ptr + first + 3 * HD + d)
+        s0 = tl.load(tail_s_ptr + first + 0 * HD + d)
+        s1 = tl.load(tail_s_ptr + first + 1 * HD + d)
+        s2 = tl.load(tail_s_ptr + first + 2 * HD + d)
+        s3 = tl.load(tail_s_ptr + first + 3 * HD + d)
         zero = tl.zeros_like(k0)
-        k0 = tl.where(prev_len > 0, k0, zero)
-        s0 = tl.where(prev_len > 0, s0, zero)
-        k0 = tl.where(prev_len == 0, new_k, k0)
-        s0 = tl.where(prev_len == 0, new_s, s0)
-        k1 = tl.where(prev_len > 1, k1, zero)
-        s1 = tl.where(prev_len > 1, s1, zero)
-        k1 = tl.where(prev_len == 1, new_k, k1)
-        s1 = tl.where(prev_len == 1, new_s, s1)
-        k2 = tl.where(prev_len > 2, k2, zero)
-        s2 = tl.where(prev_len > 2, s2, zero)
-        k2 = tl.where(prev_len == 2, new_k, k2)
-        s2 = tl.where(prev_len == 2, new_s, s2)
-        k3 = tl.where(prev_len == 3, new_k, zero)
-        s3 = tl.where(prev_len == 3, new_s, zero)
-
         a0 = tl.load(ape_ptr + 0 * HD + d).to(tl.float32)
         a1 = tl.load(ape_ptr + 1 * HD + d).to(tl.float32)
         a2 = tl.load(ape_ptr + 2 * HD + d).to(tl.float32)
         a3 = tl.load(ape_ptr + 3 * HD + d).to(tl.float32)
-        sc0 = s0.to(tl.float32) + a0
-        sc1 = s1.to(tl.float32) + a1
-        sc2 = s2.to(tl.float32) + a2
-        sc3 = s3.to(tl.float32) + a3
-        m = tl.maximum(tl.maximum(sc0, sc1), tl.maximum(sc2, sc3))
-        p0 = tl.exp(sc0 - m)
-        p1 = tl.exp(sc1 - m)
-        p2 = tl.exp(sc2 - m)
-        p3 = tl.exp(sc3 - m)
-        den = ((p0 + p1) + p2) + p3
-        acc = ((k0.to(tl.float32) * p0 + k1.to(tl.float32) * p1)
-               + k2.to(tl.float32) * p2) + k3.to(tl.float32) * p3
-        pooled = (acc / den).to(tl.bfloat16)
 
-        if valid:
+        for step in range(steps):
+            hs = h + step
+            prev_len = hs % POOL
+            group = hs // POOL
+            should_close = valid & (prev_len == POOL - 1)
+            new_k = tl.load(keys_ptr + (row * steps + step) * HD + d)
+            new_s = tl.load(scores_ptr + (row * steps + step) * HD + d)
+
+            k0 = tl.where(prev_len > 0, k0, zero)
+            s0 = tl.where(prev_len > 0, s0, zero)
+            k0 = tl.where(prev_len == 0, new_k, k0)
+            s0 = tl.where(prev_len == 0, new_s, s0)
+            k1 = tl.where(prev_len > 1, k1, zero)
+            s1 = tl.where(prev_len > 1, s1, zero)
+            k1 = tl.where(prev_len == 1, new_k, k1)
+            s1 = tl.where(prev_len == 1, new_s, s1)
+            k2 = tl.where(prev_len > 2, k2, zero)
+            s2 = tl.where(prev_len > 2, s2, zero)
+            k2 = tl.where(prev_len == 2, new_k, k2)
+            s2 = tl.where(prev_len == 2, new_s, s2)
+            k3 = tl.where(prev_len == 3, new_k, zero)
+            s3 = tl.where(prev_len == 3, new_s, zero)
+
+            sc0 = s0.to(tl.float32) + a0
+            sc1 = s1.to(tl.float32) + a1
+            sc2 = s2.to(tl.float32) + a2
+            sc3 = s3.to(tl.float32) + a3
+            m = tl.maximum(tl.maximum(sc0, sc1), tl.maximum(sc2, sc3))
+            p0 = tl.exp(sc0 - m)
+            p1 = tl.exp(sc1 - m)
+            p2 = tl.exp(sc2 - m)
+            p3 = tl.exp(sc3 - m)
+            den = ((p0 + p1) + p2) + p3
+            acc = ((k0.to(tl.float32) * p0 + k1.to(tl.float32) * p1)
+                   + k2.to(tl.float32) * p2) + k3.to(tl.float32) * p3
+            pooled = (acc / den).to(tl.bfloat16)
+
             nk0 = tl.where(should_close, zero, k0)
             nk1 = tl.where(should_close, zero, k1)
             nk2 = tl.where(should_close, zero, k2)
             nk3 = tl.where(should_close, zero, k3)
-            tl.store(tail_k_ptr + base + 0 * HD + d, nk0)
-            tl.store(tail_k_ptr + base + 1 * HD + d, nk1)
-            tl.store(tail_k_ptr + base + 2 * HD + d, nk2)
-            tl.store(tail_k_ptr + base + 3 * HD + d, nk3)
             ns0 = tl.where(should_close, zero, s0)
             ns1 = tl.where(should_close, zero, s1)
             ns2 = tl.where(should_close, zero, s2)
             ns3 = tl.where(should_close, zero, s3)
-            tl.store(tail_s_ptr + base + 0 * HD + d, ns0)
-            tl.store(tail_s_ptr + base + 1 * HD + d, ns1)
-            tl.store(tail_s_ptr + base + 2 * HD + d, ns2)
-            tl.store(tail_s_ptr + base + 3 * HD + d, ns3)
-            if should_close:
-                page_col = group // entries
-                page_col = tl.minimum(tl.maximum(page_col, 0), bt_stride - 1)
-                page = tl.load(bt_ptr + row * bt_stride + page_col)
-                cslot = group % entries
-                tl.store(cache_ptr + (page * entries + cslot) * HD + d,
-                         pooled)
+            if valid:
+                wbase = base + ((hs + 1) % ring_div) * tail_stride_ring
+                tl.store(tail_k_ptr + wbase + 0 * HD + d, nk0)
+                tl.store(tail_k_ptr + wbase + 1 * HD + d, nk1)
+                tl.store(tail_k_ptr + wbase + 2 * HD + d, nk2)
+                tl.store(tail_k_ptr + wbase + 3 * HD + d, nk3)
+                tl.store(tail_s_ptr + wbase + 0 * HD + d, ns0)
+                tl.store(tail_s_ptr + wbase + 1 * HD + d, ns1)
+                tl.store(tail_s_ptr + wbase + 2 * HD + d, ns2)
+                tl.store(tail_s_ptr + wbase + 3 * HD + d, ns3)
+                if should_close:
+                    page_col = group // entries
+                    page_col = tl.minimum(tl.maximum(page_col, 0),
+                                          bt_stride - 1)
+                    page = tl.load(bt_ptr + row * bt_stride + page_col)
+                    cslot = group % entries
+                    tl.store(cache_ptr + (page * entries + cslot) * HD + d,
+                             pooled)
+            k0, s0 = nk0, ns0
+            k1, s1 = nk1, ns1
+            k2, s2 = nk2, ns2
+            k3, s3 = nk3, ns3
 
 
 def block_offsets_bad(bt, rows):
@@ -414,39 +445,63 @@ def block_offsets_bad(bt, rows):
 
 
 def paged_kpool_update_npu(keys, scores, tail_k, tail_s, state_ids,
-                           hist, cache, block_table, ape):
-    """Fused one-token KPool decode update; None -> caller keeps eager loop.
+                           hist, cache, block_table, ape, steps=1, ring=0):
+    """Fused KPool decode update of ``steps`` tokens per row; False -> caller
+    keeps its eager loop.
 
-    Only the plain decode shape is handled: steps==1 (no MTP ring), 3D
-    BF16 tail states, paged BF16 cache with one head per entry.
+    ``keys``/``scores`` are ``[rows * steps, head_dim]`` row-major, one
+    request's tokens adjacent.  ``tail_k``/``tail_s`` are
+    ``[states, pool, head_dim]`` for plain decode or
+    ``[states, ring, pool, head_dim]`` under speculative decoding, where each
+    token reads slot ``(hist + step) % ring`` and writes
+    ``(hist + step + 1) % ring`` of its state's ring.
     """
     global _UPDATE_DISABLED
     if not _HAS_TRITON or _UPDATE_DISABLED:
         return False
-    if (keys.dtype != torch.bfloat16 or keys.dim() != 2
-            or keys.size(1) & (keys.size(1) - 1)
+    rows = state_ids.numel()
+    if rows == 0 or steps < 1 or keys.dim() != 2:
+        return False
+    hd = keys.size(1)
+    if (keys.size(0) != rows * steps
+            or keys.dtype != torch.bfloat16 or hd & (hd - 1)
             or scores.shape != keys.shape or scores.dtype != torch.bfloat16
-            or tail_k.dtype != torch.bfloat16 or tail_k.dim() != 3
-            or tail_k.shape[1] != 4 or tail_s.shape != tail_k.shape
-            or state_ids.shape != (keys.size(0),)
-            or hist.shape != state_ids.shape
+            or tail_k.dtype != torch.bfloat16 or tail_s.shape != tail_k.shape
+            or state_ids.shape != (rows,)
+            or hist.shape != (rows,)
             or cache.dtype != torch.bfloat16 or cache.dim() != 4
-            or cache.size(2) != 1 or cache.size(3) != keys.size(1)
-            or block_offsets_bad(block_table, keys.size(0))
-            or ape.shape != (4, keys.size(1))
-            or keys.stride(0) != keys.size(1) or keys.stride(1) != 1
-            or scores.stride(0) != keys.size(1) or scores.stride(1) != 1
-            or tail_k.stride(1) != keys.size(1) or tail_k.stride(2) != 1
-            or tail_s.stride(0) != tail_k.stride(0)
-            or tail_s.stride(1) != keys.size(1) or tail_s.stride(2) != 1
-            or cache.stride(3) != 1 or cache.stride(1) != keys.size(1)):
+            or cache.size(2) != 1 or cache.size(3) != hd
+            or block_offsets_bad(block_table, rows)
+            or ape.shape != (4, hd)
+            or keys.stride(0) != hd or keys.stride(1) != 1
+            or scores.stride(0) != hd or scores.stride(1) != 1
+            or cache.stride(3) != 1 or cache.stride(1) != hd):
+        return False
+    if tail_k.dim() == 3:
+        if (ring or tail_k.shape[1:] != (4, hd)
+                or tail_k.stride(1) != hd or tail_k.stride(2) != 1
+                or tail_s.stride(0) != tail_k.stride(0)
+                or tail_s.stride(1) != hd or tail_s.stride(2) != 1):
+            return False
+        tail_stride_ring = 0
+    elif tail_k.dim() == 4:
+        if (ring <= 0 or tail_k.size(1) != ring
+                or tail_k.shape[2:] != (4, hd)
+                or tail_k.stride(2) != hd or tail_k.stride(3) != 1
+                or tail_s.stride(0) != tail_k.stride(0)
+                or tail_s.stride(1) != tail_k.stride(1)
+                or tail_s.stride(2) != hd or tail_s.stride(3) != 1):
+            return False
+        tail_stride_ring = tail_k.stride(1)
+    else:
         return False
     try:
-        _kpool_update_kernel[(keys.size(0),)](
+        _kpool_update_kernel[(rows,)](
             keys, scores, tail_k, tail_s, state_ids, hist, cache,
             block_table, ape,
-            tail_k.size(0), cache.size(1), block_table.stride(0),
-            tail_k.stride(0), HD=keys.size(1))
+            cache.size(1), block_table.stride(0),
+            tail_k.stride(0), tail_stride_ring, ring or 1,
+            steps=steps, HD=hd)
         return True
     except Exception as exc:  # noqa: BLE001
         _UPDATE_DISABLED = True

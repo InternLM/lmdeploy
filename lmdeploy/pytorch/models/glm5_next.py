@@ -174,12 +174,15 @@ def set_kpool_decode_session_tokens(session_len: int | None):
 
 def _paged_kpool_topk_npu(qbar: torch.Tensor, cache: torch.Tensor,
                           pool_lens: torch.Tensor,
-                          block_table: torch.Tensor, width: int, k: int):
+                          block_table: torch.Tensor, width: int, k: int,
+                          rows_per_req: int = 1):
     """Top-k KPool groups of a decode batch via the Ascend Triton kernel.
 
     Thin dispatcher so the model file never imports triton itself: returns
     ``(values, ids)`` with absolute group ids, or ``None`` off Ascend or on
     any kernel failure, selecting the caller's portable gather loop.
+    ``rows_per_req > 1`` lets consecutive rows (a speculative decode window)
+    share one page-table row.
     """
     if qbar.device.type != 'npu':
         return None
@@ -189,7 +192,7 @@ def _paged_kpool_topk_npu(qbar: torch.Tensor, cache: torch.Tensor,
     except Exception:
         return None
     return paged_kpool_topk_bf16(qbar, cache, pool_lens, block_table,
-                                 width, k)
+                                 width, k, rows_per_req=rows_per_req)
 
 
 def _paged_kpool_expand_npu(best_ids: torch.Tensor,
@@ -218,7 +221,9 @@ def _paged_kpool_update_npu(keys: torch.Tensor, scores: torch.Tensor,
                             state_ids: torch.Tensor,
                             history_lengths: torch.Tensor,
                             cache: torch.Tensor, block_table: torch.Tensor,
-                            ape: torch.Tensor) -> bool:
+                            ape: torch.Tensor,
+                            steps: int = 1,
+                            ring: int = 0) -> bool:
     """One-launch KPool decode update via the Ascend Triton kernel.
 
     Returns False off Ascend / on any kernel failure; the caller then
@@ -235,7 +240,7 @@ def _paged_kpool_update_npu(keys: torch.Tensor, scores: torch.Tensor,
         return False
     return paged_kpool_update_npu(keys, scores, tail_k_state, tail_score_state,
                                   state_ids, history_lengths, cache,
-                                  block_table, ape)
+                                  block_table, ape, steps, ring)
 
 
 class Glm5NextVisionPatchEmbed(Glm4vVisionPatchEmbed):
@@ -1167,45 +1172,82 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                                 attn_metadata):
         """Ascend: eager KPool update against the BF16 paged pool cache."""
         tail_k_state, tail_score_state = tail_state
-        if tail_k_state.ndim != 3:
+        # Speculative decode widens the unfinished-pool tail into a per-step
+        # ring -- [states, num_spec+1, pool, head_dim] -- so a rejected draft
+        # token can be rolled back to its own prefix.  Slot holds the state
+        # after that many tokens: read ``position % ring``, write
+        # ``(position + 1) % ring``, the same convention as the conv/KDA state
+        # rings (``spec_state_offsets``).
+        if tail_k_state.ndim not in (3, 4):
             raise RuntimeError(
-                'Ascend KPool tail state must be [state, pool, head_dim], '
-                f'got {tuple(tail_k_state.shape)} (spec-token rings are '
-                'CUDA-only).')
+                'Ascend KPool tail state must be [state, pool, head_dim] or '
+                f'[state, ring, pool, head_dim], got '
+                f'{tuple(tail_k_state.shape)}.')
+        ring = tail_k_state.size(1) if tail_k_state.ndim == 4 else 0
         history_lengths = attn_metadata.kv_seqlens - attn_metadata.q_seqlens
         indexer_k_cache = self.indexer.get_block_cache()
         key = self.indexer.project_key(hidden_states)[0]
         score = self.indexer.project_compress_score(hidden_states)[0]
-        if attn_metadata.is_decoding:
+        is_decode = attn_metadata.is_decoding or bool(
+            getattr(attn_metadata, 'is_multi_token_decoding', False))
+        if is_decode:
             batch_size = state_ids.numel()
             if not batch_size or key.size(0) % batch_size:
                 raise RuntimeError(
                     'KPool decode rows must be divisible by request count.')
             steps = key.size(0) // batch_size
+            if _paged_kpool_update_npu(
+                    key, score, tail_k_state, tail_score_state, state_ids,
+                    history_lengths, indexer_k_cache,
+                    attn_metadata.block_offsets,
+                    self.indexer.index_kpool_compress_ape, steps, ring):
+                return indexer_k_cache
             key = key.unflatten(0, (batch_size, steps))
             score = score.unflatten(0, (batch_size, steps))
-            if steps == 1 and _paged_kpool_update_npu(
-                    key[:, 0], score[:, 0], tail_k_state, tail_score_state,
-                    state_ids, history_lengths, indexer_k_cache,
-                    attn_metadata.block_offsets,
-                    self.indexer.index_kpool_compress_ape):
-                return indexer_k_cache
+            safe_state_ids = state_ids.to(torch.int64).clamp_min(0)
+            # The ring slices differ per row, so its rows are gathered into a
+            # row-aligned tail that is indexed by row, not by state id.
+            row_ids = torch.arange(batch_size, dtype=torch.int64,
+                                   device=state_ids.device)
+            valid = state_ids >= 0
             for step in range(steps):
+                if ring:
+                    step_k = tail_k_state[safe_state_ids, torch.remainder(
+                        history_lengths + step, ring)]
+                    step_score = tail_score_state[safe_state_ids,
+                                                   torch.remainder(
+                                                       history_lengths + step,
+                                                       ring)]
+                    state_index = row_ids
+                else:
+                    step_k, step_score = tail_k_state, tail_score_state
+                    state_index = state_ids
                 update = kpool_decode_update(
-                    key[:, step], score[:, step], tail_k_state,
-                    tail_score_state, state_ids, history_lengths + step,
+                    key[:, step], score[:, step], step_k,
+                    step_score, state_index, history_lengths + step,
                     self.index_kpool)
                 pooled = kpool_compress_bf16(
                     update.closed_keys, update.closed_scores,
                     self.indexer.index_kpool_compress_ape)
+                closed = update.should_close & valid if ring else \
+                    update.should_close
                 kpool_write_bf16_paged_cache_batched(
                     indexer_k_cache, attn_metadata.block_offsets,
-                    update.group_ids, pooled, self.index_kpool,
-                    update.should_close)
-                tail_k_state.index_copy_(0, update.safe_state_ids,
-                                        update.next_tail_keys)
-                tail_score_state.index_copy_(0, update.safe_state_ids,
-                                            update.next_tail_scores)
+                    update.group_ids, pooled, self.index_kpool, closed)
+                if ring:
+                    write_slots = torch.remainder(history_lengths + step + 1,
+                                                  ring)
+                    # Graph padding rows keep their dummy slot untouched.
+                    tail_k_state[safe_state_ids, write_slots] = torch.where(
+                        valid[:, None, None], update.next_tail_keys, step_k)
+                    tail_score_state[safe_state_ids, write_slots] = \
+                        torch.where(valid[:, None, None],
+                                    update.next_tail_scores, step_score)
+                else:
+                    tail_k_state.index_copy_(0, update.safe_state_ids,
+                                            update.next_tail_keys)
+                    tail_score_state.index_copy_(0, update.safe_state_ids,
+                                                update.next_tail_scores)
             return indexer_k_cache
 
         q_seqlens = attn_metadata.q_seqlens.tolist()
@@ -1227,11 +1269,16 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     f'KPool received q_len={q_len} greater than kv_len={kv_len}.')
             state_id = int(state_ids[batch_idx].item())
             previous_tail_len = history_len % self.index_kpool
+            # With the speculative ring, the chunk reads the tail of its own
+            # prefix and writes the tail of its last token; without one the
+            # per-state tail is the whole pool.
             if state_id >= 0:
-                previous_tail_k = tail_k_state[
-                    state_id, :previous_tail_len]
-                previous_tail_score = tail_score_state[
-                    state_id, :previous_tail_len]
+                slot_k = (tail_k_state[state_id] if not ring else
+                          tail_k_state[state_id, history_len % ring])
+                slot_s = (tail_score_state[state_id] if not ring else
+                          tail_score_state[state_id, history_len % ring])
+                previous_tail_k = slot_k[:previous_tail_len]
+                previous_tail_score = slot_s[:previous_tail_len]
             else:
                 previous_tail_k = key.new_zeros(
                     previous_tail_len, self.indexer.head_dim)
@@ -1262,14 +1309,16 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 )
 
             if state_id >= 0:
-                tail_k_state[state_id].zero_()
-                tail_score_state[state_id].zero_()
+                slot_k = (tail_k_state[state_id] if not ring else
+                          tail_k_state[state_id, kv_len % ring])
+                slot_s = (tail_score_state[state_id] if not ring else
+                          tail_score_state[state_id, kv_len % ring])
+                slot_k.zero_()
+                slot_s.zero_()
                 tail_len = update.tail_keys.size(0)
                 if tail_len:
-                    tail_k_state[state_id, :tail_len].copy_(
-                        update.tail_keys)
-                    tail_score_state[state_id, :tail_len].copy_(
-                        update.tail_scores)
+                    slot_k[:tail_len].copy_(update.tail_keys)
+                    slot_s[:tail_len].copy_(update.tail_scores)
             token_offset = token_end
 
         if token_offset != key.size(0):
@@ -1499,12 +1548,17 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         is_owner = tp_group.rank == 0
         total_rows = hidden_states.size(1)
         output_width = self.index_topk + self.index_kpool - 1
-        # Single-token decode is fully batchable at fixed shapes with no
-        # ``tolist()`` D2H sync, so NPU graph capture routes through the
-        # dedicated device-only path below.  The gate is shape-derived (one
-        # query row per request), so it is constant across graph replays.
-        if (attn_metadata.is_decoding
-                and total_rows == attn_metadata.q_seqlens.numel()):
+        # Decode is fully batchable at fixed shapes with no ``tolist()`` D2H
+        # sync, so NPU graph capture routes through the dedicated device-only
+        # path below.  The gate is shape-derived, so it is constant across
+        # graph replays.
+        # Speculative 1+N windows are decode rows too: the wide path below
+        # indexes rows as (request, slot) and is the only capture-safe form.
+        is_decode = (attn_metadata.is_decoding
+                     or bool(getattr(attn_metadata,
+                                     "is_multi_token_decoding", False)))
+        if (is_decode and attn_metadata.q_seqlens.numel()
+                and total_rows % attn_metadata.q_seqlens.numel() == 0):
             return self._select_kpool_indices_bf16_decode(
                 hidden_states, q_lora, indexer_k_cache, attn_metadata)
         if is_owner:
@@ -1619,8 +1673,16 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         tp_group = dist_ctx.attn_tp_group
         is_owner = tp_group.rank == 0
         batch_size = attn_metadata.q_seqlens.numel()
+        rows = hidden_states.size(1)
+        # Speculative decode presents a 1+N query window per request, so rows
+        # are (request, slot) and each row's history ends at its own position.
+        width = rows // batch_size
         output_width = self.index_topk + self.index_kpool - 1
         kv_seqlens = attn_metadata.kv_seqlens.to(torch.int64)
+        if width > 1:
+            kv_seqlens = (kv_seqlens[:, None] - (width - 1) + torch.arange(
+                width, dtype=torch.int64,
+                device=kv_seqlens.device)).reshape(-1)
         group_lengths = torch.div(kv_seqlens, self.index_kpool,
                                   rounding_mode='floor')
         group_budget = self.index_topk // self.index_kpool
@@ -1656,7 +1718,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             # a wide pool makes prohibitive however short the requests are.
             picked = _paged_kpool_topk_npu(qbar, indexer_k_cache,
                                            group_lengths, block_table,
-                                           max_groups, topk_k)
+                                           max_groups, topk_k,
+                                           rows_per_req=width)
             if picked is not None:
                 best_vals, best_ids = picked
             else:
@@ -1665,7 +1728,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 bytes_per_group = indexer_k_cache.size(-1) * 6 + 4
                 tile_groups = max(
                     1, _KPOOL_BF16_SCORE_TILE_BYTES //
-                    max(1, batch_size * bytes_per_group))
+                    max(1, rows * bytes_per_group))
                 # Keep at least one group budget per tile so tile-wise
                 # top-k merges are exact: any entry of the global top-k
                 # sits inside its own tile's top-k.
@@ -1675,6 +1738,10 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     max_groups, dtype=torch.int64,
                     device=hidden_states.device)
                 block_offsets = block_table.to(torch.int64)
+                if width > 1:
+                    # Fallback-only cost: the gather reads the table per row.
+                    block_offsets = block_offsets.repeat_interleave(
+                        width, 0)
                 # ``max(1, ...)`` keeps ``range`` valid when
                 # ``max_groups == 0`` (the loop body then never runs and
                 # ``best_ids`` stays None).
@@ -1688,7 +1755,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     pages = block_offsets.index_select(1, page_columns)
                     slots = torch.remainder(group_ids,
                                             entries_per_block).unsqueeze(
-                                                0).expand(batch_size, -1)
+                                                0).expand(rows, -1)
                     # Unfilled slots read foreign or stale pools; the -inf mask
                     # below keeps their scores (Inf/NaN included) out of the
                     # selection.
@@ -1724,7 +1791,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             # launch reproduces its exact index math, selected-column order
             # included (sparse-attention reduction order is observable).
             if best_ids is None:
-                best_ids = torch.empty((batch_size, 0), dtype=torch.int64,
+                best_ids = torch.empty((rows, 0), dtype=torch.int64,
                                        device=hidden_states.device)
             logical_indices = _paged_kpool_expand_npu(
                 best_ids, kv_seqlens, self.index_kpool, self.index_topk)
@@ -1736,8 +1803,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     long_ids = torch.cat([
                         long_ids,
                         torch.full(
-                            (batch_size,
-                             group_budget - long_ids.size(-1)),
+                            (rows, group_budget - long_ids.size(-1)),
                             -1, dtype=torch.int64,
                             device=hidden_states.device),
                     ], dim=-1)
@@ -1746,8 +1812,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     device=hidden_states.device)
                 chronological = torch.where(
                     ranks.unsqueeze(0) < group_lengths.unsqueeze(1),
-                    ranks.unsqueeze(0).expand(batch_size, -1),
-                    torch.full((batch_size, group_budget), -1,
+                    ranks.unsqueeze(0).expand(rows, -1),
+                    torch.full((rows, group_budget), -1,
                                dtype=torch.int64,
                                device=hidden_states.device))
                 is_long = (group_lengths > group_budget).unsqueeze(1)
@@ -1759,7 +1825,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     self.index_topk, seq_lens=kv_seqlens)
         else:
             logical_indices = torch.empty(
-                (batch_size, output_width),
+                (rows, output_width),
                 dtype=torch.int32,
                 device=hidden_states.device,
             )
@@ -1888,8 +1954,12 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             # decompressed dense MHA below, which is the precision-validated
             # short-sequence path.  DlinferAttentionMetadata names the batch
             # max ``max_kv_seq_len``.
-            use_sparse = attn_metadata.is_decoding or int(
-                attn_metadata.max_kv_seq_len) > self.index_topk
+            # Multi-token decode (speculative 1+N) is a decode too: the dense
+            # branch below syncs to host and must not see it.
+            use_sparse = (attn_metadata.is_decoding or bool(
+                getattr(attn_metadata, 'is_multi_token_decoding', False))
+                          or int(attn_metadata.max_kv_seq_len)
+                          > self.index_topk)
             logical_indices = self._kpool_indices(
                 hidden_states,
                 q_lora,
@@ -2995,7 +3065,25 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
         self.topk_indices_buffer = (
             DSATopKIndicesBuffer(self.config.index_topk + self.config.index_kpool - 1)
             if self.uses_dsa_topk_buffer else None)
+        # QuaRot checkpoints export one input correction for the MTP head; the
+        # main tower needs none (it runs entirely in the rotated basis).
+        self.is_rot_used = bool((self.quantization_config or {}).get(
+            'quant_description', {}).get('is_rot_used', False))
+        self.rot = (nn.Linear(self.config.hidden_size, self.config.hidden_size,
+                              bias=False, dtype=dtype, device=device)
+                    if self.is_rot_used else None)
+        self._rot_loaded = self.rot is None
         self._load_buffers = {}
+
+    def forward(self, input_ids, position_ids, target_hidden_states, *args,
+                **kwargs):
+        if self.rot is not None:
+            if not self._rot_loaded:
+                raise ValueError('GLM-5.3 MTP requires rot.weight when the '
+                                 'quantization config sets is_rot_used.')
+            target_hidden_states = self.rot(target_hidden_states)
+        return super().forward(input_ids, position_ids, target_hidden_states,
+                               *args, **kwargs)
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None,
                                       context=None):
@@ -3031,6 +3119,18 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
             load_weight(params_dict[name], loaded_weight)
 
     def load_weights(self, weights):
-        weights = ((name, weight) for name, weight in weights
-                   if self._layer_idx(name) == self.config.num_hidden_layers)
-        Glm5NextForConditionalGeneration.load_weights(self, weights, is_mtp=True)
+        def _mtp_weights():
+            for name, weight in weights:
+                # No layer index: intercept the QuaRot correction before the
+                # per-layer filter below drops it.  The loader calls back once
+                # per shard, so presence is checked at first forward instead.
+                if name == 'rot.weight':
+                    if self.rot is not None:
+                        load_weight(self.rot.weight, weight)
+                        self._rot_loaded = True
+                    continue
+                if self._layer_idx(name) == self.config.num_hidden_layers:
+                    yield name, weight
+
+        Glm5NextForConditionalGeneration.load_weights(self, _mtp_weights(),
+                                                      is_mtp=True)

@@ -231,6 +231,9 @@ class DeepseekMTPModel(nn.Module, CudaGraphMixin):
         attn_metadata: Any = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
+        # Ascend graph replay always supplies it; the draft MoE reads the same
+        # step-context metadata itself, so this is accepted and unused.
+        moe_metadata: Any = None,
     ) -> torch.Tensor:
         hidden_states = self.model(input_ids,
                                    position_ids,

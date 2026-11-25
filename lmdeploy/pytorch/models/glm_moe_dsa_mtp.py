@@ -225,6 +225,9 @@ class GlmMoeDsaMTPModel(DeepseekMTPModel):
         inputs_embeds: torch.Tensor | None = None,
         skip_topk: bool = False,
         spec_step_idx: int = 0,
+        # Ascend graph replay always supplies it; the draft MoE reads the same
+        # step-context metadata itself, so this is accepted and unused.
+        moe_metadata: Any = None,
     ) -> torch.Tensor:
         return self.model(
             input_ids,

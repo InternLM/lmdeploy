@@ -513,11 +513,12 @@ class AscendOpsBackend(DlinferOpsBackend):
             states_shapes = step_context.model_config.states_shapes
             if not is_decoding and not is_multi_token_decoding and len(states_shapes) > 0:
                 has_initial_state = ~(q_seqlens == kv_seqlens)
-                # # Conv ring buffer: conv_state_len = conv_kernel_size + num_spec_tokens.
-                # State specs are layer-major: (num_layers, channels,
-                # kernel_width + speculative_tokens).  The ring length is
-                # the trailing dimension, not the layer count.
-                conv_state_len = states_shapes[0][0][-1]
+                # Conv ring buffer: conv_state_len = conv_kernel_size + num_spec_tokens.
+                # State specs are layer-major and either (num_layers, channels,
+                # kernel_width + spec) (Qwen) or (num_layers, kernel_width +
+                # spec, channels) (GLM-5.3, token-first); the ring is the
+                # small of the two inner dims, never the conv channels.
+                conv_state_len = min(states_shapes[0][0][-1], states_shapes[0][0][-2])
                 conv_kernel_size = conv_state_len - num_spec_tokens
 
                 if num_spec_tokens > 0:
