@@ -244,6 +244,75 @@ def test_sm90_verify_gdr(positions, requested_capacity, expected_capacity, state
     assert torch.equal(state.storage, entry_state)
 
 
+@cuda_required
+@pytest.mark.skipif(
+    _device_capability() is None or _device_capability() >= (9, 0),
+    reason='pre-SM90 is required')
+@pytest.mark.parametrize('positions,capacity', [(4, 8), (8, 8), (16, 16)])
+@pytest.mark.parametrize('input_dtype,state_dtype', [
+    (torch.float16, 'f16'),
+    (torch.float16, 'f32'),
+    (torch.bfloat16, 'bf16'),
+    (torch.bfloat16, 'f32'),
+])
+def test_pre_sm90_verify_gdr(positions, capacity, input_dtype, state_dtype):
+    if input_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip('bf16 is not supported')
+    case = InputCase(
+        layout=Fixed(batch_size=2, seq_len=positions),
+        heads=Heads(hq=4, hv=8),
+        input_dtype=input_dtype,
+        has_h0=True,
+        seed=82000 + positions,
+    )
+    run = RunCase(input=case, state_dtype=state_dtype, chunk_size=capacity)
+    inputs = make_input_tensors(case, device='cuda')
+    native = _canonical_native_inputs(inputs)
+    state = make_state_buffer(inputs.h0, run, torch.device('cuda'))
+    entry_state = state.storage.clone()
+    finished = torch.ones(2, device='cuda', dtype=torch.bool)
+    bridge = turbomind_gated_delta_rule.NativeBridge(
+        turbomind_gated_delta_rule._require_native_bridge())
+    verify_plan = bridge.plan(
+        native,
+        q_offsets=None,
+        state_dtype=_native_state_dtype(state_dtype),
+        mode='verify',
+        chunk_size=capacity,
+        cp_level='off',
+        num_head_groups=1,
+        heads_per_block=8,
+    )
+    assert verify_plan['kernel']['arch'] == 'pre_sm90'
+    assert verify_plan['kernel']['mode'] == 'verify'
+
+    expected, _ = chunk_gated_delta_rule_fwd(
+        inputs.q,
+        inputs.k,
+        inputs.v,
+        inputs.g,
+        inputs.beta,
+        initial_state=entry_state.float(),
+        chunk_size=64,
+    )
+    dedicated = turbomind_gated_delta_rule.chunk_gated_delta_rule_fwd(
+        native.q,
+        native.k,
+        native.v,
+        native.g,
+        native.beta,
+        state_ptrs=state.ptrs[:, None],
+        finished=finished,
+        state_dtype=_native_state_dtype(state_dtype),
+        plan=verify_plan,
+        cp_level='off',
+        num_head_groups=1,
+        heads_per_block=8,
+    )
+    torch.testing.assert_close(dedicated, expected, rtol=8e-2, atol=8e-2)
+    assert torch.equal(state.storage, entry_state)
+
+
 def _supported_arch_cases():
     if not torch.cuda.is_available():
         return []

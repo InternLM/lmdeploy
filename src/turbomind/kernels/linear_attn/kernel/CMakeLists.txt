@@ -2,7 +2,8 @@ set(LINEAR_ATTN_GDR_PRE_SM90_KERNEL_SOURCES
         pre_sm90/entry.cu
         pre_sm90/plan.cc
         pre_sm90/recurrent.cu
-        pre_sm90/chunked.cu)
+        pre_sm90/chunked.cu
+        pre_sm90/verify.cu)
 
 set(LINEAR_ATTN_GDR_SM90_KERNEL_SOURCES
         sm_90/entry.cu

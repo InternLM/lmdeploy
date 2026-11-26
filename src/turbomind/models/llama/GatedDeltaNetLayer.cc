@@ -273,7 +273,7 @@ void GatedDeltaNetLayer::Run(BatchOp op, int phase, TensorMap& env)
                 state_ptrs, state_descs, 1, 1, *data.commit_plan, core::Context::stream().handle());
         }
 
-        if (data.verify_plan) {
+        if (data.verify_plan && data.verify_state_tma_descs) {
             core::Tensor state_ptrs{data.recurrent_state_ptrs,
                                     core::Layout{{num_layer_groups_, data.verify_count, num_head_groups_},
                                                  {data.batch_size * num_head_groups_, num_head_groups_, 1}},
@@ -358,8 +358,11 @@ void GatedDeltaNetLayer::Setup(int phase, TensorMap& env)
         return planning;
     };
 
-    const bool verify_candidate = arch_ == 900 && input_dtype_ == kBfloat16 && head_dim_ == 128
-                                  && data.speculative_request_count != 0 && data.verify_positions <= 16;
+    const bool native_verify_input =
+        (arch_ == 900 && input_dtype_ == kBfloat16)
+        || (arch_ > 0 && arch_ < 900 && (input_dtype_ == kBfloat16 || input_dtype_ == kFloat16));
+    const bool verify_candidate = native_verify_input && head_dim_ == 128 && data.speculative_request_count != 0
+                                  && data.verify_positions >= 1 && data.verify_positions <= 16;
     if (verify_candidate) {
         auto planning              = make_context();
         planning.physical_batch    = data.speculative_request_count;
@@ -377,9 +380,8 @@ void GatedDeltaNetLayer::Setup(int phase, TensorMap& env)
         }
     }
 
-    const bool commit_candidate = arch_ == 900 && input_dtype_ == kBfloat16 && head_dim_ == 128
-                                  && data.speculative_request_count != 0 && data.verify_positions >= 1
-                                  && data.verify_positions <= 16;
+    const bool commit_candidate = native_verify_input && head_dim_ == 128 && data.speculative_request_count != 0
+                                  && data.verify_positions >= 1 && data.verify_positions <= 16;
     if (commit_candidate) {
         auto planning              = make_context();
         planning.physical_batch    = layer_num_ * data.speculative_request_count;
@@ -628,11 +630,13 @@ void GatedDeltaNetLayer::Forward(ForwardParam param)
         verify_args.g          = Tensor{g.buffer(), verify_gate_layout, Tensor::PreserveBufferCapacity{}};
         verify_args.beta       = Tensor{beta.buffer(), verify_gate_layout, Tensor::PreserveBufferCapacity{}};
         verify_args.state_ptrs = pointer_view(0, S);
-        const core::ssize_t descriptor_count  = core::ssize_t(S) * num_head_groups_ * 128;
-        const core::ssize_t descriptor_offset = core::ssize_t(layer_group) * descriptor_count;
-        verify_args.state_tma_descs =
-            Tensor{phase_data.verify_state_tma_descs.slice(descriptor_offset, descriptor_count),
-                   core::Layout{{S, num_head_groups_, 128}}};
+        if (phase_data.verify_state_tma_descs) {
+            const core::ssize_t descriptor_count  = core::ssize_t(S) * num_head_groups_ * 128;
+            const core::ssize_t descriptor_offset = core::ssize_t(layer_group) * descriptor_count;
+            verify_args.state_tma_descs =
+                Tensor{phase_data.verify_state_tma_descs.slice(descriptor_offset, descriptor_count),
+                       core::Layout{{S, num_head_groups_, 128}}};
+        }
         verify_args.out                = &verify_out;
         verify_args.state_layer_offset = state_layer_offset;
     }
@@ -804,8 +808,8 @@ size_t GatedDeltaNetLayer::SpeculativeStateJournalBytes(int request_count, int v
     const size_t input_elements = size_t(conv_dim_) + size_t(num_k_heads_ + num_v_heads_) * 128;
     const size_t gate_elements  = size_t(2) * num_v_heads_;
     size_t       bytes          = rows * (byte_size(input_dtype_, input_elements) + gate_elements * sizeof(float));
-    if (arch_ == 900 && input_dtype_ == kBfloat16 && head_dim_ == 128 && verify_positions >= 1
-        && verify_positions <= 16) {
+    if (((arch_ == 900) || (arch_ > 0 && arch_ < 900)) && (input_dtype_ == kBfloat16 || input_dtype_ == kFloat16)
+        && head_dim_ == 128 && verify_positions >= 1 && verify_positions <= 16) {
         // Commit metadata has the same executor-stream lifetime as the journal.
         const size_t commit_rows = size_t(layer_num_) * request_count;
         bytes += commit_rows * (num_head_groups_ * (sizeof(void*) + 128) + sizeof(int));
