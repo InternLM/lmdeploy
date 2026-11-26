@@ -1652,3 +1652,160 @@ def test_lookup_never_reuses_an_incompatible_replay_object(tmp_path, monkeypatch
     assert other.lookup(64, (block_hash,)) == 0
     other.shutdown()
     worker.shutdown()
+
+
+def _ipc_bucket_producer(pipe):
+    from torch.multiprocessing.reductions import reduce_tensor
+
+    buffers = []
+    with pipe:
+        while (values := pipe.recv()) is not None:
+            buf = torch.tensor(values, device='cuda')
+            buffers.append(buf)  # CUDA IPC mappings must not outlive their producer allocations.
+            torch.cuda.synchronize()
+            pipe.send(reduce_tensor(buf))
+
+
+@pytest.fixture(params=['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA IPC'))])
+def ipc_bucket_handle(request):
+    if request.param == 'cpu':
+        yield None
+        return
+
+    ctx = torch.multiprocessing.get_context('spawn')
+    parent, child = ctx.Pipe()
+    producer = ctx.Process(target=_ipc_bucket_producer, args=(child,))
+    producer.start()
+    child.close()
+
+    def handle(tensor):
+        parent.send(tensor.tolist())
+        assert parent.poll(60), 'CUDA IPC producer timed out'
+        return parent.recv()
+
+    try:
+        yield handle
+    finally:
+        try:
+            if producer.is_alive():
+                parent.send(None)
+        finally:
+            parent.close()
+            producer.join(timeout=10)
+            if producer.is_alive():
+                producer.terminate()
+                producer.join()
+        assert producer.exitcode == 0
+
+
+def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, monkeypatch, ipc_bucket_handle):
+    import asyncio
+    import base64
+    import pickle
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.engine.model_agent import agent as module
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest
+    from lmdeploy.utils import FlattenedTensorBucket
+
+    # Keep the remote bytes alive across connector shutdown/rebuild.
+    store = BytesStore()
+    store.existing_keys = store.values
+    cfg = make_cache_config(write_store_config(tmp_path), block_size=4, num_gpu_blocks=2)
+    extra = cfg.kv_transfer_config.kv_connector_extra_config
+    extra.update(rl_weight_versioning=True, rl_share_across_engines=True, weight_version='old',
+                 store_routed_experts=True)
+    monkeypatch.setattr(worker_module, '_get_local_hostname', lambda: 'localhost')
+    agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
+    agent.cache_config = cfg
+    agent.state = module.SleepWakeupState(is_sleeping=False)
+    agent.dist_config = SimpleNamespace(world_size=2, dp=1)
+    agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object())
+    agent.memdecode_agent = None
+    model = torch.nn.Linear(1, 1)
+    model.load_weights = lambda weights: model.load_state_dict(dict(weights), strict=False)
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    agent.spec_agent = SimpleNamespace(get_model=lambda: None, split_updated_weights=lambda w: (w, []))
+    agent.all_context = nullcontext
+    for name in ('_drain_queues', '_release_completed_h2d_transfers', 'reset_graph_runner', 'reset_runtime_state',
+                 'warmup'):
+        monkeypatch.setattr(agent, name, Mock())
+    if ipc_bucket_handle is None:
+        monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+        monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
+        monkeypatch.setattr(torch.cuda, 'current_device', lambda: torch.device('cpu'))
+    monkeypatch.setattr(module.dist, 'broadcast_object_list', Mock())
+    peer = 'different'
+
+    def gather(out, local, group):
+        out[:] = [local, peer]
+
+    monkeypatch.setattr(module.dist, 'all_gather_object', gather)
+
+    kv = torch.zeros(2, 4, dtype=torch.uint8)
+    routes = torch.zeros(2, 4, 1, 2, dtype=torch.uint16)
+    hashes = build_prefix_block_hashes(range(4), 4)
+
+    def open_worker():
+        worker = MooncakeStoreWorker(cfg, store_factory=lambda: store)
+        worker.key_metadata = replace(worker.key_metadata, routed_experts_shape=(1, 2))
+        agent.kv_connector = worker
+
+    agent.build_cache_engine = open_worker
+
+    def buffers():
+        return dict(store=store, registrations=(MooncakeStoreRegistration('kv', kv.data_ptr(), kv.numel()),),
+                    row_block_sizes=(4,), num_gpu_blocks=2, key_metadata=agent.kv_connector.key_metadata,
+                    global_rank=0, tp_rank=0, tp_size=1, completion_callback=Mock(), routed_experts_cache=routes)
+
+    def save(value):
+        kv[0].fill_(value)
+        routes[0].copy_(torch.arange(8).reshape(4, 1, 2) + value)
+        sender = worker_threads_module.KVCacheStoreSendingThread(**buffers(), replicate_config=object())
+        req = MooncakeStoreSaveRequest(0, 7, 0, (0,), (0,), hashes)
+        assert sender._save(worker_threads_module._SaveTask(req, FakeCudaEvent(), 0))
+
+    def update(weights, finished=False, version=None):
+        bucket = FlattenedTensorBucket(named_tensors=weights)
+        wire = dict(metadata=bucket.get_metadata())
+        if weights:
+            if ipc_bucket_handle is None:
+                agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
+            else:
+                wire['flattened_tensor'] = ipc_bucket_handle(bucket.get_flattened_tensor())
+        payload = base64.b64encode(pickle.dumps(wire)).decode()
+        agent.update_params(UpdateParamsRequest(serialized_named_tensors=payload, load_format='flattened_bucket',
+                                                finished=finished, weight_version=version))
+
+    open_worker()
+    save(1)
+    old_keys = set(store.values)
+    assert len(old_keys) == 2 and agent.kv_connector.lookup(4, hashes) == 4
+    asyncio.run(agent.sleep())
+    private_version = extra['weight_version']
+    agent.wakeup(['weights'])
+    update([('weight', torch.tensor([[7.]]))])
+    assert model.weight.item() == 7
+    with pytest.raises(ValueError, match='disagree'):
+        update([], finished=True, version='rejected')
+    with pytest.raises(RuntimeError, match='successful full IPC'):
+        agent.wakeup(['kv_cache'])
+    assert agent.state.is_sleeping and agent.kv_connector is None
+    assert extra['weight_version'] == private_version != 'old'
+
+    peer = 'fresh'
+    update([('weight', torch.tensor([[3.]])), ('bias', torch.tensor([5.]))], finished=True, version=peer)
+    assert (model.weight.item(), model.bias.item()) == (3, 5)
+    agent.wakeup(['kv_cache'])
+    assert not agent.state.is_sleeping and extra['weight_version'] == peer
+    assert agent.kv_connector.lookup(4, hashes) == 0
+    probes = set(store.lookup_calls[-1])
+    assert len(probes) == 2 and probes.isdisjoint(old_keys) and old_keys == set(store.values)
+    save(8)
+    assert agent.kv_connector.lookup(4, hashes) == 4
+    receiver = worker_threads_module.KVCacheStoreRecvingThread(**buffers())
+    assert receiver._load(MooncakeStoreLoadRequest(7, (1,), hashes))
+    torch.testing.assert_close(kv[1], kv[0])
+    torch.testing.assert_close(routes[1], routes[0])
+    agent.kv_connector.shutdown()
