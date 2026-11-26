@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Shape selection and state bindings for whole-model NCP decode graphs."""
-from dataclasses import fields
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import torch
@@ -105,20 +106,74 @@ def prepare_decode(model, inputs, text_capacity=None):
     return layouts, routing, gdn, mla
 
 
-def bind_decode(stable, current):
-    """Copy this step's routing and attention metadata into the captured
-    tensors."""
-    _, old_concept, old_gdn, old_mla = stable
-    _, concept, gdn, mla = current
-    for field in fields(concept):
-        getattr(old_concept, field.name).copy_(getattr(concept, field.name))
-    # Encoder and Decoder share the same text bindings.
-    for dst, src, old_attn, new_attn in zip(old_gdn[:2], gdn, old_mla, mla):
-        if src is None:
-            continue
-        dst.slots.copy_(src.slots)
-        old_attn.positions.copy_(new_attn.positions)
-        for name in ('kv_seqlens', 'block_offsets', 'scheduler_metadata'):
-            value = getattr(new_attn.attention, name)
-            if value is not None:
-                getattr(old_attn.attention, name).copy_(value)
+@dataclass
+class NCPDecodeGraphInputs:
+    """Per-graph storage for both decode clocks.
+
+    Only the request records cross from host to GPU.
+    """
+    step: tuple
+    records: torch.Tensor
+    schedulers: tuple[Callable | None, ...]
+
+    @classmethod
+    def allocate(cls, model, inputs, text_capacity):
+        layouts, routing, gdn, mla = prepare_decode(model, inputs, text_capacity)
+        # The engine can lend a view of its current page table. Captured destinations must own
+        # their storage even when every request and every page column happened to fit at capture.
+        encoder, predictor, decoder = (stack.layers[3].attention for stack in
+                                       (model.model.encoder, model.model.predictor, model.model.decoder))
+        compact = (encoder.compact_cache and decoder.compact_cache, predictor.compact_cache)
+        clocks, schedulers = [], []
+        for clock, layer, use_compact in zip(mla[:2], (encoder, predictor), compact):
+            scheduler = None
+            if clock is not None:
+                pages = torch.empty_like(clock.attention.block_offsets, memory_format=torch.contiguous_format)
+                attention = replace(clock.attention, block_offsets=pages)
+                if use_compact:
+                    # FlashMLA computes its own schedule inside the graph.
+                    attention.scheduler_metadata = None
+                elif attention.scheduler_metadata is not None:
+                    scheduler = layer.attention.build_paged_scheduler
+                clock = replace(clock, attention=attention)
+            clocks.append(clock)
+            schedulers.append(scheduler)
+        text, concept = clocks
+        routing = replace(routing, carry_slots=gdn[0].slots)
+        if concept is not None:
+            routing = replace(routing, pool_slots=gdn[1].slots, latest_slots=gdn[1].slots)
+        step = (layouts, routing, gdn, (text, concept, text))
+        capacity = text_capacity + layouts[1].num_rows
+        return cls(step, inputs['block_offsets'].new_empty((capacity, 4), dtype=torch.long), tuple(schedulers))
+
+    def fill(self, inputs):
+        from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_ncp_decode_inputs import fill_ncp_decode_clock
+
+        metadata = inputs['ncp_metadata']
+        pages = inputs['block_offsets']
+        block_size = inputs['kernel_block_size']
+        layouts, routing, gdn, mla = self.step
+        text, concepts = [], []
+        for row, (request, history, slot) in enumerate(zip(metadata.text.request_indices,
+                                                         metadata.text.history_lengths, metadata.text.state_ids)):
+            index = -slot - 1
+            if history % 4 == 3:
+                index = len(concepts)
+                concepts.append((request, history // 4, slot, row))
+            text.append((request, history, slot, index))
+        if len(text) > layouts[0].num_rows or concept_capacity(len(concepts)) != layouts[1].num_rows:
+            raise ValueError('Decode requests exceed the captured row layout.')
+        if max(metadata.text.history_lengths) // block_size >= pages.size(1):
+            raise ValueError('Decode history exceeds the supplied page table.')
+        # A fresh host tensor lets the next submission proceed without mutating in-flight host data.
+        records = torch.tensor(text + concepts, dtype=torch.long, device='cpu')
+        self.records[:len(records)].copy_(records, non_blocking=True)
+        fill_ncp_decode_clock(self.records[:len(text)], pages, mla[0], gdn[0].slots,
+                              routing.carry_rows, routing.aligned_rows, concept=False)
+        if concepts:
+            fill_ncp_decode_clock(self.records[len(text):len(records)], pages, mla[1], gdn[1].slots,
+                                  routing.pool_rows, routing.last_rows, concept=True)
+        for scheduler, clock in zip(self.schedulers, mla):
+            if scheduler is not None:
+                meta = clock.attention
+                meta.scheduler_metadata.copy_(scheduler(meta))

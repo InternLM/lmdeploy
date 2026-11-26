@@ -143,6 +143,11 @@ class AttentionImpl(ABC, Generic[T]):
         """
         raise NotImplementedError(f'{type(self).__name__} does not support independent paged layouts.')
 
+    def build_paged_scheduler(self, metadata: T):
+        """Rebuild a nonempty backend scheduling tensor from updated
+        independent page metadata."""
+        raise NotImplementedError(f'{type(self).__name__} does not support rebuilding a paged scheduler.')
+
 
     def __init__(
         self,

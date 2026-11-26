@@ -1,10 +1,13 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from dataclasses import fields
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from lmdeploy.pytorch.model_inputs import SequenceInfo
 from lmdeploy.pytorch.models.ncp.decode_graph import (
+    NCPDecodeGraphInputs,
     decode_key,
     prepare_decode,
     text_capture_sizes,
@@ -45,3 +48,71 @@ def test_decode_warmup_covers_both_clocks_and_respects_capacity():
     for hist, lengths, decoding in samples:
         assert len(hist) == 23 and lengths == (1,) * 23 and decoding
     assert len(list(warmup_decode_samples(text_capture_sizes(1024)))) == 66
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA paged attention and graph buffer binding')
+@pytest.mark.parametrize('compact', [True, False])
+@pytest.mark.parametrize('active_concepts', [0, 3])
+def test_decode_refills_captured_rows_and_pages(compact, active_concepts, monkeypatch):
+    from functools import partial
+
+    from lmdeploy.pytorch.models.ncp.layers import NCPMLAttention
+    from lmdeploy.pytorch.nn.attention import Attention
+
+    attention = Attention(24, 256, paged_prefill=True, num_splits=1, device='cuda')
+    layer = SimpleNamespace(attention=attention, compact_cache=compact, _get_attention=lambda device: attention)
+    layer.prepare_metadata = partial(NCPMLAttention.prepare_metadata, layer)
+    stack = SimpleNamespace(layers=[SimpleNamespace(attention=layer)] * 4)
+    model = SimpleNamespace(model=SimpleNamespace(encoder=stack, decoder=stack, predictor=stack), rotary=None)
+    table = torch.arange(8 * 80, device='cuda', dtype=torch.int32).reshape(8, 80)
+    if active_concepts and compact:
+        # Wider than a kernel tile on both clocks, with partially used final tiles in the source.
+        table = torch.arange(8 * 640, device='cuda', dtype=torch.int32).reshape(8, 640)
+    bindings = None
+    if not compact:
+        # Give every scheduler byte a deterministic value so stale output is observable even
+        # when FA3 would leave some of its real scheduling workspace uninitialized.
+        def schedule(meta):
+            return meta.kv_seqlens + 17
+
+        monkeypatch.setattr(attention.impl, 'build_paged_scheduler', schedule)
+    # A noncontiguous page view can alias live engine storage on the first step. Then change
+    # physical page IDs, crossing requests, row order, slots, and the number of padded rows.
+    for turn, (histories, slots) in enumerate([
+            ((63, 130, 123, 59, 258, 261, 260, 511), (1, 2, 3, 4, 8, 6, 7, 9)),
+            ((64, 131, 124, 63, 259, 262, 0, 0), (9, 6, 1, 4, 3, 8, 0, 0)),
+            ((0, 63, 0, 127, 62, 0, 67, 0), (0, 3, 0, 8, 1, 0, 4, 0))]):
+        if active_concepts and compact:
+            histories = list(histories)
+            histories[0 if turn == 0 else 1] += 140 * 64
+            histories = tuple(histories)
+        if not active_concepts:
+            histories = tuple(h - 1 if h % 4 == 3 else h for h in histories)
+        lengths = tuple(int(bool(slot)) for slot in slots)
+        metadata = NCPMetadata.build(SequenceInfo(histories, lengths, histories, slots))
+        pages = (table + 1000 * turn)[:, ::2 if turn != 1 else 3]
+        inputs = dict(ncp_metadata=metadata, block_offsets=pages, kernel_block_size=64)
+        if bindings is None:
+            bindings = NCPDecodeGraphInputs.allocate(model, inputs, 8)
+            capture_address = bindings.step[3][0].attention.block_offsets.data_ptr()
+            assert capture_address != pages.data_ptr()
+        bindings.fill(inputs)
+        _, actual, gdn, mla = bindings.step
+        _, expected, ref_gdn, ref_mla = prepare_decode(model, inputs, 8)
+        assert mla[0] is mla[2] and gdn[0] is gdn[2]
+        assert mla[0].attention.block_offsets.data_ptr() == capture_address
+        for field in fields(expected):
+            assert torch.equal(getattr(actual, field.name), getattr(expected, field.name)), field.name
+        for layer_id in (0, 1):
+            clock, reference = mla[layer_id], ref_mla[layer_id]
+            if reference is None:
+                assert clock is None
+                continue
+            assert torch.equal(gdn[layer_id].slots, ref_gdn[layer_id].slots)
+            assert torch.equal(clock.positions, reference.positions)
+            for name in ('block_offsets', 'kv_seqlens', 'q_seqlens', 'cu_seqlens_q'):
+                assert torch.equal(getattr(clock.attention, name), getattr(reference.attention, name)), name
+            if compact:
+                assert clock.attention.scheduler_metadata is None
+            else:
+                assert torch.equal(clock.attention.scheduler_metadata, reference.attention.scheduler_metadata)

@@ -91,6 +91,11 @@ class Attention(nn.Module):
         return self.impl.build_paged_metadata(history_lengths, query_lengths, block_offsets, page_size,
                                               decode_padding=decode_padding)
 
+    def build_paged_scheduler(self, metadata):
+        """Build the scheduler for the current lengths in an independent paged
+        layout."""
+        return self.impl.build_paged_scheduler(metadata)
+
     def _lazy_init(self, device):
         """Lazy init."""
         if not self.alibi_ready:

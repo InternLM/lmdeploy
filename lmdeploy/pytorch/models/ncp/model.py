@@ -324,23 +324,19 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         return decode_key(ncp_metadata, kernel_block_size)
 
     def make_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
-        """Allocate stable token IDs and defer state bindings until the first
-        graph fill."""
+        """Allocate fixed input storage for this text/concept graph bucket."""
+        from .decode_graph import NCPDecodeGraphInputs
         graph_meta.step_meta_plan = None
-        return dict(ids=input_ids.new_zeros((1, graph_meta.max_batchs)), step=None)
+        return dict(ids=input_ids.new_zeros((1, graph_meta.max_batchs)),
+                    bindings=NCPDecodeGraphInputs.allocate(self, kwargs, graph_meta.max_batchs))
 
     def fill_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
-        """Fill captured token IDs and bind the live text and concept cache
-        metadata."""
-        from .decode_graph import bind_decode, prepare_decode
+        """Refresh the current request records at the captured addresses."""
         buffers = graph_meta.input_buffers
         buffers['ids'][:, :input_ids.numel()].copy_(input_ids)
-        step = prepare_decode(self, kwargs, graph_meta.max_batchs)
-        if buffers['step'] is None:
-            buffers['step'] = step
-        else:
-            bind_decode(buffers['step'], step)
-        return dict(kwargs, input_ids=buffers['ids'], decode_step=buffers['step'])
+        bindings = buffers['bindings']
+        bindings.fill(kwargs)
+        return dict(kwargs, input_ids=buffers['ids'], decode_step=bindings.step)
 
     def update_context_cudagraph(self, graph_meta, context):
         """Use the bound decode step as the source of attention metadata on

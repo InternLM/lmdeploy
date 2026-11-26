@@ -347,19 +347,24 @@ class FA3Impl(TritonAttentionImpl):
         cu = torch.tensor((0, *accumulate(query_lengths)), dtype=torch.int32, device=device)
         max_q = max(query_lengths, default=0)
         bound = block_offsets.shape[1] * page_size
-        scheduler = None
-        if query_lengths:
-            scheduler = _get_meta_flashattn(
-                len(query_lengths), max_q, bound, self.num_heads, self.num_kv_heads,
-                self.head_size, kv_lengths, headdim_v=self.v_head_size, page_size=page_size,
-                cu_seqlens_q=cu, causal=self.causal, num_splits=self.num_splits,
-                window_size=self.sliding_window, has_softcap=self.logit_softcapping > 0)
-        return FA3PagedAttentionMetadata(
+        metadata = FA3PagedAttentionMetadata(
             page_size=page_size, num_tokens=sum(query_lengths),
             is_decoding=all(q == 1 for q in query_lengths), block_offsets=block_offsets.to(torch.int32),
             q_start_loc=cu[:-1], q_seqlens=lengths, kv_seqlens=kv_lengths,
-            cu_seqlens_q=cu, max_q_seqlen=max_q, max_kv_seqlen=bound,
-            scheduler_metadata=scheduler)
+            cu_seqlens_q=cu, max_q_seqlen=max_q, max_kv_seqlen=bound)
+        if query_lengths:
+            metadata.scheduler_metadata = self.build_paged_scheduler(metadata)
+        return metadata
+
+    def build_paged_scheduler(self, metadata):
+        """Schedule an independent page table using its current device-side
+        lengths."""
+        return _get_meta_flashattn(
+            metadata.kv_seqlens.numel(), metadata.max_q_seqlen, metadata.max_kv_seqlen,
+            self.num_heads, self.num_kv_heads, self.head_size, metadata.kv_seqlens,
+            headdim_v=self.v_head_size, page_size=metadata.page_size, cu_seqlens_q=metadata.cu_seqlens_q,
+            causal=self.causal, num_splits=self.num_splits, window_size=self.sliding_window,
+            has_softcap=self.logit_softcapping > 0)
 
     def get_step_metadata_provider(self):
         """Describe metadata required by this selected implementation."""
