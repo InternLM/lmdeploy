@@ -30,7 +30,7 @@ def _packed_mm(x, weight, bias, output, rows, width: tl.constexpr, features: tl.
              (row[:, None] < rows) & (col[None, :] < width))
 
 
-def packed_linear(x, weight, bias=None, *, groups=1):
+def packed_linear(x, weight, bias=None, *, groups=1, tile_n=None):
     """Project live rows.
 
     Narrow concept routers sum independent FP32 partials in order.
@@ -41,7 +41,8 @@ def packed_linear(x, weight, bias=None, *, groups=1):
         return F.linear(x, weight, bias)
     output = x.new_empty((rows, width))
     if rows:
-        tile_n = 32 if groups > 1 else 64
+        if tile_n is None:
+            tile_n = 32 if groups > 1 else 64
         tile_k = 64 if groups > 1 else 128
         grid = (triton.cdiv(rows, 16), triton.cdiv(width, tile_n))
         _packed_mm[grid](x.contiguous(), weight.contiguous(), bias, output, rows, width, features,

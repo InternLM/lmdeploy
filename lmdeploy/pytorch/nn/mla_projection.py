@@ -15,5 +15,5 @@ class MLAProjection:
                  weights: MLAProjectionWeights) -> tuple[Tensor, Tensor, Tensor]:
         return self.impl.forward(query, key, positions, inv_freq, factor, weights)
 
-    def project_output(self, hidden, weight):
-        return self.impl.project_output(hidden, weight)
+    def project_output(self, hidden, weight, *, decoding=False):
+        return self.impl.project_output(hidden, weight, decoding=decoding)

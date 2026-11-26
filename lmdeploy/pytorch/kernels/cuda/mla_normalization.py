@@ -251,6 +251,7 @@ def qcontent(
     r0_numel,
     XBLOCK: tl.constexpr,
     R0_BLOCK: tl.constexpr,
+    gain=None,
 ):
     r0_numel = 192
     xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
@@ -298,7 +299,12 @@ def qcontent(
         tmp15 = tmp14.to(tl.float32)
         tmp16 = tmp13 * tmp15
         tmp17 = tmp16.to(tl.float32)
-        tl.store(out_ptr1 + (r0_1 + 256 * x0), tmp17, r0_mask & xmask)
+        if gain is not None:
+            # Absorption multiplies the BF16-rounded normalized Q by the BF16 K gain.
+            adjusted = tmp17.to(tl.bfloat16).to(tl.float32) * tl.load(gain + r0_1, r0_mask, 0).to(tl.float32)
+            tl.store(out_ptr1 + r0_1 + 192 * x0, adjusted, r0_mask & xmask)
+        else:
+            tl.store(out_ptr1 + (r0_1 + 256 * x0), tmp17, r0_mask & xmask)
 
 
 @triton.jit
@@ -395,6 +401,10 @@ def kcontent(
     scale_ptr=None,
     KEY_STRIDE: tl.constexpr = 448,
     WRITE_KEY: tl.constexpr = True,
+    table=None,
+    totals=None,
+    table_stride: tl.constexpr = 0,
+    page_size: tl.constexpr = 0,
 ):
     r0_numel = 192
     xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
@@ -421,30 +431,38 @@ def kcontent(
     tmp4 = tl.sum(_tmp4, 1)[:, None]
     if scale_ptr is not None:
         inverse = libdevice.rsqrt(tmp4 / 192.0 + 1.e-6)
-        tl.store(scale_ptr + tl.reshape(x0, (XBLOCK,)), tl.reshape(inverse, (XBLOCK,)), tl.reshape(xmask, (XBLOCK,)))
-    if not WRITE_KEY:
-        return
-    for r0_offset in range(0, r0_numel, R0_BLOCK):
-        r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        r0_1 = r0_index
-        tmp6 = tl.load(
-            in_ptr0 + (r0_1 + KEY_STRIDE * x0),
-            r0_mask & xmask,
-            eviction_policy='evict_first',
-            other=0.0,
-        ).to(tl.float32)
-        tmp14 = tl.load(
-            in_ptr1 + (r0_1), r0_mask, eviction_policy='evict_last', other=0.0
-        ).to(tl.float32)
-        tmp7 = tmp6.to(tl.float32)
-        tmp8 = 192.0
-        tmp9 = tmp4 / tmp8
-        tmp10 = 9.999999974752427e-07
-        tmp11 = tmp9 + tmp10
-        tmp12 = libdevice.rsqrt(tmp11)
-        tmp13 = tmp7 * tmp12
-        tmp15 = tmp14.to(tl.float32)
-        tmp16 = tmp13 * tmp15
-        tmp17 = tmp16.to(tl.float32)
-        tl.store(out_ptr1 + (r0_1 + 256 * x0), tmp17, r0_mask & xmask)
+        head = tl.reshape(x0, (XBLOCK,))
+        valid = tl.reshape(xmask, (XBLOCK,))
+        if table is not None:
+            row = head // 24
+            length = tl.load(totals + row, valid, 0)
+            valid = valid & (length > 0)
+            pos = tl.maximum(length - 1, 0)
+            page = tl.load(table + row * table_stride + pos // page_size, valid, 0).to(tl.int64)
+            head = (page * page_size + pos % page_size) * 24 + head % 24
+        tl.store(scale_ptr + head, tl.reshape(inverse, (XBLOCK,)), valid)
+    if WRITE_KEY:
+        for r0_offset in range(0, r0_numel, R0_BLOCK):
+            r0_index = r0_offset + r0_base
+            r0_mask = r0_index < r0_numel
+            r0_1 = r0_index
+            tmp6 = tl.load(
+                in_ptr0 + (r0_1 + KEY_STRIDE * x0),
+                r0_mask & xmask,
+                eviction_policy='evict_first',
+                other=0.0,
+            ).to(tl.float32)
+            tmp14 = tl.load(
+                in_ptr1 + (r0_1), r0_mask, eviction_policy='evict_last', other=0.0
+            ).to(tl.float32)
+            tmp7 = tmp6.to(tl.float32)
+            tmp8 = 192.0
+            tmp9 = tmp4 / tmp8
+            tmp10 = 9.999999974752427e-07
+            tmp11 = tmp9 + tmp10
+            tmp12 = libdevice.rsqrt(tmp11)
+            tmp13 = tmp7 * tmp12
+            tmp15 = tmp14.to(tl.float32)
+            tmp16 = tmp13 * tmp15
+            tmp17 = tmp16.to(tl.float32)
+            tl.store(out_ptr1 + (r0_1 + 256 * x0), tmp17, r0_mask & xmask)

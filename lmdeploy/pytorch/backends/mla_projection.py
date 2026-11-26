@@ -43,7 +43,7 @@ class MLAProjectionImpl(ABC):
         """
 
     @abstractmethod
-    def project_output(self, hidden: Tensor, weight: Tensor) -> Tensor:
+    def project_output(self, hidden: Tensor, weight: Tensor, *, decoding: bool = False) -> Tensor:
         """Project packed attention rows [T, H*V] through the [D, H*V]
         weight."""
 

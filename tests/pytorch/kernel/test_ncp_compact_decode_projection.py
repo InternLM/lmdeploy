@@ -1,0 +1,82 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+@pytest.mark.parametrize('page_size', [16, 64, 128])
+@torch.inference_mode()
+def test_compact_decode_projection_replays_into_live_pages(page_size):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('NCP compact MLA requires Hopper')
+    from lmdeploy.pytorch.backends.mla_projection import MLAProjectionWeights
+    from lmdeploy.pytorch.kernels.cuda.compact_mla import _absorb_query, append_compact_kv
+    from lmdeploy.pytorch.kernels.cuda.compact_mla_decode import project_decode_query
+    from lmdeploy.pytorch.kernels.cuda.mla_projection import project_mla, project_mla_inputs
+
+    gen = torch.Generator(device='cuda').manual_seed(231)
+    def rand(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16, device='cuda', generator=gen)
+
+    # These are the real per-head dimensions. Only the incoming residual width can be reduced.
+    m = 8
+    w = MLAProjectionWeights(rand(1536, 64), rand(1536), rand(6144, 1536), rand(576, 64), rand(512),
+                             rand(24 * 448, 512), rand(192), rand(192), rand(64), rand(64))
+    wk = w.kv_up.view(24, 448, 512)[:, :192].contiguous()
+    q, k = rand(m, 64), rand(m, 64)
+    freq = torch.rand(32, device='cuda', generator=gen)
+    pos = torch.arange(m, device='cuda') + 65533
+    table = torch.arange(m * 3, device='cuda', dtype=torch.int32).view(m, 3)
+    lengths = torch.full((m,), page_size, device='cuda', dtype=torch.int32)
+    meta = SimpleNamespace(block_offsets=table, kv_seqlens=lengths,
+                           q_start_loc=torch.arange(m, dtype=torch.int32, device='cuda'),
+                           q_seqlens=torch.ones_like(lengths), max_q_seqlen=1)
+    pages = rand(m * 3, page_size, 1, 576)
+    scales = torch.randn(m * 3, page_size, 24, dtype=torch.float32, device='cuda', generator=gen)
+    reference_pages, reference_scales = pages.clone(), scales.clone()
+
+    def decode():
+        deps = project_mla_inputs(q, k, w, wk.view(-1, 512))
+        return project_decode_query(*deps, pos, freq, 1.125, w, wk, pages, scales, meta)
+
+    decode()
+    pages.copy_(reference_pages)
+    scales.copy_(reference_scales)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        absorbed = decode()
+    for step in range(3):
+        table.copy_(torch.randperm(m * 3, device='cuda', generator=gen).reshape_as(table))
+        lengths.copy_(torch.arange(m, device='cuda') + page_size + step - 1)
+        lengths[step] = 0
+        pos.add_(1)
+        q.copy_(rand(m, 64))
+        k.copy_(rand(m, 64))
+        ref_q, _, _, record, scale = project_mla(q, k, pos, freq, 1.125, w, compact=True,
+                                                  key_weight=wk.view(-1, 512))
+        append_compact_kv(record, scale, reference_pages, reference_scales, meta)
+        graph.replay()
+        assert torch.equal(absorbed, _absorb_query(ref_q, wk, w.k_content_norm))
+        assert torch.equal(pages, reference_pages)
+        assert torch.equal(scales, reference_scales)
+
+
+@pytest.mark.parametrize('rows', [1, 8, 32, 33])
+@torch.inference_mode()
+def test_restore_decode_value_matches_strided_reference(rows):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('NCP compact MLA requires Hopper')
+    from lmdeploy.pytorch.kernels.cuda.compact_mla_decode import restore_decode_value
+
+    gen = torch.Generator(device='cuda').manual_seed(149)
+    options = dict(device='cuda', dtype=torch.bfloat16, generator=gen)
+    latent = torch.randn(24, rows, 512, **options).transpose(0, 1)
+    weight = torch.randn(24, 448, 512, **options)[:, 192:]
+    lengths = torch.arange(rows, device='cuda', dtype=torch.int32) % 3
+    lengths[-1] = 1
+    expected = torch.bmm(latent.transpose(0, 1), weight.transpose(1, 2)).transpose(0, 1)
+    expected = expected.masked_fill(lengths[:, None, None] <= 0, 0)
+    actual = restore_decode_value(latent, weight, lengths)
+    assert torch.equal(actual, expected)
+    assert actual.is_contiguous()

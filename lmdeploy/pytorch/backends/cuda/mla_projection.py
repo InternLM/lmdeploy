@@ -31,22 +31,23 @@ class CudaMLAProjectionImpl(MLAProjectionImpl):
         from lmdeploy.pytorch.kernels.cuda.compact_mla import (
             append_compact_kv,
             compact_append,
-            compact_decode,
             compact_prefill,
+            decode_absorbed_query,
         )
-        from lmdeploy.pytorch.kernels.cuda.mla_projection import project_mla
+        from lmdeploy.pytorch.kernels.cuda.compact_mla_decode import project_decode_query
+        from lmdeploy.pytorch.kernels.cuda.mla_projection import project_mla, project_mla_inputs
 
         heads, key_dim, rank = content_key_weight.shape
         value_weight = weights.kv_up.view(heads, -1, rank)[:, key_dim:]
         key_weight = content_key_weight.view(-1, rank)
-        if metadata.is_decoding or compact_plan is None:
-            q, k, v, record, scale = project_mla(
-                query, key, positions, inv_freq, factor, weights, compact=True,
-                key_weight=key_weight if metadata.is_decoding else None)
+        if metadata.is_decoding:
+            qup, kv_down, latent, kup = project_mla_inputs(query, key, weights, key_weight)
+            absorbed = project_decode_query(qup, kv_down, latent, kup, positions, inv_freq, factor,
+                                            weights, content_key_weight, pages, scales, metadata)
+            return decode_absorbed_query(absorbed, pages, scales, metadata, value_weight, compact_plan)
+        if compact_plan is None:
+            q, k, v, record, scale = project_mla(query, key, positions, inv_freq, factor, weights, compact=True)
             append_compact_kv(record, scale, pages, scales, metadata)
-            if metadata.is_decoding:
-                return compact_decode(q, pages, scales, metadata, content_key_weight, value_weight,
-                                      weights.k_content_norm, compact_plan)
             return compact_prefill(q, k, v, pages, scales, metadata, history_lengths, query_lengths, weights)
 
         output = None
@@ -69,6 +70,8 @@ class CudaMLAProjectionImpl(MLAProjectionImpl):
             output[rows] = chunk
         return output
 
-    def project_output(self, hidden, weight):
+    def project_output(self, hidden, weight, *, decoding=False):
         from lmdeploy.pytorch.kernels.cuda.packed_linear import packed_linear
-        return packed_linear(hidden, weight)
+        # On the Hopper compact path, narrow N tiles expose more independent work for one M tile.
+        tile_n = 16 if decoding and hidden.size(0) <= 16 else None
+        return packed_linear(hidden, weight, tile_n=tile_n)

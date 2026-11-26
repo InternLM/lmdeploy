@@ -244,7 +244,8 @@ class NCPMLAttention(nn.Module):
                     q_input, k_input, positions, metadata.inv_freq, metadata.attention_factor, weights,
                     self.content_key_weight, latent, scale, metadata.attention,
                     metadata.history_lengths, metadata.query_lengths, metadata.compact_plan)
-                return self.mla_projection.project_output(output.flatten(-2), self.out_proj.weight)
+                return self.mla_projection.project_output(output.flatten(-2), self.out_proj.weight,
+                                                          decoding=metadata.attention.is_decoding)
             query, key, value = self.mla_projection(q_input, k_input, positions, metadata.inv_freq,
                                                     metadata.attention_factor, weights)
         k_cache, v_cache = self.get_kv_caches(block_caches)

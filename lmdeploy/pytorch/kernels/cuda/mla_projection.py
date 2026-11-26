@@ -10,9 +10,8 @@ from . import mla_normalization as kernel
 from .packed_linear import packed_linear
 
 
-def project_mla(q_input, k_input, positions, inv_freq, factor, weights, *, compact=False, key_weight=None):
-    """Project packed BF16 rows and rotate only the positional 64
-    coordinates."""
+def project_mla_inputs(q_input, k_input, weights, key_weight=None):
+    """Project new rows to the query, latent and per-head KV intermediates."""
     n = len(q_input)
 
     q_down = packed_linear(q_input, weights.q_down).reshape(n, 1536).contiguous()
@@ -41,6 +40,14 @@ def project_mla(q_input, k_input, positions, inv_freq, factor, weights, *, compa
     )
     projection = weights.kv_up if key_weight is None else key_weight
     kvup = packed_linear(latent, projection).reshape(n, -1).contiguous()
+    return qup, kv_down, latent, kvup
+
+
+def project_mla(q_input, k_input, positions, inv_freq, factor, weights, *, compact=False, key_weight=None):
+    """Project packed BF16 rows and rotate only the positional 64
+    coordinates."""
+    n = len(q_input)
+    qup, kv_down, latent, kvup = project_mla_inputs(q_input, k_input, weights, key_weight)
     scales = latent.new_empty((n, 24), dtype=torch.float32) if compact else None
     qp = qup.new_empty((n, 24, 64))
     kp = qup.new_empty((n, 1, 64))

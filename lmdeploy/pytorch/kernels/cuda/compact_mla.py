@@ -177,10 +177,19 @@ def compact_append(query, pages, scales, group, key_weight, value_weight, gain):
 
 
 def compact_decode(query, pages, scales, meta, key_weight, value_weight, gain, decode_plan=None):
+    absorbed = _absorb_query(query, key_weight, gain)
+    return decode_absorbed_query(absorbed, pages, scales, meta, value_weight, decode_plan)
+
+
+def decode_absorbed_query(query, pages, scales, meta, value_weight, decode_plan=None):
+    """Run single-query attention and restore V into contiguous token-major
+    rows."""
     from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata
 
-    heads, _, rank = key_weight.shape
-    query = _absorb_query(query, key_weight, gain).unsqueeze(1)
+    from .compact_mla_decode import restore_decode_value
+
+    heads, _, rank = value_weight.shape
+    query = query.unsqueeze(1)
     width = min(64, pages.size(1))
     if decode_plan is None:
         table = _flash_mla_block_table(meta.block_offsets, pages.size(1))
@@ -192,8 +201,7 @@ def compact_decode(query, pages, scales, meta, key_weight, value_weight, gain, d
         query, pages.view(-1, width, 1, query.size(-1)), table, lengths,
         rank, decode_plan, softmax_scale=1 / 16, causal=True,
         k_content_scale=scales.view(-1, width, heads))
-    out = _restore_value(latent[:, 0], value_weight)
-    return torch.where(meta.kv_seqlens[:, None, None] > 0, out, 0)
+    return restore_decode_value(latent[:, 0], value_weight, meta.kv_seqlens)
 
 
 def compact_prefill(query, key, value, pages, scales, meta, history, lengths, weights, plan=None):
