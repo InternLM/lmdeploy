@@ -24,14 +24,25 @@ class SelfMuddWeights:
     router_w2: Tensor
     static_weight: Tensor
     post_norm: Tensor
+    router_gain: Tensor | None = None
+    source_gain: Tensor | None = None
+    post_gain: Tensor | None = None
+    padded_router_w1: Tensor | None = None
+    packed_decode_w1: Tensor | None = None
 
 
 class SelfMuddImpl(ABC):
     """Mix selected layer outputs into the next layer's Q/K/V/residual
     streams."""
 
+    def prepare_decode_weights(self, router_w1: Tensor) -> Tensor | None:
+        """Return an optional backend layout to refresh after each complete
+        weight load."""
+        return None
+
     @abstractmethod
-    def forward(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights) -> MuddStreams:
+    def forward(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights,
+                decoding: bool = False) -> MuddStreams:
         """Read current [T, D] and S-1 history tensors with identical row
         order.
 
@@ -70,6 +81,9 @@ class CrossMuddWeights:
     post_norm: Tensor
     gate: Tensor
     padded_router_w1: Tensor | None = None
+    router_gain: Tensor | None = None
+    source_gain: Tensor | None = None
+    post_gain: Tensor | None = None
 
 
 class CrossMuddImpl(ABC):
@@ -95,7 +109,7 @@ class CrossMuddImpl(ABC):
 
     @abstractmethod
     def forward(self, current: Tensor, sources: tuple[Tensor, ...], streams: MuddStreams,
-                reciprocal: Tensor, weights: CrossMuddWeights) -> MuddStreams:
+                reciprocal: Tensor, weights: CrossMuddWeights, decoding: bool = False) -> MuddStreams:
         """Return four owned [T, D] streams after gated cross-source addition.
 
         XTuner consumes raw [T,D] sources and normalizes them inside the CUDA reduction. The default path consumes

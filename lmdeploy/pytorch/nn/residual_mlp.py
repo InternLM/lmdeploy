@@ -11,9 +11,15 @@ class ResidualMLP:
         self.impl = get_backend().build_op(
             ResidualMLPBuildSpec(), enable_deterministic=get_build_model_context().enable_deterministic)
 
+    def normalize_streams(self, streams, gain, block, *, grouped=True):
+        """Apply the prepared scale independently to each packed input
+        stream."""
+        return self.impl.normalize_streams(streams, gain, block, grouped=grouped)
+
     def normalize(self, hidden: Tensor, weight: Tensor, block: int) -> Tensor:
         return self.impl.normalize(hidden, weight, block)
 
     def __call__(self, attention: Tensor, residual: Tensor, attention_scale: Tensor, post_scale: Tensor,
-                 mlp_scale: Tensor, fc1: Tensor, fc2: Tensor, block: int) -> Tensor:
-        return self.impl.forward(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block)
+                 mlp_scale: Tensor, fc1: Tensor, fc2: Tensor, block: int, prepared_scales: bool = False) -> Tensor:
+        return self.impl.forward(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block,
+                                 prepared_scales)

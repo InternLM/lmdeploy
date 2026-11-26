@@ -315,6 +315,33 @@ def test_yarn_rejects_invalid_rotary_base(base):
         validate_ncp_config(config)
 
 
+def test_xtuner_reloads_routing_buffers_in_place():
+    model = make_model(make_xtuner_config())
+    layer = model.model.encoder.layers[0]
+    route = model.model.decoder.cross_route_groups[0][0]
+    self_route = model.model.mudd.routes['predictor'][0]
+    pointers = None
+    for seed in (42, 17):
+        model.load_weights(checkpoint_weights(model, seed=seed).items())
+        model.update_weights()
+        scales = [(layer.input_norm.gain, layer.input_norm.weight),
+                  (layer.self_attn_output_norm.gain, layer.self_attn_output_norm.weight),
+                  (layer.post_norm.gain, layer.post_norm.weight),
+                  (layer.mlp_output_norm.gain, layer.mlp_output_norm.weight),
+                  (self_route.router_gain, self_route.router_norm.weight),
+                  (self_route.post_gain, self_route.post_norm),
+                  (route.source_gain, route.source_norm_weight)]
+        for gain, master in scales:
+            assert torch.equal(gain, master + 1)
+        packed = route.padded_router_w1
+        assert torch.equal(packed[:route.router_w1.weight.size(0)], route.router_w1.weight)
+        current = [gain.data_ptr() for gain, _ in scales] + [packed.data_ptr()]
+        if pointers is not None:
+            assert pointers == current
+        pointers = current
+    assert not any(k.endswith(('.gain', '_gain', 'padded_router_w1')) for k in model.state_dict())
+
+
 def test_xtuner_reloads_bf16_convolution_from_checkpoint(tmp_path):
     model = make_model(make_xtuner_config())
     weights = checkpoint_weights(model)

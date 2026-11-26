@@ -1,2 +1,3 @@
 
 include lmdeploy/bin/*
+include lmdeploy/pytorch/kernels/cuda/mudd/xtuner/text_self_scores.cu

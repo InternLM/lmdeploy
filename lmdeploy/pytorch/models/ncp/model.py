@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from lmdeploy.pytorch.backends.concept_state import ConceptState
+from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
 from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec
 from lmdeploy.pytorch.configurations.ncp import uses_xtuner, validate_ncp_config, validate_ncp_geometry
 from lmdeploy.pytorch.distributed import get_dist_manager
@@ -70,15 +71,17 @@ class NCPStack(nn.Module):
         if not self.use_xtuner:
             source_banks = tuple(tuple(source * self.cross_operator.inverse_rms(source) for source in bank)
                                for bank in source_banks)
+        decoding = isinstance(gdn_metadata, GatedDeltaDecodeMetadata)
         history = (rows,)
         streams = (rows,) * 4
         for index, layer in enumerate(self.layers):
             current = layer(streams, row_layout, gdn_metadata, mla_metadata, state_caches, block_caches, workspace)
-            streams = self_routes[index](current, history)
+            streams = self_routes[index](current, history, decoding=decoding)
             if source_banks:
                 reciprocal = self.cross_operator.inverse_rms(current)
                 for group, bank in zip(self.cross_route_groups, source_banks):
-                    streams = group[index](current, bank, streams, reciprocal)
+                    streams = group[index](current, bank, streams, reciprocal,
+                                           decoding=decoding)
             if self.concept_routes is not None:
                 delta = self.concept_routes[index](aligned_concepts)
                 streams = tuple(stream + delta for stream in streams)
@@ -268,11 +271,16 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             sample = ', '.join(sorted(missing)[:8])
             raise ValueError(f'Incomplete NCP checkpoint: {len(missing)} parameters missing ({sample})')
         if self.use_xtuner:
-            for group in self.model.decoder.cross_route_groups:
-                for route in group:
-                    route.prepare_router_projection()
+            for routes in self.model.mudd.routes.values():
+                for route in routes:
+                    route.prepare_router_weights()
+            for stack in (self.model.predictor, self.model.decoder):
+                for group in stack.cross_route_groups:
+                    for route in group:
+                        route.prepare_router_weights()
             for stack in (self.model.encoder, self.model.predictor, self.model.decoder):
                 for layer in stack.layers:
+                    layer.prepare_norm_gains()
                     if hasattr(layer.attention, 'conv1d'):
                         attention = layer.attention
                         master = attention.conv1d.weight.detach()

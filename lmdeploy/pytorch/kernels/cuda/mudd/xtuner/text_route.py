@@ -10,6 +10,7 @@ from triton.language.extra.cuda import libdevice
 
 from ...packed_linear import packed_linear
 from ..router import _w2
+from .self_controller import decode_self_scores
 from .source_pair import self2_gelu
 
 
@@ -151,7 +152,7 @@ def _router_projection(weights, normalized):
     return projection[:, :width].contiguous()
 
 
-def route_text_sources(spec, weights, current, history):
+def route_text_sources(spec, weights, current, history, decoding=False):
     x = current.contiguous().view(-1, 4096)
     rows = len(x)
     sources, roles = spec.num_sources, spec.compute_streams
@@ -169,17 +170,20 @@ def route_text_sources(spec, weights, current, history):
         block,
         num_warps=16,
     )
-    hidden = _router_projection(weights, normalized)
-    scores = torch.empty_like(hidden)
-    _w2[(triton.cdiv(rows, 64), triton.cdiv(width, 16))](
-        hidden,
-        weights.router_w2,
-        scores,
-        rows,
-        width,
-        BK=max(16, triton.next_power_of_2(width)),
-        num_warps=2,
-    )
+    if decoding and 0 < rows <= 64:
+        scores = decode_self_scores(normalized, weights, spec)
+    else:
+        hidden = _router_projection(weights, normalized)
+        scores = torch.empty_like(hidden)
+        _w2[(triton.cdiv(rows, 64), triton.cdiv(width, 16))](
+            hidden,
+            weights.router_w2,
+            scores,
+            rows,
+            width,
+            BK=max(16, triton.next_power_of_2(width)),
+            num_warps=2,
+        )
     # Two-source routes store BF16 weights. For wider routes only the FP32
     # softmax statistics cross the kernel boundary. Computing the final
     # division inside the source mix preserves the original rounding.

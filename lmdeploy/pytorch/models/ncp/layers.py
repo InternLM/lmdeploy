@@ -16,6 +16,7 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
     GatedDeltaChunkState,
     GatedDeltaChunkWeights,
+    GatedDeltaDecodeMetadata,
 )
 from lmdeploy.pytorch.backends.mla_projection import MLAProjectionWeights
 from lmdeploy.pytorch.configurations.ncp import uses_xtuner
@@ -36,6 +37,16 @@ def make_parameter(shape, dtype, device):
 
 def make_linear(in_features, out_features, dtype, device, bias=False):
     return build_linear(in_features, out_features, bias=bias, dtype=dtype, device=device, is_tp=False)
+
+
+def refresh_buffer(module, name, value):
+    """Refresh derived weights in place so captured graphs see reloaded
+    values."""
+    buffer = getattr(module, name, None)
+    if buffer is None:
+        module.register_buffer(name, value.detach(), persistent=False)
+    else:
+        buffer.copy_(value.detach())
 
 
 class NCPNorm(nn.Module):
@@ -313,6 +324,10 @@ class NCPLayer(nn.Module):
         self.self_attn_output_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'mudd', dtype, device)
         self.mlp_output_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'mudd', dtype, device)
 
+    def prepare_norm_gains(self):
+        for norm in (self.input_norm, self.self_attn_output_norm, self.post_norm, self.mlp_output_norm):
+            refresh_buffer(norm, 'gain', norm.weight + 1.0)
+
     def forward_mlp(self, hidden, row_layout):
         """Zero-centered TE norm and FC1, then FP32 SwiGLU and FC2 on the
         packed rows."""
@@ -333,16 +348,20 @@ class NCPLayer(nn.Module):
             is_gdn = isinstance(self.attention, NCPGatedDeltaNet)
             block = 4096 if is_gdn and row_layout.stage != 'predictor' else 2048
 
-            def normalize(x):
-                return self.residual_mlp.normalize(x, self.input_norm.weight, block)
-            q, k = normalize(q), normalize(k)
+            norm = self.input_norm
+            input_gain = norm.gain if hasattr(norm, 'gain') else norm.weight + 1.0
+            normalized = self.residual_mlp.normalize_streams(
+                (q, k, v) if is_gdn else (q, k), input_gain, block,
+                grouped=isinstance(gdn_metadata, GatedDeltaDecodeMetadata))
+            q, k = normalized[:2]
             if is_gdn:
-                output = self.attention(q, k, normalize(v), gdn_metadata, state_caches, workspace)
+                output = self.attention(q, k, normalized[2], gdn_metadata, state_caches, workspace)
             else:
                 output = self.attention(q, k, mla_metadata, block_caches)
-            return self.residual_mlp(output, residual, self.self_attn_output_norm.weight,
-                                     self.post_norm.weight, self.mlp_output_norm.weight,
-                                     self.fc1.weight, self.fc2.weight, block)
+            norms = (self.self_attn_output_norm, self.post_norm, self.mlp_output_norm)
+            gains = tuple(n.gain if hasattr(n, 'gain') else n.weight + 1.0 for n in norms)
+            return self.residual_mlp(output, residual, *gains, self.fc1.weight, self.fc2.weight, block,
+                                     prepared_scales=True)
         if isinstance(self.attention, NCPGatedDeltaNet):
             output = self.attention(self.input_norm(q), self.input_norm(k), self.input_norm(v),
                                     gdn_metadata, state_caches, workspace)

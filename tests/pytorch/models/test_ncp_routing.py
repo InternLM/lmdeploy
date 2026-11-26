@@ -55,7 +55,7 @@ class RouteStub(nn.Module):
         super().__init__()
         self.number, self.block_size, self.seen = number, block_size, seen
 
-    def forward(self, current, history):
+    def forward(self, current, history, decoding=False):
         expected = [0] + list(range(self.block_size, self.number, self.block_size))
         assert [int(x[0, 0]) for x in history] == expected
         assert int(current[0, 0]) == self.number
@@ -68,7 +68,7 @@ class CrossStub(nn.Module):
         super().__init__()
         self.num_sources, self.calls = sources, calls
 
-    def forward(self, current, bank, streams, reciprocal):
+    def forward(self, current, bank, streams, reciprocal, decoding=False):
         self.calls.append((tuple(x.data_ptr() for x in bank), reciprocal.data_ptr()))
         return streams
 
@@ -192,3 +192,110 @@ def test_mlp_projects_packed_rows(stage, rows):
     actual = layer.forward_mlp(x, row_layout)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual.untyped_storage().nbytes() == actual.numel() * actual.element_size()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA route normalization')
+@pytest.mark.parametrize('count,block', [(2, 2048), (3, 4096)])
+@torch.inference_mode()
+def test_grouped_input_norm_replays_reloaded_gain(count, block):
+    from lmdeploy.pytorch.kernels.cuda.residual_rms_norm import input_rms, normalize_streams
+    from lmdeploy.pytorch.models.ncp.layers import refresh_buffer
+
+    norm = NCPNorm(4096, 1.e-6, 'zero_centered', torch.bfloat16, 'cuda')
+    norm.weight.uniform_(-.2, .2)
+    streams = tuple(torch.randn(3, 8192, device='cuda', dtype=torch.bfloat16)[:, ::2] for _ in range(count))
+    refresh_buffer(norm, 'gain', norm.weight + 1.)
+    normalize_streams(streams, norm.gain, block)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = normalize_streams(streams, norm.gain, block)
+    norm.weight.add_(.5)
+    refresh_buffer(norm, 'gain', norm.weight + 1.)
+    graph.replay()
+    for x, actual in zip(streams, outputs):
+        assert torch.equal(actual, input_rms(x, norm.weight, block))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA MUDD')
+@pytest.mark.parametrize('stage,sources,rows,shared', [
+    ('predictor', 3, 8, True), ('decoder', 3, 32, False), ('decoder', 5, 1, True),
+])
+@torch.inference_mode()
+def test_decode_cross_route_matches_reference(stage, sources, rows, shared):
+    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    route = NCPCrossRoute(config, sources, torch.bfloat16, 'cuda', stage)
+    generator = torch.Generator(device='cuda').manual_seed(89)
+    for weight in route.parameters():
+        weight.uniform_(-.1, .1, generator=generator)
+    route.prepare_router_weights()
+    current = torch.randn(rows, 8192, dtype=torch.bfloat16, device='cuda', generator=generator)[:, ::2]
+    inputs = tuple(
+        torch.randn(current.shape, device='cuda', dtype=current.dtype, generator=generator)
+        for _ in range(4))
+    streams = (inputs[0],) * 4 if shared else inputs
+    bank = tuple(
+        torch.randn(current.shape, device='cuda', dtype=current.dtype, generator=generator)
+        for _ in range(sources))
+    inverse = route.operator.inverse_rms(current)
+    expected = route(current, bank, streams, inverse)
+    result = route(current, bank, streams, inverse, decoding=True)
+    for actual, ref in zip(result, expected):
+        assert torch.equal(actual, ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA MUDD')
+@pytest.mark.parametrize('stage,index,depth,count', [
+    ('predictor', 4, 16, 8), ('predictor', 8, 16, 8), ('predictor', 12, 16, 8),
+    ('predictor', 15, 16, 8), ('encoder', 1, 8, 1), ('decoder', 6, 8, 32), ('decoder', 7, 8, 32),
+])
+@torch.inference_mode()
+def test_decode_self_route_matches_reference(stage, index, depth, count):
+    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    route = NCPSelfRoute(config, index, depth, torch.bfloat16, 'cuda', stage)
+    generator = torch.Generator(device='cuda').manual_seed(832 + index)
+    for weight in route.parameters():
+        weight.uniform_(-.1, .1, generator=generator)
+    route.prepare_router_weights()
+    rows = torch.randn(count, 8192, dtype=torch.bfloat16, device='cuda', generator=generator)[:, ::2]
+    history = tuple(
+        torch.randn(rows.shape, device='cuda', dtype=rows.dtype, generator=generator)
+        for _ in range(route.num_sources - 1))
+    expected = route(rows, history)
+    actual = route(rows, history, decoding=True)
+    assert all(torch.equal(x, y) for x, y in zip(actual, expected))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason='Hopper two-source Self routing')
+@torch.inference_mode()
+def test_text_self_route_graph_uses_reloaded_projection():
+    pytest.importorskip('cuda.bindings.driver')
+    pytest.importorskip('cuda.bindings.nvrtc')
+    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    route = NCPSelfRoute(config, 0, 8, torch.bfloat16, 'cuda', 'decoder')
+    reference = NCPSelfRoute(config, 0, 8, torch.bfloat16, 'cuda', 'decoder')
+    generator = torch.Generator(device='cuda').manual_seed(1052)
+    for parameter in route.parameters():
+        parameter.uniform_(-.2, .2, generator=generator)
+    reference.load_state_dict(route.state_dict())
+    route.prepare_router_weights()
+    assert route.operator.impl.self_scores_runtime is not None
+    assert 'packed_decode_w1' not in route.state_dict()
+    address = route.packed_decode_w1.data_ptr()
+    x = torch.randn(7, 4096, device='cuda', dtype=torch.bfloat16, generator=generator)
+    history = (torch.randn(x.shape, device=x.device, dtype=x.dtype, generator=generator),)
+    before = route(x, history, decoding=True)
+    assert all(torch.equal(a, b) for a, b in zip(before, reference(x, history, decoding=True)))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = route(x, history, decoding=True)
+    route.router_w1.weight.neg_()
+    route.prepare_router_weights()
+    reference.load_state_dict(route.state_dict())
+    assert route.packed_decode_w1.data_ptr() == address
+    graph.replay()
+    expected = reference(x, history, decoding=True)
+    assert any(not torch.equal(a, b) for a, b in zip(before, expected))
+    for actual, ref in zip(captured, expected):
+        torch.testing.assert_close(actual, ref, atol=0, rtol=0)

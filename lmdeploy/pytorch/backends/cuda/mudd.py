@@ -16,11 +16,26 @@ from ..mudd import (
 class CudaSelfMuddImpl(SelfMuddImpl):
     def __init__(self, spec: SelfMuddBuildSpec):
         self.spec = spec
+        self.self_scores_runtime = None
+
+    def prepare_decode_weights(self, router_w1: torch.Tensor) -> torch.Tensor | None:
+        spec = self.spec
+        if (spec.use_xtuner_rounding and spec.clock == 'text' and spec.num_sources == 2 and spec.compute_streams == 4
+                and spec.eps == 1e-6 and router_w1.is_cuda):
+            from lmdeploy.pytorch.kernels.cuda.mudd.xtuner.text_self_scores import prepare_text_self_scores
+            prepared = prepare_text_self_scores(router_w1)
+            if prepared is not None:
+                self.self_scores_runtime, packed = prepared
+                return packed
+        self.self_scores_runtime = None
+        return None
 
     def forward(self, current: torch.Tensor, history: tuple[torch.Tensor, ...],
-                weights: SelfMuddWeights) -> MuddStreams:
+                weights: SelfMuddWeights, decoding: bool = False) -> MuddStreams:
         if self.spec.use_xtuner_rounding:
             from lmdeploy.pytorch.kernels.cuda.mudd.xtuner.self_route import self_mudd_route
+            return self_mudd_route(current, history, weights, self.spec, decoding=decoding,
+                                   self_scores_runtime=self.self_scores_runtime)
         else:
             from lmdeploy.pytorch.kernels.cuda.mudd.self_route import self_mudd_route
         return self_mudd_route(current, history, weights, self.spec)
@@ -46,10 +61,10 @@ class CudaCrossMuddImpl(CrossMuddImpl):
                                   self.spec.materialize_projection)
 
     def forward(self, current: torch.Tensor, sources: tuple[torch.Tensor, ...], streams: MuddStreams,
-                reciprocal: torch.Tensor, weights: CrossMuddWeights) -> MuddStreams:
+                reciprocal: torch.Tensor, weights: CrossMuddWeights, decoding: bool = False) -> MuddStreams:
         if self.spec.use_xtuner_rounding:
             from lmdeploy.pytorch.kernels.cuda.mudd.xtuner.cross_route import cross_route
-            return cross_route(self.spec, weights, current, sources, streams, reciprocal)
+            return cross_route(self.spec, weights, current, sources, streams, reciprocal, decoding=decoding)
         from lmdeploy.pytorch.kernels.cuda.mudd.cross_route import cross_mudd_streams
         return cross_mudd_streams(self.route_weights(current, reciprocal, weights), sources,
                                   weights.source_norm + 1.0, weights.post_norm + 1.0,

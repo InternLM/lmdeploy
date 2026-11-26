@@ -8,7 +8,7 @@ from lmdeploy.pytorch.configurations.ncp import uses_xtuner
 from lmdeploy.pytorch.nn.concept_injection import ConceptInjection
 from lmdeploy.pytorch.nn.mudd import CrossMudd, SelfMudd
 
-from .layers import NCPNorm, make_linear, make_parameter
+from .layers import NCPNorm, make_linear, make_parameter, refresh_buffer
 
 
 class NCPSelfRoute(nn.Module):
@@ -31,7 +31,18 @@ class NCPSelfRoute(nn.Module):
                                                    clock='concept' if stage == 'predictor' else 'text'))
 
 
-    def forward(self, current, history):
+    def prepare_router_weights(self):
+        refresh_buffer(self, 'router_gain', self.router_norm.weight + 1.0)
+        refresh_buffer(self, 'source_gain', self.source_norm.weight + 1.0)
+        refresh_buffer(self, 'post_gain', self.post_norm + 1.0)
+        packed = self.operator.prepare_decode_weights(self.router_w1.weight)
+        if packed is not None:
+            refresh_buffer(self, 'packed_decode_w1', packed)
+        if self.compute_streams == 1 and self.num_sources in (3, 5):
+            weight = self.router_w1.weight
+            refresh_buffer(self, 'padded_router_w1', torch.nn.functional.pad(weight, (0, 0, 0, 8 - weight.size(0))))
+
+    def forward(self, current, history, decoding=False):
         if len(history) + 1 != self.num_sources or any(x.shape != current.shape for x in history):
             raise ValueError('Self-MUDD history must contain the configured depth sources at the same positions.')
         if (current.ndim != 2 or current.shape[-1] != 4096 or current.dtype != torch.bfloat16
@@ -40,8 +51,11 @@ class NCPSelfRoute(nn.Module):
         if not len(current):
             return (current,) * 4
         weights = SelfMuddWeights(self.router_norm.weight, self.source_norm.weight, self.router_w1.weight,
-                                  self.router_w2.weight, self.static_weight, self.post_norm)
-        return self.operator(current, history, weights)
+                                  self.router_w2.weight, self.static_weight, self.post_norm,
+                                  getattr(self, 'router_gain', None), getattr(self, 'source_gain', None),
+                                  getattr(self, 'post_gain', None), getattr(self, 'padded_router_w1', None),
+                                  getattr(self, 'packed_decode_w1', None))
+        return self.operator(current, history, weights, decoding=decoding)
 
 
 class NCPCrossRoute(nn.Module):
@@ -66,12 +80,20 @@ class NCPCrossRoute(nn.Module):
     def prepare_router_projection(self):
         """Pack static decoder W1 once per complete XTuner weight load."""
         weight = self.router_w1.weight
-        self.padded_router_w1 = torch.nn.functional.pad(weight, (0, 0, 0, -weight.size(0) % 8))
+        refresh_buffer(self, 'padded_router_w1', torch.nn.functional.pad(weight, (0, 0, 0, -weight.size(0) % 8)))
+
+    def prepare_router_weights(self):
+        refresh_buffer(self, 'router_gain', self.router_norm_weight + 1.0)
+        refresh_buffer(self, 'source_gain', self.source_norm_weight + 1.0)
+        refresh_buffer(self, 'post_gain', self.post_norm_weight + 1.0)
+        if self.materialize_projection:
+            self.prepare_router_projection()
 
     def _weights(self):
         return CrossMuddWeights(self.router_norm_weight, self.source_norm_weight, self.router_w1.weight,
                                self.router_w2.weight, self.static_logits, self.post_norm_weight, self.gate_param,
-                                self.padded_router_w1)
+                                self.padded_router_w1, getattr(self, 'router_gain', None),
+                                getattr(self, 'source_gain', None), getattr(self, 'post_gain', None))
 
     def route_weights(self, current, reciprocal):
         if (current.ndim != 2 or reciprocal.shape != (*current.shape[:-1], 1)
@@ -79,12 +101,12 @@ class NCPCrossRoute(nn.Module):
             raise ValueError('Cross-MUDD requires CUDA BF16 packed rows and a shared per-row reciprocal.')
         return self.operator.route_weights(current, reciprocal, self._weights())
 
-    def forward(self, current, sources, streams, reciprocal):
+    def forward(self, current, sources, streams, reciprocal, decoding=False):
         if len(sources) != self.num_sources:
             raise ValueError('Cross-MUDD source count differs from its configured bank.')
         if not len(current):
             return streams
-        return self.operator(current, sources, streams, reciprocal, self._weights())
+        return self.operator(current, sources, streams, reciprocal, self._weights(), decoding=decoding)
 
 
 class NCPConceptInjection(nn.Module):

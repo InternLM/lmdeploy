@@ -135,7 +135,8 @@ def post_norm(
 
 @triton.jit
 def finish(
-    in_out_ptr0,
+    attention,
+    output,
     in_ptr0,
     in_ptr1,
     in_ptr2,
@@ -181,7 +182,7 @@ def finish(
             other=0.0,
         ).to(tl.float32)
         tmp7 = tl.load(
-            in_out_ptr0 + (r0_1 + 4096 * x0),
+            attention + (r0_1 + 4096 * x0),
             r0_mask & xmask,
             eviction_policy='evict_first',
             other=0.0,
@@ -218,10 +219,18 @@ def finish(
         tmp29 = tmp26 * tmp28
         tmp30 = tmp29.to(tl.float32)
         tmp31 = tmp20 + tmp30
-        tl.store(in_out_ptr0 + (r0_1 + 4096 * x0), tmp31, r0_mask & xmask)
+        tl.store(output + (r0_1 + 4096 * x0), tmp31, r0_mask & xmask)
 
 @triton.jit
-def _input_rms(hidden, scale, output, BLOCK: tl.constexpr):
+def _input_rms(query, key, value, scale, output, rows, BLOCK: tl.constexpr, GROUPED: tl.constexpr):
+    hidden = query
+    if GROUPED:
+        stream = tl.program_id(1)
+        if stream == 1:
+            hidden = key
+        elif stream == 2:
+            hidden = value
+        output += stream * rows * 4096
     row = tl.program_id(0)
     lanes = tl.arange(0, BLOCK)
     partial = tl.full((BLOCK,), 0, tl.float32)
@@ -237,10 +246,29 @@ def _input_rms(hidden, scale, output, BLOCK: tl.constexpr):
         tl.store(output + row * 4096 + indices, values * inverse * gamma)
 
 
-def input_rms(hidden, weight, block):
-    output = torch.empty_like(hidden, memory_format=torch.contiguous_format)
-    _input_rms[(len(hidden),)](hidden.contiguous(), weight + 1.0, output, block, num_warps=16)
+def _normalize_with_gain(hidden, gain, block):
+    x = hidden.contiguous()
+    output = torch.empty_like(x)
+    if len(x):
+        _input_rms[(len(x),)](x, x, x, gain, output, len(x), block, False, num_warps=16)
     return output
+
+
+def input_rms(hidden, weight, block):
+    return _normalize_with_gain(hidden, weight + 1.0, block)
+
+
+def normalize_streams(streams, gain, block, *, grouped=True):
+    if not grouped:
+        return tuple(_normalize_with_gain(x, gain, block) for x in streams)
+    rows = len(streams[0])
+    inputs = tuple(x.contiguous() for x in streams)
+    output = inputs[0].new_empty((len(inputs), rows, 4096))
+    if rows:
+        query, key = inputs[:2]
+        value = inputs[2] if len(inputs) == 3 else query
+        _input_rms[(rows, len(inputs))](query, key, value, gain, output, rows, block, True, num_warps=16)
+    return output.unbind()
 
 
 def _down_project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -262,7 +290,7 @@ def _down_project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return output
 
 
-def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block):
+def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block, prepared_scales=False):
     from .packed_swiglu import swiglu
 
     n = len(residual)
@@ -270,12 +298,15 @@ def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc
     residual = residual.contiguous()
     sums = attention.new_empty(n, dtype=torch.float32)
     normalized = torch.empty_like(attention)
-    gamma = attention_scale + 1.0
-    post_norm[(n,)](attention, residual, gamma, post_scale + 1.0, sums, normalized, n, 4096,
+    if not prepared_scales:
+        attention_scale = attention_scale + 1.0
+        post_scale = post_scale + 1.0
+        mlp_scale = mlp_scale + 1.0
+    post_norm[(n,)](attention, residual, attention_scale, post_scale, sums, normalized, n, 4096,
                     XBLOCK=1, R0_BLOCK=1024, num_warps=8, enable_fp_fusion=True)
     activated = swiglu(packed_linear(normalized, fc1))
     projected = _down_project(activated, fc2)
-    output = attention.clone()
-    finish[(n,)](output, projected, residual, sums, gamma, mlp_scale + 1.0, n, 4096,
+    output = torch.empty_like(attention)
+    finish[(n,)](attention, output, projected, residual, sums, attention_scale, mlp_scale, n, 4096,
                  XBLOCK=1, R0_BLOCK=block, num_warps=16, enable_fp_fusion=True)
     return output

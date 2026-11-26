@@ -30,7 +30,7 @@ def cross_scores(current, reciprocal, weights, materialize_projection):
     cross_norm[(triton.cdiv(n * 4096, 1024),)](
         x,
         reciprocal.contiguous(),
-        weights.router_norm + 1.0,
+        (weights.router_gain if weights.router_gain is not None else weights.router_norm + 1.0),
         norm,
         n * 4096,
         XBLOCK=1024,
@@ -56,16 +56,22 @@ def cross_scores(current, reciprocal, weights, materialize_projection):
     return scores.view(n, 4, sources)
 
 
-def cross_route(spec, weights, current, bank, streams, reciprocal):
+def cross_route(spec, weights, current, bank, streams, reciprocal, decoding=False):
     x = current.reshape(-1, 4096)
     n = len(x)
+    if decoding and n <= 64:
+        from .decode_mix import decode_mix
+        from .decode_scores import decode_scores
+        gain = weights.router_gain if weights.router_gain is not None else weights.router_norm + 1.0
+        scores = decode_scores(x, reciprocal, gain, weights.router_w1, weights.router_w2, spec.materialize_projection)
+        return decode_mix(scores, weights, bank, streams, spec.materialize_projection)
     scores = cross_scores(current, reciprocal, weights, spec.materialize_projection)
     temp = torch.empty((4, n, 4096), device=x.device, dtype=torch.float32)
     out = torch.empty((4, n, 4096), device=x.device, dtype=x.dtype)
     S = len(bank)
     banks = [z.contiguous() for z in bank]
-    ss = weights.source_norm + 1.0
-    pw = weights.post_norm + 1.0
+    ss = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0)
+    pw = (weights.post_gain if weights.post_gain is not None else weights.post_norm + 1.0)
     mx = x.new_empty((n, 4), dtype=torch.float32)
     tot = torch.empty_like(mx)
     {3: stats3, 5: stats5}[S][(triton.cdiv(n * 4, 128),)](

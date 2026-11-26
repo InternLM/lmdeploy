@@ -13,6 +13,7 @@ from torch.nn import functional as F
 from ...packed_linear import packed_linear
 from ..router import project_concept_router
 from .final_projection import gelu3, mix3final
+from .self_controller import decode_self_scores
 from .source_pair import self2_gelu, self2_mix, self2_norm, self2_prob
 from .source_reductions import (
     gelu5final,
@@ -27,13 +28,8 @@ from .source_reductions import (
 from .text_route import route_text_sources
 
 
-def _route_two_sources(spec, weights, current, history):
-    assert (spec.num_sources, spec.compute_streams) == (2, 4)
-    x = current.reshape(-1, 4096).contiguous()
+def _two_source_scores(spec, weights, x, gamma, decoding):
     n = len(x)
-    gamma = weights.router_norm + 1.0
-    sw = weights.source_norm + 1.0
-    pw = weights.post_norm + 1.0
     sums = x.new_empty(n, dtype=torch.float32)
     norm = torch.empty_like(x)
     self2_norm[(n,)](
@@ -48,22 +44,40 @@ def _route_two_sources(spec, weights, current, history):
         num_warps=16,
         enable_fp_fusion=True,
     )
-    project = packed_linear if spec.clock == 'text' else project_concept_router
-    hidden = project(norm, weights.router_w1)
-    self2_gelu[(triton.cdiv(hidden.numel(), 512),)](
-        hidden, hidden.numel(), XBLOCK=512, num_warps=4, enable_fp_fusion=True
-    )
-    scores = F.linear(hidden, weights.router_w2)
-    probs = torch.empty_like(scores)
-    self2_prob[(triton.cdiv(n * 8, 512),)](
-        scores,
-        weights.static_weight,
-        probs,
-        n * 8,
-        XBLOCK=512,
-        num_warps=4,
-        enable_fp_fusion=True,
-    )
+    if decoding and 0 < n <= 64:
+        probs = decode_self_scores(norm, weights, spec, pair_bias=weights.static_weight)
+    else:
+        project = packed_linear if spec.clock == 'text' else project_concept_router
+        hidden = project(norm, weights.router_w1)
+        self2_gelu[(triton.cdiv(hidden.numel(), 512),)](
+            hidden, hidden.numel(), XBLOCK=512, num_warps=4, enable_fp_fusion=True
+        )
+        scores = F.linear(hidden, weights.router_w2)
+        probs = torch.empty_like(scores)
+        self2_prob[(triton.cdiv(n * 8, 512),)](
+            scores,
+            weights.static_weight,
+            probs,
+            n * 8,
+            XBLOCK=512,
+            num_warps=4,
+            enable_fp_fusion=True,
+        )
+    return sums, probs
+
+
+def _route_two_sources(spec, weights, current, history, decoding=False, self_scores_runtime=None):
+    assert (spec.num_sources, spec.compute_streams) == (2, 4)
+    x = current.reshape(-1, 4096).contiguous()
+    n = len(x)
+    gamma = (weights.router_gain if weights.router_gain is not None else weights.router_norm + 1.0)
+    sw = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0)
+    pw = (weights.post_gain if weights.post_gain is not None else weights.post_norm + 1.0)
+    if (decoding and 0 < n <= 64 and self_scores_runtime is not None and weights.packed_decode_w1 is not None
+            and self_scores_runtime.device == x.device):
+        sums, probs = self_scores_runtime(x, gamma, weights.packed_decode_w1, weights.router_w2, weights.static_weight)
+    else:
+        sums, probs = _two_source_scores(spec, weights, x, gamma, decoding)
     scratch = x.new_empty((4, n, 4096), dtype=torch.float32)
     output = x.new_empty((4, n, 4096))
     self2_mix[(n,)](
@@ -89,7 +103,7 @@ def _route_two_sources(spec, weights, current, history):
     return tuple(v.view_as(current) for v in output.unbind())
 
 
-def _route_three_source_final(spec, weights, current, history):
+def _route_three_source_final(spec, weights, current, history, decoding=False):
     assert (spec.num_sources, spec.compute_streams) == (3, 1)
     x = current.reshape(-1, 4096).contiguous()
     n = len(x)
@@ -97,7 +111,7 @@ def _route_three_source_final(spec, weights, current, history):
     sums = x.new_empty(n, dtype=torch.float32)
     self2_norm[(n,)](
         x,
-        weights.router_norm + 1.0,
+        (weights.router_gain if weights.router_gain is not None else weights.router_norm + 1.0),
         sums,
         norm,
         n,
@@ -107,24 +121,28 @@ def _route_three_source_final(spec, weights, current, history):
         num_warps=16,
         enable_fp_fusion=True,
     )
-    weight = x.new_zeros((8, 4096))
-    weight[:3] = weights.router_w1
-    project = packed_linear if spec.clock == 'text' else project_concept_router
-    raw = project(norm, weight)
-    hidden = x.new_empty((n, 3))
-    gelu3[(triton.cdiv(n * 3, 128),)](
-        raw,
-        hidden,
-        n * 3,
-        XBLOCK=128,
-        num_warps=4,
-        enable_fp_fusion=True,
-    )
-    scores = F.linear(hidden, weights.router_w2)
+    if decoding and 0 < n <= 64:
+        scores = decode_self_scores(norm, weights, spec)
+    else:
+        weight = weights.padded_router_w1
+        if weight is None:
+            weight = F.pad(weights.router_w1, (0, 0, 0, 8 - 3))
+        project = packed_linear if spec.clock == 'text' else project_concept_router
+        raw = project(norm, weight)
+        hidden = x.new_empty((n, 3))
+        gelu3[(triton.cdiv(n * 3, 128),)](
+            raw,
+            hidden,
+            n * 3,
+            XBLOCK=128,
+            num_warps=4,
+            enable_fp_fusion=True,
+        )
+        scores = F.linear(hidden, weights.router_w2)
     temp = x.new_empty(x.shape, dtype=torch.float32)
     out = torch.empty_like(x)
-    sw = weights.source_norm + 1.0
-    pw = weights.post_norm + 1.0
+    sw = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0)
+    pw = (weights.post_gain if weights.post_gain is not None else weights.post_norm + 1.0)
     mix3final[(n,)](
         scores,
         weights.static_weight,
@@ -148,7 +166,7 @@ def _route_three_source_final(spec, weights, current, history):
     return (out.view_as(current),) * 4
 
 
-def _route_concept_sources(spec, weights, current, history):
+def _route_concept_sources(spec, weights, current, history, decoding=False):
     S, R = spec.num_sources, spec.compute_streams
     assert spec.clock == 'concept' and S != 2
     x = current.reshape(-1, 4096).contiguous()
@@ -157,7 +175,7 @@ def _route_concept_sources(spec, weights, current, history):
     sums = x.new_empty(n, dtype=torch.float32)
     self2_norm[(n,)](
         x,
-        weights.router_norm + 1.0,
+        (weights.router_gain if weights.router_gain is not None else weights.router_norm + 1.0),
         sums,
         norm,
         n,
@@ -167,29 +185,36 @@ def _route_concept_sources(spec, weights, current, history):
         num_warps=16,
         enable_fp_fusion=True,
     )
-    if R == 4:
-        hidden = project_concept_router(norm, weights.router_w1)
-        block = 512 if S == 5 else 128
-        self2_gelu[(triton.cdiv(hidden.numel(), block),)](
-            hidden, hidden.numel(), XBLOCK=block, num_warps=4, enable_fp_fusion=True
-        )
+    if decoding and 0 < n <= 64:
+        scores = decode_self_scores(norm, weights, spec)
     else:
-        weight = x.new_zeros((8, 4096))
-        weight[:5] = weights.router_w1
-        raw = F.linear(norm, weight)
-        hidden = x.new_empty((n, 5))
-        gelu5final[(triton.cdiv(hidden.numel(), 256),)](
-            raw,
-            hidden,
-            hidden.numel(),
-            XBLOCK=256,
-            num_warps=4,
-            enable_fp_fusion=True,
-        )
-    scores = F.linear(hidden, weights.router_w2)
+        if R == 4:
+            hidden = project_concept_router(norm, weights.router_w1)
+            block = 512 if S == 5 else 128
+            self2_gelu[(triton.cdiv(hidden.numel(), block),)](
+                hidden, hidden.numel(), XBLOCK=block, num_warps=4, enable_fp_fusion=True
+            )
+        else:
+            weight = weights.padded_router_w1
+            if weight is None:
+                weight = F.pad(weights.router_w1, (0, 0, 0, 8 - 5))
+            raw = F.linear(norm, weight)
+            hidden = x.new_empty((n, 5))
+            gelu5final[(triton.cdiv(hidden.numel(), 256),)](
+                raw,
+                hidden,
+                hidden.numel(),
+                XBLOCK=256,
+                num_warps=4,
+                enable_fp_fusion=True,
+            )
+        scores = F.linear(hidden, weights.router_w2)
+    if decoding and R == 4 and n <= 64:
+        from .self_decode import decode_self_mix
+        return decode_self_mix(current, history, scores, sums, weights)
     h = [z.contiguous() for z in history]
-    sw = weights.source_norm + 1.0
-    pw = weights.post_norm + 1.0
+    sw = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0)
+    pw = (weights.post_gain if weights.post_gain is not None else weights.post_norm + 1.0)
     out = x.new_empty((R, n, 4096))
     if (S, R) != (4, 4):
         scratch = x.new_empty((R, n, 4096), dtype=torch.float32)
@@ -300,12 +325,12 @@ def _route_concept_sources(spec, weights, current, history):
     return result * 4 if R == 1 else result
 
 
-def self_mudd_route(current, history, weights, spec):
+def self_mudd_route(current, history, weights, spec, decoding=False, self_scores_runtime=None):
     key = spec.num_sources, spec.compute_streams
     if key == (2, 4):
-        return _route_two_sources(spec, weights, current, history)
+        return _route_two_sources(spec, weights, current, history, decoding, self_scores_runtime)
     if key == (3, 1):
-        return _route_three_source_final(spec, weights, current, history)
+        return _route_three_source_final(spec, weights, current, history, decoding=decoding)
     if spec.clock == 'concept':
-        return _route_concept_sources(spec, weights, current, history)
-    return route_text_sources(spec, weights, current, history)
+        return _route_concept_sources(spec, weights, current, history, decoding=decoding)
+    return route_text_sources(spec, weights, current, history, decoding=decoding)

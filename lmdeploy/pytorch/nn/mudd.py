@@ -20,8 +20,12 @@ class SelfMudd:
         self.impl = get_backend().build_op(spec,
             enable_deterministic=get_build_model_context().enable_deterministic)
 
-    def __call__(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights) -> MuddStreams:
-        return self.impl.forward(current, history, weights)
+    def prepare_decode_weights(self, router_w1: Tensor) -> Tensor | None:
+        return self.impl.prepare_decode_weights(router_w1)
+
+    def __call__(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights,
+                 decoding: bool = False) -> MuddStreams:
+        return self.impl.forward(current, history, weights, decoding=decoding)
 
 
 class CrossMudd:
@@ -38,5 +42,5 @@ class CrossMudd:
         return self.impl.route_weights(current, reciprocal, weights)
 
     def __call__(self, current: Tensor, sources: tuple[Tensor, ...], streams: MuddStreams,
-                 reciprocal: Tensor, weights: CrossMuddWeights) -> MuddStreams:
-        return self.impl.forward(current, sources, streams, reciprocal, weights)
+                 reciprocal: Tensor, weights: CrossMuddWeights, decoding: bool = False) -> MuddStreams:
+        return self.impl.forward(current, sources, streams, reciprocal, weights, decoding=decoding)
