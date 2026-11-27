@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from lmdeploy.messages import KVTransferConfig
+from lmdeploy.messages import EventType, KVTransferConfig
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput, KVConnectorStepInput
@@ -722,14 +722,21 @@ def test_r3_fa_multimodal_clamp_restores_exact_safe_prefix_and_advances(fa_r3_sc
     assert scheduler.schedule(is_prefill=True).running == [seq]
 
 
-def test_r3_paging_rejection_marks_load_failed_and_recomputes(fa_r3_scheduler):
+@pytest.mark.parametrize('route_shape', [None, (8, 2), (7, 2, 3)], ids=['missing', 'wrong-rank', 'short'])
+def test_r3_paging_rejection_marks_load_failed_and_recomputes(fa_r3_scheduler, monkeypatch, route_shape):
+    import numpy as np
+
+    monkeypatch.setattr('lmdeploy.pytorch.paging.kv_load_coordinator.TRACE_ENABLED', True)
     scheduler, connector, seq = fa_r3_scheduler
     assert scheduler.schedule(is_prefill=True).running == []
     connector.build_connector_meta(KVConnectorStepInput())
     # Simulate a corrupt/missing result after a valid plan and successful worker I/O.
-    scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id}))
+    routes = {} if route_shape is None else {seq.seq_id: np.zeros(route_shape, dtype=np.uint16)}
+    scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id}, routed_experts=routes))
     assert seq.num_history_ids == len(seq.all_routed_experts) == 0
     assert connector._next_save_block.get(seq.seq_id, 0) == 0
     assert scheduler.schedule(is_prefill=True).running == [seq]
     assert connector.build_connector_meta(KVConnectorStepInput()) is None
     assert connector.client.lookup.call_count == 1
+    load_events = [event.type for event in seq.engine_events if event.type.name.startswith('KV_LOAD_')]
+    assert load_events == [EventType.KV_LOAD_STARTED, EventType.KV_LOAD_FAILED]

@@ -473,6 +473,8 @@ class KVLoadCoordinator:
                             or len(record.seq.all_routed_experts) < start):
                         if self.connector is not None:
                             self.connector.reject_load_result(result.request_id)
+                        if TRACE_ENABLED:
+                            record.seq.record_event(EventType.KV_LOAD_FAILED)
                         self._rollback(record)
                         self._finish_cancelled_or_failed(record)
                         continue
