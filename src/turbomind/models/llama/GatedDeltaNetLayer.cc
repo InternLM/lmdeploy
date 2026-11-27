@@ -15,6 +15,7 @@
 #include "src/turbomind/core/scope.h"
 #include "src/turbomind/engine/block.h"
 #include "src/turbomind/kernels/copy/copy.h"
+#include "src/turbomind/kernels/linear_attn/gdn_arch_gate.h"
 #include "src/turbomind/models/llama/gated_delta_net_kernels.h"
 #include "src/turbomind/utils/cuda_utils.h"
 
@@ -360,7 +361,7 @@ void GatedDeltaNetLayer::Setup(int phase, TensorMap& env)
 
     const bool native_verify_input =
         (arch_ == 900 && input_dtype_ == kBfloat16)
-        || (arch_ > 0 && arch_ < 900 && (input_dtype_ == kBfloat16 || input_dtype_ == kFloat16));
+        || (linear_attn::delta_rule::NativeGdnArch(arch_) && (input_dtype_ == kBfloat16 || input_dtype_ == kFloat16));
     const bool verify_candidate = native_verify_input && head_dim_ == 128 && data.speculative_request_count != 0
                                   && data.verify_positions >= 1 && data.verify_positions <= 16;
     if (verify_candidate) {
@@ -808,8 +809,9 @@ size_t GatedDeltaNetLayer::SpeculativeStateJournalBytes(int request_count, int v
     const size_t input_elements = size_t(conv_dim_) + size_t(num_k_heads_ + num_v_heads_) * 128;
     const size_t gate_elements  = size_t(2) * num_v_heads_;
     size_t       bytes          = rows * (byte_size(input_dtype_, input_elements) + gate_elements * sizeof(float));
-    if (((arch_ == 900) || (arch_ > 0 && arch_ < 900)) && (input_dtype_ == kBfloat16 || input_dtype_ == kFloat16)
-        && head_dim_ == 128 && verify_positions >= 1 && verify_positions <= 16) {
+    if (((arch_ == 900) || linear_attn::delta_rule::NativeGdnArch(arch_))
+        && (input_dtype_ == kBfloat16 || input_dtype_ == kFloat16) && head_dim_ == 128 && verify_positions >= 1
+        && verify_positions <= 16) {
         // Commit metadata has the same executor-stream lifetime as the journal.
         const size_t commit_rows = size_t(layer_num_) * request_count;
         bytes += commit_rows * (num_head_groups_ * (sizeof(void*) + 128) + sizeof(int));

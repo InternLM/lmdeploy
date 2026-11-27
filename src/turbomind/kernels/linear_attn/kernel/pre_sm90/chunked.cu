@@ -1,5 +1,7 @@
 #include "src/turbomind/kernels/linear_attn/kernel/pre_sm90/internal.h"
 
+#include "src/turbomind/kernels/linear_attn/kernel/pre_sm90/selection.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -366,15 +368,8 @@ void RunPreSm90Chunk16(const Arguments& args, const Plan& plan, cudaStream_t str
         const char* value = std::getenv("TM_GDN_PREFILL_VBLOCK");
         return Selection{value == nullptr ? 0 : std::atoi(value)};
     }();
-    int vblock = selection.value;
-    if (vblock != 32 && vblock != 64 && vblock != 128) {
-        const int hv = std::max(plan.problem.hv, 1);
-        const int sm = std::max(plan.problem.sm_count, 1);
-        vblock       = hv >= sm ? 128 : (hv * 4 >= sm ? 64 : 32);
-    }
-    if (plan.problem.token_num < 256) {
-        vblock = 128;
-    }
+    const int vblock = SelectPreSm90PrefillVBlock(
+        plan.problem.arch, plan.problem.hv, plan.problem.sm_count, plan.problem.token_num, selection.value);
     switch (vblock) {
         case 32:
             RunPreSm90Chunk16V<T, StateT, 32>(args, plan, stream);
