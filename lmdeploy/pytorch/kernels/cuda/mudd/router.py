@@ -207,3 +207,79 @@ def cross_mudd_weights(raw, norm, w1, w2, static, reciprocal, materialize_projec
     _softmax_stats[(triton.cdiv(rows * 4, 256),)](logits, static, maxima, totals, rows, sources, 256)
     _softmax_output[(triton.cdiv(rows * width, 256),)](logits, static, maxima, totals, result, rows, sources, 256)
     return result
+
+
+@triton.jit
+def router_gelu(in_out_ptr0, xnumel, XBLOCK: tl.constexpr):
+    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
+    xindex = xoffset + tl.arange(0, XBLOCK)[:].to(tl.int64)
+    xmask = xindex < xnumel
+    x0 = xindex
+    tmp0 = tl.load(in_out_ptr0 + (x0), xmask).to(tl.float32)
+    tmp1 = tmp0.to(tl.float32)
+    tmp2 = 0.5
+    tmp3 = tmp1 * tmp2
+    tmp4 = 0.7071067811865476
+    tmp5 = tmp1 * tmp4
+    tmp6 = libdevice.erf(tmp5)
+    tmp7 = 1.0
+    tmp8 = tmp6 + tmp7
+    tmp9 = tmp3 * tmp8
+    tmp10 = tmp9.to(tl.float32)
+    tl.store(in_out_ptr0 + (x0), tmp10, xmask)
+
+
+@triton.jit
+def _two_source_probs(logits, bias, col):
+    # Scores and the probability are stored in BF16 in the two-source reference.
+    scores = logits.to(tl.bfloat16).to(tl.float32) + tl.load(bias + col, col < 8, 0.)[None, :].to(tl.float32)
+    pair = tl.reshape(scores, (16, 8, 2))
+    lhs, rhs = tl.split(pair)
+    maximum = tl.maximum(lhs, rhs)
+    lhs = libdevice.exp(lhs - maximum)
+    rhs = libdevice.exp(rhs - maximum)
+    total = lhs + rhs
+    return tl.reshape(tl.join(lhs / total, rhs / total), (16, 16))
+
+
+@triton.jit
+def _activate_project(partials, weight, scores, rows: tl.constexpr, width: tl.constexpr,
+                      groups: tl.constexpr, tile: tl.constexpr, pair_bias=None):
+    row = tl.program_id(0) * 16 + tl.arange(0, 16)
+    col = tl.arange(0, tile)
+    at = row[:, None] * width + col[None, :]
+    valid = (row[:, None] < rows) & (col[None, :] < width)
+    total = tl.full((16, tile), 0, tl.float32)
+    for group in tl.static_range(groups):
+        total += tl.load(partials + group * rows * width + at, valid, 0.).to(tl.float32)
+    raw = total.to(tl.bfloat16).to(tl.float32)
+    active = ((raw * .5) * (libdevice.erf(raw * .7071067811865476) + 1.)).to(tl.bfloat16)
+    w = tl.load(weight + col[:, None] + col[None, :] * width,
+                (col[:, None] < width) & (col[None, :] < width), 0.)
+    value = tl.dot(active, w)
+    if pair_bias is not None:
+        value = _two_source_probs(value, pair_bias, col)
+    tl.store(scores + at, value, valid)
+
+
+@triton.jit
+def _project_router_scores(hidden, w1, w2, out, rows: tl.constexpr, width: tl.constexpr,
+                    columns: tl.constexpr, tile: tl.constexpr, pair_bias=None):
+    row = tl.program_id(0) * 16 + tl.arange(0, 16)
+    col = tl.arange(0, columns)
+    k = tl.arange(0, tile)
+    acc = tl.full((16, columns), 0., tl.float32)
+    for block in range(4096 // tile):
+        inner = block * tile + k
+        x = tl.load(hidden + row[:, None] * 4096 + inner[None, :], row[:, None] < rows, 0.)
+        weight = tl.load(w1 + col[None, :] * 4096 + inner[:, None], col[None, :] < width, 0.)
+        acc = tl.dot(x, weight, acc)
+    raw = acc.to(tl.bfloat16).to(tl.float32)
+    active = ((raw * .5) * (libdevice.erf(raw * .7071067811865476) + 1.)).to(tl.bfloat16)
+    weight = tl.load(w2 + col[:, None] + col[None, :] * width,
+                     (col[:, None] < width) & (col[None, :] < width), 0.)
+    value = tl.dot(active, weight)
+    if pair_bias is not None:
+        value = _two_source_probs(value, pair_bias, col)
+    tl.store(out + row[:, None] * width + col[None, :], value,
+             (row[:, None] < rows) & (col[None, :] < width))

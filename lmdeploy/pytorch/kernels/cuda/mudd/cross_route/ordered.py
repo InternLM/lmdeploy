@@ -8,17 +8,16 @@ import triton
 from torch.nn import functional as F
 
 from ...packed_linear import packed_linear
-from ..router import project_concept_router
-from .cross_reductions import (
+from ..router import project_concept_router, router_gelu
+from ..source_reductions import stats3, stats5
+from .reductions import (
     cross_mix_3,
     cross_mix_5,
     cross_norm,
     gelu_pad3,
     gelu_pad5,
 )
-from .cross_shared import cross_mix_shared
-from .source_pair import self2_gelu
-from .source_reductions import stats3, stats5
+from .shared import cross_mix_shared
 
 
 def cross_scores(current, reciprocal, weights, materialize_projection):
@@ -48,7 +47,7 @@ def cross_scores(current, reciprocal, weights, materialize_projection):
         ](raw, h, h.numel(), XBLOCK=512, num_warps=8, enable_fp_fusion=True)
     else:
         h = project_concept_router(norm, weights.router_w1)
-        self2_gelu[(triton.cdiv(h.numel(), 256),)](
+        router_gelu[(triton.cdiv(h.numel(), 256),)](
             h, h.numel(), XBLOCK=256, num_warps=4, enable_fp_fusion=True
         )
     # Keep tensor-core accumulation when BLAS would select a single-row GEMV.

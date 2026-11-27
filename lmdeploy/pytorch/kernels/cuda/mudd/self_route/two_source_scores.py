@@ -10,7 +10,7 @@ import torch
 
 from lmdeploy.utils import get_logger
 
-from .source_pair import self2_gelu
+from ..router import router_gelu
 
 # Shared storage for one BF16 input row and an [8, 4096] projection.
 _SHARED_BYTES = (1 + 8) * 4096 * 2
@@ -31,7 +31,7 @@ def _compile():
     from cuda.bindings import nvrtc
 
     source = Path(__file__).with_suffix('.cu').read_bytes()
-    program = _result(nvrtc.nvrtcCreateProgram(source, b'text_self_scores.cu', 0, [], []))
+    program = _result(nvrtc.nvrtcCreateProgram(source, b'two_source_scores.cu', 0, [], []))
     try:
         options = [b'--gpu-architecture=sm_90a', b'--std=c++17', b'--fmad=true']
         status, = nvrtc.nvrtcCompileProgram(program, len(options), options)
@@ -62,7 +62,7 @@ class _TextSelfScores:
         self.function = function
         # Index the exact BF16 GELU from the reference by its input bit pattern.
         self.gelu = torch.arange(65536, device=device, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
-        self2_gelu[(256,)](self.gelu, 65536, XBLOCK=256, num_warps=4, enable_fp_fusion=True)
+        router_gelu[(256,)](self.gelu, 65536, XBLOCK=256, num_warps=4, enable_fp_fusion=True)
         # The table is shared across subsequently loaded models and streams.
         torch.cuda.current_stream(device).synchronize()
 

@@ -1,0 +1,29 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Tensor contracts for fused Cross-MUDD routing."""
+import torch
+
+
+def validate_cross_inputs(current, sources, streams, reciprocal, weights):
+    """Check row alignment, source count and layout-independent weight
+    dimensions."""
+    if current.ndim != 2:
+        raise ValueError('Cross-MUDD requires a matrix of hidden rows.')
+    rows, hidden = current.shape
+    count = len(sources)
+    width = 4 * count
+    if hidden != 4096 or count not in (3, 5) or len(streams) != 4 or reciprocal.shape != (rows, 1):
+        raise ValueError('Cross-MUDD requires width 4096, 3 or 5 sources, four streams and a per-row reciprocal RMS.')
+    if any(x.shape != current.shape or x.device != current.device or x.dtype != current.dtype
+           for x in (*sources, *streams)):
+        raise ValueError('Cross sources and residual streams must match the input rows.')
+    if (not current.is_cuda or current.dtype != torch.bfloat16 or reciprocal.device != current.device
+            or reciprocal.dtype not in (torch.bfloat16, torch.float32)):
+        raise ValueError('Cross-MUDD requires CUDA BF16 rows with reciprocal RMS on the same device.')
+    parameters = ((weights.router_w1, (width, hidden)), (weights.router_w2, (width, width)),
+                  (weights.static_logits, (4, count)), (weights.gate, (4,)), (weights.router_norm, (hidden,)),
+                  (weights.source_norm, (hidden,)), (weights.post_norm, (4, hidden)))
+    gains = ((weights.router_gain, (hidden,)), (weights.source_gain, (hidden,)), (weights.post_gain, (4, hidden)))
+    present_gains = ((v, shape) for v, shape in gains if v is not None)
+    for value, shape in (*parameters, *present_gains):
+        if value.shape != shape or value.device != current.device or value.dtype != current.dtype:
+            raise ValueError('Cross weights and prepared gains must match the BF16 rows and routing dimensions.')

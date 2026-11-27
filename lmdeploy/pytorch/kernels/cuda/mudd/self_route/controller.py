@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 from torch.nn import functional as F
 
-from .decode_scores import _activate_project, _project_router_scores
+from ..router import _activate_project, _project_router_scores
 
 
 @triton.jit

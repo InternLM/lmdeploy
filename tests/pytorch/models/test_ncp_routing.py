@@ -151,9 +151,10 @@ def test_cross_router_zero_gate_and_normalized_weights(stage, sources):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA MUDD')
 @pytest.mark.parametrize('stage,sources', [('predictor', 3), ('decoder', 3), ('decoder', 5)])
 def test_single_row_cross_scores_round_after_accumulation(stage, sources):
-    from lmdeploy.pytorch.kernels.cuda.mudd.xtuner.cross_route import cross_scores
+    from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.ordered import cross_scores
 
-    route = NCPCrossRoute(make_config(hidden_size=4096), sources, torch.bfloat16, 'cuda', stage)
+    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    route = NCPCrossRoute(config, sources, torch.bfloat16, 'cuda', stage)
     route.router_norm_weight.zero_()
     route.router_w1.weight.zero_()
     route.router_w1.weight[:, 0] = 1
@@ -165,6 +166,24 @@ def test_single_row_cross_scores_round_after_accumulation(stage, sources):
     route.router_w2.weight[:, :5] = terms / 8
     scores = cross_scores(hidden, hidden.new_ones((1, 1)), route._weights(), route.materialize_projection)
     torch.testing.assert_close(scores, hidden.new_full((1, 4, sources), 1 + 2**-7), rtol=0, atol=0)
+
+    if stage == 'decoder' and torch.cuda.get_device_capability() == (9, 0):
+        from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.decode_scores import decode_scores
+
+        route.static_logits.zero_()
+        route.source_norm_weight.zero_()
+        route.post_norm_weight.zero_()
+        route.gate_param.zero_()
+        route.prepare_router_weights()
+        weights = route._weights()
+        inverse = hidden.new_ones((1, 1))
+        decoded = decode_scores(hidden, inverse, weights.router_gain, weights.router_w1,
+                                weights.router_w2, route.materialize_projection)
+        torch.testing.assert_close(decoded, scores, rtol=0, atol=0)
+        for decoding in (False, True):
+            streams = (hidden,) * 4
+            result = route(hidden, (hidden,) * sources, streams, inverse, decoding=decoding)
+            assert all(torch.equal(a, b) for a, b in zip(result, streams))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA TE MLP')

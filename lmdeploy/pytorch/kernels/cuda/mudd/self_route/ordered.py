@@ -11,11 +11,8 @@ import triton
 from torch.nn import functional as F
 
 from ...packed_linear import packed_linear
-from ..router import project_concept_router
-from .final_projection import gelu3, mix3final
-from .self_controller import decode_self_scores
-from .source_pair import self2_gelu, self2_mix, self2_norm, self2_prob
-from .source_reductions import (
+from ..router import project_concept_router, router_gelu
+from ..source_reductions import (
     gelu5final,
     mix3,
     mix4,
@@ -25,7 +22,10 @@ from .source_reductions import (
     stats4,
     stats5,
 )
-from .text_route import route_text_sources
+from .controller import decode_self_scores
+from .final_projection import gelu3, mix3final
+from .text import route_text_sources
+from .two_source_ops import self2_mix, self2_norm, self2_prob
 
 
 def _two_source_scores(spec, weights, x, gamma, decoding):
@@ -49,7 +49,7 @@ def _two_source_scores(spec, weights, x, gamma, decoding):
     else:
         project = packed_linear if spec.clock == 'text' else project_concept_router
         hidden = project(norm, weights.router_w1)
-        self2_gelu[(triton.cdiv(hidden.numel(), 512),)](
+        router_gelu[(triton.cdiv(hidden.numel(), 512),)](
             hidden, hidden.numel(), XBLOCK=512, num_warps=4, enable_fp_fusion=True
         )
         scores = F.linear(hidden, weights.router_w2)
@@ -191,7 +191,7 @@ def _route_concept_sources(spec, weights, current, history, decoding=False):
         if R == 4:
             hidden = project_concept_router(norm, weights.router_w1)
             block = 512 if S == 5 else 128
-            self2_gelu[(triton.cdiv(hidden.numel(), block),)](
+            router_gelu[(triton.cdiv(hidden.numel(), block),)](
                 hidden, hidden.numel(), XBLOCK=block, num_warps=4, enable_fp_fusion=True
             )
         else:
@@ -210,7 +210,7 @@ def _route_concept_sources(spec, weights, current, history, decoding=False):
             )
         scores = F.linear(hidden, weights.router_w2)
     if decoding and R == 4 and n <= 64:
-        from .self_decode import decode_self_mix
+        from .decode import decode_self_mix
         return decode_self_mix(current, history, scores, sums, weights)
     h = [z.contiguous() for z in history]
     sw = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0)
