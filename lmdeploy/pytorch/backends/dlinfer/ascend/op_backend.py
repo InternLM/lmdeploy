@@ -4,7 +4,7 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import torch
@@ -27,6 +27,10 @@ def _get_cpu_attention_metadata(cu_seqlens_q: torch.Tensor,
     kv_seqlens_cpu = kv_seqlens.cpu()
     cu_seqlens_q_cpu = cu_seqlens_q.cpu()
     return cu_seqlens_q_cpu, kv_seqlens_cpu
+
+
+# A/B switch for the deferred decode seqlens copy.
+_DEFER_CPU_SEQLENS = os.environ.get('LMD_DEFER_CPU_SEQLENS', '1') == '1'
 
 
 def _is_sparse_attention(model_config: ModelConfig) -> bool:
@@ -258,10 +262,6 @@ class AscendOpsBackend(DlinferOpsBackend):
             (1, 0),
         )
         is_sparse_attention = _is_sparse_attention(step_context.model_config)
-        if is_sparse_attention:
-            cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
-        else:
-            cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
 
         if not step_context.is_decoding:
             is_prefill_no_cache = (
@@ -274,6 +274,19 @@ class AscendOpsBackend(DlinferOpsBackend):
             is_multi_token_decoding = step_context.max_q_seqlen > 1
             # is_decoding: True only for regular single-token decode (original semantics)
             is_decoding = not is_multi_token_decoding
+
+        cpu_seqlen_fn = None
+        if is_sparse_attention:
+            cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
+        elif (is_decoding or is_multi_token_decoding) and _DEFER_CPU_SEQLENS:
+            # Decode (incl. the MTP 1+N verify) reaches the paged attention op
+            # through the graph, which reads a device seqlens buffer: leave the
+            # (stream-blocking) device copy to its first use so the host is not
+            # stalled behind kernels queued by earlier forwards.
+            cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
+            cpu_seqlen_fn = partial(_get_cpu_attention_metadata, cu_seqlens_q, kv_seqlens)
+        else:
+            cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
 
         def get_total_slots():
             if cls.total_slots is None:
@@ -478,6 +491,18 @@ class AscendOpsBackend(DlinferOpsBackend):
                 step_context.input_ids.numel(),
             )
             attention_mask = []
+        elif is_multi_token_decoding and cls.enable_graph and _DEFER_CPU_SEQLENS:
+            # 1+N verify under cudagraph: the same indices the host loop builds
+            # below, computed on device so the metadata needs no host seqlens.
+            kv_start_indices = _get_device_kv_start_indices(
+                step_context.q_seqlens,
+                step_context.kv_seqlens,
+                cu_seqlens_q,
+                step_context.block_offsets,
+                block_size,
+                step_context.input_ids.numel(),
+            )
+            attention_mask = [get_fia_causal_mask()]
         else:
             q_seqlens_list, kv_seqlens_list = get_list_seqlens(
                 is_decoding, is_prefill_no_cache, cu_seqlens_q_cpu,
@@ -558,6 +583,7 @@ class AscendOpsBackend(DlinferOpsBackend):
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_q_cpu=cu_seqlens_q_cpu,
             kv_seqlens_cpu=kv_seqlens_cpu,
+            cpu_seqlen_fn=cpu_seqlen_fn,
             kv_start_indices=kv_start_indices,
             block_size=block_size,
             attention_mask=attention_mask,

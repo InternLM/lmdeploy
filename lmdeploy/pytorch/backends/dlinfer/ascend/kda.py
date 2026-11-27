@@ -111,22 +111,70 @@ class AscendKdaImpl(KdaImpl):
             return output
         if (recurrent_state.dim() == 5 and  # per-step ring pool
                 (metadata.is_decoding or metadata.is_multi_token_decoding)):
-            # Spec window: one KDA call per step, reusing the state buffer
-            # (inplace_final_state keeps it valid for the next step). The op's
-            # own 2-D state table would do it in one call but runs ~8x slower.
-            # Tokens are request-blocked (metadata.cu_seqlens = [0, steps,
-            # 2*steps, ...]) while each call yields [1, 1, reqs, ...] per step,
-            # so the outputs are interleaved with stack, not concatenated.
+            # Spec window. The op reads each row's entry from column 0 and
+            # writes token t's state to column t, so a single launch covers the
+            # whole window once the entry is staged one slot ahead (the slot
+            # the first token overwrites) and every later write lands on the
+            # ring slot the next step reads. Its state table addresses rows of
+            # a [row, heads, v, k] tensor, so a pool whose rows cannot be laid
+            # out that way keeps the per-step loop below.
             orig = q.shape
             ids = state_ids.to(torch.int64).clamp_min(0)
             reqs = ids.numel()
             steps = orig[1] // reqs
             ring = recurrent_state.size(1)
-            history = metadata.cache_seqlens.to(torch.int64)
+            tail = recurrent_state.shape[2:]
+            row = tail.numel()
+            flat, state_rows = None, 0
+            # A layer is a strided view of the state cache, so its slot rows
+            # are not a linear run. as_strided keeps the layer's storage
+            # offset and lays the rows out linearly, which is exactly the row
+            # namespace of the op's 2-D state table.
+            if (recurrent_state.stride(1) == row
+                    and recurrent_state.stride(0) % row == 0):
+                span = (recurrent_state.size(0) - 1) * (
+                    recurrent_state.stride(0) // row) + ring
+                flat = recurrent_state.as_strided(
+                    (span, *tail), (row, *recurrent_state.stride()[2:]))
+                state_rows = recurrent_state.stride(0) // row
+            if flat is not None:
+                # The slot vectors are step-wide, not per-layer.
+                spec = getattr(metadata, 'kda_spec_slots', None)
+                if spec is None:
+                    history = metadata.cache_seqlens.to(torch.int64)
+                    rows = ids * state_rows
+                    spec = ((rows[:, None] + torch.stack(
+                        [(history + t + 1).remainder(ring)
+                         for t in range(steps)], dim=1)),
+                        rows + history.remainder(ring),
+                        rows + (history + 1).remainder(ring))
+                    metadata.kda_spec_slots = spec
+                table, src, dst = spec
+                # setitem, not index_copy_: the latter runs ~15x slower here.
+                flat[dst] = flat.index_select(0, src)
+                output, _ = self.recurrent_kda(
+                    q.contiguous(), k.contiguous(), v.contiguous(),
+                    gate.contiguous(), beta.contiguous(), flat,
+                    cu_seqlens=cu, ssm_state_indices=table,
+                    A_log=a_log.reshape(-1).contiguous(),
+                    dt_bias=dt_bias.contiguous(),
+                    layout="BSND", scale=head_dim ** -0.5,
+                    output_final_state=False, inplace_final_state=True,
+                    state_v_first=True, use_qk_l2norm_in_kernel=True,
+                    use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+                    safe_gate=lower_bound is not None,
+                    lower_bound=lower_bound if lower_bound is not None else -5.0)
+                return output
+            # Tokens are request-blocked (metadata.cu_seqlens = [0, steps,
+            # 2*steps, ...]) while each call yields [1, 1, reqs, ...] per step
+            # and reuses the state buffer it leaves behind, so only the first
+            # step gathers from the pool and the outputs are interleaved with
+            # stack, not concatenated.
             window = torch.arange(
                 1, reqs + 1, device=q.device, dtype=torch.int32)
             step_cu = torch.arange(
                 reqs + 1, device=q.device, dtype=torch.int32)
+            history = metadata.cache_seqlens.to(torch.int64)
             outs, padded = [], None
             for step in range(steps):
                 if padded is None:

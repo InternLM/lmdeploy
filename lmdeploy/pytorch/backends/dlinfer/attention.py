@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from torch import Tensor
@@ -19,12 +19,27 @@ class DlinferAttentionMetadata(AttentionMetadata):
     kv_flatten_size: int = 1
     cu_seqlens_q_cpu: Tensor | None = None
     kv_seqlens_cpu: Tensor | None = None
+    # Builds (cu_seqlens_q_cpu, kv_seqlens_cpu) on first use.
+    cpu_seqlen_fn: Callable[[], tuple[Tensor, Tensor]] | None = None
     quant_meta: dict = None
     has_initial_state: Tensor | None = None
     is_multi_token_decoding: bool = False
     spec_conv_offsets: Sequence[Tensor] | None = None
     spec_state_offsets: Sequence[Tensor] | None = None
     cache_seqlens: Tensor | None = None
+
+    def resolve_cpu_seqlens(self):
+        """Host seqlens for the paged attention op, fetched on first use.
+
+        Single-token decode defers the device->host copy to here. A graph
+        replay never reaches it (the paged op reads a device seqlen buffer),
+        so no host sync sits between one step's queued forward and the next.
+        """
+        if self.cpu_seqlen_fn is not None:
+            if self.cu_seqlens_q_cpu is None or self.kv_seqlens_cpu is None:
+                self.cu_seqlens_q_cpu, self.kv_seqlens_cpu = self.cpu_seqlen_fn()
+            self.cpu_seqlen_fn = None
+        return self.cu_seqlens_q_cpu, self.kv_seqlens_cpu
 
 
 class DlinferAttentionImpl(AttentionImpl[DlinferAttentionMetadata]):
@@ -83,8 +98,6 @@ class DlinferAttentionImpl(AttentionImpl[DlinferAttentionMetadata]):
         q_seqlens = attn_metadata.q_seqlens
         cu_seqlens_q = attn_metadata.cu_seqlens_q
         kv_seqlens = attn_metadata.kv_seqlens
-        cu_seqlens_q_cpu = attn_metadata.cu_seqlens_q_cpu
-        kv_seqlens_cpu = attn_metadata.kv_seqlens_cpu
         is_decoding = attn_metadata.is_decoding
         kv_start_indices = attn_metadata.kv_start_indices
         block_size = attn_metadata.block_size
@@ -140,6 +153,7 @@ class DlinferAttentionImpl(AttentionImpl[DlinferAttentionMetadata]):
                 attn_output=attn_output,
             )
 
+        cu_seqlens_q_cpu, kv_seqlens_cpu = attn_metadata.resolve_cpu_seqlens()
         attn_output = self.paged_attention_fwd(
             query,
             key,
