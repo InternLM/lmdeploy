@@ -8,6 +8,8 @@ from lmdeploy.pytorch.kernels.ascend.fused_moe import (
     AscendMoeMetadata,  # noqa: F401
     fused_moe,
     fused_moe_w8a8,
+    pack_w8a8_scales,
+    weights_in_fused_layout,
 )
 from lmdeploy.pytorch.kernels.ascend.moe_gating_topk_softmax import moe_gating_topk_softmax
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
@@ -48,12 +50,14 @@ class AscendFusedMoEImpl(FusedMoEImpl):
         renormalize: bool = False,
         ep_size: int = 1,
         ep_group: torch.distributed.ProcessGroup = None,
+        output_scale: float = 1.0,
     ):
         self.top_k = top_k
         self.num_experts = num_experts
         self.renormalize = renormalize
         self.ep_size = ep_size
         self.ep_group = ep_group
+        self.output_scale = output_scale
         self.expert_ids_per_ep_rank = None
         self.chunked_moe_layout = None
         if self.ep_size > 1:
@@ -113,7 +117,7 @@ class AscendFusedMoEImpl(FusedMoEImpl):
         moe_metadata = getattr(step_context, 'moe_metadata', None)
         if moe_metadata is not None:
             moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
-        return fused_moe(
+        output = fused_moe(
             hidden_states,
             gate_up_weights,
             down_weights,
@@ -124,18 +128,20 @@ class AscendFusedMoEImpl(FusedMoEImpl):
             moe_metadata,
             self.chunked_moe_layout,
         )
+        return output * self.output_scale if self.output_scale != 1.0 else output
 
 
 def _build_fused_moe(spec: FusedMoEBuildSpec) -> FusedMoEImpl:
     """Build a LMDeploy fused MoE implementation."""
-    if spec.fp32_acc or spec.output_scale != 1.0:
-        raise NotImplementedError('LMDeploy fused MoE does not support fp32_acc or output_scale.')
+    if spec.fp32_acc:
+        raise NotImplementedError('LMDeploy fused MoE does not support fp32_acc.')
     return AscendFusedMoEImpl(
         top_k=spec.top_k,
         num_experts=spec.num_experts,
         renormalize=spec.renormalize,
         ep_size=spec.ep_size,
         ep_group=spec.ep_group,
+        output_scale=spec.output_scale,
     )
 
 
@@ -151,12 +157,16 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         ep_group: torch.distributed.ProcessGroup = None,
         out_dtype: torch.dtype = torch.bfloat16,
         quant_dtype: torch.dtype = torch.int8,
+        swiglu_limit: float = 0.0,
     ):
         AscendFusedMoEImpl.__init__(self, top_k, num_experts, renormalize, ep_size, ep_group)
         if quant_dtype != torch.int8:
             raise ValueError(f"Ascend W8A8 MoE requires torch.int8, got {quant_dtype}")
         self.out_dtype = out_dtype
         self.quant_dtype = quant_dtype
+        self.swiglu_limit = swiglu_limit
+        self.use_fused_op = False
+        self._fused_scales = None
 
     def update_weights(
         self,
@@ -165,8 +175,17 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         gate_up_scale: torch.Tensor,
         down_scale: torch.Tensor,
     ):
-        """Keep OI weights and satisfy Ascend quant-GMM scale dtype rules."""
+        """Pack scales for dispatch_ffn_combine when weights arrive as NZ.
+
+        Whether the expert weights went to the fused NZ layout is decided at
+        weight-load time; the weight format is that decision.
+        """
         scale_dtype = torch.bfloat16 if self.out_dtype == torch.bfloat16 else torch.float32
+        if weights_in_fused_layout(gate_up_weights):
+            self.use_fused_op = True
+            self._fused_scales = pack_w8a8_scales(gate_up_scale, down_scale)
+        else:
+            self.use_fused_op = False
         gate_up_scale = gate_up_scale.to(scale_dtype)
         down_scale = down_scale.to(scale_dtype)
         return gate_up_weights, down_weights, gate_up_scale, down_scale
@@ -188,6 +207,8 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         if moe_metadata is None:
             raise RuntimeError('Ascend W8A8 MoE requires moe_metadata in the current step context.')
         moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
+        if self.use_fused_op and moe_metadata.moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA):
+            gate_up_scale, down_scale = self._fused_scales
         return fused_moe_w8a8(
             hidden_states,
             gate_up_weights,
@@ -199,6 +220,8 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
             self.top_k,
             self.renormalize,
             moe_metadata,
+            self.use_fused_op,
+            self.swiglu_limit,
         )
 
 
@@ -212,4 +235,5 @@ def _build_fused_moe_w8a8(spec: FusedMoEW8A8BuildSpec) -> FusedMoEW8A8Impl:
         ep_group=spec.ep_group,
         out_dtype=spec.output_dtype,
         quant_dtype=spec.quant_dtype,
+        swiglu_limit=spec.swiglu_limit,
     )

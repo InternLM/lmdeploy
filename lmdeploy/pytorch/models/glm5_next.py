@@ -132,7 +132,7 @@ def _glm_swiglu_impl(intermediate: torch.Tensor,
             # replaces the eager clamp/sigmoid/mul chain and its per-call
             # fp32 casts.  Parity vs eager: bitwise except 1 bf16 ulp on
             # ~0.0004% of boundary values.
-            from dlinfer.vendor.ascend.triton_ops.swiglu import swiglu_clamp
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.swiglu import swiglu_clamp
             output = swiglu_clamp(intermediate, swiglu_limit)
         except Exception:
             gate, up = intermediate.chunk(2, dim=-1)
@@ -187,7 +187,7 @@ def _paged_kpool_topk_npu(qbar: torch.Tensor, cache: torch.Tensor,
     if qbar.device.type != 'npu':
         return None
     try:
-        from lmdeploy.pytorch.kernels.dlinfer.kpool_scores import (
+        from lmdeploy.pytorch.kernels.ascend.kpool_scores import (
             paged_kpool_topk_bf16)
     except Exception:
         return None
@@ -208,7 +208,7 @@ def _paged_kpool_expand_npu(best_ids: torch.Tensor,
     if best_ids.device.type != 'npu':
         return None
     try:
-        from lmdeploy.pytorch.kernels.dlinfer.kpool_scores import (
+        from lmdeploy.pytorch.kernels.ascend.kpool_scores import (
             paged_kpool_expand_npu)
     except Exception:
         return None
@@ -234,7 +234,7 @@ def _paged_kpool_update_npu(keys: torch.Tensor, scores: torch.Tensor,
     if keys.device.type != 'npu':
         return False
     try:
-        from lmdeploy.pytorch.kernels.dlinfer.kpool_scores import (
+        from lmdeploy.pytorch.kernels.ascend.kpool_scores import (
             paged_kpool_update_npu)
     except Exception:
         return False
@@ -644,7 +644,7 @@ class Glm5NextNoauxTCRouter(nn.Module):
         """Return normalized weights and expert ids."""
         if router_logits.device.type == 'npu':
             if _fused_noaux_router_available():
-                from lmdeploy.pytorch.kernels.dlinfer import moe_gating_top_k
+                from lmdeploy.pytorch.kernels.ascend import moe_gating_top_k
                 # D6: the npu op returns int32 ids natively and dlinfer
                 # consumes int32; the int64 round trip was 2 casts/layer.
                 # The op also requires bias.dtype == logits.dtype; the
@@ -1035,7 +1035,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         # Ascend uses dlinfer's native paged attention for the latent cache
         # layout; CUDA FlashMLA must not be imported there.
         self.use_dense_dlinfer = type(dense_mla_impl).__module__.startswith(
-            'lmdeploy.pytorch.backends.dlinfer')
+            'lmdeploy.pytorch.backends.ascend')
         if self.use_dense_dlinfer:
             # Ascend stores pooled keys as plain BF16 in a token-block-aligned
             # paged cache (vLLM-Ascend's GLM KPool layout) and scores them in
