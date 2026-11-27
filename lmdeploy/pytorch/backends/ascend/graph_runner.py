@@ -135,9 +135,12 @@ def fill_buffers_cudagraph(
     if not _is_sparse_attention(graph_meta):
         kv_seqlens_cpu: Tensor = attn_metadata.kv_seqlens_cpu
         if kv_seqlens_cpu is None:
-            raise RuntimeError('Ascend paged-attention graph requires kv_seqlens_cpu')
-        input_buffers['kv_seqlens_cpu'].fill_(0)
-        input_buffers['kv_seqlens_cpu'][:batch_size] = kv_seqlens_cpu
+            # Host seqlens were deferred: hand the paged attention op the device
+            # buffer instead, so replay needs no device->host copy at all.
+            input_buffers['kv_seqlens_cpu'] = input_buffers['kv_seqlens']
+        else:
+            input_buffers['kv_seqlens_cpu'].fill_(0)
+            input_buffers['kv_seqlens_cpu'][:batch_size] = kv_seqlens_cpu
     input_buffers['kv_start_indices'].fill_(-1)
     input_buffers['kv_start_indices'][: kv_start_indices.size(0)] = kv_start_indices
     if x_active_mask is not None:
