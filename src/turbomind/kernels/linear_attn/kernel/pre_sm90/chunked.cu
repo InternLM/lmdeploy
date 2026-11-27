@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 #include "src/turbomind/kernels/core/array_ops.h"
 #include "src/turbomind/kernels/core/layout.h"
@@ -15,7 +16,7 @@ namespace turbomind::linear_attn::delta_rule::detail {
 
 using namespace gemm;
 
-template<int HeadDim, int ChunkSize, int BlockDim, class T, class StateT>
+template<int HeadDim, int ChunkSize, int BlockDim, class T, class StateT, int VBlock = HeadDim>
 __global__ void ChunkedGdrKernel(T*             out,
                                  int64_t        out_batch_stride,
                                  int64_t        out_token_stride,
@@ -46,11 +47,15 @@ __global__ void ChunkedGdrKernel(T*             out,
     constexpr int C = ChunkSize;
     constexpr int D = HeadDim;
 
-    const int sequence        = int(blockIdx.x) / hv;
-    const int value_head      = int(blockIdx.x) % hv;
-    const int key_head        = value_head / (hv / hq);
-    const int token_begin     = q_offsets[sequence];
-    const int sequence_length = q_offsets[sequence + 1] - token_begin;
+    constexpr int VSplit          = D / VBlock;
+    const int     sequence        = int(blockIdx.x) / (hv * VSplit);
+    const int     rem             = int(blockIdx.x) % (hv * VSplit);
+    const int     value_head      = rem / VSplit;
+    const int     split           = rem % VSplit;
+    const int     value_begin     = split * VBlock;
+    const int     key_head        = value_head / (hv / hq);
+    const int     token_begin     = q_offsets[sequence];
+    const int     sequence_length = q_offsets[sequence + 1] - token_begin;
 
     const int head_group = value_head / heads_per_block;
     const int local_head = value_head % heads_per_block;
@@ -58,10 +63,11 @@ __global__ void ChunkedGdrKernel(T*             out,
                   + state_layer_offset + int64_t(local_head) * D * D;
 
     constexpr int tile_k    = 8;
-    constexpr int tile_v    = 8;
+    constexpr int tile_v    = VBlock == D ? 8 : 4;
     constexpr int k_threads = D / tile_k;
     constexpr int v_threads = BlockDim / k_threads;
-    constexpr int v_iters   = (D / tile_v + v_threads - 1) / v_threads;
+    constexpr int v_iters   = (VBlock / tile_v + v_threads - 1) / v_threads;
+    static_assert(VBlock == tile_v * v_threads * v_iters);
 
     const int offset_k = threadIdx.x % k_threads;
     const int offset_v = threadIdx.x / k_threads;
@@ -70,7 +76,7 @@ __global__ void ChunkedGdrKernel(T*             out,
 
     extern __shared__ __align__(16) char smem_buf[];
 
-    {
+    if constexpr (VBlock == D) {
         using Map_S          = ThreadMap_V2<D, D, sizeof(uint4) / sizeof(StateT), Raked, BlockDim / WARP_SIZE>;
         constexpr int kBase  = sizeof(StateT) == 4 ? 2 : 3;
         constexpr int kShift = 10 - kBase;
@@ -109,6 +115,18 @@ __global__ void ChunkedGdrKernel(T*             out,
                     reinterpret_cast<Array<float, Map_S::kAccessC>&>(vec_S[v_iter][k_idx][c * Map_S::kAccessC]) =
                         cast<float>(tmp);
                 }
+            }
+        }
+    }
+    else {
+        PRAGMA_UNROLL
+        for (int v_iter = 0; v_iter < v_iters; ++v_iter) {
+            PRAGMA_UNROLL
+            for (int k_idx = 0; k_idx < tile_k; ++k_idx) {
+                Array<StateT, tile_v> tmp;
+                Load(tmp,
+                     state + (offset_k * tile_k + k_idx) * D + value_begin + (offset_v + v_iter * v_threads) * tile_v);
+                vec_S[v_iter][k_idx] = cast<float>(tmp);
             }
         }
     }
@@ -190,7 +208,7 @@ __global__ void ChunkedGdrKernel(T*             out,
 
             PRAGMA_UNROLL
             for (int v_iter = 0; v_iter < v_iters; ++v_iter) {
-                const int value_base = (offset_v + v_iter * v_threads) * tile_v;
+                const int value_base = value_begin + (offset_v + v_iter * v_threads) * tile_v;
                 float     vec_v[tile_v];
                 PRAGMA_UNROLL
                 for (int v_idx = 0; v_idx < tile_v; ++v_idx) {
@@ -240,55 +258,71 @@ __global__ void ChunkedGdrKernel(T*             out,
     }
 
     if (!finished[sequence]) {
-        using Map_S          = ThreadMap_V2<D, D, sizeof(uint4) / sizeof(StateT), Raked, BlockDim / WARP_SIZE>;
-        constexpr int kBase  = sizeof(StateT) == 4 ? 2 : 3;
-        constexpr int kShift = 10 - kBase;
-        using Layout         = SmemLayoutV2<D, D, -1, -1, Swizzle<4, kBase, kShift>>;
-        SmemAccessor<StateT, Layout> smem_S{reinterpret_cast<StateT*>(smem_buf)};
-        constexpr int                kAccessC = Map_S::kAccessC;
+        if constexpr (VBlock == D) {
+            using Map_S          = ThreadMap_V2<D, D, sizeof(uint4) / sizeof(StateT), Raked, BlockDim / WARP_SIZE>;
+            constexpr int kBase  = sizeof(StateT) == 4 ? 2 : 3;
+            constexpr int kShift = 10 - kBase;
+            using Layout         = SmemLayoutV2<D, D, -1, -1, Swizzle<4, kBase, kShift>>;
+            SmemAccessor<StateT, Layout> smem_S{reinterpret_cast<StateT*>(smem_buf)};
+            constexpr int                kAccessC = Map_S::kAccessC;
 
-        PRAGMA_UNROLL
-        for (int v_iter = 0; v_iter < v_iters; ++v_iter) {
             PRAGMA_UNROLL
-            for (int k_idx = 0; k_idx < tile_k; ++k_idx) {
+            for (int v_iter = 0; v_iter < v_iters; ++v_iter) {
                 PRAGMA_UNROLL
-                for (int c = 0; c < tile_v / kAccessC; ++c) {
-                    auto tmp =
-                        cast<StateT>(reinterpret_cast<Array<float, kAccessC>&>(vec_S[v_iter][k_idx][c * kAccessC]));
-                    Store(&smem_S(offset_k * tile_k + k_idx, (offset_v + v_iter * v_threads) * tile_v + c * kAccessC),
-                          tmp);
+                for (int k_idx = 0; k_idx < tile_k; ++k_idx) {
+                    PRAGMA_UNROLL
+                    for (int c = 0; c < tile_v / kAccessC; ++c) {
+                        auto tmp =
+                            cast<StateT>(reinterpret_cast<Array<float, kAccessC>&>(vec_S[v_iter][k_idx][c * kAccessC]));
+                        Store(
+                            &smem_S(offset_k * tile_k + k_idx, (offset_v + v_iter * v_threads) * tile_v + c * kAccessC),
+                            tmp);
+                    }
+                }
+            }
+            __syncthreads();
+
+            const int warp_id = threadIdx.x / WARP_SIZE;
+            const int lane_id = threadIdx.x % WARP_SIZE;
+            PRAGMA_UNROLL
+            for (int s = 0; s < Map_S::kIterS; ++s) {
+                Array<StateT, Map_S::kAccessC> vec;
+                PRAGMA_UNROLL
+                for (int c = 0; c < Map_S::kIterC; ++c) {
+                    const auto [vd, kd] = Map_S::get_offset(warp_id, lane_id);
+                    const int final_vd  = vd + c * Map_S::kDeltaC;
+                    const int final_kd  = kd + s * Map_S::kDeltaS;
+                    Load(vec, &smem_S(final_kd, final_vd));
+                    Store(state + final_kd * D + final_vd, vec);
                 }
             }
         }
-        __syncthreads();
-
-        const int warp_id = threadIdx.x / WARP_SIZE;
-        const int lane_id = threadIdx.x % WARP_SIZE;
-        PRAGMA_UNROLL
-        for (int s = 0; s < Map_S::kIterS; ++s) {
-            Array<StateT, Map_S::kAccessC> vec;
+        else {
             PRAGMA_UNROLL
-            for (int c = 0; c < Map_S::kIterC; ++c) {
-                const auto [vd, kd] = Map_S::get_offset(warp_id, lane_id);
-                const int final_vd  = vd + c * Map_S::kDeltaC;
-                const int final_kd  = kd + s * Map_S::kDeltaS;
-                Load(vec, &smem_S(final_kd, final_vd));
-                Store(state + final_kd * D + final_vd, vec);
+            for (int v_iter = 0; v_iter < v_iters; ++v_iter) {
+                PRAGMA_UNROLL
+                for (int k_idx = 0; k_idx < tile_k; ++k_idx) {
+                    auto tmp = cast<StateT>(vec_S[v_iter][k_idx]);
+                    Store(state + (offset_k * tile_k + k_idx) * D + value_begin
+                              + (offset_v + v_iter * v_threads) * tile_v,
+                          tmp);
+                }
             }
         }
     }
 }
 
-template<class T, class StateT>
-void RunPreSm90Chunk16(const Arguments& args, const Plan& plan, cudaStream_t stream)
+template<class T, class StateT, int VBlock>
+void RunPreSm90Chunk16V(const Arguments& args, const Plan& plan, cudaStream_t stream)
 {
-    constexpr int kBlockDim  = 256;
+    constexpr int kBlockDim  = VBlock == 32 ? 128 : 256;
     constexpr int kChunkSize = 16;
-    const int     grid       = plan.problem.sequence_num * plan.problem.hv;
-    const size_t  state_smem = 128 * 128 * sizeof(StateT);
+    constexpr int kSplits    = 128 / VBlock;
+    const int     grid       = plan.problem.sequence_num * plan.problem.hv * kSplits;
+    const size_t  state_smem = VBlock == 128 ? size_t(128) * 128 * sizeof(StateT) : 0;
     const size_t  chunk_smem = 3 * kChunkSize * (128 + 4) * sizeof(float) + 2 * kChunkSize * sizeof(float);
     const size_t  smem_bytes = std::max(state_smem, chunk_smem);
-    auto          kernel     = ChunkedGdrKernel<128, kChunkSize, kBlockDim, T, StateT>;
+    auto          kernel     = ChunkedGdrKernel<128, kChunkSize, kBlockDim, T, StateT, VBlock>;
     if (smem_bytes > (48u << 10)) {
         TM_CUDA_CHECK(
             cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
@@ -320,6 +354,38 @@ void RunPreSm90Chunk16(const Arguments& args, const Plan& plan, cudaStream_t str
                                                     plan.problem.num_head_groups,
                                                     plan.problem.heads_per_block);
     TM_CUDA_CHECK(cudaGetLastError());
+}
+
+template<class T, class StateT>
+void RunPreSm90Chunk16(const Arguments& args, const Plan& plan, cudaStream_t stream)
+{
+    struct Selection {
+        int value{};
+    };
+    static const Selection selection = [] {
+        const char* value = std::getenv("TM_GDN_PREFILL_VBLOCK");
+        return Selection{value == nullptr ? 0 : std::atoi(value)};
+    }();
+    int vblock = selection.value;
+    if (vblock != 32 && vblock != 64 && vblock != 128) {
+        const int hv = std::max(plan.problem.hv, 1);
+        const int sm = std::max(plan.problem.sm_count, 1);
+        vblock       = hv >= sm ? 128 : (hv * 4 >= sm ? 64 : 32);
+    }
+    if (plan.problem.token_num < 256) {
+        vblock = 128;
+    }
+    switch (vblock) {
+        case 32:
+            RunPreSm90Chunk16V<T, StateT, 32>(args, plan, stream);
+            break;
+        case 64:
+            RunPreSm90Chunk16V<T, StateT, 64>(args, plan, stream);
+            break;
+        default:
+            RunPreSm90Chunk16V<T, StateT, 128>(args, plan, stream);
+            break;
+    }
 }
 
 #define DEFINE_PRE_SM90_CALLBACK(name, implementation, InputT, StateT)                                                 \
