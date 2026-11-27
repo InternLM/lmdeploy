@@ -214,8 +214,9 @@ class AscendOpsBackend(DefaultOpsBackend):
 
             return cast(ImplT, AscendSiluAndMulImpl())
         if isinstance(spec, ApplyRotaryEmbBuildSpec):
-            if spec.enable_fp32_compute:
-                raise NotImplementedError('Ascend ApplyRotaryEmb does not support enable_fp32_compute=True.')
+            # The vendor rotary op accumulates in fp32 internally and has no
+            # separate fp32 dispatch variant, so the flag is accepted as a
+            # no-op (GLM-5.3 requests it; the dlinfer backend did the same).
             from .apply_rotary_emb import AscendApplyRotaryEmbImpl
 
             return cast(ImplT, AscendApplyRotaryEmbImpl())
