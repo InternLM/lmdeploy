@@ -168,6 +168,20 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         self.use_fused_op = False
         self._fused_scales = None
 
+    @staticmethod
+    def _to_nz(weights: torch.Tensor) -> torch.Tensor:
+        if weights_in_fused_layout(weights) or weights.device.type != 'npu':
+            return weights
+        from lmdeploy.pytorch.kernels.ascend.moe import ensure_fused_moe_op
+        if not ensure_fused_moe_op():
+            return weights
+        import torch_npu
+        # NZ storage passed to NPU ops is misread without the internal-format path.
+        torch_npu.npu.config.allow_internal_format = True
+        # shortcut: CANN 9.2.1 rejects the ND->NZ copy_ for these shapes,
+        # npu_format_cast is the equivalent (roundtrip-verified) path.
+        return torch_npu.npu_format_cast(weights.detach().transpose(1, 2).contiguous(), 29)
+
     def update_weights(
         self,
         gate_up_weights: torch.Tensor,
@@ -175,11 +189,13 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         gate_up_scale: torch.Tensor,
         down_scale: torch.Tensor,
     ):
-        """Pack scales for dispatch_ffn_combine when weights arrive as NZ.
+        """Convert expert weights to NZ and pack scales for dispatch_ffn_combine.
 
-        Whether the expert weights went to the fused NZ layout is decided at
-        weight-load time; the weight format is that decision.
+        The layout decision lives here, at weight-load time: weights go to NZ
+        only when the fused operator is available, and stay ND otherwise.
         """
+        gate_up_weights = self._to_nz(gate_up_weights)
+        down_weights = self._to_nz(down_weights)
         scale_dtype = torch.bfloat16 if self.out_dtype == torch.bfloat16 else torch.float32
         if weights_in_fused_layout(gate_up_weights):
             self.use_fused_op = True
