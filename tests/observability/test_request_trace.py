@@ -786,7 +786,7 @@ class ReviewedScopeTests(RecordTestCase):
             request = NS(seq_id=1, adapter_name=None, valid_ids=list(range(12)), engine_events=[],
                          history_multimodals=NS(empty=lambda: True), history_embeddings=[],
                          num_history_ids=0, num_valid_ids=12,
-                         prefix_cache=NS(recompute_overlap=NS(recompute_blocks=0)),
+                         prefix_cache=NS(recompute_overlap=NS(recompute_blocks=0), multimodal_spans=[]),
                          get_prefix_cache_max_candidate_step=lambda: 12,
                          clamp_prefix_cache_match_step=lambda value: value,
                          record_event=lambda name, **kw: calls.append((name, kw.get('value'))))
