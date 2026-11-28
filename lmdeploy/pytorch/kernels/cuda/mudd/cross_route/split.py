@@ -18,19 +18,19 @@ def _get_gain(ptr, offsets, zero_centered: tl.constexpr):
 
 
 @triton.jit
-def _gather_source_rms(banks, strides, inverse, row, source, rows, SOURCES: tl.constexpr):
+def _gather_source_rms(banks, strides, inverse, row, source_row, source, rows, SOURCES: tl.constexpr):
     ptr = banks[0]
     step = strides[0]
     for i in tl.static_range(1, SOURCES):
         ptr = tl.where(source == i, banks[i], ptr)
         step = tl.where(source == i, strides[i], step)
     features = tl.arange(0, 4096)
-    values = tl.load(ptr + row * step + features).to(tl.float32)
+    values = tl.load(ptr + source_row * step + features).to(tl.float32)
     tl.store(inverse + source * rows + row, libdevice.rsqrt(tl.sum(values * values, 0) / 4096. + 1.e-6))
 
 
 @triton.jit(do_not_specialize=['rows'])
-def _project_and_norm(current, reciprocal, gain, w1, banks, bank_strides, partials, inverse, rows,
+def _project_and_norm(current, reciprocal, gain, w1, banks, bank_strides, partials, inverse, source_rows, rows,
                       stride_row: tl.constexpr, stride_inv: tl.constexpr, SOURCES: tl.constexpr,
                       GROUPS: tl.constexpr, ZERO_CENTERED: tl.constexpr, ROW_TILE: tl.constexpr):
     # Projection groups and independent source RMS reductions share a launch.
@@ -64,7 +64,8 @@ def _project_and_norm(current, reciprocal, gain, w1, banks, bank_strides, partia
         work = task - GROUPS
         row = tile * ROW_TILE + work // SOURCES
         if row < rows:
-            _gather_source_rms(banks, bank_strides, inverse, row, work % SOURCES, rows, SOURCES)
+            source_row = row if source_rows is None else tl.load(source_rows + row)
+            _gather_source_rms(banks, bank_strides, inverse, row, source_row, work % SOURCES, rows, SOURCES)
 
 
 @triton.jit
@@ -108,7 +109,7 @@ def _store_coefficients(partials, w2, bias, inverse, coefficients, rows, SOURCES
 
 @triton.jit(do_not_specialize=['rows'])
 def _score_and_mix(partials, w2, bias, inverse, banks, bank_strides, streams, stream_strides,
-                   source_gain, post_gain, gate, output, rows, SOURCES: tl.constexpr, GROUPS: tl.constexpr,
+                   source_gain, post_gain, gate, output, source_rows, rows, SOURCES: tl.constexpr, GROUPS: tl.constexpr,
                    ROLES: tl.constexpr, RAW_SOURCE_GAIN: tl.constexpr, RAW_POST_GAIN: tl.constexpr):
     row = tl.program_id(0)
     width: tl.constexpr = 4 * SOURCES
@@ -120,6 +121,7 @@ def _score_and_mix(partials, w2, bias, inverse, banks, bank_strides, streams, st
     scores += tl.load(bias + channels, channels < width, 0.).to(tl.float32)
     features = tl.arange(0, 4096)
 
+    source_row = row if source_rows is None else tl.load(source_rows + row)
     # Reduce each role to scalar source probabilities before reading the wide source rows.
     for offset in tl.static_range(ROLES):
         role = tl.program_id(1) * ROLES + offset
@@ -131,7 +133,7 @@ def _score_and_mix(partials, w2, bias, inverse, banks, bank_strides, streams, st
         for i in tl.static_range(SOURCES):
             probability = tl.sum(tl.where(channels == role * SOURCES + i, probabilities, 0.), 0)
             scale = tl.load(inverse + i * rows + row)
-            source = tl.load(banks[i] + row * bank_strides[i] + features).to(tl.float32)
+            source = tl.load(banks[i] + source_row * bank_strides[i] + features).to(tl.float32)
             mixed = tl.fma(source, probability * scale, mixed)
         mixed *= _get_gain(source_gain, features, RAW_SOURCE_GAIN)
         rms = libdevice.rsqrt(tl.sum(mixed * mixed, 0) / 4096. + 1.e-6)
@@ -148,15 +150,16 @@ def _score_and_mix(partials, w2, bias, inverse, banks, bank_strides, streams, st
 
 @triton.jit(do_not_specialize=['rows'])
 def _mix_streams(coefficients, banks, bank_strides, streams, stream_strides, source_gain, post_gain, gate, output,
-                 rows, SOURCES: tl.constexpr, ROLES: tl.constexpr, RAW_SOURCE_GAIN: tl.constexpr,
+                 source_rows, rows, SOURCES: tl.constexpr, ROLES: tl.constexpr, RAW_SOURCE_GAIN: tl.constexpr,
                  RAW_POST_GAIN: tl.constexpr):
     group = tl.program_id(0) % (4 // ROLES)
     row = tl.program_id(0) // (4 // ROLES)
     roles = group * ROLES + tl.arange(0, ROLES)
+    source_row = row if source_rows is None else tl.load(source_rows + row)
     hidden = tl.arange(0, 4096)
     mixed = tl.full((ROLES, 4096), 0, tl.float32)
     for i in tl.static_range(SOURCES):
-        values = tl.load(banks[i] + row * bank_strides[i] + hidden).to(tl.float32)
+        values = tl.load(banks[i] + source_row * bank_strides[i] + hidden).to(tl.float32)
         prob = tl.load(coefficients + (row * 4 + roles) * SOURCES + i)
         mixed = tl.fma(prob[:, None], values[None, :], mixed)
     mixed *= _get_gain(source_gain, hidden, RAW_SOURCE_GAIN)[None, :]
@@ -174,7 +177,7 @@ def _mix_streams(coefficients, banks, bank_strides, streams, stream_strides, sou
 
 
 def cross_route_split(current, sources, streams, reciprocal, weights, *, separate_coefficients=False,
-                      projection_groups=None, roles_per_block=None, tiled_projection=False):
+                      projection_groups=None, roles_per_block=None, tiled_projection=False, source_rows=None):
     """Compute a two- or three-launch BF16 Cross route using the caller's
     reciprocal RMS.
 
@@ -182,7 +185,7 @@ def cross_route_split(current, sources, streams, reciprocal, weights, *, separat
     partials and source RMS factors. With separate_coefficients the middle launch writes just four coefficients per
     source and row. All four outputs occupy distinct slices.
     """
-    validate_cross_inputs(current, sources, streams, reciprocal, weights)
+    validate_cross_inputs(current, sources, streams, reciprocal, weights, source_rows)
     rows, hidden = current.shape
     count = len(sources)
     width = 4 * count
@@ -213,12 +216,13 @@ def cross_route_split(current, sources, streams, reciprocal, weights, *, separat
     tile = 16 if tiled_projection else 1
     _project_and_norm[(triton.cdiv(rows, tile), projection_groups + tile * count)](
         x, reciprocal, router.contiguous(), weights.router_w1.contiguous(), banks, bank_strides, partials, inverse,
+        source_rows,
         rows, x.stride(0), reciprocal.stride(0), count, projection_groups, weights.router_gain is None, tile,
         num_warps=4)
     w2 = weights.router_w2.contiguous()
     bias = weights.static_logits.contiguous()
     mix_args = (banks, bank_strides, residuals, residual_strides, source.contiguous(), post.contiguous(),
-                weights.gate.contiguous(), output, rows)
+                weights.gate.contiguous(), output, source_rows, rows)
     raw_gains = (weights.source_gain is None, weights.post_gain is None)
     if separate_coefficients:
         coefficients = current.new_empty((rows, 4, count), dtype=torch.float32)

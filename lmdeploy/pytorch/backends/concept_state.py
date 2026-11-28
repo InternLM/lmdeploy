@@ -16,8 +16,8 @@ class ConceptStateMetadata:
     Let T be new text rows, C complete concept groups, R text requests and U requests with a new concept. pool_rows [C,
     4] selects new text rows (>=0) or carry rows (-1/-2/-3); pool_slots [C] supplies their request slots. carry_rows [R,
     3] and carry_slots [R] replace the unpooled tails: -4 clears an unused entry; other negative entries retain that
-    same carry row. aligned_rows [T] selects a new concept row (>=0), or old latest from slot s via -s-1. last_rows [U]
-    and latest_slots [U] publish each new latest.
+    same carry row. aligned_rows selects a new concept row (>=0), or old latest from slot s via -s-1. last_rows [U] and
+    latest_slots [U] publish each new latest.
 
     Carry/latest destination slots must be distinct within each update, valid nonzero framework slots. The caller
     guarantees all row bounds and causal choices. Index values are not copied to CPU or validated in the hot path.
@@ -29,6 +29,9 @@ class ConceptStateMetadata:
     aligned_rows: Tensor
     last_rows: Tensor
     latest_slots: Tensor
+    # For indexed prefill, aligned_rows describes each distinct source once;
+    # text_to_concept maps each packed text row to that compact result.
+    text_to_concept: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,13 @@ class ConceptState:
 
 class ConceptStateImpl(ABC):
     """Pool four text rows, then align and publish completed concept rows."""
+
+    def add_rows(self, streams, delta, indices):
+        """Add a shared concept delta to each stream, preserving BF16
+        addition."""
+        if indices is not None:
+            delta = delta.index_select(0, indices)
+        return tuple(stream + delta for stream in streams)
 
     def project_heads(self, hidden: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
         """Project completed concept rows and add the head bias before BF16
@@ -69,7 +79,8 @@ class ConceptStateImpl(ABC):
     @abstractmethod
     def align(self, concepts: Tensor, sources: tuple[Tensor, ...], state: ConceptState,
               metadata: ConceptStateMetadata) -> tuple[Tensor, tuple[Tensor, ...]]:
-        """Read concepts [C, D] and P source tensors [C, D], returning [T, D].
+        """Read concepts and P sources [C, D]. Return one row per entry in
+        aligned_rows.
 
         Return aligned concepts and P aligned sources in the input dtype/device with independent storage. Read old
         latest values before publishing new ones in place at latest_slots; other slots and both carry tensors stay

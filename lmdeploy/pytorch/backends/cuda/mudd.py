@@ -63,7 +63,8 @@ class CudaCrossMuddImpl(CrossMuddImpl):
                                   self.spec.materialize_projection)
 
     def forward(self, current: torch.Tensor, sources: tuple[torch.Tensor, ...], streams: MuddStreams,
-                reciprocal: torch.Tensor, weights: CrossMuddWeights, decoding: bool = False) -> MuddStreams:
+                reciprocal: torch.Tensor, weights: CrossMuddWeights, decoding: bool = False,
+                source_rows: torch.Tensor | None = None) -> MuddStreams:
         if self.spec.use_xtuner_rounding:
             if supports_fused_routes(self.spec, current) and len(sources) in (3, 5):
                 from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.fused import (
@@ -75,13 +76,14 @@ class CudaCrossMuddImpl(CrossMuddImpl):
                 schedule = cross_schedule(len(sources), current.size(0), torch.cuda.is_current_stream_capturing())
                 if schedule == 'full':
                     return cross_route_full(current, sources, streams, reciprocal, weights,
-                                            create_cross_gelu_table(current.device))
+                                            create_cross_gelu_table(current.device), source_rows=source_rows)
                 return cross_route_split(current, sources, streams, reciprocal, weights,
                                          separate_coefficients=schedule != 'split',
-                                         tiled_projection=schedule == 'tiled_coefficients')
+                                         tiled_projection=schedule == 'tiled_coefficients', source_rows=source_rows)
             from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.ordered import cross_route
-            return cross_route(self.spec, weights, current, sources, streams, reciprocal, decoding=decoding)
+            return cross_route(self.spec, weights, current, sources, streams, reciprocal,
+                               decoding=decoding, source_rows=source_rows)
         from lmdeploy.pytorch.kernels.cuda.mudd.cross_route import cross_mudd_streams
         return cross_mudd_streams(self.route_weights(current, reciprocal, weights), sources,
                                   weights.source_norm + 1.0, weights.post_norm + 1.0,
-                                  torch.tanh(weights.gate), streams, self.spec.eps)
+                                  torch.tanh(weights.gate), streams, self.spec.eps, source_rows=source_rows)

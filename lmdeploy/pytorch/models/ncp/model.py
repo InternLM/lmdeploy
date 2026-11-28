@@ -30,6 +30,7 @@ class NCPStack(nn.Module):
     def __init__(self, config, stage, source_counts, dtype, device):
         super().__init__()
         self.stage = stage
+        self.concept_state = ConceptStateOperator() if stage == 'decoder' else None
         self.use_xtuner = uses_xtuner(config)
         self.block_size = config.self_mudd_block_size
         self.cross_eps = config.cross_mudd_epsilon
@@ -50,21 +51,26 @@ class NCPStack(nn.Module):
 
 
     def forward(self, rows, self_routes, row_layout, gdn_metadata, mla_metadata, state_caches,
-                block_caches, workspace, source_banks=(), aligned_concepts=None):
+                block_caches, workspace, source_banks=(), aligned_concepts=None, concept_rows=None):
         """Execute one packed stage and retain only its exported depth sources.
 
-        Banks are aligned to these positions by the caller. They are normalized once here; learned per-layer scales
-        remain inside each Cross-MUDD route.
+        Predictor sources can be compact with a per-text-row index. Learned per-layer scales remain inside each Cross-
+        MUDD route.
         """
         if row_layout.stage != self.stage or rows.ndim != 2 or len(rows) != row_layout.num_rows:
             raise ValueError('Stage inputs and row layout differ.')
         if len(self_routes) != len(self.layers) or len(source_banks) != len(self.cross_route_groups):
             raise ValueError('Stage route groups do not match the configured layers/banks.')
-        for bank, group in zip(source_banks, self.cross_route_groups):
-            if len(bank) != group[0].num_sources or any(source.shape != rows.shape for source in bank):
-                raise ValueError('Cross-MUDD banks must be aligned to the current stage positions.')
-        if self.stage == 'decoder' and (aligned_concepts is None or aligned_concepts.shape != rows.shape):
+        if concept_rows is not None and (self.stage != 'decoder' or concept_rows.shape != (len(rows),)):
+            raise ValueError('Concept indices require one entry per Decoder text row.')
+        if self.stage == 'decoder' and (
+                aligned_concepts is None or aligned_concepts.ndim != 2 or aligned_concepts.size(1) != rows.size(1)
+                or (concept_rows is None and aligned_concepts.shape != rows.shape)):
             raise ValueError('Decoder requires a concept aligned to every text position.')
+        for i, (bank, group) in enumerate(zip(source_banks, self.cross_route_groups)):
+            shape = aligned_concepts.shape if i == 1 and concept_rows is not None else rows.shape
+            if len(bank) != group[0].num_sources or any(source.shape != shape for source in bank):
+                raise ValueError('Cross-MUDD banks must be aligned to the current stage positions.')
         if not len(rows):
             sources = (rows,) * (1 + len(self.layers) // self.block_size) if self.stage != 'decoder' else ()
             return rows, sources
@@ -79,12 +85,15 @@ class NCPStack(nn.Module):
             streams = self_routes[index](current, history, decoding=decoding)
             if source_banks:
                 reciprocal = self.cross_operator.inverse_rms(current)
-                for group, bank in zip(self.cross_route_groups, source_banks):
-                    streams = group[index](current, bank, streams, reciprocal,
-                                           decoding=decoding)
+                for i, (group, bank) in enumerate(zip(self.cross_route_groups, source_banks)):
+                    if i == 1 and concept_rows is not None:
+                        streams = group[index](current, bank, streams, reciprocal, decoding=decoding,
+                                               source_rows=concept_rows)
+                    else:
+                        streams = group[index](current, bank, streams, reciprocal, decoding=decoding)
             if self.concept_routes is not None:
                 delta = self.concept_routes[index](aligned_concepts)
-                streams = tuple(stream + delta for stream in streams)
+                streams = self.concept_state.add_rows(streams, delta, concept_rows)
             if (index + 1) % self.block_size == 0:
                 history = (*history, current)
         return self.final_norm(streams[3]), history if self.stage != 'decoder' else ()
@@ -96,7 +105,6 @@ class NCPModel(nn.Module):
     def __init__(self, config, dtype, device):
         super().__init__()
         self.config = config
-        self.concept_state = ConceptStateOperator()
         # EOS also serves as the tokenizer's padding ID. Do not zero that row
         # when loading a checkpoint: its learned embedding must be retained.
         self.embed_tokens = ParallelEmbedding(config.vocab_size, config.hidden_size, padding_idx=None,
@@ -105,6 +113,7 @@ class NCPModel(nn.Module):
         self.predictor = NCPStack(config, 'predictor', (config.encoder_cross_num_sources,), dtype, device)
         self.decoder = NCPStack(config, 'decoder',
                                 (config.encoder_cross_num_sources, config.predictor_cross_num_sources), dtype, device)
+        self.concept_state = self.decoder.concept_state
         self.mudd = NCPRoutes(config, dtype, device)
         self.prediction_heads = make_linear(config.hidden_size, config.num_codebooks * config.codebook_size,
                                             dtype, device, bias=True)
@@ -141,10 +150,12 @@ class NCPModel(nn.Module):
             state_caches, block_caches, self.gdn_workspace, (pooled_bank,))
         concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, self.concept_state.project_heads)
         aligned, aligned_bank = self.concept_state.align(concepts, predictor_bank, concept_state, concept_metadata)
-        decoder_input = self.fusion_encoder_norm(encoded) + self.fusion_alpha * self.fusion_repeated_norm(aligned)
+        concept_rows = concept_metadata.text_to_concept
+        delta = self.fusion_alpha * self.fusion_repeated_norm(aligned)
+        decoder_input, = self.concept_state.add_rows((self.fusion_encoder_norm(encoded),), delta, concept_rows)
         decoded, _ = decoder(
             decoder_input, self.mudd.routes['decoder'], layouts[2], gdn_metadata[2], mla_metadata[2],
-            state_caches, block_caches, self.gdn_workspace, (encoder_bank, aligned_bank), aligned)
+            state_caches, block_caches, self.gdn_workspace, (encoder_bank, aligned_bank), aligned, concept_rows)
         return decoded
 
 
@@ -454,7 +465,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     gdn.append(None)
                     mla.append(None)
             hidden = selected if inputs_embeds is not None else self.model.embed_tokens(selected)
-            concept_metadata = build_concept_metadata(metadata, flat.device)
+            concept_metadata = build_concept_metadata(metadata, flat.device, indexed=metadata.text.num_tokens > 1)
             layouts = tuple(NCPRowLayout.build(metadata, stage) for stage in ('encoder', 'predictor', 'decoder'))
             output = self.model(hidden, layouts, concept_metadata, (gdn[0], gdn[1], gdn[0]),
                                 (mla[0], mla[1], mla[0]), state_caches, block_caches,

@@ -6,6 +6,12 @@ from ..concept_state import ConceptState, ConceptStateImpl, ConceptStateMetadata
 
 
 class CudaConceptStateImpl(ConceptStateImpl):
+    def add_rows(self, streams, delta, indices):
+        if indices is None or not delta.is_cuda:
+            return super().add_rows(streams, delta, indices)
+        from lmdeploy.pytorch.kernels.cuda.concept_state import add_indexed_rows
+        return add_indexed_rows(streams, delta, indices)
+
     def project_heads(self, hidden: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
         if not hidden.is_cuda:
             return super().project_heads(hidden, weight, bias)

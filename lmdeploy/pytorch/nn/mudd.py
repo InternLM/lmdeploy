@@ -42,5 +42,7 @@ class CrossMudd:
         return self.impl.route_weights(current, reciprocal, weights)
 
     def __call__(self, current: Tensor, sources: tuple[Tensor, ...], streams: MuddStreams,
-                 reciprocal: Tensor, weights: CrossMuddWeights, decoding: bool = False) -> MuddStreams:
-        return self.impl.forward(current, sources, streams, reciprocal, weights, decoding=decoding)
+                 reciprocal: Tensor, weights: CrossMuddWeights, decoding: bool = False,
+                source_rows: Tensor | None = None) -> MuddStreams:
+        return self.impl.forward(current, sources, streams, reciprocal, weights, decoding=decoding,
+                                 source_rows=source_rows)

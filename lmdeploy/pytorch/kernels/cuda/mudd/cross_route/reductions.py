@@ -577,6 +577,7 @@ def cross_mix_5(
     r0_numel,
     XBLOCK: tl.constexpr,
     R0_BLOCK: tl.constexpr,
+    source_rows=None,
 ):
     r0_numel = 4096
     xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
@@ -584,13 +585,14 @@ def cross_mix_5(
     xmask = tl.full([XBLOCK, R0_BLOCK], True, tl.int1)
     r0_base = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
     x0 = xindex
+    source_row = x0 if source_rows is None else tl.load(source_rows + x0).to(tl.int64)
     _tmp4 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
     for r0_offset in range(0, r0_numel, R0_BLOCK):
         r0_index = r0_offset + r0_base
         r0_mask = r0_index < r0_numel
         r0_1 = r0_index
         tmp0 = tl.load(
-            in_ptr0 + (r0_1 + 4096 * x0),
+            in_ptr0 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_last',
             other=0.0,
@@ -610,25 +612,25 @@ def cross_mix_5(
         r0_mask = r0_index < r0_numel
         r0_1 = r0_index
         tmp6 = tl.load(
-            in_ptr1 + (r0_1 + 4096 * x0),
+            in_ptr1 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_last',
             other=0.0,
         ).to(tl.float32)
         tmp12 = tl.load(
-            in_ptr2 + (r0_1 + 4096 * x0),
+            in_ptr2 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_last',
             other=0.0,
         ).to(tl.float32)
         tmp18 = tl.load(
-            in_ptr3 + (r0_1 + 4096 * x0),
+            in_ptr3 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_last',
             other=0.0,
         ).to(tl.float32)
         tmp24 = tl.load(
-            in_ptr4 + (r0_1 + 4096 * x0),
+            in_ptr4 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_last',
             other=0.0,
@@ -771,7 +773,7 @@ def cross_mix_5(
         r0_mask = r0_index < r0_numel
         r0_1 = r0_index
         tmp30 = tl.load(
-            in_ptr0 + (r0_1 + 4096 * x0),
+            in_ptr0 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_first',
             other=0.0,
@@ -780,7 +782,7 @@ def cross_mix_5(
             in_ptr5 + (r0_1), r0_mask, eviction_policy='evict_last', other=0.0
         ).to(tl.float32)
         tmp56 = tl.load(
-            in_ptr4 + (r0_1 + 4096 * x0),
+            in_ptr4 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_first',
             other=0.0,
@@ -789,7 +791,7 @@ def cross_mix_5(
             in_ptr10 + (r0_1), r0_mask, eviction_policy='evict_last', other=0.0
         ).to(tl.float32)
         tmp149 = tl.load(
-            in_ptr1 + (r0_1 + 4096 * x0),
+            in_ptr1 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_first',
             other=0.0,
@@ -798,7 +800,7 @@ def cross_mix_5(
             in_ptr11 + (r0_1), r0_mask, eviction_policy='evict_last', other=0.0
         ).to(tl.float32)
         tmp170 = tl.load(
-            in_ptr3 + (r0_1 + 4096 * x0),
+            in_ptr3 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_first',
             other=0.0,
@@ -807,7 +809,7 @@ def cross_mix_5(
             in_ptr12 + (r0_1), r0_mask, eviction_policy='evict_last', other=0.0
         ).to(tl.float32)
         tmp257 = tl.load(
-            in_ptr2 + (r0_1 + 4096 * x0),
+            in_ptr2 + (r0_1 + 4096 * source_row),
             r0_mask,
             eviction_policy='evict_first',
             other=0.0,

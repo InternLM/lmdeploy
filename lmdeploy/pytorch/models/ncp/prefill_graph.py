@@ -23,20 +23,32 @@ class NCPStageGraph:
         """Discard this stage's prepared graph plans."""
         self.manager.reset()
 
-    def __call__(self, rows, routes, layout, gdn, mla, states, blocks, workspace, banks=(), aligned=None):
+    def __call__(self, rows, routes, layout, gdn, mla, states, blocks, workspace, banks=(), aligned=None,
+                 concept_rows=None):
         n = len(rows)
         if not 0 < n <= self.max_tokens:
-            return self.stack(rows, routes, layout, gdn, mla, states, blocks, workspace, banks, aligned)
+            return self.stack(rows, routes, layout, gdn, mla, states, blocks, workspace, banks, aligned, concept_rows)
         # First bins preserve small phase tails. Large prefill plans have separate
         # text and predictor capacities, including the full engine token budget.
         bucket = self.get_piecewise_graph_descriptor(None, {'rows': rows})
         if not self.manager.has_plan(bucket) and not is_preparing_prefill():
-            return self.stack(rows, routes, layout, gdn, mla, states, blocks, workspace, banks, aligned)
+            return self.stack(rows, routes, layout, gdn, mla, states, blocks, workspace, banks, aligned, concept_rows)
         frame = dict(gdn=gdn, mla=mla, states=states, blocks=blocks, workspace=workspace)
         inputs = (rows, *(s for bank in banks for s in bank))
         if aligned is not None:
             inputs += (aligned,)
-        args = dict(inputs=inputs, layout=replace(layout, num_rows=bucket), frame=frame)
+        capacities = [bucket] * len(inputs)
+        if concept_rows is not None:
+            # A request of q text rows touches at most (q + 6) // 4 source rows,
+            # including its incoming latest. The capacity also covers mixed phases.
+            capacity = min(bucket, (bucket + 6 * workspace.max_requests) // 4)
+            if len(aligned) > capacity:
+                raise ValueError('Compact concept rows exceed the prefill graph capacity.')
+            capacities[-(1 + len(banks[-1])):] = [capacity] * (1 + len(banks[-1]))
+            inputs += (concept_rows,)
+            capacities.append(bucket)
+        args = dict(inputs=inputs, capacities=capacities, indexed=concept_rows is not None,
+                    layout=replace(layout, num_rows=bucket), frame=frame)
         with piecewise_graph_execution(n, bucket):
             if self.manager.has_plan(bucket):
                 result = self.manager.replay(bucket, args)
@@ -66,14 +78,15 @@ class NCPStageGraph:
             banks.append(inputs[start:stop])
             start = stop
         aligned = inputs[start] if self.stack.concept_routes is not None else None
+        concept_rows = inputs[-1] if args['indexed'] else None
         return self.stack(inputs[0], self.routes, args['layout'], frame['gdn'], frame['mla'],
-                          frame['states'], frame['blocks'], frame['workspace'], banks, aligned)
+                          frame['states'], frame['blocks'], frame['workspace'], banks, aligned, concept_rows)
 
     @staticmethod
     def _inputs(bucket, args):
         padded = []
-        for x in args['inputs']:
-            y = x.new_zeros((bucket, x.shape[1]))
+        for x, capacity in zip(args['inputs'], args['capacities']):
+            y = x.new_zeros((capacity, *x.shape[1:]))
             y[:len(x)].copy_(x)
             padded.append(y)
         return padded

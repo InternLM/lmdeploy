@@ -27,6 +27,7 @@ def _cross_mudd_scaled_fwd(
     weights,
     scale,
     sources,
+    source_rows,
     out0,
     out1,
     out2,
@@ -43,6 +44,8 @@ def _cross_mudd_scaled_fwd(
     offsets = hidden_block * block + tl.arange(0, block)
     mask = offsets < hidden
     pointer = row * hidden + offsets
+    source_row = row if source_rows is None else tl.load(source_rows + row)
+    source_pointer = source_row * hidden + offsets
     weight_pointer = row * 4 * nsrc
     learned_scale = tl.load(scale + offsets, mask=mask, other=0)
     value0 = tl.zeros((block,), dtype=tl.float32)
@@ -51,7 +54,7 @@ def _cross_mudd_scaled_fwd(
     value3 = tl.zeros((block,), dtype=tl.float32)
     for source_index in tl.static_range(0, nsrc):
         if nsrc > source_index:
-            source = tl.load(sources[source_index] + pointer, mask=mask, other=0)
+            source = tl.load(sources[source_index] + source_pointer, mask=mask, other=0)
             scaled = _cross_mudd_mul(source, learned_scale, bf16, fp16)
             value0 += _cross_mudd_mul(
                 scaled,
@@ -121,6 +124,7 @@ def cross_mudd_streams(
     eps: float,
     *,
     output_shape: torch.Size | tuple[int, ...] | None = None,
+    source_rows: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Fuse Cross-MUDD mix/post after source normalization is complete.
 
@@ -133,12 +137,12 @@ def cross_mudd_streams(
         raise RuntimeError('Triton Cross-MUDD parity requires CUDA and triton')
     if not 2 <= len(unit_sources) <= _MAX_CROSS_MUDD_SOURCES:
         raise ValueError('unsupported Cross-MUDD source count')
-    shape = tuple(output_shape or unit_sources[0].shape)
+    shape = tuple(output_shape or streams[0].shape)
     hidden = shape[-1]
     nsrc = len(unit_sources)
     expected_values = math.prod(shape)
     for source in unit_sources:
-        if source.numel() != expected_values:
+        if source.shape != unit_sources[0].shape or (source_rows is None and source.numel() != expected_values):
             raise ValueError('normalized Cross-MUDD source shapes differ')
     if any(stream.numel() != expected_values for stream in streams):
         raise ValueError('Cross-MUDD stream shapes differ')
@@ -148,12 +152,13 @@ def cross_mudd_streams(
     weight_matrix = weights.reshape(-1, 4, nsrc).contiguous()
     if weight_matrix.shape[0] * hidden != expected_values:
         raise ValueError('Cross-MUDD weights do not match packed rows')
-    mixed = tuple(torch.empty_like(unit_sources[0]) for _ in range(4))
+    mixed = tuple(weights.new_empty((weight_matrix.shape[0], hidden)) for _ in range(4))
     mix_block = min(256, triton.next_power_of_2(hidden))
     _cross_mudd_scaled_fwd[(weight_matrix.shape[0], triton.cdiv(hidden, mix_block))](
         weight_matrix,
         source_scale.contiguous(),
         unit_sources,
+        source_rows,
         *mixed,
         nsrc=nsrc,
         hidden=hidden,
@@ -165,7 +170,7 @@ def cross_mudd_streams(
     stream_matrices = tuple(
         stream.reshape(-1, hidden).contiguous() for stream in streams
     )
-    outputs = tuple(torch.empty_like(unit_sources[0]) for _ in range(4))
+    outputs = tuple(weights.new_empty((weight_matrix.shape[0], hidden)) for _ in range(4))
     post_block = triton.next_power_of_2(hidden)
     for role in range(4):
         _cross_mudd_post_gate_residual_fwd[(weight_matrix.shape[0],)](

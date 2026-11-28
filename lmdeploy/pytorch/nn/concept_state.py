@@ -15,6 +15,9 @@ class ConceptStateOperator:
         self.impl = get_backend().build_op(ConceptStateBuildSpec(),
             enable_deterministic=get_build_model_context().enable_deterministic)
 
+    def add_rows(self, streams, delta, indices=None):
+        return self.impl.add_rows(streams, delta, indices)
+
     def project_heads(self, hidden: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
         return self.impl.project_heads(hidden, weight, bias)
 

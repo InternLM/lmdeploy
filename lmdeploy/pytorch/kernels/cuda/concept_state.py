@@ -65,3 +65,26 @@ def update_latest(inputs, latest, last_rows, slots, WIDTH: tl.constexpr,
     for source in tl.static_range(len(inputs)):
         value = tl.load(inputs[source] + row * WIDTH + col, col < WIDTH, 0)
         tl.store(latest[source] + slot * LATEST_STRIDES[source] + col, value, col < WIDTH)
+
+
+@triton.jit
+def _add_indexed_rows(streams, strides, delta, choices, outputs, rows, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    source = tl.load(choices + row)
+    update = tl.load(delta + source * WIDTH + cols, cols < WIDTH, 0).to(tl.float32)
+    for role in tl.static_range(len(streams)):
+        x = tl.load(streams[role] + row * strides[role] + cols, cols < WIDTH, 0).to(tl.float32)
+        tl.store(outputs + (role * rows + row) * WIDTH + cols, x + update, cols < WIDTH)
+
+
+def add_indexed_rows(streams, delta, indices):
+    """Broadcast a compact delta directly into one or four packed text
+    outputs."""
+    rows, width = streams[0].shape
+    streams = tuple(x if x.stride(-1) == 1 else x.contiguous() for x in streams)
+    out = delta.new_empty((len(streams), rows, width))
+    if rows:
+        _add_indexed_rows[(rows, triton.cdiv(width, 512))](
+            streams, tuple(x.stride(0) for x in streams), delta.contiguous(), indices, out, rows, width, 512)
+    return out.unbind()

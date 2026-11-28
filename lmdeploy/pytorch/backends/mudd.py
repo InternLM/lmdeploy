@@ -109,13 +109,15 @@ class CrossMuddImpl(ABC):
 
     @abstractmethod
     def forward(self, current: Tensor, sources: tuple[Tensor, ...], streams: MuddStreams,
-                reciprocal: Tensor, weights: CrossMuddWeights, decoding: bool = False) -> MuddStreams:
+                reciprocal: Tensor, weights: CrossMuddWeights, decoding: bool = False,
+                source_rows: Tensor | None = None) -> MuddStreams:
         """Return four owned [T, D] streams after gated cross-source addition.
 
         XTuner consumes raw [T,D] sources and normalizes them inside the CUDA reduction. The default path consumes
-        source * inverse_rms(source), excluding the learned scale. Sources and input streams must match current's row
-        order, BF16 dtype and device. The reciprocal describes current, not a source. Read- only inputs/weights are
-        never mutated; results do not alias them. No request state is allocated or published.
+        source * inverse_rms(source), excluding the learned scale. Optional contiguous int64 source_rows maps each text
+        row to a shared source row. Residual streams always follow current's row order, BF16 dtype and device. The
+        reciprocal describes current, not a source. Read- only inputs/weights are never mutated; results do not alias
+        them. No request state is allocated or published.
         """
         raise NotImplementedError
 

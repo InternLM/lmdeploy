@@ -101,12 +101,13 @@ class NCPCrossRoute(nn.Module):
             raise ValueError('Cross-MUDD requires CUDA BF16 packed rows and a shared per-row reciprocal.')
         return self.operator.route_weights(current, reciprocal, self._weights())
 
-    def forward(self, current, sources, streams, reciprocal, decoding=False):
+    def forward(self, current, sources, streams, reciprocal, decoding=False, source_rows=None):
         if len(sources) != self.num_sources:
             raise ValueError('Cross-MUDD source count differs from its configured bank.')
         if not len(current):
             return streams
-        return self.operator(current, sources, streams, reciprocal, self._weights(), decoding=decoding)
+        return self.operator(current, sources, streams, reciprocal, self._weights(), decoding=decoding,
+                             source_rows=source_rows)
 
 
 class NCPConceptInjection(nn.Module):

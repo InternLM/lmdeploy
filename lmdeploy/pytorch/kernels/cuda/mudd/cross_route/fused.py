@@ -58,8 +58,9 @@ def _load_gain(ptr, offsets, PREPARED: tl.constexpr):
 
 @triton.jit(do_not_specialize=['rows'])
 def _cross_route_full(Current, InvRms, RouterGain, W1, W2, Bias, Sources, Streams, SourceGain, PostGain, Gate,
-                      GeluTable, Out, rows, SOURCES: tl.constexpr, HIDDEN: tl.constexpr, BLOCK_K: tl.constexpr,
-                      ROUTER_PREPARED: tl.constexpr, SOURCE_PREPARED: tl.constexpr, POST_PREPARED: tl.constexpr,
+                      GeluTable, Out, SourceRows, rows, SOURCES: tl.constexpr, HIDDEN: tl.constexpr,
+                      BLOCK_K: tl.constexpr, ROUTER_PREPARED: tl.constexpr, SOURCE_PREPARED: tl.constexpr,
+                      POST_PREPARED: tl.constexpr,
                       GATE_PREPARED: tl.constexpr, EPS: tl.constexpr):
     row = tl.program_id(0)
     width: tl.constexpr = 4 * SOURCES
@@ -85,9 +86,10 @@ def _cross_route_full(Current, InvRms, RouterGain, W1, W2, Bias, Sources, Stream
 
     features = tl.arange(0, HIDDEN)
     source_gain = _load_gain(SourceGain, features, SOURCE_PREPARED)
+    source_row = row if SourceRows is None else tl.load(SourceRows + row)
     normalized_sources = ()
     for source in tl.static_range(SOURCES):
-        values = tl.load(Sources[source] + row * HIDDEN + features).to(tl.float32)
+        values = tl.load(Sources[source] + source_row * HIDDEN + features).to(tl.float32)
         inv_source = libdevice.rsqrt(tl.sum(values * values, 0) / HIDDEN + EPS)
         normalized_sources += ((values * inv_source) * source_gain,)
 
@@ -122,13 +124,14 @@ def _cross_route_full(Current, InvRms, RouterGain, W1, W2, Bias, Sources, Stream
 
 def cross_route_full(current: torch.Tensor, sources: tuple[torch.Tensor, ...], streams: MuddStreams,
                      reciprocal: torch.Tensor, weights: CrossMuddWeights, gelu_table: torch.Tensor, *,
-                     gate_tanh: torch.Tensor | None = None, eps: float = 1e-6) -> MuddStreams:
+                     gate_tanh: torch.Tensor | None = None, eps: float = 1e-6,
+                     source_rows: torch.Tensor | None = None) -> MuddStreams:
     """Mix three or five raw BF16 sources into four gated residual streams.
 
     Rows are independent. The caller supplies current's reciprocal RMS and row-aligned sources and residuals. Optional
     FP32 gate_tanh must be refreshed when loading new layer weights.
     """
-    validate_cross_inputs(current, sources, streams, reciprocal, weights)
+    validate_cross_inputs(current, sources, streams, reciprocal, weights, source_rows)
     if gelu_table.shape != (65536,) or gelu_table.dtype != torch.bfloat16 or gelu_table.device != current.device:
         raise ValueError('Cross-MUDD GELU tables must contain 65536 BF16 values on the input device.')
     if gate_tanh is not None and (gate_tanh.shape != (4,) or gate_tanh.dtype != torch.float32
@@ -147,7 +150,7 @@ def cross_route_full(current: torch.Tensor, sources: tuple[torch.Tensor, ...], s
             tuple(x.contiguous() for x in sources), tuple(x.contiguous() for x in streams),
             (weights.source_norm if source is None else source).contiguous(),
             (weights.post_norm if post is None else post).contiguous(),
-            (weights.gate if gate_tanh is None else gate_tanh).contiguous(), gelu_table.contiguous(), out,
+            (weights.gate if gate_tanh is None else gate_tanh).contiguous(), gelu_table.contiguous(), out, source_rows,
             n, len(sources), 4096, 1024 if len(sources) == 3 else 512,
             router is not None, source is not None, post is not None, gate_tanh is not None, eps, num_warps=4)
     return out.unbind()

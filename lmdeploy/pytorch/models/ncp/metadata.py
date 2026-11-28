@@ -225,12 +225,15 @@ def iter_ncp_phases(info: SequenceInfo, max_rows: int, metadata: NCPMetadata | N
         yield NCPPhase(NCPMetadata.build(sub), requests, ranges)
 
 
-def build_concept_metadata(metadata: NCPMetadata, device, *, pad_text=0, pad_concept=0):
+def build_concept_metadata(metadata: NCPMetadata, device, *, pad_text=0, pad_concept=0, indexed=False):
     """Negative indices address carry/latest state; nonnegative ones are new
     rows."""
     pools = [None] * metadata.concept.num_tokens
     pool_slots = [0] * metadata.concept.num_tokens
     carry_rows, aligned = [], []
+    # Fresh rows keep their Predictor order. Append one incoming latest row
+    # only for requests whose prefix is still visible in this phase.
+    latest_choices = []
     concept_offsets = dict(zip(metadata.concept.request_indices, metadata.concept.query_offsets))
     for request, history, count, slot, offset in zip(
             metadata.text.request_indices, metadata.text.history_lengths, metadata.text.query_lengths,
@@ -244,9 +247,13 @@ def build_concept_metadata(metadata: NCPMetadata, device, *, pad_text=0, pad_con
             pools[concept_offset + group] = tuple(row(group * 4 + i) for i in range(4))
             pool_slots[concept_offset + group] = slot
         carry_rows.append(tuple(row(complete * 4 + i) if i < tail else -4 for i in range(3)))
+        old_index = -slot - 1
+        if indexed and count and carry < 3:
+            old_index = len(pools) + len(latest_choices)
+            latest_choices.append(-slot - 1)
         for i in range(count):
             relative = (carry + i + 1) // 4
-            aligned.append(concept_offset + relative - 1 if relative else -slot - 1)
+            aligned.append(concept_offset + relative - 1 if relative else old_index)
     # Padding reads in-bounds rows and uses reserved slot zero for all state writes.
     pools.extend([(0, 0, 0, 0)] * pad_concept)
     pool_slots.extend([0] * pad_concept)
@@ -254,7 +261,16 @@ def build_concept_metadata(metadata: NCPMetadata, device, *, pad_text=0, pad_con
     aligned.extend([-1] * pad_text)
     def tensor(values):
         return torch.tensor(values, dtype=torch.int64, device=device)
+    if indexed and (pad_text or pad_concept):
+        raise ValueError('Indexed prefill metadata requires unpadded request lengths.')
+    text_to_concept = None
+    if indexed:
+        choices = [*range(len(pools)), *latest_choices]
+        source_indices, text_to_concept = tensor(choices + aligned).split([len(choices), len(aligned)])
+    else:
+        source_indices = tensor(aligned)
     return ConceptStateMetadata(tensor(pools).reshape(-1, 4), tensor(pool_slots), tensor(carry_rows).reshape(-1, 3),
-               tensor(metadata.text.state_ids + (0,) * pad_text), tensor(aligned),
+               tensor(metadata.text.state_ids + (0,) * pad_text), source_indices,
                tensor(tuple(offset - 1 for offset in metadata.concept.query_offsets[1:]) + (0,) * pad_concept),
-               tensor(metadata.concept.state_ids + (0,) * pad_concept))
+               tensor(metadata.concept.state_ids + (0,) * pad_concept),
+               text_to_concept)

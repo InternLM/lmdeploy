@@ -49,6 +49,7 @@ def reference_align(concepts, bank, state, metadata):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA concept state')
+@pytest.mark.parametrize('indexed', [False, True])
 @pytest.mark.parametrize('width', [16, 4096])
 @pytest.mark.parametrize('schedule', [
     [([0], [n], [1]) for n in range(1, 6)],
@@ -58,7 +59,7 @@ def reference_align(concepts, bank, state, metadata):
      ([64, 66], [9, 3], [1, 3]), ([0, 73], [3, 1], [2, 1])],
 ])
 @torch.inference_mode()
-def test_pool_alignment_and_all_state_bytes(width, schedule):
+def test_pool_alignment_and_all_state_bytes(width, schedule, indexed):
     generator = torch.Generator().manual_seed(745)
     shapes = dict(encoder_pool=(5, 3, width), encoder_bank_pool=(5, 3, 3, width),
                   latest_concept=(5, width), latest_predictor_bank=(5, 5, width))
@@ -72,7 +73,7 @@ def test_pool_alignment_and_all_state_bytes(width, schedule):
                     for tensor in state.values():
                         tensor[slot].zero_()
         meta = NCPMetadata.build(make_inputs(histories, counts, slots).sequence_info)
-        plan = build_concept_metadata(meta, 'cuda')
+        plan = build_concept_metadata(meta, 'cuda', indexed=indexed)
         def values(rows, sources=1):
             return torch.randn(rows, sources, width, generator=generator).to('cuda', torch.bfloat16)
         hidden, bank = values(sum(counts))[:, 0].contiguous(), values(sum(counts), 3)
@@ -85,6 +86,17 @@ def test_pool_alignment_and_all_state_bytes(width, schedule):
         aligned, sources = ConceptStateOperator().align(
             concepts, tuple(predictor[:, i].contiguous() for i in range(5)), ConceptState(**actual), plan)
         ref, ref_bank = reference_align(concepts, predictor, expected, meta)
+        if indexed:
+            # Exactly one physical row per distinct signed (new row / incoming slot) choice.
+            dense = build_concept_metadata(meta, 'cuda').aligned_rows
+            assert len(aligned) == len(torch.unique(dense))
+            assert torch.equal(plan.aligned_rows.index_select(0, plan.text_to_concept), dense)
+            streams = (hidden, bank[:, 0], bank[:, 1], bank[:, 2])
+            additions = ConceptStateOperator().add_rows(streams, aligned, plan.text_to_concept)
+            for result, stream in zip(additions, streams):
+                assert torch.equal(result, stream + ref)
+            aligned = aligned.index_select(0, plan.text_to_concept)
+            sources = tuple(x.index_select(0, plan.text_to_concept) for x in sources)
         torch.testing.assert_close(aligned, ref, rtol=0, atol=0)
         torch.testing.assert_close(torch.stack(sources, 1), ref_bank, rtol=0, atol=0)
         for name in actual:

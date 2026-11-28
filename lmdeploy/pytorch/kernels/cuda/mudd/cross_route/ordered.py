@@ -55,10 +55,12 @@ def cross_scores(current, reciprocal, weights, materialize_projection):
     return scores.view(n, 4, sources)
 
 
-def cross_route(spec, weights, current, bank, streams, reciprocal, decoding=False):
+def cross_route(spec, weights, current, bank, streams, reciprocal, decoding=False, source_rows=None):
     x = current.reshape(-1, 4096)
     n = len(x)
-    if decoding and n <= 64:
+    if source_rows is not None and len(bank) != 5:
+        raise ValueError('Only Predictor sources use a concept index.')
+    if decoding and n <= 64 and source_rows is None:
         from .decode_mix import decode_mix
         from .decode_scores import decode_scores
         gain = weights.router_gain if weights.router_gain is not None else weights.router_norm + 1.0
@@ -145,5 +147,6 @@ def cross_route(spec, weights, current, bank, streams, reciprocal, decoding=Fals
             R0_BLOCK=1024,
             num_warps=8,
             enable_fp_fusion=True,
+            **({'source_rows': source_rows} if S == 5 else {}),
         )
     return tuple(z.view_as(current) for z in out.unbind())
