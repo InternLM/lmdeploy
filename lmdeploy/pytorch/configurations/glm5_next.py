@@ -423,9 +423,12 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
                 config, linear_layer_ids, local_heads, head_dim, conv_kernel_size,
                 num_spec_tokens, kwargs.get('replayssm_buffer_len', 16))
         config.update_cache_config_func = update_cache_config
-        config.prefix_caching_unsupported_reason = (
-            'GLM-5.3 KPool packs 4-token groups into 256-token owner blocks, '
-            'so scheduler prefix blocks cannot restore exact KPool state.')
+        # Prefix caching is supported for AR and deepseek_mtp. The Ascend KPool
+        # BF16 paged cache shares the token block table (paged_bf16_cache), so
+        # restoring prefix blocks restores the pooled index pages with it.
+        if kwargs.get('spec_method') not in (None, 'deepseek_mtp'):
+            config.prefix_caching_unsupported_reason = (
+                'GLM-5.3 prefix caching supports AR and deepseek_mtp only.')
         config.check_env_func = _check_env_glm5_next
         config.hf_config = hf_config
         config.llm_config = text_config
