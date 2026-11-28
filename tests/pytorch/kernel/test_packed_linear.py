@@ -44,3 +44,16 @@ def test_residual_mlp_down_projection_across_prefill_splits():
                         (1, 511), (63, 576), (0, 1023)):
         actual = _down_project(x[start:start + rows], weight)
         torch.testing.assert_close(actual, full[start:start + rows], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_gate_up_swiglu_matches_materialized_projection():
+    from lmdeploy.pytorch.kernels.cuda.packed_linear import packed_linear
+    from lmdeploy.pytorch.kernels.cuda.packed_swiglu import gate_up_swiglu, swiglu
+
+    generator = torch.Generator(device='cuda').manual_seed(439)
+    hidden = torch.randn(66, 4096, device='cuda', dtype=torch.bfloat16, generator=generator)
+    weight = torch.randn(24576, 4096, device=hidden.device, dtype=hidden.dtype, generator=generator)
+    for rows in (hidden[:1], hidden[:8], hidden[:17], hidden[:32], hidden[:33], hidden[:64], hidden[:65], hidden[::2]):
+        ref = swiglu(packed_linear(rows, weight))
+        torch.testing.assert_close(gate_up_swiglu(rows, weight), ref, atol=0, rtol=0)

@@ -291,7 +291,7 @@ def _down_project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block, prepared_scales=False):
-    from .packed_swiglu import swiglu
+    from .packed_swiglu import gate_up_swiglu
 
     n = len(residual)
     attention = attention.contiguous()
@@ -304,7 +304,7 @@ def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc
         mlp_scale = mlp_scale + 1.0
     post_norm[(n,)](attention, residual, attention_scale, post_scale, sums, normalized, n, 4096,
                     XBLOCK=1, R0_BLOCK=1024, num_warps=8, enable_fp_fusion=True)
-    activated = swiglu(packed_linear(normalized, fc1))
+    activated = gate_up_swiglu(normalized, fc1)
     projected = _down_project(activated, fc2)
     output = torch.empty_like(attention)
     finish[(n,)](attention, output, projected, residual, sums, attention_scale, mlp_scale, n, 4096,

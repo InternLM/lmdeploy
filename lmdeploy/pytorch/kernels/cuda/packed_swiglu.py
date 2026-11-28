@@ -45,3 +45,48 @@ def swiglu(packed: torch.Tensor) -> torch.Tensor:
         enable_fp_fusion=True,
     )
     return output
+
+
+@triton.jit(do_not_specialize=['rows'])
+def _gate_up_swiglu(x, weight, output, rows, features: tl.constexpr, width: tl.constexpr,
+                    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    row = tl.program_id(0) * BM + tl.arange(0, BM)
+    tile = tl.program_id(1) * BN
+    lane = tl.arange(0, 2 * BN)
+    # The checkpoint stores all gate channels followed by all up channels.
+    column = tile + lane % BN + (lane // BN) * width
+    inner = tl.arange(0, BK)
+    acc = tl.full((BM, 2 * BN), 0, tl.float32)
+    for block in range(features // BK):
+        k = block * BK + inner
+        value = tl.load(x + row[:, None] * features + k[None, :], row[:, None] < rows, 0)
+        coeff = tl.load(weight + column[None, :] * features + k[:, None])
+        acc = tl.dot(value, coeff, acc)
+    gate, up = tl.split(tl.permute(tl.reshape(acc, (BM, 2, BN)), (0, 2, 1)))
+    # Match the two BF16 FC1 results that the separate SwiGLU kernel reads.
+    gate = gate.to(tl.bfloat16).to(tl.float32)
+    up = up.to(tl.bfloat16).to(tl.float32)
+    result = (gate * tl.sigmoid(gate)) * up
+    tl.store(output + row[:, None] * width + tile + tl.arange(0, BN)[None, :], result, row[:, None] < rows)
+
+
+def gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Project and activate packed FFN rows using the checkpoint's gate/up
+    layout."""
+    from .packed_linear import packed_linear
+
+    rows, features = x.shape
+    if (not 0 < rows <= 64 or features != 4096 or weight.shape != (24576, features)
+            or not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != x.dtype
+            or not x.is_contiguous() or not weight.is_contiguous()
+            or torch.cuda.get_device_capability(x.device) != (9, 0)):
+        return swiglu(packed_linear(x, weight))
+
+    width = weight.size(0) // 2
+    block_m = 16 if rows <= 16 else 32
+    block_n, block_k = (32, 128) if rows <= 32 else (64, 64)
+    output = x.new_empty((rows, width))
+    _gate_up_swiglu[(triton.cdiv(rows, block_m), width // block_n)](
+        x, weight, output, rows, features, width, block_m, block_n, block_k,
+        num_warps=4, num_stages=3, enable_fp_fusion=False)
+    return output
