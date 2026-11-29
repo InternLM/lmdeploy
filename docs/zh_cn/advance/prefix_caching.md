@@ -37,6 +37,18 @@ Hybrid attention 模型复用前缀时，需要同时具备 full-attention KV bl
 支持的 MTP 方法在本地和 Store 匹配时均使用 token lookahead，不采用整块回退，
 因此远端复用无需 state 边界之后的额外 KV blocks。
 
+### 向 Mooncake Store 发布中间 prefill 状态
+
+启用 compact state 和 `--prefill-save-last-only` 的 Mooncake 生产方可在启动前设置
+`LMDEPLOY_STORE_PREFILL_CHECKPOINT_INTERVAL=16384`，按绝对 token 位置额外保存递归状态和卷积历史。
+周期须为保存对齐粒度与 compact checkpoint 步长的公倍数。每个请求每个分块最多导出一份，常规 checkpoint 优先；
+没有常规点时只检查块内最深的周期网格点。边界切入多模态片段、偏移不受支持或输入包含原始 embeddings 时跳过。
+
+中间快照只发布到 Store。后续请求还需要匹配到该位置的普通 attention KV，以及 MTP 所需的后继 token。
+每个 rank 最多允许两笔额外写入在途。周期写入会留下一个 Store 写入额度，需要新分配时也会留下一个可选物理状态槽。
+默认周期为 `0`；以 `0` 重启可停止产生新的中间快照，已有兼容快照仍可命中。
+更换模型、草稿或 adapter 权重时使用不同的 Store `cache_prefix`，冷缓存对照也应隔离命名空间。
+
 ## GLM-5.3-Flash
 
 GLM-5.3-Flash 的普通自回归解码和 [`deepseek_mtp`](./spec_decoding.md#deepseek-mtp) 都可以启用
