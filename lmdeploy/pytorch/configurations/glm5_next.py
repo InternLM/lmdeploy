@@ -311,7 +311,11 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             if os.path.isfile(quant_path):
                 with open(quant_path, encoding='utf-8') as f:
                     hf_config.quantization_config = {
-                        'quant_method': 'smooth_quant',
+                        # 'modelslim' enables the per-layer quant_description
+                        # lookup: FLOAT layers stay bf16, W8A8_DYNAMIC layers
+                        # become smooth_quant. 'smooth_quant' would build every
+                        # linear as W8A8 and corrupt mixed checkpoints.
+                        'quant_method': 'modelslim',
                         'quant_dtype': 'int8',
                         'quant_description': json.load(f),
                     }

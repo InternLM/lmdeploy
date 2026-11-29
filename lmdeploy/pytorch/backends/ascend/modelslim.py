@@ -2,6 +2,43 @@
 """ModelSlim metadata and checkpoint adapters for the Ascend backend."""
 
 
+# Fused modules whose quant type is the common type of their unfused shards.
+# GLM-5.3 keeps KDA projections in bf16 and only fuses the sparse-MLA q_a/kv_a
+# pair and the MLP gate/up pair.
+_PACKED_SHARDS = {
+    'gate_up_proj': ('.gate_proj.weight', '.up_proj.weight'),
+    'fused_qkv_a_proj': ('.q_a_proj.weight', '.kv_a_proj_with_mqa.weight'),
+}
+
+
+def _quant_prefix_candidates(prefix):
+    """Map an lmdeploy module prefix to quant-description namespaces.
+
+    ModelSlim keys keep the checkpoint's ``model.language_model.`` namespace,
+    while the lmdeploy modules live under ``model.`` (and the visual tower
+    under ``visual.`` after the weight-name mapper rewrites it).
+    """
+    candidates = [prefix]
+    if prefix.startswith('model.visual.') or prefix.startswith('model.language_model.'):
+        pass
+    elif prefix.startswith('model.'):
+        candidates.append('model.language_model.' + prefix[len('model.'):])
+    elif prefix.startswith('visual.'):
+        candidates.append('model.' + prefix)
+    else:
+        candidates.append('model.language_model.' + prefix)
+        candidates.append('model.' + prefix)
+    return list(dict.fromkeys(candidates))
+
+
+def _description_keys(description, prefix, suffixes):
+    for candidate in _quant_prefix_candidates(prefix):
+        keys = [candidate + suffix for suffix in suffixes]
+        if all(key in description for key in keys):
+            return keys
+    return None
+
+
 def get_modelslim_quant_method(self, prefix, module_kind):
     if not prefix or module_kind == 'norm':
         return None
@@ -10,19 +47,25 @@ def get_modelslim_quant_method(self, prefix, module_kind):
     if not description:
         raise ValueError('ModelSlim quantization requires quant_description metadata.')
 
-    proj_name = prefix.rsplit('.', 1)[-1]
     if module_kind == 'moe':
-        suffixes = ('0.gate_proj.weight', '0.up_proj.weight', '0.down_proj.weight')
-        keys = [f"{prefix}.{suffix}" for suffix in suffixes]
-    elif proj_name == 'gate_up_proj':
-        parent = prefix.rsplit('.', 1)[0]
-        keys = [f"{parent}.gate_proj.weight", f"{parent}.up_proj.weight"]
+        suffixes = ('.0.gate_proj.weight', '.0.up_proj.weight', '.0.down_proj.weight')
+        keys = _description_keys(description, prefix, suffixes)
+        if keys is None and not prefix.endswith('.experts'):
+            keys = _description_keys(description, prefix + '.experts', suffixes)
+        if keys is None:
+            return None
     else:
-        keys = [f"{prefix}.weight"]
+        proj_name = prefix.rsplit('.', 1)[-1]
+        if proj_name in _PACKED_SHARDS:
+            parent = prefix.rsplit('.', 1)[0]
+            keys = _description_keys(description, parent, _PACKED_SHARDS[proj_name])
+            if keys is None:
+                return None
+        else:
+            keys = _description_keys(description, prefix, ('.weight',))
+            if keys is None:
+                return None
 
-    missing = [key for key in keys if key not in description]
-    if missing:
-        return None
     quant_types = {description[key] for key in keys}
     if len(quant_types) != 1:
         raise ValueError(f"ModelSlim fused module {prefix} mixes quant types: {sorted(quant_types)}")
