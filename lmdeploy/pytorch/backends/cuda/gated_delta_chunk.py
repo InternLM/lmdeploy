@@ -87,6 +87,31 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             transpose_state_layout=True, use_qk_l2norm_in_kernel=True)
         return self._finish(core[:, 0], z, weights, decode=True)
 
+    def forward_cold(self, q, k, v, weights, cache, binding):
+        """Compute pure-cold output and publish the two states to bound
+        slots."""
+        from fla.modules.conv.triton.ops import causal_conv1d_fwd
+
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule
+
+        query, key, value, z, beta, alpha = self._project(q, k, v, weights)
+        raw = torch.cat((query, key, value), dim=-1)
+        convolved, _ = causal_conv1d_fwd(raw.unsqueeze(0), weights.convolution, None, None,
+                                         activation='silu', cu_seqlens=binding.cu, chunk_indices=binding.chunks)
+        values = self._prepare(convolved[0], beta, alpha, weights)
+        core, final = chunk_delta_rule(*(x.contiguous() for x in values), None, binding.cu, None,
+                                      binding.chunks, binding.offsets)
+        taps = self.spec.conv_kernel_size
+        if len(binding.slots) == 1 and len(q) >= taps:
+            tail = raw[-taps:].T.unsqueeze(0)
+        else:
+            indices = binding.cu[1:, None] + torch.arange(-taps, 0, device=q.device)
+            tail = raw.index_select(0, indices.clamp_min(0).flatten()).reshape(-1, taps, raw.size(1))
+            tail = torch.where((indices >= binding.cu[:-1, None]).unsqueeze(-1), tail, 0.).transpose(1, 2)
+        cache.conv_state.index_copy_(0, binding.slots, tail)
+        cache.recurrent_state.index_copy_(0, binding.slots, final.transpose(-1, -2).to(cache.recurrent_state.dtype))
+        binding.output.copy_(self._finish(core[0], z, weights))
+
     @torch.inference_mode()
     def forward(self, q, k, v, weights, cache, plan, workspace):
         from fla.modules.conv.triton.ops import causal_conv1d_fwd

@@ -97,6 +97,7 @@ class NCPGatedDeltaNet(nn.Module):
                                        config.linear_key_head_dim, config.linear_value_head_dim,
                                        config.linear_conv_kernel_dim, config.layernorm_epsilon, clock=clock)
         self.gdn = GatedDeltaChunk(spec)
+        self.cold_prefill_graphs = None
 
 
     def get_state_caches(self, named_state_caches):
@@ -116,6 +117,10 @@ class NCPGatedDeltaNet(nn.Module):
         convolution = self.convolution_weight if self.convolution_weight is not None else self.conv1d.weight
         weights = GatedDeltaChunkWeights(self.in_proj.weight, convolution.squeeze(1),
                                          self.A_log, self.dt_bias, self.out_norm.weight, self.out_proj.weight)
+        if execution is not None and self.cold_prefill_graphs is not None:
+            result = self.cold_prefill_graphs.run(self.gdn.impl, q, k, v, weights, state)
+            if result is not None:
+                return result
         return self.gdn(q, k, v, weights, state, metadata, workspace)
 
 

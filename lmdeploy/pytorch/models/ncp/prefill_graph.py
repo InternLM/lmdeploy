@@ -2,26 +2,42 @@
 """Stage-local NCP prefill plans with live attention and cache boundaries."""
 from dataclasses import replace
 
+from lmdeploy.pytorch.backends.cuda.graph_runner.gated_delta import ColdGatedDeltaGraphs
 from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import (
     PiecewiseGraphBuild,
     PiecewiseGraphManager,
     piecewise_graph_execution,
     trace_piecewise_cuda_graph,
 )
+from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
 from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
+
+
+def prefill_capture_sizes(max_tokens):
+    """Text capacities used by both engine warmup and stage selection."""
+    powers = (1 << i for i in range(5, max_tokens.bit_length()))
+    return sorted({max_tokens, *(n for n in (1, 4, 16, *powers, 768) if n <= max_tokens)})
 
 
 class NCPStageGraph:
     """Capture and replay the graphable parts of one NCP prefill stage."""
-    def __init__(self, stack, routes, max_tokens):
+    def __init__(self, stack, routes, max_tokens, gdn_pool):
+        divisor = 4 if stack.stage == 'predictor' else 1
+        self.cold_gdn = ColdGatedDeltaGraphs(min(max_tokens, 2048 // divisor), gdn_pool)
+        for layer in stack.layers:
+            if hasattr(layer.attention, 'gdn'):
+                layer.attention.cold_prefill_graphs = self.cold_gdn
         self.stack = stack
         self.routes = routes
         self.max_tokens = max_tokens
+        self.resume_sizes = sorted({n for n in (1, 4, 16, 64, 256 // divisor, 512 // divisor,
+                                                768 // divisor, 1024 // divisor, max_tokens) if n <= max_tokens})
         self.manager = PiecewiseGraphManager(self)
 
     def reset(self):
         """Discard this stage's prepared graph plans."""
         self.manager.reset()
+        self.cold_gdn.reset()
 
     def __call__(self, rows, routes, layout, gdn, mla, states, blocks, workspace, banks=(), aligned=None,
                  concept_rows=None):
@@ -30,7 +46,11 @@ class NCPStageGraph:
             return self.stack(rows, routes, layout, gdn, mla, states, blocks, workspace, banks, aligned, concept_rows)
         # First bins preserve small phase tails. Large prefill plans have separate
         # text and predictor capacities, including the full engine token budget.
-        bucket = self.get_piecewise_graph_descriptor(None, {'rows': rows})
+        if isinstance(gdn, GatedDeltaChunkMetadata) and any(gdn.starts):
+            # Resumed requests keep their established BF16 execution shape.
+            bucket = next(size for size in self.resume_sizes if n <= size)
+        else:
+            bucket = self.get_piecewise_graph_descriptor(None, {'rows': rows})
         if not self.manager.has_plan(bucket) and not is_preparing_prefill():
             return self.stack(rows, routes, layout, gdn, mla, states, blocks, workspace, banks, aligned, concept_rows)
         frame = dict(gdn=gdn, mla=mla, states=states, blocks=blocks, workspace=workspace)
@@ -49,6 +69,7 @@ class NCPStageGraph:
             capacities.append(bucket)
         args = dict(inputs=inputs, capacities=capacities, indexed=concept_rows is not None,
                     layout=replace(layout, num_rows=bucket), frame=frame)
+        self.cold_gdn.bind(gdn, rows)
         with piecewise_graph_execution(n, bucket):
             if self.manager.has_plan(bucket):
                 result = self.manager.replay(bucket, args)
@@ -61,8 +82,7 @@ class NCPStageGraph:
         """Return capture sizes in text rows or, for the Predictor, concept
         rows."""
         divisor = 4 if self.stack.stage == 'predictor' else 1
-        sizes = (1, 4, 16, 64, 256 // divisor, 512 // divisor, 768 // divisor, 1024 // divisor, self.max_tokens)
-        return sorted({n for n in sizes if n <= self.max_tokens})
+        return sorted({max(1, n // divisor) for n in prefill_capture_sizes(self.max_tokens * divisor)})
 
     def get_piecewise_graph_descriptor(self, context, kwargs):
         """Select the smallest capture bucket that fits this stage's packed

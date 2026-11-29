@@ -277,13 +277,16 @@ def unit_l2(x):
     return output.view(x.shape)
 
 
-def _decode_chunk_state(k, w, u, g, initial, cu, chunk_offsets):
-    """Launch the same FLA state kernel with graph-owned, one-chunk offsets."""
+def _chunk_state(k, w, u, g, initial, cu, chunk_offsets, chunks):
+    """Launch the same FLA state kernel with graph-owned chunk offsets."""
     from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
     batch, tokens, heads, width = k.shape
     rows, value_heads, value_width = len(cu) - 1, u.shape[2], u.shape[-1]
-    h = k.new_empty(batch, rows, value_heads, width, value_width)
-    final = torch.empty_like(initial)
+    h = k.new_empty(batch, chunks, value_heads, width, value_width)
+    if initial is None:
+        final = k.new_empty((rows, value_heads, width, value_width), dtype=torch.float32)
+    else:
+        final = torch.empty_like(initial)
     v_new = torch.empty_like(u)
     def grid(meta):
         return triton.cdiv(value_width, meta['BV']), rows * value_heads
@@ -327,7 +330,7 @@ def chunk_delta_rule(q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu
             k=k, w=w, u=u, g=g, initial_state=initial_state, output_final_state=True,
             cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, state_v_first=False, chunk_size=64)
     else:
-        h, v_new, final = _decode_chunk_state(k, w, u, g, initial_state, cu_seqlens, chunk_offsets)
+        h, v_new, final = _chunk_state(k, w, u, g, initial_state, cu_seqlens, chunk_offsets, len(chunk_indices))
     output = torch.empty_like(v)
     batch, tokens, heads, kd = q.shape
     vh, vd = v.shape[-2:]

@@ -483,3 +483,50 @@ def test_partial_conv_checkpoint_preserves_history_before_live_update():
     run(rows[:9], GatedDeltaChunkMetadata.build([0, 20], [0, 7, 9], [1, 2], 'cuda'))
     for name, value in cache.items():
         torch.testing.assert_close(expected[name], value[2], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@torch.inference_mode()
+def test_cold_prefill_graph_rebinds_lengths_slots_and_final_checkpoint():
+    from lmdeploy.pytorch.backends.cuda.graph_runner.gated_delta import ColdGatedDeltaGraphs
+    from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import piecewise_graph_execution
+    from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('cold GDN graphs are enabled on Hopper')
+    model, config, cache, state = make_gdn_model()
+    reference = StateCacheEngine(cache, config)
+    layer = model.model.encoder.layers[0].attention
+    workspace = model.model.gdn_workspace
+    graphs = ColdGatedDeltaGraphs(128, torch.cuda.graph_pool_handle())
+    layer.cold_prefill_graphs = graphs
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        q, k, v = torch.randn(3, 128, 16, device='cuda', dtype=torch.bfloat16).unbind()
+        initial = GatedDeltaChunkMetadata.build([0, 0], [0, 40, 128], [1, 2], 'cuda')
+        with piecewise_graph_execution(128, 128):
+            with prefill_preparation_scope():
+                graphs.bind(initial, q)
+                layer(q, k, v, initial, state.named_state_caches, workspace)
+            assert len(graphs.graphs) == 1
+            q.neg_()
+            # Different boundaries, same three chunks. Publish request 2's final state in slot 3.
+            plan = GatedDeltaChunkMetadata.build([0, 0], [0, 1, 128], [2, 1], 'cuda', {2: (1, 3)})
+            graphs.bind(plan, q)
+            actual = layer(q, k, v, plan, state.named_state_caches, workspace)
+            assert actual is graphs.active[1].output
+            graphs.bind(None, q)
+            expected = layer(q, k, v, plan, reference.named_state_caches, workspace)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            for name, tensor in state.named_state_caches.items():
+                if name in ('gdn_conv', 'gdn_recurrent'):
+                    torch.testing.assert_close(tensor[:, 1:4], reference.named_state_caches[name][:, 1:4],
+                                               rtol=0, atol=0)
+            mixed = GatedDeltaChunkMetadata.build([0, 1], [0, 1, 128], [2, 1], 'cuda')
+            graphs.bind(mixed, q)
+            assert graphs.active is None
+        graphs.reset()
+        graphs.bind(initial, q)
+        assert graphs.active is None and not graphs.graphs
+    stream.synchronize()

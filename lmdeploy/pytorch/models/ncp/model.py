@@ -317,9 +317,18 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         """Yield prefill lengths and paired text and concept decode warmup
         samples."""
         from .decode_graph import warmup_decode_samples
+        from .prefill_graph import prefill_capture_sizes
+
         if prefill_cap:
-            for rows in sorted({min(n, prefill_cap) for n in (1, 4, 16, 64, 256, 512, 768, 1024, prefill_cap)}):
+            prefill_cap = min(prefill_cap, self.model.gdn_workspace.max_rows)
+            for rows in prefill_capture_sizes(prefill_cap):
                 yield (0,), (rows,), False
+            # Reuse the stage plan for short packed requests. The capture
+            # depends on total rows and chunk count, not individual lengths.
+            for batch in (2, 4):
+                if batch <= max_batch and batch * 128 <= prefill_cap:
+                    yield (0,) * batch, (128,) * batch, False
+                    yield (0,) * batch, (127, 129) * (batch // 2), False
         if decode_sizes is None:
             decode_sizes = self.get_default_decode_capture_sizes(max_batch)
         yield from warmup_decode_samples(decode_sizes)
@@ -328,8 +337,13 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         """Create one prefill graph manager per stack using its own row
         budget."""
         from .prefill_graph import NCPStageGraph
+
+        max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
+        # Stages run sequentially against one workspace. Cold GDN captures
+        # leave only temporary allocations in this shared pool.
+        gdn_pool = torch.cuda.graph_pool_handle()
         return tuple(NCPStageGraph(stack, self.model.mudd.routes[stack.stage],
-                                   max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)))
+                                   max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)), gdn_pool)
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
     def support_cuda_graph(self, **kwargs):
