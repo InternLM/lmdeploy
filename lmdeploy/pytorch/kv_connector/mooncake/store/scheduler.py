@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from lmdeploy.messages import EngineEvent, EventType
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.kv_connector.base import (
     KVConnectorOutput,
     KVConnectorResult,
@@ -32,6 +33,8 @@ from .data import (
 from .lookup import LookupKeyClient
 
 logger = get_logger('lmdeploy')
+
+_MAX_INFLIGHT_INTERVAL_SAVES = 2
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.config import CacheConfig
@@ -525,6 +528,12 @@ class MooncakeStoreScheduler:
             return None
         self._ready_decode_saves.extend(saves)
         return MooncakeStoreConnectorMetadata(save_requests=saves)
+
+    def _is_interval_save(self, seq, boundary: int) -> bool:
+        interval = _envs.store_prefill_checkpoint_interval
+        return (interval > 0 and self._cache_config.prefill_save_last_only and boundary > 0
+                and boundary % interval == 0 and boundary != get_last_prefill_save_step(seq))
+
     def plan_compact_save_steps(self, running, token_lens, checkpoint_steps, *, skipped=None):
         """Select Store intent from the SAME c/e plan before reserving
         producers.
@@ -540,23 +549,47 @@ class MooncakeStoreScheduler:
         if not (len(running) == len(token_lens) == len(checkpoint_steps)):
             raise ValueError('Compact Store save plans must match model rows.')
         credits = owner.get_num_free_store_saves()
+        interval_credits = 0
+        free_units = 0
+        if _envs.store_prefill_checkpoint_interval > 0:
+            # Optional saves hold a checkpoint plus an asynchronous I/O lease.
+            # Reserve most of each rank's Store credits for ordinary publication.
+            inflight = sum(not op.save.block_ids for op in self._inflight_saves.values())
+            interval_credits = max(0, _MAX_INFLIGHT_INTERVAL_SAVES - inflight)
+            free_units = owner.get_num_free_optional()
         steps = []
         block_size = self._cache_config.block_size
         for seq, end, boundary in zip(running, token_lens, checkpoint_steps):
+            interval_save = self._is_interval_save(seq, boundary)
             pending = owner.bank_for(seq).pending_checkpoint
             eligible = ((pending is None or pending.phase == 'reserved')
                         and 0 < boundary <= end and not seq.history_embeddings
-                        and (not self._cache_config.prefill_save_last_only
+                        and (interval_save or not self._cache_config.prefill_save_last_only
                              or boundary == get_last_prefill_save_step(seq))
                         and boundary % self._cache_config.prefill_save_alignment == 0
                         and seq.is_prefix_cache_boundary_safe(boundary)
                         and boundary // block_size > self._next_save_block.get(int(seq.seq_id), 0))
-            if eligible and credits == 0:
+            if not eligible:
+                steps.append(0)
+                continue
+            # A pending local reservation already owns its physical unit.
+            needs_unit = pending is None
+            reason = None
+            if interval_save and (credits <= 1 or interval_credits == 0):
+                reason = 'interval_credit'
+            elif interval_save and needs_unit and free_units <= 1:
+                reason = 'interval_unit'
+            elif credits == 0:
+                reason = 'credit'
+            if reason:
                 if skipped is not None:
-                    skipped.append((int(seq.seq_id), boundary, 'credit'))
-                eligible = False
-            steps.append(boundary if eligible else 0)
-            credits -= int(eligible)
+                    skipped.append((int(seq.seq_id), boundary, reason))
+                steps.append(0)
+                continue
+            steps.append(boundary)
+            credits -= 1
+            free_units -= int(needs_unit)
+            interval_credits -= int(interval_save)
         return tuple(steps)
 
     def record_compact_save_skips(self, skipped):
@@ -599,11 +632,13 @@ class MooncakeStoreScheduler:
             first_block = self._next_save_block.get(request_id, 0)
             is_decode_save = step_input.is_decode_checkpoint or (
                 self._cache_config.prefix_cache_decode_save_first and boundary == seq.input_end_pos)
+            state_only = not is_decode_save and self._is_interval_save(seq, boundary)
             if is_decode_save:
                 if seq.prefix_cache.decode_store_save_pending or owner.get_num_free_store_saves() <= len(sources):
                     continue
                 first_block = min((operation.save.start_block for operation in self._inflight_saves.values()
-                                   if operation.save.request_id == request_id), default=first_block)
+                                   if operation.save.request_id == request_id and operation.save.block_ids),
+                                  default=first_block)
                 first_block = min(first_block, self._next_save_block.get(request_id, 0))
             if full_blocks <= first_block:
                 continue
@@ -612,10 +647,13 @@ class MooncakeStoreScheduler:
             hashes = self._get_request_block_hashes(seq, request_id, full_blocks * block_size, block_size)
             state = MooncakeStoreCompactStateSave(reference.unit_id, boundary, int(end),
                                                   hashes[boundary // block_size - 1])
+            # The normal final checkpoint publishes FA. Intermediate snapshots
+            # add just the recurrent state with that prefix's exact key.
+            save_end = first_block if state_only else full_blocks
             requests.append(MooncakeStoreSaveRequest(
                 self._next_save_id + len(requests), request_id, first_block,
-                tuple(ids[first_block:full_blocks]), tuple(logical_ids[first_block:full_blocks]),
-                hashes[first_block:full_blocks], state))
+                tuple(ids[first_block:save_end]), tuple(logical_ids[first_block:save_end]),
+                hashes[first_block:save_end], state))
             sources.append(reference)
             producers.append(seq if is_decode_save else None)
         leases = []
@@ -638,7 +676,8 @@ class MooncakeStoreScheduler:
         for request, lease, seq in zip(requests, leases, producers):
             self._inflight_saves[request.save_id] = _SaveOperation(
                 request, seq, seq.input_end_pos if seq is not None else 0, lease=lease)
-            self._next_save_block[request.request_id] = request.start_block + len(request.block_ids)
+            if request.block_ids:
+                self._next_save_block[request.request_id] = request.start_block + len(request.block_ids)
             if seq is not None:
                 seq.prefix_cache.decode_store_save_pending = True
         self._next_save_id += len(requests)
@@ -654,7 +693,8 @@ class MooncakeStoreScheduler:
             self._compact_owner.cancel_unsubmitted_save(operation.lease)
             if operation.decode_request is not None:
                 operation.decode_request.prefix_cache.decode_store_save_pending = False
-            self._next_save_block[request.request_id] = request.start_block
+            if request.block_ids:
+                self._next_save_block[request.request_id] = request.start_block
         for request in metadata.load_requests:
             self._pending_loads[request.request_id] = self._inflight_loads.pop(request.request_id)
 
@@ -807,7 +847,7 @@ class MooncakeStoreScheduler:
                 request.prefix_cache.decode_store_save_pending = False
             # Ended requests still own I/O slots, but cannot recreate planning
             # state or advance a later request when their completions arrive.
-            if save.request_id not in self._next_save_block:
+            if not save.block_ids or save.request_id not in self._next_save_block:
                 continue
             success = confirmed and not operation.failed
             if not success:

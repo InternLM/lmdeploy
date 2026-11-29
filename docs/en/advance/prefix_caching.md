@@ -47,6 +47,29 @@ Supported MTP methods use token lookahead instead of block rewind for both
 local and Store matches, so they do not require extra KV blocks beyond the
 saved state boundary for remote reuse.
 
+### Intermediate prefill states in Mooncake Store
+
+On a Mooncake producer with compact state and `--prefill-save-last-only`,
+set `LMDEPLOY_STORE_PREFILL_CHECKPOINT_INTERVAL=16384` before startup to
+publish additional recurrent and convolution states at absolute token positions.
+Choose a positive interval divisible by both the prefill save alignment and the
+compact checkpoint stride. The normal checkpoint takes priority. If a chunk
+has no normal checkpoint, it tries only the deepest interval boundary within
+the chunk; an unsafe multimodal boundary or unsupported offset is skipped.
+Inputs with raw embeddings are ineligible.
+
+Each intermediate PUT contains only state. A consumer can resume there once it
+can also match the ordinary attention KV through that boundary, including any
+MTP lookahead. These writes do not publish local trie checkpoints. Each rank
+admits at most two intermediate writes in flight. An intermediate save leaves
+one Store credit and, when allocating a new unit, one free optional state unit
+for ordinary work. Capacity or an unsafe boundary can still prevent a save.
+
+The default interval is `0`. Restart with `0` to stop producing intermediate
+states. Compatible entries already in Store remain available for lookup.
+Use a distinct Store `cache_prefix` for incompatible model, draft or adapter
+weights, and separate namespaces when comparing cold-cache runs.
+
 ## GLM-5.3-Flash
 
 GLM-5.3-Flash can reuse prefix caches with ordinary autoregressive decoding or

@@ -124,6 +124,22 @@ def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
     return step or None
 
 
+def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int, interval: int) -> int:
+    """Find a Store-only checkpoint inside an already planned compact forward."""
+    meta = seq._seq_meta
+    stride = meta.compact_prefill_checkpoint_stride
+    if (interval <= 0 or not stride or not meta.enable_mooncake_store or not meta.prefill_save_last_only
+            or interval % meta.prefill_save_alignment or interval % stride or seq.history_embeddings):
+        return 0
+    # Keep each selected boundary discoverable by later requests, regardless
+    # of which prefix its producer originally restored.
+    step = end // interval * interval
+    last = get_last_prefill_save_step(seq)
+    if last and start < step < last and (step == end or (step - start) % stride == 0):
+        return step if seq.is_prefix_cache_boundary_safe(step) else 0
+    return 0
+
+
 def get_decode_save_step(seq: 'SchedulerSequence', min_step: int, max_step: int) -> int | None:
     """Choose a checkpoint within the state history retained by one forward.
 
