@@ -78,6 +78,7 @@ def _indexed_chunk_state_kernel(
     USE_G: tl.constexpr,
     USE_GK: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
+    ZERO_INITIAL_SLOT: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
     STORE_CHECKPOINT: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
@@ -152,13 +153,16 @@ def _indexed_chunk_state_kernel(
     o_k4 = 192 + o_k1
     m_k4 = o_k4 < K
     if USE_INITIAL_STATE:
+        load_initial = input_valid
+        if ZERO_INITIAL_SLOT:
+            load_initial &= input_id != 0
         if STATE_V_FIRST:
             p_h0_1 = h0 + o_v[:, None] * stride_v + o_k1[None, :] * stride_k
             m_h0_1 = m_v[:, None] & m_k1[None, :]
         else:
             p_h0_1 = h0 + o_k1[:, None] * stride_k + o_v[None, :] * stride_v
             m_h0_1 = m_k1[:, None] & m_v[None, :]
-        b_h1 += tl.load(p_h0_1, mask=m_h0_1 & input_valid, other=0.0).to(tl.float32)
+        b_h1 += tl.load(p_h0_1, mask=m_h0_1 & load_initial, other=0.0).to(tl.float32)
         if K > 64:
             if STATE_V_FIRST:
                 p_h0_2 = h0 + o_v[:, None] * stride_v + o_k2[None, :] * stride_k
@@ -166,7 +170,7 @@ def _indexed_chunk_state_kernel(
             else:
                 p_h0_2 = h0 + o_k2[:, None] * stride_k + o_v[None, :] * stride_v
                 m_h0_2 = m_k2[:, None] & m_v[None, :]
-            b_h2 += tl.load(p_h0_2, mask=m_h0_2 & input_valid, other=0.0).to(tl.float32)
+            b_h2 += tl.load(p_h0_2, mask=m_h0_2 & load_initial, other=0.0).to(tl.float32)
         if K > 128:
             if STATE_V_FIRST:
                 p_h0_3 = h0 + o_v[:, None] * stride_v + o_k3[None, :] * stride_k
@@ -174,7 +178,7 @@ def _indexed_chunk_state_kernel(
             else:
                 p_h0_3 = h0 + o_k3[:, None] * stride_k + o_v[None, :] * stride_v
                 m_h0_3 = m_k3[:, None] & m_v[None, :]
-            b_h3 += tl.load(p_h0_3, mask=m_h0_3 & input_valid, other=0.0).to(tl.float32)
+            b_h3 += tl.load(p_h0_3, mask=m_h0_3 & load_initial, other=0.0).to(tl.float32)
         if K > 192:
             if STATE_V_FIRST:
                 p_h0_4 = h0 + o_v[:, None] * stride_v + o_k4[None, :] * stride_k
@@ -182,7 +186,7 @@ def _indexed_chunk_state_kernel(
             else:
                 p_h0_4 = h0 + o_k4[:, None] * stride_k + o_v[None, :] * stride_v
                 m_h0_4 = m_k4[:, None] & m_v[None, :]
-            b_h4 += tl.load(p_h0_4, mask=m_h0_4 & input_valid, other=0.0).to(tl.float32)
+            b_h4 += tl.load(p_h0_4, mask=m_h0_4 & load_initial, other=0.0).to(tl.float32)
 
     # main recurrence
     for i_t in range(NT):
@@ -418,6 +422,7 @@ def indexed_chunk_state_fwd(
     checkpoint_ids: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
     state_v_first: bool = False,
+    zero_initial_slot: bool = False,
     cu_seqlens: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
@@ -433,6 +438,7 @@ def indexed_chunk_state_fwd(
     destinations. Only explicit exclusive reuse permits this row's own input
     as its final destination. Internal checkpoints must be relative multiples of64;
     final boundaries may be partial. Invalid/dummy IDs never write pool zero.
+    With zero_initial_slot, input ID zero starts from zero without reading pool zero.
     Varlen callers supply prebuilt chunk metadata (no new D2H/synchronization).
     Explicit input aliasing is only for owner-proven private destinations.
     It bypasses all autotune trial launches; checkpoints remain disjoint and
@@ -499,5 +505,5 @@ def indexed_chunk_state_fwd(
         k, u, w, v_new, g, gk, h, pool, input_ids, final_ids, checkpoint_ids, checkpoint_offsets,
         pool.stride(0), pool.stride(1), stride_k, stride_v, pool.shape[0], cu_seqlens, chunk_offsets,
         T=length, H=heads, HV=value_heads, K=dim, V=value_dim, BT=64, STATE_V_FIRST=state_v_first,
-         **launch)
+        ZERO_INITIAL_SLOT=zero_initial_slot, **launch)
     return h, v_new

@@ -1972,3 +1972,39 @@ def test_compact_checkpoint_export_keeps_multimodal_and_shifted_dependencies_who
     assert not span[0] - shift < plan.chunk_end < span[1]
     assert not span[0] - shift < plan.checkpoint_step < span[1]
     assert all(data.end <= plan.chunk_end for spans in (plan.multimodals or {}).values() for data in spans)
+
+
+@pytest.mark.parametrize(('owned', 'stop_words', 'budget', 'wait'),
+                         [(False, [], 1, True), (False, [8], 9, True), (False, [], 9, False), (True, [], 1, False)])
+def test_retained_state_dispatches_after_a_possible_terminal_output(owned, stop_words, budget, wait):
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.config = EngineLoopConfig(role=EngineRole.Hybrid, has_request_state=True)
+    loop.compact_state_manager = None
+    seq = SimpleNamespace(status=MessageStatus.RUNNING, ends_with_request=owned, num_new_tokens=0,
+                          sampling_param=SimpleNamespace(stop_words=stop_words, max_new_tokens=budget))
+    other = SimpleNamespace(status=MessageStatus.RUNNING, ends_with_request=False, num_new_tokens=0,
+                            sampling_param=SimpleNamespace(stop_words=[], max_new_tokens=9))
+    calls = []
+
+    async def prefetch():
+        calls.append(('dispatch', seq.status))
+        return None, None
+
+    async def completed():
+        return None
+
+    def finish(*_):
+        seq.status = MessageStatus.STOPPED
+        calls.append(('commit', seq.status))
+
+    loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
+    loop.state_checkpoints = SimpleNamespace(finish_forward_dispatch=lambda *_, **kw: None, unpin_saves=lambda *_: None)
+    loop.executor = SimpleNamespace(get_output_async=completed)
+    loop._prefetch_next_inputs = prefetch
+    loop._finish_forward_output = finish
+    inputs = SimpleNamespace(is_chunk=False, ssm_prefill_meta=None)
+    asyncio.run(loop._main_loop_get_outputs([seq, other], dict(inputs=inputs, delta=None, cache_inputs=None)))
+    if wait:
+        assert calls == [('commit', MessageStatus.STOPPED), ('dispatch', MessageStatus.STOPPED)]
+    else:
+        assert calls == [('dispatch', MessageStatus.RUNNING), ('commit', MessageStatus.STOPPED)]

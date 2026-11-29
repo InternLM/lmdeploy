@@ -31,8 +31,9 @@ class _IndexPool:
 @dataclass(frozen=True)
 class GatedDeltaSequenceBatch:
     kind: str
-    members: torch.Tensor
-    rows: torch.Tensor
+    slots: torch.Tensor
+    # None denotes the entire packed input in row order.
+    rows: torch.Tensor | None
     cu_seqlens_cpu: torch.Tensor
     cu_seqlens: torch.Tensor
 
@@ -47,19 +48,66 @@ class GatedDeltaDecodeMetadata:
 
 
 @dataclass(frozen=True)
+class GatedDeltaCheckpoint:
+    # At a stage end both states already reside in the live slot. At an internal
+    # boundary the recurrent kernel exports S and the four raw conv inputs are contiguous.
+    final_copies: tuple[tuple[int, int], ...]
+    conv_spans: tuple[tuple[int, int], ...]
+    ids: torch.Tensor | None
+    offsets: torch.Tensor | None
+    max_slot: int
+
+    @classmethod
+    def build(cls, targets, state_ids, counts, offsets, device):
+        if not targets:
+            return None
+        ids, ends = [0] * len(counts), [0] * len(counts)
+        finals, spans = [], []
+        for i, slot in enumerate(state_ids):
+            if slot not in targets:
+                continue
+            end, dest = targets[slot]
+            if end == counts[i]:
+                finals.append((slot, dest))
+            elif 0 < end < counts[i] and end % 64 == 0:
+                ids[i], ends[i] = dest, end
+                spans.append((offsets[i] + end, dest))
+            else:
+                raise ValueError('Internal GDN checkpoint must be at a chunk boundary or the stage end.')
+        if set(targets) - set(state_ids):
+            raise ValueError('Checkpoint source is missing from this clock.')
+        dests = [dest for _, dest in targets.values()]
+        if min(dests) <= 0 or len(dests) != len(set(dests)) or set(dests).intersection(state_ids):
+            raise ValueError('GDN checkpoint slots must be exclusive.')
+        tensors = torch.tensor([ids, ends], device=device, dtype=torch.int64).unbind() if spans else (None, None)
+        return cls(tuple(finals), tuple(spans), *tensors, max(dests))
+
+    def copy_final(self, cache):
+        for src, dst in self.final_copies:
+            cache.recurrent_state[dst].copy_(cache.recurrent_state[src])
+            cache.conv_state[dst].copy_(cache.conv_state[src])
+
+
+@dataclass(frozen=True)
 class GatedDeltaChunkMetadata:
     state_ids: torch.Tensor
     state_ids_cpu: tuple[int, ...]
     starts: tuple[int, ...]
     num_tokens: int
+    # Set only for a prefill batch in which every request has a prior state.
+    max_warm_append: int | None
     decode_only: bool
-    initial: torch.Tensor
+    # Mixed batches use zero for a cold request. All-cold batches need no input slots.
+    input_slots: torch.Tensor | None
+    chunk_indices: torch.Tensor
+    chunk_offsets: torch.Tensor
     cu_seqlens: torch.Tensor
     cu_seqlens_cpu: torch.Tensor
     convolutions: tuple[GatedDeltaSequenceBatch, ...]
+    checkpoint: GatedDeltaCheckpoint | None = None
 
     @classmethod
-    def build(cls, starts, offsets, state_ids, device):
+    def build(cls, starts, offsets, state_ids, device, checkpoints=None):
         starts, offsets = tuple(map(int, starts)), tuple(map(int, offsets))
         counts = tuple(b - a for a, b in zip(offsets, offsets[1:]))
         if (len(offsets) != len(starts) + 1 or offsets[0] != 0 or any(s < 0 for s in starts)
@@ -70,7 +118,7 @@ class GatedDeltaChunkMetadata:
                 or len(set(state_ids)) != len(state_ids)):
             raise ValueError('GDN requires distinct positive host state IDs for every active request.')
         indices, cumulative = _IndexPool(torch.long), _IndexPool(torch.int32)
-        initial = indices.add([i for i, start in enumerate(starts) if start == 0])
+
         cu = cumulative.add(offsets)
         groups = []
         kinds = tuple('initial' if s == 0 else 'decode' if n == 1 else 'append'
@@ -80,23 +128,37 @@ class GatedDeltaChunkMetadata:
             for kind in ('initial', 'append', 'decode'):
                 members = [i for i, k in enumerate(kinds) if k == kind]
                 if members:
-                    rows = [j for i in members for j in range(offsets[i], offsets[i + 1])]
+                    rows = (indices.add(j for i in members for j in range(offsets[i], offsets[i + 1]))
+                            if len(members) < len(starts) else None)
                     lengths = (0, *accumulate(counts[i] for i in members))
-                    groups.append((kind, indices.add(members), indices.add(rows), cumulative.add(lengths)))
+                    group_slots = indices.add(state_ids[i] for i in members)
+                    groups.append((kind, group_slots, rows, cumulative.add(lengths)))
+        checkpoint = GatedDeltaCheckpoint.build(checkpoints, state_ids, counts, offsets, device)
         slots = indices.add(state_ids)
+        input_slots = (indices.add(slot if start else 0 for slot, start in zip(state_ids, starts))
+                       if (any(starts) or (checkpoint is not None and checkpoint.ids is not None))
+                       and not decode_only else None)
+        chunk_counts = [(length + 63) // 64 for length in counts] if not decode_only else []
+        chunks = cumulative.add(value for i, count in enumerate(chunk_counts)
+                                for chunk in range(count) for value in (i, chunk))
+        chunk_offsets = cumulative.add(accumulate(chunk_counts, initial=0))
         indices.upload(device)
         cumulative.upload(device)
-        convolutions = tuple(GatedDeltaSequenceBatch(kind, indices.gpu[members], indices.gpu[rows],
+        convolutions = tuple(GatedDeltaSequenceBatch(kind, indices.gpu[members],
+                                                     indices.gpu[rows] if rows is not None else None,
                                                      cumulative.cpu[span], cumulative.gpu[span])
                              for kind, members, rows, span in groups)
-        return cls(indices.gpu[slots], state_ids, starts, offsets[-1], decode_only, indices.gpu[initial],
-                   cumulative.gpu[cu], cumulative.cpu[cu], convolutions)
+        max_warm_append = max(counts) if counts and all(starts) and not decode_only else None
+        return cls(indices.gpu[slots], state_ids, starts, offsets[-1], max_warm_append, decode_only,
+                   indices.gpu[input_slots] if input_slots is not None else None,
+                   cumulative.gpu[chunks].view(-1, 2), cumulative.gpu[chunk_offsets],
+                   cumulative.gpu[cu], cumulative.cpu[cu], convolutions, checkpoint)
 
 
 @dataclass(frozen=True)
 class GatedDeltaChunkState:
-    """One layer's framework-owned convolution history and FP32 last state [H,
-    K, V]."""
+    """One layer's convolution history and persistent BF16 recurrent state [H,
+    V, K]."""
     conv_state: torch.Tensor
     recurrent_state: torch.Tensor
 

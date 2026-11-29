@@ -14,7 +14,8 @@ from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
-from lmdeploy.pytorch.model_inputs import BuildModelContext
+from lmdeploy.pytorch.model_inputs import BuildModelContext, SequenceInfo
+from lmdeploy.pytorch.models.ncp.metadata import iter_ncp_phases
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaChunkWorkspace
 from lmdeploy.pytorch.strategies.ar.model_inputs import get_model_inputs_next_decoding, index_select_model_inputs
 
@@ -39,6 +40,13 @@ def test_metadata_grouping_and_empty_concept():
     assert plan.cu_seqlens_cpu.tolist() == [0, 65, 68, 69]
     assert plan.state_ids.tolist() == [4, 2, 1]
     assert sum(g.rows.numel() for g in plan.convolutions) == 69
+    assert plan.input_slots.tolist() == [0, 2, 1]
+    assert [g.slots.tolist() for g in plan.convolutions] == [[4], [2], [1]]
+    assert plan.chunk_indices.tolist() == [[0, 0], [0, 1], [1, 0], [2, 0]]
+    assert plan.chunk_offsets.tolist() == [0, 2, 3, 4]
+    cold = GatedDeltaChunkMetadata.build([0, 0], [0, 65, 68], [4, 2], 'cpu')
+    assert cold.input_slots is None
+    assert cold.convolutions[0].rows is None
     empty = GatedDeltaChunkMetadata.build([], [0], [], 'cpu')
     assert empty.num_tokens == 0
     assert not empty.convolutions
@@ -77,6 +85,32 @@ def make_gdn_model(rows=256, requests=3):
                 gdn.A_log.zero_()
                 gdn.dt_bias.fill_(-2)
     return model, model_config, cache, state
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA GDN slot addressing')
+@torch.inference_mode()
+def test_mixed_prefill_skips_cold_and_padding_state():
+    model, cfg, cache, clean = make_gdn_model()
+    poisoned = StateCacheEngine(cache, cfg)
+    layer = model.model.encoder.layers[0].attention
+    generator = torch.Generator().manual_seed(81)
+    inputs = torch.randn(13, 16, generator=generator).to(device='cuda', dtype=torch.bfloat16)
+    plan = GatedDeltaChunkMetadata.build([0, 66, 130], [0, 5, 12, 13], [3, 1, 2], 'cuda')
+    clean_state = layer.get_state_caches(clean.named_state_caches)
+    other_state = layer.get_state_caches(poisoned.named_state_caches)
+    for name, values in clean_state.items():
+        values.fill_(0.125)
+        other_state[name].copy_(values)
+        other_state[name][0].fill_(float('nan'))
+        other_state[name][3].fill_(float('nan'))
+    def run(state):
+        return layer(inputs, inputs * 2, inputs * 0.5, plan, state.named_state_caches, model.model.gdn_workspace)
+    reference, actual = run(clean), run(poisoned)
+    assert torch.isfinite(reference).all() and torch.equal(actual, reference)
+    for name, values in other_state.items():
+        assert torch.equal(values[1:4], clean_state[name][1:4])
+        assert values[0].isnan().all()
+        assert (values[4:] == 0.125).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA GDN arithmetic')
@@ -347,3 +381,79 @@ def test_separate_qkv_convolution_matches_packed_input_and_cache():
         out, _ = conv_update(q.unsqueeze(1), actual_state, w, slots, key=k, value=v)
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
         torch.testing.assert_close(actual_state, expected_state, atol=0, rtol=0)
+
+def test_gdn_checkpoint_addresses_both_clocks_and_expires_after_prefill():
+    info = SequenceInfo((127, 153), (513, 2), (640, 155), (1, 2), ((383, 3), (155, 4)))
+    assert info.advance(1).state_checkpoints == ()
+    assert info.select([1]).merge(info.select([0])).state_checkpoints == ((155, 4), (383, 3))
+    phases = tuple(iter_ncp_phases(info, 1024))
+    targets = dict(zip(info.state_ids, info.state_checkpoints))
+    text, concept, unchanged = phases[0].gdn_checkpoints(targets)
+    assert text == {1: (256, 3), 2: (2, 4)} and concept == {1: (64, 3)} and unchanged == [(2, 4)]
+    with pytest.raises(ValueError, match='concept clock'):
+        phases[0].gdn_checkpoints({1: (191, 3)})
+    with pytest.raises(ValueError, match='exclusive'):
+        SequenceInfo((0, 0), (256, 256), (256, 256), (1, 2), ((256, 2), None))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA checkpoint export')
+@torch.inference_mode()
+def test_gdn_internal_checkpoint_and_live_final_match_independent_prefixes():
+    model, _, _, state = make_gdn_model()
+    layer = model.model.encoder.layers[0].attention
+    cache = layer.get_state_caches(state.named_state_caches)
+    rows = torch.randn(137, 16, dtype=torch.bfloat16, device='cuda')
+    plan = GatedDeltaChunkMetadata.build([0, 19], [0, 130, 137], [1, 2], 'cuda', {1: (64, 3), 2: (7, 4)})
+    for tensor in cache.values():
+        tensor.fill_(0.125)
+
+    def run(x, metadata):
+        return layer(x, x, x, metadata, state.named_state_caches, model.model.gdn_workspace)
+
+    output = run(rows, plan).clone()
+    for tensor in cache.values():
+        assert torch.equal(tensor[2], tensor[4])
+        tensor[2].fill_(0.125)
+    control = GatedDeltaChunkMetadata.build([0, 19], [0, 130, 137], [1, 2], 'cuda')
+    assert torch.equal(run(rows, control), output)
+    run(rows[:64], GatedDeltaChunkMetadata.build([0], [0, 64], [1], 'cuda'))
+    for tensor in cache.values():
+        assert torch.equal(tensor[1], tensor[3])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA GDN short append')
+@torch.inference_mode()
+def test_packed_short_append_recurrence_and_internal_state():
+    from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkBuildSpec
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_append import recurrent_append
+
+    spec = GatedDeltaChunkBuildSpec(1, 2, 128, 128, 4, 1e-6)
+    gen = torch.Generator(device='cuda').manual_seed(167)
+    options = dict(device='cuda', dtype=torch.bfloat16, generator=gen)
+    raw = torch.randn(71, 512, **options)
+    alpha, beta = torch.randn(2, 71, 2, **options).unbind()
+    a_log = torch.tensor([-1.5, -2.0], device='cuda')
+    bias = torch.tensor([-2.0, -2.5], device='cuda')
+    state = torch.randn(5, 2, 128, 128, **options)
+    initial = state.clone()
+    plan = GatedDeltaChunkMetadata.build([127, 130], [0, 67, 71], [2, 1], 'cuda', {2: (64, 3)})
+    actual = recurrent_append(raw, alpha, beta, a_log, bias, state, plan, spec)
+    for start, end, slot in ((0, 67, 2), (67, 71, 1)):
+        current = initial[slot].float()
+        expected = []
+        for row in range(start, end):
+            q, k, v = raw[row].float().split([128, 128, 256])
+            q, k = ((x * torch.rsqrt(x.square().sum() + 1e-6)).bfloat16().float() for x in (q, k))
+            decay = torch.exp(-a_log.exp() * torch.nn.functional.softplus(alpha[row].float() + bias))
+            current = current * decay[:, None, None]
+            delta = (v.reshape(2, 128) - (current * k).sum(-1)) * beta[row].sigmoid().float()[:, None]
+            current = current + delta[:, :, None] * k
+            expected.append((current * q).sum(-1) * 128**-0.5)
+        torch.testing.assert_close(actual[start:end].float(), torch.stack(expected), atol=0.001, rtol=0.01)
+        torch.testing.assert_close(state[slot].float(), current, atol=0.002, rtol=0.01)
+
+    prefix = GatedDeltaChunkMetadata.build([127], [0, 64], [2], 'cuda')
+    isolated = initial.clone()
+    recurrent_append(raw[:64], alpha[:64], beta[:64], a_log, bias, isolated, prefix, spec)
+    assert torch.equal(state[3], isolated[2])
+    assert torch.equal(state[0], initial[0]) and torch.equal(state[4], initial[4])

@@ -529,6 +529,7 @@ class Engine(EngineBase):
                 msg.sampling_param = sampling_param
                 msg.activate()
 
+            msg.ends_with_request = req.data.get('ends_with_request', False)
             __update_max_new_tokens(msg)
             msg.resp = req.resp
 

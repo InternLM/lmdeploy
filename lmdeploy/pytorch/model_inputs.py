@@ -243,6 +243,9 @@ class SequenceInfo:
     query_lengths: tuple[int, ...]
     prompt_lengths: tuple[int, ...]
     state_ids: tuple[int, ...]
+    # One-forward export into caller-reserved named-state slots, in request order.
+    # Each (absolute text end, destination slot) is discarded on advance.
+    state_checkpoints: tuple[tuple[int, int] | None, ...] = ()
 
     def __post_init__(self):
         size = len(self.history_lengths)
@@ -251,6 +254,18 @@ class SequenceInfo:
         for values in (self.history_lengths, self.query_lengths, self.prompt_lengths, self.state_ids):
             if not isinstance(values, tuple) or any(type(value) is not int or value < 0 for value in values):
                 raise ValueError('SequenceInfo requires non-negative host integer tuples.')
+        if self.state_checkpoints:
+            if len(self.state_checkpoints) != size:
+                raise ValueError('Checkpoint rows must match the packed request order.')
+            used = set(self.state_ids)
+            for checkpoint, start, count in zip(self.state_checkpoints, self.history_lengths, self.query_lengths):
+                if checkpoint is None:
+                    continue
+                step, slot = checkpoint
+                if (type(step) is not int or not start < step <= start + count or
+                        type(slot) is not int or slot <= 0 or slot in used):
+                    raise ValueError('A checkpoint requires a consumed boundary and an exclusive positive slot.')
+                used.add(slot)
 
     def advance(self, next_query_length=None):
         queries = self.query_lengths
@@ -265,12 +280,18 @@ class SequenceInfo:
             raise ValueError('SequenceInfo index is out of range.')
         return SequenceInfo(*(tuple(values[index] for index in indices)
                               for values in (self.history_lengths, self.query_lengths,
-                                             self.prompt_lengths, self.state_ids)))
+                                             self.prompt_lengths, self.state_ids)),
+                            state_checkpoints=tuple(self.state_checkpoints[i] for i in indices)
+                            if self.state_checkpoints else ())
 
     def merge(self, other):
+        checkpoints = ()
+        if self.state_checkpoints or other.state_checkpoints:
+            checkpoints = ((self.state_checkpoints or (None,) * len(self.state_ids))
+                           + (other.state_checkpoints or (None,) * len(other.state_ids)))
         return SequenceInfo(self.history_lengths + other.history_lengths,
                             self.query_lengths + other.query_lengths,
-                            self.prompt_lengths + other.prompt_lengths, self.state_ids + other.state_ids)
+                            self.prompt_lengths + other.prompt_lengths, self.state_ids + other.state_ids, checkpoints)
 
 
 @dataclass

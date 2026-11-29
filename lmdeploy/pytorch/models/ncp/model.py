@@ -19,7 +19,7 @@ from lmdeploy.pytorch.nn.gated_delta import GatedDeltaChunkWorkspace
 from lmdeploy.pytorch.nn.mudd import CrossMudd
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 
-from .layers import NCPLayer, NCPNorm, make_linear, make_parameter
+from .layers import NCPGatedDeltaNet, NCPLayer, NCPNorm, make_linear, make_parameter
 from .routing import NCPConceptInjection, NCPCrossRoute, NCPRoutes
 
 
@@ -330,6 +330,9 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         """Check that all text requests and active concept requests can use
         whole-model decode."""
         data = kwargs.get('ncp_metadata')
+        info = kwargs.get('sequence_info')
+        if info is not None and info.state_checkpoints:
+            return False
         if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
             return False
         return (kwargs['input_ids'].numel() == len(data.text.query_lengths) and
@@ -415,6 +418,8 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             # writing real or reserved request slots and cache pages.
             count = input_ids.numel() if inputs_embeds is None else inputs_embeds.numel() // self.config.hidden_size
             return self.model.embed_tokens.weight.new_zeros((1, count, self.config.hidden_size))
+        if sequence_info.state_checkpoints and (kwargs.get('is_decoding') or kwargs.get('decode_step') is not None):
+            raise ValueError('Internal checkpoints require a prefill forward.')
         if state_caches is None or block_caches is None or block_offsets is None:
             raise ValueError('NCP execution requires framework-owned state caches and KV pages.')
         step = kwargs.get('decode_step')
@@ -437,7 +442,17 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             raise ValueError('NCP packed input rows disagree with sequence metadata.')
         result = None
         budget = self.model.gdn_workspace.max_rows
-        for phase in iter_ncp_phases(sequence_info, budget, ncp_metadata):
+        phases = iter_ncp_phases(sequence_info, budget, ncp_metadata)
+        checkpoint_plans = None
+        if sequence_info.state_checkpoints:
+            targets = {slot: mark for slot, mark in zip(sequence_info.state_ids, sequence_info.state_checkpoints)
+                       if mark is not None}
+            if any(dest >= state_caches['latest_concept'].size(0) for _, dest in targets.values()):
+                raise ValueError('NCP checkpoint lies outside the named-state allocation.')
+            # Check both clocks of every phase before mutating any live slot.
+            phases = tuple(phases)
+            checkpoint_plans = [phase.gdn_checkpoints(targets) for phase in phases]
+        for phase_index, phase in enumerate(phases):
             whole = phase.covers_input(count)
             metadata = phase.metadata
             if whole:
@@ -456,10 +471,24 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     pages = block_offsets.index_select(0, requests)
             layers = (self.model.encoder.layers[3].attention, self.model.predictor.layers[3].attention)
             gdn, mla = [], []
-            for stage, layer, divisor in zip((metadata.text, metadata.concept), layers, (1, 4)):
+            text_targets, concept_targets, unchanged = (checkpoint_plans[phase_index] if checkpoint_plans else
+                                                       (None, None, ()))
+            if unchanged:
+                # The boundary precedes this phase's first new concept. Preserve input
+                # before any Predictor layer advances. A cold slot may contain stale bytes.
+                for layer in self.model.predictor.layers:
+                    if isinstance(layer.attention, NCPGatedDeltaNet):
+                        for tensor in layer.attention.get_state_caches(state_caches).values():
+                            for src, dst in unchanged:
+                                if src is None:
+                                    tensor[dst].zero_()
+                                else:
+                                    tensor[dst].copy_(tensor[src])
+            for stage, layer, divisor, targets in zip((metadata.text, metadata.concept), layers, (1, 4),
+                                                      (text_targets, concept_targets)):
                 if stage.num_tokens:
                     gdn.append(GatedDeltaChunkMetadata.build(stage.history_lengths, stage.query_offsets,
-                                                             stage.state_ids, flat.device))
+                                                             stage.state_ids, flat.device, targets))
                     mla.append(layer.prepare_metadata(stage, pages, kernel_block_size // divisor, self.rotary))
                 else:
                     gdn.append(None)

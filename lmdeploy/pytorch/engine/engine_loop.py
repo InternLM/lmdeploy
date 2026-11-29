@@ -96,6 +96,7 @@ class EngineLoopConfig:
     num_speculative_tokens: int | None = None
     enable_metrics: bool = False
     enable_transfer_obj_ref: bool = False
+    has_request_state: bool = False
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -107,6 +108,7 @@ class EngineLoopConfig:
 
         return EngineLoopConfig(
             role=engine.engine_config.role,
+            has_request_state=bool(engine.model_config.state_cache_specs),
             num_speculative_tokens=num_speculative_tokens,
             enable_metrics=engine.engine_config.enable_metrics,
             enable_transfer_obj_ref=engine.engine_config.enable_transfer_obj_ref,
@@ -525,6 +527,16 @@ class EngineLoop:
         self.scheduler.release_completed_prefill_reservations(running)
         return step_outputs
 
+    @staticmethod
+    def _may_finish_turn(running, inputs):
+        if inputs is not None and inputs.is_chunk and not inputs.is_last_chunk:
+            return False
+        for seq in running:
+            param = seq.sampling_param
+            if not seq.ends_with_request and (param.stop_words or seq.num_new_tokens + 1 >= param.max_new_tokens):
+                return True
+        return False
+
     async def _main_loop_get_outputs(
         self,
         running: 'SeqList',
@@ -560,7 +572,13 @@ class EngineLoop:
             )
         if has_compact_checkpoints:
             self.state_checkpoints.publish_forward(ssm_state_access_id)
-        forward_inputs, next_running = await self._prefetch_next_inputs()
+        # A queued decode consumes the sampled token before the host sees its stop
+        # flag. Unlike paged KV, an in-place recurrent slot cannot be truncated.
+        # Wait at a possible turn boundary before scheduling its next input.
+        wait_for_stop = (ssm_state_access_id is None and has_model_work and running
+                         and self.config.has_request_state and self.compact_state_manager is None
+                         and self._may_finish_turn(running, model_inputs))
+        forward_inputs, next_running = (None, None) if wait_for_stop else await self._prefetch_next_inputs()
         out = await self.executor.get_output_async()
         completed_access_id = out.ssm_state_access_id if out is not None else None
         if completed_access_id != ssm_state_access_id:
@@ -592,6 +610,10 @@ class EngineLoop:
         if cache_inputs is not None and cache_inputs.decode_save_id is not None:
             self.scheduler.decode_checkpoints.finish(
                 cache_inputs.decode_save_id, out.decode_checkpoint_mask if out is not None else None)
+        if wait_for_stop and any(seq.status == MessageStatus.RUNNING for seq in running):
+            # Remaining rows belong to the worker's retained decode batch. They
+            # need a delta even when the scheduler has no newly ready requests.
+            forward_inputs, next_running = await self._prefetch_next_inputs()
         if step_outputs is not None:
             self.resp_queue.put_nowait(step_outputs)
         # out might come from shared memory, need to explicitly delete to release memory in time

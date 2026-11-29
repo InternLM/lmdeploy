@@ -680,6 +680,7 @@ class SchedulerSequence:
     migration_request: None | MigrationRequest = None
     resp_cache: bool = False
     preserve_cache: bool = False
+    ends_with_request: bool = False
 
     # For logging
     engine_events: list[EngineEvent] = field(default_factory=list)

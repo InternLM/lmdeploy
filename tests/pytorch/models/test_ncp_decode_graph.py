@@ -102,7 +102,12 @@ def test_decode_refills_captured_rows_and_pages(compact, active_concepts, monkey
         assert mla[0] is mla[2] and gdn[0] is gdn[2]
         assert mla[0].attention.block_offsets.data_ptr() == capture_address
         for field in fields(expected):
-            assert torch.equal(getattr(actual, field.name), getattr(expected, field.name)), field.name
+            reference = getattr(expected, field.name)
+            tensor = getattr(actual, field.name)
+            if reference is None:
+                assert tensor is None, field.name
+            else:
+                assert torch.equal(tensor, reference), field.name
         for layer_id in (0, 1):
             clock, reference = mla[layer_id], ref_mla[layer_id]
             if reference is None:

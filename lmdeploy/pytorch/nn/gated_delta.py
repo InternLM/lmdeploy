@@ -207,16 +207,13 @@ class GatedDeltaChunkWorkspace(nn.Module):
         if max_requests < 1 or max_rows < 1:
             raise ValueError('GDN workspace capacities must be positive.')
         self.max_requests, self.max_rows = max_requests, max_rows
-        h, k, v = spec.num_value_heads, spec.key_head_dim, spec.value_head_dim
-        d = 2 * spec.num_key_heads * k + h * v
+        d = 2 * spec.num_key_heads * spec.key_head_dim + spec.num_value_heads * spec.value_head_dim
 
         def buffer(name, shape, dt=dtype):
             self.register_buffer(name, torch.empty(shape, dtype=dt, device=device), persistent=False)
 
         buffer('raw', (max_rows, d))
         buffer('convolved', (max_rows, d))
-        buffer('conv_state', (max_requests, d, spec.conv_kernel_size))
-        buffer('initial_state', (max_requests, h, k, v), torch.float32)
 
     @property
     def nbytes(self):

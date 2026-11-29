@@ -139,6 +139,30 @@ class NCPPhase:
     request_indices: tuple[int, ...]
     input_ranges: tuple[range, ...] | None
 
+    def gdn_checkpoints(self, targets):
+        """Resolve absolute text boundaries against the actual phase on both
+        clocks."""
+        text, concept, unchanged = {}, {}, []
+        stage = self.metadata.text
+        for slot, start, length in zip(stage.state_ids, stage.history_lengths, stage.query_lengths):
+            target = targets.get(slot)
+            if target is None:
+                continue
+            step, dest = target
+            if not start < step <= start + length:
+                continue
+            for clock, divisor in ((text, 1), (concept, 4)):
+                end = step // divisor - start // divisor
+                count = (start + length) // divisor - start // divisor
+                if end == 0:
+                    unchanged.append((slot if start // divisor else None, dest))
+                elif end == count or end % 64 == 0:
+                    clock[slot] = (end, dest)
+                else:
+                    raise ValueError('Requested NCP checkpoint lies inside a GDN chunk on the '
+                                     f'{"text" if divisor == 1 else "concept"} clock.')
+        return text, concept, unchanged
+
     @property
     def input_indices(self):
         """List original packed row indices in phase execution order."""

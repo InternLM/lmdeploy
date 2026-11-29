@@ -351,7 +351,7 @@ class EngineInstance(EngineInstanceBase):
             messages.append(dict(token_ids=list(ids), session_id=sid,
                                  sampling_param=SamplingParam.from_gen_config(cfg), adapter_name=adapter,
                                  input_multimodals=multimodal, migration_request=None,
-                                 with_cache=False, preserve_cache=False))
+                                 with_cache=False, preserve_cache=False, ends_with_request=True))
         if not count:
             return []
         with self.engine.req_manager.batch_submission(scoring=scoring[0]):

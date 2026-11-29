@@ -16,6 +16,12 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         self.split_sizes = (self.key_width, self.key_width, self.value_width, self.value_width,
                             spec.num_value_heads, spec.num_value_heads)
 
+    def _use_recurrent_append(self, plan):
+        # Measured per clock on Hopper. Keep cold rows on chunk arithmetic,
+        # including when they share a batch with a resumed request.
+        return (plan.max_warm_append is not None and plan.max_warm_append <= 256 and plan.num_tokens <= 512
+                and torch.cuda.get_device_capability(plan.state_ids.device) == (9, 0))
+
     def _project(self, q, k, v, weights):
         # Z and both gates use the routed Q stream.
         projections = weights.projection.split(self.split_sizes, dim=0)
@@ -105,34 +111,55 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             return q.new_empty((0, weights.output.shape[0]))
         if spec.conv_kernel_size != 4 or spec.key_head_dim != 128 or spec.value_head_dim != 128:
             raise ValueError('Chunk GDN currently supports four-tap convolution and 128-wide key/value heads.')
+        checkpoint = plan.checkpoint
+        if (checkpoint is not None and
+                checkpoint.max_slot >= min(cache.conv_state.size(0), cache.recurrent_state.size(0))):
+            raise ValueError('GDN checkpoint exceeds the framework state allocation.')
         if plan.decode_only:
-            return self._decode(q, k, v, weights, cache, slots)
+            result = self._decode(q, k, v, weights, cache, slots)
+            if checkpoint is not None:
+                checkpoint.copy_final(cache)
+            return result
         query, key, value, z, beta, alpha = self._project(q, k, v, weights)
         raw = w.raw[:count]
         torch.cat((query, key, value), dim=-1, out=raw)
-        conv_state = w.conv_state[:n]
-        torch.index_select(cache.conv_state, 0, slots, out=conv_state)
         convolved = w.convolved[:count]
         for group in plan.convolutions:
-            selected = raw.index_select(0, group.rows)
-            previous = None if group.kind == 'initial' else conv_state.index_select(0, group.members)
+            selected = raw if group.rows is None else raw.index_select(0, group.rows)
             if group.kind == 'decode':
-                result, final = conv_update(selected.unsqueeze(1), previous, weights.convolution)
+                result, _ = conv_update(selected.unsqueeze(1), cache.conv_state, weights.convolution, group.slots)
             else:
+                previous = (None if group.kind == 'initial' else cache.conv_state.index_select(0, group.slots))
                 result, final = causal_conv1d_fwd(
                     selected.unsqueeze(0), weights.convolution, None, None, initial_state=previous,
                     output_final_state=True, activation='silu', cu_seqlens=group.cu_seqlens,
                     cu_seqlens_cpu=group.cu_seqlens_cpu)
-            convolved.index_copy_(0, group.rows, result.reshape(-1, raw.shape[-1]))
-            conv_state.index_copy_(0, group.members, final)
-        values = self._prepare(convolved, beta, alpha, weights)
-        initial = w.initial_state[:n]
-        # Chunk prefill consumes FP32 [K, V]. Decode keeps each request in BF16 [V, K].
-        initial.copy_(cache.recurrent_state.index_select(0, slots).transpose(-1, -2))
-        initial.index_fill_(0, plan.initial, 0)
-        core, final = chunk_delta_rule(*(x.contiguous() for x in values), initial, plan.cu_seqlens,
-                                      plan.cu_seqlens_cpu)
-        result = self._finish(core[0], z, weights)
-        cache.conv_state.index_copy_(0, slots, conv_state)
-        cache.recurrent_state.index_copy_(0, slots, final.transpose(-1, -2).to(cache.recurrent_state.dtype))
-        return result
+                cache.conv_state.index_copy_(0, group.slots, final)
+            if group.rows is None:
+                convolved = result.reshape_as(raw)
+            else:
+                convolved.index_copy_(0, group.rows, result.reshape(-1, raw.shape[-1]))
+        if self._use_recurrent_append(plan):
+            from lmdeploy.pytorch.kernels.cuda.gated_delta_append import recurrent_append
+            core = recurrent_append(convolved, alpha, beta, weights.a_log, weights.dt_bias, cache.recurrent_state,
+                                    plan, self.spec)
+        else:
+            values = self._prepare(convolved, beta, alpha, weights)
+            values = tuple(x.contiguous() for x in values)
+            if plan.input_slots is None:
+                core, final = chunk_delta_rule(*values, None, plan.cu_seqlens, plan.cu_seqlens_cpu,
+                                              chunk_indices=plan.chunk_indices)
+                cache.recurrent_state.index_copy_(0, slots, final.transpose(-1, -2).to(cache.recurrent_state.dtype))
+            else:
+                core, _ = chunk_delta_rule(
+                    *values, None, plan.cu_seqlens, plan.cu_seqlens_cpu, plan.chunk_indices, plan.chunk_offsets,
+                    state_pool=cache.recurrent_state.transpose(-1, -2),
+                    input_slots=plan.input_slots, output_slots=slots,
+                    checkpoint_ids=checkpoint.ids if checkpoint is not None else None,
+                    checkpoint_offsets=checkpoint.offsets if checkpoint is not None else None)
+            core = core[0]
+        if checkpoint is not None:
+            checkpoint.copy_final(cache)
+            for end, dest in checkpoint.conv_spans:
+                cache.conv_state[dest].copy_(raw[end - spec.conv_kernel_size:end].T)
+        return self._finish(core, z, weights)
