@@ -111,16 +111,17 @@ class NCPGatedDeltaNet(nn.Module):
         if execution is not None:
             if metadata is None:
                 return torch.zeros_like(q)
-            n = execution.raw_tokens
-            q, k, v = q[:n], k[:n], v[:n]
         state = GatedDeltaChunkState.from_named(self.get_state_caches(state_caches))
         convolution = self.convolution_weight if self.convolution_weight is not None else self.conv1d.weight
         weights = GatedDeltaChunkWeights(self.in_proj.weight, convolution.squeeze(1),
                                          self.A_log, self.dt_bias, self.out_norm.weight, self.out_proj.weight)
-        if execution is not None and self.cold_prefill_graphs is not None:
-            result = self.cold_prefill_graphs.run(self.gdn.impl, q, k, v, weights, state)
-            if result is not None:
-                return result
+        if execution is not None:
+            n = execution.raw_tokens
+            if self.cold_prefill_graphs is not None:
+                result = self.cold_prefill_graphs.run(self.gdn.impl, q, k, v, weights, state)
+                if result is not None:
+                    return result if n == len(result) else result[:n]
+            q, k, v = q[:n], k[:n], v[:n]
         return self.gdn(q, k, v, weights, state, metadata, workspace)
 
 

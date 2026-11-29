@@ -102,14 +102,17 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         core, final = chunk_delta_rule(*(x.contiguous() for x in values), None, binding.cu, None,
                                       binding.chunks, binding.offsets)
         taps = self.spec.conv_kernel_size
-        if len(binding.slots) == 1 and len(q) >= taps:
+        requests = len(binding.slots)
+        if binding.padding_chunks is None and requests == 1 and len(q) >= taps:
             tail = raw[-taps:].T.unsqueeze(0)
         else:
-            indices = binding.cu[1:, None] + torch.arange(-taps, 0, device=q.device)
+            live_cu = binding.cu[:requests + 1]
+            indices = live_cu[1:, None] + torch.arange(-taps, 0, device=q.device)
             tail = raw.index_select(0, indices.clamp_min(0).flatten()).reshape(-1, taps, raw.size(1))
-            tail = torch.where((indices >= binding.cu[:-1, None]).unsqueeze(-1), tail, 0.).transpose(1, 2)
+            tail = torch.where((indices >= live_cu[:-1, None]).unsqueeze(-1), tail, 0.).transpose(1, 2)
         cache.conv_state.index_copy_(0, binding.slots, tail)
-        cache.recurrent_state.index_copy_(0, binding.slots, final.transpose(-1, -2).to(cache.recurrent_state.dtype))
+        recurrent = final[:requests].transpose(-1, -2).to(cache.recurrent_state.dtype)
+        cache.recurrent_state.index_copy_(0, binding.slots, recurrent)
         binding.output.copy_(self._finish(core[0], z, weights))
 
     @torch.inference_mode()

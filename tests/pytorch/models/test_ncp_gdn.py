@@ -15,6 +15,7 @@ from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_r
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, SequenceInfo
+from lmdeploy.pytorch.models.ncp.cache import GDN_STATE_NAMES
 from lmdeploy.pytorch.models.ncp.metadata import iter_ncp_phases
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaChunkWorkspace
 from lmdeploy.pytorch.strategies.ar.model_inputs import get_model_inputs_next_decoding, index_select_model_inputs
@@ -509,7 +510,7 @@ def test_cold_prefill_graph_rebinds_lengths_slots_and_final_checkpoint():
             with prefill_preparation_scope():
                 graphs.bind(initial, q)
                 layer(q, k, v, initial, state.named_state_caches, workspace)
-            assert len(graphs.graphs) == 1
+            assert len(graphs.graphs) == 2
             q.neg_()
             # Different boundaries, same three chunks. Publish request 2's final state in slot 3.
             plan = GatedDeltaChunkMetadata.build([0, 0], [0, 1, 128], [2, 1], 'cuda', {2: (1, 3)})
@@ -529,4 +530,67 @@ def test_cold_prefill_graph_rebinds_lengths_slots_and_final_checkpoint():
         graphs.reset()
         graphs.bind(initial, q)
         assert graphs.active is None and not graphs.graphs
+    stream.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('warm_lengths, partitions', [
+    ((128,), ((63,), (65,), (127,))),
+    ((51, 77), ((1, 64), (71, 2), (40, 82))),
+])
+def test_padded_cold_graph_publishes_only_live_states(warm_lengths, partitions):
+    from itertools import accumulate
+
+    from lmdeploy.pytorch.backends.cuda.graph_runner.gated_delta import ColdGatedDeltaGraphs
+    from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import piecewise_graph_execution
+    from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('Hopper prefill graph')
+    model, config, cache, state = make_gdn_model()
+    reference = StateCacheEngine(cache, config)
+    layer = model.model.encoder.layers[0].attention
+    graphs = ColdGatedDeltaGraphs(128, torch.cuda.graph_pool_handle())
+    layer.cold_prefill_graphs = graphs
+    workspace = model.model.gdn_workspace
+    count = len(warm_lengths)
+    slots = list(range(1, count + 1))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        data = torch.empty(3, 128, 16, dtype=torch.bfloat16, device='cuda')
+        streams = data.unbind()
+        warm = GatedDeltaChunkMetadata.build([0] * count, tuple(accumulate(warm_lengths, initial=0)), slots, 'cuda')
+        data.normal_()
+        with piecewise_graph_execution(128, 128), prefill_preparation_scope():
+            graphs.bind(warm, streams[0], 128)
+            layer(*streams, warm, state.named_state_caches, workspace)
+        for lengths in partitions:
+            slots.reverse()
+            n = sum(lengths)
+            data.normal_()
+            data[:, n:].fill_(float('nan'))
+            for store in (state, reference):
+                for name in GDN_STATE_NAMES:
+                    store.named_state_caches[name].fill_(0.125)
+            offsets = tuple(accumulate(lengths, initial=0))
+            checkpoint = {slots[0]: (lengths[0], 3)}
+            plan = GatedDeltaChunkMetadata.build([0] * count, offsets, slots, 'cuda', checkpoint)
+            with piecewise_graph_execution(n, 128):
+                graphs.bind(plan, streams[0][:n], 128)
+                actual = layer(*streams, plan, state.named_state_caches, workspace)
+                assert actual.data_ptr() == graphs.active[1].output.data_ptr()
+            expected = layer(*(x[:n] for x in streams), plan, reference.named_state_caches, workspace)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            decode = GatedDeltaChunkMetadata.build(lengths, list(range(count + 1)), slots, 'cuda')
+            for step in range(2):
+                for name in GDN_STATE_NAMES:
+                    torch.testing.assert_close(state.named_state_caches[name], reference.named_state_caches[name],
+                                               atol=0, rtol=0)
+                if step == 0:
+                    rows = [x[:count] for x in streams]
+                    outputs = [layer(*rows, decode, cache_.named_state_caches, workspace)
+                               for cache_ in (state, reference)]
+                    torch.testing.assert_close(*outputs, atol=0, rtol=0)
+        assert len(graphs.graphs) == 2
     stream.synchronize()

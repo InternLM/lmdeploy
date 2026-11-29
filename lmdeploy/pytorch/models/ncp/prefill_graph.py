@@ -69,7 +69,7 @@ class NCPStageGraph:
             capacities.append(bucket)
         args = dict(inputs=inputs, capacities=capacities, indexed=concept_rows is not None,
                     layout=replace(layout, num_rows=bucket), frame=frame)
-        self.cold_gdn.bind(gdn, rows)
+        self.cold_gdn.bind(gdn, rows, bucket)
         with piecewise_graph_execution(n, bucket):
             if self.manager.has_plan(bucket):
                 result = self.manager.replay(bucket, args)
