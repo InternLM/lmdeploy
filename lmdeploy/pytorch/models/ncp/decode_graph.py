@@ -28,18 +28,17 @@ def page_capacity(columns):
     return max(32, 1 << (columns - 1).bit_length())
 
 
-def _page_columns(stage, page_size):
+def _page_columns(stage, page_size, reserved_pages=0):
     if not stage.num_tokens:
         return 0
-    return page_capacity(max(stage.history_lengths) // page_size + 1)
+    required = max(stage.history_lengths) // page_size + 1
+    return page_capacity(max(required, reserved_pages))
 
 
-def decode_key(metadata, block_size):
-    """Extend the text batch key with concept rows and both KV page-table
-    widths."""
-    # The framework already keys the graph by the text batch bucket.
-    return (concept_capacity(metadata.concept.num_tokens), _page_columns(metadata.text, block_size),
-            _page_columns(metadata.concept, block_size // 4))
+def decode_key(metadata, block_size, reserved_pages=0):
+    """Keep both clocks in one graph as their KV page tables grow."""
+    return (concept_capacity(metadata.concept.num_tokens), _page_columns(metadata.text, block_size, reserved_pages),
+            _page_columns(metadata.concept, block_size // 4, reserved_pages))
 
 
 def warmup_decode_samples(sizes):
@@ -59,13 +58,13 @@ def warmup_decode_samples(sizes):
         remaining -= len(concepts)
 
 
-def _prepare_clock(stage, attention, offsets, page_size, rotary, rows):
+def _prepare_clock(stage, attention, offsets, page_size, rotary, rows, reserved_pages=0):
     if not stage.num_tokens:
         return None, None
     columns = max(stage.history_lengths) // page_size + 1
     if columns > offsets.size(1):
         raise ValueError('Decode history exceeds the supplied page table.')
-    width = page_capacity(columns)
+    width = page_capacity(max(columns, reserved_pages))
     pages = offsets[:, :width]
     if pages.size(1) < width:
         pages = torch.nn.functional.pad(pages, (0, width - pages.size(1)))
@@ -76,7 +75,7 @@ def _prepare_clock(stage, attention, offsets, page_size, rotary, rows):
     return gdn, mla
 
 
-def prepare_decode(model, inputs, text_capacity=None):
+def prepare_decode(model, inputs, text_capacity=None, reserved_pages=0):
     """Build row layouts, pooling indices and attention metadata for both
     decode clocks.
 
@@ -95,9 +94,9 @@ def prepare_decode(model, inputs, text_capacity=None):
             raise ValueError('The graph text capacity must cover all decode requests.')
         concepts = concept_capacity(concept_rows)
     text = _prepare_clock(metadata.text, model.model.encoder.layers[3].attention, offsets, block,
-                          model.rotary, text_capacity)
+                          model.rotary, text_capacity, reserved_pages)
     concept = _prepare_clock(metadata.concept, model.model.predictor.layers[3].attention, offsets,
-                             block // 4, model.rotary, concepts)
+                             block // 4, model.rotary, concepts, reserved_pages)
     layouts = (NCPRowLayout('encoder', text_capacity), NCPRowLayout('predictor', concepts),
                NCPRowLayout('decoder', text_capacity))
     routing = build_concept_metadata(metadata, offsets.device, pad_text=text_capacity - text_rows,
@@ -117,8 +116,8 @@ class NCPDecodeGraphInputs:
     schedulers: tuple[Callable | None, ...]
 
     @classmethod
-    def allocate(cls, model, inputs, text_capacity):
-        layouts, routing, gdn, mla = prepare_decode(model, inputs, text_capacity)
+    def allocate(cls, model, inputs, text_capacity, reserved_pages=0):
+        layouts, routing, gdn, mla = prepare_decode(model, inputs, text_capacity, reserved_pages)
         # The engine can lend a view of its current page table. Captured destinations must own
         # their storage even when every request and every page column happened to fit at capture.
         encoder, predictor, decoder = (stack.layers[3].attention for stack in

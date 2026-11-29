@@ -196,7 +196,8 @@ class CUDAGraphRunner(GraphRunner):
         else:
             batch_size = self._get_capture_tokens(meta.padding_batch_size)
         graph_key = (batch_size, is_decoding, enable_microbatch, query_len)
-        graph_key += self.model.get_cudagraph_extra_key(**kwargs)
+        pages_per_request = (self.num_blocks + batch_size - 1) // batch_size
+        graph_key += self.model.get_cudagraph_extra_key(pages_per_request=pages_per_request, **kwargs)
         return graph_key
 
     def _prepare_inputs(self, **kwargs):

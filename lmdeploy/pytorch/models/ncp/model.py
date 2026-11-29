@@ -359,18 +359,30 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                 all(q == 1 for q in data.text.query_lengths) and min(data.text.history_lengths, default=0) > 0
                 and all(h > 0 for h in data.concept.history_lengths))
 
-    def get_cudagraph_extra_key(self, ncp_metadata, kernel_block_size, **kwargs):
+    def _decode_graph_pages(self, pages_per_request, block_size):
+        # Size the page *indices* for the equal share of this worker's KV pool.
+        # A skewed batch can still select a wider bucket for either clock.
+        stages = (self.model.encoder, self.model.predictor, self.model.decoder)
+        if not all(stack.layers[3].attention.compact_cache for stack in stages):
+            return 0
+        max_pages = (self.config.max_position_embeddings + block_size - 1) // block_size
+        return min(pages_per_request, max_pages)
+
+    def get_cudagraph_extra_key(self, ncp_metadata, kernel_block_size, *, pages_per_request=0, **kwargs):
         """Distinguish concept and page-table capacities within a text batch
         bucket."""
         from .decode_graph import decode_key
-        return decode_key(ncp_metadata, kernel_block_size)
+        reserved_pages = self._decode_graph_pages(pages_per_request, kernel_block_size)
+        return decode_key(ncp_metadata, kernel_block_size, reserved_pages)
 
     def make_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
         """Allocate fixed input storage for this text/concept graph bucket."""
         from .decode_graph import NCPDecodeGraphInputs
         graph_meta.step_meta_plan = None
+        pages_per_request = (graph_meta.num_blocks + graph_meta.max_batchs - 1) // graph_meta.max_batchs
+        reserved_pages = self._decode_graph_pages(pages_per_request, kwargs['kernel_block_size'])
         return dict(ids=input_ids.new_zeros((1, graph_meta.max_batchs)),
-                    bindings=NCPDecodeGraphInputs.allocate(self, kwargs, graph_meta.max_batchs))
+                    bindings=NCPDecodeGraphInputs.allocate(self, kwargs, graph_meta.max_batchs, reserved_pages))
 
     def fill_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
         """Refresh the current request records at the captured addresses."""

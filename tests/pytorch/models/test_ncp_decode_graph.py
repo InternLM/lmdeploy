@@ -28,6 +28,8 @@ def test_whole_decode_binds_real_slots_and_separate_page_widths():
     stack = SimpleNamespace(layers=[SimpleNamespace(attention=attention)] * 4)
     model = SimpleNamespace(model=SimpleNamespace(encoder=stack, predictor=stack), rotary=None)
     inputs = dict(ncp_metadata=metadata, block_offsets=table, kernel_block_size=64)
+    _, _, _, reserved = prepare_decode(model, inputs, 4, reserved_pages=80)
+    assert reserved == ((128, 1), (128, 0), (128, 1))
     assert decode_key(metadata, 64) == (1, 64, 32)
     layouts, routing, gdn, mla = prepare_decode(model, inputs, 4)
     assert [layout.num_rows for layout in layouts] == [4, 1, 4]
@@ -37,6 +39,17 @@ def test_whole_decode_binds_real_slots_and_separate_page_widths():
     assert gdn[0] is gdn[2] and mla[0] is mla[2]
     layouts, _, _, _ = prepare_decode(model, inputs)
     assert [layout.num_rows for layout in layouts] == [3, 1, 3]
+
+
+@pytest.mark.parametrize(('histories', 'widths'), [
+    ((2044, 2045, 2046, 2047), (64, 64)),
+    ((2048, 2045, 2046, 2047), (64, 64)),
+    ((4096, 7, 10, 8), (128, 64)),
+    ((4096, 8, 10, 8), (128, 0)),
+])
+def test_decode_page_reservation_covers_growth_and_skew(histories, widths):
+    metadata = NCPMetadata.build(SequenceInfo(histories, (1,) * 4, histories, (1, 2, 3, 4)))
+    assert decode_key(metadata, 64, reserved_pages=40)[1:] == widths
 
 
 def test_decode_warmup_covers_both_clocks_and_respects_capacity():
@@ -53,7 +66,8 @@ def test_decode_warmup_covers_both_clocks_and_respects_capacity():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA paged attention and graph buffer binding')
 @pytest.mark.parametrize('compact', [True, False])
 @pytest.mark.parametrize('active_concepts', [0, 3])
-def test_decode_refills_captured_rows_and_pages(compact, active_concepts, monkeypatch):
+@pytest.mark.parametrize('reserved_pages', [0, 140])
+def test_decode_refills_captured_rows_and_pages(compact, active_concepts, reserved_pages, monkeypatch):
     from functools import partial
 
     from lmdeploy.pytorch.models.ncp.layers import NCPMLAttention
@@ -93,12 +107,12 @@ def test_decode_refills_captured_rows_and_pages(compact, active_concepts, monkey
         pages = (table + 1000 * turn)[:, ::2 if turn != 1 else 3]
         inputs = dict(ncp_metadata=metadata, block_offsets=pages, kernel_block_size=64)
         if bindings is None:
-            bindings = NCPDecodeGraphInputs.allocate(model, inputs, 8)
+            bindings = NCPDecodeGraphInputs.allocate(model, inputs, 8, reserved_pages)
             capture_address = bindings.step[3][0].attention.block_offsets.data_ptr()
             assert capture_address != pages.data_ptr()
         bindings.fill(inputs)
         _, actual, gdn, mla = bindings.step
-        _, expected, ref_gdn, ref_mla = prepare_decode(model, inputs, 8)
+        _, expected, ref_gdn, ref_mla = prepare_decode(model, inputs, 8, reserved_pages)
         assert mla[0] is mla[2] and gdn[0] is gdn[2]
         assert mla[0].attention.block_offsets.data_ptr() == capture_address
         for field in fields(expected):
