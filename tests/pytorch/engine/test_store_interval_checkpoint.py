@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch import envs
-from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput
+from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput, KVConnectorOutputAggregator
 from lmdeploy.pytorch.long_context import get_store_interval_checkpoint
 from lmdeploy.pytorch.messages import InputEmbeddings
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
@@ -103,7 +103,9 @@ def test_delayed_interval_completion_survives_cancel(monkeypatch, regular_fails)
         regular, = _advance(maker, seq)
         assert store._next_save_block[seq.seq_id] == 7
         assert len(paging.kv_save_coordinator._leases[regular.save_id]) == 7
-        paging.update_connector_output(KVConnectorOutput(failed_save_ids={first.save_id}))
+        aggregator = KVConnectorOutputAggregator(2)
+        rank0 = KVConnectorOutput(completed_save_ids={first.save_id}, failed_save_ids={first.save_id})
+        paging.update_connector_output(aggregator.aggregate([rank0, None]))
         assert owner.get_num_free_store_saves() == 1
         paging.update_connector_output(KVConnectorOutput(completed_save_ids={regular.save_id},
                                                          failed_save_ids={regular.save_id} if regular_fails else set()))
@@ -114,7 +116,7 @@ def test_delayed_interval_completion_survives_cancel(monkeypatch, regular_fails)
         other = paging.add_session(1).add_sequence([8] * 385)
         assert _advance(maker, other) == ()
         assert first.state.unit_id not in owner.bank_for(other).unit_ids
-        completed = KVConnectorOutput(completed_save_ids={first.save_id})
+        completed = aggregator.aggregate([None, KVConnectorOutput(completed_save_ids={first.save_id})])
         paging.update_connector_output(completed)
         paging.update_connector_output(completed)
         assert first.state.unit_id not in owner._units

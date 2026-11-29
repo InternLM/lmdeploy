@@ -125,7 +125,7 @@ def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
 
 
 def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int, interval: int) -> int:
-    """Find a Store-only checkpoint inside an already planned compact forward."""
+    """Pick the deepest interval boundary in this scheduled prefill."""
     meta = seq._seq_meta
     stride = meta.compact_prefill_checkpoint_stride
     if (interval <= 0 or not stride or not meta.enable_mooncake_store or not meta.prefill_save_last_only
