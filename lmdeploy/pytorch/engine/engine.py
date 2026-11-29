@@ -570,7 +570,9 @@ class Engine(EngineBase):
     def _prefix_cache_weight_update_error(self) -> str | None:
         """Persisted NCP checkpoints belong to the weights that produced
         them."""
-        if self.cache_config.prefix_cache_save_prompt_tail and not self._cache_drained:
+        owns_snapshots = (self.cache_config.prefix_cache_save_prompt_tail
+                          or self.cache_config.prefill_checkpoint_policy is not None)
+        if owns_snapshots and not self._cache_drained:
             return 'Sleep the engine before replacing weights with NCP prefix caching enabled.'
         return None
 

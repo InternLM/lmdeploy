@@ -53,34 +53,39 @@ class GatedDeltaCheckpoint:
     # boundary the recurrent kernel exports S and the four raw conv inputs are contiguous.
     final_copies: tuple[tuple[int, int], ...]
     conv_spans: tuple[tuple[int, int], ...]
+    short_conv_spans: tuple[tuple[int, int, int, int], ...]
+    partial_chunk: bool
     ids: torch.Tensor | None
     offsets: torch.Tensor | None
     max_slot: int
 
     @classmethod
-    def build(cls, targets, state_ids, counts, offsets, device):
+    def build(cls, targets, state_ids, counts, offsets, starts, device):
         if not targets:
             return None
         ids, ends = [0] * len(counts), [0] * len(counts)
-        finals, spans = [], []
+        finals, spans, short = [], [], []
         for i, slot in enumerate(state_ids):
             if slot not in targets:
                 continue
             end, dest = targets[slot]
             if end == counts[i]:
                 finals.append((slot, dest))
-            elif 0 < end < counts[i] and end % 64 == 0:
+            elif 0 < end < counts[i]:
                 ids[i], ends[i] = dest, end
-                spans.append((offsets[i] + end, dest))
+                if end >= 4:
+                    spans.append((offsets[i] + end, dest))
+                else:
+                    short.append((offsets[i], end, slot if starts[i] else 0, dest))
             else:
-                raise ValueError('Internal GDN checkpoint must be at a chunk boundary or the stage end.')
+                raise ValueError('GDN checkpoint offset lies outside the request.')
         if set(targets) - set(state_ids):
             raise ValueError('Checkpoint source is missing from this clock.')
         dests = [dest for _, dest in targets.values()]
         if min(dests) <= 0 or len(dests) != len(set(dests)) or set(dests).intersection(state_ids):
             raise ValueError('GDN checkpoint slots must be exclusive.')
-        tensors = torch.tensor([ids, ends], device=device, dtype=torch.int64).unbind() if spans else (None, None)
-        return cls(tuple(finals), tuple(spans), *tensors, max(dests))
+        tensors = torch.tensor([ids, ends], device=device, dtype=torch.int64).unbind() if any(ids) else (None, None)
+        return cls(tuple(finals), tuple(spans), tuple(short), any(end % 64 for end in ends), *tensors, max(dests))
 
     def copy_final(self, cache):
         for src, dst in self.final_copies:
@@ -133,7 +138,7 @@ class GatedDeltaChunkMetadata:
                     lengths = (0, *accumulate(counts[i] for i in members))
                     group_slots = indices.add(state_ids[i] for i in members)
                     groups.append((kind, group_slots, rows, cumulative.add(lengths)))
-        checkpoint = GatedDeltaCheckpoint.build(checkpoints, state_ids, counts, offsets, device)
+        checkpoint = GatedDeltaCheckpoint.build(checkpoints, state_ids, counts, offsets, starts, device)
         slots = indices.add(state_ids)
         input_slots = (indices.add(slot if start else 0 for slot, start in zip(state_ids, starts))
                        if (any(starts) or (checkpoint is not None and checkpoint.ids is not None))

@@ -103,6 +103,8 @@ class StateCheckpointLifecycle:
         self,
         seqs: list[SchedulerSequence],
         steps: tuple[int, ...] | None = None,
+        *,
+        extra_slots=(),
     ) -> CheckpointCopyPlan:
         """Reserve prefill checkpoints and expose their logical copy pairs."""
         if steps is not None and len(steps) != len(seqs):
@@ -110,7 +112,8 @@ class StateCheckpointLifecycle:
         if steps is None:
             state_offsets = [self.reserve_save(seq) for seq in seqs]
         else:
-            state_offsets = [self.reserve_save(seq, step=step) for seq, step in zip(seqs, steps)]
+            state_offsets = [self.reserve_save(seq, step=step, extra=seq.logical_state in extra_slots)
+                             for seq, step in zip(seqs, steps)]
 
         state_pairs = []
         kv_block_pairs = []
@@ -173,7 +176,7 @@ class StateCheckpointLifecycle:
         seq.prefix_cache.last_decode_save_step = max(seq.prefix_cache.last_decode_save_step, step)
         return True
 
-    def reserve_save(self, seq: SchedulerSequence, step: int = None):
+    def reserve_save(self, seq: SchedulerSequence, step: int = None, *, extra=False):
         """Reserve a checkpoint at a policy-aligned, model-safe prefill
         boundary."""
         self.discard_save(seq)
@@ -184,12 +187,13 @@ class StateCheckpointLifecycle:
         if step is None:
             step = seq.num_valid_ids
         save_alignment = seq._seq_meta.prefill_save_alignment
-        if save_alignment and step % save_alignment:
+        model_checkpoint = seq._seq_meta.prefill_checkpoint_policy is not None
+        if not model_checkpoint and save_alignment and step % save_alignment:
             if not seq._seq_meta.prefix_cache_save_prompt_tail or step < self._block_size:
                 return -1
             if step != seq.input_end_pos and step != get_last_prefill_save_step(seq):
                 return -1
-        if seq._seq_meta.prefill_save_last_only and step != get_last_prefill_save_step(seq):
+        if not model_checkpoint and seq._seq_meta.prefill_save_last_only and step != get_last_prefill_save_step(seq):
             return -1
         lookahead = seq._seq_meta.prefix_cache_token_lookahead
         if lookahead and (step + lookahead > seq.input_end_pos or seq.logprob_start_pos >= 0):
@@ -215,6 +219,12 @@ class StateCheckpointLifecycle:
         if (seq._seq_meta.prefix_cache_save_prompt_tail and step == seq.input_end_pos and existing is not None
                 and existing.published and existing.step == get_last_prefill_save_step(seq)):
             return -1
+        if extra:
+            # A second snapshot must not evict the shared boundary or borrow runtime capacity.
+            mgr = self._state_manager
+            runtime_headroom = mgr.num_runtime_states - mgr.get_num_runtime_states()
+            if existing is not None or mgr.get_num_free_checkpoint() <= runtime_headroom:
+                return -1
         try:
             slot = self._reserve_checkpoint(node, step, seq=seq)
         except MemoryError:
@@ -222,6 +232,7 @@ class StateCheckpointLifecycle:
         if slot < 0:
             return -1
 
+        node.state_checkpoint.extra_snapshot = extra
         seq.prefix_cache.pending_save.reserve(slot, step, node)
         logger.debug('Reserve SSM prefix-cache checkpoint: session_id=%s seq_id=%s step=%s state_idx=%s',
                      seq.session_id, seq.seq_id, step, slot)
@@ -484,13 +495,14 @@ class StateCheckpointLifecycle:
         if not self._state_checkpoints_enabled or limit <= 0:
             return 0
 
-        candidates = [(node.state_checkpoint.last_access_time, id(node), node) for node in nodes
+        candidates = [(not node.state_checkpoint.extra_snapshot, node.state_checkpoint.last_access_time, id(node), node)
+                      for node in nodes
                       if self._is_evictable_checkpoint(node)]
         heapq.heapify(candidates)
         evicted = 0
         free_before = self._allocator.get_num_free_blocks() if count_blocks else 0
         while candidates and evicted < limit:
-            _, _, node = heapq.heappop(candidates)
+            _, _, _, node = heapq.heappop(candidates)
             if not self._is_evictable_checkpoint(node):
                 continue
             checkpoint = node.state_checkpoint
@@ -575,7 +587,7 @@ class StateCheckpointLifecycle:
             return
 
         checkpoint.exact_match_data = self._snapshot_match_data(node, seq)
-        if seq._seq_meta.prefix_cache_save_prompt_tail:
+        if seq._seq_meta.prefix_cache_save_prompt_tail or seq._seq_meta.prefill_checkpoint_policy is not None:
             # Match by the canonical trie path, but retain the complete KV pages this
             # state actually consumed. They are immutable past positions for both clocks.
             full_blocks = checkpoint.step // self._block_size

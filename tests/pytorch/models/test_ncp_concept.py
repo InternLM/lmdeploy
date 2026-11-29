@@ -248,3 +248,31 @@ def test_copy_selected_hidden_across_reordered_split_phases(wanted):
         assert not phase.covers_input(len(hidden))
         phase.copy_output_rows(hidden[list(phase.input_indices)], result, wanted, offsets)
     assert torch.equal(result, torch.cat([hidden[r.start:r.stop] for r in wanted]))
+
+
+@pytest.mark.parametrize('history, advance', [(2, 1), (3, 3), (4, 4), (5, 6)])
+def test_checkpoint_concept_state_matches_truncated_prefix(history, advance):
+    """Check both inherited and newly produced pooling rows at an interior
+    checkpoint."""
+    slot, dest, width = 1, 2, 16
+    info = make_inputs([0, history], [5, 8], [3, slot], [512, 512]).sequence_info
+    phase, = iter_ncp_phases(info, 128)
+    mark, = phase.concept_checkpoints({slot: (advance, dest)})
+    rng = torch.Generator().manual_seed(602)
+    shapes = dict(encoder_pool=(3, 3, width), encoder_bank_pool=(3, 3, 3, width),
+                  latest_concept=(3, width), latest_predictor_bank=(3, 5, width))
+    actual = {key: torch.randn(shape, generator=rng) for key, shape in shapes.items()}
+    ref = {key: value.clone() for key, value in actual.items()}
+    encoded = torch.randn(13, width, generator=rng)
+    bank = torch.randn(13, 3, width, generator=rng)
+    concepts = torch.randn(phase.metadata.concept.num_tokens, width, generator=rng)
+    sources = torch.randn(len(concepts), 5, width, generator=rng)
+    state = ConceptState(**actual)
+    mark.save_pool(state, encoded, bank.unbind(1))
+    mark.save_latest(state, concepts, sources.unbind(1))
+    subset = NCPMetadata.build(make_inputs([history], [advance], [slot], [512]).sequence_info)
+    reference_pool(encoded[5:5 + advance], bank[5:5 + advance], ref, subset)
+    n = subset.concept.num_tokens
+    reference_align(concepts[1:1 + n], sources[1:1 + n], ref, subset)
+    for name, value in actual.items():
+        assert torch.equal(value[dest], ref[name][slot]), name

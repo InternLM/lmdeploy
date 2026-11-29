@@ -360,7 +360,9 @@ class BlockTrie:
         tail_start = checkpoint_tail_start(step, self.block_size)
         tail_extra_identity = seq.get_prefix_cache_extra_identity(tail_start, step)
         tail_hash = self._hash_block(token_ids[tail_start:step], tail_extra_identity)
-        return freeze_state_checkpoint_match_data(token_ids, prefix_extra_identity, block_ids, tail_hash)
+        policy = seq._seq_meta.prefill_checkpoint_policy
+        identity = policy.identity(seq.input_end_pos, step) if policy is not None else None
+        return freeze_state_checkpoint_match_data(token_ids, prefix_extra_identity, block_ids, tail_hash, identity)
 
     def _cursor_belongs_to_trie(self, node: Node):
         """Check whether a cursor is an attached node or registered root."""
@@ -619,7 +621,8 @@ class BlockTrie:
 
             seq_meta = seq._seq_meta
             if (child is not None and (preserve_blocks or block_idx in trie_block_map
-                    or ((seq_meta.prefix_cache_checkpoint_block_size or seq_meta.prefix_cache_save_prompt_tail)
+                    or ((seq_meta.prefix_cache_checkpoint_block_size or seq_meta.prefix_cache_save_prompt_tail
+                         or seq_meta.prefill_checkpoint_policy is not None)
                         and end > seq.num_history_ids))):
                 # Prefill may still write this private suffix. Decode
                 # publication runs after the next forward was prefetched, so

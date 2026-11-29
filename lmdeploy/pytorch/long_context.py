@@ -166,6 +166,8 @@ def get_decode_save_step(seq: 'SchedulerSequence', min_step: int, max_step: int)
 
 def limit_long_context_checkpoint(seq: 'SchedulerSequence', limit: int) -> int:
     """Cut only when an internal checkpoint cannot be exported directly."""
+    if seq._seq_meta.prefill_checkpoint_policy is not None:
+        return limit
     alignment = seq._seq_meta.prefill_save_alignment
     if alignment and seq._seq_meta.enable_prefix_caching and not seq._seq_meta.prefill_save_last_only:
         # Matching leaves at least one input for logits, so an identical prompt
@@ -215,10 +217,12 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
     stride = seq._seq_meta.compact_prefill_checkpoint_stride
     save_alignment = seq._seq_meta.prefill_save_alignment
     save_end = None
-    if seq._seq_meta.prefill_save_last_only:
+    # A model-owned checkpoint is chosen after the normal batch is formed.
+    model_checkpoint = seq._seq_meta.prefill_checkpoint_policy is not None
+    if not model_checkpoint and seq._seq_meta.prefill_save_last_only:
         save_end = get_last_prefill_save_step(seq)
     # Embedding-only inputs do not yet have a Store content identity.
-    elif save_alignment and len(seq.history_embeddings) == 0:
+    elif not model_checkpoint and save_alignment and len(seq.history_embeddings) == 0:
         # An identical prompt still needs a logits token. Compact mode can
         # keep the normal final interval while exporting its preceding prefix.
         candidate_end = end

@@ -20,6 +20,7 @@ from lmdeploy.pytorch.nn.mudd import CrossMudd
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 
 from .layers import NCPGatedDeltaNet, NCPLayer, NCPNorm, make_linear, make_parameter
+from .metadata import NCPPrefixCheckpointPolicy
 from .routing import NCPConceptInjection, NCPCrossRoute, NCPRoutes
 
 
@@ -124,13 +125,14 @@ class NCPModel(nn.Module):
         self.fusion_alpha = make_parameter((), dtype, device)
         build_ctx = get_build_model_context()
         max_requests = max(1, build_ctx.max_batch_size)
-        max_rows = min(4096, max(128, max_requests, build_ctx.max_prefill_token_num))
+        max_rows = min(NCPPrefixCheckpointPolicy.max_packed_rows,
+                       max(128, max_requests, build_ctx.max_prefill_token_num))
         self.gdn_workspace = GatedDeltaChunkWorkspace(self.encoder.layers[0].attention.gdn.spec,
                                                      max_requests, max_rows, dtype, device)
 
 
     def forward(self, hidden, layouts, concept_metadata, gdn_metadata, mla_metadata, state_caches, block_caches,
-                stage_graphs=None):
+                stage_graphs=None, checkpoints=()):
         """Advance both clocks once for one bounded, packed execution phase."""
         from .concept import predict_concept
         # Prepare from this forward's bound pages. Capture records preparation so
@@ -144,11 +146,15 @@ class NCPModel(nn.Module):
             state_caches, block_caches, self.gdn_workspace)
         concept_state = ConceptState(*(state_caches[name] for name in (
             'encoder_pool', 'encoder_bank_pool', 'latest_concept', 'latest_predictor_bank')))
+        for checkpoint in checkpoints:
+            checkpoint.save_pool(concept_state, encoded, encoder_bank)
         pooled, pooled_bank = self.concept_state.pool(encoded, encoder_bank, concept_state, concept_metadata)
         predicted, predictor_bank = predictor(
             pooled, self.mudd.routes['predictor'], layouts[1], gdn_metadata[1], mla_metadata[1],
             state_caches, block_caches, self.gdn_workspace, (pooled_bank,))
         concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, self.concept_state.project_heads)
+        for checkpoint in checkpoints:
+            checkpoint.save_latest(concept_state, concepts, predictor_bank)
         aligned, aligned_bank = self.concept_state.align(concepts, predictor_bank, concept_state, concept_metadata)
         concept_rows = concept_metadata.text_to_concept
         delta = self.fusion_alpha * self.fusion_repeated_norm(aligned)
@@ -498,7 +504,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             layouts = tuple(NCPRowLayout.build(metadata, stage) for stage in ('encoder', 'predictor', 'decoder'))
             output = self.model(hidden, layouts, concept_metadata, (gdn[0], gdn[1], gdn[0]),
                                 (mla[0], mla[1], mla[0]), state_caches, block_caches,
-                                kwargs.get('stage_graphs'))
+                                kwargs.get('stage_graphs'), phase.concept_checkpoints(text_targets))
             if whole:
                 return output.unsqueeze(0)
             if result is None:

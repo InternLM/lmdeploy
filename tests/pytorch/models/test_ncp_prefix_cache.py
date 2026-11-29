@@ -35,19 +35,21 @@ def test_pretrained_reference_override_enables_prefix_cache(tmp_path):
     assert model.prefix_caching_unsupported_reason is None
 
 
-def make_prefix_engine(monkeypatch, block_size, device='cpu'):
+def make_prefix_engine(monkeypatch, block_size, device='cpu', *, tail=False):
     hf_config = make_xtuner_config()
     config = AutoModelConfigBuilder.build(hf_config)
     assert not config.prefix_caching_unsupported_reason
     assert AutoModelConfigBuilder.build(make_config()).prefix_caching_unsupported_reason
     config.dtype = torch.bfloat16
     cache = CacheConfig(3, block_size, 0, 24, kernel_block_size=64, enable_prefix_caching=True,
-                        prefix_cache_state_budget=3, num_state_caches=8, states_shapes=config.states_shapes)
+                        prefix_cache_state_budget=3, num_state_caches=8, states_shapes=config.states_shapes,
+                        prefix_cache_save_prompt_tail=tail)
     config.update_cache_config_func(cache)
     scheduler = Scheduler(SchedulerConfig(3, max_session_len=8192), cache,
                           SequenceMeta(block_size, strategy=ARSequenceStrategy()))
     maker = make_maker(scheduler, cache)
     maker.config.enable_prefix_caching = True
+    maker.config.prefill_checkpoint_policy = cache.prefill_checkpoint_policy
     maker.state_checkpoints = scheduler.state_checkpoints
     if device == 'cpu':
         allocate = state_storage._allocate_state_cache_groups
@@ -73,7 +75,7 @@ def test_prefix_fork_copies_both_clocks_and_complete_request_state(monkeypatch, 
     # Exercise both physical layouts on the tiny synthetic model, independent of optional wheels.
     from lmdeploy.pytorch.backends.cuda.mla_projection import CudaMLAProjectionImpl
     monkeypatch.setattr(CudaMLAProjectionImpl, 'supports_compact', lambda self, dtype, config: compact)
-    scheduler, maker, state, blocks, plan, allocation = make_prefix_engine(monkeypatch, block_size, device)
+    scheduler, maker, state, blocks, plan, allocation = make_prefix_engine(monkeypatch, block_size, device, tail=True)
     lifecycle = scheduler.state_checkpoints
     prefix = list(range(step))
     producer = scheduler.add_session(10).add_sequence(prefix + [10001])
@@ -169,8 +171,8 @@ def test_prefix_fork_copies_both_clocks_and_complete_request_state(monkeypatch, 
     assert scheduler.block_manager.get_num_free_gpu_blocks() == scheduler.cache_config.num_gpu_blocks
 
 
-def test_smaller_prefix_checkpoint_prefill_wins_equal_chunk_estimates(monkeypatch):
-    scheduler, _, _, _, _, _ = make_prefix_engine(monkeypatch, 64)
+def test_legacy_tail_prefill_wins_equal_chunk_estimates(monkeypatch):
+    scheduler, _, _, _, _, _ = make_prefix_engine(monkeypatch, 64, tail=True)
     long = scheduler.add_session(1).add_sequence(list(range(4096)))
     short = scheduler.add_session(2).add_sequence(list(range(257)))
     short.arrive_time = long.arrive_time
@@ -178,8 +180,8 @@ def test_smaller_prefix_checkpoint_prefill_wins_equal_chunk_estimates(monkeypatc
     assert short.kv_token_limit == 256
 
 
-def test_short_prompt_keeps_one_logits_token_and_falls_back_without_a_block(monkeypatch):
-    scheduler, _, _, _, _, _ = make_prefix_engine(monkeypatch, 64)
+def test_legacy_tail_keeps_one_logits_token_and_falls_back_without_a_block(monkeypatch):
+    scheduler, _, _, _, _, _ = make_prefix_engine(monkeypatch, 64, tail=True)
     for sid, length, first in [(1, 3, 3), (2, 64, 64), (3, 65, 64), (4, 68, 67), (5, 1100, 1024)]:
         seq = scheduler.add_session(sid).add_sequence(list(range(length)))
         assert min(length, get_long_context_chunk_limit(seq, 4096)) == first
@@ -187,7 +189,7 @@ def test_short_prompt_keeps_one_logits_token_and_falls_back_without_a_block(monk
 
 
 def test_private_recompute_restores_the_producers_full_kv(monkeypatch):
-    scheduler, maker, _, _, _, _ = make_prefix_engine(monkeypatch, 64)
+    scheduler, maker, _, _, _, _ = make_prefix_engine(monkeypatch, 64, tail=True)
     original = list(range(68))
     producer = scheduler.add_session(1).add_sequence(original)
     assert scheduler.schedule(is_prefill=True).running == [producer]
@@ -237,5 +239,70 @@ def test_private_recompute_restores_the_producers_full_kv(monkeypatch):
     assert scheduler.block_manager.get_num_free_gpu_blocks() == free + 1
     assert again.logical_blocks[0] == private
     scheduler.end_session(3)
+    scheduler.reset_cache_after_worker_drain()
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == scheduler.cache_config.num_gpu_blocks
+
+
+def test_batched_prefix_checkpoint_uses_complete_page_without_splitting(monkeypatch):
+    scheduler, maker, _, _, _, _ = make_prefix_engine(monkeypatch, 64)
+    maker.config.max_prefill_token_num = 4096
+    seqs = [scheduler.add_session(i).add_sequence([i] * n) for i, n in enumerate((290, 275), start=1)]
+    running = scheduler.schedule(is_prefill=True).running
+    assert set(s.seq_id for s in running) == set(s.seq_id for s in seqs)
+    assert all(s.kv_token_limit is None for s in running)
+    inputs = maker.create_model_inputs(running, True)
+    maker._prepare_prefill_cache_inputs(running, inputs=inputs)
+    for seq, mark in zip(running, inputs.sequence_info.state_checkpoints):
+        pending = seq.prefix_cache.pending_save
+        assert mark == (256, pending.slot) and not pending.node.state_checkpoint.published
+    scheduler.state_checkpoints.publish_saves(running)
+    for seq in running:
+        scheduler.end_session(seq.session_id)
+    fork = scheduler.add_session(3).add_sequence([1] * 287)
+    assert scheduler.schedule(is_prefill=True).running == [fork]
+    assert fork.num_history_ids == 256
+    scheduler.end_session(3)
+    scheduler.reset_cache_after_worker_drain()
+    assert scheduler.state_manager.get_num_runtime_states() == 0
+
+
+def test_checkpoint_identity_covers_original_prefill_cutoff():
+    from lmdeploy.pytorch.models.ncp.metadata import NCPPrefixCheckpointPolicy
+
+    identity = NCPPrefixCheckpointPolicy.identity
+    assert identity(256, 256) == identity(512, 256)
+    assert identity(256, 260) != identity(512, 260)
+
+
+@pytest.mark.parametrize('saturated', [False, True])
+def test_repeated_tail_promotes_without_losing_shared_boundary(monkeypatch, saturated):
+    scheduler, maker, _, _, _, _ = make_prefix_engine(monkeypatch, 64)
+    maker.config.max_prefill_token_num = 4096
+    tokens = list(range(383))
+
+    def submit(sid, prompt, hit, target=None):
+        seq = scheduler.add_session(sid).add_sequence(prompt)
+        running = scheduler.schedule(is_prefill=True).running
+        assert running == [seq] and seq.num_history_ids == hit and seq.kv_token_limit is None
+        inputs = maker.create_model_inputs(running, True)
+        maker._prepare_prefill_cache_inputs(running, inputs=inputs)
+        if target is not None:
+            mark, = inputs.sequence_info.state_checkpoints
+            assert mark[0] == target
+            checkpoint = seq.prefix_cache.pending_save.node.state_checkpoint
+            assert (checkpoint.frozen_block_id >= 0) == (target % 64 != 0)
+            scheduler.state_checkpoints.publish_saves(running)
+        scheduler.state_checkpoints.unpin_restores(running)
+        scheduler.end_session(sid)
+
+    submit(1, tokens, 0, 256)
+    if saturated:
+        # Fill all three dedicated slots. Runtime slots are still free and must
+        # remain available for admission rather than for an extra tail snapshot.
+        submit(5, [5000] * len(tokens), 0, 256)
+        submit(6, [6000] * len(tokens), 0, 256)
+    submit(2, tokens, 256, None if saturated else 382)
+    submit(3, tokens[:-1] + [4000], 256 if saturated else 382)
+    submit(4, tokens[:256] + [4001] * 127, 256)
     scheduler.reset_cache_after_worker_drain()
     assert scheduler.block_manager.get_num_free_gpu_blocks() == scheduler.cache_config.num_gpu_blocks

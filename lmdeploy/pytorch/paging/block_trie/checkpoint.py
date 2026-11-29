@@ -49,6 +49,7 @@ class StateCheckpointMatchData:
     extra_identity: PrefixCacheExtraIdentity
     block_ids: np.ndarray
     tail_hash: int
+    prefill_identity: int | None = None
 
 
 @dataclass
@@ -73,14 +74,14 @@ def checkpoint_tail_start(step: int, block_size: int):
 def freeze_state_checkpoint_match_data(token_ids: np.ndarray,
                                        extra_identity: PrefixCacheExtraIdentity,
                                        block_ids: np.ndarray,
-                                       tail_hash: int):
+                                       tail_hash: int, prefill_identity: int | None = None):
     """Make already-owned checkpoint identity arrays read-only."""
     token_ids.flags.writeable = False
     block_ids.flags.writeable = False
     return StateCheckpointMatchData(token_ids=token_ids,
                                     extra_identity=extra_identity,
                                     block_ids=block_ids,
-                                    tail_hash=tail_hash)
+                                    tail_hash=tail_hash, prefill_identity=prefill_identity)
 
 
 def make_request_multimodal_identity(seq: SchedulerSequence, step: int):
@@ -240,6 +241,10 @@ class StateCheckpointIndex:
         if is_partial and seq.return_routed_experts:
             return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.REQUEST_MISMATCH,
                                                reason='partial checkpoint has no routed-expert tail history')
+        policy = seq._seq_meta.prefill_checkpoint_policy
+        if policy is not None and policy.identity(seq.input_end_pos, step) != match_data.prefill_identity:
+            return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.REQUEST_MISMATCH,
+                                               reason='model prefill boundary differs within cached history')
         if not np.array_equal(seq.history_cache[:step], match_data.token_ids):
             return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.REQUEST_MISMATCH,
                                                reason='checkpoint token identity differs from this request')
@@ -262,7 +267,8 @@ class StateCheckpointIndex:
             for index, block in checkpoint.private_blocks:
                 blocks[index] = block
         cursor = seq.prefix_cache.trie_cursor
-        if (cursor is not None and cursor.prefix_len and seq._seq_meta.prefix_cache_save_prompt_tail
+        if (cursor is not None and cursor.prefix_len
+                and (seq._seq_meta.prefix_cache_save_prompt_tail or seq._seq_meta.prefill_checkpoint_policy is not None)
                 and (checkpoint.private_blocks or seq.prefix_cache.recompute_overlap.trie_block_map)):
             # Only the suffix will be appended on this hit. The receiver's existing
             # prefix pages must already be the pages used to produce this state.

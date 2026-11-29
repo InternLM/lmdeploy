@@ -49,6 +49,8 @@ def validate_cache_config(cache_config):
         raise ValueError('NCP cache transfer requires complete recurrent/concept state and is not supported yet.')
     if cache_config.enable_prefix_caching and cache_config.use_mooncake_store:
         raise ValueError('NCP prefix checkpoints are supported only in the local engine.')
-    cache_config.prefix_cache_save_prompt_tail = cache_config.enable_prefix_caching
+    if cache_config.enable_prefix_caching and not cache_config.prefix_cache_save_prompt_tail:
+        from .metadata import NCPPrefixCheckpointPolicy
+        cache_config.prefill_checkpoint_policy = NCPPrefixCheckpointPolicy
     if cache_config.window_size > 0:
         raise ValueError('NCP sliding-window cache eviction is not supported.')

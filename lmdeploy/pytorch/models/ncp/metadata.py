@@ -4,11 +4,14 @@ metadata."""
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import accumulate, chain
+from math import lcm
 
 import torch
 
 from lmdeploy.pytorch.backends.concept_state import ConceptStateMetadata
 from lmdeploy.pytorch.model_inputs import SequenceInfo
+
+from .concept import ConceptCheckpoint
 
 
 @dataclass(frozen=True)
@@ -153,15 +156,26 @@ class NCPPhase:
                 continue
             for clock, divisor in ((text, 1), (concept, 4)):
                 end = step // divisor - start // divisor
-                count = (start + length) // divisor - start // divisor
                 if end == 0:
                     unchanged.append((slot if start // divisor else None, dest))
-                elif end == count or end % 64 == 0:
-                    clock[slot] = (end, dest)
                 else:
-                    raise ValueError('Requested NCP checkpoint lies inside a GDN chunk on the '
-                                     f'{"text" if divisor == 1 else "concept"} clock.')
+                    clock[slot] = (end, dest)
         return text, concept, unchanged
+
+    def concept_checkpoints(self, text_targets):
+        if not text_targets:
+            return ()
+        text, concept = self.metadata.text, self.metadata.concept
+        offsets = dict(zip(concept.state_ids, concept.query_offsets))
+        rows = []
+        for slot, start, offset in zip(text.state_ids, text.history_lengths, text.query_offsets):
+            if slot in text_targets:
+                length, dest = text_targets[slot]
+                step = start + length
+                count = step // 4 - start // 4
+                rows.append(ConceptCheckpoint(slot, dest, offset + length, length, step % 4,
+                                              offsets[slot] + count - 1 if count else None))
+        return tuple(rows)
 
     @property
     def input_indices(self):
@@ -247,6 +261,44 @@ def iter_ncp_phases(info: SequenceInfo, max_rows: int, metadata: NCPMetadata | N
         sub = SequenceInfo(tuple(part[1] for part in parts), tuple(part[2] for part in parts),
                            tuple(info.prompt_lengths[i] for i in requests), tuple(info.state_ids[i] for i in requests))
         yield NCPPhase(NCPMetadata.build(sub), requests, ranges)
+
+
+class NCPPrefixCheckpointPolicy:
+    """Select a recoverable boundary for the two NCP clocks."""
+
+    max_packed_rows = 4096
+
+    @staticmethod
+    def identity(prompt_length, step):
+        return min(step, max(256, prompt_length // 4 * 4))
+
+    @staticmethod
+    def steps(info, sequences, block_size, interval, last_only, aligned_only):
+        """Keep broadly reusable boundaries until the trie sees the tail page
+        again."""
+        natural = lcm(256, block_size)
+        regular = lcm(natural, interval)
+        targets, extra_slots = [], set()
+        for seq, h, q, prompt in zip(sequences, info.history_lengths, info.query_lengths, info.prompt_lengths):
+            limit = prompt - 1 if last_only else min(h + q, prompt - 1)
+            period = regular if limit >= regular else natural
+            step = limit // period * period
+            tail = prompt - 1
+            if aligned_only:
+                tail -= tail % block_size
+            if h < tail <= h + q and tail >= block_size:
+                # Allocation already verified this entire page against the canonical trie.
+                # A match at an earlier common instruction alone cannot promote a private tail.
+                owner = tail // block_size - 1
+                repeated = owner in seq.prefix_cache.recompute_overlap.trie_block_map
+                if step == 0:
+                    step = tail
+                elif repeated and seq.cached_tokens > 0 and h >= step:
+                    # The shared checkpoint already covered this round's natural boundary.
+                    extra_slots.add(seq.logical_state)
+                    step = tail
+            targets.append(step if h < step <= h + q else 0)
+        return targets, extra_slots
 
 
 def build_concept_metadata(metadata: NCPMetadata, device, *, pad_text=0, pad_concept=0, indexed=False):

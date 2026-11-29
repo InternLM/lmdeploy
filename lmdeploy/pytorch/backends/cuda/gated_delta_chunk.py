@@ -123,6 +123,14 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         query, key, value, z, beta, alpha = self._project(q, k, v, weights)
         raw = w.raw[:count]
         torch.cat((query, key, value), dim=-1, out=raw)
+        if checkpoint is not None:
+            for start, length, src, dst in checkpoint.short_conv_spans:
+                history = cache.conv_state[dst, :, :-length]
+                if src:
+                    history.copy_(cache.conv_state[src, :, length:])
+                else:
+                    history.zero_()
+                cache.conv_state[dst, :, -length:].copy_(raw[start:start + length].T)
         convolved = w.convolved[:count]
         for group in plan.convolutions:
             selected = raw if group.rows is None else raw.index_select(0, group.rows)
@@ -156,7 +164,8 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
                     state_pool=cache.recurrent_state.transpose(-1, -2),
                     input_slots=plan.input_slots, output_slots=slots,
                     checkpoint_ids=checkpoint.ids if checkpoint is not None else None,
-                    checkpoint_offsets=checkpoint.offsets if checkpoint is not None else None)
+                    checkpoint_offsets=checkpoint.offsets if checkpoint is not None else None,
+                    partial_checkpoint=checkpoint is not None and checkpoint.partial_chunk)
             core = core[0]
         if checkpoint is not None:
             checkpoint.copy_final(cache)

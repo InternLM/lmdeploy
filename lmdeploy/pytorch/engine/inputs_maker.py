@@ -135,6 +135,7 @@ class InputsMakerConfig:
     prefix_cache_decode_state_interval: int
     is_ssm: bool = False
     requires_sequence_info: bool = False
+    prefill_checkpoint_policy: type | None = None
     enable_mixed_prefill: bool = False
     enable_decode_checkpoints: bool = False
     dp: int = 1
@@ -165,13 +166,15 @@ class InputsMakerConfig:
             enable_prefix_caching=cache_config.enable_prefix_caching,
             prefix_cache_decode_state_interval=cache_config.prefix_cache_decode_state_interval,
             is_ssm=len(cache_config.states_shapes) > 0,
+            prefill_checkpoint_policy=cache_config.prefill_checkpoint_policy,
             requires_sequence_info=getattr(model_config, 'requires_sequence_info', False),
             enable_mixed_prefill=(getattr(model_config, 'supports_mixed_prefill', False)
                                   and cache_config.role == EngineRole.Hybrid
                                   and engine.dist_config.dp == 1
                                   and engine.specdecode_config is None
                                   and (not cache_config.enable_prefix_caching
-                                       or cache_config.prefix_cache_save_prompt_tail)),
+                                       or cache_config.prefix_cache_save_prompt_tail
+                                       or cache_config.prefill_checkpoint_policy is not None)),
             enable_decode_checkpoints=cache_config.enable_decode_checkpoints,
             dp=engine.dist_config.dp,
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
@@ -693,12 +696,18 @@ class _ForwardInputsTask:
                                                          prealloc_size=prealloc_size,
                                                          is_last_chunk=is_last_chunk)
 
+    def _prefill_checkpoint_inputs(self, seqs, inputs, steps=None):
+        prepare = self.maker._prepare_prefill_cache_inputs
+        if getattr(self.maker.config, 'prefill_checkpoint_policy', None) is not None:
+            return prepare(seqs, steps, inputs=inputs)
+        return prepare(seqs) if steps is None else prepare(seqs, save_steps=steps)
+
     def _build_prefill_inputs(self, seqs: 'SeqList'):
         assert all(seq.kv_token_limit is None for seq in seqs), (
             'Non-final chunks must use exclusive chunk inputs, not full prefill')
         maker = self.maker
         inputs = maker.create_model_inputs(seqs, True)
-        cache_inputs = maker._prepare_prefill_cache_inputs(seqs)
+        cache_inputs = self._prefill_checkpoint_inputs(seqs, inputs)
         delta, valid_seqs, _ = maker.create_model_inputs_delta_valid_only()
         maker.running_seqs = valid_seqs
         extra_inputs = maker.model_agent_strategy.make_extra_inputs(seqs, inputs)
@@ -711,7 +720,7 @@ class _ForwardInputsTask:
         maker = self.maker
         inputs = maker.create_model_inputs_long_context(running[0], chunk_size, multimodals)
         save_step = running[0].num_history_ids + chunk_size
-        cache_inputs = maker._prepare_prefill_cache_inputs(running, save_steps=(save_step, ))
+        cache_inputs = self._prefill_checkpoint_inputs(running, inputs, (save_step, ))
         extra_inputs = maker.model_agent_strategy.make_extra_inputs(running, inputs)
         return inputs, extra_inputs, cache_inputs
 
@@ -727,6 +736,10 @@ class _ForwardInputsTask:
             return
         if inputs.input_ids.numel() + len(maker.running_seqs) > maker.config.max_prefill_token_num:
             return
+        if getattr(inputs, 'sequence_info', None) is not None and inputs.sequence_info.state_checkpoints:
+            packed_rows = inputs.input_ids.numel() + len(maker.running_seqs)
+            if packed_rows > maker.config.prefill_checkpoint_policy.max_packed_rows:
+                return
         delta, valid, invalid = maker.create_model_inputs_delta()
         maker.to_evict_seqs = invalid
         if not valid:
@@ -1294,13 +1307,17 @@ class InputsMakerAsync:
         self,
         messages: 'SeqList',
         save_steps: tuple[int, ...] | None,
+        extra_slots=(),
     ) -> tuple[torch.LongTensor | None, StateCacheCopyPlan | None]:
         """Reserve checkpoints and build prefill save plans."""
         if self.spec_decoding and any(msg.logprob_start_pos >= 0 for msg in messages):
             # Scoring-only batches skip MTP, so cannot publish a checkpoint
             # containing both target and MTP KV.
             return None, None
-        copy_plan = self.state_checkpoints.reserve_prefill_save_batch(messages, save_steps)
+        if extra_slots:
+            copy_plan = self.state_checkpoints.reserve_prefill_save_batch(messages, save_steps, extra_slots=extra_slots)
+        else:
+            copy_plan = self.state_checkpoints.reserve_prefill_save_batch(messages, save_steps)
         state_save_plan = _make_state_checkpoint_copy_plan(copy_plan.state_pairs)
         kv_save_plan = None
         if copy_plan.kv_block_pairs:
@@ -1309,7 +1326,7 @@ class InputsMakerAsync:
 
     def _prepare_prefill_cache_inputs(self,
                                       messages: 'SeqList',
-                                      save_steps: tuple[int, ...] | None = None):
+                                      save_steps: tuple[int, ...] | None = None, inputs=None):
         """Acquire and reserve one-forward prefill checkpoint operations."""
         if not self._ssm_prefix_cache_enabled():
             if (self.compact_state_manager is None
@@ -1337,7 +1354,25 @@ class InputsMakerAsync:
             return CacheCheckpointInputs(ssm_checkpoint_steps=steps)
 
         kv_restore_plan, state_restore_plan = self._prepare_prefill_cache_restore(messages)
-        kv_save_plan, state_save_plan = self._prepare_prefill_cache_save(messages, save_steps)
+        policy = self.config.prefill_checkpoint_policy if inputs is not None else None
+        extra_slots = ()
+        if policy is not None:
+            meta = self.scheduler.seq_meta
+            info = inputs.sequence_info
+            steps, extra_slots = policy.steps(
+                info, messages, meta.block_size, meta.prefill_save_alignment, meta.prefill_save_last_only,
+                bool(meta.prefix_cache_checkpoint_block_size))
+            save_steps = tuple(step if step and seq.is_prefix_cache_boundary_safe(step) else 0
+                               for step, seq in zip(steps, messages))
+        kv_save_plan, state_save_plan = self._prepare_prefill_cache_save(messages, save_steps, extra_slots)
+        if policy is not None and state_save_plan is not None:
+            dest = dict(zip(*state_save_plan))
+            marks = tuple((step, dest[slot]) if slot in dest else None
+                          for slot, step in zip(info.state_ids, save_steps))
+            inputs.sequence_info = replace(info, state_checkpoints=marks)
+            # The model writes every named state at this position. A post-forward
+            # live-slot copy would overwrite it with the end-of-forward state.
+            state_save_plan = None
 
         if (kv_restore_plan is None and kv_save_plan is None and state_restore_plan is None
                 and state_save_plan is None):

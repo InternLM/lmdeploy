@@ -81,6 +81,7 @@ def _indexed_chunk_state_kernel(
     ZERO_INITIAL_SLOT: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
     STORE_CHECKPOINT: tl.constexpr,
+    PARTIAL_CHECKPOINT: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -259,6 +260,25 @@ def _indexed_chunk_state_kernel(
             p_v = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
             tl.store(p_v, b_v.to(p_v.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
 
+        if PARTIAL_CHECKPOINT:
+            # Truncate only this chunk's state reduction. Reuse the original FP32
+            # entry state and value residual; the live update below is unchanged.
+            if checkpoint_valid and i_t * BT < checkpoint_offset and checkpoint_offset < min((i_t + 1) * BT, T):
+                gptr = g + (bos.to(tl.int64) * HV + i_h)
+                g_end = tl.load(gptr + (checkpoint_offset - 1) * HV).to(tl.float32)
+                valid_t = o_t < checkpoint_offset
+                gates = tl.load(gptr + o_t * HV, mask=valid_t, other=0.).to(tl.float32)
+                prefix_v = (b_v * tl.where(valid_t, exp2(g_end - gates), 0.)[:, None]).to(k.dtype.element_ty)
+                decay = exp2(g_end)
+                for tile in tl.static_range(2):
+                    keys = tile * 64 + tl.arange(0, 64)
+                    pk = k + keys[:, None] + o_t[None, :] * (H*K)
+                    prefix_k = tl.load(pk, mask=valid_t[None, :], other=0.)
+                    initial = b_h1 if tile == 0 else b_h2
+                    part = initial * decay + tl.dot(prefix_k, prefix_v)
+                    ph = hc + keys[:, None] * stride_k + o_v[None, :] * stride_v
+                    tl.store(ph, part.to(ph.dtype.element_ty), mask=m_v[None, :])
+
         last_idx = min((i_t + 1) * BT, T) - 1
         if USE_G:
             b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
@@ -423,6 +443,7 @@ def indexed_chunk_state_fwd(
     checkpoint_offsets: torch.Tensor | None = None,
     state_v_first: bool = False,
     zero_initial_slot: bool = False,
+    partial_checkpoint: bool = False,
     cu_seqlens: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
@@ -436,8 +457,8 @@ def indexed_chunk_state_fwd(
 
     The planner excludes shared holders and other rows' inputs from private
     destinations. Only explicit exclusive reuse permits this row's own input
-    as its final destination. Internal checkpoints must be relative multiples of64;
-    final boundaries may be partial. Invalid/dummy IDs never write pool zero.
+    as its final destination. Internal checkpoints are at chunk ends unless partial_checkpoint
+    enables the scalar-gated NCP intra-chunk reduction. Invalid/dummy IDs never write pool zero.
     With zero_initial_slot, input ID zero starts from zero without reading pool zero.
     Varlen callers supply prebuilt chunk metadata (no new D2H/synchronization).
     Explicit input aliasing is only for owner-proven private destinations.
@@ -476,6 +497,8 @@ def indexed_chunk_state_fwd(
     for gate, shape in ((g, (batch, length, value_heads)), (gk, (batch, length, value_heads, dim))):
         if gate is not None and (gate.shape != shape or gate.device != k.device or not gate.is_contiguous()):
             raise ValueError('Invalid cumulative gate layout.')
+    if partial_checkpoint and (checkpoint_ids is None or g is None or gk is not None or state_v_first or dim != 128):
+        raise ValueError('Intra-chunk checkpoints require scalar gates and key-first 128-wide state.')
     chunks = triton.cdiv(length, 64) if cu_seqlens is None else len(chunk_indices)
     h = k.new_empty((batch, chunks, *expected))
     v_new = torch.empty_like(u)
@@ -505,5 +528,5 @@ def indexed_chunk_state_fwd(
         k, u, w, v_new, g, gk, h, pool, input_ids, final_ids, checkpoint_ids, checkpoint_offsets,
         pool.stride(0), pool.stride(1), stride_k, stride_v, pool.shape[0], cu_seqlens, chunk_offsets,
         T=length, H=heads, HV=value_heads, K=dim, V=value_dim, BT=64, STATE_V_FIRST=state_v_first,
-        ZERO_INITIAL_SLOT=zero_initial_slot, **launch)
+        ZERO_INITIAL_SLOT=zero_initial_slot, PARTIAL_CHECKPOINT=partial_checkpoint, **launch)
     return h, v_new

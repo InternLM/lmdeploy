@@ -96,6 +96,7 @@ class Scheduler:
         seq_meta = seq_meta or SequenceMeta(self.cache_config.block_size)
         seq_meta.enable_prefix_caching = self.cache_config.enable_prefix_caching
         seq_meta.enable_mooncake_store = cache_config.use_mooncake_store
+        seq_meta.prefill_checkpoint_policy = cache_config.prefill_checkpoint_policy
         seq_meta.prefix_cache_save_prompt_tail = cache_config.prefix_cache_save_prompt_tail
         seq_meta.prefill_save_alignment = (
             cache_config.prefill_save_alignment

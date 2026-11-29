@@ -159,7 +159,7 @@ class _PrefillReorderer:
         end = seq.num_history_ids + seq.num_token_ids
         remaining = end - first_chunk_end
         ordinary_chunks = 1 + (remaining + chunk_limit - 1) // chunk_limit
-        if seq._seq_meta.compact_prefill_checkpoint_stride:
+        if seq._seq_meta.compact_prefill_checkpoint_stride or seq._seq_meta.prefill_checkpoint_policy is not None:
             return ordinary_chunks
         if seq._seq_meta.prefill_save_last_only:
             save_step = get_last_prefill_save_step(seq)

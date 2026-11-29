@@ -565,6 +565,8 @@ class EngineLoop:
         # input is queued, matched checkpoints can be published before waiting
         # for GPU output; save checkpoints keep a producer pin until the output
         # event boundary so prefetch cannot evict/reuse their destination slots.
+        model_checkpoint = bool(getattr(model_inputs, 'sequence_info', None) is not None
+                                and model_inputs.sequence_info.state_checkpoints)
         if has_model_work and ssm_state_access_id is None:
             self.state_checkpoints.finish_forward_dispatch(
                 running,
@@ -578,7 +580,8 @@ class EngineLoop:
         wait_for_stop = (ssm_state_access_id is None and has_model_work and running
                          and self.config.has_request_state and self.compact_state_manager is None
                          and self._may_finish_turn(running, model_inputs))
-        forward_inputs, next_running = (None, None) if wait_for_stop else await self._prefetch_next_inputs()
+        wait_for_output = wait_for_stop or model_checkpoint
+        forward_inputs, next_running = (None, None) if wait_for_output else await self._prefetch_next_inputs()
         out = await self.executor.get_output_async()
         completed_access_id = out.ssm_state_access_id if out is not None else None
         if completed_access_id != ssm_state_access_id:
@@ -605,12 +608,14 @@ class EngineLoop:
             if has_compact_checkpoints:
                 self.state_checkpoints.complete_forward(ssm_state_access_id)
         elif has_model_work:
+            if model_checkpoint:
+                self.state_checkpoints.publish_saves(running)
             self.state_checkpoints.unpin_saves(running)
         step_outputs = self._finish_forward_output(out, running, model_inputs, delta)
         if cache_inputs is not None and cache_inputs.decode_save_id is not None:
             self.scheduler.decode_checkpoints.finish(
                 cache_inputs.decode_save_id, out.decode_checkpoint_mask if out is not None else None)
-        if wait_for_stop and any(seq.status == MessageStatus.RUNNING for seq in running):
+        if wait_for_output and any(seq.status == MessageStatus.RUNNING for seq in running):
             # Remaining rows belong to the worker's retained decode batch. They
             # need a delta even when the scheduler has no newly ready requests.
             forward_inputs, next_running = await self._prefetch_next_inputs()

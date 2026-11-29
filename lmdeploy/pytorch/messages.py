@@ -231,6 +231,7 @@ class SequenceMeta:
     prefix_cache_token_lookahead: int = 0
     # The model can restore both state and private KV inside its last prompt block.
     prefix_cache_save_prompt_tail: bool = False
+    prefill_checkpoint_policy: type | None = None
 
 
 class SequenceManager:

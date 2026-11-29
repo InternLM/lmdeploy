@@ -296,7 +296,7 @@ def _decode_chunk_state(k, w, u, g, initial, cu, chunk_offsets):
 
 def chunk_delta_rule(q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu,
                      chunk_indices=None, chunk_offsets=None, *, state_pool=None, input_slots=None, output_slots=None,
-                     checkpoint_ids=None, checkpoint_offsets=None):
+                     checkpoint_ids=None, checkpoint_offsets=None, partial_checkpoint=False):
     """Explicit forward orchestration over FLA primitives; no method
     patching."""
     from fla.ops.gated_delta_rule.chunk import (
@@ -319,7 +319,7 @@ def chunk_delta_rule(q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu
         # The pool is strided [K,V]; all chunk intermediates keep their original orientation.
         h, v_new = indexed_chunk_state_fwd(
             k, w, u, state_pool, input_slots, output_slots, g=g, zero_initial_slot=True,
-            checkpoint_ids=checkpoint_ids, checkpoint_offsets=checkpoint_offsets,
+            checkpoint_ids=checkpoint_ids, checkpoint_offsets=checkpoint_offsets, partial_checkpoint=partial_checkpoint,
             cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, chunk_offsets=chunk_offsets)
         final = None
     elif chunk_offsets is None:
