@@ -57,3 +57,33 @@ def test_gate_up_swiglu_matches_materialized_projection():
     for rows in (hidden[:1], hidden[:8], hidden[:17], hidden[:32], hidden[:33], hidden[:64], hidden[:65], hidden[::2]):
         ref = swiglu(packed_linear(rows, weight))
         torch.testing.assert_close(gate_up_swiglu(rows, weight), ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_concept_gate_up_dispatch(monkeypatch):
+    from torch.nn import functional as F
+
+    from lmdeploy.pytorch.kernels.cuda.packed_swiglu import gate_up_swiglu, swiglu
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('Hopper BF16 dispatch')
+
+    x = torch.randn(256, 4096, device='cuda', dtype=torch.bfloat16)
+    weight = torch.randn(24576, 4096, device='cuda', dtype=x.dtype)
+    linear = F.linear
+    calls = []
+
+    def track(rows, *args, **kwargs):
+        calls.append(len(rows))
+        return linear(rows, *args, **kwargs)
+
+    monkeypatch.setattr(F, 'linear', track)
+    for count in (64, 65, 128, 255, 256):
+        rows = x[:count]
+        for concept_clock in (False, True):
+            calls.clear()
+            actual = gate_up_swiglu(rows, weight, concept_clock=concept_clock)
+            uses_linear = count >= 256 or (concept_clock and count > 64)
+            assert calls == ([count] if uses_linear else [])
+            if uses_linear:
+                torch.testing.assert_close(actual, swiglu(linear(rows, weight)), rtol=0, atol=0)

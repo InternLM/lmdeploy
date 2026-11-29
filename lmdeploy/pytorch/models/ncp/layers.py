@@ -320,7 +320,7 @@ class NCPLayer(nn.Module):
         self.projection = NormLinear()
         self.input_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'zero_centered', dtype, device,
                                   row_block_size=512 if index % 4 == 3 else 0)
-        self.residual_mlp = ResidualMLP() if uses_xtuner(config) else None
+        self.residual_mlp = ResidualMLP(clock=clock) if uses_xtuner(config) else None
         attention_cls = NCPMLAttention if index % 4 == 3 else NCPGatedDeltaNet
         self.attention = attention_cls(config, dtype, device, layer_id=layer_id, clock=clock)
         self.post_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'zero_centered', dtype, device)

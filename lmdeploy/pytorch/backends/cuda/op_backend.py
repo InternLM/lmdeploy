@@ -81,7 +81,7 @@ class CudaOpsBackend(DefaultOpsBackend):
             return cast(ImplT, CudaMLAProjectionImpl())
         if isinstance(spec, ResidualMLPBuildSpec):
             from .residual_mlp import CudaResidualMLPImpl
-            return cast(ImplT, CudaResidualMLPImpl())
+            return cast(ImplT, CudaResidualMLPImpl(concept_clock=spec.clock == 'concept'))
         if isinstance(spec, ConceptInjectionBuildSpec):
             from .concept_injection import CudaConceptInjectionImpl
             return cast(ImplT, CudaConceptInjectionImpl())

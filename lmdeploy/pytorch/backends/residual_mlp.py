@@ -28,3 +28,5 @@ class ResidualMLPImpl(ABC):
 @dataclass(frozen=True)
 class ResidualMLPBuildSpec(BuildSpec[ResidualMLPImpl]):
     """Use the XTuner fused residual and normalization boundaries."""
+
+    clock: str = 'text'

@@ -7,9 +7,9 @@ from lmdeploy.pytorch.models.patch import get_build_model_context
 
 
 class ResidualMLP:
-    def __init__(self):
+    def __init__(self, *, clock: str = 'text'):
         self.impl = get_backend().build_op(
-            ResidualMLPBuildSpec(), enable_deterministic=get_build_model_context().enable_deterministic)
+            ResidualMLPBuildSpec(clock=clock), enable_deterministic=get_build_model_context().enable_deterministic)
 
     def normalize_streams(self, streams, gain, block, *, grouped=True):
         """Apply the prepared scale independently to each packed input
