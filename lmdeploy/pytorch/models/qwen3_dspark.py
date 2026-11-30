@@ -23,14 +23,10 @@ class Qwen3DSparkModel(DFlashDraftModel):
 
     def __init__(self, config, ctx_mgr, dtype=None, device=None, prefix: str = ''):
         super().__init__(config, ctx_mgr, dtype=dtype, device=device, prefix=prefix)
-        self.draft_vocab_size = int(getattr(config, 'draft_vocab_size', None)
-                                    or config.vocab_size)
-        self.dspark_sample_from_anchor = bool(
-            getattr(config, 'dspark_sample_from_anchor'))
-        self.dspark_draft_query_len = int(
-            getattr(config, 'dspark_draft_query_len'))
-        self.dspark_num_speculative_tokens = int(
-            getattr(config, 'dspark_num_speculative_tokens'))
+        self.draft_vocab_size = config.draft_vocab_size
+        self.dspark_sample_from_anchor = config.dspark_sample_from_anchor
+        self.dspark_draft_query_len = config.dspark_draft_query_len
+        self.dspark_num_speculative_tokens = config.dspark_num_speculative_tokens
         self.markov_head = build_dspark_head(config, dtype=dtype, device=device)
         # External Speculators checkpoints may either ship an lm_head or omit
         # it and rely on the target head.  Always construct the checkpoint

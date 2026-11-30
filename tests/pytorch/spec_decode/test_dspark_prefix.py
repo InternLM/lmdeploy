@@ -17,6 +17,7 @@ def _prefix_configs(budget=2):
     cache.prefix_cache_state_budget = budget
     cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 4)
     spec.method = 'dspark'
+    spec.model_config.num_replicate_key_value_heads = 1
     spec.model_config.hf_config = SimpleNamespace(architectures=['Qwen3DSparkModel'])
     return model, cache, spec
 
@@ -52,27 +53,30 @@ def test_dspark_compact_store_admission(local_prefix, enabled):
 
 @pytest.mark.parametrize('option,value', [('prefix_cache_decode_save_first', True),
                                          ('prefix_cache_decode_state_interval', 64)])
-@pytest.mark.parametrize('role,local_prefix,rejected', [
+@pytest.mark.parametrize('role,local_prefix,can_save', [
     ('kv_producer', False, True), ('kv_both', True, True),
     ('kv_consumer', False, False), ('kv_consumer', True, True),
+    (None, True, False),
 ])
-def test_dspark_store_decode_checkpoint_admission(option, value, role, local_prefix, rejected):
+def test_dspark_store_decode_checkpoint_admission(option, value, role, local_prefix, can_save):
     from lmdeploy.messages import KVTransferConfig
 
     model, cache, spec = _prefix_configs()
     cache.enable_prefix_caching = local_prefix
-    cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role=role)
+    if role is not None:
+        cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role=role)
     cache.num_state_caches = None
     cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 4)
+    assert not cache.enable_decode_checkpoints
     setattr(cache, option, value)
-    if rejected:
-        with pytest.raises(ValueError, match='not decode checkpoints'):
+    if role is None:
+        with pytest.raises(ValueError, match='Hybrid Store and decode checkpoints require'):
             _executor(model, cache, spec)
     else:
-        _executor(model, cache, spec)
+        assert _executor(model, cache, spec).cache_config.enable_decode_checkpoints is can_save
 
 
-@pytest.mark.parametrize('case', ['family', 'compact', 'indexed', 'gdn', 'attn_tp', 'replay'])
+@pytest.mark.parametrize('case', ['family', 'compact', 'indexed', 'gdn', 'replay'])
 def test_dspark_prefix_rejects_unqualified_pairs(case):
     model, cache, spec = _prefix_configs()
     if case == 'family':
@@ -86,14 +90,39 @@ def test_dspark_prefix_rejects_unqualified_pairs(case):
     elif case == 'replay':
         model.enable_replayssm = True
         cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 4, runtime_is_auxiliary=True)
-    if case == 'attn_tp':
-        from lmdeploy.pytorch.config import BackendConfig, MiscConfig
-        from lmdeploy.pytorch.engine.executor.base import ExecutorBase
-        with pytest.raises((ValueError, NotImplementedError)):
-            ExecutorBase('', model, cache, BackendConfig(), DistConfig(tp=2), MiscConfig(), specdecode_config=spec)
+    with pytest.raises((ValueError, NotImplementedError)):
+        _executor(model, cache, spec)
+
+
+@pytest.mark.parametrize('tp,local_prefix,store,target_replicas,draft_replicas,rejected', [
+    (2, True, False, 1, 1, False),
+    (2, False, True, 1, 1, False),
+    (2, True, True, 1, 1, False),
+    (4, True, False, 2, 1, False),
+    (4, False, True, 2, 2, False),
+    (4, False, True, 2, 1, True),
+    (4, True, True, 2, 1, True),
+])
+def test_dspark_prefix_attention_tp_topology(tp, local_prefix, store, target_replicas, draft_replicas, rejected):
+    from lmdeploy.messages import KVTransferConfig
+    from lmdeploy.pytorch.config import BackendConfig, MiscConfig
+    from lmdeploy.pytorch.engine.executor.base import ExecutorBase
+
+    model, cache, spec = _prefix_configs()
+    cache.enable_prefix_caching = local_prefix
+    if store:
+        cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
+    cache.num_state_caches = None
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 4)
+    model.num_replicate_key_value_heads = target_replicas
+    spec.model_config.num_replicate_key_value_heads = draft_replicas
+    if rejected:
+        with pytest.raises(ValueError, match=f'target={target_replicas}, draft={draft_replicas}'):
+            ExecutorBase('', model, cache, BackendConfig(), DistConfig(tp=tp), MiscConfig(), specdecode_config=spec)
     else:
-        with pytest.raises((ValueError, NotImplementedError)):
-            _executor(model, cache, spec)
+        executor = ExecutorBase('', model, cache, BackendConfig(), DistConfig(tp=tp), MiscConfig(),
+                                specdecode_config=spec)
+        assert executor.dist_config.attn_tp == tp
 
 
 @pytest.mark.parametrize('method,shift,recompute', [

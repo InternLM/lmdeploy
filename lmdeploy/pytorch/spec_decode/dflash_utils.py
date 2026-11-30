@@ -1,7 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..config import DistConfig
 
 
 def _parse_layer_ids(value: Any) -> tuple[int, ...] | None:
@@ -148,14 +151,14 @@ def parse_dflash_config(draft_hf_config: Any, num_speculative_tokens: int,
     return target_layer_ids, mask_token_id
 
 
-def validate_block_draft_dist_config(dist_config: Any, method: str):
+def validate_block_draft_dist_config(dist_config: DistConfig | None, method: str):
     """Validate distributed topology shared by DFlash and DSpark."""
     if dist_config is None:
         return
-    if getattr(dist_config, 'dcp', 1) > 1:
+    if dist_config.dcp > 1:
         raise ValueError(f'{method} does not support dcp > 1: draft cache writes and non-causal '
                          'block attention require an unsharded cache. Set dcp=1.')
-    if getattr(dist_config, 'enable_eplb', False):
+    if dist_config.enable_eplb:
         raise ValueError('DFlash-family distributed drafting does not support EPLB.')
 
 

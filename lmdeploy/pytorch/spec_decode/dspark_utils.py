@@ -256,7 +256,7 @@ def validate_dspark_target_config(
             f'target_vocab_size={target_vocab_size}.')
 
 
-def validate_dspark_prefix_config(model_config, cache_config, dist_config, specdecode_config):
+def validate_dspark_prefix_config(model_config, cache_config, specdecode_config):
     """Admit qualified local, aligned target/draft checkpoint pairs."""
     if (specdecode_config is None or specdecode_config.method != 'dspark'
             or not (cache_config.enable_prefix_caching
@@ -267,5 +267,9 @@ def validate_dspark_prefix_config(model_config, cache_config, dist_config, specd
             or model_config.enable_replayssm):
         raise ValueError('DSpark prefix caching requires a compact Qwen3.5 target without ReplaySSM '
                          'and a stateless Qwen3DSparkModel draft.')
-    if dist_config.attn_tp != 1:
-        raise ValueError('DSpark prefix caching currently requires attention TP=1.')
+    if cache_config.use_mooncake_store:
+        target_replicas = model_config.num_replicate_key_value_heads
+        draft_replicas = specdecode_config.model_config.num_replicate_key_value_heads
+        if target_replicas != draft_replicas:
+            raise ValueError('DSpark Mooncake Store requires matching target/draft KV head replication: '
+                             f'target={target_replicas}, draft={draft_replicas}.')

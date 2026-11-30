@@ -119,10 +119,9 @@ class RNNMarkovHead(VanillaMarkovHead):
 def build_dspark_head(config, dtype=None, device=None):
     """Build the checkpoint-declared sequential DSpark head."""
     vocab_size = int(config.vocab_size)
-    draft_vocab_size = int(getattr(config, 'draft_vocab_size', None)
-                           or vocab_size)
-    markov_rank = int(getattr(config, 'markov_rank'))
-    head_type = str(getattr(config, 'markov_head_type', 'vanilla')).lower()
+    draft_vocab_size = config.draft_vocab_size
+    markov_rank = config.markov_rank
+    head_type = config.markov_head_type
     kwargs = dict(vocab_size=vocab_size,
                   draft_vocab_size=draft_vocab_size,
                   markov_rank=markov_rank,
@@ -147,8 +146,8 @@ def compute_dspark_proposal_ids(model: nn.Module,
     Keeping this tensor-only, fixed-width loop behind the model boundary makes base logits, every Markov step, greedy
     sampling, vocabulary mapping, and the proposal output part of CUDA Graph capture/replay.
     """
-    query_len = int(model.dspark_draft_query_len)
-    num_spec_tokens = int(model.dspark_num_speculative_tokens)
+    query_len = model.dspark_draft_query_len
+    num_spec_tokens = model.dspark_num_speculative_tokens
     if hidden_states.size(0) == 1:
         hidden_states = hidden_states[0]
     batch_size = input_ids.numel() // query_len

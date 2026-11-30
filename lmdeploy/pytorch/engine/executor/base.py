@@ -76,16 +76,13 @@ class ExecutorBase:
             and specdecode_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'))
         self._validate_compact_state_config()
         from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
-        validate_dspark_prefix_config(model_config, cache_config, dist_config, specdecode_config)
+        validate_dspark_prefix_config(model_config, cache_config, specdecode_config)
         store = cache_config.use_mooncake_store
         # CacheConfig.states_shapes is bound later; use the resolved target here.
-        decode_checkpoints = (
-            (cache_config.enable_prefix_caching or (store and cache_config.kv_transfer_config.is_kv_producer))
-            and (cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval > 0))
-        needs_state_checkpoints = (store or decode_checkpoints) and bool(model_config.states_shapes)
+        needs_state_checkpoints = bool(model_config.states_shapes) and (
+            store or (cache_config.enable_prefix_caching and (
+                cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval > 0)))
         dspark_store = store and specdecode_config is not None and specdecode_config.method == 'dspark'
-        if dspark_store and needs_state_checkpoints and decode_checkpoints:
-            raise ValueError('DSpark supports prefill Store checkpoints, not decode checkpoints.')
         if specdecode_config is not None and needs_state_checkpoints and not dspark_store:
             supported_mtp = (specdecode_config.method == 'qwen3_5_mtp'
                              or (specdecode_config.method == 'deepseek_mtp'
