@@ -601,6 +601,8 @@ class Engine(EngineBase):
             tp_size=dist.attn_tp, dp_size=dist.dp, ep_size=dist.ep, pp_size=None, dp_rank=dist.dp_rank,
             block_size=cache.block_size, num_cpu_blocks=cache.num_cpu_blocks, num_gpu_blocks=cache.num_gpu_blocks,
             engine_epoch=self.scheduler.pd_coordinator.epoch,
+            control_batch_version=1,
+            control_peers=self.engine_conn.connected_peer_epochs(),
             protocol_version=2 if cache.migration_backend == MigrationBackend.Mooncake else 1).model_dump()
 
     def pd_control(self, request):

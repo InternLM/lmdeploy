@@ -112,6 +112,10 @@ class DistServeEngineConfig(BaseModel):
     num_gpu_blocks: int
     engine_epoch: str = ''
     protocol_version: int = 1
+    # Optional control-envelope capability; handoff and DMA semantics are unchanged.
+    control_batch_version: int = 0
+    # None means an older peer does not report control-channel health.
+    control_peers: dict[str, str] | None = None
 
 
 class MooncakeEngineConfig(DistServeEngineConfig):

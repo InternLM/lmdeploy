@@ -62,7 +62,9 @@ def test_engine_info_uses_runtime_attention_tp():
         dist_config=SimpleNamespace(tp=8, attn_tp=2, dp=2, ep=4, dp_rank=1),
         cache_config=SimpleNamespace(block_size=64, num_cpu_blocks=0, num_gpu_blocks=100,
                                      migration_backend=MigrationBackend.Mooncake),
-        scheduler=SimpleNamespace(pd_coordinator=SimpleNamespace(epoch='incarnation')))
+        scheduler=SimpleNamespace(pd_coordinator=SimpleNamespace(epoch='incarnation')),
+        engine_conn=SimpleNamespace(connected_peer_epochs=lambda: {'peer': 'peer-incarnation'}))
     info = Engine.get_pd_engine_info(engine)
     assert (info['tp_size'], info['dp_size'], info['ep_size'], info['dp_rank']) == (2, 2, 4, 1)
     assert (info['engine_epoch'], info['protocol_version']) == ('incarnation', 2)
+    assert info['control_batch_version'] == 1 and info['control_peers'] == {'peer': 'peer-incarnation'}

@@ -45,6 +45,16 @@ def make_transfer(migrate, logprobs=None, *, admit=True):
         if sequence is not None:
             prefill.end_session(sequence.session_id)
 
+    notifications = []
+
+    async def flush_controls():
+        for peer, request in notifications:
+            try:
+                await loop.engine_conn.control(peer, request)
+            except ValueError:
+                pass  # A terminal rejection is logged, not retried by the connection owner.
+        notifications.clear()
+
     responses = []
     loop = EngineLoop(
         req_manager=SimpleNamespace(response=lambda resp: responses.append(resp.type)), scheduler=decode,
@@ -52,7 +62,9 @@ def make_transfer(migrate, logprobs=None, *, admit=True):
         seq_strategy=ARSequenceStrategy(),
         inputs_maker=SimpleNamespace(has_pending_long_context_chunk=lambda: False),
         config=EngineLoopConfig(role=EngineRole.Decode),
-        engine_conn=SimpleNamespace(local_engine_id='decode', control=control))
+        engine_conn=SimpleNamespace(local_engine_id='decode', control=control,
+                                    queue_control=lambda peer, request: notifications.append((peer, request)),
+                                    flush_controls=flush_controls))
     return loop, prefill, target, responses
 
 
@@ -66,7 +78,7 @@ def test_received_first_token_logprobs_use_normal_response_assembly(max_new_toke
         seq.sampling_param.max_new_tokens = max_new_tokens
         seq.resp.data = None
         await loop._receive_handoff(seq)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         output = loop.resp_queue.get_nowait()[seq.session_id]
         assert output.token_ids.tolist() == [8]
         assert output.finish == (max_new_tokens == 1)
@@ -100,7 +112,7 @@ def test_cancelled_receive_late_completion_cannot_release_reused_blocks(force):
         else:
             completion.set_result(None)
         await asyncio.wait_for(task, 3)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
         assert owner.snapshot()['forced_releases'] == int(force)
         assert not owner.has_pending() and not prefill.pd_coordinator.has_pending()
@@ -130,7 +142,7 @@ def test_unknown_native_result_expires_without_stopping_decode():
 
         loop, prefill, seq, responses = make_transfer(migrate)
         await asyncio.wait_for(loop._receive_handoff(seq), 2)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
         assert not loop.stop_event.is_set()
         assert loop.scheduler.pd_coordinator.snapshot()['quarantined'] == 0
@@ -156,7 +168,7 @@ def test_prefill_abort_before_submission_returns_reason_without_native_io():
                                        engine_epoch=handoff.engine_epoch, receiver_epoch=owner.epoch,
                                        reason='Prefill admission failed'))
         await loop._receive_handoff(seq)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         assert not submissions
         assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
         assert seq.resp.err_msg == 'Prefill admission failed'
@@ -207,7 +219,7 @@ def test_preempted_metadata_only_decode_waits_for_media_without_holding_blocks(p
             dict(image=[MultiModalData(data=[], start=2, end=6, content_hash='pixels')]))
         seq.pd_metadata_only = True
         await loop._receive_handoff(seq)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         loop.scheduler.schedule_pd_decode()
         loop.scheduler.preempt_seqs([seq])
         seq.state.release_paging_resources()
@@ -257,7 +269,7 @@ def test_deferred_media_resume_validates_sequence_and_survives_a_second_preempti
         seq.prefix_cache.multimodal_spans = seq._make_multimodal_spans(images)
         seq.pd_metadata_only = True
         await loop._receive_handoff(seq)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         loop.scheduler.schedule_pd_decode()
         loop.scheduler.preempt_seqs([seq])
         seq.state.release_paging_resources()
@@ -339,7 +351,7 @@ def test_queued_receive_renews_across_multiple_leases_without_allocating_kv(monk
         await asyncio.wait_for(claimed.wait(), 2)
         complete.set()
         await asyncio.wait_for(task, 2)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         assert responses == [] and seq.generated_ids.tolist() == [8]
         assert not owner.has_pending() and not prefill.pd_coordinator.has_pending()
         assert owner.external_prefix_cache_hits == 8
@@ -380,7 +392,7 @@ def test_cancel_during_queued_claim_waits_for_ack_then_releases(action):
         assert receive.logical_blocks is None
         ack.set()
         await asyncio.wait_for(task, 2)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
         assert not owner.has_pending() and not prefill.pd_coordinator.has_pending()
         assert owner.external_prefix_cache_queries == owner.external_prefix_cache_hits == 0
@@ -442,7 +454,7 @@ def test_queued_claim_retry_and_deadlines(failure, monkeypatch):
                 clock[0] += owner.queue_timeout + 1 if failure == 'queue_timeout' else owner.release_timeout + 1
                 receive.changed.set()
         await asyncio.wait_for(task, 2)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         assert not owner.has_pending()
         if failure == 'epoch_changed':
             # The replaced P has already lost its old export; the fake P is cleaned up here.
@@ -467,7 +479,7 @@ def test_receive_limit_rejects_and_revokes_without_allocating_destinations():
         owner.receives[-1] = receive  # Occupy the only lease slot with another request.
         with pytest.raises(ValueError, match='limit'):
             loop.start_pd_receive(seq)
-        await asyncio.gather(*loop._pd_control_tasks)
+        await loop.engine_conn.flush_controls()
         assert not prefill.pd_coordinator.has_pending()
         assert seq.seq_id not in owner.receives
         assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == 8

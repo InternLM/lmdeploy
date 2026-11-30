@@ -139,7 +139,6 @@ class EngineLoop:
         self.engine_conn = engine_conn
         self._pd_receive_tasks: set[asyncio.Task] = set()
         self._pd_native_jobs: set[asyncio.Task] = set()
-        self._pd_control_tasks: set[asyncio.Task] = set()
         self.forward_started_at: float | None = None
 
         # tasks and control events
@@ -182,30 +181,8 @@ class EngineLoop:
                 self.scheduler.end_session(sequence.session_id)
             notifications, owner.notifications = owner.notifications, []
             for peer, request in notifications:
-                self._queue_pd_control(peer, request)
+                self.engine_conn.queue_control(peer, request)
             await asyncio.sleep(1)
-
-    def _queue_pd_control(self, peer, request):
-        task = asyncio.create_task(self._send_pd_control(peer, request))
-        self._pd_control_tasks.add(task)
-        task.add_done_callback(self._pd_control_tasks.discard)
-
-    async def _send_pd_control(self, peer, request):
-        """Retry terminal notifications without blocking inference or
-        expiry."""
-        deadline = time.monotonic() + self.scheduler.pd_coordinator.release_timeout
-        while not self.stop_event.is_set():
-            try:
-                await self.engine_conn.control(peer, request)
-                return
-            except ValueError as error:
-                logger.warning('PD %s acknowledgment rejected: %s', request.transfer_id, error)
-                return
-            except (asyncio.TimeoutError, KeyError, ConnectionError) as error:
-                logger.warning('PD %s %s acknowledgment failed: %s', request.transfer_id, request.action, error)
-            if time.monotonic() >= deadline:
-                return
-            await asyncio.sleep(5)
 
     def _pd_native_done(self, job):
         self._pd_native_jobs.discard(job)
@@ -804,7 +781,7 @@ class EngineLoop:
         except ValueError:
             migration = seq.migration_request
             handoff = migration.handoff
-            self._queue_pd_control(migration.remote_engine_id, PDControlRequest(
+            self.engine_conn.queue_control(migration.remote_engine_id, PDControlRequest(
                 action='revoke', transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch,
                 reason='Decode could not enqueue the PD receive.'))
             raise
@@ -906,8 +883,8 @@ class EngineLoop:
                     response_reqs(self.req_manager, seq.resp, ResponseType.INTERNAL_ENGINE_ERROR,
                                   err_msg=receive.error)
                     reported = True
-                    self._queue_pd_control(request.remote_engine_id,
-                                           PDControlRequest(action='revoke', reason=receive.error, **control))
+                    self.engine_conn.queue_control(
+                        request.remote_engine_id, PDControlRequest(action='revoke', reason=receive.error, **control))
                     logger.warning('PD receive quarantined: session_id=%s seq_id=%s transfer_id=%s '
                                    'remote_engine_id=%s status=%s prompt_tokens=%s external_tokens=%s '
                                    'release_timeout_s=%.0f error=%s',
@@ -926,8 +903,8 @@ class EngineLoop:
             else:
                 await asyncio.sleep(1)
 
-        self._queue_pd_control(request.remote_engine_id,
-                               PDControlRequest(action='release' if claim_attempted else 'revoke', **control))
+        self.engine_conn.queue_control(
+            request.remote_engine_id, PDControlRequest(action='release' if claim_attempted else 'revoke', **control))
         if action == 'ready':
             # Publish only completed immutable full blocks. The exact loaded
             # recurrent state is a one-shot input, never an invented checkpoint.
@@ -1042,7 +1019,7 @@ class EngineLoop:
 
     def cancel(self):
         """Cancel all loops."""
-        for task in self.tasks | self._pd_receive_tasks | self._pd_control_tasks:
+        for task in self.tasks | self._pd_receive_tasks:
             if not task.done():
                 task.cancel()
         self.tasks.clear()

@@ -193,3 +193,5 @@ class DistServeCacheFreeRequest(BaseModel):
 class DistServeDropConnectionRequest(BaseModel):
     engine_id: str
     remote_engine_id: str
+    engine_epoch: str = ''
+    remote_engine_epoch: str = ''
