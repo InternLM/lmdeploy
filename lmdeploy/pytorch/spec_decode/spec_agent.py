@@ -231,6 +231,9 @@ class SpecModelAgent(BaseSpecModelAgent):
         with self.draft_context():
             draft_dp_meta = DPMeta.build(input_ids.numel(), all_num_tokens)
         draft_dp_meta.dp_batches = dp_meta.dp_batches
+        # The draft top-k buffer sizes itself from the DP-global draft token
+        # counts, keeping the NPUGraph key identical on every rank.
+        draft_dp_meta.dp_draft_num_tokens = dp_meta.dp_draft_num_tokens
         draft_dp_meta.dp_is_decoding = dp_meta.dp_is_decoding
         return draft_dp_meta
 
@@ -485,9 +488,13 @@ class SpecModelAgent(BaseSpecModelAgent):
 
             padding_batch_size = max(dp_meta.dp_batches)
             new_dpmeta = DPMeta.build(inputs.input_ids.numel(), dp_meta.dp_batches)
-            # The first draft keeps the target's global phase. All ranks have
-            # switched to single-token AR decoding before rebuilding this meta.
-            new_dpmeta.dp_is_decoding = True
+            # Keep dp_batches for the graph padding batch, dp_draft_num_tokens
+            # so the top-k buffer key is DP-global, and the step's real phase:
+            # a prefill step's extra draft pass must not claim all-decoding,
+            # or one rank can capture a graph while its peers replay.
+            new_dpmeta.dp_batches = dp_meta.dp_batches
+            new_dpmeta.dp_draft_num_tokens = dp_meta.dp_draft_num_tokens
+            new_dpmeta.dp_is_decoding = dp_meta.dp_is_decoding
             return new_dpmeta, padding_batch_size
 
         def _update_dp_model_inputs(inputs: ModelInputs, dp_meta: DPMeta, padding_batch_size: int | None):
@@ -596,6 +603,10 @@ class SpecModelAgent(BaseSpecModelAgent):
             with self.draft_context():
                 inputs.build_dp_meta([num_tokens] * draft_dist_config.world_size)
             inputs.dp_meta.dp_batches = [batch_size] * draft_dist_config.world_size
+            # Match the runtime key: every rank warms up with the same list,
+            # so the draft top-k buffer allocates the same capacity and the
+            # same NPUGraph keys are captured on all ranks.
+            inputs.dp_meta.dp_draft_num_tokens = [num_tokens] * draft_dist_config.world_size
             inputs.dp_meta.dp_is_decoding = inputs.is_decoding
 
     def warmup(self, max_batches: int, target_model_config: ModelConfig):

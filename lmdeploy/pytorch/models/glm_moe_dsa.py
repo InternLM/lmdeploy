@@ -166,20 +166,31 @@ class DSATopKIndicesBuffer(nn.Module):
         self.topk = topk
         # None means no full indexer has written the current buffer yet.
         self._has_indices: bool | None = None
+        # Monotonic DP-global capacity high-water mark. Every rank sees the
+        # same gathered draft token counts, so the allocation (and the
+        # NPUGraph key derived from it) stays identical across DP ranks.
+        self._capacity_high = 0
         self.register_buffer('indices', None, persistent=False)
 
     def _target_capacity(self, num_tokens: int) -> int:
         capacity = num_tokens
         ctx_mgr = get_step_ctx_manager()
-        if ctx_mgr is None:
-            return capacity
-
-        context = ctx_mgr.current_context()
-        cache_config = getattr(context, 'cache_config', None)
-        max_prefill_token_num = getattr(cache_config, 'max_prefill_token_num', None)
-        if max_prefill_token_num is not None:
-            capacity = max(capacity, max_prefill_token_num)
-        return capacity
+        if ctx_mgr is not None:
+            context = ctx_mgr.current_context()
+            cache_config = getattr(context, 'cache_config', None)
+            max_prefill_token_num = getattr(cache_config, 'max_prefill_token_num', None)
+            if max_prefill_token_num is not None:
+                capacity = max(capacity, max_prefill_token_num)
+            # The chunker keeps multimodal spans whole, so one forward can
+            # exceed max_prefill_token_num. Size from the DP-gathered draft
+            # token counts so every rank takes the same NPUGraph key and
+            # captures or replays its draft graph together.
+            dp_meta = getattr(context, 'dp_meta', None)
+            if dp_meta is not None and getattr(dp_meta, 'dp_draft_num_tokens', None):
+                capacity = max(capacity, max(dp_meta.dp_draft_num_tokens))
+        # Growth is monotonic, so a smaller later step does not reallocate.
+        self._capacity_high = max(self._capacity_high, capacity)
+        return self._capacity_high
 
     def ensure(self, num_tokens: int, device: torch.device) -> torch.Tensor:
         """Return a stable top-k slice with enough capacity."""
