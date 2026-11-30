@@ -139,7 +139,6 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     interleaved_prefill_tokens: int = 0
-    interleaved_decode_rounds: int = 1
     dp_prefill_period: int = 0
 
     @staticmethod
@@ -168,7 +167,6 @@ class InputsMakerConfig:
             dp=engine.dist_config.dp,
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
             interleaved_prefill_tokens=max(0, _envs.interleaved_prefill_tokens),
-            interleaved_decode_rounds=max(0, _envs.interleaved_decode_rounds),
             dp_prefill_period=max(0, _envs.dp_prefill_period),
             use_mrope=model_config.use_mrope,
             **kwargs,
@@ -823,7 +821,7 @@ class InputsMakerAsync:
     def _init_runtime_state(self):
         """Initialize request-local scheduling state."""
         self._decode_count = 0
-        self._decode_turns_remaining = 0
+        self._decode_turn_pending = False
         self._next_dp_round = None
         self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
@@ -839,7 +837,7 @@ class InputsMakerAsync:
         """Discard request-local scheduling state after sleep cancels
         sessions."""
         self._decode_count = 0
-        self._decode_turns_remaining = 0
+        self._decode_turn_pending = False
         self._next_dp_round = None
         self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
@@ -1626,7 +1624,7 @@ class InputsMakerAsync:
             # repeatedly misses the shared phase.
             return (upcoming % period != 0 and self._deferred_prefill_rounds < period
                     and self.busy_prefill_budget() is not None)
-        return getattr(self, '_decode_turns_remaining', 0) > 0 and self.busy_prefill_budget() is not None
+        return getattr(self, '_decode_turn_pending', False) and self.busy_prefill_budget() is not None
 
     def do_prefill_pnode(self):
         return True
@@ -1716,14 +1714,14 @@ class InputsMakerAsync:
         if self._next_dp_round is not None:
             self._next_dp_round += 1
         if self._last_forward_kind == 'decode':
-            self._decode_turns_remaining = max(0, self._decode_turns_remaining - 1)
+            self._decode_turn_pending = False
             if self.config.dp_prefill_period > 1 and (self.scheduler.has_waiting()
                                                       or self.long_context_chunker.enabled()):
                 self._deferred_prefill_rounds += 1
             else:
                 self._deferred_prefill_rounds = 0
         else:
-            self._decode_turns_remaining = self.config.interleaved_decode_rounds
+            self._decode_turn_pending = True
             self._deferred_prefill_rounds = 0
 
     async def send_next_inputs(self):

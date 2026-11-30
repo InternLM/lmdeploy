@@ -790,7 +790,7 @@ def test_inputs_maker_reset_runtime_state_discards_request_local_state():
     seq = _DummySeq(history_ids=0, token_ids=1024, all_multimodals={}, input_multimodals={})
     maker.long_context_chunker.set_seq(seq)
     maker._decode_count = 7
-    maker._decode_turns_remaining = 1
+    maker._decode_turn_pending = True
     maker._deferred_prefill_rounds = 3
     maker._next_dp_round = 42
     maker._last_forward_kind = 'long_context_chunk'
@@ -803,7 +803,8 @@ def test_inputs_maker_reset_runtime_state_discards_request_local_state():
     maker.reset_runtime_state()
 
     assert maker._decode_count == 0
-    assert maker._decode_turns_remaining == maker._deferred_prefill_rounds == 0
+    assert not maker._decode_turn_pending
+    assert maker._deferred_prefill_rounds == 0
     assert maker._next_dp_round is None
     maker.observe_dp_round(51)
     assert maker._next_dp_round == 52
@@ -1991,13 +1992,13 @@ def test_interleaved_turn_preserves_decode_and_releases_idle_budget():
     maker.scheduler = SimpleNamespace(has_waiting=lambda: True, waiting=[SimpleNamespace(num_token_ids=512)])
     maker.long_context_chunker = LongContextChunker(512)
     maker._decode_count = 0
-    maker._decode_turns_remaining = 1
+    maker._decode_turn_pending = True
     assert maker.busy_prefill_budget() == 256
     assert not maker.do_prefill_default()
-    maker._decode_turns_remaining = 0
+    maker._decode_turn_pending = False
     assert maker.do_prefill_default()
     seq.status = MessageStatus.STOPPED
-    maker._decode_turns_remaining = 1
+    maker._decode_turn_pending = True
     assert maker.busy_prefill_budget() is None
     assert maker.do_prefill_default()
 
@@ -2009,7 +2010,7 @@ def test_busy_dp_admission_uses_shared_phase_and_bounds_local_deferral():
     seq = SimpleNamespace(status=MessageStatus.RUNNING)
     maker.running_seqs = [seq]
     maker._deferred_prefill_rounds = 1
-    maker._decode_turns_remaining = 1  # An aligned DP turn overrides local protection.
+    maker._decode_turn_pending = True  # An aligned DP turn overrides local protection.
     for step, expected_protection in [(7, True), (8, False), (9, True)]:
         maker._next_dp_round = step
         assert maker.protect_decode_turn() == expected_protection
@@ -2022,25 +2023,25 @@ def test_busy_dp_admission_uses_shared_phase_and_bounds_local_deferral():
 
 def test_interleaved_accounting_tracks_submitted_work_and_worker_feedback():
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
-    maker.config = SimpleNamespace(dp_prefill_period=2, interleaved_decode_rounds=2)
+    maker.config = SimpleNamespace(dp_prefill_period=2)
     maker.scheduler = SimpleNamespace(has_waiting=lambda: True)
-    maker._decode_turns_remaining = 0
+    maker._decode_turn_pending = False
     maker._deferred_prefill_rounds = 0
     maker.observe_dp_round(41, [object()])
     assert maker._next_dp_round == 43
     maker._last_forward_kind = 'long_context_chunk'
     maker._record_interleaved_dispatch(SimpleNamespace(is_dummy=False))
-    assert (maker._decode_turns_remaining, maker._next_dp_round) == (2, 44)
+    assert (maker._decode_turn_pending, maker._next_dp_round) == (True, 44)
     maker._last_forward_kind = 'decode'
     maker._record_interleaved_dispatch(SimpleNamespace(is_dummy=True))
-    assert (maker._decode_turns_remaining, maker._next_dp_round) == (2, None)
+    assert (maker._decode_turn_pending, maker._next_dp_round) == (True, None)
     maker._last_forward_kind = None
     maker._record_interleaved_dispatch(None)  # connector-only poll
-    assert (maker._decode_turns_remaining, maker._next_dp_round) == (2, None)
+    assert (maker._decode_turn_pending, maker._next_dp_round) == (True, None)
     maker.observe_dp_round(43)
     maker._last_forward_kind = 'decode'
     maker._record_interleaved_dispatch(None)  # real decode delta
-    assert (maker._decode_turns_remaining, maker._deferred_prefill_rounds, maker._next_dp_round) == (1, 1, 45)
+    assert (maker._decode_turn_pending, maker._deferred_prefill_rounds, maker._next_dp_round) == (False, 1, 45)
     maker.observe_dp_round(48)
     assert maker._next_dp_round == 49
 

@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import importlib
+import logging
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -837,14 +838,15 @@ class BaseModelAgent:
 
         # pad batch size for decoding
         all_num_tokens = gathered_meta.all_num_tokens
-        if _envs.dp_prefill_period > 1 or _envs.dp_prefill_trace:
-            # Every participating rank counts the same collective, including
-            # locally dummy ranks. No extra synchronization is needed.
+        trace_admission = self.rank == 0 and logger.isEnabledFor(logging.DEBUG)
+        if _envs.dp_prefill_period > 1 or trace_admission:
+            # Alignment counts the same collective on every rank, including
+            # locally dummy ranks. Rank zero can also trace a baseline run.
             self._dp_schedule_round += 1
-            if _envs.dp_prefill_trace and self.rank == 0 and not global_is_decoding:
+            if trace_admission and not global_is_decoding:
                 prefill = (~gathered_meta.is_dummy.bool() & ~gathered_meta.is_decoding.bool()).tolist()
-                logger.info('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
-                            self._dp_schedule_round, time.time(), sum(prefill), all_num_tokens)
+                logger.debug('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
+                             self._dp_schedule_round, time.time(), sum(prefill), all_num_tokens)
         if global_is_decoding:
             padding_batch_size = max(all_num_tokens)
             padding_batch_size = self.spec_agent.get_padding_batch_size(padding_batch_size)

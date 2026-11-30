@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import builtins
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -745,7 +746,8 @@ def test_model_agent_restores_both_caches_and_saves_after_speculative_forward(mo
 
 
 @pytest.mark.parametrize('period', [0, 4])
-def test_scoring_and_connector_replies_report_last_nonempty_dp_round(monkeypatch, period):
+@pytest.mark.parametrize('log_level', [logging.INFO, logging.DEBUG])
+def test_scoring_and_connector_replies_report_last_nonempty_dp_round(monkeypatch, caplog, period, log_level):
     from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 
     agent = agent_module.BaseModelAgent.__new__(agent_module.BaseModelAgent)
@@ -766,7 +768,8 @@ def test_scoring_and_connector_replies_report_last_nonempty_dp_round(monkeypatch
     agent._get_outputs_with_logprobs = lambda *args, **kwargs: agent_module.BatchedOutputs(None, None)
     monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: agent))
     monkeypatch.setattr(agent_module._envs, 'dp_prefill_period', period)
-    monkeypatch.setattr(agent_module._envs, 'dp_prefill_trace', False)
+    monkeypatch.setattr(agent_module, 'logger', logging.getLogger(__name__))
+    caplog.set_level(log_level, logger=agent_module.logger.name)
     monkeypatch.setattr(torch.cuda, 'Event', Mock)
 
     # The local rank scores, polls twice, then scores again. Only the
@@ -789,7 +792,10 @@ def test_scoring_and_connector_replies_report_last_nonempty_dp_round(monkeypatch
         asyncio.run(agent._async_step(inputs, sampling_inputs=sampling, kv_connector_metadata=KVConnectorMetadata()))
         reply, _ = agent._out_que.get_nowait()
         assert reply.dp_schedule_round == (expected if period else None)
-        assert agent._dp_schedule_round == (expected if period else 0)
+        assert agent._dp_schedule_round == (expected if period or log_level == logging.DEBUG else 0)
+
+    traced = [(r.args[0], r.args[2]) for r in caplog.records if r.msg.startswith('DP admission round=')]
+    assert traced == ([(1, 1), (2, 1), (3, 2)] if log_level == logging.DEBUG else [])
 
 
 def test_release_shuts_down_connector_before_dropping_cache(monkeypatch):
