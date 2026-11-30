@@ -7,7 +7,7 @@ import pytest
 
 from lmdeploy.messages import GenerationConfig, ResponseType
 from lmdeploy.pytorch.engine.engine_instance import EngineInstance
-from lmdeploy.pytorch.engine.request import RequestManager, RequestType
+from lmdeploy.pytorch.engine.request import RequestManager, RequestType, Response
 
 
 class Sender:
@@ -64,6 +64,38 @@ def instance():
     manager.senders[0] = sender
     obj.engine = SimpleNamespace(vocab_size=100, req_manager=manager)
     return obj, sender
+
+
+@pytest.mark.parametrize('terminal', [ResponseType.FINISH, ResponseType.CANCEL])
+def test_stream_receives_updates_while_sender_is_paused(monkeypatch, terminal):
+    async def run():
+        obj, _ = instance()
+        manager = obj.engine.req_manager
+        obj.req_sender = manager.build_sender()
+        sender_paused = asyncio.Event()
+        monkeypatch.setattr(manager, 'prepare_send', sender_paused.wait)
+        resp = Response(ResponseType.SUCCESS, obj.req_sender.sender_id, asyncio.Event())
+        stream = obj._async_stream_response(resp, 1, 0, 0)
+
+        pending = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        resp.data = dict(token_ids=np.array([7, 8]))
+        resp.event.set()
+        first = await asyncio.wait_for(pending, 1)
+        assert first.status == ResponseType.SUCCESS
+        assert first.token_ids == [7, 8]
+
+        resp.type = terminal
+        resp.data = dict(token_ids=np.array([7, 8, 9]))
+        resp.event.set()
+        last = await asyncio.wait_for(anext(stream), 1)
+        assert last.status == terminal
+        assert last.token_ids == [9]
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+    asyncio.run(run())
 
 
 def test_batch_routed_experts_start_len():
