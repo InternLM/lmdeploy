@@ -11,7 +11,7 @@
 #   2. model forward
 #   3. step_decode(output)         — advance to next decode step
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -116,6 +116,7 @@ def _reindex_model_inputs(inputs: ModelInputs, delta: ModelInputsDelta) -> Model
 class ARStepInputs(StepInputs):
     """AR paradigm step inputs."""
     _pad_token_id: int = field(repr=False, default=0)
+    _held_rows: tuple | None = field(init=False, default=None, repr=False)
 
     def prepare_mixed(self, inputs: ModelInputs, stopping_criteria: StoppingCriteria,
                       sampling_inputs: SamplingInputs):
@@ -179,6 +180,16 @@ class ARStepInputs(StepInputs):
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""
+        if delta.held_indices is not None:
+            # Slice from the previous worker batch before compacting it. Request KV
+            # and recurrent state remain at their existing slots.
+            held = replace(delta, indices=delta.held_indices, indice_cpu=delta.held_indices_cpu,
+                           block_offsets=None, num_ignored_history=None)
+            info = self.model_inputs.sequence_info
+            lengths = [info.history_lengths[i] + 1 for i in held.indice_cpu]
+            held.max_kv_seqlen, held.sum_kv_seqlen = max(lengths), sum(lengths)
+            self._held_rows = (_reindex_model_inputs(self.model_inputs, held),
+                               self.stopping_criteria.update(held), reindex_sampling_delta(self.sampling_delta, held))
         self.model_inputs = _reindex_model_inputs(self.model_inputs, delta)
         # AR has no extra_inputs to reindex
         self.stopping_criteria = self.stopping_criteria.update(delta)
@@ -206,3 +217,9 @@ class ARStepInputs(StepInputs):
         # advance sampling state
         self.stopping_criteria = stopping_criteria.clone()
         self.sampling_delta = step_sampling_delta(sampling_delta, next_token_ids)
+        if self._held_rows is not None:
+            held_inputs, held_stop, held_sampling = self._held_rows
+            self.model_inputs = merge_model_inputs(self.model_inputs, held_inputs)
+            self.stopping_criteria = self.stopping_criteria.merge(held_stop)
+            self.sampling_delta = merge_sampling_delta(self.sampling_delta, held_sampling, self._pad_token_id)
+            self._held_rows = None

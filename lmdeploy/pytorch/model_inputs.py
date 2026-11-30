@@ -173,6 +173,9 @@ class ModelInputsDelta:
     ssm_state_ids: torch.Tensor | None = None
     # One-forward AR checkpoint destination in post-reindex order; -1 uses the bank.
     ssm_checkpoint_state_ids: torch.Tensor | None = None
+    # Residents that wait this decode step, indexed in the previous worker order.
+    held_indices_cpu: np.ndarray | None = None
+    held_indices: torch.Tensor | None = None
 
     def __post_init__(self):
         ids = self.ssm_checkpoint_state_ids
@@ -190,6 +193,8 @@ class ModelInputsDelta:
         if self.indices is None:
             self.indice_cpu = self.indice_cpu.copy()
             self.indices = torch.as_tensor(self.indice_cpu)
+        if self.held_indices_cpu is not None and self.held_indices is None:
+            self.held_indices = torch.as_tensor(self.held_indices_cpu)
 
     @torch.inference_mode()
     def to_device(self, device: str, non_blocking: bool = False):

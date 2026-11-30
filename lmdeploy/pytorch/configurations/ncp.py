@@ -152,6 +152,7 @@ class NCPModelConfigBuilder(AutoModelConfigBuilder):
             cfg.max_supported_session_len = hf_config.max_position_embeddings
         from lmdeploy.pytorch.models.ncp.sampling import NCPLogitsProcessor
         cfg.logits_processor_cls = NCPLogitsProcessor
+        cfg.decode_phase_period = hf_config.chunk_size
         cfg.requires_sequence_info = True
         cfg.supports_mixed_prefill = True
         cfg.state_cache_reset_on_start = True

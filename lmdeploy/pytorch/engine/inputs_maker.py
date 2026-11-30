@@ -144,6 +144,7 @@ class InputsMakerConfig:
     enable_chunked_prefill: bool = False
     use_mrope: bool = False
     prefill_interval: int = 16
+    decode_phase_scheduling: str = 'off'
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -171,6 +172,8 @@ class InputsMakerConfig:
             prefill_checkpoint_policy=cache_config.prefill_checkpoint_policy,
             shared_prefill_chunk_size=(chunk_policy.shared_rows if chunk_policy is not None
                                        and cache_config.max_prefill_token_num > chunk_policy.shared_rows else None),
+            decode_phase_scheduling=(getattr(engine.engine_config, 'decode_phase_scheduling', 'off')
+                                     if getattr(model_config, 'decode_phase_period', 0) == 4 else 'off'),
             requires_sequence_info=getattr(model_config, 'requires_sequence_info', False),
             enable_mixed_prefill=(getattr(model_config, 'supports_mixed_prefill', False)
                                   and cache_config.role == EngineRole.Hybrid
@@ -612,7 +615,10 @@ class _ForwardInputsTask:
     def _try_decode(self):
         maker = self.maker
         self.state.prefill = False
-        delta, running, invalid_seqs = maker.create_model_inputs_delta()
+        if getattr(maker, 'decode_phase_policy', None) is None:
+            delta, running, invalid_seqs = maker.create_model_inputs_delta()
+        else:
+            delta, running, invalid_seqs = maker.create_model_inputs_delta(align=True)
         maker.to_evict_seqs = invalid_seqs
         cache_inputs = maker._make_decode_cache_inputs(running, delta)
         self.result.set_work(running, None, delta, None, cache_inputs=cache_inputs)
@@ -630,6 +636,10 @@ class _ForwardInputsTask:
             reserve = min(sum(seq.status == MessageStatus.RUNNING for seq in maker.running_seqs),
                           maker.config.max_prefill_token_num)
         schedule_kwargs = dict(reserved_decode_tokens=reserve) if reserve else {}
+        if getattr(maker, 'decode_phase_policy', None) is not None:
+            policy = maker.decode_phase_policy
+            policy.forget_finished({s.seq_id for s in maker.running_seqs if s.status == MessageStatus.RUNNING})
+            schedule_kwargs['phase_policy'] = policy
         scheduler_output = self.scheduler.schedule(is_prefill=True,
                                                    prealloc_size=prealloc_size,
                                                    allow_long_prefill=allow_long_prefill,
@@ -897,6 +907,11 @@ class InputsMakerAsync:
         self._init_do_prefill(config)
 
         self._short_prefill_turns_per_long_chunk = max(1, _envs.opt_ttft_short_turns)
+        self.decode_phase_policy = None
+        if (config.decode_phase_scheduling != 'off' and config.dp == 1 and not config.spec_decoding
+                and config.role == EngineRole.Hybrid and compact_state_manager is None):
+            from lmdeploy.pytorch.paging.decode_phase import DecodePhasePolicy
+            self.decode_phase_policy = DecodePhasePolicy(align=config.decode_phase_scheduling == 'align')
         self._init_runtime_state()
 
     def _init_runtime_state(self):
@@ -922,6 +937,8 @@ class InputsMakerAsync:
         self.forward_inputs = None
         self.running_seqs = []
         self.to_evict_seqs.clear()
+        if self.decode_phase_policy is not None:
+            self.decode_phase_policy.reset()
         self.long_context_chunker.clear()
 
     def _init_do_prefill(self, config: InputsMakerConfig):
@@ -1591,7 +1608,7 @@ class InputsMakerAsync:
 
     @torch.inference_mode()
     @record_function('create_model_inputs_delta')
-    def create_model_inputs_delta(self):
+    def create_model_inputs_delta(self, align: bool = False):
         """Create model inputs delta from messages."""
         batch_size = len(self.running_seqs)
         assert batch_size > 0
@@ -1607,6 +1624,15 @@ class InputsMakerAsync:
         indices_cpu = np.arange(0, batch_size)[valid_mask]
         valid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in indices_cpu]
         invalid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in range(batch_size) if not valid_mask[i]]
+        held_indices = None
+        policy = getattr(self, 'decode_phase_policy', None)
+        if align and policy is not None:
+            held = policy.held_rows(valid_seqs, has_waiters=self.scheduler.has_waiting())
+            if held:
+                mask = np.asarray([s.seq_id in held for s in valid_seqs])
+                held_indices = indices_cpu[mask]
+                indices_cpu = indices_cpu[~mask]
+                valid_seqs = [self.running_seqs[i] for i in indices_cpu]
         if len(valid_seqs) == 0:
             return None, valid_seqs, invalid_seqs
 
@@ -1627,7 +1653,10 @@ class InputsMakerAsync:
         # max_q_seqlen AGAIN in the reductions, plus using batch_size (which
         # counts scheduler-dropped invalid seqs) instead of reducing over the
         # valid seqs only (#4024).
-        kv_seqlens = [seq.num_all_ids + max_q_seqlen for seq in valid_seqs]
+        if policy is not None and all(seq.seq_id in policy.positions for seq in valid_seqs):
+            kv_seqlens = [policy.positions[seq.seq_id] + max_q_seqlen for seq in valid_seqs]
+        else:
+            kv_seqlens = [seq.num_all_ids + max_q_seqlen for seq in valid_seqs]
         sum_kv_seqlen = sum(kv_seqlens)
         max_kv_seqlen = max(kv_seqlens)
 
@@ -1635,6 +1664,7 @@ class InputsMakerAsync:
             indices=None,
             block_offsets=block_offsets,
             indice_cpu=indices_cpu,
+            held_indices_cpu=held_indices,
             max_q_seqlen=max_q_seqlen,
             max_kv_seqlen=max_kv_seqlen,
             sum_kv_seqlen=sum_kv_seqlen,
@@ -1695,12 +1725,20 @@ class InputsMakerAsync:
         if self.config.role == EngineRole.Prefill:
             return
 
+        phase_policy = getattr(self, 'decode_phase_policy', None)
+        if phase_policy is not None:
+            phase_policy.after_dispatch(running, inputs)
         if is_decoding or getattr(inputs, 'num_decode_requests', 0):
-            self.running_seqs = running
+            held = None
+            if phase_policy is not None and is_decoding:
+                held = self.forward_inputs['delta'].held_indices_cpu
+            self.running_seqs = running if held is None else running + [self.running_seqs[i] for i in held]
         else:
             for seq in running:
                 if seq.sampling_param.max_new_tokens > 0:
                     self.running_seqs.append(seq)
+        if phase_policy is not None and len(phase_policy.positions) != len(self.running_seqs):
+            phase_policy.forget_finished({s.seq_id for s in self.running_seqs})
 
     def preempt_invalid_decode_seqs(self):
         """Return decode sequences rejected during prefetch to waiting."""

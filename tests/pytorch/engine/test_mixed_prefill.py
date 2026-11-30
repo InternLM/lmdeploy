@@ -297,3 +297,24 @@ def test_mixed_prefill_keeps_restore_on_matched_request():
         scheduler.end_session(seq.session_id)
     scheduler.reset_cache_after_worker_drain()
     assert scheduler.state_manager.get_num_allocated_checkpoint_states() == 0
+
+
+def test_deferred_decode_preserves_pending_sample_and_cache_position():
+    old = inputs([31, 52, 25], [1, 1, 1], [13, 7, 19])
+    step = ARStepInputs(model_inputs=old, stopping_criteria=ARStoppingCriteria(torch.tensor([6, 10, 3])),
+                        sampling_delta=SamplingInputsDelta(torch.tensor([2, 5, 8]), torch.tensor([51, 70, 16]),
+                                                            torch.tensor([[41], [42], [43]])))
+    delta = ModelInputsDelta(indices=torch.tensor([2, 0]), indice_cpu=np.array([2, 0]), block_offsets=None,
+                             max_q_seqlen=1, max_kv_seqlen=32, sum_kv_seqlen=58,
+                             held_indices_cpu=np.array([1]), held_indices=torch.tensor([1]))
+    step.apply_delta(delta)
+    assert step.model_inputs.sequence_info.state_ids == (19, 13)
+    stop = ARStoppingCriteria(step.stopping_criteria.num_appendable_ids - 1)
+    step.step_decode(step.model_inputs, None, stop, step.sampling_delta, torch.tensor([101, 102]), None, None)
+    assert step.model_inputs.sequence_info.state_ids == (19, 13, 7)
+    assert step.model_inputs.sequence_info.history_lengths == (26, 32, 52)
+    assert step.model_inputs.input_ids.tolist() == [[101, 102, 1]]
+    assert step.stopping_criteria.num_appendable_ids.tolist() == [2, 5, 10]
+    assert step.sampling_delta.random_offsets.tolist() == [17, 52, 70]
+    assert step.sampling_delta.num_ignore_eos.tolist() == [7, 1, 5]
+    assert step.sampling_delta.all_ids.tolist() == [[43, 101], [41, 102], [0, 42]]

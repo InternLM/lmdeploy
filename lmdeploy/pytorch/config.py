@@ -591,6 +591,7 @@ class ModelConfig:
     state_cache_is_indexed: bool = False
     # Internal model capabilities, not user-facing scheduling options.
     supports_mixed_prefill: bool = False
+    decode_phase_period: int = 0
     requires_sequence_info: bool = False
     state_cache_reset_on_start: bool = False
     use_standard_kv_cache: bool = True

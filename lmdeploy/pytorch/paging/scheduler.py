@@ -367,7 +367,8 @@ class Scheduler:
                  prealloc_size: int = 0,
                  allow_long_prefill: bool = True,
                  prefer_long_prefill: bool = False,
-                 reserved_decode_tokens: int = 0):
+                 reserved_decode_tokens: int = 0,
+                 phase_policy=None):
         """Select the next prefill batch.
 
         Decode capacity is admitted by :meth:`schedule_running`.
@@ -389,6 +390,7 @@ class Scheduler:
             turn_policy=turn_policy,
             prealloc_size=prealloc_size,
             reserved_decode_tokens=reserved_decode_tokens,
+            **({'phase_policy': phase_policy} if phase_policy is not None else {}),
         )
         return SchedulerOutput(
             running=running,

@@ -922,6 +922,7 @@ class _PrefillScheduler:
         turn_policy: _PrefillTurnPolicy,
         prealloc_size: int = 0,
         reserved_decode_tokens: int = 0,
+        phase_policy=None,
     ):
         """Select prefills within the token budget left by retained decode."""
         self._admission_chunk_size = self._chunk_budget(len(waiting) + num_ready + num_running)
@@ -935,10 +936,15 @@ class _PrefillScheduler:
         if max_batches <= 0 or not waiting:
             return running
 
-        waiting = _PrefillReorderer(self).reorder(
+        reorderer = _PrefillReorderer(self)
+        waiting = reorderer.reorder(
             waiting,
             turn_policy=turn_policy,
         )
+        if phase_policy is not None:
+            waiting = phase_policy.order_prefill(waiting, max_batches,
+                                                self.cache_config.max_prefill_token_num - reserved_decode_tokens,
+                                                reorderer, reserved_decode_tokens > 0, turn_policy)
         skipped_waiting: SeqList = []
         while waiting and len(running) < max_batches:
             seq = waiting.pop(0)
