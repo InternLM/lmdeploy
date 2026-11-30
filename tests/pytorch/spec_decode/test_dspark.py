@@ -65,6 +65,34 @@ def test_parse_current_speculators_dspark_layout():
     assert resolved.dynamic_verify_policy == 'fixed'
 
 
+@pytest.mark.parametrize(('layer_types', 'use_swa', 'expected'), [
+    (['sliding_attention'] * 2, True, (4096, 4096)),
+    (['sliding_attention', 'full_attention'], True, (4096, None)),
+    (['full_attention'] * 2, True, (None, None)),
+    (['sliding_attention'] * 2, False, (None, None)),
+])
+def test_native_dspark_preserves_declared_swa_after_loading_hf_config(layer_types, use_swa, expected):
+    from transformers import Qwen3Config
+
+    from lmdeploy.pytorch.configurations.default import DefaultModelConfigBuilder
+    from lmdeploy.pytorch.models.qwen3_dflash import _resolve_dflash_layer_attention
+
+    cfg = Qwen3Config.from_dict({
+        'architectures': ['Qwen3DSparkModel'],
+        'num_hidden_layers': len(layer_types),
+        'layer_types': layer_types,
+        'sliding_window': 4096,
+        'dflash_config': {'use_swa': use_swa, 'swa_window_size': 4096, 'causal': False},
+    })
+    assert cfg.sliding_window is None
+    prepare_dspark_hf_config(cfg)
+
+    assert DefaultModelConfigBuilder.build(cfg).sliding_window == (4096 if 4096 in expected else -1)
+    assert [_resolve_dflash_layer_attention(cfg, i) for i in range(len(layer_types))] == [
+        (window, False) for window in expected
+    ]
+
+
 def test_parse_preview_speculators_dspark_defaults_to_bonus_anchor():
     cfg = _raw_config(aux_hidden_state_layer_ids=[8, 23, 39, 55, 70])
     prepare_dspark_hf_config(cfg)

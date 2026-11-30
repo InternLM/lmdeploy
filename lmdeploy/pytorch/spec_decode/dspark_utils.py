@@ -87,6 +87,15 @@ def prepare_dspark_hf_config(config: Any) -> Any:
             'target_layer_ids': _get(config, 'target_layer_ids', None),
             'causal': not bool(_get(config, 'sliding_window_non_causal', True)),
         })
+    dflash_config = _as_dict(_get(config, 'dflash_config'))
+    window = dflash_config.get('swa_window_size')
+    if (dflash_config.get('use_swa') is True and window is not None
+            and 'sliding_attention' in (_get(config, 'layer_types') or ())):
+        if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+            raise ValueError(f'DSpark swa_window_size must be a positive integer, got {window!r}.')
+        # HF Qwen3 clears the top-level window when use_sliding_window is omitted.
+        _set(config, 'sliding_window', window)
+        _set(config, 'use_sliding_window', True)
     return config
 
 
