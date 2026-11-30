@@ -2114,6 +2114,10 @@ class BaseModelAgent:
 
         def _apply_bucket():
             self._check_rl_store_weights_update()
+            # A second update can start after a successful commit but before KV wakeup.
+            if (self._rl_store_versioning_enabled()
+                    and self.cache_config.kv_transfer_config.kv_connector_extra_config.get('rl_share_across_engines')):
+                self._rl_store_needs_shared_commit = True
             # After deserialization, weights is a dict with following keys:
             # - metadata: List[FlattenedTensorMetadata]
             # - flattened_tensor: the flattened tensor for weights, optional

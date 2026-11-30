@@ -275,28 +275,39 @@ def _exercise_failed_tp_commit(rank, rendezvous):
         a._split_updated_weights = lambda weights: (weights, [])
         a.all_context = nullcontext
         cfg = a.cache_config.kv_transfer_config.kv_connector_extra_config
-        for failure in ('deserialize', 'finalize', None):
-            bucket = FlattenedTensorBucket([('weight', torch.tensor([[3. if failure else 7.]]))])
+        a.memdecode_agent = None
+        def update(value, *, version=None, invalid_peer=False):
+            bucket = FlattenedTensorBucket([('weight', torch.tensor([[value]]))])
             a._update_params_ipc_tensor = bucket.get_flattened_tensor()
             payload = base64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
-            req = UpdateParamsRequest(serialized_named_tensors=[
-                payload, 'invalid' if failure == 'deserialize' else payload],
-                load_format='flattened_bucket', finished=True, weight_version='fresh')
+            payloads = [payload, 'invalid' if invalid_peer else payload]
+            a.update_params(UpdateParamsRequest(serialized_named_tensors=payloads, load_format='flattened_bucket',
+                                                finished=version is not None, weight_version=version))
 
-            def finalize(_):
-                if failure == 'finalize' and rank == 1:
-                    raise RuntimeError('injected finalizer failure')
+        with patch.object(torch.cuda, 'synchronize'):
+            for failure in ('deserialize', 'finalize'):
+                # Complete a full refresh before each attempt, without waking KV.
+                update(5., version='previous')
+                assert not a._rl_store_needs_shared_commit
+                if failure == 'finalize':
+                    update(3.)
+                    with pytest.raises(RuntimeError, match='successful full IPC'):
+                        a.wakeup(tags=['kv_cache'])
 
-            with (patch.object(module, 'process_weights_after_loading', finalize),
-                  patch.object(torch.cuda, 'synchronize')):
-                if failure:
+                def finalize(_):
+                    if failure == 'finalize' and rank == 1:
+                        raise RuntimeError('injected finalizer failure')
+
+                with patch.object(module, 'process_weights_after_loading', finalize):
                     with pytest.raises(RuntimeError, match='weight update failed on rank 1'):
-                        a.update_params(req)
-                    assert cfg['weight_version'] == 'private' and a._rl_store_needs_shared_commit
-                else:
-                    a.update_params(req)
-                    assert cfg['weight_version'] == 'fresh' and not a._rl_store_needs_shared_commit
-                    assert model.weight.item() == 7.
+                        update(3., version='rejected', invalid_peer=failure == 'deserialize')
+                assert cfg['weight_version'] == 'previous' and a._rl_store_needs_shared_commit
+                with pytest.raises(RuntimeError, match='successful full IPC'):
+                    a.wakeup(tags=['kv_cache'])
+
+            update(7., version='fresh')
+            assert cfg['weight_version'] == 'fresh' and not a._rl_store_needs_shared_commit
+            assert model.weight.item() == 7.
     finally:
         dist.destroy_process_group()
 
