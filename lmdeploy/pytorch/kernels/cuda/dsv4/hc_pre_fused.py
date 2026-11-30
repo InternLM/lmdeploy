@@ -176,11 +176,12 @@ def _hc_pre_fused_kernel(dim: int, hc: int, sinkhorn_iters: int, eps: float, nor
                         reduced[d] += pre_shared[h] * T.float32(x[i, h, d])
                 # Match the BF16 intermediate consumed by standalone RMSNorm.
                 T.copy(reduced, rounded)
-                # TileLang reduces local elements in segment-first order.
-                # Transpose the register indices so accumulation matches the
-                # contiguous-element-first order of the original Triton kernel.
+                # Preserve the original 4096-wide reduction order. Each thread
+                # owns eight adjacent values in each 512-feature segment.
                 for w, d in T.Parallel(2, dim // 2):
-                    src = (d % 8) * 512 + w * 256 + ((d // 8) % 32) * 8 + d // 256
+                    # Transpose eight vector lanes and dim/512 segments in each thread.
+                    local = (d % 8) * (dim // 512) + d // 256
+                    src = (local // 8) * 512 + w * 256 + ((d // 8) % 32) * 8 + local % 8
                     squares[w, d] = T.float32(rounded[src]) * T.float32(rounded[src])
                 # Triton first reduces within each warp, then combines warps.
                 T.reduce_sum(squares, warp_sums, dim=1)

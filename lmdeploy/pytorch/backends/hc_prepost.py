@@ -10,6 +10,16 @@ from .base import BuildSpec
 class HCPrePostImpl(ABC):
     """Backend interface for DeepSeek-V4 hyper-connection reductions."""
 
+    def supports_fused_decode(self, x: torch.Tensor, norm_weight: torch.Tensor) -> bool:
+        return False
+
+    def fused_post_pre(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor,
+                       fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor, norm_weight: torch.Tensor,
+                       norm_eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Consume the previous Post inputs and produce the normalized next
+        Pre."""
+        raise NotImplementedError
+
     def prepare_projection_weight(self, weight: torch.Tensor) -> torch.Tensor | None:
         """Prepare an optional projection layout after loading model
         weights."""

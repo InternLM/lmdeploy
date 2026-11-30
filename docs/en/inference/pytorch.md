@@ -61,4 +61,4 @@ ModelAgent consists of two components:
 
 ### Fused mHC decode on Hopper
 
-Set `LMDEPLOY_FUSED_MHC_DECODE=1` before starting the PyTorch engine to fuse adjacent mHC Post and Pre operations. Currently, GLM-5.3-Flash uses this opt-in path for BF16 decode batches of 1–32 tokens per rank on SM90. It keeps BF16 rounding at the residual and RMSNorm boundaries. FP32 reductions may differ from the default implementation. Prefill and deterministic mode use the existing path.
+Set `LMDEPLOY_FUSED_MHC_DECODE=1` before starting the PyTorch engine to fuse adjacent mHC Post and Pre operations. GLM-5.3-Flash and DeepSeek-V4 (Flash and Pro) use this opt-in path for BF16 decode batches of 1–32 tokens per rank on SM90. The kernel supports four residual streams and hidden sizes of 4096 or 7168. It keeps BF16 rounding at the residual and RMSNorm boundaries. FP32 reductions may differ from the default implementation. Prefill and deterministic mode use the existing path.

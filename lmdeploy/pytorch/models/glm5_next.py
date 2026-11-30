@@ -58,6 +58,7 @@ from lmdeploy.pytorch.nn import (
     RMSNorm,
 )
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
+from lmdeploy.pytorch.nn.hc_prepost import HcState
 from lmdeploy.pytorch.nn.kpool import (
     kpool_expand_selected_groups,
     kpool_pooled_block_offsets,
@@ -1324,10 +1325,6 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         return attn_bmm_out
 
 
-# Between layers, keep either the FP32 residual copy or the inputs of a deferred Post.
-_HcState = torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-
-
 class Glm5NextDecoderLayer(nn.Module):
     """Hybrid KDA/MLA decoder block with mHC pre/post mixing."""
 
@@ -1422,39 +1419,17 @@ class Glm5NextDecoderLayer(nn.Module):
             else:
                 setattr(self, name, prepared)
 
-    def _hc_pre(self, hidden_states: torch.Tensor, fn: torch.Tensor,
-                scale: torch.Tensor, base: torch.Tensor, norm: RMSNorm,
-                hc_state: _HcState = None,
-                projection_weight: torch.Tensor | None = None):
-        if isinstance(hc_state, tuple):
-            from lmdeploy.pytorch.kernels.cuda.dsv4.hc_post_pre import hc_post_pre
-
-            return hc_post_pre(hidden_states, *hc_state, fn, scale, base, norm.weight,
-                               self.config.hc_sinkhorn_iters, self.config.hc_eps, norm.eps)
-        out, post, comb = self.hc_prepost.pre(
-            hidden_states, fn, scale, base, norm.eps, norm_weight=norm.weight, x_fp32=hc_state,
-            projection_weight=projection_weight)
-        return hidden_states, out, post, comb
-
-    def _hc_post(self, hidden_states: torch.Tensor, residual: torch.Tensor,
-                 post: torch.Tensor, comb: torch.Tensor, prepare_fp32: bool, defer: bool = False):
-        if defer:
-            return hidden_states, (residual, post, comb)
-        if prepare_fp32:
-            return self.hc_prepost.post_expand_with_fp32(hidden_states, residual, post, comb)
-        return self.hc_prepost.post_expand(hidden_states, residual, post, comb), None
-
     def forward(self, hidden_states: torch.Tensor,
                 past_key_value: Sequence[torch.Tensor], attn_metadata: Any,
                 kda_metadata: GatedDeltaMeta,
                 kpool_tail_state: Sequence[torch.Tensor] | None = None,
                 state_ids: torch.Tensor | None = None,
                 kpool_metadata: Any = None,
-                hc_state: _HcState = None,
+                hc_state: HcState = None,
                 prepare_hc_fp32: bool = False,
                 all_routed_experts: torch.Tensor | None = None,
-                fuse_mhc: bool = False) -> tuple[torch.Tensor, _HcState]:
-        residual, hidden_states, post, comb = self._hc_pre(
+                fuse_mhc: bool = False) -> tuple[torch.Tensor, HcState]:
+        residual, hidden_states, post, comb = self.hc_prepost.pre_with_norm(
             hidden_states,
             self.hc_attn_fn,
             self.hc_attn_scale,
@@ -1474,9 +1449,9 @@ class Glm5NextDecoderLayer(nn.Module):
                                            kpool_tail_state=kpool_tail_state,
                                            state_ids=state_ids,
                                            kpool_metadata=kpool_metadata)
-        hidden_states, hc_state = self._hc_post(hidden_states, residual, post, comb, prepare_hc_fp32, fuse_mhc)
+        hidden_states, hc_state = self.hc_prepost.post(hidden_states, residual, post, comb, prepare_hc_fp32, fuse_mhc)
 
-        residual, hidden_states, post, comb = self._hc_pre(
+        residual, hidden_states, post, comb = self.hc_prepost.pre_with_norm(
             hidden_states,
             self.hc_ffn_fn,
             self.hc_ffn_scale,
@@ -1491,7 +1466,7 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states = self.mlp(hidden_states)
         # The last FFN has no following Pre. Materialize its residual for the model head.
         defer_post = fuse_mhc and self.layer_idx + 1 < self.config.num_hidden_layers
-        return self._hc_post(hidden_states, residual, post, comb, prepare_hc_fp32, defer_post)
+        return self.hc_prepost.post(hidden_states, residual, post, comb, prepare_hc_fp32, defer_post)
 
 
 class Glm5NextModel(nn.Module):
@@ -1519,9 +1494,6 @@ class Glm5NextModel(nn.Module):
                             quant_config=None,
                             dtype=dtype,
                             device=device)
-        self.fused_mhc_decode = (envs.fused_mhc_decode and config.hc_mult == 4 and config.hidden_size == 4096
-                                 and self.norm.weight.dtype == torch.bfloat16
-                                 and not get_build_model_context().enable_deterministic)
 
     def forward(
         self,
@@ -1565,10 +1537,8 @@ class Glm5NextModel(nn.Module):
         hc_state = None
         num_tokens = hidden_states.size(0) * hidden_states.size(1)
         small_cuda_batch = hidden_states.is_cuda and num_tokens <= 32
-        fuse_mhc = (small_cuda_batch and self.fused_mhc_decode and attn_metadata.is_decoding
-                    and num_tokens > 0
-                    and hidden_states.dtype == torch.bfloat16 and torch.version.cuda is not None
-                    and torch.cuda.get_device_capability(hidden_states.device)[0] == 9)
+        fuse_mhc = (small_cuda_batch and self.layers[0].hc_prepost.can_fuse_decode(
+            hidden_states, self.norm.weight, attn_metadata.is_decoding))
         prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
         for layer, past_key_value in zip(self.layers, past_key_values):
             kpool_tail_state = None

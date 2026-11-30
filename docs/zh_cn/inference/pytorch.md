@@ -59,4 +59,4 @@ ModelAgent 有两个重要组件：
 
 ### Hopper 上的 mHC 融合解码
 
-在启动 PyTorch 引擎前设置 `LMDEPLOY_FUSED_MHC_DECODE=1`，可以融合相邻子层的 mHC Post 和 Pre。该选项默认关闭。目前已接入的模型为 GLM-5.3-Flash，适用于 SM90 上每个 rank 有 1–32 个 token 的 BF16 解码。融合实现保留残差写回和 RMSNorm 输入的 BF16 舍入，FP32 归约可能产生微小数值差异。Prefill 和确定性模式沿用原有实现。
+在启动 PyTorch 引擎前设置 `LMDEPLOY_FUSED_MHC_DECODE=1`，可以融合相邻子层的 mHC Post 和 Pre。该选项默认关闭。GLM-5.3-Flash 与 DeepSeek-V4（Flash 和 Pro）共用该选项，适用于 SM90 上每个 rank 有 1–32 个 token 的 BF16 解码。算子支持四路残差流，隐藏宽度为 4096 或 7168。融合实现保留残差写回和 RMSNorm 输入的 BF16 舍入，FP32 归约可能产生微小数值差异。Prefill 和确定性模式沿用原有实现。
