@@ -234,7 +234,7 @@ def can_use_indexed_gdn_prefill(
             or (head_k_dim & (head_k_dim - 1)) != 0 or head_k_dim > 256 or ratio < 1
             or b.shape != a.shape or b.ndim != 3 or b.shape[:2] != x.shape[:2]
             or b.stride(-1) != 1 or a.stride(-1) != 1 or b.dtype != x.dtype or a.dtype != x.dtype
-            or history.dtype != x.dtype or history.ndim != 3 or history.size(-1) != 3):
+            or history.dtype != x.dtype or history.shape[1:] != (x.size(-1), 3)):
         return False
     channels = x.size(-1)
     unit = (2 + ratio) * head_k_dim

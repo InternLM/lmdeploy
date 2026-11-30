@@ -125,6 +125,7 @@ def test_can_use_indexed_gdn_prefill_contracts():
         {'ratio': 0},
         {'b': torch.randn(1, total, heads * ratio + 1, device='cuda', dtype=torch.bfloat16)},
         {'b': b[:, :, ::2], 'a': a[:, :, ::2]},
+        {'history': history[:, :-1, :]},
         {'history': torch.zeros(4, channels, 4, device='cuda', dtype=torch.bfloat16)},
         {'conv_weight': torch.empty((4, channels), device='cuda', dtype=torch.bfloat16).t()},
         {'conv_weight': torch.randn(channels, 1, 5, device='cuda', dtype=torch.bfloat16)},
