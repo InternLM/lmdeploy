@@ -1519,7 +1519,7 @@ class Glm5NextModel(nn.Module):
                             quant_config=None,
                             dtype=dtype,
                             device=device)
-        self.fused_mhc_decode = (envs.glm53_fused_mhc_decode and config.hc_mult == 4 and config.hidden_size == 4096
+        self.fused_mhc_decode = (envs.fused_mhc_decode and config.hc_mult == 4 and config.hidden_size == 4096
                                  and self.norm.weight.dtype == torch.bfloat16
                                  and not get_build_model_context().enable_deterministic)
 

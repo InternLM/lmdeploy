@@ -191,7 +191,7 @@ with set_envs():
     skip_warmup = env_to_bool('LMDEPLOY_SKIP_WARMUP', False)
 
     # kernel optimizations
-    glm53_fused_mhc_decode = env_to_bool('LMDEPLOY_GLM53_FUSED_MHC_DECODE', False)
+    fused_mhc_decode = env_to_bool('LMDEPLOY_FUSED_MHC_DECODE', False)
     router_single_group_fused = env_to_bool(
         'LMDEPLOY_ROUTER_SINGLE_GROUP_FUSED',
         False,

@@ -87,8 +87,7 @@ def _hc_post_project_kernel(hidden: int, hc: int, tile_n: int):
 def hc_post_pre(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor,
                 fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor, norm_weight: torch.Tensor,
                 sinkhorn_iters: int, eps: float, norm_eps: float):
-    """Post and the following Pre/RMSNorm at an internal GLM decode
-    boundary."""
+    """Fuse Post with the next mHC Pre and RMSNorm during decode."""
     hc, hidden = residual.shape[-2:]
     tokens = residual.numel() // (hc * hidden)
     channels = hc * (2 + hc)
