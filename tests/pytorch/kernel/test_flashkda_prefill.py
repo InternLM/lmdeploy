@@ -21,9 +21,9 @@ def test_indexed_flashkda_prefill(backend, checkpoint, state_dtype):
             pytest.skip('Enable FLA_FLASH_KDA to test the FLA wheel.')
         run = load_fla_flashkda_prefill()
     else:
-        if not envs.glm53_flashkda:
-            pytest.skip('Enable LMDEPLOY_GLM53_FLASHKDA to test the direct provider.')
-        run = load_flashkda_prefill(envs.glm53_flashkda_library)
+        if not envs.flash_kda_lib:
+            pytest.skip('Enable LMDEPLOY_FLASH_KDA_LIB to test the direct provider.')
+        run = load_flashkda_prefill(envs.flash_kda_lib_path)
     torch.manual_seed(42)
     lengths = [0, 137, 79, 67, 65, 32, 81]
     heads, dim = 8, 128
@@ -117,13 +117,13 @@ def test_indexed_flashkda_dispatch(monkeypatch, fla, direct, checkpoint, expecte
 
     monkeypatch.setenv('FLA_FLASH_KDA', str(int(fla)))
     monkeypatch.setattr(envs, 'fla_flash_kda', fla)
-    monkeypatch.setattr(envs, 'glm53_flashkda', direct)
+    monkeypatch.setattr(envs, 'flash_kda_lib', direct)
     monkeypatch.setattr(chunk, 'indexed_chunk_kda', track('indexed', chunk.indexed_chunk_kda))
     if fla and not direct:
         wheel = pytest.importorskip('flash_kda')
         monkeypatch.setattr(wheel, '_fwd_raw', track('fla', wheel._fwd_raw))
     if direct:
-        if not envs.glm53_flashkda_library and find_spec('lmdeploy_flashkda') is None:
+        if not envs.flash_kda_lib_path and find_spec('lmdeploy_flashkda') is None:
             pytest.skip('Requires the indexed FlashKDA provider.')
         load = flashkda.load_flashkda_prefill
         monkeypatch.setattr(flashkda, 'load_flashkda_prefill', lambda path: track('direct', load(path)))
@@ -133,3 +133,32 @@ def test_indexed_flashkda_dispatch(monkeypatch, fla, direct, checkpoint, expecte
     assert calls == [expected]
     assert torch.isfinite(output).all()
     assert torch.equal(before, rec[meta.ssm_state_meta.input_state_ids])
+
+
+@pytest.mark.parametrize(('switch', 'path', 'old_switch', 'old_path', 'enabled', 'library'), [
+    (None, None, None, None, False, ''),
+    ('1', None, None, None, True, ''),
+    (None, '/new.so', None, None, True, '/new.so'),
+    (None, None, '1', None, True, ''),
+    (None, None, None, '/old.so', True, '/old.so'),
+    ('0', '/new.so', '1', '/old.so', False, '/new.so'),
+    ('1', '', '0', '/old.so', True, ''),
+])
+def test_flashkda_startup_env(monkeypatch, switch, path, old_switch, old_path, enabled, library):
+    import runpy
+
+    from lmdeploy.pytorch import envs
+
+    for name, value in (
+        ('LMDEPLOY_FLASH_KDA_LIB', switch),
+        ('LMDEPLOY_FLASH_KDA_LIB_PATH', path),
+        ('LMDEPLOY_GLM53_FLASHKDA', old_switch),
+        ('LMDEPLOY_GLM53_FLASHKDA_LIBRARY', old_path),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    config = runpy.run_path(envs.__file__)
+    assert config['flash_kda_lib'] is enabled
+    assert config['flash_kda_lib_path'] == library

@@ -83,7 +83,7 @@ def load_flashkda_prefill(library: str = ''):
             from lmdeploy_flashkda import _flashkda_C
         except ModuleNotFoundError as exc:
             raise ImportError('Indexed FlashKDA requires the lmdeploy-flashkda provider from the CUDA 13 image '
-                              'or an explicit LMDEPLOY_GLM53_FLASHKDA_LIBRARY path.') from exc
+                              'or an explicit LMDEPLOY_FLASH_KDA_LIB_PATH path.') from exc
         library = _flashkda_C.__file__
 
     get_size = torch.ops._flashkda_C.get_workspace_size.default

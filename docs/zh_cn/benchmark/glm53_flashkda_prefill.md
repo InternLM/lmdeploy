@@ -6,20 +6,20 @@
 
 使用 `--build-arg CUDA_VERSION=cu130` 构建的生产和开发镜像分别安装两个独立的 wheel。默认走原 indexed FLA。下表适用于 H200 上满足条件的 compact indexed prefill，环境变量在启动 worker 前设置。
 
-| `FLA_FLASH_KDA` | `LMDEPLOY_GLM53_FLASHKDA` | indexed prefill                                                               |
-| --------------- | ------------------------- | ----------------------------------------------------------------------------- |
-| 0               | 0                         | 原 indexed FLA                                                                |
-| 1               | 0                         | A：经 FLA 的 `chunk_kda` 调用 `flash_kda`（`d7e3b3a`），整理连续 QKV          |
-| 0 或 1          | 1                         | C：从 `lmdeploy_flashkda` 包自动加载 `_flashkda_C.abi3.so`，直接读取 QKV 视图 |
+| `FLA_FLASH_KDA` | `LMDEPLOY_FLASH_KDA_LIB` | indexed prefill                                                               |
+| --------------- | ------------------------ | ----------------------------------------------------------------------------- |
+| 0               | 0                        | 原 indexed FLA                                                                |
+| 1               | 0                        | A：经 FLA 的 `chunk_kda` 调用 `flash_kda`（`d7e3b3a`），整理连续 QKV          |
+| 0 或 1          | 1                        | C：从 `lmdeploy_flashkda` 包自动加载 `_flashkda_C.abi3.so`，直接读取 QKV 视图 |
 
 A 使用 [#5073](https://github.com/InternLM/lmdeploy/pull/5073) 的 wheel 和 PyTorch/FLA 公开入口，请保持 `FLA_DISABLE_BACKEND_DISPATCH` 未设置。A 仅支持末态，带 checkpoint 元数据的 indexed 批次走原 indexed FLA。C 独立支持末态和中间 checkpoint，使用 vLLM `5328ae2fef` 的注册代码和 `vllm-project/FlashKDA@9d9e928e` 的内核。C 只需要自己的 `lmdeploy-flashkda` 扩展和 LMDeploy 常规 CUDA 依赖，可以在没有旧 `flash_kda` wheel、没有 vLLM Python 包的环境运行。普通非 indexed 状态仍由 FLA 自己的开关控制。B 是性能实验中在 C 调用前复制 QKV 的对照组。
 
 ```bash
-export LMDEPLOY_GLM53_FLASHKDA=1
+export LMDEPLOY_FLASH_KDA_LIB=1
 python -m pytest -q tests/pytorch/kernel/test_flashkda_prefill.py
 ```
 
-自备兼容二进制时，`LMDEPLOY_GLM53_FLASHKDA_LIBRARY=/absolute/path/_flashkda_C.abi3.so` 可覆盖安装路径。沿用旧配置、只设置该路径也会启用 C；显式设置 `LMDEPLOY_GLM53_FLASHKDA=0` 则关闭 C。变更选项后重启 worker。下文性能测试所用参考二进制的 SHA-256 为 `108f236bf5732ab1a643cb2ede54003d0d8a282c89e0f9a3c6b355daa23db250`。
+自备兼容二进制时，`LMDEPLOY_FLASH_KDA_LIB_PATH=/absolute/path/_flashkda_C.abi3.so` 可覆盖安装路径。沿用旧配置、只设置该路径也会启用 C；显式设置 `LMDEPLOY_FLASH_KDA_LIB=0` 则关闭 C。旧版的开关名 `LMDEPLOY_GLM53_FLASHKDA` 和路径名 `LMDEPLOY_GLM53_FLASHKDA_LIBRARY` 仍然可用；同一配置同时设置新旧名称时，优先使用新名称。变更选项后重启 worker。下文性能测试所用参考二进制的 SHA-256 为 `108f236bf5732ab1a643cb2ede54003d0d8a282c89e0f9a3c6b355daa23db250`。
 
 拆分后的代码已在 H200 上运行上述四个 provider 用例，覆盖带 stride 的输入、非整块长度、空行、可复用的输入状态、末态及内部快照和 CUDA Graph 重放。此外在本分支的 compact backend 上跑通了实际 KDA 分派和状态别名回归。可沿 [KDA 后端入口](../../../lmdeploy/pytorch/backends/cuda/kda.py) 和 [FlashKDA 状态导出](../../../lmdeploy/pytorch/backends/cuda/flashkda.py) 阅读。
 

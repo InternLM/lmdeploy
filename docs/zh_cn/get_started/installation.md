@@ -22,7 +22,7 @@ pip install lmdeploy
 
 ## CUDA 13 镜像中的 FlashKDA
 
-使用 `--build-arg CUDA_VERSION=cu130` 构建 `docker/Dockerfile` 或 `docker/Dockerfile_dev`，会安装 GLM-5.3 prefill 的两种可选 provider，默认均关闭。H200 的普通 FLA 路径和无 checkpoint 的 indexed prefill 可设置 `FLA_FLASH_KDA=1` 启用 Docker wheel。设置 `LMDEPLOY_GLM53_FLASHKDA=1` 在符合条件的 indexed prefill 中优先选择直接读取 stride 并支持 checkpoint 的 provider，worker 自动从已安装的包定位扩展。[开关组合、外部路径和回退条件](../benchmark/glm53_flashkda_prefill.md)
+使用 `--build-arg CUDA_VERSION=cu130` 构建 `docker/Dockerfile` 或 `docker/Dockerfile_dev`，会安装 GLM-5.3 prefill 的两种可选 provider，默认均关闭。H200 的普通 FLA 路径和无 checkpoint 的 indexed prefill 可设置 `FLA_FLASH_KDA=1` 启用 Docker wheel。设置 `LMDEPLOY_FLASH_KDA_LIB=1` 在符合条件的 indexed prefill 中优先选择直接读取 stride 并支持 checkpoint 的 provider，worker 自动从已安装的包定位扩展。[开关组合、外部路径和回退条件](../benchmark/flash_kda_lib_prefill.md)
 
 ## 从源码安装
 

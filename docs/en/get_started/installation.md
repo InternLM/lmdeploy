@@ -25,8 +25,8 @@ pip install lmdeploy
 Build `docker/Dockerfile` or `docker/Dockerfile_dev` with `--build-arg CUDA_VERSION=cu130` to install the two optional GLM-5.3 prefill providers. Both are disabled by default. On H200, set the desired option when starting the worker:
 
 - `FLA_FLASH_KDA=1` selects FLA's `flash_kda` wheel for eligible ordinary and compact indexed prefill. Keep `FLA_DISABLE_BACKEND_DISPATCH` unset. Indexed batches with checkpoint metadata use the original indexed FLA implementation.
-- `LMDEPLOY_GLM53_FLASHKDA=1` selects the SM90 strided, checkpoint-capable provider for eligible compact indexed prefill. This takes precedence when both switches are on. Python locates the extension in the installed `lmdeploy-flashkda` wheel; this provider can run independently of `flash_kda` and vLLM.
-- To use an external `_flashkda_C.abi3.so`, set `LMDEPLOY_GLM53_FLASHKDA_LIBRARY` to its absolute path. A path alone retains the previous opt-in behavior. Explicit `LMDEPLOY_GLM53_FLASHKDA=0` disables the direct provider even with a path set.
+- `LMDEPLOY_FLASH_KDA_LIB=1` selects the SM90 strided, checkpoint-capable provider for eligible compact indexed prefill. This takes precedence when both switches are on. Python locates the extension in the installed `lmdeploy-flashkda` wheel; this provider can run independently of `flash_kda` and vLLM.
+- To use an external `_flashkda_C.abi3.so`, set `LMDEPLOY_FLASH_KDA_LIB_PATH` to its absolute path. A path alone retains the previous opt-in behavior. Explicit `LMDEPLOY_FLASH_KDA_LIB=0` disables the direct provider even with a path set. The previous names `LMDEPLOY_GLM53_FLASHKDA` and `LMDEPLOY_GLM53_FLASHKDA_LIBRARY` remain aliases. The new name takes precedence for each setting.
 
 ## Install from source
 

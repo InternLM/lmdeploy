@@ -43,11 +43,11 @@ class CudaKdaImpl(KdaImpl):
         self.indexed_state = indexed_state
         self.flashkda_prefill = None
         self.flashkda_supports_checkpoints = False
-        if indexed_state and (envs.glm53_flashkda or envs.fla_flash_kda):
+        if indexed_state and (envs.flash_kda_lib or envs.fla_flash_kda):
             capability = torch.cuda.get_device_capability()
-            if envs.glm53_flashkda and capability == (9, 0):
+            if envs.flash_kda_lib and capability == (9, 0):
                 from .flashkda import load_flashkda_prefill
-                self.flashkda_prefill = load_flashkda_prefill(envs.glm53_flashkda_library)
+                self.flashkda_prefill = load_flashkda_prefill(envs.flash_kda_lib_path)
                 self.flashkda_supports_checkpoints = True
             elif envs.fla_flash_kda and capability in ((9, 0), (10, 0), (10, 3), (12, 0)):
                 from .flashkda import load_fla_flashkda_prefill
