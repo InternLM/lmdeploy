@@ -8,7 +8,10 @@ Three modes (all read tracked ``*.md`` files via ``git ls-files``):
   (``InternLM/lmdeploy/blob|tree/<any-ref>`` — SHA/branch pins included;
   docs must reference current files via relative links). Allowlist lives in
   ``.github/md-link-allowlist.json``.
-- ``local``: verify that relative link/image targets exist on disk.
+- ``local``: verify that relative link/image targets exist on disk, and that
+  ``#anchors`` on ``.md`` targets (and same-page anchors) match GitHub-style
+  slugs of ATX headings (``github-slugger`` rules: lowercase, punctuation
+  stripped, spaces → ``-``, duplicates suffixed ``-1``).
 - ``external``: verify that ``http(s)`` URLs respond. Requests are deduped,
   throttled per host and retried with exponential backoff so CI does not get
   rate limited (503) by github.com. Use ``--changed --base <ref>`` to check
@@ -44,6 +47,7 @@ MD_LINK_RE = re.compile(r'!?\[([^\]]*)\]\(\s*(?:<([^>]*)>|([^)\s]+))[^)]*\)')
 AUTO_LINK_RE = re.compile(r'<(https?://[^>\s]+)>')
 REF_DEF_RE = re.compile(r'^\s{0,3}\[[^\]]+\]:\s*(<|)(\S+)\1\s*$')
 IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']')
+HEADING_RE = re.compile(r'^#{1,6}\s+(.*?)(?:\s+#+\s*)?$')
 
 REQUEST_TIMEOUT = 20
 RETRY_DELAYS = [2, 4, 8, 16, 30]
@@ -122,6 +126,43 @@ def md_code_spans_stripped(line):
     return re.sub(r'`[^`]*`', ' ', line)
 
 
+def md_code_spans_unwrapped(line):
+    """Remove backticks but keep the code text (GitHub heading slugs are
+    computed on the rendered text)."""
+    return re.sub(r'`([^`]*)`', r'\1', line)
+
+
+def github_slug(heading_text):
+    """Approximate github-slugger: lowercase, drop punctuation (CJK kept),
+    spaces become hyphens."""
+    slug = re.sub(r'[^\w\- ]+', '', heading_text.strip().lower())
+    return slug.replace(' ', '-')
+
+
+def md_heading_slugs(path):
+    """Set of GitHub anchor slugs of all ATX headings of a markdown file."""
+    slugs, seen = [], {}
+    fence = False
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            stripped = line.strip()
+            if stripped.startswith('```') or stripped.startswith('~~~'):
+                fence = not fence
+                continue
+            if fence:
+                continue
+            match = HEADING_RE.match(md_code_spans_unwrapped(stripped))
+            if not match:
+                continue
+            slug = github_slug(match.group(1))
+            if not slug:
+                continue
+            count = seen.get(slug, 0)
+            seen[slug] = count + 1
+            slugs.append(slug if count == 0 else f'{slug}-{count}')
+    return set(slugs)
+
+
 def iter_md_links(path):
     """Yield (lineno, url) for every link-like URL in a markdown file.
 
@@ -185,17 +226,37 @@ def policy_check(files, allow_patterns):
 
 def local_check(files):
     problems = []
+    slug_cache = {}
+
+    def slugs_of(target):
+        if target not in slug_cache:
+            slug_cache[target] = md_heading_slugs(target)
+        return slug_cache[target]
+
     for path in files:
         home = os.path.dirname(path)
         for no, url in iter_md_links(path):
-            if is_external(url) or url.startswith('#') or url.startswith('mailto:'):
+            if is_external(url) or url.startswith('mailto:'):
                 continue
-            url = urllib.parse.unquote(url.split('#', 1)[0]).strip()
-            if not url or '{' in url:
+            base, frag = url.split('#', 1) if '#' in url else (url, '')
+            base = urllib.parse.unquote(base).strip()
+            frag = urllib.parse.unquote(frag).strip()
+            if not base:
+                # same-page anchor
+                if frag and frag not in slugs_of(path):
+                    problems.append((os.path.relpath(path, REPO_ROOT), no, url,
+                                     'anchor not found in same file'))
                 continue
-            target = os.path.normpath(os.path.join(home, url))
+            if not base or '{' in base:
+                continue
+            target = os.path.normpath(os.path.join(home, base))
             if not os.path.exists(target):
                 problems.append((os.path.relpath(path, REPO_ROOT), no, url, 'relative target not found'))
+                continue
+            if frag and target.lower().endswith('.md') and os.path.isfile(target):
+                if frag not in slugs_of(target):
+                    problems.append((os.path.relpath(path, REPO_ROOT), no, url,
+                                     f'anchor not found in {os.path.relpath(target, REPO_ROOT)}'))
     return problems
 
 
