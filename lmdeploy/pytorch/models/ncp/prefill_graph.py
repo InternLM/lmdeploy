@@ -2,6 +2,8 @@
 """Stage-local NCP prefill plans with live attention and cache boundaries."""
 from dataclasses import replace
 
+import torch
+
 from lmdeploy.pytorch.backends.cuda.graph_runner.gated_delta import ColdGatedDeltaGraphs
 from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import (
     PiecewiseGraphBuild,
@@ -12,6 +14,8 @@ from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import (
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
 from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 
+_MAX_PACKED_PREFILL_ROWS = 4096
+
 
 def prefill_capture_sizes(max_tokens):
     """Text capacities used by both engine warmup and stage selection."""
@@ -19,11 +23,47 @@ def prefill_capture_sizes(max_tokens):
     return sorted({max_tokens, *(n for n in (1, 4, 16, *powers, 768) if n <= max_tokens)})
 
 
+def packed_prefill_limit(max_batch, max_tokens):
+    """Include the stage bucket containing the largest short packed batch."""
+    target = min(_MAX_PACKED_PREFILL_ROWS, 128 * max_batch, max_tokens)
+    return next(rows for rows in prefill_capture_sizes(max_tokens) if rows >= target)
+
+
+def packed_prefill_samples(max_batch, max_tokens):
+    """Bound startup by request capacity and two representative row
+    densities."""
+    for batch in (2, 4):
+        if batch <= max_batch and batch * 128 <= max_tokens:
+            yield (128,) * batch
+            yield (127, 129) * (batch // 2)
+
+    # The layer graph budget is bounded independently of the engine's chunk limit.
+    # Warm a sparse and a dense batch at each existing row bucket. Intermediate
+    # batch sizes reuse their metadata capacity at replay.
+    if max_batch <= 4 or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        return
+    limit = packed_prefill_limit(max_batch, max_tokens)
+    for rows in prefill_capture_sizes(max_tokens):
+        if rows > limit:
+            break
+        if rows >= 32 * min(8, max_batch):
+            sparse = max(8, 1 << ((rows - 1) // 128).bit_length())
+            dense = 1 << ((rows // 32).bit_length() - 1)
+            for batch in sorted({min(max_batch, sparse), min(max_batch, dense)}):
+                width, remainder = divmod(rows, batch)
+                lengths = (width + 1,) * remainder + (width,) * (batch - remainder)
+                yield lengths
+                if width >= 64 and width % 64 == 0 and not remainder:
+                    # Cross a chunk boundary in half the requests, keeping total rows fixed.
+                    yield (width - 1, width + 1) * (batch // 2) + (width,) * (batch % 2)
+
+
 class NCPStageGraph:
     """Capture and replay the graphable parts of one NCP prefill stage."""
-    def __init__(self, stack, routes, max_tokens, gdn_pool):
+    def __init__(self, stack, routes, max_tokens, gdn_pool, *, max_packed_tokens=0):
         divisor = 4 if stack.stage == 'predictor' else 1
-        self.cold_gdn = ColdGatedDeltaGraphs(min(max_tokens, 2048 // divisor), gdn_pool)
+        self.cold_gdn = ColdGatedDeltaGraphs(min(max_tokens, 2048 // divisor), gdn_pool,
+                                              max_packed_rows=max_packed_tokens // divisor)
         for layer in stack.layers:
             if hasattr(layer.attention, 'gdn'):
                 layer.attention.cold_prefill_graphs = self.cold_gdn

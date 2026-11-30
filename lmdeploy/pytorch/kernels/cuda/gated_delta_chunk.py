@@ -341,3 +341,44 @@ def chunk_delta_rule(q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu
                              HV=vh, K=kd, V=vd, BT=64, STATE_V_FIRST=False, IS_VARLEN=True,
                              enable_fp_fusion=False)
     return output, final
+
+
+@triton.jit
+def _store_packed_cold_states(raw, final, cu, slots, conv, state, C: tl.constexpr, W: tl.constexpr,
+                              K: tl.constexpr, V: tl.constexpr,
+                              cs: tl.constexpr, ss: tl.constexpr, fs: tl.constexpr):
+    tile, seq = tl.program_id(0), tl.program_id(1)
+    slot = tl.load(slots + seq)
+    if slot < 0:
+        return
+    conv_tiles: tl.constexpr = triton.cdiv(C, 128)
+    if tile < conv_tiles:
+        channels = tile * 128 + tl.arange(0, 128)
+        taps = tl.arange(0, triton.next_power_of_2(W))
+        start = tl.load(cu + seq)
+        end = tl.load(cu + seq + 1)
+        pos = end - W + taps
+        conv_values = tl.load(raw + pos[:, None] * C + channels[None, :],
+                         (taps[:, None] < W) & (pos[:, None] >= start) & (channels[None, :] < C), other=0.)
+        tl.store(conv + slot.to(tl.int64) * cs[0] + taps[:, None] * cs[2] + channels[None, :] * cs[1],
+                 conv_values, (channels[None, :] < C) & (taps[:, None] < W))
+    else:
+        tile -= conv_tiles
+        head = tile // (triton.cdiv(K, 32) * triton.cdiv(V, 32))
+        k = tile // triton.cdiv(V, 32) % triton.cdiv(K, 32) * 32 + tl.arange(0, 32)
+        v = tile % triton.cdiv(V, 32) * 32 + tl.arange(0, 32)
+        mask = (k[:, None] < K) & (v[None, :] < V)
+        src = final + seq.to(tl.int64) * fs[0] + head * fs[1]
+        dst = state + slot.to(tl.int64) * ss[0] + head * ss[1]
+        values = tl.load(src + k[:, None] * fs[2] + v[None, :] * fs[3], mask=mask, other=0.)
+        tl.store(dst + k[:, None] * ss[3] + v[None, :] * ss[2], values, mask=mask)
+
+
+def store_packed_cold_states(raw, final, cu, slots, conv, state):
+    """Publish the convolution tail and transposed recurrent state for live
+    requests only."""
+    channels, taps = conv.shape[-2:]
+    heads, keys, values = final.shape[-3:]
+    tiles = triton.cdiv(channels, 128) + heads * triton.cdiv(keys, 32) * triton.cdiv(values, 32)
+    _store_packed_cold_states[(tiles, len(slots))](raw, final, cu, slots, conv, state, channels, taps,
+                                                   keys, values, conv.stride(), state.stride(), final.stride())

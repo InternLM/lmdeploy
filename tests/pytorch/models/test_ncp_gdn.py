@@ -535,6 +535,7 @@ def test_cold_prefill_graph_rebinds_lengths_slots_and_final_checkpoint():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize('warm_lengths, partitions', [
+    ((16,) * 8, ((19, 9, 15, 20, 27), (2, 8, 12, 24, 31, 35, 11), (16,) * 8)),
     ((128,), ((63,), (65,), (127,))),
     ((51, 77), ((1, 64), (71, 2), (40, 82))),
 ])
@@ -547,13 +548,13 @@ def test_padded_cold_graph_publishes_only_live_states(warm_lengths, partitions):
 
     if torch.cuda.get_device_capability() != (9, 0):
         pytest.skip('Hopper prefill graph')
-    model, config, cache, state = make_gdn_model()
+    count = len(warm_lengths)
+    model, config, cache, state = make_gdn_model(requests=max(3, count))
     reference = StateCacheEngine(cache, config)
     layer = model.model.encoder.layers[0].attention
-    graphs = ColdGatedDeltaGraphs(128, torch.cuda.graph_pool_handle())
+    graphs = ColdGatedDeltaGraphs(128, torch.cuda.graph_pool_handle(), max_packed_rows=128)
     layer.cold_prefill_graphs = graphs
     workspace = model.model.gdn_workspace
-    count = len(warm_lengths)
     slots = list(range(1, count + 1))
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -567,6 +568,7 @@ def test_padded_cold_graph_publishes_only_live_states(warm_lengths, partitions):
             layer(*streams, warm, state.named_state_caches, workspace)
         for lengths in partitions:
             slots.reverse()
+            active = slots[:len(lengths)]
             n = sum(lengths)
             data.normal_()
             data[:, n:].fill_(float('nan'))
@@ -574,23 +576,31 @@ def test_padded_cold_graph_publishes_only_live_states(warm_lengths, partitions):
                 for name in GDN_STATE_NAMES:
                     store.named_state_caches[name].fill_(0.125)
             offsets = tuple(accumulate(lengths, initial=0))
-            checkpoint = {slots[0]: (lengths[0], 3)}
-            plan = GatedDeltaChunkMetadata.build([0] * count, offsets, slots, 'cuda', checkpoint)
+            checkpoint = {active[0]: (lengths[0], count + 1)}
+            plan = GatedDeltaChunkMetadata.build([0] * len(active), offsets, active, 'cuda', checkpoint)
             with piecewise_graph_execution(n, 128):
                 graphs.bind(plan, streams[0][:n], 128)
                 actual = layer(*streams, plan, state.named_state_caches, workspace)
                 assert actual.data_ptr() == graphs.active[1].output.data_ptr()
             expected = layer(*(x[:n] for x in streams), plan, reference.named_state_caches, workspace)
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-            decode = GatedDeltaChunkMetadata.build(lengths, list(range(count + 1)), slots, 'cuda')
+            decode = GatedDeltaChunkMetadata.build(lengths, list(range(len(active) + 1)), active, 'cuda')
             for step in range(2):
                 for name in GDN_STATE_NAMES:
                     torch.testing.assert_close(state.named_state_caches[name], reference.named_state_caches[name],
                                                atol=0, rtol=0)
                 if step == 0:
-                    rows = [x[:count] for x in streams]
+                    rows = [x[:len(active)] for x in streams]
                     outputs = [layer(*rows, decode, cache_.named_state_caches, workspace)
                                for cache_ in (state, reference)]
                     torch.testing.assert_close(*outputs, atol=0, rtol=0)
-        assert len(graphs.graphs) == 2
+        if count > 4:
+            assert len(graphs.graphs) == 1
+            missing = GatedDeltaChunkMetadata.build([0] * 5, (0, 124, 125, 126, 127, 128), slots[:5], 'cuda')
+            # This layout requires six chunks. The two additional chunk launches
+            # cannot be assigned even one valid padding row at full capacity.
+            graphs.bind(missing, streams[0], 128)
+            assert graphs.active is None
+        else:
+            assert len(graphs.graphs) == 2
     stream.synchronize()

@@ -10,6 +10,7 @@ from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 
 @dataclass
 class _Binding:
+    packed = False
     cu: torch.Tensor
     chunks: torch.Tensor
     offsets: torch.Tensor
@@ -47,19 +48,58 @@ class _Binding:
                    torch.empty_like(plan.state_ids), output, padding)
 
 
+class _PackedBinding:
+    """One graph for packed layouts with bounded sequence and chunk counts."""
+
+    packed = True
+
+    def __init__(self, output, requests, chunks):
+        self.output = output
+        # One more sequence describes padding after the last request slot.
+        sizes = (requests + 2, requests + 2, 2 * chunks, requests)
+        self.metadata = torch.empty(sum(sizes), device=output.device, dtype=torch.int32)
+        self.cu, self.offsets, indices, self.slots = self.metadata.split(sizes)
+        self.chunks = indices.view(-1, 2)
+
+    def update(self, plan):
+        cu = plan.cu_seqlens_cpu.tolist()
+        n = len(plan.starts)
+        available = len(self.slots) - n
+        spare = len(self.chunks) - len(plan.chunk_indices)
+        singles = min(available, spare)
+        # Use one padding row per unused slot before assigning a multi-chunk
+        # suffix to the final slotless sequence. All real boundaries stay intact.
+        cu.extend(plan.num_tokens + i for i in range(1, singles + 1))
+        cu.extend([cu[-1]] * (available - singles))
+        cu.append(cu[-1] + max(0, (spare - singles - 1) * 64 + 1))
+        offsets = [0]
+        indices = []
+        for i, (start, end) in enumerate(zip(cu, cu[1:])):
+            count = (end - start + 63) // 64
+            offsets.append(offsets[-1] + count)
+            for j in range(count):
+                indices.extend((i, j))
+        slots = [*plan.state_ids_cpu, *([-1] * available)]
+        host = torch.tensor(cu + offsets + indices + slots, dtype=torch.int32, device='cpu', pin_memory=True)
+        self.metadata.copy_(host, non_blocking=True)
+
+
 class ColdGatedDeltaGraphs:
     """Capture exact and padded variants against stable stage inputs at
     startup."""
 
-    def __init__(self, max_rows, pool):
+    def __init__(self, max_rows, pool, max_packed_rows=0):
         self.pool = pool
         self.max_rows = max_rows
+        self.max_packed_rows = max_packed_rows
         self.reset()
 
     def reset(self):
         self.graphs = {}
         self.bindings = {}
         self.chunk_capacities = {}
+        self.packed_layouts = {}
+        self.packed_output = None
         self.active = None
         self.prepare_extra = None
 
@@ -73,6 +113,12 @@ class ColdGatedDeltaGraphs:
             return
         rows, requests, chunks = plan.num_tokens, len(plan.starts), len(plan.chunk_indices)
         capacity = len(example) if capacity is None else capacity
+        if requests > 4 and rows <= capacity <= self.max_packed_rows:
+            # If the live chunks cannot cover even one fully packed dense row
+            # bucket, prefer computing the projections at their actual length.
+            if chunks * 64 >= capacity:
+                self._bind_packed(plan, example, capacity, requests, chunks)
+            return
         if not rows <= capacity <= self.max_rows:
             return
         layout = capacity, requests
@@ -114,6 +160,36 @@ class ColdGatedDeltaGraphs:
             padded.update(plan)
             self.prepare_extra = padded_key, padded
         self.active = key, binding, plan.checkpoint, max(plan.state_ids_cpu)
+
+    def _bind_packed(self, plan, example, capacity, requests, chunks):
+        layouts = self.packed_layouts.get(capacity, {})
+        if is_preparing_prefill():
+            if torch.cuda.get_device_capability(example.device) != (9, 0):
+                return
+            key = requests, chunks
+            if key not in layouts:
+                layouts = self.packed_layouts.setdefault(capacity, {})
+                # A stage runs one layout at a time, and the layer result is
+                # consumed before the next attention boundary reuses the buffer.
+                if self.packed_output is None:
+                    self.packed_output = example.new_empty((self.max_packed_rows, example.size(-1)))
+                layouts[key] = _PackedBinding(self.packed_output[:capacity], requests, chunks)
+        else:
+            for key in sorted(layouts, key=lambda layout: (layout[1], layout[0])):
+                slots, count = key
+                if slots < requests or count < chunks:
+                    continue
+                extra = count - chunks
+                singles = min(slots - requests, extra)
+                padding = singles + max(0, (extra - singles - 1) * 64 + 1)
+                if plan.num_tokens + padding <= capacity:
+                    break
+            else:
+                return
+        binding = layouts[key]
+        binding.update(plan)
+        shape = (capacity, *key, 'packed')
+        self.active = shape, binding, plan.checkpoint, max(plan.state_ids_cpu)
 
     def _graph(self, impl, shape, binding, args, addresses):
         key = (impl, shape)
