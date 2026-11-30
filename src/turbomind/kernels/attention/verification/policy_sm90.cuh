@@ -155,14 +155,33 @@ template<int Rows, int Columns, int Stages>
 using SmemLayout3D = decltype(cute::tile_to_shape(
     SmemAtom{}, cute::Shape<cute::Int<Rows>, cute::Int<Columns>, cute::Int<Stages>>{}));
 
+// The synchronous (pre-Ampere) path consumes K before P is written, so K and P
+// can share storage: it drops the body from K+V+P to max(K,P)+V and lets two
+// CTAs fit an SM at HeadDim=256. The cp.async path must keep them separate
+// (future K stages are in flight while P is produced).
+template<class T, class Policy, bool AliasProbability>
+struct VerificationAttentionBody;
+
+template<class T, class Policy>
+struct VerificationAttentionBody<T, Policy, false> {
+    alignas(16) T k[Policy::Stages * Policy::KeyTile * Policy::HeadDim];
+    alignas(16) T v[Policy::Stages * Policy::KeyTile * Policy::HeadDim];
+    alignas(16) T probability[Policy::MTile * Policy::KeyTile];
+};
+
+template<class T, class Policy>
+struct VerificationAttentionBody<T, Policy, true> {
+    union {
+        alignas(16) T k[Policy::Stages * Policy::KeyTile * Policy::HeadDim];
+        alignas(16) T probability[Policy::MTile * Policy::KeyTile];
+    };
+    alignas(16) T v[Policy::Stages * Policy::KeyTile * Policy::HeadDim];
+};
+
 template<class T, class Policy>
 union SharedStorage {
     alignas(16) T q[Policy::MTile * Policy::HeadDim];
-    struct {
-        alignas(16) T k[Policy::Stages * Policy::KeyTile * Policy::HeadDim];
-        alignas(16) T v[Policy::Stages * Policy::KeyTile * Policy::HeadDim];
-        alignas(16) T probability[Policy::MTile * Policy::KeyTile];
-    } body;
+    VerificationAttentionBody<T, Policy, !Policy::AsyncKV> body;
 };
 
 }  // namespace turbomind::verification_attention

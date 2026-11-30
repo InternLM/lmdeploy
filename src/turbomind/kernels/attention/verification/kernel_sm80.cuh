@@ -361,6 +361,9 @@ struct VerificationAttentionMainloop {
                            thread_store_p.partition_D(shared_probability));
             }
             else {
+                // SM75: P aliases the K stage, so every thread must finish
+                // reading K (QK) before the probabilities overwrite it.
+                __syncthreads();
                 // SM75: no stmatrix -> elementwise store through the P smem layout.
                 constexpr PLayout p_layout{};
                 CUTE_UNROLL
