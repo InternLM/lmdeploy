@@ -100,10 +100,12 @@ def iter_stream_poll_outputs(poll_result: StreamPollResult, method: str):
     if poll_result.has_output:
         yield poll_result.output
     if poll_result.error is not None:
+        error = poll_result.error
+        error_msg = f'{error.type_name}: {error.message}'
         if method == 'instance_async_stream_infer':
-            yield EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
+            yield EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [], error_msg=error_msg)
         else:
-            raise MPStreamError(poll_result.error)
+            raise MPStreamError(error)
 
 
 class EngineInstancePool:

@@ -307,7 +307,7 @@ class EngineInstance(EngineInstanceBase):
                     break
                 else:
                     logger.debug(f'session[{session_id}] failed.')
-                    yield EngineOutput(resp.type, [])
+                    yield EngineOutput(resp.type, [], error_msg=resp.err_msg or '')
                     break
         finally:
             if session_added:

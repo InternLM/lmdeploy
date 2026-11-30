@@ -556,6 +556,11 @@ class Engine(EngineBase):
                             scheduler.end_session(session_id)
                             self._response(req.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=str(error))
                             continue
+                        logger.info('PD receive queued: transfer_id=%s session_id=%s seq_id=%s '
+                                    'remote_engine_id=%s migration_waiting=%s running=%s',
+                                    migration_request.handoff.transfer_id, session_id, msg.seq_id,
+                                    migration_request.remote_engine_id, len(scheduler.migration_waiting),
+                                    scheduler.num_running())
                     self.migration_event.set()
             else:
                 msg = next(iter(sess.sequences.values()))

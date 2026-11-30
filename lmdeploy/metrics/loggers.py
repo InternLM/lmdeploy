@@ -213,7 +213,7 @@ class PrometheusStatLogger(StatLoggerBase):
             labelnames=labelnames).labels(*labelvalues)
         self.counter_external_prefix_cache_hits = prometheus_client.Counter(
             name='lmdeploy:external_prefix_cache_hits',
-            documentation='External prefix-cache hits, in tokens, counted at request admission.',
+            documentation='External prefix-cache hits, in tokens: admitted Store matches and completed PD receives.',
             labelnames=labelnames).labels(*labelvalues)
         self._last_external_prefix_cache_counts = (0, 0)
 

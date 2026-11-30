@@ -711,6 +711,11 @@ def test_engine_loop_uses_short_yield_only_for_pending_lookup(monkeypatch):
         def __init__(self):
             self.reads = 0
             self.last_schedule_had_pending_lookup = True
+            self.migration_waiting = []
+            self.num_waiting = lambda: 2
+            self.num_ready = lambda: 0
+            self.num_remote_loading = lambda: 1
+            self.num_running = lambda: 0
 
         @property
         def schedule_metrics(self):

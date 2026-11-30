@@ -39,9 +39,9 @@ class SchedulerStats:
         num_waiting_reqs: Engine core, requests queued waiting for execution.
         gpu_cache_usage: Fraction of GPU KV cache utilized (0.0 to 1.0).
         prefix_cache_hit_rate: Prefix caching hit rate.
-        external_prefix_cache_hit_rate: Cumulative external lookup hit rate; None when disabled.
+        external_prefix_cache_hit_rate: Cumulative external reuse rate; None when disabled.
         external_prefix_cache_queries: Cumulative queried tokens after excluding local prefixes.
-        external_prefix_cache_hits: Cumulative externally matched tokens at admission.
+        external_prefix_cache_hits: Store matches at admission plus successfully received PD tokens.
     """
 
     # api server

@@ -933,6 +933,8 @@ class EngineOutput:
     ce_loss: float = None
     # Internal request to materialize a PD prompt for this sequence before recomputation.
     input_multimodals_request: int | None = None
+    # Original engine error detail, retained for server-side diagnostics.
+    error_msg: str = ''
 
 
 @dataclass

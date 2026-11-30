@@ -226,6 +226,7 @@ async def _async_test_ray_stream_error_before_first_output():
             'instance_async_stream_infer', asyncio.Event())
     ]
     assert [output.status for output in outputs] == [ResponseType.INTERNAL_ENGINE_ERROR]
+    assert outputs[0].error_msg == 'builtins.RuntimeError: injected stream failure'
 
 
 def test_ray_stream_error_before_first_output():

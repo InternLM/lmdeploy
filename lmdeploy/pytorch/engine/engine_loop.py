@@ -179,7 +179,6 @@ class EngineLoop:
         while not self.stop_event.is_set():
             owner = self.scheduler.pd_coordinator
             for sequence in owner.expire_exports(time.monotonic()):
-                logger.warning('PD export for session %s expired without a receiver release.', sequence.session_id)
                 self.scheduler.end_session(sequence.session_id)
             notifications, owner.notifications = owner.notifications, []
             for peer, request in notifications:
@@ -566,8 +565,10 @@ class EngineLoop:
             await asyncio.sleep(0.001)
             return
         cache_usage = scheduler.schedule_metrics.cache_usage
-        logger.warning(f'no next prefill running request, Maybe cache is full, '
-                       f'gpu cache usage: {cache_usage:.1%}')
+        logger.warning('No schedulable prefill request: waiting=%s ready=%s remote_loading=%s '
+                       'running=%s migration_waiting=%s gpu_cache_usage=%.1f%%',
+                       scheduler.num_waiting(), scheduler.num_ready(), scheduler.num_remote_loading(),
+                       scheduler.num_running(), len(scheduler.migration_waiting), cache_usage * 100)
         await asyncio.sleep(0.1)
 
     def _finish_forward_output(self,
@@ -824,6 +825,9 @@ class EngineLoop:
                     else:
                         result.status = 'completed'
         except Exception as error:
+            logger.exception('PD receive claim/start failed: session_id=%s seq_id=%s transfer_id=%s '
+                             'remote_engine_id=%s', seq.session_id, seq.seq_id, handoff.transfer_id,
+                             request.remote_engine_id)
             result.error = str(error)
 
         reported = False
@@ -833,6 +837,9 @@ class EngineLoop:
                 try:
                     result, = job.result()
                 except (Exception, asyncio.CancelledError) as error:
+                    logger.error('PD native receive task raised: session_id=%s seq_id=%s transfer_id=%s '
+                                 'remote_engine_id=%s error=%s', seq.session_id, seq.seq_id,
+                                 handoff.transfer_id, request.remote_engine_id, error, exc_info=True)
                     result = PDTransferResult(transfer_id=handoff.transfer_id, status='completion_unknown',
                                               error=str(error))
                 job = None
@@ -849,11 +856,17 @@ class EngineLoop:
                     reported = True
                     self._queue_pd_control(request.remote_engine_id,
                                            PDControlRequest(action='revoke', reason=receive.error, **control))
-                    logger.warning('PD %s isolated for at most %.0f seconds: %s',
-                                   handoff.transfer_id, owner.release_timeout, receive.error)
+                    logger.warning('PD receive quarantined: session_id=%s seq_id=%s transfer_id=%s '
+                                   'remote_engine_id=%s status=%s prompt_tokens=%s external_tokens=%s '
+                                   'release_timeout_s=%.0f error=%s',
+                                   seq.session_id, seq.seq_id, handoff.transfer_id, request.remote_engine_id,
+                                   result.status, handoff.valid_token_count, receive.external_tokens,
+                                   owner.release_timeout, receive.error)
                 if owner.expire_receive(seq, handoff.transfer_id, time.monotonic()):
-                    logger.warning('PD %s forced release after %.0f seconds without completion proof.',
-                                   handoff.transfer_id, owner.release_timeout)
+                    logger.warning('PD receive forced release: session_id=%s seq_id=%s transfer_id=%s '
+                                   'remote_engine_id=%s release_timeout_s=%.0f',
+                                   seq.session_id, seq.seq_id, handoff.transfer_id, request.remote_engine_id,
+                                   owner.release_timeout)
                     action = receive.cancelled or 'error'
                     break
             elif time.monotonic() - renewed >= PD_RENEW_INTERVAL:
@@ -891,8 +904,12 @@ class EngineLoop:
         if action == 'stale':
             return
         if not reported:
-            response_reqs(self.req_manager, seq.resp, ResponseType.INTERNAL_ENGINE_ERROR,
-                          err_msg=result.error or receive.error or f'PD receive {action}')
+            error_msg = result.error or receive.error or f'PD receive {action}'
+            logger.error('PD receive failed: session_id=%s seq_id=%s transfer_id=%s remote_engine_id=%s '
+                         'status=%s action=%s prompt_tokens=%s external_tokens=%s error=%s',
+                         seq.session_id, seq.seq_id, handoff.transfer_id, request.remote_engine_id,
+                         result.status, action, handoff.valid_token_count, receive.external_tokens, error_msg)
+            response_reqs(self.req_manager, seq.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=error_msg)
         if action == 'stop':
             seq.state.release_paging_resources()
             seq.state.stop()

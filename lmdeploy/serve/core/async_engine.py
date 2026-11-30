@@ -954,8 +954,8 @@ class AsyncEngine:
                                  cached_tokens=cached_tokens,
                                  stop_sequence=stop_sequence)
                 else:
-                    logger.error(f'session {session_id} finished, {outputs.status}, '
-                                 'reason "error"')
+                    logger.error('session %s finished with status %s: %s', session_id, outputs.status,
+                                 outputs.error_msg or 'engine returned no error detail')
                     metrics_processor.increase_failed_requests('error')
                     runtime_error = self._request_error_from_status(outputs.status)
         remove_session_once()

@@ -129,6 +129,55 @@ def test_handoff_preserves_prefill_cache_hits_separately_from_imported_history(c
     assert seq.remote_prefill_cached_tokens is None
 
 
+@pytest.mark.parametrize(('prompt_tokens', 'stored_tokens', 'local_tokens'), [
+    (10, 0, 0), (10, 4, 4), (10, 8, 8), (8, 8, 4),
+])
+@pytest.mark.parametrize('status', ['completed', 'failed_drained'])
+def test_external_cache_metrics_count_only_received_nonlocal_tokens(prompt_tokens, stored_tokens, local_tokens, status):
+    cache = CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=16, num_cpu_blocks=0,
+                        enable_prefix_caching=True)
+    scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=32), cache,
+                          SequenceMeta(4, strategy=ARSequenceStrategy()))
+    if stored_tokens:
+        source = scheduler.add_session(1).add_sequence(np.arange(stored_tokens + 1))
+        scheduler.block_manager.allocate(source)
+        scheduler.block_trie.allocate(source, token_limit=stored_tokens)
+        scheduler.end_session(1)
+    migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill', remote_session_id=3)
+    seq = scheduler.add_session(2).add_sequence(np.arange(prompt_tokens), migration_request=migration)
+    migration.handoff = PDHandoff(
+        transfer_id='metrics', engine_epoch='prefill', cache_schema='schema',
+        prompt_digest=prompt_digest(seq, seq.valid_ids), prompt_token_count=prompt_tokens,
+        valid_token_count=prompt_tokens, prefill_cached_tokens=4, first_token_id=10,
+        random_seed=42, random_offset=prompt_tokens + 1, block_size=4,
+        block_ids=list(range((prompt_tokens + 3) // 4)))
+    assert scheduler.schedule_migration() == [seq]
+    queries = prompt_tokens - local_tokens
+    metrics = scheduler.schedule_metrics
+    assert metrics.external_prefix_cache_queries == queries
+    assert metrics.external_prefix_cache_hits == 0
+    assert metrics.prefix_cache_hit_rate == local_tokens / prompt_tokens
+    result = PDTransferResult(transfer_id='metrics', status=status)
+    owner = scheduler.pd_coordinator
+    assert owner.finish_receive(seq, result) == ('ready' if status == 'completed' else 'error')
+    assert owner.finish_receive(seq, result) == 'stale'
+    hits = queries if status == 'completed' else 0
+    metrics = scheduler.schedule_metrics
+    assert metrics.external_prefix_cache_queries == queries
+    assert metrics.external_prefix_cache_hits == hits
+    assert metrics.external_prefix_cache_hit_rate == (hits / queries if queries else None)
+    assert metrics.prefix_cache_hit_rate == local_tokens / prompt_tokens
+    if status == 'completed':
+        assert seq.remote_prefill_cached_tokens == 4
+    store = scheduler.kv_load_coordinator.prefix_cache_stats
+    store.num_query_tokens, store.num_hit_tokens = 13, 5
+    for _ in range(2):
+        metrics = scheduler.schedule_metrics
+        assert metrics.external_prefix_cache_queries == queries + 13
+        assert metrics.external_prefix_cache_hits == hits + 5
+        assert metrics.external_prefix_cache_hit_rate == (hits + 5) / (queries + 13)
+
+
 def test_granted_export_survives_real_session_end_and_rejects_wrong_receiver():
     scheduler, seq, handoff = make_export()
     owner = scheduler.pd_coordinator
@@ -186,6 +235,8 @@ def test_receive_reuses_prefix_and_cancellation_retains_private_destination(stat
     assert seq.num_history_ids == 8
     assert np.array_equal(scheduler.block_manager.get_block_table(seq)[:2], prefix)
     assert len(receive.request.block_pairs) == 1
+    assert owner.external_prefix_cache_queries == 2
+    assert owner.external_prefix_cache_hits == 0
     free = scheduler.block_manager.get_num_free_gpu_blocks()
     scheduler.end_session(2)
     assert scheduler.block_manager.get_num_free_gpu_blocks() == free
@@ -203,6 +254,7 @@ def test_receive_reuses_prefix_and_cancellation_retains_private_destination(stat
         assert action == 'end'
         scheduler.end_session(2)
         assert scheduler.block_manager.get_num_free_gpu_blocks() == free + 1
+    assert owner.external_prefix_cache_hits == 0
 
 
 @pytest.mark.parametrize('compact', [False, True])
@@ -286,3 +338,36 @@ def test_grant_renewal_abort_and_expiry_preserve_other_owners(monkeypatch):
     assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
     assert owner.control(PDControlRequest(action='release', **control)) is None
     assert owner.snapshot()['forced_releases'] == 1
+
+
+@pytest.mark.parametrize('reason', [
+    'unclaimed_timeout', 'receiver_lease_expired', 'receiver_release', 'unclaimed_revoke',
+])
+def test_export_removal_logs_identify_the_transfer_and_reason(reason, monkeypatch):
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch.paging import pd_coordinator
+
+    log = Mock()
+    monkeypatch.setattr(pd_coordinator, 'logger', log)
+    scheduler, seq, handoff = make_export()
+    owner = scheduler.pd_coordinator
+    control = dict(transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch, receiver_epoch='decode')
+    if reason.startswith('receiver_'):
+        owner.control(PDControlRequest(action='claim', **control))
+    if reason.endswith(('timeout', 'expired')):
+        assert owner.expire_exports(owner.exports[handoff.transfer_id].renewed_at + owner.release_timeout) == [seq]
+    else:
+        action = 'release' if reason == 'receiver_release' else 'revoke'
+        assert owner.control(PDControlRequest(action=action, **control)) is seq
+    method = log.warning if reason.endswith(('timeout', 'expired')) else log.info
+    args = method.call_args.args
+    message = args[0] % args[1:]
+    assert f'transfer_id={handoff.transfer_id}' in message
+    assert f'reason={reason}' in message
+    assert not owner.exports
+    with pytest.raises(ValueError, match='no longer available'):
+        owner.control(PDControlRequest(action='claim', **control))
+    args = log.error.call_args.args
+    assert f'transfer_id={handoff.transfer_id}' in args[0] % args[1:]
+    assert 'reason=export_not_found' in args[0]

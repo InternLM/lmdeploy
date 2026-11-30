@@ -3,17 +3,20 @@
 import hashlib
 import json
 from dataclasses import dataclass, field
-from time import monotonic, time
+from time import monotonic, perf_counter, time
 from uuid import uuid4
 
 import numpy as np
 
+from lmdeploy.logger import get_logger
 from lmdeploy.pytorch.disagg.config import PD_RELEASE_TIMEOUT, PD_TRANSFER_TIMEOUT
 from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest, PDHandoff
 from lmdeploy.pytorch.disagg.messages import PDReceiveRequest
 from lmdeploy.pytorch.messages import UpdateTokenMode
 
 from .compact_state import SSMStateManager, StateAccess
+
+logger = get_logger('lmdeploy')
 
 
 def prompt_digest(seq, tokens) -> str:
@@ -38,6 +41,7 @@ class PDExport:
     receiver_epoch: str = ''
     receiver_engine_id: str = ''
     revoked: bool = False
+    published_at: float = field(default_factory=monotonic)
     renewed_at: float = field(default_factory=monotonic)
     reason: str = ''
 
@@ -51,6 +55,7 @@ class PDReceive:
     request: PDReceiveRequest
     logical_blocks: np.ndarray
     state_access: StateAccess | None
+    external_tokens: int = 0
     cancelled: str = ''
     failed_at: float | None = None
     error: str = ''
@@ -78,6 +83,9 @@ class PDCoordinator:
         self.release_timeout = PD_RELEASE_TIMEOUT
         self.transfer_timeout = PD_TRANSFER_TIMEOUT
         self.forced_releases = 0
+        # External prefix statistics include P-to-D tokens not already present in D's local prefix.
+        self.external_prefix_cache_queries = 0
+        self.external_prefix_cache_hits = 0
         self.notifications: list[tuple[str, PDControlRequest]] = []
 
     def validate_receive(self, seq, cache_schema):
@@ -95,6 +103,8 @@ class PDCoordinator:
         migration = seq.migration_request
         handoff = migration.handoff
         matched = seq.num_history_ids // seq.block_size
+        local_cached_tokens = min(handoff.valid_token_count, matched * seq.block_size)
+        external_tokens = handoff.valid_token_count - local_cached_tokens
         local = self.block_manager.get_block_table(seq)
         pairs = list(zip(handoff.block_ids[matched:], local[matched:len(handoff.block_ids)].tolist()))
         if len(pairs) != len(handoff.block_ids) - matched and handoff.block_ids:
@@ -114,7 +124,14 @@ class PDCoordinator:
                                     legacy_state_id=legacy_id, deadline=time() + self.transfer_timeout)
         blocks = seq.logical_blocks.get_real_blocks().copy()
         self.block_manager.pin_logical_blocks(blocks)
-        self.receives[seq.seq_id] = PDReceive(seq, request, blocks, access)
+        self.receives[seq.seq_id] = PDReceive(seq, request, blocks, access, external_tokens=external_tokens)
+        # Count the eligible external span at admission; only completed receives count as hits.
+        self.external_prefix_cache_queries += external_tokens
+        logger.info('PD receive admitted: transfer_id=%s session_id=%s seq_id=%s remote_engine_id=%s '
+                    'queue_wait_s=%.3f prompt_tokens=%s local_tokens=%s external_tokens=%s block_count=%s',
+                    handoff.transfer_id, seq.session_id, seq.seq_id, migration.remote_engine_id,
+                    max(0.0, perf_counter() - seq.arrive_time), handoff.valid_token_count,
+                    local_cached_tokens, external_tokens, len(pairs))
 
     def finish_receive(self, seq, result) -> str:
         """A late completion may release its own hold, but never a newer
@@ -128,6 +145,7 @@ class PDCoordinator:
         success = result.status == 'completed' and not receive.cancelled and not receive.quarantined
         self._release_receive(receive, success=success)
         if success:
+            self.external_prefix_cache_hits += receive.external_tokens
             handoff = receive.request.handoff
             seq.set_step(handoff.valid_token_count)
             seq.update_token_ids(np.array([handoff.first_token_id], dtype=np.int64),
@@ -213,6 +231,9 @@ class PDCoordinator:
         self.block_manager.pin_logical_blocks(blocks)
         self.exports[handoff.transfer_id] = PDExport(seq, handoff, blocks, access)
         self._export_by_sequence[seq.seq_id] = handoff.transfer_id
+        logger.info('PD export published: transfer_id=%s session_id=%s seq_id=%s engine_epoch=%s '
+                    'prompt_tokens=%s block_count=%s', handoff.transfer_id, seq.session_id, seq.seq_id,
+                    self.epoch, handoff.valid_token_count, len(blocks))
         return handoff
 
     def control(self, request: PDControlRequest):
@@ -228,35 +249,77 @@ class PDCoordinator:
                     break
             return None
         if request.engine_epoch != self.epoch:
+            logger.error('PD control rejected: action=%s transfer_id=%s reason=engine_epoch_mismatch '
+                         'request_engine_epoch=%s local_engine_epoch=%s receiver_engine_id=%s '
+                         'receiver_epoch=%s', request.action, request.transfer_id, request.engine_epoch,
+                         self.epoch, request.receiver_engine_id, request.receiver_epoch)
             raise ValueError('PD engine incarnation has changed.')
         export = self.exports.get(request.transfer_id)
         if export is None:
             if request.action == 'claim':
+                logger.error('PD claim rejected: transfer_id=%s reason=export_not_found '
+                             'request_engine_epoch=%s local_engine_epoch=%s receiver_engine_id=%s '
+                             'receiver_epoch=%s', request.transfer_id, request.engine_epoch, self.epoch,
+                             request.receiver_engine_id, request.receiver_epoch)
                 raise ValueError('PD export is no longer available.')
             return None
         if request.action == 'claim':
             if not request.receiver_epoch or export.revoked:
+                logger.error('PD claim rejected: transfer_id=%s reason=%s revoked=%s revoke_reason=%s '
+                             'receiver_engine_id=%s receiver_epoch=%s', request.transfer_id,
+                             'receiver_epoch_missing' if not request.receiver_epoch else 'export_revoked',
+                             export.revoked, export.reason, request.receiver_engine_id,
+                             request.receiver_epoch)
                 raise ValueError(export.reason or 'PD export was revoked or has no receiver incarnation.')
             if export.receiver_epoch and export.receiver_epoch != request.receiver_epoch:
+                logger.error('PD claim rejected: transfer_id=%s reason=already_claimed '
+                             'claimed_receiver_engine_id=%s claimed_receiver_epoch=%s '
+                             'request_receiver_engine_id=%s request_receiver_epoch=%s', request.transfer_id,
+                             export.receiver_engine_id, export.receiver_epoch,
+                             request.receiver_engine_id, request.receiver_epoch)
                 raise ValueError('PD export is already claimed by another receiver.')
+            now = monotonic()
+            idle_before_renewal = max(0.0, now - export.renewed_at)
+            initial_claim = not export.receiver_epoch
             export.receiver_epoch = request.receiver_epoch
             export.receiver_engine_id = request.receiver_engine_id
-            export.renewed_at = monotonic()
+            export.renewed_at = now
+            if initial_claim:
+                logger.info('PD export claimed: transfer_id=%s session_id=%s seq_id=%s '
+                            'receiver_engine_id=%s receiver_epoch=%s age_s=%.3f',
+                            request.transfer_id, export.sequence.session_id, export.sequence.seq_id,
+                            request.receiver_engine_id, request.receiver_epoch,
+                            max(0.0, now - export.published_at))
+            else:
+                logger.debug('PD export lease renewed: transfer_id=%s receiver_engine_id=%s '
+                             'receiver_epoch=%s idle_before_renewal_s=%.3f', request.transfer_id,
+                             request.receiver_engine_id, request.receiver_epoch,
+                             idle_before_renewal)
             return None
         if request.action == 'revoke':
             if not export.revoked:
                 export.revoked = True
                 export.renewed_at = monotonic()
                 export.reason = request.reason or 'Prefill request was cancelled.'
+                logger.info('PD export revoked: transfer_id=%s session_id=%s seq_id=%s '
+                            'receiver_engine_id=%s receiver_epoch=%s reason=%s',
+                            request.transfer_id, export.sequence.session_id, export.sequence.seq_id,
+                            export.receiver_engine_id, export.receiver_epoch, export.reason)
                 if export.receiver_engine_id:
                     self.notifications.append((export.receiver_engine_id, PDControlRequest(
                         action='abort', transfer_id=request.transfer_id, engine_epoch=self.epoch,
                         receiver_epoch=export.receiver_epoch, reason=export.reason)))
             if export.receiver_epoch:
                 return None
+            return self._release_export(export, reason='unclaimed_revoke')
         elif not export.receiver_epoch or export.receiver_epoch != request.receiver_epoch:
+            logger.error('PD control rejected: action=%s transfer_id=%s reason=receiver_mismatch '
+                         'claimed_receiver_engine_id=%s claimed_receiver_epoch=%s '
+                         'request_receiver_engine_id=%s request_receiver_epoch=%s', request.action,
+                         request.transfer_id, export.receiver_engine_id, export.receiver_epoch,
+                         request.receiver_engine_id, request.receiver_epoch)
             raise ValueError('Only the granted receiver can release a PD export.')
-        return self._release_export(export)
+        return self._release_export(export, reason='receiver_release')
 
     def holds(self, seq) -> bool:
         """Whether an export or receive holds this sequence's cache
@@ -288,7 +351,10 @@ class PDCoordinator:
         expired = [export for export in self.exports.values()
                    if now - export.renewed_at >= self.release_timeout]
         self.forced_releases += sum(bool(export.receiver_epoch) for export in expired)
-        return [self._release_export(export) for export in expired]
+        return [self._release_export(
+            export,
+            reason='receiver_lease_expired' if export.receiver_epoch else 'unclaimed_timeout',
+        ) for export in expired]
 
     def require_drained(self):
         """Reject cache teardown while exports or receives still hold
@@ -313,7 +379,7 @@ class PDCoordinator:
                     forced_releases=self.forced_releases,
                     pinned_blocks=sum(len(x.logical_blocks) for x in (*self.exports.values(), *self.receives.values())))
 
-    def _release_export(self, export):
+    def _release_export(self, export, *, reason):
         """Release this export's cache holds and return its sequence."""
         self.block_manager.release_logical_blocks(export.logical_blocks)
         if export.state_access is not None:
@@ -322,4 +388,13 @@ class PDCoordinator:
             self.state_manager.free_state(export.handoff.legacy_state_id)
         del self.exports[export.handoff.transfer_id]
         del self._export_by_sequence[export.sequence.seq_id]
+        now = monotonic()
+        log = logger.warning if reason in ('unclaimed_timeout', 'receiver_lease_expired') else logger.info
+        log('PD export removed: transfer_id=%s session_id=%s seq_id=%s engine_epoch=%s '
+            'reason=%s age_s=%.3f idle_s=%.3f receiver_engine_id=%s receiver_epoch=%s '
+            'revoked=%s revoke_reason=%s block_count=%s',
+            export.handoff.transfer_id, export.sequence.session_id, export.sequence.seq_id, self.epoch,
+            reason, max(0.0, now - export.published_at), max(0.0, now - export.renewed_at),
+            export.receiver_engine_id, export.receiver_epoch, export.revoked, export.reason,
+            len(export.logical_blocks))
         return export.sequence

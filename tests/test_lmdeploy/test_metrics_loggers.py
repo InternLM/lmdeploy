@@ -89,7 +89,7 @@ def test_prometheus_external_cache_counters_use_snapshot_deltas():
     labels = {'model_name': 'test-model', 'engine': '2'}
 
     # Reading the same cumulative scheduler snapshot twice must not add tokens.
-    for queries, hits in [(17, 12), (17, 12), (38, 12)]:
+    for queries, hits in [(17, 0), (17, 12), (17, 12), (38, 12)]:
         stats.update_from_schedule_metrics(ScheduleMetrics(
             prefix_cache_hit_rate=4 / 42, external_prefix_cache_queries=queries,
             external_prefix_cache_hits=hits, external_prefix_cache_hit_rate=hits / queries))
