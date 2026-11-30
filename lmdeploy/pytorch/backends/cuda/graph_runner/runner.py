@@ -297,6 +297,13 @@ class CUDAGraphRunner(GraphRunner):
                 self._decode_cache.hit(key)
                 return self._full_graph_runners[key].forward(**kwargs)
             warmup = is_preparing_prefill()
+            if not warmup:
+                find_compatible = getattr(self.model, 'find_compatible_decode_graph', None)
+                if find_compatible is not None:
+                    compatible = find_compatible(key, self._full_graph_runners)
+                    if compatible is not None:
+                        self._decode_cache.hit(compatible)
+                        return self._full_graph_runners[compatible].forward(**kwargs)
             admit, victim = self._decode_cache.admit(key, len(self._full_graph_runners), warmup)
             if admit:
                 if victim is not None:

@@ -384,6 +384,15 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         reserved_pages = self._decode_graph_pages(pages_per_request, kernel_block_size)
         return decode_key(ncp_metadata, kernel_block_size, reserved_pages)
 
+    def find_compatible_decode_graph(self, key, runners):
+        """Reuse compact MLA page buffers when all execution dimensions
+        match."""
+        stacks = (self.model.encoder, self.model.predictor, self.model.decoder)
+        if not all(stack.layers[3].attention.compact_cache for stack in stacks):
+            return None
+        from .decode_graph import covering_page_graph
+        return covering_page_graph(key, runners)
+
     def make_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
         """Allocate fixed input storage for this text/concept graph bucket."""
         from .decode_graph import NCPDecodeGraphInputs

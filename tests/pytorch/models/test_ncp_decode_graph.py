@@ -8,12 +8,25 @@ import torch
 from lmdeploy.pytorch.model_inputs import SequenceInfo
 from lmdeploy.pytorch.models.ncp.decode_graph import (
     NCPDecodeGraphInputs,
+    covering_page_graph,
     decode_key,
     prepare_decode,
     text_capture_sizes,
     warmup_decode_samples,
 )
 from lmdeploy.pytorch.models.ncp.metadata import NCPMetadata
+
+
+def test_covering_graph_preserves_execution_layout_and_both_page_widths():
+    key = (32, True, False, 1, 8, 128, 64)
+    prefix = key[:-2]
+    wrong_layouts = [(24, True, False, 1, 8), (32, True, False, 1, 16),
+                     (32, True, True, 1, 8), (32, True, False, 2, 8)]
+    misses = [layout + (256, 256) for layout in wrong_layouts]
+    misses.extend((prefix + (64, 64), prefix + (256, 32)))
+    assert covering_page_graph(key, misses) is None
+    smaller = prefix + (128, 128)
+    assert covering_page_graph(key, [*misses, prefix + (256, 64), smaller]) == smaller
 
 
 def test_whole_decode_binds_real_slots_and_separate_page_widths():

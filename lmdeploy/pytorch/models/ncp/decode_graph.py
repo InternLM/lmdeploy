@@ -41,6 +41,15 @@ def decode_key(metadata, block_size, reserved_pages=0):
             _page_columns(metadata.concept, block_size // 4, reserved_pages))
 
 
+def covering_page_graph(key, resident):
+    """Pick the resident layout that writes the fewest page-table entries."""
+    text_rows, concept_rows = key[0], key[-3]
+    prefix, text_width, concept_width = key[:-2], key[-2], key[-1]
+    covering = (shape for shape in resident if shape[:-2] == prefix
+                and shape[-2] >= text_width and shape[-1] >= concept_width)
+    return min(covering, key=lambda s: (text_rows * s[-2] + concept_rows * s[-1], s[-2], s[-1]), default=None)
+
+
 def warmup_decode_samples(sizes):
     """Yield one-token decode samples spanning the text and concept capture
     buckets."""
