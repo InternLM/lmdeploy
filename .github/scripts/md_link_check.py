@@ -1,0 +1,345 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Markdown link checker for CI.
+
+Three modes (all read tracked ``*.md`` files via ``git ls-files``):
+
+- ``policy``: fail fork links (``github.com/<owner>/lmdeploy*`` with
+  ``<owner> != InternLM``) and absolute self links
+  (``InternLM/lmdeploy/blob|tree/<any-ref>`` — SHA/branch pins included;
+  docs must reference current files via relative links). Allowlist lives in
+  ``.github/md-link-allowlist.json``.
+- ``local``: verify that relative link/image targets exist on disk.
+- ``external``: verify that ``http(s)`` URLs respond. Requests are deduped,
+  throttled per host and retried with exponential backoff so CI does not get
+  rate limited (503) by github.com. Use ``--changed --base <ref>`` to check
+  only links added by the diff (incremental mode).
+
+Exit code 1 on violations. 5xx failures can be downgraded to warnings with
+``--soft-5xx`` (used on PRs; the weekly full run keeps them fatal).
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+REPO_ROOT = subprocess.run(['git', 'rev-parse', '--show-toplevel'],
+                           capture_output=True,
+                           text=True,
+                           check=True).stdout.strip()
+CONFIG_FILE = os.path.join(REPO_ROOT, '.github', 'md-link-allowlist.json')
+
+GH_REPO_RE = re.compile(r'^https://github\.com/([^/]+)/([^/#?\s]+)')
+SELF_BLOB_TREE_RE = re.compile(r'^https://github\.com/InternLM/lmdeploy/(blob|tree)/')
+
+MD_LINK_RE = re.compile(r'!?\[([^\]]*)\]\(\s*(?:<([^>]*)>|([^)\s]+))[^)]*\)')
+AUTO_LINK_RE = re.compile(r'<(https?://[^>\s]+)>')
+REF_DEF_RE = re.compile(r'^\s{0,3}\[[^\]]+\]:\s*(<|)(\S+)\1\s*$')
+IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']')
+
+REQUEST_TIMEOUT = 20
+RETRY_DELAYS = [2, 4, 8, 16, 30]
+PER_HOST_INTERVAL = 1.0  # seconds between requests to the same host
+USER_AGENT = 'lmdeploy-link-checker'
+
+_locks = {}
+_locks_guard = threading.Lock()
+_last_request = {}
+
+
+def make_parser():
+    parser = argparse.ArgumentParser('Markdown link checker')
+    parser.add_argument('mode', choices=['policy', 'local', 'external'])
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--all', action='store_true', help='check all tracked md files')
+    scope.add_argument(
+        '--changed',
+        action='store_true',
+        help='check only md files changed vs --base (external mode: only links on added lines)')
+    parser.add_argument('--base', default='origin/main', help='base ref for --changed')
+    parser.add_argument('--soft-5xx', action='store_true', help='downgrade 5xx failures to warnings')
+    parser.add_argument('-v', '--verbose', action='store_true', help='print every checked link')
+    return parser
+
+
+def load_config():
+    with open(CONFIG_FILE) as f:
+        return json.load(f)
+
+
+def list_tracked_md():
+    out = subprocess.run(['git', 'ls-files', '*.md'],
+                         capture_output=True,
+                         text=True,
+                         check=True,
+                         cwd=REPO_ROOT).stdout
+    return [os.path.join(REPO_ROOT, p) for p in out.splitlines() if p]
+
+
+def changed_md_files(base):
+    out = subprocess.run(['git', 'diff', '--name-only', '--diff-filter=ACMR',
+                          f'{base}...HEAD', '--', '*.md'],
+                         capture_output=True,
+                         text=True,
+                         check=True,
+                         cwd=REPO_ROOT).stdout
+    return [os.path.join(REPO_ROOT, p) for p in out.splitlines() if p]
+
+
+def added_lines_by_file(base):
+    """Map file -> set of line numbers added by the diff vs base."""
+    out = subprocess.run(['git', 'diff', '-U0', '--no-color', f'{base}...HEAD', '--', '*.md'],
+                         capture_output=True,
+                         text=True,
+                         check=True,
+                         cwd=REPO_ROOT).stdout
+    result = {}
+    lineno = 0
+    for line in out.splitlines():
+        if line.startswith('+++ b/'):
+            path = os.path.join(REPO_ROOT, line[6:])
+            result.setdefault(path, set())
+        elif line.startswith('@@'):
+            match = re.search(r'\+(\d+)', line)
+            lineno = int(match.group(1)) if match else 0
+        elif line.startswith('+') and not line.startswith('+++'):
+            result.setdefault(path, set()).add(lineno)
+            lineno += 1
+        elif not line.startswith('-'):
+            lineno += 1
+    return result
+
+
+def md_code_spans_stripped(line):
+    return re.sub(r'`[^`]*`', ' ', line)
+
+
+def iter_md_links(path):
+    """Yield (lineno, url) for every link-like URL in a markdown file.
+
+    Skips fenced code blocks. Collects markdown inline links/images, autolinks, reference definitions and html <img
+    src>.
+    """
+    with open(path, encoding='utf-8') as f:
+        lines = f.readlines()
+    fence = False
+    for no, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith('```') or stripped.startswith('~~~'):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        line = md_code_spans_stripped(line)
+        for match in MD_LINK_RE.finditer(line):
+            yield no, (match.group(2) or match.group(3)).strip()
+        for match in AUTO_LINK_RE.finditer(line):
+            yield no, match.group(1).strip()
+        match = REF_DEF_RE.match(line)
+        if match:
+            yield no, match.group(2).strip()
+        for match in IMG_SRC_RE.finditer(line):
+            yield no, match.group(1).strip()
+
+
+def is_external(url):
+    return bool(re.match(r'^https?://', url))
+
+
+def is_skipped_external(url, patterns):
+    if '{' in url or '}' in url:  # template placeholders, e.g. {server_ip}
+        return True
+    host = urllib.parse.urlparse(url).netloc
+    if re.search(r'(localhost|0\.0\.0\.0|127\.0\.0\.1)', host):
+        return True
+    return any(re.search(p, url) for p in patterns)
+
+
+def policy_check(files, allow_patterns):
+    problems = []
+    for path in files:
+        for no, url in iter_md_links(path):
+            if not is_external(url) or '{' in url:
+                continue
+            if any(re.search(p, url) for p in allow_patterns):
+                continue
+            display = os.path.relpath(path, REPO_ROOT)
+            if SELF_BLOB_TREE_RE.match(url):
+                problems.append((display, no, url,
+                                 'self repo blob/tree link: use a relative link to the current file'))
+            else:
+                match = GH_REPO_RE.match(url)
+                if match and match.group(2).lower().startswith('lmdeploy') \
+                        and match.group(1) != 'InternLM':
+                    problems.append((display, no, url, 'fork link instead of InternLM/lmdeploy'))
+    return problems
+
+
+def local_check(files):
+    problems = []
+    for path in files:
+        home = os.path.dirname(path)
+        for no, url in iter_md_links(path):
+            if is_external(url) or url.startswith('#') or url.startswith('mailto:'):
+                continue
+            url = urllib.parse.unquote(url.split('#', 1)[0]).strip()
+            if not url or '{' in url:
+                continue
+            target = os.path.normpath(os.path.join(home, url))
+            if not os.path.exists(target):
+                problems.append((os.path.relpath(path, REPO_ROOT), no, url, 'relative target not found'))
+    return problems
+
+
+def _throttle(host):
+    with _locks_guard:
+        lock = _locks.setdefault(host, threading.Lock())
+    with lock:
+        wait = _last_request.get(host, 0) + PER_HOST_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _last_request[host] = time.monotonic()
+
+
+def fetch_status(url, has_token):
+    headers = {
+        'User-Agent': USER_AGENT,
+        'Accept': 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+        'Accept-Encoding': 'gzip, deflate',
+    }
+    if has_token and re.match(r'^https://(github\.com|api\.github\.com)/', url):
+        headers['Authorization'] = f'token {os.environ["GITHUB_TOKEN"]}'
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as resp:
+            return resp.status, None
+    except urllib.error.HTTPError as e:
+        raw = e.headers.get('Retry-After') if e.headers else None
+        retry_after = float(raw) if raw and raw.replace('.', '', 1).isdigit() else None
+        return e.code, retry_after
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return None, str(e)
+
+
+def check_url(url, soft_5xx, has_token):
+    """Return (status, hard_fail).
+
+    status None means transport error.
+    """
+    host = urllib.parse.urlparse(url).netloc
+    retry_after = None
+    for attempt, delay in enumerate([0] + RETRY_DELAYS):
+        if delay:
+            time.sleep(max(delay, retry_after or 0))
+        _throttle(host)
+        status, detail = fetch_status(url, has_token)
+        if isinstance(status, int) and 200 <= status < 300:
+            return status, False
+        retryable = status is None or status == 429 or status >= 500
+        if retryable and attempt < len(RETRY_DELAYS):
+            retry_after = detail if isinstance(detail, float) else None
+            continue
+        if isinstance(status, int) and status >= 500 and soft_5xx:
+            return status, False
+        return status, True
+    return status, not (soft_5xx and isinstance(status, int) and status >= 500)
+
+
+def external_check(files, added_lines, ignore_patterns, soft_5xx, verbose):
+    tasks = []  # (display, lineno, url)
+    for path in files:
+        display = os.path.relpath(path, REPO_ROOT)
+        for no, url in iter_md_links(path):
+            if not is_external(url):
+                continue
+            if added_lines is not None and no not in added_lines.get(path, set()):
+                continue
+            if is_skipped_external(url, ignore_patterns):
+                continue
+            tasks.append((display, no, url))
+    # dedupe, keep first occurrence for reporting
+    seen, unique = set(), []
+    for display, no, url in tasks:
+        if url in seen:
+            continue
+        seen.add(url)
+        unique.append((display, no, url))
+    print(f'checking {len(unique)} unique external links '
+          f'({len(tasks)} occurrences)...')
+
+    problems, warnings = [], []
+    has_token = bool(os.environ.get('GITHUB_TOKEN'))
+    checked = 0
+
+    def run(task):
+        display, no, url = task
+        status, hard = check_url(url, soft_5xx, has_token)
+        return display, no, url, status, hard
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for display, no, url, status, hard in pool.map(run, unique):
+            checked += 1
+            if checked % 50 == 0 or verbose:
+                print(f'[{checked}/{len(unique)}] {status} {url}')
+            if isinstance(status, int) and 200 <= status < 300:
+                continue
+            if status is None:
+                problems.append((display, no, url, 'request failed'))
+            elif hard:
+                problems.append((display, no, url, f'HTTP {status}'))
+            else:
+                warnings.append((display, no, url, f'HTTP {status}'))
+    return problems, warnings
+
+
+def report(kind, problems, level='error'):
+    if not problems:
+        return
+    print(f'\n{kind} ({len(problems)}):')
+    for file, no, url, why in problems:
+        print(f'::{level} file={file},line={no}::{why} -> {url}')
+
+
+def main():
+    args = make_parser().parse_args()
+    config = load_config()
+
+    if args.all:
+        files = list_tracked_md()
+    elif args.changed:
+        files = changed_md_files(args.base)
+    else:
+        print('one of --all / --changed is required', file=sys.stderr)
+        return 2
+    print(f'{args.mode}: {len(files)} md file(s)')
+
+    if args.mode == 'policy':
+        patterns = [p['pattern'] for p in config.get('policy_allow', [])]
+        problems = policy_check(files, patterns)
+        report('policy', problems)
+        return 1 if problems else 0
+
+    if args.mode == 'local':
+        problems = local_check(files)
+        report('local', problems)
+        return 1 if problems else 0
+
+    ignore = [p['pattern'] for p in config.get('external_ignore', [])]
+    added_lines = added_lines_by_file(args.base) if args.changed else None
+    problems, warnings = external_check(files, added_lines, ignore,
+                                        args.soft_5xx, args.verbose)
+    report('external warnings', warnings, 'warning')
+    report('external', problems)
+    return 1 if problems else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

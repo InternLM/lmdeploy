@@ -1,5 +1,19 @@
 {
-  "ignorePatterns": [
+  "policy_allow": [
+    {
+      "pattern": "^https://github\\.com/BestAnHongjun/LMDeploy-Jetson",
+      "reason": "third-party Jetson port listed under README 'Third-party projects'"
+    },
+    {
+      "pattern": "^https://github\\.com/silencelamb/lmdeploy/",
+      "reason": "Ascend validation evidence hosted on contributor fork branch; not merged into this repo"
+    },
+    {
+      "pattern": "^https://github\\.com/zzwwrr/lmdeploy-working/",
+      "reason": "intern_decision.md versioned evidence bundle, intentionally pinned to a fork commit"
+    }
+  ],
+  "external_ignore": [
     {
       "pattern": "^https://www.reddit.com/"
     },
@@ -33,18 +47,5 @@
     {
       "pattern": "^https://wiki.python.org/moin/DebuggingWithGdb"
     }
-  ],
-  "httpHeaders": [
-    {
-      "urls": ["https://github.com/", "https://guides.github.com/", "https://help.github.com/", "https://docs.github.com/"],
-      "headers": {
-        "Accept-Encoding": "zstd, br, gzip, deflate"
-      }
-    }
-  ],
-  "timeout": "20s",
-  "retryOn429": true,
-  "retryCount": 5,
-  "fallbackRetryDelay": "30s",
-  "aliveStatusCodes": [200, 206, 429]
+  ]
 }
