@@ -141,6 +141,8 @@ class TestGlm5NextRoutedExperts:
 
     def test_moe_captures_logical_ids_without_changing_outputs(self):
         moe = bare(Glm5NextMoE)
+        moe.mega_moe = None
+        moe._piecewise_mega_forward = None
         moe.layer_idx = 1
         moe.gate = Gate()
         moe.experts = Experts()
