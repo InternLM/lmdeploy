@@ -212,6 +212,18 @@ def test_post_pre_bf16_boundaries_and_graph(rows, hidden):
         torch.testing.assert_close(next_post, torch.ones_like(next_post), atol=0, rtol=0)
         torch.testing.assert_close(next_comb, torch.full_like(next_comb, .25), atol=1e-6, rtol=0)
 
+    # Concentrate all RMS energy in the tail. A 4096-specific register
+    # permutation can silently skip these features at width 7168.
+    x.zero_()
+    residual.zero_()
+    residual[..., hidden // 2:] = 1
+    graph.replay()
+    _, out, _, _ = result
+    expected = torch.zeros_like(out)
+    # Four equally weighted streams collapse to BF16 2 in the active half.
+    expected[..., hidden // 2:] = 2 / (2 + 1e-5)**0.5
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
 
 @torch.inference_mode()
 def test_post_pre_crosses_decoder_layers(monkeypatch):
@@ -293,6 +305,7 @@ def test_deepseek_v4_shared_mhc_dispatch(monkeypatch):
     assert not hc.can_fuse_decode(x, norm_weight, False)
     assert not hc.can_fuse_decode(x[:, :1].expand(1, 33, 4, args.dim), norm_weight, True)
     assert not hc.can_fuse_decode(x, norm_weight.float(), True)
+    assert not hc.can_fuse_decode(x[..., :2048], norm_weight[:2048], True)
     monkeypatch.setattr(get_build_model_context(), 'enable_deterministic', True)
     assert not model.HcPrePost(4).can_fuse_decode(x, norm_weight, True)
     monkeypatch.setattr(get_build_model_context(), 'enable_deterministic', False)
