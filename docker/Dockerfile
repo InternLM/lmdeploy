@@ -114,4 +114,22 @@ RUN --mount=type=cache,target=/root/.cache \
 # explicitly set ptxas path for triton
 ENV PATH=/opt/py3/bin:$PATH
 ENV TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
+# Opt-in target: --target final-deepgemm-megamoe --build-arg CUDA_VERSION=cu130
+# Override the pin only with a full commit from the SM90 provider fork.
+# Build after the other C++ wheels to avoid simultaneous compiler peaks in CI.
+FROM lmdeploy-wheel AS deepgemm-mega-wheel
+ARG DEEPGEMM_MEGA_COMMIT=9730551156ca630c794aa6466043c705000ebdde
+RUN test "$CUDA_VERSION_SHORT" = cu130 && apt-get update && \
+    apt-get install -y --no-install-recommends libdw-dev libelf-dev && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/root/.cache \
+    --mount=type=bind,source=docker/build_deepgemm_mega.sh,target=/tmp/build_deepgemm_mega.sh \
+    bash /tmp/build_deepgemm_mega.sh "$DEEPGEMM_MEGA_COMMIT" /mega-wheels
+
+FROM final AS final-deepgemm-megamoe
+RUN --mount=type=bind,from=deepgemm-mega-wheel,source=/mega-wheels,target=/mega-wheels \
+    --mount=type=bind,source=docker/check_deepgemm_mega.py,target=/tmp/check_deepgemm_mega.py \
+    python -m pip install --no-deps --no-index /mega-wheels/deep_gemm_mega-*.whl && \
+    python /tmp/check_deepgemm_mega.py deep_gemm deep_gemm_mega && \
+    python /tmp/check_deepgemm_mega.py deep_gemm_mega deep_gemm
+
 FROM ${IMAGE_TYPE}

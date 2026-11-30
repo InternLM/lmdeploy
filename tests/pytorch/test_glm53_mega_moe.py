@@ -14,7 +14,7 @@ from lmdeploy.pytorch.model_inputs import DPMeta
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import LinearWeightsBlockedF8
 
 
-@pytest.mark.parametrize('backend', ['default', 'deepgemm_mega_moe', 'flashinfer_mega_moe'])
+@pytest.mark.parametrize('backend', ['default', 'deepgemm_mega_moe'])
 def test_sm90_mega_moe_backend_is_passed_to_the_model_builder(backend):
     cfg = PytorchEngineConfig(dp=8, ep=8, tp=1, moe_backend=backend)
     assert ConfigBuilder.build_backend_config(cfg).moe_backend == backend
@@ -27,9 +27,10 @@ def test_sm90_mega_moe_rejects_an_incompatible_topology(change):
         PytorchEngineConfig(**config)
 
 
-def test_unknown_moe_backend_raises():
+@pytest.mark.parametrize('backend', ['flashinfer_mega_moe', 'unknown'])
+def test_unknown_moe_backend_raises(backend):
     with pytest.raises(ValueError, match='Unsupported PyTorch MoE backend'):
-        PytorchEngineConfig(moe_backend='unknown')
+        PytorchEngineConfig(moe_backend=backend)
 
 
 def test_mega_moe_frontend_keeps_the_peer_device_order(monkeypatch):
@@ -50,7 +51,7 @@ def test_mega_moe_frontend_keeps_the_peer_device_order(monkeypatch):
     assert seen == {'frontend': '4', 'peers': order}
 
 
-def test_compact_gate_up_loads_only_the_updated_expert_shard():
+def test_interleaved_gate_up_loads_only_the_updated_expert_shard():
     gate_up = LinearWeightsBlockedF8(2, 128, 256, 'gate_up', 128, torch.float8_e4m3fn, torch.device('cpu'),
                                      expert_list=[12, 13])
     gate_up.gate_up_interleave = 8
@@ -69,25 +70,88 @@ def test_compact_gate_up_loads_only_the_updated_expert_shard():
     assert torch.equal(packed[:, 0].reshape(128, 128), replacement)
     assert torch.equal(packed[:, 1].reshape(128, 128), up)
     assert not payload[0].any()
+    scales = gate_up.weight_scale_inv
+    scales.data.zero_()
+    scales.weight_loader(scales, torch.tensor([[2.]]), 13, 'gate')
+    scales.weight_loader(scales, torch.tensor([[7.]]), 13, 'up')
+    scales.weight_loader(scales, torch.tensor([[5.]]), 13, 'gate')
+    assert scales.tolist() == [[[0.], [0.]], [[5.], [7.]]]
 
 
-@pytest.mark.parametrize(('decoding', 'counts', 'expected'), [
-    (True, (8,) * 8, 32),
-    (False, (1,) * 7 + (32,), 32),
-    (False, (8,) * 7 + (63,), 64),
-    (False, (1,) * 7 + (128,), 256),
-    (False, (8,) * 7 + (4096,), 8192),
-    (False, (8,) * 7 + (8193,), None),
-    (False, None, None),
+@pytest.mark.parametrize(('decoding', 'counts', 'budget', 'expected'), [
+    (True, (8,) * 8, 8192, 32),
+    (True, (32,) * 8, 16, 32),  # verify capacity is independent of prefill
+    (False, (0,) * 7 + (32,), 8192, 32),
+    (False, (4,) * 7 + (33,), 8192, 8192),
+    (False, (8192,) * 8, 8192, 8192),
+    (False, (4,) * 7 + (4097,), 4096, None),  # reduced after workspace allocation
+    (False, (4,) * 7 + (17,), 16, None),
+    (False, None, 8192, None),
 ])
-def test_mega_moe_selects_a_common_workspace_from_dp_token_counts(decoding, counts, expected):
+def test_common_workspace_selection(decoding, counts, budget, expected):
     runner = object.__new__(Sm90MegaMoE)
     runner.capacity = 32
-    runner.prefill_capacity = 8192
-    runner.prefill_runners = tuple(SimpleNamespace(capacity=cap) for cap in (64, 256, 1024, 8192))
-    context = SimpleNamespace(global_is_decoding=lambda: decoding, dp_meta=DPMeta(dp_token_counts=counts))
+    runner.prefill_runner = SimpleNamespace(capacity=8192)
+    context = SimpleNamespace(global_is_decoding=lambda: decoding, dp_meta=DPMeta(dp_token_counts=counts),
+                              cache_config=SimpleNamespace(max_prefill_token_num=budget))
     selected = runner.for_step(context)
     assert (selected.capacity if selected else None) == expected
+
+
+def test_oversized_multimodal_span_falls_back_for_the_entire_group(monkeypatch):
+    from lmdeploy.pytorch.long_context import get_long_context_chunk_capacity
+    from lmdeploy.pytorch.models import glm5_next
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextMoE
+
+    budget = 4096
+    seq = SimpleNamespace(prefill_input_shift=1, get_chunk_limit_multimodals=lambda: {
+        'image': [SimpleNamespace(start=0, end=8193)]})
+    span = get_long_context_chunk_capacity(seq, budget)
+    assert span == 8193
+    runner = object.__new__(Sm90MegaMoE)
+    runner.capacity = 128
+    runner.prefill_runner = SimpleNamespace(capacity=8192)
+    moe = Glm5NextMoE.__new__(Glm5NextMoE)
+    torch.nn.Module.__init__(moe)
+    moe.mega_moe = runner
+    moe.experts = lambda hidden, weights, ids: hidden + 10
+    moe.shared_experts = lambda hidden: hidden + 1
+    moe._all_reduce_shared_experts = False
+    counts = (4,) * 6 + (0, span)
+    context = SimpleNamespace(global_is_decoding=lambda: False, dp_meta=DPMeta(dp_token_counts=counts),
+                              cache_config=SimpleNamespace(max_prefill_token_num=budget))
+    monkeypatch.setattr(glm5_next, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: context))
+    for rows in counts:
+        hidden = torch.zeros(rows, 1)
+        torch.testing.assert_close(moe._forward_experts_impl(hidden, None, None), hidden + 11)
+
+
+def test_calibrated_budget_is_returned_to_frontend_and_workers(monkeypatch):
+    from lmdeploy.pytorch.engine.executor.ray_executor import RayExecutor, RayWorkerWrapper
+
+    group = object()
+    worker = SimpleNamespace(dist_ctx=SimpleNamespace(cpu_group=group))
+
+    def all_reduce(value, op, group):
+        assert group is worker.dist_ctx.cpu_group and op == torch.distributed.ReduceOp.MIN
+        assert value.device.type == 'cpu' and value.item() == 4096
+        value.fill_(2048)
+
+    monkeypatch.setattr(torch.distributed, 'all_reduce', all_reduce)
+
+    submitted = []
+
+    def rpc(method, args):
+        if method == 'common_prefill_budget':
+            return [RayWorkerWrapper.common_prefill_budget(worker, *args)]
+        assert method == 'set_cache_config'
+        submitted.append(tuple(config.max_prefill_token_num for config in args))
+
+    host = SimpleNamespace(backend_config=SimpleNamespace(moe_backend='deepgemm_mega_moe'), collective_rpc=rpc)
+    cache = SimpleNamespace(max_prefill_token_num=4096)
+    draft = SimpleNamespace(max_prefill_token_num=4096)
+    RayExecutor.set_cache_config(host, cache, draft)
+    assert (cache.max_prefill_token_num, draft.max_prefill_token_num) == submitted[0] == (2048, 2048)
 
 
 def test_mixed_step_can_use_small_exact_piecewise_shapes():
@@ -124,3 +188,164 @@ def test_fallback_moe_reduces_only_the_shared_contribution(monkeypatch, reduce_s
     expected = hidden + 10 + (hidden + 1) * (2 if reduce_shared else 1)
     torch.testing.assert_close(actual, expected)
     assert groups == ([moe._shared_expert_tp_group] if reduce_shared else [])
+
+
+def test_megamoe_dummy_and_live_graph_padding_routes(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.graph_runner.full_graph import CUDASingleGraphRunner
+    from lmdeploy.pytorch.backends.cuda.moe import mega_moe
+
+    interpreting = os.getenv('TRITON_INTERPRET') == '1'
+    if not interpreting and not torch.cuda.is_available():
+        pytest.skip('requires CUDA or TRITON_INTERPRET=1')
+    device = 'cpu' if interpreting else 'cuda'
+    rows, hidden_size, top_k = 3, 128, 8
+    hidden = torch.ones(rows, hidden_size, dtype=torch.bfloat16, device=device)
+    ids = torch.arange(top_k, device=device).repeat(rows, 1).int()
+    weights = torch.ones(rows, top_k, device=device)
+    runner = object.__new__(Sm90MegaMoE)
+    runner.hidden_size, runner.top_k, runner.output_scale = hidden_size, top_k, 2.5
+    runner.workspace = SimpleNamespace(
+        x=torch.empty_like(hidden, dtype=torch.float8_e4m3fn), x_sf=torch.empty(rows, 1, device=device),
+        shared_l1_acts=torch.empty_like(hidden, dtype=torch.float8_e4m3fn),
+        shared_l1_acts_sf=torch.empty(1, 128, device=device).T,
+        topk_idx=torch.empty_like(ids), topk_weights=torch.empty_like(weights))
+    ctx = SimpleNamespace(is_dummy=True, moe_valid_token_count=None, dp_meta=object())
+    manager = SimpleNamespace(current_context=lambda: ctx)
+    monkeypatch.setattr(mega_moe, 'get_step_ctx_manager', lambda: manager)
+
+    def stage():
+        runner.stage_inputs(hidden, weights, ids, 64)
+
+    stage()
+    assert (runner.workspace.topk_idx == -1).all() and (runner.workspace.topk_weights == 0).all()
+    binder = object.__new__(CUDASingleGraphRunner)
+    binder._ctx_mgr = manager
+    binder.meta = SimpleNamespace(device=device)
+    binder._moe_valid_token_count = None
+    binder.model = SimpleNamespace(fill_buffers_cudagraph=lambda meta, **kwargs: kwargs,
+                                   update_context_cudagraph=lambda meta, context: None)
+    binder._bind_inputs(input_ids=ids[:1, :1])
+    count = ctx.moe_valid_token_count
+    stage()
+    replay = stage
+    if not interpreting:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            stage()
+        replay = graph.replay
+    for n in (2, 0, 3):
+        ctx.is_dummy = n == 0
+        binder._bind_inputs(input_ids=ids[:max(1, n), :1])
+        assert ctx.moe_valid_token_count is count and count.item() == n
+        replay()
+        assert torch.equal(runner.workspace.topk_idx[:n], ids[:n])
+        assert torch.equal(runner.workspace.topk_weights[:n], weights[:n] * 2.5)
+        assert (runner.workspace.topk_idx[n:] == -1).all() and (runner.workspace.topk_weights[n:] == 0).all()
+
+
+def test_fused_runner_owns_shared_contribution(monkeypatch):
+    from lmdeploy.pytorch.models import glm5_next
+
+    moe = glm5_next.Glm5NextMoE.__new__(glm5_next.Glm5NextMoE)
+    torch.nn.Module.__init__(moe)
+    routed_weights, shared_weights = object(), object()
+    monkeypatch.setattr(type(moe), 'mega_moe_weights', property(lambda self: routed_weights))
+    monkeypatch.setattr(type(moe), 'mega_moe_shared_weights', property(lambda self: shared_weights))
+    monkeypatch.setattr(glm5_next, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: None))
+
+    def fused(hidden, weights, ids, experts, shared):
+        assert experts is routed_weights and shared is shared_weights
+        return hidden + 11
+
+    moe.mega_moe = SimpleNamespace(for_step=lambda ctx: fused)
+    moe.shared_experts = lambda hidden: pytest.fail('Shared output already included by the fused runner.')
+    assert moe._forward_experts_impl(torch.tensor([0]), None, None).item() == 11
+
+
+def test_deepep_prefill_projection_uses_interleaved_weight_and_original_scales():
+    runner = object.__new__(Sm90MegaMoE)
+    weight = torch.zeros((2, 256, 128), dtype=torch.float8_e4m3fn)
+    scales = torch.tensor([[[2.], [7.]], [[3.], [9.]]])
+    experts = SimpleNamespace(gate_up=SimpleNamespace(), impl=SimpleNamespace())
+    inputs = torch.zeros(1, 128), torch.ones(1, 1)
+    indices = torch.tensor([1])
+
+    def gemm(x, w, dst, m_indices):
+        assert x is inputs and w[0] is weight and w[1] is scales and m_indices is indices
+        dst.fill_(2)
+
+    runner._gemm_gate_up = gemm
+    runner._interleaved_act = lambda x: x.view(1, 16, 2, 8)[:, :, 0].reshape(1, 128)
+    runner.configure_experts(experts)
+    assert experts.gate_up.gate_up_interleave == 8
+    result = experts.impl.prefill_gate_up_projection(inputs, (weight, scales), indices)
+    assert result.shape == (1, 128) and (result == 2).all()
+
+
+@pytest.mark.parametrize(('prefill_limit', 'capacities'), [(8193, [144, 8193]), (64, [144])])
+def test_model_workspace_build_uses_configured_limits(monkeypatch, prefill_limit, capacities):
+    from lmdeploy.pytorch import model_inputs
+    from lmdeploy.pytorch.backends.cuda.moe import mega_moe
+
+    dist_config = SimpleNamespace(dp=8, ep=8, tp=1)
+    ctx = SimpleNamespace(dist_config=dist_config, ep_gpu_group=object())
+    monkeypatch.setattr(mega_moe, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    monkeypatch.setattr(model_inputs.dist, 'get_ep_world_rank', lambda: (8, 0))
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (9, 0))
+    model = SimpleNamespace(hidden_size=4096, moe_intermediate_size=2048, n_routed_experts=288,
+                            num_experts_per_tok=8, n_shared_experts=1)
+    quant = SimpleNamespace(quant_method='fp8', weight_block_size=(128, 128), scale_fmt=None)
+    build = model_inputs.BuildModelContext(max_batch_size=33, num_spec_tokens=3, quant_config=quant,
+                                          max_prefill_token_num=prefill_limit, moe_backend='deepgemm_mega_moe')
+    allocated = []
+
+    def allocate(capacity, group, config, *, adaptive_block_m=False):
+        assert group is ctx.ep_gpu_group and config is model
+        assert adaptive_block_m == bool(allocated)
+        allocated.append(capacity)
+        return SimpleNamespace(capacity=capacity, prefill_runner=None)
+
+    monkeypatch.setattr(mega_moe, 'Sm90MegaMoE', allocate)
+    runner = mega_moe.build_sm90_mega_moe(model, torch.bfloat16, torch.device('cuda'), build)
+    assert allocated == capacities
+    assert (runner.prefill_runner.capacity if runner.prefill_runner else None) == (
+        prefill_limit if prefill_limit > runner.capacity else None)
+
+
+def test_piecewise_expert_boundary_uses_logical_rows(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.graph_runner import piecewise
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextMoE
+
+    execution = SimpleNamespace(raw_tokens=3)
+    monkeypatch.setattr(piecewise, 'eager_boundary', lambda **kwargs: lambda fn: fn)
+    monkeypatch.setattr(piecewise, 'get_piecewise_graph_execution', lambda: execution)
+    layer = Glm5NextMoE.__new__(Glm5NextMoE)
+    torch.nn.Module.__init__(layer)
+    layer._piecewise_mega_forward = None
+    # Return the tensors seen by the collective so the test can inspect the layout.
+    layer._forward_experts_impl = lambda hidden, weights, ids: (hidden, weights, ids)
+    layer.enable_piecewise_cuda_graph()
+    hidden, weights, ids = torch.randn(8, 128), torch.randn(8, 8), torch.zeros(8, 8, dtype=torch.long)
+    for n in (3, 1, 0):
+        execution.raw_tokens = n
+        result = layer._forward_experts(hidden, weights, ids)
+        for raw, padded in zip(result, (hidden, weights, ids)):
+            torch.testing.assert_close(raw, padded[:n])
+
+
+def test_eager_warmup_uses_calibrated_prefill_budget(monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    counts = []
+
+    def make_inputs(batch):
+        return SimpleNamespace(input_ids=torch.zeros(1, batch), dp_meta=SimpleNamespace(), build_dp_meta=counts.append)
+
+    agent = SimpleNamespace(patched_model=SimpleNamespace(get_prefill_warmup_token_sizes=lambda: []),
+                            cache_config=SimpleNamespace(max_batches=32, max_prefill_token_num=16),
+                            backend_config=SimpleNamespace(moe_backend='deepgemm_mega_moe'),
+                            dist_config=SimpleNamespace(dp=8, world_size=8),
+                            _make_prefill_warmup_inputs=make_inputs, _forward_impl=lambda inputs: None)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    BaseModelAgent._warmup_prefill(agent)
+    assert counts == [[16] * 8]

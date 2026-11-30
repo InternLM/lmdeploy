@@ -33,6 +33,35 @@ def _context(device):
     return get_device_manager().context(DeviceContext(device))
 
 
+def test_ascend_communicator_builder_accepts_group_name(monkeypatch):
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.backends import communicator
+    from lmdeploy.pytorch.backends.ascend.op_backend import AscendOpsBackend
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext, DistGroup, _build_communicators
+
+    monkeypatch.setattr(envs, 'enable_flashinfer_allreduce', False)
+    monkeypatch.setattr(envs, 'enable_symm_mem_allreduce', False)
+    calls = []
+
+    def build(cpu_group, device_group, dist_config, *, group_name):
+        calls.append((cpu_group, device_group, dist_config, group_name))
+        return communicator.DeviceCommunicator(device_group)
+
+    monkeypatch.setattr(communicator, 'build_communicator', build)
+    tp = DistGroup(cpu_group=object(), gpu_group=object())
+    dcp = DistGroup(cpu_group=object(), gpu_group=object())
+    config = DistConfig(tp=2)
+    context = DistContext(dist_config=config, attn_tp_group=tp, mlp_tp_group=tp,
+                          moe_tp_group=tp, dcp_group=dcp,
+                          communicator_builder=AscendOpsBackend.build_communicator)
+    _build_communicators(context)
+    assert calls == [(tp.cpu_group, tp.gpu_group, config, 'tp'),
+                     (dcp.cpu_group, dcp.gpu_group, config, 'dcp')]
+    assert tp.communicator.device_group is tp.gpu_group
+    assert dcp.communicator.device_group is dcp.gpu_group
+
+
 def test_native_selection_and_cuda_import_are_isolated():
     # A fresh interpreter catches accidental transitive imports and import-time patches.
     code = """
@@ -361,7 +390,8 @@ def test_rejection_greedy_and_mixed_torch_path(monkeypatch):
     assert rejected.tolist() == [1, 0] and last.tolist() == [2, 4]
     logits = torch.full((2, 2, 5), -1000.0)
     logits.scatter_(-1, targets[:, :2, None], 1000.0)
-    output, rejected, last = impl.forward(logits, draft, targets[:, -1], is_greedy=torch.tensor([True, False]))
+    output, rejected, last = impl.forward(logits, draft, targets[:, -1], is_greedy=torch.tensor([True, False]),
+                                         random_seeds=torch.tensor([42, 43]), random_offsets=torch.tensor([10, 20]))
     assert output.tolist() == [[1, 2, -1], [2, 3, 4]]
     assert rejected.tolist() == [1, 0] and last.tolist() == [2, 4]
 

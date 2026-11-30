@@ -33,14 +33,16 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_select_prefill_cuda,
     kpool_write_token_cache_cuda,
 )
+from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
 from lmdeploy.pytorch.consts import (
+    GDN_REPLAY_CURSOR_CACHE_NAME,
     GLM5_KDA_CONV_STATE,
     GLM5_KDA_RECURRENT_STATE,
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.distributed import get_dist_group, get_dist_manager, get_tp_world_rank
+from lmdeploy.pytorch.distributed import all_reduce, get_dist_group, get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheRequest
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul_masked_post_quant_fwd
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager, get_step_ctx_manager
@@ -560,12 +562,11 @@ class Glm5NextMoE(DeepseekV2MoE):
         self.mega_moe = mega_moe
         self._piecewise_mega_forward = None
         if mega_moe is not None:
-            mega_moe.configure_experts(self.experts)
-            if mega_moe.prefill_capacity:
-                from lmdeploy.pytorch.backends.cuda.step_metadata import register_piecewise_graph_impl
+            from lmdeploy.pytorch.backends.cuda.step_metadata import register_piecewise_graph_impl
 
-                register_piecewise_graph_impl(self)
-            for name in ('_mega_gate_up', '_mega_gate_up_scale', '_mega_down_scale', '_mega_shared_gate_up',
+            mega_moe.configure_experts(self.experts)
+            register_piecewise_graph_impl(self)
+            for name in ('_mega_gate_up_scale', '_mega_down_scale', '_mega_shared_gate_up',
                          '_mega_shared_gate_up_scale', '_mega_shared_down', '_mega_shared_down_scale'):
                 self.register_buffer(name, None, persistent=False)
 
@@ -573,7 +574,7 @@ class Glm5NextMoE(DeepseekV2MoE):
     def mega_moe_weights(self):
         if self.mega_moe is None or self._mega_gate_up_scale is None:
             return None
-        gate_up = self.experts.gate_up.weight if self._mega_gate_up is None else self._mega_gate_up
+        gate_up = self.experts.gate_up.weight
         down = self.experts.down
         down_scale = down.weight_scale_inv if self._mega_down_scale is None else self._mega_down_scale
         return (gate_up, self._mega_gate_up_scale), (down.weight, down_scale)
@@ -590,20 +591,18 @@ class Glm5NextMoE(DeepseekV2MoE):
     def process_weights_after_loading(self):
         """Prepare the SM90 decode weights and scales after checkpoint loading."""
         if self.mega_moe is not None:
-            (gate, gate_scale), (_, down_scale) = self.mega_moe.prepare_weights(self.experts, self.mega_moe_weights)
+            (_, gate_scale), (_, down_scale) = self.mega_moe.prepare_weights(self.experts, self.mega_moe_weights)
             # Derived buffers follow the model on sleep/wakeup. Resolve
             # aliased checkpoint parameters on each call to avoid a copy.
-            self._mega_gate_up = None if gate.is_set_to(self.experts.gate_up.weight) else gate
             self._mega_gate_up_scale = gate_scale
             self._mega_down_scale = None if down_scale.is_set_to(self.experts.down.weight_scale_inv) else down_scale
-            if self.mega_moe.fuses_shared_expert:
-                (gate, gate_scale), (down, down_scale) = self.mega_moe.prepare_shared_weights(
-                    self.shared_experts, self.mega_moe_shared_weights)
-                self._mega_shared_gate_up, self._mega_shared_gate_up_scale = gate, gate_scale
-                down_proj = self.shared_experts.down_proj
-                self._mega_shared_down = None if down.is_set_to(down_proj.weight) else down
-                self._mega_shared_down_scale = (None if down_scale.is_set_to(down_proj.weight_scale_inv)
-                                                else down_scale)
+            (gate, gate_scale), (down, down_scale) = self.mega_moe.prepare_shared_weights(
+                self.shared_experts, self.mega_moe_shared_weights)
+            self._mega_shared_gate_up, self._mega_shared_gate_up_scale = gate, gate_scale
+            down_proj = self.shared_experts.down_proj
+            self._mega_shared_down = None if down.is_set_to(down_proj.weight) else down
+            self._mega_shared_down_scale = (None if down_scale.is_set_to(down_proj.weight_scale_inv)
+                                            else down_scale)
 
     def supports_piecewise_cuda_graph(self) -> bool:
         """Choose the EP collective using live DP metadata."""
@@ -648,11 +647,7 @@ class Glm5NextMoE(DeepseekV2MoE):
         weights = self.mega_moe_weights
         if weights is None:
             raise RuntimeError('MegaMoE weights have not been initialized.')
-        shared_weights = self.mega_moe_shared_weights
-        if shared_weights is not None:
-            return runner(hidden_states, topk_weights, topk_ids, weights, shared_weights=shared_weights)
-        routed = runner(hidden_states, topk_weights, topk_ids, weights)
-        return self._add_shared_expert(hidden_states, routed)
+        return runner(hidden_states, topk_weights, topk_ids, weights, self.mega_moe_shared_weights)
 
     def forward(
         self,
@@ -663,7 +658,7 @@ class Glm5NextMoE(DeepseekV2MoE):
         if self._fp32_tp_reduce:
             output_dtype = out.dtype
             out = out.float()
-            get_dist_group('moe').all_reduce_(out)
+            all_reduce(out, group=get_dist_group('moe').gpu_group)
             out = out.to(output_dtype)
         return out
 
@@ -830,6 +825,10 @@ class Glm5NextLinearAttention(nn.Module):
         raw_beta = self.b_proj(hidden_states)
         raw_gate, norm_gate = self.fg_b_proj(self.fg_a_proj(hidden_states))
 
+        if isinstance(past_key_value, GatedDeltaReplayState):
+            conv_state, recurrent_state = None, past_key_value
+        else:
+            conv_state, recurrent_state = past_key_value
         core_output = self.kda(
             mixed_qkv=mixed_qkv,
             raw_gate=raw_gate,
@@ -838,8 +837,8 @@ class Glm5NextLinearAttention(nn.Module):
             conv_bias=None,
             a_log=self.A_log,
             dt_bias=self.dt_bias,
-            conv_state=past_key_value[0],
-            recurrent_state=past_key_value[1],
+            conv_state=conv_state,
+            recurrent_state=recurrent_state,
             metadata=kda_metadata,
             num_heads=self.local_num_heads,
             head_dim=self.head_dim,
@@ -1922,12 +1921,10 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         context: StepContext | None = None,
     ):
         named_states = context.named_state_caches
-        required_states = (
-            GLM5_KDA_CONV_STATE,
-            GLM5_KDA_RECURRENT_STATE,
-            GLM5_KPOOL_TAIL_K_STATE,
-            GLM5_KPOOL_TAIL_SCORE_STATE,
-        )
+        replay_enabled = named_states is not None and GDN_REPLAY_CURSOR_CACHE_NAME in named_states
+        required_states = (GLM5_KPOOL_TAIL_K_STATE, GLM5_KPOOL_TAIL_SCORE_STATE)
+        if not replay_enabled:
+            required_states += (GLM5_KDA_CONV_STATE, GLM5_KDA_RECURRENT_STATE)
         if named_states is None:
             raise RuntimeError('GLM-5.3 requires named state caches.')
         missing = [name for name in required_states if name not in named_states]
@@ -1935,16 +1932,25 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
             raise RuntimeError(
                 f'GLM-5.3 is missing named state caches: {missing}.')
 
-        # These specs are deliberately unlayered: their leading dimension is
-        # the compact KDA/full-attention row.  Runtime storage leads with the
-        # request-state slot, so transpose once into layer-major views.
-        kda_conv = named_states[GLM5_KDA_CONV_STATE].transpose(0, 1)
-        kda_recurrent = named_states[
-            GLM5_KDA_RECURRENT_STATE].transpose(0, 1)
+        # Replay KDA banks are layer-scoped. Baseline KDA and KPool specs
+        # pack compact layer rows inside each request slot; transpose those
+        # banks once into layer-major views.
+        if replay_enabled:
+            build = self.ctx_mgr.build_ctx
+            linear_caches = [
+                build_gated_delta_replay_state(named_states, layer_id,
+                                               build.replayssm_buffer_len, build.num_spec_tokens + 1,
+                                               getattr(context, 'replayssm_force_flush', None))
+                for layer_id in range(self.config.num_hidden_layers)
+                if is_glm5_kda_layer(self.config, layer_id)
+            ]
+        else:
+            kda_conv = named_states[GLM5_KDA_CONV_STATE].transpose(0, 1)
+            kda_recurrent = named_states[GLM5_KDA_RECURRENT_STATE].transpose(0, 1)
+            linear_caches = list(zip(kda_conv, kda_recurrent))
         tail_k = named_states[GLM5_KPOOL_TAIL_K_STATE].transpose(0, 1)
         tail_score = named_states[
             GLM5_KPOOL_TAIL_SCORE_STATE].transpose(0, 1)
-        linear_caches = list(zip(kda_conv, kda_recurrent))
         kpool_tail_states = list(zip(tail_k, tail_score))
         full_caches = list(past_key_values)
         interleaved_caches = []

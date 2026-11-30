@@ -199,12 +199,9 @@ def fused_moe_v3_fp8(
     if gate_up_projection is None:
         down_input = project_gate_up(packed_input, w13_weight_fp8, m_indices, act_func)
     else:
-        down_input = gate_up_projection(packed_input, w13_weight_fp8, m_indices, num_recv_tokens_per_expert, act_func)
-    if isinstance(down_input, tuple):
-        down_input_fp8, down_input_scale = down_input
-    else:
-        down_input_fp8, down_input_scale = per_token_group_quant_fp8(down_input, block_size, scale_fmt=scale_fmt)
-        down_input_scale = get_mn_major_tma_aligned_tensor(down_input_scale)
+        down_input = gate_up_projection(packed_input, w13_weight_fp8, m_indices)
+    down_input_fp8, down_input_scale = per_token_group_quant_fp8(down_input, block_size, scale_fmt=scale_fmt)
+    down_input_scale = get_mn_major_tma_aligned_tensor(down_input_scale)
     down_output = torch.empty((all_tokens, k), device=gather_out.device, dtype=torch.bfloat16)
     _deepgemm_grouped_fp8_nt_contiguous((down_input_fp8, down_input_scale), w2_weight_fp8, down_output, m_indices)
     ep_gather(down_output, topk_idx, topk_weights, output_index, gather_out,
