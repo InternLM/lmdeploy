@@ -1765,7 +1765,8 @@ class BaseModelAgent:
         pools."""
         engines = (self.cache_engine, self.spec_agent.cache_engine)
         schema = dict(
-            block=[[asdict(spec) for spec in engine.block_cache_plan.tensor_specs]
+            # R3 is transferred under its own key and is allocated only on the output rank.
+            block=[[asdict(spec) for spec in engine.block_cache_plan.tensor_specs if spec.name != 'routed_experts']
                    if engine is not None else None for engine in engines],
             state=[asdict(spec) for spec in self.model_config.state_cache_specs],
         )
@@ -1905,27 +1906,36 @@ class BaseModelAgent:
         """Route HF-named update tensors before model-specific renaming."""
         return self.spec_agent.split_updated_weights(weights)
 
+    def _rl_store_versioning_enabled(self) -> bool:
+        transfer = self.cache_config.kv_transfer_config
+        return (transfer is not None and transfer.kv_connector == 'MooncakeStoreConnector'
+                and transfer.kv_connector_extra_config.get('rl_weight_versioning', False))
+
     def _check_rl_store_weights_update(self):
         """Reject writes before a drained Store worker has released its
         caches."""
-        transfer = self.cache_config.kv_transfer_config
-        if (transfer is not None and transfer.kv_connector == 'MooncakeStoreConnector'
-                and transfer.kv_connector_extra_config.get('rl_weight_versioning', False)
-                and self.kv_connector is not None):
+        if self._rl_store_versioning_enabled() and self.kv_connector is not None:
             raise RuntimeError('RL Mooncake Store weight updates require sleep before updating weights')
 
-    def _advance_rl_store_weight_version(self, reason: str = 'weights', version: str | None = None) -> None:
-        """Isolate old KV/state after a successful, all-rank weight commit."""
-        transfer = self.cache_config.kv_transfer_config
-        if (transfer is None or transfer.kv_connector != 'MooncakeStoreConnector'
-                or not transfer.kv_connector_extra_config.get('rl_weight_versioning', False)):
+    def _advance_rl_store_weight_version(self, reason: str = 'weights', version: str | None = None,
+                                         local_error: str | None = None) -> None:
+        """Publish only if every rank finalized successfully and agreed on the
+        version."""
+        if not self._rl_store_versioning_enabled():
             return
-        self._check_rl_store_weights_update()
+        if local_error is None:
+            self._check_rl_store_weights_update()
+        transfer = self.cache_config.kv_transfer_config
         shared = transfer.kv_connector_extra_config.get('rl_share_across_engines', False)
         if reason == 'weights':
-            versions = [version] * self.dist_config.world_size
+            vote = (version, local_error)
+            votes = [vote] * self.dist_config.world_size
             if self.dist_config.world_size > 1:
-                dist.all_gather_object(versions, version, group=self.dist_ctx.cpu_group)
+                dist.all_gather_object(votes, vote, group=self.dist_ctx.cpu_group)
+            for rank, (_, error) in enumerate(votes):
+                if error is not None:
+                    raise RuntimeError(f'RL Store weight update failed on rank {rank}: {error}')
+            versions = [v for v, _ in votes]
             # Include None in consensus so every rank takes the same commit path.
             if any(value != versions[0] for value in versions):
                 raise ValueError('RL Store final weight versions disagree within the engine')
@@ -2102,7 +2112,7 @@ class BaseModelAgent:
                 return list(bucket.reconstruct_tensors())
             return [(k, _construct(v)) for k, v in weights]
 
-        with self.all_context():
+        def _apply_bucket():
             self._check_rl_store_weights_update()
             # After deserialization, weights is a dict with following keys:
             # - metadata: List[FlattenedTensorMetadata]
@@ -2137,9 +2147,21 @@ class BaseModelAgent:
                     torch.cuda.synchronize()
                     self._update_params_ipc_event = None
                     self._update_params_ipc_tensor = None
-                self._advance_rl_store_weight_version(version=request.weight_version)
 
             torch.cuda.empty_cache()
+
+        with self.all_context():
+            local_error = None
+            try:
+                _apply_bucket()
+            except Exception as e:
+                if not (request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1):
+                    raise
+                # Peers may already be waiting to commit. Vote even if this rank
+                # failed before loading a tensor (e.g. malformed per-rank IPC).
+                local_error = f'{type(e).__name__}: {e}'
+            if request.finished:
+                self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
 
     def init_weights_update_group(self, request: InitWeightsUpdateGroupRequest):
         """Create a NCCL process group with an external trainer for the

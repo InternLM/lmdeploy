@@ -107,7 +107,7 @@ class TestCrossEngineStoreEpoch:
         a = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
                         'weight_version': 'private'}, world_size=4)
         def gather(values, value, group):
-            values[-1] = 'b' * 32
+            values[-1] = ('b' * 32, None)
         monkeypatch.setattr(module.dist, 'all_gather_object', gather)
         with pytest.raises(ValueError, match='disagree'):
             a._advance_rl_store_weight_version(version='a' * 32)
@@ -131,8 +131,8 @@ def test_mixed_epoch_rejection_collective_order(values, rank, shared, monkeypatc
                         'weight_version': 'private'}, world_size=2, rank=rank)
     agent._rl_store_needs_shared_commit = True
     def gather(output, value, group):
-        assert value == values[rank] and group is agent.dist_ctx.cpu_group
-        output[:] = values
+        assert value == (values[rank], None) and group is agent.dist_ctx.cpu_group
+        output[:] = [(v, None) for v in values]
     exchange = Mock(side_effect=gather)
     monkeypatch.setattr(module.dist, 'all_gather_object', exchange)
     message = 'non-empty' if values == ['', ''] else 'disagree'
@@ -149,8 +149,8 @@ def test_uniform_epoch_collective_commit(rank, monkeypatch):
                         'weight_version': 'private'}, world_size=2, rank=rank)
     agent._rl_store_needs_shared_commit = True
     def gather(output, value, group):
-        assert value == 'a' * 32 and group is agent.dist_ctx.cpu_group
-        output[:] = ['a' * 32, 'a' * 32]
+        assert value == ('a' * 32, None) and group is agent.dist_ctx.cpu_group
+        output[:] = [value, value]
     exchange = Mock(side_effect=gather)
     monkeypatch.setattr(module.dist, 'all_gather_object', exchange)
     agent._advance_rl_store_weight_version(version='a' * 32)
@@ -246,3 +246,65 @@ def test_update_params_failed_finalizer_does_not_commit_version(monkeypatch):
         agent.update_params(request)
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'private'
     assert agent._rl_store_needs_shared_commit is True
+
+
+def _exercise_failed_tp_commit(rank, rendezvous):
+    import base64
+    import pickle
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch
+    import torch.distributed as dist
+
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest
+    from lmdeploy.utils import FlattenedTensorBucket
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
+    try:
+        a = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
+                        'weight_version': 'private'}, world_size=2, rank=rank)
+        a.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
+        a._rl_store_needs_shared_commit = True
+        a._update_params_ipc_event = None
+        model = torch.nn.Linear(1, 1, bias=False)
+        model.load_weights = lambda weights: model.load_state_dict(dict(weights))
+        a.patched_model = SimpleNamespace(get_model=lambda: model)
+        a.spec_agent = SimpleNamespace(get_model=lambda: None)
+        a._split_updated_weights = lambda weights: (weights, [])
+        a.all_context = nullcontext
+        cfg = a.cache_config.kv_transfer_config.kv_connector_extra_config
+        for failure in ('deserialize', 'finalize', None):
+            bucket = FlattenedTensorBucket([('weight', torch.tensor([[3. if failure else 7.]]))])
+            a._update_params_ipc_tensor = bucket.get_flattened_tensor()
+            payload = base64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
+            req = UpdateParamsRequest(serialized_named_tensors=[
+                payload, 'invalid' if failure == 'deserialize' else payload],
+                load_format='flattened_bucket', finished=True, weight_version='fresh')
+
+            def finalize(_):
+                if failure == 'finalize' and rank == 1:
+                    raise RuntimeError('injected finalizer failure')
+
+            with (patch.object(module, 'process_weights_after_loading', finalize),
+                  patch.object(torch.cuda, 'synchronize')):
+                if failure:
+                    with pytest.raises(RuntimeError, match='weight update failed on rank 1'):
+                        a.update_params(req)
+                    assert cfg['weight_version'] == 'private' and a._rl_store_needs_shared_commit
+                else:
+                    a.update_params(req)
+                    assert cfg['weight_version'] == 'fresh' and not a._rl_store_needs_shared_commit
+                    assert model.weight.item() == 7.
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_final_bucket_failure_then_full_refresh(tmp_path):
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(_exercise_failed_tp_commit, args=((tmp_path / 'gloo').as_uri(),), nprocs=2)

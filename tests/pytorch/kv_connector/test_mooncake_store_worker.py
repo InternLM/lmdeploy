@@ -1739,7 +1739,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     peer = 'different'
 
     def gather(out, local, group):
-        out[:] = [local, peer]
+        out[:] = [local, (peer, None)]
 
     monkeypatch.setattr(module.dist, 'all_gather_object', gather)
 
@@ -1809,3 +1809,46 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     torch.testing.assert_close(kv[1], kv[0])
     torch.testing.assert_close(routes[1], routes[0])
     agent.kv_connector.shutdown()
+
+
+@pytest.mark.parametrize('replicas', [1, 2])
+def test_replayssm_tp2_r3_lookup_uses_common_kv_state_schema(tmp_path, monkeypatch, replicas):
+    from contextlib import ExitStack
+
+    from lmdeploy.pytorch.engine.cache_engine.schema import CacheDesc, CacheTensorSpec
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    monkeypatch.setattr(torch.Tensor, 'is_cuda', property(lambda self: True))
+    monkeypatch.setattr(MooncakeStoreWorker, '_start_lookup_server', lambda self: None)
+    cfg = replace(make_cache_config(write_store_config(tmp_path)), enable_replayssm=True,
+                  states_shapes=[((4,), torch.uint8)], prefill_save_alignment=64)
+    cfg.kv_transfer_config.kv_connector_extra_config['store_routed_experts'] = True
+    store = FakeStore(existing_keys=set())
+    hashes = build_prefix_block_hashes(range(64), 64)
+    req = MooncakeStoreSaveRequest(1, 1, 0, (0,), (0,), hashes, state=MooncakeStoreStateSave(1, 1, 64))
+    workers = []
+    with ExitStack() as stack:
+        for rank in range(2):
+            worker = MooncakeStoreWorker(cfg, store_factory=lambda: store, tp_rank=rank, tp_size=2,
+                                         kv_head_replica_num=replicas, replicate_config=object())
+            stack.callback(worker.shutdown)
+            specs = [CacheTensorSpec('kv', CacheDesc([64, 8], torch.uint8))]
+            routes = None
+            if rank == 0:
+                specs.append(CacheTensorSpec('routed_experts', CacheDesc([64, 2, 3], torch.uint16),
+                                             per_row_contiguous=True, store_cacheable=False))
+                routes = torch.zeros(1, 64, 2, 3, dtype=torch.uint16)
+            engine = SimpleNamespace(block_cache_plan=SimpleNamespace(tensor_specs=specs))
+            agent = SimpleNamespace(cache_engine=engine, spec_agent=SimpleNamespace(cache_engine=None),
+                                    model_config=SimpleNamespace(state_cache_specs=[]))
+            worker.register_kv_caches({'kv': FakeTensor(4096)}, state_cache_pools=(
+                KVCachePool(torch.zeros(3, 4, dtype=torch.uint8), entry_axis=0),),
+                cache_schema=BaseModelAgent._get_connector_cache_schema(agent), routed_experts_cache=routes)
+            worker.start_save_kv(MooncakeStoreConnectorMetadata(save_requests=(req,)))
+            worker.kv_send_thread.request_queue.join()
+            assert worker.get_finished() == KVConnectorOutput(completed_save_ids={1})
+            store.existing_keys.update(store.put_calls[-1][0])
+            workers.append(worker)
+        assert workers[0].lookup(64, hashes) == 64
+        store.existing_keys.remove(build_store_key(workers[1].key_metadata, 1, hashes[0], group_id=1))
+        assert workers[0].lookup(64, hashes) == 0
