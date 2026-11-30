@@ -1157,6 +1157,7 @@ def test_agent_drains_and_closes_fabric_store(tmp_path, monkeypatch, patch_worke
     npu = SimpleNamespace(current_device=lambda: 0, device=lambda _: nullcontext(), Event=FakeCudaEvent)
     monkeypatch.setattr(torch, 'npu', npu, raising=False)
     monkeypatch.setattr(worker_module, '_load_mooncake_store_factory', lambda: lambda: FabricStore(put_callback=put))
+    monkeypatch.setattr(worker_threads_module, '_new_replicate_config', lambda: object())
     path = write_store_config(tmp_path, protocol='ascend', global_segment_size='8GB')
     config = make_cache_config(path, role='kv_producer')
     config.kv_transfer_config.kv_connector_extra_config['device_backend'] = 'ascend'
