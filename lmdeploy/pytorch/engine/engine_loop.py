@@ -468,6 +468,8 @@ class EngineLoop:
     async def _main_loop_try_send_next_inputs(self):
         """Try send next inputs."""
         if not self.has_runable_event.has_unfinished():
+            # Peers can run arbitrarily many collectives while this host waits.
+            self.inputs_maker.observe_dp_round(None)
             await self.has_runable_event.wait()
         if self._sleep_requested:
             return None, None
@@ -558,7 +560,7 @@ class EngineLoop:
         if observed_round is not None:
             # One forward can already be prefetched behind this result.
             # This is an admission hint, never a collective ordering contract.
-            self.inputs_maker.observe_dp_round(observed_round, prefetched=next_running is not None)
+            self.inputs_maker.observe_dp_round(observed_round, next_running)
         completed_access_id = out.ssm_state_access_id if out is not None else None
         if completed_access_id != ssm_state_access_id:
             raise RuntimeError('Compact completion does not match the submitted forward access.')

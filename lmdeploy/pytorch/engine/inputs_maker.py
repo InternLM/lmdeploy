@@ -1607,9 +1607,14 @@ class InputsMakerAsync:
             return None
         return min(budget, self.config.max_prefill_token_num)
 
-    def observe_dp_round(self, round_id: int, prefetched: bool):
-        """Estimate the next collective round from the worker that produced this output."""
-        self._next_dp_round = round_id + 1 + int(prefetched)
+    def observe_dp_round(self, round_id: int | None, prefetched_running: 'SeqList | None' = None):
+        """Estimate the next round from the last nonempty collective on the worker."""
+        # None means no prefetch. An empty list means a queued connector
+        # poll: only the workers know whether another rank supplied real work.
+        if round_id is None or prefetched_running == []:
+            self._next_dp_round = None
+        else:
+            self._next_dp_round = round_id + 1 + int(prefetched_running is not None)
 
     def protect_decode_turn(self) -> bool:
         """Keep a submitted prompt or prefix chunk from repeatedly displacing decode."""
@@ -1706,6 +1711,7 @@ class InputsMakerAsync:
     def _record_interleaved_dispatch(self, inputs: ModelInputs | None):
         """Charge real work only after the executor accepts the forward."""
         if self._last_forward_kind is None or (inputs is not None and inputs.is_dummy):
+            self._next_dp_round = None
             return
         if self._next_dp_round is not None:
             self._next_dp_round += 1
@@ -1721,7 +1727,15 @@ class InputsMakerAsync:
             self._deferred_prefill_rounds = 0
 
     async def send_next_inputs(self):
-        return await self._send_next_inputs_impl()
+        result = await self._send_next_inputs_impl()
+        if (result[1] is None and getattr(self.config, 'interleaved_prefill_tokens', 0)
+                and self.config.role == EngineRole.Hybrid and self.to_evict_seqs and self.scheduler.has_waiting()):
+            # No earlier forward is in flight on this entry point. Finish the
+            # rejected decode rows before admitting any of them again. During
+            # prefetch the engine must wait for the current output to do this.
+            self.preempt_invalid_decode_seqs()
+            result = await self._send_next_inputs_impl()
+        return result
 
     async def prefetch_next_inputs(self):
         # send next forward

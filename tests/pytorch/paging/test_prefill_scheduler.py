@@ -1,7 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
@@ -1034,4 +1035,119 @@ def test_busy_budget_counts_all_short_prefill_rows():
     scheduler.add_session(1).add_sequence(range(block_size))
     assert scheduler.schedule(is_prefill=True, token_budget=block_size).running == [first]
     assert first.kv_token_limit is None
+    scheduler.shutdown()
+
+
+def _make_hybrid_inputs_maker(scheduler, busy_budget):
+    from lmdeploy.pytorch.disagg.config import EngineRole
+    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
+    from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
+    from lmdeploy.pytorch.strategies.ar.model_agent import ARModelAgentStrategy
+    from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy
+
+    cache = scheduler.cache_config
+    scheduler.scheduler_config.prefill_interval = 1
+    config = InputsMakerConfig(max_batches=cache.max_batches, max_prefill_token_num=cache.max_prefill_token_num,
+                               role=EngineRole.Hybrid, block_size=cache.block_size, kernel_block_size=cache.block_size,
+                               window_size=-1, enable_prefix_caching=False, prefix_cache_decode_state_interval=0,
+                               interleaved_prefill_tokens=busy_budget, dp_prefill_period=4)
+    return InputsMakerAsync(SimpleNamespace(device_type='cpu', forward_async=AsyncMock()), scheduler,
+                            scheduler.state_checkpoints, SimpleNamespace(num_adapters=lambda: 0),
+                            AREngineStrategy(scheduler.scheduler_config, cache), ARSamplingStrategy(0),
+                            ARModelAgentStrategy(), config)
+
+
+def _submit_round(maker):
+    payload, rows = asyncio.run(maker.send_next_inputs())
+    if payload is not None:
+        maker.scheduler.activate_seqs(rows)
+        maker.update_running_seqs(rows, payload['inputs'])
+    return payload, rows
+
+
+def test_interleaved_long_prompt_finishes_with_decode_and_new_arrivals():
+    scheduler, block = _make_scheduler_for_long_context_chunks(num_gpu_blocks=64)
+    maker = _make_hybrid_inputs_maker(scheduler, block)
+    decode = scheduler.add_session(0).add_sequence([0])
+    _submit_round(maker)
+    old = scheduler.add_session(1).add_sequence(range(3 * block))
+    chunks = []
+    decode_rounds = 0
+    for turn in range(1, 80):
+        # Model delayed feedback: each selection misses the shared phase.
+        maker.observe_dp_round(4 * turn)
+        size = 4 * block if turn % 2 else 1
+        scheduler.add_session(turn + 1).add_sequence(range(size))
+        payload, rows = _submit_round(maker)
+        inputs = payload['inputs']
+        if inputs is None:
+            assert decode in rows and payload['delta'] is not None
+            decode.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.DECODE)
+            decode_rounds += 1
+        elif old in rows:
+            assert decode_rounds >= 4
+            decode_rounds = 0
+            chunks.append(inputs.input_ids.flatten().tolist())
+            if inputs.is_last_chunk:
+                break
+        else:
+            assert all(seq.num_token_ids == 1 for seq in rows)
+            for seq in rows:
+                scheduler.end_session(seq.session_id)
+    assert chunks == [list(range(start, start + block)) for start in range(0, 3 * block, block)]
+    scheduler.shutdown()
+
+
+@pytest.mark.parametrize('prefetch', [False, True])
+def test_preempted_last_decode_releases_the_next_prefill_budget(prefetch):
+    scheduler, block = _make_scheduler_for_long_context_chunks(num_gpu_blocks=2)
+    maker = _make_hybrid_inputs_maker(scheduler, block)
+    decode = scheduler.add_session(0).add_sequence(range(2 * block - 1))
+    _submit_round(maker)
+    decode.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.PREFILL)
+    waiter = scheduler.add_session(1).add_sequence(range(3 * block))
+    maker.observe_dp_round(4)
+    if prefetch:
+        assert asyncio.run(maker.prefetch_next_inputs()) == (None, None)
+        assert decode.status == MessageStatus.WAITING
+        maker.preempt_invalid_decode_seqs()
+    payload, rows = _submit_round(maker)
+    assert not maker.to_evict_seqs
+    assert rows == [waiter]
+    assert payload['inputs'].max_q_seqlen == 2 * block
+    scheduler.shutdown()
+
+
+@pytest.mark.parametrize('start_busy,budget_enabled', [(True, True), (False, True), (True, False)])
+def test_chunk_chain_budget_survives_load_changes(start_busy, budget_enabled):
+    scheduler, block = _make_scheduler_for_long_context_chunks(num_gpu_blocks=32)
+    maker = _make_hybrid_inputs_maker(scheduler, block if budget_enabled else 0)
+    if start_busy:
+        decode = scheduler.add_session(0).add_sequence([0])
+        _submit_round(maker)
+    seq = scheduler.add_session(1).add_sequence(range(5 * block))
+    maker.observe_dp_round(3 if budget_enabled else 4)
+    first, rows = _submit_round(maker)
+    initial_budget = block if start_busy and budget_enabled else 2 * block
+    assert rows == [seq] and first['inputs'].max_q_seqlen == initial_budget
+    if start_busy:
+        scheduler.end_session(decode.session_id)
+    else:
+        decode = scheduler.add_session(0).add_sequence([0])
+        scheduler.activate_seqs(scheduler.schedule(is_prefill=True).running)
+        maker.update_running_seqs([decode], SimpleNamespace(is_chunk=False))
+    maker.observe_dp_round(7)
+    # The existing chunk policy gives any runnable decode a turn first.
+    payload, rows = _submit_round(maker)
+    if payload['inputs'] is None:
+        assert rows == [decode]
+        maker.observe_dp_round(11)
+        payload, rows = _submit_round(maker)
+    assert rows == [seq] and payload['inputs'].max_q_seqlen == initial_budget
+    scheduler.end_session(seq.session_id)
+    replacement = scheduler.add_session(2).add_sequence(range(5 * block))
+    maker.observe_dp_round(15)
+    payload, rows = _submit_round(maker)
+    assert rows == [replacement]
+    assert payload['inputs'].max_q_seqlen == (block if budget_enabled and not start_busy else 2 * block)
     scheduler.shutdown()

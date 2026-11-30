@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -789,6 +790,9 @@ def test_inputs_maker_reset_runtime_state_discards_request_local_state():
     seq = _DummySeq(history_ids=0, token_ids=1024, all_multimodals={}, input_multimodals={})
     maker.long_context_chunker.set_seq(seq)
     maker._decode_count = 7
+    maker._decode_turns_remaining = 1
+    maker._deferred_prefill_rounds = 3
+    maker._next_dp_round = 42
     maker._last_forward_kind = 'long_context_chunk'
     maker._short_prefill_turns_since_long_chunk = 2
     maker.next_is_prefill = False
@@ -799,6 +803,10 @@ def test_inputs_maker_reset_runtime_state_discards_request_local_state():
     maker.reset_runtime_state()
 
     assert maker._decode_count == 0
+    assert maker._decode_turns_remaining == maker._deferred_prefill_rounds == 0
+    assert maker._next_dp_round is None
+    maker.observe_dp_round(51)
+    assert maker._next_dp_round == 52
     assert maker._last_forward_kind is None
     assert maker._short_prefill_turns_since_long_chunk == 0
     assert maker.next_is_prefill is True
@@ -2001,6 +2009,7 @@ def test_busy_dp_admission_uses_shared_phase_and_bounds_local_deferral():
     seq = SimpleNamespace(status=MessageStatus.RUNNING)
     maker.running_seqs = [seq]
     maker._deferred_prefill_rounds = 1
+    maker._decode_turns_remaining = 1  # An aligned DP turn overrides local protection.
     for step, expected_protection in [(7, True), (8, False), (9, True)]:
         maker._next_dp_round = step
         assert maker.protect_decode_turn() == expected_protection
@@ -2017,19 +2026,51 @@ def test_interleaved_accounting_tracks_submitted_work_and_worker_feedback():
     maker.scheduler = SimpleNamespace(has_waiting=lambda: True)
     maker._decode_turns_remaining = 0
     maker._deferred_prefill_rounds = 0
-    maker.observe_dp_round(41, prefetched=True)
+    maker.observe_dp_round(41, [object()])
     assert maker._next_dp_round == 43
     maker._last_forward_kind = 'long_context_chunk'
     maker._record_interleaved_dispatch(SimpleNamespace(is_dummy=False))
     assert (maker._decode_turns_remaining, maker._next_dp_round) == (2, 44)
     maker._last_forward_kind = 'decode'
     maker._record_interleaved_dispatch(SimpleNamespace(is_dummy=True))
-    assert (maker._decode_turns_remaining, maker._next_dp_round) == (2, 44)
+    assert (maker._decode_turns_remaining, maker._next_dp_round) == (2, None)
     maker._last_forward_kind = None
     maker._record_interleaved_dispatch(None)  # connector-only poll
-    assert (maker._decode_turns_remaining, maker._next_dp_round) == (2, 44)
+    assert (maker._decode_turns_remaining, maker._next_dp_round) == (2, None)
+    maker.observe_dp_round(43)
     maker._last_forward_kind = 'decode'
     maker._record_interleaved_dispatch(None)  # real decode delta
     assert (maker._decode_turns_remaining, maker._deferred_prefill_rounds, maker._next_dp_round) == (1, 1, 45)
-    maker.observe_dp_round(48, prefetched=False)
+    maker.observe_dp_round(48)
     assert maker._next_dp_round == 49
+
+
+@pytest.mark.parametrize('peer_did_work', [False, True])
+def test_dp_feedback_across_prefetched_poll_and_idle_peer(peer_did_work):
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.update_running_seqs = Mock()
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.inputs_maker = maker
+    loop.scheduler = Mock()
+    loop.state_checkpoints = Mock()
+    loop.executor = Mock()
+    row = SimpleNamespace(ssm_checkpoint_state_ids=None)
+    real = dict(inputs=None, delta=row, cache_inputs=None)
+    poll = dict(inputs=None, delta=None, cache_inputs=None)
+    poll_round = 40 + int(peer_did_work)
+    loop._prefetch_next_inputs = AsyncMock(side_effect=[(poll, []), (real, [row]), (None, None)])
+    loop.executor.get_output_async = AsyncMock(side_effect=[
+        BatchedOutputs(None, None, dp_schedule_round=r) for r in (40, poll_round, 46)
+    ])
+    current = asyncio.run(loop._main_loop_get_outputs([row], real))
+    assert maker._next_dp_round is None
+    current = asyncio.run(loop._main_loop_get_outputs(current[1], current[0]))
+    assert maker._next_dp_round == poll_round + 2
+    asyncio.run(loop._main_loop_get_outputs(current[1], current[0]))
+    assert maker._next_dp_round == 47
+
+    loop.has_runable_event = SimpleNamespace(has_unfinished=lambda: False, wait=AsyncMock())
+    loop._sleep_requested = False
+    maker.send_next_inputs = AsyncMock(return_value=(None, None))
+    asyncio.run(loop._main_loop_try_send_next_inputs())
+    assert maker._next_dp_round is None

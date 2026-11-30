@@ -753,6 +753,10 @@ class BaseModelAgent:
 
     def _push_output(self, output: BatchedOutputs):
         """Push output."""
+        if _envs.dp_prefill_period > 1 and self.dist_config.dp > 1:
+            # Last nonempty collective, including when this reply only
+            # reports connector progress. All-dummy polls leave it unchanged.
+            output.dp_schedule_round = self._dp_schedule_round
         event = torch.cuda.Event()
         event.record()
         self._out_que.put_nowait((output, event))
@@ -1276,8 +1280,6 @@ class BaseModelAgent:
             batched_output = BatchedOutputs(next_token_ids=None, stopped=None)
         if batched_output is not None:
             batched_output.kv_connector_output = connector_output
-            if _envs.dp_prefill_period > 1 and dp > 1:
-                batched_output.dp_schedule_round = self._dp_schedule_round
             batched_output.ssm_state_access_id = ssm_state_access_id
             if ssm_state_access_id is None:
                 self._push_output(batched_output)
