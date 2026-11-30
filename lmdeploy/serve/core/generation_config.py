@@ -13,8 +13,20 @@ from pydantic import BaseModel
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.utils import get_logger
 
+from .exceptions import ErrorCode, RequestError
+
 logger = get_logger('lmdeploy')
 _GENERATION_CONFIG_FIELDS = {field.name for field in dataclasses.fields(GenerationConfig)}
+
+
+def validate_reasoning_effort(engine, effort: str | None) -> None:
+    """Reject unsupported GLM-5.3 reasoning effort levels before rendering."""
+    if effort is None or engine.arch != 'Glm5NextForConditionalGeneration' or effort in ('low', 'high', 'max'):
+        return
+    model_label = f' for {engine.model_name}' if engine._has_configured_model_name else ''
+    raise RequestError(
+        ErrorCode.INVALID_REQUEST,
+        f'Unsupported reasoning_effort {effort!r}{model_label}. Supported efforts are low, high and max.')
 
 
 def _filter_gen_config(config: dict[str, Any]) -> dict[str, Any]:

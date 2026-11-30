@@ -46,6 +46,7 @@ from lmdeploy.vl.media.base import MediaInputError
 
 from .content_stop import BufferedEngineStream, ChatContentStop
 from .exceptions import ErrorCode, RequestError, SafeRunException
+from .generation_config import validate_reasoning_effort
 
 logger = get_logger('lmdeploy')
 
@@ -554,15 +555,8 @@ class AsyncEngine:
                     f'Session {session.session_id} already has an active request.')
 
             chat_template_kwargs = chat_template_kwargs or {}
-            if self.arch == 'Glm5NextForConditionalGeneration':
-                effort = (reasoning_effort if reasoning_effort is not None
-                          else chat_template_kwargs.get('reasoning_effort'))
-                if effort is not None and effort not in ('low', 'high', 'max'):
-                    model_label = f' for {self.model_name}' if self._has_configured_model_name else ''
-                    raise RequestError(
-                        ErrorCode.INVALID_REQUEST,
-                        f'Unsupported reasoning_effort {effort!r}{model_label}. '
-                        'Supported efforts are low, high and max.')
+            effort = reasoning_effort if reasoning_effort is not None else chat_template_kwargs.get('reasoning_effort')
+            validate_reasoning_effort(self, effort)
             if enable_thinking is not None:
                 logger.warning('enable_thinking is deprecated, use chat_template_kwargs["enable_thinking"] instead')
                 if chat_template_kwargs.get('enable_thinking') is None:
