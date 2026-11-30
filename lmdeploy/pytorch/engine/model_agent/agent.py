@@ -558,7 +558,7 @@ class BaseModelAgent:
             with prefill_preparation_scope():
                 for num_tokens in tqdm(token_sizes, desc='Warming up prefill', disable=self.rank != 0):
                     inputs = self._make_prefill_warmup_inputs(1, num_tokens)
-                    if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+                    if self.dist_config.dp > 1 and self.backend_config.moe_backend != 'default':
                         inputs.build_dp_meta([inputs.input_ids.numel()] * self.dist_config.world_size)
                     start = time.perf_counter()
                     logger.debug('Warmup prefill num_tokens=%d start.', num_tokens)
@@ -568,7 +568,7 @@ class BaseModelAgent:
                                  time.perf_counter() - start)
         else:
             batch_size = self.cache_config.max_batches
-            if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+            if self.dist_config.dp > 1 and self.backend_config.moe_backend != 'default':
                 batch_size = min(batch_size, self.cache_config.max_prefill_token_num)
             inputs = self._make_prefill_warmup_inputs(batch_size)
             if self.dist_config.dp > 1:

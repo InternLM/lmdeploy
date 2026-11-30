@@ -82,7 +82,7 @@ def _make_piecewise_graph_manager(model: torch.nn.Module, model_config: ModelCon
     from .standard import StandardDecoderPiecewiseGraphRuntime
 
     exact_capture_tokens = ()
-    if backend_config.moe_backend == 'deepgemm_mega_moe':
+    if backend_config.moe_backend != 'default':
         # Mixed DP steps include decode ranks with exact logical token extents.
         exact_capture_tokens = tuple(cache_config.cudagraph_capture_batch_sizes or
                                      _get_capture_batch_size_impl(cache_config.max_batches))

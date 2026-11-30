@@ -596,6 +596,8 @@ class Glm5NextMoE(DeepseekV2MoE):
             # aliased checkpoint parameters on each call to avoid a copy.
             self._mega_gate_up_scale = gate_scale
             self._mega_down_scale = None if down_scale.is_set_to(self.experts.down.weight_scale_inv) else down_scale
+            if not self.mega_moe.fuses_shared_expert:
+                return
             (gate, gate_scale), (down, down_scale) = self.mega_moe.prepare_shared_weights(
                 self.shared_experts, self.mega_moe_shared_weights)
             self._mega_shared_gate_up, self._mega_shared_gate_up_scale = gate, gate_scale
@@ -647,7 +649,10 @@ class Glm5NextMoE(DeepseekV2MoE):
         weights = self.mega_moe_weights
         if weights is None:
             raise RuntimeError('MegaMoE weights have not been initialized.')
-        return runner(hidden_states, topk_weights, topk_ids, weights, self.mega_moe_shared_weights)
+        if runner.fuses_shared_expert:
+            return runner(hidden_states, topk_weights, topk_ids, weights, self.mega_moe_shared_weights)
+        routed = runner(hidden_states, topk_weights, topk_ids, weights)
+        return self._add_shared_expert(hidden_states, routed)
 
     def forward(
         self,
