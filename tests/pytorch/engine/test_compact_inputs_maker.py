@@ -75,6 +75,9 @@ def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(wi
     migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill', remote_session_id=1,
                                  handoff=handoff)
     seq = maker.scheduler.add_session(1).add_sequence(list(range(32)), migration_request=migration)
+    from time import monotonic
+    maker.scheduler.pd_coordinator.enqueue_receive(seq)
+    maker.scheduler.pd_coordinator.receives[seq.seq_id].lease_deadline = monotonic() + 300
     assert maker.scheduler.schedule_migration() == [seq]
     seq.state.activate()
     owner = maker.compact_state_manager

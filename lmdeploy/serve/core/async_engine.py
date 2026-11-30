@@ -757,7 +757,10 @@ class AsyncEngine:
             return
         session._remove_on_request_exit = True
         runtime_error = None
-        async with session.request_handle() as handle:
+        migration = gen_config.migration_request
+        handle_scope = (session.request_handle(pd_receive=True)
+                        if migration is not None and migration.handoff is not None else session.request_handle())
+        async with handle_scope as handle:
             if request.trace is not None:
                 request.trace.handle_ready = time.monotonic()
             if session.epoch is not None and session.epoch != self.epoch:

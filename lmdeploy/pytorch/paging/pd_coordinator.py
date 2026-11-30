@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Paging ownership of PD exports and receives; callbacks never own memory."""
+import asyncio
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -9,6 +10,7 @@ from uuid import uuid4
 import numpy as np
 
 from lmdeploy.logger import get_logger
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import PD_RELEASE_TIMEOUT, PD_TRANSFER_TIMEOUT
 from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest, PDHandoff
 from lmdeploy.pytorch.disagg.messages import PDReceiveRequest
@@ -48,13 +50,19 @@ class PDExport:
 
 @dataclass
 class PDReceive:
-    """Track pinned receive destinations and cancellation or quarantine
-    state."""
+    """Own one remote lease, then its admitted destinations until I/O drains.
+
+    logical_blocks=None means no Decode resources have been allocated. The same record survives admission so
+    cancellation cannot lose an in-flight claim.
+    """
 
     sequence: object
     request: PDReceiveRequest
-    logical_blocks: np.ndarray
-    state_access: StateAccess | None
+    logical_blocks: np.ndarray | None = None
+    state_access: StateAccess | None = None
+    queued_at: float = field(default_factory=monotonic)
+    lease_deadline: float = 0.0
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
     external_tokens: int = 0
     cancelled: str = ''
     failed_at: float | None = None
@@ -82,6 +90,10 @@ class PDCoordinator:
         self.receives: dict[int, PDReceive] = {}
         self.release_timeout = PD_RELEASE_TIMEOUT
         self.transfer_timeout = PD_TRANSFER_TIMEOUT
+        self.max_pending_receives = envs.pd_max_pending_receives
+        self.queue_timeout = envs.pd_queue_timeout
+        if self.max_pending_receives <= 0 or not 0 < self.queue_timeout < float('inf'):
+            raise ValueError('PD pending receive limit and queue timeout must be positive and finite.')
         self.forced_releases = 0
         # External prefix statistics include P-to-D tokens not already present in D's local prefix.
         self.external_prefix_cache_queries = 0
@@ -100,6 +112,7 @@ class PDCoordinator:
     def prepare_receive(self, seq):
         """Pin the matched prefix and private destinations before granting
         I/O."""
+        receive = self.receives[seq.seq_id]
         migration = seq.migration_request
         handoff = migration.handoff
         matched = seq.num_history_ids // seq.block_size
@@ -119,12 +132,15 @@ class PDCoordinator:
             else:
                 legacy_id = seq.logical_state
                 self.state_manager.retain_state(legacy_id)
-        request = PDReceiveRequest(remote_engine_id=migration.remote_engine_id, handoff=handoff,
-                                    block_pairs=pairs, state_id=state_id, auxiliary_id=auxiliary_id,
-                                    legacy_state_id=legacy_id, deadline=time() + self.transfer_timeout)
+        request = receive.request
+        request.block_pairs = pairs
+        request.state_id, request.auxiliary_id, request.legacy_state_id = state_id, auxiliary_id, legacy_id
+        request.deadline = time() + self.transfer_timeout
         blocks = seq.logical_blocks.get_real_blocks().copy()
         self.block_manager.pin_logical_blocks(blocks)
-        self.receives[seq.seq_id] = PDReceive(seq, request, blocks, access, external_tokens=external_tokens)
+        receive.logical_blocks, receive.state_access = blocks, access
+        receive.external_tokens = external_tokens
+        receive.changed.set()
         # Count the eligible external span at admission; only completed receives count as hits.
         self.external_prefix_cache_queries += external_tokens
         logger.info('PD receive admitted: transfer_id=%s session_id=%s seq_id=%s remote_engine_id=%s '
@@ -132,6 +148,25 @@ class PDCoordinator:
                     handoff.transfer_id, seq.session_id, seq.seq_id, migration.remote_engine_id,
                     max(0.0, perf_counter() - seq.arrive_time), handoff.valid_token_count,
                     local_cached_tokens, external_tokens, len(pairs))
+
+    def enqueue_receive(self, seq):
+        """Reserve a bounded remote lease slot without allocating Decode KV."""
+        if len(self.receives) >= self.max_pending_receives:
+            raise ValueError(f'PD pending receive limit ({self.max_pending_receives}) exceeded.')
+        if seq.seq_id in self.receives:
+            raise ValueError('Sequence already has a pending PD receive.')
+        migration = seq.migration_request
+        request = PDReceiveRequest(remote_engine_id=migration.remote_engine_id, handoff=migration.handoff,
+                                   block_pairs=[])
+        self.receives[seq.seq_id] = PDReceive(seq, request)
+
+    def can_admit_receive(self, seq):
+        """Only a live, acknowledged lease may acquire destination
+        resources."""
+        receive = self.receives.get(seq.seq_id)
+        now = monotonic()
+        return (receive is not None and not receive.quarantined and receive.logical_blocks is None
+                and now < receive.lease_deadline and now < receive.queued_at + self.queue_timeout)
 
     def finish_receive(self, seq, result) -> str:
         """A late completion may release its own hold, but never a newer
@@ -142,7 +177,8 @@ class PDCoordinator:
         if result.status == 'completion_unknown':
             self.quarantine_receive(seq, result.error or 'PD native completion is unknown.')
             return 'quarantined'
-        success = result.status == 'completed' and not receive.cancelled and not receive.quarantined
+        success = (result.status == 'completed' and receive.logical_blocks is not None
+                   and not receive.cancelled and not receive.quarantined)
         self._release_receive(receive, success=success)
         if success:
             self.external_prefix_cache_hits += receive.external_tokens
@@ -165,6 +201,7 @@ class PDCoordinator:
         if receive.failed_at is None:
             receive.failed_at = monotonic()
             receive.error = reason
+            receive.changed.set()
 
     def expire_receive(self, seq, transfer_id, now):
         """Apply the availability deadline without claiming native DMA
@@ -183,7 +220,8 @@ class PDCoordinator:
             self.state_manager.complete(receive.state_access, success=success)
         elif receive.request.legacy_state_id is not None:
             self.state_manager.free_state(receive.request.legacy_state_id)
-        self.block_manager.release_logical_blocks(receive.logical_blocks)
+        if receive.logical_blocks is not None:
+            self.block_manager.release_logical_blocks(receive.logical_blocks)
         del self.receives[receive.sequence.seq_id]
 
     def publish(self, seq, cache_schema, state_ids, *, draft_token_ids=(), first_token_logprobs=None) -> PDHandoff:
@@ -374,10 +412,13 @@ class PDCoordinator:
         now = monotonic()
         failures = [r.failed_at for r in self.receives.values() if r.quarantined]
         return dict(exports=len(self.exports), grants=sum(bool(x.receiver_epoch) for x in self.exports.values()),
-                    receives=len(self.receives), quarantined=len(failures),
+                    receives=len(self.receives), queued_receives=sum(r.logical_blocks is None
+                                                                   for r in self.receives.values()),
+                    quarantined=len(failures),
                     oldest_quarantine_seconds=now - min(failures) if failures else 0.0,
                     forced_releases=self.forced_releases,
-                    pinned_blocks=sum(len(x.logical_blocks) for x in (*self.exports.values(), *self.receives.values())))
+                    pinned_blocks=sum(len(x.logical_blocks) for x in (*self.exports.values(), *self.receives.values())
+                                      if x.logical_blocks is not None))
 
     def _release_export(self, export, *, reason):
         """Release this export's cache holds and return its sequence."""

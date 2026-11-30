@@ -1,4 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from time import monotonic
+
 import numpy as np
 import pytest
 import torch
@@ -78,6 +80,8 @@ def test_multimodal_handoff_checks_content_and_resumes_positions(prefix_cache, s
     assert target.history_multimodals.empty() and target.pd_metadata_only
     assert target.get_prefix_cache_multimodal_identity(0, 16) == source.get_prefix_cache_multimodal_identity(0, 16)
     decode.pd_coordinator.validate_receive(target, 'schema')
+    decode.pd_coordinator.enqueue_receive(target)
+    decode.pd_coordinator.receives[target.seq_id].lease_deadline = monotonic() + 300
     assert decode.schedule_migration() == [target]
     result = PDTransferResult(transfer_id=handoff.transfer_id, status='completed')
     assert decode.pd_coordinator.finish_receive(target, result) == 'ready'
@@ -119,6 +123,8 @@ def test_handoff_preserves_prefill_cache_hits_separately_from_imported_history(c
     migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill',
                                  remote_session_id=1, handoff=handoff)
     seq = scheduler.add_session(2).add_sequence(np.arange(8), migration_request=migration)
+    scheduler.pd_coordinator.enqueue_receive(seq)
+    scheduler.pd_coordinator.receives[seq.seq_id].lease_deadline = monotonic() + 300
     assert scheduler.schedule_migration() == [seq]
     result = PDTransferResult(transfer_id=handoff.transfer_id, status='completed')
     assert scheduler.pd_coordinator.finish_receive(seq, result) == 'ready'
@@ -151,6 +157,8 @@ def test_external_cache_metrics_count_only_received_nonlocal_tokens(prompt_token
         valid_token_count=prompt_tokens, prefill_cached_tokens=4, first_token_id=10,
         random_seed=42, random_offset=prompt_tokens + 1, block_size=4,
         block_ids=list(range((prompt_tokens + 3) // 4)))
+    scheduler.pd_coordinator.enqueue_receive(seq)
+    scheduler.pd_coordinator.receives[seq.seq_id].lease_deadline = monotonic() + 300
     assert scheduler.schedule_migration() == [seq]
     queries = prompt_tokens - local_tokens
     metrics = scheduler.schedule_metrics
@@ -229,6 +237,8 @@ def test_receive_reuses_prefix_and_cancellation_retains_private_destination(stat
                                    prompt_digest=prompt_digest(seq, seq.valid_ids), prompt_token_count=10,
                                    valid_token_count=10, first_token_id=10, random_seed=42, random_offset=11,
                                    block_size=4, block_ids=[0, 1, 2])
+    scheduler.pd_coordinator.enqueue_receive(seq)
+    scheduler.pd_coordinator.receives[seq.seq_id].lease_deadline = monotonic() + 300
     assert scheduler.schedule_migration() == [seq]
     owner = scheduler.pd_coordinator
     receive = owner.receives[seq.seq_id]
@@ -273,6 +283,8 @@ def test_receive_state_lifetime_through_direct_decode_or_expiry(compact, expire,
                                    valid_token_count=10, first_token_id=10, random_seed=42, random_offset=11,
                                    block_size=4, block_ids=[0, 1, 2], state_ids=[17],
                                    auxiliary_id=4, legacy_state_id=None if compact else 4)
+    scheduler.pd_coordinator.enqueue_receive(seq)
+    scheduler.pd_coordinator.receives[seq.seq_id].lease_deadline = monotonic() + 300
     assert scheduler.schedule_migration() == [seq]
     seq.state.activate()
     state_id = seq.logical_state

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+from time import monotonic
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,7 +17,7 @@ from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 
 
-def make_transfer(migrate, logprobs=None):
+def make_transfer(migrate, logprobs=None, *, admit=True):
     def scheduler():
         return Scheduler(SchedulerConfig(max_batches=2, max_session_len=32),
                          CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0),
@@ -34,7 +35,10 @@ def make_transfer(migrate, logprobs=None):
                                  remote_session_id=1, handoff=handoff)
     target = decode.add_session(2).add_sequence(np.arange(8), migration_request=migration)
     target.resp = SimpleNamespace(type=ResponseType.SUCCESS, data=None, is_done=False)
-    assert decode.schedule_migration() == [target]
+    decode.pd_coordinator.enqueue_receive(target)
+    if admit:
+        decode.pd_coordinator.receives[target.seq_id].lease_deadline = monotonic() + 300
+        assert decode.schedule_migration() == [target]
 
     async def control(peer, request):
         sequence = prefill.pd_coordinator.control(request)
@@ -120,16 +124,17 @@ def test_cancelled_receive_late_completion_cannot_release_reused_blocks(force):
 def test_unknown_native_result_expires_without_stopping_decode():
     async def run():
         async def migrate(batch):
+            loop.scheduler.pd_coordinator.release_timeout = 0
             return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id,
                                      status='completion_unknown', error='native failed')]
 
         loop, prefill, seq, responses = make_transfer(migrate)
-        loop.scheduler.pd_coordinator.release_timeout = 0
         await asyncio.wait_for(loop._receive_handoff(seq), 2)
         await asyncio.gather(*loop._pd_control_tasks)
         assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
         assert not loop.stop_event.is_set()
         assert loop.scheduler.pd_coordinator.snapshot()['quarantined'] == 0
+        assert loop.scheduler.pd_coordinator.forced_releases == 1
         assert not prefill.pd_coordinator.has_pending()
         replacement = loop.scheduler.add_session(3).add_sequence(np.arange(9))
         assert loop.scheduler.schedule(is_prefill=True).running == [replacement]
@@ -279,5 +284,193 @@ def test_deferred_media_resume_validates_sequence_and_survives_a_second_preempti
         engine._on_resume_multimodal([req])
         assert resp.type == ResponseType.SESSION_NOT_EXIST
         assert replacement.history_multimodals.empty()
+
+    asyncio.run(run())
+
+
+def test_queued_receive_renews_across_multiple_leases_without_allocating_kv(monkeypatch):
+    import time
+
+    from lmdeploy.pytorch.engine import engine_loop
+    from lmdeploy.pytorch.paging import pd_coordinator
+
+    async def run():
+        started, complete = asyncio.Event(), asyncio.Event()
+
+        async def migrate(batch):
+            started.set()
+            await complete.wait()
+            return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status='completed')]
+
+        loop, prefill, seq, responses = make_transfer(migrate, admit=False)
+        owner = loop.scheduler.pd_coordinator
+        receive = owner.receives[seq.seq_id]
+        clock = [monotonic()]
+        monkeypatch.setattr(engine_loop, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+        monkeypatch.setattr(pd_coordinator, 'monotonic', lambda: clock[0])
+        loop.scheduler.scheduler_config.max_batches = 0
+        claimed = asyncio.Event()
+        control = loop.engine_conn.control
+
+        async def acknowledge(peer, request):
+            await control(peer, request)
+            if request.action == 'claim':
+                claimed.set()
+
+        loop.engine_conn.control = acknowledge
+        task = asyncio.create_task(loop._receive_handoff(seq))
+        await asyncio.wait_for(claimed.wait(), 2)
+        for _ in range(21):
+            clock[0] += 31
+            claimed.clear()
+            receive.changed.set()
+            await asyncio.wait_for(claimed.wait(), 2)
+            assert prefill.pd_coordinator.expire_exports(clock[0]) == []
+            assert loop.scheduler.schedule_migration() == []
+            assert receive.logical_blocks is None and seq.logical_state == -1
+            assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == 8
+            assert owner.snapshot()['pinned_blocks'] == owner.external_prefix_cache_queries == 0
+        loop.scheduler.scheduler_config.max_batches = 2
+        assert loop.scheduler.schedule_migration() == [seq]
+        assert receive.request.deadline > time.time()
+        await asyncio.wait_for(started.wait(), 2)
+        claimed.clear()
+        clock[0] += 31
+        await asyncio.wait_for(claimed.wait(), 2)
+        complete.set()
+        await asyncio.wait_for(task, 2)
+        await asyncio.gather(*loop._pd_control_tasks)
+        assert responses == [] and seq.generated_ids.tolist() == [8]
+        assert not owner.has_pending() and not prefill.pd_coordinator.has_pending()
+        assert owner.external_prefix_cache_hits == 8
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('action', ['end', 'stop', 'abort'])
+def test_cancel_during_queued_claim_waits_for_ack_then_releases(action):
+    async def run():
+        async def migrate(batch):
+            pytest.fail('A cancelled queued receive must not start DMA')
+
+        loop, prefill, seq, responses = make_transfer(migrate, admit=False)
+        owner = loop.scheduler.pd_coordinator
+        receive = owner.receives[seq.seq_id]
+        claimed, ack = asyncio.Event(), asyncio.Event()
+        control = loop.engine_conn.control
+
+        async def delayed_ack(peer, request):
+            await control(peer, request)
+            if request.action == 'claim':
+                claimed.set()
+                await ack.wait()
+
+        loop.engine_conn.control = delayed_ack
+        task = asyncio.create_task(loop._receive_handoff(seq))
+        await asyncio.wait_for(claimed.wait(), 2)
+        if action == 'abort':
+            owner.control(PDControlRequest(action='abort', transfer_id=receive.request.handoff.transfer_id,
+                                          engine_epoch=receive.request.handoff.engine_epoch,
+                                          receiver_epoch=owner.epoch, reason='P cancelled'))
+        elif action == 'stop':
+            loop.scheduler.stop_session(seq.session_id)
+        else:
+            loop.scheduler.end_session(seq.session_id)
+        assert not task.done() and owner.has_pending() and prefill.pd_coordinator.has_pending()
+        assert receive.logical_blocks is None
+        ack.set()
+        await asyncio.wait_for(task, 2)
+        await asyncio.gather(*loop._pd_control_tasks)
+        assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
+        assert not owner.has_pending() and not prefill.pd_coordinator.has_pending()
+        assert owner.external_prefix_cache_queries == owner.external_prefix_cache_hits == 0
+        assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == 8
+        assert prefill.block_manager.get_num_free_gpu_blocks() == 8
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', ['lost_ack', 'epoch_changed', 'queue_timeout', 'lease_timeout'])
+def test_queued_claim_retry_and_deadlines(failure, monkeypatch):
+    import time
+
+    from lmdeploy.pytorch.engine import engine_loop
+    from lmdeploy.pytorch.paging import pd_coordinator
+
+    async def run():
+        submissions = []
+
+        async def migrate(batch):
+            submissions.append(batch)
+            return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status='completed')]
+
+        loop, prefill, seq, responses = make_transfer(migrate, admit=False)
+        owner = loop.scheduler.pd_coordinator
+        receive = owner.receives[seq.seq_id]
+        clock = [monotonic()]
+        monkeypatch.setattr(engine_loop, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+        monkeypatch.setattr(pd_coordinator, 'monotonic', lambda: clock[0])
+        claimed = asyncio.Event()
+        calls = []
+        control = loop.engine_conn.control
+
+        async def fail_claim(peer, request):
+            if request.action == 'claim':
+                calls.append(request)
+                if failure == 'epoch_changed':
+                    raise ValueError('PD engine incarnation has changed.')
+                await control(peer, request)
+                claimed.set()
+                if failure == 'lost_ack' and len(calls) == 1:
+                    raise asyncio.TimeoutError('lost ACK')
+            else:
+                await control(peer, request)
+
+        loop.engine_conn.control = fail_claim
+        task = asyncio.create_task(loop._receive_handoff(seq))
+        if failure != 'epoch_changed':
+            await asyncio.wait_for(claimed.wait(), 2)
+            if failure == 'lost_ack':
+                assert not owner.can_admit_receive(seq)
+                clock[0] += 6
+                claimed.clear()
+                receive.changed.set()
+                await asyncio.wait_for(claimed.wait(), 2)
+                assert len(calls) == 2
+                assert loop.scheduler.schedule_migration() == [seq]
+            else:
+                clock[0] += owner.queue_timeout + 1 if failure == 'queue_timeout' else owner.release_timeout + 1
+                receive.changed.set()
+        await asyncio.wait_for(task, 2)
+        await asyncio.gather(*loop._pd_control_tasks)
+        assert not owner.has_pending()
+        if failure == 'epoch_changed':
+            # The replaced P has already lost its old export; the fake P is cleaned up here.
+            prefill.pd_coordinator.expire_exports(float('inf'))
+        assert not prefill.pd_coordinator.has_pending()
+        if failure == 'lost_ack':
+            assert responses == [] and len(submissions) == 1
+        else:
+            assert responses == [ResponseType.INTERNAL_ENGINE_ERROR] and not submissions
+            assert owner.external_prefix_cache_queries == 0
+            assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == 8
+
+    asyncio.run(run())
+
+
+def test_receive_limit_rejects_and_revokes_without_allocating_destinations():
+    async def run():
+        loop, prefill, seq, _ = make_transfer(None, admit=False)
+        owner = loop.scheduler.pd_coordinator
+        owner.max_pending_receives = 1
+        receive = owner.receives.pop(seq.seq_id)
+        owner.receives[-1] = receive  # Occupy the only lease slot with another request.
+        with pytest.raises(ValueError, match='limit'):
+            loop.start_pd_receive(seq)
+        await asyncio.gather(*loop._pd_control_tasks)
+        assert not prefill.pd_coordinator.has_pending()
+        assert seq.seq_id not in owner.receives
+        assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == 8
+        assert not loop._pd_receive_tasks
 
     asyncio.run(run())

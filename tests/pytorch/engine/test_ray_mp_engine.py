@@ -240,3 +240,35 @@ def test_engine_output_gather_preserves_logprob_carrier_states():
         gather.add(1, final)
         assert gather.pop(1, final).logprobs == carrier
         assert 1 not in gather._output
+
+
+def test_pd_stream_bypasses_exhausted_mp_instances_and_releases_its_slot(monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdeploy.messages import GenerationConfig
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.engine.mp_engine.base_worker import EngineInstancePool
+
+    monkeypatch.setattr(envs, 'pd_max_pending_receives', 1)
+
+    class Instance:
+        async def async_stream_infer(self, session_id, input_ids, gen_config):
+            yield EngineOutput(ResponseType.SUCCESS, [1])
+            yield EngineOutput(ResponseType.FINISH, [2])
+
+    async def run():
+        pool = EngineInstancePool(SimpleNamespace(engine_config=SimpleNamespace(max_batch_size=1),
+                                                  create_instance=Instance))
+        config = GenerationConfig()
+        config.migration_request = SimpleNamespace(handoff=object())
+        async with pool.instance(), pool.instance():
+            stream = pool.async_stream_infer(1, [0], gen_config=config)
+            assert (await asyncio.wait_for(anext(stream), 1)).status == ResponseType.SUCCESS
+            with pytest.raises(RuntimeError, match='PD engine instance limit'):
+                await anext(pool.async_stream_infer(2, [0], gen_config=config))
+            await stream.aclose()
+            assert not pool.pd_instances
+            assert pool.pool.empty()
+        assert pool.pool.qsize() == 2
+
+    asyncio.run(run())

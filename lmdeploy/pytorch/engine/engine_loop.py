@@ -789,16 +789,28 @@ class EngineLoop:
         for seq in migration_ready:
             if seq.migration_request.handoff is None:
                 legacy.append(seq)
-            else:
-                task = asyncio.create_task(self._receive_handoff(seq))
-                self._pd_receive_tasks.add(task)
-                task.add_done_callback(self._pd_receive_tasks.discard)
         if legacy:
             await self._migration_loop_migrate(legacy)
 
             with self.scheduler.seqs_migration_activation(legacy):
                 await self._migration_loop_get_outputs(legacy)
         self.has_runable_event.set()
+
+    def start_pd_receive(self, seq):
+        """Start the lease at arrival, independently of model batch
+        admission."""
+        try:
+            self.scheduler.pd_coordinator.enqueue_receive(seq)
+        except ValueError:
+            migration = seq.migration_request
+            handoff = migration.handoff
+            self._queue_pd_control(migration.remote_engine_id, PDControlRequest(
+                action='revoke', transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch,
+                reason='Decode could not enqueue the PD receive.'))
+            raise
+        task = asyncio.create_task(self._receive_handoff(seq))
+        self._pd_receive_tasks.add(task)
+        task.add_done_callback(self._pd_receive_tasks.discard)
 
     async def _receive_handoff(self, seq):
         owner = self.scheduler.pd_coordinator
@@ -807,32 +819,72 @@ class EngineLoop:
         handoff = request.handoff
         control = dict(transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch,
                        receiver_epoch=owner.epoch, receiver_engine_id=self.engine_conn.local_engine_id)
-        seq.state.activate()
-        result = PDTransferResult(transfer_id=handoff.transfer_id, status='failed_drained')
+        result = None
         job = None
         claim_attempted = False
-        try:
-            if not receive.quarantined:
-                claim_attempted = True
-                await self.engine_conn.control(request.remote_engine_id, PDControlRequest(action='claim', **control))
-                if not receive.quarantined:
-                    if handoff.valid_token_count:
-                        batch = MigrationExecutionBatch(protocol=seq.migration_request.protocol, receives=[request])
-                        job = asyncio.create_task(self.executor.migrate(batch))
-                        self._pd_native_jobs.add(job)
-                        job.add_done_callback(self._pd_native_done)
-                        result.status = 'completion_unknown'
-                    else:
-                        result.status = 'completed'
-        except Exception as error:
-            logger.exception('PD receive claim/start failed: session_id=%s seq_id=%s transfer_id=%s '
-                             'remote_engine_id=%s', seq.session_id, seq.seq_id, handoff.transfer_id,
-                             request.remote_engine_id)
-            result.error = str(error)
-
+        renew_at = 0.0
         reported = False
-        renewed = time.monotonic()
         while True:
+            now = time.monotonic()
+            waiting = receive.logical_blocks is None
+            if waiting and now >= receive.queued_at + owner.queue_timeout:
+                owner.quarantine_receive(seq, 'PD receive exceeded its queue deadline.')
+            if receive.lease_deadline and now >= receive.lease_deadline:
+                owner.quarantine_receive(seq, 'Prefill lease expired before renewal was acknowledged.')
+            if not receive.quarantined and now >= renew_at:
+                claim_attempted = True
+                try:
+                    # Start the local deadline before sending: an ACK may be delayed.
+                    await self.engine_conn.control(request.remote_engine_id,
+                                                   PDControlRequest(action='claim', **control))
+                    receive.lease_deadline = now + owner.release_timeout
+                    renew_at = now + PD_RENEW_INTERVAL
+                    self.migration_event.set()
+                    logger.debug('PD receive lease acknowledged: transfer_id=%s session_id=%s phase=%s',
+                                 handoff.transfer_id, seq.session_id,
+                                 'queued' if receive.logical_blocks is None else 'receiving')
+                except ValueError as error:
+                    owner.quarantine_receive(seq, f'Prefill claim rejected: {error}')
+                except (asyncio.TimeoutError, KeyError, ConnectionError) as error:
+                    # A lost ACK can mean P granted the claim. Retry with the same
+                    # identity while queued; never cancel the RPC and race release.
+                    deadline = receive.lease_deadline or receive.queued_at + owner.release_timeout
+                    if receive.logical_blocks is not None or time.monotonic() >= deadline:
+                        owner.quarantine_receive(seq, f'Prefill lease renewal failed: {error}')
+                    else:
+                        renew_at = min(time.monotonic() + 5, deadline)
+                        logger.warning('PD queued claim retry: transfer_id=%s session_id=%s error=%s',
+                                       handoff.transfer_id, seq.session_id, error)
+                # Admission/cancellation may have happened during the RPC.
+                continue
+
+            if receive.logical_blocks is None and not receive.quarantined:
+                receive.changed.clear()
+                timeout = min(renew_at, receive.queued_at + owner.queue_timeout) - time.monotonic()
+                try:
+                    await asyncio.wait_for(receive.changed.wait(), timeout=max(0, timeout))
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            if result is None:
+                result = PDTransferResult(transfer_id=handoff.transfer_id, status='failed_drained')
+                if not receive.quarantined:
+                    seq.state.activate()
+                    try:
+                        if handoff.valid_token_count:
+                            batch = MigrationExecutionBatch(protocol=seq.migration_request.protocol, receives=[request])
+                            job = asyncio.create_task(self.executor.migrate(batch))
+                            self._pd_native_jobs.add(job)
+                            job.add_done_callback(self._pd_native_done)
+                            result.status = 'completion_unknown'
+                        else:
+                            result.status = 'completed'
+                    except Exception as error:
+                        logger.exception('PD receive start failed: session_id=%s seq_id=%s transfer_id=%s '
+                                         'remote_engine_id=%s', seq.session_id, seq.seq_id, handoff.transfer_id,
+                                         request.remote_engine_id)
+                        result.error = str(error)
             if job is not None and job.done():
                 try:
                     result, = job.result()
@@ -869,13 +921,6 @@ class EngineLoop:
                                    owner.release_timeout)
                     action = receive.cancelled or 'error'
                     break
-            elif time.monotonic() - renewed >= PD_RENEW_INTERVAL:
-                try:
-                    await self.engine_conn.control(request.remote_engine_id,
-                                                   PDControlRequest(action='claim', **control))
-                except (ValueError, asyncio.TimeoutError, KeyError, ConnectionError) as error:
-                    owner.quarantine_receive(seq, f'Prefill lease renewal failed: {error}')
-                renewed = time.monotonic()
             if job is not None:
                 await asyncio.wait([job], timeout=1)
             else:
@@ -936,8 +981,13 @@ class EngineLoop:
                 self.migration_event.clear()
                 await self._migration_loop_process_ready(migration_ready)
             else:
-                # release coroutine for decoding
-                await asyncio.sleep(.5)
+                # A claim ACK or completed decode can make a queued receive
+                # admissible immediately; retain a bounded capacity fallback.
+                self.migration_event.clear()
+                try:
+                    await asyncio.wait_for(self.migration_event.wait(), timeout=.5)
+                except asyncio.TimeoutError:
+                    pass
 
     def start(self, event_loop: asyncio.AbstractEventLoop):
         """Create async tasks."""

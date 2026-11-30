@@ -552,6 +552,7 @@ class Engine(EngineBase):
                             num_drafts = self.engine_strategy.get_num_decode_tokens() - 1
                             if len(migration_request.handoff.draft_token_ids) != num_drafts:
                                 raise ValueError('PD draft count does not match the decode strategy.')
+                            self._engine_loop.start_pd_receive(msg)
                         except (ValueError, RuntimeError) as error:
                             scheduler.end_session(session_id)
                             self._response(req.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=str(error))

@@ -318,6 +318,8 @@ class Scheduler:
         while migration_waiting and len(migration_ready) < max_batches:
             seq = migration_waiting.pop(0)
             handoff = seq.migration_request.handoff
+            if handoff is not None and not self.pd_coordinator.can_admit_receive(seq):
+                continue
             # Reserve the target verification and draft tail before pinning a
             # receive, so a full prompt cannot strand D without decode space.
             prealloc_size = 2 * len(handoff.draft_token_ids) + 1 if handoff is not None else 0

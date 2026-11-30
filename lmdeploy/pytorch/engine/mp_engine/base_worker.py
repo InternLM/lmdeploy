@@ -117,6 +117,7 @@ class EngineInstancePool:
         # enlarge `num_instance`, otherwise an sequence cannot be stopped in time
         self.num_instance = self.engine.engine_config.max_batch_size * 2
         self.pool = None
+        self.pd_instances = {}
 
     def create_instance_pool(self, num_instance: int):
         """Create instance pool."""
@@ -127,8 +128,20 @@ class EngineInstancePool:
         return pool
 
     @asynccontextmanager
-    async def instance(self):
+    async def instance(self, *, pd_receive=False):
         """Get an instance from the pool."""
+        if pd_receive:
+            from lmdeploy.pytorch.envs import pd_max_pending_receives
+
+            if len(self.pd_instances) >= pd_max_pending_receives:
+                raise RuntimeError('PD engine instance limit exceeded.')
+            instance = self.engine.create_instance()
+            self.pd_instances[id(instance)] = instance
+            try:
+                yield instance
+            finally:
+                del self.pd_instances[id(instance)]
+            return
         # lazy create pool
         if self.pool is None:
             self.pool = self.create_instance_pool(self.num_instance)
@@ -148,10 +161,11 @@ class EngineInstancePool:
         async with self.instance() as instance:
             return await instance.async_cancel(session_id)
 
-    async def async_stream_infer(self, *args, **kwargs):
+    async def async_stream_infer(self, session_id, input_ids, gen_config=None, **kwargs):
         """Send stream inference request."""
-        async with self.instance() as instance:
-            async for result in instance.async_stream_infer(*args, **kwargs):
+        migration = gen_config.migration_request if gen_config is not None else None
+        async with self.instance(pd_receive=migration is not None and migration.handoff is not None) as instance:
+            async for result in instance.async_stream_infer(session_id, input_ids, gen_config=gen_config, **kwargs):
                 yield result
 
 
