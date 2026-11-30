@@ -1,22 +1,29 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Check FlashKDA's packed activations and compact state ownership."""
-import os
 
 import pytest
 import torch
 
 
-@pytest.mark.parametrize('checkpoint', [False, True])
+@pytest.mark.parametrize(('backend', 'checkpoint'), [('direct', False), ('direct', True), ('fla', False)])
 @pytest.mark.parametrize('state_dtype', [torch.float32, torch.bfloat16])
-def test_indexed_flashkda_prefill(checkpoint, state_dtype):
-    library = os.getenv('LMDEPLOY_GLM53_FLASHKDA_LIBRARY')
-    if not library or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
-        pytest.skip('Set LMDEPLOY_GLM53_FLASHKDA_LIBRARY on SM90 to run this provider test.')
-    from lmdeploy.pytorch.backends.cuda.flashkda import load_flashkda_prefill
+def test_indexed_flashkda_prefill(backend, checkpoint, state_dtype):
+    from lmdeploy.pytorch import envs
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('Requires SM90.')
+    from lmdeploy.pytorch.backends.cuda.flashkda import load_fla_flashkda_prefill, load_flashkda_prefill
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata
     from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_kda
 
-    run = load_flashkda_prefill(library)
+    if backend == 'fla':
+        if not envs.fla_flash_kda:
+            pytest.skip('Enable FLA_FLASH_KDA to test the FLA wheel.')
+        run = load_fla_flashkda_prefill()
+    else:
+        if not envs.glm53_flashkda:
+            pytest.skip('Enable LMDEPLOY_GLM53_FLASHKDA to test the direct provider.')
+        run = load_flashkda_prefill(envs.glm53_flashkda_library)
     torch.manual_seed(42)
     lengths = [0, 137, 79, 67, 65, 32, 81]
     heads, dim = 8, 128
@@ -80,3 +87,49 @@ def test_indexed_flashkda_prefill(checkpoint, state_dtype):
         assert torch.equal(backing[:, 0], before[:, 0])
         if checkpoint:
             assert torch.equal(pool[11], pool[4])
+
+
+@pytest.mark.parametrize(('fla', 'direct', 'checkpoint', 'expected'), [
+    (False, False, False, 'indexed'),
+    (True, False, False, 'fla'),
+    (True, False, True, 'indexed'),
+    (False, True, False, 'direct'),
+    (True, True, False, 'direct'),
+    (True, True, True, 'direct'),
+])
+def test_indexed_flashkda_dispatch(monkeypatch, fla, direct, checkpoint, expected):
+    from importlib.util import find_spec
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('Requires SM90.')
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.backends.cuda import flashkda
+    from lmdeploy.pytorch.kernels.cuda import indexed_chunk_gated_delta as chunk
+    from tests.pytorch.kernel.test_compact_backend import _case
+
+    calls = []
+
+    def track(name, op):
+        def run(*args, **kwargs):
+            calls.append(name)
+            return op(*args, **kwargs)
+        return run
+
+    monkeypatch.setenv('FLA_FLASH_KDA', str(int(fla)))
+    monkeypatch.setattr(envs, 'fla_flash_kda', fla)
+    monkeypatch.setattr(envs, 'glm53_flashkda', direct)
+    monkeypatch.setattr(chunk, 'indexed_chunk_kda', track('indexed', chunk.indexed_chunk_kda))
+    if fla and not direct:
+        wheel = pytest.importorskip('flash_kda')
+        monkeypatch.setattr(wheel, '_fwd_raw', track('fla', wheel._fwd_raw))
+    if direct:
+        if not envs.glm53_flashkda_library and find_spec('lmdeploy_flashkda') is None:
+            pytest.skip('Requires the indexed FlashKDA provider.')
+        load = flashkda.load_flashkda_prefill
+        monkeypatch.setattr(flashkda, 'load_flashkda_prefill', lambda path: track('direct', load(path)))
+    run, meta, _, conv, rec, _, _ = _case(monkeypatch, 'kda', [1, 72, 137], [0, 2048, 128], 1, checkpoint)
+    before = rec[meta.ssm_state_meta.input_state_ids].clone()
+    output = run(meta, conv, rec)
+    assert calls == [expected]
+    assert torch.isfinite(output).all()
+    assert torch.equal(before, rec[meta.ssm_state_meta.input_state_ids])

@@ -42,9 +42,16 @@ class CudaKdaImpl(KdaImpl):
     def __init__(self, indexed_state: bool = False):
         self.indexed_state = indexed_state
         self.flashkda_prefill = None
-        if indexed_state and envs.glm53_flashkda_library and torch.cuda.get_device_capability() == (9, 0):
-            from .flashkda import load_flashkda_prefill
-            self.flashkda_prefill = load_flashkda_prefill(envs.glm53_flashkda_library)
+        self.flashkda_supports_checkpoints = False
+        if indexed_state and (envs.glm53_flashkda or envs.fla_flash_kda):
+            capability = torch.cuda.get_device_capability()
+            if envs.glm53_flashkda and capability == (9, 0):
+                from .flashkda import load_flashkda_prefill
+                self.flashkda_prefill = load_flashkda_prefill(envs.glm53_flashkda_library)
+                self.flashkda_supports_checkpoints = True
+            elif envs.fla_flash_kda and capability in ((9, 0), (10, 0), (10, 3), (12, 0)):
+                from .flashkda import load_fla_flashkda_prefill
+                self.flashkda_prefill = load_fla_flashkda_prefill()
         try:
             from fla.modules.conv.triton.ops import (
                 causal_conv1d_fwd,
@@ -485,7 +492,8 @@ class CudaKdaImpl(KdaImpl):
         prefill = metadata.ssm_prefill_meta
         if (self.flashkda_prefill is not None and head_dim == 128 and q.dtype == torch.bfloat16
                 and recurrent_state.dtype in (torch.float32, torch.bfloat16) and lower_bound is not None
-                and recurrent_state[0].is_contiguous()):
+                and recurrent_state[0].is_contiguous()
+                and (prefill.checkpoint_ids is None or self.flashkda_supports_checkpoints)):
             return self.flashkda_prefill(q, k, v, gate, beta, recurrent_state, ids.input_state_ids,
                                          ids.output_state_ids[:, 0], prefill, a_log, dt_bias, lower_bound)
         # indexed_chunk_kda normalizes projection views for FLA's chunk math.

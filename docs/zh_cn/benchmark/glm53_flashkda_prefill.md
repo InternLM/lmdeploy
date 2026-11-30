@@ -4,12 +4,22 @@
 
 ## 启用与验证
 
-将与当前 PyTorch、CUDA 匹配的 provider 放在所有 worker 可读的位置。本次验证采用 vLLM 提交 `5328ae2fef` 构建的 `_flashkda_C.abi3.so`，FlashKDA 源码为 `9d9e928e`，该二进制 SHA-256 为 `108f236bf5732ab1a643cb2ede54003d0d8a282c89e0f9a3c6b355daa23db250`。启动服务前设置以下环境变量，清空该变量并重启可恢复默认配置。
+使用 `--build-arg CUDA_VERSION=cu130` 构建的生产和开发镜像分别安装两个独立的 wheel。默认走原 indexed FLA。下表适用于 H200 上满足条件的 compact indexed prefill，环境变量在启动 worker 前设置。
+
+| `FLA_FLASH_KDA` | `LMDEPLOY_GLM53_FLASHKDA` | indexed prefill                                                               |
+| --------------- | ------------------------- | ----------------------------------------------------------------------------- |
+| 0               | 0                         | 原 indexed FLA                                                                |
+| 1               | 0                         | A：经 FLA 的 `chunk_kda` 调用 `flash_kda`（`d7e3b3a`），整理连续 QKV          |
+| 0 或 1          | 1                         | C：从 `lmdeploy_flashkda` 包自动加载 `_flashkda_C.abi3.so`，直接读取 QKV 视图 |
+
+A 使用 [#5073](https://github.com/InternLM/lmdeploy/pull/5073) 的 wheel 和 PyTorch/FLA 公开入口，请保持 `FLA_DISABLE_BACKEND_DISPATCH` 未设置。A 仅支持末态，带 checkpoint 元数据的 indexed 批次走原 indexed FLA。C 独立支持末态和中间 checkpoint，使用 vLLM `5328ae2fef` 的注册代码和 `vllm-project/FlashKDA@9d9e928e` 的内核。C 只需要自己的 `lmdeploy-flashkda` 扩展和 LMDeploy 常规 CUDA 依赖，可以在没有旧 `flash_kda` wheel、没有 vLLM Python 包的环境运行。普通非 indexed 状态仍由 FLA 自己的开关控制。B 是性能实验中在 C 调用前复制 QKV 的对照组。
 
 ```bash
-export LMDEPLOY_GLM53_FLASHKDA_LIBRARY="$PROVIDER_PREFIX/_flashkda_C.abi3.so"
+export LMDEPLOY_GLM53_FLASHKDA=1
 python -m pytest -q tests/pytorch/kernel/test_flashkda_prefill.py
 ```
+
+自备兼容二进制时，`LMDEPLOY_GLM53_FLASHKDA_LIBRARY=/absolute/path/_flashkda_C.abi3.so` 可覆盖安装路径。沿用旧配置、只设置该路径也会启用 C；显式设置 `LMDEPLOY_GLM53_FLASHKDA=0` 则关闭 C。变更选项后重启 worker。下文性能测试所用参考二进制的 SHA-256 为 `108f236bf5732ab1a643cb2ede54003d0d8a282c89e0f9a3c6b355daa23db250`。
 
 拆分后的代码已在 H200 上运行上述四个 provider 用例，覆盖带 stride 的输入、非整块长度、空行、可复用的输入状态、末态及内部快照和 CUDA Graph 重放。此外在本分支的 compact backend 上跑通了实际 KDA 分派和状态别名回归。可沿 [KDA 后端入口](../../../lmdeploy/pytorch/backends/cuda/kda.py) 和 [FlashKDA 状态导出](../../../lmdeploy/pytorch/backends/cuda/flashkda.py) 阅读。
 
@@ -17,7 +27,7 @@ python -m pytest -q tests/pytorch/kernel/test_flashkda_prefill.py
 
 ## H200 四组 prefill 对照
 
-四组使用相同的 indexed 卷积、输入 state ID 和输出 state ID。A（FLA）调用原 `indexed_chunk_kda`。A（Docker FlashKDA）通过仅用于评测的适配代码读写同一 indexed 状态池，整理 QKV 后以 `FLA_FLASH_KDA=1` 调用 FLA 0.5.2 的公开 `chunk_kda`，确认命中 [#5073](https://github.com/InternLM/lmdeploy/pull/5073) 固定的 `d7e3b3a` wheel。B 和 C 使用本文的 `9d9e928e` provider，B 在计时内复制三份 QKV，C 直接读原视图。
+四组使用相同的 indexed 卷积、输入 state ID 和输出 state ID。A（FLA）调用原 `indexed_chunk_kda`。A（Docker FlashKDA）通过评测时的适配代码读写同一 indexed 状态池，整理 QKV 后以 `FLA_FLASH_KDA=1` 调用 FLA 0.5.2 的公开 `chunk_kda`，确认命中 [#5073](https://github.com/InternLM/lmdeploy/pull/5073) 固定的 `d7e3b3a` wheel。B 和 C 使用本文的 `9d9e928e` provider，B 在计时内复制三份 QKV，C 直接读原视图。
 
 | 范围                            |   A (FLA) | A (Docker FlashKDA) | B (contiguous) | C (strided) | Docker → C |  B → C | FLA → C |
 | ------------------------------- | --------: | ------------------: | -------------: | ----------: | ---------: | -----: | ------: |
@@ -27,7 +37,7 @@ python -m pytest -q tests/pytorch/kernel/test_flashkda_prefill.py
 | 8K 第 20 层，完整 decoder block | 14.504 ms |           13.932 ms |      13.320 ms |   12.986 ms |      6.79% |  2.51% |  10.47% |
 | 64K 整模 prefill                |   5.590 s |             5.406 s |        5.291 s |     5.179 s |      4.19% |  2.11% |   7.35% |
 
-整模在 8×H200 上 以 DP8/EP8/TP1 运行，固定 DeepGEMM MegaMoE 和权重，每 rank 同时处理一个请求。每条 64K 输入按 8K 分八次前向，覆盖 34 个 KDA 层。八轮配对复用相同输入，预热和清空缓存位于计时之外，取每轮最慢 rank 耗时再求均值。第 20 层三行的测量边界逐层包含。仅测递推的一行使用一张 H200，64 个 128 维 head、BF16 激活和 FP32 状态，取 12 轮 CUDA Graph 计时中位数。Docker wheel 的对照只导出末态。计时使用集成提交 `cb2b9b53` 的固定形状基准程序，FlashKDA 适配器与本分支逐字节一致。在普通非 indexed 状态分支，直接切换 Docker wheel 的开关，另测得 64K 整模耗时为 5.539 → 5.361 s。
+整模在 8×H200 上以 DP8/EP8/TP1 运行，固定 DeepGEMM MegaMoE 和权重，每 rank 同时处理一个请求。每条 64K 输入按 8K 分八次前向，覆盖 34 个 KDA 层。八轮配对复用相同输入，预热和清空缓存位于计时之外，取每轮最慢 rank 耗时再求均值。第 20 层三行的测量边界逐层包含。仅测递推的一行使用一张 H200，64 个 128 维 head、BF16 激活和 FP32 状态，取 12 轮 CUDA Graph 计时中位数。Docker wheel 的对照只导出末态。计时使用集成提交 `cb2b9b53` 的固定形状基准程序，FlashKDA 适配器与本分支逐字节一致。在普通非 indexed 状态分支，直接切换 Docker wheel 的开关，另测得 64K 整模耗时为 5.539 → 5.361 s。
 
 ### 数值误差
 
