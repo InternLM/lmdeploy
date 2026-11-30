@@ -97,6 +97,7 @@ class EngineLoopConfig:
     enable_metrics: bool = False
     enable_transfer_obj_ref: bool = False
     has_request_state: bool = False
+    shared_prefill_chunk_size: int | None = None
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -106,7 +107,9 @@ class EngineLoopConfig:
         else:
             num_speculative_tokens = engine.specdecode_config.num_speculative_tokens
 
+        policy = getattr(engine.cache_config, 'prefill_chunk_policy', None)
         return EngineLoopConfig(
+            shared_prefill_chunk_size=policy.shared_rows if policy else None,
             role=engine.engine_config.role,
             has_request_state=bool(engine.model_config.state_cache_specs),
             num_speculative_tokens=num_speculative_tokens,
@@ -580,7 +583,14 @@ class EngineLoop:
         wait_for_stop = (ssm_state_access_id is None and has_model_work and running
                          and self.config.has_request_state and self.compact_state_manager is None
                          and self._may_finish_turn(running, model_inputs))
-        wait_for_output = wait_for_stop or model_checkpoint
+        # A prefetched successor is already committed. For a large adaptive
+        # chunk, sample new arrivals at its completion before selecting the next.
+        large_chunk = False
+        if (ssm_state_access_id is None and getattr(model_inputs, 'is_chunk', False)
+                and not model_inputs.is_last_chunk):
+            shared_limit = getattr(self.config, 'shared_prefill_chunk_size', None)
+            large_chunk = shared_limit is not None and model_inputs.max_q_seqlen > shared_limit
+        wait_for_output = wait_for_stop or model_checkpoint or large_chunk
         forward_inputs, next_running = (None, None) if wait_for_output else await self._prefetch_next_inputs()
         out = await self.executor.get_output_async()
         completed_access_id = out.ssm_state_access_id if out is not None else None

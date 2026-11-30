@@ -9,6 +9,24 @@ from lmdeploy.pytorch.disagg.config import EngineRole
 GDN_STATE_NAMES = ('gdn_conv', 'gdn_recurrent')
 
 
+class NCPPrefillChunkPolicy:
+    """Size an isolated prefill against free memory after weights, state and
+    KV."""
+    chunk_sizes = (4096, 8192, 16384)
+    shared_rows = chunk_sizes[0]
+    max_rows = chunk_sizes[-1]
+
+    @classmethod
+    def select_capacity(cls, configured_rows: int, headroom: int, hidden_size: int) -> int:
+        # Above 4K the H200 allocator high-water mark grew by up to 12.33 GiB
+        # per extra 8K rows at width 4096. Round up for temporary and graph pools.
+        bytes_per_row = 512 * hidden_size
+        for rows in reversed(cls.chunk_sizes[1:]):
+            if rows <= configured_rows and rows * bytes_per_row <= headroom:
+                return rows
+        return min(configured_rows, cls.shared_rows)
+
+
 def build_state_specs(config):
     """Declare full request state; recurrent S axes are [value_head, key,
     value]."""
@@ -47,6 +65,7 @@ def validate_cache_config(cache_config):
         raise ValueError('NCP quantized KV caches are not supported.')
     if cache_config.role != EngineRole.Hybrid or cache_config.kv_transfer_config is not None:
         raise ValueError('NCP cache transfer requires complete recurrent/concept state and is not supported yet.')
+    cache_config.prefill_chunk_policy = NCPPrefillChunkPolicy
     if cache_config.enable_prefix_caching and cache_config.use_mooncake_store:
         raise ValueError('NCP prefix checkpoints are supported only in the local engine.')
     if cache_config.enable_prefix_caching and not cache_config.prefix_cache_save_prompt_tail:

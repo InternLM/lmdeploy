@@ -136,6 +136,7 @@ class InputsMakerConfig:
     is_ssm: bool = False
     requires_sequence_info: bool = False
     prefill_checkpoint_policy: type | None = None
+    shared_prefill_chunk_size: int | None = None
     enable_mixed_prefill: bool = False
     enable_decode_checkpoints: bool = False
     dp: int = 1
@@ -148,6 +149,7 @@ class InputsMakerConfig:
     def from_engine(engine: 'Engine'):
         cache_config = engine.cache_config
         model_config = engine.model_config
+        chunk_policy = getattr(cache_config, 'prefill_chunk_policy', None)
         prefill_interval = engine.engine_config.prefill_interval
         kwargs = dict()
         if prefill_interval is not None:
@@ -167,6 +169,8 @@ class InputsMakerConfig:
             prefix_cache_decode_state_interval=cache_config.prefix_cache_decode_state_interval,
             is_ssm=len(cache_config.states_shapes) > 0,
             prefill_checkpoint_policy=cache_config.prefill_checkpoint_policy,
+            shared_prefill_chunk_size=(chunk_policy.shared_rows if chunk_policy is not None
+                                       and cache_config.max_prefill_token_num > chunk_policy.shared_rows else None),
             requires_sequence_info=getattr(model_config, 'requires_sequence_info', False),
             enable_mixed_prefill=(getattr(model_config, 'supports_mixed_prefill', False)
                                   and cache_config.role == EngineRole.Hybrid
@@ -206,7 +210,7 @@ class LongContextChunker:
 
     def is_long_context(self, seq: 'SchedulerSequence'):
         """Is long context."""
-        limit = get_long_context_chunk_limit(seq, self.max_prefill_token_num)
+        limit = get_long_context_chunk_limit(seq, self.next_token_limit or self.max_prefill_token_num)
         if seq._seq_meta.prefill_save_alignment:
             plan = plan_long_context_chunk(seq, limit, include_multimodals=False)
             return not plan.is_last_chunk
@@ -231,7 +235,7 @@ class LongContextChunker:
         if seq is None:
             return 0, None
 
-        limit = limit_long_context_checkpoint(seq, self.max_prefill_num)
+        limit = limit_long_context_checkpoint(seq, self.next_token_limit or self.max_prefill_num)
         plan = plan_long_context_chunk(seq, limit, self.multimodals)
         return plan.chunk_size, plan.multimodals
 
@@ -239,7 +243,7 @@ class LongContextChunker:
         """Is last chunk."""
         if self.seq is None:
             return True
-        limit = limit_long_context_checkpoint(self.seq, self.max_prefill_num)
+        limit = limit_long_context_checkpoint(self.seq, self.next_token_limit or self.max_prefill_num)
         if self.seq._seq_meta.prefill_save_alignment:
             return plan_long_context_chunk(self.seq, limit, self.multimodals,
                                            include_multimodals=False).is_last_chunk
@@ -252,6 +256,7 @@ class LongContextChunker:
         self.next_step: int = 0
         self.max_prefill_num: int = self.max_prefill_token_num
         self.has_multimodal = False
+        self.next_token_limit: int | None = None
 
     def update_step(self, inputs: ModelInputs):
         """Step chunker."""
@@ -262,6 +267,7 @@ class LongContextChunker:
             return
         assert inputs.is_chunk
         chunk_size = inputs.max_q_seqlen
+        self.next_token_limit = None
         self.next_step += chunk_size
         self.seq.set_step(self.next_step)
 
@@ -389,6 +395,7 @@ class _ForwardInputsTask:
         # scheduler prefill. Without an active chunk, honor do_prefill().
         maker.long_context_chunker.check_enable()
         if maker.long_context_chunker.enabled():
+            self._limit_contended_chunk()
             self._select_active_chunk_work()
         elif state.prefill:
             self._select_prefill_work()
@@ -483,6 +490,15 @@ class _ForwardInputsTask:
                 self._try_active_chunk()
         else:
             self._try_active_chunk()
+
+    def _limit_contended_chunk(self):
+        """Keep one short block decision until the next actual long
+        dispatch."""
+        limit = getattr(self.maker.config, 'shared_prefill_chunk_size', None)
+        if limit is None or limit >= self.maker.config.max_prefill_token_num:
+            return
+        if self.scheduler.has_waiting() or self.scheduler.num_ready() + self.scheduler.num_running() > 1:
+            self.maker.long_context_chunker.next_token_limit = limit
 
     def _should_defer_active_chunk(self):
         """Check whether the active long-context chunk should yield this
@@ -631,7 +647,19 @@ class _ForwardInputsTask:
                                       swap_in_map=scheduler_output.swap_in_map,
                                       swap_out_map=scheduler_output.swap_out_map)
 
-        if len(running) == 1 and maker.long_context_chunker.is_long_context(running[0]):
+        chunker = maker.long_context_chunker
+        start_chunk = False
+        shared_limit = getattr(maker.config, 'shared_prefill_chunk_size', None)
+        if len(running) == 1 and (shared_limit is None or not chunker.enabled()):
+            seq = running[0]
+            # Use the reservation selected during admission even if prefix
+            # lookup or eviction changed the waiting population in that turn.
+            if shared_limit is not None and seq.kv_token_limit is not None:
+                chunker.next_token_limit = seq.kv_token_limit - seq.num_history_ids
+            start_chunk = chunker.is_long_context(seq)
+            if not start_chunk:
+                chunker.next_token_limit = None
+        if start_chunk:
             maker.long_context_chunker.set_seq(running[0])
             if maker.long_context_chunker.is_last_chunk():
                 # A prefix-cache restore can skip past a large multimodal

@@ -814,18 +814,21 @@ class _PrefillScheduler:
         self.eviction_helper = eviction_helper
         self.load_coordinator = load_coordinator
         self.last_schedule_had_pending_lookup = False
+        self._admission_chunk_size = None
         self._long_prefill_policy = _envs.opt_ttft_policy
         self._long_prefill_aging_seconds_per_chunk = max(
             0.001,
             _envs.opt_ttft_aging_sec,
         )
 
+    def _chunk_budget(self, num_requests: int):
+        budget = self.cache_config.max_prefill_token_num
+        policy = getattr(self.cache_config, 'prefill_chunk_policy', None)
+        return min(budget, policy.shared_rows) if policy is not None and num_requests > 1 else budget
+
     def _long_context_chunk_limit(self, seq: SchedulerSequence):
-        """Return the token budget for one long-context chunk."""
-        return get_long_context_chunk_limit(
-            seq,
-            self.cache_config.max_prefill_token_num,
-        )
+        """Return the current admission turn's token budget."""
+        return get_long_context_chunk_limit(seq, self._admission_chunk_size or self.cache_config.max_prefill_token_num)
 
     def _next_long_context_chunk_end(
         self,
@@ -842,9 +845,10 @@ class _PrefillScheduler:
         )
         return plan.chunk_end
 
-    def _prefill_kv_token_limit(self, seq: SchedulerSequence):
+    def _prefill_kv_token_limit(self, seq: SchedulerSequence, budget: int | None = None):
         """Limit KV allocation for a non-final long-context prefill chunk."""
-        max_prefill_num = self._long_context_chunk_limit(seq)
+        max_prefill_num = (self._long_context_chunk_limit(seq) if budget is None
+                           else get_long_context_chunk_limit(seq, budget))
         if seq.num_token_ids <= max_prefill_num and not seq._seq_meta.prefill_save_alignment:
             return None
         end = self._next_long_context_chunk_end(seq, max_prefill_num)
@@ -871,12 +875,10 @@ class _PrefillScheduler:
         seq.kv_token_limit = kv_token_limit
         return 0
 
-    def has_waiting_long_prefill(self, waiting: SeqList):
-        """Whether a waiting request needs a non-final prefill chunk."""
-        return any(
-            self._prefill_kv_token_limit(seq) is not None
-            for seq in waiting
-        )
+    def has_waiting_long_prefill(self, waiting: SeqList, num_active: int = 0):
+        """Classify waiting prompts with the budget for the upcoming turn."""
+        budget = self._chunk_budget(len(waiting) + num_active)
+        return any(self._prefill_kv_token_limit(seq, budget) is not None for seq in waiting)
 
     def reserve_long_context_chunk(
         self,
@@ -922,6 +924,7 @@ class _PrefillScheduler:
         reserved_decode_tokens: int = 0,
     ):
         """Select prefills within the token budget left by retained decode."""
+        self._admission_chunk_size = self._chunk_budget(len(waiting) + num_ready + num_running)
         if not 0 <= reserved_decode_tokens <= self.cache_config.max_prefill_token_num:
             raise ValueError('Reserved decode rows exceed the forward token budget.')
         self.last_schedule_had_pending_lookup = False

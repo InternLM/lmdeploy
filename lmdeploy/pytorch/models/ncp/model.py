@@ -19,8 +19,8 @@ from lmdeploy.pytorch.nn.gated_delta import GatedDeltaChunkWorkspace
 from lmdeploy.pytorch.nn.mudd import CrossMudd
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 
+from .cache import NCPPrefillChunkPolicy
 from .layers import NCPGatedDeltaNet, NCPLayer, NCPNorm, make_linear, make_parameter
-from .metadata import NCPPrefixCheckpointPolicy
 from .routing import NCPConceptInjection, NCPCrossRoute, NCPRoutes
 
 
@@ -125,7 +125,7 @@ class NCPModel(nn.Module):
         self.fusion_alpha = make_parameter((), dtype, device)
         build_ctx = get_build_model_context()
         max_requests = max(1, build_ctx.max_batch_size)
-        max_rows = min(NCPPrefixCheckpointPolicy.max_packed_rows,
+        max_rows = min(NCPPrefillChunkPolicy.max_rows,
                        max(128, max_requests, build_ctx.max_prefill_token_num))
         self.gdn_workspace = GatedDeltaChunkWorkspace(self.encoder.layers[0].attention.gdn.spec,
                                                      max_requests, max_rows, dtype, device)

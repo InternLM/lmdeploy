@@ -311,6 +311,20 @@ def test_runtime_size_reserves_dsa_score_workspace(monkeypatch):
     assert max_prefill_token_num == 16
 
 
+@pytest.mark.parametrize(('rank_free_gib', 'expected'), [(48, 16384), (32, 8192), (24, 4096)])
+def test_ncp_prefill_budget_preserves_explicit_kv_on_every_rank(rank_free_gib, expected):
+    from lmdeploy.pytorch.models.ncp.cache import NCPPrefillChunkPolicy
+
+    executor = object.__new__(ExecutorBase)
+    executor.model_config = SimpleNamespace(hidden_size=4096)
+    executor.cache_config = SimpleNamespace(prefill_chunk_policy=NCPPrefillChunkPolicy, cache_max_entry_count=0.8,
+                                           max_prefill_token_num=16384, max_batches=32, num_gpu_blocks=16384, dcp=1)
+    executor.specdecode_config = None
+    plans = [_WorkerCachePlanSizes(target=1 << 20)] * 2
+    _, capacity = executor._get_runtime_size([128 << 30, rank_free_gib << 30], plans, vocab_size=248320)
+    assert capacity == expected
+
+
 def test_get_min_num_gpu_blocks_rejects_worker_count_mismatch():
     with pytest.raises(ValueError, match='same worker ranks'):
         ExecutorBase._get_min_num_gpu_blocks([4096, 4096], [256])

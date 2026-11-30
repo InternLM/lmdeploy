@@ -217,7 +217,7 @@ class Scheduler:
 
     def has_waiting_long_prefill(self):
         """Whether a waiting request would need a non-final prefill chunk."""
-        return self._prefill_scheduler.has_waiting_long_prefill(self.waiting)
+        return self._prefill_scheduler.has_waiting_long_prefill(self.waiting, self.num_ready() + self.num_running())
 
     def reserve_long_context_chunk(self,
                                    seq: SchedulerSequence,

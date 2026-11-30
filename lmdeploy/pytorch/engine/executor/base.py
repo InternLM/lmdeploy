@@ -344,6 +344,17 @@ class ExecutorBase:
         max_batches = self.cache_config.max_batches
         rank_cache_block_sizes = self._get_rank_cache_block_sizes(cache_block_sizes)
         dsa_score_workspace = self._get_dsa_score_workspace_size()
+        policy = getattr(self.cache_config, 'prefill_chunk_policy', None)
+        if policy is not None and max_prefill_token_num > policy.shared_rows:
+            # Preserve room for the explicitly requested pages, or the auto KV
+            # allowance of the shared-load budget. Use the tightest worker rank.
+            shared_runtime = (policy.shared_rows + max_batches * 2) * vocab_size * 2
+            blocks = self.cache_config.num_gpu_blocks or self._get_min_num_gpu_blocks(
+                [int((free - shared_runtime) * cache_max_entry_count) for free in free_mems],
+                rank_cache_block_sizes)
+            headroom = min(free - size * max(0, blocks) for free, size in zip(free_mems, rank_cache_block_sizes))
+            max_prefill_token_num = policy.select_capacity(
+                max_prefill_token_num, headroom, self.model_config.hidden_size)
         runtime_cache_size = 0
         while max_prefill_token_num > 0:
             # Runtime buffers scale mostly with the prefill token budget and
@@ -514,7 +525,10 @@ class ExecutorBase:
             if max_prefill_token_num <= 0:
                 raise RuntimeError('No enough gpu memory for runtime.')
             self.cache_config.max_prefill_token_num = max_prefill_token_num
-            logger.warning(f'No enough memory. Update max_prefill_token_num={max_prefill_token_num}')
+            if getattr(self.cache_config, 'prefill_chunk_policy', None) is not None:
+                logger.info('Selected prefill token budget %d after runtime and cache sizing.', max_prefill_token_num)
+            else:
+                logger.warning(f'No enough memory. Update max_prefill_token_num={max_prefill_token_num}')
 
         if spec_cache_config is not None:
             spec_cache_config.max_prefill_token_num = max_prefill_token_num

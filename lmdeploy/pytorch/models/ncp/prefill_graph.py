@@ -14,6 +14,8 @@ from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import (
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
 from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 
+from .cache import NCPPrefillChunkPolicy
+
 _MAX_PACKED_PREFILL_ROWS = 4096
 
 
@@ -70,8 +72,10 @@ class NCPStageGraph:
         self.stack = stack
         self.routes = routes
         self.max_tokens = max_tokens
-        self.resume_sizes = sorted({n for n in (1, 4, 16, 64, 256 // divisor, 512 // divisor,
-                                                768 // divisor, 1024 // divisor, max_tokens) if n <= max_tokens})
+        chunk_sizes = (rows // divisor for rows in NCPPrefillChunkPolicy.chunk_sizes)
+        resume_sizes = (1, 4, 16, 64, 256 // divisor, 512 // divisor, 768 // divisor, 1024 // divisor,
+                        *chunk_sizes, max_tokens)
+        self.resume_sizes = sorted({size for size in resume_sizes if size <= max_tokens})
         self.manager = PiecewiseGraphManager(self)
 
     def reset(self):

@@ -855,6 +855,17 @@ def test_scheduler_reads_opt_ttft_env(monkeypatch):
     assert scheduler._prefill_scheduler._long_prefill_aging_seconds_per_chunk == 0.25
 
 
+def test_waiting_prefill_reserves_shared_chunk_if_another_request_waits():
+    scheduler, block_size = _make_scheduler_for_long_context_chunks(num_gpu_blocks=32)
+    scheduler.cache_config.max_prefill_token_num = 8 * block_size
+    scheduler.cache_config.prefill_chunk_policy = type('ChunkPolicy', (), {'shared_rows': 2 * block_size})
+    long = scheduler.add_session(10).add_sequence([1] * (16 * block_size))
+    scheduler.add_session(11).add_sequence([2] * block_size)
+    output = scheduler.schedule(is_prefill=True, prefer_long_prefill=True)
+    assert output.running == [long]
+    assert long.kv_token_limit == 2 * block_size
+
+
 def test_schedule_prefill_prefer_long_fifo_policy_keeps_oldest_huge_waiter_first():
     scheduler, block_size = _make_scheduler_for_long_context_chunks(num_gpu_blocks=8)
     scheduler._prefill_scheduler._long_prefill_policy = 'fifo'

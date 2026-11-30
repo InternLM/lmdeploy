@@ -193,6 +193,7 @@ class CacheConfig:
     # The model can restore both state and private KV inside its last prompt block.
     prefix_cache_save_prompt_tail: bool = False
     prefill_checkpoint_policy: type | None = None
+    prefill_chunk_policy: type | None = None
 
     def __post_init__(self):
         """Post init."""

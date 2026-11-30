@@ -1297,6 +1297,27 @@ def test_last_long_context_chunk_waits_for_prefill_turn_with_decode_ready():
     assert maker.long_context_chunker.enabled()
 
 
+def test_contended_chunk_limit_persists_through_short_turn_then_reopens():
+    seq = _DummySeq(history_ids=0, token_ids=48, all_multimodals={}, input_multimodals={})
+    chunker = LongContextChunker(16)
+    chunker.set_seq(seq)
+    assert chunker.next_chunk_size()[0] == 16
+    chunker.update_step(SimpleNamespace(is_chunk=True, max_q_seqlen=16))
+    waiting = [object()]
+    scheduler = SimpleNamespace(has_waiting=lambda: bool(waiting), num_ready=lambda: 0, num_running=lambda: 1)
+    maker = SimpleNamespace(long_context_chunker=chunker,
+                            config=SimpleNamespace(max_prefill_token_num=16, shared_prefill_chunk_size=4))
+    task = SimpleNamespace(maker=maker, scheduler=scheduler)
+    constrain = inputs_maker_module._ForwardInputsTask._limit_contended_chunk
+    constrain(task)
+    waiting.clear()
+    constrain(task)
+    assert chunker.next_chunk_size()[0] == 4
+    chunker.update_step(SimpleNamespace(is_chunk=True, max_q_seqlen=4))
+    assert chunker.next_step == 20
+    assert chunker.next_chunk_size()[0] == 16
+
+
 def test_active_long_context_chunk_round_robin_does_not_starve_with_waiting_short_prefills():
     long_seq = _DummySeq(history_ids=0, token_ids=2048, all_multimodals={}, input_multimodals={})
     short_seqs = [
