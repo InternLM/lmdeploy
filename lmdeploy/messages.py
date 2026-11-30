@@ -657,11 +657,11 @@ class PytorchEngineConfig:
     kv_transfer_config: KVTransferConfig | dict[str, Any] | None = None
     piecewise_cudagraph_max_tokens: int | None = None
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
-    moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
+    moe_backend: Literal['default', 'deepgemm_mega_moe', 'flashinfer_mega_moe'] = 'default'
 
     def __post_init__(self):
         """Check input validation."""
-        if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
+        if self.moe_backend not in ('default', 'deepgemm_mega_moe', 'flashinfer_mega_moe'):
             raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
         if self.moe_backend != 'default' and (self.dp, self.ep, self.tp, self.device_type) != (8, 8, 1, 'cuda'):
             raise ValueError('SM90 MegaMoE requires CUDA and DP8 + EP8 + TP1.')

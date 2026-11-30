@@ -802,7 +802,9 @@ class DeepseekV2MoE(nn.Module):
                 self._shared_expert_tp_group = dist_ctx.mlp_tp_group.gpu_group
 
     def _forward_experts(self, hidden_states, topk_weights, topk_ids):
-        output = self.experts(hidden_states, topk_weights, topk_ids)
+        return self._add_shared_expert(hidden_states, self.experts(hidden_states, topk_weights, topk_ids))
+
+    def _add_shared_expert(self, hidden_states, output):
         if self.shared_experts is not None:
             shared_states = self.shared_experts(hidden_states)
             if self._all_reduce_shared_experts:

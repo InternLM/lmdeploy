@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepGEMM SM90 block-FP8 MegaMoE for the GLM-5.3 expert layout."""
+"""SM90 block-FP8 MegaMoE for the GLM-5.3 expert layout."""
 
 from __future__ import annotations
 
@@ -29,27 +29,40 @@ def _stage_mega_moe(hidden, ids, weights, x, x_sf, route_ids, route_weights, val
                     rows, H: tl.constexpr, K: tl.constexpr, HIDDEN_ROW: tl.constexpr,
                     SF_ROW: tl.constexpr, SF_COL: tl.constexpr, IDS_ROW: tl.constexpr, WEIGHTS_ROW: tl.constexpr,
                     HAS_VALID_COUNT: tl.constexpr, DUMMY: tl.constexpr, ROUTED_SCALE: tl.constexpr,
-                    SHARED_BLOCK_M: tl.constexpr, SHARED_SF_COL: tl.constexpr):
+                    SHARED_BLOCK_M: tl.constexpr, SHARED_SF_COL: tl.constexpr,
+                    TAIL_ROWS: tl.constexpr = 0, CAPACITY: tl.constexpr = 0):
     row = tl.program_id(0)
     has_row = row < rows
-    # The graph's live device scalar supersedes the captured dummy flag.
+    if TAIL_ROWS > 0:
+        if not has_row:
+            # The pull backend scans every routing slot, even on idle ranks.
+            # Clear a contiguous tile of invalid routes without staging activations.
+            start = rows + (row - rows) * TAIL_ROWS
+            slots = start * K + tl.arange(0, TAIL_ROWS * K)
+            tl.store(route_ids + slots, -1, mask=slots < CAPACITY * K)
+            tl.store(route_weights + slots, 0, mask=slots < CAPACITY * K)
+            return
     valid = has_row & (not DUMMY)
     if HAS_VALID_COUNT:
         valid = has_row & (row < tl.load(valid_tokens))
     columns = tl.arange(0, H)
     values = tl.load(hidden + row * HIDDEN_ROW + columns, mask=valid, other=0).to(tl.float32)
     grouped = tl.reshape(values, (H // 128, 128))
-    scales = tl.maximum(tl.max(tl.abs(grouped), 1) / 448.0, 1.e-4 / 448.)
-    scaled = grouped / scales[:, None]
+    scales = tl.maximum(tl.max(tl.abs(grouped), 1) / 448.0, 1.e-30 if TAIL_ROWS else 1.e-4 / 448.)
+    if TAIL_ROWS:
+        scaled = tl.div_rn(grouped, scales[:, None])
+    else:
+        scaled = grouped / scales[:, None]
     quantized = tl.reshape(tl.clamp(scaled, -448.0, 448.0), (H,))
     tl.store(x + row * H + columns, quantized, mask=has_row)
     tl.store(x_sf + row * SF_ROW + tl.arange(0, H // 128) * SF_COL, scales, mask=has_row)
-    # DeepGEMM lays each shared-expert block of token scales out in a
-    # 128-row TMA tile, with the M lanes permuted within the tile.
-    m = row % SHARED_BLOCK_M
-    sf_row = row // SHARED_BLOCK_M * 128 + (m % 32) * 4 + m // 32
-    tl.store(shared_x + row * H + columns, quantized, mask=has_row | (rows == 0))
-    tl.store(shared_sf + sf_row + tl.arange(0, H // 128) * SHARED_SF_COL, scales, mask=has_row | (rows == 0))
+    if SHARED_BLOCK_M > 0:
+        # DeepGEMM lays each shared-expert block of token scales out in a
+        # 128-row TMA tile, with the M lanes permuted within the tile.
+        m = row % SHARED_BLOCK_M
+        sf_row = row // SHARED_BLOCK_M * 128 + (m % 32) * 4 + m // 32
+        tl.store(shared_x + row * H + columns, quantized, mask=has_row | (rows == 0))
+        tl.store(shared_sf + sf_row + tl.arange(0, H // 128) * SHARED_SF_COL, scales, mask=has_row | (rows == 0))
 
     slots = tl.arange(0, K)
     expert_ids = tl.load(ids + row * IDS_ROW + slots, mask=valid, other=-1)
@@ -59,9 +72,9 @@ def _stage_mega_moe(hidden, ids, weights, x, x_sf, route_ids, route_weights, val
 
 
 class Sm90MegaMoE:
-    """DeepGEMM runner shared by the target model's routed layers."""
+    """Common interleaved weights and group-wide workspace selection."""
 
-    def __init__(self, capacity, group, config, *, adaptive_block_m=False):
+    def __init__(self, capacity, group, config):
         import deep_gemm_mega as provider
 
         self.capacity = capacity
@@ -72,21 +85,10 @@ class Sm90MegaMoE:
         self.top_k = config.num_experts_per_tok
         self.output_scale = config.routed_scaling_factor
         self.swiglu_limit = config.swiglu_limit
-        self.prefill_runner: Sm90MegaMoE | None = None
-        self.adaptive_block_m = adaptive_block_m
+        self.prefill_runners: tuple[Sm90MegaMoE, ...] = ()
         self._gemm_gate_up = provider.sm90_fp8_grouped_gate_up
         self._interleaved_act = partial(silu_and_mul, swiglu_limit=self.swiglu_limit, precise_mul=True,
                                         gate_up_interleave=8)
-        self._launch = provider.fp8_fp4_mega_moe
-        self._transform_sf = provider.transform_fp8_block_sf_for_sm90_mega_moe
-        self._transform_weights = provider.transform_weights_for_mega_moe
-        self._get_block_m = provider.get_block_m_for_mega_moe
-        self._shared_block_ms: dict[int, int] = {}
-        self.workspace = provider.get_symm_buffer_for_mega_moe(
-            group, self.num_experts, capacity, self.top_k, self.hidden_size, self.intermediate_size,
-            num_shared_experts=config.n_shared_experts, mma_type='fp8xfp8')
-        self.shared_block_m = self._shared_block_m(capacity)
-
     def configure_experts(self, experts: FusedMoEBlockedF8):
         """DeepEP normal and MegaMoE consume the same interleaved FC1 weights."""
         experts.gate_up.gate_up_interleave = 8
@@ -111,8 +113,7 @@ class Sm90MegaMoE:
         down_sf = experts.down.weight_scale_inv
         if not gate_up.is_contiguous() or not gate_up_sf.is_contiguous():
             raise ValueError('SM90 MegaMoE packing requires contiguous checkpoint FC1 weights and scales.')
-        packed_sf = self._transform_sf(gate_up, gate_up_sf, is_l1=True)
-        down_sf = self._transform_sf(down, down_sf, is_l1=False)
+        packed_sf, down_sf = self.prepare_scales(gate_up, gate_up_sf, down, down_sf)
         if previous is not None:
             previous[0][1].copy_(packed_sf)
             if previous[1][1].data_ptr() != down_sf.data_ptr():
@@ -134,9 +135,29 @@ class Sm90MegaMoE:
             return None
         if max_rows <= self.capacity:
             return self
-        if self.prefill_runner is not None and max_rows <= self.prefill_runner.capacity:
-            return self.prefill_runner
-        return None
+        return next((runner for runner in self.prefill_runners if max_rows <= runner.capacity), None)
+
+
+class DeepGemmMegaMoE(Sm90MegaMoE):
+    fuses_shared_expert = True
+
+    def __init__(self, capacity, group, config, *, adaptive_block_m=False):
+        import deep_gemm_mega as provider
+
+        super().__init__(capacity, group, config)
+        self.adaptive_block_m = adaptive_block_m
+        self._launch = provider.fp8_fp4_mega_moe
+        self._transform_sf = provider.transform_fp8_block_sf_for_sm90_mega_moe
+        self._transform_weights = provider.transform_weights_for_mega_moe
+        self._get_block_m = provider.get_block_m_for_mega_moe
+        self._shared_block_ms: dict[int, int] = {}
+        self.workspace = provider.get_symm_buffer_for_mega_moe(
+            group, self.num_experts, capacity, self.top_k, self.hidden_size, self.intermediate_size,
+            num_shared_experts=config.n_shared_experts, mma_type='fp8xfp8')
+        self.shared_block_m = self._shared_block_m(capacity)
+
+    def prepare_scales(self, gate_up, gate_up_sf, down, down_sf):
+        return self._transform_sf(gate_up, gate_up_sf, is_l1=True), self._transform_sf(down, down_sf, is_l1=False)
 
     def stage_inputs(self, hidden, topk_weights, topk_ids, shared_block_m):
         manager = get_step_ctx_manager()
@@ -215,9 +236,20 @@ def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_
     if config.n_shared_experts != 1:
         raise ValueError('GLM-5.3 SM90 MegaMoE requires one fused shared expert.')
     group = dist_ctx.ep_gpu_group
-    decode = Sm90MegaMoE(build_ctx.deep_ep_max_tokens_per_rank, group, config)
-    if build_ctx.max_prefill_token_num > decode.capacity:
-        decode.prefill_runner = Sm90MegaMoE(build_ctx.max_prefill_token_num, group, config, adaptive_block_m=True)
-    logger.info('SM90 MegaMoE decode capacity=%d, configured prefill limit=%d tokens/rank.',
-                decode.capacity, build_ctx.max_prefill_token_num)
+    limit = build_ctx.max_prefill_token_num
+    capacity = build_ctx.deep_ep_max_tokens_per_rank
+    if build_ctx.moe_backend == 'flashinfer_mega_moe':
+        from .flashinfer_mega_moe import FlashInferMegaMoE
+
+        decode = FlashInferMegaMoE(capacity, group, config)
+        buckets = [size for size in (64, 256, 1024) if capacity < size < limit]
+        if limit > capacity:
+            buckets.append(limit)
+        decode.prefill_runners = tuple(FlashInferMegaMoE(size, group, config) for size in buckets)
+    else:
+        decode = DeepGemmMegaMoE(capacity, group, config)
+        if limit > capacity:
+            decode.prefill_runners = (DeepGemmMegaMoE(limit, group, config, adaptive_block_m=True),)
+    logger.info('%s decode capacity=%d, prefill workspaces=%s, configured limit=%d tokens/rank.',
+                build_ctx.moe_backend, capacity, tuple(r.capacity for r in decode.prefill_runners), limit)
     return decode

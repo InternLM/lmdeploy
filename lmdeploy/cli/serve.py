@@ -164,7 +164,7 @@ class SubCliServe:
         ArgumentHelper.enable_microbatch(pt_group)
         ArgumentHelper.enable_eplb(pt_group)
         pt_group.add_argument('--moe-backend',
-                              choices=['default', 'deepgemm_mega_moe'],
+                              choices=['default', 'deepgemm_mega_moe', 'flashinfer_mega_moe'],
                               default='default',
                               help='Routed MoE backend for GLM-5.3-Flash on a single SM90 node.')
         ArgumentHelper.role(pt_group)

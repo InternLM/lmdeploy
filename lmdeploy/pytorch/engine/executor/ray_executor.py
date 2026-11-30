@@ -392,7 +392,7 @@ class RayExecutor(ExecutorBase):
 
     def set_cache_config(self, cache_config: CacheConfig, spec_cache_config: CacheConfig = None):
         """Set all cache config."""
-        if self.backend_config.moe_backend == 'deepgemm_mega_moe':
+        if self.backend_config.moe_backend != 'default':
             budget = self.collective_rpc('common_prefill_budget', (cache_config.max_prefill_token_num,))[0]
             cache_config.max_prefill_token_num = budget
             if spec_cache_config is not None:
