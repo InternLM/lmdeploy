@@ -3,6 +3,7 @@
 models."""
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from torch import Tensor
 
@@ -31,9 +32,20 @@ class SelfMuddWeights:
     packed_decode_w1: Tensor | None = None
 
 
+class SelfMuddInputNorm(NamedTuple):
+    """Next attention's RMS gain and number of input streams (Q/K or Q/K/V)."""
+    gain: Tensor
+    num_streams: int
+
+
 class SelfMuddImpl(ABC):
     """Mix selected layer outputs into the next layer's Q/K/V/residual
     streams."""
+
+    def supports_input_norm(self, current: Tensor) -> bool:
+        """Whether this backend can normalize Self outputs for their next
+        attention layer."""
+        return False
 
     def prepare_decode_weights(self, router_w1: Tensor) -> Tensor | None:
         """Return an optional backend layout to refresh after each complete
@@ -42,13 +54,14 @@ class SelfMuddImpl(ABC):
 
     @abstractmethod
     def forward(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights,
-                decoding: bool = False) -> MuddStreams:
+                decoding: bool = False, input_norm: SelfMuddInputNorm | None = None) -> MuddStreams:
         """Read current [T, D] and S-1 history tensors with identical row
         order.
 
         Return four [T, D] tensors in Q/K/V/residual order, with the input dtype/device. Inputs and parameters are read-
-        only; output storage does not alias them. For compute_streams=1 all four returned references share the single
-        computed residual stream, so callers must not write in-place. CUDA NCP requires T > 0, D=4096, BF16, S in [2, 5]
+        only; output storage does not alias them. With input_norm, the consumed Q/K[/V] are already normalized; V
+        aliases K for MLA. The residual retains the raw Self output. For compute_streams=1 all four references share the
+        single computed residual, so callers must not write in-place. CUDA NCP requires T > 0, D=4096, BF16, S in [2, 5]
         and eps=1e-6. History contains depth sources for these positions, not temporal state.
         """
         raise NotImplementedError

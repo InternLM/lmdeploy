@@ -81,9 +81,20 @@ class NCPStack(nn.Module):
         decoding = isinstance(gdn_metadata, GatedDeltaDecodeMetadata)
         history = (rows,)
         streams = (rows,) * 4
+        # Cross mixing and concept injection consume raw Self streams in later stacks.
+        fuse_self = (self.stage == 'encoder' and self.use_xtuner and decoding and len(rows) <= 64
+                     and self_routes[0].operator.supports_input_norm(rows))
+        input_norm = None
         for index, layer in enumerate(self.layers):
-            current = layer(streams, row_layout, gdn_metadata, mla_metadata, state_caches, block_caches, workspace)
-            streams = self_routes[index](current, history, decoding=decoding)
+            current = layer(streams, row_layout, gdn_metadata, mla_metadata, state_caches, block_caches, workspace,
+                            input_norm is not None)
+            route = self_routes[index]
+            input_norm = (self.layers[index + 1].decode_input_norm()
+                          if fuse_self and index + 1 < len(self.layers) and route.num_sources in (2, 3) else None)
+            if input_norm is None:
+                streams = route(current, history, decoding=decoding)
+            else:
+                streams = route(current, history, decoding=decoding, input_norm=input_norm)
             if source_banks:
                 reciprocal = self.cross_operator.inverse_rms(current)
                 for i, (group, bank) in enumerate(zip(self.cross_route_groups, source_banks)):

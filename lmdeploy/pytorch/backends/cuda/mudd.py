@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """CUDA implementations of explicit Self-MUDD and Cross-MUDD routing."""
+from functools import cache
+
 import torch
 
 from lmdeploy.pytorch.kernels.cuda.mudd.selection import cross_schedule, supports_fused_routes
@@ -11,14 +13,27 @@ from ..mudd import (
     MuddStreams,
     SelfMuddBuildSpec,
     SelfMuddImpl,
+    SelfMuddInputNorm,
     SelfMuddWeights,
 )
+
+
+@cache
+def _has_input_norm_kernel():
+    try:
+        from lmdeploy.pytorch.kernels.cuda.mudd.self_route.attention_inputs import mix_attention_inputs
+    except ImportError:
+        return False
+    return callable(mix_attention_inputs)
 
 
 class CudaSelfMuddImpl(SelfMuddImpl):
     def __init__(self, spec: SelfMuddBuildSpec):
         self.spec = spec
         self.self_scores_runtime = None
+
+    def supports_input_norm(self, current: torch.Tensor) -> bool:
+        return supports_fused_routes(self.spec, current) and _has_input_norm_kernel()
 
     def prepare_decode_weights(self, router_w1: torch.Tensor) -> torch.Tensor | None:
         spec = self.spec
@@ -33,12 +48,15 @@ class CudaSelfMuddImpl(SelfMuddImpl):
         return None
 
     def forward(self, current: torch.Tensor, history: tuple[torch.Tensor, ...],
-                weights: SelfMuddWeights, decoding: bool = False) -> MuddStreams:
+                weights: SelfMuddWeights, decoding: bool = False,
+                input_norm: SelfMuddInputNorm | None = None) -> MuddStreams:
         if self.spec.use_xtuner_rounding:
             from lmdeploy.pytorch.kernels.cuda.mudd.self_route.ordered import self_mudd_route
             return self_mudd_route(current, history, weights, self.spec, decoding=decoding,
-                                   self_scores_runtime=self.self_scores_runtime)
+                                   self_scores_runtime=self.self_scores_runtime, input_norm=input_norm)
         else:
+            if input_norm is not None:
+                raise ValueError('Fused attention input normalization requires the ordered Self route.')
             from lmdeploy.pytorch.kernels.cuda.mudd.self_route import self_mudd_route
         return self_mudd_route(current, history, weights, self.spec)
 

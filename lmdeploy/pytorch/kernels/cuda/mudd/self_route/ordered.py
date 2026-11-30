@@ -66,7 +66,7 @@ def _two_source_scores(spec, weights, x, gamma, decoding):
     return sums, probs
 
 
-def _route_two_sources(spec, weights, current, history, decoding=False, self_scores_runtime=None):
+def _route_two_sources(spec, weights, current, history, decoding=False, self_scores_runtime=None, input_norm=None):
     assert (spec.num_sources, spec.compute_streams) == (2, 4)
     x = current.reshape(-1, 4096).contiguous()
     n = len(x)
@@ -78,6 +78,9 @@ def _route_two_sources(spec, weights, current, history, decoding=False, self_sco
         sums, probs = self_scores_runtime(x, gamma, weights.packed_decode_w1, weights.router_w2, weights.static_weight)
     else:
         sums, probs = _two_source_scores(spec, weights, x, gamma, decoding)
+    if input_norm is not None:
+        from .attention_inputs import mix_attention_inputs
+        return mix_attention_inputs(x, history, sums, probs, probs, weights, input_norm)
     scratch = x.new_empty((4, n, 4096), dtype=torch.float32)
     output = x.new_empty((4, n, 4096))
     self2_mix[(n,)](
@@ -325,12 +328,15 @@ def _route_concept_sources(spec, weights, current, history, decoding=False):
     return result * 4 if R == 1 else result
 
 
-def self_mudd_route(current, history, weights, spec, decoding=False, self_scores_runtime=None):
+def self_mudd_route(current, history, weights, spec, decoding=False, self_scores_runtime=None, input_norm=None):
     key = spec.num_sources, spec.compute_streams
+    if input_norm is not None and not (decoding and spec.clock == 'text' and key in ((2, 4), (3, 4))
+                                       and input_norm.num_streams in (2, 3)):
+        raise ValueError('Fused Self writeback requires a two- or three-source text decode route.')
     if key == (2, 4):
-        return _route_two_sources(spec, weights, current, history, decoding, self_scores_runtime)
+        return _route_two_sources(spec, weights, current, history, decoding, self_scores_runtime, input_norm)
     if key == (3, 1):
         return _route_three_source_final(spec, weights, current, history, decoding=decoding)
     if spec.clock == 'concept':
         return _route_concept_sources(spec, weights, current, history, decoding=decoding)
-    return route_text_sources(spec, weights, current, history, decoding=decoding)
+    return route_text_sources(spec, weights, current, history, decoding=decoding, input_norm=input_norm)

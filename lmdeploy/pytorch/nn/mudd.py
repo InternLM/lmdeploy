@@ -8,6 +8,7 @@ from lmdeploy.pytorch.backends.mudd import (
     CrossMuddWeights,
     MuddStreams,
     SelfMuddBuildSpec,
+    SelfMuddInputNorm,
     SelfMuddWeights,
 )
 from lmdeploy.pytorch.models.patch import get_build_model_context
@@ -20,12 +21,15 @@ class SelfMudd:
         self.impl = get_backend().build_op(spec,
             enable_deterministic=get_build_model_context().enable_deterministic)
 
+    def supports_input_norm(self, current: Tensor) -> bool:
+        return self.impl.supports_input_norm(current)
+
     def prepare_decode_weights(self, router_w1: Tensor) -> Tensor | None:
         return self.impl.prepare_decode_weights(router_w1)
 
     def __call__(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights,
-                 decoding: bool = False) -> MuddStreams:
-        return self.impl.forward(current, history, weights, decoding=decoding)
+                 decoding: bool = False, input_norm: SelfMuddInputNorm | None = None) -> MuddStreams:
+        return self.impl.forward(current, history, weights, decoding=decoding, input_norm=input_norm)
 
 
 class CrossMudd:

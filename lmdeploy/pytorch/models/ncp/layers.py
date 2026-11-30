@@ -19,6 +19,7 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaDecodeMetadata,
 )
 from lmdeploy.pytorch.backends.mla_projection import MLAProjectionWeights
+from lmdeploy.pytorch.backends.mudd import SelfMuddInputNorm
 from lmdeploy.pytorch.configurations.ncp import uses_xtuner
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheRequest
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaChunk
@@ -348,17 +349,24 @@ class NCPLayer(nn.Module):
         output = self.fc2(activated)
         return hidden + self.mlp_output_norm(output)
 
-    def forward(self, streams, row_layout, gdn_metadata, mla_metadata, state_caches, block_caches, workspace):
+    def decode_input_norm(self):
+        norm = self.input_norm
+        gain = norm.gain if hasattr(norm, 'gain') else norm.weight + 1.0
+        return SelfMuddInputNorm(gain, 3 if isinstance(self.attention, NCPGatedDeltaNet) else 2)
+
+    def forward(self, streams, row_layout, gdn_metadata, mla_metadata, state_caches, block_caches, workspace,
+                inputs_normalized=False):
         q, k, v, residual = streams
         if self.residual_mlp is not None:
             is_gdn = isinstance(self.attention, NCPGatedDeltaNet)
             block = 4096 if is_gdn and row_layout.stage != 'predictor' else 2048
 
-            norm = self.input_norm
-            input_gain = norm.gain if hasattr(norm, 'gain') else norm.weight + 1.0
-            normalized = self.residual_mlp.normalize_streams(
-                (q, k, v) if is_gdn else (q, k), input_gain, block,
-                grouped=isinstance(gdn_metadata, GatedDeltaDecodeMetadata))
+            normalized = (q, k, v) if is_gdn else (q, k)
+            if not inputs_normalized:
+                norm = self.input_norm
+                input_gain = norm.gain if hasattr(norm, 'gain') else norm.weight + 1.0
+                normalized = self.residual_mlp.normalize_streams(
+                    normalized, input_gain, block, grouped=isinstance(gdn_metadata, GatedDeltaDecodeMetadata))
             q, k = normalized[:2]
             if is_gdn:
                 output = self.attention(q, k, normalized[2], gdn_metadata, state_caches, workspace)

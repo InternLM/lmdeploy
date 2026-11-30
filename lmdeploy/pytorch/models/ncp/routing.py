@@ -42,7 +42,7 @@ class NCPSelfRoute(nn.Module):
             weight = self.router_w1.weight
             refresh_buffer(self, 'padded_router_w1', torch.nn.functional.pad(weight, (0, 0, 0, 8 - weight.size(0))))
 
-    def forward(self, current, history, decoding=False):
+    def forward(self, current, history, decoding=False, input_norm=None):
         if len(history) + 1 != self.num_sources or any(x.shape != current.shape for x in history):
             raise ValueError('Self-MUDD history must contain the configured depth sources at the same positions.')
         if (current.ndim != 2 or current.shape[-1] != 4096 or current.dtype != torch.bfloat16
@@ -55,7 +55,7 @@ class NCPSelfRoute(nn.Module):
                                   getattr(self, 'router_gain', None), getattr(self, 'source_gain', None),
                                   getattr(self, 'post_gain', None), getattr(self, 'padded_router_w1', None),
                                   getattr(self, 'packed_decode_w1', None))
-        return self.operator(current, history, weights, decoding=decoding)
+        return self.operator(current, history, weights, decoding=decoding, input_norm=input_norm)
 
 
 class NCPCrossRoute(nn.Module):

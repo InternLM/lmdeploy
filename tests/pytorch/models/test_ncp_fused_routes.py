@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Cross-MUDD routing across CUDA Graph replay and weight reload."""
+"""NCP routing across CUDA Graph replay and weight reload."""
 from dataclasses import replace
 
 import pytest
@@ -108,3 +108,43 @@ def test_cross_route_replays_reloaded_weights(family, layout, n, s):
     _check(run(raw), expected, .025, .015, .008)
     assert all(torch.equal(v, saved) for v, saved in zip(captures, copies))
     assert any(not torch.equal(a, b) for a, b in zip(before, observed))
+
+
+@pytest.mark.parametrize('sources,inputs', [(2, 2), (2, 3), (3, 2), (3, 3)])
+@torch.inference_mode()
+def test_self_attention_input_norm_replays_reloaded_weights(sources, inputs):
+    from lmdeploy.pytorch.backends.mudd import SelfMuddInputNorm
+    from lmdeploy.pytorch.kernels.cuda.residual_rms_norm import normalize_streams
+    from lmdeploy.pytorch.models.ncp.routing import NCPSelfRoute
+
+    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    route = NCPSelfRoute(config, (sources - 2) * config.self_mudd_block_size, 8, torch.bfloat16, 'cuda')
+    g = torch.Generator(device='cuda').manual_seed(129)
+    current = _rows(32, g)
+    if not route.operator.supports_input_norm(current):
+        pytest.skip('Fused Hopper input normalization is unavailable')
+    history = tuple(_rows(32, g) for _ in range(sources - 1))
+    for p in route.parameters():
+        p.uniform_(-.15, .15, generator=g)
+    route.prepare_router_weights()
+    norm = SelfMuddInputNorm(_rows(1, g).flatten().contiguous(), inputs)
+
+    def check(actual):
+        raw = route(current, history, decoding=True)
+        normalized = normalize_streams(raw[:inputs], norm.gain, 4096 if inputs == 3 else 2048)
+        for observed, expected in zip(actual[:inputs], normalized, strict=True):
+            torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual[3], raw[3], rtol=0, atol=0)
+        if inputs == 2:
+            assert actual[2].data_ptr() == actual[1].data_ptr()
+
+    check(route(current, history, decoding=True, input_norm=norm))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = route(current, history, decoding=True, input_norm=norm)
+    route.source_norm.weight.add_(.25)
+    route.prepare_router_weights()
+    norm.gain.neg_()
+    current.copy_(_rows(32, g))
+    graph.replay()
+    check(result)

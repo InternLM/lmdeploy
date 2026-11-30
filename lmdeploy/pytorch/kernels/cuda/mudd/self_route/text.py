@@ -151,7 +151,7 @@ def _router_projection(weights, normalized):
     return projection[:, :width].contiguous()
 
 
-def route_text_sources(spec, weights, current, history, decoding=False):
+def route_text_sources(spec, weights, current, history, decoding=False, input_norm=None):
     x = current.contiguous().view(-1, 4096)
     rows = len(x)
     sources, roles = spec.num_sources, spec.compute_streams
@@ -195,6 +195,9 @@ def route_text_sources(spec, weights, current, history, decoding=False):
         sources,
         roles,
     )
+    if input_norm is not None:
+        from .attention_inputs import mix_attention_inputs
+        return mix_attention_inputs(x, history, sums, scores, probs, weights, input_norm)
     shape = (roles, rows, 4096)
     scratch = x.new_empty(shape, dtype=x.dtype if sources == 4 else torch.float32)
     out = x.new_empty(shape)
