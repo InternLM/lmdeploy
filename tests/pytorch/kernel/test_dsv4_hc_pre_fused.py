@@ -169,3 +169,95 @@ def test_prepared_projection_reload_preserves_graph(rows, cached_fp32):
         assert not any('projection' in key for key in layer.state_dict())
         graph.replay()
         check(outputs)
+
+
+@pytest.mark.parametrize('rows', [1, 16, 32])
+@torch.inference_mode()
+def test_post_pre_bf16_boundaries_and_graph(rows):
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip('SM90 decode kernel')
+    from lmdeploy.pytorch.kernels.cuda.dsv4.hc_post_pre import hc_post_pre
+
+    # Stream 0 gains 2^-10 in Post. It rounds back to 1 in BF16. A
+    # projection over 4096 elements amplifies any use of the unrounded value.
+    x = torch.ones(1, rows, 4096, dtype=torch.bfloat16, device='cuda')
+    residual = torch.ones(1, rows, 4, 4096, dtype=x.dtype, device=x.device)
+    post = torch.zeros(1, rows, 4, device=x.device)
+    post[..., 0] = 2**-10
+    comb = torch.eye(4, device=x.device).expand(1, rows, 4, 4).contiguous()
+    fn = torch.zeros(24, 4, 4096, device=x.device)
+    fn[4, 0].fill_(1)
+    fn[4, 1].fill_(-1)
+    scale = torch.ones(3, device=x.device)
+    base = torch.zeros(24, device=x.device)
+    # Collapse is slightly above 2 and rounds to 2. RMSNorm must use
+    # the rounded value for its squared norm as well as its numerator.
+    base[:4] = 0.0072
+    weight = torch.ones_like(x[0, 0])
+
+    def run():
+        return hc_post_pre(x, residual, post, comb, fn.view(24, -1), scale, base, weight, 20, 1e-6, 1e-5)
+
+    result = run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = run()
+    for sign in (1, -1):
+        residual.fill_(sign)
+        graph.replay()
+        updated, out, next_post, next_comb = result
+        torch.testing.assert_close(updated, residual, atol=0, rtol=0)
+        torch.testing.assert_close(out, torch.full_like(out, sign), atol=0, rtol=0)
+        torch.testing.assert_close(next_post, torch.ones_like(next_post), atol=0, rtol=0)
+        torch.testing.assert_close(next_comb, torch.full_like(next_comb, .25), atol=1e-6, rtol=0)
+
+
+@torch.inference_mode()
+def test_post_pre_crosses_decoder_layers(monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_post_pre as kernels
+    from lmdeploy.pytorch.models import glm5_next as model
+
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip('SM90 decode kernel')
+
+    class IdentityAttention(torch.nn.Module):
+        def forward(self, x, **kwargs):
+            return x
+
+    monkeypatch.setattr(model, 'Glm5NextLinearAttention', lambda *a, **kw: IdentityAttention())
+    monkeypatch.setattr(model, 'Glm5NextSparseAttention', lambda *a, **kw: IdentityAttention())
+    monkeypatch.setattr(model, 'Glm5NextMLP', lambda *a, **kw: torch.nn.Identity())
+    config = SimpleNamespace(hidden_size=4096, num_hidden_layers=2, linear_layer_ids=[0],
+                             mlp_layer_types=['dense', 'dense'], hc_mult=4, hc_sinkhorn_iters=20,
+                             hc_eps=1e-6, rms_norm_eps=1e-5)
+    layers = [model.Glm5NextDecoderLayer(config, i, dtype=torch.bfloat16, device='cuda') for i in range(2)]
+    for layer in layers:
+        for p in layer.parameters():
+            p.normal_(std=0.02)
+        layer.update_weights()
+    x = torch.randn(1, 2, 4, 4096, dtype=torch.bfloat16, device='cuda')
+
+    def run(fuse):
+        output, state = x, None
+        for layer in layers:
+            output, state = layer(output, (), None, None, hc_state=state, prepare_hc_fp32=not fuse, fuse_mhc=fuse)
+            if fuse:
+                assert isinstance(state, tuple) == (layer.layer_idx == 0)
+        return output
+
+    reference = run(False)
+    weights = []
+    fused = kernels.hc_post_pre
+
+    def counted(x, residual, post, comb, fn, *args):
+        weights.append(fn.data_ptr())
+        return fused(x, residual, post, comb, fn, *args)
+
+    monkeypatch.setattr(kernels, 'hc_post_pre', counted)
+    actual = run(True)
+    assert weights == [layers[0].hc_ffn_fn.data_ptr(), layers[1].hc_attn_fn.data_ptr(),
+                       layers[1].hc_ffn_fn.data_ptr()]
+    torch.testing.assert_close(actual, reference, rtol=0.016, atol=1e-5)
