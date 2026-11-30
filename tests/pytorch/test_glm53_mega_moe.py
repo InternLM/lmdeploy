@@ -401,3 +401,34 @@ def test_flashinfer_pull_clears_stale_routes(monkeypatch):
         assert torch.equal(ws.topk_idx[:live], ids[:live])
         assert (ws.topk_weights[:live] == 2.5).all()
         assert (ws.topk_idx[live:] == -1).all() and (ws.topk_weights[live:] == 0).all()
+
+
+def test_flashinfer_initializes_deepep_before_the_first_pull_workspace(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import token_dispatcher
+    from lmdeploy.pytorch.backends.cuda.moe import flashinfer_mega_moe, mega_moe
+
+    group = object()
+    dist = SimpleNamespace(dist_config=SimpleNamespace(dp=8, ep=8, tp=1), ep_gpu_group=group)
+    config = SimpleNamespace(hidden_size=4096, moe_intermediate_size=2048, n_routed_experts=288,
+                             num_experts_per_tok=8, n_shared_experts=1)
+    build = SimpleNamespace(quant_config=SimpleNamespace(quant_method='fp8', weight_block_size=(128, 128),
+                                                         scale_fmt=None),
+                            deep_ep_max_tokens_per_rank=32, max_prefill_token_num=512,
+                            moe_backend='flashinfer_mega_moe')
+    calls = []
+
+    def reserve(ep_group, capacity, hidden, experts, hidden_bytes):
+        assert ep_group is group and (capacity, hidden, experts, hidden_bytes) == (32, 4096, 288, 8192)
+        calls.append('deepep')
+
+    def pull(capacity, ep_group, model):
+        assert ep_group is group and model is config and calls[0] == 'deepep'
+        calls.append(capacity)
+        return SimpleNamespace(capacity=capacity)
+
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (9, 0))
+    monkeypatch.setattr(mega_moe, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: dist))
+    monkeypatch.setattr(token_dispatcher.DeepEPBuffer, 'get_buffer_common', staticmethod(reserve))
+    monkeypatch.setattr(flashinfer_mega_moe, 'FlashInferMegaMoE', pull)
+    mega_moe.build_sm90_mega_moe(config, torch.bfloat16, torch.device('cuda'), build)
+    assert calls == ['deepep', 32, 64, 256, 512]

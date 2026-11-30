@@ -239,8 +239,15 @@ def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_
     limit = build_ctx.max_prefill_token_num
     capacity = build_ctx.deep_ep_max_tokens_per_rank
     if build_ctx.moe_backend == 'flashinfer_mega_moe':
+        from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPBuffer
+
         from .flashinfer_mega_moe import FlashInferMegaMoE
 
+        # The first NVSHMEM bootstrap fixes process-wide IBGDA queue counts.
+        # The native draft/fallback dispatcher requires one queue per local expert.
+        # Acquire its existing singleton before FlashInfer initializes NVSHMEM.
+        DeepEPBuffer.get_buffer_common(group, capacity, config.hidden_size, config.n_routed_experts,
+                                       hidden_bytes=config.hidden_size * dtype.itemsize)
         decode = FlashInferMegaMoE(capacity, group, config)
         buckets = [size for size in (64, 256, 1024) if capacity < size < limit]
         if limit > capacity:
