@@ -50,7 +50,9 @@ GIT = ['git', '-c', 'core.quotePath=false']  # keep non-ASCII filenames raw
 # Scheme/www variants are matched too so fork links cannot hide behind
 # ``http://github.com`` or ``www.github.com`` (both render identically on GitHub).
 GH_REPO_RE = re.compile(r'^https?://(?:www\.)?github\.com/([^/]+)/([^/#?\s]+)')
-SELF_BLOB_TREE_RE = re.compile(r'^https?://(?:www\.)?github\.com/InternLM/lmdeploy/(blob|tree)/')
+SELF_BLOB_TREE_RE = re.compile(
+    r'^https?://(?:www\.)?github\.com/internlm/lmdeploy/(blob|tree)/',
+    re.IGNORECASE)  # GitHub owner/repo matching is case-insensitive
 
 # Markdown link destination: angle-bracket form or balanced-paren escaping
 # form (CommonMark allows `\(` and one nesting level of raw parentheses).
@@ -150,8 +152,16 @@ def md_code_spans_stripped(line):
     return re.sub(r'`[^`]*`', ' ', line)
 
 
+MD_ESCAPES_RE = re.compile(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
+
+
 def dest_of(match):
-    return (match.group('angle') or match.group('dest')).strip()
+    """Markdown destination: angle brackets dropped, backslash escapes
+    (``\\(`` -> ``(``) resolved."""
+    value = match.group('angle')
+    if value is None:
+        value = match.group('dest') or ''
+    return MD_ESCAPES_RE.sub(r'\1', value.strip())
 
 
 def trim_bare_url(url):
@@ -240,17 +250,23 @@ def iter_md_links(path):
         spans = []
         for match in NESTED_MD_LINK_RE.finditer(line):
             spans.append(match.span())
-            yield no, dest_of(match)
+            url = dest_of(match)
+            if url:
+                yield no, url
             # badges nest images in the link text: check both destinations
             for inner in MD_LINK_RE.finditer(match.group('text')):
-                yield no, dest_of(inner)
+                url = dest_of(inner)
+                if url:
+                    yield no, url
         for match in AUTO_LINK_RE.finditer(line):
             spans.append(match.span())
             yield no, match.group(1).strip()
         match = REF_DEF_RE.match(line)
         if match:
             spans.append(match.span())
-            yield no, dest_of(match)
+            url = dest_of(match)
+            if url:
+                yield no, url
         for match in IMG_SRC_RE.finditer(line):
             spans.append(match.span())
             yield no, match.group(1).strip()
@@ -305,7 +321,7 @@ def policy_check(files, allow_patterns, pypi_rendered=()):
             else:
                 match = GH_REPO_RE.match(url)
                 if match and match.group(2).lower().startswith('lmdeploy') \
-                        and match.group(1) != 'InternLM':
+                        and match.group(1).lower() != 'internlm':
                     problems.append((rel, no, url, 'fork link instead of InternLM/lmdeploy'))
     return problems
 
@@ -327,8 +343,7 @@ def local_check(files):
             base, frag = url.split('#', 1) if '#' in url else (url, '')
             base = urllib.parse.unquote(base).strip()
             frag = urllib.parse.unquote(frag).strip()
-            # CommonMark unescapes `\(` and `\)` in destinations
-            base = base.replace('\\(', '(').replace('\\)', ')')
+            base = base.split('?', 1)[0]  # blob-view query strings, e.g. ?plain=1
             if not base:
                 # same-page anchor
                 if frag and frag not in slugs_of(path):
@@ -341,6 +356,7 @@ def local_check(files):
                 target = os.path.normpath(os.path.join(REPO_ROOT, base.lstrip('/')))
             else:
                 target = os.path.normpath(os.path.join(home, base))
+            target = os.path.abspath(target)
             if not (target == REPO_ROOT or target.startswith(REPO_ROOT + os.sep)):
                 # links leaving the repo 404 on GitHub even when the path
                 # happens to exist on a dev disk
