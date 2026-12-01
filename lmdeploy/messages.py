@@ -888,6 +888,11 @@ class ScheduleMetrics:
     # Cumulative number of prefix-cache blocks evicted so far (monotonic total).
     num_evicted_blocks: int = 0
 
+    # PD receive states are subsets of waiting_seqs, not additional requests.
+    pd_queued_seqs: int = 0
+    pd_receiving_seqs: int = 0
+    pd_ready_seqs: int = 0
+
 
 @dataclass
 class RequestMetrics:

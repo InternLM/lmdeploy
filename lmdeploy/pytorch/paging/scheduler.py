@@ -756,9 +756,20 @@ class Scheduler:
         external_prefix_cache_hit_rate = (
             external_prefix_cache_hits / external_prefix_cache_queries if external_prefix_cache_queries else 0.0
         ) if external_prefix_cache_enabled else None
+        num_sequences = self.seq_manager.num_sequences
+        pd_queued = num_sequences(MessageStatus.MIGRATION_WAITING)
+        pd_receiving = (num_sequences(MessageStatus.MIGRATION_READY)
+                        + num_sequences(MessageStatus.MIGRATION_RUNNING))
+        pd_ready = num_sequences(MessageStatus.MIGRATION_DONE)
+        waiting = (self.num_waiting() + self.num_ready() + self.num_remote_loading()
+                   + num_sequences(MessageStatus.WAITING_FOR_MULTIMODALS)
+                   + pd_queued + pd_receiving + pd_ready)
         return ScheduleMetrics(
             active_seqs=self.num_running(),
-            waiting_seqs=self.num_waiting() + self.num_ready() + self.num_remote_loading(),
+            waiting_seqs=waiting,
+            pd_queued_seqs=pd_queued,
+            pd_receiving_seqs=pd_receiving,
+            pd_ready_seqs=pd_ready,
             cache_usage=cache_usage,
             prefix_cache_hit_rate=self.block_trie.stats.hit_rate(),
             scheduler_tick=self.scheduler_tick,
