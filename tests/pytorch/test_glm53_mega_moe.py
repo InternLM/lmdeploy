@@ -195,8 +195,8 @@ def test_megamoe_dummy_and_live_graph_padding_routes(monkeypatch):
     from lmdeploy.pytorch.backends.cuda.moe import mega_moe
 
     interpreting = os.getenv('TRITON_INTERPRET') == '1'
-    if not interpreting and not torch.cuda.is_available():
-        pytest.skip('requires CUDA or TRITON_INTERPRET=1')
+    if not interpreting and (not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0)):
+        pytest.skip('requires CUDA SM90 or TRITON_INTERPRET=1')
     device = 'cpu' if interpreting else 'cuda'
     rows, hidden_size, top_k = 3, 128, 8
     hidden = torch.ones(rows, hidden_size, dtype=torch.bfloat16, device=device)
