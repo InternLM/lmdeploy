@@ -51,3 +51,37 @@ def test_flashinfer_sparse_replay_updates_counts(dim):
             keys = kv[table[row // 2, ids // page_size].long(), ids % page_size, 0].float()
             expected = ((query[row].float() @ keys.T * impl.scale).softmax(-1) @ keys[:, :512]).bfloat16()
             torch.testing.assert_close(result[row], expected, rtol=0.016, atol=0.016)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA sparse slot packing')
+def test_pack_sparse_slots_reuses_kernel_across_page_table_widths():
+    from lmdeploy.pytorch.kernels.cuda.flashinfer_sparse_mla import _pack_sparse_slots
+
+    # Four verification queries share each request's page table (MTP3).
+    query_width, page_size, block_rows = 4, 64, 65
+    tokens = [3, -1, 16 * page_size + 1, 32 * page_size + 2, 48 * page_size + 3]
+    ids = torch.tensor(tokens, dtype=torch.int32, device='cuda').repeat(2 * query_width, 1)
+    ids[0].fill_(-1)
+    slots = torch.empty_like(ids)
+    counts = ids.new_empty(ids.size(0))
+
+    def run(pages):
+        table = torch.arange(2 * pages, dtype=torch.int32, device='cuda').view(2, pages)
+        _pack_sparse_slots[(ids.size(0),)](ids, table, slots, counts, ids.size(1), query_width,
+                                           *ids.stride(), *table.stride(), pages, page_size, block_rows, 8,
+                                           num_warps=8)
+        live = [token for token in tokens if 0 <= token < pages * page_size]
+        assert counts.tolist() == [0] + [len(live)] * (ids.size(0) - 1)
+        for row in range(1, ids.size(0)):
+            first_block = (row // query_width) * pages
+            expected = [(first_block + token // page_size) * block_rows + token % page_size for token in live]
+            assert slots[row, :len(live)].tolist() == expected
+
+    # Warm both Triton scalar alignment classes, then grow and shrink the table.
+    run(16)
+    run(17)
+    cache = _pack_sparse_slots.device_caches[torch.cuda.current_device()][0]
+    warmed_variants = len(cache)
+    for pages in (32, 33, 48, 49, 64, 65, 17):
+        run(pages)
+    assert len(cache) == warmed_variants

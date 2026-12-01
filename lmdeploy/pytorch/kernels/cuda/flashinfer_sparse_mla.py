@@ -9,7 +9,7 @@ import triton.language as tl
 @triton.jit
 def _pack_sparse_slots(Indices, Table, Slots, Counts,
                        width: tl.constexpr, query_width: tl.constexpr,
-                       ids_s0, ids_s1, table_s0, table_s1, table_width: tl.constexpr,
+                       ids_s0, ids_s1, table_s0, table_s1, table_width,
                        block_size: tl.constexpr, block_rows: tl.constexpr,
                        tile_width: tl.constexpr):
     row = tl.program_id(0)
