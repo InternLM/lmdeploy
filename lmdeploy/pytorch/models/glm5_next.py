@@ -14,7 +14,7 @@ from torch import distributed as dist
 from torch import nn
 
 from lmdeploy.pytorch import envs
-from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import FlashMLASparseImpl
+from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import build_sparse_decode_impl
 from lmdeploy.pytorch.backends.cuda.kpool import (
     CudaKPoolAttention,
     kpool_decode_metadata_cuda,
@@ -823,7 +823,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         )
         self.kpool_attention = CudaKPoolAttention(self._forward_attention)
         dense_mla_impl = self.attn_fwd.impl
-        self.decode_attn_fwd = FlashMLASparseImpl(
+        self.decode_attn_fwd = build_sparse_decode_impl(
             mla_index_topk=self.index_topk,
             mla_index_tail=self.index_kpool - 1,
             num_heads=dense_mla_impl.num_heads,

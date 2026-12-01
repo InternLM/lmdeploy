@@ -1,0 +1,53 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.backends.cuda.attention import flashinfer_sparse, sparse_mla
+
+
+def test_select_flashinfer(monkeypatch):
+    backend = Mock()
+    monkeypatch.setattr(envs, 'sparse_mla_backend', 'flashinfer')
+    monkeypatch.setattr(flashinfer_sparse, 'FlashInferSparseMLAImpl', backend)
+    assert sparse_mla.build_sparse_decode_impl(mla_index_topk=2048) is backend.return_value
+    backend.assert_called_once_with(mla_index_topk=2048)
+
+
+@pytest.mark.parametrize('dim', [512, 576])
+@torch.inference_mode()
+def test_flashinfer_sparse_replay_updates_counts(dim):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip('FlashInfer FA3 requires SM90')
+    fi = pytest.importorskip('flashinfer')
+    if fi.__version__.split('+')[0] != '0.7.4':
+        pytest.skip('requires the FlashInfer 0.7.4 FA3 plan')
+    impl = object.__new__(flashinfer_sparse.FlashInferSparseMLAImpl)
+    impl.scale = dim**-0.5
+    impl.dcp_world_size = 1
+    impl.bind_step_meta_group(0)
+    device = 'cuda'
+    rows, heads, width, page_size = 4, 16, 128, 64
+    query = torch.randn(rows, heads, dim, dtype=torch.bfloat16, device=device)
+    kv = torch.randn(4, page_size + 4, 1, dim, dtype=torch.bfloat16, device=device)[:, :page_size]
+    indices = torch.full((rows, width), -1, dtype=torch.int32, device=device)
+    table = torch.tensor([[2, 0], [1, 3]], device=device, dtype=torch.int32)
+    meta = SimpleNamespace(kernel_metadata=(flashinfer_sparse.FlashInferSparseMetadata(graph_owned=True),),
+                           block_offsets=table)
+    impl._decoding_sparse_bf16(query, kv, indices, meta)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = impl._decoding_sparse_bf16(query, kv, indices, meta)
+    for count in (64, 4, 63):
+        indices.fill_(-1)
+        ids = torch.arange(2 * count, device=device, dtype=torch.int32)[::2]
+        indices[1:, 1:2 * count:2] = ids
+        graph.replay()
+        torch.testing.assert_close(result[0], torch.zeros_like(result[0]))
+        for row in range(1, rows):
+            keys = kv[table[row // 2, ids // page_size].long(), ids % page_size, 0].float()
+            expected = ((query[row].float() @ keys.T * impl.scale).softmax(-1) @ keys[:, :512]).bfloat16()
+            torch.testing.assert_close(result[row], expected, rtol=0.016, atol=0.016)

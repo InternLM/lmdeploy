@@ -58,3 +58,7 @@ ModelAgent consists of two components:
 - **S-LoRA**: LoRA adapters can be used to train LLM on devices with limited memory. While it's common practice to merge adapters into the model weights before deployment, loading multiple adapters in this way can consume a significant amount of memory. We support S-LoRA, where adapters are paged and swapped in when necessary. Special kernels are developed to support inference with unmerged adapters, enabling the loading of various adapters efficiently.
 
 - **Quantization**: Model quantization involves performing computations with low precision. `lmdeploy.pytorch` supports w8a8 quantization. For more details, refer to [w8a8](../quantization/w8a8.md).
+
+### Sparse MLA decode on Hopper
+
+Set `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer` before starting the engine to select FlashInfer FA3 for SM90 sparse decode with a BF16 latent KV cache (512 latent dimensions and 0 or 64 RoPE dimensions). Install `flashinfer-python==0.7.4` for its FA3 planner. The default is `flashmla`. Prefill, FP8 cache, and context-parallel attention continue through the existing implementation. The FA3 plan uses fixed addresses for CUDA Graph replay and bounds each row by its current number of selected tokens.

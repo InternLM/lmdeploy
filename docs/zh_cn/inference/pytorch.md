@@ -56,3 +56,7 @@ ModelAgent 有两个重要组件：
 - **S-LoRA**: LoRA adapter 可以帮助我们使用有限的显存来调优大模型，S-LoRA 可以帮助我们在有限的显存中同时使用复数个 LoRA 权重，扩展模型的能力。
 
 - **Quantization**: 量化可以帮助我们进一步减少显存占用，提高推理性能。lmdeploy.pytorch 分支中添加了 w8a8 模型量化的支持，可以阅读 [w8a8](../quantization/w8a8.md) 了解更多细节。
+
+### Hopper 上的稀疏 MLA 解码
+
+安装 `flashinfer-python==0.7.4`，在启动引擎前设置 `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer`，即可在 SM90 上为BF16 潜变量 KV 缓存（512 维 latent，0 或 64 维 RoPE）选择 FlashInfer FA3 稀疏解码。默认值为 `flashmla`。Prefill、FP8 缓存和上下文并行仍沿用已有实现。FA3 在 CUDA Graph 重放中复用固定地址的调度计划，并按每行当前实际选中的 token 数限制计算。
