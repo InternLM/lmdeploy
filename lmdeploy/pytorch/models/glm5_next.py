@@ -926,9 +926,9 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             raise RuntimeError('GLM-5.3 KPool requires raw key/score rings and stable state ids.')
         if not tail_state[0].is_cuda:
             raise RuntimeError('GLM-5.3 KPool cache updates require CUDA tensors.')
+        key, score = self.indexer.project_key_and_score(hidden_states, attn_metadata.is_decoding)
+        key, score = key[0], score[0]
         if attn_metadata.is_decoding:
-            key = self.indexer.project_key(hidden_states)[0]
-            score = self.indexer.project_compress_score(hidden_states)[0]
             cache = self.indexer.get_block_cache()
             kpool_raw_decode_update_cuda(
                 key, score, *tail_state, state_ids, attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
@@ -938,8 +938,6 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         from lmdeploy.pytorch.kernels.cuda.kpool import read_raw_tail, write_raw_ring
         history = attn_metadata.kv_seqlens - attn_metadata.q_seqlens
         tail = read_raw_tail(*tail_state, state_ids, history, self.index_kpool)
-        key = self.indexer.project_key(hidden_states)[0]
-        score = self.indexer.project_compress_score(hidden_states)[0]
         result = self._write_kpool_prefill_pools(key, score, tail, state_ids >= 0, attn_metadata)
         write_raw_ring(*tail_state, key, score, state_ids, history,
                        attn_metadata.q_seqlens, attn_metadata.cu_seqlens_q)
@@ -2045,8 +2043,8 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
                  caches[binding.cache_name][binding.consumer_row])
         if not cache.is_cuda:
             raise RuntimeError('GLM-5.3 KPool cache updates require CUDA tensors.')
-        key = self.indexer.project_key(hidden_states)[0]
-        score = self.indexer.project_compress_score(hidden_states)[0]
+        key, score = self.indexer.project_key_and_score(hidden_states, attn_metadata.is_decoding)
+        key, score = key[0], score[0]
         tail_keys, tail_scores, state_ids = kpool_gather_token_tail_cuda(
             cache, attn_metadata.block_offsets, attn_metadata.q_seqlens,
             attn_metadata.kv_seqlens, self.index_kpool)

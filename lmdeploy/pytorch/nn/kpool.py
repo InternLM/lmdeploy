@@ -22,7 +22,9 @@ from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.consts import DSA_INDEX_SCALE_BYTES, DSA_INDEXER_K_CACHE_NAME
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
+from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.nn.linear import build_colwise_linear
+from lmdeploy.pytorch.nn.linear.default import BaseLinear
 
 KPOOL_PAGE_SIZE = 64
 KPOOL_FP8_MAX = 448.0
@@ -185,6 +187,27 @@ class KPoolIndexer(nn.Module):
             requires_grad=False,
         )
 
+        self.register_buffer('_key_score_weight', None, persistent=False)
+        self._deterministic = get_build_model_context().enable_deterministic
+
+    def process_weights_after_loading(self) -> None:
+        """Pack replicated BF16 decode weights after the backend finalizes
+        wk."""
+        gate = self.index_kpool_compress_gate
+        if (self._deterministic or type(self.wk) is not BaseLinear or self.wk.lora_adapters
+                or not gate.is_cuda or torch.version.cuda is None
+                or torch.cuda.get_device_capability(gate.device)[0] != 9
+                or gate.dtype != torch.bfloat16 or self.wk.weight.dtype != gate.dtype):
+            self._key_score_weight = None
+            return
+
+        weights = (self.wk.get_unquantized_weight(gate.dtype), gate)
+        if self._key_score_weight is None:
+            self._key_score_weight = torch.cat(weights)
+        else:
+            # Graph replay must observe refreshed values at the captured address.
+            torch.cat(weights, out=self._key_score_weight)
+
     def get_block_cache_requests(self, context: BlockCacheRequestContext):
         """Declare the pooled index cache through the shared cache planner."""
         geometry = context.geometry
@@ -222,13 +245,24 @@ class KPoolIndexer(nn.Module):
 
     def project_key(self, hidden_states: Tensor) -> Tensor:
         """Project and normalize one shared index key per token."""
-        key = self.wk(hidden_states)
+        return self._normalize_key(self.wk(hidden_states))
+
+    def _normalize_key(self, key: Tensor) -> Tensor:
         # Match vLLM's FP32 LayerNorm followed by a cast to the activation dtype.
         return self.k_norm(key.float()).to(key.dtype)
 
     def project_compress_score(self, hidden_states: Tensor) -> Tensor:
         """Return per-slot, per-dimension compression gates."""
         return F.linear(hidden_states, self.index_kpool_compress_gate)
+
+    def project_key_and_score(self, hidden_states: Tensor, is_decoding: bool) -> tuple[Tensor, Tensor]:
+        """Project the raw cache key and compression score from the same
+        token."""
+        if (is_decoding and self._key_score_weight is not None and hidden_states.dtype == torch.bfloat16
+                and 0 < hidden_states.numel() // self.hidden_size <= 32 and not self.wk.lora_adapters):
+            key, score = F.linear(hidden_states, self._key_score_weight).split(self.head_dim, dim=-1)
+            return self._normalize_key(key), score
+        return self.project_key(hidden_states), self.project_compress_score(hidden_states)
 
     def project_head_gate(self, hidden_states: Tensor) -> Tensor:
         """Return FP32 head gates including SGLang's ``num_heads**-0.5``."""

@@ -283,3 +283,42 @@ def test_bf16_ragged_prefill_preserves_topk_and_causality(
             cutoff = logits.topk(512).values[-1]
             assert torch.all(logits[groups[:, 0].long() // 4] >= cutoff - 1e-4)
         offset += q_len
+
+
+@torch.inference_mode()
+def test_packed_cache_projections_and_weight_reload(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip('Hopper BF16 decode projections')
+    from lmdeploy.pytorch.nn.kpool import KPoolIndexer
+
+    torch.manual_seed(151)
+    indexer = KPoolIndexer(4096, 32, 128, 2048, 1536, 4, device='cuda', dtype=torch.bfloat16)
+    # Small integer products keep this layout/stride test independent of the GEMM reduction order.
+    indexer.wk.weight.random_(-2, 3)
+    indexer.index_kpool_compress_gate.random_(-3, 4)
+    indexer.process_weights_after_loading()
+    assert indexer._key_score_weight.shape == (256, 4096)
+    assert '_key_score_weight' not in indexer.state_dict()
+    x = torch.randint(-3, 4, (1, 32, 4096), dtype=torch.bfloat16, device='cuda')
+    for rows in (1, 4, 16, 32):
+        ref = indexer.project_key_and_score(x[:, :rows], is_decoding=False)
+        key, score = indexer.project_key_and_score(x[:, :rows], is_decoding=True)
+        torch.testing.assert_close(key, ref[0], rtol=0, atol=0)
+        torch.testing.assert_close(score, ref[1], rtol=0, atol=0)
+        assert score.stride(-2) == 2 * indexer.head_dim
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        key, score = indexer.project_key_and_score(x, is_decoding=True)
+    indexer.wk.weight.zero_()
+    indexer.index_kpool_compress_gate.zero_()
+    indexer.process_weights_after_loading()
+    graph.replay()
+    assert key.count_nonzero().item() == score.count_nonzero().item() == 0
+
+    # An adapter installed after packing must still receive the key projection.
+    indexer.wk.lora_adapters['adapter'] = torch.nn.Identity()
+    wk = Mock(return_value=torch.zeros_like(key))
+    monkeypatch.setattr(indexer.wk, 'forward', wk)
+    indexer.project_key_and_score(x, is_decoding=True)
+    wk.assert_called_once_with(x)
