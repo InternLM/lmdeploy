@@ -64,26 +64,28 @@ def _get_local_hostname() -> str:
     raise RuntimeError('cannot determine the local hostname for Mooncake Store')
 
 
-def _resolve_device_backend(extra_config: Mapping[str, Any]) -> str:
-    """Resolve the Mooncake transfer backend, defaulting to the engine device.
+def _resolve_device_backend(extra_config: Mapping[str, Any], device_type: str) -> str:
+    """Resolve the Mooncake transfer backend from the engine device.
 
     ``device_backend`` may be set explicitly in ``kv_connector_extra_config`` to
-    ``'cuda'`` or ``'ascend'``. The default ``'auto'`` inspects the active device
-    context so the same configuration works on both H200 and A3 without changes.
+    ``'cuda'`` or ``'ascend'``, and must match ``CacheConfig.device_type``: a
+    mismatched override would hand device addresses of one kind to a Store built
+    for the other. The default ``'auto'`` follows the engine device so the same
+    configuration works on both H200 and A3 without changes.
     """
+    expected = 'ascend' if device_type == 'ascend' else 'cuda'
     backend = extra_config.get('device_backend', 'auto')
     if backend not in ('auto', 'cuda', 'ascend'):
         raise ValueError(
             "device_backend must be one of 'auto', 'cuda', 'ascend', "
             f'got {backend!r}')
-    if backend != 'auto':
-        return backend
-    try:
-        from lmdeploy.pytorch.devices import get_device_manager
-        device_type = get_device_manager().current_context().device_type
-    except Exception:
-        device_type = 'cuda'
-    return 'ascend' if device_type == 'ascend' else 'cuda'
+    if backend == 'auto':
+        return expected
+    if backend != expected:
+        raise ValueError(
+            f'device_backend={backend!r} does not match the engine device {device_type!r}; '
+            f"use device_backend={expected!r} or 'auto'")
+    return backend
 
 
 class MooncakeStoreWorker:
@@ -140,7 +142,7 @@ class MooncakeStoreWorker:
         config_path = extra_config.get('mooncake_config_path')
         self.store_config = MooncakeStoreConfig.load_from_config(config_path)
         self._transfer_backend: TransferBackend = build_transfer_backend(
-            _resolve_device_backend(extra_config))
+            _resolve_device_backend(extra_config, cache_config.device_type))
         if self._transfer_backend.device_type == 'cuda' and self.store_config.protocol == 'ascend':
             raise ValueError(
                 "device_backend='cuda' is incompatible with protocol='ascend'; "

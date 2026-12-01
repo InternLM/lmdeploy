@@ -262,6 +262,7 @@ def make_cache_config(
     block_size=64,
     num_gpu_blocks=1,
     role='kv_both',
+    device_type='cuda',
 ):
     extra_config = {}
     if config_path is not None:
@@ -271,6 +272,7 @@ def make_cache_config(
         block_size=block_size,
         num_cpu_blocks=0,
         num_gpu_blocks=num_gpu_blocks,
+        device_type=device_type,
         kv_transfer_config=KVTransferConfig(
             kv_connector='MooncakeStoreConnector',
             kv_role=role,
@@ -395,6 +397,22 @@ def test_missing_config_path_fails_before_store_creation(monkeypatch):
 
     with pytest.raises(ValueError, match='Mooncake config path is required'):
         MooncakeStoreWorker(make_cache_config(), store_factory=create_store)
+    assert created is False
+
+
+def test_explicit_device_backend_must_match_engine_device(tmp_path):
+    path = write_store_config(tmp_path)
+    config = make_cache_config(path, device_type='ascend')
+    config.kv_transfer_config.kv_connector_extra_config['device_backend'] = 'cuda'
+    created = False
+
+    def create_store():
+        nonlocal created
+        created = True
+        return FakeStore()
+
+    with pytest.raises(ValueError, match="device_backend='cuda'.*engine device 'ascend'"):
+        MooncakeStoreWorker(config, store_factory=create_store)
     assert created is False
 
 
@@ -1159,7 +1177,7 @@ def test_agent_drains_and_closes_fabric_store(tmp_path, monkeypatch, patch_worke
     monkeypatch.setattr(worker_module, '_load_mooncake_store_factory', lambda: lambda: FabricStore(put_callback=put))
     monkeypatch.setattr(worker_threads_module, '_new_replicate_config', lambda: object())
     path = write_store_config(tmp_path, protocol='ascend', global_segment_size='8GB')
-    config = make_cache_config(path, role='kv_producer')
+    config = make_cache_config(path, role='kv_producer', device_type='ascend')
     config.kv_transfer_config.kv_connector_extra_config['device_backend'] = 'ascend'
     owner = SimpleNamespace(kv_connector=MooncakeStoreConnector(KVConnectorRole.WORKER, config))
     worker = owner.kv_connector.connector_worker
