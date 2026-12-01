@@ -282,7 +282,9 @@ def test_deepep_prefill_projection_uses_interleaved_weight_and_original_scales()
     assert result.shape == (1, 128) and (result == 2).all()
 
 
-@pytest.mark.parametrize(('prefill_limit', 'capacities'), [(8193, [144, 8193]), (64, [144])])
+@pytest.mark.parametrize(('prefill_limit', 'capacities'), [
+    (8193, [144, 8193]), (64, [144]), (261120, [144, 261120]), (262144, [144, 261120]),
+])
 def test_model_workspace_build_uses_configured_limits(monkeypatch, prefill_limit, capacities):
     from lmdeploy.pytorch import model_inputs
     from lmdeploy.pytorch.backends.cuda.moe import mega_moe
@@ -299,17 +301,31 @@ def test_model_workspace_build_uses_configured_limits(monkeypatch, prefill_limit
                                           max_prefill_token_num=prefill_limit, moe_backend='deepgemm_mega_moe')
     allocated = []
 
+    runner_type = Sm90MegaMoE
+
     def allocate(capacity, group, config, *, adaptive_block_m=False):
         assert group is ctx.ep_gpu_group and config is model
         assert adaptive_block_m == bool(allocated)
         allocated.append(capacity)
-        return SimpleNamespace(capacity=capacity, prefill_runner=None)
+        runner = object.__new__(runner_type)
+        runner.capacity, runner.prefill_runner = capacity, None
+        return runner
 
     monkeypatch.setattr(mega_moe, 'Sm90MegaMoE', allocate)
     runner = mega_moe.build_sm90_mega_moe(model, torch.bfloat16, torch.device('cuda'), build)
     assert allocated == capacities
-    assert (runner.prefill_runner.capacity if runner.prefill_runner else None) == (
-        prefill_limit if prefill_limit > runner.capacity else None)
+    assert build.max_prefill_token_num == prefill_limit
+    if prefill_limit > capacities[-1]:
+        # Rotate the single large prefill among eight EP ranks. Even a local
+        # decode/dummy rank must select the same collective as its peers.
+        for large_rank in range(8):
+            counts = [4] * 8
+            ctx = SimpleNamespace(global_is_decoding=lambda: False, dp_meta=DPMeta(dp_token_counts=counts),
+                                  cache_config=SimpleNamespace(max_prefill_token_num=prefill_limit))
+            counts[large_rank] = capacities[-1]
+            assert runner.for_step(ctx) is runner.prefill_runner
+            counts[large_rank] += 1
+            assert runner.for_step(ctx) is None
 
 
 def test_piecewise_expert_boundary_uses_logical_rows(monkeypatch):

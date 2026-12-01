@@ -24,6 +24,11 @@ logger = get_logger('lmdeploy')
 ExpertWeights = tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
 
 
+# The pinned SM90 provider aligns capacity to 1920 tokens and reserves at
+# most 2**15 shared-L2 signal blocks of 8 tokens each (layout/mega_moe.cuh).
+_MAX_WORKSPACE_TOKENS = ((1 << 15) * 8 // 1920) * 1920
+
+
 @triton.jit(do_not_specialize=['rows'])
 def _stage_mega_moe(hidden, ids, weights, x, x_sf, route_ids, route_weights, valid_tokens, shared_x, shared_sf,
                     rows, H: tl.constexpr, K: tl.constexpr, HIDDEN_ROW: tl.constexpr,
@@ -215,9 +220,13 @@ def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_
     if config.n_shared_experts != 1:
         raise ValueError('GLM-5.3 SM90 MegaMoE requires one fused shared expert.')
     group = dist_ctx.ep_gpu_group
-    decode = Sm90MegaMoE(build_ctx.deep_ep_max_tokens_per_rank, group, config)
-    if build_ctx.max_prefill_token_num > decode.capacity:
-        decode.prefill_runner = Sm90MegaMoE(build_ctx.max_prefill_token_num, group, config, adaptive_block_m=True)
-    logger.info('SM90 MegaMoE decode capacity=%d, configured prefill limit=%d tokens/rank.',
-                decode.capacity, build_ctx.max_prefill_token_num)
+    decode_capacity = build_ctx.deep_ep_max_tokens_per_rank
+    if decode_capacity > _MAX_WORKSPACE_TOKENS:
+        raise ValueError(f'SM90 MegaMoE decode capacity {decode_capacity} exceeds {_MAX_WORKSPACE_TOKENS}.')
+    decode = Sm90MegaMoE(decode_capacity, group, config)
+    prefill_capacity = min(build_ctx.max_prefill_token_num, _MAX_WORKSPACE_TOKENS)
+    if prefill_capacity > decode.capacity:
+        decode.prefill_runner = Sm90MegaMoE(prefill_capacity, group, config, adaptive_block_m=True)
+    logger.info('SM90 MegaMoE decode capacity=%d, prefill capacity=%d, configured prefill limit=%d tokens/rank.',
+                decode.capacity, max(decode.capacity, prefill_capacity), build_ctx.max_prefill_token_num)
     return decode
