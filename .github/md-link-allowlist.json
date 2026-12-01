@@ -1,6 +1,10 @@
 {
   "policy_allow": [
     {
+      "pattern": "^https://github\\.com/InternLM/lmdeploy/tree/main/LICENSE$",
+      "reason": "PyPI renders README.md as the project description; a relative LICENSE link would 404 there"
+    },
+    {
       "pattern": "^https://github\\.com/BestAnHongjun/LMDeploy-Jetson",
       "reason": "third-party Jetson port listed under README 'Third-party projects'"
     },

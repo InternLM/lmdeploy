@@ -123,7 +123,8 @@ def added_lines_by_file(base):
     lineno = 0
     for line in out.splitlines():
         if line.startswith('+++ b/'):
-            path = os.path.join(REPO_ROOT, line[6:])
+            # git appends a TAB after names containing spaces
+            path = os.path.join(REPO_ROOT, line[6:].removesuffix('\t'))
             result.setdefault(path, set())
         elif line.startswith('@@'):
             match = re.search(r'\+(\d+)', line)
