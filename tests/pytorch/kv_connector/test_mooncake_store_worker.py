@@ -944,7 +944,7 @@ def test_hybrid_save_keeps_group_zero_format_and_writes_every_state_rank(tmp_pat
             tp_size=8, completion_callback=lambda save_id, success: completed.append((save_id, success)),
             replicate_config=object(),
             state_registrations=(MooncakeStoreStateRegistration('state', 0x2000, 64, 4, 16),))
-        state_key = f'prefix@model@tp_rank:{rank}@group:1@{hashes[-1].hex()}'
+        state_key = build_store_key(metadata, rank, hashes[-1], group_id=1)
         entries = sender._owned_entries(request)
         # Exercise both orders: a state entry need not follow the FA entries.
         if rank % 2:
@@ -957,8 +957,8 @@ def test_hybrid_save_keeps_group_zero_format_and_writes_every_state_rank(tmp_pat
         assert completed == [(1, True)]
         keys, addresses, sizes, _ = store.put_calls[0]
         state_index = keys.index(state_key)
-        assert addresses[state_index] == [0x2000 + 3 * 16]
-        assert sizes[state_index] == [16]
+        assert addresses[state_index] == [0x1000 + 7 * 64, 0x2000 + 3 * 16]
+        assert sizes[state_index] == [64, 16]
         written.extend(keys)
     expected_states = {build_store_key(metadata, rank, hashes[-1], group_id=1) for rank in range(8)}
     expected_fa = set() if fa_exists else {
@@ -980,6 +980,7 @@ def test_hybrid_save_keeps_group_zero_format_and_writes_every_state_rank(tmp_pat
 
 @pytest.mark.parametrize('put_result', [0, -1])
 def test_hybrid_sender_reads_frozen_snapshot_across_all_pool_rows(put_result):
+    fa = torch.arange(64, dtype=torch.uint8)
     conv = torch.zeros((4, 6), dtype=torch.uint8)
     recurrent = torch.zeros((2, 4, 5), dtype=torch.uint8)
     conv[1] = torch.arange(6)
@@ -1000,7 +1001,7 @@ def test_hybrid_sender_reads_frozen_snapshot_across_all_pool_rows(put_result):
     observed = []
     completed = []
     sender = worker_threads_module.KVCacheStoreSendingThread(
-        store=store, registrations=(MooncakeStoreRegistration('fa', 0x1000, 64),), row_block_sizes=(64,),
+        store=store, registrations=(MooncakeStoreRegistration('fa', fa.data_ptr(), 64),), row_block_sizes=(64,),
         num_gpu_blocks=1, key_metadata=MooncakeStoreKeyMetadata('model', '', 1, 64),
         global_rank=0, tp_rank=0, tp_size=1,
         completion_callback=lambda save_id, success: completed.append((save_id, success)), replicate_config=object(),
@@ -1020,8 +1021,8 @@ def test_hybrid_sender_reads_frozen_snapshot_across_all_pool_rows(put_result):
     sender.add_request(request, event)
     sender.close()
     assert completed == [(0, put_result >= 0)]
-    assert observed == [(1, expected)]
-    assert store.put_calls[0][2] == [[6, 5, 5]]
+    assert observed == [(1, bytes(range(64)) + expected)]
+    assert store.put_calls[0][2] == [[64, 6, 5, 5]]
 
 
 def test_async_save_waits_for_forward_and_writes_only_owned_missing_blocks(
@@ -1314,8 +1315,8 @@ def test_hybrid_save_load_roundtrip_restores_all_rank_local_bytes(layout):
             torch.testing.assert_close(actual[[0, 1, 3]], before[[0, 1, 3]])
         if layout == 'projected':
             assert (state_pools[0][0][:, 28:48] == 255).all()
-            assert store.get_calls[-1][2][-1] == [28, 64]
-        assert store.get_calls[-1][0] == [build_store_key(metadata, rank // 2, h) for h in hashes] + [
+            assert store.get_calls[-1][2][-1] == [5, 7, 3, 28, 64]
+        assert store.get_calls[-1][0] == [build_store_key(metadata, rank // 2, h) for h in hashes[:-1]] + [
             build_store_key(metadata, rank, hashes[-1], group_id=1)]
     assert len(store.get_calls) == 4
 
@@ -1424,7 +1425,7 @@ def test_glm_mtp_store_roundtrip_restores_joint_cache_without_raw_tails(tmp_path
 
 
 @pytest.mark.parametrize('results', [
-    [4096, 1], [0, 0], [-1, 1], [4096, -1], [0], [0, True], RuntimeError('get failed')])
+    [4097], [4096], [-1], [4098], [], [True], RuntimeError('get failed')])
 def test_hybrid_load_prepares_before_fence_and_reports_request_failure(tmp_path, monkeypatch, results):
     ready = threading.Event()
     waiting = threading.Event()
@@ -1458,7 +1459,7 @@ def test_hybrid_load_prepares_before_fence_and_reports_request_failure(tmp_path,
         # Both FA and state descriptors are ready while the GPU fence is
         # still pending, but no destination bytes may be written yet.
         assert scatter.call_count == scatter_state.call_count == 1
-        assert make_key.call_count == 2
+        assert make_key.call_count == 1
         assert store.get_calls == []
         assert worker.get_finished() == KVConnectorOutput()
     finally:
@@ -1468,7 +1469,7 @@ def test_hybrid_load_prepares_before_fence_and_reports_request_failure(tmp_path,
     assert event.synchronize_calls == 2
     assert len(store.get_calls) == 2
     assert worker.get_finished() == KVConnectorOutput(
-        finished_receiving={7, 8}, failed_receiving=set() if results == [4096, 1] else {7, 8})
+        finished_receiving={7, 8}, failed_receiving=set() if results == [4097] else {7, 8})
 
 
 @pytest.mark.parametrize('failure_stage', [
