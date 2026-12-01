@@ -33,6 +33,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 REPO_ROOT = subprocess.run(['git', 'rev-parse', '--show-toplevel'],
                            capture_output=True,
@@ -44,17 +46,26 @@ GIT = ['git', '-c', 'core.quotePath=false']  # keep non-ASCII filenames raw
 GH_REPO_RE = re.compile(r'^https://github\.com/([^/]+)/([^/#?\s]+)')
 SELF_BLOB_TREE_RE = re.compile(r'^https://github\.com/InternLM/lmdeploy/(blob|tree)/')
 
-MD_LINK_RE = re.compile(r'!?\[([^\]]*)\]\(\s*(?:<([^>]*)>|([^)\s]+))[^)]*\)')
+# Markdown link destination: angle-bracket form or balanced-paren escaping
+# form (CommonMark allows `\(` and one nesting level of raw parentheses).
+DEST_PAT = r'(?:<(?P<angle>[^<>]*)>|(?P<dest>(?:\\[()]|[^()\s]|\([^()\s]*\))+))'
+TITLE_PAT = r'(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^()]*\)))?'
+MD_LINK_RE = re.compile(r'!?\[[^\]]*\]\(\s*' + DEST_PAT + TITLE_PAT + r'\s*\)')
 NESTED_MD_LINK_RE = re.compile(
-    r'!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*(?:<([^>]*)>|([^)\s]+))[^)]*\)')
+    r'!?\[(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*' + DEST_PAT + TITLE_PAT + r'\s*\)')
 AUTO_LINK_RE = re.compile(r'<(https?://[^>\s]+)>')
-REF_DEF_RE = re.compile(r'^\s{0,3}\[[^\]]+\]:\s*(<|)(\S+)\1\s*$')
+# bare autolinks are URLs, not paths: restrict to RFC 3986 characters
+# (excludes CJK punctuation/letters, emoji and other prose) — markdown link
+# destinations stay permissive because they are usually repo file paths
+BARE_URL_RE = re.compile(r'https?://(?:[A-Za-z0-9\-._~!$&\'()*+,;=:@/?#%])+')
+REF_DEF_RE = re.compile(r'^\s{0,3}\[[^\]]+\]:\s*' + DEST_PAT + TITLE_PAT + r'\s*$')
 IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']')
 HEADING_RE = re.compile(r'^#{1,6}\s+(.*?)(?:\s+#+\s*)?$')
 
 REQUEST_TIMEOUT = 20
-RETRY_DELAYS = [2, 4, 8, 16, 30]
-PER_HOST_INTERVAL = 1.0  # seconds between requests to the same host
+RETRY_DELAYS = [2, 4, 8, 16, 30, 60]
+PER_HOST_INTERVAL = 2.0  # seconds between requests to the same host; github.com
+                         # starts 503-ing anonymous checkers around ~1 rps bursts
 USER_AGENT = 'lmdeploy-link-checker'
 
 _locks = {}
@@ -129,6 +140,19 @@ def md_code_spans_stripped(line):
     return re.sub(r'`[^`]*`', ' ', line)
 
 
+def dest_of(match):
+    return (match.group('angle') or match.group('dest')).strip()
+
+
+def trim_bare_url(url):
+    """GFM trims trailing prose punctuation and unbalanced closing parens from
+    bare autolinks (the characters themselves are legal URLs)."""
+    url = url.rstrip('?!.,;:*~_\'"')
+    while url.endswith(')') and url.count('(') < url.count(')'):
+        url = url[:-1]
+    return url
+
+
 def md_code_spans_unwrapped(line):
     """Remove backticks but keep the code text (GitHub heading slugs are
     computed on the rendered text)."""
@@ -151,7 +175,9 @@ def github_slug(heading_text):
 
 def md_heading_slugs(path):
     """Set of GitHub anchor slugs of all ATX headings of a markdown file."""
-    slugs, seen = [], {}
+    # GitHub picks base slug or base-N with the smallest free suffix, so
+    # literal `-1` headings reserve those names too
+    used, slugs = set(), set()
     fence = False
     with open(path, encoding='utf-8') as f:
         for line in f:
@@ -164,13 +190,16 @@ def md_heading_slugs(path):
             match = HEADING_RE.match(md_heading_text(stripped))
             if not match:
                 continue
-            slug = github_slug(match.group(1))
-            if not slug:
+            base = github_slug(match.group(1))
+            if not base:
                 continue
-            count = seen.get(slug, 0)
-            seen[slug] = count + 1
-            slugs.append(slug if count == 0 else f'{slug}-{count}')
-    return set(slugs)
+            slug, n = base, 1
+            while slug in used:
+                slug = f'{base}-{n}'
+                n += 1
+            used.add(slug)
+            slugs.add(slug)
+    return slugs
 
 
 def iter_md_links(path):
@@ -190,18 +219,29 @@ def iter_md_links(path):
         if fence:
             continue
         line = md_code_spans_stripped(line)
+        spans = []
         for match in NESTED_MD_LINK_RE.finditer(line):
-            yield no, (match.group(2) or match.group(3)).strip()
+            spans.append(match.span())
+            yield no, dest_of(match)
             # badges nest images in the link text: check both destinations
-            for inner in MD_LINK_RE.finditer(match.group(1)):
-                yield no, (inner.group(2) or inner.group(3)).strip()
+            for inner in MD_LINK_RE.finditer(match.group('text')):
+                yield no, dest_of(inner)
         for match in AUTO_LINK_RE.finditer(line):
+            spans.append(match.span())
             yield no, match.group(1).strip()
         match = REF_DEF_RE.match(line)
         if match:
-            yield no, match.group(2).strip()
+            spans.append(match.span())
+            yield no, dest_of(match)
         for match in IMG_SRC_RE.finditer(line):
+            spans.append(match.span())
             yield no, match.group(1).strip()
+        # GFM renders bare URLs as links; they must hit the external audit
+        # and the fork/self policy too
+        for match in BARE_URL_RE.finditer(line):
+            if any(start <= match.start() < end for start, end in spans):
+                continue
+            yield no, trim_bare_url(match.group(0))
 
 
 def is_external(url):
@@ -254,6 +294,8 @@ def local_check(files):
             base, frag = url.split('#', 1) if '#' in url else (url, '')
             base = urllib.parse.unquote(base).strip()
             frag = urllib.parse.unquote(frag).strip()
+            # CommonMark unescapes `\(` and `\)` in destinations
+            base = base.replace('\\(', '(').replace('\\)', ')')
             if not base:
                 # same-page anchor
                 if frag and frag not in slugs_of(path):
@@ -286,6 +328,26 @@ def _throttle(host):
         _last_request[host] = time.monotonic()
 
 
+def parse_retry_after(raw):
+    """``Retry-After`` is seconds or an HTTP-date; return a delay in seconds.
+
+    Capped at 120s so a bogus header cannot stall CI.
+    """
+    if not raw:
+        return None
+    try:
+        return min(120.0, max(0.0, float(raw)))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return min(120.0, max(0.0, (when - datetime.now(timezone.utc)).total_seconds()))
+
+
 def fetch_status(url):
     headers = {
         'User-Agent': USER_AGENT,
@@ -298,8 +360,7 @@ def fetch_status(url):
             return resp.status, None
     except urllib.error.HTTPError as e:
         raw = e.headers.get('Retry-After') if e.headers else None
-        retry_after = float(raw) if raw and raw.replace('.', '', 1).isdigit() else None
-        return e.code, retry_after
+        return e.code, parse_retry_after(raw)
     except (urllib.error.URLError, OSError, ValueError) as e:
         return None, str(e)
 
@@ -318,7 +379,10 @@ def check_url(url, soft_5xx):
         status, detail = fetch_status(url)
         if isinstance(status, int) and 200 <= status < 300:
             return status, False
-        retryable = status is None or status == 429 or status >= 500
+        # 403 gets one courtesy retry: GitHub's asset CDN intermittently 403s
+        # anonymous GETs; a genuinely forbidden link still fails on attempt 2
+        retryable = status is None or status == 429 or status >= 500 \
+            or (status == 403 and attempt == 0)
         if retryable and attempt < len(RETRY_DELAYS):
             retry_after = detail if isinstance(detail, float) else None
             continue
