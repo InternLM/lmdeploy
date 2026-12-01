@@ -61,7 +61,7 @@ ModelAgent consists of two components:
 
 ### Sparse MLA decode on Hopper
 
-Set `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer` before starting the engine to select FlashInfer FA3 for SM90 sparse decode with a BF16 latent KV cache (512 latent dimensions and 0 or 64 RoPE dimensions). The Linux CUDA runtime installs `flashinfer-python==0.7.4` for its FA3 planner. The default is `flashmla`. Prefill, FP8 cache, and context-parallel attention continue through the existing implementation. The FA3 plan uses fixed addresses for CUDA Graph replay and bounds each row by its current number of selected tokens.
+Set `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer` before starting the engine to select FlashInfer FA3 for SM90 sparse decode with a BF16 latent KV cache (512 latent dimensions and 0 or 64 RoPE dimensions). On Linux CUDA, install the optional backend with `pip install 'lmdeploy[flashinfer-mla]'`. This extra pins `flashinfer-python==0.7.4` for its FA3 planner. The default is `flashmla`. Prefill, FP8 cache, and context-parallel attention continue through the existing implementation. The FA3 plan uses fixed addresses for CUDA Graph replay and bounds each row by its current number of selected tokens.
 
 **GPU memory.** Each graph-owned FA3 plan allocates 128 MiB of floating workspace plus planner and index buffers. On one H200, retaining all 12 default decode capture sizes for `max_batch_size=1024` used **1,655.8 MiB** for one BF16 NoPE configuration (64 heads, 2,051 index columns). Additional graph variants or a draft model can own additional plans. The eager cache retains up to two stream-specific plans per implementation that creates them. On a miss the new plan is allocated before eviction.
 

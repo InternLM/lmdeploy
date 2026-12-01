@@ -47,7 +47,7 @@ class FlashInferSparsePlan:
             import flashinfer
             from flashinfer.mla import BatchMLAPagedAttentionWrapper
         except ImportError as exc:
-            raise ImportError('SM90 sparse MLA requires flashinfer-python==0.7.4.') from exc
+            raise ImportError("Install 'lmdeploy[flashinfer-mla]' to use SM90 sparse MLA.") from exc
         if flashinfer.__version__.split('+')[0] != '0.7.4':
             raise RuntimeError('SM90 sparse MLA requires the FlashInfer 0.7.4 FA3 plan ABI.')
 
