@@ -1592,13 +1592,13 @@ class Glm5NextModel(nn.Module):
                                             device=device,
                                             is_tp=True)
         build_ctx = get_build_model_context()
-        mega_moe = None
+        self.mega_moe = None
         if build_ctx.moe_backend != 'default':
             from lmdeploy.pytorch.backends.cuda.moe.mega_moe import build_sm90_mega_moe
 
-            mega_moe = build_sm90_mega_moe(config, dtype, device, build_ctx)
+            self.mega_moe = build_sm90_mega_moe(config, dtype, device, build_ctx)
         self.layers = nn.ModuleList([
-            Glm5NextDecoderLayer(config, layer_idx, dtype=dtype, device=device, mega_moe=mega_moe)
+            Glm5NextDecoderLayer(config, layer_idx, dtype=dtype, device=device, mega_moe=self.mega_moe)
             for layer_idx in range(config.num_hidden_layers)
         ])
         self.norm = RMSNorm(config.hidden_size,
@@ -1707,6 +1707,10 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         if self.config.tie_word_embeddings:
             self.lm_head.tie_weights(self.model.get_input_embeddings())
         self._load_buffers = {}
+
+    @property
+    def mega_moe(self):
+        return self.model.mega_moe
 
     def forward(
         self,

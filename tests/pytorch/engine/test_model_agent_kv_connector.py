@@ -330,7 +330,8 @@ def test_build_cache_engine_rejects_mismatched_mtp_parallel_config(monkeypatch):
     assert agent.kv_connector is None
 
 
-def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch):
+@pytest.mark.parametrize('level', [1, 2])
+def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch, level):
     from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 
     events = []
@@ -349,7 +350,8 @@ def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch):
     agent.dist_config = SimpleNamespace(dp=1)
     agent.state = SimpleNamespace(is_sleeping=False,
                                   to_sleep=SimpleNamespace(clear=lambda: events.append('sleep-clear')))
-    model = SimpleNamespace(to=lambda **kwargs: events.append('model-to'))
+    mega_moe = SimpleNamespace(release_workspaces=lambda: events.append('release-workspaces'))
+    model = SimpleNamespace(to=lambda **kwargs: events.append(kwargs['device']), mega_moe=mega_moe)
     spec_model = SimpleNamespace(to=lambda **kwargs: events.append('spec-model-to'))
     agent.patched_model = SimpleNamespace(get_model=lambda: model)
     agent.spec_agent = SimpleNamespace(get_model=lambda: spec_model, cache_engine=object())
@@ -362,7 +364,7 @@ def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch):
     monkeypatch.setattr(agent_module.torch.cuda, 'synchronize', lambda: events.append('cuda-sync'))
     monkeypatch.setattr(agent_module.torch.cuda, 'empty_cache', lambda: events.append('empty-cache'))
 
-    asyncio.run(agent.sleep())
+    asyncio.run(agent.sleep(level))
 
     assert events == [
         'drain',
@@ -370,9 +372,10 @@ def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch):
         'release-h2d',
         'shutdown',
         'reset-graph',
-        'model-to',
+        'cpu' if level == 1 else 'meta',
         'spec-model-to',
         'cuda-sync',
+        'release-workspaces',
         'reset-runtime',
         'empty-cache',
         'sleep-clear',
@@ -786,12 +789,14 @@ def test_wakeup_rebuilds_connector_with_kv_cache():
     agent = _bare_model_agent()
     agent.state = SimpleNamespace(is_sleeping=True)
     agent.dist_config = SimpleNamespace(dp=1)
+    mega_moe = SimpleNamespace(restore_workspaces=lambda: events.append('restore-workspaces'))
+    agent.patched_model = SimpleNamespace(get_model=lambda: SimpleNamespace(mega_moe=mega_moe))
     agent.build_cache_engine = lambda: events.append('build-cache')
     agent.warmup = lambda: events.append('warmup')
 
     agent.wakeup(tags=['kv_cache'])
 
-    assert events == ['build-cache', 'warmup']
+    assert events == ['restore-workspaces', 'build-cache', 'warmup']
     assert agent.state.is_sleeping is False
 
 

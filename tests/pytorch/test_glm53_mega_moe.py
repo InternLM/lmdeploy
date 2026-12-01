@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import importlib
 import os
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -280,6 +281,34 @@ def test_deepep_prefill_projection_uses_interleaved_weight_and_original_scales()
     assert experts.gate_up.gate_up_interleave == 8
     result = experts.impl.prefill_gate_up_projection(inputs, (weight, scales), indices)
     assert result.shape == (1, 128) and (result == 2).all()
+
+
+def test_symmetric_workspaces_release_all_views_and_restore_in_order(monkeypatch):
+    events = []
+    group = object()
+
+    def allocate(kind):
+        events.append(('allocate', kind))
+        return SimpleNamespace(view=torch.empty(1), destroy=lambda: events.append(('destroy', kind)))
+
+    decode, prefill = object.__new__(Sm90MegaMoE), object.__new__(Sm90MegaMoE)
+    decode.group, decode.prefill_runner = group, prefill
+    decode._allocate_workspace = lambda: allocate('decode')
+    prefill._allocate_workspace = lambda: allocate('prefill')
+    decode.workspace, prefill.workspace = decode._allocate_workspace(), prefill._allocate_workspace()
+    views = [weakref.ref(runner.workspace.view) for runner in (decode, prefill)]
+    events.clear()
+    monkeypatch.setattr(torch.distributed, 'barrier', lambda group: events.append(('barrier', group)))
+
+    decode.release_workspaces()
+    assert events == [('barrier', group), ('destroy', 'decode'), ('destroy', 'prefill')]
+    assert all(view() is None for view in views)
+    assert decode.workspace is prefill.workspace is None
+    events.clear()
+    decode.restore_workspaces()
+    decode.restore_workspaces()
+    assert events == [('allocate', 'decode'), ('allocate', 'prefill')]
+    assert decode.workspace is not None and prefill.workspace is not None
 
 
 @pytest.mark.parametrize(('prefill_limit', 'capacities'), [

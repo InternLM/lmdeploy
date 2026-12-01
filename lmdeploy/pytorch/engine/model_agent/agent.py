@@ -2187,7 +2187,8 @@ class BaseModelAgent:
         self.cache_engine = None
         self.state_cache_engine = None
         self.reset_graph_runner()
-        self.patched_model.get_model().to(device=device, non_blocking=True)
+        model = self.patched_model.get_model()
+        model.to(device=device, non_blocking=True)
 
         spec_model = self.spec_agent.get_model()
         if spec_model is not None:
@@ -2195,6 +2196,9 @@ class BaseModelAgent:
             spec_model.to(device=device, non_blocking=True)
 
         torch.cuda.synchronize()
+        mega_moe = getattr(model, 'mega_moe', None)
+        if mega_moe is not None:
+            mega_moe.release_workspaces()
         self.reset_runtime_state()
         # force clean _update_params_ipc tensor and event after all gpu jobs done
         self._update_params_ipc_tensor = None
@@ -2244,6 +2248,9 @@ class BaseModelAgent:
                 self._rebuild_models_after_level2_sleep()
 
         if 'kv_cache' in tags:
+            mega_moe = getattr(self.patched_model.get_model(), 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.restore_workspaces()
             self.build_cache_engine()
             self.warmup()
             self.state.is_sleeping = False

@@ -87,10 +87,27 @@ class Sm90MegaMoE:
         self._transform_weights = provider.transform_weights_for_mega_moe
         self._get_block_m = provider.get_block_m_for_mega_moe
         self._shared_block_ms: dict[int, int] = {}
-        self.workspace = provider.get_symm_buffer_for_mega_moe(
-            group, self.num_experts, capacity, self.top_k, self.hidden_size, self.intermediate_size,
-            num_shared_experts=config.n_shared_experts, mma_type='fp8xfp8')
+        self._allocate_workspace = partial(
+            provider.get_symm_buffer_for_mega_moe, group, self.num_experts, capacity, self.top_k, self.hidden_size,
+            self.intermediate_size, num_shared_experts=config.n_shared_experts, mma_type='fp8xfp8')
+        self.workspace = self._allocate_workspace()
         self.shared_block_m = self._shared_block_m(capacity)
+
+    def release_workspaces(self):
+        # The model agent has drained local CUDA work and reset its graphs.
+        # Wait for every peer before unmapping memory that a peer kernel can access.
+        torch.distributed.barrier(group=self.group)
+        for runner in (self, self.prefill_runner):
+            if runner is not None and runner.workspace is not None:
+                runner.workspace.destroy()
+                # The provider's destroy() leaves tensor views on the workspace.
+                runner.workspace = None
+
+    def restore_workspaces(self):
+        # Symmetric-memory rendezvous must follow the original construction order.
+        for runner in (self, self.prefill_runner):
+            if runner is not None and runner.workspace is None:
+                runner.workspace = runner._allocate_workspace()
 
     def configure_experts(self, experts: FusedMoEBlockedF8):
         """DeepEP normal and MegaMoE consume the same interleaved FC1 weights."""

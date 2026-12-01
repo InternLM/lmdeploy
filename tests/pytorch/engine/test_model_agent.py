@@ -2265,6 +2265,7 @@ class TestModelAgentWakeup:
         model_agent.state.is_sleeping = True
         model_agent.dist_config = SimpleNamespace(dp=2)
         model_agent.memdecode_agent = None
+        model_agent.patched_model = SimpleNamespace(get_model=lambda: object())
         model_agent.build_cache_engine = lambda: events.append('build_cache_engine')
 
         def _warmup():
