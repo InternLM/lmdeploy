@@ -134,7 +134,7 @@ def test_can_use_indexed_gdn_prefill_contracts():
         assert can_use_indexed_gdn_prefill(**{**base_kwargs, **override}) is False
 
 
-def test_qwen3_5_replayssm_bypasses_fused_mixer():
+def test_qwen3_5_replayssm_decode_bypasses_fused_mixer():
     from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState
     from lmdeploy.pytorch.models.qwen3_5 import Qwen3_5GatedDeltaNet
 
@@ -162,7 +162,7 @@ def test_qwen3_5_replayssm_bypasses_fused_mixer():
         gated_delta=SimpleNamespace(forward_mixer=forbidden_mixer),
     )
     with pytest.raises(ReachedConv):
-        Qwen3_5GatedDeltaNet.forward(model, value, state, None)
+        Qwen3_5GatedDeltaNet.forward(model, value, state, SimpleNamespace(is_decoding=True))
 
 
 @pytest.mark.skipif(not _has_gdn_prefill_deps(), reason='CUDA BF16, triton, tilelang and fla are required')

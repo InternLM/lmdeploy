@@ -222,13 +222,14 @@ def can_use_indexed_gdn_prefill(
     head_v_dim,
     ratio,
     use_qk_l2norm_in_kernel=True,
+    replay=False,
 ):
     """Return whether this packed prefill call satisfies fused kernel
     contracts."""
     state_meta = getattr(meta, 'ssm_state_meta', None)
     if (meta.is_decoding or not use_qk_l2norm_in_kernel or conv_bias is not None or conv_activation != 'silu'
             or getattr(meta, 'ssm_prefill_meta', None) is None or state_meta is None
-            or getattr(state_meta, 'runtime_is_auxiliary', False) or not isinstance(history, torch.Tensor)
+            or getattr(state_meta, 'runtime_is_auxiliary', False) != replay or not isinstance(history, torch.Tensor)
             or x.dtype != torch.bfloat16 or x.ndim != 3 or x.size(0) != 1 or not 0 < x.size(1) <= 32768
             or x.stride(-1) != 1 or head_k_dim != head_v_dim or head_k_dim <= 0
             or (head_k_dim & (head_k_dim - 1)) != 0 or head_k_dim > 256 or ratio < 1

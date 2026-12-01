@@ -568,7 +568,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         projected_states_ba = self.in_proj_ba(hidden_states)
         b, a = self.fix_ba_ordering(projected_states_ba)
 
-        if getattr(self, 'allow_fused_prefill', False) and not isinstance(past_key_value, GatedDeltaReplayState):
+        if getattr(self, 'allow_fused_prefill', False) and not gated_delta_meta.is_decoding:
             core_attn_out = self.gated_delta.forward_mixer(
                 projected_states_qkv,
                 self.conv1d,
