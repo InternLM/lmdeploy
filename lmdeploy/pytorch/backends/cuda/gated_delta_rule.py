@@ -326,6 +326,7 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         self.chunk_func = chunk_gated_delta_rule
         self.recurrent_func = fused_recurrent_gated_delta_rule
         self._piecewise_forward: Callable[..., torch.Tensor] | None = None
+        self._piecewise_forward_mixer: Callable[..., torch.Tensor] | None = None
 
         register_step_metadata_impl(self)
 
@@ -357,6 +358,7 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         )
 
         original_forward = self.forward
+        original_forward_mixer = self.forward_mixer
 
         @eager_boundary(
             adapter_factory=partial(PaddedTensorOutputAdapter, token_axis=1),
@@ -390,6 +392,56 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
                 gated_delta_meta,
                 kv_ratio,
                 use_qk_l2norm_in_kernel,
+            )
+
+        @eager_boundary(
+            adapter_factory=partial(PaddedTensorOutputAdapter, token_axis=1),
+            reuse_bridge_after_next_step=True,
+        )
+        def run_eager_mixer(
+            mixed_qkv: torch.Tensor,
+            conv_fn: Callable[[torch.Tensor, torch.Tensor, GatedDeltaMeta], torch.Tensor],
+            conv_weight: torch.Tensor,
+            conv_bias: torch.Tensor | None,
+            conv_activation: str,
+            b: torch.Tensor,
+            a: torch.Tensor,
+            dt_bias: torch.Tensor,
+            a_log_exp: torch.Tensor,
+            conv_state: torch.Tensor,
+            recurrent_state: torch.Tensor,
+            gated_delta_meta: GatedDeltaMeta,
+            key_dim: int,
+            value_dim: int,
+            head_k_dim: int,
+            head_v_dim: int,
+            kv_ratio: int,
+            use_qk_l2norm_in_kernel: bool,
+            allow_fused_prefill: bool = False,
+        ) -> torch.Tensor:
+            execution = get_piecewise_graph_execution()
+            assert execution is not None
+            raw_tokens = execution.raw_tokens
+            return original_forward_mixer(
+                mixed_qkv[:, :raw_tokens],
+                conv_fn,
+                conv_weight,
+                conv_bias,
+                conv_activation,
+                b[:, :raw_tokens],
+                a[:, :raw_tokens],
+                dt_bias,
+                a_log_exp,
+                conv_state,
+                recurrent_state,
+                gated_delta_meta,
+                key_dim,
+                value_dim,
+                head_k_dim,
+                head_v_dim,
+                kv_ratio,
+                use_qk_l2norm_in_kernel,
+                allow_fused_prefill,
             )
 
         def piecewise_forward(
@@ -433,8 +485,152 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
                 use_qk_l2norm_in_kernel,
             )
 
+        def piecewise_forward_mixer(
+            mixed_qkv: torch.Tensor,
+            conv_fn: Callable[[torch.Tensor, torch.Tensor, GatedDeltaMeta], torch.Tensor],
+            conv_weight: torch.Tensor,
+            conv_bias: torch.Tensor | None,
+            conv_activation: str,
+            b: torch.Tensor,
+            a: torch.Tensor,
+            dt_bias: torch.Tensor,
+            a_log_exp: torch.Tensor,
+            conv_state: torch.Tensor,
+            recurrent_state: torch.Tensor,
+            gated_delta_meta: GatedDeltaMeta,
+            key_dim: int,
+            value_dim: int,
+            head_k_dim: int,
+            head_v_dim: int,
+            kv_ratio: int,
+            use_qk_l2norm_in_kernel: bool,
+            allow_fused_prefill: bool = False,
+        ) -> torch.Tensor:
+            if get_piecewise_graph_execution() is None:
+                return original_forward_mixer(
+                    mixed_qkv,
+                    conv_fn,
+                    conv_weight,
+                    conv_bias,
+                    conv_activation,
+                    b,
+                    a,
+                    dt_bias,
+                    a_log_exp,
+                    conv_state,
+                    recurrent_state,
+                    gated_delta_meta,
+                    key_dim,
+                    value_dim,
+                    head_k_dim,
+                    head_v_dim,
+                    kv_ratio,
+                    use_qk_l2norm_in_kernel,
+                    allow_fused_prefill,
+                )
+            return run_eager_mixer(
+                mixed_qkv,
+                conv_fn,
+                conv_weight,
+                conv_bias,
+                conv_activation,
+                b,
+                a,
+                dt_bias,
+                a_log_exp,
+                conv_state,
+                recurrent_state,
+                gated_delta_meta,
+                key_dim,
+                value_dim,
+                head_k_dim,
+                head_v_dim,
+                kv_ratio,
+                use_qk_l2norm_in_kernel,
+                allow_fused_prefill,
+            )
+
         self._piecewise_forward = piecewise_forward
+        self._piecewise_forward_mixer = piecewise_forward_mixer
         self.forward = piecewise_forward
+        self.forward_mixer = piecewise_forward_mixer
+
+    def forward_mixer(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_fn: Callable[[torch.Tensor, torch.Tensor, GatedDeltaMeta], torch.Tensor],
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        conv_activation: str,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        a_log_exp: torch.Tensor,
+        conv_state: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        gated_delta_meta: GatedDeltaMeta,
+        key_dim: int,
+        value_dim: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        kv_ratio: int,
+        use_qk_l2norm_in_kernel: bool,
+        allow_fused_prefill: bool = False,
+    ) -> torch.Tensor:
+        """Run fused indexed GDN prefill when eligible, else fall back."""
+        if allow_fused_prefill and self.indexed_state:
+            from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import (
+                can_use_indexed_gdn_prefill,
+                indexed_gdn_prefill_tensors,
+            )
+            if can_use_indexed_gdn_prefill(
+                mixed_qkv,
+                conv_weight,
+                conv_bias,
+                conv_activation,
+                b,
+                a,
+                conv_state,
+                gated_delta_meta,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                ratio=kv_ratio,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            ):
+                return indexed_gdn_prefill_tensors(
+                    mixed_qkv,
+                    conv_weight,
+                    b,
+                    a,
+                    dt_bias,
+                    a_log_exp,
+                    conv_state,
+                    recurrent_state,
+                    gated_delta_meta,
+                    head_dim=head_k_dim,
+                    ratio=kv_ratio,
+                )
+        return super().forward_mixer(
+            mixed_qkv,
+            conv_fn,
+            conv_weight,
+            conv_bias,
+            conv_activation,
+            b,
+            a,
+            dt_bias,
+            a_log_exp,
+            conv_state,
+            recurrent_state,
+            gated_delta_meta,
+            key_dim,
+            value_dim,
+            head_k_dim,
+            head_v_dim,
+            kv_ratio,
+            use_qk_l2norm_in_kernel,
+            allow_fused_prefill,
+        )
 
     def forward(
         self,

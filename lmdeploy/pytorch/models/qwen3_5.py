@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.distributed import get_tp_world_rank
 from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
@@ -469,6 +470,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                                      quant_config=quantization_config)
 
         self.gated_delta = GatedDelta()
+        self.allow_fused_prefill = bool(
+            _envs.fused_gdn_prefill and dtype == torch.bfloat16
+            and device is not None and torch.device(device).type == 'cuda'
+            and torch.cuda.get_device_capability(device)[0] >= 8 and quantization_config is None
+            and not get_build_model_context().enable_deterministic and self.conv1d.tp == 1
+            and getattr(self.gated_delta.impl, 'indexed_state', False)
+            and self.gated_delta.use_qk_l2norm_in_kernel and self.conv_kernel_size == 4
+            and self.head_k_dim == self.head_v_dim
+            and self.conv1d.bias is None and self.conv1d.causal_conv1d_func.activation == 'silu')
 
     def get_A_log_exp(self):
         if self.A_log_exp is None:
@@ -553,35 +563,57 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         projected_states_ba = self.in_proj_ba(hidden_states)
         b, a = self.fix_ba_ordering(projected_states_ba)
 
-        mixed_qkv = projected_states_qkv
-        mixed_qkv = self.conv1d(mixed_qkv, conv_state, gated_delta_meta)
+        if getattr(self, 'allow_fused_prefill', False):
+            core_attn_out = self.gated_delta.forward_mixer(
+                projected_states_qkv,
+                self.conv1d,
+                self.conv1d.weight,
+                self.conv1d.bias,
+                self.conv1d.causal_conv1d_func.activation,
+                b,
+                a,
+                self.dt_bias,
+                self.get_A_log_exp(),
+                conv_state,
+                recurrent_state,
+                gated_delta_meta,
+                self.key_dim,
+                self.value_dim,
+                self.head_k_dim,
+                self.head_v_dim,
+                kv_ratio=self.kv_ratio,
+                allow_fused_prefill=True,
+            )
+        else:
+            mixed_qkv = projected_states_qkv
+            mixed_qkv = self.conv1d(mixed_qkv, conv_state, gated_delta_meta)
 
-        tp = (self.key_dim * 2 + self.value_dim) // mixed_qkv.size(-1)
-        query, key, value = torch.split(
-            mixed_qkv,
-            [
-                self.key_dim // tp,
-                self.key_dim // tp,
-                self.value_dim // tp,
-            ],
-            dim=-1,
-        )
-        query = query.unflatten(-1, (-1, self.head_k_dim))
-        key = key.unflatten(-1, (-1, self.head_k_dim))
-        value = value.unflatten(-1, (-1, self.head_v_dim))
+            tp = (self.key_dim * 2 + self.value_dim) // mixed_qkv.size(-1)
+            query, key, value = torch.split(
+                mixed_qkv,
+                [
+                    self.key_dim // tp,
+                    self.key_dim // tp,
+                    self.value_dim // tp,
+                ],
+                dim=-1,
+            )
+            query = query.unflatten(-1, (-1, self.head_k_dim))
+            key = key.unflatten(-1, (-1, self.head_k_dim))
+            value = value.unflatten(-1, (-1, self.head_v_dim))
 
-        core_attn_out = self.gated_delta(
-            query,
-            key,
-            value,
-            b=b,
-            a=a,
-            dt_bias=self.dt_bias,
-            a_log_exp=self.get_A_log_exp(),
-            recurrent_state=recurrent_state,
-            gated_delta_meta=gated_delta_meta,
-            kv_ratio=self.kv_ratio,
-        )
+            core_attn_out = self.gated_delta(
+                query,
+                key,
+                value,
+                b=b,
+                a=a,
+                dt_bias=self.dt_bias,
+                a_log_exp=self.get_A_log_exp(),
+                recurrent_state=recurrent_state,
+                gated_delta_meta=gated_delta_meta,
+                kv_ratio=self.kv_ratio,
+            )
 
         z_shape_og = z.shape
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -231,6 +232,58 @@ class GatedDeltaRuleImpl(ABC):
                 use_qk_l2norm_in_kernel,
             )
         return self.prefill(
+            query,
+            key,
+            value,
+            b,
+            a,
+            dt_bias,
+            a_log_exp,
+            recurrent_state,
+            gated_delta_meta,
+            kv_ratio,
+            use_qk_l2norm_in_kernel,
+        )
+
+    def forward_mixer(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_fn: Callable[[torch.Tensor, torch.Tensor, GatedDeltaMeta], torch.Tensor],
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        conv_activation: str,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        a_log_exp: torch.Tensor,
+        conv_state: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        gated_delta_meta: GatedDeltaMeta,
+        key_dim: int,
+        value_dim: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        kv_ratio: int,
+        use_qk_l2norm_in_kernel: bool,
+        allow_fused_prefill: bool = False,
+    ) -> torch.Tensor:
+        """Run causal convolution, QKV split, and gated-delta recurrence."""
+        del conv_weight, conv_bias, conv_activation, allow_fused_prefill
+        mixed_qkv = conv_fn(mixed_qkv, conv_state, gated_delta_meta)
+        tp = (key_dim * 2 + value_dim) // mixed_qkv.size(-1)
+        query, key, value = torch.split(
+            mixed_qkv,
+            [
+                key_dim // tp,
+                key_dim // tp,
+                value_dim // tp,
+            ],
+            dim=-1,
+        )
+        query = query.unflatten(-1, (-1, head_k_dim))
+        key = key.unflatten(-1, (-1, head_k_dim))
+        value = value.unflatten(-1, (-1, head_v_dim))
+        return self.forward(
             query,
             key,
             value,

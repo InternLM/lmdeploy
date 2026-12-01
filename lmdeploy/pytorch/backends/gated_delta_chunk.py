@@ -6,6 +6,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import accumulate
 
 import torch
@@ -113,6 +114,13 @@ class GatedDeltaChunkMetadata:
     cu_seqlens_cpu: torch.Tensor
     convolutions: tuple[GatedDeltaSequenceBatch, ...]
     checkpoint: GatedDeltaCheckpoint | None = None
+
+    @cached_property
+    def cold_conv_rows(self):
+        cu = self.cu_seqlens
+        positions = torch.arange(self.num_tokens, device=cu.device, dtype=cu.dtype)
+        rows = torch.searchsorted(cu[1:-1], positions, right=True, out_int32=True)
+        return rows, cu.new_full((len(self.starts),), -1)
 
     @classmethod
     def build(cls, starts, offsets, state_ids, device, checkpoints=None):

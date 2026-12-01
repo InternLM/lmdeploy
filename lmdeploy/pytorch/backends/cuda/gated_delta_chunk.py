@@ -44,6 +44,15 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         decay = -weights.a_log.float().exp() * F.softplus(alpha.float() + weights.dt_bias)
         return query, key, value, decay.unsqueeze(0), beta.sigmoid().unsqueeze(0)
 
+    def _cold_prepare(self, raw, beta, alpha, weights, state, row_ids, cu, cold_slots):
+        from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import conv_prepare
+        q, k, v, beta, g = conv_prepare(
+            raw[None], weights.convolution, state.conv_state, row_ids, cu, cold_slots,
+            beta[None], alpha[None], weights.dt_bias, -weights.a_log.float().exp(),
+            head_dim=self.spec.key_head_dim, ratio=self.spec.num_value_heads // self.spec.num_key_heads,
+            expand_qk=True)
+        return q, k, v, g, beta
+
     def _finish(self, core, z, weights, *, decode=False):
         from lmdeploy.pytorch.kernels.cuda.packed_linear import packed_linear
         if decode:
@@ -90,15 +99,12 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
     def forward_cold(self, q, k, v, weights, cache, binding):
         """Compute pure-cold output and publish the two states to bound
         slots."""
-        from fla.modules.conv.triton.ops import causal_conv1d_fwd
 
         from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule
 
         query, key, value, z, beta, alpha = self._project(q, k, v, weights)
         raw = torch.cat((query, key, value), dim=-1)
-        convolved, _ = causal_conv1d_fwd(raw.unsqueeze(0), weights.convolution, None, None,
-                                         activation='silu', cu_seqlens=binding.cu, chunk_indices=binding.chunks)
-        values = self._prepare(convolved[0], beta, alpha, weights)
+        values = self._cold_prepare(raw, beta, alpha, weights, cache, binding.conv_rows, binding.cu, binding.cold_slots)
         core, final = chunk_delta_rule(*(x.contiguous() for x in values), None, binding.cu, None,
                                       binding.chunks, binding.offsets)
         if binding.packed:
@@ -164,7 +170,14 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
                     history.zero_()
                 cache.conv_state[dst, :, -length:].copy_(raw[start:start + length].T)
         convolved = w.convolved[:count]
+        prepared = None
         for group in plan.convolutions:
+            if group.kind == 'initial' and group.rows is None:
+                row_ids, cold_slots = plan.cold_conv_rows
+                prepared = self._cold_prepare(raw, beta, alpha, weights, cache, row_ids, plan.cu_seqlens, cold_slots)
+                final = causal_conv1d_update_states(raw, cache.conv_state.size(-1), cu_seqlens=group.cu_seqlens)
+                cache.conv_state.index_copy_(0, group.slots, final)
+                break
             selected = raw if group.rows is None else raw.index_select(0, group.rows)
             if group.kind == 'decode':
                 result, _ = conv_update(selected.unsqueeze(1), cache.conv_state, weights.convolution, group.slots)
@@ -185,7 +198,7 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             core = recurrent_append(convolved, alpha, beta, weights.a_log, weights.dt_bias, cache.recurrent_state,
                                     plan, self.spec)
         else:
-            values = self._prepare(convolved, beta, alpha, weights)
+            values = prepared if prepared is not None else self._prepare(convolved, beta, alpha, weights)
             values = tuple(x.contiguous() for x in values)
             if plan.input_slots is None:
                 core, final = chunk_delta_rule(*values, None, plan.cu_seqlens, plan.cu_seqlens_cpu,

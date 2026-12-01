@@ -8,8 +8,21 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
 from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 
 
+class _ColdConvRows:
+    def update_conv_rows(self):
+        tokens = self.output.shape[0]
+        if not hasattr(self, 'conv_rows'):
+            self.positions = torch.arange(tokens, dtype=self.cu.dtype, device=self.cu.device)
+            self.conv_rows = torch.empty_like(self.positions)
+            self.cold_slots = self.cu.new_full((len(self.cu) - 1,), -1)
+        if self.cu.numel() == 2:
+            self.conv_rows.zero_()
+        else:
+            torch.searchsorted(self.cu[1:-1], self.positions, right=True, out_int32=True, out=self.conv_rows)
+
+
 @dataclass
-class _Binding:
+class _Binding(_ColdConvRows):
     packed = False
     cu: torch.Tensor
     chunks: torch.Tensor
@@ -36,6 +49,7 @@ class _Binding:
             if spare:
                 self.chunks[used:].copy_(self.padding_chunks[:spare])
         self.slots.copy_(plan.state_ids)
+        self.update_conv_rows()
 
     @classmethod
     def padded(cls, plan, output, count):
@@ -48,7 +62,7 @@ class _Binding:
                    torch.empty_like(plan.state_ids), output, padding)
 
 
-class _PackedBinding:
+class _PackedBinding(_ColdConvRows):
     """One graph for packed layouts with bounded sequence and chunk counts."""
 
     packed = True
@@ -82,6 +96,7 @@ class _PackedBinding:
         slots = [*plan.state_ids_cpu, *([-1] * available)]
         host = torch.tensor(cu + offsets + indices + slots, dtype=torch.int32, device='cpu', pin_memory=True)
         self.metadata.copy_(host, non_blocking=True)
+        self.update_conv_rows()
 
 
 class ColdGatedDeltaGraphs:
