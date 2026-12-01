@@ -72,7 +72,11 @@ def test_sparse_prefix_replay_with_holes_and_strided_page_table():
 def test_sm90_prefix_bound_matches_fixed_width_sparse_attention():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
         pytest.skip('SM90 sparse FlashMLA')
-    pytest.importorskip('flash_mla')
+    from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import _supports_topk_length
+
+    flash_mla = pytest.importorskip('flash_mla')
+    if not _supports_topk_length(flash_mla.flash_mla_sparse_fwd):
+        pytest.skip('installed FlashMLA exposes only fixed-width sparse forward')
     impl = object.__new__(FlashMLASparseImpl)
     impl.scale = 512**-0.5
     impl.flash_mla_sparse_fwd = None
