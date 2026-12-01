@@ -39,11 +39,14 @@ REPO_ROOT = subprocess.run(['git', 'rev-parse', '--show-toplevel'],
                            text=True,
                            check=True).stdout.strip()
 CONFIG_FILE = os.path.join(REPO_ROOT, '.github', 'md-link-allowlist.json')
+GIT = ['git', '-c', 'core.quotePath=false']  # keep non-ASCII filenames raw
 
 GH_REPO_RE = re.compile(r'^https://github\.com/([^/]+)/([^/#?\s]+)')
 SELF_BLOB_TREE_RE = re.compile(r'^https://github\.com/InternLM/lmdeploy/(blob|tree)/')
 
 MD_LINK_RE = re.compile(r'!?\[([^\]]*)\]\(\s*(?:<([^>]*)>|([^)\s]+))[^)]*\)')
+NESTED_MD_LINK_RE = re.compile(
+    r'!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*(?:<([^>]*)>|([^)\s]+))[^)]*\)')
 AUTO_LINK_RE = re.compile(r'<(https?://[^>\s]+)>')
 REF_DEF_RE = re.compile(r'^\s{0,3}\[[^\]]+\]:\s*(<|)(\S+)\1\s*$')
 IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']')
@@ -80,27 +83,27 @@ def load_config():
 
 
 def list_tracked_md():
-    out = subprocess.run(['git', 'ls-files', '*.md'],
+    out = subprocess.run([*GIT, 'ls-files', '-z', '*.md'],
                          capture_output=True,
                          text=True,
                          check=True,
                          cwd=REPO_ROOT).stdout
-    return [os.path.join(REPO_ROOT, p) for p in out.splitlines() if p]
+    return [os.path.join(REPO_ROOT, p) for p in out.split('\0') if p]
 
 
 def changed_md_files(base):
-    out = subprocess.run(['git', 'diff', '--name-only', '--diff-filter=ACMR',
+    out = subprocess.run([*GIT, 'diff', '--name-only', '-z', '--diff-filter=ACMR',
                           f'{base}...HEAD', '--', '*.md'],
                          capture_output=True,
                          text=True,
                          check=True,
                          cwd=REPO_ROOT).stdout
-    return [os.path.join(REPO_ROOT, p) for p in out.splitlines() if p]
+    return [os.path.join(REPO_ROOT, p) for p in out.split('\0') if p]
 
 
 def added_lines_by_file(base):
     """Map file -> set of line numbers added by the diff vs base."""
-    out = subprocess.run(['git', 'diff', '-U0', '--no-color', f'{base}...HEAD', '--', '*.md'],
+    out = subprocess.run([*GIT, 'diff', '-U0', '--no-color', f'{base}...HEAD', '--', '*.md'],
                          capture_output=True,
                          text=True,
                          check=True,
@@ -132,6 +135,13 @@ def md_code_spans_unwrapped(line):
     return re.sub(r'`([^`]*)`', r'\1', line)
 
 
+def md_heading_text(line):
+    """Heading text as GitHub renders it (code spans unwrapped, links keep
+    their visible text)."""
+    text = md_code_spans_unwrapped(line)
+    return re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', text)
+
+
 def github_slug(heading_text):
     """Approximate github-slugger: lowercase, drop punctuation (CJK kept),
     spaces become hyphens."""
@@ -151,7 +161,7 @@ def md_heading_slugs(path):
                 continue
             if fence:
                 continue
-            match = HEADING_RE.match(md_code_spans_unwrapped(stripped))
+            match = HEADING_RE.match(md_heading_text(stripped))
             if not match:
                 continue
             slug = github_slug(match.group(1))
@@ -180,8 +190,11 @@ def iter_md_links(path):
         if fence:
             continue
         line = md_code_spans_stripped(line)
-        for match in MD_LINK_RE.finditer(line):
+        for match in NESTED_MD_LINK_RE.finditer(line):
             yield no, (match.group(2) or match.group(3)).strip()
+            # badges nest images in the link text: check both destinations
+            for inner in MD_LINK_RE.finditer(match.group(1)):
+                yield no, (inner.group(2) or inner.group(3)).strip()
         for match in AUTO_LINK_RE.finditer(line):
             yield no, match.group(1).strip()
         match = REF_DEF_RE.match(line)
@@ -249,7 +262,10 @@ def local_check(files):
                 continue
             if not base or '{' in base:
                 continue
-            target = os.path.normpath(os.path.join(home, base))
+            if base.startswith('/'):
+                target = os.path.normpath(os.path.join(REPO_ROOT, base.lstrip('/')))
+            else:
+                target = os.path.normpath(os.path.join(home, base))
             if not os.path.exists(target):
                 problems.append((os.path.relpath(path, REPO_ROOT), no, url, 'relative target not found'))
                 continue
@@ -270,14 +286,12 @@ def _throttle(host):
         _last_request[host] = time.monotonic()
 
 
-def fetch_status(url, has_token):
+def fetch_status(url):
     headers = {
         'User-Agent': USER_AGENT,
         'Accept': 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
         'Accept-Encoding': 'gzip, deflate',
     }
-    if has_token and re.match(r'^https://(github\.com|api\.github\.com)/', url):
-        headers['Authorization'] = f'token {os.environ["GITHUB_TOKEN"]}'
     request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as resp:
@@ -290,7 +304,7 @@ def fetch_status(url, has_token):
         return None, str(e)
 
 
-def check_url(url, soft_5xx, has_token):
+def check_url(url, soft_5xx):
     """Return (status, hard_fail).
 
     status None means transport error.
@@ -301,7 +315,7 @@ def check_url(url, soft_5xx, has_token):
         if delay:
             time.sleep(max(delay, retry_after or 0))
         _throttle(host)
-        status, detail = fetch_status(url, has_token)
+        status, detail = fetch_status(url)
         if isinstance(status, int) and 200 <= status < 300:
             return status, False
         retryable = status is None or status == 429 or status >= 500
@@ -337,12 +351,11 @@ def external_check(files, added_lines, ignore_patterns, soft_5xx, verbose):
           f'({len(tasks)} occurrences)...')
 
     problems, warnings = [], []
-    has_token = bool(os.environ.get('GITHUB_TOKEN'))
     checked = 0
 
     def run(task):
         display, no, url = task
-        status, hard = check_url(url, soft_5xx, has_token)
+        status, hard = check_url(url, soft_5xx)
         return display, no, url, status, hard
 
     with ThreadPoolExecutor(max_workers=8) as pool:

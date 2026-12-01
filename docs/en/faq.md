@@ -93,8 +93,8 @@ lmdeploy serve api_server internlm/internlm2_5-7b-chat --cache-max-entry-count 0
 
 ### Api Server Fetch Timeout
 
-The image URL fetch timeout for the API server can be configured via the environment variable `LMDEPLOY_FETCH_TIMEOUT`.
-By default, requests may take up to 10 seconds before timing out. See [lmdeploy/vl/utils.py](../../lmdeploy/vl/utils.py) for usage.
+The image URL fetch timeout for the API server can be configured via the environment variable `LMDEPLOY_IMAGE_FETCH_TIMEOUT`.
+By default, requests may take up to 10 seconds before timing out. See [lmdeploy/vl/media/connection.py](../../lmdeploy/vl/media/connection.py) for usage.
 
 ## Quantization
 

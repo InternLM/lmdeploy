@@ -29,8 +29,6 @@ jobs:
           python .github/scripts/md_link_check.py local --all
       - name: Check added external links (incremental, throttled)
         if: github.event_name == 'pull_request'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python .github/scripts/md_link_check.py external --changed --base origin/${{ github.base_ref }} --soft-5xx
       - name: Check module init files

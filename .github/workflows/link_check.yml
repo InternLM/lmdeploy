@@ -19,8 +19,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check markdown links
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python .github/scripts/md_link_check.py policy --all
           python .github/scripts/md_link_check.py local --all
