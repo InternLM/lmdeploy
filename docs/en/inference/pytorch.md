@@ -2,6 +2,43 @@
 
 `lmdeploy.pytorch` is an inference engine in LMDeploy that offers a developer-friendly framework to users interested in deploying their own models and developing new features.
 
+## Parallel configuration for the PyTorch engine
+
+### Tensor, data, and expert parallelism
+
+The LMDeploy PyTorch engine supports tensor parallelism (TP), data parallelism (DP), and expert parallelism (EP). The corresponding parameters are `tp`, `dp`, and `ep`. All three default to `1`.
+
+- **Tensor parallelism (TP)** shards a layer’s weight tensors across GPUs. The GPUs compute their respective shards and combine the results. The `tp` parameter sets the maximum TP size for any layer. Each layer’s TP size must divide `tp`. Setting `tp=1` disables tensor parallelism.
+- **Data parallelism (DP)** distributes different inputs across replicas that use the same weights. In the LMDeploy PyTorch engine, `dp` sets the number of attention replicas. Each replica serves its assigned requests and can use either a single GPU or multiple GPUs with tensor parallelism.
+- **Expert parallelism (EP)** distributes the routed experts of a mixture-of-experts (MoE) model across GPUs. The `ep` parameter sets the number of GPUs in the expert parallel group. Setting `ep=1` disables expert parallelism. With `ep>1`, each GPU hosts a subset of the experts and stores the complete weights of each expert assigned to it.
+
+### GPU count and attention TP size
+
+The examples assume one model worker per GPU, so `world_size` equals the total GPU count. Under these configuration rules, the GPUs are divided evenly among the `dp` attention replicas. The number of GPUs in each replica is the attention TP size, `attn_tp`.
+
+| Configuration        | Total GPUs (`world_size`) | GPUs per attention replica (`attn_tp`) |
+| -------------------- | ------------------------: | -------------------------------------: |
+| EP disabled (`ep=1`) |                      `tp` |                              `tp / dp` |
+| EP enabled (`ep>1`)  |                      `ep` |                              `ep / dp` |
+
+The total GPU count must be divisible by both `tp` and `dp`. With EP enabled, `attn_tp × dp = ep`.
+
+### Per-layer tensor parallelism
+
+Use the following `PytorchEngineConfig` fields to configure tensor parallelism for attention layers, dense feed-forward layers, and routed experts.
+
+| Parameter      | Description                                                                                                                                                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `attn_tp_size` | TP size of each attention replica. Defaults to `world_size / dp`. An explicit value must match this size.                                                                                                     |
+| `mlp_tp_size`  | TP size of dense feed-forward layers (MLPs). Defaults to `tp`.                                                                                                                                                |
+| `moe_tp_size`  | TP size **within a single routed expert**. With EP disabled, it defaults to `tp` independently of `mlp_tp_size`. With EP enabled, each expert’s weights reside on a single GPU, so `moe_tp_size` must be `1`. |
+
+With `dp>1`, the dense MLP and expert TP sizes must each divide `tp`. Each must also be either `1` or a multiple of `attn_tp`. With `dp=1`, layers use their default TP sizes. Any explicit values must match those defaults.
+
+To shard the KV cache within an attention replica, see [DCP groups within an attention replica](../advance/context_parallel.md#dcp-groups-within-an-attention-replica).
+
+`dp=2, ep=8` requires `attn_tp=4`, so this configuration is unsupported when `tp` is omitted or set to `1`.
+
 ## Design
 
 ![pytorch arch](../_static/image/lmdeploy_pytorch_arch.png)
