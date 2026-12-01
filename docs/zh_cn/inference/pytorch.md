@@ -4,7 +4,7 @@
 
 ## 设计
 
-![pytorch arch](https://github.com/grimoire/lmdeploy/blob/media/lmdeploy_pytorch_arch.png?raw=true)
+![pytorch arch](../_static/image/lmdeploy_pytorch_arch.png)
 
 ## API
 

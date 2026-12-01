@@ -1,0 +1,25 @@
+name: link_check
+
+# Full-repo markdown link audit. Runs offline checks (policy, relative
+# targets) and a throttled check of every external link. PR lint only checks
+# links added by a diff; this job is the safety net for link rot.
+
+on:
+  schedule:
+    - cron: '0 20 * * 1'  # Mon 20:00 UTC = Tue 04:00 (UTC+8)
+  workflow_dispatch:
+
+jobs:
+  link-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.12'
+      - name: Check markdown links
+        run: |
+          python .github/scripts/md_link_check.py policy --all
+          python .github/scripts/md_link_check.py local --all
+          python .github/scripts/md_link_check.py external --all
