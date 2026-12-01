@@ -471,6 +471,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                                      quant_config=quantization_config)
 
         self.gated_delta = GatedDelta()
+        # Select fusion automatically for eligible layers: fused and unfused BF16 layer outputs
+        # matched bit for bit in both eager and piecewise CUDA Graph tests on H200.
         self.allow_fused_prefill = bool(
             dtype == torch.bfloat16
             and device is not None and torch.device(device).type == 'cuda'
