@@ -326,6 +326,7 @@ def test_recurrent_state_axes_with_unequal_key_and_value_dimensions():
     config = AutoModelConfigBuilder.build(make_config(linear_key_head_dim=3, linear_value_head_dim=5))
     specs = {spec.name: spec for spec in config.state_cache_specs}
     assert specs['gdn_recurrent'].shape == (4, 5, 3)
+    assert specs['gdn_conv'].shape == (32, 3)
     assert specs['gdn_recurrent'].dtype == torch.bfloat16
     assert specs['gdn_recurrent'].layer_ids == specs['gdn_conv'].layer_ids
     assert {name for name in specs if name.startswith('gdn_')} == {'gdn_conv', 'gdn_recurrent'}

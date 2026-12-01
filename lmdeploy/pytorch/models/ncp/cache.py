@@ -40,7 +40,7 @@ def build_state_specs(config):
     heads, key, value = c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim
     channels = 2 * c.linear_num_key_heads * key + heads * value
     specs = [
-        StateCacheSpec('gdn_conv', (channels, c.linear_conv_kernel_dim), torch.bfloat16, layer_ids=layers),
+        StateCacheSpec('gdn_conv', (channels, c.linear_conv_kernel_dim - 1), torch.bfloat16, layer_ids=layers),
         StateCacheSpec('gdn_recurrent', (heads, value, key), torch.bfloat16, layer_ids=layers),
     ]
     specs.extend([

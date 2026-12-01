@@ -105,14 +105,14 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import store_packed_cold_states
             store_packed_cold_states(raw, final, binding.cu, binding.slots, cache.conv_state, cache.recurrent_state)
         else:
-            taps = self.spec.conv_kernel_size
+            history_len = cache.conv_state.size(-1)
             requests = len(binding.slots)
-            if binding.padding_chunks is None and requests == 1 and len(q) >= taps:
-                tail = raw[-taps:].T.unsqueeze(0)
+            if binding.padding_chunks is None and requests == 1 and len(q) >= history_len:
+                tail = raw[-history_len:].T.unsqueeze(0)
             else:
                 live_cu = binding.cu[:requests + 1]
-                indices = live_cu[1:, None] + torch.arange(-taps, 0, device=q.device)
-                tail = raw.index_select(0, indices.clamp_min(0).flatten()).reshape(-1, taps, raw.size(1))
+                indices = live_cu[1:, None] + torch.arange(-history_len, 0, device=q.device)
+                tail = raw.index_select(0, indices.clamp_min(0).flatten()).reshape(-1, history_len, raw.size(1))
                 tail = torch.where((indices >= live_cu[:-1, None]).unsqueeze(-1), tail, 0.).transpose(1, 2)
             cache.conv_state.index_copy_(0, binding.slots, tail)
             recurrent = final[:requests].transpose(-1, -2).to(cache.recurrent_state.dtype)
@@ -121,9 +121,9 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
 
     @torch.inference_mode()
     def forward(self, q, k, v, weights, cache, plan, workspace):
-        from fla.modules.conv.triton.ops import causal_conv1d_fwd
+        from fla.modules.conv.triton.ops import causal_conv1d_fwd, causal_conv1d_update_states
 
-        from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule, conv_update
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule, conv_append, conv_update
 
         from ..gated_delta_chunk import GatedDeltaDecodeMetadata
         if isinstance(plan, GatedDeltaDecodeMetadata):
@@ -168,12 +168,13 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             selected = raw if group.rows is None else raw.index_select(0, group.rows)
             if group.kind == 'decode':
                 result, _ = conv_update(selected.unsqueeze(1), cache.conv_state, weights.convolution, group.slots)
+            elif group.kind == 'append':
+                result = conv_append(selected, cache.conv_state, weights.convolution, group)
             else:
-                previous = (None if group.kind == 'initial' else cache.conv_state.index_select(0, group.slots))
-                result, final = causal_conv1d_fwd(
-                    selected.unsqueeze(0), weights.convolution, None, None, initial_state=previous,
-                    output_final_state=True, activation='silu', cu_seqlens=group.cu_seqlens,
-                    cu_seqlens_cpu=group.cu_seqlens_cpu)
+                result, _ = causal_conv1d_fwd(selected.unsqueeze(0), weights.convolution, None, None,
+                                              activation='silu', cu_seqlens=group.cu_seqlens,
+                                              cu_seqlens_cpu=group.cu_seqlens_cpu)
+                final = causal_conv1d_update_states(selected, cache.conv_state.size(-1), cu_seqlens=group.cu_seqlens)
                 cache.conv_state.index_copy_(0, group.slots, final)
             if group.rows is None:
                 convolved = result.reshape_as(raw)
@@ -202,5 +203,5 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         if checkpoint is not None:
             checkpoint.copy_final(cache)
             for end, dest in checkpoint.conv_spans:
-                cache.conv_state[dest].copy_(raw[end - spec.conv_kernel_size:end].T)
+                cache.conv_state[dest].copy_(raw[end - cache.conv_state.size(-1):end].T)
         return self._finish(core, z, weights)

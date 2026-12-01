@@ -327,23 +327,55 @@ def test_decode_graph_refreshes_recurrent_slots(padding):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA convolution with request state')
-def test_indexed_conv_updates_all_taps_and_skips_padding():
+def test_indexed_conv_rolls_three_history_rows_and_skips_padding():
     from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import conv_update
 
     generator = torch.Generator(device='cuda').manual_seed(31)
     options = dict(generator=generator, device='cuda', dtype=torch.bfloat16)
     # Slicing a larger cache pool leaves padding between state slots.
-    state = torch.randn(7, 23, 4, **options)[:, :17]
+    state = torch.randn(7, 23, 3, **options)[:, :17]
     reference = state.clone()
     weight = torch.randn(17, 4, **options)
     for order in ([3, 1, 0, 0], [1, 5, 0, 0], [5, 3, 0, 0]):
         slots = torch.tensor(order, device='cuda')
         x = torch.randn(4, 1, 17, **options)
-        want, updated = conv_update(x, reference.index_select(0, slots), weight)
-        reference.index_copy_(0, slots[:2], updated[:2])
+        window = torch.cat((reference.index_select(0, slots), x.transpose(1, 2)), dim=-1)
+        total = (window.float() * weight.float()).sum(-1)
+        want = (total * total.sigmoid()).bfloat16().unsqueeze(1)
+        reference.index_copy_(0, slots[:2], window[:2, :, 1:])
         got, _ = conv_update(x, state, weight, slots)
         torch.testing.assert_close(got, want, rtol=0, atol=0)
         torch.testing.assert_close(state, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA packed convolution')
+def test_warm_conv_append_matches_four_tap_reference_with_reordered_strided_slots():
+    from fla.modules.conv.triton.ops import causal_conv1d_fwd
+
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import conv_append
+
+    gen = torch.Generator(device='cuda').manual_seed(226)
+    options = dict(generator=gen, device='cuda', dtype=torch.bfloat16)
+    lengths = [2, 3, 15, 16, 17, 65]
+    slots = [6, 2, 4, 1, 7, 3]
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    group, = GatedDeltaChunkMetadata.build([9] * len(slots), offsets, slots, 'cuda').convolutions
+    channels = 257
+    bank = torch.randn(9, channels + 5, 3, **options)
+    state = bank[:, :channels]
+    weight = torch.randn(channels, 4, **options)
+    for _ in range(2):
+        x = torch.randn(offsets[-1], channels, **options)
+        expected = bank.clone()
+        previous = torch.nn.functional.pad(state.index_select(0, group.slots), (1, 0))
+        ref, final = causal_conv1d_fwd(x.unsqueeze(0), weight, None, None, initial_state=previous,
+                                       activation='silu', output_final_state=True, cu_seqlens=group.cu_seqlens,
+                                       cu_seqlens_cpu=group.cu_seqlens_cpu)
+        expected[:, :channels].index_copy_(0, group.slots, final[..., 1:])
+        assert torch.equal(conv_append(x, state, weight, group), ref[0])
+        assert torch.equal(bank, expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA GDN output gate')
@@ -373,7 +405,7 @@ def test_separate_qkv_convolution_matches_packed_input_and_cache():
     options = dict(generator=generator, device='cuda', dtype=torch.bfloat16)
     q, k, v = (torch.randn(4, width, **options) for width in (128, 128, 256))
     w = torch.randn(512, 4, **options)
-    expected_state = torch.randn(6, 512, 4, **options)
+    expected_state = torch.randn(6, 512, 3, **options)
     actual_state = expected_state.clone()
     for order in ([2, 5, 0, 0], [5, 1, 0, 0], [1, 2, 0, 0]):
         slots = torch.tensor(order, device='cuda')
@@ -398,7 +430,7 @@ def test_gdn_checkpoint_addresses_both_clocks_and_expires_after_prefill():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA checkpoint export')
-@pytest.mark.parametrize('end', [1, 3, 48, 63, 64, 65, 127, 129])
+@pytest.mark.parametrize('end', [1, 2, 3, 48, 63, 64, 65, 127, 129])
 @torch.inference_mode()
 def test_gdn_internal_checkpoint_and_live_final_match_independent_prefixes(end):
     model, _, _, state = make_gdn_model()

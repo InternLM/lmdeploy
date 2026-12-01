@@ -147,6 +147,58 @@ def _output_launcher():
 
 
 @triton.jit
+def _conv_append_kernel(x, weight, state, slots, cu, chunks, out, CHANNELS: tl.constexpr,
+                        SLOT_STRIDE: tl.constexpr, ROWS: tl.constexpr, COLS: tl.constexpr):
+    block = tl.program_id(1)
+    request = tl.load(chunks + 2 * block)
+    chunk = tl.load(chunks + 2 * block + 1)
+    start = tl.load(cu + request)
+    length = tl.load(cu + request + 1) - start
+    channel = tl.program_id(0) * COLS + tl.arange(0, COLS)
+    row = chunk * ROWS + tl.arange(0, ROWS)
+    offset = (start + row[:, None]).to(tl.int64) * CHANNELS + channel[None, :]
+    slot = tl.load(slots + request).to(tl.int64)
+    history = state + slot * SLOT_STRIDE + 3 * channel
+    acc = tl.full((ROWS, COLS), 0, tl.float32)
+    for tap in tl.static_range(4):
+        pos = row + tap - 3
+        raw = x + offset + (tap - 3) * CHANNELS
+        valid = (pos[:, None] < length) & (channel[None, :] < CHANNELS)
+        if chunk == 0:
+            value = tl.load(raw, valid & (pos[:, None] >= 0), 0)
+            if tap < 3:
+                past = tl.load(history[None, :] + (row + tap)[:, None], valid & (pos[:, None] < 0), 0)
+                value = tl.where(pos[:, None] < 0, past, value)
+        else:
+            value = tl.load(raw, valid, 0)
+        w = tl.load(weight + 4 * channel + tap, channel < CHANNELS, 0)
+        acc = tl.fma(value.to(tl.float32), w[None, :].to(tl.float32), acc)
+    tl.store(out + offset, acc * tl.sigmoid(acc), (row[:, None] < length) & (channel[None, :] < CHANNELS))
+    # Only the first tile reads prior history for these channels. It can publish
+    # the last three raw inputs even when the other tiles are still running.
+    if chunk == 0:
+        tl.debug_barrier()
+        for j in tl.static_range(3):
+            tail_pos = length - 3 + j
+            if tail_pos < 0:
+                tail = tl.load(history + length + j, channel < CHANNELS, 0)
+            else:
+                tail = tl.load(x + (start + tail_pos).to(tl.int64) * CHANNELS + channel, channel < CHANNELS, 0)
+            tl.store(history + j, tail, channel < CHANNELS)
+
+
+def conv_append(x, state, weight, group):
+    """Append packed multi-token spans to distinct live slots holding three raw
+    rows per channel."""
+    channels = x.size(-1)
+    out = torch.empty_like(x)
+    grid = (triton.cdiv(channels, 128), group.conv_chunks.size(0))
+    _conv_append_kernel[grid](x, weight, state, group.slots, group.cu_seqlens, group.conv_chunks, out,
+                              channels, state.stride(0), group.conv_chunk_size, 128, num_warps=4)
+    return out
+
+
+@triton.jit
 def _conv_update_kernel(x, k, val, state, weight, output, slots, SLOT_STRIDE: tl.constexpr,
                         KEY_WIDTH: tl.constexpr, VALUE_WIDTH: tl.constexpr,
                         D: tl.constexpr, INDEXED: tl.constexpr, BLOCK: tl.constexpr):
@@ -154,11 +206,11 @@ def _conv_update_kernel(x, k, val, state, weight, output, slots, SLOT_STRIDE: tl
     batch = tl.program_id(1)
     mask = d < D
     slot = tl.load(slots + batch) if INDEXED else batch
-    p = state + slot.to(tl.int64) * SLOT_STRIDE + d * 4
+    p = state + slot.to(tl.int64) * SLOT_STRIDE + d * 3
     writable = mask & (slot > 0) if INDEXED else mask
-    a = tl.load(p + 1, mask, 0).to(tl.float32)
-    b = tl.load(p + 2, mask, 0).to(tl.float32)
-    c = tl.load(p + 3, mask, 0).to(tl.float32)
+    a = tl.load(p, mask, 0).to(tl.float32)
+    b = tl.load(p + 1, mask, 0).to(tl.float32)
+    c = tl.load(p + 2, mask, 0).to(tl.float32)
     if KEY_WIDTH:
         # Projected heads are block aligned, so each program reads one of Q/K/V.
         tile = tl.program_id(0)
@@ -181,10 +233,9 @@ def _conv_update_kernel(x, k, val, state, weight, output, slots, SLOT_STRIDE: tl
     result = tl.fma(v, w3, result)
     result = result * tl.sigmoid(result)
     tl.store(output + batch * D + d, result, mask)
-    tl.store(p, a, writable)
-    tl.store(p + 1, b, writable)
-    tl.store(p + 2, c, writable)
-    tl.store(p + 3, v, writable)
+    tl.store(p, b, writable)
+    tl.store(p + 1, c, writable)
+    tl.store(p + 2, v, writable)
 
 
 
@@ -202,11 +253,11 @@ def conv_update(x, state, weight, slots=None, *, key=None, value=None):
             raise ValueError('Separated convolution inputs require contiguous, head-aligned Q, K, V projections.')
         key_width, value_width = channels, value.size(1)
         channels = 2 * key_width + value_width
-    if x.shape[1] != 1 or state.shape[1:] != (channels, 4) or weight.shape != (channels, 4):
-        raise ValueError('Chunk GDN convolution requires four taps and one new row per request.')
+    if x.shape[1] != 1 or state.shape[1:] != (channels, 3) or weight.shape != (channels, 4):
+        raise ValueError('Chunk GDN convolution requires three history rows, four taps and one new row per request.')
     if not all(t.device == x.device and t.is_cuda and t.dtype == torch.bfloat16 for t in (x, state, weight)):
         raise ValueError('GDN convolution requires BF16 CUDA inputs on the same device.')
-    if not x.is_contiguous() or not weight.is_contiguous() or state.stride()[1:] != (4, 1):
+    if not x.is_contiguous() or not weight.is_contiguous() or state.stride()[1:] != (3, 1):
         raise ValueError('GDN convolution requires contiguous input rows, filters and state channels.')
     if slots is None:
         if state.size(0) != batch:
