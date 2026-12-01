@@ -27,6 +27,8 @@ jobs:
         run: |
           python .github/scripts/md_link_check.py policy --all
           python .github/scripts/md_link_check.py local --all
+      - name: Checker self test
+        run: python .github/scripts/md_link_check.py selftest
       - name: Check added external links (incremental, throttled)
         if: github.event_name == 'pull_request'
         run: |

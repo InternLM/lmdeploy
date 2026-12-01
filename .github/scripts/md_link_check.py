@@ -20,6 +20,9 @@ Three modes (all read tracked ``*.md`` files via ``git ls-files``):
   throttled per host and retried with exponential backoff so CI does not get
   rate limited (503) by github.com. Use ``--changed --base <ref>`` to check
   only links added by the diff (incremental mode).
+- ``selftest``: run the embedded sanity suite (destination parsing, slug
+  rules, policy dual rule, transport parsing, git robustness for space/CJK
+  filenames) and exit non-zero on failure. Runs without touching the repo.
 
 Exit code 1 on violations. 5xx failures can be downgraded to warnings with
 ``--soft-5xx`` (used on PRs; the weekly full run keeps them fatal).
@@ -29,16 +32,18 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime, parsedate_to_datetime
 
 REPO_ROOT = subprocess.run(['git', 'rev-parse', '--show-toplevel'],
                            capture_output=True,
@@ -86,7 +91,8 @@ _last_request = {}
 
 def make_parser():
     parser = argparse.ArgumentParser('Markdown link checker')
-    parser.add_argument('mode', choices=['policy', 'local', 'external'])
+    parser.add_argument(
+        'mode', choices=['policy', 'local', 'external', 'selftest'])
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument('--all', action='store_true', help='check all tracked md files')
     scope.add_argument(
@@ -180,24 +186,28 @@ def md_code_spans_unwrapped(line):
 
 
 def md_heading_text(line):
-    """Heading text as GitHub renders it (code spans unwrapped, links keep
-    their visible text).
+    """Rendered text of an ATX heading: code spans contribute their content,
+    links their visible text, images nothing (alt text is an attribute).
 
-    Badges nest an image inside a link, so stripping is repeated until a
-    fixpoint (``[![alt](img)](url)`` -> ``alt``), matching the rendered text.
+    Applied until a fixpoint: a badge like ``[![alt](img)](url)`` renders as
+    a link whose only content is an image, i.e. no text at all — so
+    ``## Quick Start [![Open In Colab](...)`` slugs to ``quick-start-`` on
+    GitHub.
     """
     text = md_code_spans_unwrapped(line)
     prev = None
     while prev != text:
         prev = text
-        text = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', text)
+        text = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', text)
+        text = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', text)
     return text
 
 
 def github_slug(heading_text):
     """Approximate github-slugger: lowercase, drop punctuation (CJK kept),
-    spaces become hyphens."""
-    slug = re.sub(r'[^\w\- ]+', '', heading_text.strip().lower())
+    every space becomes a hyphen — without trimming, so trailing spaces
+    (e.g. left by image removal) surface as trailing hyphens."""
+    slug = re.sub(r'[^\w\- ]+', '', heading_text.lower())
     return slug.replace(' ', '-')
 
 
@@ -501,8 +511,178 @@ def report(kind, problems, level='error'):
         print(f'::{level} file={file},line={no}::{why} -> {url}')
 
 
+def run_selftest():
+    """Embedded sanity suite: every case here is a regression test for a
+    bug actually found in review or development of this checker."""
+    global REPO_ROOT
+    failures = []
+
+    def check(name, cond, detail=''):
+        if cond:
+            print(f'PASS {name}')
+        else:
+            failures.append(name)
+            print(f'FAIL {name} {detail}')
+
+    def links_of(text):
+        path = os.path.join(tempfile.mkdtemp(dir=REPO_ROOT), 'case.md')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        try:
+            return [u for _, u in iter_md_links(path)]
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+    def slugs_of(text):
+        path = os.path.join(tempfile.mkdtemp(dir=REPO_ROOT), 'case.md')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        try:
+            return md_heading_slugs(path)
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+    # -- destination parsing ------------------------------------------------
+    check('balanced parens kept',
+          links_of('[w](https://en.wikipedia.org/wiki/Markdown_(markup_language))') ==
+          ['https://en.wikipedia.org/wiki/Markdown_(markup_language)'])
+    check('markdown escapes resolved',
+          links_of('[e](https://example.org/Topic_\\(detail\\))') ==
+          ['https://example.org/Topic_(detail)'])
+    check('empty destination dropped without crash',
+          links_of('[same](<>) [x](b.md)') == ['b.md'])
+    check('nested badge checks both destinations',
+          links_of('[![a](i.png)](LICENSE)') == ['LICENSE', 'i.png'])
+    check('ref defs: angle + title forms',
+          links_of('[r1]: <b.md>\n[r2]: b.md "T"\n') == ['b.md', 'b.md'])
+
+    # -- bare / www autolinks ----------------------------------------------
+    check('bare url stops at CJK letters',
+          links_of('见 https://x.io/a参见') == ['https://x.io/a'])
+    check('bare url trailing ascii punct trimmed',
+          links_of('去 https://x.io/a.txt. 走') == ['https://x.io/a.txt'])
+    check('bare url paren balanced',
+          links_of('(https://x.io/a_(b))') == ['https://x.io/a_(b)'])
+    check('www autolink normalized',
+          links_of('用 www.shields.io 测') == ['http://www.shields.io'])
+
+    # -- heading slugs -------------------------------------------------------
+    check('slug cjk kept', '支持的模型' in slugs_of('## 支持的模型\n'))
+    check('slug image contributes nothing (review case)',
+          slugs_of('## Quick Start [![Open In Colab](i.svg)](u)\n') == {'quick-start-'})
+    check('slug link contributes visible text',
+          slugs_of('## [Install](x)\n') == {'install'})
+    check('slug reservation skips literal -1',
+          slugs_of('# Foo\n# Foo-1\n# Foo\n') == {'foo', 'foo-1', 'foo-2'})
+    check('slug code span unwrapped',
+          slugs_of('## Use `pipeline` here\n') == {'use-pipeline-here'})
+
+    # -- policy dual rule ----------------------------------------------------
+    config = load_config()
+    allow = [p['pattern'] for p in config.get('policy_allow', [])]
+    readme = os.path.join(REPO_ROOT, 'README.md')
+    readme_probs = policy_check([readme], allow, ['README.md'])
+    check('pypi dual rule on real README: absolute badge exempt, no relative left',
+          readme_probs == [], readme_probs)
+    fixture = os.path.join(tempfile.mkdtemp(dir=REPO_ROOT), 'case.md')
+    with open(fixture, 'w', encoding='utf-8') as f:
+        f.write('[r](docs/en/faq.md) [f](https://github.com/evil/lmdeploy/x) '
+                '[a](https://github.com/internlm/lmdeploy/blob/main/z.py) '
+                '[lic](https://github.com/InternLM/lmdeploy/tree/main/LICENSE)\n')
+    rel = os.path.relpath(fixture, REPO_ROOT).replace(os.sep, '/')
+    probs = policy_check([fixture], allow, [rel])
+    kinds = sorted(w for *_, w in probs)
+    check('pypi fixture: relative + fork flagged, self-absolute exempt',
+          len(probs) == 2 and 'PyPI-rendered' in kinds[0] and 'fork' in kinds[1], kinds)
+    shutil.rmtree(os.path.dirname(fixture), ignore_errors=True)
+    case = os.path.join(tempfile.mkdtemp(dir=REPO_ROOT), 'case.md')
+    with open(case, 'w', encoding='utf-8') as f:
+        f.write('[a](https://github.com/internlm/lmdeploy/blob/main/z.py) '
+                '[b](https://github.com/INTERNLM/LMDEPLOY/tree/main/y)\n')
+    probs = policy_check([case], allow, [])
+    check('mixed-case self links: no fork false-positive, self rule hits',
+          not any('fork' in w for *_, w in probs)
+          and sum('self repo' in w for *_, w in probs) == 2, probs)
+    shutil.rmtree(os.path.dirname(case), ignore_errors=True)
+
+    # -- local resolution ----------------------------------------------------
+    workdir = tempfile.mkdtemp(dir=REPO_ROOT)
+    outside = os.path.join(REPO_ROOT, '..', 'selftest_probe.md')
+    open(outside, 'w', encoding='utf-8').write('x')
+    a = os.path.join(workdir, 'a.md')
+    with open(a, 'w', encoding='utf-8') as f:
+        f.write('[esc](../../selftest_probe.md) [q](../README.md?plain=1) [bad](NOPE.md)\n')
+    probs = local_check([a])
+    check('escape-root flagged even with existing out-of-repo file',
+          len(probs) == 2 and any('escapes repo root' in w for *_, w in probs)
+          and any('NOPE.md' in u for *_, u, _ in probs), probs)
+    shutil.rmtree(workdir, ignore_errors=True)
+    os.remove(outside)
+
+    # -- transport parsing ---------------------------------------------------
+    check('retry-after seconds', parse_retry_after('30') == 30.0)
+    check('retry-after capped', parse_retry_after('999') == 120.0)
+    check('retry-after garbage is None', parse_retry_after('soon') is None)
+    stamp = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=45))
+    value = parse_retry_after(stamp)
+    check('retry-after http-date', value is not None and 40 <= value <= 45, value)
+
+    # -- git robustness: space + CJK filenames -------------------------------
+    repo = tempfile.mkdtemp(prefix='lmdeploy-selftest-')
+
+    def git(*args):
+        subprocess.run([*GIT, *args], cwd=repo, capture_output=True,
+                       text=True, check=True)
+
+    saved_root, selftest_failed = REPO_ROOT, False
+    try:
+        git('init', '-q')
+        git('config', 'user.email', 'selftest@example.com')
+        git('config', 'user.name', 'selftest')
+        for name in ('a b.md', '安装.md', 'README.md'):
+            with open(os.path.join(repo, name), 'w', encoding='utf-8') as f:
+                f.write('# base\n')
+        git('add', '.')
+        git('commit', '-qm', 'base')
+        with open(os.path.join(repo, 'a b.md'), 'a', encoding='utf-8') as f:
+            f.write('[x](README.md)\nhttps://github.com/evil/lmdeploy/x\n')
+        with open(os.path.join(repo, '安装.md'), 'a', encoding='utf-8') as f:
+            f.write('[y](README.md)\n')
+        git('add', '.')
+        git('commit', '-qm', 'change')
+
+        REPO_ROOT = repo
+        files = changed_md_files('HEAD~1')
+        check('changed files: space + CJK names raw',
+              sorted(os.path.basename(f) for f in files) == ['a b.md', '安装.md'],
+              files)
+        lines = added_lines_by_file('HEAD~1')
+        check('added lines mapped for space-name file',
+              lines.get(os.path.join(repo, 'a b.md')) == {2, 3}, lines)
+        check('added lines mapped for CJK file',
+              lines.get(os.path.join(repo, '安装.md')) == {2}, lines)
+        probs = local_check(files)
+        check('local check follows renamed-context paths', not probs, probs)
+        probs = policy_check(files, allow, [])
+        check('bare fork url on added line flagged',
+              len(probs) == 1 and 'evil/lmdeploy' in probs[0][2], probs)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        selftest_failed = True
+        check('git scratch repo flow', False, str(exc))
+    finally:
+        REPO_ROOT = saved_root
+        shutil.rmtree(repo, ignore_errors=True)
+
+    print(f'\nselftest: {"FAILED" if failures or selftest_failed else "all passed"} '
+          f'({len(failures)} failure(s))')
+    return 1 if failures or selftest_failed else 0
+
+
 def main():
     args = make_parser().parse_args()
+    if args.mode == 'selftest':
+        return run_selftest()
+
     config = load_config()
 
     if args.all:
