@@ -224,9 +224,12 @@ def validate_dspark_target_config(
     native = not raw_speculators
 
     expected_hidden_size = _get(draft_hf_config, 'target_hidden_size', None)
-    if expected_hidden_size is None:
-        expected_hidden_size = _get(draft_hf_config, 'hidden_size', None)
+    draft_hidden_size = _get(draft_hf_config, 'hidden_size', None)
     target_hidden_size = _get(target_hf_config, 'hidden_size', None)
+    if (draft_hidden_size is not None and target_hidden_size is not None
+            and int(draft_hidden_size) != int(target_hidden_size)):
+        raise ValueError('DSpark target hidden-size mismatch: shared query embeddings require '
+                         f'draft and target widths to match, got {draft_hidden_size} and {target_hidden_size}.')
     if (expected_hidden_size is not None and target_hidden_size is not None
             and int(expected_hidden_size) != int(target_hidden_size)):
         raise ValueError(

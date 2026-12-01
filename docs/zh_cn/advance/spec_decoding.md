@@ -185,9 +185,14 @@ DSpark 默认启用 CUDA Graph，支持 DP/EP 并行推理。
 Qwen3.5 搭配 `Qwen3DSparkModel` 草稿模型时，还支持本地前缀缓存，
 可与 DP/EP 组合使用。
 
-DSpark 支持在 EP > 1 时使用 Mooncake Store。
-设置 `enable_prefix_caching=True`（或 `--enable-prefix-caching`）可复用对齐的
-prefill checkpoint，通过 `prefix_cache_state_budget` 预留额外的 checkpoint 容量。
+DSpark 的本地前缀缓存仅复用对齐的 prefill checkpoint。设置
+`enable_prefix_caching=True`（或 `--enable-prefix-caching`）可启用，并通过
+`prefix_cache_state_budget` 预留额外的 checkpoint 容量。
+
+DSpark 支持在 EP > 1 时使用 Mooncake Store，要求主模型与草稿模型的 KV head
+复制倍数一致。要复用周期性 decode checkpoint，请在 Store 的生产端和消费端设置
+相同的 `prefill_save_alignment` 和非零的 `prefix_cache_decode_state_interval`。
+只读消费端无需启用本地前缀缓存。
 
 ## 投机解码与结构化输出
 

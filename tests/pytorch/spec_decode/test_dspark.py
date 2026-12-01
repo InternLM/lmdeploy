@@ -226,7 +226,8 @@ def test_specdecode_config_stores_resolved_dspark_fields(monkeypatch):
 @pytest.mark.parametrize('target_hidden,target_vocab,declared,expected_error', [
     (32, 32, {}, None),
     (64, 32, {'target_hidden_size': None}, 'hidden-size mismatch'),
-    (64, 32, {'target_hidden_size': 64}, None),
+    (64, 32, {'target_hidden_size': 64}, 'shared query embeddings'),
+    (32, 32, {'target_hidden_size': 64}, 'draft expects'),
     (32, 64, {}, 'Markov input vocabulary'),
     (32, 64, {'target_vocab_size': 64}, 'Markov input vocabulary'),
 ])

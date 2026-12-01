@@ -79,9 +79,9 @@ class ExecutorBase:
         validate_dspark_prefix_config(model_config, cache_config, specdecode_config)
         store = cache_config.use_mooncake_store
         # CacheConfig.states_shapes is bound later; use the resolved target here.
-        needs_state_checkpoints = bool(model_config.states_shapes) and (
-            store or (cache_config.enable_prefix_caching and (
-                cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval > 0)))
+        checkpoints_enabled = store or (cache_config.enable_prefix_caching and (
+            cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval > 0))
+        needs_state_checkpoints = checkpoints_enabled and bool(model_config.states_shapes)
         dspark_store = store and specdecode_config is not None and specdecode_config.method == 'dspark'
         if specdecode_config is not None and needs_state_checkpoints and not dspark_store:
             supported_mtp = (specdecode_config.method == 'qwen3_5_mtp'

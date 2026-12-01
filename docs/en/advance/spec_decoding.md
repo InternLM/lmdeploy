@@ -188,10 +188,14 @@ lmdeploy serve api_server Qwen/Qwen3.5-35B-A3B \
 DSpark enables CUDA Graph by default and supports DP/EP parallel inference.
 Qwen3.5 with a `Qwen3DSparkModel` draft also supports local prefix caching, including with DP/EP.
 
-DSpark supports Mooncake Store with EP > 1.
-Set `enable_prefix_caching=True` (or `--enable-prefix-caching`) to reuse
-aligned prefill checkpoints, and use
+Local DSpark prefix caching reuses aligned prefill checkpoints only. Enable it with
+`enable_prefix_caching=True` (or `--enable-prefix-caching`) and use
 `prefix_cache_state_budget` to reserve additional checkpoint capacity.
+
+DSpark supports Mooncake Store with EP > 1 when the target and draft KV-head
+replication factors match. To reuse periodic decode checkpoints, set the same
+`prefill_save_alignment` and nonzero `prefix_cache_decode_state_interval` on the
+Store producer and consumer. A read-only consumer does not need local prefix caching.
 
 ## Guided Decoding with Speculative Decoding
 
