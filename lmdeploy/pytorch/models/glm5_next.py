@@ -72,6 +72,7 @@ from lmdeploy.pytorch.nn.linear import (
     build_qkv_proj,
     build_rowwise_linear,
 )
+from lmdeploy.pytorch.nn.linear.default import BaseLinear, MergedBaseLinear
 from lmdeploy.pytorch.nn.norm import RMSNormGated
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.vl.constants import Modality
@@ -691,6 +692,8 @@ class Glm5NextLinearAttention(nn.Module):
             is_tp=True,
         )
         self.fg_b_proj = build_batched_linear(self.f_b_proj, self.g_b_proj)
+        self.register_buffer('_beta_fg_weight', None, persistent=False)
+        self._deterministic = get_build_model_context().enable_deterministic
         self.qkv_conv1d = Glm5NextQKVConv1d(local_projection_size,
                                             self.conv_kernel_size,
                                             device=device)
@@ -726,12 +729,40 @@ class Glm5NextLinearAttention(nn.Module):
             self.o_proj.tp_reduce_dtype = torch.float32
         self.kda = Kda()
 
+    def process_weights_after_loading(self):
+        """Pack the local beta rows followed by the replicated gate rows."""
+        from lmdeploy.pytorch.config import TPMode
+
+        beta, gates = self.b_proj, self.fg_a_proj
+        if (self._deterministic or type(beta) is not BaseLinear or type(gates) is not MergedBaseLinear
+                or beta.tp_mode == TPMode.DP_TP or gates.tp_mode == TPMode.DP_TP
+                or not beta.weight.is_cuda or torch.version.cuda is None
+                or torch.cuda.get_device_capability(beta.weight.device)[0] != 9
+                or beta.weight.dtype != torch.bfloat16 or gates.weight.dtype != torch.bfloat16
+                or beta.lora_adapters or gates.lora_adapters):
+            self._beta_fg_weight = None
+            return
+        weights = [proj.get_unquantized_weight(torch.bfloat16) for proj in (beta, gates)]
+        if self._beta_fg_weight is None:
+            self._beta_fg_weight = torch.cat(weights)
+        else:
+            # Keep the address captured in existing decode graphs on reload.
+            torch.cat(weights, out=self._beta_fg_weight)
+
+    def _project_beta_gates(self, x: torch.Tensor, is_decoding: bool):
+        if (is_decoding and self._beta_fg_weight is not None and x.dtype == torch.bfloat16
+                and 0 < x.numel() // self.hidden_size <= 32
+                and not self.b_proj.lora_adapters and not self.fg_a_proj.lora_adapters):
+            merged = F.linear(x, self._beta_fg_weight)
+            return merged.split((self.local_num_heads, 2 * self.head_dim), dim=-1)
+        return self.b_proj(x), self.fg_a_proj(x)
+
     def forward(self, hidden_states: torch.Tensor,
                 past_key_value: Sequence[torch.Tensor],
                 kda_metadata: GatedDeltaMeta) -> torch.Tensor:
         mixed_qkv = self.qkv_proj(hidden_states)
-        raw_beta = self.b_proj(hidden_states)
-        raw_gate, norm_gate = self.fg_b_proj(self.fg_a_proj(hidden_states))
+        raw_beta, fg_a = self._project_beta_gates(hidden_states, kda_metadata.is_decoding)
+        raw_gate, norm_gate = self.fg_b_proj(fg_a)
 
         if isinstance(past_key_value, GatedDeltaReplayState):
             conv_state, recurrent_state = None, past_key_value

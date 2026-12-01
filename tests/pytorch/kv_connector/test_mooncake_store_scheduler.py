@@ -14,6 +14,7 @@ from lmdeploy.pytorch.engine.inputs_maker import _ForwardInputsTask
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.kv_connector import (
     KVConnectorOutput,
+    KVConnectorOutputAggregator,
     KVConnectorResult,
     KVConnectorRole,
     KVConnectorStepInput,
@@ -875,7 +876,8 @@ def test_scheduler_load_failure_falls_back_until_next_request():
     scheduler.shutdown()
 
 
-def test_scheduler_builds_incremental_save_operations_and_poll_metadata():
+@pytest.mark.parametrize('first_save_failed', [False, True])
+def test_scheduler_builds_incremental_save_operations_and_poll_metadata(first_save_failed):
     scheduler = MooncakeStoreScheduler(_cache_config('kv_producer'))
     request = _request(range(17), adapter_name='adapter-a')
 
@@ -921,15 +923,29 @@ def test_scheduler_builds_incremental_save_operations_and_poll_metadata():
     assert scheduler.build_connector_meta(full_step).save_requests == ()
     assert scheduler._next_save_block[request.seq_id] == 3
 
-    result = scheduler.update_connector_output(
-        KVConnectorOutput(completed_save_ids={0, 999}))
+    aggregator = KVConnectorOutputAggregator(world_size=2)
+    first_rank = KVConnectorOutput(completed_save_ids={0, 999},
+                                   failed_save_ids={0, 999} if first_save_failed else set())
+    result = scheduler.update_connector_output(aggregator.aggregate([first_rank, None]))
+    assert result == KVConnectorResult()
+
+    other_rank = KVConnectorOutput(completed_save_ids={0, 999})
+    result = scheduler.update_connector_output(aggregator.aggregate([None, other_rank]))
     assert result.completed_save_ids == frozenset({0})
+    assert result.num_failed_saves == int(first_save_failed)
+    assert scheduler.update_connector_output(first_rank) == KVConnectorResult()
+    assert scheduler.build_connector_meta(_connector_step()) is not None
+
     retry = scheduler.build_connector_meta(full_step).save_requests[0]
-    assert retry.start_block == 3 and retry.block_ids == (34,)
+    if first_save_failed:
+        assert retry.start_block == 0 and retry.block_ids == (31, 32, 33, 34)
+    else:
+        assert retry.start_block == 3 and retry.block_ids == (34,)
 
     result = scheduler.update_connector_output(
         KVConnectorOutput(completed_save_ids={1, retry.save_id}))
     assert result.completed_save_ids == frozenset({1, retry.save_id})
+    assert result.num_failed_saves == 0
     assert scheduler.build_connector_meta(_connector_step()) is None
     scheduler.shutdown()
 
