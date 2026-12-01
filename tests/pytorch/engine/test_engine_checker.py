@@ -2,7 +2,10 @@
 import pytest
 
 from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.pytorch.check_env.dist import DistChecker
+from lmdeploy.pytorch.config import DistConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.engine import Engine
 from lmdeploy.pytorch.engine.engine_checker import EngineChecker
 
 
@@ -36,3 +39,24 @@ def test_engine_checker_allows_split_kernel_blocks_for_hybrid_engine():
     checker = _build_checker(engine_config)
 
     checker.check()
+
+
+def test_engine_checker_uses_the_worker_layout():
+    engine_config = PytorchEngineConfig(tp=8, dp=2, dcp=2, mlp_tp_size=4, max_batch_size=8)
+    dist_config = DistConfig.from_engine_config(engine_config)
+    checker = EngineChecker('.', engine_config, dist_config)
+    dist_checker, = [item for item in checker._required_checker if isinstance(item, DistChecker)]
+    assert dist_checker.dist_config is dist_config
+    assert (dist_config.world_size, dist_config.attn_tp, dist_config.mlp_tp, dist_config.moe_tp) == (8, 4, 4, 8)
+
+
+@pytest.mark.parametrize('enable_mp_engine', [False, True])
+def test_engine_rejects_invalid_layout_before_gpu_or_process_start(monkeypatch, enable_mp_engine):
+    def unexpected(*args, **kwargs):
+        pytest.fail('Invalid topology reached hardware discovery or process startup')
+
+    monkeypatch.setattr('lmdeploy.pytorch.engine.config_builder.get_max_batch_size', unexpected)
+    monkeypatch.setattr('lmdeploy.pytorch.engine.mp_engine.build_mp_engine', unexpected)
+    config = PytorchEngineConfig(dp=2, ep=8, enable_mp_engine=enable_mp_engine)
+    with pytest.raises(ValueError, match=r'attn_tp_size \(4\) must divide requested tp \(1\)'):
+        Engine.from_pretrained('.', engine_config=config)

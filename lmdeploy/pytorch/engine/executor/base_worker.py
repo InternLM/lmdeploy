@@ -44,7 +44,7 @@ class WorkerWrapperBase:
         self.device_type = device_type
         self.log_level = log_level
         self.dp = dist_config.dp
-        self.tp = dist_config.tp
+        self.tp = dist_config.attn_tp
         self.world_size = dist_config.world_size
         self.device_type = device_type
         self.specdecode_config = specdecode_config

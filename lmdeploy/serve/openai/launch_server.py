@@ -56,7 +56,7 @@ def get_host_ip():
         return ip
 
 
-def _run_server(gpu_ids: list[int], model_path: str, **kwargs):
+def _run_server(gpu_ids: list[int | str], model_path: str, **kwargs):
     """Launch a server process."""
     cuda_visible_devices = ','.join([str(_) for _ in gpu_ids])
     os.setpgrp()
@@ -126,14 +126,29 @@ def launch_server(num_nodes: int,
 
     mp.set_start_method('spawn', force=True)
     dp = backend_config.dp
-    tp = backend_config.tp
-    ep = backend_config.ep
     assert dp > 1, f'only support dp > 1, but give dp={dp}'
-    assert tp > 1 or ep > 1, f'only support tp > 1 or ep > 1, but given tp={tp} ep={ep}'
-
-    num_devices = max(dp, tp, ep)
+    if isinstance(backend_config, PytorchEngineConfig):
+        from lmdeploy.pytorch.config import DistConfig
+        tp_per_dp = DistConfig.from_engine_config(backend_config).attn_tp
+        if num_nodes < 1 or dp % num_nodes:
+            raise ValueError(f'dp ({dp}) must be divisible by the positive number of nodes ({num_nodes})')
+        if not 0 <= node_rank < num_nodes:
+            raise ValueError(f'node_rank ({node_rank}) must be in [0, {num_nodes})')
+    else:
+        tp, ep = backend_config.tp, backend_config.ep
+        assert tp > 1 or ep > 1, f'only support tp > 1 or ep > 1, but given tp={tp} ep={ep}'
+        tp_per_dp = max(dp, tp, ep) // dp
     dp_per_node = dp // num_nodes
-    tp_per_dp = num_devices // dp
+    local_worker_count = dp_per_node * tp_per_dp
+    visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES')
+    gpu_ids = list(range(local_worker_count))
+    if visible_devices is not None:
+        gpu_ids = [device.strip() for device in visible_devices.split(',') if device.strip()]
+        if '-1' in gpu_ids:
+            gpu_ids = gpu_ids[:gpu_ids.index('-1')]
+        if len(gpu_ids) < local_worker_count:
+            raise ValueError(f'DP servers require {local_worker_count} local GPUs, '
+                             f'but CUDA_VISIBLE_DEVICES={visible_devices!r} provides {len(gpu_ids)}')
     http_or_https = 'https' if kwargs.get('ssl', False) else 'http'
     model_name = kwargs.get('model_name', None)
     if model_name is None:
@@ -167,7 +182,7 @@ def launch_server(num_nodes: int,
     for idx in range(dp_per_node):
         backend_config_dp = copy.deepcopy(backend_config)
         dp_rank = node_rank * dp_per_node + idx
-        gpu_ids_per_dp = [gid for gid in range(idx * tp_per_dp, (idx + 1) * tp_per_dp)]
+        gpu_ids_per_dp = gpu_ids[idx * tp_per_dp:(idx + 1) * tp_per_dp]
         backend_config_dp.dp_rank = dp_rank
         server_port = server_port_li[idx]
 

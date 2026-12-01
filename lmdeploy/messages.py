@@ -3,6 +3,7 @@ import enum
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from numbers import Integral
 from typing import Any, Literal
 
 import torch
@@ -476,6 +477,14 @@ class TurbomindEngineConfig:
             'invalid moe_a2a_backend'
 
 
+def _validate_parallel_sizes(tp: int, dp: int, ep: int, dcp: int, dp_rank: int) -> None:
+    for name, size in (('tp', tp), ('dp', dp), ('ep', ep), ('dcp', dcp)):
+        if not isinstance(size, Integral) or isinstance(size, bool) or size < 1:
+            raise ValueError(f'{name} must be a positive integer, got {size!r}')
+    if not isinstance(dp_rank, Integral) or isinstance(dp_rank, bool) or not 0 <= dp_rank < dp:
+        raise ValueError(f'dp_rank must be an integer in [0, dp={dp}), got {dp_rank!r}')
+
+
 @dataclass
 class PytorchEngineConfig:
     """PyTorch Engine Config.
@@ -485,18 +494,24 @@ class PytorchEngineConfig:
             one of the following values, ['auto', 'float16', 'bfloat16']
             The `auto` option will use FP16 precision for FP32 and FP16
             models, and BF16 precision for BF16 models.
-        tp: Tensor Parallelism. default 1.
+        tp: Maximum tensor-parallel size of a layer. Defaults to 1.
+            With EP disabled, this is also the total worker count.
         dcp: Decode context parallelism size. It reuses ranks inside
             each attention tensor-parallel group. Default 1.
-        dp: Data Parallelism. default 1.
-        dp_rank: rank of dp.
-        ep: Expert Parallelism. default 1.
+        dp: Number of attention replicas. Defaults to 1.
+        dp_rank: Index of this attention replica.
+        ep: Expert-parallel group size. When greater than 1, sets the
+            total worker count and distributes complete routed experts.
         session_len: Max session length. Default None.
         max_batch_size: Max batch size. If it is not specified,
             the engine will automatically set it according to the device
-        attn_tp_size: tp size for attention, only works for dp>1
-        mlp_tp_size: tp size for mlp, only works for dp>1
-        moe_tp_size: tp size for moe, only works for dp>1
+        attn_tp_size: Attention TP size. An explicit size must equal
+            the total worker count divided by dp.
+        mlp_tp_size: Dense MLP TP size. Defaults to tp.
+        moe_tp_size: TP size within each routed expert. Defaults to tp
+            independently of mlp_tp_size when EP is disabled. Must be 1
+            when EP is enabled. With dp=1 all layer sizes use their defaults.
+            None and 0 select the default for each of the three layer sizes.
         cache_max_entry_count: the percentage of gpu memory occupied
             by the k/v cache. For lmdeploy versions greater than `v0.2.1`,
             it defaults to 0.8, signifying the percentage of FREE GPU memory
@@ -662,14 +677,11 @@ class PytorchEngineConfig:
         if self.kernel_block_size == -1:
             self.kernel_block_size = self.block_size
         assert self.dtype in ['auto', 'float16', 'bfloat16']
-        assert self.tp >= 1, 'invalid tp'
-        assert self.dcp >= 1, 'invalid dcp'
-        assert self.tp % self.dcp == 0, 'tp must be divisible by dcp'
+        _validate_parallel_sizes(self.tp, self.dp, self.ep, self.dcp, self.dp_rank)
+        # DCP divisibility is checked against the resolved attention TP in DistConfig.
         if self.dcp > 1:
             assert self.device_type == 'cuda', 'DCP requires CUDA'
             assert self.kv_transfer_config is None, 'DCP does not support KV-cache connectors'
-        assert self.dp >= 1, 'invalid dp'
-        assert self.ep >= 1, 'invalid ep'
         assert 0 < self.cache_max_entry_count < 1, \
             'invalid cache_max_entry_count'
         assert self.num_cpu_blocks >= 0, 'invalid num_cpu_blocks'

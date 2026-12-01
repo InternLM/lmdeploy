@@ -48,13 +48,6 @@ class ConfigBuilder:
             engine_config.cudagraph_capture_batch_sizes = normalize_cudagraph_capture_batch_sizes(
                 capture_sizes, engine_config.max_batch_size)
 
-        if engine_config.dp != 1:
-            if engine_config.tp == 1 and engine_config.ep == 1:
-                logger.warning('Data parallelism is enabled but tensor parallelism and '
-                               'expert parallelism are not enabled. Setting dp=1.')
-                engine_config.dp = 1
-                engine_config.dp_rank = 0
-
         return engine_config
 
     @staticmethod
