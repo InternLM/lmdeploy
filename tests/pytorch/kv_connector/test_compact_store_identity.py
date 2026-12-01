@@ -136,3 +136,30 @@ def test_legacy_and_no_store_agent_do_not_require_identity_or_retained_plans():
     agent.cache_config.compact_state_capacity = _state().capacity
     agent.cache_config.kv_transfer_config = None
     assert agent._get_compact_store_schema() is None
+
+
+@pytest.mark.parametrize('explicit_prefix', [True, False])
+def test_compact_keys_across_mounts_require_explicit_weight_namespace(explicit_prefix):
+    agent = _agent(mtp=True)
+    target = {'_name_or_path': '/mount/a/target', 'text_config': {'hidden_size': 16}}
+    draft = {'_name_or_path': '/mount/a/draft', 'target_layer_ids': [1, 3]}
+    agent.model_config.hf_config.to_dict = lambda: target.copy()
+    agent.spec_agent.specdecode_config.model_config.hf_config.to_dict = lambda: draft.copy()
+    extra = agent.cache_config.kv_transfer_config.kv_connector_extra_config
+    if not explicit_prefix:
+        extra.pop('cache_prefix')
+
+    def keys():
+        schema = agent._get_compact_store_schema()
+        meta = MooncakeStoreKeyMetadata('glm', extra.get('cache_prefix', ''), 1, 64, state_schema=schema)
+        return [build_store_key(meta, 0, bytes(32), group_id=i) for i in (0, 1)]
+
+    original = keys()
+    target['_name_or_path'], draft['_name_or_path'] = '/mount/b/target', '/mount/b/draft'
+    assert [a == b for a, b in zip(keys(), original)] == [explicit_prefix] * 2
+    same_mount = keys()
+    draft['target_layer_ids'] = [1, 4]
+    assert all(a != b for a, b in zip(keys(), same_mount))
+    draft['target_layer_ids'] = [1, 3]
+    extra['cache_prefix'] = 'new-weights'
+    assert all(a != b for a, b in zip(keys(), same_mount))

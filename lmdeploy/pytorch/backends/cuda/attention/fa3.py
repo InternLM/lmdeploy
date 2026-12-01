@@ -331,6 +331,13 @@ class FA3Impl(TritonAttentionImpl):
             max_q_seqlen = max_q_seqlen // batch_size
         return max_q_seqlen
 
+    block_anchor_window: int | None = None
+
+    def set_block_anchor_window(self, window: int) -> None:
+        if not self.causal or window <= 0:
+            raise ValueError('Block-anchored sliding attention requires a positive window and causal queries.')
+        self.block_anchor_window = window
+
     def _normalize_sliding_window(self, sliding_window):
         """Normalize sliding window to tuple format.
 
@@ -482,6 +489,18 @@ class FA3Impl(TritonAttentionImpl):
         Returns:
             Attention output tensor.
         """
+        if self.block_anchor_window is not None:
+            # KV contains history followed by Q draft rows. FA3 skips a
+            # per-sequence number of tokens (not pages); causal alignment
+            # handles the triangular part of the block. Ordinary per-row SWA
+            # scheduler metadata has different bounds and must not be reused.
+            lengths = attn_metadata.kv_seqlens.to(torch.int32)
+            leftpad = (lengths - max_q_seqlen - self.block_anchor_window).clamp_min(0)
+            return self.flash_attn_with_kvcache_v3(
+                query.unflatten(0, (-1, max_q_seqlen)), k_cache, v_cache,
+                cache_seqlens=lengths, cache_leftpad=leftpad, page_table=attn_metadata.block_offsets,
+                max_seqlen_q=max_q_seqlen, softmax_scale=self.scale, causal=True,
+                softcap=self.logit_softcapping)
         if max_q_seqlen > 1:
             return self._decoding_speculative(query, k_cache, v_cache, attn_metadata, max_q_seqlen)
         return self._decoding_standard(

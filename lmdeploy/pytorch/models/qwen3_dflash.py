@@ -89,6 +89,7 @@ class DFlashQwen3Attention(nn.Module):
             num_kv_heads=num_key_value_heads,
             v_head_size=head_dim,
             sliding_window=sliding_window,
+            block_anchor_window=sliding_window is not None and config.dflash_config.get('block_anchor_window', False),
             causal=causal,
         )
         self.o_proj = build_o_proj(

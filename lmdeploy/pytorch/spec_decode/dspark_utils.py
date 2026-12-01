@@ -88,6 +88,13 @@ def prepare_dspark_hf_config(config: Any) -> Any:
             'target_layer_ids': _get(config, 'target_layer_ids', None),
             'causal': not bool(_get(config, 'sliding_window_non_causal', True)),
         })
+    # Speculators GLM-5.3 (b9c51bc) anchors the history window at the
+    # beginning of the proposal block, not at each causal query position.
+    verifier = _get(_get(config, 'speculators_config'), 'verifier')
+    if (is_raw and nested is not None and _get(config, 'sample_from_anchor', False)
+            and 'Glm5NextForConditionalGeneration' in (_get(verifier, 'architectures') or ())
+            and not _get(config, 'sliding_window_non_causal', True)):
+        _get(config, 'dflash_config')['block_anchor_window'] = True
     dflash_config = _as_dict(_get(config, 'dflash_config'))
     window = dflash_config.get('swa_window_size')
     if (dflash_config.get('use_swa') is True and window is not None

@@ -829,3 +829,15 @@ def test_dspark_decode_scheduler_covers_query_crossing_page(interval, expected, 
         assert target[p1, 0, 0, 0].item() == -1
         assert draft[p0, 58:64, 0, 0].tolist() == [-2, 1, 2, 3, 4, 5]
         assert draft[p1, :2, 0, 0].tolist() == [6, -2]
+
+
+@pytest.mark.parametrize('arch,anchor,causal,expected', [
+    ('Glm5NextForConditionalGeneration', True, True, True),
+    ('Glm5NextForConditionalGeneration', False, True, False),
+    ('Glm5NextForConditionalGeneration', True, False, False),
+    ('Qwen3_5ForConditionalGeneration', True, True, False),
+])
+def test_dspark_training_window_contract(arch, anchor, causal, expected):
+    cfg = prepare_dspark_hf_config(_raw_config(sample_from_anchor=anchor, sliding_window_non_causal=not causal,
+                                              speculators_config={'verifier': {'architectures': [arch]}}))
+    assert cfg.dflash_config.get('block_anchor_window', False) == expected
