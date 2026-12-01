@@ -203,6 +203,20 @@ def test_cursor_rebind_rejects_changed_bank_geometry():
             cursor.rebind(current, bank)
 
 
+def test_prefill_interior_checkpoint_uses_final_host_reservations():
+    plan = SSMPrefillMetadata.from_lengths([137, 79, 0], [0, 0, 0],
+                                           checkpoint_ids=[1, 1, -1], checkpoint_offsets=[64, 79, 0])
+    assert plan.needs_interior_checkpoint
+    terminal = replace(plan, checkpoint_ids=torch.tensor([-1, 5, -1]))
+    assert not terminal.needs_interior_checkpoint
+    assert not terminal.to_device('meta').needs_interior_checkpoint
+    assert plan.to_device('meta').needs_interior_checkpoint
+    assert not replace(plan, checkpoint_ids=None, checkpoint_offsets=None).needs_interior_checkpoint
+    # Without a host plan a new device-side layout must allow an interior offset.
+    device = terminal.to_device('meta')
+    assert replace(device, checkpoint_offsets=torch.empty_like(device.checkpoint_offsets)).needs_interior_checkpoint
+
+
 def test_one_forward_model_metadata_pickle_transfer_and_stream(monkeypatch):
     import pickle
     inputs = _inputs(prefill=True)
@@ -223,7 +237,7 @@ def test_one_forward_model_metadata_pickle_transfer_and_stream(monkeypatch):
     assert id(inputs.ssm_source_state_ids) in recorded
     for f in fields(inputs.ssm_prefill_meta):
         tensor = getattr(inputs.ssm_prefill_meta, f.name)
-        if tensor is not None:
+        if isinstance(tensor, torch.Tensor):
             assert id(tensor) in recorded
     for invalid in (inputs.ssm_source_state_ids.int(), inputs.ssm_source_state_ids[None],
                     inputs.ssm_source_state_ids[::2]):

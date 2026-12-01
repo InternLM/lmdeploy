@@ -34,9 +34,10 @@ def _export_states(Pool, Final, Checkpoint, Sources, Destinations, CheckpointIds
                 # provider only guarantees interior snapshots on tile boundaries.
                 if offset == length:
                     tl.store(Pool + cp.to(tl.int64) * unit_stride + lanes, final, lanes < INNER)
-                elif (offset > 0) & (offset < length) & (offset % 64 == 0):
-                    value = tl.load(Checkpoint + dense, lanes < INNER, 0)
-                    tl.store(Pool + cp.to(tl.int64) * unit_stride + lanes, value, lanes < INNER)
+                elif Checkpoint is not None:
+                    if (offset > 0) & (offset < length) & (offset % 64 == 0):
+                        value = tl.load(Checkpoint + dense, lanes < INNER, 0)
+                        tl.store(Pool + cp.to(tl.int64) * unit_stride + lanes, value, lanes < INNER)
 
 
 def _indexed_prefill(kernel, q, k, v, gate, beta, pool, sources, destinations, meta, a_log, dt_bias, lower_bound):
@@ -49,7 +50,7 @@ def _indexed_prefill(kernel, q, k, v, gate, beta, pool, sources, destinations, m
     _export_states[(sources.numel(), triton.cdiv(inner, 1024))](
         pool, final, checkpoint, sources, destinations.contiguous(), meta.checkpoint_ids,
         meta.checkpoint_offsets, meta.cu_seqlens, pool.stride(0), pool.size(0),
-        INNER=inner, BLOCK=1024, HAS_CHECKPOINT=checkpoint is not None)
+        INNER=inner, BLOCK=1024, HAS_CHECKPOINT=meta.checkpoint_ids is not None)
     return out
 
 
@@ -94,10 +95,12 @@ def load_flashkda_prefill(library: str = ''):
         _, tokens, heads, dim = q.shape
         out = torch.empty_like(gate)
         final = torch.empty_like(initial)
-        checkpoint = torch.empty_like(initial) if meta.checkpoint_ids is not None else None
+        checkpoint = (torch.empty_like(initial)
+                      if meta.checkpoint_ids is not None and meta.needs_interior_checkpoint else None)
         workspace = q.new_empty(get_size(tokens, heads, initial.size(0)), dtype=torch.uint8)
         forward(q, k, v, gate, beta, dim**-0.5, out, workspace, a_log.view(heads), dt_bias.view(heads, dim),
-                lower_bound, initial, final, meta.cu_seqlens, checkpoint, meta.checkpoint_offsets)
+                lower_bound, initial, final, meta.cu_seqlens, checkpoint,
+                meta.checkpoint_offsets if checkpoint is not None else None)
         return out, final, checkpoint
 
     return partial(_indexed_prefill, kernel)

@@ -89,6 +89,51 @@ def test_indexed_flashkda_prefill(backend, checkpoint, state_dtype):
             assert torch.equal(pool[11], pool[4])
 
 
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
+def test_terminal_only_flashkda_omits_native_snapshot(dtype):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from lmdeploy.pytorch import envs
+    if not envs.flash_kda_lib or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('Enable the direct provider on SM90.')
+    from lmdeploy.pytorch.backends.cuda.flashkda import load_flashkda_prefill
+    from lmdeploy.pytorch.compact_state import SSMPrefillMetadata
+
+    run = load_flashkda_prefill(envs.flash_kda_lib_path)
+    snapshot_args = []
+
+    class ObserveForward(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if func is torch.ops._flashkda_C.fwd.default:
+                # The dispatcher can omit trailing optional arguments equal to their defaults.
+                bound = dict(zip((arg.name for arg in func._schema.arguments), args), **kwargs)
+                snapshot_args.append((bound.get('checkpoint_state'), bound.get('checkpoint_offsets')))
+            return func(*args, **kwargs)
+
+    torch.manual_seed(53)
+    lengths = [137, 64, 128]
+    q, k, v = torch.randn(1, sum(lengths), 3, 2, 128, device='cuda', dtype=torch.bfloat16).unbind(2)
+    gate = torch.randn_like(q).contiguous()
+    beta = torch.randn(q.shape[:3], device='cuda', dtype=q.dtype)
+    src = torch.tensor([1, 1, 2], device='cuda')
+    dst = torch.tensor([3, 4, 5], device='cuda')
+    a_log = torch.zeros(2, device='cuda')
+    bias = torch.zeros(256, device='cuda')
+    initial = torch.randn(7, 2, 128, 128, device='cuda', dtype=dtype)
+    reference, actual = initial.clone(), initial.clone()
+    plain = SSMPrefillMetadata.from_lengths(lengths, [0] * 3).to_device('cuda')
+    terminal = SSMPrefillMetadata.from_lengths(lengths, [0] * 3, checkpoint_ids=[6, 4, -1],
+                                               checkpoint_offsets=[137, 64, 64]).to_device('cuda')
+    expected = run(q, k, v, gate, beta, reference, src, dst, plain, a_log, bias, -5.)
+    with ObserveForward():
+        output = run(q, k, v, gate, beta, actual, src, dst, terminal, a_log, bias, -5.)
+    assert snapshot_args == [(None, None)]
+    reference[6].copy_(reference[3])
+    assert torch.equal(output, expected)
+    assert torch.equal(actual, reference)
+
+
 @pytest.mark.parametrize(('fla', 'direct', 'checkpoint', 'expected'), [
     (False, False, False, 'indexed'),
     (True, False, False, 'fla'),
