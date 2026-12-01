@@ -234,6 +234,40 @@ def test_topk_capacity_is_updated_before_graph_key_and_never_shrinks(monkeypatch
         model.topk_indices_buffer.read(10, torch.device('cpu'))
 
 
+def test_topk_capacity_is_dp_global_and_monotonic(monkeypatch):
+    from types import SimpleNamespace
+
+    import lmdeploy.pytorch.models.glm_moe_dsa as dsa_mod
+
+    class _CtxMgr:
+
+        def __init__(self, context):
+            self._context = context
+
+        def current_context(self):
+            return self._context
+
+    context = SimpleNamespace(
+        cache_config=SimpleNamespace(max_prefill_token_num=4),
+        dp_meta=SimpleNamespace(dp_draft_num_tokens=[4, 11, 7]),
+    )
+    monkeypatch.setattr(dsa_mod, 'get_step_ctx_manager', lambda: _CtxMgr(context))
+
+    # Local token counts differ, but the DP-gathered draft counts make the
+    # capacity (and thus the NPUGraph key) identical on every rank.
+    rank0 = DSATopKIndicesBuffer(topk=2)
+    rank1 = DSATopKIndicesBuffer(topk=2)
+    rank0.ensure(4, torch.device('cpu'))
+    rank1.ensure(9, torch.device('cpu'))
+    assert rank0.indices.size(0) == 11
+    assert rank1.indices.size(0) == 11
+
+    # A later, smaller step must not shrink the allocation.
+    context.dp_meta = SimpleNamespace(dp_draft_num_tokens=[1, 1])
+    rank0.ensure(1, torch.device('cpu'))
+    assert rank0.indices.size(0) == 11
+
+
 @pytest.mark.parametrize('model_metas', [None, [dict(skip_topk=True)]])
 def test_disabled_topk_buffer_does_not_allocate_or_change_graph_key(monkeypatch, model_metas):
     from types import SimpleNamespace

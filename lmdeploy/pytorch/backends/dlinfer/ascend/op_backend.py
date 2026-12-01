@@ -4,7 +4,7 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import torch
@@ -27,6 +27,10 @@ def _get_cpu_attention_metadata(cu_seqlens_q: torch.Tensor,
     kv_seqlens_cpu = kv_seqlens.cpu()
     cu_seqlens_q_cpu = cu_seqlens_q.cpu()
     return cu_seqlens_q_cpu, kv_seqlens_cpu
+
+
+# A/B switch for the deferred decode seqlens copy.
+_DEFER_CPU_SEQLENS = os.environ.get('LMD_DEFER_CPU_SEQLENS', '1') == '1'
 
 
 def _is_sparse_attention(model_config: ModelConfig) -> bool:
@@ -178,6 +182,8 @@ class AscendOpsBackend(DlinferOpsBackend):
             GatedDeltaMetaBuildSpec,
             GatedDeltaRuleBuildSpec,
         )
+        from ...hc_prepost import HCPrePostBuildSpec
+        from ...kda import KdaBuildSpec
         from ...rejection_sampling import RejectionSamplingBuildSpec
 
         if isinstance(spec, RejectionSamplingBuildSpec):
@@ -192,6 +198,12 @@ class AscendOpsBackend(DlinferOpsBackend):
         if isinstance(spec, GatedDeltaRuleBuildSpec):
             from .gated_delta_rule import AscendGatedDeltaRuleImpl
             return AscendGatedDeltaRuleImpl()
+        if isinstance(spec, KdaBuildSpec):
+            from .kda import AscendKdaImpl
+            return AscendKdaImpl()
+        if isinstance(spec, HCPrePostBuildSpec):
+            from .hc_prepost import AscendHCPrePostImpl
+            return AscendHCPrePostImpl(spec.hc_mult, spec.sinkhorn_iters, spec.eps)
         return super().build_op(spec, enable_deterministic=enable_deterministic)
 
     @classmethod
@@ -250,10 +262,6 @@ class AscendOpsBackend(DlinferOpsBackend):
             (1, 0),
         )
         is_sparse_attention = _is_sparse_attention(step_context.model_config)
-        if is_sparse_attention:
-            cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
-        else:
-            cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
 
         if not step_context.is_decoding:
             is_prefill_no_cache = (
@@ -266,6 +274,19 @@ class AscendOpsBackend(DlinferOpsBackend):
             is_multi_token_decoding = step_context.max_q_seqlen > 1
             # is_decoding: True only for regular single-token decode (original semantics)
             is_decoding = not is_multi_token_decoding
+
+        cpu_seqlen_fn = None
+        if is_sparse_attention:
+            cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
+        elif (is_decoding or is_multi_token_decoding) and _DEFER_CPU_SEQLENS:
+            # Decode (incl. the MTP 1+N verify) reaches the paged attention op
+            # through the graph, which reads a device seqlens buffer: leave the
+            # (stream-blocking) device copy to its first use so the host is not
+            # stalled behind kernels queued by earlier forwards.
+            cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
+            cpu_seqlen_fn = partial(_get_cpu_attention_metadata, cu_seqlens_q, kv_seqlens)
+        else:
+            cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
 
         def get_total_slots():
             if cls.total_slots is None:
@@ -408,17 +429,34 @@ class AscendOpsBackend(DlinferOpsBackend):
                 else:
                     return DlinferMoECommType.ALLGATHER
             elif SocVersion.is_A3():
-                if max_tokens_across_dp <= mc2_token_capacity and global_is_decoding:
+                # D3: the W8A8 ALLTOALL path is unvalidated with NZ weights and
+                # its dispatch does a per-layer .tolist() D2H sync (GLM-5.2
+                # lesson). Env-gated: route prefill through fused MC2 as well.
+                force_mc2 = os.environ.get("DLINFER_ASCEND_FORCE_MC2_PREFILL", "0") == "1"
+                if force_mc2 and max_tokens_across_dp > mc2_token_capacity:
+                    # A3 MC2 is hard-limited per rank; fall through instead of
+                    # feeding it a tiling it cannot satisfy.
+                    force_mc2 = False
+                    logger.warning(
+                        f'FORCE_MC2_PREFILL: {max_tokens_across_dp} tokens/rank '
+                        f'exceeds MC2 capacity {mc2_token_capacity}; using the '
+                        f'default prefill comm type.')
+                if (max_tokens_across_dp <= mc2_token_capacity and global_is_decoding) or (
+                    force_mc2 and ep_size > 1
+                ):
                     return DlinferMoECommType.MC2
-                else:
-                    return DlinferMoECommType.ALLTOALL
+                use_mega = os.environ.get("DLINFER_ASCEND_PREFILL_MEGA", "0") == "1"
+                if use_mega and ep_size > 1 and not global_is_decoding:
+                    # prefill through the cann mega_moe fused op; decode keeps MC2/ALLTOALL
+                    return DlinferMoECommType.MEGA
+                return DlinferMoECommType.ALLTOALL
             else:
                 raise ValueError(f'Unsupported soc_version: {SocVersion.soc_version()}')
 
         def get_pad_info(actual_tokens_current_rank, padded_tokens_current_rank, max_tokens_across_dp, tp_size,
                          moe_comm_type):
             x_active_mask = None
-            if moe_comm_type == DlinferMoECommType.MC2:
+            if moe_comm_type in (DlinferMoECommType.MC2, DlinferMoECommType.MEGA):
                 padded_size = math.ceil(max_tokens_across_dp / tp_size) * tp_size
                 pad_size = padded_size - padded_tokens_current_rank
                 x_active_mask = torch.ones(actual_tokens_current_rank,
@@ -453,6 +491,18 @@ class AscendOpsBackend(DlinferOpsBackend):
                 step_context.input_ids.numel(),
             )
             attention_mask = []
+        elif is_multi_token_decoding and cls.enable_graph and _DEFER_CPU_SEQLENS:
+            # 1+N verify under cudagraph: the same indices the host loop builds
+            # below, computed on device so the metadata needs no host seqlens.
+            kv_start_indices = _get_device_kv_start_indices(
+                step_context.q_seqlens,
+                step_context.kv_seqlens,
+                cu_seqlens_q,
+                step_context.block_offsets,
+                block_size,
+                step_context.input_ids.numel(),
+            )
+            attention_mask = [get_fia_causal_mask()]
         else:
             q_seqlens_list, kv_seqlens_list = get_list_seqlens(
                 is_decoding, is_prefill_no_cache, cu_seqlens_q_cpu,
@@ -488,8 +538,12 @@ class AscendOpsBackend(DlinferOpsBackend):
             states_shapes = step_context.model_config.states_shapes
             if not is_decoding and not is_multi_token_decoding and len(states_shapes) > 0:
                 has_initial_state = ~(q_seqlens == kv_seqlens)
-                # # Conv ring buffer: conv_state_len = conv_kernel_size + num_spec_tokens.
-                conv_state_len = states_shapes[0][0][0]
+                # Conv ring buffer: conv_state_len = conv_kernel_size + num_spec_tokens.
+                # State specs are layer-major and either (num_layers, channels,
+                # kernel_width + spec) (Qwen) or (num_layers, kernel_width +
+                # spec, channels) (GLM-5.3, token-first); the ring is the
+                # small of the two inner dims, never the conv channels.
+                conv_state_len = min(states_shapes[0][0][-1], states_shapes[0][0][-2])
                 conv_kernel_size = conv_state_len - num_spec_tokens
 
                 if num_spec_tokens > 0:
@@ -529,6 +583,7 @@ class AscendOpsBackend(DlinferOpsBackend):
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_q_cpu=cu_seqlens_q_cpu,
             kv_seqlens_cpu=kv_seqlens_cpu,
+            cpu_seqlen_fn=cpu_seqlen_fn,
             kv_start_indices=kv_start_indices,
             block_size=block_size,
             attention_mask=attention_mask,
