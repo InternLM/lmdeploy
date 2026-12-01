@@ -441,7 +441,7 @@ class EngineIntegrationTests(RecordTestCase):
         trace = obs.RequestTrace()
         trace.preprocessed = time.monotonic()
         config = NS(logprob_start_len=-1, ignore_eos=True, stop_token_ids=[], skip_special_tokens=True,
-                    spaces_between_special_tokens=True, include_stop_str_in_output=False)
+                    spaces_between_special_tokens=True, include_stop_str_in_output=False, migration_request=None)
         request = ns['PreprocessedRequest'](session=mgr.get(7), inputs={'input_ids': [1]},
                                              input_token_len=1, gen_config=config, adapter_name=None, trace=trace)
         return e, request, h
