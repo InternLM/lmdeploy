@@ -607,17 +607,21 @@ def run_selftest():
 
     # -- local resolution ----------------------------------------------------
     workdir = tempfile.mkdtemp(dir=REPO_ROOT)
-    outside = os.path.join(REPO_ROOT, '..', 'selftest_probe.md')
-    open(outside, 'w', encoding='utf-8').write('x')
-    a = os.path.join(workdir, 'a.md')
-    with open(a, 'w', encoding='utf-8') as f:
-        f.write('[esc](../../selftest_probe.md) [q](../README.md?plain=1) [bad](NOPE.md)\n')
-    probs = local_check([a])
-    check('escape-root flagged even with existing out-of-repo file',
-          len(probs) == 2 and any('escapes repo root' in w for *_, w in probs)
-          and any('NOPE.md' in u for *_, u, _ in probs), probs)
+    # the escape probe lives in a fresh TemporaryDirectory OUTSIDE the repo,
+    # so a local run can never overwrite or remove an existing file
+    with tempfile.TemporaryDirectory() as outside_dir:
+        outside = os.path.join(outside_dir, 'selftest_probe.md')
+        with open(outside, 'w', encoding='utf-8') as f:
+            f.write('x')
+        a = os.path.join(workdir, 'a.md')
+        with open(a, 'w', encoding='utf-8') as f:
+            f.write(f'[esc]({os.path.relpath(outside, workdir)}) '
+                    f'[q](../README.md?plain=1) [bad](NOPE.md)\n')
+        probs = local_check([a])
+        check('escape-root flagged even with existing out-of-repo file',
+              len(probs) == 2 and any('escapes repo root' in w for *_, w in probs)
+              and any('NOPE.md' in u for *_, u, _ in probs), probs)
     shutil.rmtree(workdir, ignore_errors=True)
-    os.remove(outside)
 
     # -- transport parsing ---------------------------------------------------
     check('retry-after seconds', parse_retry_after('30') == 30.0)
@@ -628,50 +632,48 @@ def run_selftest():
     check('retry-after http-date', value is not None and 40 <= value <= 45, value)
 
     # -- git robustness: space + CJK filenames -------------------------------
-    repo = tempfile.mkdtemp(prefix='lmdeploy-selftest-')
-
-    def git(*args):
-        subprocess.run([*GIT, *args], cwd=repo, capture_output=True,
-                       text=True, check=True)
-
     saved_root, selftest_failed = REPO_ROOT, False
     try:
-        git('init', '-q')
-        git('config', 'user.email', 'selftest@example.com')
-        git('config', 'user.name', 'selftest')
-        for name in ('a b.md', '安装.md', 'README.md'):
-            with open(os.path.join(repo, name), 'w', encoding='utf-8') as f:
-                f.write('# base\n')
-        git('add', '.')
-        git('commit', '-qm', 'base')
-        with open(os.path.join(repo, 'a b.md'), 'a', encoding='utf-8') as f:
-            f.write('[x](README.md)\nhttps://github.com/evil/lmdeploy/x\n')
-        with open(os.path.join(repo, '安装.md'), 'a', encoding='utf-8') as f:
-            f.write('[y](README.md)\n')
-        git('add', '.')
-        git('commit', '-qm', 'change')
+        with tempfile.TemporaryDirectory(prefix='lmdeploy-selftest-') as repo:
+            def git(*args):
+                subprocess.run([*GIT, *args], cwd=repo, capture_output=True,
+                               text=True, check=True)
 
-        REPO_ROOT = repo
-        files = changed_md_files('HEAD~1')
-        check('changed files: space + CJK names raw',
-              sorted(os.path.basename(f) for f in files) == ['a b.md', '安装.md'],
-              files)
-        lines = added_lines_by_file('HEAD~1')
-        check('added lines mapped for space-name file',
-              lines.get(os.path.join(repo, 'a b.md')) == {2, 3}, lines)
-        check('added lines mapped for CJK file',
-              lines.get(os.path.join(repo, '安装.md')) == {2}, lines)
-        probs = local_check(files)
-        check('local check follows renamed-context paths', not probs, probs)
-        probs = policy_check(files, allow, [])
-        check('bare fork url on added line flagged',
-              len(probs) == 1 and 'evil/lmdeploy' in probs[0][2], probs)
+            git('init', '-q')
+            git('config', 'user.email', 'selftest@example.com')
+            git('config', 'user.name', 'selftest')
+            for name in ('a b.md', '安装.md', 'README.md'):
+                with open(os.path.join(repo, name), 'w', encoding='utf-8') as f:
+                    f.write('# base\n')
+            git('add', '.')
+            git('commit', '-qm', 'base')
+            with open(os.path.join(repo, 'a b.md'), 'a', encoding='utf-8') as f:
+                f.write('[x](README.md)\nhttps://github.com/evil/lmdeploy/x\n')
+            with open(os.path.join(repo, '安装.md'), 'a', encoding='utf-8') as f:
+                f.write('[y](README.md)\n')
+            git('add', '.')
+            git('commit', '-qm', 'change')
+
+            REPO_ROOT = repo
+            files = changed_md_files('HEAD~1')
+            check('changed files: space + CJK names raw',
+                  sorted(os.path.basename(f) for f in files) == ['a b.md', '安装.md'],
+                  files)
+            lines = added_lines_by_file('HEAD~1')
+            check('added lines mapped for space-name file',
+                  lines.get(os.path.join(repo, 'a b.md')) == {2, 3}, lines)
+            check('added lines mapped for CJK file',
+                  lines.get(os.path.join(repo, '安装.md')) == {2}, lines)
+            probs = local_check(files)
+            check('local check follows renamed-context paths', not probs, probs)
+            probs = policy_check(files, allow, [])
+            check('bare fork url on added line flagged',
+                  len(probs) == 1 and 'evil/lmdeploy' in probs[0][2], probs)
     except (subprocess.CalledProcessError, OSError) as exc:
         selftest_failed = True
         check('git scratch repo flow', False, str(exc))
     finally:
         REPO_ROOT = saved_root
-        shutil.rmtree(repo, ignore_errors=True)
 
     print(f'\nselftest: {"FAILED" if failures or selftest_failed else "all passed"} '
           f'({len(failures)} failure(s))')
