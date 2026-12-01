@@ -310,7 +310,7 @@
 +    return acc, log_a
 --- /dev/null
 +++ b/ncp_flash_mla/paged_decode.py
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,172 @@
 +"""Split-K decode for 24-head NCP attention on Hopper."""
 +
 +import math
@@ -328,7 +328,7 @@
 +    q, kv, scales, table, tiled_lengths, partial, split_lse, content_desc, position_desc,
 +    q_batch_stride: tl.constexpr, q_head_stride: tl.constexpr, table_stride: tl.constexpr,
 +    page_size: tl.constexpr, tile_size: tl.constexpr, split_size: tl.constexpr,
-+    num_splits: tl.constexpr, log2_scale: tl.constexpr, use_tma: tl.constexpr,
++    num_splits: tl.constexpr, log2_scale: tl.constexpr, use_tma: tl.constexpr, wide_offsets: tl.constexpr,
 +):
 +    split = tl.program_id(0)
 +    batch = tl.program_id(1)
@@ -368,6 +368,8 @@
 +                k_content = content_desc.load([first_slot, 0])
 +                k_position = position_desc.load([first_slot, 512])
 +            else:
++                if wide_offsets:
++                    first_slot = first_slot.to(tl.int64)
 +                k_row = kv + (first_slot + slots[:, None]) * 576
 +                k_content = tl.load(k_row + content[None, :], valid[:, None], 0)
 +                k_position = tl.load(k_row + 512 + position[None, :], valid[:, None], 0)
@@ -381,6 +383,8 @@
 +            # A tile can span several nonadjacent 16-row physical pages.
 +            page = tl.load(table + batch * table_stride + logical_slot // page_size, valid, 0)
 +            physical_slot = page * page_size + logical_slot % page_size
++            if wide_offsets:
++                physical_slot = physical_slot.to(tl.int64)
 +            k_row = kv + physical_slot[:, None] * 576
 +            k_content = tl.load(k_row + content[None, :], valid[:, None], 0)
 +            k_position = tl.load(k_row + 512 + position[None, :], valid[:, None], 0)
@@ -455,6 +459,8 @@
 +
 +    # Several requests amortize tensor-map setup across many more pages.
 +    use_tma = page_size == 64 and batch > 1
++    # TMA uses row coordinates. Direct loads multiply row indices by the KV width.
++    wide_offsets = not use_tma and kv.numel() > (1 << 31)
 +    content_desc = position_desc = None
 +    if use_tma:
 +        flat = kv.view(-1, 576)
@@ -466,7 +472,7 @@
 +        scan_tensors = (q, kv, scales, table, tiled_lengths, partial, split_lse, content_desc, position_desc)
 +        scan_constants = (
 +            q.stride(0), q.stride(2), table.stride(0), page_size, tile_size, split_size,
-+            num_splits, softmax_scale * math.log2(math.e), use_tma,
++            num_splits, softmax_scale * math.log2(math.e), use_tma, wide_offsets,
 +        )
 +        if use_tma:
 +            _scan[scan_grid](*scan_tensors, *scan_constants, num_warps=4, num_stages=2)
@@ -753,7 +759,7 @@
 +        keep_alive.append((latent, weight, lengths, output))
 --- /dev/null
 +++ b/tests/test_ncp_long_paged_decode.py
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,82 @@
 +"""Long, prepared decode with reordered pages, partial pages and empty rows."""
 +
 +import pytest
@@ -815,6 +821,27 @@
 +        relative_l2 = (actual[row, 0].double() - expected.double()).norm() / expected.double().norm()
 +        assert relative_l2.item() < 0.008
 +        torch.testing.assert_close(lse[row, :, 0], scores.logsumexp(-1).float(), atol=0.0007, rtol=0.0002)
++
++
++@pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
++    reason="Long NCP paged decode targets Hopper.",
++)
++@pytest.mark.parametrize(("batch", "width"), [(4, 16), (1, 64)])
++def test_decode_high_physical_page(batch, width):
++    capacity = 32768 if width == 64 else 4096
++    high = (1 << 31) // (width * 576) + 1
++    q = torch.zeros((batch, 1, 24, 576), device="cuda", dtype=torch.bfloat16)
++    kv = q.new_empty((high + 1, width, 1, 576))
++    scales = torch.empty((high + 1, width, 24), device=q.device, dtype=torch.float32)
++    kv[high].fill_(0.5)
++    scales[high].fill_(1)
++    table = torch.full((batch, capacity // width), high, device=q.device, dtype=torch.int32)
++    lengths = torch.full((batch,), width, device=q.device, dtype=torch.int32)
++    plan = prepare_ncp_decode_metadata(table, lengths, width)
++    out, lse = flash_mla_with_kvcache(q, kv, None, None, 512, plan, causal=True, k_content_scale=scales)
++    torch.testing.assert_close(out, torch.full_like(out, 0.5), atol=0, rtol=0)
++    torch.testing.assert_close(lse, lengths.float().log().view(-1, 1, 1).expand_as(lse))
 --- /dev/null
 +++ b/tests/test_joined_compact_history.py
 @@ -0,0 +1,24 @@

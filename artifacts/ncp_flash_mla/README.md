@@ -31,6 +31,6 @@ python -m pip install --no-index --no-deps --force-reinstall dist/ncp_flash_mla-
 (cd "$build_dir" && python -I -m pytest -q --import-mode=importlib flashmla/tests/test_ncp_{dense_decode,multi_query,decode_metadata,schedule_hint,long_paged_decode,cached_projection_launch}.py flashmla/tests/test_joined_compact_history.py)
 ```
 
-The SHA256 of the shipped wheel is `b7118bbf1632a0ed16c69433eb5a8e28640b36e6291927e1a7e4ed977585855e`.
+The SHA256 of the shipped wheel is `3fbc0478fb6c32c3507b14475afcd8c48ca8fa57c8d80f9a3fa92664e9cfb644`.
 
 Use the [engine installation instructions](../../docs/en/advance/ncp.md#hopper-scaled-flashmla) to install the shipped wheel from the selected engine revision.
