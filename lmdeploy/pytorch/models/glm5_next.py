@@ -1821,6 +1821,10 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return torch.cat(
             [chunks_by_flat_index[index] for index in prompt_order], dim=0)
 
+    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+        # Select both graphs with the same safe dummy KV lengths and block table.
+        return ({'kpool_all_fit': False}, {'kpool_all_fit': True})
+
     def get_cudagraph_extra_key(self, kpool_all_fit: bool = False, **kwargs) -> tuple:
         # A replay cannot switch the captured index selection or TP collectives.
         return (kpool_all_fit,)
