@@ -12,7 +12,13 @@ import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch.distributed import get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
-from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_proj, build_rowwise_linear
+from lmdeploy.pytorch.nn.linear import (
+    build_down_linear,
+    build_gateup_linear,
+    build_merged_colwise_linear,
+    build_qkv_proj,
+    build_rowwise_linear,
+)
 from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
@@ -116,13 +122,17 @@ class Qwen2MoeMLP(nn.Module):
                  dtype: torch.dtype = None,
                  device: torch.device = None,
                  is_tp: bool = True,
-                 all_reduce: bool = True):
+                 all_reduce: bool = True,
+                 is_shared_expert: bool = False):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         if intermediate_size is None:
             intermediate_size = config.intermediate_size
+        # Shared-expert partials join the MoE attention-group reduction below.
+        gateup_builder = build_merged_colwise_linear if is_shared_expert else build_gateup_linear
+        down_builder = build_rowwise_linear if is_shared_expert else build_down_linear
         # gate up
-        self.gate_up_proj = build_merged_colwise_linear(
+        self.gate_up_proj = gateup_builder(
             config.hidden_size,
             [intermediate_size, intermediate_size],
             bias=False,
@@ -136,14 +146,14 @@ class Qwen2MoeMLP(nn.Module):
         self.act_fn = SiluAndMul(inplace=True)
 
         # down
-        self.down_proj = build_rowwise_linear(intermediate_size,
-                                              config.hidden_size,
-                                              bias=False,
-                                              quant_config=quantization_config,
-                                              dtype=dtype,
-                                              device=device,
-                                              is_tp=is_tp,
-                                              all_reduce=all_reduce)
+        self.down_proj = down_builder(intermediate_size,
+                                      config.hidden_size,
+                                      bias=False,
+                                      quant_config=quantization_config,
+                                      dtype=dtype,
+                                      device=device,
+                                      is_tp=is_tp,
+                                      all_reduce=all_reduce)
 
     def forward(self, x):
         """forward."""
@@ -202,6 +212,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             device=device,
             is_tp=True,
             all_reduce=False,
+            is_shared_expert=True,
         )
         self.shared_expert_gate = build_rowwise_linear(config.hidden_size,
                                                        1,

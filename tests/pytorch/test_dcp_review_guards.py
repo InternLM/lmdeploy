@@ -12,6 +12,86 @@ from lmdeploy.pytorch.config import CacheConfig, DistConfig
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 
 
+@pytest.mark.parametrize('model', ['DeepseekV2Model', 'DeepseekV32Model', 'KimiK2Model'])
+def test_dcp_rejects_moe_microbatch_before_weights(model):
+    from lmdeploy.pytorch.distributed import get_dist_manager
+    from lmdeploy.pytorch.models.deepseek_v2 import DeepseekV2Model
+    from lmdeploy.pytorch.models.deepseek_v32 import DeepseekV32Model
+    from lmdeploy.pytorch.models.kimi_k2_language import KimiK2Model
+
+    models = {cls.__name__: cls for cls in (DeepseekV2Model, DeepseekV32Model, KimiK2Model)}
+    manager = get_dist_manager()
+    cfg = DistConfig(tp=4, dp=2, ep=4, dcp=2, enable_microbatch=True)
+    with manager.context(replace(manager.current_context(), dist_config=cfg)):
+        with pytest.raises(ValueError, match=r'DCP with --enable-microbatch.*Omit --enable-microbatch\.$'):
+            models[model](SimpleNamespace(first_k_dense_replace=1, num_hidden_layers=2))
+
+
+def test_rejected_moe_build_restores_lm_head_dtype():
+    import torch
+
+    from lmdeploy.pytorch.distributed import get_dist_manager
+    from lmdeploy.pytorch.model_inputs import BuildModelContext
+    from lmdeploy.pytorch.models.patch import build_model_context, build_model_from_hf_config, get_build_model_context
+    from lmdeploy.pytorch.nn import ParallelLMHead
+
+    manager = get_dist_manager()
+    cfg = DistConfig(tp=4, dp=2, ep=4, dcp=2, enable_microbatch=True)
+    model = SimpleNamespace(architectures=['DeepseekV3ForCausalLM'], first_k_dense_replace=1, num_hidden_layers=2)
+    device = torch.device('meta')
+    previous = get_build_model_context()
+    outer = BuildModelContext(fp32_lm_head=False)
+    with build_model_context(outer):
+        with manager.context(replace(manager.current_context(), dist_config=cfg)):
+            with pytest.raises(ValueError, match='DCP with --enable-microbatch'):
+                build_model_from_hf_config(model, dtype=torch.bfloat16, device=device,
+                                           build_model_ctx=BuildModelContext(fp32_lm_head=True))
+        head = ParallelLMHead(32, 8, dtype=torch.bfloat16, device=device, is_tp=False)
+        assert head.weight.dtype == torch.bfloat16
+        assert get_build_model_context() is outer
+    assert get_build_model_context() is previous
+
+
+@pytest.mark.parametrize('dp,dcp,microbatch,dense_layers', [
+    (2, 2, False, 1),  # Ordinary DP + DCP.
+    (2, 1, True, 1),   # Ordinary DP microbatch.
+    (1, 2, True, 1),   # The engine only enables the split on a DP step.
+    (2, 2, True, 2),   # No layers remain after the dense prefix.
+])
+def test_moe_microbatch_compatible_config(dp, dcp, microbatch, dense_layers):
+    from lmdeploy.pytorch.distributed import get_dist_manager
+    from lmdeploy.pytorch.models.deepseek_v2 import validate_moe_microbatch
+
+    manager = get_dist_manager()
+    cfg = DistConfig(tp=4, dp=dp, ep=4, dcp=dcp, enable_microbatch=microbatch)
+    with manager.context(replace(manager.current_context(), dist_config=cfg)):
+        validate_moe_microbatch(SimpleNamespace(num_hidden_layers=2, first_k_dense_replace=dense_layers))
+
+
+def test_glm_dsa_dcp_microbatch_keeps_full_batch(monkeypatch):
+    import torch
+
+    from lmdeploy.pytorch.distributed import get_dist_manager
+    from lmdeploy.pytorch.models.glm_moe_dsa import GlmMoeDsaModel
+
+    # One lightweight layer is enough to reach the model's forward selection.
+    monkeypatch.setattr(GlmMoeDsaModel, 'decoder_layer_cls', torch.nn.Identity)
+    cfg = SimpleNamespace(num_hidden_layers=1, first_k_dense_replace=0, hidden_size=16, vocab_size=32, pad_token_id=0,
+                          qk_rope_head_dim=8, max_position_embeddings=128, rope_theta=10000, rms_norm_eps=1e-6,
+                          index_topk=512)
+    manager = get_dist_manager()
+    dist_cfg = DistConfig(tp=4, dp=2, ep=4, dcp=2, enable_microbatch=True)
+    with manager.context(replace(manager.current_context(), dist_config=dist_cfg)), torch.device('meta'):
+        model = GlmMoeDsaModel(cfg, dtype=torch.bfloat16, device=torch.device('meta'))
+    model.forward = Mock()
+    metadata = object()
+    ids = torch.tensor([[1, 2, 3, 4]])
+    assert model.forward_microbatch(input_ids=ids, attn_metadata=metadata) is model.forward.return_value
+    model.forward.assert_called_once()
+    assert model.forward.call_args.kwargs['input_ids'] is ids
+    assert model.forward.call_args.kwargs['attn_metadata'] is metadata
+
+
 @pytest.mark.parametrize('window', [None, -1, (-1, -1), 16, (16, 0), (-1, 16)])
 @pytest.mark.parametrize('dcp', [1, 2])
 def test_effective_layer_window_guard(monkeypatch, window, dcp):

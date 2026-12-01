@@ -6,7 +6,7 @@ all-quantized, non-DCP comparison.
 """
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -61,7 +61,7 @@ def _dense_reference(query, key, value, history):
     return torch.einsum('hqk,khd->qhd', scores.softmax(-1), value.expand(-1, query.size(1), -1).float())
 
 
-def _gqa_worker(rank, rendezvous, quant_policy, world_size=2, use_fa3=False):
+def _gqa_worker(rank, rendezvous, quant_policy, world_size=2, use_fa3=False, dist_spec=None):
     from lmdeploy.pytorch.backends.cp_utils import build_dcp_prefix_chunks, get_dcp_local_seq_lens
     from lmdeploy.pytorch.backends.cuda.attention.cp import DCPAttentionImpl
     from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionImpl, TritonAttentionMetadata
@@ -72,7 +72,12 @@ def _gqa_worker(rank, rendezvous, quant_policy, world_size=2, use_fa3=False):
     torch.cuda.set_device(rank)
     dist.init_process_group('nccl', init_method=rendezvous, rank=rank, world_size=world_size,
                             timeout=timedelta(seconds=60))
-    context = DistContext.build(rank, DistConfig(tp=world_size, dcp=2))
+    if dist_spec is None:
+        dist_config = DistConfig(tp=world_size, dcp=2)
+    else:
+        tp, dp, ep, dcp = dist_spec
+        dist_config = DistConfig(tp=tp, dp=dp, ep=ep, dcp=dcp, dp_rank=rank // (world_size // dp))
+    context = DistContext.build(rank, dist_config)
     dcp_rank = context.dcp_group.rank
     manager = get_dist_manager()
     try:
@@ -210,3 +215,132 @@ def test_gqa_dcp_cache_and_attention_reference(tmp_path, quant_policy, use_fa3):
 def test_gqa_tp8_dcp2_groups(tmp_path):
     # Each DCP pair shares one KV head; different pairs use different K/V.
     spawn_with_timeout(_gqa_worker, args=(f'file://{tmp_path}/gqa_tp8', QuantPolicy.NONE, 8), nprocs=8)
+
+
+def _scheduled_page_steps(scheduler):
+    """Yield each forward while its scheduler-owned page table is live."""
+    from lmdeploy.pytorch.messages import UpdateTokenMode
+
+    source = scheduler.add_session(0).add_sequence(list(range(128)))
+    assert scheduler.schedule(is_prefill=True).running == [source]
+    scheduler.activate_seqs([source])
+    assert source.kv_token_limit == 127 and source.num_blocks == 1
+    yield source, 127, False
+
+    source.set_step(127)
+    assert scheduler.reserve_long_context_chunk(source, 1, is_last_chunk=True)
+    assert source.num_blocks == 1
+    yield source, 128, False
+    source.update_token_ids([128], mode=UpdateTokenMode.PREFILL)
+    assert scheduler.schedule_running([source]) == [True]
+    prefix_page, tail_page = scheduler.get_block_tables([source])[0]
+    assert prefix_page != tail_page
+    yield source, 129, True
+    scheduler.end_session(0)
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 1
+
+    # Only the completed prefix stays in the trie. The new suffix gets the freed page.
+    hit = scheduler.add_session(1).add_sequence([*range(128), 220, 221, 222])
+    assert scheduler.schedule(is_prefill=True).running == [hit]
+    scheduler.activate_seqs([hit])
+    assert hit.num_history_ids == hit.cached_tokens == 128
+    assert scheduler.get_block_tables([hit])[0].tolist() == [prefix_page, tail_page]
+    yield hit, 131, False
+    hit.update_token_ids([223, 224, 225], mode=UpdateTokenMode.PREFILL)
+    assert scheduler.schedule_running([hit], num_required_tokens=3, prealloc_size=3) == [True]
+    yield hit, 134, True
+    scheduler.end_session(1)
+
+    # Occupy the only free page, then force admission to evict the old prefix.
+    guard = scheduler.add_session(2).add_sequence([310])
+    assert scheduler.schedule(is_prefill=True).running == [guard]
+    assert scheduler.get_block_tables([guard])[0].tolist() == [tail_page]
+    yield guard, 1, False
+    fresh = scheduler.add_session(3).add_sequence([400])
+    assert scheduler.schedule(is_prefill=True).running == [fresh]
+    assert scheduler.block_trie.num_evicted_blocks == 1
+    assert fresh.cached_tokens == fresh.num_history_ids == 0
+    assert scheduler.get_block_tables([fresh])[0].tolist() == [prefix_page]
+    yield fresh, 1, False
+    # Probe paged decode on the same single token: rank 1 has only stale slots.
+    yield fresh, 1, True
+    scheduler.end_session(2)
+    scheduler.end_session(3)
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 2
+
+
+def _scheduled_gqa_worker(rank, rendezvous):
+    from lmdeploy.pytorch.backends.cuda.attention.cp import DCPAttentionImpl
+    from lmdeploy.pytorch.config import CacheConfig, DistConfig, ModelConfig, SchedulerConfig
+    from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
+    from lmdeploy.pytorch.messages import SequenceMeta
+    from lmdeploy.pytorch.model_inputs import ModelInputs, StepContext, StepContextManager, step_ctx_manager
+    from lmdeploy.pytorch.paging import Scheduler
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group('nccl', init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    context = DistContext.build(rank, DistConfig(tp=2, dcp=2))
+    try:
+        with get_dist_manager().context(context), step_ctx_manager(StepContextManager()):
+            config = CacheConfig(max_batches=2, block_size=64, dcp=2, num_gpu_blocks=2, num_cpu_blocks=0,
+                                 enable_prefix_caching=True, max_prefill_token_num=127)
+            scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=256), config,
+                                  SequenceMeta(config.block_size, strategy=ARSequenceStrategy()))
+            model = ModelConfig(hidden_size=256, num_layers=1, num_attention_heads=4, num_key_value_heads=1,
+                                bos_token_id=0, eos_token_id=[1], head_dim=64, k_head_dim=64, v_head_dim=64,
+                                dist_config=context.dist_config, dtype=torch.bfloat16)
+            attn = DCPAttentionImpl(num_heads=2, num_kv_heads=1, head_size=64, v_head_size=64)
+            torch.manual_seed(2317)
+            q, k, v = [torch.rand(512, heads, 64, device='cuda', dtype=torch.bfloat16) * 2 - 1
+                       for heads in (4, 1, 1)]
+            caches = [k.new_full((2, 64, 1, 64), fill) for fill in (-7, 11)]
+            expected_caches = [cache.clone() for cache in caches]
+            for seq, end, decoding in _scheduled_page_steps(scheduler):
+                start = seq.num_history_ids
+                ids = torch.as_tensor(seq.history_cache[:end], device='cuda', dtype=torch.long)
+                pages = torch.as_tensor(scheduler.get_block_tables([seq])[0], device='cuda', dtype=torch.int32)
+                lengths = pages.new_tensor([end - start])
+                inputs = ModelInputs(input_ids=ids[None, start:], seq_length=lengths,
+                                     history_lengths=pages.new_tensor([start]), block_offsets=pages[None],
+                                     is_decoding=decoding, num_ignored_history=torch.zeros_like(lengths),
+                                     max_q_seqlen=end - start, max_kv_seqlen=end, sum_kv_seqlen=end)
+                meta = StepContext.new(inputs, model, config).attn_metadata
+                query = q[ids[start:]]
+                local_q = query[:, 2 * rank:2 * rank + 2].contiguous()
+                with patch.object(attn.dcp_manager, 'combine', wraps=attn.dcp_manager.combine) as combine:
+                    output = attn.forward(local_q, k[ids[start:]], v[ids[start:]], *caches, meta, inplace=False)
+                reference = _dense_reference(local_q, k[ids], v[ids], start)
+                torch.testing.assert_close(output.float(), reference, rtol=0.02, atol=0.02)
+
+                # Check every slot, including the stale tail of a recycled page.
+                owned = torch.arange(rank, end, 2, device='cuda')
+                assert meta.dcp_local_kv_seqlens.tolist() == [len(owned)]
+                writes = owned[owned >= start]
+                slots = writes // 2
+                for actual, expected, values in zip(caches, expected_caches, (k, v)):
+                    expected[pages[slots // 64], slots % 64] = values[ids[writes]]
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                if decoding:
+                    combine.assert_called_once()
+                    local_output, lse = combine.call_args.args
+                    visible = owned[None, :] <= torch.arange(start, end, device='cuda')[:, None]
+                    counts = visible.sum(-1).int()
+                    torch.testing.assert_close(combine.call_args.kwargs['valid_counts'], counts)
+                    scores = torch.einsum('qhd,kd->qhk', query.float(), k[ids[owned], 0].float()) / 8
+                    oracle_lse = scores.masked_fill(~visible[:, None], -torch.inf).logsumexp(-1)
+                    torch.testing.assert_close(lse, oracle_lse, rtol=0.001, atol=0.002)
+                    assert (local_output[counts == 0] == 0).all()
+                    finite = oracle_lse.isfinite()
+                    lse_error = (lse[finite] - oracle_lse[finite]).abs().max().item() if finite.any() else 0.0
+                    output_error = (output.float() - reference).abs().max().item()
+                    print(f'GQA paging rank={rank} end={end} local_counts={counts.tolist()} '
+                          f'max_abs_lse={lse_error:.6g} max_abs_output={output_error:.6g}', flush=True)
+    finally:
+        context.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason='requires two CUDA GPUs')
+def test_gqa_dcp_scheduler_page_lifecycle(tmp_path):
+    spawn_with_timeout(_scheduled_gqa_worker, args=(f'file://{tmp_path}/gqa_pages', ))

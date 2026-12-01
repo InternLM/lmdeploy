@@ -1,0 +1,119 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from dataclasses import replace
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from lmdeploy.pytorch.config import DistConfig, TPMode
+from lmdeploy.pytorch.distributed import DistGroup, get_dist_manager
+from lmdeploy.pytorch.models.glm4_moe import Glm4MoeMLP
+from lmdeploy.pytorch.models.qwen2_moe import Qwen2MoeMLP
+from lmdeploy.pytorch.models.qwen3_moe import Qwen3MoeMLP
+from tests.pytorch.distributed_test_utils import spawn_with_timeout
+
+MLP_CLASSES = [Glm4MoeMLP, Qwen2MoeMLP, Qwen3MoeMLP]
+
+
+@pytest.mark.parametrize('model_class', MLP_CLASSES)
+@pytest.mark.parametrize('mlp_tp', [1, 4, 8])
+@pytest.mark.parametrize('dcp', [1, 2])
+@pytest.mark.parametrize('rank', [0, 7])
+def test_dense_mlp_weights_follow_mlp_group(model_class, mlp_tp, dcp, rank):
+    manager = get_dist_manager()
+    cfg = DistConfig(tp=8, dp=2, mlp_tp=mlp_tp, dcp=dcp)
+    context = replace(manager.current_context(), dist_config=cfg,
+                      attn_tp_group=DistGroup(rank=rank % 4), mlp_tp_group=DistGroup(rank=rank % mlp_tp))
+    with manager.context(context):
+        layer = model_class(SimpleNamespace(hidden_size=16, intermediate_size=64), dtype=torch.float32,
+                            device=torch.device('cpu'))
+        assert (layer.gate_up_proj.tp, layer.down_proj.tp) == (mlp_tp, mlp_tp)
+        assert layer.gate_up_proj.weight.shape == (128 // mlp_tp, 16)
+        assert layer.down_proj.weight.shape == (16, 64 // mlp_tp)
+        assert layer.gate_up_proj.dp_gather == (mlp_tp > cfg.attn_tp)
+        assert layer.down_proj.tp_mode == (TPMode.DP_TP if mlp_tp > cfg.attn_tp else TPMode.DEFAULT)
+        gate = torch.arange(64 * 16, dtype=torch.float32).reshape(64, 16)
+        down = gate.T.contiguous()
+        layer.gate_up_proj.weight_loader(layer.gate_up_proj.weight, gate, 0)
+        layer.gate_up_proj.weight_loader(layer.gate_up_proj.weight, gate + 1, 1)
+        layer.down_proj.weight_loader(layer.down_proj.weight, down)
+        shard = rank % mlp_tp
+        expected = torch.cat([gate.chunk(mlp_tp)[shard], (gate + 1).chunk(mlp_tp)[shard]])
+        torch.testing.assert_close(layer.gate_up_proj.weight, expected)
+        torch.testing.assert_close(layer.down_proj.weight, down.chunk(mlp_tp, dim=1)[shard])
+
+
+@pytest.mark.parametrize('model_class', [Glm4MoeMLP, Qwen2MoeMLP])
+@pytest.mark.parametrize('dp,ep,mlp_tp', [(1, 1, 8), (1, 8, 8), (2, 1, 1), (2, 1, 8), (2, 8, 8)])
+def test_shared_expert_retains_its_reduction_layout(model_class, dp, ep, mlp_tp):
+    cfg = DistConfig(tp=8, dp=dp, ep=ep, mlp_tp=mlp_tp)
+    manager = get_dist_manager()
+    with manager.context(replace(manager.current_context(), dist_config=cfg)):
+        layer = model_class(SimpleNamespace(hidden_size=16, intermediate_size=64), dtype=torch.float32,
+                            device=torch.device('meta'), is_shared_expert=True, all_reduce=False)
+        expected_tp = 1 if model_class is Glm4MoeMLP and dp > 1 else cfg.attn_tp
+        assert (layer.gate_up_proj.tp, layer.down_proj.tp) == (expected_tp, expected_tp)
+        assert not layer.gate_up_proj.dp_gather
+        assert not layer.down_proj.all_reduce
+        assert layer.down_proj.tp_mode == TPMode.DEFAULT
+
+
+def _mlp_reference_worker(rank, rendezvous, dtype=torch.float32):
+    from lmdeploy.pytorch.distributed import DistContext
+    from lmdeploy.pytorch.model_inputs import StepContextManager, get_step_ctx_manager, step_ctx_manager
+
+    torch.set_num_threads(1)
+    torch.cuda.set_device(rank)
+    device = torch.device('cuda', rank)
+    dist.init_process_group('nccl', init_method=rendezvous, rank=rank, world_size=8,
+                            timeout=timedelta(seconds=90))
+    try:
+        generator = torch.Generator().manual_seed(42)
+        gate, up = [(torch.randn(64, 16, generator=generator) * 0.1).to(device, dtype) for _ in range(2)]
+        down = (torch.randn(16, 64, generator=generator) * 0.1).to(device, dtype)
+        inputs = torch.randn(4, 16, generator=generator).to(device, dtype)
+        rows = [3, 1]
+        local = inputs.split(rows)[rank // 4]
+        expected = F.linear(F.silu(F.linear(local, gate)) * F.linear(local, up), down)
+        tolerance = 2e-5 if dtype == torch.float32 else 2e-3
+        for dcp in (1, 2):
+            for mlp_tp in (1, 4, 8):
+                # Expert TP4 deliberately differs from MLP TP8.
+                cfg = DistConfig(tp=8, dp=2, dp_rank=rank // 4, mlp_tp=mlp_tp, moe_tp=4, dcp=dcp)
+                context = DistContext.build(rank, cfg)
+                try:
+                    with get_dist_manager().context(context), step_ctx_manager(StepContextManager()):
+                        sizes = rows if mlp_tp == 8 else [rows[rank // 4]]
+                        step = SimpleNamespace(dp_meta=SimpleNamespace(tp_sizes=sizes, moe_tp_sizes=[rows[rank // 4]]))
+                        with get_step_ctx_manager().context(step):
+                            for cls in MLP_CLASSES:
+                                layer = cls(SimpleNamespace(hidden_size=16, intermediate_size=64),
+                                            dtype=dtype, device=device)
+                                layer.gate_up_proj.weight_loader(layer.gate_up_proj.weight, gate, 0)
+                                layer.gate_up_proj.weight_loader(layer.gate_up_proj.weight, up, 1)
+                                layer.down_proj.weight_loader(layer.down_proj.weight, down)
+                                actual = layer(local)
+                                error = None
+                                try:
+                                    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+                                except AssertionError as exc:
+                                    error = f'rank={rank}, {cls.__name__}, mlp_tp={mlp_tp}, dcp={dcp}: {exc}'
+                                # Every rank exits together when a numerical comparison fails.
+                                failures = [None] * 8
+                                dist.all_gather_object(failures, error, group=context.cpu_group)
+                                assert not any(failures), '\n'.join(filter(None, failures))
+                                del layer
+                        dist.barrier(group=context.cpu_group)
+                finally:
+                    context.close()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 8, reason='requires eight idle CUDA GPUs')
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16], ids=['fp32', 'bf16'])
+def test_dense_mlp_matches_reference_with_uneven_dp_inputs(tmp_path, dtype):
+    spawn_with_timeout(_mlp_reference_worker, args=(f'file://{tmp_path}/mlp', dtype), nprocs=8, timeout=240)

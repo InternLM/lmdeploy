@@ -83,11 +83,10 @@ def _build_tp_group_impl(tp: int,
     assert tp > 1
     tp_rank = rank % tp
     tp_group_id = rank // tp
-    gather_group_id = (rank - tp_group_id * tp) % attn_tp
     ranks = range(world_size)
     tp_gpu_groups = []
     tp_cpu_groups = []
-    gather_groups = []
+    gather_group = None
     for start in range(0, world_size, tp):
         tp_ranks = ranks[start:start + tp]
         group = dist.new_group(ranks=tp_ranks, timeout=timeout, backend=ccl_backend)
@@ -99,18 +98,14 @@ def _build_tp_group_impl(tp: int,
         if tp_mode == TPMode.DP_TP and attn_tp != tp:
             for g_start in range(start, start + attn_tp):
                 g_ranks = ranks[g_start:(g_start + tp):attn_tp]
-                gather_group = dist.new_group(ranks=g_ranks, timeout=timeout, backend=ccl_backend)
-                gather_groups.append(gather_group)
+                group = dist.new_group(ranks=g_ranks, timeout=timeout, backend=ccl_backend)
+                if rank in g_ranks:
+                    gather_group = group
     tp_gpu_group = tp_gpu_groups[tp_group_id]
     tp_cpu_group = tp_cpu_groups[tp_group_id]
 
-    if tp_mode == TPMode.DP_TP:
-        if attn_tp == tp:
-            gather_group = tp_gpu_group
-        else:
-            gather_group = gather_groups[gather_group_id]
-    else:
-        gather_group = None
+    if tp_mode == TPMode.DP_TP and attn_tp == tp:
+        gather_group = tp_gpu_group
     return DistGroup(
         rank=tp_rank,
         cpu_group=tp_cpu_group,

@@ -49,6 +49,7 @@ from .deepseek_v2 import (
     execute_batch,
     merge_output,
     split_input,
+    validate_moe_microbatch,
     yarn_get_mscale,
 )
 from .patch import add_prefix, get_build_model_context
@@ -759,6 +760,7 @@ class KimiK2Model(nn.Module):
         prefix: str = '',
     ):
         super().__init__()
+        validate_moe_microbatch(config)
         self.config = config
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
