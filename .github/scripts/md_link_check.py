@@ -8,10 +8,11 @@ Three modes (all read tracked ``*.md`` files via ``git ls-files``):
   (``InternLM/lmdeploy/blob|tree/<any-ref>`` — SHA/branch pins included;
   docs must reference current files via relative links). Allowlist lives in
   ``.github/md-link-allowlist.json``.
-- ``local``: verify that relative link/image targets exist on disk, and that
-  ``#anchors`` on ``.md`` targets (and same-page anchors) match GitHub-style
-  slugs of ATX headings (``github-slugger`` rules: lowercase, punctuation
-  stripped, spaces → ``-``, duplicates suffixed ``-1``).
+- ``local``: verify that relative link/image targets exist on disk inside the
+  repository, and that ``#anchors`` on ``.md`` targets (and same-page anchors)
+  match GitHub-style slugs of ATX headings (``github-slugger`` rules:
+  lowercase, punctuation stripped, spaces → ``-``, duplicates suffixed with
+  the smallest unused number).
 - ``external``: verify that ``http(s)`` URLs respond. Requests are deduped,
   throttled per host and retried with exponential backoff so CI does not get
   rate limited (503) by github.com. Use ``--changed --base <ref>`` to check
@@ -43,8 +44,10 @@ REPO_ROOT = subprocess.run(['git', 'rev-parse', '--show-toplevel'],
 CONFIG_FILE = os.path.join(REPO_ROOT, '.github', 'md-link-allowlist.json')
 GIT = ['git', '-c', 'core.quotePath=false']  # keep non-ASCII filenames raw
 
-GH_REPO_RE = re.compile(r'^https://github\.com/([^/]+)/([^/#?\s]+)')
-SELF_BLOB_TREE_RE = re.compile(r'^https://github\.com/InternLM/lmdeploy/(blob|tree)/')
+# Scheme/www variants are matched too so fork links cannot hide behind
+# ``http://github.com`` or ``www.github.com`` (both render identically on GitHub).
+GH_REPO_RE = re.compile(r'^https?://(?:www\.)?github\.com/([^/]+)/([^/#?\s]+)')
+SELF_BLOB_TREE_RE = re.compile(r'^https?://(?:www\.)?github\.com/InternLM/lmdeploy/(blob|tree)/')
 
 # Markdown link destination: angle-bracket form or balanced-paren escaping
 # form (CommonMark allows `\(` and one nesting level of raw parentheses).
@@ -58,6 +61,9 @@ AUTO_LINK_RE = re.compile(r'<(https?://[^>\s]+)>')
 # (excludes CJK punctuation/letters, emoji and other prose) — markdown link
 # destinations stay permissive because they are usually repo file paths
 BARE_URL_RE = re.compile(r'https?://(?:[A-Za-z0-9\-._~!$&\'()*+,;=:@/?#%])+')
+# GFM also autolinks scheme-less ``www.example.com`` (rendered as
+# ``http://www.example.com``); must not be preceded by a word/domain character
+WWW_URL_RE = re.compile(r'(?<![\w@.\-])www\.(?:[A-Za-z0-9\-._~!$&\'()*+,;=:@/?#%])+')
 REF_DEF_RE = re.compile(r'^\s{0,3}\[[^\]]+\]:\s*' + DEST_PAT + TITLE_PAT + r'\s*$')
 IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']')
 HEADING_RE = re.compile(r'^#{1,6}\s+(.*?)(?:\s+#+\s*)?$')
@@ -162,9 +168,17 @@ def md_code_spans_unwrapped(line):
 
 def md_heading_text(line):
     """Heading text as GitHub renders it (code spans unwrapped, links keep
-    their visible text)."""
+    their visible text).
+
+    Badges nest an image inside a link, so stripping is repeated until a
+    fixpoint (``[![alt](img)](url)`` -> ``alt``), matching the rendered text.
+    """
     text = md_code_spans_unwrapped(line)
-    return re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', text)
+    prev = None
+    while prev != text:
+        prev = text
+        text = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', text)
+    return text
 
 
 def github_slug(heading_text):
@@ -242,7 +256,13 @@ def iter_md_links(path):
         for match in BARE_URL_RE.finditer(line):
             if any(start <= match.start() < end for start, end in spans):
                 continue
+            spans.append(match.span())
             yield no, trim_bare_url(match.group(0))
+        for match in WWW_URL_RE.finditer(line):
+            if any(start <= match.start() < end for start, end in spans):
+                continue
+            spans.append(match.span())
+            yield no, 'http://' + trim_bare_url(match.group(0))
 
 
 def is_external(url):
@@ -309,6 +329,12 @@ def local_check(files):
                 target = os.path.normpath(os.path.join(REPO_ROOT, base.lstrip('/')))
             else:
                 target = os.path.normpath(os.path.join(home, base))
+            if not (target == REPO_ROOT or target.startswith(REPO_ROOT + os.sep)):
+                # links leaving the repo 404 on GitHub even when the path
+                # happens to exist on a dev disk
+                problems.append((os.path.relpath(path, REPO_ROOT), no, url,
+                                 'relative target escapes repo root'))
+                continue
             if not os.path.exists(target):
                 problems.append((os.path.relpath(path, REPO_ROOT), no, url, 'relative target not found'))
                 continue

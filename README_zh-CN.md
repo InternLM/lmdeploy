@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/en/_static/image/lmdeploy-logo.svg" width="450"/>
+  <img src="https://raw.githubusercontent.com/InternLM/lmdeploy/main/docs/en/_static/image/lmdeploy-logo.svg" width="450"/>
 
 [![PyPI](https://img.shields.io/pypi/v/lmdeploy)](https://pypi.org/project/lmdeploy)
 ![PyPI - Downloads](https://img.shields.io/pypi/dm/lmdeploy)
