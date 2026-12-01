@@ -114,7 +114,7 @@ Prefill 分块、PCG padding、batch 形状或并行拓扑变化可能改变 FP8
 
 - 设置 `rl_weight_versioning=True`，并为初始权重指定非空的 `weight_version`。不同权重不能共用版本号。
 - 跨副本复用缓存时，设置 `rl_share_across_engines=True`，并让各副本使用相同的权重版本。引擎休眠后，须先提交权重更新，再唤醒 KV 缓存。
-- 若模型支持返回路由专家 ID，可设置 `store_routed_experts=True`，将这些 ID 与 KV 一起缓存。这会额外占用输出 rank 的显存。
+- 若模型支持返回路由专家 ID，可设置 `store_routed_experts=True`，将这些 ID 与 KV 一起缓存。这会额外占用每个 attention TP rank 的显存，并随各 KV shard 存储。
 
 独立训练任务应使用不同的 `cache_prefix`，同一任务内按 [Ray 权重更新流程](./update_weights.md)更新时保持前缀不变。
 显式指定版本时，`rl_share_across_engines=False` 不会为 Store key 添加引擎标识；两个任务使用相同前缀和版本号仍可能互相命中。

@@ -231,7 +231,7 @@ def build_compact_store_schema(state_specs, *, block_plans, spec_identity: str,
     layouts = []
     for plan in block_plans:
         allocation = plan.allocate(1, device='meta')
-        # R3 has its own wire schema and exists only on the output rank.
+        # The optional R3 fragment is described by the KV wire schema.
         route_storage = {view.untyped_storage() for spec, view in
                          zip(plan.tensor_specs, allocation.tensor_views, strict=True)
                          if spec.name == 'routed_experts'}
@@ -291,7 +291,7 @@ def build_store_key(
     *,
     group_id: int = 0,
 ) -> str:
-    """Build a KV, state, or output-rank R3 block key."""
+    """Build a KV (optionally with R3) or state key."""
     block_hash = bytes(block_hash)
     if len(block_hash) != MOONCAKE_BLOCK_HASH_BYTES:
         raise ValueError(f'block_hash must contain {MOONCAKE_BLOCK_HASH_BYTES} bytes')
@@ -301,9 +301,9 @@ def build_store_key(
     # Compact recovery is one KV+state contract. Legacy keys remain unchanged.
     state_schema = f'@state:{metadata.state_schema}' if metadata.state_schema else ''
     route_schema = ''
-    if group_id == 2:
+    if group_id == 0 and metadata.routed_experts_shape is not None:
         layers, topk = metadata.routed_experts_shape
-        route_schema = f'@r3:u16-token-layer-topk-v2:{metadata.block_size}:{layers}:{topk}:tp{metadata.tp_size}'
+        route_schema = f'@kv-r3:u16-token-layer-topk-v1:{metadata.block_size}:{layers}:{topk}:tp{metadata.tp_size}'
     return (
         f'{prefix}{metadata.model_name}{layout}'
         f'@tp_rank:{kv_head_rank}'

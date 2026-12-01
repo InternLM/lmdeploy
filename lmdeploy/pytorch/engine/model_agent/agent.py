@@ -1588,8 +1588,8 @@ class BaseModelAgent:
         # for router replay
         transfer = self.cache_config.kv_transfer_config
         store_routes = transfer is not None and transfer.kv_connector_extra_config.get('store_routed_experts', False)
-        enable_return_routed_experts = ((self.misc_config.enable_return_routed_experts or store_routes)
-                                       and self.need_output)
+        enable_return_routed_experts = (store_routes or
+                                        (self.need_output and self.misc_config.enable_return_routed_experts))
 
         spec_model_ctx = self.spec_agent.build_model_context()
 
@@ -1648,7 +1648,7 @@ class BaseModelAgent:
             transfer = cache_config.kv_transfer_config
             store_routes = (transfer is not None
                             and transfer.kv_connector_extra_config.get('store_routed_experts', False))
-            routed_shape = cache_request_model.routed_experts_shape if store_routes and self.need_output else None
+            routed_shape = cache_request_model.routed_experts_shape if store_routes else None
             self.block_cache_plan = build_block_cache_plan(
                 self.model_config,
                 cache_config,
@@ -1765,7 +1765,7 @@ class BaseModelAgent:
         pools."""
         engines = (self.cache_engine, self.spec_agent.cache_engine)
         schema = dict(
-            # R3 is transferred under its own key and is allocated only on the output rank.
+            # The optional R3 fragment is versioned by the Store block key.
             block=[[asdict(spec) for spec in engine.block_cache_plan.tensor_specs if spec.name != 'routed_experts']
                    if engine is not None else None for engine in engines],
             state=[asdict(spec) for spec in self.model_config.state_cache_specs],

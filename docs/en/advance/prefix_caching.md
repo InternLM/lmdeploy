@@ -132,7 +132,7 @@ For colocated RL, add these options to `kv_connector_extra_config`:
 - For cross-replica reuse, set `rl_share_across_engines=True` and use the same
   version on all replicas. After sleep, commit the update before waking the KV cache.
 - To cache routed-expert IDs alongside KV, set `store_routed_experts=True` on
-  a model that supports returning them. This uses extra GPU memory on the output rank.
+  a model that supports returning them. This uses extra GPU memory on each attention TP rank and stores the IDs with each KV shard.
 
 Give independent runs distinct `cache_prefix` values and keep each prefix fixed across [Ray weight updates](./update_weights.md).
 With explicit versions, `rl_share_across_engines=False` does not add an engine ID to Store keys:

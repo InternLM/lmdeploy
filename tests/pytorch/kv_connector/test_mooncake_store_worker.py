@@ -1521,7 +1521,7 @@ def test_non_rl_namespace_keeps_existing_prefix(tmp_path):
 
 
 @pytest.mark.parametrize(('missing_group', 'missing_block', 'expected'), [
-    (None, 0, 16), (2, 3, 8), (2, 0, 0), (1, 1, 16), (0, 2, 8),
+    (None, 0, 16), (0, 3, 8), (0, 0, 0), (1, 1, 16), (0, 2, 8),
 ])
 def test_r3_lookup_requires_contiguous_routes_and_exact_state(missing_group, missing_block, expected):
     worker = MooncakeStoreWorker.__new__(MooncakeStoreWorker)
@@ -1533,7 +1533,7 @@ def test_r3_lookup_requires_contiguous_routes_and_exact_state(missing_group, mis
     worker.key_metadata = MooncakeStoreKeyMetadata('model', 'v1', 1, 4, routed_experts_shape=(2, 3))
     hashes = build_prefix_block_hashes(range(16), 4)
     keys = {build_store_key(worker.key_metadata, 0, digest, group_id=group)
-            for group in (0, 1, 2) for digest in (hashes[1::2] if group == 1 else hashes)}
+            for group in (0, 1) for digest in (hashes[1::2] if group == 1 else hashes)}
     if missing_group is not None:
         keys.remove(build_store_key(worker.key_metadata, 0, hashes[missing_block], group_id=missing_group))
     worker.store = FakeStore(existing_keys=keys)
@@ -1542,34 +1542,39 @@ def test_r3_lookup_requires_contiguous_routes_and_exact_state(missing_group, mis
     assert worker.store.get_calls == []
 
 
-def test_r3_shares_save_and_load_with_kv_without_replica_striping():
+def test_r3_bundle_evict_and_resave_with_replicated_kv():
     store = BytesStore()
+    store.existing_keys = store.values
     metadata = MooncakeStoreKeyMetadata('model', '', 2, 4, kv_head_replica_num=2, routed_experts_shape=(2, 3))
     hashes = build_prefix_block_hashes(range(8), 4)
-    kv = torch.arange(16, dtype=torch.uint8).view(4, 4)
-    routes = torch.arange(4 * 4 * 2 * 3).to(torch.uint16).view(4, 4, 2, 3)
-    expected = routes[:2].clone()
-    common = dict(store=store, registrations=(MooncakeStoreRegistration('kv', kv.data_ptr(), kv.numel()),),
-                  row_block_sizes=(4,), num_gpu_blocks=4, key_metadata=metadata, global_rank=0, tp_size=2)
+    keys = [build_store_key(metadata, 0, digest) for digest in hashes]
+    kv = torch.zeros(4, 4, dtype=torch.uint8)
+    routes = torch.zeros(4, 4, 2, 3, dtype=torch.uint16)
+    common = dict(store=store, registrations=(
+        MooncakeStoreRegistration('kv', kv.data_ptr(), kv.nbytes),
+        MooncakeStoreRegistration('routed_experts', routes.data_ptr(), routes.nbytes)),
+        row_block_sizes=(4, 48), num_gpu_blocks=4, key_metadata=metadata, global_rank=0, tp_size=2)
     save = MooncakeStoreSaveRequest(0, 7, 0, (0, 1), (0, 1), hashes)
-    for rank in (0, 1):
-        sender = worker_threads_module.KVCacheStoreSendingThread(
-            **common, tp_rank=rank, completion_callback=Mock(), replicate_config=object(),
-            routed_experts_cache=routes if rank == 0 else None)
-        assert sender._save(worker_threads_module._SaveTask(save, FakeCudaEvent(), 0))
-    route_keys = [build_store_key(metadata, 0, digest, group_id=2) for digest in hashes]
-    assert all(key in store.put_calls[0][0] for key in route_keys)
-    assert not any(key in store.put_calls[1][0] for key in route_keys)
-    routes.zero_()
-    receiver = worker_threads_module.KVCacheStoreRecvingThread(
-        **common, tp_rank=0, completion_callback=Mock(), routed_experts_cache=routes)
-    assert receiver._load(MooncakeStoreLoadRequest(7, (3, 2), hashes))
-    torch.testing.assert_close(routes[3], expected[0])
-    torch.testing.assert_close(routes[2], expected[1])
-    # A short R3 object cannot publish an otherwise complete KV load.
-    store.get_results = [4, 4, 48, 47]
-    assert not receiver._load(MooncakeStoreLoadRequest(7, (3, 2), hashes))
-    assert store.register_calls == []  # Transfers never register temporary buffers.
+    senders = [worker_threads_module.KVCacheStoreSendingThread(
+        **common, tp_rank=rank, completion_callback=Mock(), replicate_config=object()) for rank in (0, 1)]
+    def publish(value):
+        kv[:2].fill_(value)
+        routes[:2].fill_(value + 10)
+        for sender in senders:
+            assert sender._save(worker_threads_module._SaveTask(save, FakeCudaEvent(), 0))
+    publish(1)
+    assert [call[0] for call in store.put_calls] == [[keys[0]], [keys[1]]]
+    assert set(store.values) == set(keys)
+    del store.values[keys[1]]  # Evict the whole second block, not either member.
+    publish(2)
+    assert [call[0] for call in store.put_calls[2:]] == [[keys[1]]]
+    receiver = worker_threads_module.KVCacheStoreRecvingThread(**common, tp_rank=0, completion_callback=Mock())
+    load = MooncakeStoreLoadRequest(7, (2, 3), hashes)
+    assert receiver._load(load)
+    for index, expected in ((2, 1), (3, 2)):
+        assert (kv[index] == expected).all() and (routes[index] == expected + 10).all()
+    store.get_results = [52, 51]
+    assert not receiver._load(load)
 
 
 @pytest.mark.parametrize('phase', ['save', 'load'])
@@ -1603,11 +1608,11 @@ def test_r3_schema_and_rl_namespace_isolate_incompatible_blocks():
     digest = bytes(32)
     metadata = MooncakeStoreKeyMetadata('model', build_rl_store_cache_prefix('run', 'step1'), 2, 4,
                                         routed_experts_shape=(2, 3))
-    key = build_store_key(metadata, 0, digest, group_id=2)
-    for options in ({'routed_experts_shape': (3, 2)}, {'tp_size': 4}, {'block_size': 8},
+    key = build_store_key(metadata, 0, digest)
+    for options in ({'routed_experts_shape': None}, {'routed_experts_shape': (3, 2)}, {'tp_size': 4}, {'block_size': 8},
                     {'cache_prefix': build_rl_store_cache_prefix('run', 'step2')}):
-        assert build_store_key(replace(metadata, **options), 0, digest, group_id=2) != key
-    for group in (0, 1, 2):
+        assert build_store_key(replace(metadata, **options), 0, digest) != key
+    for group in (0, 1):
         a = replace(metadata, cache_prefix=build_rl_store_cache_prefix('run', 'a@weights:b'))
         b = replace(metadata, cache_prefix=build_rl_store_cache_prefix('run@weights:a', 'b'))
         assert build_store_key(a, 0, digest, group_id=group) != build_store_key(b, 0, digest, group_id=group)
@@ -1827,9 +1832,11 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     agent.build_cache_engine = open_worker
 
     def buffers():
-        return dict(store=store, registrations=(MooncakeStoreRegistration('kv', kv.data_ptr(), kv.numel()),),
-                    row_block_sizes=(4,), num_gpu_blocks=2, key_metadata=agent.kv_connector.key_metadata,
-                    global_rank=0, tp_rank=0, tp_size=1, completion_callback=Mock(), routed_experts_cache=routes)
+        return dict(store=store, registrations=(
+            MooncakeStoreRegistration('kv', kv.data_ptr(), kv.nbytes),
+            MooncakeStoreRegistration('routed_experts', routes.data_ptr(), routes.nbytes)),
+            row_block_sizes=(4, 16), num_gpu_blocks=2, key_metadata=agent.kv_connector.key_metadata,
+            global_rank=0, tp_rank=0, tp_size=1, completion_callback=Mock())
 
     def save(value):
         kv[0].fill_(value)
@@ -1853,7 +1860,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     open_worker()
     save(1)
     old_keys = set(store.values)
-    assert len(old_keys) == 2 and agent.kv_connector.lookup(4, hashes) == 4
+    assert len(old_keys) == 1 and agent.kv_connector.lookup(4, hashes) == 4
     asyncio.run(agent.sleep())
     private_version = extra['weight_version']
     agent.wakeup(['weights'])
@@ -1873,7 +1880,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     assert not agent.state.is_sleeping and extra['weight_version'] == peer
     assert agent.kv_connector.lookup(4, hashes) == 0
     probes = set(store.lookup_calls[-1])
-    assert len(probes) == 2 and probes.isdisjoint(old_keys) and old_keys == set(store.values)
+    assert len(probes) == 1 and probes.isdisjoint(old_keys) and old_keys == set(store.values)
     save(8)
     assert agent.kv_connector.lookup(4, hashes) == 4
     receiver = worker_threads_module.KVCacheStoreRecvingThread(**buffers())
@@ -1905,11 +1912,9 @@ def test_replayssm_tp2_r3_lookup_uses_common_kv_state_schema(tmp_path, monkeypat
                                          kv_head_replica_num=replicas, replicate_config=object())
             stack.callback(worker.shutdown)
             specs = [CacheTensorSpec('kv', CacheDesc([64, 8], torch.uint8))]
-            routes = None
-            if rank == 0:
-                specs.append(CacheTensorSpec('routed_experts', CacheDesc([64, 2, 3], torch.uint16),
-                                             per_row_contiguous=True, store_cacheable=False))
-                routes = torch.zeros(1, 64, 2, 3, dtype=torch.uint16)
+            specs.append(CacheTensorSpec('routed_experts', CacheDesc([64, 2, 3], torch.uint16),
+                                         per_row_contiguous=True, store_cacheable=False))
+            routes = torch.zeros(1, 64, 2, 3, dtype=torch.uint16)
             engine = SimpleNamespace(block_cache_plan=SimpleNamespace(tensor_specs=specs))
             agent = SimpleNamespace(cache_engine=engine, spec_agent=SimpleNamespace(cache_engine=None),
                                     model_config=SimpleNamespace(state_cache_specs=[]))

@@ -204,7 +204,7 @@ class MooncakeStoreWorker:
             tp_size=self.tp_size,
             completion_callback=self._mark_load_finished,
             state_registrations=self._registered_state_regions,
-            routed_experts_cache=self._routed_experts_cache,
+            routed_experts_cache=self._routed_experts_cache if self.tp_rank == 0 else None,
         )
         receiver.start()
         self.kv_recv_thread = receiver
@@ -232,7 +232,6 @@ class MooncakeStoreWorker:
             completion_callback=self._mark_save_finished,
             replicate_config=self._replicate_config,
             state_registrations=self._registered_state_regions,
-            routed_experts_cache=self._routed_experts_cache,
         )
         sender.start()
         self.kv_send_thread = sender
@@ -467,9 +466,9 @@ class MooncakeStoreWorker:
                 end = offset + size
         route_shape = None
         route_registrations = ()
-        if self._store_routes and self.tp_rank == 0:
+        if self._store_routes:
             if routed_experts_cache is None:
-                raise ValueError('R3 Store requires a GPU block pool on the output rank.')
+                raise ValueError('R3 Store requires a GPU block pool on every attention TP rank.')
             if (routed_experts_cache.dtype != torch.uint16 or routed_experts_cache.ndim != 4
                     or tuple(routed_experts_cache.shape[:2]) !=
                     (self._cache_config.num_gpu_blocks, self._cache_config.block_size)):
@@ -477,7 +476,7 @@ class MooncakeStoreWorker:
             route_registrations, _ = self._build_registrations({'routed_experts': routed_experts_cache})
             route_shape = tuple(routed_experts_cache.shape[-2:])
         elif routed_experts_cache is not None:
-            raise ValueError('Only the output rank may register an enabled R3 pool.')
+            raise ValueError('An R3 pool requires store_routed_experts.')
         self._routed_experts_cache = routed_experts_cache
         self.key_metadata = replace(self.key_metadata, state_schema=state_cache_schema,
                                     routed_experts_shape=route_shape)
@@ -489,10 +488,13 @@ class MooncakeStoreWorker:
         if cache_schema:
             self.key_metadata = replace(self.key_metadata, layout_fingerprint=self._layout_fingerprint(
                 kv_caches, state_registrations, row_block_sizes, cache_schema))
-        total = len(registrations) + len(state_registrations) + len(route_registrations)
+        # One immutable Store object per shard; reuse the ordinary KV scatter layout.
+        if route_registrations:
+            registrations += route_registrations
+            row_block_sizes += self._prepare_transfer_layout(route_registrations)
+        total = len(registrations) + len(state_registrations)
         total_bytes = sum(registration.size for registration in registrations)
         total_bytes += sum(registration.size for registration in state_registrations)
-        total_bytes += sum(registration.size for registration in route_registrations)
         for index, registration in enumerate(registrations, start=1):
             self._register_buffer(registration, index, total)
         for index, registration in enumerate(state_registrations, start=len(registrations) + 1):
@@ -502,8 +504,6 @@ class MooncakeStoreWorker:
                 total,
             )
         self._registered_regions = registrations
-        for index, registration in enumerate(route_registrations, start=total - len(route_registrations) + 1):
-            self._register_buffer(registration, index, total)
         self._row_block_sizes = row_block_sizes
         self._registered_state_regions = state_registrations
         if registrations:
@@ -635,10 +635,6 @@ class MooncakeStoreWorker:
                     state_interval_blocks - 1, full_blocks - recompute_blocks, state_interval_blocks)
                 for rank in range(self.tp_size)
             )
-        route_offset = len(keys)
-        if self._store_routes:
-            keys.extend(build_store_key(key_metadata, 0, digest, group_id=2)
-                        for digest in block_hashes[:full_blocks - recompute_blocks])
         logger.info(
             'Mooncake Store interaction before: operation=lookup_batch_is_exist '
             'global_rank=%d tp_rank=%d tp_size=%d token_len=%d blocks=%d candidate_keys=%d',
@@ -680,11 +676,6 @@ class MooncakeStoreWorker:
         # The final MTP row depends on the following token. Apply the sequence's
         # rewind policy once, before choosing an exact recurrent-state boundary.
         matched_blocks = max(0, matched_blocks - recompute_blocks)
-        if self._store_routes:
-            for block_index in range(matched_blocks):
-                if exists_states[route_offset + block_index] != 1:
-                    matched_blocks = block_index
-                    break
         matched_tokens = matched_blocks * block_size
         if is_hybrid:
             matched_tokens = 0

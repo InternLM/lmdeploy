@@ -58,7 +58,7 @@ class _SaveEntry:
     """A Store key bound to a physical FA block or linear-state snapshot."""
 
     key: str
-    cache_kind: Literal['full_attention', 'linear_attention', 'routed_experts']
+    cache_kind: Literal['full_attention', 'linear_attention']
     source_index: int
 
 
@@ -145,7 +145,6 @@ class KVCacheStoreSendingThread(threading.Thread):
         completion_callback: Callable[[int, bool], None],
         replicate_config: Any = None,
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
-        routed_experts_cache: torch.Tensor | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreSender', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -167,7 +166,6 @@ class KVCacheStoreSendingThread(threading.Thread):
         self.replica_rank = tp_rank % key_metadata.kv_head_replica_num
         self.completion_callback = completion_callback
         self.replicate_config = replicate_config
-        self.routed_experts_cache = routed_experts_cache
         self.state_rows = _state_row_layout(state_registrations)
         self.num_state_slots = state_registrations[0].slot_count if state_registrations else 0
         self.request_queue: queue.Queue[_SaveTask | object] = queue.Queue()
@@ -223,12 +221,6 @@ class KVCacheStoreSendingThread(threading.Thread):
                 cache_kind='full_attention',
                 source_index=block_id,
             ))
-        if self.routed_experts_cache is not None:
-            # The output rank owns every R3 block, even when replicated KV
-            # heads assign that block's KV write to a different rank.
-            entries.extend(_SaveEntry(build_store_key(self.key_metadata, 0, digest, group_id=2),
-                                      'routed_experts', block_id)
-                           for block_id, digest in zip(request.block_ids, request.block_hashes, strict=True))
         if request.state is not None:
             # State uses every attention TP rank. It must not inherit FA's
             # replicated-KV-head ownership rule.
@@ -321,9 +313,6 @@ class KVCacheStoreSendingThread(threading.Thread):
             if entry.cache_kind == 'full_attention':
                 block_addresses, block_sizes = _scatter_block(
                     self.registrations, self.row_block_sizes, self.num_gpu_blocks, entry.source_index)
-            elif entry.cache_kind == 'routed_experts':
-                block = self.routed_experts_cache[entry.source_index]
-                block_addresses, block_sizes = [block.data_ptr()], [block.numel() * block.element_size()]
             else:
                 block_addresses, block_sizes = _scatter_state(
                     self.state_rows, self.num_state_slots, entry.source_index)
@@ -567,13 +556,6 @@ class KVCacheStoreRecvingThread(threading.Thread):
             block_addresses, block_sizes = self._scatter_block(block_id)
             addresses.append(block_addresses)
             sizes.append(block_sizes)
-
-        if self.routed_experts_cache is not None:
-            for block_id, digest in zip(request.block_ids, request.block_hashes, strict=True):
-                block = self.routed_experts_cache[block_id]
-                keys.append(build_store_key(self.key_metadata, 0, digest, group_id=2))
-                addresses.append([block.data_ptr()])
-                sizes.append([block.numel() * block.element_size()])
 
         if request.state_destination is not None:
             if (request.state_unit_id is not None) != (self.key_metadata.state_schema is not None):
