@@ -206,6 +206,11 @@ Local prefix caching and Mooncake Store support aligned prefill checkpoints with
 Disable periodic decode checkpoints for this target. Use the same explicit Store namespace on producers and
 consumers; change it when target or draft weights change.
 
+The GLM draft requires paged CUDA FA3 for its block-anchored causal sliding window: all rows of a proposal
+block share one history cutoff, while each row can see only its causal prefix inside the block.
+With an explicit, versioned `cache_prefix`, identical checkpoints may reside at different local paths;
+the target/draft configuration and cache layouts must still match.
+
 ## Guided Decoding with Speculative Decoding
 
 Speculative decoding (MTP) can be combined with [structured output](./structed_output.md) so that the draft tokens proposed by the spec model also respect the grammar constraints (e.g. JSON schema, regex). This significantly improves the acceptance rate compared to running spec decoding without grammar masks.

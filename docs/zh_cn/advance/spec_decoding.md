@@ -200,6 +200,10 @@ GLM-5.3-Flash 使用独立草稿模型 `RedHatAI/GLM-5.3-Flash-speculator.dspark
 本地前缀缓存和 Mooncake Store 支持 attention TP=1（含 DP/EP）的对齐 prefill checkpoint；请关闭周期性 decode checkpoint。
 生产端与消费端使用相同的显式 Store 命名空间，更换目标或草稿权重时也应更换命名空间。
 
+GLM 草稿的因果滑窗当前需要 CUDA paged FA3：同一提议块的各行共享历史左界，各行只能看到块内的因果前缀。
+显式设置按权重版本区分的 `cache_prefix` 后，即使相同 checkpoint 的本地路径不同也可以复用；
+主模型、草稿模型的语义配置和缓存布局仍须相同。
+
 ## 投机解码与结构化输出
 
 投机解码（MTP）可以与[结构化输出](./structed_output.md)结合使用，使草稿模型提出的 token 也遵循语法约束（如 JSON Schema、正则表达式），从而显著提高接受率。
