@@ -2322,6 +2322,9 @@ class BaseModelAgent:
         if tags is None:
             tags = ['weights', 'kv_cache']
 
+        if 'kv_cache' in tags and getattr(self, '_rl_store_needs_shared_commit', False):
+            raise RuntimeError('Shared RL Store KV wakeup requires a successful full IPC weight commit')
+
         if 'weights' in tags:
             device = next(self.patched_model.get_model().parameters()).device
             assert device.type in ['cpu', 'meta']
@@ -2336,8 +2339,6 @@ class BaseModelAgent:
                 self._rebuild_models_after_level2_sleep()
 
         if 'kv_cache' in tags:
-            if getattr(self, '_rl_store_needs_shared_commit', False):
-                raise RuntimeError('Shared RL Store KV wakeup requires a successful full IPC weight commit')
             self.build_cache_engine()
             self.warmup()
             self.state.is_sleeping = False

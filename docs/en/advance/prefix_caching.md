@@ -134,9 +134,15 @@ For colocated RL, add these options to `kv_connector_extra_config`:
 - To cache routed-expert IDs alongside KV, set `store_routed_experts=True` on
   a model that supports returning them. This uses extra GPU memory on the output rank.
 
-Keep `cache_prefix` fixed across [Ray weight updates](./update_weights.md).
+Give independent runs distinct `cache_prefix` values and keep each prefix fixed across [Ray weight updates](./update_weights.md).
+With explicit versions, `rl_share_across_engines=False` does not add an engine ID to Store keys:
+two runs using the same prefix and version can hit each other’s cache.
 For each new set of weights, pass its `weight_version` (e.g., `step-1`) only in the
 final `/update_weights` request (`finished=True`). Use the same version on all
 ranks and replicas that share the cache. If all ranks in an engine omit it,
 the engine generates a fresh private version instead of reusing the previous one.
 A rejected version does not roll back weights already loaded.
+
+Sleep drains local I/O before releasing the worker's cache. Changing versions does not clear the shared Store:
+old objects on live segments may remain until eviction. To keep capacity online during sleep, use a separate
+long-lived segment owner and set `global_segment_size` to `0` on inference workers only; keep `local_buffer_size` positive.

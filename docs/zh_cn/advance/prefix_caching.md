@@ -116,8 +116,12 @@ Prefill 分块、PCG padding、batch 形状或并行拓扑变化可能改变 FP8
 - 跨副本复用缓存时，设置 `rl_share_across_engines=True`，并让各副本使用相同的权重版本。引擎休眠后，须先提交权重更新，再唤醒 KV 缓存。
 - 若模型支持返回路由专家 ID，可设置 `store_routed_experts=True`，将这些 ID 与 KV 一起缓存。这会额外占用输出 rank 的显存。
 
-按 [Ray 权重更新流程](./update_weights.md)更新权重时，保持 `cache_prefix` 不变。
+独立训练任务应使用不同的 `cache_prefix`，同一任务内按 [Ray 权重更新流程](./update_weights.md)更新时保持前缀不变。
+显式指定版本时，`rl_share_across_engines=False` 不会为 Store key 添加引擎标识；两个任务使用相同前缀和版本号仍可能互相命中。
 每轮只在最后一个 bucket 的 `/update_weights` 请求（`finished=True`）中传入新权重的
 `weight_version`（如 `step-1`）。共享缓存的所有 rank 和副本使用同一版本号。
 如果同一引擎的所有 rank 都省略版本号，引擎会生成新的私有版本，不会沿用上一轮版本。
 版本号校验失败不会回滚已加载的权重。
+
+sleep 会等待本地 I/O 完成再释放 worker 缓存。切换版本不会清空共享 Store；存活 segment 上的旧对象可以保留到被淘汰。
+若希望 worker 休眠期间 Store 容量不变，可由独立常驻进程提供 segment，仅在推理 worker 上将 `global_segment_size` 设为 `0`；`local_buffer_size` 仍需大于零。

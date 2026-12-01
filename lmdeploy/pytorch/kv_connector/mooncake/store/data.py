@@ -397,8 +397,8 @@ class MooncakeStoreConfig:
             raise TypeError('global_segment_size must be an integer')
         if isinstance(self.local_buffer_size, bool) or not isinstance(self.local_buffer_size, int):
             raise TypeError('local_buffer_size must be an integer')
-        if self.global_segment_size <= 0:
-            raise ValueError('global_segment_size must be greater than 0')
+        if self.global_segment_size < 0:
+            raise ValueError('global_segment_size must be non-negative')
         if self.local_buffer_size <= 0:
             raise ValueError('local_buffer_size must be greater than 0')
 

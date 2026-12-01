@@ -2197,6 +2197,20 @@ class TestModelAgentWakeup:
         ]
         assert agent.misc_config.empty_init is False
 
+    @pytest.mark.parametrize('tags', [None, ['weights', 'kv_cache'], ['kv_cache', 'weights']])
+    def test_pending_shared_commit_rejects_level2_wakeup_before_rebuilding(self, tags):
+        agent, events, _, _ = self._make_level2_agent((256, 128))
+        agent._rl_store_needs_shared_commit = True
+
+        with pytest.raises(RuntimeError, match='successful full IPC'):
+            agent.wakeup(tags)
+
+        assert not events
+        assert next(agent.patched_model.get_model().parameters()).is_meta
+        agent.wakeup(['weights'])
+        assert events.count('build_model') == 1
+        assert agent._rl_store_needs_shared_commit
+
     def test_level2_wakeup_rejects_changed_cache_block_sizes(self):
         agent, events, _, _ = self._make_level2_agent((512, 128))
 

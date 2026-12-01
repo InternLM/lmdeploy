@@ -303,6 +303,9 @@ def test_store_config_parses_sizes_and_defaults(tmp_path):
     assert config.global_segment_size == int(1.5 * 1024**3)
     assert config.local_buffer_size == 256 * 1024
 
+    client_only = MooncakeStoreConfig.from_file(write_store_config(tmp_path, global_segment_size=0))
+    assert client_only.global_segment_size == 0
+
     default_path = tmp_path / 'defaults.json'
     default_path.write_text(
         json.dumps({
@@ -325,7 +328,7 @@ def test_store_config_parses_sizes_and_defaults(tmp_path):
         ({'enable_offload': True}, 'does not support SSD'),
         ({'enable_ssd_offload': True}, 'does not support SSD'),
         ({'ssd_offload_path': '/mnt/ssd'}, 'does not support SSD'),
-        ({'global_segment_size': 0}, 'global_segment_size'),
+        ({'global_segment_size': -1}, 'global_segment_size'),
         ({'local_buffer_size': 0}, 'local_buffer_size'),
         ({'enable_offload': 'false'}, 'must be a boolean'),
         ({'enable_ssd_offload': 'false'}, 'must be a boolean'),
@@ -1400,6 +1403,28 @@ def test_hybrid_load_failure_before_get_completes_once_and_receiver_continues(
         worker.shutdown()
 
 
+@pytest.mark.parametrize(('reader_prefix', 'expected'), [('run-A', 64), ('run-B', 0)])
+def test_explicit_rl_version_uses_caller_namespace(tmp_path, reader_prefix, expected):
+    path = write_store_config(tmp_path)
+    keys = set()
+
+    def open_worker(prefix):
+        cfg = make_cache_config(path)
+        cfg.kv_transfer_config.kv_connector_extra_config.update(
+            rl_weight_versioning=True, rl_share_across_engines=False, cache_prefix=prefix, weight_version='step-8')
+        return MooncakeStoreWorker(cfg, store_factory=lambda: FakeStore(existing_keys=keys))
+
+    hashes = build_prefix_block_hashes(range(64), 64)
+    writer = open_worker('run-A')
+    keys.add(build_store_key(writer.key_metadata, 0, hashes[0]))
+    writer.shutdown()
+    reader = open_worker(reader_prefix)
+    try:
+        assert reader.lookup(64, hashes) == expected
+    finally:
+        reader.shutdown()
+
+
 def test_rl_weight_version_changes_both_kv_and_state_keys(tmp_path):
     cfg = make_cache_config(write_store_config(tmp_path))
     extra = cfg.kv_transfer_config.kv_connector_extra_config
@@ -1415,6 +1440,53 @@ def test_rl_weight_version_changes_both_kv_and_state_keys(tmp_path):
     assert new.key_metadata.cache_prefix == build_rl_store_cache_prefix('run', 'new')
     old.shutdown()
     new.shutdown()
+
+
+@pytest.mark.parametrize('operation', ['save', 'load'])
+def test_delayed_io_stays_with_submitting_version(tmp_path, monkeypatch, operation):
+    # Two replicas can cross a commit boundary at different times.
+    entered, resume = threading.Event(), threading.Event()
+
+    class Gate(FakeCudaEvent):
+
+        def synchronize(self):
+            entered.set()
+            assert resume.wait(timeout=10)
+
+    monkeypatch.setattr(worker_module.torch.cuda, 'Event', Gate)
+    monkeypatch.setattr(MooncakeStoreWorker, '_start_lookup_server', lambda self: None)
+    cfg = make_cache_config(write_store_config(tmp_path))
+    extra = cfg.kv_transfer_config.kv_connector_extra_config
+    extra.update(rl_weight_versioning=True, weight_version='old')
+    remote_keys = set()
+    store = FakeStore(existing_keys=remote_keys)
+    old = MooncakeStoreWorker(cfg, store_factory=lambda: store, replicate_config=object())
+    old.register_kv_caches({'kv': FakeTensor(4096)})
+    hashes = build_prefix_block_hashes(range(64), 64)
+    try:
+        if operation == 'save':
+            req = MooncakeStoreSaveRequest(7, 7, 0, (0,), (0,), hashes)
+            old.start_save_kv(MooncakeStoreConnectorMetadata(save_requests=(req,)))
+        else:
+            req = MooncakeStoreLoadRequest(7, (0,), hashes)
+            old.start_load_kv(MooncakeStoreConnectorMetadata(load_requests=(req,)))
+        assert entered.wait(timeout=5)
+        extra['weight_version'] = 'new'
+        new = MooncakeStoreWorker(cfg, store_factory=lambda: FakeStore(existing_keys=remote_keys))
+    finally:
+        resume.set()
+        old.shutdown()
+    try:
+        calls = store.put_calls if operation == 'save' else store.get_calls
+        assert [c[0] for c in calls] == [[build_store_key(old.key_metadata, 0, hashes[0])]]
+        remote_keys.update(calls[0][0])
+        assert new.lookup(64, hashes) == 0
+        assert new.get_finished() == KVConnectorOutput()
+        expected = (KVConnectorOutput(completed_save_ids={7}) if operation == 'save'
+                    else KVConnectorOutput(finished_receiving={7}))
+        assert old.get_finished() == expected
+    finally:
+        new.shutdown()
 
 
 @pytest.mark.parametrize('version', [None, '', 1])
