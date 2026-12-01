@@ -56,6 +56,7 @@ class KPoolDecodeMetadata:
     context_lens: Tensor
     block_table: Tensor
     schedule: Tensor | None
+    dense_indices: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,8 @@ def kpool_prefill_metadata_cuda(q_seqlens, kv_seqlens, block_offsets, rows, pool
     return KPoolPrefillMetadata(counts, starts, seq, lengths, query_starts, query_ends, blocks)
 
 
-def kpool_decode_metadata_cuda(attn_metadata, rows, pool_size, with_scores=True, *, page_size=64):
+def kpool_decode_metadata_cuda(attn_metadata, rows, pool_size, with_scores=True, *, page_size=64,
+                               dense_topk: int | None = None):
     """Prepare decode metadata once; graph replay refills the same buffers."""
     seq, groups, context, schedule_lengths, table = prepare_kpool_decode_metadata(
         attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
@@ -95,7 +97,11 @@ def kpool_decode_metadata_cuda(attn_metadata, rows, pool_size, with_scores=True,
         deep_gemm = _get_deep_gemm()
         schedule = deep_gemm.get_paged_mqa_logits_metadata(
             schedule_lengths, 64, deep_gemm.get_num_sms())
-    return KPoolDecodeMetadata(seq, groups, context, table, schedule)
+    indices = None
+    if dense_topk is not None:
+        columns = torch.arange(dense_topk + pool_size - 1, device=seq.device, dtype=torch.int32)
+        indices = torch.where(columns < seq[:, None], columns, -1)
+    return KPoolDecodeMetadata(seq, groups, context, table, schedule, indices)
 
 
 def kpool_dense_indices_cuda(q_seqlens, kv_seqlens, rows, pool_size, topk):

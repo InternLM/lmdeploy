@@ -826,6 +826,7 @@ class BaseModelAgent:
                                         num_tokens=num_tokens,
                                         is_sleeping=is_sleeping,
                                         batch_size=batch_size,
+                                        max_kv_seqlen=inputs.max_kv_seqlen,
                                         draft_num_tokens=draft_num_tokens)
         # check enable_microbatch
         if is_microbatch_enabled:
@@ -883,6 +884,7 @@ class BaseModelAgent:
         inputs.build_dp_meta(all_num_tokens)
         inputs.dp_meta.dp_batches = all_batch_sizes
         inputs.dp_meta.dp_is_decoding = global_is_decoding
+        inputs.dp_meta.max_kv_seqlen = int(gathered_meta.max_kv_seqlen.max())
         if is_spec_enabled:
             inputs.dp_meta.dp_draft_num_tokens = gathered_meta.all_draft_num_tokens
         inputs = self.patched_model.update_inputs(inputs)

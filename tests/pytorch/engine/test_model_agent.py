@@ -1879,6 +1879,7 @@ class TestDPForwardMeta:
             'num_tokens',
             'is_sleeping',
             'batch_size',
+            'max_kv_seqlen',
         )
         assert DPForwardMeta.field_names(is_spec_enabled=True, is_microbatch_enabled=False) == (
             'is_decoding',
@@ -1886,6 +1887,7 @@ class TestDPForwardMeta:
             'num_tokens',
             'is_sleeping',
             'batch_size',
+            'max_kv_seqlen',
             'draft_num_tokens',
         )
         assert DPForwardMeta.field_names(is_spec_enabled=False, is_microbatch_enabled=True) == (
@@ -1894,6 +1896,7 @@ class TestDPForwardMeta:
             'num_tokens',
             'is_sleeping',
             'batch_size',
+            'max_kv_seqlen',
             'enable_microbatch',
         )
 
@@ -1905,20 +1908,21 @@ class TestDPForwardMeta:
                              num_tokens=8,
                              is_sleeping=True,
                              batch_size=2,
+                             max_kv_seqlen=2051,
                              draft_num_tokens=7,
                              enable_microbatch=True)
 
-        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=False) == [1, 0, 8, 1, 2]
-        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=False) == [1, 0, 8, 1, 2, 7]
-        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 1]
-        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 7, 1]
+        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=False) == [1, 0, 8, 1, 2, 2051]
+        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=False) == [1, 0, 8, 1, 2, 2051, 7]
+        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 2051, 1]
+        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 2051, 7, 1]
 
     def test_gathered_meta_deserializes_named_columns(self):
         from lmdeploy.pytorch.engine.model_agent.dp_utils import GatheredDPForwardMeta
 
         values = torch.tensor([
-            [1, 0, 8, 0, 2, 7, 1],
-            [1, 0, 6, 1, 3, 6, 1],
+            [1, 0, 8, 0, 2, 2051, 7, 1],
+            [1, 0, 6, 1, 3, 2052, 6, 1],
         ])
         gathered = GatheredDPForwardMeta.from_values(values, is_spec_enabled=True, is_microbatch_enabled=True)
 
@@ -1928,14 +1932,15 @@ class TestDPForwardMeta:
         assert gathered.all_num_tokens == [8, 6]
         assert gathered.all_batch_sizes == [2, 3]
         assert gathered.all_draft_num_tokens == [7, 6]
+        assert int(gathered.max_kv_seqlen.max()) == 2052
         assert gathered.global_enable_microbatch is True
 
     def test_gathered_meta_supports_base_schema(self):
         from lmdeploy.pytorch.engine.model_agent.dp_utils import GatheredDPForwardMeta
 
         values = torch.tensor([
-            [1, 1, 4, 1, 2],
-            [0, 1, 5, 1, 1],
+            [1, 1, 4, 1, 2, 0],
+            [0, 1, 5, 1, 1, 0],
         ])
         gathered = GatheredDPForwardMeta.from_values(values, is_spec_enabled=False, is_microbatch_enabled=False)
 
