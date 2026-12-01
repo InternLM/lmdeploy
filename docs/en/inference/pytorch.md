@@ -61,4 +61,4 @@ ModelAgent consists of two components:
 
 ### Sparse MLA decode on Hopper
 
-Set `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer` before starting the engine to select FlashInfer FA3 for SM90 sparse decode with a BF16 latent KV cache (512 latent dimensions and 0 or 64 RoPE dimensions). Install `flashinfer-python==0.7.4` for its FA3 planner. The default is `flashmla`. Prefill, FP8 cache, and context-parallel attention continue through the existing implementation. The FA3 plan uses fixed addresses for CUDA Graph replay and bounds each row by its current number of selected tokens.
+Set `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer` before starting the engine to select FlashInfer FA3 for SM90 sparse decode with a BF16 latent KV cache (512 latent dimensions and 0 or 64 RoPE dimensions). The Linux CUDA runtime installs `flashinfer-python==0.7.4` for its FA3 planner. The default is `flashmla`. Prefill, FP8 cache, and context-parallel attention continue through the existing implementation. The FA3 plan uses fixed addresses for CUDA Graph replay and bounds each row by its current number of selected tokens.

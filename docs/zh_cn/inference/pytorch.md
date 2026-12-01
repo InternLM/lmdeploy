@@ -59,4 +59,4 @@ ModelAgent 有两个重要组件：
 
 ### Hopper 上的稀疏 MLA 解码
 
-安装 `flashinfer-python==0.7.4`，在启动引擎前设置 `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer`，即可在 SM90 上为BF16 潜变量 KV 缓存（512 维 latent，0 或 64 维 RoPE）选择 FlashInfer FA3 稀疏解码。默认值为 `flashmla`。Prefill、FP8 缓存和上下文并行仍沿用已有实现。FA3 在 CUDA Graph 重放中复用固定地址的调度计划，并按每行当前实际选中的 token 数限制计算。
+Linux CUDA 运行时会安装 `flashinfer-python==0.7.4`。在启动引擎前设置 `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer`，即可在 SM90 上为 BF16 潜变量 KV 缓存（512 维 latent，0 或 64 维 RoPE）选择 FlashInfer FA3 稀疏解码。默认值为 `flashmla`。Prefill、FP8 缓存和上下文并行仍沿用已有实现。FA3 在 CUDA Graph 重放中复用固定地址的调度计划，并按每行当前实际选中的 token 数限制计算。
