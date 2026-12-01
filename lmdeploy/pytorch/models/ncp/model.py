@@ -492,6 +492,10 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             raise ValueError('NCP packed input rows disagree with sequence metadata.')
         result = None
         budget = self.model.gdn_workspace.max_rows
+        if not kwargs.get('is_decoding') and not ncp_metadata.fits_single_phase(budget):
+            from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
+            if not is_preparing_prefill():
+                ncp_metadata = ncp_metadata.with_prompt_tail(sequence_info, budget, kwargs.get('stage_graphs'))
         phases = iter_ncp_phases(sequence_info, budget, ncp_metadata)
         checkpoint_plans = None
         if sequence_info.state_checkpoints:

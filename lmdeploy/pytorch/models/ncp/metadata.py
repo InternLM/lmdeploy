@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Derive packed text and concept positions from authoritative host
 metadata."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from itertools import accumulate, chain
 from math import lcm
@@ -82,6 +82,39 @@ class NCPMetadata:
                     return False
                 seen_prefill = True
         return True
+
+    def with_prompt_tail(self, info, max_rows, stage_graphs):
+        """Keep prompt remainders in this pass if the extra graph padding is
+        affordable."""
+        text = self.text
+        if text.num_tokens > max_rows or not text.num_tokens:
+            return self
+        tails = []
+        for i, h, q, cutoff in zip(text.request_indices, text.history_lengths, text.query_lengths, self.phase_cutoffs):
+            # A single row already fits. Preserve replay of generated tokens after the prompt.
+            if q > 1 and h + q > info.prompt_lengths[i]:
+                return self
+            body = min(q, max(1, cutoff - h))
+            tails.append(q - body)
+        rounds = max(tails)
+        if not rounds:
+            return self
+        if stage_graphs:
+            # These suffixes are all past the last complete concept. Predictor runs
+            # on exactly the same rows in both plans; only the two text stacks differ.
+            rows = text.num_tokens
+            tail_rows = sum(tails)
+            resumed = any(text.history_lengths)
+            added_padding = sum(graph.execution_rows(rows, resumed)
+                                - graph.execution_rows(rows - tail_rows, resumed) - tail_rows
+                                for graph in (stage_graphs[0], stage_graphs[2]))
+            # Conservative H200 crossover: a serial text-stack pass costs roughly
+            # 7.5 ms for both stacks. Allow at most 384 extra padded rows per pass.
+            if added_padding > 2 * 384 * rounds:
+                return self
+        cutoffs = tuple(max(c, h + q) if tail else c for c, h, q, tail in zip(
+            self.phase_cutoffs, text.history_lengths, text.query_lengths, tails))
+        return replace(self, phase_cutoffs=cutoffs)
 
     @cached_property
     def concept(self):
@@ -240,7 +273,10 @@ def iter_ncp_phases(info: SequenceInfo, max_rows: int, metadata: NCPMetadata | N
         return
     consumed = [0] * len(info.query_lengths)
     offsets = (0, *accumulate(info.query_lengths))
-    cutoffs = tuple(max(256, prompt // 4 * 4) for prompt in info.prompt_lengths)
+    cutoffs = [max(256, prompt // 4 * 4) for prompt in info.prompt_lengths]
+    if metadata is not None:
+        for i, cutoff in zip(metadata.text.request_indices, metadata.phase_cutoffs):
+            cutoffs[i] = cutoff
     while any(done < count for done, count in zip(consumed, info.query_lengths)):
         parts, remaining = [], max_rows
         for request, (start, count) in enumerate(zip(info.history_lengths, info.query_lengths)):
@@ -260,7 +296,8 @@ def iter_ncp_phases(info: SequenceInfo, max_rows: int, metadata: NCPMetadata | N
                        for i, position, length in parts)
         sub = SequenceInfo(tuple(part[1] for part in parts), tuple(part[2] for part in parts),
                            tuple(info.prompt_lengths[i] for i in requests), tuple(info.state_ids[i] for i in requests))
-        yield NCPPhase(NCPMetadata.build(sub), requests, ranges)
+        phase = NCPMetadata.build(sub)
+        yield NCPPhase(replace(phase, phase_cutoffs=tuple(cutoffs[i] for i in requests)), requests, ranges)
 
 
 class NCPPrefixCheckpointPolicy:

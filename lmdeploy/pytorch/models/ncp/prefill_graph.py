@@ -90,11 +90,7 @@ class NCPStageGraph:
             return self.stack(rows, routes, layout, gdn, mla, states, blocks, workspace, banks, aligned, concept_rows)
         # First bins preserve small phase tails. Large prefill plans have separate
         # text and predictor capacities, including the full engine token budget.
-        if isinstance(gdn, GatedDeltaChunkMetadata) and any(gdn.starts):
-            # Resumed requests keep their established BF16 execution shape.
-            bucket = next(size for size in self.resume_sizes if n <= size)
-        else:
-            bucket = self.get_piecewise_graph_descriptor(None, {'rows': rows})
+        bucket = self._bucket(n, isinstance(gdn, GatedDeltaChunkMetadata) and any(gdn.starts))
         if not self.manager.has_plan(bucket) and not is_preparing_prefill():
             return self.stack(rows, routes, layout, gdn, mla, states, blocks, workspace, banks, aligned, concept_rows)
         frame = dict(gdn=gdn, mla=mla, states=states, blocks=blocks, workspace=workspace)
@@ -122,6 +118,15 @@ class NCPStageGraph:
         hidden, sources = result
         return hidden[:n], tuple(s[:n] for s in sources)
 
+    def _bucket(self, rows, resumed):
+        sizes = self.resume_sizes if resumed else self.get_capture_token_sizes()
+        return next((size for size in sizes if rows <= size), None)
+
+    def execution_rows(self, rows, resumed):
+        """Count the rows the current graph or eager fallback would execute."""
+        bucket = self._bucket(rows, resumed)
+        return bucket if bucket is not None and self.manager.has_plan(bucket) else rows
+
     def get_capture_token_sizes(self):
         """Return capture sizes in text rows or, for the Predictor, concept
         rows."""
@@ -132,7 +137,7 @@ class NCPStageGraph:
         """Select the smallest capture bucket that fits this stage's packed
         rows."""
         rows = len(kwargs['rows'])
-        return next((n for n in self.get_capture_token_sizes() if rows <= n), None)
+        return self._bucket(rows, False)
 
     def _forward(self, args, inputs, frame):
         banks = []

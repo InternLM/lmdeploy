@@ -276,3 +276,34 @@ def test_checkpoint_concept_state_matches_truncated_prefix(history, advance):
     reference_align(concepts[1:1 + n], sources[1:1 + n], ref, subset)
     for name, value in actual.items():
         assert torch.equal(value[dest], ref[name][slot]), name
+
+
+def test_prompt_tail_merge_accounts_for_graph_padding_and_replay():
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.model_inputs import SequenceInfo
+
+    # A missing graph executes the actual rows; a much wider captured graph
+    # can instead make keeping one separate tail step cheaper.
+    exact = SimpleNamespace(execution_rows=lambda rows, resumed: rows)
+    wide = SimpleNamespace(execution_rows=lambda rows, resumed: 2048 if rows > 640 else 640)
+    info = SequenceInfo((0,), (641,), (641,), (1,))
+    meta = NCPMetadata.build(info)
+    assert meta.with_prompt_tail(info, 1024, (wide, None, wide)) is meta
+    assert meta.with_prompt_tail(info, 1024, (exact, None, exact)).fits_single_phase(1024)
+    assert meta.with_prompt_tail(info, 640, ()) is meta
+    generated = SequenceInfo((640,), (5,), (641,), (1,))
+    original = NCPMetadata.build(generated)
+    assert original.with_prompt_tail(generated, 1024, ()) is original
+
+
+def test_prompt_tail_merge_keeps_mixed_request_order_and_concept_clock():
+    from lmdeploy.pytorch.model_inputs import SequenceInfo
+
+    info = SequenceInfo((508, 0, 640), (3, 511, 1), (511, 511, 640), (3, 1, 2))
+    meta = NCPMetadata.build(info).with_prompt_tail(info, 1024, ())
+    phase, = iter_ncp_phases(info, 1024, meta)
+    assert phase.request_indices == (2, 0, 1)
+    assert phase.metadata.text.query_lengths == (1, 3, 511)
+    assert phase.metadata.concept.query_lengths == (127,)
+    assert phase.metadata.next_carry_lengths == (1, 3, 3)
