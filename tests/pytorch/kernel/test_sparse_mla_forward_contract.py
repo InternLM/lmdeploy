@@ -44,3 +44,44 @@ def test_sparse_forward_preserves_live_tail_and_dcp_contract(index_width, return
     else:
         assert 'topk_length' not in kwargs
         torch.testing.assert_close(result, output[:, :40])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA sparse index mapping')
+def test_sparse_prefix_replay_with_holes_and_strided_page_table():
+    from lmdeploy.pytorch.kernels.cuda.sparse_mla_indices import map_sparse_prefix
+
+    ids = torch.full((4, 258), -1, device='cuda', dtype=torch.int32)[:, ::2]
+    table = torch.tensor([[7, 0, 2, 0], [3, 0, 1, 0]], device='cuda', dtype=torch.int32)[:, ::2]
+    ids[0, 128], ids[2, 3] = 65, 0
+    args = (ids, table, 64, 64 * 576 + 128, 576, 64, 128)
+    map_sparse_prefix(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mapped, bound = map_sparse_prefix(*args)
+    for last in (128, 87, 0):
+        ids[0].fill_(-1)
+        ids[0, last] = 65
+        graph.replay()
+        expected = torch.full((4, 1, 256), -1, device='cuda', dtype=torch.int32)
+        expected[0, 0, last] = (2 * (64 * 576 + 128) + 576) // 64
+        expected[2, 0, 3] = 3 * (64 * 576 + 128) // 64
+        torch.testing.assert_close(mapped, expected)
+        assert bound.tolist() == [last + 1, 0, 4, 0]
+
+
+def test_sm90_prefix_bound_matches_fixed_width_sparse_attention():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip('SM90 sparse FlashMLA')
+    pytest.importorskip('flash_mla')
+    impl = object.__new__(FlashMLASparseImpl)
+    impl.scale = 512**-0.5
+    impl.flash_mla_sparse_fwd = None
+    q = torch.randn(3, 64, 512, dtype=torch.bfloat16, device='cuda')
+    kv = torch.randn(257, 1, 512, dtype=q.dtype, device=q.device)
+    ids = torch.full((3, 1, 384), -1, dtype=torch.int32, device=q.device)
+    ids[1, 0, :128] = torch.arange(128, device=q.device)
+    ids[2, 0, 256] = 256
+    bounds = torch.tensor([0, 128, 257], dtype=torch.int32, device=q.device)
+    actual = impl._flash_mla_sparse_forward(q, kv, ids, topk_length=bounds)
+    expected = impl._flash_mla_sparse_forward(q, kv, ids)
+    torch.testing.assert_close(actual, expected)
