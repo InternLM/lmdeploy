@@ -124,8 +124,11 @@ class StateManager:
 
     def get_num_free_runtime(self):
         """Get slots still available under the runtime-state cap."""
-        free_runtime_capacity = self.num_runtime_states - len(self._runtime_state_refs)
-        return max(0, min(free_runtime_capacity, self.allocator.get_num_free()))
+        return min(self.get_num_free_runtime_slots(), self.allocator.get_num_free())
+
+    def get_num_free_runtime_slots(self):
+        """Runtime admission slots, independently of shared pool capacity."""
+        return max(0, self.num_runtime_states - len(self._runtime_state_refs))
 
     def get_num_free_checkpoint(self):
         """Get raw free slots that checkpoint saves may reserve."""

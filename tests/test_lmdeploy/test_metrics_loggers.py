@@ -64,6 +64,36 @@ def test_scheduler_timestamp_advances_only_on_updates(monkeypatch):
     assert _get_sample_value(name, labels) == 120
 
 
+def test_pd_waiting_is_visible_without_tokens_and_logs_once_on_drain(capsys):
+    logger = LoggingStatLogger(dp_rank=1)
+    prometheus = PrometheusStatLogger('test-model', max_model_len=16, dp_rank=1)
+    stats = SchedulerStats(num_total_reqs=46, num_api_routed_reqs=46)
+    stats.update_from_schedule_metrics(ScheduleMetrics(
+        active_seqs=16, waiting_seqs=30, pd_queued_seqs=27, pd_receiving_seqs=2, pd_ready_seqs=1))
+    logger.record_schedule(stats)
+    prometheus.record_schedule(stats)
+    for _ in range(2):
+        logger.log()
+        output = capsys.readouterr().out
+        assert 'Engine (running/waiting): 16 / 30' in output
+        assert 'PD (queued/receiving/ready): 27 / 2 / 1' in output
+    labels = {'model_name': 'test-model', 'engine': '1'}
+    assert _get_sample_value('lmdeploy:num_requests_waiting', labels) == 30
+    for phase, count in [('queued', 27), ('receiving', 2), ('ready', 1)]:
+        assert _get_sample_value(f'lmdeploy:num_pd_requests_{phase}', labels) == count
+
+    # The shared stats object is updated in place by MetricsProcessor.
+    stats.num_succeeded_reqs = 46
+    stats.num_api_routed_reqs = 0
+    stats.update_from_schedule_metrics(ScheduleMetrics())
+    prometheus.record_schedule(stats)
+    logger.log()
+    assert 'Engine (running/waiting): 0 / 0' in capsys.readouterr().out
+    logger.log()
+    assert not capsys.readouterr().out
+    assert _get_sample_value('lmdeploy:num_pd_requests_queued', labels) == 0
+
+
 @pytest.mark.parametrize('external_hit_rate', [None, 0.0, 12 / 17])
 def test_logging_stat_logger_separates_local_and_enabled_external_cache(capsys, external_hit_rate):
     logger = LoggingStatLogger(dp_rank=2)
@@ -89,7 +119,7 @@ def test_prometheus_external_cache_counters_use_snapshot_deltas():
     labels = {'model_name': 'test-model', 'engine': '2'}
 
     # Reading the same cumulative scheduler snapshot twice must not add tokens.
-    for queries, hits in [(17, 12), (17, 12), (38, 12)]:
+    for queries, hits in [(17, 0), (17, 12), (17, 12), (38, 12)]:
         stats.update_from_schedule_metrics(ScheduleMetrics(
             prefix_cache_hit_rate=4 / 42, external_prefix_cache_queries=queries,
             external_prefix_cache_hits=hits, external_prefix_cache_hit_rate=hits / queries))

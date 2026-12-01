@@ -110,6 +110,10 @@ def set_envs():
 
 
 with set_envs():
+    # Bound remote Prefill holds while Decode waits for execution capacity.
+    pd_max_pending_receives = env_to_int('LMDEPLOY_PD_MAX_PENDING_RECEIVES', 1024)
+    pd_queue_timeout = env_to_float('LMDEPLOY_PD_QUEUE_TIMEOUT', 14400.0)
+
     # loader
     random_load_weight = env_to_bool('LMDEPLOY_RANDOM_LOAD_WEIGHT', True)
 
@@ -126,6 +130,9 @@ with set_envs():
 
     # executor
     executor_backend = os.getenv('LMDEPLOY_EXECUTOR_BACKEND', None)
+
+    # PD transfer - passed to Ray workers
+    os.getenv('LMDEPLOY_PD_TRANSFER_THREADS', None)
 
     # torch profiler
     torch_profile_cpu = env_to_bool('LMDEPLOY_PROFILE_CPU', False)

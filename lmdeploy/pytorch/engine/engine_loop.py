@@ -11,8 +11,9 @@ import torch
 from torch.profiler import record_function
 
 from lmdeploy.messages import RequestMetrics
-from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
+from lmdeploy.pytorch.disagg.config import PD_RENEW_INTERVAL, EngineRole
+from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest
+from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch, PDTransferResult
 from lmdeploy.pytorch.messages import MessageStatus, UpdateTokenMode
 from lmdeploy.pytorch.utils import cancel_async_tasks, wait_for_async_tasks
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
 
 logger = get_logger('lmdeploy')
 _EMPTY_TOKEN = np.empty((0, ), dtype=np.int64)
+_PREFILL_STALL_WARNING_DELAY = 5.0
+_PREFILL_STALL_WARNING_INTERVAL = 30.0
 
 
 class CounterEvent(asyncio.Event):
@@ -136,6 +139,12 @@ class EngineLoop:
         self.inputs_maker = inputs_maker
         self.config = config
         self.engine_conn = engine_conn
+        self._pd_receive_tasks: set[asyncio.Task] = set()
+        self._pd_native_jobs: set[asyncio.Task] = set()
+        self.forward_started_at: float | None = None
+        # (first failed scheduling attempt, next warning deadline). Model
+        # output or an idle/lookup wait ends this continuous pressure episode.
+        self._prefill_stall: tuple[float, float] | None = None
 
         # tasks and control events
         self.tasks: set[asyncio.Task] = set()
@@ -169,6 +178,23 @@ class EngineLoop:
             await self.req_manager.step()
             self.scheduler.prefetch_kv_lookups()
             self.has_runable_event.set()
+
+    async def pd_maintenance_loop(self):
+        while not self.stop_event.is_set():
+            owner = self.scheduler.pd_coordinator
+            for sequence in owner.expire_exports(time.monotonic()):
+                self.scheduler.end_session(sequence.session_id)
+            notifications, owner.notifications = owner.notifications, []
+            for peer, request in notifications:
+                self.engine_conn.queue_control(peer, request)
+            await asyncio.sleep(1)
+
+    def _pd_native_done(self, job):
+        self._pd_native_jobs.discard(job)
+        if not job.cancelled():
+            # A job may outlive its timed-out transaction. Its late result must
+            # not re-enter paging or release a newer request's allocations.
+            job.exception()
 
     async def drain_for_sleep(self):
         """Pause scheduling after the current forward step drains."""
@@ -209,6 +235,7 @@ class EngineLoop:
         """Discard request-local scheduling state after sleep cancels
         sessions."""
         self.inputs_maker.reset_runtime_state()
+        self._prefill_stall = None
 
     @staticmethod
     def _append_input_logprobs(batched_outputs: 'BatchedOutputs', running: 'SeqList',
@@ -282,9 +309,11 @@ class EngineLoop:
                       data=dict(token_ids=out.token_ids,
                                 logits=out.logits,
                                 cache_block_ids=out.cache_block_ids,
+                                pd_handoff=out.pd_handoff,
                                 req_metrics=out.req_metrics,
                                 routed_experts=out.routed_experts,
                                 logprobs=logprobs,
+                                input_multimodals_request=out.input_multimodals_request,
                                 ce_loss=out.ce_loss))
 
     @staticmethod
@@ -439,10 +468,13 @@ class EngineLoop:
                 spec_info = dict(num_draft_tokens=num_draft_tokens, num_accepted_tokens=num_accepted_tokens.item())
             if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
                 msg.resp.first_token_timestamp = new_token_timestamp
+            cached_tokens = msg.cached_tokens
+            if msg.remote_prefill_cached_tokens is not None:
+                cached_tokens = msg.remote_prefill_cached_tokens
             req_metrics = RequestMetrics(new_token_timestamp,
                                          msg.engine_events,
                                          spec_info=spec_info,
-                                         cached_tokens=msg.cached_tokens,
+                                         cached_tokens=cached_tokens,
                                          first_token_timestamp=msg.resp.first_token_timestamp)
             out = InferOutput(session_id=session_id,
                               resp=msg.resp,
@@ -465,37 +497,109 @@ class EngineLoop:
                 outputs[session_id].logits = logit
         return outputs
 
+    def _request_pd_media_recompute(self):
+        """Ask the frontend to materialize media only when an import needs
+        replay."""
+        if self.config.role != EngineRole.Decode:
+            return
+        for seq in self.scheduler.take_multimodal_requests():
+            logger.info('PD multimodal recompute requested: session=%s seq=%s generated=%s',
+                        seq.session_id, seq.seq_id, seq.num_new_tokens)
+            # Queue after earlier decode outputs so coalescing preserves their tokens and logprobs.
+            output = InferOutput(session_id=seq.session_id, resp=seq.resp,
+                                 token_ids=seq.generated_ids.copy(), input_multimodals_request=seq.seq_id,
+                                 req_metrics=RequestMetrics(time.time(), seq.engine_events,
+                                                            cached_tokens=seq.remote_prefill_cached_tokens))
+            self.resp_queue.put_nowait({seq.session_id: output})
+        self.has_runable_event.set()
+
     async def _main_loop_try_send_next_inputs(self):
         """Try send next inputs."""
         if not self.has_runable_event.has_unfinished():
+            self._prefill_stall = None
             await self.has_runable_event.wait()
         if self._sleep_requested:
             return None, None
 
-        return await self.inputs_maker.send_next_inputs()
+        self.forward_started_at = time.monotonic()
+        result = await self.inputs_maker.send_next_inputs()
+        self.forward_started_at = None
+        self._request_pd_media_recompute()
+        return result
 
     async def _prefetch_next_inputs(self):
         """Prefetch the next batch unless sleep has started."""
         if self._sleep_requested:
             return None, None
         result = await self.inputs_maker.prefetch_next_inputs()
+        self._request_pd_media_recompute()
         # Refill after selection, while the already queued forward executes.
         self.scheduler.prefetch_kv_lookups()
         return result
 
     async def _wait_for_schedulable_prefill(self):
-        """Yield briefly for lookup I/O or back off for cache pressure."""
+        """Wait for source releases, with a fallback for other admission
+        gates."""
         scheduler = self.scheduler
+        if not self.has_runable_event.has_unfinished():
+            self._prefill_stall = None
+            return
         if scheduler.last_schedule_had_pending_lookup:
             # A pending remote lookup is normal transient I/O, not cache
             # exhaustion. Poll promptly without emitting the misleading cache
             # warning or adding the full pressure backoff to TTFT.
+            self._prefill_stall = None
             await asyncio.sleep(0.001)
             return
-        cache_usage = scheduler.schedule_metrics.cache_usage
-        logger.warning(f'no next prefill running request, Maybe cache is full, '
-                       f'gpu cache usage: {cache_usage:.1%}')
-        await asyncio.sleep(0.1)
+        now = time.monotonic()
+        if self._prefill_stall is None:
+            self._prefill_stall = (now, now + _PREFILL_STALL_WARNING_DELAY)
+            if logger.isEnabledFor(logging.DEBUG):
+                self._log_prefill_stall(logging.DEBUG, 0.0)
+        started, warn_at = self._prefill_stall
+        if now >= warn_at:
+            self._log_prefill_stall(logging.WARNING, now - started)
+            self._prefill_stall = (started, now + _PREFILL_STALL_WARNING_INTERVAL)
+
+        released = scheduler.pd_coordinator.exports_released
+        # Consume after waiting: a release during input construction must not
+        # be lost by clearing the event before the wait. A stale signal costs
+        # at most one retry; only real releases set it again.
+        try:
+            await asyncio.wait_for(released.wait(), timeout=0.1)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            released.clear()
+
+    def _log_prefill_stall(self, level: int, stalled_s: float):
+        """Report resource pressure without equating KV usage with state
+        use."""
+        scheduler = self.scheduler
+        state = scheduler.state_manager if scheduler.is_ssm else None
+        free_slots = state.get_num_free_runtime_slots() if state is not None else None
+        free_runtime = state.get_num_free_runtime() if state is not None else None
+        free_units = state.get_num_free() if state is not None else None
+        free_blocks = scheduler.block_manager.get_num_free_gpu_blocks()
+        exports = len(scheduler.pd_coordinator.exports)
+        if free_slots == 0:
+            pressure = 'state_slots_exhausted'
+        elif free_runtime == 0:
+            pressure = 'state_pool_exhausted'
+        elif free_blocks == 0:
+            pressure = 'kv_blocks_exhausted'
+        else:
+            # Nonzero capacity may still be too small for a candidate, or
+            # admission may be waiting on I/O/policy rather than capacity.
+            pressure = 'admission_blocked'
+        logger.log(level, 'No schedulable prefill request: pressure=%s stalled_s=%.3f '
+                   'waiting=%s ready=%s remote_loading=%s running=%s migration_waiting=%s '
+                   'pd_exports=%s free_state_slots=%s free_runtime_states=%s free_state_units=%s '
+                   'free_gpu_blocks=%s gpu_cache_usage=%.1f%%',
+                   pressure, stalled_s, scheduler.num_waiting(), scheduler.num_ready(),
+                   scheduler.num_remote_loading(), scheduler.num_running(), len(scheduler.migration_waiting),
+                   exports, free_slots, free_runtime, free_units, free_blocks,
+                   scheduler.schedule_metrics.cache_usage * 100, extra={'skip_duplicate_filter': True})
 
     def _finish_forward_output(self,
                                out: 'BatchedOutputs | None',
@@ -511,6 +615,7 @@ class EngineLoop:
         self.scheduler.update_connector_output(out.kv_connector_output)
         if out.next_token_ids is None:
             return
+        self._prefill_stall = None
         step_outputs = self._make_infer_outputs(out, running=running, model_inputs=model_inputs, delta=delta)
         # _make_infer_outputs advances history; only then can soft reservations
         # be released.
@@ -523,6 +628,7 @@ class EngineLoop:
         forward_inputs: dict[str, Any],
     ):
         """Get outputs and prefetch."""
+        self.forward_started_at = time.monotonic()
         model_inputs = forward_inputs['inputs']
         delta = forward_inputs['delta']
         cache_inputs = forward_inputs['cache_inputs']
@@ -581,6 +687,17 @@ class EngineLoop:
         elif has_model_work:
             self.state_checkpoints.unpin_saves(running)
         step_outputs = self._finish_forward_output(out, running, model_inputs, delta)
+        if step_outputs and out.pd_state_ids is not None:
+            for index, seq in enumerate(running):
+                response = step_outputs.get(seq.session_id)
+                if response is not None and response.finish and seq.pd_prompt_tokens is not None:
+                    ids = out.pd_state_ids[:, index].tolist() if out.pd_state_ids.numel() else []
+                    drafts = (out.extra_outputs.draft_token_ids[index].tolist()
+                              if self.config.num_speculative_tokens else [])
+                    handoff = self.scheduler.pd_coordinator.publish(
+                        seq, self.engine_conn.cache_schema, ids,
+                        draft_token_ids=drafts, first_token_logprobs=response.logprobs)
+                    response.pd_handoff = handoff.model_dump()
         if cache_inputs is not None and cache_inputs.decode_save_id is not None:
             self.scheduler.decode_checkpoints.finish(
                 cache_inputs.decode_save_id, out.decode_checkpoint_mask if out is not None else None)
@@ -588,6 +705,7 @@ class EngineLoop:
             self.resp_queue.put_nowait(step_outputs)
         # out might come from shared memory, need to explicitly delete to release memory in time
         del out
+        self.forward_started_at = None
 
         return forward_inputs, next_running
 
@@ -698,12 +816,182 @@ class EngineLoop:
 
     async def _migration_loop_process_ready(self, migration_ready: 'SeqList'):
         """Process migration ready."""
-        await self._migration_loop_migrate(migration_ready)
+        legacy = []
+        for seq in migration_ready:
+            if seq.migration_request.handoff is None:
+                legacy.append(seq)
+        if legacy:
+            await self._migration_loop_migrate(legacy)
 
-        # generate output
-        with self.scheduler.seqs_migration_activation(migration_ready):
-            await self._migration_loop_get_outputs(migration_ready)
+            with self.scheduler.seqs_migration_activation(legacy):
+                await self._migration_loop_get_outputs(legacy)
         self.has_runable_event.set()
+
+    def start_pd_receive(self, seq):
+        """Start the lease at arrival, independently of model batch
+        admission."""
+        try:
+            self.scheduler.pd_coordinator.enqueue_receive(seq)
+        except ValueError:
+            migration = seq.migration_request
+            handoff = migration.handoff
+            self.engine_conn.queue_control(migration.remote_engine_id, PDControlRequest(
+                action='revoke', transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch,
+                reason='Decode could not enqueue the PD receive.'))
+            raise
+        task = asyncio.create_task(self._receive_handoff(seq))
+        self._pd_receive_tasks.add(task)
+        task.add_done_callback(self._pd_receive_tasks.discard)
+
+    async def _receive_handoff(self, seq):
+        owner = self.scheduler.pd_coordinator
+        receive = owner.receives[seq.seq_id]
+        request = receive.request
+        handoff = request.handoff
+        control = dict(transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch,
+                       receiver_epoch=owner.epoch, receiver_engine_id=self.engine_conn.local_engine_id)
+        result = None
+        job = None
+        claim_attempted = False
+        renew_at = 0.0
+        reported = False
+        while True:
+            now = time.monotonic()
+            waiting = receive.logical_blocks is None
+            if waiting and now >= receive.queued_at + owner.queue_timeout:
+                owner.quarantine_receive(seq, 'PD receive exceeded its queue deadline.')
+            if receive.lease_deadline and now >= receive.lease_deadline:
+                owner.quarantine_receive(seq, 'Prefill lease expired before renewal was acknowledged.')
+            if not receive.quarantined and now >= renew_at:
+                claim_attempted = True
+                try:
+                    # Start the local deadline before sending: an ACK may be delayed.
+                    await self.engine_conn.control(request.remote_engine_id,
+                                                   PDControlRequest(action='claim', **control))
+                    receive.lease_deadline = now + owner.release_timeout
+                    renew_at = now + PD_RENEW_INTERVAL
+                    self.migration_event.set()
+                    logger.debug('PD receive lease acknowledged: transfer_id=%s session_id=%s phase=%s',
+                                 handoff.transfer_id, seq.session_id,
+                                 'queued' if receive.logical_blocks is None else 'receiving')
+                except ValueError as error:
+                    owner.quarantine_receive(seq, f'Prefill claim rejected: {error}')
+                except (asyncio.TimeoutError, KeyError, ConnectionError) as error:
+                    # A lost ACK can mean P granted the claim. Retry with the same
+                    # identity while queued; never cancel the RPC and race release.
+                    deadline = receive.lease_deadline or receive.queued_at + owner.release_timeout
+                    if receive.logical_blocks is not None or time.monotonic() >= deadline:
+                        owner.quarantine_receive(seq, f'Prefill lease renewal failed: {error}')
+                    else:
+                        renew_at = min(time.monotonic() + 5, deadline)
+                        logger.warning('PD queued claim retry: transfer_id=%s session_id=%s error=%s',
+                                       handoff.transfer_id, seq.session_id, error)
+                # Admission/cancellation may have happened during the RPC.
+                continue
+
+            if receive.logical_blocks is None and not receive.quarantined:
+                receive.changed.clear()
+                timeout = min(renew_at, receive.queued_at + owner.queue_timeout) - time.monotonic()
+                try:
+                    await asyncio.wait_for(receive.changed.wait(), timeout=max(0, timeout))
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            if result is None:
+                result = PDTransferResult(transfer_id=handoff.transfer_id, status='failed_drained')
+                if not receive.quarantined:
+                    seq.state.activate()
+                    try:
+                        if handoff.valid_token_count:
+                            batch = MigrationExecutionBatch(protocol=seq.migration_request.protocol, receives=[request])
+                            job = asyncio.create_task(self.executor.migrate(batch))
+                            self._pd_native_jobs.add(job)
+                            job.add_done_callback(self._pd_native_done)
+                            result.status = 'completion_unknown'
+                        else:
+                            result.status = 'completed'
+                    except Exception as error:
+                        logger.exception('PD receive start failed: session_id=%s seq_id=%s transfer_id=%s '
+                                         'remote_engine_id=%s', seq.session_id, seq.seq_id, handoff.transfer_id,
+                                         request.remote_engine_id)
+                        result.error = str(error)
+            if job is not None and job.done():
+                try:
+                    result, = job.result()
+                except (Exception, asyncio.CancelledError) as error:
+                    logger.error('PD native receive task raised: session_id=%s seq_id=%s transfer_id=%s '
+                                 'remote_engine_id=%s error=%s', seq.session_id, seq.seq_id,
+                                 handoff.transfer_id, request.remote_engine_id, error, exc_info=True)
+                    result = PDTransferResult(transfer_id=handoff.transfer_id, status='completion_unknown',
+                                              error=str(error))
+                job = None
+            if job is None:
+                action = owner.finish_receive(seq, result)
+                if action != 'quarantined':
+                    break
+            if not receive.quarantined and time.time() >= request.deadline:
+                owner.quarantine_receive(seq, 'PD transfer exceeded its progress deadline.')
+            if receive.quarantined:
+                if not reported:
+                    response_reqs(self.req_manager, seq.resp, ResponseType.INTERNAL_ENGINE_ERROR,
+                                  err_msg=receive.error)
+                    reported = True
+                    self.engine_conn.queue_control(
+                        request.remote_engine_id, PDControlRequest(action='revoke', reason=receive.error, **control))
+                    logger.warning('PD receive quarantined: session_id=%s seq_id=%s transfer_id=%s '
+                                   'remote_engine_id=%s status=%s prompt_tokens=%s external_tokens=%s '
+                                   'release_timeout_s=%.0f error=%s',
+                                   seq.session_id, seq.seq_id, handoff.transfer_id, request.remote_engine_id,
+                                   result.status, handoff.valid_token_count, receive.external_tokens,
+                                   owner.release_timeout, receive.error)
+                if owner.expire_receive(seq, handoff.transfer_id, time.monotonic()):
+                    logger.warning('PD receive forced release: session_id=%s seq_id=%s transfer_id=%s '
+                                   'remote_engine_id=%s release_timeout_s=%.0f',
+                                   seq.session_id, seq.seq_id, handoff.transfer_id, request.remote_engine_id,
+                                   owner.release_timeout)
+                    action = receive.cancelled or 'error'
+                    break
+            if job is not None:
+                await asyncio.wait([job], timeout=1)
+            else:
+                await asyncio.sleep(1)
+
+        self.engine_conn.queue_control(
+            request.remote_engine_id, PDControlRequest(action='release' if claim_attempted else 'revoke', **control))
+        if action == 'ready':
+            # Publish only completed immutable full blocks. The exact loaded
+            # recurrent state is a one-shot input, never an invented checkpoint.
+            self.scheduler.block_trie.allocate(seq, token_limit=handoff.valid_token_count)
+            seq.state.deactivate()
+            finished = (seq.sampling_param.max_new_tokens <= 1
+                        or handoff.first_token_id in seq.sampling_param.stop_words)
+            output = InferOutput(session_id=seq.session_id, resp=seq.resp, finish=finished,
+                                 token_ids=seq.generated_ids.copy(), logprobs=handoff.first_token_logprobs,
+                                 req_metrics=RequestMetrics(time.time(), seq.engine_events,
+                                                            cached_tokens=seq.remote_prefill_cached_tokens))
+            self.resp_queue.put_nowait({seq.session_id: output})
+            if finished:
+                seq.pd_decode_pending = False
+                seq.state.stop()
+            self.has_runable_event.set()
+            self.migration_event.set()
+            return
+        if action == 'stale':
+            return
+        if not reported:
+            error_msg = result.error or receive.error or f'PD receive {action}'
+            logger.error('PD receive failed: session_id=%s seq_id=%s transfer_id=%s remote_engine_id=%s '
+                         'status=%s action=%s prompt_tokens=%s external_tokens=%s error=%s',
+                         seq.session_id, seq.seq_id, handoff.transfer_id, request.remote_engine_id,
+                         result.status, action, handoff.valid_token_count, receive.external_tokens, error_msg)
+            response_reqs(self.req_manager, seq.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=error_msg)
+        if action == 'stop':
+            seq.state.release_paging_resources()
+            seq.state.stop()
+        else:
+            self.scheduler.end_session(seq.session_id)
+        self.migration_event.set()
 
     async def migration_loop(self):
         """Async loop migration."""
@@ -716,13 +1004,21 @@ class EngineLoop:
 
             migration_ready = self.scheduler.schedule_migration()
             if not migration_ready and not self.scheduler.has_migration_waiting():
+                # Receive completion also signals this event. Consume that
+                # notification before waiting, otherwise an idle loop spins.
+                self.migration_event.clear()
                 await self.migration_event.wait()
             elif migration_ready:
                 self.migration_event.clear()
                 await self._migration_loop_process_ready(migration_ready)
             else:
-                # release coroutine for decoding
-                await asyncio.sleep(.5)
+                # A claim ACK or completed decode can make a queued receive
+                # admissible immediately; retain a bounded capacity fallback.
+                self.migration_event.clear()
+                try:
+                    await asyncio.wait_for(self.migration_event.wait(), timeout=.5)
+                except asyncio.TimeoutError:
+                    pass
 
     def start(self, event_loop: asyncio.AbstractEventLoop):
         """Create async tasks."""
@@ -740,6 +1036,7 @@ class EngineLoop:
         if self.config.role != EngineRole.Hybrid:
             logger.info('Starting async task MigrationLoop.')
             self.tasks.add(event_loop.create_task(self.migration_loop(), name='MainLoopMigration'))
+            self.tasks.add(event_loop.create_task(self.pd_maintenance_loop(), name='PDExportExpiry'))
 
         for task in self.tasks:
             task.add_done_callback(self.tasks.discard)
@@ -776,7 +1073,7 @@ class EngineLoop:
 
     def cancel(self):
         """Cancel all loops."""
-        for task in self.tasks:
+        for task in self.tasks | self._pd_receive_tasks:
             if not task.done():
                 task.cancel()
         self.tasks.clear()
