@@ -8,7 +8,6 @@ import torch
 from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 
-from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
 from lmdeploy.pytorch.devices import is_ascend
@@ -473,7 +472,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         self.gated_delta = GatedDelta()
         self.allow_fused_prefill = bool(
-            _envs.fused_gdn_prefill and dtype == torch.bfloat16
+            dtype == torch.bfloat16
             and device is not None and torch.device(device).type == 'cuda'
             and torch.cuda.get_device_capability(device)[0] >= 8 and quantization_config is None
             and not get_build_model_context().enable_deterministic and self.conv1d.tp == 1
