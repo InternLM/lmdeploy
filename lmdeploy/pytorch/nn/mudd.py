@@ -24,6 +24,9 @@ class SelfMudd:
     def supports_input_norm(self, current: Tensor) -> bool:
         return self.impl.supports_input_norm(current)
 
+    def prepare_prefill_weights(self, w1: Tensor, w2: Tensor):
+        self.impl.prepare_prefill_weights(w1, w2)
+
     def prepare_decode_weights(self, router_w1: Tensor) -> Tensor | None:
         return self.impl.prepare_decode_weights(router_w1)
 

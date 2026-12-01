@@ -1,5 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from functools import cache
+
 from ..mla_projection import MLAProjectionImpl
+
+
+@cache
+def _decode_projection():
+    try:
+        from ncp_flash_mla import decode_projection
+    except ImportError:
+        return None
+    return decode_projection
 
 
 class CudaMLAProjectionImpl(MLAProjectionImpl):
@@ -41,6 +52,14 @@ class CudaMLAProjectionImpl(MLAProjectionImpl):
         value_weight = weights.kv_up.view(heads, -1, rank)[:, key_dim:]
         key_weight = content_key_weight.view(-1, rank)
         if metadata.is_decoding:
+            projection = _decode_projection()
+            if (projection is not None and pages.is_contiguous() and scales.is_contiguous()
+                    and metadata.block_offsets.stride(1) == 1 and weights.q_down.size(0) == 1536):
+                absorbed = projection.write_mla_query(
+                    query, key, positions, inv_freq, factor, dict(vars(weights), key_weight=content_key_weight),
+                    pages, scales, metadata.block_offsets, metadata.kv_seqlens)
+                return decode_absorbed_query(absorbed, pages, scales, metadata, value_weight,
+                                             compact_plan, restore=projection.restore_v)
             qup, kv_down, latent, kup = project_mla_inputs(query, key, weights, key_weight)
             absorbed = project_decode_query(qup, kv_down, latent, kup, positions, inv_freq, factor,
                                             weights, content_key_weight, pages, scales, metadata)

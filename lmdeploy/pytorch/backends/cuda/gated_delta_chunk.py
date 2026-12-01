@@ -71,12 +71,21 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         from lmdeploy.pytorch.kernels.cuda.gated_delta_rule import fused_recurrent_gated_delta_rule
 
         # Z and the two gates use the routed Q input and occupy adjacent weight rows.
-        q_weight, k_weight, v_weight, gate_weight = weights.projection.split(
-            (*self.split_sizes[:3], sum(self.split_sizes[3:])), dim=0)
-        query = F.linear(q, q_weight)
-        key = F.linear(k, k_weight)
-        value = F.linear(v, v_weight)
-        z, beta, alpha = F.linear(q, gate_weight).split(self.split_sizes[3:], dim=-1)
+        if (0 < len(q) <= 32 and self.split_sizes == (2048, 2048, 4096, 4096, 32, 32)
+                and weights.projection.shape == (12352, 4096) and weights.projection.is_contiguous()
+                and q.dtype == k.dtype == v.dtype == weights.projection.dtype == torch.bfloat16
+                and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+                and torch.cuda.get_device_capability(q.device) == (9, 0)):
+            from lmdeploy.pytorch.kernels.cuda.gdn_projection import grouped_gdn_projection
+            query, key, value, gates = grouped_gdn_projection(q, k, v, weights.projection)
+        else:
+            q_weight, k_weight, v_weight, gate_weight = weights.projection.split(
+                (*self.split_sizes[:3], sum(self.split_sizes[3:])), dim=0)
+            query = F.linear(q, q_weight)
+            key = F.linear(k, k_weight)
+            value = F.linear(v, v_weight)
+            gates = F.linear(q, gate_weight)
+        z, beta, alpha = gates.split(self.split_sizes[3:], dim=-1)
         convolved, _ = conv_update(query.unsqueeze(1), cache.conv_state, weights.convolution, slots,
                                    key=key, value=value)
         query, key, value = convolved.split((self.key_width, self.key_width, self.value_width), dim=-1)

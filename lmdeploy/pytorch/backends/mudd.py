@@ -47,6 +47,11 @@ class SelfMuddImpl(ABC):
         attention layer."""
         return False
 
+    def prepare_prefill_weights(self, w1: Tensor, w2: Tensor):
+        """Refresh optional packed Self router layouts after loading model
+        weights."""
+
+
     def prepare_decode_weights(self, router_w1: Tensor) -> Tensor | None:
         """Return an optional backend layout to refresh after each complete
         weight load."""
@@ -97,6 +102,11 @@ class CrossMuddWeights:
     router_gain: Tensor | None = None
     source_gain: Tensor | None = None
     post_gain: Tensor | None = None
+    float_w2: Tensor | None = None
+    float_logits: Tensor | None = None
+    gate_gain: Tensor | None = None
+    indexed_w2: Tensor | None = None
+    indexed_logits: Tensor | None = None
 
 
 class CrossMuddImpl(ABC):

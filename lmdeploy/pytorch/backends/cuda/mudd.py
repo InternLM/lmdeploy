@@ -27,13 +27,41 @@ def _has_input_norm_kernel():
     return callable(mix_attention_inputs)
 
 
+@cache
+def _hopper_self():
+    try:
+        from lmdeploy.pytorch.kernels.cuda.mudd.self_route.hopper import self_mudd
+    except ModuleNotFoundError as exc:
+        if exc.name in ('cutlass', 'cutlass.cute', 'cuda', 'cuda.bindings'):
+            return None
+        raise
+    return self_mudd
+
+
+@cache
+def _hopper_cross():
+    return None
+
+
 class CudaSelfMuddImpl(SelfMuddImpl):
     def __init__(self, spec: SelfMuddBuildSpec):
+        self.prefill_layout = None
         self.spec = spec
         self.self_scores_runtime = None
 
     def supports_input_norm(self, current: torch.Tensor) -> bool:
         return supports_fused_routes(self.spec, current) and _has_input_norm_kernel()
+
+    def prepare_prefill_weights(self, w1, w2):
+        if not supports_fused_routes(self.spec, w1) or _hopper_self() is None:
+            return
+        from lmdeploy.pytorch.kernels.cuda.mudd.self_route.hopper import prepare_prefill_layout
+        layout = prepare_prefill_layout(w1, w2, self.spec.num_sources, self.spec.compute_streams)
+        if self.prefill_layout is None:
+            self.prefill_layout = layout
+        else:
+            for dst, src in zip(self.prefill_layout, layout):
+                dst.copy_(src)
 
     def prepare_decode_weights(self, router_w1: torch.Tensor) -> torch.Tensor | None:
         spec = self.spec
@@ -50,6 +78,16 @@ class CudaSelfMuddImpl(SelfMuddImpl):
     def forward(self, current: torch.Tensor, history: tuple[torch.Tensor, ...],
                 weights: SelfMuddWeights, decoding: bool = False,
                 input_norm: SelfMuddInputNorm | None = None) -> MuddStreams:
+        if (input_norm is None and self.prefill_layout is not None and weights.router_gain is not None
+                and 0 < len(current) <= 4096
+                and supports_fused_routes(self.spec, current) and _hopper_self() is not None):
+            return _hopper_self()(
+                current,
+                history,
+                dict(vars(weights), prefill_layout=self.prefill_layout),
+                self.spec.clock,
+                phase='decode' if decoding else 'prefill',
+            )
         if self.spec.use_xtuner_rounding:
             from lmdeploy.pytorch.kernels.cuda.mudd.self_route.ordered import self_mudd_route
             return self_mudd_route(current, history, weights, self.spec, decoding=decoding,
@@ -83,6 +121,14 @@ class CudaCrossMuddImpl(CrossMuddImpl):
     def forward(self, current: torch.Tensor, sources: tuple[torch.Tensor, ...], streams: MuddStreams,
                 reciprocal: torch.Tensor, weights: CrossMuddWeights, decoding: bool = False,
                 source_rows: torch.Tensor | None = None) -> MuddStreams:
+        if (weights.gate_gain is not None and 0 < len(current) <= 4096
+                and reciprocal.is_contiguous() and reciprocal.data_ptr() % 16 == 0
+                and all(x.stride(-1) == 1 and x.data_ptr() % 16 == 0
+                        and (len(x) < 2 or x.stride(0) % 8 == 0) for x in (current, *sources, *streams))
+                and (source_rows is None or (source_rows.dtype == torch.int64 and source_rows.is_contiguous()))
+                and supports_fused_routes(self.spec, current) and _hopper_cross() is not None):
+            return _hopper_cross()(current, sources, streams, reciprocal, vars(weights),
+                                   self.spec.materialize_projection, source_rows)
         if self.spec.use_xtuner_rounding:
             if supports_fused_routes(self.spec, current) and len(sources) in (3, 5):
                 from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.fused import (

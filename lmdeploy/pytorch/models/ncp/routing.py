@@ -35,6 +35,7 @@ class NCPSelfRoute(nn.Module):
         refresh_buffer(self, 'router_gain', self.router_norm.weight + 1.0)
         refresh_buffer(self, 'source_gain', self.source_norm.weight + 1.0)
         refresh_buffer(self, 'post_gain', self.post_norm + 1.0)
+        self.operator.prepare_prefill_weights(self.router_w1.weight, self.router_w2.weight)
         packed = self.operator.prepare_decode_weights(self.router_w1.weight)
         if packed is not None:
             refresh_buffer(self, 'packed_decode_w1', packed)
@@ -86,6 +87,14 @@ class NCPCrossRoute(nn.Module):
         refresh_buffer(self, 'router_gain', self.router_norm_weight + 1.0)
         refresh_buffer(self, 'source_gain', self.source_norm_weight + 1.0)
         refresh_buffer(self, 'post_gain', self.post_norm_weight + 1.0)
+        refresh_buffer(self, 'float_w2', self.router_w2.weight.float())
+        refresh_buffer(self, 'float_logits', self.static_logits.float())
+        refresh_buffer(self, 'gate_gain', self.gate_param.float().tanh())
+        if self.num_sources == 5:
+            # The indexed decoder mixes five entries in each eight-lane softmax group.
+            padded = torch.nn.functional.pad(self.float_w2.reshape(4, 5, 20), (0, 0, 0, 3))
+            refresh_buffer(self, 'indexed_w2', padded.reshape(32, 20).T.contiguous())
+            refresh_buffer(self, 'indexed_logits', torch.nn.functional.pad(self.float_logits, (0, 3)))
         if self.materialize_projection:
             self.prepare_router_projection()
 
@@ -93,7 +102,10 @@ class NCPCrossRoute(nn.Module):
         return CrossMuddWeights(self.router_norm_weight, self.source_norm_weight, self.router_w1.weight,
                                self.router_w2.weight, self.static_logits, self.post_norm_weight, self.gate_param,
                                 self.padded_router_w1, getattr(self, 'router_gain', None),
-                                getattr(self, 'source_gain', None), getattr(self, 'post_gain', None))
+                                getattr(self, 'source_gain', None), getattr(self, 'post_gain', None),
+                               getattr(self, 'float_w2', None), getattr(self, 'float_logits', None),
+                               getattr(self, 'gate_gain', None), getattr(self, 'indexed_w2', None),
+                               getattr(self, 'indexed_logits', None))
 
     def route_weights(self, current, reciprocal):
         if (current.ndim != 2 or reciprocal.shape != (*current.shape[:-1], 1)

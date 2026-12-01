@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Prefill FA3 with bounded, batched reconstruction of compact NCP history."""
 from dataclasses import dataclass
+from functools import cache
 from itertools import accumulate
 
 import torch
@@ -110,7 +111,19 @@ def _unpack(raw, pages, scales, gain, slots, dest, key, value, JOINED: tl.conste
     tl.store(value + dst, v)
 
 
+@cache
+def _prefill_ops():
+    try:
+        from ncp_flash_mla import prefill
+    except ImportError:
+        return None
+    return prefill
+
+
 def _expand(pages, scales, weights, slots, dest, count):
+    ops = _prefill_ops()
+    if ops is not None:
+        return ops.expand_kv(pages, scales, slots, dest, weights.kv_up, weights.k_content_norm, output_rows=count)
     latent = pages.view(-1, 576)[slots, :512].contiguous()
     raw = packed_linear(latent, weights.kv_up)
     key = raw.new_empty((count, 24, 256))
@@ -139,6 +152,9 @@ def _merge(acc, sums, partial, lse, sa: tl.constexpr, sb: tl.constexpr, pa: tl.c
 
 
 def _merge_history(output, sums, partial, lse):
+    ops = _prefill_ops()
+    if ops is not None:
+        return ops.merge_lse(output, sums, partial, lse)
     _merge[(len(partial), partial.size(1))](output, sums, partial, lse, *sums.stride(), *lse.stride(),
                                            partial.stride(0), partial.stride(1))
 

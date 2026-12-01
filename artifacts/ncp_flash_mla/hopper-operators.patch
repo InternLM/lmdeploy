@@ -1,0 +1,844 @@
+--- a/ncp_flash_mla/flash_mla_interface.py
++++ b/ncp_flash_mla/flash_mla_interface.py
+@@ -238,6 +238,30 @@
+         # Dense attention
+         assert indices_in_kvcache is None and attn_sink is None and extra_k_cache is None and extra_indices_in_kvcache is None and topk_length is None and extra_topk_length is None, "indices_in_kvcache, attn_sink, extra_k_cache, extra_indices_in_kvcache, topk_length and extra_topk_length must be None when dense attention is used."
+         assert block_table is not None and cache_seqlens is not None, "block_table and cache_seqlens must be provided when dense attention is used."
++        # The Hopper variant amortizes its split reduction over a long scan.
++        if (
++            prepared and ((batch := q.size(0)) >= 4 or batch == 1)
++            and q.is_cuda and q.dtype == torch.bfloat16
++            and q.stride(-1) == 1 and q.shape[1:] == (1, 24, 576) and head_dim_v == 512
++            and (width := k_cache.size(1)) in (16, 64) and block_table.size(1) * width >= 4096
++            and (batch != 1 or width == 16 or block_table.size(1) * width >= 32768)
++            and k_cache.shape[2:] == (1, 576) and k_cache.is_contiguous()
++            and k_cache.dtype == q.dtype and k_cache.device == q.device
++            and (width != 64 or k_cache.data_ptr() % 16 == 0)
++            and k_content_scale.shape == (k_cache.size(0), width, 24)
++            and k_content_scale.is_contiguous() and k_content_scale.dtype == torch.float32
++            and k_content_scale.device == q.device
++            and (out is None or (out.shape == (*q.shape[:3], head_dim_v) and out.is_contiguous()
++                                 and out.dtype == q.dtype and out.device == q.device))
++            and torch.cuda.get_device_capability(q.device) == (9, 0)
++        ):
++            try:
++                from .paged_decode import paged_decode
++            except ModuleNotFoundError as exc:
++                if exc.name != "triton":
++                    raise
++            else:
++                return paged_decode(q, k_cache, k_content_scale, block_table, cache_seqlens, softmax_scale, out)
+         if k_content_scale is not None and q.size(1) != 1 and k_cache.size(1) in (16, 32):
+             # TMA zero-fills the remainder of each physical page in a 64-row tile.
+             width = k_cache.size(1)
+--- /dev/null
++++ b/ncp_flash_mla/prefill.py
+@@ -0,0 +1,274 @@
++"""Reconstruction and segment reduction for the compact NCP page format."""
++
++import torch
++import triton
++import triton.language as tl
++from triton.tools.tensor_descriptor import TensorDescriptor
++
++from ._triton_launch import LaunchCache
++
++
++@triton.jit
++def _slot_offset(slot, width: tl.constexpr, page_stride: tl.constexpr, slot_stride: tl.constexpr):
++    if page_stride == width * slot_stride:
++        return slot * slot_stride
++    return (slot // width) * page_stride + (slot % width) * slot_stride
++
++
++@triton.jit
++def _gather_history(
++    pages, slots, dest, ordered, latent, rows: tl.constexpr, width: tl.constexpr,
++    page_stride: tl.constexpr, slot_stride: tl.constexpr, item_stride: tl.constexpr,
++    index_stride: tl.constexpr, dest_stride: tl.constexpr, tile_rows: tl.constexpr,
++):
++    row = tl.program_id(0) * tile_rows + tl.arange(0, tile_rows)
++    rank = tl.arange(0, 512)
++    source = tl.load(slots + row * index_stride, row < rows, 0)
++    if dest is None:
++        target = row
++    else:
++        # Reorder the narrow latent and slot IDs before writing the wider K/V.
++        target = tl.load(dest + row * dest_stride, row < rows, 0)
++        tl.store(ordered + target, source, row < rows)
++    offset = _slot_offset(source, width, page_stride, slot_stride)
++    content = tl.load(pages + offset[:, None] + rank[None, :] * item_stride, row[:, None] < rows, 0)
++    tl.store(latent + target[:, None] * 512 + rank[None, :], content, row[:, None] < rows)
++
++
++@triton.jit
++def _project_tile(latent_desc, weight_desc, row_start, weight_start, BM: tl.constexpr,
++                  BN: tl.constexpr, BK: tl.constexpr):
++    accum = tl.full((BM, BN), 0.0, tl.float32)
++    for rank in range(0, 512, BK):
++        a = latent_desc.load([row_start, rank])
++        b = weight_desc.load([weight_start, rank])
++        accum = tl.dot(a, tl.trans(b), accum)
++    return accum.to(tl.bfloat16)
++
++
++@triton.jit
++def _scaled_key(raw, scales, gain, source, active, head, start: tl.constexpr, count: tl.constexpr,
++                width: tl.constexpr, page_stride: tl.constexpr, slot_stride: tl.constexpr,
++                head_stride: tl.constexpr, gain_stride: tl.constexpr):
++    scale_base = _slot_offset(source, width, page_stride, slot_stride)
++    alpha = tl.load(scales + scale_base + head * head_stride, active, 0)
++    g = tl.load(gain + (start + tl.arange(0, count)) * gain_stride).to(tl.float32)
++    return (raw.to(tl.float32) * alpha[:, None] * g[None, :]).to(tl.bfloat16)
++
++
++@triton.jit
++def _project_history(
++    latent_desc, weight_desc, narrow_weight_desc, key_desc, narrow_key_desc, value_desc,
++    pages, scales, gain, ordered, rows: tl.constexpr, width: tl.constexpr, index_stride: tl.constexpr,
++    page_stride: tl.constexpr, slot_stride: tl.constexpr, item_stride: tl.constexpr,
++    scale_page_stride: tl.constexpr, scale_slot_stride: tl.constexpr, scale_head_stride: tl.constexpr,
++    gain_stride: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
++):
++    tile = tl.program_id(0)
++    row_start = tile // (24 * 4) * BM
++    head = tile % (24 * 4) // 4
++    block = tile % 4
++    if block == 1:
++        # The final 64 content channels and positional K have separate sources.
++        raw_tail = _project_tile(latent_desc, narrow_weight_desc, row_start, head * 448 + 128, BM, 64, BK)
++        tail_row = row_start + tl.arange(0, BM)
++        tail_source = tl.load(ordered + tail_row * index_stride, tail_row < rows, 0)
++        tail = _scaled_key(raw_tail, scales, gain, tail_source, tail_row < rows, head, 128, 64, width,
++                           scale_page_stride, scale_slot_stride, scale_head_stride, gain_stride)
++        offset = _slot_offset(tail_source, width, page_stride, slot_stride)
++        position = tl.load(pages + offset[:, None] + (512 + tl.arange(0, 64)[None, :]) * item_stride,
++                           tail_row[:, None] < rows, 0)
++        narrow_key_desc.store([row_start, head, 128], tail.reshape((BM, 1, 64)))
++        narrow_key_desc.store([row_start, head, 192], position.reshape((BM, 1, 64)))
++    else:
++        channel = block * 128
++        weight_start = head * 448 + channel - tl.where(channel >= 256, 64, 0)
++        projected = _project_tile(latent_desc, weight_desc, row_start, weight_start, BM, 128, BK)
++        if block == 0:
++            row = row_start + tl.arange(0, BM)
++            source = tl.load(ordered + row * index_stride, row < rows, 0)
++            key = _scaled_key(projected, scales, gain, source, row < rows, head, 0, 128, width,
++                              scale_page_stride, scale_slot_stride, scale_head_stride, gain_stride)
++            key_desc.store([row_start, head, 0], key.reshape((BM, 1, 128)))
++        else:
++            value_desc.store([row_start, head, channel - 256], projected.reshape((BM, 1, 128)))
++
++
++@triton.jit
++def _expand_direct(
++    pages, scales, slots, dest, weight, gain, key, value,
++    rows: tl.constexpr, width: tl.constexpr,
++    page_stride: tl.constexpr, slot_stride: tl.constexpr, item_stride: tl.constexpr,
++    scale_page_stride: tl.constexpr, scale_slot_stride: tl.constexpr, scale_head_stride: tl.constexpr,
++    index_stride: tl.constexpr, dest_stride: tl.constexpr,
++    weight_row_stride: tl.constexpr, weight_col_stride: tl.constexpr, gain_stride: tl.constexpr,
++    BM: tl.constexpr,
++):
++    tile = tl.program_id(0)
++    row = tile // (24 * 7) * BM + tl.arange(0, BM)
++    head = tile % (24 * 7) // 7
++    chunk = tile % 7
++    dim = tl.arange(0, 64)
++    valid = row < rows
++    src = tl.load(slots + row * index_stride, valid, 0)
++    page_offset = _slot_offset(src, width, page_stride, slot_stride)
++
++    acc = tl.full((BM, 64), 0.0, tl.float32)
++    for block in range(8):
++        rank = block * 64 + dim
++        latent = tl.load(pages + page_offset[:, None] + rank[None, :] * item_stride, valid[:, None], 0)
++        filters = tl.load(weight + (head * 448 + chunk * 64 + dim[None, :]) * weight_row_stride
++                          + rank[:, None] * weight_col_stride)
++        acc = tl.dot(latent, filters, acc)
++
++    projected = acc.to(tl.bfloat16)
++    dst = row if dest is None else tl.load(dest + row * dest_stride, valid, 0)
++    output = (dst[:, None] * 24 + head) * 256 + dim[None, :]
++    if chunk < 3:
++        scale_offset = _slot_offset(src, width, scale_page_stride, scale_slot_stride)
++        scale = tl.load(scales + scale_offset + head * scale_head_stride, valid, 0)
++        g = tl.load(gain + (chunk * 64 + dim) * gain_stride).to(tl.float32)
++        content = projected.to(tl.float32) * scale[:, None] * g[None, :]
++        tl.store(key + output + chunk * 64, content, valid[:, None])
++    else:
++        tl.store(value + output + (chunk - 3) * 64, projected, valid[:, None])
++        if chunk == 6:
++            position = tl.load(pages + page_offset[:, None] + (512 + dim[None, :]) * item_stride,
++                               valid[:, None], 0)
++            tl.store(key + output + 192, position, valid[:, None])
++
++
++_direct_launch = LaunchCache(_expand_direct)
++
++
++def expand_kv(pages, scales, slots, dest, weight, gain, *, use_tma=None, output_rows=None):
++    """Reconstruct BF16 K/V from physical slots, optionally in destination order."""
++    rows, width = slots.numel(), pages.size(1)
++    capacity = rows if output_rows is None else output_rows
++    if capacity < rows:
++        raise ValueError("KV output has fewer rows than the supplied slots")
++    key = pages.new_empty((capacity, 24, 256))
++    value = torch.empty_like(key)
++    if not rows:
++        return key, value
++
++    # One launch avoids constructing tensor maps for each eager call. Graph
++    # users can pass use_tma=True to prewarm the same path before capture.
++    if use_tma is None:
++        use_tma = torch.cuda.is_current_stream_capturing()
++    page_stride, slot_stride, _, item_stride = pages.stride()
++    dest_stride = dest.stride(0) if dest is not None else 0
++    bm = 128
++    if not use_tma or capacity != rows:
++        _direct_launch(
++            (24 * 7 * triton.cdiv(rows, bm), 1, 1),
++            (pages, scales, slots, dest, weight, gain, key, value),
++            (rows, width, page_stride, slot_stride, item_stride, *scales.stride(),
++             slots.stride(0), dest_stride, *weight.stride(), gain.stride(0), bm),
++            num_warps=4, num_stages=3, enable_fp_fusion=False,
++        )
++        return key, value
++
++    latent = pages.new_empty((rows, 512))
++    ordered = slots if dest is None else slots.new_empty(slots.shape)
++    if weight.stride(1) != 1 or weight.stride(0) % 8 or weight.data_ptr() % 16:
++        weight = weight.clone(memory_format=torch.contiguous_format)
++    bn, bk = 128, 64
++    latent_desc = TensorDescriptor.from_tensor(latent, [bm, bk])
++    weight_desc = TensorDescriptor.from_tensor(weight, [bn, bk])
++    narrow_weight_desc = TensorDescriptor.from_tensor(weight, [64, bk])
++    key_desc = TensorDescriptor.from_tensor(key, [bm, 1, bn])
++    narrow_key_desc = TensorDescriptor.from_tensor(key, [bm, 1, 64])
++    value_desc = TensorDescriptor.from_tensor(value, [bm, 1, bn])
++    gather_rows = 8 if rows <= 1024 else 4
++
++    _gather_history[(triton.cdiv(rows, gather_rows),)](
++        pages, slots, dest, ordered, latent, rows, width, page_stride, slot_stride, item_stride,
++        slots.stride(0), dest_stride, gather_rows, num_warps=4,
++    )
++    _project_history[(24 * 4 * triton.cdiv(rows, bm),)](
++        latent_desc, weight_desc, narrow_weight_desc, key_desc, narrow_key_desc, value_desc,
++        pages, scales, gain, ordered,
++        rows, width, ordered.stride(0), page_stride, slot_stride, item_stride,
++        *scales.stride(), gain.stride(0), bm, bk, num_warps=4, num_stages=2,
++        enable_fp_fusion=False,
++    )
++    return key, value
++
++
++@triton.jit
++def _merge_segments(
++    acc, log_a, part, log_b, rows: tl.constexpr, heads: tl.constexpr,
++    ar: tl.constexpr, ah: tl.constexpr, ad: tl.constexpr,
++    br: tl.constexpr, bh: tl.constexpr, bd: tl.constexpr,
++    lar: tl.constexpr, lah: tl.constexpr, lbr: tl.constexpr, lbh: tl.constexpr,
++    group: tl.constexpr, one_exp: tl.constexpr,
++):
++    index = tl.program_id(0) * group + tl.arange(0, group)
++    row, head = index // heads, index % heads
++    valid = index < rows * heads
++    if lar == heads * lah:
++        la_offset = index * lah
++    else:
++        la_offset = row * lar + head * lah
++    lb_offset = row * lbr + head * lbh
++    empty = -float("inf")
++    a = tl.load(log_a + la_offset, valid, empty)
++    b = tl.load(log_b + lb_offset, valid, empty)
++    use_part = b != empty
++
++    # An empty new segment leaves a live accumulator unchanged. Both-empty
++    # rows still need a zero value even if their backing storage is populated.
++    write = valid & (use_part | (a == empty))
++    maximum = tl.maximum(a, b)
++    pivot = tl.where(maximum == empty, 0.0, maximum)
++    if one_exp:
++        # In a nonempty pair the larger exponent is exactly one.
++        tail = tl.exp(tl.minimum(a, b) - pivot)
++        wa = tl.where(a >= b, 1.0, tail)
++        wb = tl.where(a >= b, tail, 1.0)
++        z = 1.0 + tail
++    else:
++        wa, wb = tl.exp(a - pivot), tl.exp(b - pivot)
++        z = wa + wb
++    reciprocal = 1.0 / tl.where(z > 0.0, z, 1.0)
++    dim = tl.arange(0, 256)
++    if ar == heads * ah:
++        acc_base = index * ah
++    else:
++        acc_base = row * ar + head * ah
++    if br == heads * bh:
++        part_base = index * bh
++    else:
++        part_base = row * br + head * bh
++    acc_offset = acc_base[:, None] + dim[None, :] * ad
++    part_offset = part_base[:, None] + dim[None, :] * bd
++    old_value = tl.load(acc + acc_offset, (valid & use_part & (a != empty))[:, None], 0.0)
++    new_value = tl.load(part + part_offset, (valid & use_part)[:, None], 0.0).to(tl.float32)
++    value = old_value * (wa * reciprocal)[:, None] + new_value * (wb * reciprocal)[:, None]
++    tl.store(acc + acc_offset, value, write[:, None])
++    tl.store(log_a + la_offset, pivot + tl.log(z), valid & use_part)
++
++
++_merge_launch = LaunchCache(_merge_segments)
++
++
++def merge_lse(acc, log_a, part, log_b):
++    """Merge a segment into its FP32 value and natural-log accumulators in place."""
++    rows, heads, _ = acc.shape
++    if rows:
++        if rows <= 256:
++            group, warps = 4, 1
++        elif rows <= 1024:
++            group, warps = 8, 4
++        else:
++            group, warps = 2, 1
++        grid = (triton.cdiv(rows * heads, group), 1, 1)
++        _merge_launch(
++            grid,
++            (acc, log_a, part, log_b),
++            (rows, heads, *acc.stride(), *part.stride(), *log_a.stride(), *log_b.stride(),
++             group, rows <= 256),
++            num_warps=warps,
++        )
++    return acc, log_a
+--- /dev/null
++++ b/ncp_flash_mla/paged_decode.py
+@@ -0,0 +1,166 @@
++"""Split-K decode for 24-head NCP attention on Hopper."""
++
++import math
++
++import torch
++import triton
++import triton.language as tl
++from triton.tools.tensor_descriptor import TensorDescriptor
++
++from ._triton_launch import LaunchCache
++
++
++@triton.jit
++def _scan(
++    q, kv, scales, table, tiled_lengths, partial, split_lse, content_desc, position_desc,
++    q_batch_stride: tl.constexpr, q_head_stride: tl.constexpr, table_stride: tl.constexpr,
++    page_size: tl.constexpr, tile_size: tl.constexpr, split_size: tl.constexpr,
++    num_splits: tl.constexpr, log2_scale: tl.constexpr, use_tma: tl.constexpr,
++):
++    split = tl.program_id(0)
++    batch = tl.program_id(1)
++    heads = tl.arange(0, 32)
++    content = tl.arange(0, 512)
++    position = tl.arange(0, 64)
++    slots = tl.arange(0, tile_size)
++
++    # The existing prepared plan expresses a small physical page as a 64-row
++    # tile. Recover the logical length to iterate across intact physical pages.
++    tiled = tl.load(tiled_lengths + batch)
++    if page_size == 64:
++        length = tiled
++    else:
++        last = tl.maximum(tiled - 1, 0)
++        length = tl.where(tiled > 0, (last // 64) * page_size + last % 64 + 1, 0)
++    start = split * split_size
++    end = tl.minimum(start + split_size, length)
++    q_row = q + batch * q_batch_stride + heads[:, None] * q_head_stride
++    q_content = tl.load(q_row + content[None, :], heads[:, None] < 24, 0)
++    q_position = tl.load(q_row + 512 + position[None, :], heads[:, None] < 24, 0)
++    maximum = tl.full((32,), -float("inf"), tl.float32)
++    denominator = tl.full((32,), 0, tl.float32)
++    if page_size == 64:
++        # Putting slots on the WGMMA M axis avoids expanding 24 heads to 64.
++        accum = tl.full((512, 32), 0, tl.float32)
++    else:
++        accum = tl.full((32, 512), 0, tl.float32)
++
++    for base in range(start, end, tile_size):
++        logical_slot = base + slots
++        valid = logical_slot < end
++        if page_size == 64:
++            page = tl.load(table + batch * table_stride + base // page_size)
++            first_slot = page * page_size
++            if use_tma:
++                k_content = content_desc.load([first_slot, 0])
++                k_position = position_desc.load([first_slot, 512])
++            else:
++                k_row = kv + (first_slot + slots[:, None]) * 576
++                k_content = tl.load(k_row + content[None, :], valid[:, None], 0)
++                k_position = tl.load(k_row + 512 + position[None, :], valid[:, None], 0)
++            scale = tl.load(
++                scales + (first_slot + slots[None, :]) * 24 + heads[:, None],
++                heads[:, None] < 24, 0,
++            )
++            score = tl.dot(k_content, tl.trans(q_content))
++            score = tl.dot(k_position, tl.trans(q_position), score * tl.trans(scale)) * log2_scale
++        else:
++            # A tile can span several nonadjacent 16-row physical pages.
++            page = tl.load(table + batch * table_stride + logical_slot // page_size, valid, 0)
++            physical_slot = page * page_size + logical_slot % page_size
++            k_row = kv + physical_slot[:, None] * 576
++            k_content = tl.load(k_row + content[None, :], valid[:, None], 0)
++            k_position = tl.load(k_row + 512 + position[None, :], valid[:, None], 0)
++            scale = tl.load(
++                scales + physical_slot[None, :] * 24 + heads[:, None],
++                valid[None, :] & (heads[:, None] < 24), 0,
++            )
++            score = tl.dot(q_content, tl.trans(k_content)) * scale
++            score = tl.trans(tl.dot(q_position, tl.trans(k_position), score)) * log2_scale
++
++        score = tl.where(valid[:, None], score, -float("inf"))
++        next_max = tl.maximum(maximum, tl.max(score, 0))
++        p = tl.exp2(score - next_max[None, :])
++        correction = tl.exp2(maximum - next_max)
++        denominator = denominator * correction + tl.sum(p, 0)
++        if page_size == 64:
++            accum = tl.dot(tl.trans(k_content), p.to(tl.bfloat16), accum * correction[None, :])
++        else:
++            accum = tl.dot(tl.trans(p).to(tl.bfloat16), k_content, accum * correction[:, None])
++        maximum = next_max
++
++    if page_size == 64:
++        accum = tl.trans(accum)
++    output_row = (batch * num_splits + split) * 24 + heads
++    tl.store(partial + output_row[:, None] * 512 + content[None, :], accum, heads[:, None] < 24)
++    tl.store(split_lse + output_row, maximum + tl.log2(denominator), heads < 24)
++    tl.store(split_lse + tl.num_programs(1) * num_splits * 24 + output_row, denominator, heads < 24)
++
++
++@triton.jit
++def _merge(partial, split_lse, out, lse, batch_size: tl.constexpr, num_splits: tl.constexpr, split_block: tl.constexpr):
++    batch_head = tl.program_id(0)
++    batch = batch_head // 24
++    head = batch_head % 24
++    feature_tile = tl.program_id(1)
++    features = feature_tile * 64 + tl.arange(0, 64)
++    splits = tl.arange(0, split_block)
++    row = (batch * num_splits + splits) * 24 + head
++    z = tl.load(split_lse + row, splits < num_splits, -float("inf"))
++    local_sum = tl.load(split_lse + batch_size * num_splits * 24 + row, splits < num_splits, 0)
++    maximum = tl.max(z, 0)
++    pivot = tl.where(maximum == -float("inf"), 0.0, maximum)
++    weights = tl.exp2(z - pivot)
++    denominator = tl.sum(weights, 0)
++    values = tl.load(partial + row[:, None] * 512 + features[None, :], splits[:, None] < num_splits, 0)
++    normalization = weights / tl.where(local_sum > 0, local_sum, 1.0)
++    result = tl.sum(values * normalization[:, None], 0) / tl.where(denominator > 0, denominator, 1.0)
++    tl.store(out + batch_head * 512 + features, result)
++    if feature_tile == 0:
++        tl.store(lse + batch_head, (pivot + tl.log2(denominator)) * 0.6931471805599453)
++
++
++_scan_launch = LaunchCache(_scan)
++_merge_launch = LaunchCache(_merge)
++
++
++def paged_decode(q, kv, scales, table, tiled_lengths, softmax_scale, out):
++    batch = q.size(0)
++    page_size = kv.size(1)
++    tile_size, split_size = (64, 4096) if page_size == 64 else (32, 512)
++    if batch == 1:
++        # A single request needs more independent splits to fill the GPU.
++        split_size = 512 if page_size == 64 else 128
++    capacity = table.size(1) * page_size
++    split_size = max(split_size, triton.cdiv(capacity, 128 * tile_size) * tile_size)
++    num_splits = triton.cdiv(capacity, split_size)
++    partial = torch.empty((batch, num_splits, 24, 512), device=q.device, dtype=torch.float32)
++    split_lse = torch.empty((2, batch, num_splits, 24), device=q.device, dtype=torch.float32)
++    if out is None:
++        out = q.new_empty((batch, 1, 24, 512))
++    lse = torch.empty((batch, 24, 1), device=q.device, dtype=torch.float32)
++
++    # Several requests amortize tensor-map setup across many more pages.
++    use_tma = page_size == 64 and batch > 1
++    content_desc = position_desc = None
++    if use_tma:
++        flat = kv.view(-1, 576)
++        content_desc = TensorDescriptor.from_tensor(flat, [64, 512])
++        position_desc = TensorDescriptor.from_tensor(flat, [64, 64])
++
++    with torch.cuda.device(q.device):
++        scan_grid = (num_splits, batch, 1)
++        scan_tensors = (q, kv, scales, table, tiled_lengths, partial, split_lse, content_desc, position_desc)
++        scan_constants = (
++            q.stride(0), q.stride(2), table.stride(0), page_size, tile_size, split_size,
++            num_splits, softmax_scale * math.log2(math.e), use_tma,
++        )
++        if use_tma:
++            _scan[scan_grid](*scan_tensors, *scan_constants, num_warps=4, num_stages=2)
++        else:
++            _scan_launch(scan_grid, scan_tensors, scan_constants, num_warps=4, num_stages=2)
++        _merge_launch(
++            (batch * 24, 8, 1), (partial, split_lse, out, lse),
++            (batch, num_splits, triton.next_power_of_2(num_splits)), num_warps=4,
++        )
++    return out, lse
+--- /dev/null
++++ b/ncp_flash_mla/_triton_launch.py
+@@ -0,0 +1,33 @@
++"""Reuse Triton launchers for fixed tensor layouts and changing addresses."""
++
++import torch
++
++
++class LaunchCache:
++    def __init__(self, kernel):
++        self.kernel = kernel
++        self.launchers = {}
++
++    def __call__(self, grid, tensors, constants, *, num_warps, num_stages=3, enable_fp_fusion=True):
++        device = tensors[0].get_device()
++        tensor_types = tuple(None if t is None else (t.dtype, t.data_ptr() % 16 == 0) for t in tensors)
++        key = (device, grid, tensor_types, constants, num_warps, num_stages, enable_fp_fusion)
++        args = (*tensors, *constants)
++        if device == torch.cuda.current_device():
++            self._launch(key, grid, args, num_warps, num_stages, enable_fp_fusion)
++        else:
++            with torch.cuda.device(device):
++                self._launch(key, grid, args, num_warps, num_stages, enable_fp_fusion)
++
++    def _launch(self, key, grid, args, num_warps, num_stages, enable_fp_fusion):
++        launch = self.launchers.get(key)
++        if launch is None:
++            compiled = self.kernel.warmup(
++                *args, grid=grid, num_warps=num_warps, num_stages=num_stages,
++                enable_fp_fusion=enable_fp_fusion,
++            )
++            launch = compiled[grid]
++            if len(self.launchers) >= 128:
++                self.launchers.pop(next(iter(self.launchers)), None)
++            self.launchers[key] = launch
++        launch(*args)
+--- /dev/null
++++ b/ncp_flash_mla/decode_projection.py
+@@ -0,0 +1,204 @@
++"""Short-history compact MLA projections for Hopper."""
++
++import torch
++import torch.nn.functional as F
++import triton
++import triton.language as tl
++
++from ._triton_launch import LaunchCache
++
++
++@triton.jit
++def _rms(x, width: tl.constexpr):
++    return tl.rsqrt(tl.sum(x * x, axis=-1) / width + 1.0e-6)
++
++
++@triton.jit
++def _rotary(raw, gain, position, frequencies, factor: tl.constexpr):
++    dim = 2 * tl.arange(0, 32)
++    even = tl.load(raw + dim).to(tl.float32)
++    odd = tl.load(raw + dim + 1).to(tl.float32)
++    inv_rms = tl.rsqrt(tl.sum(even * even + odd * odd, 0) / 64 + 1.0e-6)
++    even_gain = tl.load(gain + dim).to(tl.float32)
++    odd_gain = tl.load(gain + dim + 1).to(tl.float32)
++    even = (even * inv_rms * even_gain).to(tl.bfloat16).to(tl.float32)
++    odd = (odd * inv_rms * odd_gain).to(tl.bfloat16).to(tl.float32)
++    theta = position.to(tl.float32) * tl.load(frequencies + dim // 2)
++    cosine, sine = tl.cos(theta), tl.sin(theta)
++    return tl.fma(even, cosine, -odd * sine) * factor, tl.fma(odd, cosine, even * sine) * factor
++
++
++@triton.jit
++def _kv_slot(table, lengths, row, table_stride: tl.constexpr, page_size: tl.constexpr):
++    length = tl.load(lengths + row)
++    last = tl.maximum(length - 1, 0)
++    page = tl.load(table + row * table_stride + last // page_size, length > 0, 0).to(tl.int64)
++    return page * page_size + last % page_size, length > 0
++
++
++@triton.jit
++def _normalize_down(
++    q_raw, kv_raw, q_weight, kv_weight, k_pos_weight, positions, frequencies,
++    q_low, latent, pages, table, lengths, table_stride: tl.constexpr, page_size: tl.constexpr,
++    factor: tl.constexpr,
++):
++    row = tl.program_id(0)
++    if tl.program_id(1) == 0:
++        q_dim = tl.arange(0, 2048)
++        q_value = tl.load(q_raw + row * 1536 + q_dim, q_dim < 1536, 0).to(tl.float32)
++        q_delta = tl.load(q_weight + q_dim, q_dim < 1536, 0).to(tl.float32)
++        q_gain = (1.0 + q_delta).to(tl.bfloat16).to(tl.float32)
++        tl.store(q_low + row * 1536 + q_dim, q_value * _rms(q_value, 1536) * q_gain, q_dim < 1536)
++    else:
++        dim = tl.arange(0, 512)
++        x = tl.load(kv_raw + row * 576 + dim).to(tl.float32)
++        w = tl.load(kv_weight + dim).to(tl.float32)
++        gain = (1.0 + w).to(tl.bfloat16).to(tl.float32)
++        content = (x * _rms(x, 512) * gain).to(tl.bfloat16)
++        tl.store(latent + row * 512 + dim, content)
++        slot, valid = _kv_slot(table, lengths, row, table_stride, page_size)
++        if valid:
++            pos = tl.load(positions + row)
++            even, odd = _rotary(kv_raw + row * 576 + 512, k_pos_weight, pos, frequencies, factor)
++            tl.store(pages + slot * 576 + dim, content)
++            position_dst = pages + slot * 576 + 512 + tl.arange(0, 32)
++            tl.store(position_dst, even)
++            tl.store(position_dst + 32, odd)
++
++
++@triton.jit
++def _prepare_query(
++    q_up, k_up, q_content_weight, k_content_weight, q_pos_weight, positions, frequencies,
++    q_content, query, scales, table, lengths, table_stride: tl.constexpr, page_size: tl.constexpr,
++    factor: tl.constexpr,
++):
++    row = tl.program_id(0)
++    head = tl.program_id(1)
++    row_head = row * 24 + head
++    dim = tl.arange(0, 256)
++    x = tl.load(q_up + row_head * 256 + dim, dim < 192, 0).to(tl.float32)
++    q_gain = tl.load(q_content_weight + dim, dim < 192, 0).to(tl.float32)
++    k_gain = tl.load(k_content_weight + dim, dim < 192, 0).to(tl.float32)
++    normalized = (x * _rms(x, 192) * q_gain).to(tl.bfloat16).to(tl.float32)
++    tl.store(q_content + row_head * 192 + dim, normalized * k_gain, dim < 192)
++
++    pos = tl.load(positions + row)
++    even, odd = _rotary(q_up + row_head * 256 + 192, q_pos_weight, pos, frequencies, factor)
++    position_dst = query + row_head * 576 + 512 + tl.arange(0, 32)
++    tl.store(position_dst, even)
++    tl.store(position_dst + 32, odd)
++
++    slot, valid = _kv_slot(table, lengths, row, table_stride, page_size)
++    if valid:
++        key = tl.load(k_up + row_head * 192 + dim, dim < 192, 0).to(tl.float32)
++        tl.store(scales + slot * 24 + head, _rms(key, 192))
++
++
++@triton.jit
++def _head_projection(
++    x, weight, lengths, out, rows: tl.constexpr, heads: tl.constexpr,
++    width: tl.constexpr, rank: tl.constexpr,
++    x_row: tl.constexpr, x_head: tl.constexpr, x_col: tl.constexpr,
++    w_head: tl.constexpr, w_col: tl.constexpr, w_k: tl.constexpr, out_head: tl.constexpr,
++    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
++):
++    head = tl.program_id(0)
++    row = tl.program_id(1) * BM + tl.arange(0, BM)
++    col = tl.program_id(2) * BN + tl.arange(0, BN)
++    i = tl.arange(0, BK)
++    if lengths is None:
++        accumulator = tl.full((BM, BN), 0.0, tl.float32)
++    else:
++        # Put the 64 output channels on the WGMMA M axis for short decode.
++        accumulator = tl.full((BN, BM), 0.0, tl.float32)
++    for start in range(0, rank, BK):
++        k = start + i
++        a = tl.load(x + head * x_head + row[:, None] * x_row + k[None, :] * x_col,
++                    (row[:, None] < rows) & ((rank % BK == 0) | (k[None, :] < rank)), 0)
++        if lengths is None:
++            b = tl.load(weight + head * w_head + col[None, :] * w_col + k[:, None] * w_k,
++                        ((width % BN == 0) | (col[None, :] < width)) &
++                        ((rank % BK == 0) | (k[:, None] < rank)), 0)
++            accumulator = tl.dot(a, b, accumulator)
++        else:
++            b_transposed = tl.load(weight + head * w_head + col[:, None] * w_col + k[None, :] * w_k,
++                                   ((width % BN == 0) | (col[:, None] < width)) &
++                                   ((rank % BK == 0) | (k[None, :] < rank)), 0)
++            accumulator = tl.dot(b_transposed, tl.trans(a), accumulator)
++    if lengths is not None:
++        active = tl.load(lengths + row, row < rows, 0) > 0
++        result = tl.where(active[:, None], tl.trans(accumulator), 0.0)
++    else:
++        result = accumulator
++    tl.store(out + (row[:, None] * heads + head) * out_head + col[None, :], result,
++             (row[:, None] < rows) & (col[None, :] < width))
++
++
++def _project_heads(x, weight, lengths, out, width, weight_strides, *, tile_rows, tile_cols, tile_rank,
++                   warps, stages):
++    rows, heads, rank = x.shape
++    grid = (heads, triton.cdiv(rows, tile_rows), triton.cdiv(width, tile_cols))
++    _head_projection[grid](
++        x, weight, lengths, out, rows, heads, width, rank, *x.stride(), *weight_strides, out.size(-1),
++        tile_rows, tile_cols, tile_rank, num_warps=warps, num_stages=stages,
++    )
++
++
++_restore_launch = LaunchCache(_head_projection)
++
++
++def write_mla_query(q_input, k_input, positions, inv_freq, factor, weights, pages, scales, table, lengths):
++    """Project a batch of decode queries and write the active compact KV slots."""
++    rows = q_input.size(0)
++    query = q_input.new_empty((rows, 24, 576))
++    if not rows:
++        return query
++
++    q_raw = F.linear(q_input, weights["q_down"])
++    kv_raw = F.linear(k_input, weights["kv_down"])
++    q_low = q_raw.new_empty(q_raw.shape)
++    latent = kv_raw.new_empty((rows, 512))
++    page_size, table_stride = pages.size(1), table.stride(0)
++    positions, inv_freq = positions.contiguous(), inv_freq.contiguous()
++    lengths = lengths.contiguous()
++    _normalize_down[(rows, 2)](
++        q_raw, kv_raw, weights["q_norm"], weights["kv_norm"], weights["k_pos_norm"], positions, inv_freq,
++        q_low, latent, pages, table, lengths, table_stride, page_size, factor, num_warps=4,
++        enable_fp_fusion=False,
++    )
++
++    q_up = F.linear(q_low, weights["q_up"])
++    key_weight = weights["key_weight"]
++    k_up = F.linear(latent, key_weight.reshape(24 * 192, 512))
++    q_content = query.new_empty((rows, 24, 192))
++    _prepare_query[(rows, 24)](
++        q_up, k_up, weights["q_content_norm"], weights["k_content_norm"], weights["q_pos_norm"],
++        positions, inv_freq, q_content, query, scales, table, lengths, table_stride, page_size, factor,
++        num_warps=4, enable_fp_fusion=False,
++    )
++    head_stride, rank_stride, col_stride = key_weight.stride()
++    _project_heads(q_content, key_weight, None, query, 512, (head_stride, col_stride, rank_stride),
++                   tile_rows=16, tile_cols=64, tile_rank=64, warps=4, stages=2)
++    return query
++
++
++def restore_v(latent, value_weight, lengths):
++    """Restore token-major BF16 values and clear inactive rows."""
++    rows, heads, rank = latent.shape
++    width = value_weight.size(1)
++    out = latent.new_empty((rows, heads, width))
++    if rows:
++        tile_rows = 32 if rows >= 32 else 16
++        _restore_launch(
++            (heads, triton.cdiv(rows, tile_rows), triton.cdiv(width, 64)),
++            (latent, value_weight, lengths.contiguous(), out),
++            (rows, heads, width, rank, *latent.stride(), *value_weight.stride(), width, tile_rows, 64, 128),
++            num_warps=4, num_stages=3,
++        )
++    return out
++
++
++def project_v_output(latent, value_weight, lengths, out_weight):
++    """Restore BF16 V and project it to the hidden state."""
++    value = restore_v(latent, value_weight, lengths)
++    return F.linear(value.flatten(1), out_weight)
+--- /dev/null
++++ b/tests/test_ncp_cached_projection_launch.py
+@@ -0,0 +1,28 @@
++import pytest
++import torch
++
++from ncp_flash_mla.decode_projection import restore_v
++
++
++@pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
++    reason="The Stage 3 decode projection targets Hopper.",
++)
++def test_restore_launcher_uses_new_addresses_and_current_stream():
++    generator = torch.Generator(device="cuda").manual_seed(412)
++    stream = torch.cuda.Stream()
++    keep_alive = []
++    for live_rows in ([1, 1, 0, 1, 0], [0, 1, 1, 0, 1]):
++        with torch.cuda.stream(stream):
++            latent = torch.randn((5, 24, 512), generator=generator, device="cuda", dtype=torch.bfloat16)
++            weight = torch.randn((24, 448, 512), generator=generator, device="cuda", dtype=torch.bfloat16)[:, :256]
++            lengths = torch.tensor(live_rows, dtype=torch.int32, device="cuda")
++            output = restore_v(latent, weight, lengths)
++            expected = (
++                latent.transpose(0, 1).float().bmm(weight.transpose(1, 2).float())
++                .transpose(0, 1).bfloat16().masked_fill(lengths[:, None, None] == 0, 0)
++            )
++        stream.synchronize()
++        torch.testing.assert_close(output, expected, atol=0.025, rtol=0.020)
++        assert not output[lengths == 0].count_nonzero()
++        keep_alive.append((latent, weight, lengths, output))
+--- /dev/null
++++ b/tests/test_ncp_long_paged_decode.py
+@@ -0,0 +1,61 @@
++"""Long, prepared decode with reordered pages, partial pages and empty rows."""
++
++import pytest
++import torch
++
++from ncp_flash_mla import flash_mla_with_kvcache, prepare_ncp_decode_metadata
++
++
++@pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
++    reason="Long NCP paged decode targets Hopper.",
++)
++@pytest.mark.parametrize(("batch", "width"), [(4, 16), (4, 64), (1, 16), (1, 64)])
++def test_prepared_long_decode_replay(batch, width):
++    generator = torch.Generator(device="cuda").manual_seed(7243)
++    capacity = 32768 if batch == 1 and width == 64 else 4096
++    columns = capacity // width
++    pages = batch * columns
++    table = torch.randperm(pages, generator=generator, device="cuda", dtype=torch.int32).view(batch, columns)
++    lengths = torch.full((batch,), capacity, device="cuda", dtype=torch.int32)
++    q = torch.randn(batch, 1, 24, 576, generator=generator, device="cuda", dtype=torch.bfloat16)
++    kv = torch.randn(pages, width, 1, 576, generator=generator, device="cuda", dtype=q.dtype)
++    scales = torch.rand(pages, width, 24, generator=generator, device="cuda") + 0.25
++    out = torch.empty((batch, 1, 24, 512), device="cuda", dtype=q.dtype)
++
++    def run():
++        plan = prepare_ncp_decode_metadata(table, lengths, width)
++        return flash_mla_with_kvcache(
++            q, kv, None, None, 512, plan, causal=True, k_content_scale=scales, out=out,
++        )
++
++    run()
++    torch.cuda.synchronize()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        actual, lse = run()
++    assert actual.data_ptr() == out.data_ptr()
++
++    # Change the page mapping and visible lengths at their captured addresses.
++    table.copy_(table.flip(-1))
++    if batch > 1:
++        table[1].fill_(-1)
++    visible = [4087, 0, width + 3, 1][:batch]
++    lengths.copy_(torch.tensor(visible, dtype=torch.int32))
++    graph.replay()
++
++    for row, length in enumerate(visible):
++        if not length:
++            assert actual[row].count_nonzero().item() == 0
++            assert lse[row].isneginf().all().item()
++            continue
++        ids = table[row, : (length + width - 1) // width].long()
++        records = kv[ids].reshape(-1, 576)[:length].double()
++        scale = scales[ids].reshape(-1, 24)[:length].double()
++        query = q[row, 0].double()
++        scores = ((query[:, :512] @ records[:, :512].T) * scale.T + query[:, 512:] @ records[:, 512:].T) / 16
++        expected = (scores.softmax(-1) @ records[:, :512]).bfloat16()
++        torch.testing.assert_close(actual[row, 0], expected, atol=0.013, rtol=0.018)
++        relative_l2 = (actual[row, 0].double() - expected.double()).norm() / expected.double().norm()
++        assert relative_l2.item() < 0.008
++        torch.testing.assert_close(lse[row, :, 0], scores.logsumexp(-1).float(), atol=0.0007, rtol=0.0002)
+--- /dev/null
++++ b/tests/test_joined_compact_history.py
+@@ -0,0 +1,24 @@
++import pytest
++import torch
++
++from ncp_flash_mla.prefill import expand_kv
++
++
++@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
++                    reason="Requires Hopper")
++def test_expand_history_into_joined_buffer():
++    generator = torch.Generator(device="cuda").manual_seed(42)
++
++    def rand(*shape):
++        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
++
++    pages, scales = rand(2, 64, 1, 576), rand(2, 64, 24)
++    weight, gain = rand(24 * 448, 512), rand(192)
++    slots = torch.tensor([3, 5, 64, 67], device="cuda")
++    # Each request has two cached positions followed by 256 new positions.
++    dest = torch.tensor([0, 1, 258, 259], device="cuda")
++    expected = expand_kv(pages, scales, slots, None, weight, gain, use_tma=False)
++    actual = expand_kv(pages, scales, slots, dest, weight, gain, output_rows=516)
++    for result, ref in zip(actual, expected):
++        assert result.shape == (516, 24, 256)
++        torch.testing.assert_close(result[dest], ref, rtol=0, atol=0)

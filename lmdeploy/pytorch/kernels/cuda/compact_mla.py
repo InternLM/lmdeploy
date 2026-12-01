@@ -181,7 +181,7 @@ def compact_decode(query, pages, scales, meta, key_weight, value_weight, gain, d
     return decode_absorbed_query(absorbed, pages, scales, meta, value_weight, decode_plan)
 
 
-def decode_absorbed_query(query, pages, scales, meta, value_weight, decode_plan=None):
+def decode_absorbed_query(query, pages, scales, meta, value_weight, decode_plan=None, *, restore=None):
     """Run single-query attention and restore V into contiguous token-major
     rows."""
     from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata
@@ -201,7 +201,8 @@ def decode_absorbed_query(query, pages, scales, meta, value_weight, decode_plan=
         query, pages.view(-1, width, 1, query.size(-1)), table, lengths,
         rank, decode_plan, softmax_scale=1 / 16, causal=True,
         k_content_scale=scales.view(-1, width, heads))
-    return restore_decode_value(latent[:, 0], value_weight, meta.kv_seqlens)
+    restore = restore_decode_value if restore is None else restore
+    return restore(latent[:, 0], value_weight, meta.kv_seqlens)
 
 
 def compact_prefill(query, key, value, pages, scales, meta, history, lengths, weights, plan=None):

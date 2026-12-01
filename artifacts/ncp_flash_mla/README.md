@@ -25,11 +25,12 @@ git checkout --detach 0397728d511c4e3d94ea3a01d8dda8654525a611
 git submodule update --init csrc/cutlass
 test "$(git -C csrc/cutlass rev-parse HEAD)" = 147f5673d0c1c3dcf66f78d677fd647e4a020219
 git apply "$lmdeploy_checkout/artifacts/ncp_flash_mla/scaled-decode.patch"
+git apply "$lmdeploy_checkout/artifacts/ncp_flash_mla/hopper-operators.patch"
 FLASH_MLA_DENSE_DECODE_ONLY=1 MAX_JOBS=3 NVCC_THREADS=2 python setup.py bdist_wheel
 python -m pip install --no-index --no-deps --force-reinstall dist/ncp_flash_mla-*.whl
-(cd "$build_dir" && python -I -m pytest -q --import-mode=importlib flashmla/tests/test_ncp_{dense_decode,multi_query,decode_metadata,schedule_hint}.py)
+(cd "$build_dir" && python -I -m pytest -q --import-mode=importlib flashmla/tests/test_ncp_{dense_decode,multi_query,decode_metadata,schedule_hint,long_paged_decode,cached_projection_launch}.py flashmla/tests/test_joined_compact_history.py)
 ```
 
-The SHA256 of the shipped wheel is `4bce4d352fe8fb6a051696a0b0e5e134d2262f1581945ad65faa276f72c259f3`.
+The SHA256 of the shipped wheel is `b7118bbf1632a0ed16c69433eb5a8e28640b36e6291927e1a7e4ed977585855e`.
 
 Use the [engine installation instructions](../../docs/en/advance/ncp.md#hopper-scaled-flashmla) to install the shipped wheel from the selected engine revision.

@@ -72,6 +72,17 @@ Short concept pages contain 16 or 32 actual positions, and the same physical
 page identifiers apply to the latent and the scales. The expanded backend remains
 available without the optional package. See the [kernel build inputs](../../../artifacts/ncp_flash_mla/README.md).
 
+For the Hopper BF16 Self-MUDD kernels, install the tested
+CuTe DSL in the engine environment and start a new process:
+
+```bash
+python -m pip install 'nvidia-cutlass-dsl==4.5.2' 'cuda-python==12.9.4'
+```
+
+The PyTorch backend selects these kernels for supported Self-MUDD shapes.
+Cross-MUDD uses the existing fused CUDA implementation. Environments without
+CuTe DSL use the built-in Self-MUDD implementation.
+
 ## Local prefix caching
 
 With the XTuner numerical reference, set `enable_prefix_caching=True` on the
