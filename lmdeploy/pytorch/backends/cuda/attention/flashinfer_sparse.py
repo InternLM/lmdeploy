@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from dataclasses import dataclass, field
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -40,6 +41,18 @@ class FlashInferSparseMLAImpl(FlashMLASparseImpl):
     """Select FA3 for Hopper BF16 latent decode and FlashMLA for other
     paths."""
 
+    @cached_property
+    def _eager_plan_for(self):
+        from lmdeploy.pytorch.kernels.cuda.flashinfer_sparse_mla import FlashInferSparsePlan
+
+        # Bound residency across streams as well as shapes: each plan owns a
+        # mutable slot/work buffer and a 128 MiB floating workspace.
+        @lru_cache(maxsize=2)
+        def get_plan(shape, stream):
+            return FlashInferSparsePlan(*shape)
+
+        return get_plan
+
     def get_step_metadata_provider(self):
         provider = super().get_step_metadata_provider()
         return FlashInferSparseMetaBuilder(self.num_heads, provider.index_topk, self.scale)
@@ -63,18 +76,13 @@ class FlashInferSparseMLAImpl(FlashMLASparseImpl):
         from lmdeploy.pytorch.kernels.cuda.flashinfer_sparse_mla import FlashInferSparsePlan
 
         width = nsa_indices.size(1)
-        shape = (query.device, rows, heads, width, dim)
-        plan = meta.plans.get(shape)
+        shape = (query.device, rows, heads, width, dim - 512, self.scale)
+        stream = None if meta.graph_owned else torch.cuda.current_stream(query.device).cuda_stream
+        key = (shape, stream)
+        plan = meta.plans.get(key)
         if plan is None:
-            # Graph warmup and capture receive the same buffer. Eager steps
-            # can reuse the last compatible plan on their forwarding stream.
-            key = (shape, torch.cuda.current_stream(query.device).cuda_stream)
-            if not meta.graph_owned and getattr(self, '_eager_plan_key', None) == key:
-                plan = self._eager_plan
-            else:
-                plan = FlashInferSparsePlan(query.device, rows, heads, width, dim - 512, self.scale)
-                if not meta.graph_owned:
-                    self._eager_plan_key, self._eager_plan = key, plan
-            meta.plans[shape] = plan
+            # Captured graphs own stable addresses for their entire lifetime.
+            plan = FlashInferSparsePlan(*shape) if meta.graph_owned else self._eager_plan_for(shape, stream)
+            meta.plans[key] = plan
         return plan.forward(query, k_cache, nsa_indices, table, rows // table.size(0),
                             k_cache.stride(0) // k_cache.stride(1))

@@ -85,3 +85,49 @@ def test_pack_sparse_slots_reuses_kernel_across_page_table_widths():
     for pages in (32, 33, 48, 49, 64, 65, 17):
         run(pages)
     assert len(cache) == warmed_variants
+
+
+@torch.inference_mode()
+def test_eager_plans_reuse_recurring_shapes_and_isolate_streams(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip('FlashInfer FA3 requires SM90')
+    from lmdeploy.pytorch.kernels.cuda import flashinfer_sparse_mla
+
+    # Count plan construction independently of FA3 compilation. The actual
+    # backend entry receives fresh eager metadata on every simulated step.
+    factory = Mock()
+    factory.side_effect = lambda *args: Mock()
+    monkeypatch.setattr(flashinfer_sparse_mla, 'FlashInferSparsePlan', factory)
+    impl = object.__new__(flashinfer_sparse.FlashInferSparseMLAImpl)
+    impl.scale = 512**-0.5
+    impl.dcp_world_size = 1
+    impl.bind_step_meta_group(0)
+    q = torch.empty(32, 64, 512, device='cuda', dtype=torch.bfloat16)
+    kv = q.view(32, 64, 1, 512)
+    ids = torch.zeros(32, 2051, device='cuda', dtype=torch.int32)
+    table = ids[:, :1]
+
+    def step(rows, metadata=None):
+        if metadata is None:
+            metadata = flashinfer_sparse.FlashInferSparseMetadata()
+        meta = SimpleNamespace(kernel_metadata=(metadata,), block_offsets=table[:rows])
+        return impl._decoding_sparse_bf16(q[:rows], kv, ids[:rows], meta)
+
+    first, second = step(16), step(32)
+    for _ in range(15):
+        assert step(16) is first
+        assert step(32) is second
+    assert factory.call_count == 2
+
+    # The graph-owned plan must survive eager eviction and keep its own buffers.
+    graph = flashinfer_sparse.FlashInferSparseMetadata(graph_owned=True)
+    captured = step(16, graph)
+    assert captured is not first
+    shared_step = flashinfer_sparse.FlashInferSparseMetadata()
+    assert step(16, shared_step) is first  # 32 is now the least recently used shape.
+    with torch.cuda.stream(torch.cuda.Stream()):
+        assert step(16, shared_step) is not first
+    assert step(16) is first
+    assert step(32) is not second
+    assert step(16, graph) is captured
+    assert factory.call_count == 5
