@@ -846,7 +846,7 @@ def _make_minimal_build_agent(target_layer_ids, mask_token_id=99):
     )
     agent.need_output = False
     agent.strategy_factory = None
-    agent.cache_config = SimpleNamespace(max_batches=4)
+    agent.cache_config = SimpleNamespace(max_batches=4, max_prefill_token_num=8192)
     agent.spec_agent = spec_agent
     return agent
 
