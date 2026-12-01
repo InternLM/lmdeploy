@@ -4,9 +4,12 @@
 Three modes (all read tracked ``*.md`` files via ``git ls-files``):
 
 - ``policy``: fail fork links (``github.com/<owner>/lmdeploy*`` with
-  ``<owner> != InternLM``) and absolute self links
+  ``<owner> != InternLM``, any scheme/host prefix) and absolute self links
   (``InternLM/lmdeploy/blob|tree/<any-ref>`` — SHA/branch pins included;
-  docs must reference current files via relative links). Allowlist lives in
+  docs must reference current files via relative links). Files listed under
+  ``pypi_rendered`` are the mirror image: PyPI renders them as the project
+  description, so relative destinations are forbidden there and absolute
+  self links are required/allowed. Allowlist lives in
   ``.github/md-link-allowlist.json``.
 - ``local``: verify that relative link/image targets exist on disk inside the
   repository, and that ``#anchors`` on ``.md`` targets (and same-page anchors)
@@ -278,23 +281,32 @@ def is_skipped_external(url, patterns):
     return any(re.search(p, url) for p in patterns)
 
 
-def policy_check(files, allow_patterns):
+def policy_check(files, allow_patterns, pypi_rendered=()):
+    pypi = {p.replace(os.sep, '/') for p in pypi_rendered}
     problems = []
     for path in files:
+        rel = os.path.relpath(path, REPO_ROOT).replace(os.sep, '/')
+        is_pypi = rel in pypi
         for no, url in iter_md_links(path):
-            if not is_external(url) or '{' in url:
+            if not is_external(url):
+                if is_pypi and not (url.startswith('#') or url.startswith('mailto:')):
+                    problems.append((rel, no, url,
+                                     'PyPI-rendered file: relative link breaks on pypi.org, use an absolute URL'))
+                continue
+            if '{' in url:
                 continue
             if any(re.search(p, url) for p in allow_patterns):
                 continue
-            display = os.path.relpath(path, REPO_ROOT)
-            if SELF_BLOB_TREE_RE.match(url):
-                problems.append((display, no, url,
+            if not is_pypi and SELF_BLOB_TREE_RE.match(url):
+                # PyPI-rendered files must be absolute; everywhere else the
+                # relative form is the rule
+                problems.append((rel, no, url,
                                  'self repo blob/tree link: use a relative link to the current file'))
             else:
                 match = GH_REPO_RE.match(url)
                 if match and match.group(2).lower().startswith('lmdeploy') \
                         and match.group(1) != 'InternLM':
-                    problems.append((display, no, url, 'fork link instead of InternLM/lmdeploy'))
+                    problems.append((rel, no, url, 'fork link instead of InternLM/lmdeploy'))
     return problems
 
 
@@ -488,7 +500,8 @@ def main():
 
     if args.mode == 'policy':
         patterns = [p['pattern'] for p in config.get('policy_allow', [])]
-        problems = policy_check(files, patterns)
+        pypi = [p['path'] for p in config.get('pypi_rendered', [])]
+        problems = policy_check(files, patterns, pypi)
         report('policy', problems)
         return 1 if problems else 0
 
