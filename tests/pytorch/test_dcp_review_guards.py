@@ -8,7 +8,7 @@ import pytest
 
 from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
 from lmdeploy.pytorch.backends.attention import PagedAttentionBuildSpec
-from lmdeploy.pytorch.config import CacheConfig, DistConfig
+from lmdeploy.pytorch.config import CacheConfig, DistConfig, ModelConfig
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 
 
@@ -172,3 +172,19 @@ def test_speculative_dcp_layout_guard(monkeypatch, tmp_path, dcp, method, arch):
     else:
         ConfigBuilder.build_specdecode_config(**kwargs)
         assert build_draft.call_args.kwargs['dist_config'].dcp == dcp
+
+
+@pytest.mark.parametrize('method', ['deepseek_mtp', 'qwen3_5_mtp'])
+def test_mtp_draft_preserves_dp_replica_and_kv_page_layout(monkeypatch, tmp_path, method):
+    load_model = Mock()
+    monkeypatch.setattr(ModelConfig, 'from_pretrained', load_model)
+    engine = PytorchEngineConfig(tp=8, dp=2, dp_rank=1, ep=8, dcp=2)
+    target = DistConfig.from_engine_config(engine)
+    cache = CacheConfig(max_batches=4, block_size=64, dcp=2, num_cpu_blocks=0, num_gpu_blocks=8)
+    spec = SpeculativeConfig(method=method, num_speculative_tokens=2)
+    draft = ConfigBuilder.build_specdecode_config(str(tmp_path), spec, engine, cache, target)
+
+    assert load_model.call_args.kwargs['dist_config'] == target
+    assert draft.dist_config == target
+    assert (draft.dist_config.attn_tp, draft.dist_config.dp_rank, draft.dist_config.dcp) == (4, 1, 2)
+    assert (draft.cache_config.block_size, draft.cache_config.dcp, draft.cache_config.num_gpu_blocks) == (64, 2, 8)

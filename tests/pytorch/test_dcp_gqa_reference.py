@@ -269,7 +269,40 @@ def _scheduled_page_steps(scheduler):
     assert scheduler.block_manager.get_num_free_gpu_blocks() == 2
 
 
-def _scheduled_gqa_worker(rank, rendezvous):
+def _speculative_page_steps(scheduler):
+    """Verify two proposals across a logical page boundary, then read the
+    rolled-back cache."""
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputs
+    from lmdeploy.pytorch.messages import UpdateTokenMode
+    from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
+
+    sampler = RejectionSampler('cuda')
+    target = torch.arange(128, 131, device='cuda')
+    logits = torch.zeros(1, 3, 512, device='cuda')
+    logits.scatter_(-1, target.view(1, 3, 1), 1.0)
+    for accepted, draft in enumerate(([400, 401], [128, 401], [128, 129])):
+        seq = scheduler.add_session(accepted).add_sequence(list(range(127)))
+        assert scheduler.schedule(is_prefill=True).running == [seq]
+        scheduler.activate_seqs([seq])
+        yield seq, 127, False
+
+        seq.update_token_ids([127], draft_token_ids=draft, mode=UpdateTokenMode.PREFILL)
+        assert scheduler.schedule_running([seq], num_required_tokens=3, prealloc_size=3) == [True]
+        assert seq.num_blocks == 2
+        yield seq, 130, True
+
+        verified, rejected, _ = sampler(logits, target.new_tensor([draft]), SamplingInputs(batch_size=3))
+        assert rejected.item() == 2 - accepted
+        end = 129 + accepted
+        seq.update_token_ids(verified[0].cpu(), draft_token_ids=[end, end + 1], mode=UpdateTokenMode.DECODE)
+        assert seq.num_history_ids == end - 1
+        assert seq.history_cache[:end + 2].tolist() == list(range(end + 2))
+        assert scheduler.schedule_running([seq], num_required_tokens=3, prealloc_size=3) == [True]
+        yield seq, end + 2, True
+        scheduler.end_session(accepted)
+
+
+def _scheduled_gqa_worker(rank, rendezvous, speculative=False):
     from lmdeploy.pytorch.backends.cuda.attention.cp import DCPAttentionImpl
     from lmdeploy.pytorch.config import CacheConfig, DistConfig, ModelConfig, SchedulerConfig
     from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
@@ -277,6 +310,7 @@ def _scheduled_gqa_worker(rank, rendezvous):
     from lmdeploy.pytorch.model_inputs import ModelInputs, StepContext, StepContextManager, step_ctx_manager
     from lmdeploy.pytorch.paging import Scheduler
     from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+    from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
 
     torch.cuda.set_device(rank)
     dist.init_process_group('nccl', init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
@@ -284,9 +318,10 @@ def _scheduled_gqa_worker(rank, rendezvous):
     try:
         with get_dist_manager().context(context), step_ctx_manager(StepContextManager()):
             config = CacheConfig(max_batches=2, block_size=64, dcp=2, num_gpu_blocks=2, num_cpu_blocks=0,
-                                 enable_prefix_caching=True, max_prefill_token_num=127)
+                                 enable_prefix_caching=not speculative, max_prefill_token_num=127)
+            strategy = ARSpecSequenceStrategy() if speculative else ARSequenceStrategy()
             scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=256), config,
-                                  SequenceMeta(config.block_size, strategy=ARSequenceStrategy()))
+                                  SequenceMeta(config.block_size, strategy=strategy))
             model = ModelConfig(hidden_size=256, num_layers=1, num_attention_heads=4, num_key_value_heads=1,
                                 bos_token_id=0, eos_token_id=[1], head_dim=64, k_head_dim=64, v_head_dim=64,
                                 dist_config=context.dist_config, dtype=torch.bfloat16)
@@ -296,7 +331,8 @@ def _scheduled_gqa_worker(rank, rendezvous):
                        for heads in (4, 1, 1)]
             caches = [k.new_full((2, 64, 1, 64), fill) for fill in (-7, 11)]
             expected_caches = [cache.clone() for cache in caches]
-            for seq, end, decoding in _scheduled_page_steps(scheduler):
+            steps = _speculative_page_steps if speculative else _scheduled_page_steps
+            for seq, end, decoding in steps(scheduler):
                 start = seq.num_history_ids
                 ids = torch.as_tensor(seq.history_cache[:end], device='cuda', dtype=torch.long)
                 pages = torch.as_tensor(scheduler.get_block_tables([seq])[0], device='cuda', dtype=torch.int32)
@@ -342,5 +378,6 @@ def _scheduled_gqa_worker(rank, rendezvous):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason='requires two CUDA GPUs')
-def test_gqa_dcp_scheduler_page_lifecycle(tmp_path):
-    spawn_with_timeout(_scheduled_gqa_worker, args=(f'file://{tmp_path}/gqa_pages', ))
+@pytest.mark.parametrize('speculative', [False, True], ids=['prefix-reuse', 'draft-rollback'])
+def test_gqa_dcp_scheduler_page_lifecycle(tmp_path, speculative):
+    spawn_with_timeout(_scheduled_gqa_worker, args=(f'file://{tmp_path}/gqa_pages', speculative))
