@@ -62,7 +62,7 @@ class Qwen3DSparkModel(DFlashDraftModel):
 
     def compute_base_logits(self, hidden_states: torch.Tensor):
         """Project draft hidden states to logits before Markov correction."""
-        return self.output_head(hidden_states)
+        return self.output_head(hidden_states.to(dtype=self.output_head.weight.dtype))
 
     def init_sequential_state(self, batch_size: int, dtype: torch.dtype,
                               device: torch.device):

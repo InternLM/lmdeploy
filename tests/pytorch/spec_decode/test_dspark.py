@@ -675,6 +675,20 @@ def test_block_draft_config_checks_device_and_method_architecture(monkeypatch, m
         SpecDecodeConfig.from_config(method, 3, 'draft', cfg)
 
 
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
+def test_dspark_shared_fp32_head(dtype):
+    model = Qwen3DSparkModel.__new__(Qwen3DSparkModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(vocab_size=8)
+    model.draft_vocab_size = 8
+    model.has_own_output_head = False
+    head = torch.nn.Linear(4, 8, bias=False, dtype=torch.float32)
+    model.set_output_head(head)
+
+    hidden = torch.randn(2, 3, 4, dtype=dtype)
+    torch.testing.assert_close(model.compute_base_logits(hidden), head(hidden.float()))
+
+
 @pytest.mark.parametrize('kind,projection', [('gated', 'gate_proj'), ('rnn', 'joint_proj')])
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
 def test_dspark_weight_validation_runs_after_all_shards(kind, projection, device):
