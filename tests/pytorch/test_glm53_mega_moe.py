@@ -244,6 +244,46 @@ def test_megamoe_dummy_and_live_graph_padding_routes(monkeypatch):
         assert (runner.workspace.topk_idx[n:] == -1).all() and (runner.workspace.topk_weights[n:] == 0).all()
 
 
+@pytest.mark.parametrize('fused, shared, projection', [
+    (True, True, 'gate_proj'), (True, True, 'up_proj'), (True, True, 'gate_up_proj'), (True, True, 'down_proj'),
+    (False, True, 'down_proj'), (True, False, 'o_proj'),
+])
+def test_load_shared_expert_adapter(tmp_path, fused, shared, projection):
+    from peft import LoraConfig
+    from safetensors.torch import save_file
+
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextForConditionalGeneration
+    from lmdeploy.pytorch.models.patch import add_adapters
+
+    model = Glm5NextForConditionalGeneration.__new__(Glm5NextForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.ctx_mgr = None
+    model.model = torch.nn.Module()
+    model.model.mega_moe = object() if fused else None
+    parent = model.model
+    prefix = 'model.layers.0.mlp.shared_experts' if shared else 'model.layers.0.self_attn'
+    for component in prefix.split('.')[1:]:
+        child = torch.nn.Module()
+        parent.add_module(component, child)
+        parent = child
+    linear = torch.nn.Linear(2, 2, bias=False)
+    linear.colwise, linear.is_tp = True, False
+    linear.lora_adapters = torch.nn.ModuleDict()
+    # GLM packs the two checkpoint FC1 projections into a single module.
+    parent.add_module('gate_up_proj' if projection in ('gate_proj', 'up_proj') else projection, linear)
+    LoraConfig(r=1, lora_alpha=1, target_modules=[projection]).save_pretrained(tmp_path)
+    key = f'base_model.model.{prefix}.{projection}'
+    a, b = torch.ones(1, 2), torch.full((2, 1), 4.)
+    save_file({f'{key}.lora_A.weight': a, f'{key}.lora_B.weight': b}, tmp_path / 'adapter_model.safetensors')
+    if fused and shared:
+        with pytest.raises(ValueError, match=r'cannot fuse shared-expert LoRA.*--moe-backend default'):
+            add_adapters(model, {'adapter': str(tmp_path)}, dtype=torch.float32, device=torch.device('cpu'))
+    else:
+        add_adapters(model, {'adapter': str(tmp_path)}, dtype=torch.float32, device=torch.device('cpu'))
+        adapter = linear.lora_adapters[projection]
+        torch.testing.assert_close(torch.ones(1, 2) @ adapter.lora_A.T @ adapter.lora_B, torch.full((1, 2), 8.))
+
+
 def test_fused_runner_owns_shared_contribution(monkeypatch):
     from lmdeploy.pytorch.models import glm5_next
 

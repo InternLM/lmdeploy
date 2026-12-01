@@ -2010,6 +2010,19 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         match = re.search(r'\.layers\.(\d+)\.', name)
         return None if match is None else int(match.group(1))
 
+    def load_lora_weights(self, weights: Iterable[tuple[str, torch.Tensor]], adapter_id: int):
+        from lmdeploy.pytorch.adapter.adapter import load_lora_weights
+
+        if self.mega_moe is not None:
+            # Validate the checkpoint before copying any tensors. Every EP rank
+            # sees the same keys, including split gate/up names before packing.
+            weights = list(weights)
+            for name, _ in weights:
+                if '.mlp.shared_experts.' in name:
+                    raise ValueError(f'SM90 MegaMoE cannot fuse shared-expert LoRA weight {name!r}. '
+                                     'Use --moe-backend default for this adapter.')
+        load_lora_weights(self, weights, adapter_id)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]], *,
                      is_mtp: bool = False):
         """Load both towers through LMDeploy's TP-aware weight loaders."""
