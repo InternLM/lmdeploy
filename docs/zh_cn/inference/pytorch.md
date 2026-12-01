@@ -60,3 +60,7 @@ ModelAgent 有两个重要组件：
 ### Hopper 上的稀疏 MLA 解码
 
 Linux CUDA 运行时会安装 `flashinfer-python==0.7.4`。在启动引擎前设置 `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer`，即可在 SM90 上为 BF16 潜变量 KV 缓存（512 维 latent，0 或 64 维 RoPE）选择 FlashInfer FA3 稀疏解码。默认值为 `flashmla`。Prefill、FP8 缓存和上下文并行仍沿用已有实现。FA3 在 CUDA Graph 重放中复用固定地址的调度计划，并按每行当前实际选中的 token 数限制计算。
+
+**显存预算。** 每个 CUDA Graph 的 FA3 plan 需要 128 MiB 浮点工作区，另加调度和索引缓冲。在单张 H200 上，`max_batch_size=1024` 的 12 个默认 decode 捕获档位，单一 BF16 NoPE 配置（64 个头、2,051 列索引）的 plan 合计实测占用 **1,655.8 MiB**。额外的图变体或 draft 模型还可能各自持有 plan。创建 eager plan 的实现实例最多缓存两个条目，按 CUDA stream 隔离；缓存未命中时会先分配新 plan 再淘汰旧条目。
+
+引擎在图预热前就已确定 KV 缓存大小。使用自动 KV 定容时可调低 `cache_max_entry_count`，或减少 `cudagraph_capture_batch_sizes` 的档位，为 plan 留出显存。
