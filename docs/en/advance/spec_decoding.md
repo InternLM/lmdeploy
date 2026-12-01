@@ -155,7 +155,9 @@ DSpark uses a parallel DFlash-style draft backbone followed by a lightweight
 left-to-right Markov correction. The first LMDeploy implementation uses a
 fixed verification window. Draft proposals are deterministic, while target
 verification supports both greedy and non-greedy sampling through the common
-rejection sampler. Qwen3.5 uses a separate DSpark draft checkpoint.
+rejection sampler. Qwen3.5 and GLM-5.3-Flash use separate DSpark draft checkpoints.
+For GLM-5.3-Flash, set the target to `zai-org/GLM-5.3-Flash` and the draft to
+`RedHatAI/GLM-5.3-Flash-speculator.dspark` with up to 8 speculative tokens.
 
 ```python
 from lmdeploy import PytorchEngineConfig, pipeline
@@ -198,6 +200,11 @@ DSpark supports Mooncake Store with EP > 1 when the target and draft KV-head
 replication factors match. To reuse periodic decode checkpoints, set the same
 `prefill_save_alignment` and nonzero `prefix_cache_decode_state_interval` on the
 Store producer and consumer. A read-only consumer does not need local prefix caching.
+
+GLM-5.3-Flash uses the separate `RedHatAI/GLM-5.3-Flash-speculator.dspark` draft (up to 8 proposals).
+Local prefix caching and Mooncake Store support aligned prefill checkpoints with attention TP=1, including DP/EP.
+Disable periodic decode checkpoints for this target. Use the same explicit Store namespace on producers and
+consumers; change it when target or draft weights change.
 
 ## Guided Decoding with Speculative Decoding
 

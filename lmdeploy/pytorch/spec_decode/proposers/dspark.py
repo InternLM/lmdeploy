@@ -44,7 +44,8 @@ class DSpark(DFlash):
         if output_head is None:
             output_head = getattr(target_model, 'lm_head', None)
         self.model.set_output_head(output_head)
-        logger.info('Using target embeddings and output head for DSpark draft.')
+        logger.info('Using target embeddings and %s output head for DSpark draft.',
+                    'draft' if self.model.has_own_output_head else 'target')
 
     @property
     def draft_query_len(self) -> int:

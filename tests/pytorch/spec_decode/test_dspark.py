@@ -50,6 +50,58 @@ def _raw_config(**kwargs):
     return SimpleNamespace(**values)
 
 
+@pytest.mark.parametrize('anchor,n', [(True, 1), (True, 3), (True, 7), (True, 8), (True, 9),
+                                      (False, 1), (False, 3), (False, 7), (False, 8)])
+def test_raw_capacity_uses_trained_query_rows(anchor, n):
+    cfg = prepare_dspark_hf_config(_raw_config(sample_from_anchor=anchor))
+    q = n if anchor else n + 1
+    if q > cfg.block_size:
+        with pytest.raises(ValueError, match=f'required={q}, capacity=8'):
+            parse_dspark_config(cfg, n, target_num_layers=80)
+    else:
+        parsed = parse_dspark_config(cfg, n, target_num_layers=80)
+        assert (parsed.draft_query_len, parsed.verify_block_len) == (q, n + 1)
+
+
+@pytest.mark.parametrize('width', [None, 4, 8])
+def test_selected_layers_cannot_fall_back_to_final_hidden(width):
+    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
+
+    agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
+    agent._enabled, agent.method = True, 'dspark'
+    agent.specdecode_config = SimpleNamespace(target_layer_ids=(0, 2))
+    ids = torch.tensor([[1, 2, 3]])
+    inputs = SimpleNamespace(is_decoding=True, input_ids=ids)
+    output = {'hidden_states': torch.zeros(1, 3, 4)}
+    if width:
+        output['aux_hidden_states'] = torch.ones(1, 3, width)
+    if width == 8:
+        target, draft = agent.update_main_model_outputs(output, inputs)
+        assert not target.any()
+        assert draft['hidden_states'].all()
+    else:
+        with pytest.raises(RuntimeError, match='expected aux_hidden_states'):
+            agent.update_main_model_outputs(output, inputs)
+
+
+def test_raw_dspark_rejects_unknown_backbone():
+    with pytest.raises(ValueError, match='Qwen3 draft backbone'):
+        prepare_dspark_hf_config(_raw_config(transformer_layer_config={'model_type': 'llama'}))
+
+
+def test_raw_dspark_checks_declared_multimodal_verifier():
+    cfg = prepare_dspark_hf_config(_raw_config(speculators_config={
+        'verifier': {'architectures': ['Glm5NextForConditionalGeneration']}}))
+    parsed = parse_dspark_config(cfg, 3, target_num_layers=80)
+    text = dict(hidden_size=16, num_hidden_layers=80, vocab_size=100)
+    target = dict(architectures=['Glm5NextForConditionalGeneration'], text_config=text)
+    validate_dspark_target_config(cfg, target, parsed)
+    with pytest.raises(ValueError, match='target architecture'):
+        validate_dspark_target_config(cfg, dict(target, architectures=['Other']), parsed)
+    with pytest.raises(ValueError, match='hidden-size mismatch'):
+        validate_dspark_target_config(cfg, dict(target, text_config=dict(text, hidden_size=32)), parsed)
+
+
 def test_parse_current_speculators_dspark_layout():
     cfg = _raw_config(sample_from_anchor=True)
     prepare_dspark_hf_config(cfg)
@@ -148,7 +200,8 @@ def test_parse_native_dense_qwen_dspark_uses_gamma_capacity():
 
 def test_parse_dspark_rejects_capacity_and_bad_layers():
     with pytest.raises(ValueError, match='required=8, capacity=7'):
-        parse_dspark_config(_raw_config(block_size=7), 7, target_num_layers=80)
+        cfg = prepare_dspark_hf_config(_raw_config(block_size=7))
+        parse_dspark_config(cfg, 7, target_num_layers=80)
     with pytest.raises(ValueError, match='strictly increasing'):
         cfg = prepare_dspark_hf_config(_raw_config(aux_hidden_state_layer_ids=[42, 41]))
         parse_dspark_config(cfg, 5, target_num_layers=43)
@@ -170,7 +223,8 @@ def test_dspark_rejects_empty_init_before_resolving_checkpoint():
 def test_flat_alias_and_effective_aux_ids(monkeypatch, nested, override):
     from transformers import PretrainedConfig
 
-    backbone = {'target_layer_ids': [1, 3], 'aux_hidden_state_layer_ids': [2, 4]} if nested else None
+    backbone = (dict(model_type='qwen3', target_layer_ids=[1, 3], aux_hidden_state_layer_ids=[2, 4])
+                if nested else None)
     draft = PretrainedConfig(**vars(_raw_config(transformer_layer_config=backbone, speculators_model_type=None)))
     if not override:
         del draft.aux_hidden_state_layer_ids
@@ -195,6 +249,8 @@ def test_specdecode_config_stores_resolved_dspark_fields(monkeypatch):
     draft = SimpleNamespace(hf_config=prepare_dspark_hf_config(_raw_config(sample_from_anchor=True)))
     target = SimpleNamespace(num_layers=4,
                              llm_config=SimpleNamespace(num_hidden_layers=80))
+
+    target.hf_config = target.llm_config
 
     def from_pretrained(model, **kwargs):
         return draft if kwargs['is_draft_model'] else target
@@ -276,6 +332,8 @@ def test_specdecode_config_rejects_native_draft_target_hidden_mismatch(
             vocab_size=100,
         ),
     )
+
+    target.hf_config = target.llm_config
 
     def from_pretrained(model, **kwargs):
         return draft if kwargs['is_draft_model'] else target
@@ -700,6 +758,7 @@ def test_dspark_weight_validation_runs_after_all_shards(kind, projection, device
     model = Qwen3DSparkModel.__new__(Qwen3DSparkModel)
     torch.nn.Module.__init__(model)
     model.markov_head = {'gated': GatedMarkovHead, 'rnn': RNNMarkovHead}[kind](8, 4, 2, 4, device=device)
+    model.fc = torch.nn.Linear(8, 4, bias=False, device=device)
     model.output_head = torch.nn.Linear(4, 4, bias=False, device=device)
     model.draft_id_to_target_id = torch.nn.Parameter(
         torch.zeros(4, dtype=torch.long, device=device), requires_grad=False)
@@ -711,6 +770,9 @@ def test_dspark_weight_validation_runs_after_all_shards(kind, projection, device
         process_weights_after_loading(model)
     model.load_weights([(n, w) for n, w in weights.items() if f'.{projection}.' in n])
     model.load_weights([('d2t', weights['draft_id_to_target_id']), ('lm_head.weight', weights['output_head.weight'])])
+    with pytest.raises(ValueError, match='fc.weight'):
+        process_weights_after_loading(model)
+    model.load_weights([('fc.weight', weights['fc.weight'])])
     process_weights_after_loading(model)
     model.set_output_head(None)
     assert model.map_draft_to_target(torch.tensor([0, 2], device=device)).tolist() == [1, 3]

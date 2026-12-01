@@ -196,6 +196,10 @@ DSpark 支持在 EP > 1 时使用 Mooncake Store，要求主模型与草稿模�
 相同的 `prefill_save_alignment` 和非零的 `prefix_cache_decode_state_interval`。
 只读消费端无需启用本地前缀缓存。
 
+GLM-5.3-Flash 使用独立草稿模型 `RedHatAI/GLM-5.3-Flash-speculator.dspark`（每轮最多 8 个提议）。
+本地前缀缓存和 Mooncake Store 支持 attention TP=1（含 DP/EP）的对齐 prefill checkpoint；请关闭周期性 decode checkpoint。
+生产端与消费端使用相同的显式 Store 命名空间，更换目标或草稿权重时也应更换命名空间。
+
 ## 投机解码与结构化输出
 
 投机解码（MTP）可以与[结构化输出](./structed_output.md)结合使用，使草稿模型提出的 token 也遵循语法约束（如 JSON Schema、正则表达式），从而显著提高接受率。

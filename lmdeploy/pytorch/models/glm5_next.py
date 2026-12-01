@@ -1522,6 +1522,8 @@ class Glm5NextModel(nn.Module):
                  device: torch.device | None = None):
         super().__init__()
         self.config = config
+        spec_ctx = get_build_model_context().spec_model_ctx
+        self.aux_hidden_state_layers = frozenset(spec_ctx.target_aux_hidden_state_layers)
         self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
         self.embed_tokens = build_embedding(config.vocab_size,
                                             config.hidden_size,
@@ -1548,7 +1550,7 @@ class Glm5NextModel(nn.Module):
         state_ids: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         all_routed_experts: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         del position_ids  # GLM-5.3 text attention has qk_rope_head_dim == 0.
         if state_ids is None:
             raise RuntimeError('GLM-5.3 KDA requires stable state cache ids.')
@@ -1580,7 +1582,8 @@ class Glm5NextModel(nn.Module):
                     self.config.index_kpool, page_size=page_size)
         hc_input_fp32 = None
         prepare_hc_fp32 = hidden_states.is_cuda and hidden_states.size(0) * hidden_states.size(1) <= 32
-        for layer, past_key_value in zip(self.layers, past_key_values):
+        aux_hidden_states = []
+        for idx, (layer, past_key_value) in enumerate(zip(self.layers, past_key_values)):
             kpool_tail_state = None
             if not layer.is_linear_attention:
                 past_key_value, kpool_tail_state = past_key_value[:-2], past_key_value[-2:]
@@ -1594,8 +1597,14 @@ class Glm5NextModel(nn.Module):
                                   hc_input_fp32=hc_input_fp32,
                                   prepare_hc_fp32=prepare_hc_fp32,
                                   all_routed_experts=all_routed_experts)
-        hidden_states = hidden_states.mean(dim=2)
-        return self.norm(hidden_states)
+            if idx in self.aux_hidden_state_layers:
+                # The decoder already completed the FFN hc_post. Contract the
+                # residual streams before final norm, never the FP32 scratch.
+                aux_hidden_states.append(hidden_states.mean(dim=2))
+        hidden_states = self.norm(hidden_states.mean(dim=2))
+        if aux_hidden_states:
+            return dict(hidden_states=hidden_states, aux_hidden_states=torch.cat(aux_hidden_states, dim=-1))
+        return hidden_states
 
     def get_input_embeddings(self):
         return self.embed_tokens
@@ -1655,7 +1664,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         multimodal_mask: torch.Tensor | None = None,
         return_input_embeds: bool = False,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         if inputs_embeds is None and (vision_groups or
                                       pixel_values is not None):
             inputs_embeds = self.get_input_embeddings()(input_ids)
@@ -1710,7 +1719,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                           all_routed_experts=all_routed_experts)
         if all_routed_experts is None and not return_input_embeds:
             return hidden_states
-        outputs = dict(hidden_states=hidden_states)
+        outputs = hidden_states if isinstance(hidden_states, dict) else dict(hidden_states=hidden_states)
         if all_routed_experts is not None:
             outputs['all_routed_experts'] = all_routed_experts
         if return_input_embeds:
@@ -1721,10 +1730,11 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return self.model.get_input_embeddings()
 
     def get_outputs_cudagraph(self, output_buffers, input_ids, **kwargs):
-        """Retain prefill embeddings needed by the first MTP draft pass."""
+        """Return only live embeddings and block-draft features from the graph bucket."""
         outputs = super().get_outputs_cudagraph(output_buffers, input_ids, **kwargs)
-        if 'target_inputs_embeds' in output_buffers:
-            outputs['target_inputs_embeds'] = output_buffers['target_inputs_embeds'][:, :input_ids.size(-1)]
+        for name in ('target_inputs_embeds', 'aux_hidden_states'):
+            if name in output_buffers:
+                outputs[name] = output_buffers[name][:, :input_ids.size(-1)]
         return outputs
 
     def get_input_processor(self):

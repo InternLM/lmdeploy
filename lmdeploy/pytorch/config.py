@@ -1054,7 +1054,7 @@ class SpecDecodeConfig:
             )
             validate_dspark_target_config(
                 model_config.hf_config,
-                target_model_config.llm_config,
+                target_model_config.hf_config,
                 dspark_config,
             )
             target_layer_ids = dspark_config.target_layer_ids
