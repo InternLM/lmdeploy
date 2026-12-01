@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 
 logger = get_logger('lmdeploy')
 _EMPTY_TOKEN = np.empty((0, ), dtype=np.int64)
+_PREFILL_STALL_WARNING_DELAY = 5.0
+_PREFILL_STALL_WARNING_INTERVAL = 30.0
 
 
 class CounterEvent(asyncio.Event):
@@ -140,6 +142,9 @@ class EngineLoop:
         self._pd_receive_tasks: set[asyncio.Task] = set()
         self._pd_native_jobs: set[asyncio.Task] = set()
         self.forward_started_at: float | None = None
+        # (first failed scheduling attempt, next warning deadline). Model
+        # output or an idle/lookup wait ends this continuous pressure episode.
+        self._prefill_stall: tuple[float, float] | None = None
 
         # tasks and control events
         self.tasks: set[asyncio.Task] = set()
@@ -230,6 +235,7 @@ class EngineLoop:
         """Discard request-local scheduling state after sleep cancels
         sessions."""
         self.inputs_maker.reset_runtime_state()
+        self._prefill_stall = None
 
     @staticmethod
     def _append_input_logprobs(batched_outputs: 'BatchedOutputs', running: 'SeqList',
@@ -510,6 +516,7 @@ class EngineLoop:
     async def _main_loop_try_send_next_inputs(self):
         """Try send next inputs."""
         if not self.has_runable_event.has_unfinished():
+            self._prefill_stall = None
             await self.has_runable_event.wait()
         if self._sleep_requested:
             return None, None
@@ -531,22 +538,68 @@ class EngineLoop:
         return result
 
     async def _wait_for_schedulable_prefill(self):
-        """Yield briefly for lookup I/O or back off for cache pressure."""
+        """Wait for source releases, with a fallback for other admission
+        gates."""
         scheduler = self.scheduler
         if not self.has_runable_event.has_unfinished():
+            self._prefill_stall = None
             return
         if scheduler.last_schedule_had_pending_lookup:
             # A pending remote lookup is normal transient I/O, not cache
             # exhaustion. Poll promptly without emitting the misleading cache
             # warning or adding the full pressure backoff to TTFT.
+            self._prefill_stall = None
             await asyncio.sleep(0.001)
             return
-        cache_usage = scheduler.schedule_metrics.cache_usage
-        logger.warning('No schedulable prefill request: waiting=%s ready=%s remote_loading=%s '
-                       'running=%s migration_waiting=%s gpu_cache_usage=%.1f%%',
-                       scheduler.num_waiting(), scheduler.num_ready(), scheduler.num_remote_loading(),
-                       scheduler.num_running(), len(scheduler.migration_waiting), cache_usage * 100)
-        await asyncio.sleep(0.1)
+        now = time.monotonic()
+        if self._prefill_stall is None:
+            self._prefill_stall = (now, now + _PREFILL_STALL_WARNING_DELAY)
+            if logger.isEnabledFor(logging.DEBUG):
+                self._log_prefill_stall(logging.DEBUG, 0.0)
+        started, warn_at = self._prefill_stall
+        if now >= warn_at:
+            self._log_prefill_stall(logging.WARNING, now - started)
+            self._prefill_stall = (started, now + _PREFILL_STALL_WARNING_INTERVAL)
+
+        released = scheduler.pd_coordinator.exports_released
+        # Consume after waiting: a release during input construction must not
+        # be lost by clearing the event before the wait. A stale signal costs
+        # at most one retry; only real releases set it again.
+        try:
+            await asyncio.wait_for(released.wait(), timeout=0.1)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            released.clear()
+
+    def _log_prefill_stall(self, level: int, stalled_s: float):
+        """Report resource pressure without equating KV usage with state
+        use."""
+        scheduler = self.scheduler
+        state = scheduler.state_manager if scheduler.is_ssm else None
+        free_slots = state.get_num_free_runtime_slots() if state is not None else None
+        free_runtime = state.get_num_free_runtime() if state is not None else None
+        free_units = state.get_num_free() if state is not None else None
+        free_blocks = scheduler.block_manager.get_num_free_gpu_blocks()
+        exports = len(scheduler.pd_coordinator.exports)
+        if free_slots == 0:
+            pressure = 'state_slots_exhausted'
+        elif free_runtime == 0:
+            pressure = 'state_pool_exhausted'
+        elif free_blocks == 0:
+            pressure = 'kv_blocks_exhausted'
+        else:
+            # Nonzero capacity may still be too small for a candidate, or
+            # admission may be waiting on I/O/policy rather than capacity.
+            pressure = 'admission_blocked'
+        logger.log(level, 'No schedulable prefill request: pressure=%s stalled_s=%.3f '
+                   'waiting=%s ready=%s remote_loading=%s running=%s migration_waiting=%s '
+                   'pd_exports=%s free_state_slots=%s free_runtime_states=%s free_state_units=%s '
+                   'free_gpu_blocks=%s gpu_cache_usage=%.1f%%',
+                   pressure, stalled_s, scheduler.num_waiting(), scheduler.num_ready(),
+                   scheduler.num_remote_loading(), scheduler.num_running(), len(scheduler.migration_waiting),
+                   exports, free_slots, free_runtime, free_units, free_blocks,
+                   scheduler.schedule_metrics.cache_usage * 100, extra={'skip_duplicate_filter': True})
 
     def _finish_forward_output(self,
                                out: 'BatchedOutputs | None',
@@ -562,6 +615,7 @@ class EngineLoop:
         self.scheduler.update_connector_output(out.kv_connector_output)
         if out.next_token_ids is None:
             return
+        self._prefill_stall = None
         step_outputs = self._make_infer_outputs(out, running=running, model_inputs=model_inputs, delta=delta)
         # _make_infer_outputs advances history; only then can soft reservations
         # be released.

@@ -86,6 +86,9 @@ class PDCoordinator:
         self.state_manager = state_manager
         self.epoch = uuid4().hex
         self.exports: dict[str, PDExport] = {}
+        # Coalesce source releases for the scheduler's pressure wait. The
+        # caller ends the returned sequence synchronously before yielding.
+        self.exports_released = asyncio.Event()
         self._export_by_sequence = {}
         self.receives: dict[int, PDReceive] = {}
         self.release_timeout = PD_RELEASE_TIMEOUT
@@ -429,6 +432,7 @@ class PDCoordinator:
             self.state_manager.free_state(export.handoff.legacy_state_id)
         del self.exports[export.handoff.transfer_id]
         del self._export_by_sequence[export.sequence.seq_id]
+        self.exports_released.set()
         now = monotonic()
         log = logger.warning if reason in ('unclaimed_timeout', 'receiver_lease_expired') else logger.info
         log('PD export removed: transfer_id=%s session_id=%s seq_id=%s engine_epoch=%s '

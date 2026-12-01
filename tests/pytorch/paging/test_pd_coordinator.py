@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
 from time import monotonic
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -378,8 +380,45 @@ def test_export_removal_logs_identify_the_transfer_and_reason(reason, monkeypatc
     assert f'transfer_id={handoff.transfer_id}' in message
     assert f'reason={reason}' in message
     assert not owner.exports
+    assert owner.exports_released.is_set()
     with pytest.raises(ValueError, match='no longer available'):
         owner.control(PDControlRequest(action='claim', **control))
     args = log.error.call_args.args
     assert f'transfer_id={handoff.transfer_id}' in args[0] % args[1:]
     assert 'reason=export_not_found' in args[0]
+
+
+@pytest.mark.parametrize('release_before_wait', [False, True])
+def test_export_release_wakes_pressure_wait_without_losing_early_release(release_before_wait, monkeypatch):
+    from lmdeploy.pytorch.engine import engine_loop
+
+    monkeypatch.setattr(engine_loop.logger, 'isEnabledFor', lambda level: False)
+
+    async def run():
+        scheduler, seq, handoff = make_export()
+        owner = scheduler.pd_coordinator
+        loop = engine_loop.EngineLoop.__new__(engine_loop.EngineLoop)
+        loop.scheduler = scheduler
+        loop._prefill_stall = None
+        loop.has_runable_event = SimpleNamespace(has_unfinished=lambda: True)
+
+        def release():
+            request = PDControlRequest(action='revoke', transfer_id=handoff.transfer_id,
+                                       engine_epoch=handoff.engine_epoch)
+            assert owner.control(request) is seq
+            scheduler.end_session(seq.session_id)
+
+        if release_before_wait:
+            release()
+        waiter = asyncio.create_task(loop._wait_for_schedulable_prefill())
+        await asyncio.sleep(0)
+        if not release_before_wait:
+            assert not waiter.done()
+            release()
+        # The old unconditional 100 ms sleep fails this bound in both orders.
+        await asyncio.wait_for(waiter, timeout=0.05)
+        assert not owner.exports_released.is_set()
+        assert not owner.exports
+        assert scheduler.get_session(seq.session_id) is None
+
+    asyncio.run(run())

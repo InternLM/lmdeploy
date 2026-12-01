@@ -725,11 +725,19 @@ def test_engine_loop_uses_short_yield_only_for_pending_lookup(monkeypatch):
     async def record_sleep(delay):
         sleeps.append(delay)
 
+    async def record_wait(awaitable, *, timeout):
+        awaitable.close()
+        sleeps.append(timeout)
+
     scheduler = _Scheduler()
     loop = EngineLoop.__new__(EngineLoop)
     loop.scheduler = scheduler
     loop.has_runable_event = SimpleNamespace(has_unfinished=lambda: True)
+    loop._prefill_stall = None
+    scheduler.pd_coordinator = SimpleNamespace(exports_released=asyncio.Event())
     monkeypatch.setattr(engine_loop_module.asyncio, 'sleep', record_sleep)
+    monkeypatch.setattr(engine_loop_module.asyncio, 'wait_for', record_wait)
+    monkeypatch.setattr(engine_loop_module.logger, 'isEnabledFor', lambda level: False)
 
     asyncio.run(loop._wait_for_schedulable_prefill())
     assert sleeps == [0.001]
@@ -738,7 +746,7 @@ def test_engine_loop_uses_short_yield_only_for_pending_lookup(monkeypatch):
     scheduler.last_schedule_had_pending_lookup = False
     asyncio.run(loop._wait_for_schedulable_prefill())
     assert sleeps == [0.001, 0.1]
-    assert scheduler.reads == 1
+    assert scheduler.reads == 0  # No expensive diagnostics during transient pressure.
     loop.has_runable_event = SimpleNamespace(has_unfinished=lambda: False)
     asyncio.run(loop._wait_for_schedulable_prefill())
     assert sleeps == [0.001, 0.1]
