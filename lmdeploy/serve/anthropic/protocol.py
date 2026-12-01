@@ -232,6 +232,7 @@ class MessagesResponse(BaseModel):
     stop_sequence: str | None = None
     usage: MessageUsage
     output_ids: list[int] | None = None
+    prompt_token_ids: list[int] | None = None
     output_token_logprobs: list[tuple[float, int]] | None = None  # (logprob, token_id)
     routed_experts: RoutedExperts = None
 
