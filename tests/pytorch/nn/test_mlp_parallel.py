@@ -61,9 +61,9 @@ def test_shared_expert_retains_its_reduction_layout(model_class, dp, ep, mlp_tp)
         assert layer.down_proj.tp_mode == TPMode.DEFAULT
 
 
-def _mlp_reference_worker(rank, rendezvous, dtype=torch.float32):
+def _mlp_reference_worker(rank, rendezvous, dtype, dp):
     from lmdeploy.pytorch.distributed import DistContext
-    from lmdeploy.pytorch.model_inputs import StepContextManager, get_step_ctx_manager, step_ctx_manager
+    from lmdeploy.pytorch.model_inputs import DPMeta, StepContextManager, get_step_ctx_manager, step_ctx_manager
 
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
@@ -74,20 +74,23 @@ def _mlp_reference_worker(rank, rendezvous, dtype=torch.float32):
         generator = torch.Generator().manual_seed(42)
         gate, up = [(torch.randn(64, 16, generator=generator) * 0.1).to(device, dtype) for _ in range(2)]
         down = (torch.randn(16, 64, generator=generator) * 0.1).to(device, dtype)
-        inputs = torch.randn(4, 16, generator=generator).to(device, dtype)
-        rows = [3, 1]
-        local = inputs.split(rows)[rank // 4]
+        # With four replicas, [0..3] and [4..7] are independent MLP groups.
+        tp, ep, moe_tp, mlp_sizes, rows = ((8, 1, 4, (1, 4, 8), [3, 1]) if dp == 2
+                                           else (4, 8, 1, (4,), [3, 1, 2, 4]))
+        attn_tp = 8 // dp
+        replica = rank // attn_tp
+        rows_per_rank = [count for count in rows for _ in range(attn_tp)]
+        inputs = torch.randn(sum(rows), 16, generator=generator).to(device, dtype)
+        local = inputs.split(rows)[replica]
         expected = F.linear(F.silu(F.linear(local, gate)) * F.linear(local, up), down)
         tolerance = 2e-5 if dtype == torch.float32 else 2e-3
         for dcp in (1, 2):
-            for mlp_tp in (1, 4, 8):
-                # Expert TP4 deliberately differs from MLP TP8.
-                cfg = DistConfig(tp=8, dp=2, dp_rank=rank // 4, mlp_tp=mlp_tp, moe_tp=4, dcp=dcp)
+            for mlp_tp in mlp_sizes:
+                cfg = DistConfig(tp=tp, dp=dp, ep=ep, dp_rank=replica, mlp_tp=mlp_tp, moe_tp=moe_tp, dcp=dcp)
                 context = DistContext.build(rank, cfg)
                 try:
                     with get_dist_manager().context(context), step_ctx_manager(StepContextManager()):
-                        sizes = rows if mlp_tp == 8 else [rows[rank // 4]]
-                        step = SimpleNamespace(dp_meta=SimpleNamespace(tp_sizes=sizes, moe_tp_sizes=[rows[rank // 4]]))
+                        step = SimpleNamespace(dp_meta=DPMeta.build(len(local), rows_per_rank))
                         with get_step_ctx_manager().context(step):
                             for cls in MLP_CLASSES:
                                 layer = cls(SimpleNamespace(hidden_size=16, intermediate_size=64),
@@ -115,5 +118,6 @@ def _mlp_reference_worker(rank, rendezvous, dtype=torch.float32):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 8, reason='requires eight idle CUDA GPUs')
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16], ids=['fp32', 'bf16'])
-def test_dense_mlp_matches_reference_with_uneven_dp_inputs(tmp_path, dtype):
-    spawn_with_timeout(_mlp_reference_worker, args=(f'file://{tmp_path}/mlp', dtype), nprocs=8, timeout=240)
+@pytest.mark.parametrize('dp', [2, 4])
+def test_dense_mlp_matches_reference_with_uneven_dp_inputs(tmp_path, dtype, dp):
+    spawn_with_timeout(_mlp_reference_worker, args=(f'file://{tmp_path}/mlp', dtype, dp), nprocs=8, timeout=240)
