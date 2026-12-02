@@ -56,7 +56,7 @@ if __name__ == '__main__':
 
 ### 启动兼容 OpenAI API 的服务
 
-把 `MODEL_PATH` 换成本地模型目录，然后启动服务。这里使用的 step10000 YaRN 权重在 `config.json` 中缺少 `numerical_reference`，因此需要传入 `--hf-overrides`。如果权重已声明该字段，直接使用权重中的配置即可。
+将 `MODEL_PATH` 设为本地模型目录。如果 NCP 权重使用 YaRN 且 `config.json` 中缺少 `numerical_reference`，启动时加上示例中的 `--hf-overrides` 参数。其他情况下可省略该参数。
 
 ```bash
 MODEL_PATH=/path/to/ncp-checkpoint
@@ -76,7 +76,7 @@ curl http://127.0.0.1:23333/v1/completions \
   -d '{"model":"ncp-9b","prompt":"The solar system consists of","max_tokens":512,"temperature":0}'
 ```
 
-续写文本在 `choices[0].text` 中。这条请求在 step10000 上实际生成了 391 个 token，随后返回 `finish_reason: "stop"`，低于 512 个 token 的上限。
+从 `choices[0].text` 读取续写文本。`finish_reason` 为 `"stop"` 表示生成已达到停止条件。
 
 更多用法见 [NCP 使用指南](docs/en/advance/ncp.md)。
 

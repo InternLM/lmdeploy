@@ -56,7 +56,7 @@ The pipeline loads the model once. Pass a plain text prompt with `do_preprocess=
 
 ### Serve an OpenAI-compatible API
 
-Set `MODEL_PATH` to the checkpoint directory and start the server. The step10000 YaRN checkpoint used here needs `--hf-overrides` because its `config.json` omits `numerical_reference`. If your checkpoint already declares the reference, use its configured value.
+Set `MODEL_PATH` to the directory containing your checkpoint. Include the `--hf-overrides` option shown below only if your NCP checkpoint uses YaRN and its `config.json` omits `numerical_reference`.
 
 ```bash
 MODEL_PATH=/path/to/ncp-checkpoint
@@ -76,7 +76,7 @@ curl http://127.0.0.1:23333/v1/completions \
   -d '{"model":"ncp-9b","prompt":"The solar system consists of","max_tokens":512,"temperature":0}'
 ```
 
-Read the continuation from `choices[0].text`. With step10000, this request generated 391 tokens and returned `finish_reason: "stop"` before reaching the 512-token limit.
+Read the generated text from `choices[0].text`. A `finish_reason` of `"stop"` means generation reached a stopping condition.
 
 See the [NCP guide](docs/en/advance/ncp.md) for more options.
 
