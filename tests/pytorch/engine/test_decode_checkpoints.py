@@ -871,3 +871,43 @@ def test_decode_publication_preserves_blocks_used_by_prefetched_forward():
     # after both temporary copy pins and Store leases have been released.
     refs = scheduler.block_manager.allocator.get_ref_count(prefetched_blocks[1])
     assert (refs > 0).all()
+
+
+@pytest.mark.parametrize('save_first', [False, True])
+def test_store_grid_and_local_decode_have_independent_boundaries(monkeypatch, save_first):
+    from lmdeploy.pytorch import envs
+
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
+    scheduler = _scheduler(local=True, store=True, compact=True, alignment=64,
+                           interval=0, save_first=save_first)
+    assert scheduler.cache_config.enable_decode_checkpoints
+    owner = scheduler.state_manager
+    seq = scheduler.add_session(0).add_sequence(list(range(190)))
+    owner.allocate(seq)
+    bank = owner.bank_for(seq)
+    assert owner.promote_to_decode(bank)
+    seq.update_token_ids([50], draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.PREFILL)
+
+    for step, want_local, want_store in [(192, save_first, False), (256, False, True)]:
+        seq.update_token_ids([51] * (step - 2 - seq.num_history_ids),
+                             draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.DECODE)
+        scheduler.block_manager.allocate(seq, prealloc_size=8)
+        access = owner.submit_decode((bank,))
+        reserved = scheduler.decode_checkpoints.prepare(
+            [seq], None, SimpleNamespace(max_q_seqlen=4), access_id=access.access_id)
+        owner.acknowledge(access.access_id)
+        seq.update_token_ids([51, 52, 53], draft_token_ids=[54, 55, 56], mode=UpdateTokenMode.DECODE)
+        if want_local or want_store:
+            batch_id, plan = reserved
+            assert plan[1].tolist() == [step]
+            scheduler.decode_checkpoints.finish(batch_id, torch.tensor([True]))
+        else:
+            assert reserved is None
+        metadata = scheduler.build_connector_meta([])
+        if want_store:
+            save, = metadata.save_requests
+            assert save.state.boundary_tokens == step and save.block_ids
+            scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+        else:
+            assert metadata is None or not metadata.save_requests
+        assert seq.prefix_cache.last_decode_save_step == (192 if save_first else -1)

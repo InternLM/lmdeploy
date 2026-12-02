@@ -110,7 +110,7 @@ class MooncakeStoreWorker:
 
         extra_config = kv_transfer_config.kv_connector_extra_config
         path = kv_transfer_config._rolling_store_db
-        self._rolling = RollingRegistry(path) if path and cache_config.compact_state_capacity is not None else None
+        self._rolling = RollingRegistry(path) if path and cache_config.store_checkpoint_interval else None
         self.key_metadata = MooncakeStoreKeyMetadata(
             rolling_namespace=self._rolling.namespace if self._rolling else '',
             model_name=extra_config.get('model_name', 'unnamed-model'),

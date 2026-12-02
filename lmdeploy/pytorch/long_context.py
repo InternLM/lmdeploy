@@ -146,12 +146,22 @@ def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int
     # of which prefix its producer originally restored.
     step = end // interval * interval
     last = get_last_prefill_save_step(seq)
-    keep = envs.store_prefill_checkpoint_keep
+    keep = envs.store_checkpoint_keep
     if keep > 0 and last and step < ((last - 1) // interval - keep + 1) * interval:
         return 0
     if last and start < step < last and (step == end or (step - start) % stride == 0):
         return step if seq.is_prefix_cache_boundary_safe(step) else 0
     return 0
+
+
+def get_store_decode_step(seq: 'SchedulerSequence', minimum: int, maximum: int) -> int | None:
+    """First absolute Store grid boundary retained by this forward after the prompt."""
+    interval = seq._seq_meta.store_checkpoint_interval
+    if interval <= 0 or seq.logprob_start_pos >= 0:
+        return None
+    earliest = max(minimum, seq.input_end_pos, 1)
+    grid = (earliest + interval - 1) // interval * interval
+    return grid if grid <= maximum and seq.is_prefix_cache_boundary_safe(grid) else None
 
 
 def get_decode_save_step(seq: 'SchedulerSequence', min_step: int, max_step: int) -> int | None:

@@ -31,8 +31,8 @@ class Store:
 
 @pytest.fixture
 def registries(monkeypatch):
-    monkeypatch.setattr(envs, 'store_prefill_checkpoint_interval', 4096)
-    monkeypatch.setattr(envs, 'store_prefill_checkpoint_keep', 2)
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 4096)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
     config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
     prepare_registry(config)
     other = copy.deepcopy(config)
@@ -57,11 +57,11 @@ def test_positions(end, keep, expected):
 def test_disabled_and_isolated(monkeypatch):
     config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
     for interval, keep in [(0, 2), (4096, 0)]:
-        monkeypatch.setattr(envs, 'store_prefill_checkpoint_interval', interval)
-        monkeypatch.setattr(envs, 'store_prefill_checkpoint_keep', keep)
+        monkeypatch.setattr(envs, 'store_checkpoint_interval', interval)
+        monkeypatch.setattr(envs, 'store_checkpoint_keep', keep)
         prepare_registry(config)
         assert config._rolling_store_db is None
-    monkeypatch.setattr(envs, 'store_prefill_checkpoint_keep', 2)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
     other = copy.deepcopy(config)
     prepare_registry(config)
     prepare_registry(other)
@@ -79,16 +79,16 @@ def test_success_cancel_and_late_completion(registries):
             store.keys.add(key)
             return True
         a.transfer(h, key, send)
-    old = a.begin('session', [b'shared', b'old'])
-    sibling = b.begin('sibling', [b'shared'])
+    old = a.begin('session', {64: b'shared', 128: b'old'})
+    sibling = b.begin('sibling', {64: b'shared'})
     b.finish(sibling, True)
     a.finish(old, True)
-    cancelled = b.begin('session', [b'cancelled'])
-    pending = a.begin('session', [b'late'])
+    cancelled = b.begin('session', {64: b'cancelled'})
+    pending = a.begin('session', {64: b'late'})
     for digest in (b'shared', b'old', b'cancelled', b'late', b'new'):
         put(digest)
     b.finish(cancelled, False)
-    newest = b.begin('session', [b'new'])
+    newest = b.begin('session', {64: b'new'})
     b.finish(newest, True)
     b.sweep(store)
     assert store.keys == {h.hex() for h in (b'shared', b'late', b'new')}
@@ -97,7 +97,7 @@ def test_success_cancel_and_late_completion(registries):
     assert store.keys == {h.hex() for h in (b'shared', b'new')}
 
 
-def test_shards_readers_transfers_and_decode_alias(registries, monkeypatch):
+def test_shards_readers_transfers_and_native_lease(registries, monkeypatch):
     from lmdeploy.pytorch.kv_connector.mooncake.store import rolling
     a, b = registries
     store = Store()
@@ -110,7 +110,7 @@ def test_shards_readers_transfers_and_decode_alias(registries, monkeypatch):
         a.transfer(b'h', key, lambda: put(key))
     assert b.reserve_lookup(['tp0', 'tp1'])
     b.sweep(store)
-    reader = b.begin(None, [])
+    reader = b.begin(None, {})
     b.bind_read(reader, b'h')
     clock[0] += 61
     b.sweep(store)
@@ -121,15 +121,16 @@ def test_shards_readers_transfers_and_decode_alias(registries, monkeypatch):
         b.sweep(store)
         assert store.keys == {'tp0', 'tp1'}
         return True
-    a.transfer(b'h', 'tp0', send, protect=True)
-    store.leased.clear()
+    a.transfer(b'h', 'tp0', send)
+    assert store.keys == {'tp0', 'tp1'}
+    store.leased = {'tp0'}
     clock[0] += 4
     b.sweep(store)
     assert store.keys == {'tp0'}
     assert not b.reserve_lookup(['tp0', 'tp1'])
-    store.keys.clear()
+    store.leased.clear()
     clock[0] += 61
-    a.forget_evicted(store)
+    a.sweep(store)
     assert not a.reserve_lookup(['tp0'])
 
 
@@ -156,3 +157,67 @@ def test_only_state_keys_are_scoped_to_the_registry(registries):
     digest = bytes(32)
     assert build_store_key(normal, 0, digest) == build_store_key(rolling, 0, digest)
     assert build_store_key(normal, 0, digest, group_id=1) != build_store_key(rolling, 0, digest, group_id=1)
+
+
+def test_prefill_and_accepted_decode_share_one_window(registries):
+    a, b = registries
+    store = Store()
+
+    def write_key(digest):
+        def put():
+            store.keys.add(digest)
+            return True
+        a.transfer(digest.encode(), digest, put)
+
+    turn = a.begin('A', {256: b'p', 512: b'q', 640: b'end'}, endpoint=640)
+    sibling = b.begin('B', {256: b'p'})
+    b.finish(sibling, True)
+    for key in ('p', 'q', 'end'):
+        write_key(key)
+    a.stage_saves([(turn, 1, 768, b'd1', True)])
+    write_key('d1')
+    b.sweep(store)
+    assert store.keys == {'p', 'q', 'end', 'd1'}
+    a.finish_save(turn, 1, False, 256, 2)
+    b.sweep(store)
+    assert store.keys == {'p', 'q', 'end'}
+
+    a.stage_saves([(turn, 2, 768, b'd1', True), (turn, 3, 1024, b'd2', True)])
+    write_key('d1')
+    write_key('d2')
+    a.finish(turn, True)
+    # Completion order cannot restore an older grid after a newer one.
+    a.finish_save(turn, 3, True, 256, 2)
+    a.finish_save(turn, 2, True, 256, 2)
+    a.finish_save(turn, 2, True, 256, 2)
+    b.sweep(store)
+    assert store.keys == {'p', 'end', 'd1', 'd2'}
+    other = b.begin('A', {})
+    b.finish(other, True)
+    b.sweep(store)
+    assert store.keys == {'p'}
+
+
+def test_late_decode_after_new_turn_and_anonymous_completion(registries):
+    a, b = registries
+    store = Store()
+    turn = a.begin('A', {})
+    a.stage_saves([(turn, 1, 256, b'late', True)])
+    a.finish(turn, True)
+    next_turn = b.begin('A', {})
+    b.finish(next_turn, True)
+    a.transfer(b'late', 'old-key', lambda: True)
+    store.keys.add('old-key')
+    a.finish_save(turn, 1, True, 256, 1)
+    b.sweep(store)
+    assert not store.keys
+
+    anon = a.begin(None, {128: b'end', 256: b'old'}, endpoint=128)
+    a.stage_saves([(anon, 2, 512, b'new', True)])
+    for key in ('end', 'old', 'new'):
+        a.transfer(key.encode(), key, lambda: True)
+        store.keys.add(key)
+    a.finish(anon, True)
+    a.finish_save(anon, 2, True, 256, 1)
+    b.sweep(store)
+    assert store.keys == {'end', 'new'}

@@ -47,54 +47,39 @@ Supported MTP methods use token lookahead instead of block rewind for both
 local and Store matches, so they do not require extra KV blocks beyond the
 saved state boundary for remote reuse.
 
-### Intermediate prefill states in Mooncake Store
+### Mooncake Store checkpoint spacing and retention
 
-On a Mooncake producer with compact state and `--prefill-save-last-only`,
-set `LMDEPLOY_STORE_PREFILL_CHECKPOINT_INTERVAL=16384` before startup to
-publish additional recurrent and convolution states at absolute token positions.
-Choose a positive interval divisible by both the prefill save alignment and the
-compact checkpoint stride. The normal checkpoint takes priority. If a chunk
-has no normal checkpoint, it tries only the deepest interval boundary within
-the chunk; an unsafe multimodal boundary or unsupported offset is skipped.
-Inputs with raw embeddings are ineligible.
-
-Each intermediate PUT contains only state. A consumer can resume there once it
-can also match the ordinary attention KV through that boundary, including any
-MTP lookahead. These writes do not publish local trie checkpoints. Each rank
-admits at most two intermediate writes in flight. An intermediate save leaves
-one Store credit and, when allocating a new unit, one free optional state unit
-for ordinary work. Capacity or an unsafe boundary can still prevent a save.
-
-The default interval is `0`. Restart with `0` to stop producing intermediate
-states. Compatible entries already in Store remain available for lookup.
-Use a distinct Store `cache_prefix` for incompatible model, draft or adapter
-weights, and separate namespaces when comparing cold-cache runs.
-
-To bound intermediate states per conversation in a single-node `kv_both` service:
+A compact-state Mooncake producer using `--prefill-save-last-only` can export recurrent and convolution states
+on one absolute token grid. The grid spans the prompt and the accepted continuation.
 
 ```bash
-export LMDEPLOY_STORE_PREFILL_CHECKPOINT_INTERVAL=4096
-export LMDEPLOY_STORE_PREFILL_CHECKPOINT_KEEP=2
+export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
+export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 ```
 
-The interval is in tokens. A positive keep count selects the last **N** positive absolute grid points **strictly before**
-the safe prefill end, plus the end itself. For an aligned end of 103,040, the example selects 98,304, 102,400 and
-103,040. An interval of 8,192 selects 90,112, 98,304 and 103,040. These are candidate positions: chunk boundaries,
-existing hits, input safety and transfer capacity determine which snapshots are actually written. The keep count
-defaults to `0`, which preserves the fixed-grid policy when an interval is configured. An interval of `0` disables
-intermediate publication and rolling ownership.
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | Token distance between Store grid points. Choose a positive multiple of the compact checkpoint stride (64) and the prefill save alignment. Zero disables the additional grid and uses the existing Store save policy. |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `0` | Number of internal grid positions to retain per conversation, plus its ordinary safe prompt-end checkpoint. With a positive interval, zero leaves grid entries to normal Store eviction. |
 
-Supply a stable `X-Correlation-ID` across the chat requests in one conversation (or use
-`GenerationConfig.rolling_conversation` in Python). On successful completion, the new turn replaces the conversation's
-previous claims. Other conversations, pending reads/writes and ordinary decode snapshots can keep a state alive.
-Without a conversation ID, the Store manages the lifetime of the published states. The cap applies to prefill claims
-per conversation; multiple requests in flight can hold additional temporary claims. Local HBM checkpoint policy and
-the existing decode options are independent.
+For example, a 16,257-token prompt with 64-token alignment has a safe end at 16,256. The example configuration
+selects 8,192 and 12,288 as internal candidates. When generation crosses 16,384 and the verified snapshot is
+successfully stored, the window contains **12,288, 16,256 (prompt end), and 16,384**. The 8,192 state can then be reclaimed.
 
-The service automatically creates a private SQLite registry on the local temporary filesystem and shares it among its
-ranks. Rolling state keys belong to this launch. Independently launched services and restarts have separate rolling
-state namespaces. Attention KV retains its existing namespace. All ranks participating in rolling ownership must share
-the launch's temporary directory.
+During prefill each chunk can export at most one intermediate state and the ordinary checkpoint has priority.
+An intermediate PUT carries only the state. During decode the connector also publishes the attention KV needed
+through the boundary. Publication requires a retained, accepted state, its required lookahead, and available
+transfer capacity. Failed writes leave the previous claims in place. Raw embeddings and unsafe multimodal boundaries
+are ineligible. With a positive grid interval the two local decode CLI options still govern HBM snapshots;
+Store captures decode at absolute grid positions, including when both local options are off.
+
+Rolling ownership is supported in a single-node `kv_both` service. Use a stable `X-Correlation-ID` across chat turns,
+or set `GenerationConfig.rolling_conversation` in Python. Each successful turn replaces that conversation's old
+claims. The collector preserves other conversations' claims, in-flight I/O and active readers. Without an ID, the
+window still advances within the request and its final states follow normal Store eviction. Pending operations can
+temporarily hold additional states. The service automatically creates a SQLite registry in its shared local temporary
+directory. Each launch owns its rolling state namespace; ordinary attention KV uses the existing namespace.
+Use a different Store `cache_prefix` for incompatible weights.
 
 ## GLM-5.3-Flash
 

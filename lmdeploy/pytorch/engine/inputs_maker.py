@@ -1270,7 +1270,7 @@ class InputsMakerAsync:
                     if plan.chunk_end != end:
                         raise ValueError('Compact checkpoint planning disagrees with the scheduled forward end.')
                     step = plan.checkpoint_step
-                    interval = _envs.store_prefill_checkpoint_interval
+                    interval = _envs.store_checkpoint_interval
                     if not step and interval:
                         step = get_store_interval_checkpoint(seq, seq.num_history_ids, end, interval)
                     planned_steps.append(step)

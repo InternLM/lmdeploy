@@ -37,37 +37,33 @@ Hybrid attention 模型复用前缀时，需要同时具备 full-attention KV bl
 支持的 MTP 方法在本地和 Store 匹配时均使用 token lookahead，不采用整块回退，
 因此远端复用无需 state 边界之后的额外 KV blocks。
 
-### 向 Mooncake Store 发布中间 prefill 状态
+### Mooncake Store 的 checkpoint 间隔与保留数量
 
-启用 compact state 和 `--prefill-save-last-only` 的 Mooncake 生产方可在启动前设置
-`LMDEPLOY_STORE_PREFILL_CHECKPOINT_INTERVAL=16384`，按绝对 token 位置额外保存递归状态和卷积历史。
-周期须为保存对齐粒度与 compact checkpoint 步长的公倍数。每个请求每个分块最多导出一份，常规 checkpoint 优先；
-没有常规点时只检查块内最深的周期网格点。边界切入多模态片段、偏移不受支持或输入包含原始 embeddings 时跳过。
-
-中间快照只发布到 Store。后续请求还需要匹配到该位置的普通 attention KV，以及 MTP 所需的后继 token。
-每个 rank 最多允许两笔额外写入在途。周期写入会留下一个 Store 写入额度，需要新分配时也会留下一个可选物理状态槽。
-默认周期为 `0`；以 `0` 重启可停止产生新的中间快照，已有兼容快照仍可命中。
-更换模型、草稿或 adapter 权重时使用不同的 Store `cache_prefix`，冷缓存对照也应隔离命名空间。
-
-单机 `kv_both` 服务可以按业务会话滚动保留中间状态：
+启用 compact state 和 `--prefill-save-last-only` 的 Mooncake 生产方可以沿同一条绝对 token 网格保存递归状态和卷积历史。
+网格覆盖本轮输入和模型已经接受的输出。
 
 ```bash
-export LMDEPLOY_STORE_PREFILL_CHECKPOINT_INTERVAL=4096
-export LMDEPLOY_STORE_PREFILL_CHECKPOINT_KEEP=2
+export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
+export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 ```
 
-间隔以 token 计。保留数量 **N** 指安全 prefill 末端之前、最近的 N 个正绝对网格点，末端另计。
-例如末端在 103,040 时，以上配置的候选位置为 98,304、102,400 和 103,040；把间隔改为 8,192，
-候选位置为 90,112、98,304 和 103,040。实际写入还取决于分块、已有命中、边界安全和传输资源。
-数量默认为 `0`，配正间隔时沿用固定网格策略。间隔为 `0` 时关闭中间发布和滚动管理。
+| 环境变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | 相邻 Store 网格点的 token 间隔。正值应是 compact checkpoint 步长（64）和 prefill 保存对齐粒度的公倍数。设为零沿用原有 Store 保存策略。 |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `0` | 每个会话保留的内部网格点数，常规的安全输入末端另计。间隔为正而数量为零时，网格状态由 Store 正常淘汰。 |
 
-同一业务会话的 chat 请求应携带相同的 `X-Correlation-ID`，Python 接口可以传入
-`GenerationConfig.rolling_conversation`。成功结束的一轮会替换该会话的旧引用。其他会话、在途读写及常规
-decode 保存仍可持有状态。没有会话标识时，已发布状态由 Store 管理生命周期。这个上限只统计每个会话
-当前的 prefill 引用，在途请求可以暂时增加引用。本地 HBM 和原有 decode 配置独立生效。
+例如输入长度为 16,257、按 64 对齐时，安全输入末端是 16,256。以上配置还会选择 8,192 和 12,288 两个内部候选点。
+当生成跨过 16,384、状态通过接受校验并成功写入后，窗口内是 **12,288、16,256（输入末端）、16,384**。此时可以回收 8,192。
 
-服务自动在本机临时目录中创建 SQLite 注册表，各 rank 共享该目录。本次启动有独立的滚动状态键空间，
-服务重启或独立启动另一实例后使用新的状态键空间。Attention KV 沿用已有键空间。
+prefill 每个分块最多额外导出一个内部状态，常规 checkpoint 优先。中间 PUT 只写状态。decode 到达网格点时还会发布恢复到该位置所需的
+attention KV。实际写入取决于 forward 是否保有精确状态、MTP 后继 token 是否确认、边界是否安全以及传输资源是否可用。
+写入失败时保留上一组引用。原始 embeddings 和不安全的多模态边界会跳过。间隔为正时，已有的两个 decode CLI 参数继续控制本地 HBM
+快照；即使两项都关闭，Store 也会按绝对网格保存 decode 状态。
+
+滚动模式支持单机 `kv_both` 服务。同一业务会话的 chat 请求应使用稳定的 `X-Correlation-ID`，Python 接口也可传入
+`GenerationConfig.rolling_conversation`。成功结束的新一轮会替换该会话的旧引用。其他会话、在途写入和活跃读取可以继续持有状态。
+没有会话标识时，本次请求内仍会滚动，最后一组状态由 Store 正常淘汰。在途操作可能临时增加引用。各 rank 共用启动时自动创建的本地
+SQLite 注册表和本次启动的滚动状态键空间，attention KV 沿用已有键空间。更换不兼容的权重时请使用不同的 Store `cache_prefix`。
 
 ## GLM-5.3-Flash
 

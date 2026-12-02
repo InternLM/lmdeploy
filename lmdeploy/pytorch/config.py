@@ -246,10 +246,28 @@ class CacheConfig:
         return self.enable_prefix_caching or self.use_mooncake_store
 
     @property
+    def store_checkpoint_interval(self) -> int:
+        """Absolute grid for accepted Store snapshots, independent of local decode retention."""
+        if (not self.use_mooncake_store or not self.kv_transfer_config.is_kv_producer
+                or not self.prefill_save_last_only or self.compact_state_capacity is None
+                or self.compact_state_capacity.runtime_is_auxiliary):
+            return 0
+        from lmdeploy.pytorch import envs
+        interval = envs.store_checkpoint_interval
+        if interval <= 0:
+            return 0
+        if interval % 64 or interval % self.prefill_save_alignment:
+            if envs.store_checkpoint_keep > 0:
+                raise ValueError('Rolling Store interval must align to both the compact stride (64) and prefill saves')
+            return 0
+        return interval
+
+    @property
     def enable_decode_checkpoints(self) -> bool:
         """Whether an SSM cache owner can save accepted decode states."""
         return bool(self.states_shapes and (self.enable_prefix_caching or self.num_store_state_caches)
-                    and (self.prefix_cache_decode_save_first or self.prefix_cache_decode_state_interval))
+                    and (self.prefix_cache_decode_save_first or self.prefix_cache_decode_state_interval
+                         or self.store_checkpoint_interval))
 
     @property
     def state_lookup_alignment(self) -> int:

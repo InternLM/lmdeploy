@@ -382,7 +382,7 @@ class KVCacheStoreSendingThread(threading.Thread):
         if self._rolling is not None and isinstance(request.state, MooncakeStoreCompactStateSave):
             h = request.state.boundary_hash
             key = build_store_key(self.key_metadata, self.tp_rank, h, group_id=1)
-            return self._rolling.transfer(h, key, lambda: self._save_bytes(task), protect=request.protect_state)
+            return self._rolling.transfer(h, key, lambda: self._save_bytes(task))
         return self._save_bytes(task)
 
     def _save_bytes(self, task: _SaveTask) -> bool:

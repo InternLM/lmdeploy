@@ -426,7 +426,7 @@ def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch):
     from lmdeploy.pytorch.multimodal.data_type import MultiModalData
     from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _maker
 
-    monkeypatch.setattr(envs, 'store_prefill_checkpoint_interval', 256)
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
     monkeypatch.setattr(worker_module.torch.cuda, 'Event', FakeCudaEvent)
     shared = _CompactBytesStore()
 

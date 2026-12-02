@@ -23,10 +23,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger('lmdeploy')
 
 _SCHEMA = """
-CREATE TABLE turns (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, committed INTEGER DEFAULT 0, reader BLOB);
+CREATE TABLE turns (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, committed INTEGER DEFAULT 0, reader BLOB,
+                    grid_step INTEGER DEFAULT 0);
 CREATE UNIQUE INDEX current_turn ON turns(session) WHERE committed = 1;
 CREATE INDEX reader_hash ON turns(reader);
-CREATE TABLE claims (turn INTEGER REFERENCES turns(id) ON DELETE CASCADE, hash BLOB, PRIMARY KEY(turn, hash));
+CREATE TABLE claims (turn INTEGER REFERENCES turns(id) ON DELETE CASCADE, hash BLOB, position INTEGER,
+                     endpoint INTEGER, PRIMARY KEY(turn, hash));
+CREATE TABLE saves (turn INTEGER REFERENCES turns(id) ON DELETE CASCADE, save_id INTEGER, position INTEGER,
+                    hash BLOB, is_grid INTEGER, PRIMARY KEY(turn, save_id));
+CREATE INDEX save_hash ON saves(hash);
 CREATE INDEX claim_hash ON claims(hash);
 CREATE TABLE objects (key TEXT PRIMARY KEY, hash BLOB, io INTEGER DEFAULT 0, present INTEGER DEFAULT 0,
                       protected INTEGER DEFAULT 0, eligible REAL DEFAULT 0);
@@ -39,10 +44,10 @@ def prepare_registry(config: KVTransferConfig | None, num_nodes: int = 1) -> Non
     """Create a private ledger once, before copying the config to DP frontends/workers."""
     if config is None or config.kv_connector != 'MooncakeStoreConnector':
         return
-    keep = envs.store_prefill_checkpoint_keep
+    keep = envs.store_checkpoint_keep
     if keep < 0:
-        raise ValueError('LMDEPLOY_STORE_PREFILL_CHECKPOINT_KEEP must be nonnegative')
-    if not keep or envs.store_prefill_checkpoint_interval <= 0:
+        raise ValueError('LMDEPLOY_STORE_CHECKPOINT_KEEP must be nonnegative')
+    if not keep or envs.store_checkpoint_interval <= 0:
         return
     if config.kv_role != 'kv_both':
         raise ValueError('Rolling Mooncake checkpoint ownership requires kv_role="kv_both" in one service')
@@ -82,10 +87,11 @@ class RollingRegistry:
             db.execute('BEGIN IMMEDIATE')
             yield db
 
-    def begin(self, session: str | None, hashes: list[bytes]) -> int:
+    def begin(self, session: str | None, hashes: dict[int, bytes], endpoint: int | None = None) -> int:
         with self._transaction() as db:
             turn = db.execute('INSERT INTO turns(session) VALUES (?)', (session,)).lastrowid
-            db.executemany('INSERT INTO claims(turn, hash) VALUES (?, ?)', [(turn, h) for h in hashes])
+            db.executemany('INSERT INTO claims(turn, hash, position, endpoint) VALUES (?, ?, ?, ?)',
+                           [(turn, h, step, step == endpoint) for step, h in hashes.items()])
             return turn
 
     def finish(self, turn: int, success: bool) -> None:
@@ -94,6 +100,10 @@ class RollingRegistry:
             if row is None or row[1]:
                 return
             session = row[0]
+            if success and session is None:
+                db.execute('UPDATE turns SET committed=1, reader=NULL WHERE id=?', (turn,))
+                self._release_anonymous(db, turn)
+                return
             if success and session:
                 current = db.execute('SELECT id FROM turns WHERE session=? AND committed=1', (session,)).fetchone()
                 if not current or current[0] < turn:
@@ -102,6 +112,38 @@ class RollingRegistry:
                     db.execute('UPDATE turns SET committed=1, reader=NULL WHERE id=?', (turn,))
                     return
             db.execute('DELETE FROM turns WHERE id=?', (turn,))
+
+    @staticmethod
+    def _release_anonymous(db, turn):
+        # Across HTTP requests only a named conversation has a successor.
+        # Leave exactly the final anonymous window to native Store eviction.
+        if db.execute('SELECT 1 FROM turns WHERE id=? AND committed=1 AND session IS NULL '
+                      'AND NOT EXISTS (SELECT 1 FROM saves WHERE turn=?)', (turn, turn)).fetchone():
+            db.execute('UPDATE objects SET protected=1 WHERE hash IN (SELECT hash FROM claims WHERE turn=?)', (turn,))
+            db.execute('DELETE FROM turns WHERE id=?', (turn,))
+
+    def stage_saves(self, entries: list[tuple[int, int, int, bytes, bool]]) -> None:
+        """Hold provisional keys until all workers report a terminal result."""
+        with self._transaction() as db:
+            db.executemany('INSERT INTO saves(turn, save_id, position, hash, is_grid) VALUES (?, ?, ?, ?, ?)', entries)
+
+    def finish_save(self, turn: int, save_id: int, success: bool, interval: int, keep: int) -> None:
+        with self._transaction() as db:
+            row = db.execute('SELECT position, hash, is_grid FROM saves WHERE turn=? AND save_id=?',
+                             (turn, save_id)).fetchone()
+            if row is None:  # Cancelled or superseded while the Store write was in flight.
+                return
+            step, digest, is_grid = row
+            if success and is_grid:
+                db.execute('UPDATE turns SET grid_step=max(grid_step, ?) WHERE id=?', (step, turn))
+                latest, = db.execute('SELECT grid_step FROM turns WHERE id=?', (turn,)).fetchone()
+                cutoff = latest - min(keep, latest // interval) * interval
+                if step > cutoff:
+                    db.execute('INSERT OR IGNORE INTO claims(turn, hash, position, endpoint) VALUES (?, ?, ?, 0)',
+                               (turn, digest, step))
+                db.execute('DELETE FROM claims WHERE turn=? AND endpoint=0 AND position<=?', (turn, cutoff))
+            db.execute('DELETE FROM saves WHERE turn=? AND save_id=?', (turn, save_id))
+            self._release_anonymous(db, turn)
 
     def reserve_lookup(self, keys: list[str]) -> bool:
         # Existence was checked outside this transaction. GC may have removed a
@@ -116,7 +158,7 @@ class RollingRegistry:
         with self._transaction() as db:
             db.execute('UPDATE turns SET reader=? WHERE id=?', (digest, turn))
 
-    def transfer(self, digest: bytes, key: str, action: Callable[[], bool], *, protect: bool = False) -> bool:
+    def transfer(self, digest: bytes, key: str, action: Callable[[], bool]) -> bool:
         # Pin the actual TP shard. A prefix claim protects every shard of the same hash.
         with self._transaction() as db:
             db.execute('INSERT INTO objects(key, hash, io) VALUES (?, ?, 1) '
@@ -127,8 +169,7 @@ class RollingRegistry:
             return success
         finally:
             with self._transaction() as db:
-                db.execute('UPDATE objects SET io=io-1, present=max(present, ?), protected=max(protected, ?) '
-                           'WHERE key=?', (int(success), int(success and protect), key))
+                db.execute('UPDATE objects SET io=io-1, present=max(present, ?) WHERE key=?', (int(success), key))
                 db.execute('DELETE FROM objects WHERE key=? AND present=0 AND io=0', (key,))
 
     def sweep(self, store) -> None:
@@ -136,6 +177,7 @@ class RollingRegistry:
             now = time.monotonic()
             rows = db.execute('SELECT key FROM objects AS o WHERE protected=0 AND io=0 AND present=1 AND eligible<=? '
                               'AND NOT EXISTS (SELECT 1 FROM claims WHERE hash=o.hash) '
+                              'AND NOT EXISTS (SELECT 1 FROM saves WHERE hash=o.hash) '
                               'AND NOT EXISTS (SELECT 1 FROM turns WHERE reader=o.hash) LIMIT 32', (now,)).fetchall()
             keys = [key for key, in rows]
             if not keys:

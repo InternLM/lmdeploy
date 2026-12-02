@@ -511,7 +511,6 @@ class MooncakeStoreSaveRequest:
     logical_block_ids: tuple[int, ...]
     block_hashes: tuple[bytes, ...]
     state: MooncakeStoreStateSave | MooncakeStoreCompactStateSave | None = None
-    protect_state: bool = False
 
 
 @dataclass(frozen=True)
