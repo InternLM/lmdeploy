@@ -94,8 +94,8 @@ class Sm90MegaMoE:
         self.shared_block_m = self._shared_block_m(capacity)
 
     def release_workspaces(self):
-        # The model agent has drained local CUDA work and reset its graphs.
-        # Wait for every peer before unmapping memory that a peer kernel can access.
+        """Unmap both workspaces after all EP peers drain their CUDA work."""
+        # The agent has already drained local work and reset its graphs.
         torch.distributed.barrier(group=self.group)
         for runner in (self, self.prefill_runner):
             if runner is not None and runner.workspace is not None:
@@ -104,7 +104,7 @@ class Sm90MegaMoE:
                 runner.workspace = None
 
     def restore_workspaces(self):
-        # Symmetric-memory rendezvous must follow the original construction order.
+        """Recreate missing symmetric buffers in decode-then-prefill order."""
         for runner in (self, self.prefill_runner):
             if runner is not None and runner.workspace is None:
                 runner.workspace = runner._allocate_workspace()
@@ -116,9 +116,12 @@ class Sm90MegaMoE:
         experts.impl.prefill_gate_up_projection = self._prefill_interleaved
 
     def _prefill_interleaved(self, input_fp8, weight_fp8, m_indices):
+        """Run the DeepEP fallback projection on interleaved gate/up
+        weights."""
         return project_gate_up(input_fp8, weight_fp8, m_indices, self._interleaved_act, gemm=self._gemm_gate_up)
 
     def prepare_weights(self, experts: FusedMoEBlockedF8, previous: ExpertWeights | None) -> ExpertWeights:
+        """Pack local expert scales, reusing their buffers on weight reload."""
         from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 
         if not isinstance(experts, FusedMoEBlockedF8) or experts.gate_up.weight.dtype != torch.float8_e4m3fn:
@@ -163,6 +166,7 @@ class Sm90MegaMoE:
         return None
 
     def stage_inputs(self, hidden, topk_weights, topk_ids, shared_block_m):
+        """Quantize input rows and mask padding before expert dispatch."""
         manager = get_step_ctx_manager()
         ctx = manager.current_context() if manager is not None else None
         ws = self.workspace
@@ -177,6 +181,7 @@ class Sm90MegaMoE:
             shared_block_m, ws.shared_l1_acts_sf.stride(1), num_warps=8)
 
     def _shared_block_m(self, token_hint):
+        """Cache the provider tile height for each group-wide token hint."""
         block_m = self._shared_block_ms.get(token_hint)
         if block_m is None:
             block_m = self._get_block_m(self.group.size(), self.num_experts, self.workspace.num_max_tokens_per_rank,
@@ -185,6 +190,7 @@ class Sm90MegaMoE:
         return block_m
 
     def _token_hint(self):
+        """Use the mean EP row count for adaptive prefill tiling."""
         if self.adaptive_block_m:
             ctx = get_step_ctx_manager().current_context()
             if ctx.dp_meta is not None and ctx.dp_meta.dp_token_counts:
@@ -193,6 +199,7 @@ class Sm90MegaMoE:
         return self.capacity
 
     def prepare_shared_weights(self, shared_expert, previous=None):
+        """Pack shared-expert weights and update existing buffers in place."""
         gate_up, down = shared_expert.gate_up_proj, shared_expert.down_proj
         packed = self._transform_weights((gate_up.weight, gate_up.weight_scale_inv),
                                          (down.weight, down.weight_scale_inv), arch_major=9)
@@ -222,6 +229,7 @@ class Sm90MegaMoE:
 
 
 def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_ctx: BuildModelContext) -> Sm90MegaMoE:
+    """Build the decode runner and a larger prefill runner when needed."""
     dist_ctx = get_dist_manager().current_context()
     dist_config = dist_ctx.dist_config
     if (dist_config.dp, dist_config.ep, dist_config.tp) != (8, 8, 1):

@@ -573,6 +573,7 @@ class Glm5NextMoE(DeepseekV2MoE):
 
     @property
     def mega_moe_weights(self):
+        """Return routed weights and packed scales for the fused runner."""
         if self.mega_moe is None or self._mega_gate_up_scale is None:
             return None
         gate_up = self.experts.gate_up.weight
@@ -582,6 +583,8 @@ class Glm5NextMoE(DeepseekV2MoE):
 
     @property
     def mega_moe_shared_weights(self):
+        """Return shared-expert weights with any checkpoint aliases
+        resolved."""
         if self.mega_moe is None or self._mega_shared_gate_up is None:
             return None
         down = self.shared_experts.down_proj
@@ -2043,6 +2046,8 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return None if match is None else int(match.group(1))
 
     def load_lora_weights(self, weights: Iterable[tuple[str, torch.Tensor]], adapter_id: int):
+        """Load adapters after checking compatibility with shared-expert
+        fusion."""
         from lmdeploy.pytorch.adapter.adapter import load_lora_weights
 
         if self.mega_moe is not None:
