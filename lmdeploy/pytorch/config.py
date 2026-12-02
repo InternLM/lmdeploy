@@ -4,12 +4,11 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from math import gcd
-from numbers import Integral
 from typing import Any, Literal
 
 import torch
 
-from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy, _validate_parallel_sizes
+from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 from lmdeploy.utils import get_logger, is_bf16_supported
@@ -275,7 +274,7 @@ class DistConfig:
     world_size: int = 1
 
     # tp
-    tp: int = 1  # Requested TP on construction, attention TP at runtime.
+    tp: int = 1  # default tp, equal to attn_tp
     dcp: int = 1  # decode context parallelism inside attention tp
     attn_tp: int = None  # tp for attention
     mlp_tp: int = None  # tp for mlp
@@ -289,50 +288,58 @@ class DistConfig:
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
 
     def __post_init__(self):
-        requested_tp = self.tp
-        _validate_parallel_sizes(requested_tp, self.dp, self.ep, self.dcp, self.dp_rank)
+        """Post init."""
+        assert self.dp_rank < self.dp
+        assert self.dp >= 1
+        assert self.dcp >= 1
 
-        # Resolve the two feed-forward widths independently of each other.
-        expert_default = 1 if self.ep > 1 else requested_tp
-        self.mlp_tp = self._layer_tp('mlp_tp_size', self.mlp_tp, requested_tp, requested_tp)
-        self.moe_tp = self._layer_tp('moe_tp_size', self.moe_tp, expert_default, requested_tp)
-        if self.ep > 1 and self.moe_tp != 1:
-            raise ValueError(f'moe_tp_size must be 1 with ep={self.ep}, got {self.moe_tp}')
+        dp = self.dp
+        tp = self.tp
+        ep = self.ep
 
-        self.world_size = self.ep if self.ep > 1 else requested_tp
-        if self.world_size % requested_tp:
-            raise ValueError(f'world_size ({self.world_size}) must be divisible by requested tp ({requested_tp})')
-        if self.world_size % self.dp:
-            raise ValueError(f'world_size ({self.world_size}) must be divisible by dp ({self.dp})')
+        # ignore layer to for dp==1
+        if dp == 1:
+            self.mlp_tp = None
+            self.attn_tp = None
+            self.moe_tp = None
 
-        # Each attention replica must cover exactly its share of the workers.
-        replica_size = self.world_size // self.dp
-        self.attn_tp = self._layer_tp('attn_tp_size', self.attn_tp, replica_size, requested_tp)
-        if self.attn_tp != replica_size:
-            raise ValueError(f'attn_tp_size ({self.attn_tp}) must equal world_size ({self.world_size}) '
-                             f'/ dp ({self.dp}) = {replica_size}')
-        if self.attn_tp % self.dcp:
-            raise ValueError(f'attn_tp ({self.attn_tp}) must be divisible by dcp ({self.dcp})')
+        # mlp and moe tp
+        self.mlp_tp = self.mlp_tp or tp
+        self.moe_tp = self.moe_tp or (1 if ep > 1 else self.mlp_tp)
 
-        for name, size, default in (('mlp_tp_size', self.mlp_tp, requested_tp),
-                                    ('moe_tp_size', self.moe_tp, expert_default)):
-            if self.dp == 1 and size != default:
-                raise ValueError(f'{name} must be {default} with dp=1, got {size}')
-            if size != 1 and size % self.attn_tp:
-                raise ValueError(f'{name} ({size}) must be 1 or a multiple of attn_tp ({self.attn_tp})')
+        # world_size
+        world_size = ep if ep > 1 else max(self.mlp_tp, self.moe_tp)
+        self.world_size = world_size
+        assert (world_size >= dp and world_size % dp == 0), (f'world_size {world_size}, dp {dp}')
+        assert (world_size >= ep and world_size % ep == 0), (f'world_size {world_size}, ep {ep}')
+        assert (world_size >= self.mlp_tp
+                and world_size % self.mlp_tp == 0), (f'world_size {world_size}, mlp_tp {self.mlp_tp}')
+        assert (world_size >= self.moe_tp
+                and world_size % self.moe_tp == 0), (f'world_size {world_size}, moe_tp {self.moe_tp}')
 
+        # attn tp
+        self.attn_tp = self.attn_tp or self.world_size // dp
         self.tp = self.attn_tp
-        self.mlp_tp_mode = TPMode.DP_TP if self.mlp_tp > self.attn_tp else TPMode.DEFAULT
-        self.moe_tp_mode = TPMode.DP_TP if self.moe_tp > self.attn_tp else TPMode.DEFAULT
+        if self.dcp > 1:
+            if self.attn_tp * dp != world_size:
+                raise ValueError(f'DCP requires attn_tp ({self.attn_tp}) times dp ({dp}) '
+                                 f'to equal world_size ({world_size})')
+            if self.attn_tp % self.dcp:
+                raise ValueError(f'attn_tp ({self.attn_tp}) must be divisible by dcp ({self.dcp})')
+            if ep > 1 and self.moe_tp != 1:
+                raise ValueError('DCP with expert parallelism requires moe_tp_size=1')
+        if self.mlp_tp > 1:
+            assert (self.mlp_tp >= self.attn_tp
+                    and self.mlp_tp % self.attn_tp == 0), (f'mlp_tp {self.mlp_tp}, attn_tp {self.attn_tp}')
+        if self.moe_tp > 1:
+            assert (self.moe_tp >= self.attn_tp
+                    and self.moe_tp % self.attn_tp == 0), (f'moe_tp {self.moe_tp}, attn_tp {self.attn_tp}')
+        assert (world_size >= self.attn_tp
+                and world_size % self.attn_tp == 0), (f'world_size {world_size}, attn_tp {self.attn_tp}')
 
-    @staticmethod
-    def _layer_tp(name: str, size: int | None, default: int, requested_tp: int) -> int:
-        if size is not None and (not isinstance(size, Integral) or isinstance(size, bool) or size < 0):
-            raise ValueError(f'{name} must be a nonnegative integer or None, got {size!r}')
-        size = size or default  # None and 0 both select the layer default.
-        if requested_tp % size:
-            raise ValueError(f'{name} ({size}) must divide requested tp ({requested_tp})')
-        return size
+        # tp mode
+        self.mlp_tp_mode = TPMode.DEFAULT if (self.mlp_tp in [1, self.attn_tp]) else TPMode.DP_TP
+        self.moe_tp_mode = TPMode.DEFAULT if (self.moe_tp in [1, self.attn_tp]) else TPMode.DP_TP
 
     def get_tp_by_layer(self, layer_type: str):
         """Get tp by layer type."""

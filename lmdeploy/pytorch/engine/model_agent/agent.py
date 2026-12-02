@@ -424,8 +424,9 @@ class BaseModelAgent:
         self.device = device
         self.rank = rank
 
+        tp = self.dist_config.tp
         world_size = self.dist_config.world_size
-        self.tp = self.dist_config.attn_tp
+        self.tp = tp
         self.world_size = world_size
         self.need_output = rank % self.dist_config.attn_tp == 0
 

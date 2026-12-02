@@ -53,7 +53,7 @@ For Python, use `PytorchEngineConfig(tp=4, dcp=2)`.
 
 ### DCP groups within an attention replica
 
-Each attention replica uses `attn_tp` GPUs. DCP partitions those GPUs into `attn_tp / dcp` groups, so `attn_tp` must be divisible by `dcp`. DCP reuses the GPUs already assigned to the replica. For the calculation of `attn_tp`, see [Parallel configuration for the PyTorch engine](../inference/pytorch.md#parallel-configuration-for-the-pytorch-engine).
+Each attention replica uses `attn_tp` GPUs. DCP partitions those GPUs into `attn_tp / dcp` groups, so `attn_tp` must be divisible by `dcp`. DCP reuses the GPUs already assigned to the replica.
 
 For example, `tp=8, dp=2, ep=8, dcp=2` uses eight GPUs. Each of the two attention replicas contains four GPUs and forms two DCP groups.
 

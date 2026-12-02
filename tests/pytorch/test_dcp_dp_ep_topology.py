@@ -148,7 +148,7 @@ def _check_captured_gather(context, device, expected_dcp):
     torch.cuda.synchronize()
 
 
-def _topology_worker(rank, rendezvous, dcp, tp=8, dp=2, ep=8, backend='nccl', mlp_tp=None):
+def _topology_worker(rank, rendezvous, dcp, tp=8, dp=2, ep=8, backend='nccl', mlp_tp=None, moe_tp=None):
     from lmdeploy.messages import PytorchEngineConfig
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
@@ -160,9 +160,12 @@ def _topology_worker(rank, rendezvous, dcp, tp=8, dp=2, ep=8, backend='nccl', ml
     dist.init_process_group(backend, init_method=rendezvous, rank=rank, world_size=WORLD,
                             timeout=timedelta(seconds=120))
     attn_tp = WORLD // dp
-    config = PytorchEngineConfig(tp=tp, dp=dp, ep=ep, dcp=dcp, mlp_tp_size=mlp_tp, dp_rank=rank // attn_tp)
+    config = PytorchEngineConfig(tp=tp, dp=dp, ep=ep, dcp=dcp, mlp_tp_size=mlp_tp, moe_tp_size=moe_tp,
+                                 dp_rank=rank // attn_tp)
     cfg = DistConfig.from_engine_config(config)
-    assert (cfg.world_size, cfg.attn_tp, cfg.mlp_tp, cfg.moe_tp) == (WORLD, attn_tp, mlp_tp or tp, 1 if ep > 1 else tp)
+    assert (cfg.world_size, cfg.attn_tp) == (WORLD, attn_tp)
+    assert cfg.mlp_tp == (mlp_tp or tp)
+    assert cfg.moe_tp == (moe_tp or (1 if ep > 1 else cfg.mlp_tp))
     context = DistContext.build(rank, cfg, ccl_backend=backend)
     try:
         with get_dist_manager().context(context):
@@ -181,7 +184,7 @@ def _gloo_topology_worker(rank, rendezvous):
     layouts = [(8, 1, 1, 2), (8, 1, 8, 2), (8, 2, 1, 2), (8, 2, 8, 2), (8, 2, 8, 4), (4, 4, 8, 2)]
     for tp, dp, ep, dcp in layouts:
         _topology_worker(rank, f'{rendezvous}-{tp}-{dp}-{ep}-{dcp}', dcp, tp, dp, ep, 'gloo')
-    _topology_worker(rank, f'{rendezvous}-mlp4', 2, 8, 2, 1, 'gloo', mlp_tp=4)
+    _topology_worker(rank, f'{rendezvous}-mlp4', 2, 8, 2, 1, 'gloo', mlp_tp=4, moe_tp=8)
 
 
 def _dp_ep_gqa_worker(rank, rendezvous):
@@ -209,8 +212,8 @@ def test_dcp_multiple_mlp_tp_groups(tmp_path):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 8, reason='requires eight idle CUDA GPUs')
-def test_dcp_mlp_override_preserves_expert_group(tmp_path):
-    spawn_with_timeout(_topology_worker, args=(f'file://{tmp_path}/mlp4', 2, 8, 2, 1, 'nccl', 4),
+def test_dcp_with_explicit_mlp_and_expert_groups(tmp_path):
+    spawn_with_timeout(_topology_worker, args=(f'file://{tmp_path}/mlp4', 2, 8, 2, 1, 'nccl', 4, 8),
                        nprocs=WORLD, timeout=300)
 
 

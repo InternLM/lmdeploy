@@ -7,7 +7,6 @@ from ..check_env.dist import DistChecker
 from ..check_env.model import ModelChecker
 from ..check_env.torch import TorchChecker
 from ..check_env.transformers import TransformersChecker
-from ..config import DistConfig
 from ..disagg.config import EngineRole
 
 
@@ -17,7 +16,6 @@ class EngineChecker(BaseChecker):
     def __init__(self,
                  model_path: str,
                  engine_config: PytorchEngineConfig,
-                 dist_config: DistConfig,
                  trust_remote_code: bool = True,
                  logger=None):
         super().__init__(logger)
@@ -69,7 +67,9 @@ class EngineChecker(BaseChecker):
                 self.register_required_checker(adapter_checker)
 
         # dist
-        dist_checker = DistChecker(dist_config,
+        dist_checker = DistChecker(engine_config.tp,
+                                   engine_config.dp,
+                                   engine_config.ep,
                                    engine_config.distributed_executor_backend,
                                    device_type=engine_config.device_type,
                                    logger=logger)

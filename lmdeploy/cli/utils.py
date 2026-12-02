@@ -176,8 +176,7 @@ class ArgumentHelper:
         return parser.add_argument('--tp',
                                    type=int,
                                    default=1,
-                                   help='Tensor parallel size. In the PyTorch backend this is the maximum TP size '
-                                        'per layer and the default TP size for dense MLPs.')
+                                   help='GPU number used in tensor parallelism. Should be 2^n')
 
     @staticmethod
     def dcp(parser):
@@ -188,7 +187,7 @@ class ArgumentHelper:
             type=int,
             default=1,
             help='Decode context parallelism size for the PyTorch backend. '
-            'It reuses ranks inside each attention TP group; resolved attention TP must be a multiple of dcp')
+            'It reuses ranks inside each attention TP group; the attention TP size must be a multiple of dcp')
 
     @staticmethod
     def dp(parser):
@@ -197,7 +196,7 @@ class ArgumentHelper:
         return parser.add_argument('--dp',
                                    type=int,
                                    default=1,
-                                   help='Data parallel size. For PyTorch, this sets the number of attention replicas.')
+                                   help='data parallelism. dp_rank is required when pytorch engine is used.')
 
     @staticmethod
     def ep(parser):
@@ -206,8 +205,7 @@ class ArgumentHelper:
         return parser.add_argument('--ep',
                                    type=int,
                                    default=1,
-                                   help='Expert parallel size. With PyTorch, a value greater than 1 sets the total '
-                                        'worker count and distributes complete routed experts.')
+                                   help='expert parallelism. dp is required when pytorch engine is used.')
 
     @staticmethod
     def cp(parser):

@@ -46,7 +46,7 @@ Python 接口可设置 `PytorchEngineConfig(tp=4, dcp=2)`。
 
 ### DCP 组与注意力副本
 
-每个注意力副本使用 `attn_tp` 张 GPU。开启 DCP 时，这些 GPU 被划分为 `attn_tp / dcp` 个组，因此 `dcp` 必须整除 `attn_tp`。DCP 使用副本已有的 GPU，部署所需的 GPU 总数保持不变。`attn_tp` 的计算方法见 [PyTorch 引擎的并行配置](../inference/pytorch.md#pytorch-引擎的并行配置)。
+每个注意力副本使用 `attn_tp` 张 GPU。开启 DCP 时，这些 GPU 被划分为 `attn_tp / dcp` 个组，因此 `dcp` 必须整除 `attn_tp`。DCP 使用副本已有的 GPU，部署所需的 GPU 总数保持不变。
 
 例如，`tp=8, dp=2, ep=8, dcp=2` 使用 8 张 GPU。每个注意力副本使用 4 张 GPU，在副本内部划分为两个 DCP 组。
 

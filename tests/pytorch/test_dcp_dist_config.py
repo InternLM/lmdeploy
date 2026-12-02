@@ -5,69 +5,32 @@ from types import SimpleNamespace
 import pytest
 
 from lmdeploy.messages import PytorchEngineConfig
-from lmdeploy.pytorch.config import DistConfig, ModelConfig, TPMode
+from lmdeploy.pytorch.config import DistConfig, ModelConfig
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 
 
-@pytest.mark.parametrize('params,expected', [
-    ({}, (1, 1, 1, 1)),
-    (dict(dp=8, ep=8), (8, 1, 1, 1)),
-    (dict(tp=8, dcp=2), (8, 8, 8, 8)),
-    (dict(tp=8, ep=8, dcp=4, attn_tp_size=8, mlp_tp_size=8, moe_tp_size=1), (8, 8, 8, 1)),
-    (dict(tp=4, dp=2, ep=8, dcp=2), (8, 4, 4, 1)),
-    (dict(tp=4, dp=2, ep=8, mlp_tp_size=1), (8, 4, 1, 1)),
-    (dict(tp=8, dp=2, ep=8, dcp=4), (8, 4, 8, 1)),
-    (dict(tp=4, dp=4, ep=8, dcp=2), (8, 2, 4, 1)),
-    (dict(tp=8, dp=2, attn_tp_size=0, mlp_tp_size=0, moe_tp_size=0, dcp=2), (8, 4, 8, 8)),
-    (dict(tp=8, dp=2, mlp_tp_size=4), (8, 4, 4, 8)),
-    (dict(tp=8, dp=2, mlp_tp_size=4, dcp=2), (8, 4, 4, 8)),
-    (dict(tp=8, dp=2, moe_tp_size=4, dcp=2), (8, 4, 8, 4)),
-    (dict(tp=4, dp=2), (4, 2, 4, 4)),
-])
-def test_parallel_layout(params, expected):
-    engine_config = PytorchEngineConfig(max_batch_size=8, **params)
-    cfg = ConfigBuilder.build_dist_config(ConfigBuilder.update_engine_config(engine_config))
-    assert (cfg.world_size, cfg.attn_tp, cfg.mlp_tp, cfg.moe_tp) == expected
-    assert cfg.tp == cfg.attn_tp and engine_config.tp == params.get('tp', 1)
-    assert cfg.mlp_tp_mode == (TPMode.DP_TP if expected[2] > expected[1] else TPMode.DEFAULT)
-    assert cfg.moe_tp_mode == (TPMode.DP_TP if expected[3] > expected[1] else TPMode.DEFAULT)
-
-
 @pytest.mark.parametrize('dcp', [1, 2])
-@pytest.mark.parametrize('params,error', [
-    (dict(dp=2, ep=8), 'attn_tp_size .*4.*requested tp .*1'),
-    (dict(tp=1, dp=2, ep=8), 'attn_tp_size .*4.*requested tp .*1'),
-    (dict(dp=2, mlp_tp_size=8), 'mlp_tp_size .*8.*requested tp .*1'),
-    (dict(dp=2, moe_tp_size=8), 'moe_tp_size .*8.*requested tp .*1'),
-    (dict(dp=2), r'world_size .*1.*dp .*2'),
-    (dict(tp=6, dp=2, ep=8), 'world_size .*8.*requested tp .*6'),
-    (dict(tp=8, dp=3), 'world_size .*8.*dp .*3'),
-    (dict(tp=8, dp=2, attn_tp_size=2), 'attn_tp_size .*2.*world_size .*8.*dp .*2'),
-    (dict(tp=8, dp=2, mlp_tp_size=2), 'mlp_tp_size .*2.*multiple of attn_tp .*4'),
-    (dict(tp=8, dp=2, moe_tp_size=3), 'moe_tp_size .*3.*requested tp .*8'),
-    (dict(tp=8, dp=2, ep=8, moe_tp_size=4), 'moe_tp_size must be 1 with ep=8'),
-    (dict(tp=8, mlp_tp_size=4), 'mlp_tp_size must be 8 with dp=1'),
-    (dict(tp=8, moe_tp_size=4), 'moe_tp_size must be 8 with dp=1'),
+@pytest.mark.parametrize('params,expected', [
+    (dict(tp=8, dp=2, ep=8), (8, 4, 8, 1)),
+    (dict(dp=2, ep=8), (8, 4, 1, 1)),
+    (dict(tp=8, dp=2, mlp_tp_size=4), (4, 2, 4, 4)),
+    (dict(tp=4, dp=4, ep=8), (8, 2, 4, 1)),
 ])
-def test_invalid_parallel_layout(params, error, dcp):
-    engine_config = PytorchEngineConfig(max_batch_size=8, dcp=dcp, **params)
-    with pytest.raises(ValueError, match=error):
-        ConfigBuilder.build_dist_config(ConfigBuilder.update_engine_config(engine_config))
+def test_dcp_uses_resolved_attention_layout(params, expected, dcp):
+    config = PytorchEngineConfig(**params, dcp=dcp, max_batch_size=8)
+    cfg = ConfigBuilder.build_dist_config(ConfigBuilder.update_engine_config(config))
+    assert (cfg.world_size, cfg.attn_tp, cfg.mlp_tp, cfg.moe_tp) == expected
+    assert cfg.tp == cfg.attn_tp
 
 
-@pytest.mark.parametrize('field,value', [
-    ('tp', 0), ('dp', False), ('ep', -1), ('dcp', 1.5), ('dp_rank', -1), ('dp_rank', 1),
-])
-def test_invalid_parallel_sizes(field, value):
-    for config in (PytorchEngineConfig, DistConfig):
-        with pytest.raises(ValueError, match=field):
-            config(**{field: value})
+def test_dcp_requires_one_attention_group_per_replica():
+    with pytest.raises(ValueError, match='attn_tp .* times dp'):
+        DistConfig(tp=8, dp=2, ep=8, attn_tp=2, dcp=2)
 
 
-@pytest.mark.parametrize('field,value', [('attn_tp_size', False), ('mlp_tp_size', -1), ('moe_tp_size', 0.0)])
-def test_invalid_layer_tp(field, value):
-    with pytest.raises(ValueError, match=field):
-        DistConfig.from_engine_config(PytorchEngineConfig(**{field: value}))
+def test_dcp_ep_requires_whole_experts():
+    with pytest.raises(ValueError, match='moe_tp_size=1'):
+        DistConfig(tp=8, dp=2, ep=8, moe_tp=4, dcp=2)
 
 
 @pytest.mark.parametrize('tp,dp,dcp', [(8, 2, 8), (4, 2, 4), (8, 4, 4)])

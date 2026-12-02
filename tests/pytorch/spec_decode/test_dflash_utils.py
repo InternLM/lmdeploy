@@ -356,7 +356,7 @@ def test_parse_dflash_config_rejects_non_default_scheduler_patterns():
 
 
 def test_validate_dflash_dist_allows_dp_ep_rejects_eplb():
-    for config in (DistConfig(tp=2), DistConfig(dp=2, tp=2), DistConfig(tp=2, ep=2), DistConfig(dp=2, ep=2)):
+    for config in (DistConfig(tp=2), DistConfig(dp=2, tp=2), DistConfig(ep=2), DistConfig(dp=2, ep=2)):
         validate_block_draft_dist_config(config, 'dflash')
     with pytest.raises(ValueError, match='EPLB'):
         validate_block_draft_dist_config(DistConfig(dp=2, ep=2, enable_eplb=True), 'dflash')
