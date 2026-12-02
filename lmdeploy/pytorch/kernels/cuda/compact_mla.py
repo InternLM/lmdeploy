@@ -14,9 +14,9 @@ from lmdeploy.pytorch.backends.attention import AttentionMetadata
 from .compact_mla_prefill import ExpandedHistory, expanded_prefill, prepare_expansion
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['table_stride'], do_not_specialize_on_alignment=['table_stride'])
 def _append(records, scales, pages, scale_pages, table, starts, lengths, totals,
-            table_stride: tl.constexpr, width: tl.constexpr, heads: tl.constexpr):
+            table_stride, width: tl.constexpr, heads: tl.constexpr):
     request = tl.program_id(0)
     token = tl.program_id(1)
     count = tl.load(lengths + request)

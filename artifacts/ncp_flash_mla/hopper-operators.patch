@@ -33,7 +33,7 @@
              width = k_cache.size(1)
 --- /dev/null
 +++ b/ncp_flash_mla/prefill.py
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,291 @@
 +"""Reconstruction and segment reduction for the compact NCP page format."""
 +
 +import torch
@@ -232,22 +232,31 @@
 +    return key, value
 +
 +
-+@triton.jit
++_MERGE_INDICES = ["rows", "ar", "ah", "ad", "br", "bh", "bd", "lar", "lah", "lbr", "lbh"]
++
++
++@triton.jit(do_not_specialize=_MERGE_INDICES, do_not_specialize_on_alignment=_MERGE_INDICES)
 +def _merge_segments(
-+    acc, log_a, part, log_b, rows: tl.constexpr, heads: tl.constexpr,
-+    ar: tl.constexpr, ah: tl.constexpr, ad: tl.constexpr,
-+    br: tl.constexpr, bh: tl.constexpr, bd: tl.constexpr,
-+    lar: tl.constexpr, lah: tl.constexpr, lbr: tl.constexpr, lbh: tl.constexpr,
-+    group: tl.constexpr, one_exp: tl.constexpr,
++    acc, log_a, part, log_b, heads: tl.constexpr,
++    acc_dense: tl.constexpr, part_dense: tl.constexpr,
++    la_mode: tl.constexpr, lb_mode: tl.constexpr, group: tl.constexpr, one_exp: tl.constexpr,
++    rows, ar, ah, ad, br, bh, bd, lar, lah, lbr, lbh,
 +):
 +    index = tl.program_id(0) * group + tl.arange(0, group)
 +    row, head = index // heads, index % heads
 +    valid = index < rows * heads
-+    if lar == heads * lah:
-+        la_offset = index * lah
++    if la_mode == 0:
++        la_offset = index
++    elif la_mode == 1:
++        la_offset = row + head * lah
 +    else:
 +        la_offset = row * lar + head * lah
-+    lb_offset = row * lbr + head * lbh
++    if lb_mode == 0:
++        lb_offset = index
++    elif lb_mode == 1:
++        lb_offset = row + head * lbh
++    else:
++        lb_offset = row * lbr + head * lbh
 +    empty = -float("inf")
 +    a = tl.load(log_a + la_offset, valid, empty)
 +    b = tl.load(log_b + lb_offset, valid, empty)
@@ -269,16 +278,16 @@
 +        z = wa + wb
 +    reciprocal = 1.0 / tl.where(z > 0.0, z, 1.0)
 +    dim = tl.arange(0, 256)
-+    if ar == heads * ah:
-+        acc_base = index * ah
++    if acc_dense:
++        acc_base = index * 256
 +    else:
 +        acc_base = row * ar + head * ah
-+    if br == heads * bh:
-+        part_base = index * bh
++    if part_dense:
++        part_base = index * 256
 +    else:
 +        part_base = row * br + head * bh
-+    acc_offset = acc_base[:, None] + dim[None, :] * ad
-+    part_offset = part_base[:, None] + dim[None, :] * bd
++    acc_offset = acc_base[:, None] + dim[None, :] * (1 if acc_dense else ad)
++    part_offset = part_base[:, None] + dim[None, :] * (1 if part_dense else bd)
 +    old_value = tl.load(acc + acc_offset, (valid & use_part & (a != empty))[:, None], 0.0)
 +    new_value = tl.load(part + part_offset, (valid & use_part)[:, None], 0.0).to(tl.float32)
 +    value = old_value * (wa * reciprocal)[:, None] + new_value * (wb * reciprocal)[:, None]
@@ -287,6 +296,13 @@
 +
 +
 +_merge_launch = LaunchCache(_merge_segments)
++
++
++def _lse_layout(lse, heads):
++    # 0: row-major; 1: rows are contiguous within a head; 2: general strides.
++    if lse.stride() == (heads, 1):
++        return 0
++    return 1 if lse.stride(0) == 1 else 2
 +
 +
 +def merge_lse(acc, log_a, part, log_b):
@@ -303,8 +319,9 @@
 +        _merge_launch(
 +            grid,
 +            (acc, log_a, part, log_b),
-+            (rows, heads, *acc.stride(), *part.stride(), *log_a.stride(), *log_b.stride(),
-+             group, rows <= 256),
++            (heads, acc.is_contiguous(), part.is_contiguous(), _lse_layout(log_a, heads),
++             _lse_layout(log_b, heads), group, rows <= 256),
++            indices=(rows, *acc.stride(), *part.stride(), *log_a.stride(), *log_b.stride()),
 +            num_warps=warps,
 +        )
 +    return acc, log_a
@@ -485,7 +502,7 @@
 +    return out, lse
 --- /dev/null
 +++ b/ncp_flash_mla/_triton_launch.py
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,41 @@
 +"""Reuse Triton launchers for fixed tensor layouts and changing addresses."""
 +
 +import torch
@@ -496,28 +513,36 @@
 +        self.kernel = kernel
 +        self.launchers = {}
 +
-+    def __call__(self, grid, tensors, constants, *, num_warps, num_stages=3, enable_fp_fusion=True):
++    def __call__(self, grid, tensors, constants, *, indices=(), num_warps, num_stages=3, enable_fp_fusion=True):
 +        device = tensors[0].get_device()
 +        tensor_types = tuple(None if t is None else (t.dtype, t.data_ptr() % 16 == 0) for t in tensors)
-+        key = (device, grid, tensor_types, constants, num_warps, num_stages, enable_fp_fusion)
-+        args = (*tensors, *constants)
++        # Runtime indices are never specialized. Rebind the grid for each launch.
++        # Let Triton select its own scalar ABI for large values.
++        args = (*tensors, *constants, *indices)
++        if indices and max(indices) > 0x7fffffff:
++            with torch.cuda.device(device):
++                return self.kernel[grid](*args, num_warps=num_warps, num_stages=num_stages,
++                                         enable_fp_fusion=enable_fp_fusion)
++        key = (device, None if indices else grid, tensor_types, constants, num_warps, num_stages, enable_fp_fusion)
 +        if device == torch.cuda.current_device():
-+            self._launch(key, grid, args, num_warps, num_stages, enable_fp_fusion)
++            self._launch(key, grid, args, num_warps, num_stages, enable_fp_fusion, bool(indices))
 +        else:
 +            with torch.cuda.device(device):
-+                self._launch(key, grid, args, num_warps, num_stages, enable_fp_fusion)
++                self._launch(key, grid, args, num_warps, num_stages, enable_fp_fusion, bool(indices))
 +
-+    def _launch(self, key, grid, args, num_warps, num_stages, enable_fp_fusion):
++    def _launch(self, key, grid, args, num_warps, num_stages, enable_fp_fusion, rebind_grid):
 +        launch = self.launchers.get(key)
 +        if launch is None:
 +            compiled = self.kernel.warmup(
 +                *args, grid=grid, num_warps=num_warps, num_stages=num_stages,
 +                enable_fp_fusion=enable_fp_fusion,
 +            )
-+            launch = compiled[grid]
++            launch = compiled if rebind_grid else compiled[grid]
 +            if len(self.launchers) >= 128:
 +                self.launchers.pop(next(iter(self.launchers)), None)
 +            self.launchers[key] = launch
++        if rebind_grid:
++            launch = launch[grid]
 +        launch(*args)
 --- /dev/null
 +++ b/ncp_flash_mla/decode_projection.py
@@ -844,7 +869,7 @@
 +    torch.testing.assert_close(lse, lengths.float().log().view(-1, 1, 1).expand_as(lse))
 --- /dev/null
 +++ b/tests/test_joined_compact_history.py
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,52 @@
 +import pytest
 +import torch
 +
@@ -869,3 +894,31 @@
 +    for result, ref in zip(actual, expected):
 +        assert result.shape == (516, 24, 256)
 +        torch.testing.assert_close(result[dest], ref, rtol=0, atol=0)
++
++
++@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
++                    reason="Requires Hopper")
++@pytest.mark.parametrize("strided", [False, True])
++def test_merge_rebinds_grid_and_strides(monkeypatch, strided):
++    from ncp_flash_mla import prefill
++    from ncp_flash_mla._triton_launch import LaunchCache
++
++    cache = LaunchCache(prefill._merge_segments)
++    monkeypatch.setattr(prefill, "_merge_launch", cache)
++    heads = 24
++    rng = torch.Generator(device="cuda").manual_seed(924)
++    for rows in (259, 513, 259):
++        width = 512 if strided else 256
++        step = 2 if strided else 1
++        value = torch.randn(rows, heads, width, device="cuda", generator=rng)[:, :, ::step]
++        part = torch.randn_like(value, dtype=torch.bfloat16)
++        lhs = torch.randn(rows, heads, device="cuda", generator=rng)
++        rhs = torch.randn(heads, rows, device="cuda", generator=rng).T
++        normalizer = torch.logaddexp(lhs, rhs)
++        reference = value * torch.exp(lhs - normalizer).unsqueeze(-1)
++        reference += part.float() * torch.exp(rhs - normalizer).unsqueeze(-1)
++
++        prefill.merge_lse(value, lhs, part, rhs)
++        torch.testing.assert_close(value, reference, rtol=1e-5, atol=2e-6)
++        torch.testing.assert_close(lhs, normalizer, rtol=1e-5, atol=2e-6)
++        assert len(cache.launchers) == 1

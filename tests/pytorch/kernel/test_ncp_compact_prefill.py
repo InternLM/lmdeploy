@@ -205,3 +205,26 @@ def test_compact_decode_graph_rebinds_pages_and_skips_padding(page_size):
     torch.testing.assert_close(scales, expected_scales, rtol=0, atol=0)
     torch.testing.assert_close(output, expected_out, rtol=0, atol=0)
     assert output[-1].count_nonzero() == 0
+
+
+@torch.inference_mode()
+def test_append_uses_runtime_page_table_stride():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('NCP FlashMLA requires Hopper')
+    from lmdeploy.pytorch.kernels.cuda.compact_mla import append_compact_kv
+
+    page = 64
+    history, lengths = (63, 75), (2, 1)
+    meta = make_metadata(history, lengths, page, 'cuda')
+    table = meta.block_offsets
+    record = torch.randn(3, 576, dtype=torch.bfloat16, device='cuda')
+    scale = torch.randn(3, 24, device='cuda')
+    for padding in (3, 9):
+        meta.block_offsets = torch.nn.functional.pad(table, (0, padding))[:, :table.size(1)]
+        pages = record.new_zeros((table.numel(), page, 576))
+        scales = scale.new_zeros((table.numel(), page, 24))
+        append_compact_kv(record, scale, pages, scales, meta)
+        index = torch.stack([table[0, 0], table[0, 1], table[1, 1]]).long()
+        slots = torch.tensor([63, 0, 11], device='cuda')
+        torch.testing.assert_close(pages[index, slots], record, rtol=0, atol=0)
+        torch.testing.assert_close(scales[index, slots], scale, rtol=0, atol=0)
