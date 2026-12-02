@@ -22,6 +22,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger('lmdeploy')
 
+# mooncake::ErrorCode::OBJECT_NOT_FOUND (mooncake-store/include/types.h).
+_OBJECT_NOT_FOUND = -704
+
 _SCHEMA = """
 CREATE TABLE turns (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, committed INTEGER DEFAULT 0, reader BLOB,
                     grid_step INTEGER DEFAULT 0);
@@ -183,12 +186,16 @@ class RollingRegistry:
             if not keys:
                 return
             codes = store.batch_remove(keys, False)
-            retry = [key for key, code in zip(keys, codes, strict=True) if code != 0]
-            gone = [key for key, code in zip(keys, codes) if code == 0]
-            if retry:
-                exists = store.batch_is_exist(retry)
-                gone.extend(key for key, present in zip(retry, exists, strict=True) if present == 0)
-                db.executemany('UPDATE objects SET eligible=? WHERE key=?', [(now + 3, key) for key in retry])
+            gone = []
+            retry = []
+            for key, code in zip(keys, codes, strict=True):
+                if code in (0, _OBJECT_NOT_FOUND):
+                    gone.append(key)
+                else:
+                    retry.append((now + 3, key))
+            # A positive batch_is_exist grants a fresh native lease on some Store
+            # versions. Probing after a refused remove can perpetually renew it.
+            db.executemany('UPDATE objects SET eligible=? WHERE key=?', retry)
             db.executemany('DELETE FROM objects WHERE key=?', [(key,) for key in gone])
 
     def forget_evicted(self, store) -> None:

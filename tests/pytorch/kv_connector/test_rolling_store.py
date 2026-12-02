@@ -22,7 +22,7 @@ class Store:
                 self.keys.remove(key)
                 result.append(0)
             else:
-                result.append(-1)
+                result.append(-706 if key in self.keys else -704)
         return result
 
     def batch_is_exist(self, keys):
@@ -221,3 +221,22 @@ def test_late_decode_after_new_turn_and_anonymous_completion(registries):
     a.finish_save(anon, 2, True, 256, 1)
     b.sweep(store)
     assert store.keys == {'end', 'new'}
+
+
+def test_reclamation_does_not_renew_native_leases(registries, monkeypatch):
+    from lmdeploy.pytorch.kv_connector.mooncake.store import rolling
+    a, _ = registries
+    clock = [100.]
+    monkeypatch.setattr(rolling.time, 'monotonic', lambda: clock[0])
+    store = Store()
+    store.keys.add('state')
+    store.leased.add('state')
+    monkeypatch.setattr(store, 'batch_is_exist', lambda keys: pytest.fail('existence probe would renew the lease'))
+    a.transfer(b'key', 'state', lambda: True)
+    a.transfer(b'missing', 'already-evicted', lambda: True)
+    a.sweep(store)
+    assert not a.reserve_lookup(['already-evicted'])
+    store.leased.clear()
+    clock[0] += 4
+    a.sweep(store)
+    assert not store.keys and not a.reserve_lookup(['state'])

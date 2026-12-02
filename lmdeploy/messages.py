@@ -190,7 +190,7 @@ class GenerationConfig:
         repetition_ngram_size: The size of n-grams to consider for repetition early stop.
             Must be non-negative; values below 0 are treated as 0.
         repetition_ngram_threshold: The number of times an n-gram must be repeated to trigger early stop.
-        rolling_conversation: Stable conversation ID for rolling Mooncake prefill checkpoint ownership.
+        rolling_conversation: Stable conversation ID for rolling Mooncake Store checkpoint ownership.
             Must be non-negative; values below 0 are treated as 0.
     """
 
