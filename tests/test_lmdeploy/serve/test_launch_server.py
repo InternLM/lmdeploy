@@ -80,6 +80,21 @@ def test_dp_rejects_insufficient_visible_gpus_before_spawn(launcher, monkeypatch
     launcher.mp.Process.assert_not_called()
 
 
+@pytest.mark.parametrize('cuda_devices', ['', '-1'])
+def test_ascend_dp_children_preserve_device_visibility(launcher, monkeypatch, cuda_devices):
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', cuda_devices)
+    monkeypatch.setenv('ASCEND_RT_VISIBLE_DEVICES', '3,1,2,0')
+    monkeypatch.setattr(launcher.os, 'setpgrp', Mock())
+    monkeypatch.setattr(launcher, 'serve', Mock())
+    launcher.launch_server(1, 0, '/unused', PytorchEngineConfig(device_type='ascend', tp=4, dp=2))
+    children = launcher.mp.Process.call_args_list
+    assert len(children) == 2
+    for child in children:
+        child.kwargs['target'](*child.kwargs['args'], **child.kwargs['kwargs'])
+        assert launcher.os.environ['CUDA_VISIBLE_DEVICES'] == cuda_devices
+        assert launcher.os.environ['ASCEND_RT_VISIBLE_DEVICES'] == '3,1,2,0'
+
+
 @pytest.mark.parametrize('monitoring_port', [None, 9300])
 def test_monitoring_ports_follow_local_dp_ranks(launcher, monitoring_port):
     launcher.launch_server(2, 1, '/unused', PytorchEngineConfig(dp=8, ep=8), server_port=9200,

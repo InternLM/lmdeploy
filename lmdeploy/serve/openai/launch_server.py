@@ -142,7 +142,10 @@ def launch_server(num_nodes: int,
     local_worker_count = dp_per_node * tp_per_dp
     visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES')
     gpu_ids = list(range(local_worker_count))
-    if visible_devices is not None:
+    if isinstance(backend_config, PytorchEngineConfig) and backend_config.device_type != 'cuda':
+        # These workers inherit device visibility from their accelerator runtime.
+        gpu_ids = []
+    elif visible_devices is not None:
         gpu_ids = [device.strip() for device in visible_devices.split(',') if device.strip()]
         if '-1' in gpu_ids:
             gpu_ids = gpu_ids[:gpu_ids.index('-1')]
