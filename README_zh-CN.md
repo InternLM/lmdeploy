@@ -31,26 +31,54 @@ ______________________________________________________________________
    python scripts/install_ncp_dependencies.py
    ```
 
-3. 在仓库根目录使用 Python API 生成文本。把 `model_path` 换成本地模型目录，[示例中的辅助函数](examples/ncp/generate.py)会读取模型配置，生成对应的 PyTorch 后端配置。
+### Python 离线推理
 
-   ```python
-   from lmdeploy import GenerationConfig, pipeline
+在仓库根目录使用 Python API 生成文本。把 `model_path` 换成本地模型目录，[示例中的辅助函数](examples/ncp/generate.py)会读取模型配置，生成对应的 PyTorch 后端配置。
 
-   from examples.ncp.generate import load_ncp_engine_config
+```python
+from lmdeploy import GenerationConfig, pipeline
 
-   if __name__ == '__main__':
-       model_path = '/path/to/ncp-checkpoint'
-       backend = load_ncp_engine_config(model_path)
-       with pipeline(model_path, backend_config=backend) as pipe:
-           response = pipe(
-               'The solar system consists of',
-               gen_config=GenerationConfig(max_new_tokens=64, do_sample=False),
-               do_preprocess=False,
-           )
-           print(response.text)
-   ```
+from examples.ncp.generate import load_ncp_engine_config
 
-`pipeline` 只加载一次模型。这里用 `do_preprocess=False` 直接续写原始提示词，采用贪心解码，最多生成 64 个新 token。`response.text` 是续写文本，后续请求可以继续调用同一个 `pipe`。更多用法见 [NCP 使用指南](docs/en/advance/ncp.md)。
+if __name__ == '__main__':
+    model_path = '/path/to/ncp-checkpoint'
+    backend = load_ncp_engine_config(model_path)
+    with pipeline(model_path, backend_config=backend) as pipe:
+        response = pipe(
+            'The solar system consists of',
+            gen_config=GenerationConfig(max_new_tokens=64, do_sample=False),
+            do_preprocess=False,
+        )
+        print(response.text)
+```
+
+`pipeline` 只加载一次模型。这里用 `do_preprocess=False` 直接续写原始提示词，采用贪心解码，最多生成 64 个新 token。`response.text` 是续写文本，后续请求可以继续调用同一个 `pipe`。
+
+### 启动兼容 OpenAI API 的服务
+
+把 `MODEL_PATH` 换成本地模型目录，然后启动服务。这里使用的 step10000 YaRN 权重在 `config.json` 中缺少 `numerical_reference`，因此需要传入 `--hf-overrides`。如果权重已声明该字段，直接使用权重中的配置即可。
+
+```bash
+MODEL_PATH=/path/to/ncp-checkpoint
+lmdeploy serve api_server "$MODEL_PATH" \
+  --backend pytorch \
+  --dtype bfloat16 \
+  --model-name ncp-9b \
+  --server-port 23333 \
+  --hf-overrides '{"numerical_reference":"xtuner"}'
+```
+
+在另一个终端向文本续写接口发送请求。
+
+```bash
+curl http://127.0.0.1:23333/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ncp-9b","prompt":"The solar system consists of","max_tokens":512,"temperature":0}'
+```
+
+续写文本在 `choices[0].text` 中。这条请求在 step10000 上实际生成了 391 个 token，随后返回 `finish_reason: "stop"`，低于 512 个 token 的上限。
+
+更多用法见 [NCP 使用指南](docs/en/advance/ncp.md)。
 
 ## 最新进展 🎉
 

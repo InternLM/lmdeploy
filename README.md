@@ -31,26 +31,54 @@ ______________________________________________________________________
    python scripts/install_ncp_dependencies.py
    ```
 
-3. From the checkout root, use the Python API to generate text. Set `model_path` to the local checkpoint directory. The [example helper](examples/ncp/generate.py) reads its configuration and builds the PyTorch backend settings.
+### Offline inference with Python
 
-   ```python
-   from lmdeploy import GenerationConfig, pipeline
+From the checkout root, use the Python API to generate text. Set `model_path` to the local checkpoint directory. The [example helper](examples/ncp/generate.py) reads its configuration and builds the PyTorch backend settings.
 
-   from examples.ncp.generate import load_ncp_engine_config
+```python
+from lmdeploy import GenerationConfig, pipeline
 
-   if __name__ == '__main__':
-       model_path = '/path/to/ncp-checkpoint'
-       backend = load_ncp_engine_config(model_path)
-       with pipeline(model_path, backend_config=backend) as pipe:
-           response = pipe(
-               'The solar system consists of',
-               gen_config=GenerationConfig(max_new_tokens=64, do_sample=False),
-               do_preprocess=False,
-           )
-           print(response.text)
-   ```
+from examples.ncp.generate import load_ncp_engine_config
 
-The pipeline loads the model once. Pass a plain text prompt with `do_preprocess=False` to continue it directly. Here generation is greedy, with up to 64 new tokens. Read the continuation from `response.text` and reuse `pipe` for subsequent requests. See the [NCP guide](docs/en/advance/ncp.md) for more options.
+if __name__ == '__main__':
+    model_path = '/path/to/ncp-checkpoint'
+    backend = load_ncp_engine_config(model_path)
+    with pipeline(model_path, backend_config=backend) as pipe:
+        response = pipe(
+            'The solar system consists of',
+            gen_config=GenerationConfig(max_new_tokens=64, do_sample=False),
+            do_preprocess=False,
+        )
+        print(response.text)
+```
+
+The pipeline loads the model once. Pass a plain text prompt with `do_preprocess=False` to continue it directly. Here generation is greedy, with up to 64 new tokens. Read the continuation from `response.text` and reuse `pipe` for subsequent requests.
+
+### Serve an OpenAI-compatible API
+
+Set `MODEL_PATH` to the checkpoint directory and start the server. The step10000 YaRN checkpoint used here needs `--hf-overrides` because its `config.json` omits `numerical_reference`. If your checkpoint already declares the reference, use its configured value.
+
+```bash
+MODEL_PATH=/path/to/ncp-checkpoint
+lmdeploy serve api_server "$MODEL_PATH" \
+  --backend pytorch \
+  --dtype bfloat16 \
+  --model-name ncp-9b \
+  --server-port 23333 \
+  --hf-overrides '{"numerical_reference":"xtuner"}'
+```
+
+In a second terminal, send a plain text prompt to the completions endpoint.
+
+```bash
+curl http://127.0.0.1:23333/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ncp-9b","prompt":"The solar system consists of","max_tokens":512,"temperature":0}'
+```
+
+Read the continuation from `choices[0].text`. With step10000, this request generated 391 tokens and returned `finish_reason: "stop"` before reaching the 512-token limit.
+
+See the [NCP guide](docs/en/advance/ncp.md) for more options.
 
 ## Latest News 🎉
 
