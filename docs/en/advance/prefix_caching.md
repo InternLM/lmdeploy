@@ -62,9 +62,9 @@ export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 | `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | Token distance between Store grid points. Choose a positive multiple of the compact checkpoint stride (64) and the prefill save alignment. Zero disables the additional grid and uses the existing Store save policy. |
 | `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `0` | Number of internal grid positions to retain per conversation, plus its ordinary safe prompt-end checkpoint. With a positive interval, zero leaves grid entries to normal Store eviction. |
 
-For example, a 16,257-token prompt with 64-token alignment has a safe end at 16,256. The example configuration
-selects 8,192 and 12,288 as internal candidates. When generation crosses 16,384 and the verified snapshot is
-successfully stored, the window contains **12,288, 16,256 (prompt end), and 16,384**. The 8,192 state can then be reclaimed.
+For example, an 8,000-token prompt with 64-token alignment has a safe end at 7,936 and one internal grid point
+at 4,096. As the accepted continuation crosses 8,192 and then 12,288, successful writes advance the same window.
+It now contains **7,936 (prompt end), 8,192 and 12,288**. The 4,096 state can then be reclaimed.
 
 During prefill each chunk can export at most one intermediate state and the ordinary checkpoint has priority.
 An intermediate PUT carries only the state. During decode the connector also publishes the attention KV needed
