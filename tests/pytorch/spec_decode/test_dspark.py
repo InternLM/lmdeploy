@@ -733,6 +733,34 @@ def test_block_draft_config_checks_device_and_method_architecture(monkeypatch, m
         SpecDecodeConfig.from_config(method, 3, 'draft', cfg)
 
 
+@pytest.mark.parametrize('fp32', [False, True])
+def test_dspark_checkpoint_head_uses_build_precision(fp32):
+    from transformers import Qwen3Config
+
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
+    from lmdeploy.pytorch.models.patch import build_model_context
+
+    cfg = Qwen3Config(vocab_size=32, hidden_size=8, num_hidden_layers=0, num_attention_heads=2,
+                      num_key_value_heads=1, head_dim=4, draft_vocab_size=32, markov_rank=4,
+                      markov_head_type='vanilla', dspark_sample_from_anchor=True,
+                      dspark_draft_query_len=8, dspark_num_speculative_tokens=8)
+    ctx = SpecModelBuildContext(target_aux_hidden_state_layers=(0,), speculative_mask_token_id=31)
+    with build_model_context(BuildModelContext(spec_model_ctx=ctx, fp32_lm_head=fp32)):
+        model = Qwen3DSparkModel(cfg, ctx_mgr=None, dtype=torch.bfloat16, device='cpu')
+
+    weight = torch.arange(256, dtype=torch.bfloat16).reshape(32, 8)
+    model.load_weights([('lm_head.weight', weight)])
+    own_head = model.output_head
+    model.set_output_head(torch.nn.Linear(8, 32, bias=False))
+    assert model.has_own_output_head and model.output_head is own_head
+    dtype = torch.float32 if fp32 else torch.bfloat16
+    assert own_head.weight.dtype == dtype
+    assert model.markov_head.markov_w1.weight.dtype == torch.bfloat16
+    hidden = torch.ones(1, 2, 8, dtype=torch.bfloat16)
+    torch.testing.assert_close(model.compute_base_logits(hidden),
+                               torch.nn.functional.linear(hidden.to(dtype), weight.to(dtype)))
+
+
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
 def test_dspark_shared_fp32_head(dtype):
     model = Qwen3DSparkModel.__new__(Qwen3DSparkModel)

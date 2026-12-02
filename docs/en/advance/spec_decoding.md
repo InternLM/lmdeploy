@@ -205,6 +205,10 @@ GLM-5.3-Flash uses the separate `RedHatAI/GLM-5.3-Flash-speculator.dspark` draft
 Local prefix caching and Mooncake Store support aligned prefill checkpoints with attention TP=1, including DP/EP.
 Disable periodic decode checkpoints for this target.
 
+For this checkpoint, `PytorchEngineConfig(hf_overrides={"fp32_lm_head": True})` enables FP32 output
+projection for both the target and the draft. The draft keeps its own checkpoint head; no additional
+`SpeculativeConfig` option is needed. This does not change the precision of the draft backbone or Markov head.
+
 The GLM draft requires paged CUDA FA3 for its block-anchored causal sliding window: all rows of a proposal
 block share one history cutoff, while each row can see only its causal prefix inside the block.
 To reuse identical checkpoints across mount paths, set the same `model_name` and versioned `cache_prefix` in
