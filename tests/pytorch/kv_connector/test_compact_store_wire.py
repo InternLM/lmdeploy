@@ -128,60 +128,6 @@ def _worker(tmp_path, monkeypatch, *, device='cpu'):
     return worker, store, plan, units, auxiliary, wrap(kv), state_pool
 
 
-def test_checkpoint_key_isolates_old_state_and_optional_r3_layout():
-    h = bytes(32)
-    base = MooncakeStoreKeyMetadata('m', '', 2, 64)
-    ordinary = build_store_key(base, 1, h)
-    checkpoint = build_store_key(base, 1, h, group_id=1)
-    assert ordinary == f'm@tp_rank:1@group:0@{h.hex()}'
-    assert checkpoint != f'm@tp_rank:1@group:1@{h.hex()}'
-    for config in (replace(base, routed_experts_shape=(1, 2)), replace(base, kv_head_replica_num=2)):
-        assert build_store_key(config, 1, h, group_id=1) != checkpoint
-
-
-def test_refilled_checkpoint_restores_boundary_kv_routes_and_state_from_one_forward(tmp_path, monkeypatch):
-    monkeypatch.setattr(worker_module.torch.cuda, 'Event', FakeCudaEvent)
-    worker, store, plan, units, _, kv, pool = _worker(tmp_path, monkeypatch)
-    worker._store_routes = True
-    routes = torch.zeros(4, 64, 1, 2, dtype=torch.uint16).as_subclass(_HostTensor)
-    worker.register_kv_caches({'kv': kv}, state_cache_pools=(pool,), state_cache_schema=_schema(plan),
-                              routed_experts_cache=routes)
-    hashes = build_prefix_block_hashes(range(192), 64)
-    state = MooncakeStoreCompactStateSave(2, 128, 192, hashes[1])
-    req = MooncakeStoreSaveRequest(1, 7, 0, (2, 0, 1), (10, 11, 12), hashes, state)
-    checkpoint = build_store_key(worker.key_metadata, 0, hashes[1], group_id=1)
-    ordinary = build_store_key(worker.key_metadata, 0, hashes[1])
-    def save(value, request):
-        kv.fill_(value)
-        routes.fill_(value + 1)
-        units.pools[0].tensor[2].fill_(value + 2)
-        worker.start_save_kv(MooncakeStoreConnectorMetadata(save_requests=(request,)))
-        worker.kv_send_thread.request_queue.join()
-        assert worker.get_finished().failed_save_ids == set()
-    try:
-        save(5, req)
-        old = store.values[ordinary]
-        del store.values[checkpoint]
-        # c is before this leased suffix: no checkpoint publication.
-        save(7, replace(req, save_id=2, start_block=2, block_ids=(1,), logical_block_ids=(12,),
-                        block_hashes=hashes[2:]))
-        assert checkpoint not in store.values
-        save(9, replace(req, save_id=3))
-        assert store.values[ordinary] == old
-        load = MooncakeStoreLoadRequest(8, (2, 3), hashes[:2], 2, state_unit_id=4)
-        worker.start_load_kv(MooncakeStoreConnectorMetadata(load_requests=(load,)))
-        worker.kv_recv_thread.request_queue.join()
-        result = worker.get_finished()
-        assert result.finished_receiving == {8} and not result.failed_receiving
-        assert store.get_calls[-1][0] == [build_store_key(worker.key_metadata, 0, hashes[0]), checkpoint]
-        assert (kv[2] == 5).all() and (routes[2] == 6).all()  # earlier prefix remains A
-        assert (kv[3] == 9).all() and (routes[3] == 10).all()
-        for offset, size in pool.transfer_ranges:
-            assert (units.pools[0].tensor[4, offset:offset + size] == 11).all()
-    finally:
-        worker.shutdown()
-
-
 def test_direct_unit_roundtrip_has_no_snapshot_and_uses_c_not_e(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_module.torch.cuda, 'Event', FakeCudaEvent)
     worker, store, plan, units, auxiliary, kv, pool = _worker(tmp_path, monkeypatch)
@@ -203,14 +149,13 @@ def test_direct_unit_roundtrip_has_no_snapshot_and_uses_c_not_e(tmp_path, monkey
     worker.kv_send_thread.request_queue.join()
     assert worker.get_finished().completed_save_ids == {11}
     key = build_store_key(worker.key_metadata, 0, hashes[0], group_id=1)
-    assert store.values[key][0] == bytes(range(64))
-    assert b''.join(store.values[key][1:]) == expected and len(expected) == 48
+    assert b''.join(store.values[key]) == expected and len(expected) == 48
     assert build_store_key(worker.key_metadata, 0, hashes[1], group_id=1) not in store.values
     assert worker.lookup(128, hashes) == 64  # complete KV does not invent state at e.
     state_position = store.put_calls[0][0].index(key)
-    assert store.put_calls[0][1][state_position] == [kv.data_ptr(), payload.data_ptr() + 2 * 512,
-                                                     payload.data_ptr() + 2 * 512 + 256]
-    assert store.put_calls[0][2][state_position] == [64, 24, 24]
+    assert store.put_calls[0][1][state_position] == [payload.data_ptr() + 2 * 512,
+                                                   payload.data_ptr() + 2 * 512 + 256]
+    assert store.put_calls[0][2][state_position] == [24, 24]
     # Subsequent runtime writes use another private unit; the saved input stays unchanged.
     payload[1].fill_(77)
     load = MooncakeStoreLoadRequest(13, (3,), (hashes[0],), 1, state_unit_id=4)
@@ -305,14 +250,14 @@ def test_sender_rejects_inconsistent_c_e_or_prefix_identity(tmp_path, monkeypatc
     worker.shutdown()
 
 
-@pytest.mark.parametrize('results', [[111], [113], [0], [-1], [64, 48]])
+@pytest.mark.parametrize('results', [[63, 48], [64, 47], [64, 0], [64, 49], [64, -1]])
 def test_compact_load_rejects_short_oversize_or_failed_object(tmp_path, monkeypatch, results):
     monkeypatch.setattr(worker_module.torch.cuda, 'Event', FakeCudaEvent)
     worker, store, plan, units, auxiliary, kv, pool = _worker(tmp_path, monkeypatch)
     worker.register_kv_caches({'kv': kv}, state_cache_pools=(pool,), state_cache_schema=_schema(plan))
     h = bytes(32)
     store.values[build_store_key(worker.key_metadata, 0, h)] = [bytes(64)]
-    store.values[build_store_key(worker.key_metadata, 0, h, group_id=1)] = [bytes(64), bytes(24), bytes(24)]
+    store.values[build_store_key(worker.key_metadata, 0, h, group_id=1)] = [bytes(24), bytes(24)]
     store.get_results = results
     worker.start_load_kv(MooncakeStoreConnectorMetadata(load_requests=(
         MooncakeStoreLoadRequest(9, (0,), (h,), 1, state_unit_id=2),)))
@@ -401,8 +346,7 @@ def test_real_cuda_event_and_direct_pool_addresses_survive_delayed_store_reader(
     worker.kv_send_thread.request_queue.join()
     assert worker.get_finished().completed_save_ids == {17}
     key = build_store_key(worker.key_metadata, 0, h, group_id=1)
-    assert store.values[key][0] == bytes(range(64))
-    assert b''.join(store.values[key][1:]) == bytes([37]) * 48
+    assert b''.join(store.values[key]) == bytes([37]) * 48
     owner.complete(io)
     assert not owner._units and not owner._banks and not owner._accesses
     target = owner.allocate_bank()

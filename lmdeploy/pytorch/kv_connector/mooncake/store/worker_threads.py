@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -58,8 +58,8 @@ class _SaveEntry:
     """A Store key bound to a physical FA block or linear-state snapshot."""
 
     key: str
-    block_id: int
-    state_slot: int | None = None
+    cache_kind: Literal['full_attention', 'linear_attention', 'routed_experts']
+    source_index: int
 
 
 def _scatter_block(
@@ -145,6 +145,7 @@ class KVCacheStoreSendingThread(threading.Thread):
         completion_callback: Callable[[int, bool], None],
         replicate_config: Any = None,
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
+        routed_experts_cache: torch.Tensor | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreSender', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -166,6 +167,7 @@ class KVCacheStoreSendingThread(threading.Thread):
         self.replica_rank = tp_rank % key_metadata.kv_head_replica_num
         self.completion_callback = completion_callback
         self.replicate_config = replicate_config
+        self.routed_experts_cache = routed_experts_cache
         self.state_rows = _state_row_layout(state_registrations)
         self.num_state_slots = state_registrations[0].slot_count if state_registrations else 0
         self.request_queue: queue.Queue[_SaveTask | object] = queue.Queue()
@@ -218,8 +220,15 @@ class KVCacheStoreSendingThread(threading.Thread):
                 continue
             entries.append(_SaveEntry(
                 key=build_store_key(self.key_metadata, self.key_rank, block_hash),
-                block_id=block_id,
+                cache_kind='full_attention',
+                source_index=block_id,
             ))
+        if self.routed_experts_cache is not None:
+            # The output rank owns every R3 block, even when replicated KV
+            # heads assign that block's KV write to a different rank.
+            entries.extend(_SaveEntry(build_store_key(self.key_metadata, 0, digest, group_id=2),
+                                      'routed_experts', block_id)
+                           for block_id, digest in zip(request.block_ids, request.block_hashes, strict=True))
         if request.state is not None:
             # State uses every attention TP rank. It must not inherit FA's
             # replicated-KV-head ownership rule.
@@ -232,18 +241,17 @@ class KVCacheStoreSendingThread(threading.Thread):
                 if (state.boundary_tokens % block_size
                         or (request.start_block + len(request.block_ids)) * block_size > state.forward_end):
                     raise ValueError('Compact save needs an aligned checkpoint and completed KV blocks.')
-            boundary_index = state.boundary_tokens // self.key_metadata.block_size - 1 - request.start_block
-            if not 0 <= boundary_index < len(request.block_ids):
-                # Only the request's pinned KV suffix is safe to read. Its
-                # ordinary KV entries remain useful without this checkpoint.
-                return entries
-            block_hash = request.block_hashes[boundary_index]
-            if compact and state.boundary_hash != block_hash:
-                raise ValueError('Compact state identity differs from its checkpoint prefix.')
+                boundary_index = state.boundary_tokens // block_size - 1 - request.start_block
+                if (0 <= boundary_index < len(request.block_hashes)
+                        and state.boundary_hash != request.block_hashes[boundary_index]):
+                    raise ValueError('Compact state identity differs from its checkpoint prefix.')
+                block_hash, source = state.boundary_hash, state.unit_id
+            else:
+                block_hash, source = request.block_hashes[-1], state.snapshot_slot
             entries.append(_SaveEntry(
                 key=build_store_key(self.key_metadata, self.tp_rank, block_hash, group_id=1),
-                block_id=request.block_ids[boundary_index],
-                state_slot=state.unit_id if compact else state.snapshot_slot,
+                cache_kind='linear_attention',
+                source_index=source,
             ))
         return entries
 
@@ -310,12 +318,15 @@ class KVCacheStoreSendingThread(threading.Thread):
         addresses = []
         sizes = []
         for entry in missing_entries:
-            block_addresses, block_sizes = _scatter_block(
-                self.registrations, self.row_block_sizes, self.num_gpu_blocks, entry.block_id)
-            if entry.state_slot is not None:
-                state_addresses, state_sizes = _scatter_state(self.state_rows, self.num_state_slots, entry.state_slot)
-                block_addresses.extend(state_addresses)
-                block_sizes.extend(state_sizes)
+            if entry.cache_kind == 'full_attention':
+                block_addresses, block_sizes = _scatter_block(
+                    self.registrations, self.row_block_sizes, self.num_gpu_blocks, entry.source_index)
+            elif entry.cache_kind == 'routed_experts':
+                block = self.routed_experts_cache[entry.source_index]
+                block_addresses, block_sizes = [block.data_ptr()], [block.numel() * block.element_size()]
+            else:
+                block_addresses, block_sizes = _scatter_state(
+                    self.state_rows, self.num_state_slots, entry.source_index)
             addresses.append(block_addresses)
             sizes.append(block_sizes)
 
@@ -546,28 +557,34 @@ class KVCacheStoreRecvingThread(threading.Thread):
         )
 
     def _load_entries(self, request: MooncakeStoreLoadRequest):
-        keys, addresses, sizes = [], [], []
-        destination = request.state_destination
-        if destination is not None:
-            if (request.state_unit_id is not None) != (self.key_metadata.state_schema is not None):
-                raise ValueError('Store load state destination does not match registered schema mode.')
-            if destination <= 0 or not request.block_ids:
-                raise ValueError('Mooncake checkpoint load needs a positive state slot and a boundary block')
-
-        for i, (block_id, digest) in enumerate(zip(request.block_ids, request.block_hashes, strict=True)):
+        keys = [
+            build_store_key(self.key_metadata, self.key_rank, block_hash)
+            for block_hash in request.block_hashes
+        ]
+        addresses = []
+        sizes = []
+        for block_id in request.block_ids:
             block_addresses, block_sizes = self._scatter_block(block_id)
-            if destination is not None and i == len(request.block_ids) - 1:
-                # The checkpoint supplies both the boundary KV (including optional
-                # R3) and state. Never splice state onto a separately stored block.
-                key = build_store_key(self.key_metadata, self.tp_rank, digest, group_id=1)
-                state_addresses, state_sizes = _scatter_state(self.state_rows, self.num_state_slots, destination)
-                block_addresses.extend(state_addresses)
-                block_sizes.extend(state_sizes)
-            else:
-                key = build_store_key(self.key_metadata, self.key_rank, digest)
-            keys.append(key)
             addresses.append(block_addresses)
             sizes.append(block_sizes)
+
+        if self.routed_experts_cache is not None:
+            for block_id, digest in zip(request.block_ids, request.block_hashes, strict=True):
+                block = self.routed_experts_cache[block_id]
+                keys.append(build_store_key(self.key_metadata, 0, digest, group_id=2))
+                addresses.append([block.data_ptr()])
+                sizes.append([block.numel() * block.element_size()])
+
+        if request.state_destination is not None:
+            if (request.state_unit_id is not None) != (self.key_metadata.state_schema is not None):
+                raise ValueError('Store load state destination does not match registered schema mode.')
+            if request.state_destination <= 0:
+                raise ValueError('Mooncake load cannot write the reserved state slot')
+            state_addresses, state_sizes = _scatter_state(
+                self.state_rows, self.num_state_slots, request.state_destination)
+            keys.append(build_store_key(self.key_metadata, self.tp_rank, request.block_hashes[-1], group_id=1))
+            addresses.append(state_addresses)
+            sizes.append(state_sizes)
 
         return keys, addresses, sizes
 
