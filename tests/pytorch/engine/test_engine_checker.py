@@ -44,7 +44,7 @@ def test_engine_checker_allows_split_kernel_blocks_for_hybrid_engine():
 def test_engine_checker_uses_the_worker_layout():
     engine_config = PytorchEngineConfig(tp=8, dp=2, mlp_tp_size=4, max_batch_size=8)
     dist_config = DistConfig.from_engine_config(engine_config)
-    checker = EngineChecker('.', engine_config, dist_config)
+    checker = EngineChecker('.', engine_config, dist_config=dist_config)
     dist_checker, = [item for item in checker._required_checker if isinstance(item, DistChecker)]
     assert dist_checker.dist_config is dist_config
     assert (dist_config.world_size, dist_config.attn_tp, dist_config.mlp_tp, dist_config.moe_tp) == (4, 2, 4, 4)

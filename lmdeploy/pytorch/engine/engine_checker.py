@@ -17,13 +17,16 @@ class EngineChecker(BaseChecker):
     def __init__(self,
                  model_path: str,
                  engine_config: PytorchEngineConfig,
-                 dist_config: DistConfig,
                  trust_remote_code: bool = True,
-                 logger=None):
+                 logger=None,
+                 *,
+                 dist_config: DistConfig | None = None):
         super().__init__(logger)
         logger = self.get_logger()
 
         self.engine_config = engine_config
+        if dist_config is None:
+            dist_config = DistConfig.from_engine_config(engine_config)
 
         dtype = engine_config.dtype
         device_type = engine_config.device_type
