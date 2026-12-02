@@ -33,6 +33,24 @@ same YaRN frequencies at its own concept positions. GDN retains checkpoint
 precision for its master parameters and prepares the BF16 convolution weight
 once per completed load. Quantization and LoRA are unsupported.
 
+### FA3 and Transformer Engine on Hopper
+
+With the LMDeploy CUDA environment active, run the following from the checkout:
+
+```bash
+python scripts/install_ncp_dependencies.py
+```
+
+This reuses compatible installations. For the tested Linux x86-64, Python 3.12,
+PyTorch 2.10.0+cu128 environment, missing FA3 is installed from the
+[official cu128 wheel index](https://download.pytorch.org/whl/cu128/flash-attn-3/).
+NCP uses FA3 for cold and chunked prefill. Transformer Engine supplies
+zero-centered RMSNorm and GEMM. Missing TE Python and CUDA core packages come from
+the configured pip index. Only a missing Torch binding needs the small matching
+wheel from this checkout (Git LFS if the file is a pointer). With TE 2.14.1 the
+helper also provides its legacy FA3 import path when needed, using a Python-only
+package that re-exports the installed interface. Run inference in a new process.
+
 ### Hopper scaled FlashMLA
 
 For the BF16 XTuner NCP geometry, install the optional Hopper kernel from the same
