@@ -259,6 +259,9 @@ def greedy_rejection_sample(
 ):
     """Launch greedy longest-prefix verification."""
     batch_size, num_spec_tokens = draft_token_ids.shape
+    if output_token_ids.shape != (batch_size, num_spec_tokens + 1):
+        raise ValueError(f'output_token_ids must have shape {(batch_size, num_spec_tokens + 1)}, '
+                         f'got {tuple(output_token_ids.shape)}')
     greedy_stride = 0 if is_greedy is None else is_greedy.stride(0)
     _rejection_greedy_sample_kernel[(batch_size, )](
         output_token_ids,
@@ -293,6 +296,9 @@ def random_rejection_sample(
 ):
     """Launch probabilistic rejection for non-greedy rows."""
     batch_size, num_spec_tokens = draft_token_ids.shape
+    if output_token_ids.shape != (batch_size, num_spec_tokens + 1):
+        raise ValueError(f'output_token_ids must have shape {(batch_size, num_spec_tokens + 1)}, '
+                         f'got {tuple(output_token_ids.shape)}')
     vocab_size = target_probs.shape[-1]
     _rejection_random_sample_kernel[(batch_size, )](
         output_token_ids,
@@ -326,6 +332,9 @@ def sample_recovered_tokens(
 ):
     """Fill the first rejected token after prefix verification."""
     batch_size, num_spec_tokens = draft_token_ids.shape
+    if output_token_ids.shape != (batch_size, num_spec_tokens + 1):
+        raise ValueError(f'output_token_ids must have shape {(batch_size, num_spec_tokens + 1)}, '
+                         f'got {tuple(output_token_ids.shape)}')
     vocab_size = target_probs.shape[-1]
     block_size = 1024
     num_vocab_blocks = triton.cdiv(vocab_size, block_size)
