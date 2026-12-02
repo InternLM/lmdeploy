@@ -9,6 +9,7 @@ from typing import Any, Literal
 import torch
 
 from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 from lmdeploy.utils import get_logger, is_bf16_supported
@@ -252,7 +253,6 @@ class CacheConfig:
                 or not self.prefill_save_last_only or self.compact_state_capacity is None
                 or self.compact_state_capacity.runtime_is_auxiliary):
             return 0
-        from lmdeploy.pytorch import envs
         interval = envs.store_checkpoint_interval
         if interval <= 0:
             return 0
@@ -267,7 +267,7 @@ class CacheConfig:
         """Whether an SSM cache owner can save accepted decode states."""
         return bool(self.states_shapes and (self.enable_prefix_caching or self.num_store_state_caches)
                     and (self.prefix_cache_decode_save_first or self.prefix_cache_decode_state_interval
-                         or self.store_checkpoint_interval))
+                         or (envs.store_checkpoint_keep != 0 and self.store_checkpoint_interval)))
 
     @property
     def state_lookup_alignment(self) -> int:

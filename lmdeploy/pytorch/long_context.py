@@ -126,13 +126,20 @@ def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
     return step or None
 
 
-def rolling_prefill_positions(end: int | None, interval: int, keep: int) -> tuple[int, ...]:
-    """Last up to keep positive grid points strictly before the aligned end, then the end."""
-    if not end or interval <= 0 or keep <= 0:
-        return ()
+def store_grid_points(end: int | None, interval: int, keep: int) -> range:
+    """Eligible internal grid positions. A range supports constant-time membership even without a cap."""
+    if not end or interval <= 0 or keep == 0:
+        return range(0)
     last = (end - 1) // interval
-    first = max(1, last - keep + 1)
-    return (*range(first * interval, (last + 1) * interval, interval), end)
+    first = 1 if keep == -1 else max(1, last - keep + 1)
+    return range(first * interval, (last + 1) * interval, interval)
+
+
+def rolling_prefill_positions(end: int | None, interval: int, keep: int) -> tuple[int, ...]:
+    """Positions claimed by a rolling turn, including its ordinary checkpoint."""
+    if not end or interval <= 0:
+        return ()
+    return (*store_grid_points(end, interval, keep), end)
 
 
 def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int, interval: int) -> int:
@@ -146,10 +153,9 @@ def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int
     # of which prefix its producer originally restored.
     step = end // interval * interval
     last = get_last_prefill_save_step(seq)
-    keep = envs.store_checkpoint_keep
-    if keep > 0 and last and step < ((last - 1) // interval - keep + 1) * interval:
-        return 0
-    if last and start < step < last and (step == end or (step - start) % stride == 0):
+    if step in store_grid_points(last, interval, envs.store_checkpoint_keep) and start < step <= end:
+        if step != end and (step - start) % stride:
+            return 0
         return step if seq.is_prefix_cache_boundary_safe(step) else 0
     return 0
 
@@ -157,7 +163,7 @@ def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int
 def get_store_decode_step(seq: 'SchedulerSequence', minimum: int, maximum: int) -> int | None:
     """First absolute Store grid boundary retained by this forward after the prompt."""
     interval = seq._seq_meta.store_checkpoint_interval
-    if interval <= 0 or seq.logprob_start_pos >= 0:
+    if interval <= 0 or envs.store_checkpoint_keep == 0 or seq.logprob_start_pos >= 0:
         return None
     earliest = max(minimum, seq.input_end_pos, 1)
     grid = (earliest + interval - 1) // interval * interval

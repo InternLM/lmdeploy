@@ -50,16 +50,16 @@ export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 | 环境变量 | 默认值 | 含义 |
 | --- | --- | --- |
 | `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | 相邻 Store 网格点的 token 间隔。正值应是 compact checkpoint 步长（64）和 prefill 保存对齐粒度的公倍数。设为零沿用原有 Store 保存策略。 |
-| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `0` | 每个会话保留的内部网格点数，常规的安全输入末端另计。间隔为正而数量为零时，网格状态由 Store 正常淘汰。 |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `2` | 每会话在 prefill 和 decode 中合计最多保留的网格点数。`-1` 表示不限数量，`0` 表示零个网格点，正整数表示相应的数量上限。 |
 
-例如输入长度为 8,000、按 64 对齐时，安全输入末端是 7,936，内部网格点是 4,096。
-当已经接受的输出使序列依次跨过 8,192 和 12,288，且写入成功后，窗口内是 **7,936（输入末端）、8,192 和 12,288**。
-此时可以回收 4,096。
+例如间隔为 4,096、KEEP=2 时，长度为 5,000 tokens 的序列只有 4,096 一个候选网格点。
+序列增长到 8,192 才有两个候选点。成功发布 12,288 后，滚动窗口移至 8,192 和 12,288。
+实际保存数量还取决于边界是否可用、资源容量和在途操作。
 
 prefill 每个分块最多额外导出一个内部状态，常规 checkpoint 优先。中间 PUT 只写状态。decode 到达网格点时还会发布恢复到该位置所需的
 attention KV。实际写入取决于 forward 是否保有精确状态、MTP 后继 token 是否确认、边界是否安全以及传输资源是否可用。
 写入失败时保留上一组引用。原始 embeddings 和不安全的多模态边界会跳过。间隔为正时，已有的两个 decode CLI 参数继续控制本地 HBM
-快照；即使两项都关闭，Store 也会按绝对网格保存 decode 状态。
+快照。启用网格点时，即使两项都关闭，Store 也可以按绝对网格保存 decode 状态。
 
 滚动模式支持单机 `kv_both` 服务。同一业务会话的 chat 请求应使用稳定的 `X-Correlation-ID`，Python 接口也可传入
 `GenerationConfig.rolling_conversation`。成功结束的新一轮会替换该会话的旧引用。其他会话、在途写入和活跃读取可以继续持有状态。

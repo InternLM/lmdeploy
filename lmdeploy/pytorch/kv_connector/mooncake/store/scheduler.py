@@ -17,7 +17,7 @@ from lmdeploy.pytorch.kv_connector.base import (
     KVLoadResult,
     RequestId,
 )
-from lmdeploy.pytorch.long_context import get_last_prefill_save_step, rolling_prefill_positions
+from lmdeploy.pytorch.long_context import get_last_prefill_save_step, rolling_prefill_positions, store_grid_points
 from lmdeploy.pytorch.paging.state_manager import StateAllocator
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
@@ -538,8 +538,9 @@ class MooncakeStoreScheduler:
 
     def _is_interval_save(self, seq, boundary: int) -> bool:
         interval = _envs.store_checkpoint_interval
-        return (interval > 0 and self._cache_config.prefill_save_last_only and boundary > 0
-                and boundary % interval == 0 and boundary != get_last_prefill_save_step(seq))
+        if interval <= 0 or boundary <= 0 or not self._cache_config.prefill_save_last_only:
+            return False
+        return boundary in store_grid_points(get_last_prefill_save_step(seq), interval, _envs.store_checkpoint_keep)
 
     def plan_compact_save_steps(self, running, token_lens, checkpoint_steps, *, skipped=None):
         """Select Store intent from the SAME c/e plan before reserving
@@ -558,7 +559,7 @@ class MooncakeStoreScheduler:
         credits = owner.get_num_free_store_saves()
         interval_credits = 0
         free_units = 0
-        if _envs.store_checkpoint_interval > 0:
+        if _envs.store_checkpoint_interval > 0 and _envs.store_checkpoint_keep != 0:
             # Optional saves hold a checkpoint plus an asynchronous I/O lease.
             # Reserve most of each rank's Store credits for ordinary publication.
             inflight = sum(not op.save.block_ids for op in self._inflight_saves.values())
@@ -643,7 +644,7 @@ class MooncakeStoreScheduler:
             if self._rolling is not None and request_id not in self._rolling_turns:
                 continue
             interval = self._cache_config.store_checkpoint_interval
-            if is_decode_save and interval and boundary % interval:
+            if is_decode_save and interval and (_envs.store_checkpoint_keep == 0 or boundary % interval):
                 continue
             state_only = not is_decode_save and self._is_interval_save(seq, boundary)
             if is_decode_save:

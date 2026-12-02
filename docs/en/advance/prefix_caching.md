@@ -60,18 +60,18 @@ export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
 | `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | Token distance between Store grid points. Choose a positive multiple of the compact checkpoint stride (64) and the prefill save alignment. Zero disables the additional grid and uses the existing Store save policy. |
-| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `0` | Number of internal grid positions to retain per conversation, plus its ordinary safe prompt-end checkpoint. With a positive interval, zero leaves grid entries to normal Store eviction. |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `2` | Maximum number of grid points retained per conversation across prefill and decode. Use `-1` for unlimited, `0` for no grid points, or a positive integer for that cap. |
 
-For example, an 8,000-token prompt with 64-token alignment has a safe end at 7,936 and one internal grid point
-at 4,096. As the accepted continuation crosses 8,192 and then 12,288, successful writes advance the same window.
-It now contains **7,936 (prompt end), 8,192 and 12,288**. The 4,096 state can then be reclaimed.
+With an interval of 4,096 and KEEP=2, a 5,000-token sequence has only one candidate grid point, at 4,096.
+Once the sequence reaches 8,192 it has two candidates. Successfully publishing 12,288 advances the rolling window
+to 8,192 and 12,288. Eligibility, capacity and in-flight work determine which candidates are actually stored.
 
 During prefill each chunk can export at most one intermediate state and the ordinary checkpoint has priority.
 An intermediate PUT carries only the state. During decode the connector also publishes the attention KV needed
 through the boundary. Publication requires a retained, accepted state, its required lookahead, and available
 transfer capacity. Failed writes leave the previous claims in place. Raw embeddings and unsafe multimodal boundaries
 are ineligible. With a positive grid interval the two local decode CLI options still govern HBM snapshots;
-Store captures decode at absolute grid positions, including when both local options are off.
+with grid points enabled, Store can capture decode on the absolute grid even when both local options are off.
 
 Rolling ownership is supported in a single-node `kv_both` service. Use a stable `X-Correlation-ID` across chat turns,
 or set `GenerationConfig.rolling_conversation` in Python. Each successful turn replaces that conversation's old

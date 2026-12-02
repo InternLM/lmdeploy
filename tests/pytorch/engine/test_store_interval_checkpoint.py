@@ -42,6 +42,7 @@ def _advance(maker, seq):
     (128, 256, 1, ()),
 ])
 def test_interval_snapshots_do_not_advance_kv_watermark(monkeypatch, budget, interval, credits, extra_steps):
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     monkeypatch.setattr(envs, 'store_checkpoint_interval', interval)
     maker, store = _interval_maker(width=4, budget=budget, requests=1, prefix=True,
                                    checkpoint_budget=2, store_credits=credits)
@@ -65,6 +66,7 @@ def test_interval_snapshots_do_not_advance_kv_watermark(monkeypatch, budget, int
 
 
 def test_interval_leaves_last_optional_unit_for_ordinary_save(monkeypatch):
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 128)
     maker, store = _interval_maker(width=1, budget=128, requests=2, store_credits=3)
     paging, owner = maker.scheduler, maker.compact_state_manager
@@ -92,6 +94,7 @@ def test_interval_leaves_last_optional_unit_for_ordinary_save(monkeypatch):
 
 @pytest.mark.parametrize('regular_fails', [False, True])
 def test_delayed_interval_completion_survives_cancel(monkeypatch, regular_fails):
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 128)
     maker, store = _interval_maker(width=1, budget=128, requests=1, store_credits=4)
     paging, owner = maker.scheduler, maker.compact_state_manager
@@ -129,7 +132,8 @@ def test_delayed_interval_completion_survives_cancel(monkeypatch, regular_fails)
         _finish_store_maker(maker)  # Draining retires the remaining I/O leases.
 
 
-def test_interval_checks_only_the_deepest_grid_point():
+def test_interval_checks_only_the_deepest_grid_point(monkeypatch):
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     maker, _ = _interval_maker(width=1, budget=640, requests=2, store_credits=3)
     paging = maker.scheduler
     try:
@@ -144,7 +148,10 @@ def test_interval_checks_only_the_deepest_grid_point():
         _finish_store_maker(maker)
 
 
-@pytest.mark.parametrize(('keep', 'expected'), [(1, [768, 1024]), (2, [512, 768, 1024]), (3, [256, 512, 768, 1024])])
+@pytest.mark.parametrize(('keep', 'expected'), [
+    (-1, [256, 512, 768, 1024]), (0, [1024]), (1, [768, 1024]),
+    (2, [512, 768, 1024]), (3, [256, 512, 768, 1024]),
+])
 def test_rolling_interval_producers(monkeypatch, keep, expected):
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
     monkeypatch.setattr(envs, 'store_checkpoint_keep', keep)
@@ -157,5 +164,23 @@ def test_rolling_interval_producers(monkeypatch, keep, expected):
                 depths.append(save.state.boundary_tokens)
                 maker.scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
         assert depths == expected
+    finally:
+        _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize(('budget', 'expected_grid'), [(4096, [4096]), (8192, [])])
+def test_5000_token_prompt_has_at_most_one_4k_grid_save(monkeypatch, budget, expected_grid):
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 4096)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
+    maker, _ = _interval_maker(width=1, budget=budget, requests=1, store_credits=4)
+    seq = maker.scheduler.add_session(0).add_sequence([7] * 5000)
+    try:
+        grid_saves = []
+        for _ in range((5000 + budget - 1) // budget):
+            for save in _advance(maker, seq):
+                if not save.block_ids:
+                    grid_saves.append(save.state.boundary_tokens)
+                maker.scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+        assert grid_saves == expected_grid
     finally:
         _finish_store_maker(maker)

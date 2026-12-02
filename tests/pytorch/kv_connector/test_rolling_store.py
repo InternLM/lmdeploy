@@ -42,6 +42,10 @@ def registries(monkeypatch):
 
 
 @pytest.mark.parametrize(('end', 'keep', 'expected'), [
+    (4992, 2, (4096, 4992)),
+    (4032, 2, (4032,)),
+    (103040, 0, (103040,)),
+    (20480, -1, (4096, 8192, 12288, 16384, 20480)),
     (103040, 2, (98304, 102400, 103040)),
     (16384, 2, (8192, 12288, 16384)),
     (4097, 4, (4096, 4097)),
@@ -56,7 +60,7 @@ def test_positions(end, keep, expected):
 
 def test_disabled_and_isolated(monkeypatch):
     config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
-    for interval, keep in [(0, 2), (4096, 0)]:
+    for interval, keep in [(0, 2), (4096, -1), (4096, 0)]:
         monkeypatch.setattr(envs, 'store_checkpoint_interval', interval)
         monkeypatch.setattr(envs, 'store_checkpoint_keep', keep)
         prepare_registry(config)
@@ -68,6 +72,9 @@ def test_disabled_and_isolated(monkeypatch):
     assert RollingRegistry(config._rolling_store_db).namespace != RollingRegistry(other._rolling_store_db).namespace
     with pytest.raises(ValueError, match='single-node'):
         prepare_registry(config, num_nodes=2)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', -2)
+    with pytest.raises(ValueError, match='must be -1 or a nonnegative'):
+        prepare_registry(config)
 
 
 def test_success_cancel_and_late_completion(registries):

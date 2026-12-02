@@ -874,13 +874,15 @@ def test_decode_publication_preserves_blocks_used_by_prefetched_forward():
 
 
 @pytest.mark.parametrize('save_first', [False, True])
-def test_store_grid_and_local_decode_have_independent_boundaries(monkeypatch, save_first):
+@pytest.mark.parametrize('keep', [-1, 0, 1, 2])
+def test_store_grid_and_local_decode_have_independent_boundaries(monkeypatch, save_first, keep):
     from lmdeploy.pytorch import envs
 
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', keep)
     scheduler = _scheduler(local=True, store=True, compact=True, alignment=64,
                            interval=0, save_first=save_first)
-    assert scheduler.cache_config.enable_decode_checkpoints
+    assert scheduler.cache_config.enable_decode_checkpoints == (save_first or keep != 0)
     owner = scheduler.state_manager
     seq = scheduler.add_session(0).add_sequence(list(range(190)))
     owner.allocate(seq)
@@ -888,7 +890,7 @@ def test_store_grid_and_local_decode_have_independent_boundaries(monkeypatch, sa
     assert owner.promote_to_decode(bank)
     seq.update_token_ids([50], draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.PREFILL)
 
-    for step, want_local, want_store in [(192, save_first, False), (256, False, True)]:
+    for step, want_local, want_store in [(192, save_first, False), (256, False, keep != 0)]:
         seq.update_token_ids([51] * (step - 2 - seq.num_history_ids),
                              draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.DECODE)
         scheduler.block_manager.allocate(seq, prealloc_size=8)

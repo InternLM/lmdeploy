@@ -261,7 +261,7 @@ with set_envs():
     symm_mem_lmhead_max_mb = max(1, env_to_int('LMDEPLOY_SYMM_MEM_LMHEAD_MAX_MB', 64))
 
     store_checkpoint_interval = env_to_int('LMDEPLOY_STORE_CHECKPOINT_INTERVAL', 0)
-    store_checkpoint_keep = env_to_int('LMDEPLOY_STORE_CHECKPOINT_KEEP', 0)
+    store_checkpoint_keep = env_to_int('LMDEPLOY_STORE_CHECKPOINT_KEEP', 2)
 
     # opt-ttft
     opt_ttft_policy = env_to_choice('LMDEPLOY_PT_TTFT_POLICY', 'size', {'fifo', 'size'})

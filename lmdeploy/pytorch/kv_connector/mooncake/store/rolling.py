@@ -48,9 +48,9 @@ def prepare_registry(config: KVTransferConfig | None, num_nodes: int = 1) -> Non
     if config is None or config.kv_connector != 'MooncakeStoreConnector':
         return
     keep = envs.store_checkpoint_keep
-    if keep < 0:
-        raise ValueError('LMDEPLOY_STORE_CHECKPOINT_KEEP must be nonnegative')
-    if not keep or envs.store_checkpoint_interval <= 0:
+    if keep < -1:
+        raise ValueError('LMDEPLOY_STORE_CHECKPOINT_KEEP must be -1 or a nonnegative grid point count')
+    if keep <= 0 or envs.store_checkpoint_interval <= 0:
         return
     if config.kv_role != 'kv_both':
         raise ValueError('Rolling Mooncake checkpoint ownership requires kv_role="kv_both" in one service')
