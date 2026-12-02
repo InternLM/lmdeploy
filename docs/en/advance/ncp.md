@@ -6,17 +6,15 @@ construct a Hugging Face model or replace methods on another runtime's model.
 
 ## Supported execution
 
-The PyTorch backend supports the PR100 geometry with the default Megatron
-arithmetic and hf-6379 with YaRN32 and XTuner arithmetic. Both use BF16
-activations, TP1 on CUDA/H200, raw-logit codebooks and four-token pooling.
-For hf-6379, set the reference at engine construction:
+Run the NCP 9B model on a single H200 with the PyTorch backend and BF16 activations.
+The model uses raw-logit codebooks and pools four text tokens per concept.
+The following example sets the session length for a long-context YaRN checkpoint.
 
 ```python
 from lmdeploy import PytorchEngineConfig, pipeline
 
 config = PytorchEngineConfig(
     dtype='bfloat16',
-    hf_overrides={'numerical_reference': 'xtuner'},
     session_len=262144,
     max_batch_size=1,
     cache_max_entry_count=0.85,
@@ -53,7 +51,7 @@ package that re-exports the installed interface. Run inference in a new process.
 
 ### Hopper scaled FlashMLA
 
-For the BF16 XTuner NCP geometry, install the optional Hopper kernel from the same
+For the BF16 NCP YaRN geometry, install the optional Hopper kernel from the same
 checkout as the engine. This wheel was built with CUDA 12.8 and PyTorch 2.10.0+cu128.
 It uses its own Python and operator namespaces so the ordinary FlashMLA package can coexist.
 
@@ -103,7 +101,7 @@ CuTe DSL use the built-in Self-MUDD implementation.
 
 ## Local prefix caching
 
-With the XTuner numerical reference, set `enable_prefix_caching=True` on the
+For NCP YaRN checkpoints, set `enable_prefix_caching=True` on the
 PyTorch engine. Each engine owns its trie. `prefix_cache_state_budget` budgets
 additional request-state slots. `prefill_save_alignment` sets the ordinary
 prefill cadence. NCP can also freeze a partial prompt block. A repeated prompt

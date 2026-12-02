@@ -2,6 +2,8 @@
 import math
 from functools import partial
 
+from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config
+
 from .builder import AutoModelConfigBuilder
 from .default import DefaultModelConfigBuilder
 
@@ -9,7 +11,7 @@ from .default import DefaultModelConfigBuilder
 def uses_xtuner(config):
     """Select arithmetic per model instance, including two engines in the same
     process."""
-    reference = getattr(config, 'numerical_reference', 'megatron')
+    reference = getattr(config, 'numerical_reference', NCPQwen35Config.numerical_reference)
     if reference not in ('megatron', 'xtuner'):
         raise ValueError(f'Unsupported NCP numerical_reference: {reference!r}')
     return reference == 'xtuner'

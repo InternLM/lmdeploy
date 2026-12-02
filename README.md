@@ -33,30 +33,28 @@ ______________________________________________________________________
 
 ### Offline inference with Python
 
-From the checkout root, use the Python API to generate text. Set `model_path` to the local checkpoint directory. The [example helper](examples/ncp/generate.py) reads its configuration and builds the PyTorch backend settings.
+Set `model_path` to the local checkpoint directory. The same example is available as a [Python script](examples/ncp/generate.py).
 
 ```python
-from lmdeploy import GenerationConfig, pipeline
-
-from examples.ncp.generate import load_ncp_engine_config
+from lmdeploy import GenerationConfig, PytorchEngineConfig, pipeline
 
 if __name__ == '__main__':
     model_path = '/path/to/ncp-checkpoint'
-    backend = load_ncp_engine_config(model_path)
+    backend = PytorchEngineConfig(dtype='bfloat16')
     with pipeline(model_path, backend_config=backend) as pipe:
         response = pipe(
             'The solar system consists of',
-            gen_config=GenerationConfig(max_new_tokens=64, do_sample=False),
+            gen_config=GenerationConfig(max_new_tokens=512, do_sample=False),
             do_preprocess=False,
         )
         print(response.text)
 ```
 
-The pipeline loads the model once. Pass a plain text prompt with `do_preprocess=False` to continue it directly. Here generation is greedy, with up to 64 new tokens. Read the continuation from `response.text` and reuse `pipe` for subsequent requests.
+The pipeline loads the model once. Pass a plain text prompt with `do_preprocess=False` to continue it directly. Here generation is greedy, with up to 512 new tokens. Read the continuation from `response.text` and reuse `pipe` for subsequent requests.
 
 ### Serve an OpenAI-compatible API
 
-Set `MODEL_PATH` to the directory containing your checkpoint. Include the `--hf-overrides` option shown below only if your NCP checkpoint uses YaRN and its `config.json` omits `numerical_reference`.
+Set `MODEL_PATH` to the directory containing your checkpoint.
 
 ```bash
 MODEL_PATH=/path/to/ncp-checkpoint
@@ -64,8 +62,7 @@ lmdeploy serve api_server "$MODEL_PATH" \
   --backend pytorch \
   --dtype bfloat16 \
   --model-name ncp-9b \
-  --server-port 23333 \
-  --hf-overrides '{"numerical_reference":"xtuner"}'
+  --server-port 23333
 ```
 
 In a second terminal, send a plain text prompt to the completions endpoint.

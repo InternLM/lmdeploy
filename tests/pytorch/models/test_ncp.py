@@ -16,7 +16,7 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import load_model_weight
 
 def make_config(**updates):
     values = dict(
-        model_type='ncp_qwen35_v3', architectures=['NCPQwen35V3ForCausalLM'],
+        numerical_reference='megatron', model_type='ncp_qwen35_v3', architectures=['NCPQwen35V3ForCausalLM'],
         auto_map={'AutoModelForCausalLM': 'modeling_ncp_qwen35_v3.NCPQwen35V3ForCausalLM'},
         concept_merge_mode='raw_logits', chunk_size=4, shift_tokens=3, tie_word_embeddings=False,
         branch_output_rmsnorm=True, attention_output_gate=False, hidden_size=16, intermediate_size=24,
@@ -210,13 +210,15 @@ def test_reject_lora_before_reading_adapter_files():
     model.validate_adapters({})
 
 
-def test_workspace_capacity_matches_execution_phase_limit():
+@pytest.mark.parametrize(('prefill_budget', 'expected_rows'), [(4096, 4096), (8192, 8192), (32768, 16384)])
+def test_workspace_capacity_matches_execution_phase_limit(prefill_budget, expected_rows):
     from lmdeploy.pytorch.models.patch import BuildModelContext
-    model = make_model(device='meta', build_model_ctx=BuildModelContext(max_batch_size=64, max_prefill_token_num=32768))
-    assert model.model.gdn_workspace.max_rows == 4096
+    context = BuildModelContext(max_batch_size=64, max_prefill_token_num=prefill_budget)
+    model = make_model(device='meta', build_model_ctx=context)
+    assert model.model.gdn_workspace.max_rows == expected_rows
     assert model.model.gdn_workspace.max_requests == 64
-    plans = model.get_stateful_warmup_plans(64, 32768)
-    assert [(p.batch_size, p.prefill_tokens, p.decode_steps) for p in plans] == [(1, 4096, 4), (64, 64, 4)]
+    plans = model.get_stateful_warmup_plans(64, prefill_budget)
+    assert [(p.batch_size, p.prefill_tokens, p.decode_steps) for p in plans] == [(1, expected_rows, 4), (64, 64, 4)]
 
 
 def test_cuda_geometry_rejected_before_parameter_allocation():
@@ -356,6 +358,19 @@ def test_xtuner_reloads_bf16_convolution_from_checkpoint(tmp_path):
         assert torch.equal(conv.convolution_weight, weights[name].bfloat16())
         assert dict(conv.named_buffers())['convolution_weight'] is conv.convolution_weight
         assert 'convolution_weight' not in conv.state_dict()
+
+
+def test_ncp_reference_defaults_to_xtuner():
+    from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config
+    from lmdeploy.pytorch.configurations.ncp import uses_xtuner, validate_ncp_config
+
+    assert NCPQwen35Config().numerical_reference == 'xtuner'
+    config = make_xtuner_config()
+    del config.numerical_reference
+    validate_ncp_config(config)
+    assert make_model(config, device='meta').use_xtuner
+
+    assert uses_xtuner(PretrainedConfig())
 
 
 def test_invalid_numerical_reference():

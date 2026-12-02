@@ -33,30 +33,28 @@ ______________________________________________________________________
 
 ### Python 离线推理
 
-在仓库根目录使用 Python API 生成文本。把 `model_path` 换成本地模型目录，[示例中的辅助函数](examples/ncp/generate.py)会读取模型配置，生成对应的 PyTorch 后端配置。
+将 `model_path` 设为本地模型目录。也可以直接运行[完整的 Python 示例](examples/ncp/generate.py)。
 
 ```python
-from lmdeploy import GenerationConfig, pipeline
-
-from examples.ncp.generate import load_ncp_engine_config
+from lmdeploy import GenerationConfig, PytorchEngineConfig, pipeline
 
 if __name__ == '__main__':
     model_path = '/path/to/ncp-checkpoint'
-    backend = load_ncp_engine_config(model_path)
+    backend = PytorchEngineConfig(dtype='bfloat16')
     with pipeline(model_path, backend_config=backend) as pipe:
         response = pipe(
             'The solar system consists of',
-            gen_config=GenerationConfig(max_new_tokens=64, do_sample=False),
+            gen_config=GenerationConfig(max_new_tokens=512, do_sample=False),
             do_preprocess=False,
         )
         print(response.text)
 ```
 
-`pipeline` 只加载一次模型。这里用 `do_preprocess=False` 直接续写原始提示词，采用贪心解码，最多生成 64 个新 token。`response.text` 是续写文本，后续请求可以继续调用同一个 `pipe`。
+`pipeline` 只加载一次模型。这里用 `do_preprocess=False` 直接续写原始提示词，采用贪心解码，最多生成 512 个新 token。`response.text` 是续写文本，后续请求可以继续调用同一个 `pipe`。
 
 ### 启动兼容 OpenAI API 的服务
 
-将 `MODEL_PATH` 设为本地模型目录。如果 NCP 权重使用 YaRN 且 `config.json` 中缺少 `numerical_reference`，启动时加上示例中的 `--hf-overrides` 参数。其他情况下可省略该参数。
+将 `MODEL_PATH` 设为本地模型目录。
 
 ```bash
 MODEL_PATH=/path/to/ncp-checkpoint
@@ -64,8 +62,7 @@ lmdeploy serve api_server "$MODEL_PATH" \
   --backend pytorch \
   --dtype bfloat16 \
   --model-name ncp-9b \
-  --server-port 23333 \
-  --hf-overrides '{"numerical_reference":"xtuner"}'
+  --server-port 23333
 ```
 
 在另一个终端向文本续写接口发送请求。
