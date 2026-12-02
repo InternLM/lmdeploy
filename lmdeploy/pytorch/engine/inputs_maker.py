@@ -138,6 +138,7 @@ class InputsMakerConfig:
     enable_chunked_prefill: bool = False
     use_mrope: bool = False
     prefill_interval: int = 16
+    enable_replayssm: bool = False
     interleaved_prefill_tokens: int = 0
     dp_prefill_period: int = 0
 
@@ -169,6 +170,7 @@ class InputsMakerConfig:
             interleaved_prefill_tokens=max(0, _envs.interleaved_prefill_tokens),
             dp_prefill_period=max(0, _envs.dp_prefill_period),
             use_mrope=model_config.use_mrope,
+            enable_replayssm=model_config.enable_replayssm,
             **kwargs,
         )
 
@@ -626,6 +628,8 @@ class _ForwardInputsTask:
                 chunk_size, multimodals = maker.long_context_chunker.next_chunk_size()
                 (result.inputs, result.extra_inputs,
                  result.cache_inputs) = self._build_chunk_inputs(running, chunk_size, multimodals)
+                # Drop the previous turn's decode row before this chunk reactivates it.
+                result.delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
                 result.inputs.is_first_chunk = True
                 result.inputs.is_chunk_multimodal = maker.long_context_chunker.has_multimodal
                 maker._short_prefill_turns_since_long_chunk = 0

@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Compact state execution tables, worker cursors and prefill metadata."""
-from dataclasses import dataclass, fields
+from copy import copy
+from dataclasses import dataclass, field, fields
 
 import torch
 
@@ -9,9 +10,10 @@ import torch
 class SSMStateMetadata:
     """One immutable submitted bank/input/output table version.
 
-    Tensors contain IDs only. Bank promotion creates a new table; submitted tables must not be mutated in place.
-    Auxiliary request IDs remain in ModelInputs.state_offsets. Checkpoint reservation IDs and relative offsets
-    deliberately do not belong here.
+    Tensors contain IDs only. Bank promotion creates a new table; submitted tables must not be mutated in place. A zero-
+    column bank denotes auxiliary Replay runtime, not absent model work. Its output table contains only optional shared
+    checkpoint destinations; ordinary decode entries remain -1. Auxiliary request IDs remain in
+    ModelInputs.state_offsets. Checkpoint reservation IDs and relative offsets deliberately do not belong here.
     """
     state_ids: torch.Tensor
     input_state_ids: torch.Tensor
@@ -21,19 +23,24 @@ class SSMStateMetadata:
     partial_bank: bool = False
 
     def __post_init__(self):
-        minimum = 1
+        minimum = 0
         if self.state_ids.ndim != 2 or self.state_ids.shape[1] < minimum:
             raise ValueError(f'Expected compact bank table [B,V], V>={minimum}.')
         batch, width = self.state_ids.shape
         if (self.input_state_ids.shape != (batch, ) or self.output_state_ids.ndim != 2
                 or self.output_state_ids.shape[0] != batch):
             raise ValueError('Compact input/output batch dimensions must match bank rows.')
-        maximum = width
+        maximum = width or self.output_state_ids.shape[1]
         if not 1 <= self.output_state_ids.shape[1] <= maximum:
-            raise ValueError('Compact output width must satisfy 1<=W<=V.')
+            raise ValueError('Compact output needs W>=1 and, for full-state banks, W<=V.')
         for tensor in (self.state_ids, self.input_state_ids, self.output_state_ids):
             if tensor.dtype != torch.int64 or tensor.device != self.state_ids.device or not tensor.is_contiguous():
                 raise ValueError('Compact ID tensors must be contiguous int64 on one device.')
+
+    @property
+    def runtime_is_auxiliary(self) -> bool:
+        """No full-state destinations: mutable runtime lives in request slots."""
+        return self.state_ids.shape[1] == 0
 
     def index_select(self, indices):
         """Reindex only small metadata; never index state payloads."""
@@ -79,6 +86,10 @@ class SSMStateCursor:
     def bind(self, state: SSMStateMetadata, request_ids: torch.Tensor, history_lengths: torch.Tensor,
              source_ids: torch.Tensor | None = None, *,
              prefill: 'SSMPrefillMetadata | None' = None) -> SSMStateMetadata:
+        if state.runtime_is_auxiliary:
+            inputs = torch.full_like(state.input_state_ids, -1) if source_ids is None else source_ids
+            inputs = torch.where(history_lengths > 0, inputs, -1)
+            return SSMStateMetadata(state.state_ids, inputs, state.output_state_ids)
         from .kernels.cuda.compact_state import select_compact_state_ids
         inputs, outputs = select_compact_state_ids(state.state_ids, state.input_state_ids,
                                                    state.output_state_ids.shape[1],
@@ -89,6 +100,10 @@ class SSMStateCursor:
 
     def advance(self, state: SSMStateMetadata, request_ids: torch.Tensor, consumed: torch.Tensor,
                 width: int | None = None) -> SSMStateMetadata:
+        if state.runtime_is_auxiliary:
+            width = state.output_state_ids.shape[1] if width is None else width
+            return SSMStateMetadata(state.state_ids, torch.full_like(state.input_state_ids, -1),
+                                    state.output_state_ids.new_full((len(request_ids), width), -1))
         from .kernels.cuda.compact_state import select_compact_state_ids
         width = state.output_state_ids.shape[1] if width is None else width
         inputs, outputs = select_compact_state_ids(state.state_ids, state.input_state_ids, width,
@@ -106,6 +121,13 @@ class SSMStateCursor:
         from .kernels.cuda.compact_state import select_compact_state_ids
         if bank_ids.shape != state.state_ids.shape:
             raise ValueError('Rebinding cannot change bank capacity or batch rows.')
+        if state.runtime_is_auxiliary:
+            outputs = torch.full_like(state.output_state_ids, -1)
+            if decode_ids is not None:
+                if outputs.shape[1] != 1:
+                    raise ValueError('Auxiliary decode checkpoint export requires AR width one.')
+                outputs = decode_ids[:, None].contiguous()
+            return SSMStateMetadata(bank_ids, state.input_state_ids, outputs)
         inputs, outputs = select_compact_state_ids(bank_ids, state.input_state_ids, state.output_state_ids.shape[1],
                                                    decode_ids=decode_ids)
         return SSMStateMetadata(bank_ids, inputs, outputs)
@@ -126,6 +148,7 @@ class SSMPrefillMetadata:
     is_init_token: torch.Tensor
     checkpoint_ids: torch.Tensor | None = None
     checkpoint_offsets: torch.Tensor | None = None
+    needs_interior_checkpoint: bool = field(init=False, default=True)
 
     def __post_init__(self):
         if self.cu_seqlens.ndim != 1 or not self.cu_seqlens.numel():
@@ -147,6 +170,15 @@ class SSMPrefillMetadata:
         for tensor in (self.checkpoint_ids, self.checkpoint_offsets):
             if tensor is not None and tensor.shape != (batch,):
                 raise ValueError('Checkpoint metadata must match prefill rows.')
+
+        # Recompute after the scheduler replaces placeholder IDs with actual reservations.
+        # Device-only construction keeps the conservative default without reading GPU lengths.
+        if self.checkpoint_ids is None:
+            object.__setattr__(self, 'needs_interior_checkpoint', False)
+        elif self.cu_seqlens.device.type == 'cpu':
+            interior = (self.checkpoint_ids > 0) & (self.checkpoint_offsets > 0) & (
+                self.checkpoint_offsets < self.cu_seqlens.diff())
+            object.__setattr__(self, 'needs_interior_checkpoint', bool(interior.any()))
 
     @classmethod
     def from_lengths(cls, lengths: list[int], histories: list[int], *,
@@ -181,14 +213,16 @@ class SSMPrefillMetadata:
                    None if checkpoint_offsets is None else torch.tensor(checkpoint_offsets, dtype=torch.int64))
 
     def to_device(self, device, non_blocking=False):
-        values = {}
-        for field in fields(self):
-            value = getattr(self, field.name)
-            values[field.name] = value.to(device, non_blocking=non_blocking) if value is not None else None
-        return type(self)(**values)
+        # Preserve the host decision when moving the already validated plan.
+        moved = copy(self)
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if isinstance(value, torch.Tensor):
+                object.__setattr__(moved, f.name, value.to(device, non_blocking=non_blocking))
+        return moved
 
     def record_stream(self, stream):
-        for field in fields(self):
-            value = getattr(self, field.name)
-            if value is not None and value.is_cuda:
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if isinstance(value, torch.Tensor) and value.is_cuda:
                 value.record_stream(stream)

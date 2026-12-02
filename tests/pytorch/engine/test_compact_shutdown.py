@@ -94,6 +94,7 @@ def test_scheduler_failure_does_not_mask_original_error_or_skip_release():
 def test_worker_drain_awaits_producer_cancellation_before_io_close(dp):
     async def run():
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.model_config = SimpleNamespace(enable_replayssm=False)
         agent.dist_config = SimpleNamespace(dp=dp)
         events = []
         async def producer():
@@ -167,6 +168,7 @@ def test_shutdown_waits_for_real_shielded_spec_postprocess(monkeypatch, child_fa
         async def model_forward(*args, **kwargs):
             return dict(logits=torch.zeros((1, 1, 8)))
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.model_config = SimpleNamespace(enable_replayssm=False)
         agent.rank, agent.need_output = 1, False
         agent._postprocess_task = None
         agent.kv_connector = SimpleNamespace(shutdown=lambda: events.append('connector closed'))
@@ -222,6 +224,7 @@ def test_shutdown_waits_for_real_shielded_spec_postprocess(monkeypatch, child_fa
 def test_cancelled_shutdown_does_not_cancel_shielded_producer():
     async def run():
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.model_config = SimpleNamespace(enable_replayssm=False)
         entered, resume = asyncio.Event(), asyncio.Event()
         async def postprocess():
             entered.set()
@@ -243,3 +246,22 @@ def test_cancelled_shutdown_does_not_cancel_shielded_producer():
         await agent.drain_for_shutdown()
         agent.shutdown_kv_connector.assert_called_once()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('drain_error', [False, True])
+def test_plain_store_shutdown_requires_drain_before_releasing_paging(monkeypatch, drain_error):
+    scheduler = Mock(cache_config=SimpleNamespace(use_mooncake_store=True, compact_state_capacity=None))
+    scheduler.get_sessions.return_value = []
+    engine = _engine(monkeypatch, scheduler, drain_error=drain_error)
+    if drain_error:
+        with pytest.raises(RuntimeError, match='drain failed'):
+            asyncio.run(engine.async_loop())
+        scheduler.finish_kv_transfers_after_worker_drain.assert_not_called()
+        scheduler.shutdown.assert_not_called()
+    else:
+        engine.executor.drain_for_shutdown.side_effect = lambda: scheduler.shutdown.assert_not_called()
+        asyncio.run(engine.async_loop())
+        scheduler.finish_kv_transfers_after_worker_drain.assert_called_once()
+        scheduler.shutdown.assert_called_once()
+    engine.executor.drain_for_shutdown.assert_awaited_once()
+    engine.executor.release.assert_called_once()

@@ -1,17 +1,26 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 import functools
+import inspect
 
 import torch
 
 from lmdeploy.pytorch import envs
 from lmdeploy.utils import get_logger
 
-from .cp import gather_dcp_query, merge_dcp_attention
 from .default import TritonAttentionMetadata
 from .mla import FlashMLAAttentionMetaBuilder, FlashMLAImpl
 
 logger = get_logger('lmdeploy')
+
+
+@functools.cache
+def _supports_topk_length(sparse_fwd):
+    # Older FlashMLA wheels expose only the fixed-width sparse forward ABI.
+    try:
+        return 'topk_length' in inspect.signature(sparse_fwd).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _try_dynamic_compile(func, *args, **kwargs):
@@ -269,6 +278,15 @@ class FlashMLASparseImpl(FlashMLAImpl):
         storage_rows = last_token_offset // index_stride + 1
         storage_k = k_cache.as_strided((storage_rows, *k_cache.shape[2:]),
                                        (index_stride, *k_cache.stride()[2:]))
+        if (topk_length is None and nsa_indices.ndim == 2 and 0 < nsa_indices.size(1) <= 8192
+                and query.size(0) and attn_metadata.block_offsets.size(0) and query.is_cuda
+                and torch.version.cuda is not None and torch.cuda.get_device_capability(query.device)[0] == 9
+                and _supports_topk_length(self._get_flash_mla_sparse_fwd())):
+            from lmdeploy.pytorch.kernels.cuda.sparse_mla_indices import map_sparse_prefix
+
+            indices, lengths = map_sparse_prefix(nsa_indices, attn_metadata.block_offsets, block_size,
+                                                 block_stride, token_stride, index_stride, self._MLA_INDEX_ALIGNMENT)
+            return self._flash_mla_sparse_forward(query, storage_k, indices, return_lse=return_lse, topk_length=lengths)
         indices = self.index_mapper.map_strided_decode(
             nsa_indices,
             attn_metadata.block_offsets,
@@ -353,14 +371,11 @@ class FlashMLASparseImpl(FlashMLAImpl):
             dcp_world_rank = self.dcp_world_size, self.dcp_rank
             local_indices, local_counts = filter_and_compact_dcp_indices(
                 nsa_indices, dcp_world_rank=dcp_world_rank)
-            query = gather_dcp_query(query, dcp_world_size=self.dcp_world_size)
+            query = self.dcp_manager.gather_query(query)
             local_output, local_lse = self._decoding_sparse(
                 query, k_cache, local_indices, attn_metadata,
                 return_lse=True, topk_length=local_counts)
-            return merge_dcp_attention(local_output,
-                                       local_lse,
-                                       valid_counts=local_counts,
-                                       dcp_world_rank=dcp_world_rank)
+            return self.dcp_manager.combine(local_output, local_lse, valid_counts=local_counts)
         return self._decoding_sparse(query, k_cache, nsa_indices, attn_metadata)
 
     def _forward_prefill(self,

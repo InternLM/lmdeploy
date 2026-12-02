@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,7 @@ from lmdeploy.pytorch.config import (
 )
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.strategies.base import StrategyFactoryBase
+from lmdeploy.utils import get_logger
 
 from ...graph_runner import GraphRunner, is_preparing_prefill
 from .full_graph import CUDASingleGraphRunner, build_decode_model_forward
@@ -80,14 +82,10 @@ def _make_piecewise_graph_manager(model: torch.nn.Module, model_config: ModelCon
     from .standard import StandardDecoderPiecewiseGraphRuntime
 
     exact_capture_tokens = ()
-    if backend_config.moe_backend != 'default':
-        from lmdeploy.pytorch.envs import glm53_mega_prefill_capacity
-
-        if glm53_mega_prefill_capacity > 0:
-            # In mixed DP steps, ranks with decode requests have few local
-            # tokens. GLM prefill requires exact logical token extents.
-            exact_capture_tokens = tuple(cache_config.cudagraph_capture_batch_sizes or
-                                         _get_capture_batch_size_impl(cache_config.max_batches))
+    if backend_config.moe_backend == 'deepgemm_mega_moe':
+        # Mixed DP steps include decode ranks with exact logical token extents.
+        exact_capture_tokens = tuple(cache_config.cudagraph_capture_batch_sizes or
+                                     _get_capture_batch_size_impl(cache_config.max_batches))
     runtime = StandardDecoderPiecewiseGraphRuntime(
         model,
         min(max_capture_tokens, cache_config.max_prefill_token_num),
@@ -252,6 +250,10 @@ class CUDAGraphRunner(GraphRunner):
 
     def _capture_full_graph(self, graph_key: tuple, kwargs: dict[str, Any]):
         """Capture and publish a full graph for one cache miss."""
+        logger = get_logger('lmdeploy')
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        started = time.perf_counter()
+        logger.info('CUDA graph capture begin: model=%s rank=%d key=%s', type(self.model).__name__, rank, graph_key)
         runner = CUDASingleGraphRunner(
             self.model,
             model_forward=self._get_decode_model_forward(),
@@ -266,9 +268,18 @@ class CUDAGraphRunner(GraphRunner):
         )
         output = runner.capture(**kwargs)
         self._full_graph_runners[graph_key] = runner
+        logger.info('CUDA graph capture end: model=%s rank=%d key=%s elapsed_ms=%.3f',
+                    type(self.model).__name__, rank, graph_key, (time.perf_counter() - started) * 1000)
         # SSM capture warmup updates state, so the first call returns that
         # warmup output instead of replaying and applying the update twice.
         return output
+
+    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+        if self.backend_config.device_type == 'cuda' and not self.backend_config.eager_mode:
+            get_variants = getattr(self.model, 'get_decode_warmup_variants', None)
+            if get_variants is not None:
+                return get_variants()
+        return super().get_decode_warmup_variants()
 
     def __call__(self, **kwargs):
         """Run one model forward through the selected execution path."""

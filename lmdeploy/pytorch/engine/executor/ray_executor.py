@@ -104,9 +104,13 @@ def _needs_symm_mem_device_setup(dist_config: DistConfig) -> bool:
     memory rendezvous identifies allocations by the process-local device ordinal, so TP actors on one host must instead
     inherit the full visibility and select their assigned GPU.
     """
-    from lmdeploy.pytorch.backends.cuda.comm.communicator import should_try_symm_mem
-    return (should_try_symm_mem(dist_config)
-            or (_envs.enable_symm_mem_lmhead and dist_config.attn_tp > 1))
+    from lmdeploy.pytorch.backends.cuda.comm.policy import get_cuda_communication_policy
+
+    for group_name, size in (('tp', dist_config.attn_tp), ('dcp', dist_config.dcp)):
+        policy = get_cuda_communication_policy(dist_config, group_name)
+        if size > 1 and policy is not None and any(policy):
+            return True
+    return False
 
 
 class RemoteLogger:
@@ -168,6 +172,13 @@ class RayWorkerWrapper(WorkerWrapperBase):
         )
         self.node_ip = ray.util.get_node_ip_address()
         self._remote_logger = RemoteLogger()
+
+    def common_prefill_budget(self, local_budget: int) -> int:
+        # Ray DP frontends calibrate their workers independently. All EP ranks
+        # need the same scheduling, warmup, and MoE fallback boundary.
+        budget = torch.tensor(local_budget, dtype=torch.int64, device='cpu')
+        torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=self.dist_ctx.cpu_group)
+        return int(budget.item())
 
     def set_device(self, local_rank):
         """Set worker local rank."""
@@ -381,6 +392,11 @@ class RayExecutor(ExecutorBase):
 
     def set_cache_config(self, cache_config: CacheConfig, spec_cache_config: CacheConfig = None):
         """Set all cache config."""
+        if self.backend_config.moe_backend == 'deepgemm_mega_moe':
+            budget = self.collective_rpc('common_prefill_budget', (cache_config.max_prefill_token_num,))[0]
+            cache_config.max_prefill_token_num = budget
+            if spec_cache_config is not None:
+                spec_cache_config.max_prefill_token_num = budget
         self.collective_rpc('set_cache_config', (cache_config, spec_cache_config))
 
     def set_model_config(self, model_config: ModelConfig, spec_model_config: ModelConfig = None):

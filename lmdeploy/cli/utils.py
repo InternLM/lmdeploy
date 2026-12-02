@@ -679,6 +679,23 @@ class ArgumentHelper:
                                    'Only used by the PyTorch engine.')
 
     @staticmethod
+    def enable_replayssm(parser):
+        """Add the opt-in ReplaySSM switch."""
+        return parser.add_argument('--enable-replayssm',
+                                   action='store_true',
+                                   default=False,
+                                   help='Enable ReplaySSM for supported CUDA Gated DeltaNet and GLM-5.3 KDA models.')
+
+    @staticmethod
+    def replayssm_buffer_len(parser):
+        """Add the ReplaySSM ring length."""
+        return parser.add_argument('--replayssm-buffer-len',
+                                   type=int,
+                                   choices=(8, 16, 32),
+                                   default=16,
+                                   help='ReplaySSM ring length. Only used by the PyTorch engine.')
+
+    @staticmethod
     def num_tokens_per_iter(parser):
         return parser.add_argument('--num-tokens-per-iter',
                                    type=int,
@@ -889,7 +906,8 @@ class ArgumentHelper:
         spec_group.add_argument('--speculative-algorithm',
                                 type=str,
                                 default=None,
-                                choices=['eagle', 'eagle3', 'deepseek_mtp', 'hy3_mtp', 'qwen3_5_mtp', 'dflash'],
+                                choices=['eagle', 'eagle3', 'deepseek_mtp', 'hy3_mtp', 'qwen3_5_mtp', 'dflash',
+                                         'dspark'],
                                 help='The speculative algorithm to use. `None` means speculative decoding is disabled')
 
         spec_group.add_argument('--speculative-draft-model',
@@ -928,6 +946,15 @@ class ArgumentHelper:
                                    action='store_true',
                                    default=False,
                                    help='Whether to trust remote code from model repositories.')
+
+    @staticmethod
+    def communication_backend(parser):
+        """Select native or automatic PyTorch communication."""
+        return parser.add_argument(
+            '--communication-backend', choices=['nccl', 'auto'], default='nccl',
+            help='PyTorch communication backend. nccl uses native process-group collectives '
+            'unless a legacy optimization is explicitly enabled; '
+            'auto opts into eligible optimizations. Default: nccl.')
 
     @staticmethod
     def kv_transfer_config(parser):
