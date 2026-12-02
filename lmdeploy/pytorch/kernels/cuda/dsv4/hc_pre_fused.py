@@ -90,14 +90,16 @@ def hc_scale_mixes(mixes: torch.Tensor, x_fp32: torch.Tensor, eps: float) -> tor
 
 
 @tilelang.jit(pass_configs=pass_configs)
-def _hc_pre_fused_kernel(dim: int, hc: int, sinkhorn_iters: int, eps: float, norm_eps: float):
+def _hc_pre_fused_kernel(dim: int, hc: int, sinkhorn_iters: int, eps: float, norm_eps: float, splits: int = 1):
     n = T.symbolic('n')
     channels = (2 + hc) * hc
+
+    mix_width = channels + int(splits > 1)
 
     @T.prim_func
     def hc_pre_fused_kernel(
         x: T.Tensor[(n, hc, dim), T.bfloat16],
-        mixes: T.Tensor[(n, channels), T.float32],
+        mixes: T.Tensor[(n, splits, mix_width), T.float32],
         hc_scale: T.Tensor[(3,), T.float32],
         hc_base: T.Tensor[(channels,), T.float32],
         norm_weight: T.Tensor[(dim,), T.bfloat16],
@@ -107,7 +109,20 @@ def _hc_pre_fused_kernel(dim: int, hc: int, sinkhorn_iters: int, eps: float, nor
     ):
         with T.Kernel(n, threads=96) as i:
             mixes_shared = T.alloc_shared(channels, 'float32')
-            T.copy(mixes[i, :], mixes_shared)
+            if splits == 1:
+                T.copy(mixes[i, 0, :], mixes_shared)
+            else:
+                # The extra column holds the squared norm of each K slice.
+                partial_sum = T.alloc_fragment(channels, 'float32')
+                energy = T.alloc_var('float32', init=0.0)
+                T.clear(partial_sum)
+                for s in T.serial(splits):
+                    energy += mixes[i, s, channels]
+                    for j in T.Parallel(channels):
+                        partial_sum[j] += mixes[i, s, j]
+                inv_rms = T.rsqrt(energy / (hc * dim) + norm_eps)
+                for j in T.Parallel(channels):
+                    mixes_shared[j] = partial_sum[j] * inv_rms
             # The residual collapse depends on pre, not on the Sinkhorn result.
             # Run those independent branches on separate warp groups.
             if T.get_thread_binding() >= 64:
@@ -161,11 +176,12 @@ def _hc_pre_fused_kernel(dim: int, hc: int, sinkhorn_iters: int, eps: float, nor
                         reduced[d] += pre_shared[h] * T.float32(x[i, h, d])
                 # Match the BF16 intermediate consumed by standalone RMSNorm.
                 T.copy(reduced, rounded)
-                # TileLang reduces local elements in segment-first order.
-                # Transpose the register indices so accumulation matches the
-                # contiguous-element-first order of the original Triton kernel.
+                # Preserve the original 4096-wide reduction order. Each thread
+                # owns eight adjacent values in each 512-feature segment.
                 for w, d in T.Parallel(2, dim // 2):
-                    src = (d % 8) * 512 + w * 256 + ((d // 8) % 32) * 8 + d // 256
+                    # Transpose eight vector lanes and dim/512 segments in each thread.
+                    local = (d % 8) * (dim // 512) + d // 256
+                    src = (local // 8) * 512 + w * 256 + ((d // 8) % 32) * 8 + local % 8
                     squares[w, d] = T.float32(rounded[src]) * T.float32(rounded[src])
                 # Triton first reduces within each warp, then combines warps.
                 T.reduce_sum(squares, warp_sums, dim=1)
@@ -186,6 +202,6 @@ def hc_pre_fused(x: torch.Tensor, mixes: torch.Tensor, hc_scale: torch.Tensor,
     post = mixes.new_empty((*x.shape[:-2], hc))
     comb = mixes.new_empty((*x.shape[:-2], hc, hc))
     _hc_pre_fused_kernel(dim, hc, sinkhorn_iters, eps, norm_eps)(
-        x.view(-1, hc, dim), mixes.view(-1, (2 + hc) * hc), hc_scale, hc_base,
+        x.view(-1, hc, dim), mixes.view(-1, 1, (2 + hc) * hc), hc_scale, hc_base,
         norm_weight, out.view(-1, dim), post.view(-1, hc), comb.view(-1, hc, hc))
     return out, post, comb

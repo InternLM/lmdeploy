@@ -58,6 +58,7 @@ from lmdeploy.pytorch.nn import (
     RMSNorm,
 )
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
+from lmdeploy.pytorch.nn.hc_prepost import HcState
 from lmdeploy.pytorch.nn.kpool import (
     kpool_expand_selected_groups,
     kpool_pooled_block_offsets,
@@ -1097,6 +1098,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         kpool_metadata: Any = None,
     ) -> torch.Tensor:
         """Score/select on rank 0; expand decode group ids on each TP rank."""
+        if attn_metadata.is_decoding and kpool_metadata is not None and kpool_metadata.dense_indices is not None:
+            return kpool_metadata.dense_indices
         if (hidden_states.is_cuda and not attn_metadata.is_decoding
                 and attn_metadata.max_kv_seqlen <= self.index_topk):
             # The shared Top-K returns ascending ids when every group fits.
@@ -1546,37 +1549,23 @@ class Glm5NextDecoderLayer(nn.Module):
             else:
                 setattr(self, name, prepared)
 
-    def _hc_pre(self, hidden_states: torch.Tensor, fn: torch.Tensor,
-                scale: torch.Tensor, base: torch.Tensor, norm: RMSNorm,
-                x_fp32: torch.Tensor | None = None,
-                projection_weight: torch.Tensor | None = None):
-        return self.hc_prepost.pre(
-            hidden_states, fn, scale, base, norm.eps, norm_weight=norm.weight, x_fp32=x_fp32,
-            projection_weight=projection_weight)
-
-    def _hc_post(self, hidden_states: torch.Tensor, residual: torch.Tensor,
-                 post: torch.Tensor, comb: torch.Tensor, prepare_fp32: bool):
-        if prepare_fp32:
-            return self.hc_prepost.post_expand_with_fp32(hidden_states, residual, post, comb)
-        return self.hc_prepost.post_expand(hidden_states, residual, post, comb), None
-
     def forward(self, hidden_states: torch.Tensor,
                 past_key_value: Sequence[torch.Tensor], attn_metadata: Any,
                 kda_metadata: GatedDeltaMeta,
                 kpool_tail_state: Sequence[torch.Tensor] | None = None,
                 state_ids: torch.Tensor | None = None,
                 kpool_metadata: Any = None,
-                hc_input_fp32: torch.Tensor | None = None,
+                hc_state: HcState = None,
                 prepare_hc_fp32: bool = False,
-                all_routed_experts: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
-        residual = hidden_states
-        hidden_states, post, comb = self._hc_pre(
+                all_routed_experts: torch.Tensor | None = None,
+                fuse_mhc: bool = False) -> tuple[torch.Tensor, HcState]:
+        residual, hidden_states, post, comb = self.hc_prepost.pre_with_norm(
             hidden_states,
             self.hc_attn_fn,
             self.hc_attn_scale,
             self.hc_attn_base,
             self.input_layernorm,
-            x_fp32=hc_input_fp32,
+            hc_state=hc_state,
             projection_weight=self.hc_attn_projection,
         )
         if self.is_linear_attention:
@@ -1590,24 +1579,24 @@ class Glm5NextDecoderLayer(nn.Module):
                                            kpool_tail_state=kpool_tail_state,
                                            state_ids=state_ids,
                                            kpool_metadata=kpool_metadata)
-        hidden_states, hc_input_fp32 = self._hc_post(hidden_states, residual,
-                                                    post, comb, prepare_hc_fp32)
+        hidden_states, hc_state = self.hc_prepost.post(hidden_states, residual, post, comb, prepare_hc_fp32, fuse_mhc)
 
-        residual = hidden_states
-        hidden_states, post, comb = self._hc_pre(
+        residual, hidden_states, post, comb = self.hc_prepost.pre_with_norm(
             hidden_states,
             self.hc_ffn_fn,
             self.hc_ffn_scale,
             self.hc_ffn_base,
             self.post_attention_layernorm,
-            x_fp32=hc_input_fp32,
+            hc_state=hc_state,
             projection_weight=self.hc_ffn_projection,
         )
         if isinstance(self.mlp, Glm5NextMoE):
             hidden_states = self.mlp(hidden_states, all_routed_experts=all_routed_experts)
         else:
             hidden_states = self.mlp(hidden_states)
-        return self._hc_post(hidden_states, residual, post, comb, prepare_hc_fp32)
+        # The last FFN has no following Pre. Materialize its residual for the model head.
+        defer_post = fuse_mhc and self.layer_idx + 1 < self.config.num_hidden_layers
+        return self.hc_prepost.post(hidden_states, residual, post, comb, prepare_hc_fp32, defer_post)
 
 
 class Glm5NextModel(nn.Module):
@@ -1651,6 +1640,7 @@ class Glm5NextModel(nn.Module):
         state_ids: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         all_routed_experts: torch.Tensor | None = None,
+        kpool_all_fit: bool = False,
     ) -> torch.Tensor:
         del position_ids  # GLM-5.3 text attention has qk_rope_head_dim == 0.
         if state_ids is None:
@@ -1675,28 +1665,28 @@ class Glm5NextModel(nn.Module):
             if attn_metadata.is_decoding:
                 kpool_metadata = kpool_decode_metadata_cuda(
                     attn_metadata, hidden_states.size(1), self.config.index_kpool,
-                    get_tp_world_rank('attn')[1] == 0, page_size=page_size)
+                    not kpool_all_fit and get_tp_world_rank('attn')[1] == 0, page_size=page_size,
+                    dense_topk=self.config.index_topk if kpool_all_fit else None)
             else:
                 kpool_metadata = kpool_prefill_metadata_cuda(
                     attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
                     attn_metadata.block_offsets, hidden_states.size(1),
                     self.config.index_kpool, page_size=page_size)
-        hc_input_fp32 = None
-        prepare_hc_fp32 = hidden_states.is_cuda and hidden_states.size(0) * hidden_states.size(1) <= 32
+        hc_state = None
+        num_tokens = hidden_states.size(0) * hidden_states.size(1)
+        small_cuda_batch = hidden_states.is_cuda and num_tokens <= 32
+        fuse_mhc = (small_cuda_batch and self.layers[0].hc_prepost.can_fuse_decode(
+            hidden_states, self.norm.weight, attn_metadata.is_decoding))
+        prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
         for layer, past_key_value in zip(self.layers, past_key_values):
             kpool_tail_state = None
             if not layer.is_linear_attention:
                 past_key_value, kpool_tail_state = past_key_value[:-2], past_key_value[-2:]
-            hidden_states, hc_input_fp32 = layer(hidden_states,
-                                  past_key_value=past_key_value,
-                                  attn_metadata=attn_metadata,
-                                  kda_metadata=kda_metadata,
-                                  kpool_tail_state=kpool_tail_state,
-                                  state_ids=state_ids,
-                                  kpool_metadata=kpool_metadata,
-                                  hc_input_fp32=hc_input_fp32,
-                                  prepare_hc_fp32=prepare_hc_fp32,
-                                  all_routed_experts=all_routed_experts)
+            hidden_states, hc_state = layer(
+                hidden_states, past_key_value=past_key_value, attn_metadata=attn_metadata,
+                kda_metadata=kda_metadata, kpool_tail_state=kpool_tail_state, state_ids=state_ids,
+                kpool_metadata=kpool_metadata, hc_state=hc_state, fuse_mhc=fuse_mhc,
+                prepare_hc_fp32=prepare_hc_fp32, all_routed_experts=all_routed_experts)
         hidden_states = hidden_states.mean(dim=2)
         return self.norm(hidden_states)
 
@@ -1721,6 +1711,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None):
         nn.Module.__init__(self)
+        self.routed_experts_shape = (config.text_config.num_hidden_layers, config.text_config.num_experts_per_tok)
         self.enable_return_routed_experts = get_build_model_context().enable_return_routed_experts
         self.mm_config = config
         self.config = config.text_config
@@ -1761,6 +1752,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         vision_prompt_order: list[int] | None = None,
         multimodal_mask: torch.Tensor | None = None,
         return_input_embeds: bool = False,
+        kpool_all_fit: bool = False,
         **kwargs,
     ) -> torch.Tensor:
         if inputs_embeds is None and (vision_groups or
@@ -1814,7 +1806,8 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                           attn_metadata=attn_metadata,
                           inputs_embeds=inputs_embeds,
                           state_ids=state_ids,
-                          all_routed_experts=all_routed_experts)
+                          all_routed_experts=all_routed_experts,
+                          kpool_all_fit=kpool_all_fit)
         if all_routed_experts is None and not return_input_embeds:
             return hidden_states
         outputs = dict(hidden_states=hidden_states)
@@ -1953,6 +1946,27 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return torch.cat(
             [chunks_by_flat_index[index] for index in prompt_order], dim=0)
 
+    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+        # Select both graphs with the same safe dummy KV lengths and block table.
+        return ({'kpool_all_fit': False}, {'kpool_all_fit': True})
+
+    def get_cudagraph_extra_key(self, kpool_all_fit: bool = False, **kwargs) -> tuple:
+        # A replay cannot switch the captured index selection or TP collectives.
+        return (kpool_all_fit,)
+
+    def _kpool_all_fit(self, context: StepContext) -> bool:
+        if not context.is_decoding or not context.input_ids.is_cuda:
+            return False
+        # DP ranks must capture/replay the same graph variant, including dummy
+        # ranks. An unknown bound takes the normal selection path.
+        bound = context.max_kv_seqlen
+        if context.dp_meta is not None:
+            if not context.dp_meta.dp_is_decoding:
+                return False
+            bound = context.dp_meta.max_kv_seqlen
+        pool = self.config.index_kpool
+        return bound is not None and 0 < bound and bound // pool <= self.config.index_topk // pool
+
     def prepare_inputs_for_generation(
         self,
         past_key_values: list[Sequence[torch.Tensor]],
@@ -2026,6 +2040,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                               inputs_embeds)
 
         return dict(input_ids=input_ids,
+                    kpool_all_fit=self._kpool_all_fit(context),
                     position_ids=context.position_ids,
                     past_key_values=interleaved_caches,
                     attn_metadata=context.attn_metadata,

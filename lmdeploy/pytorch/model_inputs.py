@@ -33,6 +33,7 @@ class DPMeta:
     dp_draft_num_tokens: list[int] = None
     # Immutable host plan for DFlash-family phases; never graph-mutated.
     block_plan: Any = None
+    max_kv_seqlen: int | None = None
     dp_token_counts: tuple[int, ...] | None = None
 
     @staticmethod

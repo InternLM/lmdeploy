@@ -274,6 +274,13 @@ class CUDAGraphRunner(GraphRunner):
         # warmup output instead of replaying and applying the update twice.
         return output
 
+    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+        if self.backend_config.device_type == 'cuda' and not self.backend_config.eager_mode:
+            get_variants = getattr(self.model, 'get_decode_warmup_variants', None)
+            if get_variants is not None:
+                return get_variants()
+        return super().get_decode_warmup_variants()
+
     def __call__(self, **kwargs):
         """Run one model forward through the selected execution path."""
         kwargs = self._prepare_inputs(**kwargs)

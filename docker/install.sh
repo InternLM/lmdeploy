@@ -85,13 +85,29 @@ else
     pip install mooncake-transfer-engine==0.3.12.post1
 fi
 
-for package in deep_ep deep_gemm flash_attn_3 lmdeploy_router; do
+required_wheels=(deep_ep deep_gemm flash_attn_3 lmdeploy_router)
+if [[ "${CUDA_VERSION_SHORT}" == "cu130" ]]; then
+    required_wheels+=(flash_kda lmdeploy_flashkda)
+fi
+for package in "${required_wheels[@]}"; do
     if ! compgen -G "/wheels/${package}-*.whl" >/dev/null; then
         echo "${package} wheel is missing from /wheels" >&2
         exit 1
     fi
 done
 pip install /wheels/*.whl
+if [[ "${CUDA_VERSION_SHORT}" == "cu130" ]]; then
+    python - <<'PYTHON'
+import torch
+import lmdeploy_flashkda._flashkda_C
+import flash_kda
+
+assert callable(flash_kda.fwd)
+ops = torch.ops._flashkda_C
+assert ops.get_workspace_size.default(1, 1, 1) > 0
+assert [arg.name for arg in ops.fwd.default._schema.arguments][-2:] == ['checkpoint_state', 'checkpoint_offsets']
+PYTHON
+fi
 python - <<'PY'
 import deep_ep
 import deep_gemm

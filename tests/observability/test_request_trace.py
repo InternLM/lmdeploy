@@ -599,7 +599,7 @@ class AdditionalIntegrationTests(RecordTestCase):
                                  (False, 'STOP'), (True, 'END'), (False, 'END')):
             calls = []
             seq = NS(seq_id=1, block_size=8, num_blocks=0, logical_state=-1, status='waiting',
-                     state=NS(begin_remote_load=lambda: None),
+                     return_routed_experts=False, state=NS(begin_remote_load=lambda: None),
                      prefix_cache=NS(match_start_step=-1), num_history_ids=0,
                      record_event=lambda event_type, **kw: calls.append(event_type))
             c = names['KVLoadCoordinator'](
@@ -786,7 +786,7 @@ class ReviewedScopeTests(RecordTestCase):
             calls = []
             request = NS(seq_id=1, adapter_name=None, all_ids=list(range(12)), engine_events=[],
                          history_multimodals=NS(empty=lambda: True), history_embeddings=[],
-                         num_history_ids=0, num_valid_ids=12,
+                         num_history_ids=0, num_valid_ids=12, return_routed_experts=False,
                          prefix_cache=NS(recompute_overlap=NS(recompute_blocks=0)),
                          get_prefix_cache_max_candidate_step=lambda: 12,
                          clamp_prefix_cache_match_step=lambda value: value,
