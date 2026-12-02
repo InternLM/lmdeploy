@@ -12,6 +12,7 @@ def _pack_sparse_slots(Indices, Table, Slots, Counts,
                        ids_s0, ids_s1, table_s0, table_s1, table_width,
                        block_size: tl.constexpr, block_rows: tl.constexpr,
                        tile_width: tl.constexpr):
+    """Compact valid physical KV slots and count them per query row."""
     row = tl.program_id(0)
     column = tl.arange(0, tile_width)
     token = tl.load(Indices + row * ids_s0 + column * ids_s1, column < width, other=-1)
@@ -30,6 +31,7 @@ def _clip_work_to_sparse_counts(Workspace, PlannedEnd, Counts, work_capacity: tl
                                 work_count_offset: tl.constexpr, row_offset: tl.constexpr,
                                 start_offset: tl.constexpr, end_offset: tl.constexpr,
                                 tile: tl.constexpr):
+    """Clamp each work item to the live KV count for its query row."""
     work = tl.program_id(0) * tile + tl.arange(0, tile)
     active = (work < work_capacity) & (work < tl.load(Workspace + work_count_offset))
     row = tl.load(Workspace + row_offset + work, active, other=0)
@@ -87,6 +89,7 @@ class FlashInferSparsePlan:
         self.planned_end = self.workspace[kv_end:kv_end + self.work_capacity].clone()
 
     def forward(self, query, kv, logical_indices, block_table, query_width, block_rows):
+        """Refresh the sparse slots and work bounds, then run FA3 attention."""
         rows, width = logical_indices.shape
         _pack_sparse_slots[(rows,)](
             logical_indices, block_table, self.slots, self.counts,

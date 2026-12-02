@@ -14,24 +14,31 @@ if TYPE_CHECKING:
 
 @dataclass
 class FlashInferSparseMetadata(FlashMLAAttentionMetadata):
+    """Track the plans shared by layers in one step or captured graph."""
+
     graph_owned: bool = False
     plans: dict[tuple, 'FlashInferSparsePlan'] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class FlashInferSparseMetaBuilder(FlashMLAAttentionMetaBuilder):
+    """Build plan metadata for BF16 sparse decode on Hopper."""
+
     scale: float = 1.0
 
     @property
     def key(self):
+        """Group compatible layers by attention geometry and softmax scale."""
         return (*super().key, self.scale)
 
     def build(self, step_context, sequence_metadata):
+        """Start a fresh plan lookup for an eager BF16 decode step."""
         if step_context.is_decoding and not step_context.model_config.use_mla_fp8_cache:
             return FlashInferSparseMetadata()
         return super().build(step_context, sequence_metadata)
 
     def make_cudagraph_buffer(self, graph_meta, input_buffers, step_context):
+        """Give each BF16 capture its own fixed-address plans."""
         if not step_context.model_config.use_mla_fp8_cache:
             return FlashInferSparseMetadata(graph_owned=True)
         return super().make_cudagraph_buffer(graph_meta, input_buffers, step_context)
@@ -43,22 +50,26 @@ class FlashInferSparseMLAImpl(FlashMLASparseImpl):
 
     @cached_property
     def _eager_plan_for(self):
+        """Cache eager plans by shape and stream for this implementation."""
         from lmdeploy.pytorch.kernels.cuda.flashinfer_sparse_mla import FlashInferSparsePlan
 
         # Bound residency across streams as well as shapes: each plan owns a
         # mutable slot/work buffer and a 128 MiB floating workspace.
         @lru_cache(maxsize=2)
         def get_plan(shape, stream):
+            """Create a plan on the current stream for the given shape."""
             return FlashInferSparsePlan(*shape)
 
         return get_plan
 
     def get_step_metadata_provider(self):
+        """Supply the local head count, sparse index width and scale."""
         provider = super().get_step_metadata_provider()
         return FlashInferSparseMetaBuilder(self.num_heads, provider.index_topk, self.scale)
 
     def _decoding_sparse_bf16(self, query, k_cache, nsa_indices, attn_metadata,
                               return_lse=False, topk_length=None):
+        """Dispatch eligible paged KV layouts to the FA3 sparse decode plan."""
         rows, heads, dim = query.shape
         table = attn_metadata.block_offsets
         group = self._step_meta_group
