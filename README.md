@@ -17,6 +17,41 @@ English | [简体中文](README_zh-CN.md) | [日本語](README_ja.md)
 
 ______________________________________________________________________
 
+## NCP 9B inference
+
+1. In your CUDA environment, install LMDeploy from the root of this branch:
+
+   ```bash
+   DISABLE_TURBOMIND=1 python -m pip install .
+   ```
+
+2. Install the NCP dependencies:
+
+   ```bash
+   python scripts/install_ncp_dependencies.py
+   ```
+
+3. From the checkout root, use the Python API to generate text. Set `model_path` to the local checkpoint directory. The [example helper](examples/ncp/generate.py) reads its configuration and builds the PyTorch backend settings.
+
+   ```python
+   from lmdeploy import GenerationConfig, pipeline
+
+   from examples.ncp.generate import load_ncp_engine_config
+
+   if __name__ == '__main__':
+       model_path = '/path/to/ncp-checkpoint'
+       backend = load_ncp_engine_config(model_path)
+       with pipeline(model_path, backend_config=backend) as pipe:
+           response = pipe(
+               'The solar system consists of',
+               gen_config=GenerationConfig(max_new_tokens=64, do_sample=False),
+               do_preprocess=False,
+           )
+           print(response.text)
+   ```
+
+The pipeline loads the model once. Pass a plain text prompt with `do_preprocess=False` to continue it directly. Here generation is greedy, with up to 64 new tokens. Read the continuation from `response.text` and reuse `pipe` for subsequent requests. See the [NCP guide](docs/en/advance/ncp.md) for more options.
+
 ## Latest News 🎉
 
 <details open>

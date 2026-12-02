@@ -17,6 +17,41 @@
 
 ______________________________________________________________________
 
+## NCP 9B 推理
+
+1. 在 CUDA 环境中，从本分支的仓库根目录安装 LMDeploy：
+
+   ```bash
+   DISABLE_TURBOMIND=1 python -m pip install .
+   ```
+
+2. 安装 NCP 依赖：
+
+   ```bash
+   python scripts/install_ncp_dependencies.py
+   ```
+
+3. 在仓库根目录使用 Python API 生成文本。把 `model_path` 换成本地模型目录，[示例中的辅助函数](examples/ncp/generate.py)会读取模型配置，生成对应的 PyTorch 后端配置。
+
+   ```python
+   from lmdeploy import GenerationConfig, pipeline
+
+   from examples.ncp.generate import load_ncp_engine_config
+
+   if __name__ == '__main__':
+       model_path = '/path/to/ncp-checkpoint'
+       backend = load_ncp_engine_config(model_path)
+       with pipeline(model_path, backend_config=backend) as pipe:
+           response = pipe(
+               'The solar system consists of',
+               gen_config=GenerationConfig(max_new_tokens=64, do_sample=False),
+               do_preprocess=False,
+           )
+           print(response.text)
+   ```
+
+`pipeline` 只加载一次模型。这里用 `do_preprocess=False` 直接续写原始提示词，采用贪心解码，最多生成 64 个新 token。`response.text` 是续写文本，后续请求可以继续调用同一个 `pipe`。更多用法见 [NCP 使用指南](docs/en/advance/ncp.md)。
+
 ## 最新进展 🎉
 
 <details open>
