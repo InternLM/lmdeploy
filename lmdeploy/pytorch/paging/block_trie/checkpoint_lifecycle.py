@@ -233,6 +233,9 @@ class StateCheckpointLifecycle:
             return -1
 
         node.state_checkpoint.extra_snapshot = extra
+        prefer = getattr(seq._seq_meta.prefill_checkpoint_policy, 'prefer_retention', None)
+        node.state_checkpoint.prefer_retention = prefer is not None and prefer(
+            seq.input_end_pos, step, self._block_size, save_alignment)
         seq.prefix_cache.pending_save.reserve(slot, step, node)
         logger.debug('Reserve SSM prefix-cache checkpoint: session_id=%s seq_id=%s step=%s state_idx=%s',
                      seq.session_id, seq.seq_id, step, slot)
@@ -312,6 +315,8 @@ class StateCheckpointLifecycle:
             return False
         checkpoint = node.state_checkpoint
         checkpoint.pin_count += 1
+        if hasattr(seq._seq_meta.prefill_checkpoint_policy, 'prefer_retention'):
+            checkpoint.prefer_retention = True
         checkpoint.last_access_time = time.perf_counter()
         restore.pinned = True
         logger.debug('Pin SSM prefix-cache restore checkpoint: session_id=%s seq_id=%s step=%s state_idx=%s '
@@ -495,14 +500,22 @@ class StateCheckpointLifecycle:
         if not self._state_checkpoints_enabled or limit <= 0:
             return 0
 
-        candidates = [(not node.state_checkpoint.extra_snapshot, node.state_checkpoint.last_access_time, id(node), node)
-                      for node in nodes
-                      if self._is_evictable_checkpoint(node)]
+        eligible = [node for node in nodes if self._is_evictable_checkpoint(node)]
+        # Keep recent endpoints and demonstrated branch points through a one-pass
+        # prefill scan. Leave room for previously unseen intermediate prefixes.
+        protected = set()
+        if not count_blocks:
+            preferred = [node for node in eligible if node.state_checkpoint.prefer_retention
+                         and not node.state_checkpoint.extra_snapshot]
+            protected.update(heapq.nlargest((len(eligible) + 1) // 2, preferred,
+                                            key=lambda node: node.state_checkpoint.last_access_time))
+        candidates = [(not node.state_checkpoint.extra_snapshot, node in protected,
+                       node.state_checkpoint.last_access_time, id(node), node) for node in eligible]
         heapq.heapify(candidates)
         evicted = 0
         free_before = self._allocator.get_num_free_blocks() if count_blocks else 0
         while candidates and evicted < limit:
-            _, _, _, node = heapq.heappop(candidates)
+            _, _, _, _, node = heapq.heappop(candidates)
             if not self._is_evictable_checkpoint(node):
                 continue
             checkpoint = node.state_checkpoint

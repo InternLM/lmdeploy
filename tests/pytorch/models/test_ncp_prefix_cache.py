@@ -306,3 +306,33 @@ def test_repeated_tail_promotes_without_losing_shared_boundary(monkeypatch, satu
     submit(4, tokens[:256] + [4001] * 127, 256)
     scheduler.reset_cache_after_worker_drain()
     assert scheduler.block_manager.get_num_free_gpu_blocks() == scheduler.cache_config.num_gpu_blocks
+
+
+@pytest.mark.parametrize('length, step, expected', [
+    (713, 256, False), (713, 512, True),
+    (4097, 3072, False), (4097, 4096, True),
+    (168514, 163840, False), (168514, 167936, True),
+])
+def test_retention_uses_last_recoverable_boundary(length, step, expected):
+    from lmdeploy.pytorch.models.ncp.metadata import NCPPrefixCheckpointPolicy
+    assert NCPPrefixCheckpointPolicy.prefer_retention(length, step, 64, 1024) is expected
+
+
+def test_restore_promotes_reused_intermediate_prefix(monkeypatch):
+    scheduler, *_ = make_prefix_engine(monkeypatch, 64)
+    lifecycle = scheduler.state_checkpoints
+    tokens = list(range(1025))
+    producer = scheduler.add_session(0).add_sequence(tokens)
+    scheduler.block_manager.allocate(producer)
+    scheduler.block_trie.allocate(producer)
+    assert lifecycle.reserve_save(producer, step=256) >= 0
+    node = producer.prefix_cache.pending_save.node
+    assert lifecycle.publish_save(producer)
+    assert not node.state_checkpoint.prefer_retention
+
+    fork = scheduler.add_session(1).add_sequence(tokens[:256] + [2000])
+    scheduler.block_trie.match(fork)
+    assert fork.prefix_cache.restore.node is node
+    assert lifecycle.pin_restore(fork)
+    assert node.state_checkpoint.prefer_retention
+    assert lifecycle.unpin_restore(fork)

@@ -310,16 +310,24 @@ class NCPPrefixCheckpointPolicy:
         return min(step, max(256, prompt_length // 4 * 4))
 
     @staticmethod
-    def steps(info, sequences, block_size, interval, last_only, aligned_only):
-        """Keep broadly reusable boundaries until the trie sees the tail page
-        again."""
+    def regular_boundary(limit, block_size, interval):
         natural = lcm(256, block_size)
         regular = lcm(natural, interval)
+        period = regular if limit >= regular else natural
+        return limit // period * period
+
+    @classmethod
+    def prefer_retention(cls, prompt_length, step, block_size, interval):
+        return step >= cls.regular_boundary(prompt_length - 1, block_size, interval)
+
+    @classmethod
+    def steps(cls, info, sequences, block_size, interval, last_only, aligned_only):
+        """Keep broadly reusable boundaries until the trie sees the tail page
+        again."""
         targets, extra_slots = [], set()
         for seq, h, q, prompt in zip(sequences, info.history_lengths, info.query_lengths, info.prompt_lengths):
             limit = prompt - 1 if last_only else min(h + q, prompt - 1)
-            period = regular if limit >= regular else natural
-            step = limit // period * period
+            step = cls.regular_boundary(limit, block_size, interval)
             tail = prompt - 1
             if aligned_only:
                 tail -= tail % block_size

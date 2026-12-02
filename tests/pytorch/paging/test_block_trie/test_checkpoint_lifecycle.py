@@ -9,6 +9,24 @@ from ._utils import BlockTrieTestMixin
 
 class TestStateCheckpointLifecycle(BlockTrieTestMixin):
 
+    def test_scan_preserves_recent_endpoints_and_leaves_room_for_forks(
+            self, ssm_scheduler):
+        scheduler = ssm_scheduler
+        lifecycle = scheduler.state_checkpoints
+        nodes = []
+        for i in range(4):
+            _, node, _ = self._add_published_ssm_checkpoint(scheduler, [i + 1] * scheduler.seq_meta.block_size)
+            node.state_checkpoint.last_access_time = i
+            node.state_checkpoint.prefer_retention = i < 3
+            nodes.append(node)
+
+        # Three endpoints compete for two protected places. The oldest can
+        # still make room for a new branch even though it was an endpoint.
+        assert lifecycle.evict(1) == 1 and nodes[0].state_checkpoint is None
+        # A subsequent scan now recycles its own newer, unproven checkpoint.
+        assert lifecycle.evict(1) == 1 and nodes[3].state_checkpoint is None
+        assert all(n.state_checkpoint is not None for n in nodes[1:3])
+
     def test_ssm_checkpoint_save_publishes_to_sparse_index(self, ssm_scheduler):
         block_mgr = ssm_scheduler.block_manager
         block_trie = ssm_scheduler.block_trie

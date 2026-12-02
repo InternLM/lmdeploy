@@ -39,6 +39,8 @@ class NodeStateCheckpoint:
     # Full KV blocks recomputed by the producer, indexed by position in the prefix.
     private_blocks: tuple[tuple[int, int], ...] = ()
     extra_snapshot: bool = False
+    # Final reusable prompt boundary or a checkpoint previously restored by a consumer.
+    prefer_retention: bool = False
 
 
 class Node:
