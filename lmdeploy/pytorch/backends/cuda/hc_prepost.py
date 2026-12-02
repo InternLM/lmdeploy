@@ -18,6 +18,20 @@ class TritonHCPrePostImpl(HCPrePostImpl):
         except InvalidVersion:
             self._gluon = False
 
+    def supports_fused_decode(self, x: torch.Tensor, norm_weight: torch.Tensor) -> bool:
+        return (x.is_cuda and torch.version.cuda is not None and x.ndim == 4 and self.hc_mult == x.size(2) == 4
+                and x.size(3) in (4096, 7168) and 0 < x.size(0) * x.size(1) <= 32
+                and norm_weight.shape == (x.size(3),) and x.dtype == norm_weight.dtype == torch.bfloat16
+                and torch.cuda.get_device_capability(x.device)[0] == 9)
+
+    def fused_post_pre(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor,
+                       fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor, norm_weight: torch.Tensor,
+                       norm_eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_post_pre import hc_post_pre
+
+        return hc_post_pre(x, residual, post, comb, fn, scale, base, norm_weight, self.sinkhorn_iters,
+                           self.eps, norm_eps)
+
     def prepare_projection_weight(self, weight: torch.Tensor) -> torch.Tensor | None:
         if (self.hc_mult == 4 and weight.is_cuda
                 and weight.shape == (24, 16384) and weight.dtype == torch.float32):

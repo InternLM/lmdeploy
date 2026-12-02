@@ -4,7 +4,7 @@
 
 ## 设计
 
-![pytorch arch](https://github.com/grimoire/lmdeploy/blob/media/lmdeploy_pytorch_arch.png?raw=true)
+![pytorch arch](../_static/image/lmdeploy_pytorch_arch.png)
 
 ## API
 
@@ -56,6 +56,10 @@ ModelAgent 有两个重要组件：
 - **S-LoRA**: LoRA adapter 可以帮助我们使用有限的显存来调优大模型，S-LoRA 可以帮助我们在有限的显存中同时使用复数个 LoRA 权重，扩展模型的能力。
 
 - **Quantization**: 量化可以帮助我们进一步减少显存占用，提高推理性能。lmdeploy.pytorch 分支中添加了 w8a8 模型量化的支持，可以阅读 [w8a8](../quantization/w8a8.md) 了解更多细节。
+
+### Hopper 上的 mHC 融合解码
+
+在启动 PyTorch 引擎前设置 `LMDEPLOY_FUSED_MHC_DECODE=1`，可以融合相邻子层的 mHC Post 和 Pre。该选项默认关闭。GLM-5.3-Flash 与 DeepSeek-V4（Flash 和 Pro）共用该选项，适用于 SM90 上每个 rank 有 1–32 个 token 的 BF16 解码。算子支持四路残差流，隐藏宽度为 4096 或 7168。融合实现保留残差写回和 RMSNorm 输入的 BF16 舍入，FP32 归约可能产生微小数值差异。Prefill 和确定性模式沿用原有实现。
 
 ### Hopper 上的稀疏 MLA 解码
 
