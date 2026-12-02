@@ -257,15 +257,16 @@ def test_host_plan_query_readiness_and_mtp_chunk_counts(
             return self.values
 
     monkeypatch.setattr(module, 'DistGatherScalar', Gather)
+    history = 8 if kind == 'last' else 0
     inputs = ModelInputs(input_ids=torch.arange(8)[None],
                          seq_length=torch.tensor([8]),
-                         history_lengths=torch.tensor([0]),
+                         history_lengths=torch.tensor([history]),
                          block_offsets=torch.tensor([[20]]),
                          is_decoding=False,
                          num_ignored_history=torch.tensor([0]),
                          max_q_seqlen=8,
-                         max_kv_seqlen=8,
-                         sum_kv_seqlen=8,
+                         max_kv_seqlen=history + 8,
+                         sum_kv_seqlen=history + 8,
                          is_dummy=kind == 'dummy',
                          is_chunk=kind in ('nonlast', 'last'),
                          is_first_chunk=kind == 'nonlast',
@@ -285,18 +286,20 @@ def test_host_plan_query_readiness_and_mtp_chunk_counts(
     agent.spec_agent.proposer = None
     agent.patched_model = SimpleNamespace(update_inputs=lambda inputs: inputs)
     output, sleeping = asyncio.run(agent._prepare_dp_v1(inputs))
-    values = captured[0]
-    if method == 'qwen3_5_mtp':
-        assert len(values) == 6
-        # Main now shifts each prefill chunk within its existing token rows.
-        assert values[5] == 8
-    else:
-        assert len(values) == 7
-        assert values[5] == 8
-        assert values[6] == (kind in ('normal', 'last'))
+    block_spec = method in ('dflash', 'dspark')
+    fields = DPForwardMeta.field_names(is_spec_enabled=True, is_microbatch_enabled=False,
+                                       is_block_spec_enabled=block_spec)
+    values = dict(zip(fields, captured[0], strict=True))
+    assert values['max_kv_seqlen'] == history + 8
+    # Shifting a prefill chunk keeps the draft token count independent of KV history.
+    assert values['draft_num_tokens'] == 8
+    if block_spec:
+        ready = kind in ('normal', 'last')
+        assert values['block_query_ready'] == ready
         if output is not None:
-            assert output.dp_meta.block_plan.run_query == (kind in ('normal',
-                                                                    'last'))
+            assert output.dp_meta.block_plan.run_query == ready
+    else:
+        assert 'block_query_ready' not in values
     assert (output is None) == (kind == 'dummy')
 
 
