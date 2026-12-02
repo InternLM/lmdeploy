@@ -248,6 +248,13 @@ with set_envs():
 
     # Set before startup: use unrotated BF16 KPool queries/cache instead of FP8.
     glm53_kpool_bf16 = env_to_bool('LMDEPLOY_GLM53_KPOOL_BF16', False)
+    fla_flash_kda = os.getenv('FLA_FLASH_KDA') == '1' and os.getenv('FLA_DISABLE_BACKEND_DISPATCH') != '1'
+    # Preserve the opt-in and path override used by earlier FlashKDA images.
+    flash_kda_lib_path = os.getenv('LMDEPLOY_FLASH_KDA_LIB_PATH', os.getenv('LMDEPLOY_GLM53_FLASHKDA_LIBRARY', ''))
+    if 'LMDEPLOY_FLASH_KDA_LIB' in os.environ:
+        flash_kda_lib = env_to_bool('LMDEPLOY_FLASH_KDA_LIB')
+    else:
+        flash_kda_lib = env_to_bool('LMDEPLOY_GLM53_FLASHKDA', bool(flash_kda_lib_path))
 
     # cudagraph
     # fake capture flag for debug cudagraph padding behavior
