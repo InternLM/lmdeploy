@@ -133,7 +133,8 @@ class AttentionImpl(ABC, Generic[T]):
     """Attention implementation."""
 
     def set_block_anchor_window(self, window: int) -> None:
-        """Require a common history cutoff for all rows of a causal draft block."""
+        """Require a common history cutoff for all rows of a causal draft
+        block."""
         raise NotImplementedError('Block-anchored draft sliding attention requires the CUDA FA3 backend.')
 
     def __init__(
