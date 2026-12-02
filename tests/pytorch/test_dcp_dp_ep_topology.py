@@ -73,13 +73,20 @@ async def _check_uneven_dp_requests(context, device, expected_dcp):
 
     strategy = ARModelInputsStrategy()
     runner = GraphRunner(SimpleNamespace(ctx_mgr=None), None, None, None, device)
-    agent = SimpleNamespace(dist_ctx=context, dist_config=context.dist_config, device=device,
-                            inputs_strategy=strategy, make_dummy_meta=MakeDummyMeta(),
-                            model_config=SimpleNamespace(vocab_size=1),
-                            cache_config=SimpleNamespace(role=EngineRole.Hybrid, max_batches=8),
-                            state=SimpleNamespace(is_sleeping=False), enable_microbatch=False,
-                            spec_agent=BaseSpecModelAgent(None, None, strategy, None, None, context),
-                            patched_model=runner, _in_que=asyncio.Queue(), _pre_in_que=asyncio.Queue())
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.dist_ctx = context
+    agent.dist_config = context.dist_config
+    agent.device = device
+    agent.inputs_strategy = strategy
+    agent.make_dummy_meta = MakeDummyMeta()
+    agent.model_config = SimpleNamespace(vocab_size=1)
+    agent.cache_config = SimpleNamespace(role=EngineRole.Hybrid, max_batches=8)
+    agent.state = SimpleNamespace(is_sleeping=False)
+    agent.enable_microbatch = False
+    agent.spec_agent = BaseSpecModelAgent(None, None, strategy, None, None, context)
+    agent.patched_model = runner
+    agent._in_que = asyncio.Queue()
+    agent._pre_in_que = asyncio.Queue()
     # Inputs are already ready. Exercise the real queues, dummy maker and
     # distributed metadata protocol without a tokenizer or model weights.
     with patch.object(torch.cuda, 'Event') as event:
@@ -95,7 +102,7 @@ async def _check_uneven_dp_requests(context, device, expected_dcp):
             agent._in_que.put_nowait(dict(inputs=real))
         inputs = (await maker.get())['inputs']
         assert inputs.is_dummy == (counts[replica] == 0)
-        prepared, _ = await BaseModelAgent._prepare_dp_v1(agent, inputs)
+        prepared, _ = await agent._prepare_dp_v1(inputs)
         if not any(counts):
             assert prepared is None
             continue
