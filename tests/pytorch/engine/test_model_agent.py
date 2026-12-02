@@ -231,6 +231,35 @@ def test_async_forward_disabled_path_keeps_one_sampling_projection():
     assert 'input_logits' not in output
 
 
+@pytest.mark.parametrize('return_routed_experts', [False, True])
+def test_scoring_step_keeps_requested_routed_experts(monkeypatch, return_routed_experts):
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+
+    dist_context = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1, dp=1))
+    monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: dist_context))
+    inputs = _input_logprob_model_inputs([0, 1, 2], [0, 1])
+    routes = torch.arange(6).reshape(3, 1, 2)
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 0
+    agent.need_output = True
+    agent.cache_engine = agent.kv_connector = agent.memdecode_agent = agent.ssm_state_cursor = None
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logprobs')
+    agent._prepare_inputs_prefill = lambda inputs, _: inputs
+
+    async def forward(inputs, **kwargs):
+        return {'logits': torch.zeros(2, 3), 'all_routed_experts': routes}
+
+    outputs = []
+    agent._async_model_forward = forward
+    agent._push_output = outputs.append
+    sampling_inputs = SimpleNamespace(max_num_logprobs=0, logprob_extra_token_ids=None)
+    asyncio.run(agent._async_step(inputs, sampling_inputs=sampling_inputs, return_routed_experts=return_routed_experts))
+
+    output, = outputs
+    assert output.logprobs.indices.flatten().tolist() == [1, 2]
+    assert output.all_routed_experts is (routes if return_routed_experts else None)
+
+
 @pytest.mark.parametrize('mode', ['raw_logits', 'raw_logprobs'])
 @pytest.mark.parametrize('num_logprobs', [0, 1, 2])
 def test_input_compaction_matches_shared_reference(mode, num_logprobs):
@@ -1557,6 +1586,49 @@ def test_async_model_forward_preserves_cache_inputs_through_forward_impl():
 
     assert seen == [(model_inputs, cache_inputs)]
     assert output['logits'] is hidden_states
+
+
+def test_non_spec_follower_postprocess_has_no_rejection_counts():
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    next_token = torch.tensor([7])
+    extra = SimpleNamespace()
+
+    class _AgentStrategy:
+
+        def make_dummy_next_token(self, inputs, logits, extra_inputs):
+            return next_token, extra_inputs
+
+        def make_extra_outputs(self, extra_inputs):
+            return 'extra-output'
+
+    class _SpecAgent:
+
+        async def async_model_forward(self, inputs, extra_inputs,
+                                      sampling_inputs):
+            return extra_inputs
+
+        def post_broadcast(self, *args, **kwargs):
+            return nullcontext()
+
+        def is_enabled(self):
+            return False
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 1
+    agent.dist_ctx = None
+    agent.agent_strategy = _AgentStrategy()
+    agent.spec_agent = _SpecAgent()
+    agent.model_config = SimpleNamespace(enable_replayssm=False)
+    agent._broadcast_next_token = lambda *args, **kwargs: nullcontext()
+    inputs = SimpleNamespace(is_dummy=False)
+
+    result = asyncio.run(agent._step_postprocess_without_output(
+        inputs, torch.ones(1, 2), extra, None, need_broadcast_next=True))
+
+    assert result == (inputs, next_token, extra, 'extra-output')
 
 
 class TestDrainQueues:
