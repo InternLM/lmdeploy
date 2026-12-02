@@ -171,6 +171,7 @@ def test_qwen3_5_replayssm_decode_bypasses_fused_mixer():
 @torch.inference_mode()
 def test_conv_prepare_matches_reference_across_boundaries_and_strides(head_dim: int, ratio: int, weight_2d: bool):
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata
+    from lmdeploy.pytorch.kernels.cuda.causal_conv1d import indexed_causal_conv1d_fwd
     from lmdeploy.pytorch.kernels.cuda.gated_delta_preprocess import gated_delta_preprocess
     from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import conv_prepare
 
@@ -240,7 +241,13 @@ def test_conv_prepare_matches_reference_across_boundaries_and_strides(head_dim: 
     assert torch.equal(beta_unexp, beta_out)
     assert torch.equal(g_unexp, g_out)
 
-    conv_ref = _reference_conv_silu_bf16(x, w, history, prefill.cu_seqlens, input_ids)
+    # Compare exactly against the production convolution. PyTorch's sigmoid
+    # can round to the adjacent BF16 value near a rounding boundary.
+    conv_ref = indexed_causal_conv1d_fwd(
+        x.transpose(1, 2), w.reshape(channels, 4), history, input_ids, torch.full_like(input_ids, -1),
+        seq_idx=prefill.seq_idx, cu_seqlens=prefill.cu_seqlens, activation='silu').transpose(1, 2)
+    torch_ref = _reference_conv_silu_bf16(x, w, history, prefill.cu_seqlens, input_ids)
+    torch.testing.assert_close(conv_ref, torch_ref, rtol=torch.finfo(torch.bfloat16).eps, atol=0)
     q_raw, k_raw, v_raw = torch.split(conv_ref, [heads * head_dim, heads * head_dim, v_heads * head_dim], dim=-1)
     q_raw = q_raw.unflatten(-1, (heads, head_dim))
     k_raw = k_raw.unflatten(-1, (heads, head_dim))

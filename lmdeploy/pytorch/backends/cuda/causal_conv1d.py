@@ -11,7 +11,8 @@ from .utils import has_tilelang
 
 
 def update_prefill_conv_state(x, conv_state, gated_delta_meta):
-    """Write each row's final window and return its chronological input history."""
+    """Write each row's final window and return its chronological input
+    history."""
     state_ids = gated_delta_meta.state_ids
     final_state = x[0, gated_delta_meta.conv_idx].transpose(-2, -1)
     if gated_delta_meta.spec_conv_offsets is not None:
