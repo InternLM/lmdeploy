@@ -58,12 +58,10 @@ jobs:
           git config --local --unset "http.https://github.com/.extraheader"
       - name: Build Docker image
         run: |
-          build_args=(--build-arg "CUDA_VERSION=$CUDA_BUILD_TARGET" --build-arg "PYTHON_VERSION=$PYTHON_VERSION")
-          if [[ "$CUDA_BUILD_TARGET" == cu128 && "$PYTHON_VERSION" == 3.13 ]]; then
-            # Limit concurrent native compilations on the memory-constrained hosted runner.
-            build_args+=(--build-arg MAX_JOBS=1 --build-arg CMAKE_BUILD_PARALLEL_LEVEL=1)
-          fi
-          docker build . -t lmdeploy:latest -f docker/Dockerfile "${build_args[@]}"
+          # All CUDA/Python combinations build native wheels on the same size hosted runner.
+          docker build . -t lmdeploy:latest -f docker/Dockerfile \
+            --build-arg "CUDA_VERSION=$CUDA_BUILD_TARGET" --build-arg "PYTHON_VERSION=$PYTHON_VERSION" \
+            --build-arg MAX_JOBS=1 --build-arg CMAKE_BUILD_PARALLEL_LEVEL=1
       - name: Test image with lmdeploy check_env
         run: |
           docker images
