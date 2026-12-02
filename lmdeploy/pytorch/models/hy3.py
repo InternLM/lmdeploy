@@ -176,6 +176,7 @@ class Hy3MoE(nn.Module):
             device=device,
             is_tp=True,
             all_reduce=False,
+            is_shared_expert=True,
             prefix=add_prefix('shared_mlp', prefix),
         )
 

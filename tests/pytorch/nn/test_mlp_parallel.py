@@ -61,6 +61,26 @@ def test_shared_expert_retains_its_reduction_layout(model_class, dp, ep, mlp_tp)
         assert layer.down_proj.tp_mode == TPMode.DEFAULT
 
 
+@pytest.mark.parametrize('dcp', [1, 2])
+def test_hy3_shared_expert_uses_attention_tp(monkeypatch, dcp):
+    from lmdeploy.pytorch.models import hy3
+
+    config = SimpleNamespace(hidden_size=16, moe_intermediate_size=64, num_experts=8,
+                             num_shared_experts=1, num_experts_per_tok=1, router_scaling_factor=1.,
+                             enable_moe_fp32_combine=True)
+    # Only the shared branch is under test. The routed branch needs an EP process group.
+    monkeypatch.setattr(hy3, 'build_fused_moe', lambda *args, **kwargs: torch.nn.Identity())
+    dist_config = DistConfig(tp=8, dp=2, ep=8, dcp=dcp)
+    manager = get_dist_manager()
+    with manager.context(replace(manager.current_context(), dist_config=dist_config)):
+        moe = hy3.Hy3MoE(config, layer_idx=0, dtype=torch.float32, device=torch.device('meta'))
+        shared = moe.shared_mlp
+        assert (shared.gate_up_proj.tp, shared.down_proj.tp) == (4, 4)
+        assert not shared.gate_up_proj.dp_gather
+        assert not shared.down_proj.all_reduce
+        assert moe._all_reduce
+
+
 def _mlp_reference_worker(rank, rendezvous, dtype, dp):
     from lmdeploy.pytorch.distributed import DistContext
     from lmdeploy.pytorch.model_inputs import DPMeta, StepContextManager, get_step_ctx_manager, step_ctx_manager

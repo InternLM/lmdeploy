@@ -11,7 +11,13 @@ from lmdeploy.pytorch.distributed import get_dist_manager, get_ep_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.eplb import EPLBManager
-from lmdeploy.pytorch.nn.linear import build_down_linear, build_gateup_linear, build_qkv_proj, build_rowwise_linear
+from lmdeploy.pytorch.nn.linear import (
+    build_down_linear,
+    build_gateup_linear,
+    build_merged_colwise_linear,
+    build_qkv_proj,
+    build_rowwise_linear,
+)
 from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
@@ -149,13 +155,17 @@ class Qwen3MoeMLP(nn.Module):
                  device: torch.device = None,
                  is_tp: bool = True,
                  all_reduce: bool = True,
-                 prefix: str = ''):
+                 prefix: str = '',
+                 *,
+                 is_shared_expert: bool = False):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         if intermediate_size is None:
             intermediate_size = config.intermediate_size
-        # gate up
-        self.gate_up_proj = build_gateup_linear(
+        # The MoE block reduces shared-expert partials within each attention replica.
+        gateup_builder = build_merged_colwise_linear if is_shared_expert else build_gateup_linear
+        down_builder = build_rowwise_linear if is_shared_expert else build_down_linear
+        self.gate_up_proj = gateup_builder(
             config.hidden_size,
             [intermediate_size, intermediate_size],
             bias=False,
@@ -170,7 +180,7 @@ class Qwen3MoeMLP(nn.Module):
         self.act_fn = SiluAndMul(inplace=True)
 
         # down
-        self.down_proj = build_down_linear(
+        self.down_proj = down_builder(
             intermediate_size,
             config.hidden_size,
             bias=False,
