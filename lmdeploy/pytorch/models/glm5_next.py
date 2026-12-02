@@ -1002,6 +1002,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         kpool_metadata: Any = None,
     ) -> torch.Tensor:
         """Score/select on rank 0; expand decode group ids on each TP rank."""
+        if attn_metadata.is_decoding and kpool_metadata is not None and kpool_metadata.dense_indices is not None:
+            return kpool_metadata.dense_indices
         if (hidden_states.is_cuda and not attn_metadata.is_decoding
                 and attn_metadata.max_kv_seqlen <= self.index_topk):
             # The shared Top-K returns ascending ids when every group fits.
@@ -1535,6 +1537,7 @@ class Glm5NextModel(nn.Module):
         state_ids: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         all_routed_experts: torch.Tensor | None = None,
+        kpool_all_fit: bool = False,
     ) -> torch.Tensor:
         del position_ids  # GLM-5.3 text attention has qk_rope_head_dim == 0.
         if state_ids is None:
@@ -1559,7 +1562,8 @@ class Glm5NextModel(nn.Module):
             if attn_metadata.is_decoding:
                 kpool_metadata = kpool_decode_metadata_cuda(
                     attn_metadata, hidden_states.size(1), self.config.index_kpool,
-                    get_tp_world_rank('attn')[1] == 0, page_size=page_size)
+                    not kpool_all_fit and get_tp_world_rank('attn')[1] == 0, page_size=page_size,
+                    dense_topk=self.config.index_topk if kpool_all_fit else None)
             else:
                 kpool_metadata = kpool_prefill_metadata_cuda(
                     attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
@@ -1641,6 +1645,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         vision_prompt_order: list[int] | None = None,
         multimodal_mask: torch.Tensor | None = None,
         return_input_embeds: bool = False,
+        kpool_all_fit: bool = False,
         **kwargs,
     ) -> torch.Tensor:
         if inputs_embeds is None and (vision_groups or
@@ -1694,7 +1699,8 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                           attn_metadata=attn_metadata,
                           inputs_embeds=inputs_embeds,
                           state_ids=state_ids,
-                          all_routed_experts=all_routed_experts)
+                          all_routed_experts=all_routed_experts,
+                          kpool_all_fit=kpool_all_fit)
         if all_routed_experts is None and not return_input_embeds:
             return hidden_states
         outputs = dict(hidden_states=hidden_states)
@@ -1833,6 +1839,27 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return torch.cat(
             [chunks_by_flat_index[index] for index in prompt_order], dim=0)
 
+    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+        # Select both graphs with the same safe dummy KV lengths and block table.
+        return ({'kpool_all_fit': False}, {'kpool_all_fit': True})
+
+    def get_cudagraph_extra_key(self, kpool_all_fit: bool = False, **kwargs) -> tuple:
+        # A replay cannot switch the captured index selection or TP collectives.
+        return (kpool_all_fit,)
+
+    def _kpool_all_fit(self, context: StepContext) -> bool:
+        if not context.is_decoding or not context.input_ids.is_cuda:
+            return False
+        # DP ranks must capture/replay the same graph variant, including dummy
+        # ranks. An unknown bound takes the normal selection path.
+        bound = context.max_kv_seqlen
+        if context.dp_meta is not None:
+            if not context.dp_meta.dp_is_decoding:
+                return False
+            bound = context.dp_meta.max_kv_seqlen
+        pool = self.config.index_kpool
+        return bound is not None and 0 < bound and bound // pool <= self.config.index_topk // pool
+
     def prepare_inputs_for_generation(
         self,
         past_key_values: list[Sequence[torch.Tensor]],
@@ -1906,6 +1933,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                               inputs_embeds)
 
         return dict(input_ids=input_ids,
+                    kpool_all_fit=self._kpool_all_fit(context),
                     position_ids=context.position_ids,
                     past_key_values=interleaved_caches,
                     attn_metadata=context.attn_metadata,
