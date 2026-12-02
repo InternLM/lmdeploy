@@ -8,14 +8,34 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from lmdeploy.pytorch.config import DistConfig, TPMode
+from lmdeploy.pytorch.config import DistConfig, QuantizationConfig, TPMode
 from lmdeploy.pytorch.distributed import DistGroup, get_dist_manager
+from lmdeploy.pytorch.model_inputs import BuildModelContext
 from lmdeploy.pytorch.models.glm4_moe import Glm4MoeMLP
+from lmdeploy.pytorch.models.hy3 import Hy3MLP
+from lmdeploy.pytorch.models.patch import build_model_context
 from lmdeploy.pytorch.models.qwen2_moe import Qwen2MoeMLP
 from lmdeploy.pytorch.models.qwen3_moe import Qwen3MoeMLP
 from tests.pytorch.distributed_test_utils import spawn_with_timeout
 
 MLP_CLASSES = [Glm4MoeMLP, Qwen2MoeMLP, Qwen3MoeMLP]
+
+
+@pytest.mark.parametrize('model_class', [*MLP_CLASSES, Hy3MLP])
+@pytest.mark.parametrize('method', ['smooth_quant', 'awq'])
+@pytest.mark.parametrize('mlp_tp,dcp', [(4, 1), (4, 2), (2, 1)])
+def test_quantized_dense_mlp_layout(model_class, method, mlp_tp, dcp):
+    config = SimpleNamespace(hidden_size=128, intermediate_size=512, quantization_config={'quant_method': method})
+    quant = QuantizationConfig.from_config(config)
+    manager = get_dist_manager()
+    cfg = DistConfig(tp=4, dp=2, mlp_tp=mlp_tp, dcp=dcp)
+    with manager.context(replace(manager.current_context(), dist_config=cfg)), \
+            build_model_context(BuildModelContext(quant_config=quant)):
+        layer = model_class(config, dtype=torch.float16, device=torch.device('meta'))
+    assert layer.gate_up_proj.out_features == 2 * config.intermediate_size // mlp_tp
+    assert layer.down_proj.in_features == config.intermediate_size // mlp_tp
+    assert layer.gate_up_proj.dp_gather == (mlp_tp > cfg.attn_tp)
+    assert layer.down_proj.tp == mlp_tp
 
 
 @pytest.mark.parametrize('model_class', MLP_CLASSES)
@@ -141,3 +161,84 @@ def _mlp_reference_worker(rank, rendezvous, dtype, dp):
 @pytest.mark.parametrize('dp', [2, 4])
 def test_dense_mlp_matches_reference_with_uneven_dp_inputs(tmp_path, dtype, dp):
     spawn_with_timeout(_mlp_reference_worker, args=(f'file://{tmp_path}/mlp', dtype, dp), nprocs=8, timeout=240)
+
+
+@torch.no_grad()
+def _quantized_mlp_outputs(rank, device, x, quant_config, tp):
+    """Use identical quantized weight shards in the reference and DP runs."""
+    from lmdeploy.pytorch.nn import RMSNorm
+
+    config = SimpleNamespace(hidden_size=128, intermediate_size=128 * tp, quantization_config=quant_config)
+    quant = QuantizationConfig.from_config(config)
+    with build_model_context(BuildModelContext(quant_config=quant)):
+        layer = Qwen3MoeMLP(config, dtype=x.dtype, device=device)
+        gen = torch.Generator(device=device).manual_seed(42 + rank)
+        for proj in (layer.gate_up_proj, layer.down_proj):
+            if quant.quant_method == 'smooth_quant':
+                weights = torch.randint(-16, 16, proj.weight.shape, dtype=torch.int8, device=device, generator=gen)
+                proj.weight.copy_(weights)
+                proj.scale.uniform_(0.005, 0.015, generator=gen)
+            else:
+                proj.qweight.random_(0, 2**31, generator=gen)
+                proj.qzeros.fill_(0x77777777)
+                proj.scales.uniform_(0.01, 0.03, generator=gen)
+            proj.update_weights()
+        outputs = [layer(x)]
+        if quant.quant_method == 'smooth_quant':
+            norm = RMSNorm(128, dtype=x.dtype, device=device, quant_config=quant)
+            norm.weight.fill_(1)
+            outputs.append(layer(norm(x)))  # Prequantized activations carry one scale per token.
+        return outputs
+
+
+def _quantized_mlp_worker(rank, rendezvous, world):
+    from lmdeploy.pytorch.distributed import DistContext
+    from lmdeploy.pytorch.model_inputs import DPMeta, StepContextManager, get_step_ctx_manager, step_ctx_manager
+
+    torch.set_num_threads(1)
+    torch.cuda.set_device(rank)
+    device = torch.device('cuda', rank)
+    dist.init_process_group('nccl', init_method=rendezvous, rank=rank, world_size=world,
+                            timeout=timedelta(seconds=90))
+    try:
+        rows = [3, 2]
+        replica = rank // (world // 2)
+        x = torch.randn(1, sum(rows), 128, generator=torch.Generator().manual_seed(17)).to(device, torch.float16)
+        local = x.split(rows, dim=1)[replica]
+        quant_configs = [dict(quant_method='smooth_quant'), dict(quant_method='awq')]
+        if torch.cuda.get_device_capability(device)[0] >= 9:
+            quant_configs.append(dict(quant_method='smooth_quant', quant_dtype='float8_e4m3fn'))
+        outputs = []
+        # Ordinary TP processes both replicas' rows and provides the numerical reference
+        # with the same quantization domains and weight shards as the distributed MLP.
+        layouts = [(1, 1), (2, 1)]
+        if world == 4:
+            layouts.append((2, 2))
+        for dp, dcp in layouts:
+            cfg = DistConfig(tp=world, dp=dp, dcp=dcp, dp_rank=replica if dp > 1 else 0)
+            context = DistContext.build(rank, cfg)
+            try:
+                with get_dist_manager().context(context), step_ctx_manager(StepContextManager()):
+                    inputs = local if dp > 1 else x
+                    sizes = [r for r in rows for _ in range(world // 2)] if dp > 1 else [x.size(1)] * world
+                    step = SimpleNamespace(dp_meta=DPMeta.build(inputs.size(1), sizes))
+                    with get_step_ctx_manager().context(step):
+                        results = []
+                        for quant_config in quant_configs:
+                            results.extend(_quantized_mlp_outputs(rank, device, inputs, quant_config, world))
+                        outputs.append(results)
+            finally:
+                context.close()
+        for results in outputs[1:]:
+            for actual, full in zip(results, outputs[0]):
+                torch.testing.assert_close(actual, full.split(rows, dim=1)[replica], rtol=0.003, atol=0.003)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize('world', [2, 4])
+def test_quantized_dense_mlp_matches_tp_with_uneven_dp_inputs(tmp_path, world):
+    if torch.cuda.device_count() < world:
+        pytest.skip(f'requires {world} CUDA GPUs')
+    spawn_with_timeout(_quantized_mlp_worker, args=(f'file://{tmp_path}/quant_mlp', world),
+                       nprocs=world, timeout=240)

@@ -18,6 +18,8 @@ from .utils import QKVMixin, check_qkv_split_layout
 class AwqLinear(LinearBase):
     """W4a16 linear."""
 
+    backend_reduce_scatter = False
+
     def __init__(
         self,
         in_features: int,
@@ -30,12 +32,14 @@ class AwqLinear(LinearBase):
         is_tp: bool = False,
         all_reduce: bool = True,
         layer_type: str = 'attn',
+        dp_gather: bool = False,
     ):
         super().__init__(dtype=torch.float16,
                          device=device,
                          colwise=colwise,
                          is_tp=is_tp,
                          all_reduce=all_reduce,
+                         dp_gather=dp_gather,
                          layer_type=layer_type)
         if self.is_tp:
             in_features, out_features = self._get_io_features(in_features, out_features, w_bit, group_size, colwise)
@@ -195,7 +199,8 @@ class MergedAwqLinear(AwqLinear):
                  device: torch.device | None = None,
                  is_tp: bool = True,
                  out_names: list[int] | None = None,
-                 layer_type: str = 'attn'):
+                 layer_type: str = 'attn',
+                 dp_gather: bool = False):
         self.init_tp_args(is_tp, all_reduce=False, colwise=True, layer_type=layer_type)
 
         self.split_section_s = all_out_features
@@ -217,6 +222,7 @@ class MergedAwqLinear(AwqLinear):
                          device,
                          colwise=True,
                          is_tp=is_tp,
+                         dp_gather=dp_gather,
                          layer_type=layer_type)
         self.setup_loaders()
 

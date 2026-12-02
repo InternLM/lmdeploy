@@ -115,6 +115,9 @@ class LinearBase(nn.Module):
     # Optional accumulation dtype for the unfused TP/LoRA reduction. Keep
     # backend-fused communication and DP_TP unchanged by default.
     tp_reduce_dtype = None
+    # W8A8 and AWQ backends expose all-reduce only. Their DP/TP row
+    # projections reduce-scatter the local GEMM result in this layer instead.
+    backend_reduce_scatter = True
 
     def __init__(
         self,
@@ -165,7 +168,7 @@ class LinearBase(nn.Module):
             self.tp_group = None
             self.gather_group = None
 
-        if self.tp > 1 and self.tp_mode == TPMode.DP_TP:
+        if self.tp > 1 and self.tp_mode == TPMode.DP_TP and self.backend_reduce_scatter:
 
             def _gemm_func(self, x):
                 out = self._forward_default(x, False, None)
@@ -202,7 +205,7 @@ class LinearBase(nn.Module):
         """Default forward implement."""
         raise NotImplementedError('This method should be implemented in subclasses.')
 
-    def _forward_lora(self, x, tp_sizes: list[int] = None):
+    def _forward_unfused(self, x, tp_sizes: list[int] = None):
         """Local projection and optional LoRA, followed by TP reduction."""
         out = self._forward_default(x, False, tp_sizes)
 
@@ -219,9 +222,12 @@ class LinearBase(nn.Module):
                 out = out.to(output_dtype)
         return out
 
+    def _gather_dp_input(self, x, tp_sizes):
+        return gather_by_tp_sizes(x, tp_sizes, group=self.gather_group)
+
     def _forward_dp_tp(self, x):
         """Forward dp_tp."""
-        if self.dp_gather and self.all_reduce:
+        if self.dp_gather and self.all_reduce and self.backend_reduce_scatter:
             return self.linear_dptp_forward.forward(x)
 
         step_ctx = get_step_ctx_manager().current_context()
@@ -229,12 +235,12 @@ class LinearBase(nn.Module):
         tp_sizes = dp_meta.tp_sizes
 
         if self.dp_gather:
-            x = gather_by_tp_sizes(x, tp_sizes, group=self.gather_group)
+            x = self._gather_dp_input(x, tp_sizes)
 
-        if len(self.lora_adapters) == 0:
+        if len(self.lora_adapters) == 0 and self.backend_reduce_scatter:
             return self._forward_default(x, self.all_reduce, tp_sizes)
         else:
-            return self._forward_lora(x, tp_sizes)
+            return self._forward_unfused(x, tp_sizes)
 
     def forward(self, x):
         """Forward of linear layer."""
@@ -244,4 +250,4 @@ class LinearBase(nn.Module):
         if len(self.lora_adapters) == 0 and not (self.all_reduce and self.tp_reduce_dtype is not None):
             return self._forward_default(x, self.all_reduce, None)
         else:
-            return self._forward_lora(x)
+            return self._forward_unfused(x)
