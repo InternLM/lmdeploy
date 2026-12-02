@@ -10,7 +10,7 @@ from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
 
 from ..quant_utils import quant_blocked_fp8
-from ..utils import chunk_aligned, div_up, get_distribute_size
+from ..utils import div_up, get_distribute_size
 from .base import LinearBase
 from .utils import QKVMixin, check_qkv_split_layout
 
@@ -84,35 +84,19 @@ class BlockedF8Linear(LinearBase):
         self.register_parameter('bias', bias)
         self.setup_loaders()
 
-    def _shard_features(self, size: int):
-        world_size, rank = self.get_tp_world_rank()
-        if self.layer_type == 'mlp' and world_size > 1:
-            # Gate/up and down must assign the same complete quantization blocks to each rank.
-            if size % self.block_size or size < world_size * self.block_size:
-                raise ValueError(f'Block FP8 MLP width {size} must contain at least one complete '
-                                 f'{self.block_size}-channel block per rank at MLP TP{world_size} '
-                                 'and have no partial block.')
-            return get_distribute_size(size, world_size, rank, self.block_size)
-        return get_distribute_size(size, world_size, rank)
-
     def _get_io_features(self, in_features: int, out_features: int, colwise: bool):
         """Get io features."""
+        world_size, rank = self.get_tp_world_rank()
         if colwise:
-            out_features = self._shard_features(out_features)
+            out_features = get_distribute_size(out_features, world_size, rank)
         else:
-            in_features = self._shard_features(in_features)
+            in_features = get_distribute_size(in_features, world_size, rank)
         return in_features, out_features
-
-    def _weight_shard(self, param, weight, dim, world_size, rank):
-        if self.layer_type == 'mlp' and world_size > 1:
-            align = 1 if param is self.weight_scale_inv else self.block_size
-            return chunk_aligned(weight, world_size, dim, align)[rank]
-        return weight.chunk(world_size, dim)[rank]
 
     def _weight_loader_tp_colwise(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, rank: int,
                                   world_size: int):
         """Weight loader for colwise linear."""
-        weight = self._weight_shard(param, loaded_weight, 0, world_size, rank)
+        weight = loaded_weight.chunk(world_size, 0)[rank]
         return default_weight_loader(param, weight)
 
     def _weight_loader_tp_rowwise(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, rank: int,
@@ -120,7 +104,7 @@ class BlockedF8Linear(LinearBase):
         """Weight loader for rowwise linear."""
         if loaded_weight.dim() == 2:
             loaded_weight = loaded_weight.to(param.device)
-            weight = self._weight_shard(param, loaded_weight, 1, world_size, rank)
+            weight = loaded_weight.chunk(world_size, 1)[rank]
             return default_weight_loader(param, weight)
         else:
             # bias
@@ -261,7 +245,14 @@ class MergedBlockedF8Linear(BlockedF8Linear):
 
     def _update_all_out_features(self, all_out_features: list[int], replicate: list[bool] | None):
         """Update all out features."""
-        return [size if rep else self._shard_features(size) for size, rep in zip(all_out_features, replicate)]
+        world_size, rank = self.get_tp_world_rank()
+        new_all_out_features = []
+        for out_feat, rep in zip(all_out_features, replicate):
+            if rep:
+                new_all_out_features.append(out_feat)
+            new_out_feat = get_distribute_size(out_feat, world_size, rank)
+            new_all_out_features.append(new_out_feat)
+        return new_all_out_features
 
     def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):
         """Weight loader."""
@@ -274,7 +265,7 @@ class MergedBlockedF8Linear(BlockedF8Linear):
         else:
             param_w = param.data.split(self.all_out_features, 0)[shard_idx]
         if not self.replicate[shard_idx]:
-            loaded_weight = self._weight_shard(param, loaded_weight, 0, world_size, rank)
+            loaded_weight = loaded_weight.chunk(world_size, 0)[rank]
         param_w.copy_(loaded_weight)
 
     def weight_loader_with_quant(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):

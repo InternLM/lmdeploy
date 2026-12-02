@@ -70,6 +70,7 @@ Qwen3-235B-A22B 有 4 个 KV 头。配置 `--tp 8 --dp 2` 时，`attn_tp=4`，�
 
 ### 支持范围与限制
 
+- Hy3 和 Qwen2-MoE 使用 DCP 时，注意力层与路由专家的 TP 度必须相等。两者不相等时，模型末尾的求和会重复累加已经完整的路由专家输出。
 - MLA 要求 NVIDIA Hopper/SM90、FlashMLA 和 BF16 激活。Sparse DSA 还需要兼容的 DeepGEMM、TileLang top-k 算子（top-k 为 512 或 2048）。
 - GQA decode 使用 Triton；prefill 在可用时使用 FlashAttention-3，否则使用 Triton。支持 BF16/FP16 激活、未量化或 per-tensor FP8 KV cache（`--quant-policy fp8` / `fp8_e5m2`）。不支持 INT8、INT4、TurboQuant、ALiBi 和 attention sinks。
 - 同时使用 `dp > 1` 和 `dcp > 1` 时，若模型将 MoE 层的输入拆成两个 microbatch，请关闭 `--enable-microbatch`。DeepSeek V2/V3、V3.2、GLM-4.7-Flash 和 Kimi-K2 语言模型均使用这条路径。当前两个子批都会收到整批的 attention 元数据。采用 `GlmMoeDsaModel` 的模型用整批完成一次 forward，共享 top-k 索引，不经过这次拆分。

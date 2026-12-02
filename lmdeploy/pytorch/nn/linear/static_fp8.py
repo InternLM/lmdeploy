@@ -167,12 +167,12 @@ class StaticF8Linear(LinearBase):
         world_size, rank = self.get_tp_world_rank()
 
         if self.colwise:
-            loaded_weight = loaded_weight.tensor_split(
+            loaded_weight = loaded_weight.chunk(
                 world_size,
                 dim=0,
             )[rank]
         elif loaded_weight.dim() == 2:
-            loaded_weight = loaded_weight.tensor_split(
+            loaded_weight = loaded_weight.chunk(
                 world_size,
                 dim=1,
             )[rank]
@@ -198,7 +198,7 @@ class StaticF8Linear(LinearBase):
         elif self.is_tp and self.colwise:
             # Also support a future per-output-channel checkpoint.
             world_size, rank = self.get_tp_world_rank()
-            loaded_weight = loaded_weight.tensor_split(
+            loaded_weight = loaded_weight.chunk(
                 world_size,
                 dim=0,
             )[rank]
@@ -351,7 +351,7 @@ class MergedStaticF8Linear(StaticF8Linear):
             dim=0,
         )[shard_index]
 
-        loaded_weight = loaded_weight.tensor_split(
+        loaded_weight = loaded_weight.chunk(
             world_size,
             dim=0,
         )[rank]
@@ -393,7 +393,7 @@ class MergedStaticF8Linear(StaticF8Linear):
                 loaded_weight.expand(target.shape).contiguous()
             )
         else:
-            loaded_weight = loaded_weight.tensor_split(
+            loaded_weight = loaded_weight.chunk(
                 world_size,
                 dim=0,
             )[rank]

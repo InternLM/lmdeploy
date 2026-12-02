@@ -23,8 +23,7 @@ def get_distribute_size(feature_size: int, world_size: int, rank: int, align: in
 def chunk_aligned(weight: torch.Tensor, chunks: int, dim: int, align: int):
     """Chunk aligned."""
     if align == 1:
-        # Match get_distribute_size when the dimension is uneven.
-        return weight.tensor_split(chunks, dim=dim)
+        return weight.chunk(chunks, dim=dim)
     size = weight.size(dim)
     assert size % align == 0
     aligned_size = size // align

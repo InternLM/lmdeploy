@@ -57,6 +57,9 @@ def build_linear(
         quant_config = get_build_model_context().quant_config
         quant_method = quant_config.get_quant_method(prefix, module_kind='linear')
 
+    if dp_gather and quant_method is not None:
+        assert quant_method in ['fp8'], (f'Do not support dp_gather with quant_method={quant_method}')
+
     if quant_method is None:
         return BaseLinear(
             in_features,
@@ -83,7 +86,6 @@ def build_linear(
             colwise=colwise,
             is_tp=is_tp,
             all_reduce=all_reduce,
-            dp_gather=dp_gather,
             layer_type=layer_type,
         )
     if quant_method == 'smooth_quant':
@@ -96,7 +98,6 @@ def build_linear(
                           is_tp=is_tp,
                           all_reduce=all_reduce,
                           quant_dtype=quant_config.quant_dtype,
-                          dp_gather=dp_gather,
                           layer_type=layer_type)
     if quant_method == 'modelslim_w8a8_static':
         return StaticW8A8Linear(in_features,
@@ -108,7 +109,6 @@ def build_linear(
                                 is_tp=is_tp,
                                 all_reduce=all_reduce,
                                 quant_dtype=quant_config.quant_dtype,
-                                dp_gather=dp_gather,
                                 layer_type=layer_type)
     elif quant_method == 'fp8':
         if _is_static_per_tensor_fp8(quant_config):
@@ -245,6 +245,9 @@ def build_merged_colwise_linear(
     if quant_config is not None:
         quant_config = get_build_model_context().quant_config
         quant_method = quant_config.get_quant_method(prefix, module_kind='linear')
+    if dp_gather and quant_method is not None:
+        assert quant_method in ['fp8'], (f'Do not support dp_gather with quant_method={quant_method}')
+
     if quant_method is None:
         return MergedBaseLinear(in_features=in_features,
                                 all_out_features=all_out_features,
@@ -265,7 +268,6 @@ def build_merged_colwise_linear(
             bias=bias,
             device=device,
             is_tp=is_tp,
-            dp_gather=dp_gather,
             layer_type=layer_type,
         )
     if quant_method == 'smooth_quant':
@@ -277,7 +279,6 @@ def build_merged_colwise_linear(
                                 is_tp=is_tp,
                                 out_names=out_names,
                                 quant_dtype=quant_config.quant_dtype,
-                                dp_gather=dp_gather,
                                 layer_type=layer_type)
     elif quant_method == 'fp8':
         if _is_static_per_tensor_fp8(quant_config):

@@ -16,8 +16,6 @@ from .utils import QKVMixin, check_qkv_split_layout
 class W8A8Linear(LinearBase):
     """W8a8 linear."""
 
-    backend_reduce_scatter = False
-
     def __init__(self,
                  in_features: int,
                  out_features: int,
@@ -28,14 +26,12 @@ class W8A8Linear(LinearBase):
                  is_tp: bool = False,
                  all_reduce: bool = True,
                  quant_dtype: torch.dtype | None = torch.int8,
-                 layer_type: str = 'attn',
-                 dp_gather: bool = False):
+                 layer_type: str = 'attn'):
         super().__init__(dtype=dtype,
                          device=device,
                          colwise=colwise,
                          is_tp=is_tp,
                          all_reduce=all_reduce,
-                         dp_gather=dp_gather,
                          layer_type=layer_type)
         if self.is_tp:
             in_features, out_features = self._get_io_features(in_features, out_features, colwise)
@@ -87,7 +83,7 @@ class W8A8Linear(LinearBase):
     def _weight_loader_tp_colwise(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, rank: int,
                                   world_size: int):
         """Weight loader for colwise linear."""
-        weight = loaded_weight.tensor_split(world_size, 0)[rank]
+        weight = loaded_weight.chunk(world_size, 0)[rank]
         return default_weight_loader(param, weight)
 
     def _weight_loader_tp_rowwise(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, rank: int,
@@ -95,7 +91,7 @@ class W8A8Linear(LinearBase):
         """Weight loader for rowwise linear."""
         if loaded_weight.dim() == 2 and param.dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
             loaded_weight = loaded_weight.to(param.device)
-            weight = loaded_weight.tensor_split(world_size, 1)[rank]
+            weight = loaded_weight.chunk(world_size, 1)[rank]
             return default_weight_loader(param, weight)
         elif loaded_weight.dim() == 2 and loaded_weight.size(1) == 1:
             # scaling
@@ -132,23 +128,6 @@ class W8A8Linear(LinearBase):
         weight, scale, bias = self.impl.update_weights(self.weight, self.scale, self.bias)
         self.register_all_parameters(weight, scale, bias)
 
-    def _gather_dp_input(self, x, tp_sizes):
-        gather = super()._gather_dp_input
-        if isinstance(x, torch.Tensor):
-            return gather(x, tp_sizes)
-
-        from lmdeploy.pytorch.models.q_modules import QTensor
-
-        def gather_param(param):
-            if param is None or param.ndim == 0:
-                return param
-            # Per-token parameters can omit the trailing singleton dimension.
-            if param.ndim == x.tensor.ndim - 1:
-                return gather(param.unsqueeze(-1), tp_sizes).squeeze(-1)
-            return gather(param, tp_sizes)
-
-        return QTensor(gather(x.tensor, tp_sizes), gather_param(x.scale), gather_param(x.zero_point))
-
     def _forward_default(self, x, all_reduce, tp_sizes):
         """Default forward implement."""
         return self.impl.forward(x, self.weight, self.scale, self.bias, all_reduce, group=self.tp_group)
@@ -173,15 +152,13 @@ class StaticW8A8Linear(W8A8Linear):
                  is_tp: bool = False,
                  all_reduce: bool = True,
                  quant_dtype: torch.dtype | None = torch.int8,
-                 layer_type: str = 'attn',
-                 dp_gather: bool = False):
+                 layer_type: str = 'attn'):
         LinearBase.__init__(self,
                             dtype=dtype,
                             device=device,
                             colwise=colwise,
                             is_tp=is_tp,
                             all_reduce=all_reduce,
-                            dp_gather=dp_gather,
                             layer_type=layer_type)
         if bias:
             raise ValueError('ModelSlim static W8A8 uses quant_bias and does not support a floating-point bias.')
@@ -230,10 +207,10 @@ class StaticW8A8Linear(W8A8Linear):
         if self.colwise:
             if param is self.input_scale or param is self.input_offset:
                 return default_weight_loader(param, loaded_weight)
-            return default_weight_loader(param, loaded_weight.tensor_split(world_size, 0)[rank])
+            return default_weight_loader(param, loaded_weight.chunk(world_size, 0)[rank])
 
         if param is self.weight:
-            return default_weight_loader(param, loaded_weight.tensor_split(world_size, 1)[rank])
+            return default_weight_loader(param, loaded_weight.chunk(world_size, 1)[rank])
         if param is self.quant_bias and rank != 0:
             loaded_weight = torch.zeros_like(loaded_weight)
         return default_weight_loader(param, loaded_weight)
@@ -268,8 +245,7 @@ class MergedW8A8Linear(W8A8Linear):
                  is_tp: bool = True,
                  out_names: list[int] | None = None,
                  quant_dtype: torch.dtype = torch.int8,
-                 layer_type: str = 'attn',
-                 dp_gather: bool = False):
+                 layer_type: str = 'attn'):
         self.init_tp_args(is_tp, all_reduce=False, colwise=True, layer_type=layer_type)
         self.split_section = all_out_features
         all_out_features = self._update_all_out_features(all_out_features)
@@ -287,7 +263,6 @@ class MergedW8A8Linear(W8A8Linear):
                          colwise=True,
                          is_tp=is_tp,
                          quant_dtype=quant_dtype,
-                         dp_gather=dp_gather,
                          layer_type=layer_type)
         self.setup_loaders()
 
@@ -319,7 +294,7 @@ class MergedW8A8Linear(W8A8Linear):
         world_size, rank = self.get_tp_world_rank()
         shard_idx = self.out_names_map[shard_id]
         param_w = param.data.split(self.all_out_features, 0)[shard_idx]
-        loaded_weight = loaded_weight.tensor_split(world_size, 0)[rank]
+        loaded_weight = loaded_weight.chunk(world_size, 0)[rank]
         param_w.copy_(loaded_weight)
 
     def weight_spliter(self, loaded_weight: torch.Tensor):

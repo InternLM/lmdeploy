@@ -10,7 +10,7 @@ import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
-from lmdeploy.pytorch.nn.linear import build_down_linear, build_gateup_linear, build_qkv_proj, build_rowwise_linear
+from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_proj, build_rowwise_linear
 from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
@@ -155,7 +155,7 @@ class Glm4MoeMLP(nn.Module):
             intermediate_size = config.intermediate_size
 
         # gate up
-        self.gate_up_proj = build_gateup_linear(
+        self.gate_up_proj = build_merged_colwise_linear(
             config.hidden_size,
             [intermediate_size, intermediate_size],
             bias=False,
@@ -169,14 +169,14 @@ class Glm4MoeMLP(nn.Module):
         self.act_fn = SiluAndMul(inplace=True)
 
         # down
-        self.down_proj = build_down_linear(intermediate_size,
-                                           config.hidden_size,
-                                           bias=False,
-                                           quant_config=quantization_config,
-                                           dtype=dtype,
-                                           device=device,
-                                           is_tp=is_tp,
-                                           all_reduce=all_reduce)
+        self.down_proj = build_rowwise_linear(intermediate_size,
+                                              config.hidden_size,
+                                              bias=False,
+                                              quant_config=quantization_config,
+                                              dtype=dtype,
+                                              device=device,
+                                              is_tp=is_tp,
+                                              all_reduce=all_reduce)
 
     def forward(self, x):
         """forward."""

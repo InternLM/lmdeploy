@@ -808,6 +808,12 @@ class ModelConfig:
         model_config.dist_config = dist_config
 
         if dist_config.dcp > 1:
+            model_type = getattr(model_config.llm_config, 'model_type', None)
+            if model_type in ('hy_v3', 'qwen2_moe') and dist_config.moe_tp != tp:
+                # These models sum routed and shared outputs together across attention TP.
+                # With a different expert layout the routed result is already complete.
+                raise ValueError(f'{model_type} DCP requires matching attention and expert TP widths '
+                                 f'(attn_tp={tp}, moe_tp={dist_config.moe_tp}) to avoid summing routed experts twice.')
             if not model_config.use_flash_mla:
                 replicas = model_config.num_replicate_key_value_heads
                 if replicas % dist_config.dcp:

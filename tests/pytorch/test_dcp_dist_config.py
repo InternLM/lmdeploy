@@ -67,6 +67,20 @@ def test_gqa_rejects_uneven_kv_heads_before_replication(num_kv_heads, dcp):
     assert not hasattr(hf, 'num_replicate_key_value_heads')
 
 
+@pytest.mark.parametrize('model_type,arch', [('hy_v3', 'HYV3ForCausalLM'), ('qwen2_moe', 'Qwen2MoeForCausalLM')])
+@pytest.mark.parametrize('dcp,ep,moe_tp,rejected', [(2, 8, 1, True), (2, 1, 8, True), (2, 1, 4, False),
+                                                    (1, 8, 1, False)])
+def test_dcp_shared_expert_reduction_layout(model_type, arch, dcp, ep, moe_tp, rejected):
+    hf = _gqa_hf_config(num_kv_heads=1)
+    hf.model_type, hf.architectures = model_type, [arch]
+    config = DistConfig(tp=8, dp=2, ep=ep, moe_tp=moe_tp, dcp=dcp)
+    if rejected:
+        with pytest.raises(ValueError, match='summing routed experts twice'):
+            ModelConfig.from_hf_config(hf, dist_config=config)
+    else:
+        assert ModelConfig.from_hf_config(hf, dist_config=config).dist_config is config
+
+
 def test_gqa_head_checks_survive_optimized_python():
     import subprocess
     import sys
