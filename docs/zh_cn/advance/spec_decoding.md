@@ -198,11 +198,11 @@ DSpark 支持在 EP > 1 时使用 Mooncake Store，要求主模型与草稿模�
 
 GLM-5.3-Flash 使用独立草稿模型 `RedHatAI/GLM-5.3-Flash-speculator.dspark`（每轮最多 8 个提议）。
 本地前缀缓存和 Mooncake Store 支持 attention TP=1（含 DP/EP）的对齐 prefill checkpoint；请关闭周期性 decode checkpoint。
-生产端与消费端使用相同的显式 Store 命名空间，更换目标或草稿权重时也应更换命名空间。
 
 GLM 草稿的因果滑窗当前需要 CUDA paged FA3：同一提议块的各行共享历史左界，各行只能看到块内的因果前缀。
-显式设置按权重版本区分的 `cache_prefix` 后，即使相同 checkpoint 的本地路径不同也可以复用；
-主模型、草稿模型的语义配置和缓存布局仍须相同。
+跨挂载路径复用相同 checkpoint 时，在生产端和消费端的 `kv_connector_extra_config` 中设置相同的两项，
+例如 `{"model_name":"glm53-flash","cache_prefix":"target-r1-dspark-r1"}`。这里的 `model_name` 是 connector 的名称，
+不是 HTTP 模型名；默认取目标模型真实路径的最后一级目录名。任一权重变更时都要更换 prefix，目标和草稿模型的配置及缓存布局也必须匹配。
 
 ## 投机解码与结构化输出
 

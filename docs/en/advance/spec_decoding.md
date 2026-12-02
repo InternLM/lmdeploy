@@ -203,13 +203,14 @@ Store producer and consumer. A read-only consumer does not need local prefix cac
 
 GLM-5.3-Flash uses the separate `RedHatAI/GLM-5.3-Flash-speculator.dspark` draft (up to 8 proposals).
 Local prefix caching and Mooncake Store support aligned prefill checkpoints with attention TP=1, including DP/EP.
-Disable periodic decode checkpoints for this target. Use the same explicit Store namespace on producers and
-consumers; change it when target or draft weights change.
+Disable periodic decode checkpoints for this target.
 
 The GLM draft requires paged CUDA FA3 for its block-anchored causal sliding window: all rows of a proposal
 block share one history cutoff, while each row can see only its causal prefix inside the block.
-With an explicit, versioned `cache_prefix`, identical checkpoints may reside at different local paths;
-the target/draft configuration and cache layouts must still match.
+To reuse identical checkpoints across mount paths, set the same `model_name` and versioned `cache_prefix` in
+the producer and consumer `kv_connector_extra_config`, for example `{"model_name":"glm53-flash","cache_prefix":"target-r1-dspark-r1"}`. This is the connector's `model_name`,
+not the HTTP model name; its default is the basename of the resolved target path. Change the prefix when either
+checkpoint changes. The target/draft configurations and cache layouts must also match.
 
 ## Guided Decoding with Speculative Decoding
 

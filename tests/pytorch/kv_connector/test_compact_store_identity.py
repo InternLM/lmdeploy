@@ -14,6 +14,7 @@ from lmdeploy.pytorch.engine.cache_engine.plan import BlockCachePlan
 from lmdeploy.pytorch.engine.cache_engine.schema import CacheDesc, CacheTensorSpec
 from lmdeploy.pytorch.engine.cache_engine.state import SSMStatePlan
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+from lmdeploy.pytorch.kv_connector.factory import prepare_kv_connector_config
 from lmdeploy.pytorch.kv_connector.mooncake.store.data import (
     MooncakeStoreKeyMetadata,
     build_compact_store_schema,
@@ -163,3 +164,28 @@ def test_compact_keys_across_mounts_require_explicit_weight_namespace(explicit_p
     draft['target_layer_ids'] = [1, 3]
     extra['cache_prefix'] = 'new-weights'
     assert all(a != b for a, b in zip(keys(), same_mount))
+
+
+@pytest.mark.parametrize(('basename', 'explicit_name', 'expected_hit'), [
+    ('target', None, True),
+    ('renamed-target', None, False),
+    ('renamed-target', 'glm53-flash', True),
+])
+def test_connector_namespace_across_mounts(tmp_path, basename, explicit_name, expected_hit):
+    def resolve(path):
+        path.mkdir(parents=True)
+        agent = _agent(mtp=True)
+        agent.model_config.hf_config.to_dict = lambda: {'_name_or_path': str(path)}
+        extra = agent.cache_config.kv_transfer_config.kv_connector_extra_config
+        extra.pop('model_name')
+        if explicit_name is not None:
+            extra['model_name'] = explicit_name
+        prepare_kv_connector_config(agent.cache_config, model_path=str(path))
+        schema = agent._get_compact_store_schema()
+        meta = MooncakeStoreKeyMetadata(extra['model_name'], extra['cache_prefix'], 1, 64, state_schema=schema)
+        return schema, [build_store_key(meta, 0, bytes(32), group_id=i) for i in (0, 1)]
+
+    src, src_keys = resolve(tmp_path / 'producer' / 'target')
+    dst, dst_keys = resolve(tmp_path / 'consumer' / basename)
+    assert src == dst
+    assert [a == b for a, b in zip(src_keys, dst_keys)] == [expected_hit, expected_hit]
