@@ -153,15 +153,28 @@ def test_indexed_full_chunk_pipeline(kind, packed, dtype):
                        **options, **extra)
     for a, e in ((actual, expected), (pool[dst], final.to(dtype)), (actual, observed), (pool[dst], saved_final)):
         torch.testing.assert_close(a, e, rtol=0, atol=0)
-    # Compare each checkpoint with the complete legacy pipeline stopped there.
-    for row, length in enumerate(lengths):
-        offset = min(64, length)
-        start = sum(lengths[:row]) if packed else 0
-        tensors = [t[0:1, start:start + offset].contiguous() if packed else t[row:row + 1, :offset].contiguous()
-                   for t in (q, k, v, g, beta)]
-        single = {key: value for key, value in options.items() if key != 'cu_seqlens'}
-        _, ref = legacy(*tensors, initial_state=before[2:3, 1].contiguous().float(), output_final_state=True, **single)
-        torch.testing.assert_close(pool[cp[row]], ref[0].to(dtype), rtol=0, atol=0)
+    # End each reference sequence at its checkpoint. For packed inputs, keep all
+    # tokens at their original offsets: unpacking each prefix into a fixed-length
+    # launch can change KDA preprocessing roundoff even for the same tokens.
+    initial = before[:, 1][src].float()
+    if packed:
+        boundaries = [0]
+        rows, prefixes = [], []
+        for row, length in enumerate(lengths):
+            start = boundaries[-1]
+            prefixes.append(len(rows))
+            boundaries.append(start + min(64, length))
+            rows.append(row)
+            if length > 64:
+                boundaries.append(start + length)
+                rows.append(row)
+        ref_options = dict(options, cu_seqlens=options['cu_seqlens'].new_tensor(boundaries))
+        _, ref = legacy(q, k, v, g, beta, initial_state=initial[rows], output_final_state=True, **ref_options)
+        ref = ref[prefixes]
+    else:
+        tensors = [t[:, :64].contiguous() for t in (q, k, v, g, beta)]
+        _, ref = legacy(*tensors, initial_state=initial, output_final_state=True, **options)
+    torch.testing.assert_close(pool[cp], ref.to(dtype), rtol=0, atol=0)
     untouched = torch.ones(len(pool), dtype=torch.bool, device='cuda')
     untouched[torch.cat((dst, cp))] = False
     torch.testing.assert_close(pool[untouched], before[:, 1][untouched], rtol=0, atol=0)

@@ -17,6 +17,7 @@ DEEP_EP_VERSION=9af0e0d  # v1.2.1
 DEEP_GEMM_VERSION=88965b0
 FLASH_MLA_VERSION=9241ae3
 FAST_HADAMARD_TRANSFORM_VERSION=v1.1.0.post2
+FLASH_KDA_VERSION=d7e3b3a9f448500630fa60fb5200f4f9c9b1fc72
 
 # DeepEP
 if [[ "${CUDA_VERSION_SHORT}" = "cu130" ]]; then
@@ -31,6 +32,15 @@ pip wheel -v --no-build-isolation --no-deps -w /wheels "git+https://github.com/d
 
 # DeepGEMM
 pip wheel -v --no-build-isolation --no-deps -w /wheels "git+https://github.com/deepseek-ai/DeepGEMM.git@${DEEP_GEMM_VERSION}"
+
+# Optional SM90 indexed KDA provider for the CUDA 13 runtime and dev images.
+if [[ "${CUDA_VERSION_SHORT}" == "cu130" ]]; then
+    # FLA's Python backend (#5073) and the independently importable indexed provider.
+    FLASH_KDA_CUDA_ARCHS=all NVCC_THREADS=2 MAX_JOBS=2 \
+        pip wheel -v --no-build-isolation --no-deps -w /wheels \
+        "git+https://github.com/MoonshotAI/FlashKDA.git@${FLASH_KDA_VERSION}" || exit 1
+    bash "$(dirname "$0")/flashkda/build.sh" /wheels || exit 1
+fi
 
 # FlashMLA
 # sm100 compilation for Flash MLA requires NVCC 12.9 or higher
