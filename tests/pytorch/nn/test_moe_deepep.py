@@ -372,10 +372,11 @@ def test_fp8_ep_builder_passes_activation_dtype_and_scale_fmt(monkeypatch, fp32_
     from lmdeploy.pytorch.backends.cuda.moe import blocked_fp8
 
     calls = []
+    moe = SimpleNamespace()
 
     def fake_build_deepep_moe(*args, **kwargs):
         calls.append((args, kwargs))
-        return 'moe'
+        return moe
 
     monkeypatch.setattr(blocked_fp8, '_build_deepep_moe', fake_build_deepep_moe)
     impl = blocked_fp8.FusedDeepEpMoEBlockedF8Impl.__new__(blocked_fp8.FusedDeepEpMoEBlockedF8Impl)
@@ -391,8 +392,11 @@ def test_fp8_ep_builder_passes_activation_dtype_and_scale_fmt(monkeypatch, fp32_
     impl.num_max_dispatch_tokens_per_rank = 256
     impl.layer_idx = 3
     impl.fp32_acc = fp32_acc
+    impl.prefill_gate_up_projection = None
 
-    assert impl.fusedmoe_build(low_latency_mode=low_latency_mode) == 'moe'
+    assert impl.fusedmoe_build(low_latency_mode=low_latency_mode) is moe
+    if not low_latency_mode:
+        assert moe.gate_up_projection is None
 
     assert calls[0][0][0] is low_latency_mode
     assert calls[0][1]['fp32_acc'] is fp32_acc

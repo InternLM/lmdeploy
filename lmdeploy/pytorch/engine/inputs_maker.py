@@ -1597,7 +1597,8 @@ class InputsMakerAsync:
         return _ForwardInputsTask(self, prefill, enable_empty, self.busy_prefill_budget()).run()
 
     def busy_prefill_budget(self) -> int | None:
-        """Limit admission and first-chunk allocation only while real decode rows exist."""
+        """Limit admission and first-chunk allocation only while real decode
+        rows exist."""
         budget = getattr(self.config, 'interleaved_prefill_tokens', 0)
         if not budget or self.config.role != EngineRole.Hybrid:
             return None
@@ -1606,7 +1607,8 @@ class InputsMakerAsync:
         return min(budget, self.config.max_prefill_token_num)
 
     def observe_dp_round(self, round_id: int | None, prefetched_running: 'SeqList | None' = None):
-        """Estimate the next round from the last nonempty collective on the worker."""
+        """Estimate the next round from the last nonempty collective on the
+        worker."""
         # None means no prefetch. An empty list means a queued connector
         # poll: only the workers know whether another rank supplied real work.
         if round_id is None or prefetched_running == []:
@@ -1615,7 +1617,8 @@ class InputsMakerAsync:
             self._next_dp_round = round_id + 1 + int(prefetched_running is not None)
 
     def protect_decode_turn(self) -> bool:
-        """Keep a submitted prompt or prefix chunk from repeatedly displacing decode."""
+        """Keep a submitted prompt or prefix chunk from repeatedly displacing
+        decode."""
         period = getattr(self.config, 'dp_prefill_period', 0)
         upcoming = getattr(self, '_next_dp_round', None)
         if period > 1 and upcoming is not None:
