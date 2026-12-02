@@ -110,7 +110,8 @@ class Sm90MegaMoE:
                 runner.workspace = runner._allocate_workspace()
 
     def configure_experts(self, experts: FusedMoEBlockedF8):
-        """DeepEP normal and MegaMoE consume the same interleaved FC1 weights."""
+        """DeepEP normal and MegaMoE consume the same interleaved FC1
+        weights."""
         experts.gate_up.gate_up_interleave = 8
         experts.impl.prefill_gate_up_projection = self._prefill_interleaved
 
@@ -143,7 +144,8 @@ class Sm90MegaMoE:
         return (gate_up, packed_sf), (down, down_sf)
 
     def for_step(self, context):
-        """Select from the global unpadded counts, before any local phase dispatch."""
+        """Select from the global unpadded counts, before any local phase
+        dispatch."""
         if context.global_is_decoding():
             return self
         counts = context.dp_meta.dp_token_counts if context.dp_meta is not None else None
