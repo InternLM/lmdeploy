@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import socket
 import threading
 import time
@@ -25,6 +27,7 @@ from .data import (
     build_store_key,
 )
 from .lookup import LookupKeyServer
+from .transfer_backend import TransferBackend, build_transfer_backend
 from .worker_threads import KVCacheStoreRecvingThread, KVCacheStoreSendingThread
 
 if TYPE_CHECKING:
@@ -61,6 +64,30 @@ def _get_local_hostname() -> str:
         except OSError:
             continue
     raise RuntimeError('cannot determine the local hostname for Mooncake Store')
+
+
+def _resolve_device_backend(extra_config: Mapping[str, Any], device_type: str) -> str:
+    """Resolve the Mooncake transfer backend from the engine device.
+
+    ``device_backend`` may be set explicitly in ``kv_connector_extra_config`` to
+    ``'cuda'`` or ``'ascend'``, and must match ``CacheConfig.device_type``: a
+    mismatched override would hand device addresses of one kind to a Store built
+    for the other. The default ``'auto'`` follows the engine device so the same
+    configuration works on both H200 and A3 without changes.
+    """
+    expected = 'ascend' if device_type == 'ascend' else 'cuda'
+    backend = extra_config.get('device_backend', 'auto')
+    if backend not in ('auto', 'cuda', 'ascend'):
+        raise ValueError(
+            "device_backend must be one of 'auto', 'cuda', 'ascend', "
+            f'got {backend!r}')
+    if backend == 'auto':
+        return expected
+    if backend != expected:
+        raise ValueError(
+            f'device_backend={backend!r} does not match the engine device {device_type!r}; '
+            f"use device_backend={expected!r} or 'auto'")
+    return backend
 
 
 class MooncakeStoreWorker:
@@ -116,10 +143,30 @@ class MooncakeStoreWorker:
 
         config_path = extra_config.get('mooncake_config_path')
         self.store_config = MooncakeStoreConfig.load_from_config(config_path)
+        self._transfer_backend: TransferBackend = build_transfer_backend(
+            _resolve_device_backend(extra_config, cache_config.device_type))
+        if self._transfer_backend.device_type == 'cuda' and self.store_config.protocol == 'ascend':
+            raise ValueError(
+                "device_backend='cuda' is incompatible with protocol='ascend'; "
+                "use device_backend='ascend' or an 'rdma'/'tcp' protocol in the "
+                'Mooncake config')
         local_hostname = _get_local_hostname()
         factory = store_factory if store_factory is not None else _load_mooncake_store_factory()
         self.store: Any | None = self._create_store(factory)
         self._setup_store(self.store, local_hostname)
+        # Put placement is left to the master (or a caller-supplied policy).
+        # Cross-segment transfers are handled natively by fabric-mem mode
+        # (ASCEND_ENABLE_USE_FABRIC_MEM=1), the only supported Ascend path: the
+        # HIXL fabric segment is reachable from every process, so a put landing
+        # on another worker's segment no longer needs the CANN RTS IPC + HCCL
+        # device-memory export that fails on this stack.  The earlier
+        # per-worker preferred_segment pin is therefore removed; caller-supplied
+        # replicate policies are still respected untouched.
+        if getattr(self._transfer_backend, 'use_fabric_mem', False):
+            logger.info(
+                'Mooncake Store fabric-mem mode active (HIXL fabric segments); '
+                'master placement is unrestricted and cross-segment transfers '
+                'use the fabric path')
 
     def _rank_fields(self) -> tuple[int, int, int]:
         return self.global_rank, self.tp_rank, self.tp_size
@@ -248,15 +295,7 @@ class MooncakeStoreWorker:
             config.master_server_address,
         )
         start = time.perf_counter()
-        ret = store.setup(
-            local_hostname,
-            config.metadata_server,
-            config.global_segment_size,
-            config.local_buffer_size,
-            config.protocol,
-            config.device_name,
-            config.master_server_address,
-        )
+        ret = self._transfer_backend.setup_store(store, config, local_hostname)
 
         status = 'ok' if ret == 0 else 'error'
         log = logger.info if ret == 0 else logger.error
@@ -296,8 +335,14 @@ class MooncakeStoreWorker:
         registrations = []
         backing_storages = set()
         for name, row in cls._iter_cache_rows(kv_caches):
-            if not row.is_cuda:
-                raise ValueError(f'KV cache row {name!r} must be a CUDA tensor')
+            # Accept both real tensors (``row.device`` is a ``torch.device``) and
+            # the string-device fakes used in tests; normalize to a bare type
+            # such as 'cuda' or 'npu' before validating.
+            device_type = str(row.device).split(':')[0]
+            if device_type not in ('cuda', 'npu') and not row.is_cuda:
+                raise ValueError(
+                    f'KV cache row {name!r} must be a CUDA tensor or NPU tensor, '
+                    f'got device {device_type!r}')
             if not row.is_contiguous():
                 raise ValueError(f'KV cache row {name!r} must be contiguous')
             registrations.append(
@@ -321,8 +366,13 @@ class MooncakeStoreWorker:
             tensor = pool.tensor
             if not torch.is_tensor(tensor):
                 raise TypeError(f'state cache pool {index} must be a tensor')
-            if not tensor.is_cuda:
-                raise ValueError(f'state cache pool {index} must be a CUDA tensor')
+            # Same device rule as KV rows above: NPU state pools register like
+            # CUDA ones, and CUDA-only host-memory test doubles keep working.
+            device_type = str(tensor.device).split(':')[0]
+            if device_type not in ('cuda', 'npu') and not tensor.is_cuda:
+                raise ValueError(
+                    f'state cache pool {index} must be a CUDA or NPU tensor, '
+                    f'got device {device_type!r}')
             if not tensor.is_contiguous():
                 raise ValueError(f'state cache pool {index} must be contiguous')
             entry_axis = int(pool.entry_axis)
@@ -367,7 +417,7 @@ class MooncakeStoreWorker:
             registration.size,
         )
         start = time.perf_counter()
-        ret = self.store.register_buffer(registration.address, registration.size)
+        ret = self._transfer_backend.register_buffer(self.store, registration)
 
         status = 'ok' if ret == 0 else 'error'
         log = logger.info if ret == 0 else logger.error
@@ -386,11 +436,35 @@ class MooncakeStoreWorker:
             raise RuntimeError(
                 f'Mooncake register_buffer failed for {registration.name!r} with return code {ret}')
 
+    def _layout_fingerprint(self, kv_caches, state_registrations, row_block_sizes, cache_schema):
+        """Identify the wire format, not addresses, capacities, or cache
+        policy."""
+        config = self._cache_config
+        layout = dict(
+            protocol='lmdeploy-mooncake-full-state-v1',
+            schema=cache_schema,
+            tp_size=self.tp_size,
+            kv_head_replica_num=self.key_metadata.kv_head_replica_num,
+            block_size=config.block_size,
+            kernel_block_size=config.kernel_block_size,
+            dcp=config.dcp,
+            quant_policy=int(config.quant_policy),
+            token_lookahead=config.prefix_cache_token_lookahead,
+            replay_buffer_len=config.replayssm_buffer_len if config.enable_replayssm else None,
+            states_shapes=config.states_shapes,
+            kv_rows=[(name, str(row.dtype), size)
+                     for (name, row), size in zip(self._iter_cache_rows(kv_caches), row_block_sizes)],
+            state_rows=[(r.name, r.size // (r.slot_count * r.slot_size), r.slot_size, r.transfer_ranges)
+                        for r in state_registrations],
+        )
+        return hashlib.sha256(json.dumps(layout, sort_keys=True, default=str).encode()).hexdigest()
+
     def register_kv_caches(
         self,
         kv_caches: Mapping[str, KVCacheValue],
         *,
         state_cache_pools: Sequence[KVCachePool] = (),
+        cache_schema: str = '',
         state_cache_schema: str | None = None,
     ) -> None:
         """Register standard KV rows and owning linear-attention pools."""
@@ -425,6 +499,10 @@ class MooncakeStoreWorker:
             self._build_registrations(kv_caches) if kv_caches else ((), 0))
         state_registrations, state_backing_storages = self._build_state_registrations(state_cache_pools)
         row_block_sizes = self._prepare_transfer_layout(registrations) if registrations else ()
+        # Publish the same immutable identity to lookup and both transfer threads.
+        if cache_schema:
+            self.key_metadata = replace(self.key_metadata, layout_fingerprint=self._layout_fingerprint(
+                kv_caches, state_registrations, row_block_sizes, cache_schema))
         total = len(registrations) + len(state_registrations)
         total_bytes = sum(registration.size for registration in registrations)
         total_bytes += sum(registration.size for registration in state_registrations)
@@ -464,7 +542,9 @@ class MooncakeStoreWorker:
             raise RuntimeError('Mooncake KV-cache receiver is not initialized')
         ready_event = None
         if any(request.state_destination is not None for request in connector_metadata.load_requests):
-            ready_event = torch.cuda.Event()
+            # State slots live in cache memory the forward pass may still be
+            # writing; fence through the device-aware backend like the save path.
+            ready_event = self._transfer_backend.make_ready_event()
             ready_event.record()
         for request in connector_metadata.load_requests:
             request_id = request.request_id
@@ -489,7 +569,7 @@ class MooncakeStoreWorker:
         if sender is None:
             raise RuntimeError('Mooncake KV-cache sender is not initialized')
 
-        ready_event = torch.cuda.Event()
+        ready_event = self._transfer_backend.make_ready_event()
         ready_event.record()
         for request in requests:
             save_id = request.save_id
@@ -623,7 +703,10 @@ class MooncakeStoreWorker:
         return matched_tokens
 
     def shutdown(self) -> None:
-        """Release Mooncake resources exactly once."""
+        """Release Mooncake resources exactly once.
+
+        Transfer threads drain and join before the backend closes the store.
+        """
         lookup_server = self.lookup_server
         self.lookup_server = None
         if lookup_server is not None:
@@ -642,22 +725,13 @@ class MooncakeStoreWorker:
         store = self.store
         self.store = None
         if store is not None:
-            self._close_store(store)
-
-    def _close_store(self, store: Any) -> None:
-        logger.info(
-            'Mooncake Store interaction before: operation=close global_rank=%d tp_rank=%d tp_size=%d',
-            *self._rank_fields(),
-        )
-        start = time.perf_counter()
-        ret = store.close()
-        status = 'ok' if ret in (None, 0) else 'error'
-        log = logger.info if status == 'ok' else logger.warning
-        log(
-            'Mooncake Store interaction after: operation=close global_rank=%d tp_rank=%d tp_size=%d '
-            'status=%s elapsed_ms=%.3f ret=%s',
-            *self._rank_fields(),
-            status,
-            (time.perf_counter() - start) * 1000,
-            ret,
-        )
+            logger.info('Mooncake Store interaction before: operation=close global_rank=%d tp_rank=%d tp_size=%d',
+                        *self._rank_fields())
+            start = time.perf_counter()
+            ret = self._transfer_backend.close_store(store)
+            status = 'ok' if ret in (None, 0) else 'error'
+            log = logger.info if status == 'ok' else logger.warning
+            log('Mooncake Store interaction after: operation=close global_rank=%d tp_rank=%d tp_size=%d '
+                'status=%s elapsed_ms=%.3f ret=%s',
+                *self._rank_fields(), status, (time.perf_counter() - start) * 1000, ret)
+        self._transfer_backend.close()

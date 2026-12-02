@@ -28,6 +28,8 @@ class _ResponseParser:
 
 class _Session:
 
+    session_id = 0
+
     async def async_abort(self):
         pass
 
@@ -199,7 +201,7 @@ async def _collect_raw_stream_lines(text):
 
 def test_stream_text_is_utf8_literal_not_escaped():
     # non-ASCII generation must reach clients as UTF-8 literals, not \u escapes
-    assert any('浣犲ソ' in line for line in asyncio.run(_collect_raw_stream_lines('浣犲ソ')))
+    assert any('你好' in line for line in asyncio.run(_collect_raw_stream_lines('你好')))
 
 
 @pytest.mark.parametrize('stream', [False, True])

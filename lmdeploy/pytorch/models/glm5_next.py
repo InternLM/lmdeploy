@@ -33,14 +33,16 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_select_prefill_cuda,
     kpool_write_token_cache_cuda,
 )
+from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
 from lmdeploy.pytorch.consts import (
+    GDN_REPLAY_CURSOR_CACHE_NAME,
     GLM5_KDA_CONV_STATE,
     GLM5_KDA_RECURRENT_STATE,
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.distributed import get_dist_group, get_dist_manager, get_tp_world_rank
+from lmdeploy.pytorch.distributed import all_reduce, get_dist_group, get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheRequest
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul_masked_post_quant_fwd
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager, get_step_ctx_manager
@@ -55,7 +57,7 @@ from lmdeploy.pytorch.nn import (
     ParallelLMHead,
     RMSNorm,
 )
-from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder, build_rmsnorm_gated
+from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
 from lmdeploy.pytorch.nn.kpool import (
     kpool_expand_selected_groups,
     kpool_pooled_block_offsets,
@@ -70,6 +72,8 @@ from lmdeploy.pytorch.nn.linear import (
     build_qkv_proj,
     build_rowwise_linear,
 )
+from lmdeploy.pytorch.nn.linear.default import BaseLinear, MergedBaseLinear
+from lmdeploy.pytorch.nn.norm import RMSNormGated
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.vl.constants import Modality
 
@@ -563,7 +567,7 @@ class Glm5NextMoE(DeepseekV2MoE):
         if self._fp32_tp_reduce:
             output_dtype = out.dtype
             out = out.float()
-            get_dist_group('moe').all_reduce_(out)
+            all_reduce(out, group=get_dist_group('moe').gpu_group)
             out = out.to(output_dtype)
         return out
 
@@ -688,6 +692,8 @@ class Glm5NextLinearAttention(nn.Module):
             is_tp=True,
         )
         self.fg_b_proj = build_batched_linear(self.f_b_proj, self.g_b_proj)
+        self.register_buffer('_beta_fg_weight', None, persistent=False)
+        self._deterministic = get_build_model_context().enable_deterministic
         self.qkv_conv1d = Glm5NextQKVConv1d(local_projection_size,
                                             self.conv_kernel_size,
                                             device=device)
@@ -702,7 +708,7 @@ class Glm5NextLinearAttention(nn.Module):
         self.A_log.weight_loader = _load_vector_shard
         self.dt_bias.weight_loader = _load_vector_shard
 
-        self.o_norm = build_rmsnorm_gated(
+        self.o_norm = RMSNormGated(
             self.head_dim,
             eps=config.rms_norm_eps,
             activation='sigmoid',
@@ -723,13 +729,45 @@ class Glm5NextLinearAttention(nn.Module):
             self.o_proj.tp_reduce_dtype = torch.float32
         self.kda = Kda()
 
+    def process_weights_after_loading(self):
+        """Pack the local beta rows followed by the replicated gate rows."""
+        from lmdeploy.pytorch.config import TPMode
+
+        beta, gates = self.b_proj, self.fg_a_proj
+        if (self._deterministic or type(beta) is not BaseLinear or type(gates) is not MergedBaseLinear
+                or beta.tp_mode == TPMode.DP_TP or gates.tp_mode == TPMode.DP_TP
+                or not beta.weight.is_cuda or torch.version.cuda is None
+                or torch.cuda.get_device_capability(beta.weight.device)[0] != 9
+                or beta.weight.dtype != torch.bfloat16 or gates.weight.dtype != torch.bfloat16
+                or beta.lora_adapters or gates.lora_adapters):
+            self._beta_fg_weight = None
+            return
+        weights = [proj.get_unquantized_weight(torch.bfloat16) for proj in (beta, gates)]
+        if self._beta_fg_weight is None:
+            self._beta_fg_weight = torch.cat(weights)
+        else:
+            # Keep the address captured in existing decode graphs on reload.
+            torch.cat(weights, out=self._beta_fg_weight)
+
+    def _project_beta_gates(self, x: torch.Tensor, is_decoding: bool):
+        if (is_decoding and self._beta_fg_weight is not None and x.dtype == torch.bfloat16
+                and 0 < x.numel() // self.hidden_size <= 32
+                and not self.b_proj.lora_adapters and not self.fg_a_proj.lora_adapters):
+            merged = F.linear(x, self._beta_fg_weight)
+            return merged.split((self.local_num_heads, 2 * self.head_dim), dim=-1)
+        return self.b_proj(x), self.fg_a_proj(x)
+
     def forward(self, hidden_states: torch.Tensor,
                 past_key_value: Sequence[torch.Tensor],
                 kda_metadata: GatedDeltaMeta) -> torch.Tensor:
         mixed_qkv = self.qkv_proj(hidden_states)
-        raw_beta = self.b_proj(hidden_states)
-        raw_gate, norm_gate = self.fg_b_proj(self.fg_a_proj(hidden_states))
+        raw_beta, fg_a = self._project_beta_gates(hidden_states, kda_metadata.is_decoding)
+        raw_gate, norm_gate = self.fg_b_proj(fg_a)
 
+        if isinstance(past_key_value, GatedDeltaReplayState):
+            conv_state, recurrent_state = None, past_key_value
+        else:
+            conv_state, recurrent_state = past_key_value
         core_output = self.kda(
             mixed_qkv=mixed_qkv,
             raw_gate=raw_gate,
@@ -738,8 +776,8 @@ class Glm5NextLinearAttention(nn.Module):
             conv_bias=None,
             a_log=self.A_log,
             dt_bias=self.dt_bias,
-            conv_state=past_key_value[0],
-            recurrent_state=past_key_value[1],
+            conv_state=conv_state,
+            recurrent_state=recurrent_state,
             metadata=kda_metadata,
             num_heads=self.local_num_heads,
             head_dim=self.head_dim,
@@ -1815,12 +1853,10 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         context: StepContext | None = None,
     ):
         named_states = context.named_state_caches
-        required_states = (
-            GLM5_KDA_CONV_STATE,
-            GLM5_KDA_RECURRENT_STATE,
-            GLM5_KPOOL_TAIL_K_STATE,
-            GLM5_KPOOL_TAIL_SCORE_STATE,
-        )
+        replay_enabled = named_states is not None and GDN_REPLAY_CURSOR_CACHE_NAME in named_states
+        required_states = (GLM5_KPOOL_TAIL_K_STATE, GLM5_KPOOL_TAIL_SCORE_STATE)
+        if not replay_enabled:
+            required_states += (GLM5_KDA_CONV_STATE, GLM5_KDA_RECURRENT_STATE)
         if named_states is None:
             raise RuntimeError('GLM-5.3 requires named state caches.')
         missing = [name for name in required_states if name not in named_states]
@@ -1828,16 +1864,25 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
             raise RuntimeError(
                 f'GLM-5.3 is missing named state caches: {missing}.')
 
-        # These specs are deliberately unlayered: their leading dimension is
-        # the compact KDA/full-attention row.  Runtime storage leads with the
-        # request-state slot, so transpose once into layer-major views.
-        kda_conv = named_states[GLM5_KDA_CONV_STATE].transpose(0, 1)
-        kda_recurrent = named_states[
-            GLM5_KDA_RECURRENT_STATE].transpose(0, 1)
+        # Replay KDA banks are layer-scoped. Baseline KDA and KPool specs
+        # pack compact layer rows inside each request slot; transpose those
+        # banks once into layer-major views.
+        if replay_enabled:
+            build = self.ctx_mgr.build_ctx
+            linear_caches = [
+                build_gated_delta_replay_state(named_states, layer_id,
+                                               build.replayssm_buffer_len, build.num_spec_tokens + 1,
+                                               getattr(context, 'replayssm_force_flush', None))
+                for layer_id in range(self.config.num_hidden_layers)
+                if is_glm5_kda_layer(self.config, layer_id)
+            ]
+        else:
+            kda_conv = named_states[GLM5_KDA_CONV_STATE].transpose(0, 1)
+            kda_recurrent = named_states[GLM5_KDA_RECURRENT_STATE].transpose(0, 1)
+            linear_caches = list(zip(kda_conv, kda_recurrent))
         tail_k = named_states[GLM5_KPOOL_TAIL_K_STATE].transpose(0, 1)
         tail_score = named_states[
             GLM5_KPOOL_TAIL_SCORE_STATE].transpose(0, 1)
-        linear_caches = list(zip(kda_conv, kda_recurrent))
         kpool_tail_states = list(zip(tail_k, tail_score))
         full_caches = list(past_key_values)
         interleaved_caches = []

@@ -136,10 +136,13 @@ class KVConnectorResult:
             operation's pinned logical blocks. There is no value because save
             completion is terminal whether the Store write succeeded or
             failed. One request may own several IDs during chunked prefill.
+        num_failed_saves: Number of completed save operations that failed on
+            at least one worker.
     """
 
     load_results: tuple[KVLoadResult, ...] = ()
     completed_save_ids: frozenset[KVOperationId] = frozenset()
+    num_failed_saves: int = 0
 
 
 class KVConnectorOutputAggregator:
@@ -264,11 +267,13 @@ class KVConnectorBase(ABC):
         kv_caches: Mapping[str, KVCacheValue],
         *,
         state_cache_pools: Sequence[KVCachePool] = (),
+        cache_schema: str = '',
         state_cache_schema: str | None = None,
     ) -> None:
         """Register GPU KV-cache tensors with the external store.
 
         ``state_cache_pools`` contains owning pools for non-paged state caches.
+        ``cache_schema`` describes logical layouts hidden by packed byte pools.
         This is a no-op for connectors that do not require memory registration.
         Implementations must not retain temporary tensor views in a way that
         changes ownership of the underlying cache allocation.
