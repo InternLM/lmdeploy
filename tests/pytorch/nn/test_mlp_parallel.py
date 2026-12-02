@@ -38,6 +38,61 @@ def test_quantized_dense_mlp_layout(model_class, method, mlp_tp, dcp):
     assert layer.down_proj.tp == mlp_tp
 
 
+@pytest.mark.parametrize('quant_config,width,shard_widths', [
+    (None, 514, [129, 129, 128, 128]),
+    ({'quant_method': 'smooth_quant'}, 514, [129, 129, 128, 128]),
+    ({'quant_method': 'fp8', 'activation_scheme': 'static'}, 514, [129, 129, 128, 128]),
+    ({'quant_method': 'awq'}, 768, [256, 256, 128, 128]),
+    ({'quant_method': 'fp8', 'weight_block_size': [128, 128]}, 768, [256, 256, 128, 128]),
+], ids=['float', 'w8a8', 'static-fp8', 'awq', 'block-fp8'])
+def test_dense_mlp_loads_uneven_checkpoint_shards(quant_config, width, shard_widths):
+    config = SimpleNamespace(hidden_size=128, intermediate_size=width, quantization_config=quant_config)
+    quant = QuantizationConfig.from_config(config)
+    manager = get_dist_manager()
+    cfg = DistConfig(tp=4, dp=2)
+    gate_dim, down_dim = (1, 0) if (quant_config or {}).get('quant_method') == 'awq' else (0, 1)
+    with build_model_context(BuildModelContext(quant_config=quant)):
+        full = Qwen3MoeMLP(config, dtype=torch.float16, device=torch.device('cpu'))
+        for rank, local_width in enumerate(shard_widths):
+            ctx = replace(manager.current_context(), dist_config=cfg, mlp_tp_group=DistGroup(rank=rank))
+            with manager.context(ctx):
+                layer = Qwen3MoeMLP(config, dtype=torch.float16, device=torch.device('cpu'))
+            assert layer.gate_up_proj.all_out_features == [local_width, local_width]
+            assert layer.down_proj.in_features == local_width
+            for gate_up, src, dst in [(True, full.gate_up_proj, layer.gate_up_proj),
+                                      (False, full.down_proj, layer.down_proj)]:
+                dim = gate_dim if gate_up else down_dim
+                for name, original in src.named_parameters(recurse=False):
+                    # The static input scale and per-output-channel down scales are replicated.
+                    if name == 'input_scale' or (not gate_up and name in ('scale', 'weight_scale')):
+                        continue
+                    target = getattr(dst, name)
+                    values = torch.arange(original.numel()).reshape(original.shape).remainder(251).to(original.dtype)
+                    pieces = values.chunk(2, dim=dim) if gate_up else (values,)
+                    expected = []
+                    for index, piece in enumerate(pieces):
+                        if gate_up:
+                            target.weight_loader(target, piece, index)
+                        else:
+                            target.weight_loader(target, piece)
+                        channels_per_entry = width // piece.size(dim)
+                        start = sum(shard_widths[:rank]) // channels_per_entry
+                        expected.append(piece.narrow(dim, start, local_width // channels_per_entry))
+                    torch.testing.assert_close(target.float(), torch.cat(expected, dim=dim).float(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('width', [384, 576])
+def test_block_fp8_mlp_requires_complete_local_blocks(width):
+    config = SimpleNamespace(hidden_size=128, intermediate_size=width,
+                             quantization_config={'quant_method': 'fp8', 'weight_block_size': [128, 128]})
+    manager = get_dist_manager()
+    ctx = replace(manager.current_context(), dist_config=DistConfig(tp=4, dp=2))
+    build_ctx = BuildModelContext(quant_config=QuantizationConfig.from_config(config))
+    with manager.context(ctx), build_model_context(build_ctx):
+        with pytest.raises(ValueError, match=f'Block FP8 MLP width {width}'):
+            Qwen3MoeMLP(config, dtype=torch.float16, device=torch.device('meta'))
+
+
 @pytest.mark.parametrize('model_class', MLP_CLASSES)
 @pytest.mark.parametrize('mlp_tp', [1, 4, 8])
 @pytest.mark.parametrize('dcp', [1, 2])
@@ -168,16 +223,24 @@ def _quantized_mlp_outputs(rank, device, x, quant_config, tp):
     """Use identical quantized weight shards in the reference and DP runs."""
     from lmdeploy.pytorch.nn import RMSNorm
 
-    config = SimpleNamespace(hidden_size=128, intermediate_size=128 * tp, quantization_config=quant_config)
+    width = 128 * tp if quant_config['quant_method'] == 'smooth_quant' else 768
+    config = SimpleNamespace(hidden_size=128, intermediate_size=width, quantization_config=quant_config)
     quant = QuantizationConfig.from_config(config)
     with build_model_context(BuildModelContext(quant_config=quant)):
         layer = Qwen3MoeMLP(config, dtype=x.dtype, device=device)
         gen = torch.Generator(device=device).manual_seed(42 + rank)
         for proj in (layer.gate_up_proj, layer.down_proj):
-            if quant.quant_method == 'smooth_quant':
+            if quant.quant_method in ('smooth_quant', 'fp8'):
                 weights = torch.randint(-16, 16, proj.weight.shape, dtype=torch.int8, device=device, generator=gen)
                 proj.weight.copy_(weights)
-                proj.scale.uniform_(0.005, 0.015, generator=gen)
+                if quant.quant_method == 'smooth_quant':
+                    scale = proj.scale
+                elif quant.weight_block_size:
+                    scale = proj.weight_scale_inv
+                else:
+                    proj.input_scale.fill_(0.02)
+                    scale = proj.weight_scale
+                scale.uniform_(0.005, 0.015, generator=gen)
             else:
                 proj.qweight.random_(0, 2**31, generator=gen)
                 proj.qzeros.fill_(0x77777777)
@@ -208,6 +271,8 @@ def _quantized_mlp_worker(rank, rendezvous, world):
         quant_configs = [dict(quant_method='smooth_quant'), dict(quant_method='awq')]
         if torch.cuda.get_device_capability(device)[0] >= 9:
             quant_configs.append(dict(quant_method='smooth_quant', quant_dtype='float8_e4m3fn'))
+            quant_configs.append(dict(quant_method='fp8', weight_block_size=[128, 128]))
+            quant_configs.append(dict(quant_method='fp8', activation_scheme='static'))
         outputs = []
         # Ordinary TP processes both replicas' rows and provides the numerical reference
         # with the same quantization domains and weight shards as the distributed MLP.

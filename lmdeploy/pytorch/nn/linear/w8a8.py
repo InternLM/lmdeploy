@@ -87,7 +87,7 @@ class W8A8Linear(LinearBase):
     def _weight_loader_tp_colwise(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, rank: int,
                                   world_size: int):
         """Weight loader for colwise linear."""
-        weight = loaded_weight.chunk(world_size, 0)[rank]
+        weight = loaded_weight.tensor_split(world_size, 0)[rank]
         return default_weight_loader(param, weight)
 
     def _weight_loader_tp_rowwise(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, rank: int,
@@ -95,7 +95,7 @@ class W8A8Linear(LinearBase):
         """Weight loader for rowwise linear."""
         if loaded_weight.dim() == 2 and param.dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
             loaded_weight = loaded_weight.to(param.device)
-            weight = loaded_weight.chunk(world_size, 1)[rank]
+            weight = loaded_weight.tensor_split(world_size, 1)[rank]
             return default_weight_loader(param, weight)
         elif loaded_weight.dim() == 2 and loaded_weight.size(1) == 1:
             # scaling
@@ -230,10 +230,10 @@ class StaticW8A8Linear(W8A8Linear):
         if self.colwise:
             if param is self.input_scale or param is self.input_offset:
                 return default_weight_loader(param, loaded_weight)
-            return default_weight_loader(param, loaded_weight.chunk(world_size, 0)[rank])
+            return default_weight_loader(param, loaded_weight.tensor_split(world_size, 0)[rank])
 
         if param is self.weight:
-            return default_weight_loader(param, loaded_weight.chunk(world_size, 1)[rank])
+            return default_weight_loader(param, loaded_weight.tensor_split(world_size, 1)[rank])
         if param is self.quant_bias and rank != 0:
             loaded_weight = torch.zeros_like(loaded_weight)
         return default_weight_loader(param, loaded_weight)
@@ -319,7 +319,7 @@ class MergedW8A8Linear(W8A8Linear):
         world_size, rank = self.get_tp_world_rank()
         shard_idx = self.out_names_map[shard_id]
         param_w = param.data.split(self.all_out_features, 0)[shard_idx]
-        loaded_weight = loaded_weight.chunk(world_size, 0)[rank]
+        loaded_weight = loaded_weight.tensor_split(world_size, 0)[rank]
         param_w.copy_(loaded_weight)
 
     def weight_spliter(self, loaded_weight: torch.Tensor):

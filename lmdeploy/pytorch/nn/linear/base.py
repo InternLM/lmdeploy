@@ -141,7 +141,6 @@ class LinearBase(nn.Module):
             dtype = torch.float16
         self.device = device
         self.dtype = dtype
-        self.layer_type = layer_type
 
         self.lora_adapters = nn.ModuleDict()
 
@@ -149,6 +148,7 @@ class LinearBase(nn.Module):
         if getattr(self, '_tp_args_initialized', False):
             return
         is_tp, all_reduce = update_tp_args(is_tp, all_reduce, colwise, layer_type=layer_type)
+        self.layer_type = layer_type
         self.is_tp = is_tp
         self.all_reduce = all_reduce
         if is_tp:

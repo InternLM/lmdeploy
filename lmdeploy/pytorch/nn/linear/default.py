@@ -238,7 +238,7 @@ class MergedBaseLinear(BaseLinear):
         world_size, rank = self.get_tp_world_rank()
         shard_idx = self.out_names_map[shard_id]
         param_w = param.data.split(self.all_out_features, 0)[shard_idx]
-        loaded_weight = loaded_weight.chunk(world_size, 0)[rank]
+        loaded_weight = loaded_weight.tensor_split(world_size, 0)[rank]
         param_w.copy_(loaded_weight)
 
     def weight_spliter(self, loaded_weight: torch.Tensor):

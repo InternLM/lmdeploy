@@ -115,8 +115,8 @@ class AwqLinear(LinearBase):
             weight = chunk_aligned(loaded_weight, world_size, 0, align)[rank]
             return default_weight_loader(param, weight)
 
-        if loaded_weight.size(1) == self.out_features:
-            # scaling
+        if param.is_floating_point():
+            # Scales and unpacked zero points have one entry per output channel.
             align = max(self.elem_per_int, self.group_size)
             weight = chunk_aligned(loaded_weight, world_size, 1, align)[rank]
             return default_weight_loader(param, weight)
@@ -134,7 +134,7 @@ class AwqLinear(LinearBase):
                 loaded_weight = torch.zeros_like(loaded_weight)
             return default_weight_loader(param, loaded_weight)
 
-        if loaded_weight.size(0) == self.in_features:
+        if param is self.qweight:
             # qweight
             align = max(self.elem_per_int, self.group_size)
             weight = chunk_aligned(loaded_weight, world_size, 0, align)[rank]
