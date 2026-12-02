@@ -20,6 +20,7 @@ from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm, SiluAndMul, 
 from lmdeploy.pytorch.nn import V4Attention as NativeV4Attention
 from lmdeploy.pytorch.nn import V4Compressor as NativeV4Compressor
 from lmdeploy.pytorch.nn import V4Indexer as NativeV4Indexer
+from lmdeploy.pytorch.nn.hc_prepost import DeferredPost
 from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_down_linear, build_gateup_linear, build_o_proj
 from lmdeploy.pytorch.nn.moe import FusedMoEV4FP4
 from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
@@ -606,8 +607,8 @@ class Block(nn.Module):
                  dtype: torch.dtype,
                  device: torch.device | str | None):
         super().__init__()
-        self.norm_eps = args.norm_eps
         self.layer_id = layer_id
+        self.is_last_layer = layer_id + 1 == args.n_layers
         self.attn = Attention(config, layer_id, args, dtype=dtype, device=device)
         self.ffn = MoE(config, layer_id, args, dtype=dtype, device=device)
         self.attn_norm = RMSNorm(args.dim, args.norm_eps, dtype=dtype, device=device)
@@ -626,30 +627,25 @@ class Block(nn.Module):
             self.hc_attn_scale = nn.Parameter(torch.empty(3, device=device), requires_grad=False)
             self.hc_ffn_scale = nn.Parameter(torch.empty(3, device=device), requires_grad=False)
 
-    def _hc_pre(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
-        return self.hc_prepost_impl.pre(x, hc_fn, hc_scale, hc_base, self.norm_eps)
-
-    def _hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
-        return self.hc_prepost_impl.post_expand(x, residual, post, comb)
-
-    def forward(self, x: torch.Tensor, v4_meta: V4AttentionMetadata,
+    def forward(self, x: torch.Tensor | tuple[torch.Tensor, DeferredPost], v4_meta: V4AttentionMetadata,
                 v4_indexer_meta: V4IndexerMetadata, v4_compressor_meta: V4CompressorMetadata,
                 input_ids: torch.Tensor, slot: torch.Tensor, caches: V4Caches,
                 rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-                compress_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None):
-        residual = x
-        x, post, comb = self._hc_pre(x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base)
-        x = self.attn_norm(x)
+                compress_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+                fuse_mhc: bool = False):
+        x, state = x if isinstance(x, tuple) else (x, None)
+        hc = self.hc_prepost_impl
+        residual, x, post, comb = hc.pre_with_norm(
+            x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.attn_norm, state, separate_norm=True)
         x = self.attn(x, v4_meta, v4_indexer_meta, v4_compressor_meta, slot, caches,
-                       rotary_pos_emb=rotary_pos_emb, compress_pos_emb=compress_pos_emb)
-        x = self._hc_post(x, residual, post, comb)
+                      rotary_pos_emb=rotary_pos_emb, compress_pos_emb=compress_pos_emb)
+        x, state = hc.post(x, residual, post, comb, defer=fuse_mhc)
 
-        residual = x
-        x, post, comb = self._hc_pre(x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base)
-        x = self.ffn_norm(x)
+        residual, x, post, comb = hc.pre_with_norm(
+            x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self.ffn_norm, state, separate_norm=True)
         x = self.ffn(x, input_ids)
-        x = self._hc_post(x, residual, post, comb)
-        return x
+        x, state = hc.post(x, residual, post, comb, defer=fuse_mhc and not self.is_last_layer)
+        return x if state is None else (x, state)
 
 
 class DeepseekV4ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
@@ -827,6 +823,7 @@ class DeepseekV4ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             cos_c, sin_c = self.rotary_emb_compress(h, cidx)
             compress_pos_emb[ratio] = (cos_c[0, :, :rd // 2], sin_c[0, :, :rd // 2])
 
+        fuse_mhc = self.layers[0].hc_prepost_impl.can_fuse_decode(h, self.norm.weight, v4_meta.is_decoding)
         # Single layer loop — no tensor indexing inside
         for layer in self.layers:
             if layer.attn.compress_ratio:
@@ -834,7 +831,7 @@ class DeepseekV4ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             else:
                 rot_emb, comp_emb = rotary_pos_emb_plain, None
             h = layer(h, v4_meta, v4_indexer_meta, v4_compressor_meta, input_ids, safe_state_ids, caches,
-                      rotary_pos_emb=rot_emb, compress_pos_emb=comp_emb)
+                      rotary_pos_emb=rot_emb, compress_pos_emb=comp_emb, fuse_mhc=fuse_mhc)
 
         return h
 

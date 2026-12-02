@@ -58,3 +58,7 @@ ModelAgent consists of two components:
 - **S-LoRA**: LoRA adapters can be used to train LLM on devices with limited memory. While it's common practice to merge adapters into the model weights before deployment, loading multiple adapters in this way can consume a significant amount of memory. We support S-LoRA, where adapters are paged and swapped in when necessary. Special kernels are developed to support inference with unmerged adapters, enabling the loading of various adapters efficiently.
 
 - **Quantization**: Model quantization involves performing computations with low precision. `lmdeploy.pytorch` supports w8a8 quantization. For more details, refer to [w8a8](../quantization/w8a8.md).
+
+### Fused mHC decode on Hopper
+
+Set `LMDEPLOY_FUSED_MHC_DECODE=1` before starting the PyTorch engine to fuse adjacent mHC Post and Pre operations. GLM-5.3-Flash and DeepSeek-V4 (Flash and Pro) use this opt-in path for BF16 decode batches of 1–32 tokens per rank on SM90. The kernel supports four residual streams and hidden sizes of 4096 or 7168. It keeps BF16 rounding at the residual and RMSNorm boundaries. FP32 reductions may differ from the default implementation. Prefill and deterministic mode use the existing path.

@@ -58,6 +58,7 @@ from lmdeploy.pytorch.nn import (
     RMSNorm,
 )
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
+from lmdeploy.pytorch.nn.hc_prepost import HcState
 from lmdeploy.pytorch.nn.kpool import (
     kpool_expand_selected_groups,
     kpool_pooled_block_offsets,
@@ -1449,37 +1450,23 @@ class Glm5NextDecoderLayer(nn.Module):
             else:
                 setattr(self, name, prepared)
 
-    def _hc_pre(self, hidden_states: torch.Tensor, fn: torch.Tensor,
-                scale: torch.Tensor, base: torch.Tensor, norm: RMSNorm,
-                x_fp32: torch.Tensor | None = None,
-                projection_weight: torch.Tensor | None = None):
-        return self.hc_prepost.pre(
-            hidden_states, fn, scale, base, norm.eps, norm_weight=norm.weight, x_fp32=x_fp32,
-            projection_weight=projection_weight)
-
-    def _hc_post(self, hidden_states: torch.Tensor, residual: torch.Tensor,
-                 post: torch.Tensor, comb: torch.Tensor, prepare_fp32: bool):
-        if prepare_fp32:
-            return self.hc_prepost.post_expand_with_fp32(hidden_states, residual, post, comb)
-        return self.hc_prepost.post_expand(hidden_states, residual, post, comb), None
-
     def forward(self, hidden_states: torch.Tensor,
                 past_key_value: Sequence[torch.Tensor], attn_metadata: Any,
                 kda_metadata: GatedDeltaMeta,
                 kpool_tail_state: Sequence[torch.Tensor] | None = None,
                 state_ids: torch.Tensor | None = None,
                 kpool_metadata: Any = None,
-                hc_input_fp32: torch.Tensor | None = None,
+                hc_state: HcState = None,
                 prepare_hc_fp32: bool = False,
-                all_routed_experts: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
-        residual = hidden_states
-        hidden_states, post, comb = self._hc_pre(
+                all_routed_experts: torch.Tensor | None = None,
+                fuse_mhc: bool = False) -> tuple[torch.Tensor, HcState]:
+        residual, hidden_states, post, comb = self.hc_prepost.pre_with_norm(
             hidden_states,
             self.hc_attn_fn,
             self.hc_attn_scale,
             self.hc_attn_base,
             self.input_layernorm,
-            x_fp32=hc_input_fp32,
+            hc_state=hc_state,
             projection_weight=self.hc_attn_projection,
         )
         if self.is_linear_attention:
@@ -1493,24 +1480,24 @@ class Glm5NextDecoderLayer(nn.Module):
                                            kpool_tail_state=kpool_tail_state,
                                            state_ids=state_ids,
                                            kpool_metadata=kpool_metadata)
-        hidden_states, hc_input_fp32 = self._hc_post(hidden_states, residual,
-                                                    post, comb, prepare_hc_fp32)
+        hidden_states, hc_state = self.hc_prepost.post(hidden_states, residual, post, comb, prepare_hc_fp32, fuse_mhc)
 
-        residual = hidden_states
-        hidden_states, post, comb = self._hc_pre(
+        residual, hidden_states, post, comb = self.hc_prepost.pre_with_norm(
             hidden_states,
             self.hc_ffn_fn,
             self.hc_ffn_scale,
             self.hc_ffn_base,
             self.post_attention_layernorm,
-            x_fp32=hc_input_fp32,
+            hc_state=hc_state,
             projection_weight=self.hc_ffn_projection,
         )
         if isinstance(self.mlp, Glm5NextMoE):
             hidden_states = self.mlp(hidden_states, all_routed_experts=all_routed_experts)
         else:
             hidden_states = self.mlp(hidden_states)
-        return self._hc_post(hidden_states, residual, post, comb, prepare_hc_fp32)
+        # The last FFN has no following Pre. Materialize its residual for the model head.
+        defer_post = fuse_mhc and self.layer_idx + 1 < self.config.num_hidden_layers
+        return self.hc_prepost.post(hidden_states, residual, post, comb, prepare_hc_fp32, defer_post)
 
 
 class Glm5NextModel(nn.Module):
@@ -1578,22 +1565,21 @@ class Glm5NextModel(nn.Module):
                     attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
                     attn_metadata.block_offsets, hidden_states.size(1),
                     self.config.index_kpool, page_size=page_size)
-        hc_input_fp32 = None
-        prepare_hc_fp32 = hidden_states.is_cuda and hidden_states.size(0) * hidden_states.size(1) <= 32
+        hc_state = None
+        num_tokens = hidden_states.size(0) * hidden_states.size(1)
+        small_cuda_batch = hidden_states.is_cuda and num_tokens <= 32
+        fuse_mhc = (small_cuda_batch and self.layers[0].hc_prepost.can_fuse_decode(
+            hidden_states, self.norm.weight, attn_metadata.is_decoding))
+        prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
         for layer, past_key_value in zip(self.layers, past_key_values):
             kpool_tail_state = None
             if not layer.is_linear_attention:
                 past_key_value, kpool_tail_state = past_key_value[:-2], past_key_value[-2:]
-            hidden_states, hc_input_fp32 = layer(hidden_states,
-                                  past_key_value=past_key_value,
-                                  attn_metadata=attn_metadata,
-                                  kda_metadata=kda_metadata,
-                                  kpool_tail_state=kpool_tail_state,
-                                  state_ids=state_ids,
-                                  kpool_metadata=kpool_metadata,
-                                  hc_input_fp32=hc_input_fp32,
-                                  prepare_hc_fp32=prepare_hc_fp32,
-                                  all_routed_experts=all_routed_experts)
+            hidden_states, hc_state = layer(
+                hidden_states, past_key_value=past_key_value, attn_metadata=attn_metadata,
+                kda_metadata=kda_metadata, kpool_tail_state=kpool_tail_state, state_ids=state_ids,
+                kpool_metadata=kpool_metadata, hc_state=hc_state, fuse_mhc=fuse_mhc,
+                prepare_hc_fp32=prepare_hc_fp32, all_routed_experts=all_routed_experts)
         hidden_states = hidden_states.mean(dim=2)
         return self.norm(hidden_states)
 

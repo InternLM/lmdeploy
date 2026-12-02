@@ -165,8 +165,8 @@ class TestGlm5NextRoutedExperts:
                      'hc_ffn_base', 'hc_attn_projection', 'hc_ffn_projection',
                      'input_layernorm', 'post_attention_layernorm']:
             setattr(layer, name, None)
-        layer._hc_pre = lambda x, *a, **kw: (x, None, None)
-        layer._hc_post = lambda x, *a: (x, None)
+        layer.hc_prepost = SimpleNamespace(pre_with_norm=lambda x, *a, **kw: (x, x, None, None),
+                                           post=lambda x, *a: (x, None))
         routes = torch.zeros(3, 2, 2, dtype=torch.uint16)
         x = torch.randn(1, 3, 4)
         out, _ = layer(x, (), None, None, all_routed_experts=routes)
