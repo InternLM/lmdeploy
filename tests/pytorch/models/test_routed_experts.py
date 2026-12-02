@@ -146,8 +146,10 @@ class TestGlm5NextRoutedExperts:
     def test_glm_dspark_contracts_completed_streams_before_norm(self, device):
         class ToyBlock(nn.Module):
             is_linear_attention = True
+            hc_prepost = SimpleNamespace(can_fuse_decode=lambda *a: False)
 
             def forward(self, x, **kwargs):
+                assert kwargs['materialize_ffn_post'] == (self.index in backbone.aux_hidden_state_layers)
                 streams = torch.arange(4, device=x.device).reshape(1, 1, 4, 1)
                 return x + streams + 1, torch.full_like(x, float('nan'))
 
@@ -157,6 +159,8 @@ class TestGlm5NextRoutedExperts:
         backbone = model.model = bare(Glm5NextModel)
         backbone.config = SimpleNamespace(hc_mult=4, linear_conv_kernel_dim=4, index_topk=4)
         backbone.layers = nn.ModuleList([ToyBlock() for _ in range(45)])
+        for idx, block in enumerate(backbone.layers):
+            block.index = idx
         backbone.norm = nn.LayerNorm(4, device=device, dtype=torch.bfloat16)
         backbone.gated_delta_meta_builder = lambda *a: None
         ids = torch.tensor([[1, 3, 4]], device=device)
@@ -205,14 +209,35 @@ class TestGlm5NextRoutedExperts:
                      'hc_ffn_base', 'hc_attn_projection', 'hc_ffn_projection',
                      'input_layernorm', 'post_attention_layernorm']:
             setattr(layer, name, None)
-        layer._hc_pre = lambda x, *a, **kw: (x, None, None)
-        layer._hc_post = lambda x, *a: (x, None)
+        layer.hc_prepost = SimpleNamespace(pre_with_norm=lambda x, *a, **kw: (x, x, None, None),
+                                           post=lambda x, *a: (x, None))
         routes = torch.zeros(3, 2, 2, dtype=torch.uint16)
         x = torch.randn(1, 3, 4)
         out, _ = layer(x, (), None, None, all_routed_experts=routes)
         torch.testing.assert_close(out, x)
         if not dense:
             assert layer.mlp.seen is routes
+
+    @pytest.mark.parametrize('idx,tap,defer_ffn', [(1, False, True), (1, True, False), (2, False, False)])
+    def test_fused_decode_materializes_ffn_at_aux_and_final_layers(self, idx, tap, defer_ffn):
+        layer = bare(Glm5NextDecoderLayer)
+        layer.config = SimpleNamespace(num_hidden_layers=3)
+        layer.layer_idx = idx
+        layer.is_linear_attention = True
+        layer.self_attn, layer.mlp = Attention(), nn.Identity()
+        for kind in ('attn', 'ffn'):
+            for field in ('fn', 'scale', 'base', 'projection'):
+                setattr(layer, f'hc_{kind}_{field}', None)
+        layer.input_layernorm = layer.post_attention_layernorm = Norm()
+        deferred = []
+
+        def post(x, residual, post, comb, fp32, defer):
+            deferred.append(defer)
+            return x, None
+
+        layer.hc_prepost = SimpleNamespace(pre_with_norm=lambda x, *a, **kw: (x, x, None, None), post=post)
+        layer(torch.zeros(1, 1, 4), (), None, None, fuse_mhc=True, materialize_ffn_post=tap)
+        assert deferred == [True, defer_ffn]
 
     def test_mtp_decoder_does_not_capture_draft_routes(self):
         layer = bare(Glm5NextMTPDecoderLayer)
