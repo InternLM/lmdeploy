@@ -59,6 +59,7 @@ RUN mkdir -p /wheels
 
 # Does not use lmdeploy sources; base on runtime-deps-pip so it is not invalidated by app code changes.
 FROM runtime-deps-pip AS thirdparty-wheels
+ARG MAX_JOBS
 
 COPY docker/prepare_3rdparty_wheel.sh /tmp/prepare_3rdparty_wheel.sh
 
@@ -72,6 +73,7 @@ RUN --mount=type=cache,target=/root/.cache \
 # runner shutdown). Serializing halves peak memory. Only /wheels is consumed
 # downstream, so the final image is unchanged.
 FROM thirdparty-wheels AS lmdeploy-wheel
+ARG CMAKE_BUILD_PARALLEL_LEVEL
 
 COPY . /opt/lmdeploy
 WORKDIR /opt/lmdeploy
