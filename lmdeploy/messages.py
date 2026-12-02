@@ -38,6 +38,8 @@ class KVTransferConfig:
     kv_role: KVTransferRole | None = None
     kv_connector_extra_config: dict[str, Any] = field(default_factory=dict)
 
+    _rolling_store_db: str | None = field(default=None, init=False, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         """Validate connector configuration."""
         supported_roles = ('kv_producer', 'kv_consumer', 'kv_both')
@@ -188,6 +190,7 @@ class GenerationConfig:
         repetition_ngram_size: The size of n-grams to consider for repetition early stop.
             Must be non-negative; values below 0 are treated as 0.
         repetition_ngram_threshold: The number of times an n-gram must be repeated to trigger early stop.
+        rolling_conversation: Stable conversation ID for rolling Mooncake prefill checkpoint ownership.
             Must be non-negative; values below 0 are treated as 0.
     """
 
@@ -234,6 +237,7 @@ class GenerationConfig:
     # ngram, generation would stop if latest [size] tokens are repeated for [threshold] times
     repetition_ngram_size: int = 0
     repetition_ngram_threshold: int = 0
+    rolling_conversation: str | None = None
 
     def convert_stop_bad_words_to_ids(self, tokenizer: Tokenizer):
         """Convert stop_words/bad_sords to ids and append the ids to

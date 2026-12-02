@@ -83,6 +83,7 @@ class SamplingParam:
     # ngram
     repetition_ngram_size: int = 0
     repetition_ngram_threshold: int = 0
+    rolling_conversation: str | None = None
 
     @classmethod
     def from_gen_config(cls, gen_config: GenerationConfig):
@@ -165,6 +166,7 @@ class SamplingParam:
             temperature=temperature,
             repetition_penalty=repetition_penalty,
             ignore_eos=gen_config.ignore_eos,
+            rolling_conversation=gen_config.rolling_conversation,
             random_seed=random_seed,
             stop_words=stop_words,
             bad_words=bad_words,

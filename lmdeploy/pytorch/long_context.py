@@ -7,6 +7,8 @@ from itertools import chain
 from math import gcd
 from typing import TYPE_CHECKING
 
+from lmdeploy.pytorch import envs
+
 if TYPE_CHECKING:
     from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs
@@ -124,6 +126,15 @@ def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
     return step or None
 
 
+def rolling_prefill_positions(end: int | None, interval: int, keep: int) -> tuple[int, ...]:
+    """Last up to keep positive grid points strictly before the aligned end, then the end."""
+    if not end or interval <= 0 or keep <= 0:
+        return ()
+    last = (end - 1) // interval
+    first = max(1, last - keep + 1)
+    return (*range(first * interval, (last + 1) * interval, interval), end)
+
+
 def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int, interval: int) -> int:
     """Pick the deepest interval boundary in this scheduled prefill."""
     meta = seq._seq_meta
@@ -135,6 +146,9 @@ def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int
     # of which prefix its producer originally restored.
     step = end // interval * interval
     last = get_last_prefill_save_step(seq)
+    keep = envs.store_prefill_checkpoint_keep
+    if keep > 0 and last and step < ((last - 1) // interval - keep + 1) * interval:
+        return 0
     if last and start < step < last and (step == end or (step - start) % stride == 0):
         return step if seq.is_prefix_cache_boundary_safe(step) else 0
     return 0

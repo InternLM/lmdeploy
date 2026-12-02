@@ -142,3 +142,20 @@ def test_interval_checks_only_the_deepest_grid_point():
         assert get_store_interval_checkpoint(embedded, 0, 256, 256) == 0
     finally:
         _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize(('keep', 'expected'), [(1, [768, 1024]), (2, [512, 768, 1024]), (3, [256, 512, 768, 1024])])
+def test_rolling_interval_producers(monkeypatch, keep, expected):
+    monkeypatch.setattr(envs, 'store_prefill_checkpoint_interval', 256)
+    monkeypatch.setattr(envs, 'store_prefill_checkpoint_keep', keep)
+    maker, _ = _interval_maker(width=1, budget=128, requests=1, store_credits=4)
+    seq = maker.scheduler.add_session(0).add_sequence(list(range(1025)))
+    try:
+        depths = []
+        for _ in range(9):
+            for save in _advance(maker, seq):
+                depths.append(save.state.boundary_tokens)
+                maker.scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+        assert depths == expected
+    finally:
+        _finish_store_maker(maker)

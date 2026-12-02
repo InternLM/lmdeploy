@@ -49,6 +49,26 @@ Hybrid attention 模型复用前缀时，需要同时具备 full-attention KV bl
 默认周期为 `0`；以 `0` 重启可停止产生新的中间快照，已有兼容快照仍可命中。
 更换模型、草稿或 adapter 权重时使用不同的 Store `cache_prefix`，冷缓存对照也应隔离命名空间。
 
+单机 `kv_both` 服务可以按业务会话滚动保留中间状态：
+
+```bash
+export LMDEPLOY_STORE_PREFILL_CHECKPOINT_INTERVAL=4096
+export LMDEPLOY_STORE_PREFILL_CHECKPOINT_KEEP=2
+```
+
+间隔以 token 计。保留数量 **N** 指安全 prefill 末端之前、最近的 N 个正绝对网格点，末端另计。
+例如末端在 103,040 时，以上配置的候选位置为 98,304、102,400 和 103,040；把间隔改为 8,192，
+候选位置为 90,112、98,304 和 103,040。实际写入还取决于分块、已有命中、边界安全和传输资源。
+数量默认为 `0`，配正间隔时沿用固定网格策略。间隔为 `0` 时关闭中间发布和滚动管理。
+
+同一业务会话的 chat 请求应携带相同的 `X-Correlation-ID`，Python 接口可以传入
+`GenerationConfig.rolling_conversation`。成功结束的一轮会替换该会话的旧引用。其他会话、在途读写及常规
+decode 保存仍可持有状态。没有会话标识时，已发布状态由 Store 管理生命周期。这个上限只统计每个会话
+当前的 prefill 引用，在途请求可以暂时增加引用。本地 HBM 和原有 decode 配置独立生效。
+
+服务自动在本机临时目录中创建 SQLite 注册表，各 rank 共享该目录。本次启动有独立的滚动状态键空间，
+服务重启或独立启动另一实例后使用新的状态键空间。Attention KV 沿用已有键空间。
+
 ## GLM-5.3-Flash
 
 GLM-5.3-Flash 的普通自回归解码和 [`deepseek_mtp`](./spec_decoding.md#deepseek-mtp) 都可以启用

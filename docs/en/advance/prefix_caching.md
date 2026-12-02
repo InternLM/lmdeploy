@@ -70,6 +70,32 @@ states. Compatible entries already in Store remain available for lookup.
 Use a distinct Store `cache_prefix` for incompatible model, draft or adapter
 weights, and separate namespaces when comparing cold-cache runs.
 
+To bound intermediate states per conversation in a single-node `kv_both` service:
+
+```bash
+export LMDEPLOY_STORE_PREFILL_CHECKPOINT_INTERVAL=4096
+export LMDEPLOY_STORE_PREFILL_CHECKPOINT_KEEP=2
+```
+
+The interval is in tokens. A positive keep count selects the last **N** positive absolute grid points **strictly before**
+the safe prefill end, plus the end itself. For an aligned end of 103,040, the example selects 98,304, 102,400 and
+103,040. An interval of 8,192 selects 90,112, 98,304 and 103,040. These are candidate positions: chunk boundaries,
+existing hits, input safety and transfer capacity determine which snapshots are actually written. The keep count
+defaults to `0`, which preserves the fixed-grid policy when an interval is configured. An interval of `0` disables
+intermediate publication and rolling ownership.
+
+Supply a stable `X-Correlation-ID` across the chat requests in one conversation (or use
+`GenerationConfig.rolling_conversation` in Python). On successful completion, the new turn replaces the conversation's
+previous claims. Other conversations, pending reads/writes and ordinary decode snapshots can keep a state alive.
+Without a conversation ID, the Store manages the lifetime of the published states. The cap applies to prefill claims
+per conversation; multiple requests in flight can hold additional temporary claims. Local HBM checkpoint policy and
+the existing decode options are independent.
+
+The service automatically creates a private SQLite registry on the local temporary filesystem and shares it among its
+ranks. Rolling state keys belong to this launch. Independently launched services and restarts have separate rolling
+state namespaces. Attention KV retains its existing namespace. All ranks participating in rolling ownership must share
+the launch's temporary directory.
+
 ## GLM-5.3-Flash
 
 GLM-5.3-Flash can reuse prefix caches with ordinary autoregressive decoding or

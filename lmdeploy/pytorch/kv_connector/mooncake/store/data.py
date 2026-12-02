@@ -250,6 +250,7 @@ class MooncakeStoreKeyMetadata:
     kv_head_replica_num: int = 1
     state_schema: str | None = None
     layout_fingerprint: str = ''
+    rolling_namespace: str = ''
 
     def __post_init__(self) -> None:
         validate_kv_head_replica_num(self.kv_head_replica_num, self.tp_size)
@@ -278,10 +279,11 @@ def build_store_key(
     layout = f'@layout:{metadata.layout_fingerprint}' if metadata.layout_fingerprint else ''
     # Compact recovery is one KV+state contract. Legacy keys remain unchanged.
     state_schema = f'@state:{metadata.state_schema}' if metadata.state_schema else ''
+    owner = f'@rolling:{metadata.rolling_namespace}' if group_id == 1 and metadata.rolling_namespace else ''
     return (
         f'{prefix}{metadata.model_name}{layout}'
         f'@tp_rank:{kv_head_rank}'
-        f'@group:{group_id}{state_schema}'
+        f'@group:{group_id}{state_schema}{owner}'
         f'@{block_hash.hex()}'
     )
 
@@ -509,6 +511,7 @@ class MooncakeStoreSaveRequest:
     logical_block_ids: tuple[int, ...]
     block_hashes: tuple[bytes, ...]
     state: MooncakeStoreStateSave | MooncakeStoreCompactStateSave | None = None
+    protect_state: bool = False
 
 
 @dataclass(frozen=True)

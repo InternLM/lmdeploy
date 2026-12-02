@@ -124,6 +124,10 @@ def launch_server(num_nodes: int,
             from lmdeploy.intern_decision_encoding import resolve_temperature
             resolve_temperature(model_path, temperature=kwargs['decision_temperature'])
 
+    if (isinstance(backend_config, PytorchEngineConfig) and backend_config.prefill_save_last_only
+            and backend_config.kv_transfer_config is not None):
+        from lmdeploy.pytorch.kv_connector.mooncake.store.rolling import prepare_registry
+        prepare_registry(backend_config.kv_transfer_config, num_nodes)
     mp.set_start_method('spawn', force=True)
     dp = backend_config.dp
     tp = backend_config.tp

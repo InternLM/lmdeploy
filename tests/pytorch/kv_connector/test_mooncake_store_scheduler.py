@@ -193,6 +193,7 @@ def test_hybrid_multimodal_save_lookup_and_load_without_local_prefix_cache(
     consumer = MooncakeStoreScheduler(config)
     # Exercise the real lookup algorithm over saved keys without CUDA or IPC.
     worker = MooncakeStoreWorker.__new__(MooncakeStoreWorker)
+    worker._rolling = None
     worker._cache_config = config
     worker.key_metadata = metadata
     worker.global_rank = worker.tp_rank = 0
@@ -457,6 +458,7 @@ def test_mtp_store_save_lookup_and_load_matches_successor(local_prefix_cache, ch
                     kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_consumer'))
     consumer = MooncakeStoreScheduler(cache)
     worker = MooncakeStoreWorker.__new__(MooncakeStoreWorker)
+    worker._rolling = None
     worker._cache_config = cache
     worker.key_metadata = metadata
     worker.global_rank = worker.tp_rank = 0

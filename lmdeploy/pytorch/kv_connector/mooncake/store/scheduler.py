@@ -17,7 +17,7 @@ from lmdeploy.pytorch.kv_connector.base import (
     KVLoadResult,
     RequestId,
 )
-from lmdeploy.pytorch.long_context import get_last_prefill_save_step
+from lmdeploy.pytorch.long_context import get_last_prefill_save_step, rolling_prefill_positions
 from lmdeploy.pytorch.paging.state_manager import StateAllocator
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
@@ -31,6 +31,7 @@ from .data import (
     build_prefix_block_hashes,
 )
 from .lookup import LookupKeyClient
+from .rolling import RollingRegistry
 
 logger = get_logger('lmdeploy')
 
@@ -128,6 +129,9 @@ class MooncakeStoreScheduler:
         # chunk. Failure rewinds it; decode also covers unfinished earlier saves.
         self._next_save_block: dict[RequestId, int] = {}
         self._inflight_saves: dict[int, _SaveOperation] = {}
+        path = kv_transfer_config._rolling_store_db
+        self._rolling = RollingRegistry(path) if path and self._compact_capacity is not None else None
+        self._rolling_turns: dict[int, int] = {}
         self._ready_decode_saves: list[MooncakeStoreSaveRequest] = []
 
     def bind_compact_state_manager(self, owner: SSMStateManager) -> None:
@@ -296,6 +300,8 @@ class MooncakeStoreScheduler:
             return 0, False
         # Retain the boundary and hashes together until paging binds this lookup
         # result to concrete destination block IDs.
+        if self._rolling is not None and req_id in self._rolling_turns:
+            self._rolling.bind_read(self._rolling_turns[req_id], block_hashes[int(remote_token_len) // block_size - 1])
         self._lookup_plans[req_id] = _LookupPlan(
             remote_token_len=int(remote_token_len),
             block_hashes=block_hashes,
@@ -650,10 +656,12 @@ class MooncakeStoreScheduler:
             # The normal final checkpoint publishes FA. Intermediate snapshots
             # add just the recurrent state with that prefix's exact key.
             save_end = first_block if state_only else full_blocks
+            protect_state = (self._rolling is not None
+                             and (is_decode_save or not seq.sampling_param.rolling_conversation))
             requests.append(MooncakeStoreSaveRequest(
                 self._next_save_id + len(requests), request_id, first_block,
                 tuple(ids[first_block:save_end]), tuple(logical_ids[first_block:save_end]),
-                hashes[first_block:save_end], state))
+                hashes[first_block:save_end], state, protect_state=protect_state))
             sources.append(reference)
             producers.append(seq if is_decode_save else None)
         leases = []
@@ -724,7 +732,34 @@ class MooncakeStoreScheduler:
         self._lookup_plans.pop(req_id, None)
         self._failed_load_requests.discard(req_id)
         self._next_save_block.pop(req_id, None)
-        return None
+        self.on_turn_started(request)
+
+    def on_turn_started(self, request: SchedulerSequence) -> None:
+        if self._rolling is None:
+            return
+        req_id = int(request.seq_id)
+        self._finish_turn(req_id, success=False)
+        # A native engine session can reuse its sequence ID with a new prompt.
+        self._request_hash_trackers.pop(req_id, None)
+        points = rolling_prefill_positions(get_last_prefill_save_step(request),
+                                           _envs.store_prefill_checkpoint_interval,
+                                           _envs.store_prefill_checkpoint_keep)
+        digests = []
+        if request.sampling_param.rolling_conversation and not request.history_embeddings:
+            safe = [step for step in points if request.is_prefix_cache_boundary_safe(step)]
+            if safe:
+                block_size = self._cache_config.block_size
+                hashes = self._get_request_block_hashes(request, req_id, safe[-1], block_size)
+                digests = [hashes[step // block_size - 1] for step in safe]
+        self._rolling_turns[req_id] = self._rolling.begin(request.sampling_param.rolling_conversation, digests)
+
+    def _finish_turn(self, req_id: int, *, success: bool) -> None:
+        turn = self._rolling_turns.pop(req_id, None)
+        if turn is not None:
+            self._rolling.finish(turn, success)
+
+    def on_turn_finished(self, request: SchedulerSequence) -> None:
+        self._finish_turn(int(request.seq_id), success=True)
 
     def is_lookup_pending(self, request_id: int) -> bool:
         """Whether this request's admission is waiting for its lookup."""
@@ -802,6 +837,8 @@ class MooncakeStoreScheduler:
     ) -> None:
         """Discard request-local lookup and save-boundary state."""
         req_id = int(request.seq_id)
+        self._finish_turn(req_id, success=False)
+
         self.cancel_lookup(req_id)
         self._request_hash_trackers.pop(req_id, None)
         self._lookup_plans.pop(req_id, None)

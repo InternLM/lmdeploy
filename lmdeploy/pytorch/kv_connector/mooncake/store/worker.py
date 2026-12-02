@@ -27,6 +27,7 @@ from .data import (
     build_store_key,
 )
 from .lookup import LookupKeyServer
+from .rolling import RollingRegistry
 from .worker_threads import KVCacheStoreRecvingThread, KVCacheStoreSendingThread
 
 if TYPE_CHECKING:
@@ -108,7 +109,10 @@ class MooncakeStoreWorker:
         self._completed_saves: dict[int, bool] = {}
 
         extra_config = kv_transfer_config.kv_connector_extra_config
+        path = kv_transfer_config._rolling_store_db
+        self._rolling = RollingRegistry(path) if path and cache_config.compact_state_capacity is not None else None
         self.key_metadata = MooncakeStoreKeyMetadata(
+            rolling_namespace=self._rolling.namespace if self._rolling else '',
             model_name=extra_config.get('model_name', 'unnamed-model'),
             cache_prefix=extra_config.get('cache_prefix', ''),
             tp_size=tp_size,
@@ -188,6 +192,7 @@ class MooncakeStoreWorker:
             tp_size=self.tp_size,
             completion_callback=self._mark_load_finished,
             state_registrations=self._registered_state_regions,
+            rolling=self._rolling,
         )
         receiver.start()
         self.kv_recv_thread = receiver
@@ -215,6 +220,7 @@ class MooncakeStoreWorker:
             completion_callback=self._mark_save_finished,
             replicate_config=self._replicate_config,
             state_registrations=self._registered_state_regions,
+            rolling=self._rolling,
         )
         sender.start()
         self.kv_send_thread = sender
@@ -472,6 +478,11 @@ class MooncakeStoreWorker:
         if registrations:
             self._start_receiver()
             self._start_sender()
+        if self._rolling is not None and self.global_rank == 0:
+            self._roll_stop = threading.Event()
+            self._roll_gc = threading.Thread(
+                target=self._rolling.collect, args=(self.store, self._roll_stop), daemon=True)
+            self._roll_gc.start()
         self._start_lookup_server()
         logger.info(
             'Mooncake KV cache registration complete: global_rank=%d tp_rank=%d tp_size=%d '
@@ -636,6 +647,9 @@ class MooncakeStoreWorker:
             for state_index in range(matched_blocks // state_interval_blocks - 1, -1, -1):
                 offset = state_offset + state_index * self.tp_size
                 if all(exists_states[offset + rank] == 1 for rank in range(self.tp_size)):
+                    if (self._rolling is not None
+                            and not self._rolling.reserve_lookup(keys[offset:offset + self.tp_size])):
+                        continue
                     matched_tokens = (state_index + 1) * state_interval_blocks * block_size
                     break
         logger.info(
@@ -671,6 +685,10 @@ class MooncakeStoreWorker:
 
         store = self.store
         self.store = None
+        if hasattr(self, '_roll_gc'):
+            self._roll_stop.set()
+            self._roll_gc.join()
+            del self._roll_gc
         if store is not None:
             self._close_store(store)
 
