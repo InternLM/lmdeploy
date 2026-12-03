@@ -10,7 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def _check_selection(rank):
+def _check_selection(rank, token_topk=2048):
     from lmdeploy.pytorch.backends.cuda.attention.cp import get_dcp_manager
     from lmdeploy.pytorch.distributed import get_dcp_world_rank
     from lmdeploy.pytorch.models.glm5_next import Glm5NextSparseAttention
@@ -18,14 +18,15 @@ def _check_selection(rank):
 
     device = torch.device('cuda', rank)
     manager = get_dcp_manager()
-    manager.prepare_candidate_gather(512)
+    group_topk = token_topk // 4
+    manager.prepare_candidate_gather(group_topk)
     size, local_rank = get_dcp_world_rank()
     query = torch.ones(1, 1, 32, 128, device=device, dtype=torch.bfloat16)
     weights = torch.ones(1, 1, 32, device=device)
     indexer = SimpleNamespace(cache_dtype=torch.bfloat16, project_query=lambda _: query,
                               project_head_gate=lambda _: weights, softmax_scale=1.)
-    attention = SimpleNamespace(indexer=indexer, index_kpool=4, index_topk=2048)
-    for length in (7, 8, 9, 127, 128, 129, 2051, 2052, 8195):
+    attention = SimpleNamespace(indexer=indexer, index_kpool=4, index_topk=token_topk)
+    for length in (7, 8, 9, 127, 128, 129, token_topk + 3, token_topk + 4, 4 * token_topk + 3):
         groups, tail = divmod(length, 4)
         global_ids = torch.arange(groups, device=device)
         # Equal scores at the cutoff exercise the DCP1 lower-id tie rule.
@@ -41,7 +42,7 @@ def _check_selection(rank):
         metadata = SimpleNamespace(is_decoding=True, q_seqlens=torch.ones(1, device=device, dtype=torch.int32),
                                    kv_seqlens=torch.tensor([length], device=device), block_offsets=table)
         actual = Glm5NextSparseAttention._select_kpool_indices(attention, query, query, packed, metadata)
-        selected = scores.argsort(descending=True, stable=True)[:512].sort().values
+        selected = scores.argsort(descending=True, stable=True)[:group_topk].sort().values
         tokens = (selected[:, None] * 4 + torch.arange(4, device=device)).flatten()
         tokens = torch.cat((tokens, torch.arange(groups * 4, groups * 4 + tail, device=device)))
         expected = torch.full_like(actual, -1)
@@ -112,9 +113,13 @@ def _check_prefill_selection(rank):
 
 
 def _check_prefix(rank):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
     from lmdeploy.pytorch.backends.cp_utils import update_dcp_metadata
     from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionMetadata
     from lmdeploy.pytorch.backends.cuda.attention.mla import FlashMLAImpl
+    from lmdeploy.pytorch.config import ModelConfig
     from lmdeploy.pytorch.distributed import DefaultContext, get_dist_manager
 
     def make_impl():
@@ -123,15 +128,21 @@ def _check_prefix(rank):
     distributed = make_impl()
     with get_dist_manager().context(DefaultContext):
         single = make_impl()
-    config = SimpleNamespace(use_flash_mla=True, head_dim=512, mla_index_topk=None, kpool_topk=2048, dcp_interleave=4)
+    with TemporaryDirectory() as checkpoint:
+        Path(checkpoint, 'config.json').write_text(
+            '{"model_type":"glm5_next","text_config":{"num_hidden_layers":4,"index_kpool":4,"index_topk":2048}}')
+        config = ModelConfig.from_pretrained(checkpoint, dtype='bfloat16',
+                                             dist_config=get_dist_manager().current_context().dist_config,
+                                             hf_overrides={'text_config': {'index_topk': 8192}})
     for dtype in (torch.bfloat16, torch.float8_e4m3fn):
-        config.use_mla_fp8_cache = dtype == torch.float8_e4m3fn
+        config.mla_kv_cache_dtype = 'fp8_ds_mla' if dtype == torch.float8_e4m3fn else 'bfloat16'
         width = 656 if config.use_mla_fp8_cache else 512
-        pages = torch.zeros(6, 64, 1, width, device='cuda', dtype=dtype)
+        pages = torch.zeros(66, 64, 1, width, device='cuda', dtype=dtype)
         reference = torch.zeros_like(pages)
-        table = torch.tensor([[5, 0, 3], [1, 4, 2]], dtype=torch.int32, device='cuda')
+        table = torch.arange(66, device='cuda', dtype=torch.int32).view(33, 2).T.flip(1).contiguous()
         start = (0, 0)
-        for end in ((7, 3), (129, 65), (132, 127)):
+        # The last chunk reuses 2,048 tokens and appends two past the checkpoint's original cutoff.
+        for end in ((7, 3), (129, 65), (132, 127), (2048, 128), (2050, 130)):
             q = torch.tensor([e - s for e, s in zip(end, start)], device='cuda', dtype=torch.int32)
             kv = torch.tensor(end, device='cuda', dtype=torch.int32)
             cu_q = torch.nn.functional.pad(q.cumsum(0, dtype=torch.int32), (1, 0))
@@ -356,7 +367,8 @@ def _worker(rank, rendezvous, case, tp=2, dcp=2):
     context = DistContext.build(rank, DistConfig(tp=tp, dcp=dcp))
     try:
         with get_dist_manager().context(context):
-            checks = {'cache': _check_cache, 'topk': _check_selection, 'prefill_topk': _check_prefill_selection,
+            checks = {'cache': _check_cache, 'topk': _check_selection,
+                      'topk_8192': lambda rank: _check_selection(rank, 8192), 'prefill_topk': _check_prefill_selection,
                       'prefix': _check_prefix, 'draft': _check_draft, 'pool_writes': _check_pool_writes,
                       'graph': _check_graph, 'fp8_graph': lambda rank: _check_graph(rank, fp8=True),
                       'sparse_prefill': _check_sparse_prefill}
@@ -368,7 +380,7 @@ def _worker(rank, rendezvous, case, tp=2, dcp=2):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2 or any(torch.cuda.get_device_capability(i)[0] != 9 for i in (0, 1)),
                     reason='requires two Hopper CUDA devices')
-@pytest.mark.parametrize('case', ['cache', 'topk', 'prefill_topk', 'prefix', 'draft', 'pool_writes',
+@pytest.mark.parametrize('case', ['cache', 'topk', 'topk_8192', 'prefill_topk', 'prefix', 'draft', 'pool_writes',
                                   'graph', 'fp8_graph', 'sparse_prefill'])
 def test_kpool_dcp_against_unsharded_reference(tmp_path, case):
     mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), case), nprocs=2)

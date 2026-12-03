@@ -66,9 +66,10 @@ disables DCP.
 - GLM-5.3-Flash assigns each four-token KPool group and its MLA KV entries to
   the same DCP rank. With TP8 and DCP2, one rank in each pair holds tokens
   0–3, 8–11, … and the other holds tokens 4–7, 12–15, …. Each rank scores
-  its local pools. The DCP group selects up to 512 pools in total and includes
-  any trailing tokens from the open pool. KDA layers use their existing
-  recurrent state. The model selects this layout automatically.
+  its local pools. The default `text_config.index_topk=2048` selects up to 512
+  pools across the group. Setting it to 8192 raises the limit to 2048 pools.
+  Both settings include any trailing tokens from the open pool. KDA layers use
+  their existing recurrent state. The model selects this layout automatically.
 - GQA prefill retains local query heads and gathers cached K/V in bounded
   chunks. Decode gathers query heads within each replicated-KV group and
   merges shard outputs using their softmax normalization factors.

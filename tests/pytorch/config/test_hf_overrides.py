@@ -87,6 +87,47 @@ def test_fp32_lm_head_hf_override_survives_mtp_draft_config(monkeypatch):
     assert hf_overrides['fp32_lm_head']
 
 
+@pytest.fixture
+def glm5_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr('lmdeploy.pytorch.configurations.deepseek_v2.flash_mla_available', lambda: True)
+    (tmp_path / 'config.json').write_text(
+        '{"model_type":"glm5_next","text_config":{"num_hidden_layers":4,"index_kpool":4,"index_topk":2048,'
+        '"num_nextn_predict_layers":1}}')
+    return tmp_path
+
+
+@pytest.mark.parametrize('dcp', [1, 2])
+@pytest.mark.parametrize('draft', [False, True])
+def test_glm5_kpool_hf_overrides(glm5_checkpoint, draft, dcp):
+    overrides = dict(text_config=dict(index_topk=8192, rms_norm_eps=0.0001), fp32_lm_head=True)
+    config = ModelConfig.from_pretrained(glm5_checkpoint, dist_config=DistConfig(tp=2, dcp=dcp), dtype='bfloat16',
+                                         hf_overrides=overrides, is_draft_model=draft, spec_method='deepseek_mtp',
+                                         num_spec_tokens=2)
+    assert config.kpool_topk == config.llm_config.index_topk == 8192
+    assert config.dcp_interleave == config.llm_config.index_kpool == 4
+    assert config.llm_config.rms_norm_eps == 0.0001
+    assert config.fp32_lm_head
+    assert overrides == dict(text_config=dict(index_topk=8192, rms_norm_eps=0.0001), fp32_lm_head=True)
+
+
+@pytest.mark.parametrize(('field', 'value'), [('index_kpool', 2), ('index_topk', 4096)])
+def test_glm5_rejects_unsupported_kpool_overrides(glm5_checkpoint, field, value):
+    with pytest.raises(ValueError, match=field):
+        ModelConfig.from_pretrained(glm5_checkpoint, dist_config=DistConfig(tp=2, dcp=2), dtype='bfloat16',
+                                    hf_overrides={'text_config': {field: value}})
+
+
+def test_glm5_text_config_replacement(glm5_checkpoint):
+    from lmdeploy.pytorch.transformers import config_from_pretrained
+
+    text_config = config_from_pretrained(glm5_checkpoint).text_config
+    text_config.index_topk = 8192
+    overrides = {'text_config': text_config}
+    config = ModelConfig.from_pretrained(glm5_checkpoint, dtype='bfloat16', hf_overrides=overrides)
+    assert config.kpool_topk == config.llm_config.index_topk == 8192
+    assert config.llm_config is not overrides['text_config']
+
+
 def test_config_builder_qwen35_mtp_reuses_main_dist_config(monkeypatch):
     from types import SimpleNamespace
 

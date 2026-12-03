@@ -735,15 +735,8 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
+            hf_overrides=hf_overrides,
         )
-        fp32_lm_head = False
-        if hf_overrides is not None:
-            logger.warning(f'Overriding HF config with {hf_overrides}')
-            fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
-            override_hf_config(model_config.hf_config, hf_overrides)
-
-        # for fp32 head
-        model_config.fp32_lm_head = fp32_lm_head
         model_config.tie_word_embeddings = getattr(hf_config, 'tie_word_embeddings', False)
 
         # for serialization of transformers modules
@@ -767,12 +760,17 @@ class ModelConfig:
         num_spec_tokens: int = 0,
         enable_replayssm: bool = False,
         replayssm_buffer_len: int = 16,
+        hf_overrides: dict[str, Any] = None,
     ):
         """From huggingface config."""
         from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
         if dist_config is None:
             dist_config = DistConfig()
         tp = dist_config.attn_tp
+        if hf_overrides is not None:
+            logger.warning(f'Overriding HF config with {hf_overrides}')
+            # Builders can consume fields that determine cache allocation before the remaining overrides are applied.
+            hf_overrides = hf_overrides.copy()
 
         model_config = AutoModelConfigBuilder.build(
             hf_config,
@@ -784,6 +782,7 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
+            hf_overrides=hf_overrides,
         )
 
         if model_config.k_head_dim is None:
@@ -837,6 +836,10 @@ class ModelConfig:
         # update eos_token_id to list
         if isinstance(model_config.eos_token_id, int):
             model_config.eos_token_id = [model_config.eos_token_id]
+
+        if hf_overrides is not None:
+            model_config.fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
+            override_hf_config(model_config.hf_config, hf_overrides)
 
         return model_config
 

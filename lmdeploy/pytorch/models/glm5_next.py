@@ -1009,7 +1009,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         attn_metadata: Any,
         kpool_metadata: Any = None,
     ) -> torch.Tensor:
-        """Score/select on rank 0; expand decode group ids on each TP rank."""
+        """Select pools on attention TP rank zero or merge rank-local scores
+        across the DCP group."""
         if attn_metadata.is_decoding and kpool_metadata is not None and kpool_metadata.dense_indices is not None:
             return kpool_metadata.dense_indices
         if (hidden_states.is_cuda and not attn_metadata.is_decoding
@@ -1022,15 +1023,15 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         dist_ctx = get_dist_manager().current_context()
         tp_group = dist_ctx.attn_tp_group
         dcp_manager = dist_ctx.dcp_manager if get_dcp_world_rank()[0] > 1 else None
-        is_owner = dcp_manager is not None or tp_group.rank == 0
+        score_local_pools = dcp_manager is not None or tp_group.rank == 0
         total_rows = hidden_states.size(1)
         output_width = self.index_topk + self.index_kpool - 1
-        broadcast_groups = attn_metadata.is_decoding or (hidden_states.is_cuda and dist_ctx.dist_config.attn_tp > 1)
+        expand_pool_ids = attn_metadata.is_decoding or (hidden_states.is_cuda and dist_ctx.dist_config.attn_tp > 1)
         if attn_metadata.is_decoding:
             if hidden_states.is_cuda:
                 if kpool_metadata is None:
                     kpool_metadata = kpool_decode_metadata_cuda(
-                        attn_metadata, total_rows, self.index_kpool, is_owner,
+                        attn_metadata, total_rows, self.index_kpool, score_local_pools,
                         page_size=indexer_k_cache.size(1))
                 seq_lens = kpool_metadata.seq_lens
                 group_lengths = kpool_metadata.group_lengths
@@ -1042,7 +1043,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 seq_lens = (history[:, None] + step_ids).flatten().to(torch.int64)
                 group_lengths = torch.div(seq_lens, self.index_kpool, rounding_mode='floor')
 
-        if is_owner:
+        if score_local_pools:
             query = self.indexer.project_query(q_lora)[0]
             rotate = kpool_rotate_query_cuda if query.is_cuda else kpool_rotate_query
             if self.indexer.cache_dtype == torch.bfloat16:
@@ -1082,13 +1083,13 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     query_weight,
                     indexer_k_cache,
                     attn_metadata,
-                    return_groups=broadcast_groups,
+                    return_groups=expand_pool_ids,
                     kpool_metadata=kpool_metadata, dcp_manager=dcp_manager,
                 )
         else:
             logical_indices = torch.empty(
                 total_rows,
-                self.index_topk // self.index_kpool if broadcast_groups else output_width,
+                self.index_topk // self.index_kpool if expand_pool_ids else output_width,
                 dtype=torch.int32,
                 device=hidden_states.device,
             )
@@ -1097,7 +1098,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             group = tp_group.gpu_group
             source_rank = dist_ctx.rank - tp_group.rank
             dist.broadcast(logical_indices, src=source_rank, group=group)
-        if broadcast_groups:
+        if expand_pool_ids:
             if not attn_metadata.is_decoding:
                 if kpool_metadata is not None:
                     seq_lens = kpool_metadata.seq_lens

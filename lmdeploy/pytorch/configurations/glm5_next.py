@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """PyTorch engine configuration for GLM-5.3-Flash."""
 
+from copy import deepcopy
 from dataclasses import replace
 
 import torch
@@ -35,6 +36,7 @@ _GLM5_FULL_LAYER_TYPES = frozenset({
     'indexed_attention',
     'full_attention',
 })
+_CUDA_KPOOL_TOKEN_BUDGETS = (2048, 8192)  # 512 or 2048 four-token pools.
 
 
 def update_cache_config(cache_config):
@@ -271,7 +273,7 @@ def _check_env_glm5_next(device: str):
     from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import (
         is_sparse_index_topk_supported,
     )
-    if not all(is_sparse_index_topk_supported(k) for k in (512, 2048)):
+    if not all(is_sparse_index_topk_supported(topk // 4) for topk in _CUDA_KPOOL_TOKEN_BUDGETS):
         raise RuntimeError(
             'GLM-5.3 KPool requires LMDeploy sparse-index Top-K support for '
             'K=512 and K=2048.')
@@ -285,13 +287,36 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         return getattr(hf_config, 'model_type', None) == 'glm5_next'
 
     @classmethod
-    def build(cls, hf_config, model_path: str | None = None, **kwargs):
+    def build(cls, hf_config, model_path: str | None = None, hf_overrides: dict | None = None, **kwargs):
         if not hasattr(hf_config, 'text_config'):
             raise ValueError('GLM-5.3 config must define `text_config`.')
 
+        if hf_overrides and 'text_config' in hf_overrides:
+            from transformers import PretrainedConfig
+
+            text_overrides = hf_overrides['text_config']
+            if isinstance(text_overrides, dict):
+                # Consume layout fields before allocating caches. Other overrides retain their usual timing.
+                remaining = text_overrides.copy()
+                for key in ('index_kpool', 'index_topk'):
+                    if key in remaining:
+                        setattr(hf_config.text_config, key, remaining.pop(key))
+                hf_overrides['text_config'] = remaining
+            elif isinstance(text_overrides, PretrainedConfig):
+                hf_config.text_config = deepcopy(text_overrides)
+                del hf_overrides['text_config']
+            else:
+                raise ValueError('GLM-5.3 text_config override must be a dict or a Transformers config.')
+
         text_config = hf_config.text_config
-        if text_config.index_kpool != 4:
-            raise ValueError('GLM-5.3 currently requires index_kpool=4 for its 64-token cache owner.')
+        if not isinstance(text_config.index_kpool, int) or text_config.index_kpool != 4:
+            raise ValueError(f'GLM-5.3 requires index_kpool=4 for its 64-token cache pages, got '
+                             f'{text_config.index_kpool!r}.')
+        use_cuda = kwargs.get('device_type', 'cuda') in ('cuda', 'auto')
+        if use_cuda and (not isinstance(text_config.index_topk, int)
+                         or text_config.index_topk not in _CUDA_KPOOL_TOKEN_BUDGETS):
+            raise ValueError(f'GLM-5.3 CUDA index_topk must be one of {_CUDA_KPOOL_TOKEN_BUDGETS}, '
+                             f'got {text_config.index_topk!r}.')
         quant_config = getattr(hf_config, 'quantization_config', None)
         if (_envs.fp8_moe_only and quant_config is not None
                 and quant_config.get('quant_method') == 'fp8'
@@ -341,7 +366,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         config.k_head_dim = text_config.kv_lora_rank
         # CUDA stores exact-boundary KDA units; KPool remains request-private.
         # Store resumes on 64-token boundaries, where the KPool tail is empty.
-        config.state_cache_is_indexed = kwargs.get('device_type', 'cuda') in ('cuda', 'auto')
+        config.state_cache_is_indexed = use_cuda
         ring_shape = ((num_spec_tokens + 1,) if num_spec_tokens else ()) if not config.state_cache_is_indexed else ()
         config.state_cache_specs = [
             StateCacheSpec(
