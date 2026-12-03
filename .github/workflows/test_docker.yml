@@ -58,9 +58,9 @@ jobs:
           git config --local --unset "http.https://github.com/.extraheader"
       - name: Build Docker image
         run: |
-          # Limit concurrent CUDA compilations for third-party and TurboMind wheels on hosted runners.
+          # All CUDA/Python combinations build native wheels on the same size hosted runner.
           docker build . -t lmdeploy:latest -f docker/Dockerfile \
-            --build-arg CUDA_VERSION=${CUDA_BUILD_TARGET} --build-arg PYTHON_VERSION=${PYTHON_VERSION} \
+            --build-arg "CUDA_VERSION=$CUDA_BUILD_TARGET" --build-arg "PYTHON_VERSION=$PYTHON_VERSION" \
             --build-arg MAX_JOBS=1 --build-arg CMAKE_BUILD_PARALLEL_LEVEL=1
       - name: Test image with lmdeploy check_env
         run: |

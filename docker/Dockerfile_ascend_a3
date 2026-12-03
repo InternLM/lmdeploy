@@ -23,7 +23,9 @@ ENV HCCL_CONNECT_TIMEOUT=7200 \
 
 COPY . /opt/lmdeploy
 WORKDIR /opt/lmdeploy
+# pip 25.2+ resumes partial wheel downloads from the Ascend mirror by default.
 RUN --mount=type=cache,target=/root/.cache/pip \
+    python -I -m pip install --index-url https://pypi.org/simple 'pip>=25.2' && \
     python -I -m pip download --no-deps --only-binary=:all: \
         --dest /tmp/ascend-wheels --index-url https://download.pytorch.org/whl/cpu \
         -c requirements/ascend_a3_constraints.txt \
