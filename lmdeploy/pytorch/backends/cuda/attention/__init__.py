@@ -116,9 +116,9 @@ def _build_paged_attention(spec: PagedAttentionBuildSpec) -> TritonAttentionImpl
                     use_fa3=use_fa3,
                     **common_args,
                 )
-            logger.debug('Build FlashMLASparseImpl Attention')
-            from .sparse_mla import FlashMLASparseImpl
-            return FlashMLASparseImpl(
+            logger.debug('Build %s sparse MLA attention', _envs.sparse_mla_backend)
+            from .sparse_mla import build_sparse_decode_impl
+            return build_sparse_decode_impl(
                 mla_index_topk=spec.mla_index_topk,
                 use_fa3=use_fa3,
                 **common_args,

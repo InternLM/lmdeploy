@@ -499,3 +499,13 @@ class TileLangSparseMLAImpl(FlashMLASparseImpl):
             v_scales_zeros=v_scales_zeros,
         )
         return self._prefill_sparse(query, flatten_k, nsa_indices, attn_metadata)
+
+
+def build_sparse_decode_impl(**kwargs):
+    """Build a FlashMLA-compatible sparse decode implementation."""
+    from lmdeploy.pytorch import envs
+
+    if envs.sparse_mla_backend == 'flashinfer':
+        from .flashinfer_sparse import FlashInferSparseMLAImpl
+        return FlashInferSparseMLAImpl(**kwargs)
+    return FlashMLASparseImpl(**kwargs)
