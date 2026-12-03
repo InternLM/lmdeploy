@@ -297,6 +297,56 @@ def _check_graph(rank, *, fp8=False):
         torch.testing.assert_close(captured.float(), expected, rtol=0.025, atol=0.015)
 
 
+
+def _check_sparse_prefill(rank):
+    from lmdeploy.pytorch.backends.cp_utils import update_dcp_metadata
+    from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionMetadata
+    from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import FlashMLASparseImpl
+
+    torch.manual_seed(73)
+    impl = FlashMLASparseImpl(mla_index_topk=2048, mla_index_tail=3, num_heads=4, num_kv_heads=1,
+                              head_size=512, v_head_size=512, scale=512**-0.5)
+    cfg = SimpleNamespace(use_flash_mla=True, head_dim=512, mla_index_topk=None, kpool_topk=2048,
+                          dcp_interleave=4, use_mla_fp8_cache=False)
+    table = torch.arange(34, device='cuda', dtype=torch.int32).flip(0).view(2, 17)
+    cache = torch.zeros(34, 64, 1, 512, device='cuda', dtype=torch.bfloat16)
+    previous, lengths = (2050, 127), (2054, 129)
+    keys = [torch.randn(n, 1, 512, device='cuda', dtype=torch.bfloat16) for n in lengths]
+
+    def metadata(new, ends):
+        q = torch.tensor(new, device='cuda', dtype=torch.int32)
+        kv = torch.tensor(ends, device='cuda', dtype=torch.int32)
+        cu_q = torch.nn.functional.pad(q.cumsum(0, dtype=torch.int32), (1, 0))
+        cu_k = torch.nn.functional.pad(kv.cumsum(0, dtype=torch.int32), (1, 0))
+        meta = TritonAttentionMetadata(False, table, q_start_loc=cu_q[:-1], q_seqlens=q, kv_start_loc=cu_k[:-1],
+                                       kv_seqlens=kv, kv_flatten_size=sum(ends), cu_seqlens_q=cu_q,
+                                       cu_seqlens_k=cu_k, max_kv_seqlen=max(ends), max_q_seqlen=max(new))
+        step = SimpleNamespace(input_ids=torch.empty(sum(new), device='cuda'), model_config=cfg,
+                               cache_config=SimpleNamespace(block_size=64))
+        update_dcp_metadata(meta, step)
+        return meta
+
+    history = torch.cat([k[:n] for k, n in zip(keys, previous)])
+    impl._fill_kv_cache_impl(history, history, cache, cache, metadata(previous, previous), max(previous))
+    qlens = [e - p for e, p in zip(lengths, previous)]
+    query = torch.randn(sum(qlens), 4, 512, device='cuda', dtype=torch.bfloat16) + rank * 0.125
+    current = torch.cat([k[n:] for k, n in zip(keys, previous)])
+    indices = torch.full((sum(qlens), 2051), -1, dtype=torch.int32, device='cuda')
+    expected = []
+    for req, (start, stop) in enumerate(zip(previous, lengths)):
+        for end in range(start + 1, stop + 1):
+            groups = end // 4
+            ids = torch.cat((torch.arange(min(groups, 512) * 4, device='cuda'),
+                             torch.arange(groups * 4, end, device='cuda')))
+            row = len(expected)
+            indices[row, :len(ids)] = ids
+            selected = keys[req][ids, 0].float()
+            weights = (query[row].float() @ selected.T * impl.scale).softmax(-1)
+            expected.append(weights @ selected)
+    actual = impl.forward(query, current, current, cache, cache, metadata(qlens, lengths), nsa_indices=indices)
+    torch.testing.assert_close(actual.float(), torch.stack(expected), rtol=0.025, atol=0.015)
+
+
 def _worker(rank, rendezvous, case, tp=2, dcp=2):
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
@@ -308,7 +358,8 @@ def _worker(rank, rendezvous, case, tp=2, dcp=2):
         with get_dist_manager().context(context):
             checks = {'cache': _check_cache, 'topk': _check_selection, 'prefill_topk': _check_prefill_selection,
                       'prefix': _check_prefix, 'draft': _check_draft, 'pool_writes': _check_pool_writes,
-                      'graph': _check_graph, 'fp8_graph': lambda rank: _check_graph(rank, fp8=True)}
+                      'graph': _check_graph, 'fp8_graph': lambda rank: _check_graph(rank, fp8=True),
+                      'sparse_prefill': _check_sparse_prefill}
             checks[case](rank)
     finally:
         context.close()
@@ -318,7 +369,7 @@ def _worker(rank, rendezvous, case, tp=2, dcp=2):
 @pytest.mark.skipif(torch.cuda.device_count() < 2 or any(torch.cuda.get_device_capability(i)[0] != 9 for i in (0, 1)),
                     reason='requires two Hopper CUDA devices')
 @pytest.mark.parametrize('case', ['cache', 'topk', 'prefill_topk', 'prefix', 'draft', 'pool_writes',
-                                  'graph', 'fp8_graph'])
+                                  'graph', 'fp8_graph', 'sparse_prefill'])
 def test_kpool_dcp_against_unsharded_reference(tmp_path, case):
     mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), case), nprocs=2)
 
