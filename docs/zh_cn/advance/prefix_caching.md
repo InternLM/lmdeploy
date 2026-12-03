@@ -56,10 +56,13 @@ export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 间隔 4,096、KEEP=2 时，5,000-token 序列也只有 4,096 一个候选点。
 对 13,000-token 序列，最近两个网格点是 8,192 和 12,288。安全状态和配套的 attention KV 都发布后才能复用。
 
-prefill 每个分块最多额外导出一个内部状态，常规 checkpoint 优先。中间 PUT 只写状态。decode 到达网格点时还会发布恢复到该位置所需的
-attention KV。实际写入取决于 forward 是否保有精确状态、MTP 后继 token 是否确认、边界是否安全以及传输资源是否可用。
-写入失败时保留上一组引用。原始 embeddings 和不安全的多模态边界会跳过。间隔为正时，已有的两个 decode CLI 参数继续控制本地 HBM
-快照。启用网格点时，即使两项都关闭，Store 也可以按绝对网格保存 decode 状态。
+每个 prefill 分块最多额外导出一个中间状态，调度器为常规 checkpoint 预留写入资源。prefill 的中间 PUT 只写状态。
+decode 时还会发布恢复到该位置所需的 attention KV。实际写入需要已确认的状态、所需的后继 token 和可用的传输资源。
+写入失败时保留上一组引用。原始 embeddings 和不安全的多模态边界会跳过。
+
+`--prefix-cache-decode-save-first` 和 `--prefix-cache-decode-state-interval` 独立控制本地 HBM 的 decode 快照。
+即使两个参数都省略，Store 仍可在网格点保存已确认的 decode 状态。
+评估 Store 资源时，分别记录峰值占用和累计 PUT 字节数。写入较新的状态后，旧状态可以回收，因此峰值下降时累计写入仍可能增加。
 
 滚动模式支持单机 `kv_both` 服务。同一业务会话的 chat 请求应使用稳定的 `X-Correlation-ID`，Python 接口也可传入
 `GenerationConfig.rolling_conversation`。成功结束的新一轮会替换该会话的旧引用。其他会话、在途写入和活跃读取可以继续持有状态。

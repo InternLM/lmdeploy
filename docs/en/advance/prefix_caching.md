@@ -67,12 +67,16 @@ At interval 4,096, a 5,000-token sequence has one candidate at 4,096 even with K
 For a 13,000-token sequence the two newest grid positions are 8,192 and 12,288.
 A position becomes reusable after a safe state and its matching attention KV have been published.
 
-During prefill each chunk can export at most one intermediate state and the ordinary checkpoint has priority.
-An intermediate PUT carries only the state. During decode the connector also publishes the attention KV needed
-through the boundary. Publication requires a retained, accepted state, its required lookahead, and available
-transfer capacity. Failed writes leave the previous claims in place. Raw embeddings and unsafe multimodal boundaries
-are ineligible. With a positive grid interval the two local decode CLI options still govern HBM snapshots;
-with grid points enabled, Store can capture decode on the absolute grid even when both local options are off.
+Each prefill chunk can export at most one intermediate state. The scheduler reserves write capacity for ordinary
+checkpoints. During prefill the intermediate PUT carries only state. During decode the connector also publishes
+the attention KV needed through the boundary. Publication requires an accepted state, the required token lookahead
+and available transfer capacity. Failed writes preserve the previous claims. Raw embeddings and unsafe multimodal
+boundaries are ineligible.
+
+The local HBM options `--prefix-cache-decode-save-first` and `--prefix-cache-decode-state-interval` control local
+decode snapshots independently. You can omit both and still publish accepted decode states on the Store grid.
+When sizing the Store, measure both peak occupied bytes and cumulative PUT bytes. An old state can be reclaimed
+after a newer one is written, so a smaller peak can coexist with more total writes.
 
 Rolling ownership is supported in a single-node `kv_both` service. Use a stable `X-Correlation-ID` across chat turns,
 or set `GenerationConfig.rolling_conversation` in Python. Each successful turn replaces that conversation's old
