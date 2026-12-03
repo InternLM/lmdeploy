@@ -3,6 +3,7 @@ from typing import Any
 import torch
 
 from lmdeploy.pytorch.backends.kda import KdaImpl
+from lmdeploy.pytorch.kernels.ascend.kda_state import copy_state_rows
 
 
 def _load_ops():
@@ -150,8 +151,12 @@ class AscendKdaImpl(KdaImpl):
                         rows + (history + 1).remainder(ring))
                     metadata.kda_spec_slots = spec
                 table, src, dst = spec
-                # setitem, not index_copy_: the latter runs ~15x slower here.
-                flat[dst] = flat.index_select(0, src)
+                # One flat copy kernel; the torch pair (IndexSelect + the
+                # setitem's IndexPutV2/IndexCheck) measured ~82us per layer
+                # against ~50us for the same bytes through one launch.
+                # setitem stays the fallback -- index_copy_ is slower still.
+                if not copy_state_rows(flat, src, dst):
+                    flat[dst] = flat.index_select(0, src)
                 output, _ = self.recurrent_kda(
                     q.contiguous(), k.contiguous(), v.contiguous(),
                     gate.contiguous(), beta.contiguous(), flat,
