@@ -101,11 +101,31 @@ def test_can_use_indexed_gdn_prefill_contracts():
         torch.tensor([[-1], [-1]], device='cuda', dtype=torch.int64),
     )
     replay_meta = SimpleNamespace(is_decoding=False, ssm_prefill_meta=prefill, ssm_state_meta=aux_ids)
+    short_prefill = SSMPrefillMetadata.from_lengths([8], [0]).to_device('cuda')
+    short_prefill_meta = SimpleNamespace(is_decoding=False, ssm_prefill_meta=short_prefill, ssm_state_meta=ids)
+    short_replay_meta = SimpleNamespace(is_decoding=False, ssm_prefill_meta=short_prefill, ssm_state_meta=aux_ids)
+    assert can_use_indexed_gdn_prefill(**{
+        **base_kwargs,
+        'x': x[:, :8],
+        'b': b[:, :8],
+        'a': a[:, :8],
+        'meta': short_prefill_meta,
+    }) is True
+    assert can_use_indexed_gdn_prefill(**{
+        **base_kwargs,
+        'x': x[:, :8],
+        'b': b[:, :8],
+        'a': a[:, :8],
+        'meta': short_replay_meta,
+        'replay': True,
+    }) is True
     replay_state = GatedDeltaReplayState(history, history, history, history, history, None, shared_conv_state=history)
     invalid_cases = [
         {'meta': decode_meta},
         {'meta': no_prefill_meta},
         {'meta': replay_meta},
+        {'x': x[:, :9], 'b': b[:, :9], 'a': a[:, :9], 'meta': short_prefill_meta},
+        {'x': x[:, :9], 'b': b[:, :9], 'a': a[:, :9], 'meta': short_replay_meta, 'replay': True},
         {'history': replay_state},
         {'use_qk_l2norm_in_kernel': False},
         {'conv_bias': torch.zeros(channels, device='cuda', dtype=torch.bfloat16)},
