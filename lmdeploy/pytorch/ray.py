@@ -6,12 +6,13 @@ import ray
 from ray.util.placement_group import PlacementGroup
 
 from lmdeploy.pytorch.devices import get_device_manager
+from lmdeploy.pytorch.envs import CUDA_PEER_DEVICES_ENV
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 PG_WAIT_TIMEOUT = 1800
-# Only the MegaMoE actor opts into expanding its CUDA mask.
-EP_WORKER_PEERS = 'LMDEPLOY_RAY_EP_PEER_DEVICES'
+# Only actors using peer-visible communication receive this mask.
+WORKER_CUDA_PEERS = 'LMDEPLOY_RAY_EP_PEER_DEVICES'
 
 
 def get_device_str(device_type: str = None) -> str:
@@ -95,10 +96,10 @@ def _get_obj_store_memory(dp: int = 1):
     return obj_store_mem
 
 
-def _expose_ep_peers():
+def _expose_cuda_peers():
     """Expose peer GPUs after Ray records its resource IDs, before CUDA
     starts."""
-    peers = os.getenv(EP_WORKER_PEERS)
+    peers = os.getenv(WORKER_CUDA_PEERS)
     if peers is not None:
         os.environ['CUDA_VISIBLE_DEVICES'] = peers
 
@@ -110,8 +111,8 @@ def init_ray_cluster(world_size: int, ray_address: str = None, dp: int = 1, devi
         # Ray translates resource IDs using the worker's startup CUDA mask.
         # Install a job hook so peer visibility expands only after Ray records it.
         runtime_env = None
-        if device_type == 'cuda' and os.getenv('LMDEPLOY_EP_CUDA_VISIBLE_DEVICES') is not None:
-            runtime_env = {'worker_process_setup_hook': _expose_ep_peers}
+        if device_type == 'cuda' and os.getenv(CUDA_PEER_DEVICES_ENV) is not None:
+            runtime_env = {'worker_process_setup_hook': _expose_cuda_peers}
         try:
             num_cpus = world_size
             object_store_memory = _get_obj_store_memory(dp=dp)

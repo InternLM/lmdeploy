@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.backends.cuda.comm.policy import requires_cuda_peer_visibility
 from lmdeploy.pytorch.config import DistConfig
 from lmdeploy.pytorch.engine.executor import ray_executor
 
@@ -29,7 +30,7 @@ def test_ray_peer_visibility_follows_communication_policy(monkeypatch, backend, 
     config = SimpleNamespace(attn_tp=tp, dcp=1, dp=dp, ep=ep, enable_microbatch=microbatch,
                              communication_backend=backend)
     enabled = expected and tp > 1 and dp == ep == 1 and not microbatch
-    assert ray_executor._needs_symm_mem_device_setup(config) is enabled
+    assert requires_cuda_peer_visibility(config, 'default') is enabled
 
 
 class _GatherWorker:
@@ -95,7 +96,7 @@ def test_ray_megamoe_binds_the_reserved_gpu(monkeypatch, existing_cluster):
     monkeypatch.setattr(envs, 'ray_external_pg_bundles', None)
     executor = object.__new__(ray_executor.RayExecutor)
     executor.dist_config = SimpleNamespace(attn_tp=1)
-    executor._ep_visible_devices = ','.join(reversed(devices))
+    executor._cuda_peer_devices = ','.join(reversed(devices))
     executor._needs_symm_mem_device_setup = True
     try:
         if existing_cluster:
@@ -108,9 +109,9 @@ def test_ray_megamoe_binds_the_reserved_gpu(monkeypatch, existing_cluster):
         else:
             # Each local DP frontend starts its own Ray node with one visible GPU.
             frontend = assigned = devices[0]
-            actor_mask = executor._ep_visible_devices
+            actor_mask = executor._cuda_peer_devices
         monkeypatch.setenv('CUDA_VISIBLE_DEVICES', frontend)
-        monkeypatch.setenv('LMDEPLOY_EP_CUDA_VISIBLE_DEVICES', executor._ep_visible_devices)
+        monkeypatch.setenv(envs.CUDA_PEER_DEVICES_ENV, executor._cuda_peer_devices)
         executor.ray_ctx = ray_executor.RayContext(1, ray_address='local', dp=2)
         executor.workers = executor._init_workers_ray(executor.ray_ctx.get_placement_group(), {})
         executor._init_distributed_environment_by_device('cuda')
@@ -127,7 +128,7 @@ def test_ray_megamoe_binds_the_reserved_gpu(monkeypatch, existing_cluster):
 ])
 def test_ray_invalid_peer_binding_fails_before_cuda(monkeypatch, assigned, visible, error):
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', visible)
-    monkeypatch.setenv(ray_executor.EP_WORKER_PEERS, '7,5')
+    monkeypatch.setenv(ray_executor.WORKER_CUDA_PEERS, '7,5')
     monkeypatch.setattr(ray, 'get_runtime_context',
                         lambda: SimpleNamespace(get_accelerator_ids=lambda: {'GPU': assigned}))
     worker = SimpleNamespace(set_device=lambda _: pytest.fail('unexpected CUDA device selection'))
@@ -160,8 +161,8 @@ def test_ray_legacy_lmhead_gather(tmp_path, monkeypatch, tp, dcp):
     executor = object.__new__(ray_executor.RayExecutor)
     executor.dist_config = config
     executor.ray_ctx = SimpleNamespace(owned_pg=True)
-    executor._ep_visible_devices = None
-    executor._needs_symm_mem_device_setup = ray_executor._needs_symm_mem_device_setup(config)
+    executor._cuda_peer_devices = None
+    executor._needs_symm_mem_device_setup = requires_cuda_peer_visibility(config, 'default')
     assert executor._needs_symm_mem_device_setup
     workers = []
     pg = None

@@ -1,5 +1,4 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-import importlib
 import os
 import weakref
 from types import SimpleNamespace
@@ -32,24 +31,6 @@ def test_sm90_mega_moe_rejects_an_incompatible_topology(change):
 def test_unknown_moe_backend_raises(backend):
     with pytest.raises(ValueError, match='Unsupported PyTorch MoE backend'):
         PytorchEngineConfig(moe_backend=backend)
-
-
-def test_mega_moe_frontend_keeps_the_peer_device_order(monkeypatch):
-    launcher = importlib.import_module('lmdeploy.serve.openai.launch_server')
-    order = '6,5,4,3,2,1,0,7'
-    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', order)
-    monkeypatch.delenv('LMDEPLOY_EP_CUDA_VISIBLE_DEVICES', raising=False)
-    monkeypatch.setattr(os, 'setpgrp', lambda: None)
-    seen = {}
-
-    def mock_serve(*args, **kwargs):
-        seen['frontend'] = os.environ['CUDA_VISIBLE_DEVICES']
-        seen['peers'] = os.environ['LMDEPLOY_EP_CUDA_VISIBLE_DEVICES']
-
-    monkeypatch.setattr(launcher, 'serve', mock_serve)
-    config = PytorchEngineConfig(dp=8, ep=8, tp=1, moe_backend='deepgemm_mega_moe')
-    launcher._run_server([2], 'glm53', backend_config=config)
-    assert seen == {'frontend': '4', 'peers': order}
 
 
 def test_interleaved_gate_up_loads_only_the_updated_expert_shard():

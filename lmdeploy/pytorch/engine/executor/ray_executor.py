@@ -18,7 +18,7 @@ from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
-from lmdeploy.pytorch.ray import EP_WORKER_PEERS, RayContext, get_device_str
+from lmdeploy.pytorch.ray import WORKER_CUDA_PEERS, RayContext, get_device_str
 from lmdeploy.pytorch.utils import wait_for_async_tasks
 from lmdeploy.utils import get_logger, try_import_deeplink
 
@@ -95,22 +95,6 @@ def _update_runtime_env_nsys(runtime_env: dict):
         nsight_env['o'] = f'{prefix_path}%p'
     runtime_env['nsight'] = nsight_env
     return runtime_env
-
-
-def _needs_symm_mem_device_setup(dist_config: DistConfig) -> bool:
-    """Whether Ray workers must preserve peer CUDA-device visibility.
-
-    Ray normally narrows every actor to one visible GPU, which remaps that device to local ordinal zero. CUDA symmetric-
-    memory rendezvous identifies allocations by the process-local device ordinal, so TP actors on one host must instead
-    inherit the full visibility and select their assigned GPU.
-    """
-    from lmdeploy.pytorch.backends.cuda.comm.policy import get_cuda_communication_policy
-
-    for group_name, size in (('tp', dist_config.attn_tp), ('dcp', dist_config.dcp)):
-        policy = get_cuda_communication_policy(dist_config, group_name)
-        if size > 1 and policy is not None and any(policy):
-            return True
-    return False
 
 
 class RemoteLogger:
@@ -191,14 +175,14 @@ class RayWorkerWrapper(WorkerWrapperBase):
             raise RuntimeError(f'Expected one Ray-assigned GPU per worker, got {gpu_ids}.')
         physical_device_id = str(gpu_ids[0])
         visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES')
-        peer_devices = os.environ.get(EP_WORKER_PEERS)
+        peer_devices = os.environ.get(WORKER_CUDA_PEERS)
         if peer_devices is not None:
             peers = peer_devices.split(',')
             if physical_device_id not in peers:
-                raise RuntimeError(f'Ray-assigned GPU {physical_device_id!r} is absent from the MegaMoE '
+                raise RuntimeError(f'Ray-assigned GPU {physical_device_id!r} is absent from the CUDA '
                                    f'peer list {peer_devices!r} (CUDA_VISIBLE_DEVICES={visible_devices!r}).')
             if visible_devices is not None and not set(peers).issubset(visible_devices.split(',')):
-                raise RuntimeError(f'MegaMoE peers {peer_devices!r} must all be visible to the Ray worker, '
+                raise RuntimeError(f'CUDA peers {peer_devices!r} must all be visible to the Ray worker, '
                                    f'got CUDA_VISIBLE_DEVICES={visible_devices!r}.')
         # An already-initialized Ray job can retain the node's device order.
         # CUDA ordinals always index the actor's actual mask.
@@ -297,12 +281,14 @@ class RayExecutor(ExecutorBase):
         device_ctx = DeviceContext(device_type)
         with get_device_manager().context(device_ctx):
             self._needs_symm_mem_device_setup = False
-            self._ep_visible_devices = None
+            self._cuda_peer_devices = None
             if device_type == 'cuda':
-                use_mega_moe = backend_config.moe_backend != 'default'
-                if use_mega_moe:
-                    self._ep_visible_devices = os.environ.get('LMDEPLOY_EP_CUDA_VISIBLE_DEVICES')
-                self._needs_symm_mem_device_setup = use_mega_moe or _needs_symm_mem_device_setup(dist_config)
+                from lmdeploy.pytorch.backends.cuda.comm.policy import requires_cuda_peer_visibility
+
+                self._needs_symm_mem_device_setup = requires_cuda_peer_visibility(
+                    dist_config, backend_config.moe_backend)
+                if self._needs_symm_mem_device_setup:
+                    self._cuda_peer_devices = os.environ.get(_envs.CUDA_PEER_DEVICES_ENV)
             logger.info('Init ray cluster.')
             attn_tp = dist_config.attn_tp
             self.ray_ctx = RayContext(attn_tp, dp=dist_config.dp, device_type=device_type)
@@ -791,8 +777,8 @@ class RayExecutor(ExecutorBase):
                     # Symmetric-memory IPC needs peer GPUs to stay visible.
                     # Keep the inherited visibility and bind each actor below.
                     runtime_env['env_vars']['RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES'] = '1'
-                if self._ep_visible_devices is not None:
-                    runtime_env['env_vars'][EP_WORKER_PEERS] = self._ep_visible_devices
+                if self._cuda_peer_devices is not None:
+                    runtime_env['env_vars'][WORKER_CUDA_PEERS] = self._cuda_peer_devices
                 if _envs.ray_nsys_enable:
                     runtime_env = _update_runtime_env_nsys(runtime_env)
                 worker = ray.remote(
