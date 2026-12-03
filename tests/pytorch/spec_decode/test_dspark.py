@@ -778,23 +778,25 @@ def test_dspark_shared_fp32_head(dtype):
     torch.testing.assert_close(model.compute_base_logits(hidden), head(hidden.float()))
 
 
-@pytest.mark.parametrize('missing', ['qweight', 'scales', 'qzeros'])
-def test_dspark_awq_fc_validation_across_shards(missing):
+def _build_quantized_dspark(quant):
     from transformers import Qwen3Config
 
     from lmdeploy.pytorch.config import QuantizationConfig
     from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
     from lmdeploy.pytorch.models.patch import build_model_context
 
-    quant = dict(quant_method='awq', bits=4, group_size=128)
     cfg = Qwen3Config(vocab_size=256, hidden_size=128, num_hidden_layers=0,
                       draft_vocab_size=256, markov_rank=8, markov_head_type='vanilla',
                       dspark_sample_from_anchor=True, dspark_draft_query_len=5,
                       dspark_num_speculative_tokens=5, quantization_config=quant)
     ctx = SpecModelBuildContext(target_aux_hidden_state_layers=(0,), speculative_mask_token_id=255)
     with build_model_context(BuildModelContext(spec_model_ctx=ctx, quant_config=QuantizationConfig(**quant))):
-        model = Qwen3DSparkModel(cfg, ctx_mgr=None, dtype=torch.float16, device='cpu')
+        return Qwen3DSparkModel(cfg, ctx_mgr=None, dtype=torch.float16, device='cpu')
 
+
+@pytest.mark.parametrize('missing', ['qweight', 'scales', 'qzeros'])
+def test_dspark_awq_fc_validation_across_shards(missing):
+    model = _build_quantized_dspark(dict(quant_method='awq', bits=4, group_size=128))
     fields = dict(model.fc.named_parameters())
     assert set(fields) == {'qweight', 'scales', 'qzeros'}
     model.load_weights((f'markov_head.{k}', torch.ones_like(v)) for k, v in model.markov_head.named_parameters())
@@ -808,6 +810,24 @@ def test_dspark_awq_fc_validation_across_shards(missing):
     model.process_weights_after_loading()
     for p in fields.values():
         torch.testing.assert_close(p, torch.ones_like(p))
+
+
+@pytest.mark.parametrize('online', [True, False])
+def test_dspark_block_fp8_fc_generated_or_checkpoint_scale(online):
+    model = _build_quantized_dspark(dict(quant_method='fp8', weight_block_size=[128, 128],
+                                         quant_dtype=torch.float8_e4m3fn))
+    fc = model.fc
+    fc.weight_scale_inv.data.fill_(float('nan'))
+    model.load_weights((f'markov_head.{k}', torch.ones_like(v)) for k, v in model.markov_head.named_parameters())
+    weight = torch.ones_like(fc.weight, dtype=torch.bfloat16 if online else fc.weight.dtype)
+    model.load_weights([('fc.weight', weight)])
+    if not online:
+        with pytest.raises(ValueError, match=r'weights: fc\.weight_scale_inv\.$'):
+            model.process_weights_after_loading()
+        model.load_weights([('fc.weight_scale_inv', torch.ones_like(fc.weight_scale_inv))])
+    model.process_weights_after_loading()
+    # This one-block projection should reconstruct the source in both formats.
+    torch.testing.assert_close(fc.weight.float() * fc.weight_scale_inv, torch.ones_like(weight, dtype=torch.float32))
 
 
 @pytest.mark.parametrize('kind,projection', [('gated', 'gate_proj'), ('rnn', 'joint_proj')])
