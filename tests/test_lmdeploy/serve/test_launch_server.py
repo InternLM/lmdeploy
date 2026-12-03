@@ -43,6 +43,7 @@ def test_dead_frontend_still_terminates_orphaned_group(monkeypatch):
 
 @pytest.fixture
 def launcher(monkeypatch):
+    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
     module = importlib.import_module('lmdeploy.serve.openai.launch_server')
     monkeypatch.setattr(module.mp, 'set_start_method', Mock())
     monkeypatch.setattr(module.signal, 'signal', Mock())
@@ -51,6 +52,46 @@ def launcher(monkeypatch):
     process = Mock(return_value=Mock(exitcode=0))
     monkeypatch.setattr(module.mp, 'Process', process)
     return module
+
+
+@pytest.mark.parametrize('devices', ['5,2,7,3', 'GPU-a,GPU-b,GPU-c,GPU-d'])
+def test_dp_children_keep_parent_device_order(launcher, monkeypatch, devices):
+    import os
+
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', devices)
+    launcher.launch_server(1, 0, '/unused', PytorchEngineConfig(tp=4, dp=2))
+    calls = launcher.mp.Process.call_args_list
+    assert len(calls) == 2
+    monkeypatch.setattr(launcher.os, 'setpgrp', Mock())
+    observed = []
+    monkeypatch.setattr(launcher, 'serve', lambda *args, **kwargs: observed.append(os.environ['CUDA_VISIBLE_DEVICES']))
+    for child in calls:
+        child.kwargs['target'](*child.kwargs['args'], **child.kwargs['kwargs'])
+    ids = devices.split(',')
+    assert observed == [','.join(ids[:2]), ','.join(ids[2:])]
+
+
+@pytest.mark.parametrize('devices', ['', '-1', '5,2', '5,2,-1,7,3'])
+def test_dp_rejects_insufficient_visible_gpus_before_spawn(launcher, monkeypatch, devices):
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', devices)
+    with pytest.raises(ValueError, match='require 4 local GPUs'):
+        launcher.launch_server(1, 0, '/unused', PytorchEngineConfig(tp=4, dp=2))
+    launcher.mp.Process.assert_not_called()
+
+
+@pytest.mark.parametrize('cuda_devices', ['', '-1'])
+def test_ascend_dp_children_preserve_device_visibility(launcher, monkeypatch, cuda_devices):
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', cuda_devices)
+    monkeypatch.setenv('ASCEND_RT_VISIBLE_DEVICES', '3,1,2,0')
+    monkeypatch.setattr(launcher.os, 'setpgrp', Mock())
+    monkeypatch.setattr(launcher, 'serve', Mock())
+    launcher.launch_server(1, 0, '/unused', PytorchEngineConfig(device_type='ascend', tp=4, dp=2))
+    children = launcher.mp.Process.call_args_list
+    assert len(children) == 2
+    for child in children:
+        child.kwargs['target'](*child.kwargs['args'], **child.kwargs['kwargs'])
+        assert launcher.os.environ['CUDA_VISIBLE_DEVICES'] == cuda_devices
+        assert launcher.os.environ['ASCEND_RT_VISIBLE_DEVICES'] == '3,1,2,0'
 
 
 @pytest.mark.parametrize('monitoring_port', [None, 9300])
@@ -67,6 +108,37 @@ def test_monitoring_ports_follow_local_dp_ranks(launcher, monitoring_port):
             assert 'monitoring_port' not in kwargs
         else:
             assert kwargs['monitoring_port'] == 9300 + rank
+
+
+@pytest.mark.parametrize('settings,workers_per_replica', [
+    (dict(tp=8, mlp_tp_size=4), 2),
+    (dict(tp=8, moe_tp_size=4), 4),
+    (dict(tp=4, ep=8, mlp_tp_size=1), 4),
+    (dict(tp=4), 2),
+])
+def test_pytorch_dp_launch_uses_attention_group_width(launcher, settings, workers_per_replica):
+    config = PytorchEngineConfig(dp=2, **settings)
+    launcher.launch_server(1, 0, '/unused', config, server_port=9200)
+    calls = launcher.mp.Process.call_args_list
+    assert len(calls) == 2
+    for rank, process_call in enumerate(calls):
+        assert process_call.kwargs['kwargs']['backend_config'].dp_rank == rank
+        first = rank * workers_per_replica
+        assert process_call.kwargs['args'][0] == list(range(first, first + workers_per_replica))
+
+
+def test_pytorch_dp_launch_rejects_inconsistent_topology_before_spawn(launcher):
+    config = PytorchEngineConfig(tp=8, dp=2, ep=8, attn_tp_size=2)
+    with pytest.raises(ValueError, match='attn_tp_size'):
+        launcher.launch_server(1, 0, '/unused', config)
+    launcher.mp.Process.assert_not_called()
+
+
+@pytest.mark.parametrize('nodes,rank', [(3, 0), (2, 2), (0, 0)])
+def test_pytorch_dp_launch_rejects_incomplete_node_layout(launcher, nodes, rank):
+    with pytest.raises(ValueError, match='nodes|node_rank'):
+        launcher.launch_server(nodes, rank, '/unused', PytorchEngineConfig(dp=2, tp=8))
+    launcher.mp.Process.assert_not_called()
 
 
 @pytest.mark.parametrize('port', [0, -1, 65535, 9200, 9207, 9193])

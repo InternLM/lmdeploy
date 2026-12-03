@@ -48,13 +48,17 @@ class ConfigBuilder:
             engine_config.cudagraph_capture_batch_sizes = normalize_cudagraph_capture_batch_sizes(
                 capture_sizes, engine_config.max_batch_size)
 
-        if engine_config.dp != 1:
-            if engine_config.tp == 1 and engine_config.ep == 1:
-                logger.warning('Data parallelism is enabled but tensor parallelism and '
-                               'expert parallelism are not enabled. Setting dp=1.')
-                engine_config.dp = 1
-                engine_config.dp_rank = 0
+        return ConfigBuilder.normalize_dp(engine_config)
 
+    @staticmethod
+    def normalize_dp(engine_config: PytorchEngineConfig):
+        """Apply the engine's DP fallback before allocating workers."""
+        if engine_config.dp > 1 and engine_config.tp == engine_config.ep == 1:
+            get_logger('lmdeploy').warning('Data parallelism is enabled but tensor parallelism and '
+                                          'expert parallelism are not enabled. Setting dp=1.')
+            engine_config = copy.copy(engine_config)
+            engine_config.dp = 1
+            engine_config.dp_rank = 0
         return engine_config
 
     @staticmethod
@@ -110,6 +114,9 @@ class ConfigBuilder:
     def build_dist_config(engine_config: PytorchEngineConfig):
         """Build dist config."""
         dist_config = DistConfig.from_engine_config(engine_config=engine_config)
+        if dist_config.dp * dist_config.attn_tp != dist_config.world_size:
+            raise ValueError(f'attn_tp_size ({dist_config.attn_tp}) times dp ({dist_config.dp}) '
+                             f'must equal world_size ({dist_config.world_size})')
         return dist_config
 
     @staticmethod
