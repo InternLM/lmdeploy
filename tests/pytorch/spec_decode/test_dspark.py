@@ -756,6 +756,9 @@ def test_dspark_checkpoint_head_uses_build_precision(fp32):
     dtype = torch.float32 if fp32 else torch.bfloat16
     assert own_head.weight.dtype == dtype
     assert model.markov_head.markov_w1.weight.dtype == torch.bfloat16
+    assert model.markov_head.markov_w2.weight.dtype == dtype
+    bias, _ = model.sequential_head_step(torch.tensor([1]), None, None)
+    assert bias.dtype == dtype
     hidden = torch.ones(1, 2, 8, dtype=torch.bfloat16)
     torch.testing.assert_close(model.compute_base_logits(hidden),
                                torch.nn.functional.linear(hidden.to(dtype), weight.to(dtype)))
@@ -773,6 +776,38 @@ def test_dspark_shared_fp32_head(dtype):
 
     hidden = torch.randn(2, 3, 4, dtype=dtype)
     torch.testing.assert_close(model.compute_base_logits(hidden), head(hidden.float()))
+
+
+@pytest.mark.parametrize('missing', ['qweight', 'scales', 'qzeros'])
+def test_dspark_awq_fc_validation_across_shards(missing):
+    from transformers import Qwen3Config
+
+    from lmdeploy.pytorch.config import QuantizationConfig
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
+    from lmdeploy.pytorch.models.patch import build_model_context
+
+    quant = dict(quant_method='awq', bits=4, group_size=128)
+    cfg = Qwen3Config(vocab_size=256, hidden_size=128, num_hidden_layers=0,
+                      draft_vocab_size=256, markov_rank=8, markov_head_type='vanilla',
+                      dspark_sample_from_anchor=True, dspark_draft_query_len=5,
+                      dspark_num_speculative_tokens=5, quantization_config=quant)
+    ctx = SpecModelBuildContext(target_aux_hidden_state_layers=(0,), speculative_mask_token_id=255)
+    with build_model_context(BuildModelContext(spec_model_ctx=ctx, quant_config=QuantizationConfig(**quant))):
+        model = Qwen3DSparkModel(cfg, ctx_mgr=None, dtype=torch.float16, device='cpu')
+
+    fields = dict(model.fc.named_parameters())
+    assert set(fields) == {'qweight', 'scales', 'qzeros'}
+    model.load_weights((f'markov_head.{k}', torch.ones_like(v)) for k, v in model.markov_head.named_parameters())
+    model.load_weights((f'model.fc.{k}', torch.ones_like(v)) for k, v in fields.items() if k != missing)
+    # A failed load must not count the missing field as present.
+    with pytest.raises(AssertionError, match='Attempted to load weight'):
+        model.load_weights([(f'model.fc.{missing}', fields[missing].new_empty(0))])
+    with pytest.raises(ValueError, match=rf'weights: fc\.{missing}\.$'):
+        model.process_weights_after_loading()
+    model.load_weights([(f'model.fc.{missing}', torch.ones_like(fields[missing]))])
+    model.process_weights_after_loading()
+    for p in fields.values():
+        torch.testing.assert_close(p, torch.ones_like(p))
 
 
 @pytest.mark.parametrize('kind,projection', [('gated', 'gate_proj'), ('rnn', 'joint_proj')])

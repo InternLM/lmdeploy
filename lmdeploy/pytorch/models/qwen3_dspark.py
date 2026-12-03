@@ -125,7 +125,7 @@ class Qwen3DSparkModel(DFlashDraftModel):
                     load_weight(self.draft_id_to_target_id, loaded_weight)
                     self._loaded_dspark_weights.add('d2t')
                 continue
-            if name.startswith('markov_head.'):
+            if name.startswith(('markov_head.', 'fc.')):
                 load_weight(own_params[name], loaded_weight)
                 self._loaded_dspark_weights.add(name)
                 continue
@@ -133,8 +133,6 @@ class Qwen3DSparkModel(DFlashDraftModel):
                 load_weight(self.output_head.weight, loaded_weight)
                 self.has_own_output_head = True
                 continue
-            if name == 'fc.weight':
-                self._loaded_dspark_weights.add(name)
             backbone_weights.append((name, loaded_weight))
         super().load_weights(backbone_weights)
 
@@ -147,7 +145,7 @@ class Qwen3DSparkModel(DFlashDraftModel):
             required.add('d2t')
             if not self.has_own_output_head:
                 required.add('lm_head.weight')
-        required.add('fc.weight')
+        required.update(f'fc.{name}' for name, _ in self.fc.named_parameters())
         missing = required - self._loaded_dspark_weights
         if missing:
             raise ValueError(f'DSpark checkpoint is missing required weights: {", ".join(sorted(missing))}.')

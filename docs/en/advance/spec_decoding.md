@@ -207,7 +207,8 @@ Disable periodic decode checkpoints for this target.
 
 For this checkpoint, `PytorchEngineConfig(hf_overrides={"fp32_lm_head": True})` enables FP32 output
 projection for both the target and the draft. The draft keeps its own checkpoint head; no additional
-`SpeculativeConfig` option is needed. This does not change the precision of the draft backbone or Markov head.
+`SpeculativeConfig` option is needed. The draft backbone and the vanilla Markov head's W1 embedding keep their original
+precision. Its W2 output projection and the resulting Markov bias use FP32.
 
 The GLM draft requires paged CUDA FA3 for its block-anchored causal sliding window: all rows of a proposal
 block share one history cutoff, while each row can see only its causal prefix inside the block.
