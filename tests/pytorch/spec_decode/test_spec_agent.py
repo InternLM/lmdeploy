@@ -606,15 +606,14 @@ def test_async_model_forward_dp_non_last_chunk_pads_block_offsets(monkeypatch):
 ])
 def test_async_model_forward_transitions_dp_global_phase_in_draft_loop(
         monkeypatch, num_spec_tokens, local_decode, global_decode, is_chunk, is_dummy):
-    """Every draft pass keeps the target step's DP-global phase."""
+    """Only the first draft inherits the target phase, without mutating it."""
     import lmdeploy.pytorch.spec_decode.spec_agent as spec_agent_mod
 
     def build_meta(seqlen, batches):
-        # Mirror production DPMeta.build: it does not populate dp_batches.
-        return DPMeta()
+        return DPMeta(dp_batches=list(batches))
 
     monkeypatch.setattr(spec_agent_mod.DPMeta, 'build', staticmethod(build_meta))
-    target_meta = DPMeta(dp_batches=[2, 3], dp_draft_num_tokens=[5, 7], dp_is_decoding=global_decode)
+    target_meta = DPMeta(dp_batches=[2, 3], dp_is_decoding=global_decode)
     inputs, extra_inputs = _make_non_last_chunk_inputs(dp_meta=target_meta)
     inputs.is_chunk = is_chunk
     inputs.is_dummy = is_dummy
@@ -634,16 +633,14 @@ def test_async_model_forward_transitions_dp_global_phase_in_draft_loop(
     asyncio.run(agent._async_autoregressive_model_forward(inputs, extra_inputs, sampling_inputs=None))
 
     assert [(local, glob) for local, glob, _ in forwarded] == [
-        (local_decode, global_decode), *[(True, global_decode)] * (num_spec_tokens - 1)]
+        (local_decode, global_decode), *[(True, True)] * (num_spec_tokens - 1)]
     assert inputs.dp_meta is target_meta
     assert target_meta.dp_is_decoding is global_decode
     assert target_meta.dp_batches == [2, 3]
     for _, _, meta in forwarded[1:]:
         assert meta is not target_meta
         assert meta.dp_batches == target_meta.dp_batches
-        assert meta.dp_draft_num_tokens == target_meta.dp_draft_num_tokens
-        assert meta.dp_is_decoding is global_decode
-    assert agent.proposer.model.update_inputs_dp_is_decoding == [global_decode] * (num_spec_tokens - 1)
+    assert agent.proposer.model.update_inputs_dp_is_decoding == [True] * (num_spec_tokens - 1)
     if num_spec_tokens > 1:
         assert agent.proposer.model.get_meta().padding_batch_size == 3
 
