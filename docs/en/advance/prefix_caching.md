@@ -57,10 +57,10 @@ export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
 export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 ```
 
-| Environment variable | Default | Meaning |
-| --- | --- | --- |
-| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | Spacing in tokens, counted from the start of the sequence. `0` disables the grid. |
-| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `2` | Maximum grid points per conversation across prefill and accepted decode. `-1` = unlimited, `0` = none, `1` = at most one, `2` = at most two. |
+| Environment variable                 | Default | Meaning                                                                                                                                      |
+| ------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0`     | Spacing in tokens, counted from the start of the sequence. `0` disables the grid.                                                            |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     | `2`     | Maximum grid points per conversation across prefill and accepted decode. `-1` = unlimited, `0` = none, `1` = at most one, `2` = at most two. |
 
 Choose a positive interval divisible by both the compact export stride (64 tokens) and the prefill save alignment.
 At interval 4,096, a 5,000-token sequence has one candidate at 4,096 even with KEEP=2.

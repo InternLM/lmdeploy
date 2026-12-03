@@ -47,10 +47,10 @@ export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
 export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 ```
 
-| 环境变量 | 默认值 | 含义 |
-| --- | --- | --- |
-| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | 从序列起点计数，相邻网格点的 token 间隔。`0` 表示关闭网格。 |
-| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `2` | 每个会话最多保留的网格点数，prefill 和已确认的 decode 合计。`-1` 不限，`0` 为零个，`1` 最多一个，`2` 最多两个。 |
+| 环境变量                             | 默认值 | 含义                                                                                                            |
+| ------------------------------------ | ------ | --------------------------------------------------------------------------------------------------------------- |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0`    | 从序列起点计数，相邻网格点的 token 间隔。`0` 表示关闭网格。                                                     |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     | `2`    | 每个会话最多保留的网格点数，prefill 和已确认的 decode 合计。`-1` 不限，`0` 为零个，`1` 最多一个，`2` 最多两个。 |
 
 正间隔应是 compact 导出步长（64 tokens）和 prefill 保存对齐粒度的公倍数。
 间隔 4,096、KEEP=2 时，5,000-token 序列也只有 4,096 一个候选点。

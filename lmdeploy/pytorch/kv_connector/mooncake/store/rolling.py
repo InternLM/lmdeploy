@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Ownership of compact Store checkpoints across the ranks of a local service."""
+"""Ownership of compact Store checkpoints across the ranks of a local
+service."""
 from __future__ import annotations
 
 import logging
@@ -44,7 +45,8 @@ CREATE INDEX collectible ON objects(protected, io, present, eligible);
 
 
 def prepare_registry(config: KVTransferConfig | None, num_nodes: int = 1) -> None:
-    """Create a private ledger once, before copying the config to DP frontends/workers."""
+    """Create a private ledger once, before copying the config to DP
+    frontends/workers."""
     if config is None or config.kv_connector != 'MooncakeStoreConnector':
         return
     keep = envs.store_checkpoint_keep
@@ -70,7 +72,8 @@ def prepare_registry(config: KVTransferConfig | None, num_nodes: int = 1) -> Non
 
 
 class RollingRegistry:
-    """Serialize ownership changes and non-forced removal in one Store namespace."""
+    """Serialize ownership changes and non-forced removal in one Store
+    namespace."""
 
     def __init__(self, path: str):
         self._uri = Path(path).as_uri() + '?mode=rw'
@@ -199,7 +202,8 @@ class RollingRegistry:
             db.executemany('DELETE FROM objects WHERE key=?', [(key,) for key in gone])
 
     def forget_evicted(self, store) -> None:
-        """Drop ledger entries for protected keys evicted by the Store itself."""
+        """Drop ledger entries for protected keys evicted by the Store
+        itself."""
         with self._transaction() as db:
             now = time.monotonic()
             rows = db.execute('SELECT key FROM objects WHERE protected=1 AND io=0 AND eligible<=? '

@@ -248,7 +248,8 @@ class CacheConfig:
 
     @property
     def store_checkpoint_interval(self) -> int:
-        """Absolute grid for accepted Store snapshots, independent of local decode retention."""
+        """Absolute grid for accepted Store snapshots, independent of local
+        decode retention."""
         if (not self.use_mooncake_store or not self.kv_transfer_config.is_kv_producer
                 or not self.prefill_save_last_only or self.compact_state_capacity is None
                 or self.compact_state_capacity.runtime_is_auxiliary):
