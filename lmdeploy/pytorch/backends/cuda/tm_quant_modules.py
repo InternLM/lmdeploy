@@ -75,6 +75,7 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
         self._published = False
         self._ready_event: torch.cuda.Event | None = None
         self._ready_waited = False
+        self._bf16_warned = False
 
     def _release(self):
         weights, self._weights = self._weights, []
@@ -196,6 +197,15 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
         _fmt, _in, activation_dtype = _lane_plan_kwargs(self.lane, self.fp8_block_out)
         x = x.flatten(0, -2)
         if input_dtype != activation_dtype:
+            if input_dtype == torch.bfloat16 and activation_dtype == torch.float16 and not self._bf16_warned:
+                # bf16-trained models (e.g. Gemma-class) keep residual-stream
+                # values above the fp16 max: the narrowing below can turn
+                # activations into inf. Warn once when it actually happens.
+                self._bf16_warned = True
+                logger.warning(
+                    'nvfp4 lane: bf16 activations are narrowed to fp16 for the '
+                    'quantized GEMM; values above 65504 become inf. If the model '
+                    'is bf16-trained, consider the ct_fp8 lane (bf16-native).')
             x = x.to(activation_dtype)
         if not x.is_contiguous():
             x = x.contiguous()
