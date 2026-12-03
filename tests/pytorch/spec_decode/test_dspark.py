@@ -843,10 +843,11 @@ def test_dspark_public_fp8_projection_scope(tmp_path, monkeypatch, checkpoint, e
     hf = Qwen3Config(**dims, architectures=['Qwen3DSparkModel'], draft_vocab_size=256, markov_rank=8,
                      target_layer_ids=[0, 3], mask_token_id=255, markov_head_type='vanilla',
                      block_size=4, sample_from_anchor=True)
+    excluded_proj = 'layers.2.mlp.down_proj'
     if checkpoint == 'offline':
-        hf.quantization_config = {**quant, 'modules_to_not_convert': ['unrelated']}
+        hf.quantization_config = {**quant, 'modules_to_not_convert': [excluded_proj]}
     hf.save_pretrained(draft)
-    overrides = {'quantization_config': {'ignored_layers': ['unrelated']}} if checkpoint == 'online_extra' else None
+    overrides = {'quantization_config': {'ignored_layers': [excluded_proj]}} if checkpoint == 'online_extra' else None
     cfg = build_specdecode_config(str(target), SpeculativeConfig(method='dspark', model=str(draft),
                                                                  num_speculative_tokens=3),
                                   PytorchEngineConfig(model_format=None if checkpoint == 'default' else 'fp8',
@@ -855,7 +856,7 @@ def test_dspark_public_fp8_projection_scope(tmp_path, monkeypatch, checkpoint, e
     if checkpoint != 'default':
         # The HF config also feeds the serialized Mooncake cache identity.
         policy = cfg.model_config.hf_config.to_dict()['quantization_config']
-        expected = {'online': ['fc'], 'online_extra': ['unrelated', 'fc'], 'offline': ['unrelated']}
+        expected = {'online': ['fc'], 'online_extra': [excluded_proj, 'fc'], 'offline': [excluded_proj]}
         assert (policy.get('ignored_layers') or policy['modules_to_not_convert']) == expected[checkpoint]
     target_q = QuantizationConfig.from_config(target_hf)
     ctx = BuildModelContext(quant_config=target_q, fp32_lm_head=True, spec_model_ctx=SpecModelBuildContext(
@@ -868,10 +869,11 @@ def test_dspark_public_fp8_projection_scope(tmp_path, monkeypatch, checkpoint, e
     model = proposer.model
     assert ctx.quant_config is target_q and target_q.ignored_layers == ['fc']
     assert len(model.layers) == 5
+    excluded = model.get_submodule(excluded_proj) if checkpoint in ('online_extra', 'offline') else None
     for layer in model.layers:
         # QKV and gate/up are fused: these four modules represent seven HF matrices.
         for proj in (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.gate_up_proj, layer.mlp.down_proj):
-            assert proj.weight.dtype == expected_core
+            assert proj.weight.dtype == (torch.bfloat16 if proj is excluded else expected_core)
     assert model.fc.weight.dtype == expected_fc
     assert all(p.dtype == torch.bfloat16 for n, p in model.named_parameters() if 'norm' in n)
     assert model.get_input_embeddings().weight.dtype == model.markov_head.markov_w1.weight.dtype == torch.bfloat16
