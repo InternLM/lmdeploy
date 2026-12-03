@@ -235,6 +235,8 @@ def model_forward(
     state_cache_engine: StateCacheEngine,
     stream: torch.cuda.Stream = None,
     cache_inputs: CacheCheckpointInputs | None = None,
+    *,
+    decode_warmup_kwargs: dict | None = None,
 ):
     """Perform model forward."""
     compact = inputs.ssm_state_meta
@@ -302,6 +304,8 @@ def model_forward(
                 past_key_values=cache_engine.gpu_cache,
                 context=context,
             )
+            if decode_warmup_kwargs:
+                input_dict.update(decode_warmup_kwargs)
             output = model(**input_dict)
             if replay_enabled:
                 from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm import (
@@ -641,7 +645,8 @@ class BaseModelAgent:
                     inputs.build_dp_meta([num_tokens] * world_size)
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
-                self._forward_impl(inputs)
+                for overrides in self.patched_model.get_decode_warmup_variants():
+                    self._forward_impl(inputs, decode_warmup_kwargs=overrides)
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
@@ -853,6 +858,7 @@ class BaseModelAgent:
                                         num_tokens=num_tokens,
                                         is_sleeping=is_sleeping,
                                         batch_size=batch_size,
+                                        max_kv_seqlen=inputs.max_kv_seqlen,
                                         draft_num_tokens=draft_num_tokens,
                                         block_query_ready=(not is_dummy
                                                            and not self._is_prefill_input_logprobs(inputs)
@@ -915,6 +921,7 @@ class BaseModelAgent:
         inputs.build_dp_meta(all_num_tokens)
         inputs.dp_meta.dp_batches = all_batch_sizes
         inputs.dp_meta.dp_is_decoding = global_is_decoding
+        inputs.dp_meta.max_kv_seqlen = int(gathered_meta.max_kv_seqlen.max())
         if is_spec_enabled:
             inputs.dp_meta.dp_draft_num_tokens = gathered_meta.all_draft_num_tokens
         if is_block_spec_enabled:
@@ -1882,7 +1889,8 @@ class BaseModelAgent:
                 self.memdecode_agent.set_cache_config(self.cache_config)
                 self.memdecode_agent.build_cache_engine(self.cache_stream)
 
-    def _forward_impl(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None):
+    def _forward_impl(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None,
+                      *, decode_warmup_kwargs: dict | None = None):
         output = model_forward(
             self.patched_model,
             inputs,
@@ -1891,6 +1899,7 @@ class BaseModelAgent:
             state_cache_engine=self.state_cache_engine,
             stream=self.stream,
             cache_inputs=cache_inputs,
+            decode_warmup_kwargs=decode_warmup_kwargs,
         )
         return output
 
