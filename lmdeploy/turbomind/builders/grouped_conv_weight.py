@@ -3,7 +3,7 @@
 
 import _turbomind as _tm
 
-from ._base import _CPP_TO_TORCH, Builder
+from ._base import _CPP_TO_TORCH, Builder, SplitSide
 
 GroupedConvWeightConfig = _tm.GroupedConvWeightConfig
 
@@ -12,9 +12,9 @@ class GroupedConvWeightBuilder(Builder):
     """Content-generated grouped conv: kernel_projection (linear) + base_kernel."""
 
     def add_kernel_projection(self, linear):
-        # Conv coefficients depend on the full group layout; replicate for now
-        # (TP-aware split is a later refinement).
-        self._add_linear('kernel_projection', linear, split_side=None)
+        # Row-parallel over hidden: each rank projects its hidden slice and the
+        # partial coefficients are all-reduced before the grouped conv.
+        self._add_linear('kernel_projection', linear, split_side=SplitSide.INPUT)
 
     def add_base_kernel(self, tensor):
         # The conv kernel reads base_kernel at the model compute dtype; the

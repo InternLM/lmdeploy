@@ -83,6 +83,7 @@ class Qwen3Dflash2TextModel(Qwen3TextModel):
 
     def conv(self, pfx):
         c = GroupedConvWeightBuilder(GroupedConvWeightConfig(), self._ctx)
+        c.tp = self._model_tp
         c.add_kernel_projection(self._linear(pfx + 'kernel_projection'))
         c.add_base_kernel(pfx.pop('base_kernel'))
         return c.build()
@@ -97,6 +98,7 @@ class Qwen3Dflash2TextModel(Qwen3TextModel):
 
     def selector(self, pfx):
         s = CandidateSelectorWeightBuilder(CandidateSelectorWeightConfig(), self._ctx)
+        s.tp = self._model_tp
         s.add_hidden_projection(self._linear(pfx + 'hidden_projection'))
         s.add_predecessor_codebook(pfx.pop('predecessor_codebook'))
         s.add_successor_codebook(pfx.pop('successor_codebook'))

@@ -119,6 +119,34 @@ def test_candidate_selector_matches_reference(dtype):
     torch.testing.assert_close(out, ref, atol=2e-4 if dtype == torch.float16 else 2e-2, rtol=0)
 
 
+@KERNELS_REQUIRED
+@pytest.mark.parametrize('dtype', DTYPES)
+def test_candidate_selector_rank_shard_matches_reference(dtype):
+    # The TP2 selector shards the rank axis and all-reduces the fp32 edge sum.
+    torch.manual_seed(0)
+    batch, length, top_k, rank, vocab = 1, 2, 4, 8, 16
+    hidden = torch.randn(batch, length, rank, dtype=dtype, device='cuda') * 0.5
+    unary = torch.randn(batch, length, top_k, dtype=torch.float32, device='cuda')
+    predecessor = torch.randn(vocab, rank, dtype=dtype, device='cuda') * 0.5
+    successor = torch.randn(vocab, rank, dtype=dtype, device='cuda') * 0.5
+    candidate_ids = torch.randint(0, vocab, (batch, length, top_k), dtype=torch.int32, device='cuda')
+    anchor = torch.randint(0, vocab, (batch, ), dtype=torch.int32, device='cuda')
+
+    half = rank // 2
+    zero_unary = torch.zeros_like(unary)
+    parts = []
+    for r in range(2):
+        lo, hi = r * half, (r + 1) * half
+        # Only rank 0 adds the rank-invariant unary term; the reduce sums it once.
+        u = unary if r == 0 else zero_unary
+        parts.append(
+            dflash2_kernels.candidate_selector_scores(hidden[..., lo:hi], u, predecessor[:, lo:hi],
+                                                      successor[:, lo:hi], candidate_ids, anchor, top_k))
+    out = parts[0] + parts[1]
+    ref = ref_selector(hidden.float(), unary, predecessor.float(), successor.float(), candidate_ids, anchor, top_k)
+    torch.testing.assert_close(out, ref, atol=2e-4 if dtype == torch.float16 else 2e-2, rtol=0)
+
+
 def _attention_inputs(dtype=torch.float16):
     torch.manual_seed(0)
     tq, tc, nh, nkv, head_dim = 3, 5, 4, 2, 128

@@ -66,6 +66,7 @@ Tensor Dflash2Model::ForwardBlock(const Tensor& block_embeddings,
     Tensor o{{rows, hidden_}, dtype, kDEVICE};
     Tensor red{{rows, hidden_}, dtype, kDEVICE};
     Tensor convd{{rows, 2 * taps * G}, dtype, kDEVICE};
+    Tensor convd_red{{rows, 2 * taps * G}, dtype, kDEVICE};
     Tensor convout{{rows, hidden_}, dtype, kDEVICE};
     Tensor gating{{rows, inter_local_}, dtype, kDEVICE};
     Tensor inter{{rows, inter_local_}, dtype, kDEVICE};
@@ -85,9 +86,26 @@ Tensor Dflash2Model::ForwardBlock(const Tensor& block_embeddings,
         if (!c) {
             return;
         }
+        const int tp_size = ctx_.comm.d_comm ? ctx_.comm.d_comm->n_ranks(ctx_.comm.d_tp_group) : 1;
+        const int tp_rank = ctx_.comm.d_comm ? ctx_.comm.d_comm->rank(ctx_.comm.d_tp_group) : 0;
         const void* base;
         if (prepare) {
-            lin.Forward(y, *c->kernel_projection, convd);
+            if (tp_size > 1) {
+                const int kh = hidden_ / tp_size;
+                Tensor    conv_in{{rows, kh}, dtype, kDEVICE};
+                GenericCopy(y.slice({0, tp_rank * kh}, {rows, kh}), conv_in, stream);
+                lin.Forward(conv_in, *c->kernel_projection, convd);
+                ctx_.comm.d_comm->AllReduceSum(convd.raw_data(),
+                                               convd_red.raw_data(),
+                                               (size_t)rows * 2 * taps * G,
+                                               dtype,
+                                               ctx_.comm.d_tp_group,
+                                               stream);
+                Copy(convd_red, convd);
+            }
+            else {
+                lin.Forward(y, *c->kernel_projection, convd);
+            }
             // The kernel assumes contiguous [rows, taps*G] rows; the raw slice
             // of the [rows, 2*taps*G] projection is strided, so repack it.
             GenericCopy(convd.slice({0, 0}, {rows, taps * G}), conv_side0, stream);
@@ -253,8 +271,9 @@ void Dflash2Model::Propose(const Tensor&       block_hidden,
     const auto&    dw    = draft_.weights();
     const DataType dtype = dw.data_type;
 
-    Tensor mask_h = block_hidden.slice({1, 0}, {L, hidden_});
-    Tensor sel_h{{L, sel_rank_}, dtype, kDEVICE};
+    Tensor    mask_h = block_hidden.slice({1, 0}, {L, hidden_});
+    const int local_rank = static_cast<int>(spec_weights_.selector->hidden_projection->output_dim);
+    Tensor    sel_h{{L, local_rank}, dtype, kDEVICE};
     ctx_.linear->Forward(mask_h, *spec_weights_.selector->hidden_projection, sel_h);
 
     const auto& hw    = target_.weights();
@@ -266,10 +285,21 @@ void Dflash2Model::Propose(const Tensor&       block_hidden,
     Tensor       unary{{L, top_k_}, DataType::kFloat32, kDEVICE};
     invokeDflash2TopK(cand.data(), unary.data<float>(), logits.raw_data(), L, vocab, stride, top_k_, dtype, stream);
 
+    // The unary term is rank-invariant, so only one rank contributes it; other
+    // ranks pass zeros and the post-shard all-reduce sums it exactly once.
+    const int    tp_rank    = ctx_.comm.d_comm ? ctx_.comm.d_comm->rank(ctx_.comm.d_tp_group) : 0;
+    const float* unary_ptr  = unary.data<float>();
+    Tensor       unary_zero;
+    if (tp_rank != 0) {
+        unary_zero = Tensor{{L, top_k_}, DataType::kFloat32, kDEVICE};
+        cudaMemsetAsync(unary_zero.raw_data(), 0, (size_t)L * top_k_ * sizeof(float), stream);
+        unary_ptr = unary_zero.data<float>();
+    }
+
     Tensor edge{{L, top_k_, top_k_}, DataType::kFloat32, kDEVICE};
     invokeCandidateSelector(edge.data<float>(),
                             sel_h.raw_data(),
-                            unary.raw_data(),
+                            unary_ptr,
                             spec_weights_.selector->predecessor_codebook.raw_data(),
                             spec_weights_.selector->successor_codebook.raw_data(),
                             cand.data(),
@@ -278,11 +308,24 @@ void Dflash2Model::Propose(const Tensor&       block_hidden,
                             L,
                             top_k_,
                             vocab,
-                            sel_rank_,
+                            local_rank,
                             dtype,
                             stream);
 
-    invokeDflash2GreedyChain(tokens.data(), edge.data<float>(), cand.data(), L, top_k_, stream);
+    const float* edge_ptr = edge.data<float>();
+    Tensor       edge_sum;
+    if (ctx_.comm.d_comm) {
+        edge_sum = Tensor{{L, top_k_, top_k_}, DataType::kFloat32, kDEVICE};
+        ctx_.comm.d_comm->AllReduceSum(edge.raw_data(),
+                                       edge_sum.raw_data(),
+                                       (size_t)L * top_k_ * top_k_,
+                                       DataType::kFloat32,
+                                       ctx_.comm.d_tp_group,
+                                       stream);
+        edge_ptr = edge_sum.data<float>();
+    }
+
+    invokeDflash2GreedyChain(tokens.data(), edge_ptr, cand.data(), L, top_k_, stream);
 }
 
 TM_REGISTER_SPECULATIVE_MODEL("dflash2", Dflash2Model);
