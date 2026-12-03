@@ -32,6 +32,7 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_select_groups_cuda,
     kpool_select_prefill_cuda,
     kpool_write_token_cache_cuda,
+    validate_kpool_group_topk,
 )
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
@@ -810,6 +811,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
                  all_reduce: bool = True):
+        if device is not None and torch.device(device).type == 'cuda':
+            validate_kpool_group_topk(config.index_topk // config.index_kpool)
         super().__init__(config,
                          layer_idx,
                          dtype=dtype,

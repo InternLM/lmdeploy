@@ -112,7 +112,7 @@ def _check_prefill_selection(rank):
         torch.testing.assert_close(ids, torch.stack(expected), rtol=0, atol=0)
 
 
-def _check_prefix(rank):
+def _check_prefix(rank, override_topk=None):
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
@@ -133,7 +133,12 @@ def _check_prefix(rank):
             '{"model_type":"glm5_next","text_config":{"num_hidden_layers":4,"index_kpool":4,"index_topk":2048}}')
         config = ModelConfig.from_pretrained(checkpoint, dtype='bfloat16',
                                              dist_config=get_dist_manager().current_context().dist_config,
-                                             hf_overrides={'text_config': {'index_topk': 8192}})
+                                             hf_overrides={'text_config': {'index_topk': override_topk}}
+                                             if override_topk is not None else None)
+    chunks = [(7, 3), (129, 65), (132, 127), (2048, 128)]
+    if override_topk is not None:
+        # The override keeps this prefix on the dense path past the checkpoint's original cutoff.
+        chunks.append((2050, 130))
     for dtype in (torch.bfloat16, torch.float8_e4m3fn):
         config.mla_kv_cache_dtype = 'fp8_ds_mla' if dtype == torch.float8_e4m3fn else 'bfloat16'
         width = 656 if config.use_mla_fp8_cache else 512
@@ -141,8 +146,7 @@ def _check_prefix(rank):
         reference = torch.zeros_like(pages)
         table = torch.arange(66, device='cuda', dtype=torch.int32).view(33, 2).T.flip(1).contiguous()
         start = (0, 0)
-        # The last chunk reuses 2,048 tokens and appends two past the checkpoint's original cutoff.
-        for end in ((7, 3), (129, 65), (132, 127), (2048, 128), (2050, 130)):
+        for end in chunks:
             q = torch.tensor([e - s for e, s in zip(end, start)], device='cuda', dtype=torch.int32)
             kv = torch.tensor(end, device='cuda', dtype=torch.int32)
             cu_q = torch.nn.functional.pad(q.cumsum(0, dtype=torch.int32), (1, 0))
@@ -369,7 +373,8 @@ def _worker(rank, rendezvous, case, tp=2, dcp=2):
         with get_dist_manager().context(context):
             checks = {'cache': _check_cache, 'topk': _check_selection,
                       'topk_8192': lambda rank: _check_selection(rank, 8192), 'prefill_topk': _check_prefill_selection,
-                      'prefix': _check_prefix, 'draft': _check_draft, 'pool_writes': _check_pool_writes,
+                      'prefix': _check_prefix, 'prefix_override': lambda rank: _check_prefix(rank, 8192),
+                      'draft': _check_draft, 'pool_writes': _check_pool_writes,
                       'graph': _check_graph, 'fp8_graph': lambda rank: _check_graph(rank, fp8=True),
                       'sparse_prefill': _check_sparse_prefill}
             checks[case](rank)
@@ -378,9 +383,20 @@ def _worker(rank, rendezvous, case, tp=2, dcp=2):
         dist.destroy_process_group()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires the CUDA KPool backend')
+def test_cuda_kpool_rejects_unsupported_selection_width():
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextSparseAttention
+
+    # 4,096 tokens form 1,024 pools. The CUDA selector has no specialization for this width.
+    config = SimpleNamespace(index_topk=4096, index_kpool=4)
+    with pytest.raises(ValueError, match='index_topk.*1024 pools'):
+        Glm5NextSparseAttention(config, layer_idx=0, device=torch.device('cuda'))
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2 or any(torch.cuda.get_device_capability(i)[0] != 9 for i in (0, 1)),
                     reason='requires two Hopper CUDA devices')
-@pytest.mark.parametrize('case', ['cache', 'topk', 'topk_8192', 'prefill_topk', 'prefix', 'draft', 'pool_writes',
+@pytest.mark.parametrize('case', ['cache', 'topk', 'topk_8192', 'prefill_topk', 'prefix', 'prefix_override',
+                                  'draft', 'pool_writes',
                                   'graph', 'fp8_graph', 'sparse_prefill'])
 def test_kpool_dcp_against_unsharded_reference(tmp_path, case):
     mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), case), nprocs=2)

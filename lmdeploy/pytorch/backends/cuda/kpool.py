@@ -313,6 +313,13 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
     return kpool_expand_groups_cuda(selected, lengths, pool_size, topk, seq_lens=seq)
 
 
+def validate_kpool_group_topk(group_topk: int) -> None:
+    """Check the configured number of closed pools against the CUDA
+    selector."""
+    if not is_sparse_index_topk_supported(group_topk):
+        raise ValueError(f'GLM-5.3 index_topk selects {group_topk} pools, which the CUDA selector does not support.')
+
+
 def kpool_select_groups_cuda(
     logits: Tensor,
     group_lengths: Tensor,
@@ -324,10 +331,7 @@ def kpool_select_groups_cuda(
 ) -> Tensor:
     """Select pooled groups with LMDeploy's shared sparse-index Top-K
     kernel."""
-    if not is_sparse_index_topk_supported(group_topk):
-        raise ValueError(
-            'The GLM-5.3 KPool selector only supports group_topk=512 or 2048, '
-            f'got {group_topk}.')
+    validate_kpool_group_topk(group_topk)
     if logits.ndim != 2 or logits.dtype != torch.float32:
         raise ValueError(
             'KPool logits must be a two-dimensional float32 tensor, got '

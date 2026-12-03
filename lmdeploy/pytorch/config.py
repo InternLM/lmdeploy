@@ -602,8 +602,8 @@ class ModelConfig:
     mla_kv_cache_dtype: str | None = None
     mla_index_topk: int | None = None
     # KPool selects groups separately from the generic DSA token indexer.
-    kpool_topk: int | None = None
-    dcp_interleave: int = 1
+    kpool_topk: int | None = field(default=None, kw_only=True)
+    dcp_interleave: int = field(default=1, kw_only=True)
     # Custom indexers (e.g. GLM KPool) can use the packed MLA cache without NSA.
     supports_mla_fp8_cache: bool = False
     # Custom sparse indexers also need score memory without selecting NSA.
@@ -651,6 +651,9 @@ class ModelConfig:
 
     # update cache config
     update_cache_config_func: Any = None
+    # Some cache dimensions depend on the final, overridden HF config.
+    _finalize_cache_layout: Callable[['ModelConfig'], None] | None = field(
+        default=None, init=False, repr=False, compare=False)
 
     # Number of contiguous TP ranks that own the same logical KV-head shard.
     num_replicate_key_value_heads: int = 1
@@ -735,8 +738,19 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
-            hf_overrides=hf_overrides,
         )
+        fp32_lm_head = False
+        if hf_overrides is not None:
+            logger.warning(f'Overriding HF config with {hf_overrides}')
+            fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
+            override_hf_config(model_config.hf_config, hf_overrides)
+
+        finalize_cache_layout = getattr(model_config, '_finalize_cache_layout', None)
+        if finalize_cache_layout is not None:
+            finalize_cache_layout(model_config)
+
+        # for fp32 head
+        model_config.fp32_lm_head = fp32_lm_head
         model_config.tie_word_embeddings = getattr(hf_config, 'tie_word_embeddings', False)
 
         # for serialization of transformers modules
@@ -760,17 +774,12 @@ class ModelConfig:
         num_spec_tokens: int = 0,
         enable_replayssm: bool = False,
         replayssm_buffer_len: int = 16,
-        hf_overrides: dict[str, Any] = None,
     ):
         """From huggingface config."""
         from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
         if dist_config is None:
             dist_config = DistConfig()
         tp = dist_config.attn_tp
-        if hf_overrides is not None:
-            logger.warning(f'Overriding HF config with {hf_overrides}')
-            # Builders can consume fields that determine cache allocation before the remaining overrides are applied.
-            hf_overrides = hf_overrides.copy()
 
         model_config = AutoModelConfigBuilder.build(
             hf_config,
@@ -782,7 +791,6 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
-            hf_overrides=hf_overrides,
         )
 
         if model_config.k_head_dim is None:
@@ -836,10 +844,6 @@ class ModelConfig:
         # update eos_token_id to list
         if isinstance(model_config.eos_token_id, int):
             model_config.eos_token_id = [model_config.eos_token_id]
-
-        if hf_overrides is not None:
-            model_config.fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
-            override_hf_config(model_config.hf_config, hf_overrides)
 
         return model_config
 
