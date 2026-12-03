@@ -210,6 +210,11 @@ projection for both the target and the draft. The draft keeps its own checkpoint
 `SpeculativeConfig` option is needed. The draft backbone and the vanilla Markov head's W1 embedding keep their original
 precision. Its W2 output projection and the resulting Markov bias use FP32.
 
+Loading the native FP8 target alone leaves the published BF16 draft unchanged. With explicit online
+`model_format="fp8"`, only the draft backbone's attention and MLP projections are quantized (35 matrices
+across five layers); its auxiliary `fc` projection stays BF16. Already-quantized draft checkpoints use
+their own weight and scale layout.
+
 The GLM draft requires paged CUDA FA3 for its block-anchored causal sliding window: all rows of a proposal
 block share one history cutoff, while each row can see only its causal prefix inside the block.
 To reuse identical checkpoints across mount paths, set the same `model_name` and versioned `cache_prefix` in

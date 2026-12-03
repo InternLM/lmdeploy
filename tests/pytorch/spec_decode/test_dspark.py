@@ -818,6 +818,66 @@ def test_dspark_build_uses_independent_quant_config(monkeypatch, draft_fp8, targ
     assert proposer.model.markov_head.markov_w2.weight.dtype == torch.float32
 
 
+@pytest.mark.parametrize('checkpoint,expected_fc,expected_core', [
+    ('default', torch.bfloat16, torch.bfloat16),
+    ('online', torch.bfloat16, torch.float8_e4m3fn),
+    ('online_extra', torch.bfloat16, torch.float8_e4m3fn),
+    ('offline', torch.float8_e4m3fn, torch.float8_e4m3fn),
+])
+def test_dspark_public_fp8_projection_scope(tmp_path, monkeypatch, checkpoint, expected_fc, expected_core):
+    from transformers import Qwen3Config
+
+    from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+    from lmdeploy.pytorch.config import DistConfig, QuantizationConfig
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
+    from lmdeploy.pytorch.spec_decode.config import build_specdecode_config
+
+    monkeypatch.setattr('lmdeploy.pytorch.config.is_bf16_supported', lambda _: True)
+    draft, target = tmp_path / 'draft', tmp_path / 'target'
+    quant = dict(quant_method='fp8', fmt='e4m3', weight_block_size=[128, 128])
+    dims = dict(vocab_size=256, hidden_size=128, intermediate_size=256, num_attention_heads=2,
+                num_key_value_heads=1, head_dim=64, num_hidden_layers=5, dtype='bfloat16')
+    target_hf = Qwen3Config(**dims, architectures=['Qwen3ForCausalLM'],
+                            quantization_config={**quant, 'modules_to_not_convert': ['fc']})
+    target_hf.save_pretrained(target)
+    hf = Qwen3Config(**dims, architectures=['Qwen3DSparkModel'], draft_vocab_size=256, markov_rank=8,
+                     target_layer_ids=[0, 3], mask_token_id=255, markov_head_type='vanilla',
+                     block_size=4, sample_from_anchor=True)
+    if checkpoint == 'offline':
+        hf.quantization_config = {**quant, 'modules_to_not_convert': ['unrelated']}
+    hf.save_pretrained(draft)
+    overrides = {'quantization_config': {'ignored_layers': ['unrelated']}} if checkpoint == 'online_extra' else None
+    cfg = build_specdecode_config(str(target), SpeculativeConfig(method='dspark', model=str(draft),
+                                                                 num_speculative_tokens=3),
+                                  PytorchEngineConfig(model_format=None if checkpoint == 'default' else 'fp8',
+                                                      hf_overrides=overrides),
+                                  CacheConfig(8, 64, 0, 64, kernel_block_size=64), DistConfig())
+    if checkpoint != 'default':
+        # The HF config also feeds the serialized Mooncake cache identity.
+        policy = cfg.model_config.hf_config.to_dict()['quantization_config']
+        expected = {'online': ['fc'], 'online_extra': ['unrelated', 'fc'], 'offline': ['unrelated']}
+        assert (policy.get('ignored_layers') or policy['modules_to_not_convert']) == expected[checkpoint]
+    target_q = QuantizationConfig.from_config(target_hf)
+    ctx = BuildModelContext(quant_config=target_q, fp32_lm_head=True, spec_model_ctx=SpecModelBuildContext(
+        target_aux_hidden_state_layers=cfg.target_layer_ids, speculative_mask_token_id=cfg.mask_token_id))
+    proposer = DSpark(cfg, device='cpu')
+    embedding = torch.nn.Embedding(256, 128, dtype=torch.bfloat16)
+    head = torch.nn.Linear(128, 256, bias=False, dtype=torch.float32)
+    proposer.build_model(empty_init=True, target_model=SimpleNamespace(get_input_embeddings=lambda: embedding,
+                                                                       lm_head=head), build_model_ctx=ctx)
+    model = proposer.model
+    assert ctx.quant_config is target_q and target_q.ignored_layers == ['fc']
+    assert len(model.layers) == 5
+    for layer in model.layers:
+        # QKV and gate/up are fused: these four modules represent seven HF matrices.
+        for proj in (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.gate_up_proj, layer.mlp.down_proj):
+            assert proj.weight.dtype == expected_core
+    assert model.fc.weight.dtype == expected_fc
+    assert all(p.dtype == torch.bfloat16 for n, p in model.named_parameters() if 'norm' in n)
+    assert model.get_input_embeddings().weight.dtype == model.markov_head.markov_w1.weight.dtype == torch.bfloat16
+    assert model.output_head.weight.dtype == model.markov_head.markov_w2.weight.dtype == torch.float32
+
+
 def _build_quantized_dspark(quant):
     from transformers import Qwen3Config
 

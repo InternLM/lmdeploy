@@ -202,6 +202,10 @@ GLM-5.3-Flash 使用独立草稿模型 `RedHatAI/GLM-5.3-Flash-speculator.dspark
 对于该 checkpoint，`PytorchEngineConfig(hf_overrides={"fp32_lm_head": True})` 同时启用主模型和草稿模型的 FP32 输出投影。
 草稿仍使用自身 checkpoint 的输出头，无需为 `SpeculativeConfig` 额外设置精度；草稿主干和 vanilla Markov head 的 W1 嵌入保持原精度，W2 输出投影及其产生的 Markov 偏置使用 FP32。
 
+仅加载原生 FP8 主模型时，发布的 BF16 草稿保持 BF16。显式设置 `model_format="fp8"` 在线量化时，
+草稿仅量化五层 attention 和 MLP 的 35 个投影矩阵，辅助投影 `fc` 保持 BF16。
+加载已量化的草稿 checkpoint 时，仍使用 checkpoint 自己的权重与 scale 布局。
+
 GLM 草稿的因果滑窗当前需要 CUDA paged FA3：同一提议块的各行共享历史左界，各行只能看到块内的因果前缀。
 跨挂载路径复用相同 checkpoint 时，在生产端和消费端的 `kv_connector_extra_config` 中设置相同的两项，
 例如 `{"model_name":"glm53-flash","cache_prefix":"target-r1-dspark-r1"}`。这里的 `model_name` 是 connector 的名称，
