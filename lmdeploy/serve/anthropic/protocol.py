@@ -152,7 +152,8 @@ class MessagesRequest(BaseModel):
     )
     return_token_ids: bool | None = Field(
         default=False,
-        description=('Whether to include output token IDs in the response.'),
+        description=('Whether to include output token IDs in the response. '
+                     'When enabled for a non-streaming request, also include `prompt_token_ids`.'),
     )
     return_logprob: bool | None = Field(
         default=False,
