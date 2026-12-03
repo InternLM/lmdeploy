@@ -7,6 +7,8 @@ from itertools import chain
 from math import gcd
 from typing import TYPE_CHECKING
 
+from lmdeploy.pytorch import envs
+
 if TYPE_CHECKING:
     from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs
@@ -122,6 +124,55 @@ def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
         if start < step < end:
             step = start // alignment * alignment
     return step or None
+
+
+def store_grid_points(end: int | None, interval: int, keep: int) -> range:
+    """Eligible internal grid positions.
+
+    A range supports constant-time membership even without a cap.
+    """
+    if not end or interval <= 0 or keep == 0:
+        return range(0)
+    last = (end - 1) // interval
+    first = 1 if keep == -1 else max(1, last - keep + 1)
+    return range(first * interval, (last + 1) * interval, interval)
+
+
+def rolling_prefill_positions(end: int | None, interval: int, keep: int) -> tuple[int, ...]:
+    """Positions claimed by a rolling turn, including its ordinary
+    checkpoint."""
+    if not end or interval <= 0:
+        return ()
+    return (*store_grid_points(end, interval, keep), end)
+
+
+def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int, interval: int) -> int:
+    """Pick the deepest interval boundary in this scheduled prefill."""
+    meta = seq._seq_meta
+    stride = meta.compact_prefill_checkpoint_stride
+    if (interval <= 0 or not stride or not meta.enable_mooncake_store or not meta.prefill_save_last_only
+            or interval % meta.prefill_save_alignment or interval % stride or seq.history_embeddings):
+        return 0
+    # Keep each selected boundary discoverable by later requests, regardless
+    # of which prefix its producer originally restored.
+    step = end // interval * interval
+    last = get_last_prefill_save_step(seq)
+    if step in store_grid_points(last, interval, envs.store_checkpoint_keep) and start < step <= end:
+        if step != end and (step - start) % stride:
+            return 0
+        return step if seq.is_prefix_cache_boundary_safe(step) else 0
+    return 0
+
+
+def get_store_decode_step(seq: 'SchedulerSequence', minimum: int, maximum: int) -> int | None:
+    """First absolute Store grid boundary retained by this forward after the
+    prompt."""
+    interval = seq._seq_meta.store_checkpoint_interval
+    if interval <= 0 or envs.store_checkpoint_keep == 0 or seq.logprob_start_pos >= 0:
+        return None
+    earliest = max(minimum, seq.input_end_pos, 1)
+    grid = (earliest + interval - 1) // interval * interval
+    return grid if grid <= maximum and seq.is_prefix_cache_boundary_safe(grid) else None
 
 
 def get_decode_save_step(seq: 'SchedulerSequence', min_step: int, max_step: int) -> int | None:

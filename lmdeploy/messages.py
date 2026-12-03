@@ -38,6 +38,8 @@ class KVTransferConfig:
     kv_role: KVTransferRole | None = None
     kv_connector_extra_config: dict[str, Any] = field(default_factory=dict)
 
+    _rolling_store_db: str | None = field(default=None, init=False, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         """Validate connector configuration."""
         supported_roles = ('kv_producer', 'kv_consumer', 'kv_both')
@@ -188,6 +190,7 @@ class GenerationConfig:
         repetition_ngram_size: The size of n-grams to consider for repetition early stop.
             Must be non-negative; values below 0 are treated as 0.
         repetition_ngram_threshold: The number of times an n-gram must be repeated to trigger early stop.
+        rolling_conversation: Stable conversation ID for rolling Mooncake Store checkpoint ownership.
             Must be non-negative; values below 0 are treated as 0.
     """
 
@@ -234,6 +237,7 @@ class GenerationConfig:
     # ngram, generation would stop if latest [size] tokens are repeated for [threshold] times
     repetition_ngram_size: int = 0
     repetition_ngram_threshold: int = 0
+    rolling_conversation: str | None = None
 
     def convert_stop_bad_words_to_ids(self, tokenizer: Tokenizer):
         """Convert stop_words/bad_sords to ids and append the ids to
@@ -526,11 +530,12 @@ class PytorchEngineConfig:
             last successfully saved decode checkpoint; otherwise use absolute token positions.
             0 disables periodic saves. Positive values must be multiples of the
             actual cache block size, but need not be multiples of prefill_save_alignment.
-            Applies to local prefix caching and Mooncake Store.
+            Applies to local prefix caching and to Mooncake when its Store checkpoint grid is disabled.
         prefix_cache_decode_save_first: Save at the first safe
             prefill_save_alignment boundary at or after each prompt, once the
             accepted decode history satisfies its dependencies. Defaults to
-            False. With interval 0, save only this first decode checkpoint.
+            False. With interval 0, save only this first local checkpoint. A configured Mooncake Store grid
+            selects its own decode positions.
         prefill_save_alignment: Token alignment for prefill state checkpoints,
             also used for the first decode checkpoint with prefix_cache_decode_save_first.
             Shared by local prefix caching and Mooncake Store. Defaults to

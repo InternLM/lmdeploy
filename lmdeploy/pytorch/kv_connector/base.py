@@ -358,6 +358,12 @@ class KVConnectorBase(ABC):
         """
         raise NotImplementedError
 
+    def on_turn_started(self, request: 'SchedulerSequence') -> None:
+        """A stopped sequence starts a new input turn."""
+
+    def on_turn_finished(self, request: 'SchedulerSequence') -> None:
+        """Generation completed normally for this input turn."""
+
     def on_new_request(self, request: 'SchedulerSequence') -> None:
         """Record a newly admitted request when connector bookkeeping needs
         it."""

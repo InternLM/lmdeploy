@@ -83,6 +83,7 @@ class SamplingParam:
     # ngram
     repetition_ngram_size: int = 0
     repetition_ngram_threshold: int = 0
+    rolling_conversation: str | None = None
 
     @classmethod
     def from_gen_config(cls, gen_config: GenerationConfig):
@@ -165,6 +166,7 @@ class SamplingParam:
             temperature=temperature,
             repetition_penalty=repetition_penalty,
             ignore_eos=gen_config.ignore_eos,
+            rolling_conversation=gen_config.rolling_conversation,
             random_seed=random_seed,
             stop_words=stop_words,
             bad_words=bad_words,
@@ -225,6 +227,7 @@ class SequenceMeta:
     # Zero uses checkpoint-cut scheduling; positive enables direct internal
     # exports at this relative chunk stride (final boundaries always work).
     compact_prefill_checkpoint_stride: int = 0
+    store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
 

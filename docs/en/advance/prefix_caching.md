@@ -47,6 +47,45 @@ Supported MTP methods use token lookahead instead of block rewind for both
 local and Store matches, so they do not require extra KV blocks beyond the
 saved state boundary for remote reuse.
 
+### Mooncake Store checkpoint spacing and retention
+
+A compact-state Mooncake producer using `--prefill-save-last-only` can export recurrent and convolution states
+on one absolute token grid. The grid spans the prompt and the accepted continuation.
+
+```bash
+export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
+export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
+```
+
+| Environment variable                 | Default | Meaning                                                                                                                                      |
+| ------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0`     | Spacing in tokens, counted from the start of the sequence. `0` disables the grid.                                                            |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     | `2`     | Maximum grid points per conversation across prefill and accepted decode. `-1` = unlimited, `0` = none, `1` = at most one, `2` = at most two. |
+
+Choose a positive interval divisible by both the compact export stride (64 tokens) and the prefill save alignment.
+At interval 4,096, a 5,000-token sequence has one candidate at 4,096 even with KEEP=2.
+For a 13,000-token sequence the two newest grid positions are 8,192 and 12,288.
+A position becomes reusable after a safe state and its matching attention KV have been published.
+
+Each prefill chunk can export at most one intermediate state. The scheduler reserves write capacity for ordinary
+checkpoints. During prefill the intermediate PUT carries only state. During decode the connector also publishes
+the attention KV needed through the boundary. Publication requires an accepted state, the required token lookahead
+and available transfer capacity. Failed writes preserve the previous claims. Raw embeddings and unsafe multimodal
+boundaries are ineligible.
+
+The local HBM options `--prefix-cache-decode-save-first` and `--prefix-cache-decode-state-interval` control local
+decode snapshots independently. You can omit both and still publish accepted decode states on the Store grid.
+When sizing the Store, measure both peak occupied bytes and cumulative PUT bytes. An old state can be reclaimed
+after a newer one is written, so a smaller peak can coexist with more total writes.
+
+Rolling ownership is supported in a single-node `kv_both` service. Use a stable `X-Correlation-ID` across chat turns,
+or set `GenerationConfig.rolling_conversation` in Python. Each successful turn replaces that conversation's old
+claims. The collector preserves other conversations' claims, in-flight I/O and active readers. Without an ID, the
+window still advances within the request and its final states follow normal Store eviction. Pending operations can
+temporarily hold additional states. The service automatically creates a SQLite registry in its shared local temporary
+directory. Each launch owns its rolling state namespace; ordinary attention KV uses the existing namespace.
+Use a different Store `cache_prefix` for incompatible weights.
+
 ## GLM-5.3-Flash
 
 GLM-5.3-Flash can reuse prefix caches with ordinary autoregressive decoding or
