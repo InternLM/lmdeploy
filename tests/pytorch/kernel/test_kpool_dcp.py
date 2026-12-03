@@ -12,12 +12,14 @@ import torch.multiprocessing as mp
 
 def _check_selection(rank):
     from lmdeploy.pytorch.backends.cuda.attention.cp import get_dcp_manager
+    from lmdeploy.pytorch.distributed import get_dcp_world_rank
     from lmdeploy.pytorch.models.glm5_next import Glm5NextSparseAttention
     from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
 
     device = torch.device('cuda', rank)
     manager = get_dcp_manager()
     manager.prepare_candidate_gather(512)
+    size, local_rank = get_dcp_world_rank()
     query = torch.ones(1, 1, 32, 128, device=device, dtype=torch.bfloat16)
     weights = torch.ones(1, 1, 32, device=device)
     indexer = SimpleNamespace(cache_dtype=torch.bfloat16, project_query=lambda _: query,
@@ -27,12 +29,12 @@ def _check_selection(rank):
         groups, tail = divmod(length, 4)
         global_ids = torch.arange(groups, device=device)
         # Equal scores at the cutoff exercise the DCP1 lower-id tie rule.
-        scores = (global_ids * 19 + 5) % 37
+        scores = (global_ids * 19 + 5 + rank // size * 11) % 37
         pages = max((groups + 15) // 16, 1)
         table = torch.arange(pages - 1, -1, -1, device=device, dtype=torch.int32)[None]
         packed = torch.zeros(pages, 16, 1, 260, device=device, dtype=torch.uint8)
         keys, scales = kpool_packed_cache_views(packed, 128)
-        local = scores[rank::2]
+        local = scores[local_rank::size]
         slots = torch.arange(local.numel(), device=device)
         keys[table[0, slots // 16], slots % 16, 0] = local.to(keys.dtype)
         scales.fill_(1)
@@ -295,13 +297,13 @@ def _check_graph(rank, *, fp8=False):
         torch.testing.assert_close(captured.float(), expected, rtol=0.025, atol=0.015)
 
 
-def _worker(rank, rendezvous, case):
+def _worker(rank, rendezvous, case, tp=2, dcp=2):
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
 
     torch.cuda.set_device(rank)
-    dist.init_process_group('nccl', init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(minutes=4))
-    context = DistContext.build(rank, DistConfig(tp=2, dcp=2))
+    dist.init_process_group('nccl', init_method=rendezvous, rank=rank, world_size=tp, timeout=timedelta(minutes=4))
+    context = DistContext.build(rank, DistConfig(tp=tp, dcp=dcp))
     try:
         with get_dist_manager().context(context):
             checks = {'cache': _check_cache, 'topk': _check_selection, 'prefill_topk': _check_prefill_selection,
@@ -319,3 +321,10 @@ def _worker(rank, rendezvous, case):
                                   'graph', 'fp8_graph'])
 def test_kpool_dcp_against_unsharded_reference(tmp_path, case):
     mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), case), nprocs=2)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 4 or any(torch.cuda.get_device_capability(i)[0] != 9 for i in range(4)),
+                    reason='requires four Hopper CUDA devices')
+@pytest.mark.parametrize('dcp', [2, 4])
+def test_distributed_selection_stays_within_each_dcp_group(tmp_path, dcp):
+    mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), 'topk', 4, dcp), nprocs=4)
