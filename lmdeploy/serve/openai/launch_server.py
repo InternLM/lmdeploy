@@ -62,8 +62,8 @@ def _run_server(gpu_ids: list[int], model_path: str, **kwargs):
     if gpu_ids:
         config = kwargs.get('backend_config')
         if getattr(config, 'moe_backend', 'default') != 'default':
-            # This frontend owns one Ray GPU resource. Its actor still needs
-            # the same device ordinals as the other EP ranks for symmetric IPC.
+            # Keep the EP peer order for CUDA symmetric IPC. Ray assigns the
+            # actor its GPU independently when the frontend joins a cluster.
             visible = os.environ.get('CUDA_VISIBLE_DEVICES')
             peers = visible.split(',') if visible is not None else list(map(str, range(config.dp)))
             if len(peers) < config.dp:

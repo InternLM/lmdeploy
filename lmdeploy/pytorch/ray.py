@@ -10,6 +10,8 @@ from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 PG_WAIT_TIMEOUT = 1800
+# Only the MegaMoE actor opts into expanding its CUDA mask.
+EP_WORKER_PEERS = 'LMDEPLOY_RAY_EP_PEER_DEVICES'
 
 
 def get_device_str(device_type: str = None) -> str:
@@ -93,22 +95,33 @@ def _get_obj_store_memory(dp: int = 1):
     return obj_store_mem
 
 
+def _expose_ep_peers():
+    """Expose peer GPUs after Ray records its resource IDs, before CUDA
+    starts."""
+    peers = os.getenv(EP_WORKER_PEERS)
+    if peers is not None:
+        os.environ['CUDA_VISIBLE_DEVICES'] = peers
+
+
 def init_ray_cluster(world_size: int, ray_address: str = None, dp: int = 1, device_type: str = 'cuda'):
     """Init ray cluster."""
     # modifier from vLLM
     if not ray.is_initialized():
+        # Ray translates resource IDs using the worker's startup CUDA mask.
+        # Install a job hook so peer visibility expands only after Ray records it.
+        runtime_env = None
+        if device_type == 'cuda' and os.getenv('LMDEPLOY_EP_CUDA_VISIBLE_DEVICES') is not None:
+            runtime_env = {'worker_process_setup_hook': _expose_ep_peers}
         try:
             num_cpus = world_size
             object_store_memory = _get_obj_store_memory(dp=dp)
-            ctx = ray.init(address=ray_address,
-                     ignore_reinit_error=True,
-                     num_cpus=num_cpus,
-                     object_store_memory=object_store_memory)
+            ctx = ray.init(address=ray_address, ignore_reinit_error=True, num_cpus=num_cpus,
+                           object_store_memory=object_store_memory, runtime_env=runtime_env)
             logger.info(f'Ray initialized with address: {ctx.address_info["address"]}')
         except ValueError as e:
             if e.args is not None and len(e.args) >= 1 and e.args[
                     0] == 'When connecting to an existing cluster, num_cpus and num_gpus must not be provided.':
-                ctx = ray.init(address=ray_address, ignore_reinit_error=True)
+                ctx = ray.init(address=ray_address, ignore_reinit_error=True, runtime_env=runtime_env)
                 logger.info(f'Ray initialized with address: {ctx.address_info["address"]}')
             else:
                 raise

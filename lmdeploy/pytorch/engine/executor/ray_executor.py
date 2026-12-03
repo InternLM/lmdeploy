@@ -18,7 +18,7 @@ from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
-from lmdeploy.pytorch.ray import RayContext, get_device_str
+from lmdeploy.pytorch.ray import EP_WORKER_PEERS, RayContext, get_device_str
 from lmdeploy.pytorch.utils import wait_for_async_tasks
 from lmdeploy.utils import get_logger, try_import_deeplink
 
@@ -186,14 +186,28 @@ class RayWorkerWrapper(WorkerWrapperBase):
 
     def set_assigned_cuda_device(self):
         """Select Ray's assigned GPU when it does not rewrite visibility."""
-        gpu_ids = ray.get_runtime_context().get_accelerator_ids()['GPU']
-        assert len(gpu_ids) == 1
+        gpu_ids = ray.get_runtime_context().get_accelerator_ids().get('GPU', [])
+        if len(gpu_ids) != 1:
+            raise RuntimeError(f'Expected one Ray-assigned GPU per worker, got {gpu_ids}.')
         physical_device_id = str(gpu_ids[0])
         visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES')
-        # Ray reports a physical ID; torch expects its local ordinal when the
-        # actor inherits a user-provided CUDA_VISIBLE_DEVICES subset.
-        local_rank = (visible_devices.split(',').index(physical_device_id)
-                      if visible_devices else int(physical_device_id))
+        peer_devices = os.environ.get(EP_WORKER_PEERS)
+        if peer_devices is not None:
+            peers = peer_devices.split(',')
+            if physical_device_id not in peers:
+                raise RuntimeError(f'Ray-assigned GPU {physical_device_id!r} is absent from the MegaMoE '
+                                   f'peer list {peer_devices!r} (CUDA_VISIBLE_DEVICES={visible_devices!r}).')
+            if visible_devices is not None and not set(peers).issubset(visible_devices.split(',')):
+                raise RuntimeError(f'MegaMoE peers {peer_devices!r} must all be visible to the Ray worker, '
+                                   f'got CUDA_VISIBLE_DEVICES={visible_devices!r}.')
+        # An already-initialized Ray job can retain the node's device order.
+        # CUDA ordinals always index the actor's actual mask.
+        try:
+            local_rank = (visible_devices.split(',').index(physical_device_id)
+                          if visible_devices is not None else int(physical_device_id))
+        except ValueError as e:
+            raise RuntimeError(f'Cannot bind Ray-assigned GPU {physical_device_id!r} '
+                               f'with CUDA_VISIBLE_DEVICES={visible_devices!r}.') from e
         self.set_device(local_rank)
         return {
             'node_ip': self.node_ip,
@@ -778,7 +792,7 @@ class RayExecutor(ExecutorBase):
                     # Keep the inherited visibility and bind each actor below.
                     runtime_env['env_vars']['RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES'] = '1'
                 if self._ep_visible_devices is not None:
-                    runtime_env['env_vars']['CUDA_VISIBLE_DEVICES'] = self._ep_visible_devices
+                    runtime_env['env_vars'][EP_WORKER_PEERS] = self._ep_visible_devices
                 if _envs.ray_nsys_enable:
                     runtime_env = _update_runtime_env_nsys(runtime_env)
                 worker = ray.remote(
@@ -805,12 +819,7 @@ class RayExecutor(ExecutorBase):
         driver_ip = _get_master_addr()
         if device_str == 'cuda':
             self.workers = self._sort_workers(driver_ip, self.workers)
-            if self._ep_visible_devices is not None:
-                # The DP launcher already selected the physical GPU owned by
-                # this frontend. Resolve it in the actor's peer-visible list.
-                local_device = self._ep_visible_devices.split(',').index(os.environ['CUDA_VISIBLE_DEVICES'])
-                ray.get(self.workers[0].set_device.remote(local_device))
-            elif self._needs_symm_mem_device_setup:
+            if self._needs_symm_mem_device_setup:
                 # Ray did not narrow CUDA visibility, so select each actor's
                 # placement-group assignment before distributed initialization.
                 bindings = ray.get([
