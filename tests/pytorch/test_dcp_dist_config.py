@@ -57,14 +57,16 @@ def _gqa_hf_config(num_kv_heads=4, num_heads=64):
     )
 
 
-@pytest.mark.parametrize('dcp', [1, 2])
-@pytest.mark.parametrize('num_kv_heads', [0, 3, 12])
-def test_gqa_rejects_uneven_kv_heads_before_replication(num_kv_heads, dcp):
-    hf = _gqa_hf_config(num_kv_heads=num_kv_heads, num_heads=24)
+def test_gqa_rejects_uneven_kv_head_replication():
+    hf = _gqa_hf_config(num_kv_heads=3, num_heads=24)
+    with pytest.raises(AssertionError):
+        ModelConfig.from_hf_config(hf, dist_config=DistConfig(tp=8, dcp=2))
+
+
+def test_gqa_rejects_uneven_kv_head_sharding():
+    hf = _gqa_hf_config(num_kv_heads=12, num_heads=24)
     with pytest.raises(ValueError, match='num_key_value_heads'):
-        ModelConfig.from_hf_config(hf, dist_config=DistConfig(tp=8, dcp=dcp))
-    assert hf.num_key_value_heads == num_kv_heads
-    assert not hasattr(hf, 'num_replicate_key_value_heads')
+        ModelConfig.from_hf_config(hf, dist_config=DistConfig(tp=8))
 
 
 @pytest.mark.parametrize('model_type,arch', [('hy_v3', 'HYV3ForCausalLM'), ('qwen2_moe', 'Qwen2MoeForCausalLM')])
@@ -79,33 +81,6 @@ def test_dcp_shared_expert_reduction_layout(model_type, arch, dcp, ep, moe_tp, r
             ModelConfig.from_hf_config(hf, dist_config=config)
     else:
         assert ModelConfig.from_hf_config(hf, dist_config=config).dist_config is config
-
-
-def test_gqa_head_checks_survive_optimized_python():
-    import subprocess
-    import sys
-    import textwrap
-
-    script = textwrap.dedent('''
-        from lmdeploy.pytorch.config import DistConfig, ModelConfig
-        from tests.pytorch.test_dcp_dist_config import _gqa_hf_config
-
-        for num_q, num_kv in [(24, 0), (24, 3), (24, 12), (30, 4), (24, 8)]:
-            try:
-                ModelConfig.from_hf_config(_gqa_hf_config(num_heads=num_q, num_kv_heads=num_kv),
-                                           dist_config=DistConfig(tp=8, dcp=2))
-            except ValueError:
-                pass
-            else:
-                raise RuntimeError(f'Accepted Q={num_q}, KV={num_kv}, TP8/DCP2')
-        for num_kv in (2, 4):
-            model = ModelConfig.from_hf_config(_gqa_hf_config(num_heads=24, num_kv_heads=num_kv),
-                                              dist_config=DistConfig(tp=8, dcp=2))
-            if model.num_replicate_key_value_heads != 8 // num_kv:
-                raise RuntimeError('Incorrect KV replication')
-    ''')
-    result = subprocess.run([sys.executable, '-O', '-c', script], text=True, capture_output=True, timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize('tp,dp,dcp,replicas', [

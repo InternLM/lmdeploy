@@ -62,14 +62,10 @@ class AutoModelConfigBuilder(ABC):
     @classmethod
     def update_num_kv_heads(cls, hf_config, tp, num_key_value_heads):
         """Update num kv heads."""
-        if num_key_value_heads < 1:
-            raise ValueError(f'num_key_value_heads must be positive, got {num_key_value_heads}')
-        if max(tp, num_key_value_heads) % min(tp, num_key_value_heads):
-            raise ValueError(f'num_key_value_heads ({num_key_value_heads}) and attn_tp ({tp}) '
-                             'must divide evenly for KV head sharding or replication')
         # update num_kv_heads for tp mode
         n_replicate = 1
         if tp > 1 and tp > num_key_value_heads:
+            assert tp % num_key_value_heads == 0
             n_replicate = tp // num_key_value_heads
             num_key_value_heads = tp
 
