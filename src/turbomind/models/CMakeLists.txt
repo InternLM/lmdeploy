@@ -24,8 +24,9 @@ add_library(models STATIC
         speculative/qwen3_5_mtp/qwen3_5_mtp_model.cc
         speculative/dflash2/grouped_conv_weight.cc
         speculative/dflash2/candidate_selector_weight.cc
-        speculative/dflash2/dflash2_model_weight.cc
         speculative/dflash2/dflash2_model.cc
+        speculative/block/block_draft_model.cc
+        speculative/block/block_draft_weight.cc
         linear_weight.cc
         norm_weight.cc
         layer_norm_weight.cc

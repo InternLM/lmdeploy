@@ -75,6 +75,7 @@ void invokeDflash2Attention(void*        out,
                             int          hd,
                             float        scale,
                             int          window,
+                            int          ring_slots,
                             DataType     dtype,
                             cudaStream_t stream);
 
@@ -95,6 +96,7 @@ void invokeDflash2AttentionInt4(void*        out,
                                 int          hd,
                                 float        scale,
                                 int          window,
+                                int          ring_slots,
                                 DataType     dtype,
                                 cudaStream_t stream);
 
@@ -167,6 +169,7 @@ void invokeDflash2KvScatter(void*        dst,
                             const int*   committed,
                             int          rows,
                             int          per_row,
+                            int          ring_slots,
                             DataType     dtype,
                             cudaStream_t stream);
 
@@ -182,6 +185,7 @@ void invokeDflash2KvScatterInt4(void*        dst_data,
                                 int          rows,
                                 int          nkv,
                                 int          hd,
+                                int          ring_slots,
                                 DataType     dtype,
                                 cudaStream_t stream);
 

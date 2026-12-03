@@ -7,7 +7,6 @@
 
 #include "src/turbomind/core/check.h"
 #include "src/turbomind/core/copy.h"
-#include "src/turbomind/core/logger.h"
 #include "src/turbomind/kernels/activation.h"
 #include "src/turbomind/kernels/copy/copy.h"
 #include "src/turbomind/kernels/dflash2/dflash2_kernels.h"
@@ -19,219 +18,36 @@
 #include "src/turbomind/models/llama/llama_params.h"
 #include "src/turbomind/models/model_weight.h"
 #include "src/turbomind/models/norm_weight.h"
+#include "src/turbomind/models/speculative/block/block_draft_weight.h"
 #include "src/turbomind/models/speculative/dflash2/dflash2_weight.h"
-#include "src/turbomind/models/speculative/eagle3/target_hidden_projection.h"
 #include "src/turbomind/models/speculative/registry.h"
 
 namespace turbomind {
 
-int Dflash2Policy::max_proposals() const
-{
-    return n_;
-}
-
-int Dflash2Policy::token_row_tail() const
-{
-    return n_ + 1;
-}
-
-RoundExtent Dflash2Policy::Extent(const RoundRequest&) const
-{
-    return {n_ + 1, 0};
-}
-
-std::optional<BootstrapExtent> Dflash2Policy::Bootstrap(int prompt_len) const
-{
-    return BootstrapExtent{prompt_len + n_, prompt_len + 2 * n_ + 1};
-}
-
 Dflash2Model::Dflash2Model(const SpeculativeModelArgs& args):
-    spec_weights_{*TM_CHECK_NOTNULL(args.draft_weights.get<Dflash2Weight>("spec"))},
-    policy_{args.param.spec_num_draft_tokens},
-    draft_{args.registry, args.param, args.ctx, args.draft_weights, args.phases},
-    projection_{std::make_unique<TargetHiddenProjection>(args.param,
-                                                         args.ctx,
-                                                         args.phases,
-                                                         args.target.weights().num_layer,
-                                                         args.target.weights().hidden_units,
-                                                         args.target.weights().data_type,
-                                                         args.param.spec_tap_layer_ids,
-                                                         *spec_weights_.fc)},
-    ctx_{args.ctx},
-    param_{args.param},
-    target_{args.target}
+    BlockDraftModel(args,
+                    TM_CHECK_NOTNULL(args.draft_weights.get<BlockDraftWeight>("spec"))->fc.get(),
+                    TM_CHECK_NOTNULL(args.draft_weights.get<BlockDraftWeight>("spec"))->hidden_norm.get(),
+                    MakeBlockDraftConfig(args.param, 8, 2048)),
+    spec_weights_{*TM_CHECK_NOTNULL(args.draft_weights.get<BlockDraftWeight>("spec"))}
 {
-    const auto& dw = draft_.weights();
-    hidden_        = dw.hidden_units;
-    const auto* a0 = dw.layer(0)->attention.get();
-    hd_            = a0->head_dim;
-    local_nh_      = a0->head_num / a0->tp_size;
-    local_nkv_     = a0->kv_head_num / a0->tp_size;
-    total_heads_   = local_nh_ + 2 * local_nkv_;
-    const auto* f0 = dw.layer(0)->feed_forward.get();
-    if (f0->w1 && f0->w1->output_dim) {
-        inter_local_ = f0->w1->output_dim;
-    }
-    else if (f0->w1w3 && f0->w1w3->output_dim) {
-        inter_local_ = f0->w1w3->output_dim / 2;
-    }
-    else {
-        inter_local_ = f0->inter_size / (f0->tp_size ? f0->tp_size : 1);
-    }
-    top_k_         = param_.spec_selector_top_k ? param_.spec_selector_top_k : 16;
-    sel_rank_      = param_.spec_selector_rank ? param_.spec_selector_rank : 256;
-    block_         = param_.spec_block_size ? param_.spec_block_size : 8;
-    mask_token_id_ = param_.spec_mask_token_id;
-    window_        = param_.spec_sliding_window ? param_.spec_sliding_window : 2048;
-    rope_base_     = param_.spec_rope_theta > 0 ? param_.spec_rope_theta : 1e7f;
-    max_ctx_       = param_.session_len;
+    sel_rank_ = param_.spec_selector_rank ? param_.spec_selector_rank : 256;
 
-    TM_CHECK_EQ(param_.max_batch_size, 1) << "DFlash2 is a single-request path; set --max-batch-size 1";
-    TM_CHECK_EQ(param_.spec_num_draft_tokens, block_ - 1)
-        << "DFlash2 requires num_speculative_tokens == block_size - 1 (got " << param_.spec_num_draft_tokens
-        << " vs block_size " << block_ << ")";
-    TM_CHECK_EQ(hd_, 128) << "DFlash2 requires head_dim 128";
     TM_CHECK_EQ(top_k_, 16) << "DFlash2 requires selector_top_k 16";
     TM_CHECK_GT(mask_token_id_, 0) << "DFlash2 requires dflash_config.mask_token_id";
     TM_CHECK(!param_.enable_prefix_caching)
         << "DFlash2 does not support prefix caching (its draft context KV is outside the cache manager)";
-
-    const DataType dtype = dw.data_type;
-    ctx_kv_int4_         = param_.spec_ctx_kv_int4 != 0;
-    if (ctx_kv_int4_) {
-        ctx_k_data_.resize(dw.num_layer);
-        ctx_k_param_.resize(dw.num_layer);
-        ctx_v_data_.resize(dw.num_layer);
-        ctx_v_param_.resize(dw.num_layer);
-        const size_t data_bytes  = (size_t)max_ctx_ * local_nkv_ * (hd_ / 2);
-        const size_t param_bytes = (size_t)max_ctx_ * local_nkv_ * 2 * byte_size(dtype);
-        for (int l = 0; l < dw.num_layer; ++l) {
-            ctx_k_data_[l]  = Tensor{{max_ctx_, local_nkv_, hd_ / 2}, kUint8, kDEVICE};
-            ctx_k_param_[l] = Tensor{{max_ctx_, local_nkv_, 2}, dtype, kDEVICE};
-            ctx_v_data_[l]  = Tensor{{max_ctx_, local_nkv_, hd_ / 2}, kUint8, kDEVICE};
-            ctx_v_param_[l] = Tensor{{max_ctx_, local_nkv_, 2}, dtype, kDEVICE};
-            cudaMemsetAsync(ctx_k_data_[l].raw_data(), 0, data_bytes, 0);
-            cudaMemsetAsync(ctx_k_param_[l].raw_data(), 0, param_bytes, 0);
-            cudaMemsetAsync(ctx_v_data_[l].raw_data(), 0, data_bytes, 0);
-            cudaMemsetAsync(ctx_v_param_[l].raw_data(), 0, param_bytes, 0);
-        }
-    }
-    else {
-        ctx_k_.resize(dw.num_layer);
-        ctx_v_.resize(dw.num_layer);
-        const size_t bytes = (size_t)max_ctx_ * local_nkv_ * hd_ * byte_size(dtype);
-        for (int l = 0; l < dw.num_layer; ++l) {
-            ctx_k_[l] = Tensor{{max_ctx_, local_nkv_, hd_}, dtype, kDEVICE};
-            ctx_v_[l] = Tensor{{max_ctx_, local_nkv_, hd_}, dtype, kDEVICE};
-            cudaMemsetAsync(ctx_k_[l].raw_data(), 0, bytes, 0);
-            cudaMemsetAsync(ctx_v_[l].raw_data(), 0, bytes, 0);
-        }
-    }
-    cudaDeviceSynchronize();
-    ctx_len_ = {param_.max_batch_size, kDEVICE};
-    cudaMemsetAsync(ctx_len_.data(), 0, param_.max_batch_size * sizeof(int));
 }
 
 Dflash2Model::~Dflash2Model() = default;
 
-const SpeculativePolicy& Dflash2Model::policy() const
-{
-    return policy_;
-}
-
-void Dflash2Model::Run(BatchOp, int, TensorMap&) {}
-
-HiddenStateTap* Dflash2Model::Tap(int)
-{
-    return projection_.get();
-}
-
-void Dflash2Model::MaterializeContext(const Tensor&       context_hidden,
-                                      const Buffer_<int>& base_dev,
-                                      const Buffer_<int>& committed_dev,
-                                      int                 rows,
-                                      cudaStream_t        stream)
-{
-    const auto&    dw    = draft_.weights();
-    auto&          lin   = *ctx_.linear;
-    const float    eps   = spec_weights_.hidden_norm->norm_eps_;
-    const bool     zc    = spec_weights_.hidden_norm->zero_centered_;
-    const DataType dtype = dw.data_type;
-
-    // Positions (base + i) are generated on device; rows past the newly
-    // committed delta are skipped inside the scatter kernel.
-    Buffer_<int> pos_dev{rows, kDEVICE};
-    invokeDflash2CountUp(pos_dev.data(), base_dev.data(), rows, stream);
-
-    Tensor x{{rows, hidden_}, dw.data_type, kDEVICE};
-    invokeRMSNorm(x, context_hidden, spec_weights_.hidden_norm->weight, eps, zc, stream);
-
-    const int per_row = local_nkv_ * hd_;
-    Tensor    qkv2{{rows, total_heads_ * hd_}, dw.data_type, kDEVICE};
-    for (int l = 0; l < dw.num_layer; ++l) {
-        const auto* a = dw.layer(l)->attention.get();
-        lin.Forward(x, *a->w_qkv, qkv2);
-        Tensor qkv = qkv2.view({rows, total_heads_, hd_});
-        invokeQkRMSNorm(qkv,
-                        a->q_norm->weight,
-                        a->k_norm->weight,
-                        local_nh_,
-                        local_nkv_,
-                        a->q_norm->norm_eps_,
-                        a->q_norm->zero_centered_,
-                        stream);
-        Tensor krow = qkv.slice({0, local_nh_, 0}, {rows, local_nkv_, hd_});
-        Tensor vrow = qkv.slice({0, local_nh_ + local_nkv_, 0}, {rows, local_nkv_, hd_});
-        Tensor kc{{rows, local_nkv_, hd_}, dw.data_type, kDEVICE};
-        Tensor vc{{rows, local_nkv_, hd_}, dw.data_type, kDEVICE};
-        GenericCopy(krow, kc, stream);
-        GenericCopy(vrow, vc, stream);
-        invokeDflash2Rope(kc.raw_data(), pos_dev.data(), rows, local_nkv_, hd_, rope_base_, dtype, stream);
-        if (ctx_kv_int4_) {
-            invokeDflash2KvScatterInt4(ctx_k_data_[l].raw_data(),
-                                       ctx_k_param_[l].raw_data(),
-                                       kc.raw_data(),
-                                       base_dev.data(),
-                                       committed_dev.data(),
-                                       rows,
-                                       local_nkv_,
-                                       hd_,
-                                       dtype,
-                                       stream);
-            invokeDflash2KvScatterInt4(ctx_v_data_[l].raw_data(),
-                                       ctx_v_param_[l].raw_data(),
-                                       vc.raw_data(),
-                                       base_dev.data(),
-                                       committed_dev.data(),
-                                       rows,
-                                       local_nkv_,
-                                       hd_,
-                                       dtype,
-                                       stream);
-        }
-        else {
-            invokeDflash2KvScatter(ctx_k_[l].raw_data(),
-                                   kc.raw_data(),
-                                   base_dev.data(),
-                                   committed_dev.data(),
-                                   rows,
-                                   per_row,
-                                   dtype,
-                                   stream);
-            invokeDflash2KvScatter(ctx_v_[l].raw_data(),
-                                   vc.raw_data(),
-                                   base_dev.data(),
-                                   committed_dev.data(),
-                                   rows,
-                                   per_row,
-                                   dtype,
-                                   stream);
-        }
-    }
-}
-
-Tensor Dflash2Model::RunBlock(
-    const Tensor& block_embeddings, const Tensor& positions, int rows, int ctx_rows, cudaStream_t stream)
+Tensor Dflash2Model::ForwardBlock(const Tensor& block_embeddings,
+                                  const Tensor& positions,
+                                  const Tensor& /*ids*/,
+                                  int           rows,
+                                  int           ctx_rows,
+                                  cudaStream_t  stream,
+                                  TensorMap& /*env*/)
 {
     const auto&    dw     = draft_.weights();
     auto&          lin    = *ctx_.linear;
@@ -352,16 +168,12 @@ Tensor Dflash2Model::RunBlock(
         invokeDflash2Rope(q2.raw_data(), positions.data<int>(), rows, local_nh_, hd_, rope_base_, dtype, stream);
         invokeDflash2Rope(k2.raw_data(), positions.data<int>(), rows, local_nkv_, hd_, rope_base_, dtype, stream);
         if (ctx_kv_int4_) {
-            Tensor kctx_data  = ctx_k_data_[l].slice({0, 0, 0}, {ctx_rows, local_nkv_, hd_ / 2});
-            Tensor kctx_param = ctx_k_param_[l].slice({0, 0, 0}, {ctx_rows, local_nkv_, 2});
-            Tensor vctx_data  = ctx_v_data_[l].slice({0, 0, 0}, {ctx_rows, local_nkv_, hd_ / 2});
-            Tensor vctx_param = ctx_v_param_[l].slice({0, 0, 0}, {ctx_rows, local_nkv_, 2});
             invokeDflash2AttentionInt4(attn.raw_data(),
                                        q2.raw_data(),
-                                       kctx_data.raw_data(),
-                                       kctx_param.raw_data(),
-                                       vctx_data.raw_data(),
-                                       vctx_param.raw_data(),
+                                       ctx_k_data_[l].raw_data(),
+                                       ctx_k_param_[l].raw_data(),
+                                       ctx_v_data_[l].raw_data(),
+                                       ctx_v_param_[l].raw_data(),
                                        k2.raw_data(),
                                        v2.raw_data(),
                                        rows,
@@ -371,16 +183,15 @@ Tensor Dflash2Model::RunBlock(
                                        hd_,
                                        qscale,
                                        window_,
+                                       ring_slots_,
                                        dtype,
                                        stream);
         }
         else {
-            Tensor kctx = ctx_k_[l].slice({0, 0, 0}, {ctx_rows, local_nkv_, hd_});
-            Tensor vctx = ctx_v_[l].slice({0, 0, 0}, {ctx_rows, local_nkv_, hd_});
             invokeDflash2Attention(attn.raw_data(),
                                    q2.raw_data(),
-                                   kctx.raw_data(),
-                                   vctx.raw_data(),
+                                   ctx_k_[l].raw_data(),
+                                   ctx_v_[l].raw_data(),
                                    k2.raw_data(),
                                    v2.raw_data(),
                                    rows,
@@ -390,6 +201,7 @@ Tensor Dflash2Model::RunBlock(
                                    hd_,
                                    qscale,
                                    window_,
+                                   ring_slots_,
                                    dtype,
                                    stream);
         }
@@ -431,79 +243,25 @@ Tensor Dflash2Model::RunBlock(
     return h;
 }
 
-void Dflash2Model::RunDraft(int phase, const DraftContext& ctx, TensorMap& env)
+void Dflash2Model::Propose(const Tensor&       block_hidden,
+                           const Buffer_<int>& ids,
+                           int                 L,
+                           cudaStream_t        stream,
+                           TensorMap&          env,
+                           Buffer_<int>&       tokens)
 {
-    if (*ctx_.is_warm_up) {
-        return;  // no tap data during warm-up
-    }
-    if (ctx.batch_size != 1) {
-        return;  // single-request path (enforced at construction)
-    }
-    const auto&    dw     = draft_.weights();
-    const auto     stream = core::Context::stream().handle();
-    const DataType dtype  = dw.data_type;
+    const auto&    dw    = draft_.weights();
+    const DataType dtype = dw.data_type;
 
-    // 1. context hidden (fc applied by the tap) for this round's rows
-    Tensor    context_hidden = projection_->ProjectAndGather(phase, stream);  // [N, H]
-    const int rows           = context_hidden.shape(0);
-    if (rows == 0) {
-        return;
-    }
-    // committed length after CommitAcceptedState; only the newly committed rows
-    // (seqlen - already materialized) extend the draft context.
-    // NOTE: ctx.sequence_length is the ENTRY length (pre-commit this round);
-    // the committed length is entry + accept_len. Both live on the device, so
-    // `committed` is computed device-side (one D2H read is still needed below
-    // to size the block attention over the context).
-    Buffer_<int> base_dev{1, kDEVICE};
-    // Reset the per-request context on the first pass of every new request.
-    invokeDflash2SelectBase(base_dev.data(), ctx_len_.data(), ctx.sequence_length.data(), stream);
-    Buffer_<int> committed_dev{1, kDEVICE};
-    invokeDflash2CommitLen(committed_dev.data(),
-                           ctx.sequence_length.data(),
-                           ctx.accept_len.data(),
-                           ctx.accept_len.data() != nullptr,
-                           stream);
-
-    MaterializeContext(context_hidden, base_dev, committed_dev, rows, stream);
-
-    cudaMemcpyAsync(ctx_len_.data(), committed_dev.data(), sizeof(int), cudaMemcpyDeviceToDevice, stream);  // next base
-
-    // One D2H: the block attention loops over `committed` context keys, so it
-    // needs this host-side. Everything else stays on the device. The stream is
-    // synchronized first so the device-side commit_len / ctx_len_ update (on
-    // `stream`) are visible to the host read.
-    cudaStreamSynchronize(stream);
-    int committed = 0;
-    cudaMemcpy(&committed, committed_dev.data(), sizeof(int), cudaMemcpyDeviceToHost);
-
-    // 2. block ids [next, mask x (block-1)] (device-side)
-    Buffer_<int> ids{block_, kDEVICE};
-    invokeDflash2BuildBlockIds(
-        ids.data(), ctx.request_token_ids_ptrs, committed_dev.data(), block_, mask_token_id_, stream);
-
-    // 3. block embeddings (shared target embeddings)
-    Tensor embed_buf{{block_, hidden_}, dtype, kDEVICE};
-    Tensor embeds = target_.Embed(ids, embed_buf, env);
-
-    // 4. block positions = [committed .. committed+block) (device-side)
-    Buffer_<int> bpos_dev{block_, kDEVICE};
-    invokeDflash2CountUp(bpos_dev.data(), committed_dev.data(), block_, stream);
-
-    Tensor block_hidden = RunBlock(embeds, bpos_dev, block_, committed, stream);  // [block, H]
-
-    // 5. selector over the mask positions (rows 1..block-1)
-    const int L      = block_ - 1;
-    Tensor    mask_h = block_hidden.slice({1, 0}, {L, hidden_});
-    Tensor    sel_h{{L, sel_rank_}, dtype, kDEVICE};
+    Tensor mask_h = block_hidden.slice({1, 0}, {L, hidden_});
+    Tensor sel_h{{L, sel_rank_}, dtype, kDEVICE};
     ctx_.linear->Forward(mask_h, *spec_weights_.selector->hidden_projection, sel_h);
 
-    const auto& hw = target_.weights();
-    // Score only the real vocabulary; the padded columns are not valid candidate
-    // ids for the selector codebooks, but the padded width is the row stride.
-    const int    vocab  = hw.vocab_size;
-    Tensor       logits = target_.Logits(mask_h, {}, env);  // [L, vocab_size_padded]
-    const int    stride = static_cast<int>(logits.shape(1));
+    const auto& hw    = target_.weights();
+    const int   vocab = hw.vocab_size;
+    Tensor      logits = target_.Logits(mask_h, {}, env);
+    const int   stride = static_cast<int>(logits.shape(1));
+
     Buffer_<int> cand{L * top_k_, kDEVICE};
     Tensor       unary{{L, top_k_}, DataType::kFloat32, kDEVICE};
     invokeDflash2TopK(cand.data(), unary.data<float>(), logits.raw_data(), L, vocab, stride, top_k_, dtype, stream);
@@ -524,12 +282,7 @@ void Dflash2Model::RunDraft(int phase, const DraftContext& ctx, TensorMap& env)
                             dtype,
                             stream);
 
-    // 6. greedy chain (device) + store into the request's token ids
-    Buffer_<int> props{L, kDEVICE};
-    invokeDflash2GreedyChain(props.data(), edge.data<float>(), cand.data(), L, top_k_, stream);
-    Buffer_<int> sb{1, kDEVICE};
-    Copy(committed_dev, sb);
-    invokeDflash2StoreTokens(ctx.request_token_ids_ptrs, props.data(), sb.data(), L, stream);
+    invokeDflash2GreedyChain(tokens.data(), edge.data<float>(), cand.data(), L, top_k_, stream);
 }
 
 TM_REGISTER_SPECULATIVE_MODEL("dflash2", Dflash2Model);

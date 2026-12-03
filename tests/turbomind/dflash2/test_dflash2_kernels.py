@@ -142,6 +142,32 @@ def test_block_attention_matches_reference(dtype):
 
 @KERNELS_REQUIRED
 @pytest.mark.parametrize('dtype', DTYPES)
+@pytest.mark.parametrize('tc,window,pad', [(37, 8, 3), (129, 16, 5), (300, 64, 16)])
+def test_block_attention_ring_matches_linear(dtype, tc, window, pad):
+    torch.manual_seed(0)
+    tq, nh, nkv, head_dim = 5, 4, 2, 128
+    slots = window + pad
+    q = torch.randn(tq, nh, head_dim, dtype=dtype, device='cuda') * 0.5
+    k_blk = torch.randn(tq, nkv, head_dim, dtype=dtype, device='cuda') * 0.5
+    v_blk = torch.randn(tq, nkv, head_dim, dtype=dtype, device='cuda') * 0.5
+
+    k_lin = torch.randn(tc, nkv, head_dim, dtype=dtype, device='cuda') * 0.5
+    v_lin = torch.randn(tc, nkv, head_dim, dtype=dtype, device='cuda') * 0.5
+    k_ring = torch.zeros(slots, nkv, head_dim, dtype=dtype, device='cuda')
+    v_ring = torch.zeros(slots, nkv, head_dim, dtype=dtype, device='cuda')
+    idx = torch.arange(tc - slots, tc, device='cuda') % slots
+    k_ring[idx] = k_lin[tc - slots:]
+    v_ring[idx] = v_lin[tc - slots:]
+
+    scale = 1.0 / math.sqrt(head_dim)
+    linear = dflash2_kernels.dflash2_attention(q, k_lin, v_lin, k_blk, v_blk, scale, window)
+    ring = dflash2_kernels.dflash2_attention(q, k_ring, v_ring, k_blk, v_blk, scale, window, tc=tc,
+                                             ring_slots=slots)
+    torch.testing.assert_close(ring.float(), linear.float(), atol=0, rtol=0)
+
+
+@KERNELS_REQUIRED
+@pytest.mark.parametrize('dtype', DTYPES)
 def test_int4_context_kv_matches_dequantized_reference(dtype):
     q, k_ctx, v_ctx, k_blk, v_blk = _attention_inputs(dtype=dtype)
     k_data, k_param, k_deq = pack_int4(k_ctx)

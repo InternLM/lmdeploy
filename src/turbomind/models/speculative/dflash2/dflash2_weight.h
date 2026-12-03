@@ -39,17 +39,6 @@ struct CandidateSelectorWeightConfig: ModuleConfig {
 #undef CANDIDATE_SELECTOR_WEIGHT_FIELDS
 };
 
-struct Dflash2WeightConfig: ModuleConfig {
-    Dflash2WeightConfig(): ModuleConfig{"Dflash2Weight"} {}
-
-#define DFLASH2_WEIGHT_FIELDS(X) X(DataType, data_type)
-
-    DFLASH2_WEIGHT_FIELDS(TM_MEMBER)
-    TM_FOR_EACH(Dflash2WeightConfig, DFLASH2_WEIGHT_FIELDS)
-
-#undef DFLASH2_WEIGHT_FIELDS
-};
-
 }  // namespace turbomind::core
 
 namespace turbomind {
@@ -92,29 +81,6 @@ public:
     X(successor_codebook)
 
     TM_MODULE_DECLARE(CandidateSelectorWeight, CANDIDATE_SELECTOR_WEIGHT_CHILDREN, CANDIDATE_SELECTOR_WEIGHT_PARAMS)
-};
-
-/// DFlash2's own weight tree (ModelWeight::spec). Per-layer convs live on the
-/// draft's DecoderLayerWeight (`attention_conv`/`mlp_conv`); this tree holds the
-/// context projection, hidden norm and candidate selector.
-class Dflash2Weight: public core::Module {
-public:
-    const char* type() const override
-    {
-        return "Dflash2Weight";
-    }
-
-    Dflash2Weight() = default;
-    explicit Dflash2Weight(const core::Dflash2WeightConfig&) {}
-
-#define DFLASH2_WEIGHT_CHILDREN(X)                                                                                     \
-    X(LinearWeight, fc)                                                                                                \
-    X(NormWeight, hidden_norm)                                                                                         \
-    X(CandidateSelectorWeight, selector)
-
-#define DFLASH2_WEIGHT_PARAMS(X)
-
-    TM_MODULE_DECLARE(Dflash2Weight, DFLASH2_WEIGHT_CHILDREN, DFLASH2_WEIGHT_PARAMS)
 };
 
 }  // namespace turbomind

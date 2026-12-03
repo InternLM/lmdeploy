@@ -125,7 +125,9 @@ void BindDflash2Kernels(py::module_& module)
            py::handle out_object,
            float      scale,
            int        window,
-           uintptr_t  stream_ptr) {
+           uintptr_t  stream_ptr,
+           int        tc_arg,
+           int        ring_slots) {
             CudaDeviceGuard guard{GetCudaOrdinal(q_object)};
             auto            q     = detail::ConsumeDLPackWithStrides(q_object, stream_ptr);
             auto            k_ctx = detail::ConsumeDLPackWithStrides(k_ctx_object, stream_ptr);
@@ -141,12 +143,13 @@ void BindDflash2Kernels(py::module_& module)
                                    k_blk.data_or(static_cast<const void*>(nullptr)),
                                    v_blk.data_or(static_cast<const void*>(nullptr)),
                                    static_cast<int>(q.shape(0)),
-                                   static_cast<int>(k_ctx.shape(0)),
+                                   tc_arg >= 0 ? tc_arg : static_cast<int>(k_ctx.shape(0)),
                                    static_cast<int>(q.shape(1)),
                                    static_cast<int>(k_ctx.shape(1)),
                                    static_cast<int>(q.shape(2)),
                                    scale,
                                    window,
+                                   ring_slots,
                                    DtypeOf(q),
                                    reinterpret_cast<cudaStream_t>(stream_ptr));
         },
@@ -158,7 +161,9 @@ void BindDflash2Kernels(py::module_& module)
         py::arg("out"),
         py::arg("scale"),
         py::arg("window"),
-        py::arg("stream_ptr"));
+        py::arg("stream_ptr"),
+        py::arg("tc") = -1,
+        py::arg("ring_slots") = 0);
 
     module.def(
         "dflash2_attention_int4",
@@ -172,7 +177,9 @@ void BindDflash2Kernels(py::module_& module)
            py::handle out_object,
            float      scale,
            int        window,
-           uintptr_t  stream_ptr) {
+           uintptr_t  stream_ptr,
+           int        tc_arg,
+           int        ring_slots) {
             CudaDeviceGuard guard{GetCudaOrdinal(q_object)};
             auto            q           = detail::ConsumeDLPackWithStrides(q_object, stream_ptr);
             auto            k_ctx_data  = detail::ConsumeDLPackWithStrides(k_ctx_data_object, stream_ptr);
@@ -192,12 +199,13 @@ void BindDflash2Kernels(py::module_& module)
                                        k_blk.data_or(static_cast<const void*>(nullptr)),
                                        v_blk.data_or(static_cast<const void*>(nullptr)),
                                        static_cast<int>(q.shape(0)),
-                                       static_cast<int>(k_ctx_data.shape(0)),
+                                       tc_arg >= 0 ? tc_arg : static_cast<int>(k_ctx_data.shape(0)),
                                        static_cast<int>(q.shape(1)),
                                        static_cast<int>(k_ctx_data.shape(1)),
                                        static_cast<int>(q.shape(2)),
                                        scale,
                                        window,
+                                       ring_slots,
                                        DtypeOf(q),
                                        reinterpret_cast<cudaStream_t>(stream_ptr));
         },
@@ -211,7 +219,9 @@ void BindDflash2Kernels(py::module_& module)
         py::arg("out"),
         py::arg("scale"),
         py::arg("window"),
-        py::arg("stream_ptr"));
+        py::arg("stream_ptr"),
+        py::arg("tc") = -1,
+        py::arg("ring_slots") = 0);
 
     module.def(
         "dflash2_residual_rmsnorm",

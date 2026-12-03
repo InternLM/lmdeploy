@@ -8,6 +8,7 @@ from .attention import AttentionBuilder
 from .decoder_layer import DecoderLayerBuilder, DecoderLayerConfig
 from .deltanet import DeltaNetBuilder
 from .eagle3_weight import Eagle3WeightBuilder, Eagle3WeightConfig
+from .block_draft_weight import BlockDraftWeightBuilder, BlockDraftWeightConfig
 from .dflash2_weight import Dflash2WeightBuilder, Dflash2WeightConfig
 from .grouped_conv_weight import GroupedConvWeightBuilder, GroupedConvWeightConfig
 from .candidate_selector_weight import (
@@ -26,6 +27,8 @@ from .vision_model import VisionModelBuilder
 __all__ = [
     # Base
     'Builder',
+    'BlockDraftWeightBuilder',
+    'BlockDraftWeightConfig',
     'BuiltModule',
     'Context',
     'TextModelBuilder',

@@ -2,6 +2,8 @@
 
 #include "src/turbomind/kernels/dflash2/dflash2_kernels.h"
 
+#include "src/turbomind/kernels/block_attn/block_attn.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math_constants.h>
@@ -245,121 +247,6 @@ __global__ void residual_norm_kernel(T* __restrict__ out,
     }
 }
 
-/// One block per (query row, query head), 4 warps splitting the key range
-/// (intra-block split-K). Lane owns HD/32 dims; the four warps' online-softmax
-/// partials are combined through shared memory. Deterministic (no atomics).
-template<typename T, int HD>
-__global__ void dflash2_attn_kernel(T* __restrict__ out,
-                                    const T* __restrict__ q,
-                                    const T* __restrict__ k_ctx,
-                                    const T* __restrict__ v_ctx,
-                                    const T* __restrict__ k_blk,
-                                    const T* __restrict__ v_blk,
-                                    int   tq,
-                                    int   tc,
-                                    int   nh,
-                                    int   nkv,
-                                    float scale,
-                                    int   window)
-{
-    constexpr int ND = HD / 32;  // dims owned per lane (4 for HD=128)
-    constexpr int NW = 8;        // warps per block
-
-    const int bh        = blockIdx.x;
-    const int i         = bh / nh;
-    const int h         = bh - i * nh;
-    const int kvh       = h * nkv / nh;
-    const int qpos      = tc + i;
-    const int first_ctx = max(0, qpos - window + 1);
-    const int nkeys     = tc + tq;
-    const int lane      = threadIdx.x & 31;
-    const int wid       = threadIdx.x >> 5;
-
-    const T* qrow = q + ((long long)i * nh + h) * HD;
-    float    qd[ND];
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        qd[k] = to_f(qrow[lane + k * 32]);
-    }
-
-    float m = -CUDART_INF_F, l = 0.f, acc[ND];
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        acc[k] = 0.f;
-    }
-
-    // Context keys below first_ctx are masked out by the sliding window, so
-    // start there instead of scanning the whole context (all keys in
-    // [first_ctx, nkeys) are valid; first_ctx <= tc).
-    for (int j = first_ctx + wid; j < nkeys; j += NW) {
-        const T* krow;
-        const T* vrow;
-        if (j < tc) {
-            krow = k_ctx + ((long long)j * nkv + kvh) * HD;
-            vrow = v_ctx + ((long long)j * nkv + kvh) * HD;
-        }
-        else {
-            krow = k_blk + ((long long)(j - tc) * nkv + kvh) * HD;
-            vrow = v_blk + ((long long)(j - tc) * nkv + kvh) * HD;
-        }
-        float part = 0.f;
-#pragma unroll
-        for (int k = 0; k < ND; ++k) {
-            part += qd[k] * to_f(krow[lane + k * 32]);
-        }
-        const float s    = warp_reduce_sum(part) * scale;
-        const float mn   = fmaxf(m, s);
-        const float corr = (m == -CUDART_INF_F) ? 0.f : __expf(m - mn);
-        const float e    = __expf(s - mn);
-        l                = l * corr + e;
-#pragma unroll
-        for (int k = 0; k < ND; ++k) {
-            acc[k] = acc[k] * corr + e * to_f(vrow[lane + k * 32]);
-        }
-        m = mn;
-    }
-
-    __shared__ float sm[NW];
-    __shared__ float sl[NW];
-    __shared__ float sa[NW][32][ND];
-    if (lane == 0) {
-        sm[wid] = m;
-        sl[wid] = l;
-    }
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        sa[wid][lane][k] = acc[k];
-    }
-    __syncthreads();
-
-    float M = -CUDART_INF_F;
-#pragma unroll
-    for (int w = 0; w < NW; ++w) {
-        M = fmaxf(M, sm[w]);
-    }
-    float L = 0.f, A[ND];
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        A[k] = 0.f;
-    }
-#pragma unroll
-    for (int w = 0; w < NW; ++w) {
-        const float f = __expf(sm[w] - M);
-        L += sl[w] * f;
-#pragma unroll
-        for (int k = 0; k < ND; ++k) {
-            A[k] += sa[w][lane][k] * f;
-        }
-    }
-    T* orow = out + ((long long)i * nh + h) * HD;
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        T r;
-        from_f(r, A[k] / L);
-        orow[lane + k * 32] = r;
-    }
-}
-
 template<typename T, int HD>
 __global__ void
 dflash2_rope_kernel(T* __restrict__ x, const int* __restrict__ positions, int rows, int heads, float base)
@@ -398,39 +285,6 @@ void launch_rope(void* x, const int* positions, int rows, int heads, int head_di
     const int       block = 256;
     const long long grid  = (total + block - 1) / block;
     dflash2_rope_kernel<T, 128><<<grid, block, 0, stream>>>(static_cast<T*>(x), positions, rows, heads, base);
-}
-
-template<typename T>
-void launch_attn(void*        out,
-                 const void*  q,
-                 const void*  k_ctx,
-                 const void*  v_ctx,
-                 const void*  k_blk,
-                 const void*  v_blk,
-                 int          tq,
-                 int          tc,
-                 int          nh,
-                 int          nkv,
-                 int          hd,
-                 float        scale,
-                 int          window,
-                 cudaStream_t stream)
-{
-    TM_CHECK_EQ(hd, 128) << "DFlash2 attention expects head_dim 128";
-    const int grid  = tq * nh;
-    const int block = 256;
-    dflash2_attn_kernel<T, 128><<<grid, block, 0, stream>>>(static_cast<T*>(out),
-                                                            static_cast<const T*>(q),
-                                                            static_cast<const T*>(k_ctx),
-                                                            static_cast<const T*>(v_ctx),
-                                                            static_cast<const T*>(k_blk),
-                                                            static_cast<const T*>(v_blk),
-                                                            tq,
-                                                            tc,
-                                                            nh,
-                                                            nkv,
-                                                            scale,
-                                                            window);
 }
 
 template<typename T>
@@ -508,7 +362,8 @@ __global__ void kv_scatter_kernel(T* __restrict__ dst,
                                   const int* __restrict__ base,
                                   const int* __restrict__ committed,
                                   int rows,
-                                  int per_row)
+                                  int per_row,
+                                  int ring_slots)
 {
     const long long idx   = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     const long long total = (long long)rows * per_row;
@@ -526,7 +381,9 @@ __global__ void kv_scatter_kernel(T* __restrict__ dst,
     if (b < 0 || i >= delta) {
         return;
     }
-    dst[((long long)(b + i)) * per_row + r] = src[idx];
+    const int pos  = b + i;
+    const int slot = ring_slots ? (pos % ring_slots) : pos;
+    dst[((long long)slot) * per_row + r] = src[idx];
 }
 
 void invokeDflash2KvScatter(void*        dst,
@@ -535,6 +392,7 @@ void invokeDflash2KvScatter(void*        dst,
                             const int*   committed,
                             int          rows,
                             int          per_row,
+                            int          ring_slots,
                             DataType     dtype,
                             cudaStream_t stream)
 {
@@ -544,7 +402,7 @@ void invokeDflash2KvScatter(void*        dst,
     DispatchFloat(dtype, [&](auto tag) {
         using T = decltype(tag);
         kv_scatter_kernel<T><<<grid, block, 0, stream>>>(
-            static_cast<T*>(dst), static_cast<const T*>(src), base, committed, rows, per_row);
+            static_cast<T*>(dst), static_cast<const T*>(src), base, committed, rows, per_row, ring_slots);
     });
 }
 
@@ -613,13 +471,12 @@ void invokeDflash2Attention(void*        out,
                             int          hd,
                             float        scale,
                             int          window,
+                            int          ring_slots,
                             DataType     dtype,
                             cudaStream_t stream)
 {
-    DispatchFloat(dtype, [&](auto tag) {
-        using T = decltype(tag);
-        launch_attn<T>(out, q, k_ctx, v_ctx, k_blk, v_blk, tq, tc, nh, nkv, hd, scale, window, stream);
-    });
+    invokeBlockAttention(
+        out, q, k_ctx, v_ctx, k_blk, v_blk, tq, tc, nh, nkv, hd, scale, window, 0, ring_slots, 8, dtype, stream);
 }
 
 void invokeDflash2Rope(
@@ -842,7 +699,8 @@ __global__ void kv_scatter_int4_kernel(unsigned char* __restrict__ dst_data,
                                        const int* __restrict__ committed,
                                        int rows,
                                        int nkv,
-                                       int hd)
+                                       int hd,
+                                       int ring_slots)
 {
     constexpr int   NW    = 8;
     const int       lane  = threadIdx.x & 31;
@@ -896,7 +754,9 @@ __global__ void kv_scatter_int4_kernel(unsigned char* __restrict__ dst_data,
     const unsigned char b0 = (unsigned char)(quant4(x0) | (quant4(x1) << 4));
     const unsigned char b1 = (unsigned char)(quant4(x2) | (quant4(x3) << 4));
 
-    const long long row = (long long)(b + i) * nkv + h;
+    const int       pos  = b + i;
+    const int       slot = ring_slots ? (pos % ring_slots) : pos;
+    const long long row  = (long long)slot * nkv + h;
     unsigned char*  d   = dst_data + row * (hd / 2) + lane * 2;
     d[0]                = b0;
     d[1]                = b1;
@@ -905,178 +765,6 @@ __global__ void kv_scatter_int4_kernel(unsigned char* __restrict__ dst_data,
         from_f(param[0], scale);
         from_f(param[1], zero);
     }
-}
-
-template<typename T>
-__global__ void dflash2_attn_int4_kernel(T* __restrict__ out,
-                                         const T* __restrict__ q,
-                                         const unsigned char* __restrict__ k_ctx_data,
-                                         const T* __restrict__ k_ctx_param,
-                                         const unsigned char* __restrict__ v_ctx_data,
-                                         const T* __restrict__ v_ctx_param,
-                                         const T* __restrict__ k_blk,
-                                         const T* __restrict__ v_blk,
-                                         int   tq,
-                                         int   tc,
-                                         int   nh,
-                                         int   nkv,
-                                         float scale,
-                                         int   window)
-{
-    constexpr int HD = 128;
-    constexpr int ND = HD / 32;
-    constexpr int NW = 8;
-
-    const int bh        = blockIdx.x;
-    const int i         = bh / nh;
-    const int h         = bh - i * nh;
-    const int kvh       = h * nkv / nh;
-    const int qpos      = tc + i;
-    const int first_ctx = max(0, qpos - window + 1);
-    const int nkeys     = tc + tq;
-    const int lane      = threadIdx.x & 31;
-    const int wid       = threadIdx.x >> 5;
-
-    const T* qrow = q + ((long long)i * nh + h) * HD;
-    float    qd[ND];
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        qd[k] = to_f(qrow[lane + k * 32]);
-    }
-
-    float m = -CUDART_INF_F, l = 0.f, acc[ND];
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        acc[k] = 0.f;
-    }
-
-    for (int j = first_ctx + wid; j < nkeys; j += NW) {
-        float part = 0.f;
-        if (j < tc) {
-            const long long      row = (long long)j * nkv + kvh;
-            const unsigned short pk  = *reinterpret_cast<const unsigned short*>(k_ctx_data + row * (HD / 2) + lane * 2);
-            const unsigned short pv  = *reinterpret_cast<const unsigned short*>(v_ctx_data + row * (HD / 2) + lane * 2);
-            const float          ks  = to_f(k_ctx_param[row * 2 + 0]);
-            const float          kz  = to_f(k_ctx_param[row * 2 + 1]);
-            const float          vs  = to_f(v_ctx_param[row * 2 + 0]);
-            const float          vz  = to_f(v_ctx_param[row * 2 + 1]);
-            const float          k0  = (float)(pk & 0x0f) * ks + kz;
-            const float          k1  = (float)((pk >> 4) & 0x0f) * ks + kz;
-            const float          k2  = (float)((pk >> 8) & 0x0f) * ks + kz;
-            const float          k3  = (float)((pk >> 12) & 0x0f) * ks + kz;
-            part                     = qd[0] * k0 + qd[1] * k1 + qd[2] * k2 + qd[3] * k3;
-
-            const float s    = warp_reduce_sum(part) * scale;
-            const float mn   = fmaxf(m, s);
-            const float corr = (m == -CUDART_INF_F) ? 0.f : __expf(m - mn);
-            const float e    = __expf(s - mn);
-            l                = l * corr + e;
-            const float v0   = (float)(pv & 0x0f) * vs + vz;
-            const float v1   = (float)((pv >> 4) & 0x0f) * vs + vz;
-            const float v2   = (float)((pv >> 8) & 0x0f) * vs + vz;
-            const float v3   = (float)((pv >> 12) & 0x0f) * vs + vz;
-            acc[0]           = acc[0] * corr + e * v0;
-            acc[1]           = acc[1] * corr + e * v1;
-            acc[2]           = acc[2] * corr + e * v2;
-            acc[3]           = acc[3] * corr + e * v3;
-            m                = mn;
-        }
-        else {
-            const T* krow = k_blk + ((long long)(j - tc) * nkv + kvh) * HD;
-            const T* vrow = v_blk + ((long long)(j - tc) * nkv + kvh) * HD;
-#pragma unroll
-            for (int k = 0; k < ND; ++k) {
-                part += qd[k] * to_f(krow[lane + k * 32]);
-            }
-            const float s    = warp_reduce_sum(part) * scale;
-            const float mn   = fmaxf(m, s);
-            const float corr = (m == -CUDART_INF_F) ? 0.f : __expf(m - mn);
-            const float e    = __expf(s - mn);
-            l                = l * corr + e;
-#pragma unroll
-            for (int k = 0; k < ND; ++k) {
-                acc[k] = acc[k] * corr + e * to_f(vrow[lane + k * 32]);
-            }
-            m = mn;
-        }
-    }
-
-    __shared__ float sm[NW];
-    __shared__ float sl[NW];
-    __shared__ float sa[NW][32][ND];
-    if (lane == 0) {
-        sm[wid] = m;
-        sl[wid] = l;
-    }
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        sa[wid][lane][k] = acc[k];
-    }
-    __syncthreads();
-
-    float M = -CUDART_INF_F;
-#pragma unroll
-    for (int w = 0; w < NW; ++w) {
-        M = fmaxf(M, sm[w]);
-    }
-    float L = 0.f, A[ND];
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        A[k] = 0.f;
-    }
-#pragma unroll
-    for (int w = 0; w < NW; ++w) {
-        const float f = __expf(sm[w] - M);
-        L += sl[w] * f;
-#pragma unroll
-        for (int k = 0; k < ND; ++k) {
-            A[k] += sa[w][lane][k] * f;
-        }
-    }
-    T* orow = out + ((long long)i * nh + h) * HD;
-#pragma unroll
-    for (int k = 0; k < ND; ++k) {
-        T r;
-        from_f(r, A[k] / L);
-        orow[lane + k * 32] = r;
-    }
-}
-
-template<typename T>
-void launch_attn_int4(void*        out,
-                      const void*  q,
-                      const void*  k_ctx_data,
-                      const void*  k_ctx_param,
-                      const void*  v_ctx_data,
-                      const void*  v_ctx_param,
-                      const void*  k_blk,
-                      const void*  v_blk,
-                      int          tq,
-                      int          tc,
-                      int          nh,
-                      int          nkv,
-                      int          hd,
-                      float        scale,
-                      int          window,
-                      cudaStream_t stream)
-{
-    TM_CHECK_EQ(hd, 128) << "DFlash2 int4 attention expects head_dim 128";
-    const int grid  = tq * nh;
-    const int block = 256;
-    dflash2_attn_int4_kernel<T><<<grid, block, 0, stream>>>(static_cast<T*>(out),
-                                                            static_cast<const T*>(q),
-                                                            static_cast<const unsigned char*>(k_ctx_data),
-                                                            static_cast<const T*>(k_ctx_param),
-                                                            static_cast<const unsigned char*>(v_ctx_data),
-                                                            static_cast<const T*>(v_ctx_param),
-                                                            static_cast<const T*>(k_blk),
-                                                            static_cast<const T*>(v_blk),
-                                                            tq,
-                                                            tc,
-                                                            nh,
-                                                            nkv,
-                                                            scale,
-                                                            window);
 }
 
 void invokeDflash2AttentionInt4(void*        out,
@@ -1094,28 +782,13 @@ void invokeDflash2AttentionInt4(void*        out,
                                 int          hd,
                                 float        scale,
                                 int          window,
+                                int          ring_slots,
                                 DataType     dtype,
                                 cudaStream_t stream)
 {
-    DispatchFloat(dtype, [&](auto tag) {
-        using T = decltype(tag);
-        launch_attn_int4<T>(out,
-                            q,
-                            k_ctx_data,
-                            k_ctx_param,
-                            v_ctx_data,
-                            v_ctx_param,
-                            k_blk,
-                            v_blk,
-                            tq,
-                            tc,
-                            nh,
-                            nkv,
-                            hd,
-                            scale,
-                            window,
-                            stream);
-    });
+    invokeBlockAttentionInt4(
+        out, q, k_ctx_data, k_ctx_param, v_ctx_data, v_ctx_param, k_blk, v_blk, tq, tc, nh, nkv, hd, scale, window, 0,
+        ring_slots, 8, dtype, stream);
 }
 
 void invokeDflash2KvScatterInt4(void*        dst_data,
@@ -1126,6 +799,7 @@ void invokeDflash2KvScatterInt4(void*        dst_data,
                                 int          rows,
                                 int          nkv,
                                 int          hd,
+                                int          ring_slots,
                                 DataType     dtype,
                                 cudaStream_t stream)
 {
@@ -1142,7 +816,8 @@ void invokeDflash2KvScatterInt4(void*        dst_data,
                                                               committed,
                                                               rows,
                                                               nkv,
-                                                              hd);
+                                                              hd,
+                                                              ring_slots);
     });
 }
 

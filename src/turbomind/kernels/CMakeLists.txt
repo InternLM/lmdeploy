@@ -97,7 +97,8 @@ target_link_libraries(draft_carry_kernels PRIVATE
     core)
 
 add_library(dflash2_kernels STATIC
-    dflash2/dflash2_kernels.cu)
+    dflash2/dflash2_kernels.cu
+    block_attn/block_attn.cu)
 set_property(TARGET dflash2_kernels
     PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_property(TARGET dflash2_kernels
