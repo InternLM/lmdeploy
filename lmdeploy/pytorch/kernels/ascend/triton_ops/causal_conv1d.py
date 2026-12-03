@@ -50,7 +50,11 @@ def causal_conv1d_ref(
     # builds that fail at sporadic lengths (4, 62, ...); the shifted-MAC form
     # below is exact fp32 and free of conv op selection. x keeps the same
     # left-context layout as before, so the final-states window is unchanged.
-    out = (x.unfold(-1, width, 1) * weight.unsqueeze(-2)).sum(-1)
+    # Shifted MAC over unit-stride slices: unfolding materialised a
+    # width-times AsStrided copy of x, which dominated prefill device time.
+    out = x[..., :seqlen] * weight[:, 0:1]
+    for k in range(1, width):
+        out = out + x[..., k:k + seqlen] * weight[:, k:k + 1]
     if bias is not None:
         out = out + bias.unsqueeze(-1)
 
@@ -62,6 +66,105 @@ def causal_conv1d_ref(
             final_states_out = final_states
     out = (out if activation is None else F.silu(out)).to(dtype=dtype_in)
     return (out, None) if not return_final_states else (out, final_states_out)
+
+
+def _prefill_batched(x, weight, bias, conv_states, has_initial_state,
+                     cache_indices, cu_seqlens, is_ring, read_conv_offsets,
+                     write_conv_offsets, token_first, activation, min_len=0):
+    """Whole-batch prefill conv: one flat shifted-MAC over the flattened
+    batch, then the first width-1 tokens of every request are recomputed
+    against that request's conv state.  Returns None only for pad rows.
+    """
+    if conv_states is None or cache_indices is None or conv_states.dim() != 3:
+        return None
+    width = weight.shape[1]
+    if width < 2:
+        return None
+    idx = cache_indices.to(torch.int64)
+    if idx.numel() and int(idx.min()) < 0:
+        return None
+    dim, total = x.shape
+    dev = x.device
+    starts = cu_seqlens[:-1].to(torch.int64)
+    ends = cu_seqlens[1:].to(torch.int64)
+    lens = (ends - starts)
+    if lens.numel() == 0 or total == 0:
+        return None
+    xin = x.to(weight.dtype)
+
+    # Flat causal conv; each request's first width-1 outputs read the previous
+    # request and are recomputed below.
+    # Same kernel-flip convention and summation order as causal_conv1d_ref:
+    # weight[:, k] multiplies the token `width-1-k` steps in the past.
+    out = torch.zeros_like(xin)
+    for k in range(width):
+        lag = width - 1 - k
+        if lag:
+            out[:, lag:] += xin[:, :total - lag] * weight[:, k:k + 1]
+        else:
+            out += xin * weight[:, k:k + 1]
+    if bias is not None:
+        out = out + bias.unsqueeze(-1)
+    if activation is not None:
+        out = F.silu(out)
+
+    state = conv_states.transpose(-1, -2) if token_first else conv_states
+    slot = state.index_select(0, idx)
+    if is_ring:
+        init = slot.gather(-1, read_conv_offsets.to(torch.int64).unsqueeze(1).expand(-1, dim, -1))
+    else:
+        init = slot[..., :width - 1]
+    init = init.to(xin.dtype)
+    if has_initial_state is not None:
+        m = has_initial_state.to(device=init.device, dtype=init.dtype)[:, None, None]
+        init = init * m
+
+    def _tail(pos):
+        """Values at flat positions `pos` (B, n): the chunk token when the
+        position is inside the request, else the request's conv-state token."""
+        n = pos.size(1)
+        inside = pos >= starts.unsqueeze(1)
+        xv = xin[:, pos.clamp(0, total - 1).reshape(-1)]
+        xv = xv.reshape(dim, len(lens), n).permute(1, 0, 2)
+        hidx = (pos - starts.unsqueeze(1) + (width - 1)).clamp(0, width - 2)
+        hv = init.gather(-1, hidx.unsqueeze(1).expand(-1, dim, -1))
+        return torch.where(inside.unsqueeze(1), xv, hv)
+
+    # Boundary rows: each request's first width-1 tokens behind its own state.
+    # Short chunks clamp inside their own tail; their extra columns are dropped.
+    j = torch.arange(width - 1, device=dev)
+    if min_len >= width:
+        head = starts.unsqueeze(1) + j
+        keep = None
+    else:
+        head = torch.minimum(starts.unsqueeze(1) + j, (ends - 1).unsqueeze(1))
+        keep = (j.unsqueeze(0) < lens.clamp(max=width - 1).unsqueeze(1)).reshape(-1)
+    fix, _ = causal_conv1d_ref(
+        xin[:, head.reshape(-1)].reshape(dim, len(lens),
+                                          width - 1).permute(1, 0, 2).contiguous(),
+        weight, bias, initial_states=init, return_final_states=False,
+        activation=activation)
+    fix = fix.permute(1, 0, 2).reshape(dim, -1)
+    if keep is None or keep.all():
+        out[:, head.reshape(-1)] = fix
+    else:
+        out[:, head.reshape(-1)[keep]] = fix[:, keep]
+
+    # Conv state: trailing width-1 tokens (non-ring), or the trailing `width`
+    # tokens seated at this request's circular slots (ring).
+    if is_ring:
+        w_off = write_conv_offsets.to(torch.int64)
+        pos = ends.unsqueeze(1) - width + torch.arange(width, device=dev)
+        if min_len >= width:
+            tail = xin[:, pos.reshape(-1)].reshape(dim, len(lens), width).permute(1, 0, 2)
+        else:
+            tail = _tail(pos)
+        state[(idx[:, None], slice(None), w_off)] = tail.permute(0, 2, 1).to(
+            conv_states.dtype).contiguous()
+    else:
+        tail = _tail(ends.unsqueeze(1) - (width - 1) + torch.arange(width - 1, device=dev))
+        state[idx, :, :width - 1] = tail.to(conv_states.dtype)
+    return out.to(x.dtype)
 
 
 def causal_conv1d_fn(
@@ -112,7 +215,6 @@ def causal_conv1d_fn(
     is_ring = write_conv_offsets is not None
     seqlens = query_start_loc[1:] - query_start_loc[:-1]
     seqlens = seqlens.tolist()
-    splits = torch.split(x, seqlens, dim=-1)
     width = weight.shape[1]
     # Per-slot state rows are either dim-first (..., dim, state_len) or
     # token-first (..., state_len, dim); token-first rows are normalised to
@@ -125,6 +227,15 @@ def causal_conv1d_fn(
         slot = conv_states[cache_indices[i]]
         return slot.t() if token_first else slot
 
+    batched = _prefill_batched(x, weight, bias, conv_states,
+                               has_initial_state, cache_indices,
+                               query_start_loc, is_ring, read_conv_offsets,
+                               write_conv_offsets, token_first, activation,
+                               min_len=min(seqlens) if seqlens else 0)
+    if batched is not None:
+        return batched
+
+    splits = torch.split(x, seqlens, dim=-1)
     out_chunks = []
     for i in range(len(seqlens)):
         x_s = splits[i]
