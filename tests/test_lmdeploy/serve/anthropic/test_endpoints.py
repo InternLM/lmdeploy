@@ -1523,6 +1523,67 @@ def test_messages_glm_rejects_unsupported_effort_even_with_thinking_disabled(pos
 
 
 @pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('options, effort, expected_level', [
+    pytest.param({}, None, 'medium', id='omitted'),
+    pytest.param({'output_config': {'effort': 'low'}}, 'low', 'low', id='low'),
+    pytest.param({'output_config': {'effort': 'medium'}}, 'medium', 'medium', id='medium'),
+    pytest.param({'output_config': {'effort': 'high'}}, 'high', 'high', id='high'),
+])
+def test_messages_gpt_oss_effort_renders_the_same_prompt_for_counting_and_generation(
+        hf_media_template, stream, options, effort, expected_level):
+    template = hf_media_template('gpt_oss')
+    context = _FakeServerContext(chat_template=template)
+    engine = context.async_engine
+    engine.arch = 'GptOssForCausalLM'
+    engine.tokenizer.encode = Mock(wraps=engine.tokenizer.encode)
+    client = _make_client(server_context=context)
+
+    count = _post_count_tokens(client, **options)
+    assert count.status_code == 200
+    counted_prompt = engine.tokenizer.encode.call_args.args[0]
+
+    if stream:
+        status, body = _stream_messages_body(client, **options)
+        assert 'event: message_stop' in body
+    else:
+        status = _post_messages(client, **options).status_code
+    assert status == 200
+    (args, kwargs), = engine.preprocess_calls
+    assert kwargs['reasoning_effort'] == effort
+    processor = MultimodalProcessor(engine.tokenizer, template)
+    prompt_input = asyncio.run(processor.get_prompt_input(
+        args[0], do_preprocess=kwargs['do_preprocess'], reasoning_effort=kwargs['reasoning_effort'],
+        chat_template_kwargs=kwargs['chat_template_kwargs']))
+    assert prompt_input['prompt'] == counted_prompt
+    assert f'Reasoning: {expected_level}\n\n' in counted_prompt
+    assert len(prompt_input['input_ids']) == count.json()['input_tokens']
+
+
+@pytest.mark.parametrize('post', [_post_messages, _post_count_tokens])
+@pytest.mark.parametrize('thinking', [None, {'type': 'disabled'}])
+def test_messages_gpt_oss_rejects_max_effort_before_rendering(hf_media_template, post, thinking):
+    template = hf_media_template('gpt_oss')
+    context = _FakeServerContext(chat_template=template)
+    engine = context.async_engine
+    engine.arch = 'GptOssForCausalLM'
+    engine.tokenizer.encode = Mock(wraps=engine.tokenizer.encode)
+    client = _make_client(server_context=context)
+
+    options = {'output_config': {'effort': 'max'}}
+    if thinking is not None:
+        options['thinking'] = thinking
+    response = post(client, **options)
+
+    assert response.status_code == 400
+    assert response.json()['error']['type'] == 'invalid_request_error'
+    assert "Unsupported reasoning_effort 'max'" in response.json()['error']['message']
+    assert 'Supported efforts are low, medium and high.' in response.json()['error']['message']
+    assert engine.preprocess_calls == []
+    assert engine.generate_calls == []
+    assert engine.tokenizer.encode.call_count == 0
+
+
+@pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('stop_sequence', [None, '6'])
 def test_messages_preserves_usage_and_matched_stop(stream, stop_sequence):
     class Parser(_BasicParser):

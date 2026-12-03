@@ -55,7 +55,7 @@ Set `output_config.effort` in the `/v1/messages` request body to `low`, `high`, 
 }
 ```
 
-The chat template renders the effort into the prompt. The `max_tokens` field still limits the total output length. Setting `thinking.type` to `disabled` takes precedence over a valid effort. Unsupported levels and the combination of a non-null effort with raw `input_ids` return HTTP 400. The `/v1/messages/count_tokens` endpoint also accepts `output_config.effort` to estimate the input token count for the selected level.
+The chat template renders the effort into the prompt. The `max_tokens` field still limits the total output length. Setting `thinking.type` to `disabled` takes precedence over a valid effort. GLM-5.3-Flash supports `low`, `high`, and `max`; GPT-OSS supports `low`, `medium`, and `high`. Unsupported levels for the loaded model and the combination of a non-null effort with raw `input_ids` return HTTP 400. The `/v1/messages/count_tokens` endpoint also accepts `output_config.effort` to estimate the input token count for the selected level.
 
 ## Example: `/v1/messages` with tools
 

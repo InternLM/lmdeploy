@@ -55,7 +55,7 @@ curl http://{server_ip}:{server_port}/v1/messages \
 }
 ```
 
-档位由聊天模板写入 prompt，`max_tokens` 仍限制总输出长度。`thinking.type=disabled` 优先于合法档位。传入 GLM 不支持的档位，或同时提供原始 `input_ids` 和档位，均返回 HTTP 400。`/v1/messages/count_tokens` 接收相同的 `output_config.effort`，用于估算该档位下的输入 token 数。
+档位由聊天模板写入 prompt，`max_tokens` 仍限制总输出长度。`thinking.type=disabled` 优先于合法档位。GLM-5.3-Flash 支持 `low`、`high` 和 `max`，GPT-OSS 支持 `low`、`medium` 和 `high`。传入当前模型不支持的档位，或同时提供原始 `input_ids` 和档位，均返回 HTTP 400。`/v1/messages/count_tokens` 接收相同的 `output_config.effort`，用于估算该档位下的输入 token 数。
 
 ## 示例：带 tools 的 `/v1/messages`
 
