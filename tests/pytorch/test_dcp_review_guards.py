@@ -1,20 +1,70 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Construction-time coverage for unsupported DCP attention/cache layouts."""
+"""Construction-time coverage for unsupported DCP layouts."""
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
 from lmdeploy.pytorch.backends.attention import PagedAttentionBuildSpec
 from lmdeploy.pytorch.config import CacheConfig, DistConfig, ModelConfig
+from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
+from lmdeploy.pytorch.models.hy3 import Hy3MoE
+from lmdeploy.pytorch.models.qwen2_moe import Qwen2MoeSparseMoeBlock
+
+
+@pytest.mark.parametrize('block', [Hy3MoE, Qwen2MoeSparseMoeBlock])
+@pytest.mark.parametrize('dcp,ep,moe_tp,rejected', [
+    (2, 8, 1, True), (2, 1, 8, True), (2, 1, 4, False), (1, 8, 1, False),
+])
+def test_dcp_joint_expert_reduction(monkeypatch, block, dcp, ep, moe_tp, rejected):
+    config = SimpleNamespace(hidden_size=64, moe_intermediate_size=64, num_experts=8, num_experts_per_tok=2,
+                             norm_topk_prob=True, shared_expert_intermediate_size=64, num_shared_experts=1,
+                             router_scaling_factor=1.0, enable_moe_fp32_combine=False)
+    dist_config = DistConfig(tp=8, dp=2, ep=ep, moe_tp=moe_tp, dcp=dcp)
+    # Construct the real block without initializing the distributed expert backend.
+    experts = Mock(return_value=torch.nn.Identity())
+    monkeypatch.setattr(f'{block.__module__}.build_fused_moe', experts)
+    manager = get_dist_manager()
+    with manager.context(replace(manager.current_context(), dist_config=dist_config)):
+        if rejected:
+            with pytest.raises(ValueError, match=rf'{block.__name__}.*attn_tp=4, moe_tp={moe_tp}'):
+                block(config, layer_idx=0, device=torch.device('meta'))
+            experts.assert_not_called()
+        else:
+            layer = block(config, layer_idx=0, device=torch.device('meta'))
+            assert layer.experts is experts.return_value
+
+
+@pytest.mark.parametrize('mlp_only_layers', [[0, 1], [0]], ids=['dense-only', 'dense-then-moe'])
+def test_dcp_qwen2_expert_guard_in_wrapped_model(monkeypatch, mlp_only_layers):
+    from transformers import Qwen2MoeConfig
+
+    from lmdeploy.pytorch.models import qwen2_moe
+
+    text = Qwen2MoeConfig(architectures=['Qwen2MoeForCausalLM'], hidden_size=64, intermediate_size=128,
+                          num_hidden_layers=2, num_attention_heads=8, num_key_value_heads=1, num_experts=8,
+                          decoder_sparse_step=1, mlp_only_layers=mlp_only_layers, torch_dtype='float16')
+    wrapper = SimpleNamespace(model_type='internvl_chat', architectures=['InternVLChatModel'], llm_config=text)
+    dist_config = DistConfig(tp=8, dp=2, ep=8, dcp=2)
+    text = ModelConfig.from_hf_config(wrapper, dist_config=dist_config).llm_config
+    monkeypatch.setattr(qwen2_moe, 'Qwen2MoeAttention', torch.nn.Identity)
+    manager = get_dist_manager()
+    with manager.context(replace(manager.current_context(), dist_config=dist_config)):
+        for idx in range(text.num_hidden_layers):
+            if idx in mlp_only_layers:
+                layer = qwen2_moe.Qwen2MoeDecoderLayer(text, layer_idx=idx, device=torch.device('meta'))
+                assert isinstance(layer.mlp, qwen2_moe.Qwen2MoeMLP)
+            else:
+                with pytest.raises(ValueError, match='Qwen2MoeSparseMoeBlock.*attn_tp=4, moe_tp=1'):
+                    qwen2_moe.Qwen2MoeDecoderLayer(text, layer_idx=idx, device=torch.device('meta'))
 
 
 @pytest.mark.parametrize('model', ['DeepseekV2Model', 'DeepseekV32Model', 'KimiK2Model'])
 def test_dcp_rejects_moe_microbatch_before_weights(model):
-    from lmdeploy.pytorch.distributed import get_dist_manager
     from lmdeploy.pytorch.models.deepseek_v2 import DeepseekV2Model
     from lmdeploy.pytorch.models.deepseek_v32 import DeepseekV32Model
     from lmdeploy.pytorch.models.kimi_k2_language import KimiK2Model
@@ -28,9 +78,6 @@ def test_dcp_rejects_moe_microbatch_before_weights(model):
 
 
 def test_rejected_moe_build_restores_lm_head_dtype():
-    import torch
-
-    from lmdeploy.pytorch.distributed import get_dist_manager
     from lmdeploy.pytorch.model_inputs import BuildModelContext
     from lmdeploy.pytorch.models.patch import build_model_context, build_model_from_hf_config, get_build_model_context
     from lmdeploy.pytorch.nn import ParallelLMHead
@@ -59,7 +106,6 @@ def test_rejected_moe_build_restores_lm_head_dtype():
     (2, 2, True, 2),   # No layers remain after the dense prefix.
 ])
 def test_moe_microbatch_compatible_config(dp, dcp, microbatch, dense_layers):
-    from lmdeploy.pytorch.distributed import get_dist_manager
     from lmdeploy.pytorch.models.deepseek_v2 import validate_moe_microbatch
 
     manager = get_dist_manager()
@@ -69,9 +115,6 @@ def test_moe_microbatch_compatible_config(dp, dcp, microbatch, dense_layers):
 
 
 def test_glm_dsa_dcp_microbatch_keeps_full_batch(monkeypatch):
-    import torch
-
-    from lmdeploy.pytorch.distributed import get_dist_manager
     from lmdeploy.pytorch.models.glm_moe_dsa import GlmMoeDsaModel
 
     # One lightweight layer is enough to reach the model's forward selection.

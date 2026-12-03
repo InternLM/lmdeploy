@@ -77,8 +77,8 @@ Qwen3-235B-A22B has four KV heads. At `--tp 8 --dp 2`, `attn_tp=4` and each KV h
 
 ### Requirements and supported features
 
-- Hy3 and Qwen2-MoE require matching attention and routed-expert TP widths when using DCP.
-  Their final sum across attention ranks would otherwise count a fully combined routed output more than once.
+- The MoE layers in Hy3 and Qwen2-MoE reduce routed and shared expert outputs together.
+  With DCP, these layers require matching attention and routed-expert TP widths to avoid counting the routed output more than once.
 - MLA requires NVIDIA Hopper/SM90 GPUs, FlashMLA, and BF16 activations.
   Sparse DSA also requires compatible DeepGEMM and TileLang top-k kernels
   (top-k 512 or 2048).
