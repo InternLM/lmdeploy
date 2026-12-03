@@ -88,10 +88,12 @@ Qwen3-235B-A22B has four KV heads. At `--tp 8 --dp 2`, `attn_tp=4` and each KV h
   `--quant-policy fp8_e5m2` for E5M2). Cached-prefix chunks are dequantized
   before gathering. INT8, INT4, TurboQuant, ALiBi, and attention sinks are not supported.
 - With `dp > 1` and `dcp > 1`, leave `--enable-microbatch` off for models
-  that split their MoE layers into two microbatches, including DeepSeek V2/V3,
-  V3.2, GLM-4.7-Flash and the Kimi-K2 language model. The split currently
-  passes full-batch attention metadata to each half. GLM models using
-  `GlmMoeDsaModel` run one forward with shared top-k indices and avoid this split.
+  that split the input to their MoE layers into two microbatches, including
+  DeepSeek V2/V3, V3.2, GLM-4.7-Flash and the Kimi-K2 language model.
+  Each microbatch gets the block table rows and global KV lengths for its
+  requests. The rank-local KV lengths still cover every request in the full batch.
+  GLM models using `GlmMoeDsaModel` run one forward pass on the full batch
+  with shared top-k indices.
 - Prefix caching and `deepseek_mtp` are supported for compatible MLA models,
   including DeepSeek V3/V3.1, DeepSeek V3.2, and GLM DSA.
 - GQA prefill retains local query heads and gathers cached K/V in bounded
