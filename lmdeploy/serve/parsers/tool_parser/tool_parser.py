@@ -95,6 +95,9 @@ class ToolParser:
     # Proper close-marker prefixes that end at decoded-token boundaries.
     # An empty tuple means the complete closing marker is one token.
     tool_close_prefixes: ClassVar[tuple[str, ...]] = ()
+    # Whether a response may open with a tool call that omits the opening
+    # tag; see match_untagged_tool_call().
+    allows_untagged_tool_call: ClassVar[bool] = False
 
     def __init__(self):
         self._active_boundaries: BoundaryView | None = None
@@ -176,6 +179,21 @@ class ToolParser:
     def get_tool_close_tag(cls) -> str | None:
         """Return tool closing tag string, or None if unsupported."""
         raise NotImplementedError('ToolParser.get_tool_close_tag has not been implemented!')
+
+    @classmethod
+    def match_untagged_tool_call(cls, text: str) -> bool | None:
+        """Whether a response that starts with ``text`` is a tool call without
+        the opening tag.
+
+        Some chat templates render past tool calls as a bare payload, so the
+        model also emits them that way. Only the start of the response is
+        checked; ``text`` has no leading whitespace.
+
+        Returns:
+            ``True`` or ``False`` once decided, ``None`` while ``text`` is too
+            short to tell.
+        """
+        return False
 
     def begin_tool_block(self) -> None:
         """Initialize one streamed outer block after its opening marker.
