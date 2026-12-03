@@ -94,6 +94,7 @@ class RollingRegistry:
             yield db
 
     def begin(self, session: str | None, hashes: dict[int, bytes], endpoint: int | None = None) -> int:
+        """Claim the candidate prefix hashes and return the new turn ID."""
         with self._transaction() as db:
             turn = db.execute('INSERT INTO turns(session) VALUES (?)', (session,)).lastrowid
             db.executemany('INSERT INTO claims(turn, hash, position, endpoint) VALUES (?, ?, ?, ?)',
@@ -101,6 +102,7 @@ class RollingRegistry:
             return turn
 
     def finish(self, turn: int, success: bool) -> None:
+        """Commit a successful current turn or discard the abandoned claims."""
         with self._transaction() as db:
             row = db.execute('SELECT session, committed FROM turns WHERE id=?', (turn,)).fetchone()
             if row is None or row[1]:
@@ -134,6 +136,8 @@ class RollingRegistry:
             db.executemany('INSERT INTO saves(turn, save_id, position, hash, is_grid) VALUES (?, ?, ?, ?, ?)', entries)
 
     def finish_save(self, turn: int, save_id: int, success: bool, interval: int, keep: int) -> None:
+        """Release a completed save and advance the window on a successful grid
+        PUT."""
         with self._transaction() as db:
             row = db.execute('SELECT position, hash, is_grid FROM saves WHERE turn=? AND save_id=?',
                              (turn, save_id)).fetchone()
@@ -152,6 +156,8 @@ class RollingRegistry:
             self._release_anonymous(db, turn)
 
     def reserve_lookup(self, keys: list[str]) -> bool:
+        """Delay reclamation if every state shard at the boundary is
+        available."""
         # Existence was checked outside this transaction. GC may have removed a
         # shard meanwhile. Only offer a boundary if all returned shards can be held.
         until = time.monotonic() + 60
@@ -161,10 +167,14 @@ class RollingRegistry:
             return updated.rowcount == len(keys)
 
     def bind_read(self, turn: int, digest: bytes) -> None:
+        """Protect the selected prefix hash while the turn holds its reader
+        claim."""
         with self._transaction() as db:
             db.execute('UPDATE turns SET reader=? WHERE id=?', (digest, turn))
 
     def transfer(self, digest: bytes, key: str, action: Callable[[], bool]) -> bool:
+        """Pin a Store key for the duration of its transfer and record
+        success."""
         # Pin the actual TP shard. A prefix claim protects every shard of the same hash.
         with self._transaction() as db:
             db.execute('INSERT INTO objects(key, hash, io) VALUES (?, ?, 1) '
@@ -179,6 +189,8 @@ class RollingRegistry:
                 db.execute('DELETE FROM objects WHERE key=? AND present=0 AND io=0', (key,))
 
     def sweep(self, store) -> None:
+        """Remove eligible unclaimed objects and defer keys still leased by the
+        Store."""
         with self._transaction() as db:
             now = time.monotonic()
             rows = db.execute('SELECT key FROM objects AS o WHERE protected=0 AND io=0 AND present=1 AND eligible<=? '
@@ -216,6 +228,8 @@ class RollingRegistry:
                 db.executemany('UPDATE objects SET eligible=? WHERE key=?', [(now + 60, key) for key in keys])
 
     def collect(self, store, stop: threading.Event) -> None:
+        """Reclaim unclaimed keys and reconcile Store evictions until
+        stopped."""
         while not stop.wait(.5):
             try:
                 self.sweep(store)
