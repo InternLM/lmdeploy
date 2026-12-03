@@ -11,6 +11,7 @@ import torch
 from torch import Tensor
 
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.distributed import get_dcp_world_rank
 from lmdeploy.pytorch.kernels.cuda.fill_kv_cache import fill_indexed_key_cache
 from lmdeploy.pytorch.kernels.cuda.flatten_kv_cache import flatten_kv_cache
 from lmdeploy.pytorch.kernels.cuda.kpool import (
@@ -75,7 +76,7 @@ class KPoolPrefillMetadata:
 def kpool_prefill_metadata_cuda(q_seqlens, kv_seqlens, block_offsets, rows, pool_size, *, page_size=64):
     """Share causal bounds and cache addressing across prefill layers."""
     counts, starts, seq, lengths, query_starts, query_ends = kpool_prefill_metadata(
-        q_seqlens, kv_seqlens, rows, pool_size)
+        q_seqlens, kv_seqlens, rows, pool_size, get_dcp_world_rank())
     blocks = kpool_pooled_block_offsets(block_offsets, pool_size, page_size).contiguous()
     # Sum(floor(kv / pool)) can be up to batch - 1 below floor(sum(kv) / pool).
     # Give the flatten kernel enough pages to zero this padded tail.
@@ -91,7 +92,7 @@ def kpool_decode_metadata_cuda(attn_metadata, rows, pool_size, with_scores=True,
     seq, groups, context, schedule_lengths, table = prepare_kpool_decode_metadata(
         attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
         attn_metadata.block_offsets, rows, pool_size, with_scores,
-        page_step=page_size * pool_size // KPOOL_PAGE_SIZE)
+        page_step=page_size * pool_size // KPOOL_PAGE_SIZE, dcp_world_rank=get_dcp_world_rank())
     schedule = None
     if with_scores and table.size(1) and page_size == 64:
         deep_gemm = _get_deep_gemm()
@@ -126,7 +127,8 @@ def kpool_decode_update_cuda(keys, scores, tail_keys, tail_scores, state_ids,
         valid=valid, out_dtype=cache_keys.dtype)
     fill_indexed_key_cache(values, scales, groups, valid, block_offsets,
                            cache_keys, cache_scales,
-                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE)
+                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE,
+                           dcp_world_rank=get_dcp_world_rank())
 
 
 def kpool_raw_decode_update_cuda(keys, scores, raw_keys, raw_scores, state_ids, q_seqlens, kv_seqlens,
@@ -141,7 +143,8 @@ def kpool_raw_decode_update_cuda(keys, scores, raw_keys, raw_scores, state_ids, 
         valid=valid, out_dtype=cache_keys.dtype)
     fill_indexed_key_cache(values, scales, groups, valid, block_offsets,
                            cache_keys, cache_scales,
-                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE)
+                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE,
+                           dcp_world_rank=get_dcp_world_rank())
 
 
 def kpool_prefill_update_cuda(keys, scores, tail_keys, tail_scores, state_ids,
@@ -157,7 +160,7 @@ def kpool_prefill_update_cuda(keys, scores, tail_keys, tail_scores, state_ids,
             valid=valid, out_dtype=cache_keys.dtype)
         fill_indexed_key_cache(values, scales, group_ids, valid, block_offsets,
                                cache_keys, cache_scales, page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE,
-                               request_ids=requests)
+                               request_ids=requests, dcp_world_rank=get_dcp_world_rank())
 
 
 def kpool_write_decode_cuda(packed_cache, block_offsets, group_ids, values, scales, pool_size, valid):
@@ -170,7 +173,8 @@ def kpool_write_decode_cuda(packed_cache, block_offsets, group_ids, values, scal
     cache_keys, cache_scales = kpool_packed_cache_views(packed_cache, values.size(-1))
     fill_indexed_key_cache(values, scales, group_ids, valid, block_offsets,
                            cache_keys, cache_scales,
-                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE)
+                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE,
+                           dcp_world_rank=get_dcp_world_rank())
 
 
 @functools.lru_cache
@@ -238,7 +242,7 @@ def kpool_compress_quantize_cuda(
 
 def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
                               q_seqlens, kv_seqlens, block_offsets, kv_flatten_size,
-                              pool_size, topk, *, return_groups=False, metadata=None):
+                              pool_size, topk, *, return_groups=False, metadata=None, dcp_manager=None):
     """Score and select all ragged prefill requests without host length
     reads."""
     _validate_query(query_fp8, query_weight, allow_bf16=True)
@@ -250,6 +254,7 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
     if metadata is None:
         metadata = kpool_prefill_metadata_cuda(
             q_seqlens, kv_seqlens, block_offsets, rows, pool_size, page_size=keys.size(1))
+    local_lengths = metadata.query_ends - metadata.query_starts
     if query_fp8.dtype == torch.bfloat16:
         tables = metadata.block_table.repeat_interleave(q_seqlens.long(), dim=0, output_size=rows)
         max_rows = _get_max_score_rows(tables.size(1) * keys.size(1),
@@ -258,9 +263,9 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
         for start in range(0, rows, max_rows):
             rs = slice(start, min(start + max_rows, rows))
             logits = kpool_score_paged_cuda(query_fp8[rs], query_weight[rs], packed_cache,
-                                           metadata.group_lengths[rs], tables[rs], page_size=keys.size(1))
-            selected[rs] = kpool_select_groups_cuda(logits, metadata.group_lengths[rs],
-                                                   group_topk=topk // pool_size)
+                                           local_lengths[rs], tables[rs], page_size=keys.size(1))
+            selected[rs] = kpool_select_groups_cuda(logits, local_lengths[rs],
+                                                   group_topk=topk // pool_size, dcp_manager=dcp_manager)
             del logits
         if return_groups:
             return selected
@@ -271,9 +276,12 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
     query_starts, query_ends = metadata.query_starts, metadata.query_ends
     blocks = metadata.block_table
     # Reuse the same-dtype flatten operator by copying both fields as bytes.
+    flat_size = kv_flatten_size // pool_size
+    if dcp_manager is not None:
+        flat_size = min(flat_size, flat_size // dcp_manager.world_size + counts.numel())
     flat_keys, flat_scales = flatten_kv_cache(
         keys.view(torch.uint8).unsqueeze(2), scales.view(torch.uint8).unsqueeze(2),
-        counts, blocks, start_loc=starts, out_size=max(1, kv_flatten_size // pool_size))
+        counts, blocks, start_loc=starts, out_size=max(1, flat_size))
     max_groups = block_offsets.size(1) * KPOOL_PAGE_SIZE // pool_size
     local_columns = _mqa_has_local_columns()
     score_columns = max_groups if local_columns else flat_keys.size(1)
@@ -291,7 +299,7 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
             clean_logits=False, **({'max_seqlen_k': max_groups} if local_columns else {}))
         # Keep request-local causal lengths and deterministic Top-K unchanged.
         chunk = kpool_select_groups_cuda(
-            logits, lengths[row_slice], group_topk=topk // pool_size,
+            logits, local_lengths[row_slice], group_topk=topk // pool_size, dcp_manager=dcp_manager,
             row_starts=None if local_columns else query_starts[row_slice],
             max_group_length=min(max_groups, logits.size(1)))
         if selected is None:
@@ -305,6 +313,13 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
     return kpool_expand_groups_cuda(selected, lengths, pool_size, topk, seq_lens=seq)
 
 
+def validate_kpool_group_topk(group_topk: int) -> None:
+    """Check the configured number of closed pools against the CUDA
+    selector."""
+    if not is_sparse_index_topk_supported(group_topk):
+        raise ValueError(f'GLM-5.3 index_topk selects {group_topk} pools, which the CUDA selector does not support.')
+
+
 def kpool_select_groups_cuda(
     logits: Tensor,
     group_lengths: Tensor,
@@ -312,13 +327,11 @@ def kpool_select_groups_cuda(
     group_topk: int,
     row_starts: Tensor | None = None,
     max_group_length: int | None = None,
+    dcp_manager=None,
 ) -> Tensor:
     """Select pooled groups with LMDeploy's shared sparse-index Top-K
     kernel."""
-    if not is_sparse_index_topk_supported(group_topk):
-        raise ValueError(
-            'The GLM-5.3 KPool selector only supports group_topk=512 or 2048, '
-            f'got {group_topk}.')
+    validate_kpool_group_topk(group_topk)
     if logits.ndim != 2 or logits.dtype != torch.float32:
         raise ValueError(
             'KPool logits must be a two-dimensional float32 tensor, got '
@@ -335,39 +348,35 @@ def kpool_select_groups_cuda(
         raise ValueError(
             'max_group_length must be inside the logits width, got '
             f'{max_group_length} for width={logits.size(1)}.')
-    if max_group_length == 0:
-        return torch.full(
-            (logits.size(0), group_topk),
-            -1,
-            dtype=torch.int32,
-            device=logits.device,
-        )
     lengths = group_lengths.to(
         device=logits.device, dtype=torch.int32).contiguous()
     if row_starts is not None:
         row_starts = row_starts.to(
             device=logits.device, dtype=torch.int32).contiguous()
     score_window = logits[:, :max_group_length]
-    if row_starts is not None:
+    if max_group_length and row_starts is not None:
         columns = torch.arange(
             max_group_length, dtype=torch.int64, device=logits.device)
         gather_ids = row_starts.to(torch.int64)[:, None] + columns[None]
         gather_ids = gather_ids.clamp(max=logits.size(1) - 1)
         score_window = logits.gather(1, gather_ids)
-    q_seqlens = torch.ones(
-        logits.size(0), dtype=torch.int32, device=logits.device)
-    return sparse_index_topk(
-        score_window,
-        q_seqlens,
-        lengths.clamp(max=max_group_length),
-        group_topk,
-        fill=-1,
-        descending=True,
-        sorted=False,
-        # The BF16 sparse-MLA consumer is sensitive to index tile ordering.
-        # Keep the same selected set/order across AR and MTP verification.
-        deterministic=True,
-    )
+    if max_group_length:
+        q_seqlens = torch.ones_like(lengths)
+        indices = sparse_index_topk(
+            score_window, q_seqlens, lengths.clamp(max=max_group_length), group_topk,
+            fill=-1, descending=True, sorted=False, deterministic=True)
+    else:
+        indices = lengths.new_full((logits.size(0), group_topk), -1)
+    if dcp_manager is None:
+        return indices
+    from lmdeploy.pytorch.kernels.cuda.sparse_index_dcp_topk import pack_dcp_topk_candidates, sparse_dcp_global_topk
+    packed = pack_dcp_topk_candidates(
+        score_window, indices, dcp_world_rank=(dcp_manager.world_size, dcp_manager.rank))
+    indices = sparse_dcp_global_topk(dcp_manager.gather_candidates(packed), group_topk)
+    # Sparse MLA consumes selected pools in token order, with padding last.
+    padding = torch.iinfo(indices.dtype).max
+    ordered = indices.masked_fill(indices < 0, padding).sort(dim=-1).values
+    return ordered.masked_fill_(ordered == padding, -1)
 
 
 def _validate_query(query_fp8: Tensor, query_weight: Tensor, *, allow_bf16: bool = False) -> None:

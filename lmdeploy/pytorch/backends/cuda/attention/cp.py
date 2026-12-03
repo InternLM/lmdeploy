@@ -54,7 +54,8 @@ class DCPManager:
                     width, device=torch.device('cuda'), dtype=torch.bfloat16, dim=0)
 
     def gather_prefix(self, local_kv: torch.Tensor, chunk: DCPPrefixChunk,
-                      *, zero_padding: bool = False) -> torch.Tensor:
+                      *, zero_padding: bool = False, output: torch.Tensor = None,
+                      output_starts: torch.Tensor = None) -> torch.Tensor:
         """Gather cached KV and restore sequence order into an owned output.
 
         The entry barrier protects the previous reorder before arena reuse. Zero padding for consumers such as FA3
@@ -66,10 +67,14 @@ class DCPManager:
         gathered = self.communicator.all_gather(
             flat_kv, dim=0, workspace=self._prefix_workspaces.get(flat_kv.size(1)), copy_output=False)
         gathered = gathered.view(-1, *local_kv.shape[1:])
-        context = torch.zeros_like(gathered) if zero_padding else torch.empty_like(gathered)
-        reorder_dcp_prefill_kv(gathered, context, chunk_kv_seqlens=chunk.kv_seqlens,
-                               kv_start_loc=chunk.cu_seqlens[:-1], local_lens=chunk.local_kv_seqlens)
-        return context
+        if output is None:
+            output = torch.zeros_like(gathered) if zero_padding else torch.empty_like(gathered)
+        if output_starts is None:
+            output_starts = chunk.cu_seqlens[:-1]
+        reorder_dcp_prefill_kv(gathered, output, chunk_kv_seqlens=chunk.kv_seqlens,
+                               kv_start_loc=output_starts, local_lens=chunk.local_kv_seqlens,
+                               interleave=chunk.interleave)
+        return output
 
     def gather_query(self, query: torch.Tensor) -> torch.Tensor:
         """Gather query heads; consume and combine on the same stream before

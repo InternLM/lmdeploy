@@ -6,7 +6,7 @@ from dataclasses import replace
 import torch
 
 from lmdeploy.pytorch import envs as _envs
-from lmdeploy.pytorch.config import StateCacheSpec
+from lmdeploy.pytorch.config import ModelConfig, StateCacheSpec
 from lmdeploy.pytorch.consts import (
     GDN_CONV_STATE_CACHE_NAME,
     GDN_REPLAY_BETA_CACHE_NAME,
@@ -265,16 +265,29 @@ def _check_env_glm5_next(device: str):
         raise RuntimeError(
             'GLM-5.3 requires FlashMLA dense paged-attention support.')
 
-    # KPool group selection reuses LMDeploy's shared sparse-index Top-K
-    # implementation; validate the two model geometries without importing
-    # SGLang providers.
-    from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import (
-        is_sparse_index_topk_supported,
-    )
-    if not all(is_sparse_index_topk_supported(k) for k in (512, 2048)):
-        raise RuntimeError(
-            'GLM-5.3 KPool requires LMDeploy sparse-index Top-K support for '
-            'K=512 and K=2048.')
+    # Import the selector here to check its TileLang dependency before starting workers.
+    from lmdeploy.pytorch.kernels.cuda import sparse_index_topk  # noqa: F401
+
+
+def _kpool_width(text_config) -> int:
+    # Each 64-token MLA page shares its allocation with 16 pooled index keys.
+    width = getattr(text_config, 'index_kpool', None)
+    if not isinstance(width, int) or width != 4:
+        raise ValueError(f'GLM-5.3 requires index_kpool=4 for its 64-token cache pages, got {width!r}.')
+    return width
+
+
+def _finalize_kpool_layout(config: ModelConfig) -> None:
+    """Read the same effective text config as target and draft attention."""
+    text = config.hf_config.text_config
+    width = _kpool_width(text)
+    topk = getattr(text, 'index_topk', None)
+    if not isinstance(topk, int) or topk <= 0 or topk % width:
+        raise ValueError(f'GLM-5.3 index_topk must be a positive multiple of {width}, got {topk!r}.')
+    config.kpool_topk = topk
+    if config.llm_config is not text:
+        # A whole-text override replaces the HF child but keeps the engine's llm_config object.
+        config.llm_config.index_topk = topk
 
 
 class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
@@ -290,8 +303,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             raise ValueError('GLM-5.3 config must define `text_config`.')
 
         text_config = hf_config.text_config
-        if text_config.index_kpool != 4:
-            raise ValueError('GLM-5.3 currently requires index_kpool=4 for its 64-token cache owner.')
+        pool_size = _kpool_width(text_config)
         quant_config = getattr(hf_config, 'quantization_config', None)
         if (_envs.fp8_moe_only and quant_config is not None
                 and quant_config.get('quant_method') == 'fp8'
@@ -334,6 +346,9 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         # DeepSeek-V3.2 token indexer selected by mla_index_topk.  Keeping this
         # unset avoids selecting the generic token indexer.
         config.mla_index_topk = None
+        config.kpool_topk = text_config.index_topk
+        config.dcp_interleave = pool_size
+        config._finalize_cache_layout = _finalize_kpool_layout
         config.supports_mla_fp8_cache = True
         config.reserve_dsa_score_workspace = True
         config.k_head_dim = text_config.kv_lora_rank

@@ -602,6 +602,9 @@ class ModelConfig:
     use_flash_mla: bool = False
     mla_kv_cache_dtype: str | None = None
     mla_index_topk: int | None = None
+    # KPool selects groups separately from the generic DSA token indexer.
+    kpool_topk: int | None = field(default=None, kw_only=True)
+    dcp_interleave: int = field(default=1, kw_only=True)
     # Custom indexers (e.g. GLM KPool) can use the packed MLA cache without NSA.
     supports_mla_fp8_cache: bool = False
     # Custom sparse indexers also need score memory without selecting NSA.
@@ -649,6 +652,9 @@ class ModelConfig:
 
     # update cache config
     update_cache_config_func: Any = None
+    # Some cache dimensions depend on the final, overridden HF config.
+    _finalize_cache_layout: Callable[['ModelConfig'], None] | None = field(
+        default=None, init=False, repr=False, compare=False)
 
     # Number of contiguous TP ranks that own the same logical KV-head shard.
     num_replicate_key_value_heads: int = 1
@@ -739,6 +745,10 @@ class ModelConfig:
             logger.warning(f'Overriding HF config with {hf_overrides}')
             fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
             override_hf_config(model_config.hf_config, hf_overrides)
+
+        finalize_cache_layout = getattr(model_config, '_finalize_cache_layout', None)
+        if finalize_cache_layout is not None:
+            finalize_cache_layout(model_config)
 
         # for fp32 head
         model_config.fp32_lm_head = fp32_lm_head

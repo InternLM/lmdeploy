@@ -32,6 +32,7 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_select_groups_cuda,
     kpool_select_prefill_cuda,
     kpool_write_token_cache_cuda,
+    validate_kpool_group_topk,
 )
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
@@ -42,7 +43,13 @@ from lmdeploy.pytorch.consts import (
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.distributed import all_reduce, get_dist_group, get_dist_manager, get_tp_world_rank
+from lmdeploy.pytorch.distributed import (
+    all_reduce,
+    get_dcp_world_rank,
+    get_dist_group,
+    get_dist_manager,
+    get_tp_world_rank,
+)
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheRequest
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul_masked_post_quant_fwd
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager, get_step_ctx_manager
@@ -900,6 +907,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
                  all_reduce: bool = True):
+        if device is not None and torch.device(device).type == 'cuda':
+            validate_kpool_group_topk(config.index_topk // config.index_kpool)
         super().__init__(config,
                          layer_idx,
                          dtype=dtype,
@@ -963,6 +972,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         )
         from lmdeploy.pytorch.backends.cuda.step_metadata import register_piecewise_graph_impl
 
+        if self.decode_attn_fwd.dcp_world_size > 1:
+            self.decode_attn_fwd.dcp_manager.prepare_candidate_gather(self.index_topk // self.index_kpool)
         self._piecewise_forward = None
         register_piecewise_graph_impl(self)
 
@@ -1097,7 +1108,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         attn_metadata: Any,
         kpool_metadata: Any = None,
     ) -> torch.Tensor:
-        """Score/select on rank 0; expand decode group ids on each TP rank."""
+        """Select pools on attention TP rank zero or merge rank-local scores
+        across the DCP group."""
         if attn_metadata.is_decoding and kpool_metadata is not None and kpool_metadata.dense_indices is not None:
             return kpool_metadata.dense_indices
         if (hidden_states.is_cuda and not attn_metadata.is_decoding
@@ -1109,15 +1121,16 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 hidden_states.size(1), self.index_kpool, self.index_topk)
         dist_ctx = get_dist_manager().current_context()
         tp_group = dist_ctx.attn_tp_group
-        is_owner = tp_group.rank == 0
+        dcp_manager = dist_ctx.dcp_manager if get_dcp_world_rank()[0] > 1 else None
+        score_local_pools = dcp_manager is not None or tp_group.rank == 0
         total_rows = hidden_states.size(1)
         output_width = self.index_topk + self.index_kpool - 1
-        broadcast_groups = attn_metadata.is_decoding or (hidden_states.is_cuda and dist_ctx.dist_config.attn_tp > 1)
+        expand_pool_ids = attn_metadata.is_decoding or (hidden_states.is_cuda and dist_ctx.dist_config.attn_tp > 1)
         if attn_metadata.is_decoding:
             if hidden_states.is_cuda:
                 if kpool_metadata is None:
                     kpool_metadata = kpool_decode_metadata_cuda(
-                        attn_metadata, total_rows, self.index_kpool, is_owner,
+                        attn_metadata, total_rows, self.index_kpool, score_local_pools,
                         page_size=indexer_k_cache.size(1))
                 seq_lens = kpool_metadata.seq_lens
                 group_lengths = kpool_metadata.group_lengths
@@ -1129,7 +1142,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 seq_lens = (history[:, None] + step_ids).flatten().to(torch.int64)
                 group_lengths = torch.div(seq_lens, self.index_kpool, rounding_mode='floor')
 
-        if is_owner:
+        if score_local_pools:
             query = self.indexer.project_query(q_lora)[0]
             rotate = kpool_rotate_query_cuda if query.is_cuda else kpool_rotate_query
             if self.indexer.cache_dtype == torch.bfloat16:
@@ -1147,19 +1160,20 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                                         kpool_pooled_block_offsets(
                                             attn_metadata.block_offsets.repeat_interleave(steps, dim=0),
                                             self.index_kpool, page_size=indexer_k_cache.size(1)))
+                local_lengths = kpool_metadata.context_lens.flatten() if dcp_manager is not None else group_lengths
                 logits = kpool_score_paged_cuda(
                     query_fp8,
                     query_weight,
                     indexer_k_cache,
-                    group_lengths,
+                    local_lengths,
                     pooled_block_offsets,
                     page_size=indexer_k_cache.size(1),
                     metadata=kpool_metadata,
                 )
                 selected_groups = kpool_select_groups_cuda(
                     logits,
-                    group_lengths,
-                    group_topk=self.index_topk // self.index_kpool,
+                    local_lengths,
+                    group_topk=self.index_topk // self.index_kpool, dcp_manager=dcp_manager,
                 )
                 logical_indices = selected_groups
             else:
@@ -1168,22 +1182,22 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     query_weight,
                     indexer_k_cache,
                     attn_metadata,
-                    return_groups=broadcast_groups,
-                    kpool_metadata=kpool_metadata,
+                    return_groups=expand_pool_ids,
+                    kpool_metadata=kpool_metadata, dcp_manager=dcp_manager,
                 )
         else:
             logical_indices = torch.empty(
                 total_rows,
-                self.index_topk // self.index_kpool if broadcast_groups else output_width,
+                self.index_topk // self.index_kpool if expand_pool_ids else output_width,
                 dtype=torch.int32,
                 device=hidden_states.device,
             )
 
-        if dist_ctx.dist_config.attn_tp > 1:
+        if dcp_manager is None and dist_ctx.dist_config.attn_tp > 1:
             group = tp_group.gpu_group
             source_rank = dist_ctx.rank - tp_group.rank
             dist.broadcast(logical_indices, src=source_rank, group=group)
-        if broadcast_groups:
+        if expand_pool_ids:
             if not attn_metadata.is_decoding:
                 if kpool_metadata is not None:
                     seq_lens = kpool_metadata.seq_lens
@@ -1206,6 +1220,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         *,
         return_groups: bool = False,
         kpool_metadata: Any = None,
+        dcp_manager=None,
     ) -> torch.Tensor:
         """Select request-local pooled history for chunked prefill."""
         if query_fp8.is_cuda:
@@ -1213,7 +1228,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 query_fp8, query_weight, indexer_k_cache,
                 attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
                 attn_metadata.block_offsets, attn_metadata.kv_flatten_size,
-                self.index_kpool, self.index_topk, return_groups=return_groups, metadata=kpool_metadata)
+                self.index_kpool, self.index_topk, return_groups=return_groups, metadata=kpool_metadata,
+                dcp_manager=dcp_manager)
         q_seqlens = attn_metadata.q_seqlens.tolist()
         kv_seqlens = attn_metadata.kv_seqlens.tolist()
         logical_parts = []
@@ -1665,7 +1681,8 @@ class Glm5NextModel(nn.Module):
             if attn_metadata.is_decoding:
                 kpool_metadata = kpool_decode_metadata_cuda(
                     attn_metadata, hidden_states.size(1), self.config.index_kpool,
-                    not kpool_all_fit and get_tp_world_rank('attn')[1] == 0, page_size=page_size,
+                    not kpool_all_fit and (get_dcp_world_rank()[0] > 1 or get_tp_world_rank('attn')[1] == 0),
+                    page_size=page_size,
                     dense_topk=self.config.index_topk if kpool_all_fit else None)
             else:
                 kpool_metadata = kpool_prefill_metadata_cuda(
@@ -2217,7 +2234,7 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
         score = self.indexer.project_compress_score(hidden_states)[0]
         tail_keys, tail_scores, state_ids = kpool_gather_token_tail_cuda(
             cache, attn_metadata.block_offsets, attn_metadata.q_seqlens,
-            attn_metadata.kv_seqlens, self.index_kpool)
+            attn_metadata.kv_seqlens, self.index_kpool, get_dcp_world_rank())
         if attn_metadata.is_decoding:
             batch = state_ids.numel()
             if not batch or key.size(0) % batch:
@@ -2236,7 +2253,7 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
         kpool_write_token_cache_cuda(
             cache, key, score, attn_metadata.block_offsets,
             attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-            attn_metadata.cu_seqlens_q)
+            attn_metadata.cu_seqlens_q, pool_size=self.index_kpool, dcp_world_rank=get_dcp_world_rank())
         return result
 
 

@@ -63,6 +63,13 @@ disables DCP.
   `dp=1` and `ep=1` are required.
 - Prefix caching and `deepseek_mtp` are supported for compatible MLA models,
   including DeepSeek V3/V3.1, DeepSeek V3.2, and GLM DSA.
+- GLM-5.3-Flash assigns each four-token KPool group and its MLA KV entries to
+  the same DCP rank. With TP8 and DCP2, one rank in each pair holds tokens
+  0–3, 8–11, … and the other holds tokens 4–7, 12–15, …. Each rank scores
+  its local pools. With the published model configuration, each query selects
+  up to 512 closed pools (2,048 tokens) across the group and attends to any
+  remaining tokens in the open pool. KDA layers retain their recurrent state.
+  The model selects this layout automatically.
 - GQA prefill retains local query heads and gathers cached K/V in bounded
   chunks. Decode gathers query heads within each replicated-KV group and
   merges shard outputs using their softmax normalization factors.

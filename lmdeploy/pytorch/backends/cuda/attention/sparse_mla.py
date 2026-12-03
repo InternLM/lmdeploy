@@ -370,7 +370,7 @@ class FlashMLASparseImpl(FlashMLAImpl):
 
             dcp_world_rank = self.dcp_world_size, self.dcp_rank
             local_indices, local_counts = filter_and_compact_dcp_indices(
-                nsa_indices, dcp_world_rank=dcp_world_rank)
+                nsa_indices, dcp_world_rank=dcp_world_rank, interleave=attn_metadata.dcp_interleave)
             query = self.dcp_manager.gather_query(query)
             local_output, local_lse = self._decoding_sparse(
                 query, k_cache, local_indices, attn_metadata,

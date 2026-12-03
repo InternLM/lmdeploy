@@ -7,6 +7,17 @@ import triton.language as tl
 
 
 @triton.jit
+def dcp_local_position(position, SIZE: tl.constexpr, INTERLEAVE: tl.constexpr):
+    stripe = position // INTERLEAVE
+    return stripe % SIZE, stripe // SIZE * INTERLEAVE + position % INTERLEAVE
+
+
+@triton.jit
+def dcp_global_position(local, rank, SIZE: tl.constexpr, INTERLEAVE: tl.constexpr):
+    return (local // INTERLEAVE * SIZE + rank) * INTERLEAVE + local % INTERLEAVE
+
+
+@triton.jit
 def _filter_and_compact_dcp_indices_kernel(
     Indices,
     Output,
@@ -16,14 +27,16 @@ def _filter_and_compact_dcp_indices_kernel(
     WIDTH: tl.constexpr,
     DCP_SIZE: tl.constexpr,
     DCP_RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK)
     indices = tl.load(Indices + row * stride_ir + columns * stride_ic,
                       mask=columns < WIDTH, other=-1)
-    valid = (indices >= 0) & (indices % DCP_SIZE == DCP_RANK)
-    indices = indices // DCP_SIZE
+    owner, local = dcp_local_position(indices, DCP_SIZE, INTERLEAVE)
+    valid = (indices >= 0) & (owner == DCP_RANK)
+    indices = local
     positions = tl.cumsum(valid.to(tl.int32))
     count = tl.sum(valid.to(tl.int32))
     # Scatter both groups to disjoint destinations, avoiding a separate fill
@@ -35,7 +48,8 @@ def _filter_and_compact_dcp_indices_kernel(
 
 
 def filter_and_compact_dcp_indices(indices: torch.Tensor, *,
-                                   dcp_world_rank: tuple[int, int] = (1, 0)) -> tuple[torch.Tensor, torch.Tensor]:
+                                   dcp_world_rank: tuple[int, int] = (1, 0),
+                                   interleave: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
     """Compact valid indices in order, optionally mapping DCP-owned positions.
 
     Return fixed-width INT32 indices with -1 padding and per-row valid counts.
@@ -47,7 +61,7 @@ def filter_and_compact_dcp_indices(indices: torch.Tensor, *,
     dcp_size, dcp_rank = dcp_world_rank
     _filter_and_compact_dcp_indices_kernel[(rows.size(0), )](
         rows, output, counts, *rows.stride(), WIDTH=rows.size(1),
-        DCP_SIZE=dcp_size, DCP_RANK=dcp_rank,
+        DCP_SIZE=dcp_size, DCP_RANK=dcp_rank, INTERLEAVE=interleave,
         BLOCK=triton.next_power_of_2(rows.size(1)), num_warps=4)
     return output, counts
 
@@ -263,6 +277,7 @@ def _reorder_dcp_prefill_kv_kernel(
     stride_lr,
     stride_ls,
     DCP_SIZE: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -290,7 +305,7 @@ def _reorder_dcp_prefill_kv_kernel(
         request_start += request_len
         request += 1
 
-    global_position = position_in_request * DCP_SIZE + rank
+    global_position = dcp_global_position(position_in_request, rank, DCP_SIZE, INTERLEAVE)
     chunk_kv_seqlen = tl.load(ChunkKvSeqLens + request_id, mask=found, other=0)
     output_start = tl.load(KvStartLoc + request_id, mask=found, other=0)
     valid_row = row_mask & found & (global_position < chunk_kv_seqlen)
@@ -411,7 +426,7 @@ def merge_attention_states(
 def reorder_dcp_prefill_kv(gathered: torch.Tensor, output: torch.Tensor, *,
                            chunk_kv_seqlens: torch.Tensor,
                            kv_start_loc: torch.Tensor,
-                           local_lens: torch.Tensor) -> None:
+                           local_lens: torch.Tensor, interleave: int = 1) -> None:
     """Reorder an already-gathered KV chunk from rank-major to sequence order.
 
     Each rank contributes the same row capacity, including padding. chunk_kv_seqlens contains per-request lengths within
@@ -446,6 +461,7 @@ def reorder_dcp_prefill_kv(gathered: torch.Tensor, output: torch.Tensor, *,
         *output_rows.stride(),
         *local_lens.stride(),
         DCP_SIZE=dcp_size,
+        INTERLEAVE=interleave,
         BLOCK_M=block_m,
         BLOCK_D=block_d,
         num_warps=8,

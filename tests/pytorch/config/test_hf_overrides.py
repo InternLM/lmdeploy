@@ -46,7 +46,9 @@ def test_fp32_lm_head_hf_override_survives_mtp_draft_config(monkeypatch):
     def fake_config_from_pretrained(pretrained_model_name_or_path, **kwargs):
         return PretrainedConfig(model_type='fake', torch_dtype='float16', tie_word_embeddings=False)
 
-    def fake_build(cls, hf_config, model_path=None, **kwargs):
+    # Registered builders may implement the existing keyword interface without **kwargs.
+    def fake_build(cls, hf_config, model_path=None, *, tp, is_draft_model, spec_method, num_spec_tokens,
+                   enable_replayssm, replayssm_buffer_len, device_type):
         return ModelConfig(hidden_size=16,
                            num_layers=1,
                            num_attention_heads=2,
@@ -85,6 +87,75 @@ def test_fp32_lm_head_hf_override_survives_mtp_draft_config(monkeypatch):
     assert BuildModelContext(fp32_lm_head=specdecode_config.model_config.fp32_lm_head).fp32_lm_head
     assert BuildModelContext(fp32_lm_head=main_model_config.fp32_lm_head).fp32_lm_head
     assert hf_overrides['fp32_lm_head']
+
+
+@pytest.fixture
+def glm5_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr('lmdeploy.pytorch.configurations.deepseek_v2.flash_mla_available', lambda: True)
+    (tmp_path / 'config.json').write_text(
+        '{"model_type":"glm5_next","text_config":{"num_hidden_layers":4,"index_kpool":4,"index_topk":2048,'
+        '"num_nextn_predict_layers":1}}')
+    return tmp_path
+
+
+def test_kpool_fields_preserve_model_config_positional_arguments():
+    from inspect import Parameter, signature
+
+    params = signature(ModelConfig).parameters
+    for name in ('kpool_topk', 'dcp_interleave'):
+        assert params[name].kind is Parameter.KEYWORD_ONLY
+
+
+@pytest.mark.parametrize('dcp', [1, 2])
+@pytest.mark.parametrize('draft', [False, True])
+def test_glm5_kpool_hf_overrides(glm5_checkpoint, draft, dcp):
+    # A different budget exposes a stale checkpoint value in cached prefill.
+    overrides = dict(text_config=dict(index_topk=8192, rms_norm_eps=0.0001), fp32_lm_head=True)
+    config = ModelConfig.from_pretrained(glm5_checkpoint, dist_config=DistConfig(tp=2, dcp=dcp), dtype='bfloat16',
+                                         hf_overrides=overrides, is_draft_model=draft, spec_method='deepseek_mtp',
+                                         num_spec_tokens=2)
+    assert config.kpool_topk == config.llm_config.index_topk == 8192
+    assert config.dcp_interleave == config.llm_config.index_kpool == 4
+    assert config.llm_config.rms_norm_eps == 0.0001
+    assert config.fp32_lm_head
+    assert overrides == dict(text_config=dict(index_topk=8192, rms_norm_eps=0.0001), fp32_lm_head=True)
+
+
+@pytest.mark.parametrize(('field', 'value'), [('index_kpool', 2), ('index_topk', 8193), ('index_topk', 0)])
+def test_glm5_rejects_unsupported_kpool_overrides(glm5_checkpoint, field, value):
+    with pytest.raises(ValueError, match=field):
+        ModelConfig.from_pretrained(glm5_checkpoint, dist_config=DistConfig(tp=2, dcp=2), dtype='bfloat16',
+                                    hf_overrides={'text_config': {field: value}})
+
+
+def test_glm5_text_config_replacement(glm5_checkpoint):
+    from lmdeploy.pytorch.transformers import config_from_pretrained
+
+    text_config = config_from_pretrained(glm5_checkpoint).text_config
+    expected_eos = text_config.eos_token_id
+    text_config.eos_token_id = [123]
+    text_config.index_topk = 8192
+    overrides = {'text_config': text_config}
+    config = ModelConfig.from_pretrained(glm5_checkpoint, dtype='bfloat16', hf_overrides=overrides)
+    assert config.hf_config.text_config is text_config
+    assert config.kpool_topk == config.hf_config.text_config.index_topk == config.llm_config.index_topk == 8192
+    assert config.eos_token_id == config.llm_config.eos_token_id == expected_eos
+
+
+def test_glm5_preflight_allows_correcting_index_topk(glm5_checkpoint):
+    import json
+
+    from lmdeploy.pytorch.transformers import config_from_pretrained
+
+    path = glm5_checkpoint / 'config.json'
+    raw = json.loads(path.read_text())
+    raw['text_config']['index_topk'] = 4096
+    path.write_text(json.dumps(raw))
+    # The dtype preflight sees the raw checkpoint without the engine's HF overrides.
+    ModelConfig.from_hf_config(config_from_pretrained(glm5_checkpoint), device_type='cuda', dtype='bfloat16')
+    cfg = ModelConfig.from_pretrained(glm5_checkpoint, dtype='bfloat16',
+                                      hf_overrides={'text_config': {'index_topk': 2048}})
+    assert cfg.kpool_topk == cfg.hf_config.text_config.index_topk == 2048
 
 
 def test_config_builder_qwen35_mtp_reuses_main_dist_config(monkeypatch):

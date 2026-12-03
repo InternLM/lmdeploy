@@ -45,6 +45,7 @@ Python 接口可设置 `PytorchEngineConfig(tp=4, dcp=2)`；默认 `dcp=1` 表�
 - GQA decode 使用 Triton；prefill 在可用时使用 FlashAttention-3，否则使用 Triton。支持 BF16/FP16 激活、未量化或 per-tensor FP8 KV cache（`--quant-policy fp8` / `fp8_e5m2`）。不支持 INT8、INT4、TurboQuant、ALiBi 和 attention sinks。
 - `dcp` 必须整除 attention TP 大小及 KV head 副本数。同一个 DCP 组必须持有相同 KV head。目前要求 `dp=1`、`ep=1`。
 - 兼容的 MLA 模型支持 prefix caching 和 `deepseek_mtp`，包括 DeepSeek V3/V3.1、DeepSeek V3.2 和 GLM DSA。Sparse MLA 也支持 FP8 KV cache。
+- GLM-5.3-Flash 将每 4 个 token 组成一个 KPool，并把该池的索引和 MLA KV 放在同一个 DCP rank 上。以 TP8、DCP2 为例，每组的一个 rank 保存 token 0–3、8–11 等，另一个保存 4–7、12–15 等。各 rank 对本地已满的池打分。按官方模型配置，每个 query 在组内最多选出 512 个已满的池（2,048 个 token），并关注末尾尚未成池的 token。KDA 层沿用原有的循环状态。模型自动选择这一布局。
 - GQA prefill 保持本地 Q heads，按有界分块收集 cached K/V；decode 收集 Q，按 softmax 归一化因子合并各上下文分片的输出。
 - 不支持滑窗、MemDecode、PD 分离、外部 KV-cache connector 和 TileLang attention backend。GQA 的滑窗检查逐层执行，覆盖 Gemma 3 这类局部/全局 attention 混合模型。非因果 GQA 和 SDAR/dLLM block-sparse attention（`dllm_block_length > 1`）也会被拒绝。
 - DFlash 的 draft cache 写入和非因果 block attention 尚未实现 DCP，因此禁止 `dcp>1`。Llama EAGLE3 的 draft 未分片却共用 DCP target 页表时也会被拒绝。这些组合应使用 `dcp=1`；共用兼容 cache 布局的 speculative 路径（如 `deepseek_mtp`）仍可使用。

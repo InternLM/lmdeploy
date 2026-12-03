@@ -4,6 +4,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.cuda.libdevice as libdevice
 
+from .dcp import dcp_local_position
+
 
 @triton.jit
 def _update_kpool_kernel(
@@ -188,10 +190,12 @@ def update_raw_kpool(keys, scores, raw_keys, raw_scores, state_ids, q_seqlens, k
 
 @triton.jit
 def _prefill_offsets_kernel(Q, KV, Counts, Starts, QEnds,
-                            BATCH: tl.constexpr, POOL: tl.constexpr, BLOCK: tl.constexpr):
+                            BATCH: tl.constexpr, POOL: tl.constexpr, SIZE: tl.constexpr, RANK: tl.constexpr,
+                            BLOCK: tl.constexpr):
     request = tl.arange(0, BLOCK)
     q = tl.load(Q + request, request < BATCH, other=0).to(tl.int32)
     groups = tl.load(KV + request, request < BATCH, other=0).to(tl.int32) // POOL
+    groups = (groups + SIZE - 1 - RANK) // SIZE
     tl.store(Counts + request, groups, request < BATCH)
     tl.store(Starts + request, tl.cumsum(groups) - groups, request < BATCH)
     tl.store(QEnds + request, tl.cumsum(q), request < BATCH)
@@ -203,7 +207,7 @@ def _prefill_offsets_kernel(Q, KV, Counts, Starts, QEnds,
 @triton.jit
 def _prefill_query_metadata_kernel(KV, QEnds, Starts, Seq, Lengths, QueryStarts, QueryEnds,
                                    ROWS, BATCH: tl.constexpr, POOL: tl.constexpr,
-                                   BLOCK: tl.constexpr):
+                                   SIZE: tl.constexpr, RANK: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     low = tl.full((BLOCK,), 0, tl.int32)
     high = tl.full((BLOCK,), BATCH, tl.int32)
@@ -221,10 +225,10 @@ def _prefill_query_metadata_kernel(KV, QEnds, Starts, Seq, Lengths, QueryStarts,
     tl.store(Seq + row, seq, row < ROWS)
     tl.store(Lengths + row, seq // POOL, row < ROWS)
     tl.store(QueryStarts + row, start, row < ROWS)
-    tl.store(QueryEnds + row, start + seq // POOL, row < ROWS)
+    tl.store(QueryEnds + row, start + (seq // POOL + SIZE - 1 - RANK) // SIZE, row < ROWS)
 
 
-def kpool_prefill_metadata(q_seqlens, kv_seqlens, rows, pool_size):
+def kpool_prefill_metadata(q_seqlens, kv_seqlens, rows, pool_size, dcp_world_rank=(1, 0)):
     """Build compressed-cache offsets and causal query bounds on device."""
     batch = q_seqlens.numel()
     counts = torch.empty(batch, device=q_seqlens.device, dtype=torch.int32)
@@ -236,11 +240,11 @@ def kpool_prefill_metadata(q_seqlens, kv_seqlens, rows, pool_size):
     query_ends = torch.empty_like(seq)
     _prefill_offsets_kernel[(1,)](
         q_seqlens.contiguous(), kv_seqlens.contiguous(), counts, starts, q_ends,
-        batch, pool_size, triton.next_power_of_2(batch))
+        batch, pool_size, *dcp_world_rank, triton.next_power_of_2(batch))
     if rows:
         _prefill_query_metadata_kernel[(triton.cdiv(rows, 128),)](
             kv_seqlens.contiguous(), q_ends, starts, seq, lengths, query_starts, query_ends,
-            rows, batch, pool_size, 128)
+            rows, batch, pool_size, *dcp_world_rank, 128)
     return counts, starts, seq, lengths, query_starts, query_ends
 
 
@@ -580,15 +584,15 @@ def _gather_token_tail_kernel(Cache, Blocks, Q, KV, Keys, Scores, StateIds,
                               stride_cs: tl.constexpr, stride_cd: tl.constexpr,
                               stride_bb, stride_bp: tl.constexpr,
                               PAGES, PAGE_SIZE: tl.constexpr,
-                              POOL: tl.constexpr, WIDTH: tl.constexpr,
+                              POOL: tl.constexpr, WIDTH: tl.constexpr, SIZE: tl.constexpr, RANK: tl.constexpr,
                               BLOCK_D: tl.constexpr):
     request = tl.program_id(0)
     history = tl.load(KV + request).to(tl.int64) - tl.load(Q + request).to(tl.int64)
     tail = history % POOL
     slot = tl.arange(0, POOL)
-    position = history - tail + slot
+    owner, position = dcp_local_position(history - tail + slot, SIZE, POOL)
     page = position // PAGE_SIZE
-    valid = (slot < tail) & (position >= 0) & (page < PAGES)
+    valid = (owner == RANK) & (slot < tail) & (position >= 0) & (page < PAGES)
     block = tl.load(Blocks + request * stride_bb + page * stride_bp, valid, other=0)
     dim = tl.arange(0, BLOCK_D)
     ptr = Cache + block[:, None] * stride_cb + (position % PAGE_SIZE)[:, None] * stride_ct
@@ -602,7 +606,7 @@ def _gather_token_tail_kernel(Cache, Blocks, Q, KV, Keys, Scores, StateIds,
     tl.store(StateIds + request, request)
 
 
-def gather_kpool_token_tail(cache, block_offsets, q_seqlens, kv_seqlens, pool_size):
+def gather_kpool_token_tail(cache, block_offsets, q_seqlens, kv_seqlens, pool_size, dcp_world_rank=(1, 0)):
     """Reconstruct private draft tails from pageable accepted token history."""
     batch, width = q_seqlens.numel(), cache.size(-1)
     keys = cache.new_empty((batch, pool_size, width))
@@ -611,7 +615,7 @@ def gather_kpool_token_tail(cache, block_offsets, q_seqlens, kv_seqlens, pool_si
     _gather_token_tail_kernel[(batch,)](
         cache, block_offsets, q_seqlens, kv_seqlens, keys, scores, state_ids,
         *cache.stride(), *block_offsets.stride(), block_offsets.size(1), cache.size(1),
-        pool_size, width, triton.next_power_of_2(width), num_warps=4)
+        pool_size, width, *dcp_world_rank, triton.next_power_of_2(width), num_warps=4)
     return keys, scores, state_ids
 
 
@@ -624,15 +628,16 @@ def _write_token_cache_kernel(Cache, Blocks, Q, KV, Starts, Keys, Scores,
                                stride_st: tl.constexpr, stride_sd: tl.constexpr,
                                BATCH: tl.constexpr, PAGES,
                                PAGE_SIZE: tl.constexpr, WIDTH: tl.constexpr,
+                               SIZE: tl.constexpr, RANK: tl.constexpr, POOL: tl.constexpr,
                                BLOCK_B: tl.constexpr, BLOCK_D: tl.constexpr):
     row = tl.program_id(0)
     request_ids = tl.arange(0, BLOCK_B)
     starts = tl.load(Starts + request_ids, request_ids < BATCH, other=2147483647)
     request = tl.sum((row >= starts).to(tl.int32), 0) - 1
     history = tl.load(KV + request).to(tl.int64) - tl.load(Q + request).to(tl.int64)
-    position = history + row - tl.load(Starts + request)
+    owner, position = dcp_local_position(history + row - tl.load(Starts + request), SIZE, POOL)
     page = position // PAGE_SIZE
-    valid = (position >= 0) & (page < PAGES)
+    valid = (owner == RANK) & (position >= 0) & (page < PAGES)
     block = tl.load(Blocks + request * stride_bb + page * stride_bp, valid, other=0)
     dim = tl.arange(0, BLOCK_D)
     keys = tl.load(Keys + row * stride_kt + dim * stride_kd, dim < WIDTH, other=0)
@@ -643,20 +648,21 @@ def _write_token_cache_kernel(Cache, Blocks, Q, KV, Starts, Keys, Scores,
 
 
 def write_kpool_token_cache(cache, keys, scores, block_offsets, q_seqlens,
-                            kv_seqlens, cu_seqlens_q):
+                            kv_seqlens, cu_seqlens_q, *, pool_size=4, dcp_world_rank=(1, 0)):
     """Write raw draft projections without materializing token index
     tensors."""
     batch, width = q_seqlens.numel(), cache.size(-1)
     _write_token_cache_kernel[(keys.size(0),)](
         cache, block_offsets, q_seqlens, kv_seqlens, cu_seqlens_q, keys, scores,
         *cache.stride(), *block_offsets.stride(), *keys.stride(), *scores.stride(),
-        batch, block_offsets.size(1), cache.size(1), width,
+        batch, block_offsets.size(1), cache.size(1), width, *dcp_world_rank, pool_size,
         triton.next_power_of_2(batch), triton.next_power_of_2(width), num_warps=4)
 
 
 @triton.jit
 def _decode_metadata_kernel(Q, KV, Blocks, Seq, Groups, Context, ScheduleLengths, Table,
                             STEPS: tl.constexpr, POOL: tl.constexpr, PAGES, PAGE_STEP: tl.constexpr,
+                            SIZE: tl.constexpr, RANK: tl.constexpr,
                             stride_bb, stride_bp: tl.constexpr,
                             BLOCK: tl.constexpr):
     row = tl.program_id(0)
@@ -668,8 +674,9 @@ def _decode_metadata_kernel(Q, KV, Blocks, Seq, Groups, Context, ScheduleLengths
     if tile == 0:
         tl.store(Seq + row, length)
         tl.store(Groups + row, groups)
-        tl.store(Context + row, groups)
-        tl.store(ScheduleLengths + row, tl.maximum(groups, 1))
+        local_groups = (tl.maximum(groups, 0) + SIZE - 1 - RANK) // SIZE if SIZE > 1 else groups
+        tl.store(Context + row, local_groups)
+        tl.store(ScheduleLengths + row, tl.maximum(local_groups, 1))
     pages = tile * BLOCK + tl.arange(0, BLOCK)
     block = tl.load(Blocks + request * stride_bb + pages * PAGE_STEP * stride_bp,
                     pages < PAGES, other=0)
@@ -677,7 +684,7 @@ def _decode_metadata_kernel(Q, KV, Blocks, Seq, Groups, Context, ScheduleLengths
 
 
 def prepare_kpool_decode_metadata(q_seqlens, kv_seqlens, block_offsets, rows,
-                                   pool_size, with_scores=True, *, page_step=None):
+                                   pool_size, with_scores=True, *, page_step=None, dcp_world_rank=(1, 0)):
     """Fill graph-owned sequence and pooled-page metadata once per forward."""
     batch = q_seqlens.numel()
     if not batch or rows % batch:
@@ -694,5 +701,5 @@ def prepare_kpool_decode_metadata(q_seqlens, kv_seqlens, block_offsets, rows,
     table = torch.empty((rows, pages), device=q_seqlens.device, dtype=torch.int32)
     _decode_metadata_kernel[(rows, max(1, triton.cdiv(pages, 256)))](
         q_seqlens, kv_seqlens, block_offsets, seq, groups, context, schedule_lengths,
-        table, rows // batch, pool_size, pages, page_step, *block_offsets.stride(), 256, num_warps=4)
+        table, rows // batch, pool_size, pages, page_step, *dcp_world_rank, *block_offsets.stride(), 256, num_warps=4)
     return seq, groups, context, schedule_lengths, table
