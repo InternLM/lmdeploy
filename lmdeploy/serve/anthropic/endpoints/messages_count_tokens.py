@@ -7,17 +7,18 @@ from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, Request
 
+from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.utils.server_utils import validate_json_request
 
 from ..adapter import (
-    chat_template_kwargs_from_thinking,
     count_input_tokens,
     get_model_list,
     render_count_tools,
+    resolve_thinking,
     to_lmdeploy_messages,
     to_openai_tools,
 )
-from ..errors import create_error_response
+from ..errors import create_error_response, create_request_error_response
 from ..protocol import CountTokensRequest, CountTokensResponse
 
 
@@ -45,6 +46,9 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             )
 
         try:
+            reasoning_effort, template_kwargs = resolve_thinking(request, server_context.async_engine)
+            if reasoning_effort is not None:
+                template_kwargs = dict(template_kwargs or {}, reasoning_effort=reasoning_effort)
             messages = to_lmdeploy_messages(request, merge_inline_system=merge_inline_system)
             tools = render_count_tools(getattr(server_context, 'response_parser_cls', None),
                                        to_openai_tools(request.tools))
@@ -52,7 +56,9 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
                 server_context.async_engine,
                 messages,
                 tools=tools,
-                chat_template_kwargs=chat_template_kwargs_from_thinking(request.thinking))
+                chat_template_kwargs=template_kwargs)
+        except RequestError as error:
+            return create_request_error_response(error)
         except (ValueError, AssertionError) as err:
             # chat templates validate message shapes with assert; e.g. deepseek
             # rejects a thinking-mode assistant turn without reasoning_content

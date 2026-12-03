@@ -8,6 +8,7 @@ from typing import Any, TypeVar
 
 import shortuuid
 
+from lmdeploy.serve.core.generation_config import validate_reasoning_effort
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, Tool, ToolChoice, ToolChoiceFuncName
 from lmdeploy.serve.parsers.tool_parser.tool_parser import dump_tools
 
@@ -18,7 +19,7 @@ from .protocol import (
     MessageTextBlock,
     MessageThinkingBlock,
     MessageToolUseBlock,
-    ThinkingConfig,
+    ReasoningEffort,
     ToolChoiceParam,
     ToolChoiceToolParam,
     ToolParam,
@@ -436,19 +437,18 @@ def to_lmdeploy_messages(
     return lm_messages
 
 
-def chat_template_kwargs_from_thinking(thinking: ThinkingConfig | None) -> dict[str, bool] | None:
-    """Map an Anthropic ``thinking`` config to chat template kwargs.
-
-    Shared by the messages and count_tokens endpoints so that token
-    counting applies the same template switches (``enable_thinking``)
-    as generation; otherwise the two counts drift apart whenever a
-    thinking config changes the rendered prompt (e.g. a closed
-    ``</think>`` prefix).
-    """
-
-    if thinking is None:
-        return None
-    return {'enable_thinking': thinking.type != 'disabled'}
+def resolve_thinking(
+    request: MessagesRequest | CountTokensRequest,
+    async_engine,
+) -> tuple[ReasoningEffort | None, dict[str, bool] | None]:
+    """Use the same thinking settings for generation and token counting."""
+    effort = request.output_config.effort if request.output_config is not None else None
+    validate_reasoning_effort(async_engine, effort)
+    if request.thinking is None:
+        return effort, None
+    if request.thinking.type == 'disabled':
+        return None, {'enable_thinking': False}
+    return effort, {'enable_thinking': True}
 
 
 def render_count_tools(response_parser_cls, tools: list[Tool] | None) -> list[dict] | None:
