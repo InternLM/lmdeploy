@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""XTuner Self-MUDD routing, preserving source-specific rounding.
+"""BF16 Self-MUDD routing, preserving source-specific rounding.
 
 Text and concept routes keep their source-specific reduction and channel layouts.
 """

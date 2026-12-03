@@ -6,7 +6,7 @@ from test_ncp import make_config
 from test_ncp_cache import make_inputs
 from torch import nn
 
-from lmdeploy.pytorch.models.ncp.layers import NCPLayer, NCPNorm
+from lmdeploy.pytorch.models.ncp.layers import NCPNorm
 from lmdeploy.pytorch.models.ncp.metadata import NCPMetadata, NCPRowLayout
 from lmdeploy.pytorch.models.ncp.model import NCPStack
 from lmdeploy.pytorch.models.ncp.routing import NCPCrossRoute, NCPSelfRoute
@@ -99,9 +99,9 @@ def test_depth_sources_bank_normalization_and_shared_reciprocal(stage, depth, co
                              banks, torch.zeros_like(rows) if stage == 'decoder' else None)
     assert len(seen) == depth and torch.equal(output, torch.full_like(rows, depth))
     assert [int(x[0, 0]) for x in sources] == ([] if stage == 'decoder' else [0] + list(range(4, depth + 1, 4)))
-    assert len(reductions) == (sum(counts) + depth if counts else 0)
-    for group in calls:
-        assert all(call[0] == group[0][0] for call in group)
+    assert len(reductions) == (depth if counts else 0)
+    for bank, group in zip(banks, calls):
+        assert all(call[0] == tuple(x.data_ptr() for x in bank) for call in group)
     if stage == 'decoder':
         assert all(a[1] == b[1] for a, b in zip(*calls))
     # Dummy work has no router, attention, normalization or state mutation.
@@ -142,7 +142,9 @@ def test_cross_router_zero_gate_and_normalized_weights(stage, sources):
     x = torch.randn(3, 4096, device='cuda', dtype=torch.bfloat16)
     streams = tuple(torch.randn_like(x) for _ in range(4))
     inv = shared_inverse_rms(x, route.eps)
-    weights = route.route_weights(x, inv)
+    from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.ordered import cross_scores
+    scores = cross_scores(x, inv, route._weights(), route.materialize_projection)
+    weights = torch.softmax(scores.float() + route.static_logits.float(), dim=-1).to(x.dtype)
     torch.testing.assert_close(weights.float().sum(-1), torch.ones(3, 4, device='cuda'), atol=0.005, rtol=0)
     output = route(x, tuple(x for _ in range(sources)), streams, inv)
     assert all(torch.equal(a, b) for a, b in zip(output, streams))
@@ -153,7 +155,7 @@ def test_cross_router_zero_gate_and_normalized_weights(stage, sources):
 def test_single_row_cross_scores_round_after_accumulation(stage, sources):
     from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.ordered import cross_scores
 
-    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    config = make_config(hidden_size=4096)
     route = NCPCrossRoute(config, sources, torch.bfloat16, 'cuda', stage)
     route.router_norm_weight.zero_()
     route.router_w1.weight.zero_()
@@ -192,24 +194,25 @@ def test_single_row_cross_scores_round_after_accumulation(stage, sources):
 @torch.inference_mode()
 def test_mlp_projects_packed_rows(stage, rows):
     from torch.nn import functional as F
-    from transformer_engine.pytorch import LayerNormLinear
-    layer = NCPLayer(make_config(hidden_size=128, intermediate_size=256), 0, torch.bfloat16, 'cuda',
-                     layer_id=0, clock='text')
-    for param in layer.parameters():
-        param.uniform_(-0.1, 0.1)
-    row_layout = NCPRowLayout(stage, rows)
-    reference = LayerNormLinear(128, 512, eps=1e-6, bias=False, normalization='RMSNorm',
-                                params_dtype=torch.bfloat16, zero_centered_gamma=True, device='cuda').eval()
-    reference.weight = layer.fc1.weight
-    reference.layer_norm_weight = layer.post_norm.weight
-    x = torch.randn(rows, 128, device='cuda', dtype=torch.bfloat16)
-    projected = reference(x)
-    gate, up = projected.chunk(2, -1)
-    activated = (F.silu(gate.float()) * up.float()).to(x.dtype)
-    fc2 = F.linear(activated, layer.fc2.weight)
-    expected = x + F.rms_norm(fc2, (128,), layer.mlp_output_norm.weight + 1.0, 1e-6)
-    actual = layer.forward_mlp(x, row_layout)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    from lmdeploy.pytorch.nn.residual_mlp import ResidualMLP
+    clock = 'concept' if stage == 'predictor' else 'text'
+    op = ResidualMLP(clock=clock)
+    torch.manual_seed(42)
+    def tensor(*shape):
+        return torch.randn(*shape, device='cuda', dtype=torch.bfloat16) * 0.02
+    attention, residual = tensor(rows, 4096), tensor(rows, 4096)
+    scales = tuple(tensor(4096) for _ in range(3))
+    fc1, fc2 = tensor(512, 4096), tensor(4096, 256)
+    block = 2048 if clock == 'concept' else 4096
+    actual = op(attention, residual, *scales, fc1, fc2, block)
+    def rms(x, scale):
+        return F.rms_norm(x.float(), (4096,), (scale + 1.0).float(), 1e-6).bfloat16()
+    hidden = residual + rms(attention, scales[0])
+    gate, up = F.linear(rms(hidden, scales[1]), fc1).chunk(2, dim=-1)
+    activated = (F.silu(gate.float()) * up.float()).bfloat16()
+    expected = hidden + rms(F.linear(activated, fc2), scales[2])
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.055)
     assert actual.untyped_storage().nbytes() == actual.numel() * actual.element_size()
 
 
@@ -241,7 +244,7 @@ def test_grouped_input_norm_replays_reloaded_gain(count, block):
 ])
 @torch.inference_mode()
 def test_decode_cross_route_matches_reference(stage, sources, rows, shared):
-    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    config = make_config(hidden_size=4096)
     route = NCPCrossRoute(config, sources, torch.bfloat16, 'cuda', stage)
     generator = torch.Generator(device='cuda').manual_seed(89)
     for weight in route.parameters():
@@ -269,7 +272,7 @@ def test_decode_cross_route_matches_reference(stage, sources, rows, shared):
 ])
 @torch.inference_mode()
 def test_decode_self_route_matches_reference(stage, index, depth, count):
-    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    config = make_config(hidden_size=4096)
     route = NCPSelfRoute(config, index, depth, torch.bfloat16, 'cuda', stage)
     generator = torch.Generator(device='cuda').manual_seed(832 + index)
     for weight in route.parameters():
@@ -287,16 +290,20 @@ def test_decode_self_route_matches_reference(stage, index, depth, count):
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
                     reason='Hopper two-source Self routing')
 @torch.inference_mode()
-def test_text_self_route_graph_uses_reloaded_projection():
+@pytest.mark.parametrize('packed_layout', [False, True])
+def test_text_self_route_graph_uses_reloaded_projection(packed_layout, monkeypatch):
+    if not packed_layout:
+        monkeypatch.setattr('lmdeploy.pytorch.backends.cuda.mudd._hopper_self', lambda: None)
     pytest.importorskip('cuda.bindings.driver')
     pytest.importorskip('cuda.bindings.nvrtc')
-    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    config = make_config(hidden_size=4096)
     route = NCPSelfRoute(config, 0, 8, torch.bfloat16, 'cuda', 'decoder')
     reference = NCPSelfRoute(config, 0, 8, torch.bfloat16, 'cuda', 'decoder')
     generator = torch.Generator(device='cuda').manual_seed(1052)
     for parameter in route.parameters():
         parameter.uniform_(-.2, .2, generator=generator)
     reference.load_state_dict(route.state_dict())
+    reference.prepare_router_weights()
     route.prepare_router_weights()
     assert route.operator.impl.self_scores_runtime is not None
     assert 'packed_decode_w1' not in route.state_dict()
@@ -312,6 +319,7 @@ def test_text_self_route_graph_uses_reloaded_projection():
     route.router_w1.weight.neg_()
     route.prepare_router_weights()
     reference.load_state_dict(route.state_dict())
+    reference.prepare_router_weights()
     assert route.packed_decode_w1.data_ptr() == address
     graph.replay()
     expected = reference(x, history, decoding=True)

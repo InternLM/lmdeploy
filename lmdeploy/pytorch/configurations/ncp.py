@@ -2,19 +2,8 @@
 import math
 from functools import partial
 
-from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config
-
 from .builder import AutoModelConfigBuilder
 from .default import DefaultModelConfigBuilder
-
-
-def uses_xtuner(config):
-    """Select arithmetic per model instance, including two engines in the same
-    process."""
-    reference = getattr(config, 'numerical_reference', NCPQwen35Config.numerical_reference)
-    if reference not in ('megatron', 'xtuner'):
-        raise ValueError(f'Unsupported NCP numerical_reference: {reference!r}')
-    return reference == 'xtuner'
 
 
 def validate_ncp_rotary(config):
@@ -24,9 +13,7 @@ def validate_ncp_rotary(config):
         raise ValueError('NCP rope_parameters and rope_scaling disagree.')
     params = parameters or scaling
     if not params:
-        if uses_xtuner(config):
-            raise ValueError('NCP XTuner requires the YaRN configuration from the checkpoint.')
-        return
+        raise ValueError('NCP requires the YaRN configuration from the checkpoint.')
     fixed = dict(rope_type='yarn', original_max_position_embeddings=8192, factor=32.0,
                  beta_fast=32.0, beta_slow=1.0, truncate=True, mscale=1.0, mscale_all_dim=0.0)
     if not isinstance(params, dict) or any(params.get(k) != v for k, v in fixed.items()):
@@ -53,7 +40,6 @@ def validate_ncp_config(config):
             raise ValueError(f'NCP requires {name}={value!r}.')
     if getattr(config, 'quantization_config', None):
         raise ValueError('NCP quantized weights are not supported.')
-    uses_xtuner(config)
     validate_ncp_rotary(config)
     if config.self_mudd_block_size != 4 or config.cross_mudd_block_size != 4:
         raise ValueError('NCP self and cross depth sources currently require blocks of four layers.')
@@ -98,10 +84,8 @@ def validate_ncp_geometry(config):
                     linear_value_head_dim=128, linear_num_key_heads=16, linear_num_value_heads=32,
                     num_attention_heads=24, qk_head_dim=192, qk_pos_emb_head_dim=64,
                     v_head_dim=256, q_lora_rank=1536, kv_lora_rank=512,
-                    layernorm_epsilon=1e-6, mudd_epsilon=1e-6, cross_mudd_epsilon=1e-6)
-    if uses_xtuner(config):
-        # The CUDA depth reductions and final projections specialize these source counts.
-        expected.update(encoder_layers=8, predictor_layers=16, decoder_layers=8, concept_route_epsilon=1e-5)
+                    layernorm_epsilon=1e-6, mudd_epsilon=1e-6, cross_mudd_epsilon=1e-6,
+                    encoder_layers=8, predictor_layers=16, decoder_layers=8, concept_route_epsilon=1e-5)
     for name, value in expected.items():
         if getattr(config, name, None) != value:
             raise ValueError(f'NCP CUDA execution requires {name}={value!r}.')
@@ -161,6 +145,4 @@ class NCPModelConfigBuilder(AutoModelConfigBuilder):
         cfg.use_standard_kv_cache = False
         cfg.update_cache_config_func = validate_cache_config
         cfg.check_env_func = partial(check_ncp_runtime, config=hf_config)
-        if not uses_xtuner(hf_config):
-            cfg.prefix_caching_unsupported_reason = 'NCP prefix caching requires the XTuner numerical reference.'
         return cfg

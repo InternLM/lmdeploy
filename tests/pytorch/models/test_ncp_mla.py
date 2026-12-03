@@ -99,9 +99,12 @@ def test_invalid_layout_rejected(histories, counts):
 
 
 @torch.inference_mode()
-def test_framework_two_clocks_continuation_and_dummy():
+def test_framework_two_clocks_continuation_and_dummy(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.mla_projection import CudaMLAProjectionImpl
+    monkeypatch.setattr(CudaMLAProjectionImpl, 'supports_compact', lambda *args: False)
     pytest.importorskip('transformer_engine')
-    c = make_config(mla_rotary_percent=1.0, rotary_base=10000.0)
+    c = make_config(qk_head_dim=192, v_head_dim=256, q_lora_rank=1536, kv_lora_rank=512,
+                    num_attention_heads=24, num_key_value_heads=24, hidden_size=4096)
     # Operator fixture: the small-width parameter tree is not a deployable NCP model.
     base = make_model(c, device='cpu').cuda()
 
@@ -111,14 +114,14 @@ def test_framework_two_clocks_continuation_and_dummy():
             meta = inputs['ncp_metadata']
             layers = (self.model.encoder.layers[3].attention, self.model.predictor.layers[3].attention)
             inputs['mla_metadata'] = tuple(layer.prepare_metadata(
-                stage, inputs['block_offsets'], inputs['kernel_block_size'] // divisor)
+                stage, inputs['block_offsets'], inputs['kernel_block_size'] // divisor, self.rotary)
                 for layer, stage, divisor in zip(layers, (meta.text, meta.concept), (1, 4)))
             return inputs
 
         def forward(self, input_ids, ncp_metadata, mla_metadata, block_caches, **kwargs):
             self.last_positions = tuple(item.positions.clone() for item in mla_metadata)
             self.last_pages = self.ctx_mgr.current_context().block_offsets.clone()
-            x = torch.nn.functional.one_hot(input_ids.flatten()[:ncp_metadata.text.num_tokens] % 16, 16)
+            x = torch.nn.functional.one_hot(input_ids.flatten()[:ncp_metadata.text.num_tokens] % 4096, 4096)
             x = x.to(torch.bfloat16)
             text = self.model.encoder.layers[3].attention(x, x, mla_metadata[0], block_caches)
             ids = torch.tensor(ncp_metadata.concept_text_indices, device=x.device, dtype=torch.long)
@@ -137,14 +140,14 @@ def test_framework_two_clocks_continuation_and_dummy():
     blocks, state = CacheEngine(cache, block_cache_plan=plan), StateCacheEngine(cache, cfg)
     inputs = make_inputs([0, 0, 0], [63, 64, 65], [1, 2, 3], device='cuda')
     first = model_forward(model, inputs, cfg, blocks, state)
-    assert first['hidden_states'].shape == (192, 16)
+    assert first['hidden_states'].shape == (192, 4096)
     predictor = model.model.predictor.layers[3].attention
     pk, pv = predictor.get_kv_caches(blocks.block_caches)
     old_k, old_v = pk.clone(), pv.clone()
     next_inputs = make_inputs([65, 63, 64], [1, 1, 1], [3, 1, 2], device='cuda')
     next_inputs.block_offsets = inputs.block_offsets[[2, 0, 1]]
     second = model_forward(model, next_inputs, cfg, blocks, state)
-    assert second['hidden_states'].shape == (3, 16)
+    assert second['hidden_states'].shape == (3, 4096)
     # Only original request 0 completes a new concept; other physical pages stay unchanged.
     untouched = inputs.block_offsets[1:].flatten().long()
     assert torch.equal(pk[untouched], old_k[untouched]) and torch.equal(pv[untouched], old_v[untouched])
@@ -153,7 +156,7 @@ def test_framework_two_clocks_continuation_and_dummy():
     assert torch.equal(model.last_pages, next_inputs.block_offsets)
     snapshot = pk.clone()
     result = model_forward(model, next_inputs.clone(is_dummy=True), cfg, blocks, state)
-    assert result['hidden_states'].shape == (0, 16) and torch.equal(pk, snapshot)
+    assert result['hidden_states'].shape == (0, 4096) and torch.equal(pk, snapshot)
 
 
 @torch.inference_mode()
@@ -185,8 +188,7 @@ def test_backend_without_paged_contract_rejects_request(monkeypatch):
     (0, 2047, 2048, 65535),
 ])
 @torch.inference_mode()
-def test_xtuner_yarn_long_positions(positions):
-    from test_ncp import make_xtuner_config
+def test_yarn_long_positions(positions):
 
     from lmdeploy.pytorch.backends.mla_projection import MLAProjectionWeights
     from lmdeploy.pytorch.nn.mla_projection import MLAProjection
@@ -204,7 +206,7 @@ def test_xtuner_yarn_long_positions(positions):
                                    kv_down=weight(576, 4096), kv_norm=weight(512), kv_up=weight(10752, 512),
                                    q_content_norm=scale(192), k_content_norm=scale(192),
                                    q_pos_norm=scale(64), k_pos_norm=scale(64))
-    config = make_xtuner_config()
+    config = make_config()
     with torch.device('cuda'):
         rotary = build_rotary_embedding_from_config(config, torch.device('cuda'))
     operator = MLAProjection()

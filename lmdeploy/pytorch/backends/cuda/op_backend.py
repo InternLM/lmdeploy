@@ -61,7 +61,6 @@ class CudaOpsBackend(DefaultOpsBackend):
         from ..mudd import CrossMuddBuildSpec, SelfMuddBuildSpec
         from ..multinomial_sampling import MultinomialSamplingBuildSpec
         from ..norm import RMSNormBuildSpec
-        from ..norm_linear import ChunkedRMSNormBuildSpec, NormLinearBuildSpec
         from ..nsa import NSAIndexFP8BuildSpec
         from ..qmodules import LinearW8A8BuildSpec, RMSNormW8A8BuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
@@ -85,12 +84,6 @@ class CudaOpsBackend(DefaultOpsBackend):
         if isinstance(spec, ConceptInjectionBuildSpec):
             from .concept_injection import CudaConceptInjectionImpl
             return cast(ImplT, CudaConceptInjectionImpl())
-        if isinstance(spec, NormLinearBuildSpec):
-            from .norm_linear import CudaNormLinearImpl
-            return cast(ImplT, CudaNormLinearImpl())
-        if isinstance(spec, ChunkedRMSNormBuildSpec):
-            from .norm_linear import CudaChunkedRMSNormImpl
-            return cast(ImplT, CudaChunkedRMSNormImpl(spec))
         if isinstance(spec, SiluAndMulBuildSpec):
             from .activation import TritonSiluAndMulImpl
             return cast(ImplT, TritonSiluAndMulImpl(spec.inplace))

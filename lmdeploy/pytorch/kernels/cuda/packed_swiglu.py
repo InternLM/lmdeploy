@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Match the fused SwiGLU arithmetic in the compiled XTuner reference."""
+"""Compute SwiGLU with one rounding step after gate and up are multiplied."""
 
 import torch
 import triton

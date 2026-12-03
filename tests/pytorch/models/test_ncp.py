@@ -4,8 +4,8 @@ import json
 import pytest
 import torch
 from safetensors.torch import save_file
-from transformers import PretrainedConfig
 
+from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config
 from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
 from lmdeploy.pytorch.model_inputs import BuildModelContext
 from lmdeploy.pytorch.models.ncp import NCPForCausalLM
@@ -16,7 +16,7 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import load_model_weight
 
 def make_config(**updates):
     values = dict(
-        numerical_reference='megatron', model_type='ncp_qwen35_v3', architectures=['NCPQwen35V3ForCausalLM'],
+        model_type='ncp_qwen35_v3', architectures=['NCPQwen35V3ForCausalLM'],
         auto_map={'AutoModelForCausalLM': 'modeling_ncp_qwen35_v3.NCPQwen35V3ForCausalLM'},
         concept_merge_mode='raw_logits', chunk_size=4, shift_tokens=3, tie_word_embeddings=False,
         branch_output_rmsnorm=True, attention_output_gate=False, hidden_size=16, intermediate_size=24,
@@ -24,12 +24,17 @@ def make_config(**updates):
         self_mudd_block_size=4, cross_mudd_block_size=4, num_codebooks=2, codebook_size=3,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=4, linear_value_head_dim=4,
         linear_conv_kernel_dim=4, q_lora_rank=8, kv_lora_rank=8, num_attention_heads=2, num_key_value_heads=2,
-        qk_head_dim=4, qk_pos_emb_head_dim=4, v_head_dim=8, head_dim=8, encoder_cross_num_sources=2,
+        qk_head_dim=4, v_head_dim=8, encoder_cross_num_sources=2,
         predictor_cross_num_sources=2, layernorm_epsilon=1e-6, mudd_epsilon=1e-6, cross_mudd_epsilon=1e-6,
         concept_route_epsilon=1e-5, bos_token_id=None, eos_token_id=31, pad_token_id=31,
     )
+    params = dict(rope_type='yarn', factor=32.0, beta_fast=32.0, beta_slow=1.0, truncate=True,
+                  mscale=1.0, mscale_all_dim=0.0, rope_theta=10000000., partial_rotary_factor=0.25,
+                  original_max_position_embeddings=8192, attention_factor=1.3465735902799727)
+    values.update(head_dim=256, qk_pos_emb_head_dim=64, mla_rotary_percent=1.0, max_position_embeddings=262144,
+                  rope_parameters=params, rotary_base=10000000.)
     values.update(updates)
-    return PretrainedConfig.from_dict(values)
+    return NCPQwen35Config.from_dict(values)
 
 
 def make_model(config=None, device='cpu', **kwargs):
@@ -68,8 +73,8 @@ def test_registry_structure_and_config():
     config = make_config()
     cfg = AutoModelConfigBuilder.build(config)
     assert cfg.num_layers == 3
-    assert (cfg.head_dim, cfg.k_head_dim, cfg.v_head_dim) == (8, 8, 8)
-    assert cfg.prefix_caching_unsupported_reason
+    assert (cfg.head_dim, cfg.k_head_dim, cfg.v_head_dim) == (68, 68, 8)
+    assert cfg.prefix_caching_unsupported_reason is None
     with pytest.raises(ValueError, match='CUDA'):
         cfg.check_env_func('cpu')
     model = make_model(config, device='meta')
@@ -166,8 +171,9 @@ def test_gate_dtype_and_conv_dtype_are_distinct():
     assert attention.A_log.dtype == attention.dt_bias.dtype == torch.float32
     assert torch.equal(attention.A_log, weights[prefix + 'A_log'])
     assert torch.equal(attention.dt_bias, weights[prefix + 'dt_bias'])
-    assert attention.conv1d.weight.dtype == torch.bfloat16
-    assert torch.equal(attention.conv1d.weight, weights[prefix + 'conv1d.weight'].bfloat16())
+    assert attention.conv1d.weight.dtype == torch.float32
+    assert torch.equal(attention.conv1d.weight, weights[prefix + 'conv1d.weight'])
+    assert torch.equal(attention.convolution_weight, attention.conv1d.weight.bfloat16())
 
 
 @pytest.mark.parametrize('updates', [
@@ -229,36 +235,22 @@ def test_cuda_geometry_rejected_before_parameter_allocation():
         make_model(device='cuda')
 
 
-def make_xtuner_config():
-    from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config
-
-    cfg = make_config()
-    params = dict(rope_type='yarn', factor=32.0, beta_fast=32.0, beta_slow=1.0, truncate=True,
-                  mscale=1.0, mscale_all_dim=0.0, rope_theta=10000000., partial_rotary_factor=0.25,
-                  original_max_position_embeddings=8192, attention_factor=1.3465735902799727)
-    raw = cfg.to_dict()
-    raw.update(model_type=cfg.model_type, head_dim=256, qk_pos_emb_head_dim=64, mla_rotary_percent=1.,
-               max_position_embeddings=262144, rope_parameters=params,
-               numerical_reference='xtuner', rotary_base=10000000.)
-    return NCPQwen35Config.from_dict(raw)
-
-
-def test_xtuner_rotary_uses_effective_framework_config():
+def test_rotary_uses_effective_framework_config():
     from lmdeploy.pytorch.configurations.ncp import validate_ncp_config
-    cfg = make_xtuner_config()
+    cfg = make_config()
     cfg.partial_rotary_factor = 0.125
     with pytest.raises(ValueError, match='rotary width'):
         validate_ncp_config(cfg)
-    cfg = make_xtuner_config()
+    cfg = make_config()
     del cfg.rope_parameters['rope_theta']
     with pytest.raises(ValueError, match='frequency scale'):
         validate_ncp_config(cfg)
 
 
 @pytest.mark.parametrize(('field', 'value'), [('predictor_layers', 12), ('concept_route_epsilon', 0.01)])
-def test_xtuner_cuda_route_geometry(field, value):
+def test_cuda_route_geometry(field, value):
     from lmdeploy.pytorch.configurations.ncp import validate_ncp_geometry
-    cfg = make_xtuner_config()
+    cfg = make_config()
     cfg.update(dict(hidden_size=4096, linear_num_key_heads=16, linear_num_value_heads=32,
                     linear_key_head_dim=128, linear_value_head_dim=128, num_attention_heads=24,
                     qk_head_dim=192, v_head_dim=256, q_lora_rank=1536, kv_lora_rank=512,
@@ -269,12 +261,11 @@ def test_xtuner_cuda_route_geometry(field, value):
         validate_ncp_geometry(cfg)
 
 
-def test_xtuner_model_selection_and_reloading():
-    cfg = make_xtuner_config()
+def test_model_selection_and_reloading():
+    cfg = make_config()
     model = make_model(cfg)
     assert model.rotary.inv_freq.shape == (32,)
     assert model.rotary.mscale == cfg.rope_parameters['attention_factor']
-    assert make_model().model.encoder.layers[0].residual_mlp is None
     assert model.model.encoder.layers[0].residual_mlp is not None
     weights = checkpoint_weights(model)
     aux = 'model.concept_vq_pred_norm.weight'
@@ -311,14 +302,14 @@ def test_xtuner_model_selection_and_reloading():
 def test_yarn_rejects_invalid_rotary_base(base):
     from lmdeploy.pytorch.configurations.ncp import validate_ncp_config
 
-    config = make_xtuner_config()
+    config = make_config()
     config.rope_parameters['rope_theta'] = config.rotary_base = base
     with pytest.raises(ValueError, match='rope_theta'):
         validate_ncp_config(config)
 
 
-def test_xtuner_reloads_routing_buffers_in_place():
-    model = make_model(make_xtuner_config())
+def test_reloads_routing_buffers_in_place():
+    model = make_model(make_config())
     layer = model.model.encoder.layers[0]
     route = model.model.decoder.cross_route_groups[0][0]
     self_route = model.model.mudd.routes['predictor'][0]
@@ -344,8 +335,8 @@ def test_xtuner_reloads_routing_buffers_in_place():
     assert not any(k.endswith(('.gain', '_gain', 'padded_router_w1')) for k in model.state_dict())
 
 
-def test_xtuner_reloads_bf16_convolution_from_checkpoint(tmp_path):
-    model = make_model(make_xtuner_config())
+def test_reloads_bf16_convolution_from_checkpoint(tmp_path):
+    model = make_model(make_config())
     weights = checkpoint_weights(model)
     name = 'model.encoder.layers.0.attention.conv1d.weight'
     conv = model.model.encoder.layers[0].attention
@@ -360,20 +351,15 @@ def test_xtuner_reloads_bf16_convolution_from_checkpoint(tmp_path):
         assert 'convolution_weight' not in conv.state_dict()
 
 
-def test_ncp_reference_defaults_to_xtuner():
-    from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config
-    from lmdeploy.pytorch.configurations.ncp import uses_xtuner, validate_ncp_config
-
-    assert NCPQwen35Config().numerical_reference == 'xtuner'
-    config = make_xtuner_config()
-    del config.numerical_reference
-    validate_ncp_config(config)
-    assert make_model(config, device='meta').use_xtuner
-
-    assert uses_xtuner(PretrainedConfig())
+@pytest.mark.parametrize('label', ['megatron', 'xtuner', 'unknown'])
+def test_training_metadata_is_inert(label):
+    plain = make_model(make_config(), device='meta')
+    tagged = make_model(make_config(numerical_reference=label), device='meta')
+    assert plain._weight_targets == tagged._weight_targets
+    assert type(plain.rotary) is type(tagged.rotary)
+    assert AutoModelConfigBuilder.build(tagged.config).prefix_caching_unsupported_reason is None
 
 
-def test_invalid_numerical_reference():
-    from lmdeploy.pytorch.configurations.ncp import validate_ncp_config
-    with pytest.raises(ValueError, match='numerical_reference'):
-        validate_ncp_config(make_config(numerical_reference='automatic'))
+def test_missing_yarn_configuration():
+    with pytest.raises(ValueError, match='YaRN'):
+        AutoModelConfigBuilder.build(make_config(rope_parameters=None))

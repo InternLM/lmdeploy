@@ -4,7 +4,7 @@ from functools import partial
 import numpy as np
 import pytest
 import torch
-from test_ncp import make_config, make_model, make_xtuner_config
+from test_ncp import make_config, make_model
 from test_ncp_cache import make_maker
 
 from lmdeploy.pytorch.backends import get_backend
@@ -25,21 +25,16 @@ from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 
 
-def test_pretrained_reference_override_enables_prefix_cache(tmp_path):
-    config = make_xtuner_config()
-    config.numerical_reference = 'megatron'
-    config.save_pretrained(tmp_path)
-    model = ModelConfig.from_pretrained(str(tmp_path), dtype='bfloat16',
-                                       hf_overrides={'numerical_reference': 'xtuner'})
-    assert model.hf_config.numerical_reference == 'xtuner'
+def test_saved_config_supports_prefix_cache(tmp_path):
+    make_config().save_pretrained(tmp_path)
+    model = ModelConfig.from_pretrained(str(tmp_path), dtype='bfloat16')
     assert model.prefix_caching_unsupported_reason is None
 
 
 def make_prefix_engine(monkeypatch, block_size, device='cpu', *, tail=False):
-    hf_config = make_xtuner_config()
+    hf_config = make_config()
     config = AutoModelConfigBuilder.build(hf_config)
     assert not config.prefix_caching_unsupported_reason
-    assert AutoModelConfigBuilder.build(make_config()).prefix_caching_unsupported_reason
     config.dtype = torch.bfloat16
     cache = CacheConfig(3, block_size, 0, 24, kernel_block_size=64, enable_prefix_caching=True,
                         prefix_cache_state_budget=3, num_state_caches=8, states_shapes=config.states_shapes,

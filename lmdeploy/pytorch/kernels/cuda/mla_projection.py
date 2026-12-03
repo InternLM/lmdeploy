@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Expanded MLA with XTuner normalization and rotary rounding."""
+"""Expanded MLA with per-head normalization and rotary rounding."""
 
 import torch
 import triton

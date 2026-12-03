@@ -172,13 +172,14 @@ def test_cache_plan_shapes_and_geometry():
     assert set(by_name) == {'ncp_text_key', 'ncp_text_value', 'ncp_concept_key', 'ncp_concept_value'}
     assert by_name['ncp_text_key'].num_rows == 2
     assert by_name['ncp_concept_key'].num_rows == 1
-    assert by_name['ncp_text_key'].desc.shape == [64, 2, 8]
-    assert by_name['ncp_concept_key'].desc.shape == [16, 2, 8]
+    assert by_name['ncp_text_key'].desc.shape == [64, 2, 68]
+    assert by_name['ncp_concept_key'].desc.shape == [16, 2, 68]
     allocation = plan.allocate(3, 'cpu')
     assert allocation.nbytes == plan.logical_block_nbytes * 3
     view = NamedCacheView(plan.tensor_specs, allocation.tensor_views)
     k, v = model.model.predictor.layers[3].attention.get_kv_caches(view)
-    assert k.shape == v.shape == (3, 16, 2, 8)
+    assert k.shape == (3, 16, 2, 68)
+    assert v.shape == (3, 16, 2, 8)
     assert k.is_contiguous() and v.is_contiguous()
     config.update_cache_config_func(cache)
     with pytest.raises(ValueError, match='text kernel pages'):

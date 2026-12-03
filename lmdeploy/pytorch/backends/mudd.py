@@ -74,12 +74,11 @@ class SelfMuddImpl(ABC):
 
 @dataclass(frozen=True)
 class SelfMuddBuildSpec(BuildSpec[SelfMuddImpl]):
-    """Source/stream counts and the checkpoint's projection rounding policy."""
+    """Source and output stream counts, normalization epsilon and execution
+    clock."""
     num_sources: int
     compute_streams: int
-    round_router_projection: bool
     eps: float
-    use_xtuner_rounding: bool = False
     clock: str = 'text'
 
 
@@ -88,8 +87,8 @@ class CrossMuddWeights:
     """Borrowed BF16 parameters for S cross-stage sources and W=4*S.
 
     router_norm and source_norm are [D]; router_w1 is [W, D], router_w2 [W, W], static_logits [4, S], post_norm [4, D],
-    and gate [4]. The optional decoder XTuner W1 has W rounded up to a multiple of eight. All parameters are read-only
-    and on the input device.
+    and gate [4]. The optional decoder W1 has W rounded up to a multiple of eight. All parameters are read-only and on
+    the input device.
     """
     router_norm: Tensor
     source_norm: Tensor
@@ -122,25 +121,14 @@ class CrossMuddImpl(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def route_weights(self, current: Tensor, reciprocal: Tensor, weights: CrossMuddWeights) -> Tensor:
-        """Return owned routing probabilities [T, 4, S] in the input dtype.
-
-        current is [T, D]; reciprocal [T, 1] must come from inverse_rms on those same rows. CUDA NCP requires BF16,
-        D=4096 and S in {3, 5}. All input tensors and parameters are read-only and share a device.
-        """
-        raise NotImplementedError
-
-    @abstractmethod
     def forward(self, current: Tensor, sources: tuple[Tensor, ...], streams: MuddStreams,
                 reciprocal: Tensor, weights: CrossMuddWeights, decoding: bool = False,
                 source_rows: Tensor | None = None) -> MuddStreams:
         """Return four owned [T, D] streams after gated cross-source addition.
 
-        XTuner consumes raw [T,D] sources and normalizes them inside the CUDA reduction. The default path consumes
-        source * inverse_rms(source), excluding the learned scale. Optional contiguous int64 source_rows maps each text
-        row to a shared source row. Residual streams always follow current's row order, BF16 dtype and device. The
-        reciprocal describes current, not a source. Read- only inputs/weights are never mutated; results do not alias
-        them. No request state is allocated or published.
+        Sources are normalized during mixing. Optional contiguous int64 source_rows maps each text row to a shared
+        source row. Residuals follow the row order, BF16 dtype and device of current. The reciprocal is computed from
+        current. Outputs own their storage. All inputs and weights are read-only.
         """
         raise NotImplementedError
 
@@ -150,4 +138,3 @@ class CrossMuddBuildSpec(BuildSpec[CrossMuddImpl]):
     """Normalization epsilon and whether W1 is rounded before GELU."""
     eps: float
     materialize_projection: bool = False
-    use_xtuner_rounding: bool = False

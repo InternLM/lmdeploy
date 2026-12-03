@@ -90,7 +90,8 @@ def test_decode_refills_captured_rows_and_pages(compact, active_concepts, reserv
     layer = SimpleNamespace(attention=attention, compact_cache=compact, _get_attention=lambda device: attention)
     layer.prepare_metadata = partial(NCPMLAttention.prepare_metadata, layer)
     stack = SimpleNamespace(layers=[SimpleNamespace(attention=layer)] * 4)
-    model = SimpleNamespace(model=SimpleNamespace(encoder=stack, decoder=stack, predictor=stack), rotary=None)
+    rotary = SimpleNamespace(inv_freq=torch.ones(32, dtype=torch.float32, device='cuda'), mscale=1.0)
+    model = SimpleNamespace(model=SimpleNamespace(encoder=stack, decoder=stack, predictor=stack), rotary=rotary)
     table = torch.arange(8 * 80, device='cuda', dtype=torch.int32).reshape(8, 80)
     if active_concepts and compact:
         # Wider than a kernel tile on both clocks, with partially used final tiles in the source.

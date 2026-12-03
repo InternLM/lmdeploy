@@ -28,8 +28,8 @@ class NCPPrefillChunkPolicy:
 
 
 def build_state_specs(config):
-    """Declare full request state; recurrent S axes are [value_head, key,
-    value]."""
+    """Declare full request state; recurrent S axes are [value_head, value,
+    key]."""
     layers = []
     offset = 0
     for stage in ('encoder', 'predictor', 'decoder'):

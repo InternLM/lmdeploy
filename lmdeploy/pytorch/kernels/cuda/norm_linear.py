@@ -14,14 +14,3 @@ def zero_centered_rms_norm(x, weight, eps):
                             None, None, TE_DType[matrix.dtype], 0, True)
     output = result[0] if isinstance(result, (tuple, list)) else result
     return output.view(x.shape)
-
-
-def norm_linear(x, weight, norm_weight, eps=1e-6):
-    """Project packed rows after zero-centered RMS normalization."""
-    from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
-
-    matrix = x.reshape(-1, x.shape[-1])
-    if not matrix.shape[0]:
-        return x.new_empty((0, weight.shape[0]))
-    normalized = zero_centered_rms_norm(matrix, norm_weight, eps)
-    return general_gemm(weight, normalized, out_dtype=x.dtype)[0]

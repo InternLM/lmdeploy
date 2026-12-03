@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cross-MUDD with the frozen XTuner fusion and reduction boundaries."""
+"""Cross-MUDD with the ordered fusion and reduction boundaries."""
 
 import torch
 import triton

@@ -50,4 +50,4 @@ class MLAProjectionImpl(ABC):
 
 @dataclass(frozen=True)
 class MLAProjectionBuildSpec(BuildSpec[MLAProjectionImpl]):
-    """Expanded MLA with the XTuner Q/K normalization and rotary order."""
+    """Expanded MLA with the per-head Q/K normalization and rotary order."""

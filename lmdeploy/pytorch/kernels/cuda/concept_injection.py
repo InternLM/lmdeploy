@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Explicit XTuner fusion arithmetic for the NCP 4096-wide profile.
+"""BF16 fusion arithmetic for the NCP 4096-wide profile.
 
 Reduction layout and BF16 materialization points are part of the reference contract. Keep them explicit across Triton
 compiler versions.

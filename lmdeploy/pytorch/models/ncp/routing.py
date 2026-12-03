@@ -4,7 +4,6 @@ import torch
 from torch import nn
 
 from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec, CrossMuddWeights, SelfMuddBuildSpec, SelfMuddWeights
-from lmdeploy.pytorch.configurations.ncp import uses_xtuner
 from lmdeploy.pytorch.nn.concept_injection import ConceptInjection
 from lmdeploy.pytorch.nn.mudd import CrossMudd, SelfMudd
 
@@ -17,7 +16,6 @@ class NCPSelfRoute(nn.Module):
         super().__init__()
         self.num_sources = 2 + index // config.self_mudd_block_size
         self.compute_streams = 1 if index == depth - 1 else 4
-        self.round_router_projection = self.compute_streams == 1 or (stage != 'predictor' and self.num_sources > 2)
         self.eps = config.mudd_epsilon
         width = self.compute_streams * self.num_sources
         self.source_norm = NCPNorm(config.hidden_size, self.eps, 'mudd', dtype, device)
@@ -26,8 +24,7 @@ class NCPSelfRoute(nn.Module):
         self.router_w1 = make_linear(config.hidden_size, width, dtype, device)
         self.router_w2 = make_linear(width, width, dtype, device)
         self.static_weight = make_parameter((self.compute_streams, self.num_sources), dtype, device)
-        self.operator = SelfMudd(SelfMuddBuildSpec(self.num_sources, self.compute_streams,
-                                                  self.round_router_projection, self.eps, uses_xtuner(config),
+        self.operator = SelfMudd(SelfMuddBuildSpec(self.num_sources, self.compute_streams, self.eps,
                                                    clock='concept' if stage == 'predictor' else 'text'))
 
 
@@ -75,11 +72,11 @@ class NCPCrossRoute(nn.Module):
         self.router_w1 = make_linear(config.hidden_size, width, dtype, device)
         self.router_w2 = make_linear(width, width, dtype, device)
         self.register_buffer('padded_router_w1', None, persistent=False)
-        self.operator = CrossMudd(CrossMuddBuildSpec(self.eps, self.materialize_projection, uses_xtuner(config)))
+        self.operator = CrossMudd(CrossMuddBuildSpec(self.eps, self.materialize_projection))
 
 
     def prepare_router_projection(self):
-        """Pack static decoder W1 once per complete XTuner weight load."""
+        """Pack static decoder W1 once per complete weight load."""
         weight = self.router_w1.weight
         refresh_buffer(self, 'padded_router_w1', torch.nn.functional.pad(weight, (0, 0, 0, -weight.size(0) % 8)))
 
@@ -107,12 +104,6 @@ class NCPCrossRoute(nn.Module):
                                getattr(self, 'gate_gain', None), getattr(self, 'indexed_w2', None),
                                getattr(self, 'indexed_logits', None))
 
-    def route_weights(self, current, reciprocal):
-        if (current.ndim != 2 or reciprocal.shape != (*current.shape[:-1], 1)
-                or current.dtype != torch.bfloat16 or not current.is_cuda):
-            raise ValueError('Cross-MUDD requires CUDA BF16 packed rows and a shared per-row reciprocal.')
-        return self.operator.route_weights(current, reciprocal, self._weights())
-
     def forward(self, current, sources, streams, reciprocal, decoding=False, source_rows=None):
         if len(sources) != self.num_sources:
             raise ValueError('Cross-MUDD source count differs from its configured bank.')
@@ -127,14 +118,12 @@ class NCPConceptInjection(nn.Module):
     def __init__(self, config, dtype, device):
         super().__init__()
         self.norm = NCPNorm(config.hidden_size, config.concept_route_epsilon, 'mudd', dtype, device)
-        self.operator = ConceptInjection() if uses_xtuner(config) else None
+        self.operator = ConceptInjection()
         self.final_diag = make_parameter((config.hidden_size,), dtype, device)
 
 
     def forward(self, concept):
-        if self.operator is not None:
-            return self.operator(concept, self.norm.weight, self.final_diag)
-        return self.norm(concept) * self.final_diag
+        return self.operator(concept, self.norm.weight, self.final_diag)
 
 
 class NCPRoutes(nn.Module):

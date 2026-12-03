@@ -8,7 +8,7 @@ from torch import nn
 from lmdeploy.pytorch.backends.concept_state import ConceptState
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
 from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec
-from lmdeploy.pytorch.configurations.ncp import uses_xtuner, validate_ncp_config, validate_ncp_geometry
+from lmdeploy.pytorch.configurations.ncp import validate_ncp_config, validate_ncp_geometry
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
@@ -32,7 +32,6 @@ class NCPStack(nn.Module):
         super().__init__()
         self.stage = stage
         self.concept_state = ConceptStateOperator() if stage == 'decoder' else None
-        self.use_xtuner = uses_xtuner(config)
         self.block_size = config.self_mudd_block_size
         self.cross_eps = config.cross_mudd_epsilon
         self.cross_operator = CrossMudd(CrossMuddBuildSpec(self.cross_eps))
@@ -42,8 +41,7 @@ class NCPStack(nn.Module):
         clock = 'concept' if stage == 'predictor' else 'text'
         self.layers = nn.ModuleList(
             NCPLayer(config, index, dtype, device, layer_id=offset + index, clock=clock) for index in range(depth))
-        self.final_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'zero_centered', dtype, device,
-                                  row_block_size=0 if self.use_xtuner else 512)
+        self.final_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'zero_centered', dtype, device)
         self.cross_route_groups = nn.ModuleList(
             nn.ModuleList(NCPCrossRoute(config, count, dtype, device, stage) for _ in range(depth))
             for count in source_counts)
@@ -75,14 +73,11 @@ class NCPStack(nn.Module):
         if not len(rows):
             sources = (rows,) * (1 + len(self.layers) // self.block_size) if self.stage != 'decoder' else ()
             return rows, sources
-        if not self.use_xtuner:
-            source_banks = tuple(tuple(source * self.cross_operator.inverse_rms(source) for source in bank)
-                               for bank in source_banks)
         decoding = isinstance(gdn_metadata, GatedDeltaDecodeMetadata)
         history = (rows,)
         streams = (rows,) * 4
         # Cross mixing and concept injection consume raw Self streams in later stacks.
-        fuse_self = (self.stage == 'encoder' and self.use_xtuner and decoding and len(rows) <= 64
+        fuse_self = (self.stage == 'encoder' and decoding and len(rows) <= 64
                      and self_routes[0].operator.supports_input_norm(rows))
         input_norm = None
         for index, layer in enumerate(self.layers):
@@ -205,17 +200,11 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             raise ValueError('NCP requires a BF16 LM head for the current numerical contract.')
         self.config = config
         self.ctx_mgr = ctx_mgr
-        self.use_xtuner = uses_xtuner(config)
-        scaled = getattr(config, 'rope_parameters', None) or getattr(config, 'rope_scaling', None)
-        if scaled and not self.use_xtuner:
-            raise ValueError('NCP YaRN requires numerical_reference=xtuner.')
-        self.rotary = None
-        if self.use_xtuner:
-            from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding_from_config
-            with torch.device(device if device is not None else torch.get_default_device()):
-                self.rotary = build_rotary_embedding_from_config(config, device)
-            if self.rotary.inv_freq.shape != (32,) or self.rotary.inv_freq.dtype != torch.float32:
-                raise ValueError('NCP YaRN requires exactly 32 FP32 rotary frequencies.')
+        from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding_from_config
+        with torch.device(device if device is not None else torch.get_default_device()):
+            self.rotary = build_rotary_embedding_from_config(config, device)
+        if self.rotary.inv_freq.shape != (32,) or self.rotary.inv_freq.dtype != torch.float32:
+            raise ValueError('NCP YaRN requires exactly 32 FP32 rotary frequencies.')
         self.model = NCPModel(config, dtype, device)
         self.lm_head = make_linear(config.hidden_size, config.vocab_size, dtype, device)
         self.requires_grad_(False)
@@ -255,7 +244,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         parameters = dict(self.named_parameters())
         loaded_targets = set()
         for name, weight in weights:
-            if self.use_xtuner and name == 'model.concept_vq_pred_norm.weight':
+            if name == 'model.concept_vq_pred_norm.weight':
                 # Auxiliary training loss target. Validate once across all shards.
                 if (name in self._loaded_names or weight.is_meta or weight.dtype != torch.bfloat16
                         or tuple(weight.shape) != (self.config.hidden_size,)):
@@ -276,10 +265,9 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                 raise ValueError(f'NCP cannot load meta tensors: {name}')
             if weight.dtype not in (torch.bfloat16, torch.float32):
                 raise ValueError(f'Unsupported NCP checkpoint dtype for {name}: {weight.dtype}')
-            # Preserve exported GDN gate and XTuner convolution masters. Build
+            # Preserve exported GDN gate and convolution masters. Build
             # the BF16 convolution view only after the checkpoint is complete.
-            if (self.use_xtuner and name.endswith('.conv1d.weight')
-                    or name.endswith(('.attention.A_log', '.attention.dt_bias'))):
+            if name.endswith(('.conv1d.weight', '.attention.A_log', '.attention.dt_bias')):
                 parameter.data = weight.to(device=parameter.device, copy=True)
             elif index is None:
                 load_weight(parameter, weight)
@@ -298,23 +286,22 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         if missing:
             sample = ', '.join(sorted(missing)[:8])
             raise ValueError(f'Incomplete NCP checkpoint: {len(missing)} parameters missing ({sample})')
-        if self.use_xtuner:
-            for routes in self.model.mudd.routes.values():
-                for route in routes:
+        for routes in self.model.mudd.routes.values():
+            for route in routes:
+                route.prepare_router_weights()
+        for stack in (self.model.predictor, self.model.decoder):
+            for group in stack.cross_route_groups:
+                for route in group:
                     route.prepare_router_weights()
-            for stack in (self.model.predictor, self.model.decoder):
-                for group in stack.cross_route_groups:
-                    for route in group:
-                        route.prepare_router_weights()
-            for stack in (self.model.encoder, self.model.predictor, self.model.decoder):
-                for layer in stack.layers:
-                    layer.prepare_norm_gains()
-                    if hasattr(layer.attention, 'conv1d'):
-                        attention = layer.attention
-                        master = attention.conv1d.weight.detach()
-                        attention.convolution_weight = master.to(dtype=attention.in_proj.weight.dtype)
-                    elif layer.attention.content_key_weight is not None:
-                        layer.attention.prepare_key_projection()
+        for stack in (self.model.encoder, self.model.predictor, self.model.decoder):
+            for layer in stack.layers:
+                layer.prepare_norm_gains()
+                if hasattr(layer.attention, 'conv1d'):
+                    attention = layer.attention
+                    master = attention.conv1d.weight.detach()
+                    attention.convolution_weight = master.to(dtype=attention.in_proj.weight.dtype)
+                elif layer.attention.content_key_weight is not None:
+                    layer.attention.prepare_key_projection()
         self._loaded_names = None
         self._weights_ready = True
 

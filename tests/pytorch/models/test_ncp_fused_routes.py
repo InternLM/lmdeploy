@@ -55,7 +55,7 @@ def test_cross_route_replays_reloaded_weights(family, layout, n, s):
     from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.fused import create_cross_gelu_table, cross_route_full
     from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.split import cross_route_split
 
-    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    config = make_config(hidden_size=4096)
     route = NCPCrossRoute(config, s, torch.bfloat16, 'cuda', 'predictor' if s == 3 else 'decoder')
     g = torch.Generator(device='cuda').manual_seed(273)
     for p in route.parameters():
@@ -112,12 +112,12 @@ def test_cross_route_replays_reloaded_weights(family, layout, n, s):
 
 @pytest.mark.parametrize('sources,inputs', [(2, 2), (2, 3), (3, 2), (3, 3)])
 @torch.inference_mode()
-def test_self_attention_input_norm_replays_reloaded_weights(sources, inputs):
+def test_self_attention_input_norm_replays_reloaded_weights(sources, inputs, monkeypatch):
     from lmdeploy.pytorch.backends.mudd import SelfMuddInputNorm
     from lmdeploy.pytorch.kernels.cuda.residual_rms_norm import normalize_streams
     from lmdeploy.pytorch.models.ncp.routing import NCPSelfRoute
 
-    config = make_config(hidden_size=4096, numerical_reference='xtuner')
+    config = make_config(hidden_size=4096)
     route = NCPSelfRoute(config, (sources - 2) * config.self_mudd_block_size, 8, torch.bfloat16, 'cuda')
     g = torch.Generator(device='cuda').manual_seed(129)
     current = _rows(32, g)
@@ -127,6 +127,8 @@ def test_self_attention_input_norm_replays_reloaded_weights(sources, inputs):
     for p in route.parameters():
         p.uniform_(-.15, .15, generator=g)
     route.prepare_router_weights()
+    # The fused input norm consumes ordered Self outputs. Use that same mix as the separate-norm oracle.
+    monkeypatch.setattr('lmdeploy.pytorch.backends.cuda.mudd._hopper_self', lambda: None)
     norm = SelfMuddInputNorm(_rows(1, g).flatten().contiguous(), inputs)
 
     def check(actual):
