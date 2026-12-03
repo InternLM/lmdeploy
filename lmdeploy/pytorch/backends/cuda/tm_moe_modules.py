@@ -520,14 +520,19 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
         renormalize: bool = False,
         output_dtype: torch.dtype | None = None,
         act_func: Callable | None = None,
-    ):
-        if top_k < 1 or num_experts < 1 or top_k > num_experts:
-            raise ValueError(f'Expected 1 <= top_k <= num_experts, got {top_k} and {num_experts}')
+        ):
         self.top_k = top_k
         self.num_experts = num_experts
         self.hidden_dim = hidden_dim
         self.ffn_dim = ffn_dim
         self.group_size = group_size
+        # The MXFP4 checkpoint contract and the TurboMind channel are fixed
+        # at 32 elements per scale group (e2m1 codes packed 16-per-byte
+        # lane, one e8m0 scale per 32 elements). Fail at construction rather
+        # than silently mismatching the packed layout if a future spec
+        # changes the group size.
+        if group_size != 32:
+            raise ValueError(f'MXFP4 MoE requires group_size == 32, got {group_size}')
         self.renormalize = renormalize
         # The activation dtype the route probed with. The mxfp4 families
         # compute in bf16; the plan must be queried with the same dtype the
@@ -548,6 +553,8 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
         # False until the first pack published. Hot updates must not publish
         # while a concurrent forward may run on any engine stream.
         self._published = False
+        self._ready_event: torch.cuda.Event | None = None
+        self._ready_waited = False
         # None means the fusion probe has not run yet. False is sticky:
         # re-probing on every hot update would waste a failed pack.
         self._fused_silu: bool | None = None
@@ -582,9 +589,9 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
 
         The module stores checkpoint-native ``[E, N, K // 2]`` bytes; the
         format's normalize expects the two packed codes per byte exposed as
-        16 u4 lanes per group: ``[N, K // 32, 16]``.
+        16 u4 lanes per group: ``[N, K // group_size, 16]``.
         """
-        groups = blocks.shape[-1] * 2 // 32
+        groups = blocks.shape[-1] * 2 // self.group_size
         return [blocks[expert].unflatten(-1, (groups, 16)) for expert in range(blocks.shape[0])]
 
     def _release(self):
@@ -735,6 +742,13 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
             # after the packing work completes.
             torch.cuda.current_stream().synchronize()
         else:
+            # Initial load: no forward is in flight while weights load, so
+            # the per-module sync is dropped. Record the packing completion
+            # as an event instead; the consuming stream waits on it exactly
+            # once before its first use of the handles.
+            self._ready_event = torch.cuda.Event()
+            self._ready_event.record(torch.cuda.current_stream())
+            self._ready_waited = False
             self._published = True
 
         self._w13 = new_w13
@@ -780,10 +794,17 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
         """Run the routed experts on the blocked slot layout and reduce."""
         if self._w_down is None or (self._w13 is None and (self._w_gate is None or self._w_up is None)):
             raise RuntimeError('update_weights() must run before forward (TM packed expert weights missing)')
+        # Initial load publishes the packed handles while their packing
+        # kernels may still run on the loading stream. Wait on the recorded
+        # readiness event exactly once, before any kernel consumes them.
+        if self._ready_event is not None and not self._ready_waited:
+            self._ready_event.wait(torch.cuda.current_stream())
+            self._ready_waited = True
         # Deferred like the W4A16 forward above: the kernel modules import
         # triton at module scope and fail on CPU-only installs.
         from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul
         from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import moe_reduce
+
         linear = self._linear
 
         if self.renormalize:
