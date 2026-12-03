@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateCursor, SSMStateMetadata
+from lmdeploy.pytorch.config import BackendConfig
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs, StepContextManager
@@ -685,6 +686,7 @@ def test_prefill_mode_checked_against_allocation_without_previous_state(compact_
 def test_prefill_warmup_prepares_layout_before_forward(monkeypatch, sizes, bank_width, dp):
     agent = _warmup_agent(bank_width)
     agent.rank = 1
+    agent.backend_config = BackendConfig()
     agent.cache_config = SimpleNamespace(max_batches=3)
     agent.dist_config = SimpleNamespace(dp=dp, world_size=dp)
     agent.patched_model = SimpleNamespace(get_prefill_warmup_token_sizes=lambda: sizes)

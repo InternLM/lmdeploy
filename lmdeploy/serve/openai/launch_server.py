@@ -56,12 +56,15 @@ def get_host_ip():
         return ip
 
 
-def _run_server(gpu_ids: list[int], model_path: str, **kwargs):
-    """Launch a server process."""
-    cuda_visible_devices = ','.join([str(_) for _ in gpu_ids])
+def _run_server(gpu_ids: list[int | str], model_path: str, *, peer_devices: list[int | str] | None = None, **kwargs):
+    """Launch a server with its assigned devices and optional CUDA peer
+    mask."""
     os.setpgrp()
-    if len(gpu_ids) > 0:
-        os.environ['CUDA_VISIBLE_DEVICES'] = cuda_visible_devices
+    if gpu_ids:
+        os.environ['CUDA_VISIBLE_DEVICES'] = ','.join(map(str, gpu_ids))
+    if peer_devices is not None:
+        from lmdeploy.pytorch.envs import CUDA_PEER_DEVICES_ENV
+        os.environ[CUDA_PEER_DEVICES_ENV] = ','.join(map(str, peer_devices))
     try:
         serve(model_path, **kwargs)
     except Exception:
@@ -126,14 +129,38 @@ def launch_server(num_nodes: int,
 
     mp.set_start_method('spawn', force=True)
     dp = backend_config.dp
-    tp = backend_config.tp
-    ep = backend_config.ep
     assert dp > 1, f'only support dp > 1, but give dp={dp}'
+    tp, ep = backend_config.tp, backend_config.ep
     assert tp > 1 or ep > 1, f'only support tp > 1 or ep > 1, but given tp={tp} ep={ep}'
-
-    num_devices = max(dp, tp, ep)
+    needs_cuda_peers = False
+    if isinstance(backend_config, PytorchEngineConfig):
+        from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
+        dist_config = ConfigBuilder.build_dist_config(backend_config)
+        tp_per_dp = dist_config.attn_tp
+        if backend_config.device_type == 'cuda':
+            from lmdeploy.pytorch.backends.cuda.comm.policy import requires_cuda_peer_visibility
+            needs_cuda_peers = requires_cuda_peer_visibility(dist_config, backend_config.moe_backend)
+        if num_nodes < 1 or dp % num_nodes:
+            raise ValueError(f'dp ({dp}) must be divisible by the positive number of nodes ({num_nodes})')
+        if not 0 <= node_rank < num_nodes:
+            raise ValueError(f'node_rank ({node_rank}) must be in [0, {num_nodes})')
+    else:
+        tp_per_dp = max(dp, tp, ep) // dp
     dp_per_node = dp // num_nodes
-    tp_per_dp = num_devices // dp
+    local_worker_count = dp_per_node * tp_per_dp
+    visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES')
+    gpu_ids = list(range(local_worker_count))
+    if isinstance(backend_config, PytorchEngineConfig) and backend_config.device_type != 'cuda':
+        # These workers inherit device visibility from their accelerator runtime.
+        gpu_ids = []
+    elif isinstance(backend_config, PytorchEngineConfig) and visible_devices is not None:
+        gpu_ids = [device.strip() for device in visible_devices.split(',') if device.strip()]
+        if '-1' in gpu_ids:
+            gpu_ids = gpu_ids[:gpu_ids.index('-1')]
+        if len(gpu_ids) < local_worker_count:
+            raise ValueError(f'DP servers require {local_worker_count} local GPUs, '
+                             f'but CUDA_VISIBLE_DEVICES={visible_devices!r} provides {len(gpu_ids)}')
+    peer_devices = gpu_ids[:local_worker_count] if needs_cuda_peers else None
     http_or_https = 'https' if kwargs.get('ssl', False) else 'http'
     model_name = kwargs.get('model_name', None)
     if model_name is None:
@@ -167,12 +194,14 @@ def launch_server(num_nodes: int,
     for idx in range(dp_per_node):
         backend_config_dp = copy.deepcopy(backend_config)
         dp_rank = node_rank * dp_per_node + idx
-        gpu_ids_per_dp = [gid for gid in range(idx * tp_per_dp, (idx + 1) * tp_per_dp)]
+        gpu_ids_per_dp = gpu_ids[idx * tp_per_dp:(idx + 1) * tp_per_dp]
         backend_config_dp.dp_rank = dp_rank
         server_port = server_port_li[idx]
 
         cur_server_kwargs = dict()
         cur_server_kwargs.update(kwargs)
+        if peer_devices is not None:
+            cur_server_kwargs['peer_devices'] = peer_devices
         cur_server_kwargs['server_name'] = server_name
         cur_server_kwargs['server_port'] = server_port
         if monitoring_port is not None:

@@ -2,6 +2,9 @@
 import contextlib
 import os
 
+# Ordered node-local devices passed from the DP launcher to its child frontend.
+CUDA_PEER_DEVICES_ENV = 'LMDEPLOY_EP_CUDA_VISIBLE_DEVICES'
+
 
 def env_to_bool(
     env_var: str,
