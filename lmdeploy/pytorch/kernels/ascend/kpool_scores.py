@@ -74,46 +74,42 @@ if _HAS_TRITON:
     ):
         """Score ``qbar`` against every pooled group of the static width.
 
-        One program iterates ``(row, chunk)`` tiles grid-stride style.  The
-        ``pool_start < visible`` branch keeps fully out-of-range tiles to a
-        sentinel-only store, so a wide pool costs little beyond its fp32
-        score row.
+        One program owns one ``(row, chunk)`` tile.  A grid-stride loop over
+        the tiles measured a flat ~245us per layer whatever the request
+        lengths (walking the tiles, not the loads, dominated); this form
+        follows the real pool count and is 3-4x lower in the decode regime.
         """
-        chunks = tl.cdiv(width, BLOCK_POOL)
-        for tile in range(tl.program_id(0), rows * chunks,
-                          tl.num_programs(0)):
-            row, chunk = tile // chunks, tile % chunks
-            pools = chunk * BLOCK_POOL + tl.arange(0, BLOCK_POOL)
-            in_width = pools < width
-            visible = tl.load(pool_lens_ptr + row)
-            scores = tl.full((BLOCK_POOL,), LOWEST, tl.float32)
-            pool_start = chunk * BLOCK_POOL
-            if pool_start < visible:
-                valid = in_width & (pools < visible)
-                # Int32 vector offsets: one page holds pools_per_block *
-                # head_dim elements, so only within-page arithmetic is
-                # needed and the caller guarantees the span fits int32.
-                pages = pools // pools_per_block
-                # Speculative decode keeps one table row per request.
-                blocks = tl.load(table_ptr + (row // rows_per_req) *
-                                 table_stride_r + pages * table_stride_p,
-                                 in_width, other=0)
-                # Stale or foreign page ids must not fault the gather.
-                blocks = tl.minimum(tl.maximum(blocks, 0), num_blocks - 1)
-                offsets = (blocks[:, None] * cache_stride_b +
-                           (pools % pools_per_block)[:, None] *
-                           cache_stride_t)
-                dims = tl.arange(0, head_dim)
-                keys = tl.load(
-                    cache_ptr + offsets + dims[None, :] * cache_stride_d,
-                    valid[:, None], other=0)
-                query = tl.load(qbar_ptr + row * head_dim + dims)
-                logits = tl.sum(keys.to(tl.float32) * query[None, :], axis=1)
-                scores = tl.where(
-                    valid & (logits == logits),
-                    tl.minimum(tl.maximum(logits, LOWEST), -LOWEST), LOWEST)
-            tl.store(scores_ptr + row * scores_stride_r + pools, scores,
-                     in_width)
+        row = tl.program_id(0)
+        chunk = tl.program_id(1)
+        pools = chunk * BLOCK_POOL + tl.arange(0, BLOCK_POOL)
+        in_width = pools < width
+        dims = tl.arange(0, head_dim)
+        query = tl.load(qbar_ptr + row * head_dim + dims)
+        scores = tl.full((BLOCK_POOL,), LOWEST, tl.float32)
+        visible = tl.load(pool_lens_ptr + row)
+        if chunk * BLOCK_POOL < visible:
+            valid = in_width & (pools < visible)
+            # Int32 vector offsets: one page holds pools_per_block *
+            # head_dim elements, so only within-page arithmetic is
+            # needed and the caller guarantees the span fits int32.
+            pages = pools // pools_per_block
+            # Speculative decode keeps one table row per request.
+            blocks = tl.load(table_ptr + (row // rows_per_req) *
+                             table_stride_r + pages * table_stride_p,
+                             in_width, other=0)
+            # Stale or foreign page ids must not fault the gather.
+            blocks = tl.minimum(tl.maximum(blocks, 0), num_blocks - 1)
+            offsets = (blocks[:, None] * cache_stride_b +
+                       (pools % pools_per_block)[:, None] * cache_stride_t)
+            keys = tl.load(
+                cache_ptr + offsets + dims[None, :] * cache_stride_d,
+                valid[:, None], other=0)
+            logits = tl.sum(keys.to(tl.float32) * query[None, :], axis=1)
+            scores = tl.where(
+                valid & (logits == logits),
+                tl.minimum(tl.maximum(logits, LOWEST), -LOWEST), LOWEST)
+        tl.store(scores_ptr + row * scores_stride_r + pools, scores,
+                 in_width)
 
 
 def paged_kpool_topk_bf16(qbar: torch.Tensor, cache: torch.Tensor,
@@ -162,8 +158,7 @@ def paged_kpool_topk_bf16(qbar: torch.Tensor, cache: torch.Tensor,
                          device=qbar.device)
     chunks = triton.cdiv(width, TRITON_POOL_CHUNK_SIZE)
     try:
-        _kpool_paged_scores_kernel[(min(rows * chunks,
-                                        TRITON_MAX_PROGRAMS),)](
+        _kpool_paged_scores_kernel[(rows, chunks)](
             qbar,
             cache,
             pool_lens.to(torch.int32),
@@ -508,4 +503,3 @@ def paged_kpool_update_npu(keys, scores, tail_k, tail_s, state_ids,
         logger.warning('Ascend Triton KPool update disabled (%r); '
                        'decode falls back to the eager loop.', exc)
         return False
-
