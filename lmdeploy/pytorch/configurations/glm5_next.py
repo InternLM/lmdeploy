@@ -334,6 +334,8 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         # DeepSeek-V3.2 token indexer selected by mla_index_topk.  Keeping this
         # unset avoids selecting the generic token indexer.
         config.mla_index_topk = None
+        config.kpool_topk = text_config.index_topk
+        config.dcp_interleave = text_config.index_kpool
         config.supports_mla_fp8_cache = True
         config.reserve_dsa_score_workspace = True
         config.k_head_dim = text_config.kv_lora_rank

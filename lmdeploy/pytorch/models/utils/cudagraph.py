@@ -263,6 +263,7 @@ class CudaGraphMixin:
             dcp_local_kv_seqlens=input_buffers.get('dcp_local_kv_seqlens'),
             dcp_size=dcp_world_size,
             dcp_rank=dcp_rank,
+            dcp_interleave=getattr(attn_metadata, 'dcp_interleave', 1),
         )
         if inputs_embeds is not None:
             emb_size = inputs_embeds.size(-1)

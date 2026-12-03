@@ -41,7 +41,7 @@ def _build_flash_mla_metadata(kv_seqlens,
                               num_attention_heads: int,
                               decoding_query_len: int,
                               is_fp8_kvcache: bool,
-                              index_topk: int | None) -> FlashMLAAttentionMetadata:
+                              index_topk: int | None, interleave: int = 1) -> FlashMLAAttentionMetadata:
     """Build scheduler metadata from global request lengths."""
     if not needs_flash_mla_scheduler(is_fp8_kvcache, index_topk):
         return FlashMLAAttentionMetadata()
@@ -56,10 +56,10 @@ def _build_flash_mla_metadata(kv_seqlens,
     if dcp_world_size > 1:
         num_attention_heads *= dcp_world_size
         if index_topk is None:
-            kv_seqlens = get_dcp_local_causal_seq_lens(kv_seqlens, decoding_query_len, dcp_world_rank)
+            kv_seqlens = get_dcp_local_causal_seq_lens(kv_seqlens, decoding_query_len, dcp_world_rank, interleave)
             decoding_query_len = 1
         else:
-            kv_seqlens = get_dcp_local_seq_lens(kv_seqlens, dcp_world_rank)
+            kv_seqlens = get_dcp_local_seq_lens(kv_seqlens, dcp_world_rank, interleave)
     num_heads_q = None if index_topk is None else num_attention_heads
     num_attention_heads *= decoding_query_len
     tile_scheduler_metadata, num_splits = flash_mla.get_mla_metadata(
@@ -96,6 +96,7 @@ def update_flash_mla_metadata(attn_metadata,
         decoding_query_len=decoding_query_len,
         is_fp8_kvcache=is_fp8_kvcache,
         index_topk=index_topk,
+        interleave=getattr(attn_metadata, 'dcp_interleave', 1),
     )
     attn_metadata.tile_scheduler_metadata = metadata.tile_scheduler_metadata
     attn_metadata.num_splits = metadata.num_splits
@@ -113,6 +114,7 @@ def build_flash_mla_graph_metadata(step_context, kv_seqlens,
         decoding_query_len=decoding_query_len,
         is_fp8_kvcache=model_config.use_mla_fp8_cache,
         index_topk=model_config.mla_index_topk,
+        interleave=getattr(model_config, 'dcp_interleave', 1),
     )
 
 
@@ -138,6 +140,7 @@ class FlashMLAAttentionMetaBuilder(
             decoding_query_len=step_context.input_ids.size(1) // batch_size,
             is_fp8_kvcache=step_context.model_config.use_mla_fp8_cache,
             index_topk=self.index_topk,
+            interleave=getattr(step_context.model_config, 'dcp_interleave', 1),
         )
 
     def apply_legacy_metadata(self, attn_metadata, metadata: FlashMLAAttentionMetadata) -> None:
@@ -152,6 +155,7 @@ class FlashMLAAttentionMetaBuilder(
             decoding_query_len=graph_meta.decode_query_len,
             is_fp8_kvcache=step_context.model_config.use_mla_fp8_cache,
             index_topk=self.index_topk,
+            interleave=getattr(step_context.model_config, 'dcp_interleave', 1),
         )
 
     def fill_cudagraph_buffer(self, graph_meta, input_buffers, step_context,
@@ -170,6 +174,7 @@ class FlashMLAAttentionMetaBuilder(
             decoding_query_len=graph_meta.decode_query_len,
             is_fp8_kvcache=step_context.model_config.use_mla_fp8_cache,
             index_topk=self.index_topk,
+            interleave=getattr(step_context.model_config, 'dcp_interleave', 1),
         )
         tile_scheduler_metadata.copy_(metadata.tile_scheduler_metadata)
         assert buffer.num_splits is not None and metadata.num_splits is not None
@@ -522,6 +527,7 @@ class FlashMLAImpl(TritonAttentionImpl):
         out_dtype: torch.dtype,
         k_scales_zeros: torch.Tensor = None,
         v_scales_zeros: torch.Tensor = None,
+        output: torch.Tensor = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather one globally ordered cached-prefix chunk."""
         local_meta = replace(
@@ -542,7 +548,8 @@ class FlashMLAImpl(TritonAttentionImpl):
             k_scales_zeros=k_scales_zeros,
             v_scales_zeros=v_scales_zeros,
         )
-        context_k = self.dcp_manager.gather_prefix(local_k, chunk)
+        starts = attn_metadata.cu_seqlens_k[:-1] + chunk.start if output is not None else None
+        context_k = self.dcp_manager.gather_prefix(local_k, chunk, output=output, output_starts=starts)
         return context_k, chunk.cu_seqlens
 
     def _prefill_dcp_context(
@@ -673,6 +680,7 @@ class FlashMLAImpl(TritonAttentionImpl):
             scale_fmt='ue8m0',
             dcp_size=self.dcp_world_size,
             dcp_rank=self.dcp_rank,
+            dcp_interleave=attn_metadata.dcp_interleave,
             zero_fill_cache=k_cache_pe if key.size(-1) == self._MLA_NOPE_SIZE else None,
         )
         if key.size(-1) == self._MLA_NOPE_SIZE:
@@ -689,6 +697,7 @@ class FlashMLAImpl(TritonAttentionImpl):
             block_offsets=block_offsets,
             dcp_size=self.dcp_world_size,
             dcp_rank=self.dcp_rank,
+            dcp_interleave=attn_metadata.dcp_interleave,
         )
 
     def fill_and_flatten_latent_kv_cache(
@@ -727,6 +736,15 @@ class FlashMLAImpl(TritonAttentionImpl):
             k_scales_zeros=k_scales_zeros,
             v_scales_zeros=v_scales_zeros,
         )
+        if self.dcp_world_size > 1:
+            if not attn_metadata.dcp_full_kv_chunks:
+                # A cold, unquantized prefill already has the full current KV on each rank.
+                return key.to(out_dtype)
+            full = key.new_empty((attn_metadata.kv_flatten_size, *key.shape[1:]), dtype=out_dtype)
+            for chunk in attn_metadata.dcp_full_kv_chunks:
+                self._gather_dcp_prefix_chunk(k_cache, v_cache, attn_metadata, chunk, out_dtype,
+                                              k_scales_zeros, v_scales_zeros, output=full)
+            return full
         flatten_k, _ = self._flatten_prefill_kv_cache(
             k_cache,
             v_cache,
@@ -771,7 +789,7 @@ class FlashMLAImpl(TritonAttentionImpl):
                 attn_metadata,
                 q_seqlens=attn_metadata.q_seqlens.new_ones(query.size(0)),
                 dcp_local_kv_seqlens=get_dcp_local_causal_seq_lens(
-                    attn_metadata.kv_seqlens, query_len, (self.dcp_world_size, self.dcp_rank)),
+                    attn_metadata.kv_seqlens, query_len, (self.dcp_world_size, self.dcp_rank), attn_metadata.dcp_interleave),
                 block_offsets=attn_metadata.block_offsets.repeat_interleave(query_len, dim=0),
             )
         local_output, local_lse = self._decoding_paged(

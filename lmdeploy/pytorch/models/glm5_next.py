@@ -42,7 +42,7 @@ from lmdeploy.pytorch.consts import (
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.distributed import all_reduce, get_dist_group, get_dist_manager, get_tp_world_rank
+from lmdeploy.pytorch.distributed import all_reduce, get_dcp_world_rank, get_dist_group, get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheRequest
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul_masked_post_quant_fwd
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager, get_step_ctx_manager
@@ -867,6 +867,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         )
         from lmdeploy.pytorch.backends.cuda.step_metadata import register_piecewise_graph_impl
 
+        if self.decode_attn_fwd.dcp_world_size > 1:
+            self.decode_attn_fwd.dcp_manager.prepare_candidate_gather(self.index_topk // self.index_kpool)
         self._piecewise_forward = None
         register_piecewise_graph_impl(self)
 
@@ -1013,7 +1015,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 hidden_states.size(1), self.index_kpool, self.index_topk)
         dist_ctx = get_dist_manager().current_context()
         tp_group = dist_ctx.attn_tp_group
-        is_owner = tp_group.rank == 0
+        dcp_manager = dist_ctx.dcp_manager if get_dcp_world_rank()[0] > 1 else None
+        is_owner = dcp_manager is not None or tp_group.rank == 0
         total_rows = hidden_states.size(1)
         output_width = self.index_topk + self.index_kpool - 1
         broadcast_groups = attn_metadata.is_decoding or (hidden_states.is_cuda and dist_ctx.dist_config.attn_tp > 1)
@@ -1051,19 +1054,20 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                                         kpool_pooled_block_offsets(
                                             attn_metadata.block_offsets.repeat_interleave(steps, dim=0),
                                             self.index_kpool, page_size=indexer_k_cache.size(1)))
+                local_lengths = kpool_metadata.context_lens.flatten() if dcp_manager is not None else group_lengths
                 logits = kpool_score_paged_cuda(
                     query_fp8,
                     query_weight,
                     indexer_k_cache,
-                    group_lengths,
+                    local_lengths,
                     pooled_block_offsets,
                     page_size=indexer_k_cache.size(1),
                     metadata=kpool_metadata,
                 )
                 selected_groups = kpool_select_groups_cuda(
                     logits,
-                    group_lengths,
-                    group_topk=self.index_topk // self.index_kpool,
+                    local_lengths,
+                    group_topk=self.index_topk // self.index_kpool, dcp_manager=dcp_manager,
                 )
                 logical_indices = selected_groups
             else:
@@ -1073,7 +1077,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     indexer_k_cache,
                     attn_metadata,
                     return_groups=broadcast_groups,
-                    kpool_metadata=kpool_metadata,
+                    kpool_metadata=kpool_metadata, dcp_manager=dcp_manager,
                 )
         else:
             logical_indices = torch.empty(
@@ -1083,7 +1087,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 device=hidden_states.device,
             )
 
-        if dist_ctx.dist_config.attn_tp > 1:
+        if dcp_manager is None and dist_ctx.dist_config.attn_tp > 1:
             group = tp_group.gpu_group
             source_rank = dist_ctx.rank - tp_group.rank
             dist.broadcast(logical_indices, src=source_rank, group=group)
@@ -1110,6 +1114,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         *,
         return_groups: bool = False,
         kpool_metadata: Any = None,
+        dcp_manager=None,
     ) -> torch.Tensor:
         """Select request-local pooled history for chunked prefill."""
         if query_fp8.is_cuda:
@@ -1117,7 +1122,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 query_fp8, query_weight, indexer_k_cache,
                 attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
                 attn_metadata.block_offsets, attn_metadata.kv_flatten_size,
-                self.index_kpool, self.index_topk, return_groups=return_groups, metadata=kpool_metadata)
+                self.index_kpool, self.index_topk, return_groups=return_groups, metadata=kpool_metadata,
+                dcp_manager=dcp_manager)
         q_seqlens = attn_metadata.q_seqlens.tolist()
         kv_seqlens = attn_metadata.kv_seqlens.tolist()
         logical_parts = []
@@ -1562,7 +1568,8 @@ class Glm5NextModel(nn.Module):
             if attn_metadata.is_decoding:
                 kpool_metadata = kpool_decode_metadata_cuda(
                     attn_metadata, hidden_states.size(1), self.config.index_kpool,
-                    not kpool_all_fit and get_tp_world_rank('attn')[1] == 0, page_size=page_size,
+                    not kpool_all_fit and (get_dcp_world_rank()[0] > 1 or get_tp_world_rank('attn')[1] == 0),
+                    page_size=page_size,
                     dense_topk=self.config.index_topk if kpool_all_fit else None)
             else:
                 kpool_metadata = kpool_prefill_metadata_cuda(
@@ -2095,7 +2102,7 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
         score = self.indexer.project_compress_score(hidden_states)[0]
         tail_keys, tail_scores, state_ids = kpool_gather_token_tail_cuda(
             cache, attn_metadata.block_offsets, attn_metadata.q_seqlens,
-            attn_metadata.kv_seqlens, self.index_kpool)
+            attn_metadata.kv_seqlens, self.index_kpool, get_dcp_world_rank())
         if attn_metadata.is_decoding:
             batch = state_ids.numel()
             if not batch or key.size(0) % batch:
@@ -2114,7 +2121,7 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
         kpool_write_token_cache_cuda(
             cache, key, score, attn_metadata.block_offsets,
             attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-            attn_metadata.cu_seqlens_q)
+            attn_metadata.cu_seqlens_q, pool_size=self.index_kpool, dcp_world_rank=get_dcp_world_rank())
         return result
 
 
