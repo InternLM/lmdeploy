@@ -25,7 +25,6 @@ from lmdeploy.pytorch.kernels.cuda.kpool import (
     update_raw_kpool,
     write_kpool_token_cache,
 )
-from lmdeploy.pytorch.kernels.cuda.sparse_index_dcp_topk import pack_dcp_topk_candidates, sparse_dcp_global_topk
 from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import (
     is_sparse_index_topk_supported,
     sparse_index_topk,
@@ -128,7 +127,8 @@ def kpool_decode_update_cuda(keys, scores, tail_keys, tail_scores, state_ids,
         valid=valid, out_dtype=cache_keys.dtype)
     fill_indexed_key_cache(values, scales, groups, valid, block_offsets,
                            cache_keys, cache_scales,
-                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE, dcp_world_rank=get_dcp_world_rank())
+                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE,
+                           dcp_world_rank=get_dcp_world_rank())
 
 
 def kpool_raw_decode_update_cuda(keys, scores, raw_keys, raw_scores, state_ids, q_seqlens, kv_seqlens,
@@ -143,7 +143,8 @@ def kpool_raw_decode_update_cuda(keys, scores, raw_keys, raw_scores, state_ids, 
         valid=valid, out_dtype=cache_keys.dtype)
     fill_indexed_key_cache(values, scales, groups, valid, block_offsets,
                            cache_keys, cache_scales,
-                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE, dcp_world_rank=get_dcp_world_rank())
+                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE,
+                           dcp_world_rank=get_dcp_world_rank())
 
 
 def kpool_prefill_update_cuda(keys, scores, tail_keys, tail_scores, state_ids,
@@ -172,7 +173,8 @@ def kpool_write_decode_cuda(packed_cache, block_offsets, group_ids, values, scal
     cache_keys, cache_scales = kpool_packed_cache_views(packed_cache, values.size(-1))
     fill_indexed_key_cache(values, scales, group_ids, valid, block_offsets,
                            cache_keys, cache_scales,
-                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE, dcp_world_rank=get_dcp_world_rank())
+                           page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE,
+                           dcp_world_rank=get_dcp_world_rank())
 
 
 @functools.lru_cache
@@ -363,6 +365,7 @@ def kpool_select_groups_cuda(
         indices = lengths.new_full((logits.size(0), group_topk), -1)
     if dcp_manager is None:
         return indices
+    from lmdeploy.pytorch.kernels.cuda.sparse_index_dcp_topk import pack_dcp_topk_candidates, sparse_dcp_global_topk
     packed = pack_dcp_topk_candidates(
         score_window, indices, dcp_world_rank=(dcp_manager.world_size, dcp_manager.rank))
     indices = sparse_dcp_global_topk(dcp_manager.gather_candidates(packed), group_topk)

@@ -42,7 +42,13 @@ from lmdeploy.pytorch.consts import (
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.distributed import all_reduce, get_dcp_world_rank, get_dist_group, get_dist_manager, get_tp_world_rank
+from lmdeploy.pytorch.distributed import (
+    all_reduce,
+    get_dcp_world_rank,
+    get_dist_group,
+    get_dist_manager,
+    get_tp_world_rank,
+)
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheRequest
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul_masked_post_quant_fwd
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager, get_step_ctx_manager

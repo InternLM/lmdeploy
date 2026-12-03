@@ -628,7 +628,8 @@ def _write_token_cache_kernel(Cache, Blocks, Q, KV, Starts, Keys, Scores,
                                stride_st: tl.constexpr, stride_sd: tl.constexpr,
                                BATCH: tl.constexpr, PAGES,
                                PAGE_SIZE: tl.constexpr, WIDTH: tl.constexpr,
-                               SIZE: tl.constexpr, RANK: tl.constexpr, POOL: tl.constexpr, BLOCK_B: tl.constexpr, BLOCK_D: tl.constexpr):
+                               SIZE: tl.constexpr, RANK: tl.constexpr, POOL: tl.constexpr,
+                               BLOCK_B: tl.constexpr, BLOCK_D: tl.constexpr):
     row = tl.program_id(0)
     request_ids = tl.arange(0, BLOCK_B)
     starts = tl.load(Starts + request_ids, request_ids < BATCH, other=2147483647)

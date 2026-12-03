@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Compare the GLM KPool cache and distributed selection to an unsharded request."""
+"""Compare the GLM KPool cache and distributed selection to an unsharded
+request."""
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -73,7 +74,228 @@ def _check_cache(rank):
         starts = ends
 
 
-def _worker(rank, rendezvous, selection):
+
+def _check_prefill_selection(rank):
+    from lmdeploy.pytorch.backends.cuda.attention.cp import get_dcp_manager
+    from lmdeploy.pytorch.backends.cuda.kpool import kpool_select_prefill_cuda
+    from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
+
+    manager = get_dcp_manager()
+    manager.prepare_candidate_gather(512)
+    lengths, chunks = (2061, 131), (3, 2)
+    table = torch.arange(34, device='cuda', dtype=torch.int32).flip(0).view(2, 17)
+    q = torch.tensor(chunks, device='cuda', dtype=torch.int32)
+    kv = torch.tensor(lengths, device='cuda', dtype=torch.int32)
+    for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+        packed = torch.zeros(34, 16, 1, 128 * dtype.itemsize + 4, device='cuda', dtype=torch.uint8)
+        keys, scales = kpool_packed_cache_views(packed, 128)
+        scales.fill_(1)
+        expected = []
+        for req, (length, chunk) in enumerate(zip(lengths, chunks)):
+            scores = (torch.arange(length // 4, device='cuda') * 3 + req) % 11
+            local = scores[rank::2]
+            slots = torch.arange(local.numel(), device='cuda')
+            # Write raw bytes because CUDA advanced indexing does not support every FP8 operation.
+            values = local[:, None].expand(-1, 128).contiguous().to(dtype).view(torch.uint8)
+            keys.view(torch.uint8)[table[req, slots // 16], slots % 16] = values
+            for end in range(length - chunk + 1, length + 1):
+                selected = scores[:end // 4].argsort(descending=True, stable=True)[:512].sort().values
+                expected.append(torch.nn.functional.pad(selected.to(torch.int32),
+                                                        (0, 512 - selected.numel()), value=-1))
+        query = torch.ones(sum(chunks), 32, 128, device='cuda', dtype=torch.bfloat16).to(dtype)
+        gates = torch.ones(sum(chunks), 32, device='cuda')
+        ids = kpool_select_prefill_cuda(query, gates, packed, q, kv, table, sum(lengths), 4, 2048,
+                                        return_groups=True, dcp_manager=manager)
+        torch.testing.assert_close(ids, torch.stack(expected), rtol=0, atol=0)
+
+
+def _check_prefix(rank):
+    from lmdeploy.pytorch.backends.cp_utils import update_dcp_metadata
+    from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionMetadata
+    from lmdeploy.pytorch.backends.cuda.attention.mla import FlashMLAImpl
+    from lmdeploy.pytorch.distributed import DefaultContext, get_dist_manager
+
+    def make_impl():
+        return FlashMLAImpl(num_heads=4, num_kv_heads=1, head_size=512, v_head_size=512)
+
+    distributed = make_impl()
+    with get_dist_manager().context(DefaultContext):
+        single = make_impl()
+    config = SimpleNamespace(use_flash_mla=True, head_dim=512, mla_index_topk=None, kpool_topk=2048, dcp_interleave=4)
+    for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+        config.use_mla_fp8_cache = dtype == torch.float8_e4m3fn
+        width = 656 if config.use_mla_fp8_cache else 512
+        pages = torch.zeros(6, 64, 1, width, device='cuda', dtype=dtype)
+        reference = torch.zeros_like(pages)
+        table = torch.tensor([[5, 0, 3], [1, 4, 2]], dtype=torch.int32, device='cuda')
+        start = (0, 0)
+        for end in ((7, 3), (129, 65), (132, 127)):
+            q = torch.tensor([e - s for e, s in zip(end, start)], device='cuda', dtype=torch.int32)
+            kv = torch.tensor(end, device='cuda', dtype=torch.int32)
+            cu_q = torch.nn.functional.pad(q.cumsum(0, dtype=torch.int32), (1, 0))
+            cu_k = torch.nn.functional.pad(kv.cumsum(0, dtype=torch.int32), (1, 0))
+            meta = TritonAttentionMetadata(False, table, q_start_loc=cu_q[:-1], q_seqlens=q,
+                                           kv_start_loc=cu_k[:-1], kv_seqlens=kv, kv_flatten_size=sum(end),
+                                           cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_kv_seqlen=max(end))
+            torch.manual_seed(sum(end))
+            key = torch.randn(sum(end) - sum(start), 1, 512, device='cuda', dtype=torch.bfloat16)
+            step = SimpleNamespace(input_ids=key[:, 0, 0], model_config=config,
+                                   cache_config=SimpleNamespace(block_size=64))
+            with get_dist_manager().context(DefaultContext):
+                update_dcp_metadata(meta, step)
+                expected = single.fill_and_flatten_latent_kv_cache(key, reference, meta)
+            update_dcp_metadata(meta, step)
+            actual = distributed.fill_and_flatten_latent_kv_cache(key, pages, meta)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            start = end
+
+
+def _check_draft(rank):
+    from lmdeploy.pytorch.kernels.cuda.kpool import gather_kpool_token_tail, write_kpool_token_cache
+
+    table = torch.tensor([[2, 1], [3, 0]], dtype=torch.int32, device='cuda')
+    cache = torch.full((4, 64, 2, 128), -1, dtype=torch.bfloat16, device='cuda')
+    # Roll back two speculative tokens in request 0, one in request 1. Reuse their slots.
+    for start, end, shift in [((0, 0), (130, 7), 0), ((128, 6), (131, 9), 48)]:
+        q = torch.tensor([e - s for e, s in zip(end, start)], dtype=torch.int32, device='cuda')
+        kv = torch.tensor(end, dtype=torch.int32, device='cuda')
+        cu = torch.nn.functional.pad(q.cumsum(0, dtype=torch.int32), (1, 0))
+        offsets = torch.cat([torch.arange(s, e, device='cuda') for s, e in zip(start, end)])
+        key = (offsets + shift).to(cache.dtype)[:, None].expand(-1, 128).contiguous()
+        write_kpool_token_cache(cache, key, -key, table, q, kv, cu, pool_size=4, dcp_world_rank=(2, rank))
+        tail, scores, _ = gather_kpool_token_tail(cache, table, torch.ones_like(q), kv + 1, 4, (2, rank))
+        for req, length in enumerate(end):
+            expected = torch.zeros_like(tail[req])
+            for slot in range(length % 4):
+                pos = length // 4 * 4 + slot
+                if pos // 4 % 2 == rank:
+                    expected[slot] = pos + (shift if pos >= start[req] else 0)
+            torch.testing.assert_close(tail[req], expected, rtol=0, atol=0)
+            torch.testing.assert_close(scores[req], -expected, rtol=0, atol=0)
+
+
+
+def _check_pool_writes(rank):
+    from functools import partial
+
+    from lmdeploy.pytorch.distributed import DefaultContext, get_dist_manager
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextSparseAttention
+    from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
+
+    distributed = get_dist_manager().current_context()
+    table = torch.tensor([[2, 0, 1], [5, 3, 4]], dtype=torch.int32, device='cuda')
+    state_ids = torch.tensor([1, 0], device='cuda')
+    torch.manual_seed(42)
+    ape = torch.randn(4, 128, device='cuda')
+    for dtype in (torch.float8_e4m3fn, torch.bfloat16):
+        def make_layer():
+            cache = torch.full((6, 16, 1, 128 * dtype.itemsize + 4), 123, device='cuda', dtype=torch.uint8)
+            ring = tuple(torch.zeros(2, 7, 128, device='cuda', dtype=torch.bfloat16) for _ in range(2))
+            indexer = SimpleNamespace(project_key=lambda x: x[..., :128], project_compress_score=lambda x: x[..., 128:],
+                                      index_kpool_compress_ape=ape, scale_fmt=None, get_block_cache=lambda: cache)
+            layer = SimpleNamespace(indexer=indexer, index_kpool=4)
+            layer._write_kpool_prefill_pools = partial(Glm5NextSparseAttention._write_kpool_prefill_pools, layer)
+            return layer, cache, ring
+
+        sharded, full = make_layer(), make_layer()
+        for start, end, decode in [((0, 0), (123, 61), False), ((123, 61), (126, 64), True),
+                                   ((124, 63), (127, 66), True), ((127, 66), (134, 71), False)]:
+            q = torch.tensor([e - s for e, s in zip(end, start)], device='cuda', dtype=torch.int32)
+            meta = SimpleNamespace(is_decoding=decode, q_seqlens=q, kv_seqlens=torch.tensor(end, device='cuda'),
+                                   cu_seqlens_q=torch.nn.functional.pad(q.cumsum(0, dtype=torch.int32), (1, 0)),
+                                   block_offsets=table)
+            hidden = torch.randn(1, sum(end) - sum(start), 256, device='cuda', dtype=torch.bfloat16)
+            for ctx, (layer, _, ring) in [(distributed, sharded), (DefaultContext, full)]:
+                with get_dist_manager().context(ctx):
+                    Glm5NextSparseAttention._update_kpool_cache(layer, hidden, ring, state_ids, meta)
+            expected_cache = torch.full_like(sharded[1], 123)
+            expected_fields = kpool_packed_cache_views(expected_cache, 128)
+            full_fields = kpool_packed_cache_views(full[1], 128)
+            for expected_field, full_field in zip(expected_fields, full_fields):
+                for req, length in enumerate(end):
+                    groups = torch.arange(rank, length // 4, 2, device='cuda')
+                    local = groups // 2
+                    expected_field.view(torch.uint8)[table[req, local // 16], local % 16] = (
+                        full_field.view(torch.uint8)[table[req, groups // 16], groups % 16])
+            torch.testing.assert_close(sharded[1], expected_cache, rtol=0, atol=0)
+            for actual_ring, expected_ring in zip(sharded[2], full[2]):
+                torch.testing.assert_close(actual_ring, expected_ring, rtol=0, atol=0)
+
+
+
+def _check_graph(rank, *, fp8=False):
+    from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionMetadata
+    from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import FlashMLASparseImpl
+
+    impl = FlashMLASparseImpl(mla_index_topk=2048, mla_index_tail=3, num_heads=4, num_kv_heads=1,
+                              head_size=512, v_head_size=512, scale=512**-0.5)
+    torch.manual_seed(15)
+    source = torch.randn(2056, 512, device='cuda', dtype=torch.bfloat16)
+    table = torch.arange(17, device='cuda', dtype=torch.int32).flip(0)[None]
+    cache = torch.zeros(17, 64, 1, 512, device='cuda', dtype=torch.bfloat16)
+    pos = torch.arange(len(source), device='cuda')
+    owned = pos[(pos // 4) % 2 == rank]
+    local = owned // 8 * 4 + owned % 4
+    cache[table[0, local // 64], local % 64, 0] = source[owned]
+    if fp8:
+        from lmdeploy.pytorch.distributed import DefaultContext, get_dist_manager
+
+        raw = source
+        num_tokens = len(raw)
+        torch_length = torch.tensor([num_tokens], dtype=torch.int32, device='cuda')
+        starts = torch.zeros_like(torch_length)
+        cu = torch.cat((starts, torch_length))
+        prefill = TritonAttentionMetadata(False, table, q_start_loc=starts, q_seqlens=torch_length,
+                                          kv_start_loc=starts, kv_seqlens=torch_length, cu_seqlens_q=cu,
+                                          cu_seqlens_k=cu, kv_flatten_size=num_tokens, dcp_interleave=4)
+        cache = torch.zeros(17, 64, 1, 656, device='cuda', dtype=torch.float8_e4m3fn)
+        impl._fill_kv_cache_impl(raw[:, None], raw[:, None], cache, cache[..., :0], prefill, num_tokens)
+        with get_dist_manager().context(DefaultContext):
+            single = FlashMLASparseImpl(mla_index_topk=2048, mla_index_tail=3, num_heads=4, num_kv_heads=1,
+                                        head_size=512, v_head_size=512)
+            prefill.block_offsets = torch.arange(33, dtype=torch.int32, device='cuda')[None]
+            ref_cache = torch.zeros(33, 64, 1, 656, device='cuda', dtype=torch.float8_e4m3fn)
+            source = single.fill_and_flatten_latent_kv_cache(raw[:, None], ref_cache, prefill)[:, 0]
+    query = torch.randn(3, 4, 512, device='cuda', dtype=torch.bfloat16) + rank * 0.125
+    ids = torch.full((3, 2051), -1, device='cuda', dtype=torch.int32)
+    meta = TritonAttentionMetadata(True, table, q_seqlens=torch.tensor([3], device='cuda'),
+                                   kv_seqlens=torch.tensor([3], dtype=torch.int32, device='cuda'), dcp_interleave=4,
+                                   dcp_local_kv_seqlens=torch.zeros(1, dtype=torch.int32, device='cuda'))
+    if fp8:
+        import flash_mla
+        meta.tile_scheduler_metadata, meta.num_splits = flash_mla.get_mla_metadata()
+
+    def prepare(length):
+        meta.kv_seqlens.fill_(length)
+        meta.dcp_local_kv_seqlens.fill_(length // 8 * 4 + min(max(length % 8 - rank * 4, 0), 4))
+        ids.fill_(-1)
+        refs = []
+        for row, end in enumerate(range(length - 2, length + 1)):
+            # Keep the most recent 512 closed pools and all live tail tokens.
+            start = max(0, end // 4 - 512) * 4
+            ids[row, :end - start] = pos[start:end]
+            keys = source[start:end].float()
+            weights = (query[row].float() @ keys.T * impl.scale).softmax(dim=-1)
+            refs.append(weights @ keys)
+        return torch.stack(refs)
+
+    def forward():
+        return impl._forward_decoding(query, cache, meta, nsa_indices=ids)
+
+    prepare(129)
+    forward()
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = forward()
+    for length in (3, 129, 2054, 9):
+        expected = prepare(length)
+        graph.replay()
+        torch.testing.assert_close(captured.float(), expected, rtol=0.025, atol=0.015)
+
+
+def _worker(rank, rendezvous, case):
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
 
@@ -82,13 +304,18 @@ def _worker(rank, rendezvous, selection):
     context = DistContext.build(rank, DistConfig(tp=2, dcp=2))
     try:
         with get_dist_manager().context(context):
-            (_check_selection if selection else _check_cache)(rank)
+            checks = {'cache': _check_cache, 'topk': _check_selection, 'prefill_topk': _check_prefill_selection,
+                      'prefix': _check_prefix, 'draft': _check_draft, 'pool_writes': _check_pool_writes,
+                      'graph': _check_graph, 'fp8_graph': lambda rank: _check_graph(rank, fp8=True)}
+            checks[case](rank)
     finally:
         context.close()
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason='requires two CUDA devices')
-@pytest.mark.parametrize('selection', [False, True], ids=['cache', 'topk'])
-def test_kpool_dcp_against_unsharded_reference(tmp_path, selection):
-    mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), selection), nprocs=2)
+@pytest.mark.skipif(torch.cuda.device_count() < 2 or any(torch.cuda.get_device_capability(i)[0] != 9 for i in (0, 1)),
+                    reason='requires two Hopper CUDA devices')
+@pytest.mark.parametrize('case', ['cache', 'topk', 'prefill_topk', 'prefix', 'draft', 'pool_writes',
+                                  'graph', 'fp8_graph'])
+def test_kpool_dcp_against_unsharded_reference(tmp_path, case):
+    mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), case), nprocs=2)

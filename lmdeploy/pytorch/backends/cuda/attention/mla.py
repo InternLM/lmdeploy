@@ -789,7 +789,8 @@ class FlashMLAImpl(TritonAttentionImpl):
                 attn_metadata,
                 q_seqlens=attn_metadata.q_seqlens.new_ones(query.size(0)),
                 dcp_local_kv_seqlens=get_dcp_local_causal_seq_lens(
-                    attn_metadata.kv_seqlens, query_len, (self.dcp_world_size, self.dcp_rank), attn_metadata.dcp_interleave),
+                    attn_metadata.kv_seqlens, query_len, (self.dcp_world_size, self.dcp_rank),
+                    attn_metadata.dcp_interleave),
                 block_offsets=attn_metadata.block_offsets.repeat_interleave(query_len, dim=0),
             )
         local_output, local_lse = self._decoding_paged(
