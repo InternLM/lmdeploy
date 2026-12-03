@@ -35,7 +35,7 @@ def test_dcp_ep_requires_whole_experts():
 
 @pytest.mark.parametrize('tp,dp,dcp', [(8, 2, 8), (4, 2, 4), (8, 4, 4)])
 def test_dcp_rejects_bad_attn_tp_divisibility(tp, dp, dcp):
-    with pytest.raises(ValueError, match='attn_tp .*must be divisible by dcp'):
+    with pytest.raises(AssertionError, match='attn_tp .*must be divisible by dcp'):
         DistConfig(tp=tp, dp=dp, dcp=dcp)
 
 
@@ -65,7 +65,7 @@ def test_gqa_rejects_uneven_kv_head_replication():
 
 def test_gqa_rejects_uneven_kv_head_sharding():
     hf = _gqa_hf_config(num_kv_heads=12, num_heads=24)
-    with pytest.raises(ValueError, match='num_key_value_heads'):
+    with pytest.raises(AssertionError):
         ModelConfig.from_hf_config(hf, dist_config=DistConfig(tp=8))
 
 
@@ -97,7 +97,7 @@ def test_gqa_kv_replication_is_dp_aware(tp, dp, dcp, replicas):
 def test_gqa_dcp_rejected_when_dp_removes_kv_replication(ep):
     """Qwen3-235B has no KV replicas under TP8/DP2."""
     dist_config = DistConfig(tp=8, dp=2, ep=ep, dcp=2)
-    with pytest.raises(ValueError, match='replicated KV heads'):
+    with pytest.raises(AssertionError, match='replicated KV heads'):
         ModelConfig.from_hf_config(_gqa_hf_config(), dist_config=dist_config)
 
 
@@ -106,7 +106,7 @@ def test_gqa_replication_within_dp_ep_replica(dcp):
     dist_config = DistConfig(tp=8, dp=2, ep=8, dcp=dcp)
     hf_config = _gqa_hf_config(num_kv_heads=2)
     if dcp == 4:
-        with pytest.raises(ValueError, match='KV replication factor 2 at attn_tp 4'):
+        with pytest.raises(AssertionError, match='KV replication factor 2 at attn_tp 4'):
             ModelConfig.from_hf_config(hf_config, dist_config=dist_config)
     else:
         model = ModelConfig.from_hf_config(hf_config, dist_config=dist_config)

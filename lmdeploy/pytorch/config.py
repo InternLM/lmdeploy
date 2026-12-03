@@ -324,8 +324,8 @@ class DistConfig:
             if self.attn_tp * dp != world_size:
                 raise ValueError(f'DCP requires attn_tp ({self.attn_tp}) times dp ({dp}) '
                                  f'to equal world_size ({world_size})')
-            if self.attn_tp % self.dcp:
-                raise ValueError(f'attn_tp ({self.attn_tp}) must be divisible by dcp ({self.dcp})')
+            assert self.attn_tp % self.dcp == 0, (
+                f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
             if ep > 1 and self.moe_tp != 1:
                 raise ValueError('DCP with expert parallelism requires moe_tp_size=1')
         if self.mlp_tp > 1:
@@ -795,16 +795,11 @@ class ModelConfig:
             model_config.v_head_dim = model_config.head_dim
 
         # check for tp
-        if model_config.num_attention_heads % tp:
-            raise ValueError(f'num_attention_heads ({model_config.num_attention_heads}) '
-                             f'must be divisible by attn_tp ({tp})')
+        assert model_config.num_attention_heads % tp == 0
         if model_config.num_key_value_heads >= tp:
-            valid_kv_heads = model_config.num_key_value_heads % tp == 0
+            assert model_config.num_key_value_heads % tp == 0
         else:
-            valid_kv_heads = model_config.num_key_value_heads > 0 and tp % model_config.num_key_value_heads == 0
-        if not valid_kv_heads:
-            raise ValueError(f'num_key_value_heads ({model_config.num_key_value_heads}) and attn_tp ({tp}) '
-                             'must divide evenly for KV head sharding or replication')
+            assert tp % model_config.num_key_value_heads == 0
         model_config.dist_config = dist_config
 
         if dist_config.dcp > 1:
@@ -816,10 +811,9 @@ class ModelConfig:
                                  f'(attn_tp={tp}, moe_tp={dist_config.moe_tp}) to avoid summing routed experts twice.')
             if not model_config.use_flash_mla:
                 replicas = model_config.num_replicate_key_value_heads
-                if replicas % dist_config.dcp:
-                    raise ValueError('GQA DCP groups must share replicated KV heads: '
-                                     f'KV replication factor {replicas} at attn_tp {tp} must be divisible '
-                                     f'by dcp {dist_config.dcp}')
+                assert replicas % dist_config.dcp == 0, (
+                    'GQA DCP groups must share replicated KV heads: '
+                    f'KV replication factor {replicas} at attn_tp {tp} must be divisible by dcp {dist_config.dcp}')
             assert model_config.sliding_window < 0, 'DCP does not support sliding-window attention'
             if model_config.mla_index_topk is not None:
                 from lmdeploy.pytorch import envs
