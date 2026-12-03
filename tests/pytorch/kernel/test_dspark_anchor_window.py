@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Pinned GLM DSpark contract (Speculators b9c51bc): visible iff
 max(0, anchor - W) <= key_position <= anchor + query_row."""
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -73,9 +74,13 @@ def test_anchor_window_paged_eager_and_graph(q_len):
     check(static, [a-1 for a in anchors])
 
 
-def test_anchor_group_deduplicates_by_window_and_refreshes_storage():
+def test_anchor_group_deduplicates_by_window_and_refreshes_storage(monkeypatch):
     from lmdeploy.pytorch.backends.cuda.attention.fa3 import FA3Impl
     from lmdeploy.pytorch.backends.cuda.step_metadata import CudaStepMetaPlan
+
+    # Construction binds the FA3 entry points; metadata preparation must not call them.
+    monkeypatch.setitem(sys.modules, 'lmdeploy.pytorch.third_party.flash_attn_interface',
+                        SimpleNamespace(flash_attn_varlen_func=None, flash_attn_with_kvcache=None))
 
     def make(window=None):
         impl = FA3Impl(1, 64, num_kv_heads=1, v_head_size=64, sliding_window=(2048, 2048))
