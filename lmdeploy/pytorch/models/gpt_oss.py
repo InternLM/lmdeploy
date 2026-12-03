@@ -532,12 +532,18 @@ class GptOssForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return
         if 'gate_up_proj_bias' in name:
             param_name = name.replace('experts.gate_up_proj_bias', 'experts.experts.gate_up.bias')
-            if param_name in params_dict:
-                param = params_dict[param_name]
-                for expert_id in range(num_experts):
-                    load_weight(param, loaded_weight[expert_id, ::2], expert_id=expert_id, shard_id='gate')
-                    load_weight(param, loaded_weight[expert_id, 1::2], expert_id=expert_id, shard_id='up')
+            if param_name not in params_dict:
+                # The bias parameter is optional (checkpoints without expert
+                # bias simply lack it). Skip on CPU like the mxfp4 lanes:
+                # returning before the host->device move keeps the
+                # hot-update prefix valid instead of KeyError-ing on a
+                # param we would never use.
                 return
+            param = params_dict[param_name]
+            for expert_id in range(num_experts):
+                load_weight(param, loaded_weight[expert_id, ::2], expert_id=expert_id, shard_id='gate')
+                load_weight(param, loaded_weight[expert_id, 1::2], expert_id=expert_id, shard_id='up')
+            return
         elif 'gate_up_proj' in name:
             param_name = name.replace('experts.gate_up_proj', 'experts.experts.gate_up.weight')
             loaded_weight = loaded_weight.transpose(1, 2)
@@ -576,6 +582,18 @@ class GptOssForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return
         if 'down_proj_bias' in name:
             param_name = name.replace('experts.down_proj_bias', 'experts.experts.down.bias')
+            # Optional parameter: skip before the device move (see
+            # _load_weight_experts_gate_up) instead of KeyError-ing below.
+            if param_name not in params_dict:
+                return
+            # The down bias parameter is CPU-resident like the packed lanes:
+            # keep the checkpoint tensor on the host instead of round-tripping
+            # it through CUDA for the copy back (see the mxfp4 note in
+            # _load_weight_experts_gate_up).
+            param = params_dict[param_name]
+            for expert_id in range(num_experts):
+                load_weight(param, loaded_weight[expert_id], expert_id=expert_id, shard_id='down')
+            return
         elif 'down_proj' in name:
             param_name = name.replace('experts.down_proj', 'experts.experts.down.weight')
             loaded_weight = loaded_weight.transpose(1, 2)
