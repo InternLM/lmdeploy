@@ -376,5 +376,7 @@ def test_cpu_resident_sleep_wakeup_roundtrip():
 
     assert torch.equal(out_first, out_second)
 
-    layer.impl.sleep_release()
+    layer.sleep_release(level=2)
+    assert all(param.device.type == 'meta'
+               for weights in (layer.gate_up, layer.down) for param in weights.parameters())
     torch.cuda.empty_cache()
