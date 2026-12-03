@@ -778,6 +778,46 @@ def test_dspark_shared_fp32_head(dtype):
     torch.testing.assert_close(model.compute_base_logits(hidden), head(hidden.float()))
 
 
+@pytest.mark.parametrize('draft_fp8,target_ignores_fc,draft_ignores_fc,expected', [
+    (False, False, False, torch.bfloat16),
+    (True, True, False, torch.float8_e4m3fn),
+    (True, False, True, torch.bfloat16),
+])
+def test_dspark_build_uses_independent_quant_config(monkeypatch, draft_fp8, target_ignores_fc, draft_ignores_fc,
+                                                   expected):
+    from transformers import Qwen3Config
+
+    from lmdeploy.pytorch.config import QuantizationConfig
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
+    from lmdeploy.pytorch.models.patch import build_model_context
+    from lmdeploy.pytorch.spec_decode.proposers import base
+
+    quant = dict(quant_method='fp8', weight_block_size=(128, 128), quant_dtype=torch.float8_e4m3fn)
+    target_q = QuantizationConfig(**quant, ignored_layers=['fc'] if target_ignores_fc else [])
+    draft_q = QuantizationConfig(**(quant if draft_fp8 else {}), ignored_layers=['fc'] if draft_ignores_fc else [])
+    ctx = BuildModelContext(quant_config=target_q, fp32_lm_head=True,
+                            spec_model_ctx=SpecModelBuildContext(target_aux_hidden_state_layers=(0,),
+                                                                 speculative_mask_token_id=255))
+    hf = Qwen3Config(vocab_size=256, hidden_size=128, num_hidden_layers=0, draft_vocab_size=256,
+                     markov_rank=8, markov_head_type='vanilla', dspark_sample_from_anchor=True,
+                     dspark_draft_query_len=5, dspark_num_speculative_tokens=5)
+    if draft_fp8:
+        hf.quantization_config = quant
+    cfg = SimpleNamespace(hf_config=hf, quant_config=draft_q, custom_module_map=None)
+
+    def build_model(config, device, build_model_ctx):
+        with build_model_context(build_model_ctx):
+            return Qwen3DSparkModel(config.hf_config, ctx_mgr=None, dtype=torch.bfloat16, device=device)
+
+    monkeypatch.setattr(base, 'build_patched_model', build_model)
+    proposer = DSpark(SimpleNamespace(model_config=cfg, model='unused', num_speculative_tokens=5), device='cpu')
+    target = SimpleNamespace(get_input_embeddings=lambda: None, lm_head=torch.nn.Identity())
+    proposer.build_model(empty_init=True, target_model=target, build_model_ctx=ctx)
+    assert ctx.quant_config is target_q
+    assert proposer.model.fc.weight.dtype == expected
+    assert proposer.model.markov_head.markov_w2.weight.dtype == torch.float32
+
+
 def _build_quantized_dspark(quant):
     from transformers import Qwen3Config
 
