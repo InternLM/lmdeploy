@@ -251,6 +251,11 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
             config.dtype = torch.float16
             return config
 
+    def _bf16_supported():
+        if device_type in ('cuda', 'auto') and not torch.cuda.is_available():
+            return False
+        return is_bf16_supported(device_type)
+
     torch_dtype = getattr(config.hf_config, 'dtype', None)
     if torch_dtype is None and hasattr(config.hf_config, 'text_config'):
         torch_dtype = getattr(config.hf_config.text_config, 'dtype', None)
@@ -270,7 +275,7 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
         # non-16-bit publisher dtype still resolves differently (TM
         # capability-falls, PT honors it) — that path is pre-existing and
         # out of scope here.
-        _dtype = ('bfloat16' if dtype == 'auto' and is_bf16_supported(device_type) else
+        _dtype = ('bfloat16' if dtype == 'auto' and _bf16_supported() else
                   'float16' if dtype == 'auto' else dtype)
         logger.warning('Model config does not have `torch_dtype`,'
                        f' use: {_dtype}')
@@ -278,7 +283,7 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
         # update hf_config as well
         setattr(config.hf_config, 'torch_dtype', torch_dtype)
     else:
-        if torch_dtype == 'bfloat16' and not is_bf16_supported(device_type):
+        if torch_dtype == 'bfloat16' and not _bf16_supported():
             torch_dtype = 'float16'
         # change to user specified data type if it is not 'auto'
         if dtype == 'auto':
