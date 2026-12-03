@@ -511,8 +511,14 @@ def kpool_compress_bf16(closed_keys: Tensor, closed_scores: Tensor,
     CUDA decode path, but without the Hadamard rotation: scores run against
     the same BF16 vectors in FP32.
     """
-    return kpool_compress_two_pass(closed_keys, closed_scores, ape,
-                                   rotate=False)
+    _validate_compress_inputs(closed_keys, closed_scores, ape)
+    # Same FP32 softmax(gate + ape) weighted sum as kpool_compress_two_pass,
+    # but as whole-tensor amax/sum instead of a per-slot Python loop.  Only
+    # the FP32 summation order changes, and the pool is stored BF16.
+    score = closed_scores.float() + ape.float()
+    probability = (score - score.amax(dim=1, keepdim=True)).exp()
+    pooled = (closed_keys.float() * probability).sum(dim=1) / probability.sum(dim=1)
+    return _finish_compressed_pool(pooled, rotate=False)
 
 
 def kpool_compress(
