@@ -14,6 +14,7 @@ from lmdeploy.pytorch.engine.inputs_maker import _ForwardInputsTask
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.kv_connector import (
     KVConnectorOutput,
+    KVConnectorOutputAggregator,
     KVConnectorResult,
     KVConnectorRole,
     KVConnectorStepInput,
@@ -65,6 +66,7 @@ def _request(
 ):
     return SimpleNamespace(
         seq_id=seq_id,
+        return_routed_experts=False,
         num_history_ids=0,
         adapter_name=adapter_name,
         all_ids=np.asarray(token_ids, dtype=np.int64),
@@ -194,6 +196,7 @@ def test_hybrid_multimodal_save_lookup_and_load_without_local_prefix_cache(
     # Exercise the real lookup algorithm over saved keys without CUDA or IPC.
     worker = MooncakeStoreWorker.__new__(MooncakeStoreWorker)
     worker._rolling = None
+    worker._store_routes = False
     worker._cache_config = config
     worker.key_metadata = metadata
     worker.global_rank = worker.tp_rank = 0
@@ -427,6 +430,7 @@ def test_fa_multimodal_save_hashes_include_mtp_lookahead(modality, lookahead, lo
         assert save.block_hashes[:2] == prefix
         assert (save.block_hashes[0] == build_prefix_block_hashes(range(4), 4)[0]) == (not lookahead)
         hashes.append(save.block_hashes)
+        store.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
     assert hashes[0][:-1] == hashes[2][:-1]
     assert (hashes[0][-1] != hashes[2][-1]) == bool(lookahead)
     assert (hashes[0][0] != hashes[1][0]) == bool(lookahead)
@@ -459,6 +463,7 @@ def test_mtp_store_save_lookup_and_load_matches_successor(local_prefix_cache, ch
     consumer = MooncakeStoreScheduler(cache)
     worker = MooncakeStoreWorker.__new__(MooncakeStoreWorker)
     worker._rolling = None
+    worker._store_routes = False
     worker._cache_config = cache
     worker.key_metadata = metadata
     worker.global_rank = worker.tp_rank = 0
@@ -873,7 +878,8 @@ def test_scheduler_load_failure_falls_back_until_next_request():
     scheduler.shutdown()
 
 
-def test_scheduler_builds_incremental_save_operations_and_poll_metadata():
+@pytest.mark.parametrize('first_save_failed', [False, True])
+def test_scheduler_builds_incremental_save_operations_and_poll_metadata(first_save_failed):
     scheduler = MooncakeStoreScheduler(_cache_config('kv_producer'))
     request = _request(range(17), adapter_name='adapter-a')
 
@@ -915,14 +921,33 @@ def test_scheduler_builds_incremental_save_operations_and_poll_metadata():
     assert second_save.block_ids == (33, )
     assert second_save.logical_block_ids == (43, )
 
-    result = scheduler.update_connector_output(
-        KVConnectorOutput(completed_save_ids={0, 999}))
+    full_step = _connector_step((request,), (16,), ((31, 32, 33, 34, 35),), ((41, 42, 43, 44, 45),))
+    assert scheduler.build_connector_meta(full_step).save_requests == ()
+    assert scheduler._next_save_block[request.seq_id] == 3
+
+    aggregator = KVConnectorOutputAggregator(world_size=2)
+    first_rank = KVConnectorOutput(completed_save_ids={0, 999},
+                                   failed_save_ids={0, 999} if first_save_failed else set())
+    result = scheduler.update_connector_output(aggregator.aggregate([first_rank, None]))
+    assert result == KVConnectorResult()
+
+    other_rank = KVConnectorOutput(completed_save_ids={0, 999})
+    result = scheduler.update_connector_output(aggregator.aggregate([None, other_rank]))
     assert result.completed_save_ids == frozenset({0})
+    assert result.num_failed_saves == int(first_save_failed)
+    assert scheduler.update_connector_output(first_rank) == KVConnectorResult()
     assert scheduler.build_connector_meta(_connector_step()) is not None
 
+    retry = scheduler.build_connector_meta(full_step).save_requests[0]
+    if first_save_failed:
+        assert retry.start_block == 0 and retry.block_ids == (31, 32, 33, 34)
+    else:
+        assert retry.start_block == 3 and retry.block_ids == (34,)
+
     result = scheduler.update_connector_output(
-        KVConnectorOutput(completed_save_ids={1}))
-    assert result.completed_save_ids == frozenset({1})
+        KVConnectorOutput(completed_save_ids={1, retry.save_id}))
+    assert result.completed_save_ids == frozenset({1, retry.save_id})
+    assert result.num_failed_saves == 0
     assert scheduler.build_connector_meta(_connector_step()) is None
     scheduler.shutdown()
 

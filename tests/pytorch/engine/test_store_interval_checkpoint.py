@@ -35,16 +35,18 @@ def _advance(maker, seq):
     return saves
 
 
-@pytest.mark.parametrize(('budget', 'interval', 'credits', 'extra_steps'), [
-    (128, 256, 3, (256, 512)),
-    (192, 256, 3, (256, 512)),
-    (128, 0, 3, ()),
-    (128, 256, 1, ()),
+@pytest.mark.parametrize(('budget', 'interval', 'credits', 'max_batches', 'extra_steps'), [
+    (128, 256, 3, 2, (256, 512)),
+    (128, 256, 3, 1, (256,)),  # Two pending slots, one reserved for the ordinary checkpoint.
+    (192, 256, 3, 2, (256, 512)),
+    (128, 0, 3, 1, ()),
+    (128, 256, 1, 1, ()),
 ])
-def test_interval_snapshots_do_not_advance_kv_watermark(monkeypatch, budget, interval, credits, extra_steps):
+def test_interval_snapshots_do_not_advance_kv_watermark(
+        monkeypatch, budget, interval, credits, max_batches, extra_steps):
     monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     monkeypatch.setattr(envs, 'store_checkpoint_interval', interval)
-    maker, store = _interval_maker(width=4, budget=budget, requests=1, prefix=True,
+    maker, store = _interval_maker(width=4, budget=budget, requests=max_batches, prefix=True,
                                    checkpoint_budget=2, store_credits=credits)
     paging = maker.scheduler
     seq = paging.add_session(0).add_sequence(list(range(705)))
@@ -96,7 +98,7 @@ def test_interval_leaves_last_optional_unit_for_ordinary_save(monkeypatch):
 def test_delayed_interval_completion_survives_cancel(monkeypatch, regular_fails):
     monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 128)
-    maker, store = _interval_maker(width=1, budget=128, requests=1, store_credits=4)
+    maker, store = _interval_maker(width=1, budget=128, requests=2, store_credits=4)
     paging, owner = maker.scheduler, maker.compact_state_manager
     seq = paging.add_session(0).add_sequence([7] * 449)
     try:
@@ -155,7 +157,7 @@ def test_interval_checks_only_the_deepest_grid_point(monkeypatch):
 def test_rolling_interval_producers(monkeypatch, keep, expected):
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
     monkeypatch.setattr(envs, 'store_checkpoint_keep', keep)
-    maker, _ = _interval_maker(width=1, budget=128, requests=1, store_credits=4)
+    maker, _ = _interval_maker(width=1, budget=128, requests=2, store_credits=4)
     seq = maker.scheduler.add_session(0).add_sequence(list(range(1025)))
     try:
         depths = []

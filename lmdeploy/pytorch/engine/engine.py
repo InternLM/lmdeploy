@@ -436,6 +436,12 @@ class Engine(EngineBase):
             if self.scheduler and self.scheduler.get_session(session_id) is None:
                 self._response(req.resp, ResponseType.SESSION_NOT_EXIST)
                 continue
+            if self.specdecode_config is not None and self.specdecode_config.method in ('dflash', 'dspark'):
+                fmt = req_data['sampling_param'].response_format
+                if fmt and (not isinstance(fmt, dict) or fmt.get('type', 'text') != 'text'):
+                    self._response(req.resp, ResponseType.NOT_SUPPORTED,
+                                   err_msg=f'{self.specdecode_config.method} does not support guided decoding.')
+                    continue
             valid_reqs.append(req)
             if req_data.get('input_multimodals', None) is None:
                 continue
@@ -697,18 +703,18 @@ class Engine(EngineBase):
                 try:
                     if engine_loop is not None:
                         engine_loop.stop()
-                    if (self.cache_config.compact_state_capacity is not None
-                            and self.cache_config.use_mooncake_store):
+                    if self.cache_config.use_mooncake_store:
                         self._block_new_inputs()
                         self._cancel_and_end_all_sessions()
                         await self.executor.drain_for_shutdown()
                         self.scheduler.finish_kv_transfers_after_worker_drain()
                 except BaseException:
-                    # Do not turn a failed drain into a terminal ownership proof.
+                    # A failed drain is not proof that scheduler leases can
+                    # be released. Leave them intact while stopping workers.
                     try:
-                        self._loop_finally()
+                        self.executor.release()
                     except BaseException:
-                        logger.exception('Additional cleanup failure after shutdown drain failed.')
+                        logger.exception('Executor release also failed after shutdown drain failed.')
                     raise
                 else:
                     self._loop_finally()

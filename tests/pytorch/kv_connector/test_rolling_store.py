@@ -159,10 +159,12 @@ def test_only_state_keys_are_scoped_to_the_registry(registries):
 
     from lmdeploy.pytorch.kv_connector.mooncake.store.data import MooncakeStoreKeyMetadata, build_store_key
     a, _ = registries
-    normal = MooncakeStoreKeyMetadata(model_name='model', cache_prefix='prefix', tp_size=1, block_size=64)
+    normal = MooncakeStoreKeyMetadata(model_name='model', cache_prefix='prefix', tp_size=1, block_size=64,
+                                      routed_experts_shape=(2, 3))
     rolling = replace(normal, rolling_namespace=a.namespace)
     digest = bytes(32)
     assert build_store_key(normal, 0, digest) == build_store_key(rolling, 0, digest)
+    assert build_store_key(normal, 0, digest, group_id=2) == build_store_key(rolling, 0, digest, group_id=2)
     assert build_store_key(normal, 0, digest, group_id=1) != build_store_key(rolling, 0, digest, group_id=1)
 
 
