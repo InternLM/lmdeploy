@@ -502,12 +502,14 @@ class AscendGraphRunner(GraphRunner):
                 device=self.device,
                 is_mla=self.is_mla,
             )
-            runner.capture(**kwargs)
             self._runner_map[graph_key] = runner
-        else:
-            runner = self._runner_map[graph_key]
-        output = runner.forward(**kwargs)
-        return output
+            # The capture warmup is a real forward pass, so return its output
+            # instead of replaying the same step again. A replay here would
+            # emit an extra MoE EP collective on this rank only, leaving its
+            # DP peers with an unpaired collective sequence and hanging HCCL.
+            return runner.capture(**kwargs)
+        runner = self._runner_map[graph_key]
+        return runner.forward(**kwargs)
 
     @record_function('prepare_inputs_for_generation')
     def prepare_inputs_for_generation(
