@@ -49,12 +49,12 @@ export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 
 | 环境变量 | 默认值 | 含义 |
 | --- | --- | --- |
-| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | 相邻 Store 网格点的 token 间隔。正值应是 compact checkpoint 步长（64）和 prefill 保存对齐粒度的公倍数。设为零沿用原有 Store 保存策略。 |
-| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `2` | 每会话在 prefill 和 decode 中合计最多保留的网格点数。`-1` 表示不限数量，`0` 表示零个网格点，正整数表示相应的数量上限。 |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | 从序列起点计数，相邻网格点的 token 间隔。`0` 表示关闭网格。 |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `2` | 每个会话最多保留的网格点数，prefill 和已确认的 decode 合计。`-1` 不限，`0` 为零个，`1` 最多一个，`2` 最多两个。 |
 
-例如间隔为 4,096、KEEP=2 时，长度为 5,000 tokens 的序列只有 4,096 一个候选网格点。
-序列增长到 8,192 才有两个候选点。成功发布 12,288 后，滚动窗口移至 8,192 和 12,288。
-实际保存数量还取决于边界是否可用、资源容量和在途操作。
+正间隔应是 compact 导出步长（64 tokens）和 prefill 保存对齐粒度的公倍数。
+间隔 4,096、KEEP=2 时，5,000-token 序列也只有 4,096 一个候选点。
+对 13,000-token 序列，最近两个网格点是 8,192 和 12,288。安全状态和配套的 attention KV 都发布后才能复用。
 
 prefill 每个分块最多额外导出一个内部状态，常规 checkpoint 优先。中间 PUT 只写状态。decode 到达网格点时还会发布恢复到该位置所需的
 attention KV。实际写入取决于 forward 是否保有精确状态、MTP 后继 token 是否确认、边界是否安全以及传输资源是否可用。

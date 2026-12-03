@@ -59,12 +59,13 @@ export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
-| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | Token distance between Store grid points. Choose a positive multiple of the compact checkpoint stride (64) and the prefill save alignment. Zero disables the additional grid and uses the existing Store save policy. |
-| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `2` | Maximum number of grid points retained per conversation across prefill and decode. Use `-1` for unlimited, `0` for no grid points, or a positive integer for that cap. |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0` | Spacing in tokens, counted from the start of the sequence. `0` disables the grid. |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP` | `2` | Maximum grid points per conversation across prefill and accepted decode. `-1` = unlimited, `0` = none, `1` = at most one, `2` = at most two. |
 
-With an interval of 4,096 and KEEP=2, a 5,000-token sequence has only one candidate grid point, at 4,096.
-Once the sequence reaches 8,192 it has two candidates. Successfully publishing 12,288 advances the rolling window
-to 8,192 and 12,288. Eligibility, capacity and in-flight work determine which candidates are actually stored.
+Choose a positive interval divisible by both the compact export stride (64 tokens) and the prefill save alignment.
+At interval 4,096, a 5,000-token sequence has one candidate at 4,096 even with KEEP=2.
+For a 13,000-token sequence the two newest grid positions are 8,192 and 12,288.
+A position becomes reusable after a safe state and its matching attention KV have been published.
 
 During prefill each chunk can export at most one intermediate state and the ordinary checkpoint has priority.
 An intermediate PUT carries only the state. During decode the connector also publishes the attention KV needed
