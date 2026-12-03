@@ -9,7 +9,7 @@ from .causal_conv1d import _export_conv_history
 from .indexed_chunk_gated_delta import indexed_chunk_gated_delta_rule
 
 
-@triton.jit(do_not_specialize=['length'])
+@triton.jit(do_not_specialize=['length', 'UNITS'])
 def _conv_prepare(
     x,
     weight,
@@ -33,7 +33,7 @@ def _conv_prepare(
     SH2: tl.constexpr,
     SB: tl.constexpr,
     SA: tl.constexpr,
-    UNITS: tl.constexpr,
+    UNITS,
     H: tl.constexpr,
     R: tl.constexpr,
     D: tl.constexpr,

@@ -559,3 +559,100 @@ def test_piecewise_forward_mixer_single_split_and_padded_replay():
     torch.testing.assert_close(out_pcg, out_ref, rtol=1e-2, atol=1e-2)
     assert torch.equal(conv_pool_pcg[4:6], conv_pool_ref[4:6])
     torch.testing.assert_close(rec_pool_pcg[4:6], rec_pool_ref[4:6], rtol=1e-4, atol=1e-4)
+
+
+def _count_cached_binaries(kernel) -> int:
+    device_caches = getattr(kernel, 'device_caches', None)
+    if device_caches is not None:
+        return sum(len(entry[0]) for entry in device_caches.values())
+    cache = kernel.cache
+    if not cache:
+        return 0
+    first = next(iter(cache.values()))
+    if isinstance(first, dict):
+        return sum(len(entry) for entry in cache.values())
+    return len(cache)
+
+
+@pytest.mark.skipif(not _has_gdn_prefill_deps(), reason='CUDA BF16, triton, tilelang and fla are required')
+@torch.inference_mode()
+def test_conv_prepare_reuses_binary_across_history_units():
+    from lmdeploy.pytorch.compact_state import SSMPrefillMetadata
+    from lmdeploy.pytorch.kernels.cuda.causal_conv1d import indexed_causal_conv1d_fwd
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_preprocess import gated_delta_preprocess
+    from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import _conv_prepare, conv_prepare
+
+    torch.manual_seed(29)
+    total = 512
+    heads, ratio, head_dim = 4, 2, 128
+    v_heads = heads * ratio
+    channels = heads * (2 + ratio) * head_dim
+
+    x = torch.randn(1, total, channels, device='cuda', dtype=torch.bfloat16)
+    w = torch.randn(channels, 1, 4, device='cuda', dtype=torch.bfloat16)
+    b = torch.randn(1, total, v_heads, device='cuda', dtype=torch.bfloat16)
+    a = torch.randn(1, total, v_heads, device='cuda', dtype=torch.bfloat16)
+    dt_bias = torch.randn(v_heads, device='cuda', dtype=torch.bfloat16)
+    a_scale = -torch.rand(v_heads, device='cuda', dtype=torch.float32) - 0.1
+
+    compiled_after_first = None
+    for num_requests in (1, 2, 5, 8, 16):
+        base_len, rem = divmod(total, num_requests)
+        lengths = [base_len + (1 if idx < rem else 0) for idx in range(num_requests)]
+        prefill = SSMPrefillMetadata.from_lengths(lengths, [16] * num_requests).to_device('cuda')
+        history = torch.randn(num_requests, channels, 3, device='cuda', dtype=torch.bfloat16)
+        input_ids = torch.arange(num_requests, device='cuda', dtype=torch.int64)
+        if num_requests >= 2:
+            input_ids[-1] = num_requests  # Exercise out-of-bounds slot guard for non-constexpr UNITS.
+
+        q_out, k_out, v_out, beta_out, g_out = conv_prepare(
+            x,
+            w,
+            history,
+            prefill.seq_idx,
+            prefill.cu_seqlens,
+            input_ids,
+            b,
+            a,
+            dt_bias,
+            a_scale,
+            head_dim=head_dim,
+            ratio=ratio,
+            expand_qk=True,
+        )
+        compiled_now = _count_cached_binaries(_conv_prepare)
+        if compiled_after_first is None:
+            compiled_after_first = compiled_now
+            assert compiled_after_first >= 1
+        else:
+            assert compiled_now == compiled_after_first
+
+        conv_ref = indexed_causal_conv1d_fwd(
+            x.transpose(1, 2),
+            w.reshape(channels, 4),
+            history,
+            input_ids,
+            torch.full_like(input_ids, -1),
+            seq_idx=prefill.seq_idx,
+            cu_seqlens=prefill.cu_seqlens,
+            activation='silu',
+        ).transpose(1, 2)
+        q_raw, k_raw, v_raw = torch.split(conv_ref, [heads * head_dim, heads * head_dim, v_heads * head_dim], dim=-1)
+        q_ref, k_ref, beta_ref, g_ref = gated_delta_preprocess(
+            q_raw.unflatten(-1, (heads, head_dim)),
+            k_raw.unflatten(-1, (heads, head_dim)),
+            b,
+            a,
+            dt_bias,
+            a_scale,
+            ratio,
+            init_token_mask=None,
+            apply_qk_l2norm=True,
+        )
+        v_ref = v_raw.unflatten(-1, (v_heads, head_dim))
+
+        torch.testing.assert_close(v_out, v_ref, rtol=0, atol=0)
+        torch.testing.assert_close(beta_out, beta_ref, rtol=0, atol=0)
+        torch.testing.assert_close(g_out, g_ref, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(q_out, q_ref, rtol=0, atol=1e-3)
+        torch.testing.assert_close(k_out, k_ref, rtol=0, atol=1e-3)
