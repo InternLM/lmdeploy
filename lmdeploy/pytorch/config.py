@@ -355,6 +355,16 @@ class DistConfig:
         # mlp and moe tp
         self.mlp_tp = self.mlp_tp or tp
         self.moe_tp = self.moe_tp or (1 if ep > 1 else self.mlp_tp)
+        if ep > 1 and self.moe_tp > 1:
+            # Expert blocks (EP) and moe-TP width shards cannot co-exist: each
+            # expert would materialize at partial width on one rank, and the
+            # TM expert loader chunks by moe-TP rank while experts are
+            # partitioned by EP — silently dropping (ep-1)/ep of every
+            # expert's FFN axis. The TurboMind modules already reject this at
+            # build; reject it here so every route fails loudly at config.
+            raise ValueError(
+                f'moe_tp {self.moe_tp} is not supported with ep {ep}: expert '
+                'parallelism requires moe_tp=1.')
 
         # world_size
         world_size = ep if ep > 1 else max(self.mlp_tp, self.moe_tp)
