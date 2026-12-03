@@ -54,7 +54,8 @@ class TmMoeMXFP4Weights(nn.Module):
         # of truth. ``device`` is accepted for interface compatibility with
         # the other MoE weight holders; these parameters always live on the
         # host and the channel's prepare_weight performs the H2D copy.
-        device = torch.device('cpu')
+        # Meta-init flows keep deferred allocation instead of host buffers.
+        device = device if device.type == 'meta' else torch.device('cpu')
         self.cpu_resident = True
         if weight_type not in ('gate_up', 'down'):
             raise ValueError(f'Unknown weight type: {weight_type!r}')
@@ -80,6 +81,13 @@ class TmMoeMXFP4Weights(nn.Module):
         # marks the per-projection width inside the fused storage. The
         # loader deinterleaves the checkpoint's interleaved gate/up rows.
         self.split = out_features // 2 if weight_type == 'gate_up' else None
+        # The down projection is row-parallel over moe-TP: its bias spans
+        # the unsliced hidden width, so a copy on every rank would enter
+        # the group's single outer reduce once per rank. The group's lead
+        # rank is the sole owner; non-lead ranks keep zero storage (the
+        # gate/up bias is width-sliced, so every rank owns its chunk).
+        _, moe_tp_rank = get_tp_world_rank('moe')
+        self.moe_tp_lead = moe_tp_rank == 0
 
         shapes = {
             'blocks': (num_local_experts, out_features, in_features // 2),
@@ -90,7 +98,14 @@ class TmMoeMXFP4Weights(nn.Module):
         self._loaded_parts: set[tuple[int, str, str]] = set()
         for name, shape in shapes.items():
             dtype_ = dtype if name == 'bias' else torch.uint8
-            parameter = nn.Parameter(torch.empty(shape, dtype=dtype_, device=device), requires_grad=False)
+            # Non-lead moe-TP ranks never receive the down bias: their
+            # storage must start (and stay) zero to keep the packed
+            # addend neutral ahead of the group's outer reduce.
+            if name == 'bias' and self.weight_type == 'down' and not self.moe_tp_lead:
+                init_tensor = torch.zeros(shape, dtype=dtype_, device=device)
+            else:
+                init_tensor = torch.empty(shape, dtype=dtype_, device=device)
+            parameter = nn.Parameter(init_tensor, requires_grad=False)
             parameter.weight_loader = self.weight_loader
             self.register_parameter(name, parameter)
 
@@ -116,7 +131,13 @@ class TmMoeMXFP4Weights(nn.Module):
 
     def _expected_keys(self) -> set:
         """The complete loaded-part ledger of a fully loaded module."""
-        return set(product(range(self.blocks.shape[0]), self._expected_shards(), self._expected_parts()))
+        if self.weight_type == 'down' and self.with_bias and not self.moe_tp_lead:
+            # The moe-TP group's lead rank owns the down bias: non-lead
+            # ranks never receive it, so their ledger must not expect it.
+            parts = _PARTS
+        else:
+            parts = self._expected_parts()
+        return set(product(range(self.blocks.shape[0]), self._expected_shards(), parts))
 
     def _half(self, shard_id: str) -> tuple[int, int]:
         """Row range of one logical projection inside the fused gate_up
@@ -157,6 +178,12 @@ class TmMoeMXFP4Weights(nn.Module):
         local_expert_id = self.expert_map.get(expert_id)
         if local_expert_id is None:
             return
+        if part == 'bias' and self.weight_type == 'down' and not self.moe_tp_lead:
+            # Row-parallel down bias: the moe-TP group's lead rank is the
+            # sole owner. Non-lead ranks skip the copy (and the ledger
+            # key) so the bias enters the group's outer reduce exactly
+            # once; the skipped stream stays a valid hot-update prefix.
+            return
         key = (local_expert_id, shard_id, part)
         if key in self._loaded_parts:
             if self._loaded_parts == self._expected_keys():
@@ -181,10 +208,7 @@ class TmMoeMXFP4Weights(nn.Module):
             shard = loaded_weight.chunk(world_size, dim=chunk_axis)[rank]
 
         begin, end = self._half(shard_id)
-        if part == 'bias':
-            destination = param.data[local_expert_id, begin:end]
-        else:
-            destination = param.data[local_expert_id, begin:end]
+        destination = param.data[local_expert_id, begin:end]
         if tuple(shard.shape) != tuple(destination.shape):
             raise RuntimeError(f'MXFP4 routed-expert shard shape mismatch for expert={expert_id}, '
                                f'shard={shard_id}, part={part}: source={tuple(shard.shape)}, '
@@ -227,6 +251,8 @@ class FusedMoETmMXFP4(FusedMoEBase):
         act_func=None,
     ):
         device = device or torch.device('cpu')
+        # Callers may pass a device string; normalize before any .type read.
+        device = torch.device(device) if not isinstance(device, torch.device) else device
         dtype = dtype or torch.bfloat16
         if dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(f'TurboMind MXFP4 requires a 16-bit floating dtype, got {dtype}')
@@ -343,13 +369,19 @@ class FusedMoETmMXFP4(FusedMoEBase):
             return
         self._pack()
 
-    def sleep_release(self):
-        """Free the packed expert handles ahead of ``Module.to``.
+    def sleep_release(self, level: int = 1):
+        """Free packed handles and level-two CPU-direct source bytes.
 
-        The packed weights are not registered tensors, so the model move cannot free them. The torch expert bytes are
-        CPU-resident already and simply stay put.
+        Level 1 retains the host weights for re-packing. Level 2 rebuilds the model and releases them before allocating
+        the replacement checkpoint.
         """
         self.impl.sleep_release()
+        if level == 2:
+            for weights in (self.gate_up, self.down):
+                for name, param in tuple(weights._parameters.items()):
+                    if param is not None:
+                        weights._parameters[name] = nn.Parameter(torch.empty_like(param, device='meta'),
+                                                                 requires_grad=False)
 
     def sleep_wakeup(self):
         """Re-pack from the CPU-resident parameters.
