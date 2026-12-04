@@ -126,11 +126,20 @@ class BaseSpecProposer:
             quant_config = model_config.quant_config
             checkpoint_format = (quant_config.checkpoint_format
                                  if quant_config is not None else 'gptq')
+            load_kwargs = dict(
+                normalize_quant=quant_config is not None and quant_config.load_normalize(),
+                checkpoint_format=checkpoint_format,
+            )
+            if quant_config is not None and quant_config.quant_method == 'gptq':
+                # ``sym`` only exists on the gptq-aware load signature; for
+                # every other quant method it is exactly the default, and
+                # narrow load_model_weights stubs (upstream tests) must
+                # keep working.
+                load_kwargs['sym'] = bool(quant_config.get('sym', True))
             load_model_weights(patched_model,
                                model_path,
                                device=self.device,
-                               normalize_quant=quant_config is not None and quant_config.load_normalize(),
-                               checkpoint_format=checkpoint_format)
+                               **load_kwargs)
         self.model = patched_model
         self.target_model = target_model
 

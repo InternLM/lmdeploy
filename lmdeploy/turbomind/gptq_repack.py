@@ -42,17 +42,33 @@ import torch
 from .ct_repack import AWQ_NIBBLE_ORDER, AWQ_SYMMETRIC_QZEROS_WORD, unpack_u4_lsb
 
 
-def _is_sequential_g_idx(tensor: torch.Tensor) -> bool:
-    """Whether a ``g_idx`` buffer maps groups in identity order.
+def sequential_g_idx_run_len(tensor: torch.Tensor) -> int | None:
+    """The identity group-index run length of a ``g_idx`` buffer, or None.
 
     AutoGPTQ registers ``arange(K) // group_size`` even without act-order,
-    so a non-decreasing run of consecutive group indices starting at zero is
-    the identity mapping. Anything else is real act-order reordering.
+    so ``K`` equally sized, consecutive group runs starting at zero are the
+    identity mapping; inside a run the adjacent differences are zero.
+    Anything else is real act-order reordering.
     """
     if tensor.numel() == 0 or tensor.ndim != 1:
-        return False
+        return None
     flat = tensor.flatten().long().cpu()
-    return bool((flat[0] == 0).all()) and bool(((flat[1:] - flat[:-1]) == 1).all())
+    nonzero = torch.nonzero(flat)
+    # The run length is the index of the first nonzero group index (numel
+    # when every channel shares group 0); a nonzero leading entry cannot be
+    # the identity mapping at all.
+    run_len = int(nonzero[0].item()) if nonzero.numel() > 0 else flat.numel()
+    if run_len == 0 or flat.numel() % run_len != 0:
+        return None
+    if not bool((flat == torch.arange(flat.numel(), device=flat.device) // run_len).all()):
+        return None
+    return run_len
+
+
+def _is_sequential_g_idx(tensor: torch.Tensor) -> bool:
+    """Whether a ``g_idx`` buffer maps groups in identity order."""
+    return sequential_g_idx_run_len(tensor) is not None
+
 
 V2_SYMMETRIC_QZEROS_WORD = -2004318072  # 0x88888888 as a signed int32
 GROUP_SIZE = 128
@@ -169,13 +185,16 @@ def gptq_to_awq(qweight: torch.Tensor,
                 scales: torch.Tensor,
                 qzeros: torch.Tensor | None = None,
                 verify: bool = False,
-                checkpoint_format: str = 'gptq'):
+                checkpoint_format: str = 'gptq',
+                sym: bool = True):
     """Convert the GPTQ tensors of one linear to the AutoAWQ layout.
 
     Returns ``(qweight int32 [K, N // 8], scales float [G, N], qzeros int32
-    [G, N // 8])``. A missing ``qzeros`` synthesizes the symmetric zero
-    word, matching ``GPTQFormat.synthesize_zeros``.
+    [G, N // 8])``. A missing ``qzeros`` is valid only for symmetric GPTQ,
+    where the conversion synthesizes the canonical zero word.
     """
+    if qzeros is None and not sym:
+        raise ValueError('incomplete asymmetric GPTQ module: qzeros is required')
     validate_gptq_geometry(qweight, scales, qzeros)
     k8, n = qweight.shape
     k = k8 * 8
@@ -228,7 +247,10 @@ def gptq_to_awq(qweight: torch.Tensor,
     return awq_qweight, scales.contiguous(), awq_qzeros
 
 
-def convert_shard(gptq_shard: dict, verify: bool = False, checkpoint_format: str = 'gptq'):
+def convert_shard(gptq_shard: dict,
+                  verify: bool = False,
+                  checkpoint_format: str = 'gptq',
+                  sym: bool = True):
     """Convert one GPTQ shard dict to the AutoAWQ shard dict.
 
     ``gptq_shard`` maps the bare suffixes ``qweight`` / ``scales`` /
@@ -238,8 +260,9 @@ def convert_shard(gptq_shard: dict, verify: bool = False, checkpoint_format: str
     qweight = gptq_shard['qweight']
     scales = gptq_shard['scales']
     qzeros = gptq_shard.get('qzeros')
-    out = dict(zip(('qweight', 'scales', 'qzeros'), gptq_to_awq(qweight, scales, qzeros,
-                                                               checkpoint_format=checkpoint_format)))
+    out = dict(zip(('qweight', 'scales', 'qzeros'),
+                   gptq_to_awq(qweight, scales, qzeros,
+                               checkpoint_format=checkpoint_format, sym=sym)))
     err = 0.0
     if verify:
         from .ct_repack import awq_dequant
@@ -253,17 +276,37 @@ def convert_shard(gptq_shard: dict, verify: bool = False, checkpoint_format: str
     return out, err
 
 
+def _quant_config_location(config: dict) -> tuple[str | None, dict | None]:
+    """Return the highest-precedence GPTQ metadata container and value."""
+    quant_config = config.get('quantization_config')
+    if isinstance(quant_config, dict):
+        return None, quant_config
+    for name in ('llm_config', 'text_config'):
+        nested = config.get(name)
+        if isinstance(nested, dict):
+            quant_config = nested.get('quantization_config')
+            if isinstance(quant_config, dict):
+                return name, quant_config
+    return None, None
+
+
 def _rewrite_quant_config(config: dict) -> dict:
-    """Rewrite GPTQ quantization metadata to the AWQ layout the output uses."""
+    """Rewrite GPTQ quantization metadata to the emitted AWQ layout."""
     rewritten = dict(config)
-    quant_config = rewritten.get('quantization_config')
-    if isinstance(quant_config, dict) and quant_config.get('quant_method') == 'gptq':
-        quant_config = dict(quant_config)
-        quant_config['quant_method'] = 'awq'
-        quant_config.pop('desc_act', None)
-        # The output is plain AWQ; the source format marker is stale.
-        quant_config.pop('checkpoint_format', None)
-        rewritten['quantization_config'] = quant_config
+    location, quant_config = _quant_config_location(rewritten)
+    if quant_config is None or quant_config.get('quant_method') != 'gptq':
+        return rewritten
+    parent = rewritten
+    if location is not None:
+        parent = dict(rewritten[location])
+        rewritten[location] = parent
+    quant_config = dict(quant_config)
+    quant_config['quant_method'] = 'awq'
+    quant_config['version'] = 'gemm'
+    quant_config.pop('desc_act', None)
+    quant_config.pop('checkpoint_format', None)
+    quant_config.pop('format', None)
+    parent['quantization_config'] = quant_config
     return rewritten
 
 
@@ -285,6 +328,7 @@ def convert_checkpoint(src: str, dst: str, verify: bool = False):
     staged: dict[str, dict[str, torch.Tensor]] = {}
     passthrough: dict[str, torch.Tensor] = {}
     checkpoint_format = 'gptq'
+    sym = True
     for fname in sorted(os.listdir(src)):
         spath = os.path.join(src, fname)
         if fname.endswith('.safetensors'):
@@ -302,10 +346,11 @@ def convert_checkpoint(src: str, dst: str, verify: bool = False):
         elif fname == 'config.json':
             with open(spath) as f:
                 config = json.load(f)
-            quant_config = config.get('quantization_config')
+            _, quant_config = _quant_config_location(config)
             if isinstance(quant_config, dict):
                 from lmdeploy.pytorch.config import _resolve_gptq_checkpoint_format
                 checkpoint_format = _resolve_gptq_checkpoint_format(quant_config)
+                sym = bool(quant_config.get('sym', True))
             with open(os.path.join(dst, fname), 'w') as f:
                 json.dump(_rewrite_quant_config(config), f)
         elif fname.endswith('model.safetensors.index.json'):
@@ -317,7 +362,10 @@ def convert_checkpoint(src: str, dst: str, verify: bool = False):
 
     out: dict[str, torch.Tensor] = dict(passthrough)
     for prefix, shard in staged.items():
-        out_shard, shard_err = convert_shard(shard, verify=verify, checkpoint_format=checkpoint_format)
+        out_shard, shard_err = convert_shard(shard,
+                                             verify=verify,
+                                             checkpoint_format=checkpoint_format,
+                                             sym=sym)
         err = max(err, shard_err)
         names.append(prefix)
         for suffix, tensor in out_shard.items():

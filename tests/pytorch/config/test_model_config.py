@@ -310,6 +310,37 @@ def test_update_torch_dtype_scopes_ct_fp16_force_to_group_128(monkeypatch):
     assert config.dtype == torch.float16
 
 
+def test_update_torch_dtype_resolves_nested_quantization_for_fp16(monkeypatch):
+    """Nested GPTQ metadata forces fp16 like top-level metadata.
+
+    Multimodal builders keep the outer hf_config, so the quantization
+    metadata may live under ``text_config``/``llm_config``; the override must
+    resolve it the same way ``QuantizationConfig.from_config`` does.
+    """
+    import lmdeploy.pytorch.config as pytorch_config
+    from lmdeploy.pytorch.config import _update_torch_dtype
+
+    # Pin bf16 support so the fall-through resolves bf16 on hosts without a
+    # bf16-capable device (mirrors test_fp8_quant_scope.py).
+    monkeypatch.setattr(pytorch_config, 'is_bf16_supported', lambda device_type='auto': True)
+
+    def _nested_config(nested_owner):
+        outer = SimpleNamespace(torch_dtype='bfloat16')
+        setattr(outer, nested_owner, SimpleNamespace(quantization_config={'quant_method': 'gptq'}))
+        return SimpleNamespace(hf_config=outer, dtype=torch.bfloat16)
+
+    # A nested GPTQ bf16 checkpoint loads fp16 linears: force fp16 too.
+    for nested_owner in ('text_config', 'llm_config'):
+        config = _update_torch_dtype(_nested_config(nested_owner), 'auto')
+        assert config.dtype == torch.float16
+        assert config.hf_config.torch_dtype == 'float16'
+
+    # Without any quantization metadata the dtype is untouched.
+    config = _update_torch_dtype(
+        SimpleNamespace(hf_config=SimpleNamespace(torch_dtype='bfloat16'), dtype=torch.bfloat16), 'auto')
+    assert config.dtype == torch.bfloat16
+
+
 @pytest.mark.parametrize(('block_size', 'kernel_block_size'), [
     (64, 64),
     (192, 64),
