@@ -28,6 +28,7 @@ from lmdeploy.pytorch.nn.linear import (
 )
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding, vlm_model
 
@@ -35,7 +36,11 @@ from .utils.model import DeployModelMixinV1, build_embedding, vlm_model
 class Qwen2Attention(nn.Module):
     """Rewrite module of Qwen2Attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -53,6 +58,7 @@ class Qwen2Attention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         # rotary embedding
@@ -74,7 +80,8 @@ class Qwen2Attention(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('o_proj', prefix))
 
     def forward(
         self,
@@ -122,7 +129,11 @@ class Qwen2Attention(nn.Module):
 class Qwen2MLP(nn.Module):
     """mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -134,6 +145,8 @@ class Qwen2MLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -146,7 +159,8 @@ class Qwen2MLP(nn.Module):
                                               quant_config=quantization_config,
                                               dtype=dtype,
                                               device=device,
-                                              is_tp=True)
+                                              is_tp=True,
+                                              prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -162,16 +176,20 @@ class Qwen2DecoderLayer(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = Qwen2Attention(config, dtype=dtype, device=device)
+        self.self_attn = Qwen2Attention(config,
+                                        dtype=dtype,
+                                        device=device,
+                                        prefix=f'model.layers.{layer_idx}.self_attn')
 
         # build MLP
-        self.mlp = Qwen2MLP(config, dtype=dtype, device=device)
+        self.mlp = Qwen2MLP(config, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}.mlp')
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -235,7 +253,7 @@ class Qwen2Model(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            Qwen2DecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            Qwen2DecoderLayer(config, layer_idx, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}')
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -343,7 +361,11 @@ class VisionRotaryEmbedding(nn.Module):
 class VisionAttention(nn.Module):
     """Vision attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         dim = config.embed_dim
@@ -361,6 +383,7 @@ class VisionAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv', prefix),
         )
 
         # rotary embedding
@@ -380,7 +403,8 @@ class VisionAttention(nn.Module):
                                          quant_config=quantization_config,
                                          dtype=dtype,
                                          device=device,
-                                         is_tp=True)
+                                         is_tp=True,
+                                         prefix=add_prefix('proj', prefix))
 
     def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor,
                 rotary_pos_emb: tuple[torch.FloatTensor, torch.FloatTensor]) -> torch.Tensor:
@@ -412,7 +436,11 @@ class VisionAttention(nn.Module):
 class VisionMlp(nn.Module):
     """Vision mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         from transformers.activations import ACT2FN
         dim = config.embed_dim
@@ -427,6 +455,7 @@ class VisionMlp(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('fc1', prefix),
         )
 
         # silu and mul
@@ -442,7 +471,8 @@ class VisionMlp(nn.Module):
                                         quant_config=quantization_config,
                                         dtype=dtype,
                                         device=device,
-                                        is_tp=True)
+                                        is_tp=True,
+                                        prefix=add_prefix('fc2', prefix))
 
     def forward(self, x):
         """forward."""
@@ -456,15 +486,16 @@ class Qwen2VLVisionBlock(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         self.norm1 = LayerNorm(config.embed_dim, eps=1e-6, dtype=dtype, device=device)
         self.norm2 = LayerNorm(config.embed_dim, eps=1e-6, dtype=dtype, device=device)
 
-        self.attn = VisionAttention(config, dtype=dtype, device=device)
+        self.attn = VisionAttention(config, dtype=dtype, device=device, prefix=add_prefix('attn', prefix))
 
-        self.mlp = VisionMlp(config, dtype=dtype, device=device)
+        self.mlp = VisionMlp(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
 
     def forward(self,
                 hidden_states,
@@ -511,7 +542,11 @@ class PatchMerger(nn.Module):
 class Qwen2VisionTransformerPretrainedModel(nn.Module):
     """Vision transformer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
@@ -528,8 +563,10 @@ class Qwen2VisionTransformerPretrainedModel(nn.Module):
         head_dim = config.embed_dim // config.num_heads
         self.rotary_pos_emb = VisionRotaryEmbedding(head_dim // 2, device=device)
 
-        self.blocks = nn.ModuleList(
-            [Qwen2VLVisionBlock(config, layer_idx, dtype=dtype, device=device) for layer_idx in range(config.depth)])
+        self.blocks = nn.ModuleList([
+            Qwen2VLVisionBlock(config, layer_idx, dtype=dtype, device=device, prefix=add_prefix(
+                f'blocks.{layer_idx}', prefix)) for layer_idx in range(config.depth)
+        ])
         self.merger = PatchMerger(dim=config.hidden_size,
                                   context_dim=config.embed_dim,
                                   spatial_merge_size=config.spatial_merge_size,
@@ -616,6 +653,7 @@ class Qwen2VLForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphMi
             config.vision_config,
             dtype=dtype,
             device=device,
+            prefix='visual',
         )
         # get text_config
         text_config = getattr(config, 'text_config', config)
@@ -626,7 +664,8 @@ class Qwen2VLForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphMi
                                           text_config.vocab_size,
                                           bias=False,
                                           dtype=dtype,
-                                          device=device)
+                                          device=device,
+                                          prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,

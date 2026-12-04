@@ -10,6 +10,7 @@ from transformers.configuration_utils import PretrainedConfig
 import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch.distributed import get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
+from lmdeploy.pytorch.models.patch import add_prefix
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_proj, build_rowwise_linear
 from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
@@ -21,7 +22,11 @@ from .utils.cudagraph import CudaGraphMixin
 class DeepseekAttention(nn.Module):
     """Rewrite module of MistralAttention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -39,6 +44,7 @@ class DeepseekAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         # rotary embedding
@@ -58,7 +64,8 @@ class DeepseekAttention(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('o_proj', prefix))
 
     def forward(
         self,
@@ -106,7 +113,11 @@ class DeepseekAttention(nn.Module):
 class DeepseekMoE(nn.Module):
     """Deepseek MoE."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.hidden_dim = config.hidden_size
         self.ffn_dim = config.moe_intermediate_size
@@ -122,6 +133,7 @@ class DeepseekMoE(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=False,
+            prefix=add_prefix('gate', prefix),
         )
 
         self.softmax_topk = SoftmaxTopK(
@@ -138,6 +150,7 @@ class DeepseekMoE(nn.Module):
             dtype=dtype,
             device=device,
             all_reduce=False,
+            prefix=add_prefix('experts', prefix),
         )
 
         self.shared_experts = None
@@ -150,6 +163,7 @@ class DeepseekMoE(nn.Module):
                 device=device,
                 is_tp=True,
                 all_reduce=False,
+                prefix=add_prefix('shared_experts', prefix),
             )
         world_size, _ = get_tp_world_rank()
         if world_size > 1:
@@ -190,7 +204,8 @@ class DeepseekMLP(nn.Module):
                  dtype: torch.dtype = None,
                  device: torch.device = None,
                  is_tp: bool = True,
-                 all_reduce: bool = True):
+                 all_reduce: bool = True,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -204,6 +219,8 @@ class DeepseekMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=is_tp,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -219,6 +236,7 @@ class DeepseekMLP(nn.Module):
             device=device,
             is_tp=is_tp,
             all_reduce=all_reduce,
+            prefix=add_prefix('down_proj', prefix),
         )
 
     def forward(self, x):
@@ -241,12 +259,18 @@ class DeepseekDecoderLayer(nn.Module):
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = DeepseekAttention(config, dtype=dtype, device=device)
+        self.self_attn = DeepseekAttention(config,
+                                           dtype=dtype,
+                                           device=device,
+                                           prefix=f'model.layers.{layer_idx}.self_attn')
 
         # build MLP
-        self.mlp = (DeepseekMoE(config, dtype=dtype, device=device) if
+        self.mlp = (DeepseekMoE(config, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}.mlp') if
                     (config.n_routed_experts is not None and layer_idx >= config.first_k_dense_replace
-                     and layer_idx % config.moe_layer_freq == 0) else DeepseekMLP(config, dtype=dtype, device=device))
+                     and layer_idx % config.moe_layer_freq == 0) else DeepseekMLP(config,
+                                                                                  dtype=dtype,
+                                                                                  device=device,
+                                                                                  prefix=f'model.layers.{layer_idx}.mlp'))
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -388,7 +412,8 @@ class DeepseekForCausalLM(nn.Module, CudaGraphMixin):
                                             config.vocab_size,
                                             bias=False,
                                             dtype=dtype,
-                                            device=device)
+                                            device=device,
+                                            prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,

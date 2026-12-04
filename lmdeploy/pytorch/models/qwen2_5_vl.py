@@ -149,7 +149,11 @@ class Qwen2_5_VLVisionAttention(nn.Module):
 class Qwen2_5_VLMLP(nn.Module):
     """Vision mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -161,6 +165,8 @@ class Qwen2_5_VLMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -173,7 +179,8 @@ class Qwen2_5_VLMLP(nn.Module):
                                               quant_config=quantization_config,
                                               dtype=dtype,
                                               device=device,
-                                              is_tp=True)
+                                              is_tp=True,
+                                              prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -187,15 +194,16 @@ class Qwen2_5_VLVisionBlock(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         self.norm1 = RMSNorm(config.hidden_size, eps=1e-6, dtype=dtype, device=device)
         self.norm2 = RMSNorm(config.hidden_size, eps=1e-6, dtype=dtype, device=device)
 
-        self.attn = Qwen2_5_VLVisionAttention(config, dtype=dtype, device=device)
+        self.attn = Qwen2_5_VLVisionAttention(config, dtype=dtype, device=device, prefix=add_prefix('attn', prefix))
 
-        self.mlp = Qwen2_5_VLMLP(config, dtype=dtype, device=device)
+        self.mlp = Qwen2_5_VLMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
 
     def forward(self,
                 hidden_states: torch.Tensor,
@@ -238,7 +246,11 @@ class Qwen2_5_VLPatchMerger(nn.Module):
 class Qwen2_5_VisionTransformerPretrainedModel(nn.Module):
     """Vision transformer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
@@ -259,8 +271,10 @@ class Qwen2_5_VisionTransformerPretrainedModel(nn.Module):
         head_dim = config.hidden_size // config.num_heads
         self.rotary_pos_emb = Qwen2_5_VisionRotaryEmbedding(head_dim // 2, device=device)
 
-        self.blocks = nn.ModuleList(
-            [Qwen2_5_VLVisionBlock(config, layer_idx, dtype=dtype, device=device) for layer_idx in range(config.depth)])
+        self.blocks = nn.ModuleList([
+            Qwen2_5_VLVisionBlock(config, layer_idx, dtype=dtype, device=device, prefix=add_prefix(
+                f'blocks.{layer_idx}', prefix)) for layer_idx in range(config.depth)
+        ])
         self.merger = Qwen2_5_VLPatchMerger(dim=config.out_hidden_size,
                                             context_dim=config.hidden_size,
                                             spatial_merge_size=config.spatial_merge_size,
@@ -407,6 +421,7 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGrap
             config.vision_config,
             dtype=dtype,
             device=device,
+            prefix='visual',
         )
         # get text_config
         text_config = getattr(config, 'text_config', config)
@@ -417,7 +432,8 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGrap
                                           text_config.vocab_size,
                                           bias=False,
                                           dtype=dtype,
-                                          device=device)
+                                          device=device,
+                                          prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,

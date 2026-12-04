@@ -20,6 +20,7 @@ from lmdeploy.pytorch.nn.rotary_embedding import (
 )
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
 
@@ -27,7 +28,11 @@ from .utils.cudagraph import CudaGraphMixin
 class MiniCPMAttention(nn.Module):
     """Minicpm3 attention."""
 
-    def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: Any,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = None
         self.q_lora_rank = config.q_lora_rank
@@ -47,6 +52,7 @@ class MiniCPMAttention(nn.Module):
                 dtype=dtype,
                 device=device,
                 is_tp=True,
+                prefix=add_prefix('q_proj', prefix),
             )
         else:
             self.q_a_proj = build_colwise_linear(
@@ -56,6 +62,7 @@ class MiniCPMAttention(nn.Module):
                 dtype=dtype,
                 device=device,
                 is_tp=False,
+                prefix=add_prefix('q_a_proj', prefix),
             )
             self.q_a_layernorm = RMSNorm(config.q_lora_rank,
                                          1e-6,
@@ -69,6 +76,7 @@ class MiniCPMAttention(nn.Module):
                 dtype=dtype,
                 device=device,
                 is_tp=True,
+                prefix=add_prefix('q_b_proj', prefix),
             )
 
         self.kv_a_proj_with_mqa = build_colwise_linear(
@@ -78,6 +86,7 @@ class MiniCPMAttention(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=False,
+            prefix=add_prefix('kv_a_proj_with_mqa', prefix),
         )
         self.kv_a_layernorm = RMSNorm(config.kv_lora_rank,
                                       1e-6,
@@ -91,6 +100,7 @@ class MiniCPMAttention(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=False,
+            prefix=add_prefix('kv_b_proj', prefix),
         )
 
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -107,6 +117,7 @@ class MiniCPMAttention(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=True,
+            prefix=add_prefix('o_proj', prefix),
         )
 
     def forward(
@@ -178,7 +189,11 @@ class MiniCPMAttention(nn.Module):
 class MiniCPMMLP(nn.Module):
     """mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -190,6 +205,8 @@ class MiniCPMMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -202,7 +219,8 @@ class MiniCPMMLP(nn.Module):
                                               quant_config=quantization_config,
                                               dtype=dtype,
                                               device=device,
-                                              is_tp=True)
+                                              is_tp=True,
+                                              prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -218,16 +236,17 @@ class MiniCPMDecoderLayer(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = MiniCPMAttention(config, dtype=dtype, device=device)
+        self.self_attn = MiniCPMAttention(config, dtype=dtype, device=device, prefix=add_prefix('self_attn', prefix))
 
         # build MLP
-        self.mlp = MiniCPMMLP(config, dtype=dtype, device=device)
+        self.mlp = MiniCPMMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -294,7 +313,11 @@ class MiniCPM3Model(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            MiniCPMDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            MiniCPMDecoderLayer(config,
+                                layer_idx,
+                                dtype=dtype,
+                                device=device,
+                                prefix=add_prefix(f'model.layers.{layer_idx}', ''))
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -395,7 +418,8 @@ class MiniCPM3ForCausalLM(nn.Module, CudaGraphMixin):
                                             config.vocab_size,
                                             bias=False,
                                             dtype=dtype,
-                                            device=device)
+                                            device=device,
+                                            prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,

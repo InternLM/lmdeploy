@@ -25,6 +25,7 @@ def build_fused_moe(
     act_func: Callable = None,
     prefix: str = '',
     *,
+    source_prefixes: list[str] | None = None,
     output_scale: float = 1.0,
     fp32_acc: bool = False,
 ):
@@ -32,7 +33,13 @@ def build_fused_moe(
     quant_method = None
     if quant_config is not None:
         quant_config = get_build_model_context().quant_config
-        quant_method = quant_config.get_quant_method(prefix, module_kind='moe')
+        if source_prefixes is None:
+            quant_method = quant_config.get_quant_method(prefix, module_kind='moe')
+        else:
+            decisions = [quant_config.get_quant_method(source, module_kind='moe') for source in source_prefixes]
+            if any(decision != decisions[0] for decision in decisions[1:]):
+                raise ValueError(f'fused MoE {prefix!r} mixes excluded and quantized expert sources')
+            quant_method = decisions[0]
 
     if quant_method is None:
         from .default import FusedMoE

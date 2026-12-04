@@ -14,6 +14,25 @@ from lmdeploy.pytorch.nn.linear import build_rowwise_linear
 from lmdeploy.vl.constants import Modality
 
 
+def add_language_root_rules(quant_config: QuantizationConfig, root: str) -> QuantizationConfig:
+    """Append root-stripped spellings of every ignore rule.
+
+    Wrapper checkpoints (InternVL / LLaVA / Gemma3-VL / ...) prefix the text
+    tower with a root such as `language_model.` while the inner language
+    model dispatches on bare `model.layers.*` prefixes, so rules written in
+    checkpoint spelling can never match. Keeping both spellings lets each
+    side match.
+    """
+    if quant_config is None:
+        return quant_config
+    ignored = getattr(quant_config, 'ignored_layers', None)
+    if not ignored:
+        return quant_config
+    stripped = [rule[len(root):] for rule in ignored if rule.startswith(root)]
+    quant_config.ignored_layers = list(dict.fromkeys(ignored + stripped))
+    return quant_config
+
+
 class BaseModelMetaProcessor:
     """Model meta processor base class."""
 
@@ -39,7 +58,7 @@ class DeployModelMixin:
     def prepare_inputs_for_generation(
         self,
         past_key_values: list[list[torch.Tensor]],
-        inputs_embeds: torch.Tensor | None = None,
+        inputs_embeds: list[list[torch.Tensor]] | None = None,
         context: StepContext = None,
     ):
         """Prepare input."""
@@ -88,7 +107,8 @@ class DeployModelMixin:
             return quant_config
         if getattr(quant_config, 'ignored_layers', None) is None:
             return quant_config
-        ignored_layers = [cls.rename_weight(name) for name in quant_config.ignored_layers]
+        original_ignored = list(quant_config.ignored_layers)
+        ignored_layers = [cls.rename_weight(name) for name in original_ignored]
 
         added_ignore_layers = set()
 
@@ -108,11 +128,18 @@ class DeployModelMixin:
                     added_ignore_layers.add(layer_name.split('.experts', 1)[0] + '.experts')
                 else:
                     added_ignore_layers.add(layer_name)
+            elif '.experts' in layer_name and layer_name.rsplit('.', 1)[-1] in ('w1', 'w2', 'w3'):
+                # Mixtral/PhiMoE expert projections are spelled w1/w2/w3;
+                # densify the whole experts group like the gate/down arms.
+                added_ignore_layers.add(layer_name.split('.experts', 1)[0] + '.experts')
 
         added_ignore_layers = list(added_ignore_layers)
 
         ignored_layers.extend(added_ignore_layers)
-        quant_config.ignored_layers = ignored_layers
+        # Builders receive canonical checkpoint prefixes, while this hook maps
+        # the same rules into the module namespace. Keep both spellings so an
+        # exclusion cannot silently stop matching after rename_weight.
+        quant_config.ignored_layers = list(dict.fromkeys(original_ignored + ignored_layers))
 
         return quant_config
 
