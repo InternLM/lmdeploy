@@ -8,12 +8,13 @@ params through the P2 ``flatten(2)``); the plain bf16 ``down_proj`` path
 must still transpose. Regression pins the crash ordering where
 ``'gate_up_proj' in name`` would catch ``'gate_up_proj_blocks'``.
 """
+from types import SimpleNamespace
 
 import pytest
 import torch
 from transformers.configuration_utils import PretrainedConfig
 
-from lmdeploy.pytorch.models.gpt_oss import GptOssForCausalLM
+from lmdeploy.pytorch.models.gpt_oss import GptOssExperts, GptOssForCausalLM
 
 # The loader path moves loaded tensors with ``.cuda()``.
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(),
@@ -45,6 +46,27 @@ def _param(name, shape):
     param = torch.nn.Parameter(torch.empty(shape, dtype=torch.uint8), requires_grad=False)
     param.param_name = name
     return param
+
+
+def test_expert_builder_receives_checkpoint_prefix_once(monkeypatch):
+    import lmdeploy.pytorch.models.gpt_oss as gpt_oss
+
+    captured = {}
+
+    def fake_build_fused_moe(*_args, **kwargs):
+        captured.update(kwargs)
+        return torch.nn.Identity()
+
+    monkeypatch.setattr(gpt_oss, 'build_fused_moe', fake_build_fused_moe)
+    config = SimpleNamespace(intermediate_size=64,
+                             num_local_experts=4,
+                             hidden_size=32,
+                             num_experts_per_tok=2,
+                             quantization_config={})
+
+    GptOssExperts(config, layer_idx=0, prefix='model.layers.0.mlp.experts')
+
+    assert captured['prefix'] == 'model.layers.0.mlp.experts'
 
 
 def test_blocks_route_to_mxfp4_params_before_plain_suffix(model):

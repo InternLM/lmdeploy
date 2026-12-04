@@ -12,13 +12,14 @@ from lmdeploy.pytorch.nn.linear import build_qkv_proj, build_rowwise_linear
 from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
 
 class MixtralAttention(nn.Module):
     """Mixtral attention."""
 
-    def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Any, prefix: str = '', dtype: torch.dtype = None, device: torch.device = None):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
 
@@ -37,6 +38,7 @@ class MixtralAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -58,7 +60,8 @@ class MixtralAttention(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('o_proj', prefix))
 
     def forward(
         self,
@@ -102,7 +105,7 @@ class MixtralAttention(nn.Module):
 class MixtralSparseMoeBlock(nn.Module):
     """Mixtral sparse moe block."""
 
-    def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Any, prefix: str = '', dtype: torch.dtype = None, device: torch.device = None):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         self.hidden_dim = config.hidden_size
@@ -118,6 +121,7 @@ class MixtralSparseMoeBlock(nn.Module):
             device=device,
             is_tp=False,
             quant_config=None,
+            prefix=add_prefix('gate', prefix),
         )
 
         self.softmax_topk = SoftmaxTopK(
@@ -135,6 +139,7 @@ class MixtralSparseMoeBlock(nn.Module):
             device=device,
             all_reduce=True,
             quant_config=quantization_config,
+            prefix=add_prefix('experts', prefix),
         )
 
     def forward(self, hidden_states: torch.Tensor):
@@ -157,14 +162,25 @@ class MixtralSparseMoeBlock(nn.Module):
 class MixtralDecoderLayer(nn.Module):
     """Mixtral decoder layer."""
 
-    def __init__(self, config: Any, layer_idx: int, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: Any,
+                 layer_idx: int,
+                 prefix: str = '',
+                 dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = MixtralAttention(config, dtype=dtype, device=device)
-        self.block_sparse_moe = MixtralSparseMoeBlock(config, dtype=dtype, device=device)
+        self.self_attn = MixtralAttention(config,
+                                          prefix=add_prefix('self_attn', prefix),
+                                          dtype=dtype,
+                                          device=device)
+        self.block_sparse_moe = MixtralSparseMoeBlock(config,
+                                                      prefix=add_prefix('block_sparse_moe', prefix),
+                                                      dtype=dtype,
+                                                      device=device)
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -220,7 +236,7 @@ class MixtralModel(nn.Module):
                                          dtype=dtype,
                                          device=device)
         self.layers = nn.ModuleList([
-            MixtralDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            MixtralDecoderLayer(config, layer_idx, prefix=f'model.layers.{layer_idx}', dtype=dtype, device=device)
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -283,7 +299,8 @@ class MixtralForCausalLM(nn.Module, CudaGraphMixin):
                                             config.vocab_size,
                                             bias=False,
                                             dtype=dtype,
-                                            device=device)
+                                            device=device,
+                                            prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,
