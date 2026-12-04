@@ -135,3 +135,58 @@ def test_paged_decode_hopper_matches_reference_and_replays(batch, width):
         ref_out = (probs @ rec[:, :512]).to(torch.bfloat16)
         torch.testing.assert_close(actual[row, 0], ref_out, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(lse[row, :, 0].double(), ref_lse, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.parametrize(('batch', 'width'), [(1, 64), (2, 64), (4, 64), (2, 16), (4, 16)])
+@torch.inference_mode()
+def test_paged_decode_hopper_ignores_invalid_tail_values_on_replay(batch, width):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('NCP compact MLA requires Hopper')
+    ncp_flash_mla = pytest.importorskip('ncp_flash_mla')
+    from lmdeploy.pytorch.kernels.cuda.compact_mla_decode import paged_decode_hopper
+
+    capacity = 4096
+    columns = capacity // width
+    pages = batch * columns
+    table = torch.arange(pages, device='cuda', dtype=torch.int32).view(batch, columns)
+    length = width + 1
+    lengths = torch.full((batch,), length, device='cuda', dtype=torch.int32)
+    q = torch.ones((batch, 1, 24, 576), device='cuda', dtype=torch.bfloat16) * 0.1
+    kv = torch.ones((pages, width, 1, 576), device='cuda', dtype=torch.bfloat16)
+    scales = torch.ones((pages, width, 24), device='cuda', dtype=torch.float32)
+
+    def run():
+        plan = ncp_flash_mla.prepare_ncp_decode_metadata(table, lengths, width)
+        return paged_decode_hopper(q, kv, scales, plan.block_table, plan.tiled_lengths, 1 / 16)
+
+    clean_out, clean_lse = run()
+    assert torch.equal(clean_out, torch.ones_like(clean_out))
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual, lse = run()
+
+    # Poison every invalid slot on request 0's partial tail page (latent, RoPE, and scales).
+    tail_page = int(table[0, 1].item())
+    third = max(2, width // 3)
+    kv[tail_page, 1:third] = float('nan')
+    kv[tail_page, third:min(width, 2 * third)] = float('inf')
+    if 2 * third < width:
+        kv[tail_page, 2 * third:] = float('-inf')
+    scales[tail_page, 1:third] = float('nan')
+    scales[tail_page, third:] = float('inf')
+    graph.replay()
+
+    assert torch.equal(actual, clean_out)
+    assert torch.equal(lse, clean_lse)
+
+    # Also test single-token partial page (0 full pages) with poisoned slots 1..width-1.
+    first_page = int(table[0, 0].item())
+    kv[first_page, 1:] = float('nan')
+    scales[first_page, 1:] = float('nan')
+    lengths[0] = 1
+    graph.replay()
+    assert torch.equal(actual[0], torch.ones_like(actual[0]))
+    assert torch.isfinite(lse[0]).all().item()
+    if batch > 1:
+        assert torch.equal(actual[1:], clean_out[1:])

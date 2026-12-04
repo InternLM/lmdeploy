@@ -155,10 +155,11 @@ def _paged_decode_scan(
     else:
         accum = tl.full((32, 512), 0, tl.float32)
 
-    for base in range(start, end, tile_size):
-        logical_slot = base + slots
-        valid = logical_slot < end
-        if page_size == 64:
+    if page_size == 64:
+        # Peel any partial tail page so full pages keep direct SMEM TMA WGMMA operands
+        # while invalid tail rows are never multiplied into accum (avoiding 0 * NaN / Inf).
+        full_end = end - (end % tile_size)
+        for base in range(start, full_end, tile_size):
             page = tl.load(table + batch * table_stride + base // page_size)
             first_slot = page * page_size
             if use_tma:
@@ -168,15 +169,45 @@ def _paged_decode_scan(
                 if wide_offsets:
                     first_slot = first_slot.to(tl.int64)
                 k_row = kv + (first_slot + slots[:, None]) * 576
-                k_content = tl.load(k_row + content[None, :], valid[:, None], 0)
-                k_position = tl.load(k_row + 512 + position[None, :], valid[:, None], 0)
+                k_content = tl.load(k_row + content[None, :])
+                k_position = tl.load(k_row + 512 + position[None, :])
             scale = tl.load(
                 scales + (first_slot + slots[None, :]) * 24 + heads[:, None],
                 heads[:, None] < 24, 0,
             )
             score = tl.dot(k_content, tl.trans(q_content))
             score = tl.dot(k_position, tl.trans(q_position), score * tl.trans(scale)) * log2_scale
-        else:
+            next_max = tl.maximum(maximum, tl.max(score, 0))
+            p = tl.exp2(score - next_max[None, :])
+            correction = tl.exp2(maximum - next_max)
+            denominator = denominator * correction + tl.sum(p, 0)
+            accum = tl.dot(tl.trans(k_content), p.to(tl.bfloat16), accum * correction[None, :])
+            maximum = next_max
+
+        if full_end < end:
+            valid = (full_end + slots) < end
+            page = tl.load(table + batch * table_stride + full_end // page_size)
+            first_slot = page.to(tl.int64) * page_size
+            k_row = kv + (first_slot + slots[:, None]) * 576
+            k_content = tl.load(k_row + content[None, :], valid[:, None], 0)
+            k_position = tl.load(k_row + 512 + position[None, :], valid[:, None], 0)
+            scale = tl.load(
+                scales + (first_slot + slots[None, :]) * 24 + heads[:, None],
+                valid[None, :] & (heads[:, None] < 24), 0,
+            )
+            score = tl.dot(k_content, tl.trans(q_content))
+            score = tl.dot(k_position, tl.trans(q_position), score * tl.trans(scale)) * log2_scale
+            score = tl.where(valid[:, None], score, -float('inf'))
+            next_max = tl.maximum(maximum, tl.max(score, 0))
+            p = tl.exp2(score - next_max[None, :])
+            correction = tl.exp2(maximum - next_max)
+            denominator = denominator * correction + tl.sum(p, 0)
+            accum = tl.dot(tl.trans(k_content), p.to(tl.bfloat16), accum * correction[None, :])
+            maximum = next_max
+    else:
+        for base in range(start, end, tile_size):
+            logical_slot = base + slots
+            valid = logical_slot < end
             page = tl.load(table + batch * table_stride + logical_slot // page_size, valid, 0)
             physical_slot = page * page_size + logical_slot % page_size
             if wide_offsets:
@@ -190,17 +221,13 @@ def _paged_decode_scan(
             )
             score = tl.dot(q_content, tl.trans(k_content)) * scale
             score = tl.trans(tl.dot(q_position, tl.trans(k_position), score)) * log2_scale
-
-        score = tl.where(valid[:, None], score, -float('inf'))
-        next_max = tl.maximum(maximum, tl.max(score, 0))
-        p = tl.exp2(score - next_max[None, :])
-        correction = tl.exp2(maximum - next_max)
-        denominator = denominator * correction + tl.sum(p, 0)
-        if page_size == 64:
-            accum = tl.dot(tl.trans(k_content), p.to(tl.bfloat16), accum * correction[None, :])
-        else:
+            score = tl.where(valid[:, None], score, -float('inf'))
+            next_max = tl.maximum(maximum, tl.max(score, 0))
+            p = tl.exp2(score - next_max[None, :])
+            correction = tl.exp2(maximum - next_max)
+            denominator = denominator * correction + tl.sum(p, 0)
             accum = tl.dot(tl.trans(p).to(tl.bfloat16), k_content, accum * correction[:, None])
-        maximum = next_max
+            maximum = next_max
 
     if page_size == 64:
         accum = tl.trans(accum)
