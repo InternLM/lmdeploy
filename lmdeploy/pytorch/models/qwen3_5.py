@@ -404,7 +404,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                                                 dtype=dtype,
                                                 device=device,
                                                 is_tp=True,
-                                                quant_config=quantization_config)
+                                                quant_config=quantization_config,
+                                                prefix=add_prefix('in_proj_qkv', prefix))
         self._patch_qkv_weight_loader(self.in_proj_qkv)
 
         # projection of z, b, a
@@ -416,7 +417,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                                               dtype=dtype,
                                               device=device,
                                               is_tp=True,
-                                              quant_config=quantization_config)
+                                              quant_config=quantization_config,
+                                              prefix=add_prefix('in_proj_z', prefix))
 
         self.in_proj_ba = build_merged_colwise_linear(self.hidden_size,
                                               [self.num_v_heads, self.num_v_heads],
@@ -443,7 +445,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                                      dtype=dtype,
                                      device=device,
                                      is_tp=True,
-                                     quant_config=quantization_config)
+                                     quant_config=quantization_config,
+                                     prefix=add_prefix('out_proj', prefix))
 
         self.gated_delta = GatedDelta()
         # Select fusion automatically for eligible layers (both unquantized and
@@ -493,6 +496,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if not mod.is_tp:
                 return default_weight_loader(param, loaded_weight)
 
+            # gs params never route here (float-lane modules bind them to
+            # global_scale_loader); everything below is section-indexed.
             world_size, rank = mod.get_tp_world_rank()
             if is_awq:
                 if any(s % (world_size * mod.elem_per_int) != 0 for s in sections):
@@ -518,7 +523,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             parts = [p.chunk(world_size, dim)[rank] for p in parts]
             loaded_weight = torch.cat(parts, dim=dim)
             default_weight_loader(param, loaded_weight)
-
         mod.weight_loader = qkv_weight_loader
         # Re-run setup_loaders so param.weight_loader picks up the patched
         # mod.weight_loader (for BaseLinear) or mod.weight_loader_with_quant
