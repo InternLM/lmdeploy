@@ -191,7 +191,10 @@ def get_tm_config(model_path,
         hf_model_cfg.to_dict(), 'quantization_config')
     if quant_config:
         quant_method = quant_config.get('quant_method')
-        _group_size = int(quant_config.get('group_size', 0))
+        # `or 0` instead of a default: a top-level `group_size: null` would
+        # otherwise crash int() with a TypeError instead of the validated
+        # missing-group-size error downstream.
+        _group_size = int(quant_config.get('group_size') or 0)
         version = quant_config.get('version')
         assert engine_config.model_format is None or engine_config.model_format == quant_method, (
             f'mismatched quant method: user input "{engine_config.model_format}" '
