@@ -73,6 +73,8 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         self._weight: Weight | None = None
         self._plan = None
         self._published = False
+        self._ready_event: torch.cuda.Event | None = None
+        self._ready_waited = False
 
     def _release(self):
         weight, self._weight = self._weight, None
@@ -162,7 +164,12 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         else:
             # Initial load: no forward is in flight while weights load, so
             # the per-module sync is dropped. The transient peak stays pinned
-            # to the single-layer staging upper bound.
+            # to the single-layer staging upper bound. Record the packing
+            # completion as an event instead; the consuming stream waits on
+            # it exactly once before its first use of the handle.
+            self._ready_event = torch.cuda.Event()
+            self._ready_event.record(torch.cuda.current_stream())
+            self._ready_waited = False
             self._published = True
 
         self._linear = linear
@@ -185,6 +192,13 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         weight = self._weight
         if weight is None:
             raise RuntimeError('update_weights() must run before forward (TM packed weight missing)')
+
+        # Initial load publishes the packed handle while its packing kernels
+        # may still run on the loading stream. Wait on the recorded readiness
+        # event exactly once, before any kernel consumes qweight/scales/qzeros.
+        if self._ready_event is not None and not self._ready_waited:
+            self._ready_event.wait(torch.cuda.current_stream())
+            self._ready_waited = True
 
         # The channel consumes a [m, k] row-major contiguous fp16 view. DLPack
         # exports without strides, so a non-contiguous input would be read
