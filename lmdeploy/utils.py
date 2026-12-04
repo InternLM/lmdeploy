@@ -12,6 +12,8 @@ from logging import Logger, LogRecord
 import torch
 from transformers import PretrainedConfig
 
+from lmdeploy._logging import AsyncLogHandler
+
 logger_initialized = {}
 # Put REQUEST between DEBUG(10) and INFO(20): INFO hides request
 # payload logs, while REQUEST shows them together with normal INFO logs.
@@ -139,13 +141,13 @@ def get_logger(name: str | None = None,
     """Initialize and get a logger by name.
 
     If the logger has not been initialized, this method will initialize the
-    logger by adding one or two handlers, otherwise the initialized logger will
-    be directly returned. During initialization, a StreamHandler will always be
-    added. If `log_file` is specified, a FileHandler will also be added.
+    logger by adding one or two asynchronous handlers, otherwise the initialized
+    logger will be directly returned. Each output has a bounded queue; slow or
+    failed output may lose logs but never blocks the caller on output I/O.
     Args:
         name (str): Logger name.
-        log_file (str | None): The log filename. If specified, a FileHandler
-            will be added to the logger.
+        log_file (str | None): The log filename. If specified, an asynchronous
+            file output will be added to the logger.
         log_level (int): The logger level.
         file_mode (str): The file mode used in opening log file.
             Defaults to 'a'.
@@ -168,21 +170,17 @@ def get_logger(name: str | None = None,
         if type(handler) is logging.StreamHandler:
             handler.setLevel(logging.ERROR)
 
-    stream_handler = logging.StreamHandler(stream=sys.stdout)
+    stream_handler = AsyncLogHandler(stream=sys.stdout)
     handlers = [stream_handler]
 
     # set log_file from env
     log_file = log_file or os.getenv('LMDEPLOY_LOG_FILE')
 
     if log_file is not None:
-        log_file = os.path.expanduser(log_file)
-        log_dir = os.path.dirname(log_file)
-        if log_dir:
-            os.makedirs(log_dir, exist_ok=True)
         # Here, the default behaviour of the official logger is 'a'. Thus, we
         # provide an interface to change the file mode to the default
         # behaviour.
-        file_handler = logging.FileHandler(log_file, file_mode)
+        file_handler = AsyncLogHandler(filename=log_file, mode=file_mode)
         handlers.append(file_handler)
 
     formatter = ColorFormatter(log_formatter)

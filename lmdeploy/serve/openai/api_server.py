@@ -19,6 +19,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from lmdeploy._logging import configure_uvicorn_logging
 from lmdeploy.archs import get_task
 from lmdeploy.messages import (
     PytorchEngineConfig,
@@ -523,12 +524,11 @@ def serve(model_path: str,
     if proxy_url is not None:
         server_context.proxy_url = proxy_url
         server_context.api_server_url = f'{http_or_https}://{server_name}:{server_port}'  # noqa
-    for i in range(3):
-        print(
-            f'HINT:    Please open \033[93m\033[1m{http_or_https}://'
-            f'{server_name}:{server_port}\033[0m in a browser for detailed api'
-            ' usage!!!')
+    logger.info('Please open %s://%s:%s in a browser for detailed API usage.',
+                http_or_https, server_name, server_port)
+    configure_uvicorn_logging()
     config = uvicorn.Config(app=app,
+                            log_config=None,
                             host=server_name,
                             port=server_port,
                             log_level=os.getenv('UVICORN_LOG_LEVEL', 'info').lower(),
