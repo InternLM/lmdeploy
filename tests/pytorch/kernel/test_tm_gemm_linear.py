@@ -368,13 +368,20 @@ def test_w4a16_dispatch_unchanged(monkeypatch):
 
 
 @cuda_required
-def test_nn_module_spill_and_loader_restore():
-    """TmGemmLinear packs, spills, restores on a loader touch, and re-packs."""
+def test_nn_module_cpu_direct_and_hot_update():
+    """TmGemmLinear packs CPU-direct: the raw weights never occupy device
+    memory, hot updates write through the loaders into the host buffers."""
     from lmdeploy.pytorch.nn.linear.tm_gemm import TmGemmLinear
 
     k, n, group_size = 512, 256, 128
     qw, sc, qz, bias = _random_awq(k, n, group_size, seed=6)
     module = TmGemmLinear(k, n, 4, group_size, bias=True, device='cuda')
+    # The TurboMind route routes the packed storages to the host at build
+    # time; bias stays on the module device for forward.
+    assert module.qweight.device.type == 'cpu'
+    assert module.scales.device.type == 'cpu'
+    assert module.qzeros.device.type == 'cpu'
+    assert module.bias.device.type == 'cuda'
     module.qweight.data.copy_(qw)
     module.scales.data.copy_(sc)
     module.qzeros.data.copy_(qz)
@@ -386,15 +393,17 @@ def test_nn_module_spill_and_loader_restore():
     torch.cuda.synchronize()
 
     expected_bytes = qw.numel() * 4 + sc.numel() * 2 + qz.numel() * 4
-    freed = baseline - torch.cuda.memory_allocated()
-    assert freed >= expected_bytes, f"freed only {freed} of {expected_bytes} bytes"
-    assert module.qweight.data.numel() == 0
-    assert module.bias.data.numel() == n  # bias stays on the GPU for forward
+    grown = torch.cuda.memory_allocated() - baseline
+    assert grown < expected_bytes // 4, (
+        f'torch allocations grew by {grown} bytes while packing; the raw '
+        'weights must stay host-resident (the packed handle is a native '
+        'allocation outside the torch allocator)')
+    assert module.qweight.data.numel() != 0  # CPU storages stay authoritative
 
     out_first = module._forward_default(x, all_reduce=False, tp_sizes=None).cpu()
 
-    # A hot update writes through the loader; the first touch restores the
-    # module from the CPU copies, then the original loader applies.
+    # A hot update writes through the loader straight into the CPU buffers;
+    # no spill restore exists or is needed.
     module.qweight.weight_loader(module.qweight, qw.cpu())
     torch.cuda.synchronize()
     assert module.qweight.data.shape == qw.shape
@@ -445,7 +454,8 @@ def test_impl_sleep_release_frees_packed_handle():
 
 @cuda_required
 def test_nn_module_sleep_wakeup_roundtrip():
-    """A layer survives sleep: spill survives, wakeup restores and re-packs."""
+    """A layer survives sleep: the host storages never move, wakeup re-packs
+    from them and forward is bit-exact."""
     from lmdeploy.pytorch.nn.linear.tm_gemm import TmGemmLinear
 
     k, n, group_size = 512, 256, 128
@@ -460,25 +470,20 @@ def test_nn_module_sleep_wakeup_roundtrip():
     module.update_weights()
     torch.cuda.synchronize()
     out_first = module._forward_default(x, all_reduce=False, tp_sizes=None).cpu()
-    assert module._spill is not None
 
-    # Sleep: the native handle drops and the spill stays authoritative.
+    # Sleep: the native handle drops; the host storages stay put.
     module.sleep_release()
     torch.cuda.synchronize()
     assert module.impl._weight is None
-    assert module.qweight.data.numel() == 0
-    spill_bytes = module._spill.resident_bytes
-    expected_bytes = qw.numel() * 4 + sc.numel() * 2 + qz.numel() * 4
-    assert spill_bytes >= expected_bytes
+    assert module.qweight.device.type == 'cpu' and module.qweight.data.numel() != 0
 
-    # Wakeup: restore, re-pack, and re-spill — the steady state matches the
-    # post-hot-update state (empty GPU storages, CPU copies authoritative),
-    # and forward is bit-exact.
+    # Wakeup (the engine moves the model to CUDA first): the CPU-direct
+    # storages skip the move, and the re-pack reproduces forward bit-exact.
+    module.to('cuda')
+    assert module.qweight.device.type == 'cpu'
     module.sleep_wakeup()
     torch.cuda.synchronize()
     assert module.impl._weight is not None
-    assert module.qweight.data.numel() == 0
-    assert module._spill.resident_bytes >= expected_bytes
     out_wakeup = module._forward_default(x, all_reduce=False, tp_sizes=None).cpu()
     assert torch.equal(out_first, out_wakeup)
 
@@ -511,7 +516,7 @@ def test_nn_module_sleep_release_keeps_resident_weights():
     module.bias.data.copy_(bias)
 
     module.update_weights()
-    assert module._spill is None
+    assert module.qweight.device.type == 'cuda'
     assert module.qweight.data.numel() != 0
 
     # The native handle drops, but the torch copies stay registered: they
@@ -519,7 +524,7 @@ def test_nn_module_sleep_release_keeps_resident_weights():
     module.sleep_release()
     torch.cuda.synchronize()
     assert module.impl._weight is None
-    assert module._spill is None
+    assert module.qweight.device.type == 'cuda'
     assert module.qweight.data.numel() != 0
 
     module.sleep_wakeup()
@@ -528,3 +533,79 @@ def test_nn_module_sleep_release_keeps_resident_weights():
     assert torch.equal(module.qweight.data.cpu(), qw.cpu())
     assert torch.equal(module.scales.data.cpu(), sc.cpu())
     assert torch.equal(module.qzeros.data.cpu(), qz.cpu())
+
+
+# ---------------------------------------------------------------------------
+# MLA absorption: DeepseekV2Attention keeps kv_b_proj device-resident.
+# ---------------------------------------------------------------------------
+
+
+def _mla_config():
+    """Tiny AWQ W4A16 DeepSeek-V2 config whose kv_b_proj hits the TM probe."""
+    from lmdeploy.pytorch.config import QuantizationConfig
+
+    class _Config:
+        pass
+
+    cfg = _Config()
+    cfg.q_lora_rank = None
+    cfg.hidden_size = 512
+    cfg.num_attention_heads = 2
+    cfg.qk_rope_head_dim = 64
+    cfg.qk_nope_head_dim = 64
+    cfg.kv_lora_rank = 512
+    cfg.v_head_dim = 64
+    cfg.attention_bias = False
+    cfg.rope_scaling = None
+    cfg.quantization_config = QuantizationConfig(quant_method='awq', bits=4, group_size=128)
+    return cfg
+
+
+@cuda_required
+def test_deepseek_mla_kv_b_proj_absorption_is_device_coherent():
+    """MLA absorption on a real ``DeepseekV2Attention`` runs device-coherent.
+
+    ``get_unquantized_weight`` (the MLA absorption path) feeds an identity
+    matrix built on the first parameter's device into the packed TurboMind
+    channel. If the packed storages took the default CPU-direct route, the
+    identity lands on the host while the packed weight lives on cuda:0 and
+    absorption breaks. kv_b_proj must keep device-resident torch copies so
+    the packed channel and the identity share the execution device.
+    """
+    import lmdeploy.pytorch.models.deepseek_v2 as ds_mod
+    from lmdeploy.pytorch.backends.cuda.awq_modules import AwqLinearW4A16Impl
+    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
+
+    cfg = _mla_config()
+    ctx = BuildModelContext(quant_config=cfg.quantization_config)
+    with build_model_context(ctx):
+        attn = ds_mod.DeepseekV2Attention(cfg, dtype=torch.float16, device=torch.device('cuda'))
+
+    kv_b = attn.kv_b_proj
+    assert type(kv_b).__name__ == 'TmGemmLinear'
+    qw, sc, qz, _ = _random_awq(512, 256, 128, seed=12)
+    assert kv_b.qweight.shape == qw.shape  # local out = 2 * (64 + 64) = 256
+    kv_b.qweight.data.copy_(qw)
+    kv_b.scales.data.copy_(sc)
+    kv_b.qzeros.data.copy_(qz)
+
+    kv_b.update_weights()
+    torch.cuda.synchronize()
+
+    # Absorption: identity -> packed channel -> unquantized W. The trailing
+    # unit dim is the [N,K] shape issue fixed on stack/c4-moe-w4a16 (#5161).
+    weight = kv_b.get_unquantized_weight(torch.float16).squeeze(-1)
+    torch.cuda.synchronize()
+
+    assert kv_b.qweight.device.type == 'cuda', (
+        'kv_b_proj packed storages must stay on the execution device so the '
+        'absorption identity and the packed weight share a device'
+    )
+    assert weight.device.type == 'cuda'
+
+    eye = torch.eye(512, dtype=torch.float16, device='cuda')
+    reference = AwqLinearW4A16Impl(512, 256, 4, 128).forward(eye, qw, sc, qz).squeeze(0).T
+    kl = _softmax_kl(weight.flatten(), reference.flatten())
+    max_abs = (weight.float() - reference.float()).abs().max().item()
+    assert kl <= 1e-2, f'absorbed weight KL vs AWQ Triton reference {kl:.3e}'
+    assert max_abs <= 1.0, f'absorbed weight max abs diff {max_abs:.3e}'
