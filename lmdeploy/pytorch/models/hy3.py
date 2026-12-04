@@ -151,6 +151,12 @@ class Hy3MoE(nn.Module):
             requires_grad=False,
         )
 
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(config.num_experts)
+            for projection in ('gate_up_proj', 'down_proj')
+        ]
         self.experts = build_fused_moe(
             config.hidden_size,
             config.moe_intermediate_size,
@@ -162,7 +168,8 @@ class Hy3MoE(nn.Module):
             quant_config=quantization_config,
             all_reduce=ep_routed_reduce_required(),
             layer_idx=layer_idx,
-            prefix=add_prefix('experts', prefix),
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
 
         shared_intermediate_size = (

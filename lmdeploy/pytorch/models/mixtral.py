@@ -129,6 +129,12 @@ class MixtralSparseMoeBlock(nn.Module):
             n_groups=getattr(config, 'router_n_groups', -1),
         )
 
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('w1', 'w2', 'w3')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -139,7 +145,8 @@ class MixtralSparseMoeBlock(nn.Module):
             device=device,
             all_reduce=True,
             quant_config=quantization_config,
-            prefix=add_prefix('experts', prefix),
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
 
     def forward(self, hidden_states: torch.Tensor):

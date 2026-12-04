@@ -54,21 +54,6 @@ class TmQuantLinearMixin:
     lane: str
     cpu_resident = True
 
-    def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
-        """The unquantized identity runs through the native channel.
-
-        The default CPU-direct packing keeps the packed weights on the host,
-        so the eye activation would reach the device GEMM from the host.
-        MLA absorption is served by the ``cpu_resident=False`` modules
-        instead; refuse the host-resident ones loudly.
-        """
-        if self.cpu_resident:
-            raise NotImplementedError(
-                'CPU-resident TurboMind float-quantized linears cannot serve '
-                'get_unquantized_weight: the packed weights live on the host '
-                'while the native GEMM channel runs on the device.')
-        return super().get_unquantized_weight(out_dtype)
-
     @property
     def _fp8_block_out(self):
         """ct_fp8 scale layout: 1 = per-channel, 128 = blocked."""
@@ -113,6 +98,15 @@ class TmQuantLinearMixin:
     def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
         """Return the local dequantized weight in ``[out_features,
         in_features]`` layout."""
+        if self.cpu_resident:
+            # The raw quant storages are host-resident: this identity probe
+            # would reach the device GEMM from the host. MLA absorption is
+            # served by the ``cpu_resident=False`` modules instead; refuse
+            # the host-resident ones loudly.
+            raise NotImplementedError(
+                'CPU-resident TurboMind float-quantized linears cannot serve '
+                'get_unquantized_weight: the packed weights live on the host '
+                'while the native GEMM channel runs on the device.')
         param = next(self.parameters())
         inputs = torch.eye(self.in_features, dtype=out_dtype, device=param.device)
         outputs = self._forward_default(inputs, all_reduce=False, tp_sizes=None)
