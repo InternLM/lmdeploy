@@ -19,13 +19,18 @@ from lmdeploy.pytorch.nn.linear import (
 from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
 
 class SDARMoeAttention(nn.Module):
     """attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -43,7 +48,8 @@ class SDARMoeAttention(nn.Module):
                                        quant_config=quantization_config,
                                        dtype=dtype,
                                        device=device,
-                                       num_replicate_kv_heads=num_replicate_kv_heads)
+                                       num_replicate_kv_heads=num_replicate_kv_heads,
+                                       prefix=add_prefix('qkv_proj', prefix))
 
         # rotary embedding
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -66,7 +72,8 @@ class SDARMoeAttention(nn.Module):
                                    quant_config=quantization_config,
                                    dtype=dtype,
                                    device=device,
-                                   is_tp=True)
+                                   is_tp=True,
+                                   prefix=add_prefix('o_proj', prefix))
 
         # q, k norm
         self.q_norm = RMSNorm(head_dim, config.rms_norm_eps, dtype=dtype, device=device)
@@ -124,7 +131,8 @@ class SDARMoeMLP(nn.Module):
                  config: PretrainedConfig,
                  intermediate_size: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -136,6 +144,7 @@ class SDARMoeMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
         )
 
         # silu and mul
@@ -148,7 +157,8 @@ class SDARMoeMLP(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -164,7 +174,8 @@ class SDARMoeSparseMoeBlock(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         quantization_config = getattr(config, 'quantization_config', None)
@@ -181,6 +192,7 @@ class SDARMoeSparseMoeBlock(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=False,
+            prefix=add_prefix('gate', prefix),
         )
 
         self.softmax_topk = SoftmaxTopK(
@@ -199,6 +211,7 @@ class SDARMoeSparseMoeBlock(nn.Module):
             quant_config=quantization_config,
             all_reduce=True,
             layer_idx=layer_idx,
+            prefix=add_prefix('experts', prefix),
         )
 
     def forward(self, hidden_states: torch.Tensor):
@@ -224,20 +237,32 @@ class SDARMoeDecoderLayer(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = SDARMoeAttention(config, dtype=dtype, device=device)
+        self.self_attn = SDARMoeAttention(config,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=add_prefix('self_attn', prefix))
 
         # build MLP
         if (layer_idx not in config.mlp_only_layers) and (config.num_experts > 0 and
                                                           (layer_idx + 1) % config.decoder_sparse_step == 0):
-            self.mlp = SDARMoeSparseMoeBlock(config, layer_idx, dtype=dtype, device=device)
+            self.mlp = SDARMoeSparseMoeBlock(config,
+                                             layer_idx,
+                                             dtype=dtype,
+                                             device=device,
+                                             prefix=add_prefix('mlp', prefix))
         else:
-            self.mlp = SDARMoeMLP(config, intermediate_size=config.intermediate_size, dtype=dtype, device=device)
+            self.mlp = SDARMoeMLP(config,
+                                  intermediate_size=config.intermediate_size,
+                                  dtype=dtype,
+                                  device=device,
+                                  prefix=add_prefix('mlp', prefix))
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -300,7 +325,7 @@ class SDARMoeModel(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            SDARMoeDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            SDARMoeDecoderLayer(config, layer_idx, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}')
             for layer_idx in range(config.num_hidden_layers)
         ])
 

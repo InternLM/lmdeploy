@@ -11,6 +11,8 @@ from lmdeploy.pytorch.model_inputs import StepContextManager
 from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_qkv_proj, build_rowwise_linear
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
+
 
 class SiglipVisionEmbeddings(nn.Module):
 
@@ -98,6 +100,7 @@ class SiglipAttention(nn.Module):
                  ctx_mgr: StepContextManager,
                  dtype: torch.dtype = None,
                  device: torch.device = None,
+                 prefix: str = '',
                  **kwargs) -> None:
         super().__init__()
         self.config = config
@@ -120,7 +123,8 @@ class SiglipAttention(nn.Module):
                                        quant_config=quantization_config,
                                        dtype=dtype,
                                        bias=True,
-                                       device=device)
+                                       device=device,
+                                       prefix=add_prefix('qkv_proj', prefix))
 
         self.out_proj = build_rowwise_linear(self.embed_dim,
                                              self.embed_dim,
@@ -128,7 +132,8 @@ class SiglipAttention(nn.Module):
                                              quant_config=quantization_config,
                                              dtype=dtype,
                                              device=device,
-                                             is_tp=True)
+                                             is_tp=True,
+                                             prefix=add_prefix('out_proj', prefix))
 
     def forward(
         self,
@@ -156,6 +161,7 @@ class SiglipMLP(nn.Module):
                  ctx_mgr: StepContextManager,
                  dtype: torch.dtype = None,
                  device: torch.device = None,
+                 prefix: str = '',
                  **kwargs) -> None:
         super().__init__()
         from transformers.activations import ACT2FN
@@ -169,14 +175,16 @@ class SiglipMLP(nn.Module):
                                         dtype=dtype,
                                         device=device,
                                         is_tp=True,
-                                        quant_config=quantization_config)
+                                        quant_config=quantization_config,
+                                        prefix=add_prefix('fc1', prefix))
         self.fc2 = build_rowwise_linear(config.intermediate_size,
                                         config.hidden_size,
                                         bias=True,
                                         quant_config=quantization_config,
                                         dtype=dtype,
                                         device=device,
-                                        is_tp=True)
+                                        is_tp=True,
+                                        prefix=add_prefix('fc2', prefix))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """forward."""
@@ -193,14 +201,16 @@ class SiglipEncoderLayer(nn.Module):
                  ctx_mgr: StepContextManager,
                  dtype: torch.dtype = None,
                  device: torch.device = None,
+                 prefix: str = '',
                  **kwargs) -> None:
         super().__init__()
 
         self.embed_dim = config.hidden_size
 
-        self.self_attn = SiglipAttention(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device)
+        self.self_attn = SiglipAttention(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device,
+                                         prefix=add_prefix('self_attn', prefix))
         self.layer_norm1 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps, dtype=dtype, device=device)
-        self.mlp = SiglipMLP(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device)
+        self.mlp = SiglipMLP(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
         self.layer_norm2 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps, dtype=dtype, device=device)
 
     def forward(
@@ -227,6 +237,7 @@ class SiglipEncoder(nn.Module):
                  ctx_mgr: StepContextManager,
                  dtype: torch.dtype = None,
                  device: torch.device = None,
+                 prefix: str = '',
                  **kwargs) -> None:
         super().__init__()
 
@@ -234,7 +245,8 @@ class SiglipEncoder(nn.Module):
         num_hidden_layers = config.num_hidden_layers
 
         self.layers = nn.ModuleList([
-            SiglipEncoderLayer(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device)
+            SiglipEncoderLayer(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device,
+                               prefix=f'{prefix}.layers.{layer_idx}')
             for layer_idx in range(num_hidden_layers)
         ])
 
@@ -259,6 +271,7 @@ class SiglipMultiheadAttentionPoolingHead(nn.Module):
         ctx_mgr: StepContextManager,
         dtype: torch.dtype = None,
         device: torch.device = None,
+        prefix: str = '',
         **kwargs,
     ) -> None:
         super().__init__()
@@ -266,7 +279,8 @@ class SiglipMultiheadAttentionPoolingHead(nn.Module):
         self.probe = nn.Parameter(torch.randn(1, 1, config.hidden_size))
         self.attention = torch.nn.MultiheadAttention(config.hidden_size, config.num_attention_heads, batch_first=True)
         self.layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps, dtype=dtype, device=device)
-        self.mlp = SiglipMLP(config=config, ctx_mgr=ctx_mgr, dtype=dtype, device=device)
+        self.mlp = SiglipMLP(config=config, ctx_mgr=ctx_mgr, dtype=dtype, device=device,
+                             prefix=add_prefix('mlp', prefix))
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         batch_size = hidden_state.shape[0]
@@ -289,6 +303,7 @@ class SiglipVisionTransformer(nn.Module):
         ctx_mgr: StepContextManager,
         dtype: torch.dtype = None,
         device: torch.device = None,
+        prefix: str = '',
         **kwargs,
     ) -> None:
         super().__init__()
@@ -298,7 +313,8 @@ class SiglipVisionTransformer(nn.Module):
 
         self.embeddings = SiglipVisionEmbeddings(config, ctx_mgr=ctx_mgr, device=device, dtype=dtype)
 
-        self.encoder = SiglipEncoder(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device)
+        self.encoder = SiglipEncoder(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device,
+                                     prefix=add_prefix('encoder', prefix))
 
         num_hidden_layers = config.num_hidden_layers
         if len(self.encoder.layers) > config.num_hidden_layers:
@@ -309,7 +325,8 @@ class SiglipVisionTransformer(nn.Module):
 
         self.use_head = (True if not hasattr(config, 'vision_use_head') else config.vision_use_head)
         if self.use_head:
-            self.head = SiglipMultiheadAttentionPoolingHead(config=config, ctx_mgr=ctx_mgr, dtype=dtype, device=device)
+            self.head = SiglipMultiheadAttentionPoolingHead(config=config, ctx_mgr=ctx_mgr, dtype=dtype, device=device,
+                                                            prefix=add_prefix('head', prefix))
 
     def forward(
         self,
@@ -338,11 +355,13 @@ class SiglipVisionModel(nn.Module):
         ctx_mgr: StepContextManager,
         dtype: torch.dtype = None,
         device: torch.device = None,
+        prefix: str = '',
         **kwargs,
     ) -> None:
         super().__init__()
 
-        self.vision_model = SiglipVisionTransformer(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device)
+        self.vision_model = SiglipVisionTransformer(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device,
+                                                    prefix=add_prefix('vision_model', prefix))
 
     def get_input_embeddings(self) -> nn.Module:
         return self.vision_model.embeddings.patch_embedding

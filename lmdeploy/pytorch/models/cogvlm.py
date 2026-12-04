@@ -23,6 +23,7 @@ from lmdeploy.pytorch.nn.linear import (
 )
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixin, vlm_model
 
@@ -30,7 +31,11 @@ from .utils.model import DeployModelMixin, vlm_model
 class VisionExpertAttention(nn.Module):
     """Rewrite module of VisionExpertAttention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         is_cogvlm2 = hasattr(config, 'num_multi_query_heads')
         quantization_config = getattr(config, 'quantization_config', None)
@@ -52,16 +57,19 @@ class VisionExpertAttention(nn.Module):
                                                             quant_config=quantization_config,
                                                             dtype=dtype,
                                                             device=device,
-                                                            num_replicate_kv_heads=num_replicate_kv_heads)
-        self.language_expert_query_key_value = build_qkv_proj(hidden_size,
-                                                              num_q_heads=num_heads,
-                                                              num_kv_heads=num_key_value_heads,
-                                                              head_size=head_dim,
-                                                              bias=False,
-                                                              quant_config=quantization_config,
-                                                              dtype=dtype,
-                                                              device=device,
-                                                              num_replicate_kv_heads=num_replicate_kv_heads)
+                                                            num_replicate_kv_heads=num_replicate_kv_heads,
+                                                            prefix=add_prefix('vision_expert_query_key_value', prefix))
+        self.language_expert_query_key_value = build_qkv_proj(
+            hidden_size,
+            num_q_heads=num_heads,
+            num_kv_heads=num_key_value_heads,
+            head_size=head_dim,
+            bias=False,
+            quant_config=quantization_config,
+            dtype=dtype,
+            device=device,
+            num_replicate_kv_heads=num_replicate_kv_heads,
+            prefix=add_prefix('language_expert_query_key_value', prefix))
 
         # rotary embedding
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -81,7 +89,8 @@ class VisionExpertAttention(nn.Module):
                                                         dtype=dtype,
                                                         device=device,
                                                         is_tp=True,
-                                                        all_reduce=False)
+                                                        all_reduce=False,
+                                                        prefix=add_prefix('vision_expert_dense', prefix))
         self.language_expert_dense = build_rowwise_linear(hidden_size,
                                                           hidden_size,
                                                           bias=False,
@@ -89,7 +98,8 @@ class VisionExpertAttention(nn.Module):
                                                           dtype=dtype,
                                                           device=device,
                                                           is_tp=True,
-                                                          all_reduce=False)
+                                                          all_reduce=False,
+                                                          prefix=add_prefix('language_expert_dense', prefix))
         world_size, _ = get_tp_world_rank()
         self.world_size = world_size
         self.all_reduce = world_size > 1
@@ -165,7 +175,8 @@ class VisionExpertAttention(nn.Module):
 class MLP(nn.Module):
     """mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         assert config.hidden_act == 'silu'
 
@@ -180,6 +191,8 @@ class MLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -193,7 +206,8 @@ class MLP(nn.Module):
                                               dtype=dtype,
                                               device=device,
                                               is_tp=True,
-                                              all_reduce=False)
+                                              all_reduce=False,
+                                              prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -205,10 +219,11 @@ class MLP(nn.Module):
 class VisionExpertMLP(nn.Module):
     """Vision expert mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
-        self.language_mlp = MLP(config, dtype=dtype, device=device)
-        self.vision_mlp = MLP(config, dtype=dtype, device=device)
+        self.language_mlp = MLP(config, dtype=dtype, device=device, prefix=add_prefix('language_mlp', prefix))
+        self.vision_mlp = MLP(config, dtype=dtype, device=device, prefix=add_prefix('vision_mlp', prefix))
         world_size, _ = get_tp_world_rank()
         self.all_reduce = world_size > 1
 
@@ -239,16 +254,18 @@ class CogVLMDecoderLayer(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = VisionExpertAttention(config, dtype=dtype, device=device)
+        self.self_attn = VisionExpertAttention(config, dtype=dtype, device=device,
+                                               prefix=add_prefix('self_attn', prefix))
 
         # build MLP
-        self.mlp = VisionExpertMLP(config, dtype=dtype, device=device)
+        self.mlp = VisionExpertMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -330,7 +347,8 @@ class PatchEmbedding(nn.Module):
 class EVA2CLIPAttention(nn.Module):
     """Vision attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         hidden_size = config.hidden_size
@@ -348,6 +366,7 @@ class EVA2CLIPAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('query_key_value', prefix),
         )
 
         # o_proj
@@ -357,7 +376,8 @@ class EVA2CLIPAttention(nn.Module):
                                           quant_config=quantization_config,
                                           dtype=dtype,
                                           device=device,
-                                          is_tp=True)
+                                          is_tp=True,
+                                          prefix=add_prefix('dense', prefix))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """forward."""
@@ -381,7 +401,8 @@ class EVA2CLIPAttention(nn.Module):
 class EVA2CLIPMLP(nn.Module):
     """Vision MLP."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         from transformers.activations import ACT2FN
 
@@ -395,6 +416,7 @@ class EVA2CLIPMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('fc1', prefix),
         )
 
         # silu and mul
@@ -410,7 +432,8 @@ class EVA2CLIPMLP(nn.Module):
                                         quant_config=quantization_config,
                                         dtype=dtype,
                                         device=device,
-                                        is_tp=True)
+                                        is_tp=True,
+                                        prefix=add_prefix('fc2', prefix))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """forward."""
@@ -423,11 +446,12 @@ class EVA2CLIPMLP(nn.Module):
 class EVA2CLIPTransformerLayer(nn.Module):
     """Vision trans layer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.input_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps, dtype=dtype, device=device)
-        self.attention = EVA2CLIPAttention(config, dtype=dtype, device=device)
-        self.mlp = EVA2CLIPMLP(config, dtype=dtype, device=device)
+        self.attention = EVA2CLIPAttention(config, dtype=dtype, device=device, prefix=add_prefix('attention', prefix))
+        self.mlp = EVA2CLIPMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
         self.post_attention_layernorm = nn.LayerNorm(config.hidden_size,
                                                      eps=config.layer_norm_eps,
                                                      dtype=dtype,
@@ -447,10 +471,13 @@ class EVA2CLIPTransformerLayer(nn.Module):
 class EVA2CLIPTransformer(nn.Module):
     """Vision transformer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
-        self.layers = nn.ModuleList(
-            [EVA2CLIPTransformerLayer(config, dtype=dtype, device=device) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([
+            EVA2CLIPTransformerLayer(config, dtype=dtype, device=device, prefix=f'{prefix}.layers.{layer_idx}')
+            for layer_idx in range(config.num_hidden_layers)
+        ])
 
     def forward(self, hidden_states):
         """forward."""
@@ -496,12 +523,14 @@ class GLU(nn.Module):
 class EVA2CLIPModel(nn.Module):
     """Vision model."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         vision_config = Namespace(**config.vision_config)
 
         self.patch_embedding = PatchEmbedding(vision_config, dtype=dtype, device=device)
-        self.transformer = EVA2CLIPTransformer(vision_config, dtype=dtype, device=device)
+        self.transformer = EVA2CLIPTransformer(vision_config, dtype=dtype, device=device,
+                                               prefix=add_prefix('transformer', prefix))
         self.linear_proj = GLU(config, in_features=vision_config.hidden_size, dtype=dtype, device=device)
         if vision_config.num_positions == 1226:
             # cogvlm-chat-hf
@@ -554,7 +583,7 @@ class CogVLMModel(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            CogVLMDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            CogVLMDecoderLayer(config, layer_idx, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}')
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -562,7 +591,7 @@ class CogVLMModel(nn.Module):
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps, dtype=dtype, device=device)
 
         # vision model
-        self.vision = EVA2CLIPModel(config, dtype=dtype, device=device)
+        self.vision = EVA2CLIPModel(config, dtype=dtype, device=device, prefix='model.vision')
 
         # build rotary embedding
         emb_type = RopeType.LinearScaling
@@ -660,7 +689,8 @@ class CogVLMForCausalLM(nn.Module, CudaGraphMixin, DeployModelMixin):
                                             config.vocab_size,
                                             bias=False,
                                             dtype=dtype,
-                                            device=device)
+                                            device=device,
+                                            prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,
