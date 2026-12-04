@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
-from typing import Literal
+from typing import ClassVar, Literal
 
 from .tool_parser import ToolParserManager
 from .xml_tool_parser import XmlToolParser
@@ -14,8 +14,13 @@ class Qwen3CoderToolParser(XmlToolParser):
     ``<function=...>`` resolves ``function``; ``<parameter=...>`` and
     ``</function>`` are handled by ``arg_start``; the remainder of the
     parameter opener resolves ``arg_name``.
+
+    Outer tool-call boundaries are identified by token ID, so ordinary tokens
+    spelling the same tags remain literal text. Function and parameter tags
+    retain the XML parsing rules.
     """
 
+    token_id_terminals: ClassVar[tuple[str, ...]] = ('<tool_call>', '</tool_call>')
     structural_tag_model = 'qwen_3_coder'
     reasoning_structural_tag_model = 'qwen_3_5'
     strip_value_newlines = True
