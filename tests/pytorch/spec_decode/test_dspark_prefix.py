@@ -33,18 +33,21 @@ def test_dspark_prefix_admission(budget):
     assert not spec.cache_config.enable_prefix_caching
 
 
+@pytest.mark.parametrize('family,width', [('qwen3_5', 4), ('glm5_next', 9)])
 @pytest.mark.parametrize('local_prefix', [False, True])
 @pytest.mark.parametrize('enabled', [False, True])
-def test_dspark_compact_store_admission(local_prefix, enabled):
+def test_dspark_compact_store_admission(local_prefix, enabled, family, width):
     from lmdeploy.messages import KVTransferConfig
 
     model, cache, spec = _prefix_configs()
-    spec.model_config.num_layers = 6  # External DSpark, not a single-layer MTP head.
+    model.hf_config.model_type = family
+    spec.num_speculative_tokens = width - 1
+    spec.model_config.num_layers = 5  # External DSpark, not a single-layer MTP head.
     cache.enable_prefix_caching = local_prefix
     cache.kv_transfer_config = (KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
                                 if enabled else KVTransferConfig())
     cache.num_state_caches = None  # Recompute the default with the selected connector.
-    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 4)
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, width)
     executor = _executor(model, cache, spec)
     assert executor.cache_config.use_mooncake_store == enabled
     assert executor.cache_config.enable_prefix_caching == local_prefix
@@ -76,11 +79,44 @@ def test_dspark_store_decode_checkpoint_admission(option, value, role, local_pre
         assert _executor(model, cache, spec).cache_config.enable_decode_checkpoints is can_save
 
 
+@pytest.mark.parametrize('local_prefix,store', [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize('option,value', [('prefix_cache_decode_save_first', True),
+                                         ('prefix_cache_decode_state_interval', 64)])
+def test_glm_dspark_decode_options_require_active_cache(local_prefix, store, option, value):
+    from lmdeploy.messages import KVTransferConfig
+
+    model, cache, spec = _prefix_configs()
+    model.hf_config.model_type = 'glm5_next'
+    cache.enable_prefix_caching = local_prefix
+    if store:
+        cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
+    cache.num_state_caches = None
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 4)
+    setattr(cache, option, value)
+    if local_prefix or store:
+        with pytest.raises(ValueError, match='not decode checkpoints'):
+            _executor(model, cache, spec)
+    else:
+        assert not _executor(model, cache, spec).cache_config.enable_decode_checkpoints
+
+
+def test_glm_dspark_microbatch_rejected_without_caches():
+    from lmdeploy.pytorch.config import BackendConfig, MiscConfig
+    from lmdeploy.pytorch.engine.executor.base import ExecutorBase
+
+    model, cache, spec = _prefix_configs()
+    model.hf_config.model_type = 'glm5_next'
+    cache.enable_prefix_caching = False
+    with pytest.raises(ValueError, match='microbatch overlap'):
+        ExecutorBase('', model, cache, BackendConfig(), DistConfig(enable_microbatch=True), MiscConfig(),
+                     specdecode_config=spec)
+
+
 @pytest.mark.parametrize('case', ['family', 'compact', 'indexed', 'gdn', 'replay'])
 def test_dspark_prefix_rejects_unqualified_pairs(case):
     model, cache, spec = _prefix_configs()
     if case == 'family':
-        model.hf_config.model_type = 'glm5_next'
+        model.hf_config.model_type = 'other'
     elif case == 'compact':
         cache.compact_state_capacity = None
     elif case == 'indexed':
@@ -94,21 +130,27 @@ def test_dspark_prefix_rejects_unqualified_pairs(case):
         _executor(model, cache, spec)
 
 
+@pytest.mark.parametrize('family', ['qwen3_5', 'glm5_next'])
 @pytest.mark.parametrize('tp,local_prefix,store,target_replicas,draft_replicas,rejected', [
     (2, True, False, 1, 1, False),
     (2, False, True, 1, 1, False),
     (2, True, True, 1, 1, False),
-    (4, True, False, 2, 1, False),
+    (4, True, False, 4, 1, False),
     (4, False, True, 2, 2, False),
-    (4, False, True, 2, 1, True),
-    (4, True, True, 2, 1, True),
+    (4, False, True, 4, 1, True),
+    (4, True, True, 4, 1, True),
+    (8, True, False, 8, 1, False),
+    (8, False, True, 8, 1, True),
+    (8, True, True, 8, 1, True),
 ])
-def test_dspark_prefix_attention_tp_topology(tp, local_prefix, store, target_replicas, draft_replicas, rejected):
+def test_dspark_prefix_attention_tp_topology(family, tp, local_prefix, store, target_replicas, draft_replicas,
+                                            rejected):
     from lmdeploy.messages import KVTransferConfig
     from lmdeploy.pytorch.config import BackendConfig, MiscConfig
     from lmdeploy.pytorch.engine.executor.base import ExecutorBase
 
     model, cache, spec = _prefix_configs()
+    model.hf_config.model_type = family
     cache.enable_prefix_caching = local_prefix
     if store:
         cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
@@ -123,6 +165,7 @@ def test_dspark_prefix_attention_tp_topology(tp, local_prefix, store, target_rep
         executor = ExecutorBase('', model, cache, BackendConfig(), DistConfig(tp=tp), MiscConfig(),
                                 specdecode_config=spec)
         assert executor.dist_config.attn_tp == tp
+        assert executor.cache_config.enable_prefix_caching == local_prefix
 
 
 @pytest.mark.parametrize('method,shift,recompute', [
@@ -178,13 +221,14 @@ def test_dspark_checkpoint_hit_keeps_recomputed_suffix_private(length, diverge, 
 
 
 @pytest.mark.parametrize('budget', [0, 2])
-def test_dspark_prefix_real_input_packet(budget):
+@pytest.mark.parametrize('n', [3, 8])
+def test_dspark_prefix_real_input_packet(budget, n):
     from tests.pytorch.engine.test_compact_inputs_maker import _maker
 
-    maker = _maker(4, budget=2048, requests=1, prefix=True, block_size=64,
+    maker = _maker(n + 1, budget=2048, requests=1, prefix=True, block_size=64,
                    checkpoint_budget=budget, save_alignment=1024)
     factory = ARSpecStrategyFactory(SimpleNamespace(bos_token_id=0), SimpleNamespace(
-        method='dspark', num_speculative_tokens=3, dspark=SimpleNamespace(draft_query_len=3)))
+        method='dspark', num_speculative_tokens=n, dspark=SimpleNamespace(draft_query_len=n)))
     scheduler = maker.scheduler
     scheduler.seq_meta.strategy = factory.build_sequence_strategy()
     maker.engine_strategy = factory.build_engine_strategy(scheduler.cache_config, scheduler.scheduler_config)
@@ -205,5 +249,5 @@ def test_dspark_prefix_real_input_packet(budget):
     assert packet['inputs'].history_lengths.tolist() == [expected]
     assert packet['inputs'].seq_length.tolist() == [1088 - expected]
     assert reader.prefix_cache.recompute_overlap.recompute_blocks == 0
-    assert maker.engine_strategy.get_prealloc_size(True) >= 8
+    assert maker.engine_strategy.get_prealloc_size(True) >= 2 * (n + 1)
     assert producer.session_id not in scheduler.sessions

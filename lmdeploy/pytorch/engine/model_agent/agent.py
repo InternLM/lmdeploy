@@ -1821,11 +1821,19 @@ class BaseModelAgent:
 
         spec = self.spec_agent.specdecode_config
         plans = [self.block_cache_plan]
-        contract = dict(target_config=self.model_config.hf_config.to_dict(),
+        def config_identity(config):
+            fields = config.to_dict()
+            # Only opt into mount-independent keys with a caller-owned weight
+            # namespace. Keep nested configs, revisions and all execution fields.
+            if cache.kv_transfer_config.kv_connector_extra_config.get('cache_prefix'):
+                fields = {k: v for k, v in fields.items() if k != '_name_or_path'}
+            return fields
+
+        contract = dict(target_config=config_identity(self.model_config.hf_config),
                         target_dtype=str(self.model_config.dtype), method='ar')
         if spec is not None:
             contract.update(method=spec.method, width=spec.num_speculative_tokens,
-                            draft_config=spec.model_config.hf_config.to_dict(),
+                            draft_config=config_identity(spec.model_config.hf_config),
                             draft_dtype=str(spec.model_config.dtype))
             plans.append(self.spec_agent.cache_engine.block_cache_plan)
         spec_identity = json.dumps(contract, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
