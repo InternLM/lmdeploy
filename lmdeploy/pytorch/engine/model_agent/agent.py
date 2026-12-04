@@ -52,10 +52,13 @@ from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache
 from lmdeploy.pytorch.weight_loader.model_weight_loader import (
     ModelWeightLoader,
     finalize_ct_weights,
+    finalize_gptq_weights,
     get_load_weight_calls,
     load_model_weights,
     new_ct_normalize_state,
+    new_gptq_normalize_state,
     normalize_ct_weights,
+    normalize_gptq_weights,
     process_weights_after_loading,
 )
 from lmdeploy.serve.openai.protocol import (
@@ -546,6 +549,9 @@ class BaseModelAgent:
     # see ``None`` instead of missing the attribute.
     _ct_normalize_state: dict[str, dict] | None = None
 
+    # gptq staging for the same transaction, paired with ct staging.
+    _gptq_normalize_state: dict | None = None
+
     def __init__(
         self,
         model_path: str,
@@ -636,10 +642,11 @@ class BaseModelAgent:
         self._engram_mutated_online = False
         self._rl_store_needs_commit = misc_config.empty_init and self._rl_store_versioning_enabled()
         self._checkpoint_engine_zmq_ctx: Any = None
-        # ct staging across one update transaction (buckets until
-        # finished). States are keyed by the 'main'/'draft' destination tag:
-        # each destination stages and flushes its own stream only.
+        # ct/gptq staging across one update transaction (buckets until
+        # finished). ct states are keyed by the 'main'/'draft' destination
+        # tag: each destination stages and flushes its own stream only.
         self._ct_normalize_state: dict[str, dict] | None = None
+        self._gptq_normalize_state: dict | None = None
 
         # disaggregated weight-update process groups, keyed by group_name
         self._pending_weight_group: str | None = None
@@ -2133,9 +2140,13 @@ class BaseModelAgent:
             quant_config = self.model_config.quant_config
             normalize_ct = (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
                             and getattr(quant_config, 'group_size', None) == 128)
-            load_model_weights(patched_model, model_path, device=device,
+            load_model_weights(patched_model,
+                               model_path,
+                               device=device,
                                runai_config=runai_config,
-                               normalize_ct=normalize_ct)
+                               normalize_ct=normalize_ct,
+                               normalize_quant=self._load_normalize(),
+                               checkpoint_format=self._gptq_checkpoint_format())
         elif (
             not getattr(self, '_in_level2_wakeup_rebuild', False)
             and _should_load_engram_on_empty_init()
@@ -2701,6 +2712,18 @@ class BaseModelAgent:
         return (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
                 and getattr(quant_config, 'group_size', None) == 128)
 
+    def _load_normalize(self) -> bool:
+        model_config = getattr(self, 'model_config', None)
+        quant_config = getattr(model_config, 'quant_config', None)
+        return quant_config is not None and quant_config.load_normalize()
+
+    def _gptq_checkpoint_format(self) -> str:
+        """Checkpoint format the GPTQ load-time repack must assume."""
+        quant_config = self.model_config.quant_config
+        if quant_config is None or quant_config.quant_method != 'gptq':
+            return 'gptq'
+        return quant_config.checkpoint_format
+
     def _abandon_update_staging(self):
         """Discard staged ct state from a failed update transaction.
 
@@ -2710,19 +2733,23 @@ class BaseModelAgent:
         self._ct_normalize_state = None
 
     def _renamed_update_weights(self, weights, target, tag: str):
-        """Rename one update stream for ``target``, translating ct keys."""
-        if self._ct_normalize(tag):
-            # One staging state per destination spans the whole update
-            # transaction: a module may arrive split across buckets, and
-            # each destination must only see its own stream. Tensors handed
-            # to the normalizer own their storage, so reused IPC buffers
-            # cannot corrupt staged data. _finalize_updated_weights
-            # validates the leftovers and resets the states when the update
-            # finishes.
+        """Rename one update stream for ``target``, repacking quant keys."""
+        if self._load_normalize():
+            # One staging state per normalizer AND per destination spans the
+            # whole update transaction: a module may arrive split across
+            # buckets, and each destination must only see its own stream.
+            # Tensors handed to the normalizers own their storage, so reused
+            # IPC buffers cannot corrupt staged data.
+            # _finalize_updated_weights validates the leftovers and resets
+            # the states when the update finishes.
             if self._ct_normalize_state is None:
                 self._ct_normalize_state = {}
             ct_state = self._ct_normalize_state.setdefault(tag, new_ct_normalize_state())
-            renamed = normalize_ct_weights(weights, ct_state)
+            if self._gptq_normalize_state is None:
+                self._gptq_normalize_state = new_gptq_normalize_state()
+            renamed = normalize_gptq_weights(
+                normalize_ct_weights(weights, ct_state), self._gptq_normalize_state,
+                self._gptq_checkpoint_format())
             renamed = ModelWeightLoader._rename_weights_iterator(renamed, target)
         else:
             renamed = ModelWeightLoader._rename_weights_iterator(weights, target)
@@ -2891,6 +2918,18 @@ class BaseModelAgent:
                 for state in self._ct_normalize_state.values():
                     finalize_ct_weights(state)
                 self._ct_normalize_state = None
+            if self._gptq_normalize_state is not None:
+                # Flushed leftovers still carry data; feed them through the same
+                # load path the shard streams used.
+                leftover = list(finalize_gptq_weights(self._gptq_normalize_state,
+                                                      checkpoint_format=self._gptq_checkpoint_format()))
+                self._gptq_normalize_state = None
+                if leftover:
+                    model = self.patched_model.get_model() if self.patched_model is not None else None
+                    spec_model = self.spec_agent.get_model()
+                    for target in filter(None, [model, spec_model]):
+                        target.load_weights(
+                            iter(ModelWeightLoader._rename_weights_iterator(leftover, target)))
         except Exception:
             # A finalize failure must not leave the staging armed: the next
             # transaction would reuse the stale state (setdefault) and fail

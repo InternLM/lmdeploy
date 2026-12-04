@@ -263,8 +263,10 @@ def test_build_model_honors_supplied_context_and_empty_init(monkeypatch):
         calls.append(('build', model_config, device, build_model_ctx))
         return built_model
 
-    def fake_load_model_weights(model, model_path, device=None, runai_config=None, normalize_ct=False):
-        calls.append(('load', model, model_path, device, runai_config, normalize_ct))
+    def fake_load_model_weights(model, model_path, device=None, runai_config=None, normalize_ct=False,
+                                normalize_quant=False, checkpoint_format='gptq'):
+        calls.append(('load', model, model_path, device, runai_config, normalize_ct,
+                      normalize_quant, checkpoint_format))
 
     monkeypatch.setattr(agent_module, 'build_patched_model', fake_build_patched_model)
     monkeypatch.setattr(agent_module, 'load_model_weights', fake_load_model_weights)
@@ -283,12 +285,12 @@ def test_build_model_honors_supplied_context_and_empty_init(monkeypatch):
     assert len(calls) == 2
     assert calls[0][:3] == ('build', agent.model_config, 'cpu')
     assert calls[0][3] is not build_model_ctx
-    assert calls[1] == ('load', built_model, 'memory-model', 'cpu', None, False)
+    assert calls[1] == ('load', built_model, 'memory-model', 'cpu', None, False, False, 'gptq')
 
     agent.backend_config.model_loader_extra_config = {'concurrency': 8}
     calls.clear()
     agent.build_model(empty_init=False, build_model_ctx=build_model_ctx)
-    assert calls[1] == ('load', built_model, 'memory-model', 'cpu', {'concurrency': 8}, False)
+    assert calls[1] == ('load', built_model, 'memory-model', 'cpu', {'concurrency': 8}, False, False, 'gptq')
 
 
 def test_build_model_uses_memory_specific_context_without_quant_or_fp32_head(monkeypatch):
