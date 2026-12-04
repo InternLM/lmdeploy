@@ -134,12 +134,15 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
                 'TurboMind linear channel is unavailable on this installation.'
             ) from err
         get_linear, AWQFormat = loaded
-        # Retire the previous packed weight only after the channel check: a
-        # failed update keeps serving the previous good weights instead of
-        # leaving the layer handle-less, matching the MoE and float lanes.
-        # The device-wide sync in _release waits for in-flight forwards on
-        # any engine stream before the old native buffers close, so
-        # replacement below cannot free storage that is still being read.
+        # Retire the previous packed weight only after the channel-import
+        # check: an unavailable channel keeps serving the previous good
+        # weights. Pack failures past this point (shape rejects, native
+        # errors, OOM in prepare_weight/fuse_weight) still leave the layer
+        # handle-less — forward raises until a corrected update re-packs —
+        # matching the MoE and float lanes. The device-wide sync in
+        # _release waits for in-flight forwards on any engine stream before
+        # the old native buffers close, so replacement below cannot free
+        # storage that is still being read.
         self._release()
 
         linear = get_linear()
