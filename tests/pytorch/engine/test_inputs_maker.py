@@ -204,6 +204,7 @@ class _FakeScheduler:
         return SimpleNamespace(running=self.running, swap_in_map={}, swap_out_map={})
 
     def reserve_long_context_chunk(self, seq, chunk_size: int, prealloc_size: int = 0, is_last_chunk: bool = False):
+        seq.kv_token_limit = None if is_last_chunk else seq.num_history_ids + chunk_size
         return True
 
     def has_waiting(self):
@@ -1063,6 +1064,7 @@ def test_spec_decoding_text_turn_ignores_previous_multimodal_chunk_limit():
         all_multimodals={'image': [previous_image]},
         input_multimodals={},
     )
+    seq.kv_token_limit = seq.num_history_ids + 512
     model_inputs = SimpleNamespace(is_decoding=False,
                                    is_chunk=False,
                                    is_first_chunk=False,
@@ -1097,6 +1099,7 @@ def test_prefix_resumed_long_context_suffix_starts_new_chunk_chain():
         input_multimodals={},
         match_start_step=0,
     )
+    seq.kv_token_limit = seq.num_history_ids + 512
     model_inputs = SimpleNamespace(is_decoding=False,
                                    is_chunk=False,
                                    is_first_chunk=False,
@@ -1581,6 +1584,7 @@ def test_waiting_long_context_first_chunk_gets_round_robin_turn_after_short_pref
                      prefer_long_prefill: bool = False):
             calls.append((allow_long_prefill, prefer_long_prefill))
             if prefer_long_prefill:
+                long_seq.kv_token_limit = 512
                 return SimpleNamespace(running=[long_seq], swap_in_map={}, swap_out_map={})
             running = [short_seqs[len(calls) - 1]]
             return SimpleNamespace(running=running, swap_in_map={}, swap_out_map={})
@@ -2042,6 +2046,7 @@ def test_resumed_chunked_prefill_reindexes_old_decode_row_before_reactivation(wi
 
     seq = _DummySeq(0, 900, {}, {})
     seq.status = MessageStatus.READY  # Admission has not reactivated the new turn yet.
+    seq.kv_token_limit = 512
     peer = SimpleNamespace(status=MessageStatus.RUNNING, num_all_ids=40)
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
     maker.config = _make_inputs_maker_config()

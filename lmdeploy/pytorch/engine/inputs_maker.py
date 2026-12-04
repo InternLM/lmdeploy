@@ -614,25 +614,18 @@ class _ForwardInputsTask:
                                       swap_in_map=scheduler_output.swap_in_map,
                                       swap_out_map=scheduler_output.swap_out_map)
 
-        if len(running) == 1 and maker.long_context_chunker.is_long_context(running[0], self.token_budget):
+        # Only a non-final KV reservation starts a chunk chain. A final
+        # prefix-hit tail must leave the active request in the chunker.
+        if len(running) == 1 and running[0].kv_token_limit is not None:
             maker.long_context_chunker.set_seq(running[0], self.token_budget)
-            if maker.long_context_chunker.is_last_chunk():
-                # A prefix-cache restore can skip past a large multimodal
-                # span, leaving a tail that fits the multimodal-expanded chunk
-                # limit.  Treat it as normal prefill so the model sees the same
-                # single tail chunk as the no-cache path.
-                maker.long_context_chunker.clear()
-                (result.inputs, result.delta, result.extra_inputs,
-                 result.cache_inputs) = self._build_prefill_inputs(running)
-            else:
-                chunk_size, multimodals = maker.long_context_chunker.next_chunk_size()
-                (result.inputs, result.extra_inputs,
-                 result.cache_inputs) = self._build_chunk_inputs(running, chunk_size, multimodals)
-                # Drop the previous turn's decode row before this chunk reactivates it.
-                result.delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
-                result.inputs.is_first_chunk = True
-                result.inputs.is_chunk_multimodal = maker.long_context_chunker.has_multimodal
-                maker._short_prefill_turns_since_long_chunk = 0
+            chunk_size, multimodals = maker.long_context_chunker.next_chunk_size()
+            (result.inputs, result.extra_inputs,
+             result.cache_inputs) = self._build_chunk_inputs(running, chunk_size, multimodals)
+            # Drop the previous turn's decode row before this chunk reactivates it.
+            result.delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
+            result.inputs.is_first_chunk = True
+            result.inputs.is_chunk_multimodal = maker.long_context_chunker.has_multimodal
+            maker._short_prefill_turns_since_long_chunk = 0
         elif len(running) > 0:
             (result.inputs, result.delta, result.extra_inputs,
              result.cache_inputs) = self._build_prefill_inputs(running)

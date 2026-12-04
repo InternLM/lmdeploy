@@ -155,18 +155,19 @@ def test_scheduler_recomputes_prefill_budget_after_prefix_hit():
     assert short.status == MessageStatus.READY
 
 
-def _make_prefix_cache_scheduler(max_batches: int = 2, max_prefill_token_num: int = 16):
+def _make_prefix_cache_scheduler(max_batches: int = 2, max_prefill_token_num: int = 16,
+                                 num_gpu_blocks: int = 8):
     from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
     block_size = 16
     seq_meta = SequenceMeta(block_size, strategy=ARSequenceStrategy())
     cache_config = CacheConfig(max_batches=max_batches,
                                block_size=block_size,
                                num_cpu_blocks=0,
-                               num_gpu_blocks=8,
+                               num_gpu_blocks=num_gpu_blocks,
                                max_prefill_token_num=max_prefill_token_num,
                                enable_prefix_caching=True)
     scheduler_config = SchedulerConfig(max_batches=max_batches,
-                                       max_session_len=128,
+                                       max_session_len=num_gpu_blocks * block_size,
                                        max_request_output_len=64,
                                        eviction_type='recompute')
     scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
@@ -1063,6 +1064,46 @@ def _submit_round(maker):
         maker.scheduler.activate_seqs(rows)
         maker.update_running_seqs(rows, payload['inputs'])
     return payload, rows
+
+
+def test_cached_image_tail_preserves_the_active_long_prefill():
+    scheduler, _ = _make_prefix_cache_scheduler(max_batches=4, max_prefill_token_num=128, num_gpu_blocks=40)
+    maker = _make_hybrid_inputs_maker(scheduler, busy_budget=32)
+
+    def image_prefix():
+        return {'image': [MultiModalData(torch.tensor([1]), start=0, end=64)]}
+
+    # Keep a decode row runnable and its 64-token image prefix available in the trie.
+    decode = scheduler.add_session(0).add_sequence([1] * 64 + [2], multimodals=image_prefix())
+    _submit_round(maker)
+    decode.update_token_ids(torch.tensor([3]), mode=UpdateTokenMode.PREFILL)
+    owner = scheduler.add_session(1).add_sequence(range(320))
+    maker.observe_dp_round(3)
+    first, rows = _submit_round(maker)
+    assert rows == [owner] and first['inputs'].is_first_chunk
+    assert owner.num_token_ids == 288
+
+    sibling = scheduler.add_session(2).add_sequence([1] * 64 + [4] * 64, multimodals=image_prefix())
+    _, rows = _submit_round(maker)
+    assert rows == [decode]
+    maker.observe_dp_round(7)
+    tail, rows = _submit_round(maker)
+    assert rows == [sibling] and sibling.cached_tokens == 64
+    assert not tail['inputs'].is_chunk and tail['inputs'].max_q_seqlen == 64
+    assert maker.long_context_chunker.seq is owner
+
+    chunks = [first['inputs'].input_ids.flatten().tolist()]
+    for _ in range(4 * 9):  # nine remaining 32-token chunks, one every four rounds
+        payload, rows = _submit_round(maker)
+        inputs = payload['inputs']
+        if inputs is not None:
+            assert rows == [owner]
+            chunks.append(inputs.input_ids.flatten().tolist())
+            if inputs.is_last_chunk:
+                break
+    assert [token for chunk in chunks for token in chunk] == list(range(320))
+    assert owner in maker.running_seqs and not maker.long_context_chunker.enabled()
+    scheduler.shutdown()
 
 
 def test_interleaved_long_prompt_finishes_with_decode_and_new_arrivals():
