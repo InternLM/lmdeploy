@@ -13,8 +13,20 @@ import pytest
 import torch
 
 HF_AWQ_MODEL = 'Qwen/Qwen2.5-0.5B-Instruct-AWQ'
+GOLDEN_ENV = 'LMDEPLOY_RUN_W4A16_GOLDEN'
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA'),
+    pytest.mark.skipif(os.getenv(GOLDEN_ENV) != '1',
+                       reason=f'set {GOLDEN_ENV}=1 to download the golden model'),
+]
+
+
+def _model_dir():
+    """Resolve the golden checkpoint through the configured model hub."""
+    from lmdeploy.utils import get_model
+
+    return get_model(HF_AWQ_MODEL)
 
 
 class TestGoldenGate:
@@ -26,8 +38,9 @@ class TestGoldenGate:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from w4a16_golden import PROMPTS, dump_reference, gate_against, run_engine
 
-        reference = dump_reference(HF_AWQ_MODEL, str(tmp_path / 'awq_ref.json'))
-        results = run_engine(HF_AWQ_MODEL, PROMPTS, backend='turbomind')
+        model_dir = _model_dir()
+        reference = dump_reference(model_dir, str(tmp_path / 'awq_ref.json'))
+        results = run_engine(model_dir, PROMPTS, backend='turbomind')
         gate = gate_against(reference, results)
         assert gate['top1_agreement'] >= 0.97, gate
         # Greedy compares whole 16-token continuations, so one tie flip at the

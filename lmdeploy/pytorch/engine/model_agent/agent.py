@@ -2318,13 +2318,11 @@ class BaseModelAgent:
             return False, msg
 
     @torch.inference_mode()
-    def _tm_sleep_release(self):
-        """Release TurboMind-packed native handles before the model moves.
+    def _tm_sleep_release(self, level: int):
+        """Release TurboMind packing resources before the model moves.
 
-        The packed weight is not a registered tensor, so ``Module.to``
-        cannot move or free it. Layers spill their torch weights here so
-        ``_tm_sleep_wakeup`` can re-pack them after the model returns to
-        the device.
+        Level 1 retains host packing buffers for wakeup. Level 2 rebuilds the model and therefore releases them with the
+        packed native handles.
         """
         model = self.patched_model.get_model()
         spec_model = self.spec_agent.get_model()
@@ -2332,7 +2330,7 @@ class BaseModelAgent:
             for mod in target.modules():
                 hook = getattr(mod, 'sleep_release', None)
                 if hook is not None:
-                    hook()
+                    hook(level)
 
     def _tm_sleep_wakeup(self):
         """Restore and re-pack TurboMind weights after the model is back."""
@@ -2359,7 +2357,7 @@ class BaseModelAgent:
         self.cache_engine = None
         self.state_cache_engine = None
         self.reset_graph_runner()
-        self._tm_sleep_release()
+        self._tm_sleep_release(level)
         model = self.patched_model.get_model()
         model.to(device=device, non_blocking=True)
 
