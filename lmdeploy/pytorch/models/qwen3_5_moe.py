@@ -69,6 +69,12 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
 
         self.gate = Qwen3_5MoeTopKRouter(config, dtype=dtype, device=device)
 
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('gate_proj', 'up_proj', 'down_proj')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -80,7 +86,8 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             quant_config=quantization_config,
             all_reduce=ep_routed_reduce_required(),
             layer_idx=layer_idx,
-            prefix=add_prefix('experts', prefix),
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
 
         self.moe_all_reduce = self.experts.build_moe_all_reduce()

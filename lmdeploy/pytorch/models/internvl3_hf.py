@@ -481,7 +481,7 @@ class InternVLForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
     @classmethod
     def update_quant_config(cls, quant_config):
         """Also match text-tower rules against the root-stripped spelling."""
-        quant_config = add_language_root_rules(quant_config, 'model.language_model.')
+        quant_config = add_language_root_rules(quant_config, 'model.language_model.', 'model.')
         if quant_config is None or quant_config.quant_method == 'compressed-tensors':
             return quant_config
         return super().update_quant_config(quant_config)
