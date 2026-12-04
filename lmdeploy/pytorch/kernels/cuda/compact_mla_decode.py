@@ -185,6 +185,8 @@ def _paged_decode_scan(
             maximum = next_max
 
         if full_end < end:
+            # Keep all three tail dots at M=32 (synchronous mma.sync on SM90) to avoid a
+            # Triton 3.6.0 Hopper WGMMA miscompile on transposed non-TMA tail loads.
             valid = (full_end + slots) < end
             page = tl.load(table + batch * table_stride + full_end // page_size)
             first_slot = page.to(tl.int64) * page_size
@@ -195,14 +197,15 @@ def _paged_decode_scan(
                 scales + (first_slot + slots[None, :]) * 24 + heads[:, None],
                 valid[None, :] & (heads[:, None] < 24), 0,
             )
-            score = tl.dot(k_content, tl.trans(q_content))
-            score = tl.dot(k_position, tl.trans(q_position), score * tl.trans(scale)) * log2_scale
+            score = tl.dot(q_content, tl.trans(k_content)) * scale
+            score = tl.trans(tl.dot(q_position, tl.trans(k_position), score)) * log2_scale
             score = tl.where(valid[:, None], score, -float('inf'))
             next_max = tl.maximum(maximum, tl.max(score, 0))
             p = tl.exp2(score - next_max[None, :])
             correction = tl.exp2(maximum - next_max)
             denominator = denominator * correction + tl.sum(p, 0)
-            accum = tl.dot(tl.trans(k_content), p.to(tl.bfloat16), accum * correction[None, :])
+            tail = tl.dot(tl.trans(p).to(tl.bfloat16), k_content)
+            accum = accum * correction[None, :] + tl.trans(tail)
             maximum = next_max
     else:
         for base in range(start, end, tile_size):

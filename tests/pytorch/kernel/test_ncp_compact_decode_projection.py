@@ -190,3 +190,73 @@ def test_paged_decode_hopper_ignores_invalid_tail_values_on_replay(batch, width)
     assert torch.isfinite(lse[0]).all().item()
     if batch > 1:
         assert torch.equal(actual[1:], clean_out[1:])
+
+
+@pytest.mark.parametrize(('batch', 'length'), [(1, 63), (1, 4095), (2, 4095), (32, 65), (32, 1023), (32, 4095),
+                                               (32, 4096)])
+@torch.inference_mode()
+def test_paged_decode_hopper_preserves_every_tail_slot_contribution(batch, length):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('NCP compact MLA requires Hopper')
+    ncp_flash_mla = pytest.importorskip('ncp_flash_mla')
+    from lmdeploy.pytorch.kernels.cuda.compact_mla_decode import paged_decode_hopper
+
+    width = 64
+    count = (length + width - 1) // width
+    cols = max(64, count)
+    table = torch.zeros((batch, cols), device='cuda', dtype=torch.int32)
+    table[:, :count] = torch.arange(batch * count, device='cuda', dtype=torch.int32).view(batch, count)
+    lengths = torch.full((batch,), length, device='cuda', dtype=torch.int32)
+    plan = ncp_flash_mla.prepare_ncp_decode_metadata(table, lengths, width)
+    q = torch.zeros((batch, 1, 24, 576), device='cuda', dtype=torch.bfloat16)
+    scales = torch.ones((batch * count, width, 24), device='cuda', dtype=torch.float32)
+
+    # 1. Per-slot identity basis on the final page (plus NaN/Inf on invalid tail slots).
+    kv = torch.zeros((batch * count, width, 1, 576), device='cuda', dtype=torch.bfloat16)
+    last_col = (length - 1) // width
+    rem = length - last_col * width
+    eye = torch.eye(width, device='cuda', dtype=torch.bfloat16)
+    kv[table[0, last_col], :rem, 0, :width] = eye[:rem]
+    if last_col >= 1:
+        kv[table[0, last_col - 1], :, 0, width:2 * width] = eye
+    if rem < width:
+        kv[table[0, last_col], rem:] = float('nan')
+        scales[table[0, last_col], rem:] = float('inf')
+    out, lse = paged_decode_hopper(q, kv, scales, plan.block_table, plan.tiled_lengths, 1 / 16)
+    assert torch.isfinite(out[0]).all().item() and torch.isfinite(lse[0]).all().item()
+    got = (out[0, 0, :, :width].float() * length).round().int()
+    expected = torch.tensor([1] * rem + [0] * (width - rem), device='cuda', dtype=torch.int32)[None, :].expand(24, -1)
+    assert torch.equal(got, expected)
+    if last_col >= 1:
+        got_prev = (out[0, 0, :, width:2 * width].float() * length).round().int()
+        assert torch.equal(got_prev, torch.ones_like(got_prev))
+
+    # 2. Single-token impulse on the very last valid token (Q=0 => exact bf16(1 / length)).
+    kv.zero_()
+    scales.fill_(1.0)
+    kv[table[0, last_col], rem - 1, 0, :512] = 1.0
+    if rem < width:
+        kv[table[0, last_col], rem:] = float('nan')
+    out, _ = paged_decode_hopper(q, kv, scales, plan.block_table, plan.tiled_lengths, 1 / 16)
+    expected_val = torch.tensor(1.0 / length, dtype=torch.bfloat16).item()
+    assert torch.equal(out[0, 0], torch.full_like(out[0, 0], expected_val))
+
+    # 3. Random finite Q/K/V/scales vs FP64 reference (guards against partial-page L2 drift).
+    gen = torch.Generator(device='cuda').manual_seed(83 + batch * 1000 + length)
+    q_r = torch.randn((batch, 1, 24, 576), generator=gen, device='cuda', dtype=torch.bfloat16)
+    kv_r = torch.randn((batch * count, width, 1, 576), generator=gen, device='cuda', dtype=torch.bfloat16)
+    sc_r = torch.rand((batch * count, width, 24), generator=gen, device='cuda', dtype=torch.float32) + 0.25
+    if rem < width:
+        kv_r[table[0, last_col], rem:] = float('nan')
+        sc_r[table[0, last_col], rem:] = float('nan')
+    out_r, lse_r = paged_decode_hopper(q_r, kv_r, sc_r, plan.block_table, plan.tiled_lengths, 1 / 16)
+    ids = table[0, :count].long()
+    rec = kv_r[ids].reshape(-1, 576)[:length].double()
+    scr = sc_r[ids].reshape(-1, 24)[:length].double()
+    qr = q_r[0, 0].double()
+    scores = ((qr[:, :512] @ rec[:, :512].T) * scr.T + qr[:, 512:] @ rec[:, 512:].T) * (1 / 16)
+    ref_lse = torch.logsumexp(scores, dim=-1)
+    ref_out = torch.softmax(scores, dim=-1) @ rec[:, :512]
+    rel_l2 = (out_r[0, 0].double() - ref_out).norm().item() / ref_out.norm().item()
+    assert rel_l2 < 5e-3, f'rel_l2={rel_l2:.5f}'
+    torch.testing.assert_close(lse_r[0, :, 0].double(), ref_lse, atol=1e-4, rtol=1e-4)
