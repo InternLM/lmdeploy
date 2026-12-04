@@ -224,6 +224,38 @@ def test_full_phase_requires_complete_input_in_original_order():
     assert all(not phase.covers_input(32768) for phase in split)
 
 
+@pytest.mark.parametrize('prompt_length', [600, 256], ids=['original', 'rebuilt'])
+@pytest.mark.parametrize('counts,expected_pages', [
+    ((0, 0, 4), [[77], [77]]),
+    ((8, 0, 4), [[11, 77], [77, 11]]),
+])
+def test_forward_maps_inactive_requests_on_both_clocks(monkeypatch, prompt_length, counts, expected_pages):
+    from types import SimpleNamespace
+
+    from test_ncp import checkpoint_weights, make_model
+
+    from lmdeploy.pytorch.model_inputs import SequenceInfo
+
+    info = SequenceInfo((512, 0, 512), counts, (prompt_length,) * 3, (3, 0, 7))
+    pages = torch.tensor([[11], [33], [77]])
+    model = make_model()
+    model.load_weights(checkpoint_weights(model).items())
+    model.update_weights()
+    observed = []
+
+    def record_pages(history, query, blocks, page_size, **kwargs):
+        observed.append(blocks[:, 0].tolist())
+
+    for stack in (model.model.encoder, model.model.predictor):
+        monkeypatch.setattr(stack.layers[3].attention, 'attention', SimpleNamespace(build_paged_metadata=record_pages))
+    monkeypatch.setattr(model.model, 'forward', lambda hidden, *args: hidden)
+    hidden = torch.zeros(1, sum(counts), model.config.hidden_size)
+    result = model(inputs_embeds=hidden, ncp_metadata=NCPMetadata.build(info), sequence_info=info,
+                   state_caches={}, block_caches={}, block_offsets=pages, kernel_block_size=64)
+    assert observed == expected_pages
+    assert result.data_ptr() == hidden.data_ptr()
+
+
 def test_full_phase_reuses_metadata_without_packed_indices():
     info = make_inputs([0, 12, 1], [0, 1, 4], [1, 2, 3]).sequence_info
     meta = NCPMetadata.build(info)

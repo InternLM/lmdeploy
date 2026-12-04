@@ -251,6 +251,16 @@ class NCPPhase:
         indices = torch.tensor([src, dst], device=output.device, dtype=torch.long)
         result.index_copy_(0, indices[1], output.index_select(0, indices[0]))
 
+    def select_block_offsets(self, block_offsets: torch.Tensor) -> torch.Tensor:
+        """Align page rows with the request numbering used by both attention
+        stages."""
+        # Original metadata indexes the batch directly. Rebuilt metadata indexes
+        # only the phase requests, even if their tokens still cover the whole input.
+        if self.input_ranges is None or self.request_indices == tuple(range(len(block_offsets))):
+            return block_offsets
+        indices = torch.tensor(self.request_indices, dtype=torch.long, device=block_offsets.device)
+        return block_offsets.index_select(0, indices)
+
     def covers_input(self, num_tokens: int) -> bool:
         """Check whether the phase consumes the entire packed input in caller
         order."""

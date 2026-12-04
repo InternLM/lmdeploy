@@ -129,6 +129,7 @@ class SubCliServe:
         ArgumentHelper.enable_return_routed_experts(pt_group)
         ArgumentHelper.distributed_executor_backend(pt_group)
         ArgumentHelper.kernel_block_size(pt_group)
+        ArgumentHelper.decode_phase_scheduling(pt_group)
         ArgumentHelper.prefix_cache_state_budget(pt_group)
         ArgumentHelper.prefix_cache_decode_state_interval(pt_group)
         ArgumentHelper.prefix_cache_decode_save_first(pt_group)
@@ -277,6 +278,7 @@ class SubCliServe:
                 num_gpu_blocks=args.num_gpu_blocks,
                 block_size=args.cache_block_seq_len,
                 kernel_block_size=args.kernel_block_size,
+                decode_phase_scheduling=args.decode_phase_scheduling,
                 session_len=args.session_len,
                 adapters=adapters,
                 enable_prefix_caching=args.enable_prefix_caching,

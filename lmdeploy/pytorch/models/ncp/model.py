@@ -515,7 +515,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             whole = phase.covers_input(count)
             metadata = phase.metadata
             if whole:
-                selected, pages = flat, block_offsets
+                selected = flat
             else:
                 span = phase.input_slice
                 if span is None:
@@ -523,11 +523,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     selected = flat.index_select(0, indices)
                 else:
                     selected = flat[span]
-                if phase.request_indices == tuple(range(len(block_offsets))):
-                    pages = block_offsets
-                else:
-                    requests = torch.tensor(phase.request_indices, device=flat.device, dtype=torch.long)
-                    pages = block_offsets.index_select(0, requests)
+            pages = phase.select_block_offsets(block_offsets)
             layers = (self.model.encoder.layers[3].attention, self.model.predictor.layers[3].attention)
             gdn, mla = [], []
             text_targets, concept_targets, unchanged = (checkpoint_plans[phase_index] if checkpoint_plans else

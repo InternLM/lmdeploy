@@ -612,6 +612,18 @@ class ArgumentHelper:
                                    help='Enable cache and match prefix')
 
     @staticmethod
+    def decode_phase_scheduling(parser):
+        """Configure scheduling for models with a four-token concept clock."""
+        from lmdeploy.messages import PytorchEngineConfig
+
+        return parser.add_argument('--decode-phase-scheduling',
+                                   choices=('off', 'admission', 'align'),
+                                   default=PytorchEngineConfig.decode_phase_scheduling,
+                                   help='NCP decode scheduling: off keeps request order, admission groups '
+                                   'ready requests by phase, and align also allows running requests to wait '
+                                   'up to three steps to align their phases.')
+
+    @staticmethod
     def prefix_cache_state_budget(parser):
         """Add argument prefix_cache_state_budget to parser."""
 
