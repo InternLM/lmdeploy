@@ -17,7 +17,7 @@ def project_mla_inputs(q_input, k_input, weights, key_weight=None):
     q_down = packed_linear(q_input, weights.q_down).reshape(n, 1536).contiguous()
     kernel.qnorm[(n,)](
         q_down,
-        weights.q_norm + 1.0,
+        weights.q_norm_gain if weights.q_norm_gain is not None else weights.q_norm + 1.0,
         n,
         1536,
         XBLOCK=1,
@@ -30,7 +30,7 @@ def project_mla_inputs(q_input, k_input, weights, key_weight=None):
     latent = kv_down.new_empty((n, 512))
     kernel.kvnorm[(n,)](
         kv_down,
-        weights.kv_norm + 1.0,
+        weights.kv_norm_gain if weights.kv_norm_gain is not None else weights.kv_norm + 1.0,
         latent,
         n,
         512,

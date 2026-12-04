@@ -20,7 +20,7 @@ from lmdeploy.pytorch.nn.mudd import CrossMudd
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 
 from .cache import NCPPrefillChunkPolicy
-from .layers import NCPGatedDeltaNet, NCPLayer, NCPNorm, make_linear, make_parameter
+from .layers import NCPGatedDeltaNet, NCPLayer, NCPNorm, make_linear, make_parameter, refresh_buffer
 from .routing import NCPConceptInjection, NCPCrossRoute, NCPRoutes
 
 
@@ -268,7 +268,10 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             # Preserve exported GDN gate and convolution masters. Build
             # the BF16 convolution view only after the checkpoint is complete.
             if name.endswith(('.conv1d.weight', '.attention.A_log', '.attention.dt_bias')):
-                parameter.data = weight.to(device=parameter.device, copy=True)
+                if parameter.dtype == weight.dtype:
+                    parameter.data.copy_(weight)
+                else:
+                    parameter.data = weight.to(device=parameter.device, copy=True)
             elif index is None:
                 load_weight(parameter, weight)
             else:
@@ -294,14 +297,21 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                 for route in group:
                     route.prepare_router_weights()
         for stack in (self.model.encoder, self.model.predictor, self.model.decoder):
+            refresh_buffer(stack.final_norm, 'gain', stack.final_norm.weight + 1.0)
+            if stack.concept_routes is not None:
+                for route in stack.concept_routes:
+                    route.prepare_norm_gain()
             for layer in stack.layers:
                 layer.prepare_norm_gains()
                 if hasattr(layer.attention, 'conv1d'):
                     attention = layer.attention
                     master = attention.conv1d.weight.detach()
-                    attention.convolution_weight = master.to(dtype=attention.in_proj.weight.dtype)
-                elif layer.attention.content_key_weight is not None:
-                    layer.attention.prepare_key_projection()
+                    refresh_buffer(attention, 'convolution_weight', master.to(dtype=attention.in_proj.weight.dtype))
+                    refresh_buffer(attention, 'neg_exp_a_log', -attention.A_log.detach().float().exp())
+                else:
+                    layer.attention.prepare_norm_gains()
+                    if layer.attention.content_key_weight is not None:
+                        layer.attention.prepare_key_projection()
         self._loaded_names = None
         self._weights_ready = True
 

@@ -90,7 +90,12 @@ class CudaMLAProjectionImpl(MLAProjectionImpl):
         return output
 
     def project_output(self, hidden, weight, *, decoding=False):
+        from torch.nn import functional as F
+
         from lmdeploy.pytorch.kernels.cuda.packed_linear import packed_linear
+        rows = hidden.size(0)
+        if rows >= 256 or (rows in (64, 128, 192) and weight.shape == (4096, 6144)):
+            return F.linear(hidden, weight)
         # On the Hopper compact path, narrow N tiles expose more independent work for one M tile.
-        tile_n = 16 if decoding and hidden.size(0) <= 16 else None
+        tile_n = 16 if decoding and rows <= 16 else None
         return packed_linear(hidden, weight, tile_n=tile_n)

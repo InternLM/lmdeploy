@@ -2029,3 +2029,38 @@ def test_retained_state_dispatches_after_a_possible_terminal_output(owned, stop_
         assert calls == [('commit', MessageStatus.STOPPED), ('dispatch', MessageStatus.STOPPED)]
     else:
         assert calls == [('dispatch', MessageStatus.RUNNING), ('commit', MessageStatus.STOPPED)]
+
+
+@pytest.mark.parametrize('batch', [1, 2])
+def test_all_owned_terminal_sequences_skip_prefetch(batch):
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.config = EngineLoopConfig(role=EngineRole.Hybrid, has_request_state=True)
+    loop.compact_state_manager = None
+    seqs = [
+        SimpleNamespace(status=MessageStatus.RUNNING, ends_with_request=True, num_new_tokens=0,
+                        sampling_param=SimpleNamespace(stop_words=[], max_new_tokens=1))
+        for _ in range(batch)
+    ]
+    calls = []
+
+    async def prefetch():
+        calls.append(('dispatch', tuple(s.status for s in seqs)))
+        return None, None
+
+    async def completed():
+        return None
+
+    def finish(*_):
+        for s in seqs:
+            s.status = MessageStatus.STOPPED
+        calls.append(('commit', tuple(s.status for s in seqs)))
+
+    loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
+    loop.state_checkpoints = SimpleNamespace(finish_forward_dispatch=lambda *_, **kw: None, unpin_saves=lambda *_: None)
+    loop.executor = SimpleNamespace(get_output_async=completed)
+    loop._prefetch_next_inputs = prefetch
+    loop._finish_forward_output = finish
+    inputs = SimpleNamespace(is_chunk=False, ssm_prefill_meta=None)
+    asyncio.run(loop._main_loop_get_outputs(seqs, dict(inputs=inputs, delta=None, cache_inputs=None)))
+    stopped = (MessageStatus.STOPPED,) * batch
+    assert calls == [('commit', stopped)]

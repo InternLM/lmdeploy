@@ -87,19 +87,17 @@ _CP_STRIDED = {
     8: (8, 32, 64, 4, 6),
     32: (32, 128, 128, 4, 4),
 }
-# Rows that use the TMA kernel; BM=64 is what makes Triton emit HGMMA (async MMA).
-_TMA = {
-    32: (64, 128, 128, 4, 4),
-}
+# BM=64 makes Triton emit HGMMA (async MMA) across 32 <= rows <= 64.
+_TMA_CONFIG = (64, 128, 128, 4, 4)
 
 
 def grouped_gdn_projection(q, k, v, weight):
     rows, hidden = q.shape
     strided = any(x.stride(0) != hidden for x in (q, k, v))
     table = _CP_STRIDED if strided else _CP_CONTIG
-    tma = rows in _TMA and torch.cuda.is_current_stream_capturing()
-    bm, bn, bk, warps, stages = (_TMA[rows] if tma else
-                                  table.get(rows, (max(8, triton.next_power_of_2(rows)), 32, 128, 4, 4)))
+    tma = 32 <= rows <= 64 and torch.cuda.is_current_stream_capturing()
+    default_cfg = (32, 128, 128, 4, 4) if rows > 32 else (max(8, triton.next_power_of_2(rows)), 32, 128, 4, 4)
+    bm, bn, bk, warps, stages = _TMA_CONFIG if tma else table.get(rows, default_cfg)
     flat = q.new_empty(rows * TOTAL_N)
     grid = (sum(triton.cdiv(n, bn) for n in _WIDTHS), triton.cdiv(rows, bm))
     params = (flat, rows, hidden, A_Q, A_V, A_G, bm, bn, bk, q.stride(0), k.stride(0), v.stride(0))

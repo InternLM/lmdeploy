@@ -19,6 +19,8 @@ class MLAProjectionWeights:
     k_content_norm: Tensor
     q_pos_norm: Tensor
     k_pos_norm: Tensor
+    q_norm_gain: Tensor | None = None
+    kv_norm_gain: Tensor | None = None
 
 
 class MLAProjectionImpl(ABC):

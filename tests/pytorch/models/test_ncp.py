@@ -363,3 +363,42 @@ def test_training_metadata_is_inert(label):
 def test_missing_yarn_configuration():
     with pytest.raises(ValueError, match='YaRN'):
         AutoModelConfigBuilder.build(make_config(rope_parameters=None))
+
+
+def test_reloads_gdn_masters_and_static_gains_in_place():
+    model = make_model(make_config())
+    gdn = model.model.encoder.layers[0].attention
+    mla = model.model.encoder.layers[3].attention
+    concept_route = model.model.decoder.concept_routes[0]
+    finals = (model.model.encoder.final_norm, model.model.predictor.final_norm, model.model.decoder.final_norm)
+    pointers = None
+    for seed in (101, 202):
+        weights = checkpoint_weights(model, seed=seed)
+        for suffix in ('.conv1d.weight', '.attention.A_log', '.attention.dt_bias'):
+            for key in list(weights):
+                if key.endswith(suffix):
+                    weights[key] = weights[key].float()
+        model.load_weights(weights.items())
+        model.update_weights()
+        assert torch.equal(gdn.convolution_weight, gdn.conv1d.weight.to(dtype=gdn.in_proj.weight.dtype))
+        assert torch.equal(gdn.neg_exp_a_log, -gdn.A_log.float().exp())
+        assert torch.equal(concept_route.norm.gain, concept_route.norm.weight + 1.0)
+        assert torch.equal(mla.q_norm.gain, mla.q_norm.weight + 1.0)
+        assert torch.equal(mla.kv_norm.gain, mla.kv_norm.weight + 1.0)
+        for norm in finals:
+            assert torch.equal(norm.gain, norm.weight + 1.0)
+        current = [
+            gdn.conv1d.weight.data_ptr(),
+            gdn.A_log.data_ptr(),
+            gdn.dt_bias.data_ptr(),
+            gdn.convolution_weight.data_ptr(),
+            gdn.neg_exp_a_log.data_ptr(),
+            concept_route.norm.gain.data_ptr(),
+            mla.q_norm.gain.data_ptr(),
+            mla.kv_norm.gain.data_ptr(),
+            *[norm.gain.data_ptr() for norm in finals],
+        ]
+        if pointers is not None:
+            assert current == pointers
+        pointers = current
+    assert not any(k.endswith(('.gain', 'neg_exp_a_log', 'convolution_weight')) for k in model.state_dict())

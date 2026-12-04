@@ -41,10 +41,12 @@ def refresh_buffer(module, name, value):
     """Refresh derived weights in place so captured graphs see reloaded
     values."""
     buffer = getattr(module, name, None)
-    if buffer is None:
-        module.register_buffer(name, value.detach(), persistent=False)
+    detached = value.detach()
+    if (buffer is None or buffer.shape != detached.shape
+            or buffer.dtype != detached.dtype or buffer.device != detached.device):
+        module.register_buffer(name, detached.clone(), persistent=False)
     else:
-        buffer.copy_(value.detach())
+        buffer.copy_(detached)
 
 
 class NCPNorm(nn.Module):
@@ -61,7 +63,11 @@ class NCPNorm(nn.Module):
         self.kind = kind
 
     def forward(self, hidden):
-        weight = self.weight if self.kind == 'standard' else self.weight + 1.0
+        if self.kind == 'standard':
+            weight = self.weight
+        else:
+            gain = getattr(self, 'gain', None)
+            weight = gain if gain is not None else self.weight + 1.0
         return F.rms_norm(hidden, (hidden.shape[-1],), weight, self.eps)
 
 class NCPGatedDeltaNet(nn.Module):
@@ -78,6 +84,7 @@ class NCPGatedDeltaNet(nn.Module):
                             config.linear_num_value_heads, config.linear_num_value_heads)
         self.in_proj = make_linear(config.hidden_size, sum(self.split_sizes), dtype, device)
         self.register_buffer('convolution_weight', None, persistent=False)
+        self.register_buffer('neg_exp_a_log', None, persistent=False)
         channels = 2 * self.key_width + self.value_width
         self.conv1d = nn.Conv1d(channels, channels, config.linear_conv_kernel_dim, groups=channels,
                                 padding=config.linear_conv_kernel_dim - 1, bias=False, dtype=dtype, device=device)
@@ -106,7 +113,8 @@ class NCPGatedDeltaNet(nn.Module):
         state = GatedDeltaChunkState.from_named(self.get_state_caches(state_caches))
         convolution = self.convolution_weight if self.convolution_weight is not None else self.conv1d.weight
         weights = GatedDeltaChunkWeights(self.in_proj.weight, convolution.squeeze(1),
-                                         self.A_log, self.dt_bias, self.out_norm.weight, self.out_proj.weight)
+                                         self.A_log, self.dt_bias, self.out_norm.weight, self.out_proj.weight,
+                                         self.neg_exp_a_log)
         if execution is not None:
             n = execution.raw_tokens
             if self.cold_prefill_graphs is not None:
@@ -212,7 +220,8 @@ class NCPMLAttention(nn.Module):
         weights = MLAProjectionWeights(self.q_down.weight, self.q_norm.weight, self.q_up.weight,
                                        self.kv_down.weight, self.kv_norm.weight, self.kv_up.weight,
                                        self.q_content_norm.weight, self.k_content_norm.weight,
-                                       self.q_pos_norm.weight, self.k_pos_norm.weight)
+                                       self.q_pos_norm.weight, self.k_pos_norm.weight,
+                                       getattr(self.q_norm, 'gain', None), getattr(self.kv_norm, 'gain', None))
         if self.compact_cache:
             if self.content_key_weight is None:
                 self.prepare_key_projection()
@@ -229,6 +238,10 @@ class NCPMLAttention(nn.Module):
         output = self.attention(query, key, value, k_cache, v_cache, metadata.attention, inplace=False)
         hidden = output.flatten(-2)
         return self.mla_projection.project_output(hidden, self.out_proj.weight)
+
+    def prepare_norm_gains(self):
+        refresh_buffer(self.q_norm, 'gain', self.q_norm.weight + 1.0)
+        refresh_buffer(self.kv_norm, 'gain', self.kv_norm.weight + 1.0)
 
     def prepare_key_projection(self):
         """Extract the K-only projection for new decode rows; preserve captured

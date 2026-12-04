@@ -76,8 +76,9 @@ def concept_injection(
         tmp19 = tmp17 * tmp18
         tl.store(out_ptr1 + (r0_1 + 4096 * x0), tmp19, r0_mask & xmask)
 
-def inject_concept(hidden, weight, diagonal):
+def inject_concept(hidden, weight, diagonal, *, prepared_scale: bool = False):
     output = torch.empty_like(hidden, memory_format=torch.contiguous_format)
-    concept_injection[(len(hidden),)](hidden.contiguous(), weight + 1.0, diagonal, output, len(hidden), 4096,
+    scale = weight if prepared_scale else weight + 1.0
+    concept_injection[(len(hidden),)](hidden.contiguous(), scale, diagonal, output, len(hidden), 4096,
                                       XBLOCK=1, R0_BLOCK=4096, num_warps=16, enable_fp_fusion=True)
     return output

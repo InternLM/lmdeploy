@@ -184,23 +184,40 @@ def compact_decode(query, pages, scales, meta, key_weight, value_weight, gain, d
 def decode_absorbed_query(query, pages, scales, meta, value_weight, decode_plan=None, *, restore=None):
     """Run single-query attention and restore V into contiguous token-major
     rows."""
-    from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata
-
-    from .compact_mla_decode import restore_decode_value
+    from .compact_mla_decode import paged_decode_hopper, restore_decode_value
 
     heads, _, rank = value_weight.shape
     query = query.unsqueeze(1)
     width = min(64, pages.size(1))
-    if decode_plan is None:
-        table = _flash_mla_block_table(meta.block_offsets, pages.size(1))
-        lengths = meta.kv_seqlens.clamp_min(1)
-        decode_plan, _ = get_mla_metadata()
+    kv = pages.view(-1, width, 1, query.size(-1))
+    scale_view = scales.view(-1, width, heads)
+    plan_table = getattr(decode_plan, 'block_table', None)
+    plan_lengths = getattr(decode_plan, 'tiled_lengths', None)
+    if (plan_table is not None and plan_lengths is not None and plan_table.size(0) == query.size(0)
+            and plan_table.size(1) * width >= 4096
+            and (query.size(0) != 1 or width == 16 or plan_table.size(1) * width >= 32768)
+            and getattr(decode_plan, 'page_size', None) == width
+            and query.size(0) >= 1 and query.is_cuda and query.dtype == torch.bfloat16
+            and query.stride(-1) == 1 and query.shape[1:] == (1, 24, 576) and rank == 512
+            and width in (16, 64) and kv.is_contiguous() and kv.dtype == query.dtype
+            and kv.device == query.device and (width != 64 or kv.data_ptr() % 16 == 0)
+            and scale_view.shape == (kv.size(0), width, 24) and scale_view.is_contiguous()
+            and scale_view.dtype == torch.float32 and scale_view.device == query.device
+            and plan_lengths.device == query.device
+            and torch.cuda.get_device_capability(query.device) == (9, 0)):
+        latent, _ = paged_decode_hopper(query, kv, scale_view, plan_table, plan_lengths, 1 / 16)
     else:
-        table = lengths = None
-    latent, _ = flash_mla_with_kvcache(
-        query, pages.view(-1, width, 1, query.size(-1)), table, lengths,
-        rank, decode_plan, softmax_scale=1 / 16, causal=True,
-        k_content_scale=scales.view(-1, width, heads))
+        from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata
+        if decode_plan is None:
+            table = _flash_mla_block_table(meta.block_offsets, pages.size(1))
+            lengths = meta.kv_seqlens.clamp_min(1)
+            decode_plan, _ = get_mla_metadata()
+        else:
+            table = lengths = None
+        latent, _ = flash_mla_with_kvcache(
+            query, kv, table, lengths,
+            rank, decode_plan, softmax_scale=1 / 16, causal=True,
+            k_content_scale=scale_view)
     restore = restore_decode_value if restore is None else restore
     return restore(latent[:, 0], value_weight, meta.kv_seqlens)
 

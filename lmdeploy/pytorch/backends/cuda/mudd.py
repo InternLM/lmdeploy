@@ -45,6 +45,8 @@ class CudaSelfMuddImpl(SelfMuddImpl):
         self.self_scores_runtime = None
 
     def supports_input_norm(self, current: torch.Tensor) -> bool:
+        if self.prefill_layout is not None and 0 < len(current) <= 4096 and _hopper_self() is not None:
+            return False
         return supports_fused_routes(self.spec, current) and _has_input_norm_kernel()
 
     def prepare_prefill_weights(self, w1, w2):

@@ -9,7 +9,8 @@ from .base import BuildSpec
 
 class ConceptInjectionImpl(ABC):
     @abstractmethod
-    def forward(self, hidden: Tensor, weight: Tensor, diagonal: Tensor) -> Tensor:
+    def forward(self, hidden: Tensor, weight: Tensor, diagonal: Tensor, *,
+                prepared_scale: bool = False) -> Tensor:
         """Read [T,D] aligned concepts and two [D] scales.
 
         Return owned BF16 [T,D] deltas.

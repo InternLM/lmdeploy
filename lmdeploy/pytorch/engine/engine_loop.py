@@ -534,6 +534,8 @@ class EngineLoop:
     def _may_finish_turn(running, inputs):
         if inputs is not None and inputs.is_chunk and not inputs.is_last_chunk:
             return False
+        if running and all(seq.num_new_tokens + 1 >= seq.sampling_param.max_new_tokens for seq in running):
+            return True
         for seq in running:
             param = seq.sampling_param
             if not seq.ends_with_request and (param.stop_words or seq.num_new_tokens + 1 >= param.max_new_tokens):

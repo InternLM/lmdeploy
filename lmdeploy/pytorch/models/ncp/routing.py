@@ -122,7 +122,13 @@ class NCPConceptInjection(nn.Module):
         self.final_diag = make_parameter((config.hidden_size,), dtype, device)
 
 
+    def prepare_norm_gain(self):
+        refresh_buffer(self.norm, 'gain', self.norm.weight + 1.0)
+
     def forward(self, concept):
+        gain = getattr(self.norm, 'gain', None)
+        if gain is not None:
+            return self.operator(concept, gain, self.final_diag, prepared_scale=True)
         return self.operator(concept, self.norm.weight, self.final_diag)
 
 

@@ -80,3 +80,58 @@ def test_restore_decode_value_matches_strided_reference(rows):
     actual = restore_decode_value(latent, weight, lengths)
     assert torch.equal(actual, expected)
     assert actual.is_contiguous()
+
+
+@pytest.mark.parametrize(('batch', 'width'), [(1, 64), (2, 64), (4, 64), (4, 16)])
+@torch.inference_mode()
+def test_paged_decode_hopper_matches_reference_and_replays(batch, width):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('NCP compact MLA requires Hopper')
+    ncp_flash_mla = pytest.importorskip('ncp_flash_mla')
+    from lmdeploy.pytorch.kernels.cuda.compact_mla_decode import paged_decode_hopper
+
+    gen = torch.Generator(device='cuda').manual_seed(7243 + batch * 100 + width)
+    capacity = 4096
+    columns = capacity // width
+    pages = batch * columns
+    table = torch.randperm(pages, generator=gen, device='cuda', dtype=torch.int32).view(batch, columns)
+    lengths = torch.full((batch,), capacity, device='cuda', dtype=torch.int32)
+    q = torch.randn(batch, 1, 24, 576, generator=gen, device='cuda', dtype=torch.bfloat16)
+    kv = torch.randn(pages, width, 1, 576, generator=gen, device='cuda', dtype=torch.bfloat16) * 0.2
+    scales = torch.rand(pages, width, 24, generator=gen, device='cuda', dtype=torch.float32) + 0.25
+    out = torch.empty((batch, 1, 24, 512), device='cuda', dtype=torch.bfloat16)
+
+    def run():
+        plan = ncp_flash_mla.prepare_ncp_decode_metadata(table, lengths, width)
+        return paged_decode_hopper(q, kv, scales, plan.block_table, plan.tiled_lengths, 1 / 16, out=out)
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual, lse = run()
+    assert actual.data_ptr() == out.data_ptr()
+
+    # Replay with skewed lengths, partial tail page, flipped page table, and empty row with -1 pages.
+    table.copy_(table.flip(-1))
+    if batch > 1:
+        table[1].fill_(-1)
+    visible = [4087, 0, width + 3, 1][:batch]
+    lengths.copy_(torch.tensor(visible, device='cuda', dtype=torch.int32))
+    graph.replay()
+
+    for row, length in enumerate(visible):
+        if length == 0:
+            assert actual[row].count_nonzero().item() == 0
+            assert lse[row].isneginf().all().item()
+            continue
+        ids = table[row, :(length + width - 1) // width].long()
+        rec = kv[ids].reshape(-1, 576)[:length].double()
+        sc = scales[ids].reshape(-1, 24)[:length].double()
+        qr = q[row, 0].double()
+        scores = ((qr[:, :512] @ rec[:, :512].T) * sc.T + qr[:, 512:] @ rec[:, 512:].T) * (1 / 16)
+        ref_lse = torch.logsumexp(scores, dim=-1)
+        probs = torch.softmax(scores, dim=-1)
+        ref_out = (probs @ rec[:, :512]).to(torch.bfloat16)
+        torch.testing.assert_close(actual[row, 0], ref_out, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(lse[row, :, 0].double(), ref_lse, atol=2e-3, rtol=2e-3)

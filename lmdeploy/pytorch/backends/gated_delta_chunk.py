@@ -200,6 +200,7 @@ class GatedDeltaChunkWeights:
     dt_bias: torch.Tensor
     output_norm: torch.Tensor
     output: torch.Tensor
+    neg_exp_a_log: torch.Tensor | None = None
 
 
 class GatedDeltaChunkImpl(ABC):

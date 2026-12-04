@@ -636,3 +636,34 @@ def test_padded_cold_graph_publishes_only_live_states(warm_lengths, partitions):
         else:
             assert len(graphs.graphs) == 2
     stream.synchronize()
+
+
+@pytest.mark.parametrize('rows', [40, 48, 56, 64])
+@pytest.mark.parametrize('strided', [False, True])
+@torch.inference_mode()
+def test_grouped_gdn_projection_tma_extended_rows(rows, strided):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('TMA grouped GDN projection requires Hopper')
+    from torch.nn import functional as F
+
+    from lmdeploy.pytorch.kernels.cuda.gdn_projection import grouped_gdn_projection
+
+    gen = torch.Generator(device='cuda').manual_seed(311 + rows + int(strided))
+    if strided:
+        base = torch.randn(rows, 3, 4096, generator=gen, device='cuda', dtype=torch.bfloat16) * 0.25
+        q, k, v = base[:, 0], base[:, 1], base[:, 2]
+    else:
+        q = torch.randn(rows, 4096, generator=gen, device='cuda', dtype=torch.bfloat16) * 0.25
+        k = torch.randn(rows, 4096, generator=gen, device='cuda', dtype=torch.bfloat16) * 0.25
+        v = torch.randn(rows, 4096, generator=gen, device='cuda', dtype=torch.bfloat16) * 0.25
+    weight = torch.randn(12352, 4096, generator=gen, device='cuda', dtype=torch.bfloat16) * 0.05
+    widths = (2048, 2048, 4096, 4160)
+    expected = tuple(F.linear(x, w) for x, w in zip((q, k, v, q), weight.split(widths, dim=0), strict=True))
+    # Capture triggers the TMA HGMMA kernel for 32 <= rows <= 64.
+    grouped_gdn_projection(q, k, v, weight)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = grouped_gdn_projection(q, k, v, weight)
+    graph.replay()
+    for obs, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(obs, ref, atol=6.5e-2, rtol=2e-2)

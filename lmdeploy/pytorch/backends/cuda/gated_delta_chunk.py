@@ -41,14 +41,16 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         query = query.repeat_interleave(repeats, dim=2)
         key = key.repeat_interleave(repeats, dim=2)
         value = value.reshape(1, -1, spec.num_value_heads, spec.value_head_dim)
-        decay = -weights.a_log.float().exp() * F.softplus(alpha.float() + weights.dt_bias)
+        neg_exp_a = weights.neg_exp_a_log if weights.neg_exp_a_log is not None else -weights.a_log.float().exp()
+        decay = neg_exp_a * F.softplus(alpha.float() + weights.dt_bias)
         return query, key, value, decay.unsqueeze(0), beta.sigmoid().unsqueeze(0)
 
     def _cold_prepare(self, raw, beta, alpha, weights, state, row_ids, cu, cold_slots):
         from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import conv_prepare
         q, k, v, beta, g = conv_prepare(
             raw[None], weights.convolution, state.conv_state, row_ids, cu, cold_slots,
-            beta[None], alpha[None], weights.dt_bias, -weights.a_log.float().exp(),
+            beta[None], alpha[None], weights.dt_bias,
+            weights.neg_exp_a_log if weights.neg_exp_a_log is not None else -weights.a_log.float().exp(),
             head_dim=self.spec.key_head_dim, ratio=self.spec.num_value_heads // self.spec.num_key_heads,
             expand_qk=True)
         return q, k, v, g, beta
@@ -62,8 +64,12 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             from lmdeploy.pytorch.kernels.cuda.norm_linear import zero_centered_rms_norm
             norm = zero_centered_rms_norm(core, weights.output_norm, self.spec.norm_eps)
             hidden = (norm.float() * F.silu(z.reshape_as(core).float())).to(core.dtype)
-        out_linear = F.linear if len(hidden) >= 128 else packed_linear
-        return out_linear(hidden.flatten(-2), weights.output)
+        rows = len(hidden)
+        flat = hidden.flatten(-2)
+        if rows >= 128 or (rows >= 64 and weights.output.shape == (4096, 4096)):
+            return F.linear(flat, weights.output)
+        tile_n = 32 if decode and rows <= 48 else None
+        return packed_linear(flat, weights.output, tile_n=tile_n)
 
     def _decode(self, q, k, v, weights, cache, slots):
         from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import conv_update
@@ -71,7 +77,8 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         from lmdeploy.pytorch.kernels.cuda.gated_delta_rule import fused_recurrent_gated_delta_rule
 
         # Z and the two gates use the routed Q input and occupy adjacent weight rows.
-        if (0 < len(q) <= 32 and self.split_sizes == (2048, 2048, 4096, 4096, 32, 32)
+        if ((0 < len(q) <= 32 or (32 < len(q) <= 64 and torch.cuda.is_current_stream_capturing()))
+                and self.split_sizes == (2048, 2048, 4096, 4096, 32, 32)
                 and weights.projection.shape == (12352, 4096) and weights.projection.is_contiguous()
                 and q.dtype == k.dtype == v.dtype == weights.projection.dtype == torch.bfloat16
                 and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
@@ -94,7 +101,8 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         key = key.reshape_as(query)
         value = value.reshape(1, -1, spec.num_value_heads, spec.value_head_dim)
         query, key, beta, decay = gated_delta_preprocess(
-            query, key, beta.unsqueeze(0), alpha.unsqueeze(0), weights.dt_bias, -weights.a_log.float().exp(),
+            query, key, beta.unsqueeze(0), alpha.unsqueeze(0), weights.dt_bias,
+            weights.neg_exp_a_log if weights.neg_exp_a_log is not None else -weights.a_log.float().exp(),
             spec.num_value_heads // spec.num_key_heads, apply_qk_l2norm=False)
         values = query, key, value, decay, beta
         # Keep the singleton time stride independent of batch size in the JIT signature.

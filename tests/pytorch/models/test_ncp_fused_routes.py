@@ -150,3 +150,19 @@ def test_self_attention_input_norm_replays_reloaded_weights(sources, inputs, mon
     current.copy_(_rows(32, g))
     graph.replay()
     check(result)
+
+
+def test_supports_input_norm_disabled_when_hopper_self_prepared(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import mudd as cuda_mudd
+    from lmdeploy.pytorch.models.ncp.routing import NCPSelfRoute
+
+    if cuda_mudd._hopper_self() is None:
+        pytest.skip('Hopper CuTe Self-MUDD is unavailable')
+    config = make_config(hidden_size=4096)
+    route = NCPSelfRoute(config, 0, 8, torch.bfloat16, 'cuda')
+    current = torch.empty(32, 4096, device='cuda', dtype=torch.bfloat16)
+    route.prepare_router_weights()
+    assert route.operator.impl.prefill_layout is not None
+    assert not route.operator.supports_input_norm(current)
+    monkeypatch.setattr(cuda_mudd, '_hopper_self', lambda: None)
+    assert route.operator.supports_input_norm(current)
