@@ -286,7 +286,7 @@ def get_client_cmd(backend: str, server_ip: str, server_port: int, client_config
         # change the key like 'dataset_path' to 'dataset-path' to suit the optional when performing
         # "python3 benchmark/profile_restful_api.py"
         key = key.replace('_', '-')
-        if key == 'disable-warmup':
+        if key in {'disable-warmup', 'disable-stream', 'disable-tqdm', 'disable-ignore-eos', 'multi', 'trust-remote-code'}:
             if str(value).lower() == 'true':
                 cmd.append(f'--{key}')
             continue
