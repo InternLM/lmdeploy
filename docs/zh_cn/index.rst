@@ -118,6 +118,7 @@ LMDeploy 工具箱提供以下核心功能：
    advance/update_weights.md
    advance/checkpoint_engine.md
    advance/runai_model_streamer.md
+   advance/w4a16_kernels.md
 
 .. toctree::
    :maxdepth: 1
