@@ -37,6 +37,7 @@ from .deepseek_v2 import (
     DeepseekV2MLP,
     DeepseekV2Model,
     DeepseekV2MoE,
+    _permute_mla_rotary_weight,
     yarn_get_mscale,
 )
 from .patch import add_prefix
@@ -115,14 +116,15 @@ def _load_fused_qkv_a_weight(name: str, loaded_weight: torch.Tensor, params_dict
     if param is None:
         return False
 
-    if (shard_id == 1 and config.qk_rope_head_dim > 0
-            and not name.endswith('.weight_scale_inv')):
+    if shard_id == 1 and config.qk_rope_head_dim > 0:
+        # Delegate to the shared helper: it skips packed-scale keys
+        # (weight_scale_inv / weight_global_scale / blocked weight_scale,
+        # none of which carry rotary rows) and permutes packed qweight /
+        # scales along their physical axes for the quantized lanes.
         kv_dim = config.kv_lora_rank + config.qk_rope_head_dim
-        loaded_weight = loaded_weight.to(param.device).unflatten(0, (-1, kv_dim))
-        rope_weight = loaded_weight[:, config.kv_lora_rank:]
-        rope_weight = rope_weight.unflatten(1, (-1, 2)).transpose(1, 2).flatten(1, 2)
-        loaded_weight[:, config.kv_lora_rank:] = rope_weight
-        loaded_weight = loaded_weight.flatten(0, 1)
+        loaded_weight = _permute_mla_rotary_weight(name, loaded_weight, kv_dim,
+                                                   config.kv_lora_rank, param.device,
+                                                   getattr(param, '_tm_scale_block_out', 1))
 
     load_weight(param, loaded_weight, shard_id=shard_id)
     return True
@@ -146,7 +148,12 @@ class LayerNorm(nn.Module):
 
 class Indexer(nn.Module):
 
-    def __init__(self, config: Any, layer_idx: int, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: Any,
+                 layer_idx: int,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quant_config = getattr(config, 'quantization_config', None)
         self.layer_idx = layer_idx
@@ -164,7 +171,8 @@ class Indexer(nn.Module):
                                          dtype=dtype,
                                          device=device,
                                          is_tp=False,
-                                         quant_config=quant_config)
+                                         quant_config=quant_config,
+                                         prefix=add_prefix('wq_b', prefix))
         self.use_fusion = not _envs.disable_dsa_indexer_fusion
         if self.use_fusion:
             self.wk_weights_proj = build_colwise_linear(self.dim,
@@ -180,7 +188,8 @@ class Indexer(nn.Module):
                                            dtype=dtype,
                                            device=device,
                                            is_tp=False,
-                                           quant_config=quant_config)
+                                           quant_config=quant_config,
+                                           prefix=add_prefix('wk', prefix))
             self.weights_proj = build_colwise_linear(self.dim,
                                                      self.n_heads,
                                                      bias=False,
@@ -304,6 +313,7 @@ class DeepseekV32Attention(DeepseekV2Attention):
                     quant_config=quantization_config,
                     out_names=[0, 1],
                     prefix=add_prefix('fused_qkv_a_proj', prefix),
+                    source_suffixes=['q_a_proj', 'kv_a_proj_with_mqa'],
                 )
             self.q_a_layernorm = RMSNorm(config.q_lora_rank,
                                          1e-6,
@@ -345,7 +355,9 @@ class DeepseekV32Attention(DeepseekV2Attention):
             device=device,
             is_tp=True,
             quant_config=quantization_config,
-            prefix=add_prefix('kv_b_proj', prefix) if self.is_ascend else '',
+            # Inherited MLA absorption executes an identity through this GEMM.
+            cpu_resident=False,
+            prefix=add_prefix('kv_b_proj', prefix),
         )
         self.kc = DeepseekV2BMM(self.num_heads,
                                 config.qk_nope_head_dim,
@@ -396,7 +408,7 @@ class DeepseekV32Attention(DeepseekV2Attention):
                        dtype: torch.dtype,
                        device: torch.device,
                        prefix: str = ''):
-        return Indexer(config, layer_idx, dtype=dtype, device=device)
+        return Indexer(config, layer_idx, dtype=dtype, device=device, prefix=add_prefix('indexer', prefix))
 
     def _q_proj(self, q_a_states, num_heads: int, nope_size: int, pe_size: int):
         """Q proj."""

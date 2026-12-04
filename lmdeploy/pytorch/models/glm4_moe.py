@@ -14,6 +14,7 @@ from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_pr
 from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
 
@@ -24,7 +25,8 @@ class Glm4MoeAttention(nn.Module):
                  config: PretrainedConfig,
                  dtype: torch.dtype = None,
                  device: torch.device = None,
-                 is_tp: bool = True):
+                 is_tp: bool = True,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -46,6 +48,7 @@ class Glm4MoeAttention(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=is_tp,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         # rotary embedding
@@ -61,7 +64,8 @@ class Glm4MoeAttention(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=is_tp)
+                                           is_tp=is_tp,
+                                           prefix=add_prefix('o_proj', prefix))
 
         # q, k norm
         if self.use_qk_norm:
@@ -133,7 +137,8 @@ class Glm4MoeMLP(nn.Module):
                  dtype: torch.dtype = None,
                  device: torch.device = None,
                  is_shared_expert: bool = False,
-                 all_reduce: bool = True):
+                 all_reduce: bool = True,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         if is_shared_expert:
@@ -163,6 +168,8 @@ class Glm4MoeMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=is_tp,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -176,7 +183,8 @@ class Glm4MoeMLP(nn.Module):
                                               dtype=dtype,
                                               device=device,
                                               is_tp=is_tp,
-                                              all_reduce=all_reduce)
+                                              all_reduce=all_reduce,
+                                              prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -192,7 +200,8 @@ class Glm4MoE(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         self.hidden_dim = config.hidden_size
@@ -238,6 +247,7 @@ class Glm4MoE(nn.Module):
             quant_config=quantization_config,
             all_reduce=moe_all_reduce,
             layer_idx=layer_idx,
+            prefix=add_prefix('experts', prefix),
         )
 
         # build shared experts
@@ -248,6 +258,7 @@ class Glm4MoE(nn.Module):
             dtype=dtype,
             device=device,
             is_shared_expert=True,
+            prefix=add_prefix('shared_experts', prefix),
         )
 
         # get all reduce
@@ -290,18 +301,29 @@ class Glm4MoeDecoderLayer(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = Glm4MoeAttention(config, dtype=dtype, device=device)
+        self.self_attn = Glm4MoeAttention(config,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=f'model.layers.{layer_idx}.self_attn')
 
         if layer_idx >= config.first_k_dense_replace:
-            self.mlp = Glm4MoE(config, layer_idx=layer_idx, dtype=dtype, device=device)
+            self.mlp = Glm4MoE(config,
+                               layer_idx=layer_idx,
+                               dtype=dtype,
+                               device=device,
+                               prefix=f'model.layers.{layer_idx}.mlp')
         else:
-            self.mlp = Glm4MoeMLP(config, dtype=dtype, device=device)
+            self.mlp = Glm4MoeMLP(config,
+                                  dtype=dtype,
+                                  device=device,
+                                  prefix=f'model.layers.{layer_idx}.mlp')
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -359,7 +381,11 @@ class Glm4MoeModel(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            Glm4MoeDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            Glm4MoeDecoderLayer(config,
+                                layer_idx,
+                                dtype=dtype,
+                                device=device,
+                                prefix=f'model.layers.{layer_idx}')
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -450,6 +476,7 @@ class Glm4MoeForCausalLM(nn.Module, CudaGraphMixin):
             bias=False,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('lm_head', ''),
         )
 
     def forward(

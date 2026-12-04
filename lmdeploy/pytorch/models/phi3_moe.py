@@ -18,6 +18,7 @@ from lmdeploy.pytorch.nn.rotary_embedding import (
 )
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
 
@@ -73,7 +74,7 @@ def sparsemixer(scores, top_k, jitter_eps):
 class PhiMoEAttention(nn.Module):
     """PhiMoE attention."""
 
-    def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
         super().__init__()
         quantization_config = None
 
@@ -92,6 +93,7 @@ class PhiMoEAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -112,7 +114,8 @@ class PhiMoEAttention(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('o_proj', prefix))
 
     def forward(
         self,
@@ -155,7 +158,7 @@ class PhiMoEAttention(nn.Module):
 class PhiMoESparseMoeBlock(nn.Module):
     """PhiMoE sparse moe block."""
 
-    def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
         super().__init__()
         self.hidden_dim = config.hidden_size
         self.ffn_dim = config.intermediate_size
@@ -169,6 +172,7 @@ class PhiMoESparseMoeBlock(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=False,
+            prefix=add_prefix('gate', prefix),
         )
 
         self.experts = build_fused_moe(
@@ -180,6 +184,7 @@ class PhiMoESparseMoeBlock(nn.Module):
             dtype=dtype,
             device=device,
             all_reduce=True,
+            prefix=add_prefix('experts', prefix),
         )
 
         self.router_jitter_noise = config.router_jitter_noise
@@ -213,8 +218,14 @@ class PhiMoEDecoderLayer(nn.Module):
         self.layer_idx = layer_idx
 
         # build attention layer
-        self.self_attn = PhiMoEAttention(config, dtype=dtype, device=device)
-        self.block_sparse_moe = PhiMoESparseMoeBlock(config, dtype=dtype, device=device)
+        self.self_attn = PhiMoEAttention(config,
+                                         dtype=dtype,
+                                         device=device,
+                                         prefix=f'model.layers.{layer_idx}.self_attn')
+        self.block_sparse_moe = PhiMoESparseMoeBlock(config,
+                                                     dtype=dtype,
+                                                     device=device,
+                                                     prefix=f'model.layers.{layer_idx}.block_sparse_moe')
 
         # build input layer norm
         self.input_layernorm = LayerNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
@@ -359,7 +370,8 @@ class PhiMoEForCausalLM(nn.Module, CudaGraphMixin):
                                             config.vocab_size,
                                             bias=config.lm_head_bias,
                                             dtype=dtype,
-                                            device=device)
+                                            device=device,
+                                            prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,

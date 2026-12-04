@@ -54,7 +54,7 @@ GIT = ['git', '-c', 'core.quotePath=false']  # keep non-ASCII filenames raw
 
 # Scheme/www variants are matched too so fork links cannot hide behind
 # ``http://github.com`` or ``www.github.com`` (both render identically on GitHub).
-GH_REPO_RE = re.compile(r'^https?://(?:www\.)?github\.com/([^/]+)/([^/#?\s]+)')
+GH_REPO_RE = re.compile(r'^https?://(?:www\.)?github\.com/([^/]+)/([^/#?\s]+)', re.IGNORECASE)
 SELF_BLOB_TREE_RE = re.compile(
     r'^https?://(?:www\.)?github\.com/internlm/lmdeploy/(blob|tree)/',
     re.IGNORECASE)  # GitHub owner/repo matching is case-insensitive
@@ -66,16 +66,17 @@ TITLE_PAT = r'(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^()]*\)))?'
 MD_LINK_RE = re.compile(r'!?\[[^\]]*\]\(\s*' + DEST_PAT + TITLE_PAT + r'\s*\)')
 NESTED_MD_LINK_RE = re.compile(
     r'!?\[(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*' + DEST_PAT + TITLE_PAT + r'\s*\)')
-AUTO_LINK_RE = re.compile(r'<(https?://[^>\s]+)>')
+AUTO_LINK_RE = re.compile(r'<(https?://[^>\s]+)>', re.IGNORECASE)
 # bare autolinks are URLs, not paths: restrict to RFC 3986 characters
 # (excludes CJK punctuation/letters, emoji and other prose) — markdown link
 # destinations stay permissive because they are usually repo file paths
-BARE_URL_RE = re.compile(r'https?://(?:[A-Za-z0-9\-._~!$&\'()*+,;=:@/?#%])+')
+BARE_URL_RE = re.compile(r'https?://(?:[A-Za-z0-9\-._~!$&\'()*+,;=:@/?#%])+', re.IGNORECASE)
 # GFM also autolinks scheme-less ``www.example.com`` (rendered as
 # ``http://www.example.com``); must not be preceded by a word/domain character
-WWW_URL_RE = re.compile(r'(?<![\w@.\-])www\.(?:[A-Za-z0-9\-._~!$&\'()*+,;=:@/?#%])+')
+WWW_URL_RE = re.compile(r'(?<![\w@.\-])www\.(?:[A-Za-z0-9\-._~!$&\'()*+,;=:@/?#%])+', re.IGNORECASE)
 REF_DEF_RE = re.compile(r'^\s{0,3}\[[^\]]+\]:\s*' + DEST_PAT + TITLE_PAT + r'\s*$')
-IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']')
+IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+A_HREF_RE = re.compile(r'<a[^>]+href=["\']([^"\']+)["\']', re.IGNORECASE)
 HEADING_RE = re.compile(r'^#{1,6}\s+(.*?)(?:\s+#+\s*)?$')
 
 REQUEST_TIMEOUT = 20
@@ -280,6 +281,9 @@ def iter_md_links(path):
         for match in IMG_SRC_RE.finditer(line):
             spans.append(match.span())
             yield no, match.group(1).strip()
+        for match in A_HREF_RE.finditer(line):
+            spans.append(match.span())
+            yield no, match.group(1).strip()
         # GFM renders bare URLs as links; they must hit the external audit
         # and the fork/self policy too
         for match in BARE_URL_RE.finditer(line):
@@ -295,7 +299,7 @@ def iter_md_links(path):
 
 
 def is_external(url):
-    return bool(re.match(r'^https?://', url))
+    return bool(re.match(r'^https?://', url, re.IGNORECASE))
 
 
 def is_skipped_external(url, patterns):
@@ -555,6 +559,13 @@ def run_selftest():
           links_of('[![a](i.png)](LICENSE)') == ['LICENSE', 'i.png'])
     check('ref defs: angle + title forms',
           links_of('[r1]: <b.md>\n[r2]: b.md "T"\n') == ['b.md', 'b.md'])
+    check('raw html anchor extracted',
+          links_of('<A HREF="guide.md">guide</A>') == ['guide.md'])
+    check('uppercase scheme and host extracted',
+          links_of('<A HREF="HTTPS://GitHub.com/Other/lmdeploy">fork</A>') ==
+          ['HTTPS://GitHub.com/Other/lmdeploy'])
+    check('uppercase github host classified',
+          GH_REPO_RE.match('HTTPS://GitHub.com/Other/lmdeploy') is not None)
 
     # -- bare / www autolinks ----------------------------------------------
     check('bare url stops at CJK letters',
@@ -581,6 +592,10 @@ def run_selftest():
     config = load_config()
     allow = [p['pattern'] for p in config.get('policy_allow', [])]
     readme = os.path.join(REPO_ROOT, 'README.md')
+    jetson = next(p for p in allow if 'LMDeploy-Jetson' in p)
+    check('jetson allowlist stops at repository boundary',
+          re.search(jetson, 'https://github.com/BestAnHongjun/LMDeploy-Jetson/') is not None
+          and re.search(jetson, 'https://github.com/BestAnHongjun/LMDeploy-Jetson-malware') is None)
     readme_probs = policy_check([readme], allow, ['README.md'])
     check('pypi dual rule on real README: absolute badge exempt, no relative left',
           readme_probs == [], readme_probs)

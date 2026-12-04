@@ -30,6 +30,7 @@ from lmdeploy.pytorch.nn.linear import (
 )
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixin, vlm_model
 
@@ -43,7 +44,11 @@ class SelfAttention(torch.nn.Module):
     Self-attention layer takes input with size [s, b, h] and returns output of the same size.
     """
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
 
@@ -60,7 +65,8 @@ class SelfAttention(torch.nn.Module):
                                               quant_config=quantization_config,
                                               dtype=dtype,
                                               device=device,
-                                              num_replicate_kv_heads=num_replicate_kv_heads)
+                                              num_replicate_kv_heads=num_replicate_kv_heads,
+                                              prefix=add_prefix('query_key_value', prefix))
 
         # apply rotary
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -79,7 +85,8 @@ class SelfAttention(torch.nn.Module):
                                   quant_config=quantization_config,
                                   dtype=dtype,
                                   device=device,
-                                  is_tp=True)
+                                  is_tp=True,
+                                  prefix=add_prefix('dense', prefix))
 
     @staticmethod
     def _extract_rope(states: torch.Tensor):
@@ -151,7 +158,11 @@ class SelfAttention(torch.nn.Module):
 class MLP(nn.Module):
     """mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
 
@@ -165,6 +176,8 @@ class MLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('dense_h_to_4h', prefix),
+            fused_source=True,
         )
 
         # silu and mul
@@ -177,7 +190,8 @@ class MLP(nn.Module):
                                                quant_config=quantization_config,
                                                dtype=dtype,
                                                device=device,
-                                               is_tp=True)
+                                               is_tp=True,
+                                               prefix=add_prefix('dense_4h_to_h', prefix))
 
     def forward(self, x):
         """forward."""
@@ -196,7 +210,8 @@ class GLMBlock(torch.nn.Module):
                  config: PretrainedConfig,
                  layer_number: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_number = layer_number
         self.apply_residual_connection_post_layernorm = \
@@ -206,10 +221,13 @@ class GLMBlock(torch.nn.Module):
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attention = SelfAttention(config, dtype=dtype, device=device)
+        self.self_attention = SelfAttention(config,
+                                            dtype=dtype,
+                                            device=device,
+                                            prefix=add_prefix('self_attention', prefix))
 
         # build MLP
-        self.mlp = MLP(config, dtype=dtype, device=device)
+        self.mlp = MLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -259,14 +277,22 @@ class GLMBlock(torch.nn.Module):
 class GLMTransformer(nn.Module):
     """Transformer class."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.num_layers = config.num_layers
         self.post_layer_norm = config.post_layer_norm
 
         def build_layer(layer_number):
             """Build layer."""
-            return GLMBlock(config, layer_number, dtype=dtype, device=device)
+            return GLMBlock(config,
+                            layer_number,
+                            dtype=dtype,
+                            device=device,
+                            prefix=add_prefix(f'encoder.layers.{layer_number - 1}', prefix))
 
         self.layers = torch.nn.ModuleList([build_layer(i + 1) for i in range(self.num_layers)])
 
@@ -348,7 +374,11 @@ class PatchEmbedding(nn.Module):
 class EVA2CLIPAttention(nn.Module):
     """Vision attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         hidden_size = config.hidden_size
@@ -366,6 +396,7 @@ class EVA2CLIPAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('query_key_value', prefix),
         )
 
         # o_proj
@@ -375,7 +406,8 @@ class EVA2CLIPAttention(nn.Module):
                                           quant_config=quantization_config,
                                           dtype=dtype,
                                           device=device,
-                                          is_tp=True)
+                                          is_tp=True,
+                                          prefix=add_prefix('dense', prefix))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """forward."""
@@ -399,7 +431,11 @@ class EVA2CLIPAttention(nn.Module):
 class EVA2CLIPMLP(nn.Module):
     """Vision MLP."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         from transformers.activations import ACT2FN
 
@@ -413,6 +449,7 @@ class EVA2CLIPMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('fc1', prefix),
         )
 
         # silu and mul
@@ -428,7 +465,8 @@ class EVA2CLIPMLP(nn.Module):
                                         quant_config=quantization_config,
                                         dtype=dtype,
                                         device=device,
-                                        is_tp=True)
+                                        is_tp=True,
+                                        prefix=add_prefix('fc2', prefix))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """forward."""
@@ -441,11 +479,15 @@ class EVA2CLIPMLP(nn.Module):
 class EVA2CLIPTransformerLayer(nn.Module):
     """Vision trans layer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.input_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps, dtype=dtype, device=device)
-        self.attention = EVA2CLIPAttention(config, dtype=dtype, device=device)
-        self.mlp = EVA2CLIPMLP(config, dtype=dtype, device=device)
+        self.attention = EVA2CLIPAttention(config, dtype=dtype, device=device, prefix=add_prefix('attention', prefix))
+        self.mlp = EVA2CLIPMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
         self.post_attention_layernorm = nn.LayerNorm(config.hidden_size,
                                                      eps=config.layer_norm_eps,
                                                      dtype=dtype,
@@ -465,10 +507,19 @@ class EVA2CLIPTransformerLayer(nn.Module):
 class EVA2CLIPTransformer(nn.Module):
     """Vision transformer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
-        self.layers = nn.ModuleList(
-            [EVA2CLIPTransformerLayer(config, dtype=dtype, device=device) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([
+            EVA2CLIPTransformerLayer(config,
+                                     dtype=dtype,
+                                     device=device,
+                                     prefix=add_prefix(f'layers.{i}', prefix))
+            for i in range(config.num_hidden_layers)
+        ])
 
     def forward(self, hidden_states):
         """forward."""
@@ -514,13 +565,20 @@ class GLU(nn.Module):
 class EVA2CLIPModel(nn.Module):
     """Vision model."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         from argparse import Namespace
         vision_config = Namespace(**config.vision_config)
 
         self.patch_embedding = PatchEmbedding(vision_config, dtype=dtype, device=device)
-        self.transformer = EVA2CLIPTransformer(vision_config, dtype=dtype, device=device)
+        self.transformer = EVA2CLIPTransformer(vision_config,
+                                               dtype=dtype,
+                                               device=device,
+                                               prefix=add_prefix('transformer', prefix))
         self.linear_proj = GLU(config, in_features=config.hidden_size, dtype=dtype, device=device)
         self.conv = nn.Conv2d(in_channels=vision_config.hidden_size,
                               out_channels=config.hidden_size,
@@ -574,18 +632,19 @@ class ChatGLMModel(nn.Module):
         self.rotary_pos_emb = build_rotary_embedding(**rope_params)
 
         # build encoder
-        self.encoder = GLMTransformer(config, dtype=dtype, device=device)
+        self.encoder = GLMTransformer(config, dtype=dtype, device=device, prefix='transformer')
 
         # output_layers
         self.output_layer = build_rowwise_linear(config.hidden_size,
                                                  config.padded_vocab_size,
                                                  bias=False,
                                                  dtype=dtype,
-                                                 device=device)
+                                                 device=device,
+                                                 prefix=add_prefix('output_layer', 'transformer'))
 
         self.vision = None
         if hasattr(config, 'vision_config'):
-            self.vision = EVA2CLIPModel(config, dtype=dtype, device=device)
+            self.vision = EVA2CLIPModel(config, dtype=dtype, device=device, prefix='transformer.vision')
 
     def forward(
         self,

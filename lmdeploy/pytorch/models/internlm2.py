@@ -12,6 +12,7 @@ from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, 
 from lmdeploy.pytorch.nn.linear import build_down_linear, build_gateup_linear, build_o_proj, build_qkv_proj
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
 
@@ -19,7 +20,11 @@ from .utils.model import DeployModelMixinV1, build_embedding
 class InternLM2Attention(nn.Module):
     """Rewrite module of InternLM2Attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -38,6 +43,7 @@ class InternLM2Attention(nn.Module):
             dtype=dtype,
             device=device,
             num_replicate_kv_heads=num_replicate_kv_heads,
+            prefix=add_prefix('wqkv', prefix),
         )
 
         # rotary embedding
@@ -57,7 +63,8 @@ class InternLM2Attention(nn.Module):
                                quant_config=quantization_config,
                                dtype=dtype,
                                device=device,
-                               is_tp=True)
+                               is_tp=True,
+                               prefix=add_prefix('wo', prefix))
 
     def forward(
         self,
@@ -105,7 +112,11 @@ class InternLM2Attention(nn.Module):
 class InternLM2MLP(nn.Module):
     """mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -117,6 +128,8 @@ class InternLM2MLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['w1', 'w3'],
         )
 
         # silu and mul
@@ -129,7 +142,8 @@ class InternLM2MLP(nn.Module):
                                     quant_config=quantization_config,
                                     dtype=dtype,
                                     device=device,
-                                    is_tp=True)
+                                    is_tp=True,
+                                    prefix=add_prefix('w2', prefix))
 
     def forward(self, x):
         """forward."""
@@ -151,10 +165,16 @@ class InternLM2DecoderLayer(nn.Module):
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.attention = InternLM2Attention(config, dtype=dtype, device=device)
+        self.attention = InternLM2Attention(config,
+                                            dtype=dtype,
+                                            device=device,
+                                            prefix=f'model.layers.{layer_idx}.attention')
 
         # build MLP
-        self.feed_forward = InternLM2MLP(config, dtype=dtype, device=device)
+        self.feed_forward = InternLM2MLP(config,
+                                         dtype=dtype,
+                                         device=device,
+                                         prefix=f'model.layers.{layer_idx}.feed_forward')
 
         # build input layer norm
         self.attention_norm = RMSNorm(config.hidden_size,
@@ -292,7 +312,12 @@ class InternLM2ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         # build Model
         self.model = InternLM2Model(config, dtype=dtype, device=device)
         # build lm_head
-        self.output = self.build_lm_head(config.hidden_size, config.vocab_size, bias=False, dtype=dtype, device=device)
+        self.output = self.build_lm_head(config.hidden_size,
+                                         config.vocab_size,
+                                         bias=False,
+                                         dtype=dtype,
+                                         device=device,
+                                         prefix=add_prefix('output', ''))
         self.lm_head = self.output
 
     def forward(

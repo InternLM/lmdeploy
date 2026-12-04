@@ -15,7 +15,8 @@ from .whisper import WhisperEncoderLayer
 
 class InternS1ProTimeSeriesEncoder(nn.Module):
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
 
@@ -34,8 +35,10 @@ class InternS1ProTimeSeriesEncoder(nn.Module):
                                device=device)
         self.embed_positions = nn.Embedding(self.max_source_positions, self.embed_dim, dtype=dtype, device=device)
 
-        self.layers = nn.ModuleList(
-            [WhisperEncoderLayer(config, dtype=dtype, device=device) for _ in range(config.encoder_layers)])
+        self.layers = nn.ModuleList([
+            WhisperEncoderLayer(config, dtype=dtype, device=device, prefix=f'{prefix}.layers.{layer_idx}')
+            for layer_idx in range(config.encoder_layers)
+        ])
         self.layer_norm = LayerNorm(config.d_model, eps=1e-5, dtype=dtype, device=device)
 
         self.adapt_in = build_colwise_linear(
@@ -265,7 +268,7 @@ class InternS1ProTimeSeriesModel(nn.Module):
         super().__init__()
         self.config = config
         self.encoder_embed = InternS1ProTimeSeriesMultiChannelAdaptiveSubsampling(dtype=dtype, device=device)
-        self.encoder = InternS1ProTimeSeriesEncoder(config, dtype=dtype, device=device)
+        self.encoder = InternS1ProTimeSeriesEncoder(config, dtype=dtype, device=device, prefix='time_series.encoder')
         self.projector = InternS1ProTimeSeriesProjector(config, dtype=dtype, device=device)
 
     def forward(

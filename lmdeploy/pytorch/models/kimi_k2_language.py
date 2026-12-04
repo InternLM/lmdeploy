@@ -152,6 +152,7 @@ class KimiK2Attention(nn.Module):
                     check_dist=False,
                     layer_type='attn',
                     prefix=add_prefix('fused_qkv_a_proj_with_mqa', prefix),
+                    source_suffixes=['q_a_proj', 'kv_a_proj_with_mqa'],
                 )
             else:
                 self.q_a_proj = build_colwise_linear(
