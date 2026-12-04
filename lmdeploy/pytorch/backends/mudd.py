@@ -101,11 +101,6 @@ class CrossMuddWeights:
     router_gain: Tensor | None = None
     source_gain: Tensor | None = None
     post_gain: Tensor | None = None
-    float_w2: Tensor | None = None
-    float_logits: Tensor | None = None
-    gate_gain: Tensor | None = None
-    indexed_w2: Tensor | None = None
-    indexed_logits: Tensor | None = None
 
 
 class CrossMuddImpl(ABC):

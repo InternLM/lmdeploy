@@ -402,3 +402,27 @@ def test_reloads_gdn_masters_and_static_gains_in_place():
             assert current == pointers
         pointers = current
     assert not any(k.endswith(('.gain', 'neg_exp_a_log', 'convolution_weight')) for k in model.state_dict())
+
+
+def test_check_ncp_runtime_warns_for_missing_hopper_optional_deps(monkeypatch, caplog):
+    import importlib.util
+    import logging
+
+    from lmdeploy.pytorch.configurations import ncp as ncp_cfg
+
+    required = {'transformer_engine', 'fla', 'flash_attn_interface'}
+    monkeypatch.setattr(importlib.util, 'find_spec', lambda name: object() if name in required else None)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device=None: (9, 0))
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        ncp_cfg.check_ncp_runtime('cuda:0')
+    text = caplog.text
+    assert 'ncp_flash_mla' in text
+    assert 'cutlass.cute' in text
+
+    caplog.clear()
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device=None: (8, 0))
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        ncp_cfg.check_ncp_runtime('cuda:0')
+    assert caplog.text == ''

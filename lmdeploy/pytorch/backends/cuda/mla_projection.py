@@ -9,8 +9,27 @@ def _decode_projection():
     try:
         from ncp_flash_mla import decode_projection
     except ImportError:
+        from lmdeploy.utils import get_logger
+        get_logger('lmdeploy').warning(
+            'Optional ncp_flash_mla.decode_projection is not installed; '
+            'using fallback MLA decode projection.'
+        )
         return None
     return decode_projection
+
+
+@cache
+def _has_compact_mla() -> bool:
+    try:
+        from ncp_flash_mla import flash_mla_with_kvcache
+    except ImportError:
+        from lmdeploy.utils import get_logger
+        get_logger('lmdeploy').warning(
+            'Optional package ncp_flash_mla is not installed on Hopper; '
+            'compact MLA cache is disabled (falling back to expanded FA3 KV cache, ~20x KV memory).'
+        )
+        return False
+    return callable(flash_mla_with_kvcache)
 
 
 class CudaMLAProjectionImpl(MLAProjectionImpl):
@@ -25,11 +44,7 @@ class CudaMLAProjectionImpl(MLAProjectionImpl):
                 or (config.qk_head_dim, config.qk_pos_emb_head_dim, config.v_head_dim,
                     config.kv_lora_rank, config.num_attention_heads) != (192, 64, 256, 512, 24)):
             return False
-        try:
-            from ncp_flash_mla import flash_mla_with_kvcache
-        except ImportError:
-            return False
-        return callable(flash_mla_with_kvcache)
+        return _has_compact_mla()
 
     def prepare_compact_plan(self, metadata, page_size, history, lengths):
         from lmdeploy.pytorch.kernels.cuda.compact_mla import prepare_compact_decode, prepare_compact_prefill

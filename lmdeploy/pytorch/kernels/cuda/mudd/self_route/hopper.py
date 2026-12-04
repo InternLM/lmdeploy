@@ -9681,33 +9681,6 @@ def _router5_get_router5(S, R, threads=512, BM=4):
     return _router5_ROUTER_GETTERS[(threads, BM)](S, R, threads)
 
 
-_fintail5_COMPILED = {}
-
-
-_fintail5_D = _cute_D
-
-
-_fintail5_ADD = _cute_ADD
-
-
-_fintail5_EPS = _cute_EPS
-
-
-_batch5_kernels_COMPILED = {}
-
-
-_batch5_kernels_D = _cute_D
-
-
-_batch5_kernels_PRED = 8   # group partials per warp (GROUP=4)
-
-
-_batch5_kernels_ADD = _cute_ADD
-
-
-_batch5_kernels_EPS = _cute_EPS
-
-
 _lean5_kernels_COMPILED = {}
 
 
@@ -10215,10 +10188,7 @@ class _broad5_Plan(_broad4_final_Plan):
         elif M <= 512:
             t = 512
             if (S, R) in _broad4_final_PRED_M512:
-                if R == 1:
-                    self.fused3 = _pred4n_get_fused9_pred_np(S, R, 512)
-                else:
-                    self.fused3 = _pred4n_get_fused9_pred_np(S, R, 512)
+                self.fused3 = _pred4n_get_fused9_pred_np(S, R, 512)
             elif (S, R) in _broad4_final_WIN_M512:
                 self.fused3 = _winner_get_fused9_win_np(S, R, 256)
             elif R == 1:

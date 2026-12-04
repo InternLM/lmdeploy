@@ -506,9 +506,10 @@ class PytorchEngineConfig:
             by the k/v cache. For lmdeploy versions greater than `v0.2.1`,
             it defaults to 0.8, signifying the percentage of FREE GPU memory
             to be reserved for the k/v cache
-        decode_phase_scheduling: NCP concept-clock scheduling. "off" preserves the existing
-            request order. "admission" groups ready requests without holding running rows.
-            "align" also allows an already running row to wait up to three decode steps.
+        decode_phase_scheduling: NCP concept-clock scheduling (ignored by models without a
+            four-token concept clock). Defaults to "align", which groups ready requests and allows
+            a running row to wait once for up to three decode steps. "admission" only reorders
+            ready prefill requests; "off" preserves the original request order.
         prefill_interval: Interval to perform prefill,
             Default 16.
         block_size: paging cache block size, default 64.
@@ -655,7 +656,7 @@ class PytorchEngineConfig:
     kv_transfer_config: KVTransferConfig | dict[str, Any] | None = None
     piecewise_cudagraph_max_tokens: int | None = None
 
-    decode_phase_scheduling: Literal['off', 'admission', 'align'] = 'off'
+    decode_phase_scheduling: Literal['off', 'admission', 'align'] = 'align'
 
     def __post_init__(self):
         if self.decode_phase_scheduling not in ('off', 'admission', 'align'):

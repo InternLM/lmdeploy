@@ -284,7 +284,14 @@ def iter_ncp_phases(info: SequenceInfo, max_rows: int, metadata: NCPMetadata | N
             left = count - consumed[request]
             if not left or not remaining:
                 continue
-            length = min(left, cutoffs[request] - position) if position < cutoffs[request] else 1
+            if position < cutoffs[request]:
+                length = min(left, cutoffs[request] - position)
+            elif start + count > info.prompt_lengths[request] and left > 1:
+                # Merge multi-token replay past the prompt (e.g. preemption recompute)
+                # into bounded chunk phases instead of 1-token serial forwards.
+                length = left
+            else:
+                length = 1
             length = min(length, remaining)
             parts.append((request, position, length))
             consumed[request] += length
@@ -297,7 +304,9 @@ def iter_ncp_phases(info: SequenceInfo, max_rows: int, metadata: NCPMetadata | N
         sub = SequenceInfo(tuple(part[1] for part in parts), tuple(part[2] for part in parts),
                            tuple(info.prompt_lengths[i] for i in requests), tuple(info.state_ids[i] for i in requests))
         phase = NCPMetadata.build(sub)
-        yield NCPPhase(replace(phase, phase_cutoffs=tuple(cutoffs[i] for i in requests)), requests, ranges)
+        phase_cutoffs = tuple(max(cutoffs[i], pos + length) if length > 1 else cutoffs[i]
+                              for i, pos, length in parts)
+        yield NCPPhase(replace(phase, phase_cutoffs=phase_cutoffs), requests, ranges)
 
 
 class NCPPrefixCheckpointPolicy:

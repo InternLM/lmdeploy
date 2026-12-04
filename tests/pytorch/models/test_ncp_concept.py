@@ -358,3 +358,37 @@ def test_inject_concept_handles_strided_weights(num_streams, prepared_scale):
         fused = inject_concept_add(streams, hidden, w_in, d_in, prepared_scale=prepared_scale)
         for got, want in zip(fused, expected):
             assert torch.equal(got, want)
+
+
+def test_iter_ncp_phases_merges_preemption_recompute_past_prompt():
+    from lmdeploy.pytorch.model_inputs import SequenceInfo
+    from lmdeploy.pytorch.models.ncp.metadata import NCPRowLayout
+
+    # prompt=256 + 1024 generated tokens should execute as 2 bounded phases (256 + 1024), not 1025.
+    info = SequenceInfo((0,), (1280,), (256,), (1,))
+    phases = list(iter_ncp_phases(info, 4096))
+    assert [(p.metadata.text.history_lengths, p.metadata.text.query_lengths) for p in phases] == [
+        ((0,), (256,)),
+        ((256,), (1024,)),
+    ]
+    for p in phases:
+        for stage in ('encoder', 'predictor', 'decoder'):
+            NCPRowLayout.build(p.metadata, stage)
+
+    # Unaligned prompt=513 + 1024 generated tokens merges tail + generated suffix into one phase.
+    unaligned = SequenceInfo((0,), (1537,), (513,), (1,))
+    uphases = list(iter_ncp_phases(unaligned, 4096))
+    assert [(p.metadata.text.history_lengths, p.metadata.text.query_lengths) for p in uphases] == [
+        ((0,), (512,)),
+        ((512,), (1025,)),
+    ]
+
+    # Very long recompute stays strictly within max_rows workspace bound.
+    long_info = SequenceInfo((0,), (10000,), (256,), (1,))
+    lphases = list(iter_ncp_phases(long_info, 4096))
+    assert [p.metadata.text.query_lengths for p in lphases] == [(256,), (4096,), (4096,), (1552,)]
+
+    # Ordinary prompt tail (h + q == prompt) keeps existing 1-token tail split when with_prompt_tail isn't applied.
+    prompt_only = SequenceInfo((0,), (258,), (258,), (1,))
+    pphases = list(iter_ncp_phases(prompt_only, 4096))
+    assert [p.metadata.text.query_lengths for p in pphases] == [(256,), (1,), (1,)]

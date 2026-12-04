@@ -57,8 +57,36 @@ def test_public_phase_scheduling_modes():
 
     from lmdeploy import PytorchEngineConfig
 
-    assert PytorchEngineConfig().decode_phase_scheduling == 'off'
-    for mode in ('admission', 'align'):
+    assert PytorchEngineConfig().decode_phase_scheduling == 'align'
+    for mode in ('off', 'admission', 'align'):
         assert PytorchEngineConfig(decode_phase_scheduling=mode).decode_phase_scheduling == mode
     with pytest.raises(ValueError, match='decode_phase_scheduling'):
         PytorchEngineConfig(decode_phase_scheduling='unknown')
+
+
+def test_default_phase_scheduling_scoped_to_four_token_clock():
+    from lmdeploy import PytorchEngineConfig
+    from lmdeploy.pytorch.config import EngineRole
+    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerConfig
+
+    def make_engine(period):
+        return SimpleNamespace(
+            engine_config=PytorchEngineConfig(),
+            specdecode_config=None,
+            dist_config=SimpleNamespace(dp=1),
+            misc_config=SimpleNamespace(enable_chunked_prefill=False),
+            cache_config=SimpleNamespace(
+                max_batches=8, max_prefill_token_num=4096, role=EngineRole.Hybrid,
+                block_size=64, kernel_block_size=64, window_size=-1,
+                enable_prefix_caching=False, prefix_cache_decode_state_interval=0,
+                states_shapes=[], prefill_checkpoint_policy=None, prefill_chunk_policy=None,
+                prefix_cache_save_prompt_tail=False, enable_decode_checkpoints=False,
+            ),
+            model_config=SimpleNamespace(
+                decode_phase_period=period, requires_sequence_info=period == 4,
+                supports_mixed_prefill=period == 4, use_mrope=False,
+            ),
+        )
+
+    assert InputsMakerConfig.from_engine(make_engine(4)).decode_phase_scheduling == 'align'
+    assert InputsMakerConfig.from_engine(make_engine(0)).decode_phase_scheduling == 'off'

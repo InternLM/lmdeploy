@@ -97,16 +97,45 @@ def validate_ncp_geometry(config):
         raise ValueError('NCP rotary_base must be finite and positive.')
 
 
+def _has_module_spec(name: str) -> bool:
+    """Return True when ``name`` and its parent packages are importable."""
+    from importlib.util import find_spec
+    prefix = ''
+    for part in name.split('.'):
+        prefix = f'{prefix}.{part}' if prefix else part
+        try:
+            if find_spec(prefix) is None:
+                return False
+        except ModuleNotFoundError:
+            return False
+    return True
+
+
 def check_ncp_runtime(device, config=None):
     """Check the CUDA dependencies used by NCP's explicit operator paths."""
     if str(device).split(':')[0] != 'cuda':
         raise ValueError('NCP execution currently requires CUDA.')
     if config is not None:
         validate_ncp_geometry(config)
-    from importlib.util import find_spec
     for package in ('transformer_engine', 'fla', 'flash_attn_interface'):
-        if find_spec(package) is None:
+        if not _has_module_spec(package):
             raise ImportError(f'NCP execution requires {package}.')
+    import torch
+    if torch.cuda.is_available() and torch.cuda.get_device_capability(device) == (9, 0):
+        from lmdeploy.utils import get_logger
+        logger = get_logger('lmdeploy')
+        if not _has_module_spec('ncp_flash_mla'):
+            logger.warning(
+                'Optional package ncp_flash_mla is not installed on Hopper; '
+                'compact MLA KV cache will be disabled (falling back to expanded FA3 KV cache, ~20x KV memory).'
+            )
+        missing_cute = [pkg for pkg in ('cutlass.cute', 'cuda.bindings') if not _has_module_spec(pkg)]
+        if missing_cute:
+            logger.warning(
+                'Optional Hopper Self-MUDD dependencies (%s) are not installed; '
+                'falling back to ordered Triton Self-MUDD kernels.',
+                ', '.join(missing_cute),
+            )
 
 
 class NCPModelConfigBuilder(AutoModelConfigBuilder):

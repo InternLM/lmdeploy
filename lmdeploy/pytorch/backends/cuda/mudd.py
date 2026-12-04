@@ -33,6 +33,12 @@ def _hopper_self():
         from lmdeploy.pytorch.kernels.cuda.mudd.self_route.hopper import self_mudd
     except ModuleNotFoundError as exc:
         if exc.name in ('cutlass', 'cutlass.cute', 'cuda', 'cuda.bindings'):
+            from lmdeploy.utils import get_logger
+            get_logger('lmdeploy').warning(
+                'Optional Hopper Self-MUDD dependency %s is not installed; '
+                'falling back to ordered Triton Self-MUDD kernels.',
+                exc.name,
+            )
             return None
         raise
     return self_mudd
