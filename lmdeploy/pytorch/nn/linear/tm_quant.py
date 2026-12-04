@@ -36,10 +36,13 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.tm_quant_modules import LinearTmQuantBuildSpec
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
+from lmdeploy.utils import get_logger
 
 from ..utils import chunk_aligned, get_distribute_size
 from .base import LinearBase
 from .utils import QKVMixin, check_qkv_split_layout
+
+logger = get_logger('lmdeploy')
 
 _LANE_COMPUTE_DTYPE = {'nvfp4': torch.float16, 'ct_fp8': torch.bfloat16}
 _FP8_DTYPE = torch.float8_e4m3fn
@@ -50,6 +53,21 @@ class TmQuantLinearMixin:
 
     lane: str
     cpu_resident = True
+
+    def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
+        """The unquantized identity runs through the native channel.
+
+        The default CPU-direct packing keeps the packed weights on the host,
+        so the eye activation would reach the device GEMM from the host.
+        MLA absorption is served by the ``cpu_resident=False`` modules
+        instead; refuse the host-resident ones loudly.
+        """
+        if self.cpu_resident:
+            raise NotImplementedError(
+                'CPU-resident TurboMind float-quantized linears cannot serve '
+                'get_unquantized_weight: the packed weights live on the host '
+                'while the native GEMM channel runs on the device.')
+        return super().get_unquantized_weight(out_dtype)
 
     @property
     def _fp8_block_out(self):
@@ -66,8 +84,30 @@ class TmQuantLinearMixin:
         return self._fp8_block_out
 
     def _blocked_scale_sections(self, out_features_list):
-        """Per-section scale row counts: ceil(N_i / block_out)."""
+        """Per-section scale row counts: ceil(N_i / block_out).
+
+        Only valid for quantize-then-concatenate checkpoints: each
+        projection was quantized independently, so its scale rows are
+        ``ceil(N_i / 128)``. A checkpoint quantized after physical fusion
+        carries rows covering fused channels — when a section boundary is
+        not a multiple of the block, blocks straddle the boundary and this
+        per-section split silently applies the wrong scales. The two cases
+        are indistinguishable by shape alone (row totals can coincide), so
+        the ambiguous regime warns loudly instead of refusing.
+        """
         block = self._fp8_block_out
+        if len(out_features_list) > 1:
+            boundary = 0
+            for n in out_features_list[:-1]:
+                boundary += n
+                if boundary % block != 0:
+                    logger.warning(
+                        'blocked scale sections %s have a fused boundary at row %d that is not '
+                        'a multiple of the block size %d. Per-section scale rows are only '
+                        'correct for quantize-then-concatenate checkpoints; a checkpoint '
+                        'quantized after physical fusion would be silently mis-scaled. If '
+                        'in doubt, quantize each projection separately.',
+                        list(out_features_list), boundary, block)
         return [(n + block - 1) // block for n in out_features_list]
 
     def _apply(self, fn, recurse=True):
@@ -555,7 +595,24 @@ class QKVTmQuantLinear(MergedTmQuantLinear, QKVMixin):
             chunk_idx = rank // self.num_replicate_kv_heads
 
         param_w = self._target_shard(param, idx)
-        align = 1 if param._weight_type == 'weight_scale' and self._fp8_block_out != 1 else 8
+        # Chunk at head granularity like the dense QKV loader, expressed in
+        # the param's row units: packed weights, fp8 weights, per-channel
+        # scales and nvfp4 weight scales carry one row per channel
+        # (head_size rows per head). A flat alignment splits by ceil-counts
+        # and disagrees with the front-heavy head distribution whenever
+        # heads per rank are uneven. Blocked scales never shard (tp > 1 is
+        # refused at construction).
+        if param._weight_type == 'weight_scale':
+            if self._fp8_block_out != 1:
+                align = 1
+            else:
+                rows_per_head = self.head_size_v if shard_id == 'v' else self.head_size
+                # nvfp4 weight_scale dim0 is one row per output channel, the
+                # same row semantics as fp8 per-channel scales: head-granular
+                # alignment, not channels/16.
+                align = rows_per_head
+        else:
+            align = self.head_size_v if shard_id == 'v' else self.head_size
         weight = chunk_aligned(loaded_weight, chunk_size, 0, align)[chunk_idx]
         param_w.copy_(weight)
 
