@@ -196,6 +196,13 @@ class LinearBase(nn.Module):
         bias = getattr(self, 'bias', None)
         if bias is not None:
             outputs = outputs - bias
+        # Defense-in-depth: implementations that promote the [K, N] plane
+        # to a batched [1, K, N] tensor would otherwise leak [N, K, 1]
+        # through the transpose (the MLA-absorption accessor contract is
+        # exactly two-dimensional).
+        if outputs.dim() == 3:
+            assert outputs.size(0) == 1, 'expected a single [K, N] plane from the packed forward'
+            outputs = outputs.squeeze(0)
         return outputs.T.to(out_dtype)
 
     def _forward_default(self, x, all_reduce: bool, tp_sizes: list[int]):
