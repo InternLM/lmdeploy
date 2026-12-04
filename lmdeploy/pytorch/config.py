@@ -1455,10 +1455,13 @@ class QuantizationConfig:
             if self.ignored_layers and not prefix:
                 raise ValueError('gptq dispatch requires a non-empty canonical module '
                                  'prefix when the checkpoint carries ignore rules')
-            # Exact/ancestor matching, mirroring the compressed-tensors path:
-            # a rule must name the module itself or one of its ancestors.
-            # Substring containment would densify a whole routed-expert stack
-            # from a rule targeting a single expert projection.
+            # Exact/ancestor matching. NOTE: this is *stricter* than the
+            # compressed-tensors matcher (exact/`re:`-only, no ancestor
+            # matching) and looser than the generic substring arm — a ct
+            # checkpoint's ancestor rule never matches a descendant module,
+            # which then stays quantized. Substring containment would
+            # densify a whole routed-expert stack from a rule targeting a
+            # single expert projection.
             is_ignore = any(prefix == rule or prefix.startswith(f'{rule}.') for rule in self.ignored_layers)
             return None if is_ignore else 'awq'
         if self.quant_method == 'compressed-tensors':
