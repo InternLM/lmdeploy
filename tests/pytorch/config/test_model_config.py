@@ -310,6 +310,24 @@ def test_update_torch_dtype_scopes_ct_fp16_force_to_group_128(monkeypatch):
     assert config.dtype == torch.float16
 
 
+def test_update_torch_dtype_auto_falls_back_without_cuda(monkeypatch):
+    import lmdeploy.pytorch.config as pytorch_config
+    from lmdeploy.pytorch.config import _update_torch_dtype
+
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+
+    def fail_if_probed(_device_type):
+        raise AssertionError('BF16 capability must not probe an unavailable CUDA device')
+
+    monkeypatch.setattr(pytorch_config, 'is_bf16_supported', fail_if_probed)
+    config = SimpleNamespace(hf_config=SimpleNamespace(), dtype=None)
+
+    resolved = _update_torch_dtype(config, 'auto', device_type='cuda')
+
+    assert resolved.dtype == torch.float16
+    assert resolved.hf_config.torch_dtype == 'float16'
+
+
 def test_update_torch_dtype_resolves_nested_quantization_for_fp16(monkeypatch):
     """Nested GPTQ metadata forces fp16 like top-level metadata.
 
