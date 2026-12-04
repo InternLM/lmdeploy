@@ -836,3 +836,31 @@ def test_normalizer_accepts_consistent_g_idx_run_length():
     stream = [('m.g_idx', _g_idx(2, 128))] + _mismatch_shard()
     out = dict(normalize_gptq_weights(iter(stream)))
     assert 'm.qweight' in out
+
+
+def test_finalize_leftover_applies_v2_offset():
+    """The finalize leftover flush must apply the resolved checkpoint_format.
+
+    A dropped v2 symmetric W whose qzeros arrive in a later bucket finalizes through the shared state; the leftover
+    flush must convert with v2 semantics (stored zero is the symmetric zero itself, no -1 offset), so the reviewer's
+    all-eights case dequantizes to exactly zero.
+    """
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import (
+        finalize_gptq_weights,
+        new_gptq_normalize_state,
+        normalize_gptq_weights,
+    )
+
+    qweight, scales, qzeros = _gptq_v2_fixture_zero_codes()
+    state = new_gptq_normalize_state()
+
+    first = list(normalize_gptq_weights(iter([
+        ('layers.0.qweight', qweight),
+        ('layers.0.scales', scales),
+    ]), state))
+    assert first == []  # incomplete triple stays staged across buckets
+
+    leftover = dict(finalize_gptq_weights(state, checkpoint_format='gptq_v2'))
+    assert set(leftover) == {'layers.0.qweight', 'layers.0.scales', 'layers.0.qzeros'}
+    deq = awq_dequant(leftover['layers.0.qweight'], leftover['layers.0.scales'], leftover['layers.0.qzeros'])
+    assert bool((deq == 0).all()), f'expected zeros, got {deq.abs().max().item()}'

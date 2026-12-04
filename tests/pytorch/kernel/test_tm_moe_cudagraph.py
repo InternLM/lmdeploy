@@ -31,7 +31,12 @@ import sys
 import pytest
 import torch
 
-from lmdeploy.pytorch.backends.cuda.tm_moe_modules import TurbomindMoeW4A16Impl
+from lmdeploy import turbomind
+
+if not turbomind.is_available():
+    pytest.skip('TurboMind is not built', allow_module_level=True)
+
+from lmdeploy.pytorch.backends.cuda.tm_moe_modules import TurbomindMoeW4A16Impl  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 

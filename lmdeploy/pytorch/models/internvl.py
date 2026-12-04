@@ -19,9 +19,9 @@ from lmdeploy.pytorch.nn import LayerNorm, RMSNorm
 from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_o_proj, build_qkv_proj, build_rowwise_linear
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
-from .patch import build_model_from_hf_config
+from .patch import add_prefix, build_model_from_hf_config
 from .utils.cudagraph import CudaGraphMixin
-from .utils.model import DeployModelMixinV1, vlm_model
+from .utils.model import DeployModelMixinV1, add_language_root_rules, vlm_model
 
 
 class Gating(nn.Module):
@@ -218,7 +218,11 @@ def post_rms_norm(q: torch.Tensor, k: torch.Tensor, weight_q: torch.Tensor, weig
 class InternAttention(nn.Module):
     """Intern vl attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         quantization_config = getattr(config, 'quantization_config', None)
@@ -235,6 +239,7 @@ class InternAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv', prefix),
         )
 
         self.qk_normalization = config.qk_normalization
@@ -267,7 +272,8 @@ class InternAttention(nn.Module):
                                  dtype=dtype,
                                  device=device,
                                  is_tp=True,
-                                 tp_align_size=self.head_dim)
+                                 tp_align_size=self.head_dim,
+                                 prefix=add_prefix('proj', prefix))
 
     def pre_rms_norm(self, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
         """Pre rms norm."""
@@ -327,7 +333,11 @@ class InternAttention(nn.Module):
 class InternMLP(nn.Module):
     """Intern vl mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         from transformers.activations import ACT2FN
         self.config = config
@@ -343,6 +353,7 @@ class InternMLP(nn.Module):
             quant_config=quantization_config,
             is_tp=True,
             dp_disable_tp=True,
+            prefix=add_prefix('fc1', prefix),
         )
 
         self.fc2 = build_rowwise_linear(
@@ -354,6 +365,7 @@ class InternMLP(nn.Module):
             device=device,
             is_tp=True,
             dp_disable_tp=True,
+            prefix=add_prefix('fc2', prefix),
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -366,15 +378,19 @@ class InternMLP(nn.Module):
 class InternVisionEncoderLayer(nn.Module):
     """Intern vision encoder layer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         self.embed_dim = config.hidden_size
         self.intermediate_size = config.intermediate_size
         self.norm_type = getattr(config, 'norm_type', 'rms_norm')
 
-        self.attn = InternAttention(config, dtype=dtype, device=device)
-        self.mlp = InternMLP(config, dtype=dtype, device=device)
+        self.attn = InternAttention(config, dtype=dtype, device=device, prefix=add_prefix('attn', prefix))
+        self.mlp = InternMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
         self.norm1 = NORM2FN[self.norm_type](self.embed_dim, eps=config.layer_norm_eps, dtype=dtype, device=device)
         self.norm2 = NORM2FN[self.norm_type](self.embed_dim, eps=config.layer_norm_eps, dtype=dtype, device=device)
 
@@ -403,11 +419,17 @@ class InternVisionEncoderLayer(nn.Module):
 class InternVisionEncoder(nn.Module):
     """Intern vision encoder."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
-        self.layers = nn.ModuleList(
-            [InternVisionEncoderLayer(config, dtype=dtype, device=device) for idx in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([
+            InternVisionEncoderLayer(config, dtype=dtype, device=device, prefix=f'{prefix}.layers.{idx}')
+            for idx in range(config.num_hidden_layers)
+        ])
 
     def forward(
         self,
@@ -425,12 +447,16 @@ class InternVisionEncoder(nn.Module):
 class InternVisionModel(nn.Module):
     """Intern vision model."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
 
         self.embeddings = InternVisionEmbeddings(config, dtype=dtype, device=device)
-        self.encoder = InternVisionEncoder(config, dtype=dtype, device=device)
+        self.encoder = InternVisionEncoder(config, dtype=dtype, device=device, prefix=add_prefix('encoder', prefix))
 
     def forward(
         self,
@@ -448,6 +474,14 @@ class InternVisionModel(nn.Module):
 
 class InternVLChatModel(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
+    @classmethod
+    def update_quant_config(cls, quant_config):
+        """Also match text-tower rules against the root-stripped spelling."""
+        quant_config = add_language_root_rules(quant_config, 'language_model.')
+        if quant_config is None or quant_config.quant_method == 'compressed-tensors':
+            return quant_config
+        return super().update_quant_config(quant_config)
+
     def __init__(self,
                  config: PretrainedConfig,
                  ctx_mgr: StepContextManager,
@@ -462,7 +496,7 @@ class InternVLChatModel(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self.llm_arch_name = llm_config.architectures[0]
 
         vision_config = config.vision_config
-        self.vision_model = InternVisionModel(vision_config, dtype=dtype, device=device)
+        self.vision_model = InternVisionModel(vision_config, dtype=dtype, device=device, prefix='vision_model')
 
         self.language_model = build_model_from_hf_config(llm_config, dtype=dtype, device=device)
         self.lm_head = self.language_model.lm_head

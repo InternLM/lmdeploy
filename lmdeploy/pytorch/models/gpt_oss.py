@@ -15,7 +15,7 @@ from lmdeploy.pytorch.nn.linear import build_o_proj, build_qkv_proj
 from lmdeploy.pytorch.nn.moe import build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
-from .patch import get_build_model_context
+from .patch import add_prefix, get_build_model_context
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
 
@@ -27,6 +27,7 @@ class GptOssAttention(nn.Module):
                  config: PretrainedConfig,
                  attention_type: str,
                  layer_idx: int,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
                  device: torch.device = None):
         super().__init__()
@@ -47,7 +48,8 @@ class GptOssAttention(nn.Module):
                                        quant_config=quantization_config,
                                        dtype=dtype,
                                        device=device,
-                                       num_replicate_kv_heads=num_replicate_kv_heads)
+                                       num_replicate_kv_heads=num_replicate_kv_heads,
+                                       prefix=add_prefix('qkv_proj', prefix))
 
         # rotary embedding
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -76,7 +78,8 @@ class GptOssAttention(nn.Module):
                                    quant_config=quantization_config,
                                    dtype=dtype,
                                    device=device,
-                                   is_tp=True)
+                                   is_tp=True,
+                                   prefix=add_prefix('o_proj', prefix))
 
         # sinks
         self.sinks = self.build_sinks(config, device)
@@ -187,6 +190,7 @@ class GptOssExperts(nn.Module):
     def __init__(self,
                  config: PretrainedConfig,
                  layer_idx: int,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
                  device: torch.device = None):
         super().__init__()
@@ -214,6 +218,7 @@ class GptOssExperts(nn.Module):
             all_reduce=True,
             layer_idx=layer_idx,
             act_func=self._gateup_act,
+            prefix=prefix,
         )
 
     def forward(self, hidden_states: torch.Tensor, router_indices, routing_weights) -> torch.Tensor:
@@ -255,12 +260,17 @@ class GptOssMLP(nn.Module):
     def __init__(self,
                  config: PretrainedConfig,
                  layer_idx: int,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
                  device: torch.device = None):
         super().__init__()
         self.layer_idx = layer_idx
         self.router = GptOssTopKRouter(config, dtype=dtype, device=device)
-        self.experts = GptOssExperts(config, layer_idx, dtype=dtype, device=device)
+        self.experts = GptOssExperts(config,
+                                     layer_idx,
+                                     prefix=add_prefix('experts', prefix),
+                                     dtype=dtype,
+                                     device=device)
 
     def forward(self, hidden_states, all_routed_experts: torch.Tensor = None):
         router_scores, router_indices = self.router(hidden_states)  # (num_experts, seq_len)
@@ -276,6 +286,7 @@ class GptOssDecoderLayer(nn.Module):
     def __init__(self,
                  config: PretrainedConfig,
                  layer_idx: int,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
                  device: torch.device = None):
         super().__init__()
@@ -285,10 +296,15 @@ class GptOssDecoderLayer(nn.Module):
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = GptOssAttention(config, self.attention_type, layer_idx=layer_idx, dtype=dtype, device=device)
+        self.self_attn = GptOssAttention(config,
+                                         self.attention_type,
+                                         layer_idx=layer_idx,
+                                         prefix=add_prefix('self_attn', prefix),
+                                         dtype=dtype,
+                                         device=device)
 
         # build MLP
-        self.mlp = GptOssMLP(config, layer_idx, dtype=dtype, device=device)
+        self.mlp = GptOssMLP(config, layer_idx, prefix=add_prefix('mlp', prefix), dtype=dtype, device=device)
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -351,7 +367,7 @@ class GptOssModel(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            GptOssDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            GptOssDecoderLayer(config, layer_idx, prefix=f'model.layers.{layer_idx}', dtype=dtype, device=device)
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -428,7 +444,12 @@ class GptOssForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         # build model
         self.model = GptOssModel(config, dtype=dtype, device=device)
         # build lm_head
-        self.lm_head = self.build_lm_head(config.hidden_size, config.vocab_size, bias=False, dtype=dtype, device=device)
+        self.lm_head = self.build_lm_head(config.hidden_size,
+                                          config.vocab_size,
+                                          bias=False,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=add_prefix('lm_head', ''))
 
         # for router replay
         bm_ctx = get_build_model_context()
