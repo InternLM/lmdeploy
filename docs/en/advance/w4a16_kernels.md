@@ -24,14 +24,18 @@ TurboMind dense lane only.
 
 ## Kernel classes
 
-| Class   | Formats       | `off` semantics                       |
-| ------- | ------------- | ------------------------------------- |
-| `w4a16` | AWQ INT4/INT8 | Triton fallback (the historical path) |
+| Class         | Formats                   | `off` semantics                                                                                                           |
+| ------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `w4a16`       | AWQ INT4                  | Triton fallback (the historical path)                                                                                     |
+| `moe_grouped` | AWQ INT4 (routed experts) | Triton fallback for the dense lane; the routed-expert MoE module raises — the AWQ Triton path has no grouped-expert route |
 
 Classes whose TurboMind lane is the only implementation (introduced by
 later PRs of the stack: NVFP4, CT-FP8, MXFP4) have no Triton fallback:
 `off` — and any probe failure — raises a descriptive
-`ValueError`/`RuntimeError` at model build.
+`ValueError`/`RuntimeError` at model build. Note that turning `w4a16`
+(or the legacy variable) `off`/`triton` also disables `moe_grouped`:
+an AWQ MoE checkpoint then raises at build instead of serving through
+the TurboMind route.
 
 ## Legacy variable
 
