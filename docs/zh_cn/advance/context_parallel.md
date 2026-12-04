@@ -29,7 +29,7 @@ lmdeploy serve api_server Qwen/Qwen3-235B-A22B --tp 8 --cp 2
 
 解码上下文并行（Decode Context Parallelism，DCP）在一个注意力副本内，沿序列长度维度切分同一条请求的 KV 缓存。`dcp` 指定**每个 DCP 组使用的 GPU 数**。默认值 `dcp=1` 表示关闭 DCP。
 
-PyTorch 后端使用 `--dcp`，支持基于 FlashMLA 的稠密 MLA、稀疏 DSA，以及具有 KV 头副本的 GQA。对原本重复存储的 KV 缓存进行分片，可以提高有效缓存容量。TurboMind 后端使用 `--cp`。
+PyTorch 后端使用 `--dcp`，支持基于 FlashMLA 的稠密 MLA、稀疏 DSA，以及具有 KV 头副本的 GQA。对原本重复存储的 KV 缓存进行分片，可以提高有效缓存容量。
 
 ```bash
 lmdeploy serve api_server <mla-model> --backend pytorch --tp 4 --dcp 2
