@@ -251,13 +251,17 @@ class FusedMoETmW4A16(FusedMoEBase):
             'down.qzeros': self.down.qzeros,
         })
 
-    def sleep_release(self):
-        """Free the packed expert handles ahead of ``Module.to``.
+    def sleep_release(self, level: int = 1):
+        """Release packed handles and sleep-level-specific source buffers.
 
-        The packed weights are not registered tensors, so the model move cannot free them. Modules with spilled torch
-        weights keep their CPU copies authoritative.
+        Level 1 keeps CPU spills for re-packing on wakeup. Level 2 rebuilds the model, so its spills must be released
+        before the replacement model allocates another checkpoint copy.
         """
         self.impl.sleep_release()
+        if level == 2:
+            if self._spill is not None:
+                self._spill.clear()
+            return
         if self.gate_up.qweight.numel() == 0:
             # Already spilled; the CPU copies stay authoritative.
             return

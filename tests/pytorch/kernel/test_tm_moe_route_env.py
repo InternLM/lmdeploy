@@ -23,15 +23,15 @@ def test_route_env_three_states(monkeypatch):
     """
     import lmdeploy.pytorch.envs as envs
 
-    monkeypatch.setattr(envs, 'w4a16_gemm_backend', 'off')
+    monkeypatch.setattr(envs, '_w4a16_gemm_backend_legacy', 'off')
     reason = tm_moe_route(group_size=128, w_bit=4, dtype=torch.float16, hidden_dim=4096, ffn_dim=2048)
     assert reason is not None and 'off' in reason
 
-    monkeypatch.setattr(envs, 'w4a16_gemm_backend', 'auto')
+    monkeypatch.setattr(envs, '_w4a16_gemm_backend_legacy', 'auto')
     reason = tm_moe_route(group_size=128, w_bit=3, dtype=torch.float16, hidden_dim=4096, ffn_dim=2048)
     assert reason is not None and 'w_bit' in reason
 
-    monkeypatch.setattr(envs, 'w4a16_gemm_backend', 'turbomind')
+    monkeypatch.setattr(envs, '_w4a16_gemm_backend_legacy', 'turbomind')
     with pytest.raises(RuntimeError, match='TurboMind grouped MoE'):
         tm_moe_route(group_size=128, w_bit=3, dtype=torch.float16, hidden_dim=4096, ffn_dim=2048)
 
@@ -40,6 +40,18 @@ def test_route_env_rejects_bad_group_size(monkeypatch):
     """A non-positive group size declines before the registry walk."""
     import lmdeploy.pytorch.envs as envs
 
-    monkeypatch.setattr(envs, 'w4a16_gemm_backend', 'auto')
+    monkeypatch.setattr(envs, '_w4a16_gemm_backend_legacy', 'auto')
     reason = tm_moe_route(group_size=0, w_bit=4, dtype=torch.float16, hidden_dim=4096, ffn_dim=2048)
     assert reason is not None and 'group_size' in reason
+
+
+def test_dense_override_keeps_grouped_kernel_independent(monkeypatch):
+    """A dense-only override must not become the grouped legacy default."""
+    import lmdeploy.pytorch.envs as envs
+
+    monkeypatch.setattr(envs, 'w4a16_gemm_backend', 'triton')
+    monkeypatch.setattr(envs, '_w4a16_gemm_backend_legacy', 'auto')
+    monkeypatch.setenv('LMDEPLOY_TM_KERNELS', 'w4a16=off')
+
+    assert envs.tm_kernel_state('w4a16') == 'off'
+    assert envs.tm_kernel_state('moe_grouped') == 'auto'
