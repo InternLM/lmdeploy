@@ -275,7 +275,7 @@ class Glm4MoE(nn.Module):
         # shared experts
         shared_states = self.shared_experts(hidden_states)
 
-        out_states += shared_states
+        out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch_size, sequence_length, -1)
 
         if self._all_reduce:
