@@ -38,9 +38,9 @@ def _resolve_ct_fp8_layout(weights: Mapping[str, Any]) -> tuple[int, int | None,
     with ``block_structure == [128, 128]`` and a null ``group_size``; the
     ground truth is e.g. RedHatAI/Qwen3-0.6B-FP8-BLOCK, whose
     ``.weight_scale`` is bf16 ``[ceil(N/128), ceil(K/128)]`` N-first and
-    ``.weight`` is e4m3 ``[N, K]``). The legacy ``group``/``tensor_group``
-    128 spellings keep working. Shared by the PT engine parser and the
-    TurboMind converter so the two cannot drift.
+    ``.weight`` is e4m3 ``[N, K]``). Groupwise scales use
+    ``[N, ceil(K/128)]`` and are rejected because this lane has no matching
+    weight-format geometry. Shared by both engines so they cannot drift.
     """
     ct_format = 'float-quantized'
     if weights.get('num_bits') != 8:
@@ -59,10 +59,10 @@ def _resolve_ct_fp8_layout(weights: Mapping[str, Any]) -> tuple[int, int | None,
                              'Only [128, 128] is supported.')
         return 8, None, True, ct_format
     if strategy in ('tensor_group', 'group') and group_size == 128:
-        return 8, 128, True, ct_format
+        raise ValueError('Unsupported groupwise float-quantized layout: scales shaped '
+                         '[N, ceil(K/128)] are not 128-by-128 block scales.')
     raise ValueError(f'Unsupported float-quantized weights layout: strategy={strategy!r}, '
-                     f'group_size={group_size!r}. Supported: channel (no group), block [128, 128], '
-                     'or group/tensor_group 128.')
+                     f'group_size={group_size!r}. Supported: channel (no group) or block [128, 128].')
 
 
 def _parse_compressed_tensors_config(quant_config: Mapping[str, Any]):
@@ -236,7 +236,12 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
         # gets its clean ValueError, so a truthy non-Mapping must not turn
         # into an AttributeError here.
         config_groups = quantization_config.get('config_groups')
-        ct_weights = config_groups.get('group_0', {}).get('weights') if isinstance(config_groups, Mapping) else None
+        # Same only-entry selection as _parse_compressed_tensors_config:
+        # Ornith-style checkpoints name the group `config_group_0`.
+        ct_weights = None
+        if isinstance(config_groups, Mapping) and config_groups:
+            group = config_groups.get('group_0') or config_groups[sorted(config_groups)[0]]
+            ct_weights = group.get('weights') if isinstance(group, Mapping) else None
         if isinstance(ct_weights, Mapping) and ct_weights.get('group_size') == 128:
             # Group-128 dense linears normalize into the fp16 AWQ family at
             # load time. Group-32 checkpoints keep their dtype: the packed

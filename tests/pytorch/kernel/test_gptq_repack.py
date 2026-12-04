@@ -674,7 +674,7 @@ def test_convert_checkpoint_gathers_shards_and_rewrites_metadata(tmp_path, monke
 
     hf_config = SimpleNamespace(to_dict=lambda: config)
     monkeypatch.setattr(converter, 'get_model_arch', lambda *_args, **_kwargs: ('Stub', hf_config))
-    monkeypatch.setattr(converter, '_build_quantized_formats', lambda *_args: [])
+    monkeypatch.setattr(converter, '_build_quantized_formats', lambda *_args, **_kwargs: [])
     monkeypatch.setattr(converter, '_get_executable_dtypes', lambda *_args: ['float16'])
     monkeypatch.setattr(converter, '_torch_dtype_to_cpp', lambda _dtype: 'float16')
     monkeypatch.setattr(converter, '_get_and_verify_max_len', lambda *_args: 2048)
