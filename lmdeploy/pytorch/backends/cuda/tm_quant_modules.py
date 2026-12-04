@@ -12,9 +12,13 @@ Serving queries (registry-verified on SM86):
 
 - ``nvfp4``: NVFP4Format, fp16 compute; inputs are widened/narrowed to
   half in python like the W4A16 route.
-- ``ct_fp8``: FP8Format, bf16 compute with ``input_dtype`` fp8; the
-  kernel quantizes activations dynamically (CT `token` strategy), so the
-  python side passes bf16 activations untouched.
+- ``ct_fp8``: FP8Format, bf16 compute. The checkpoint's calibrated
+  per-token activation quantization is a function of the serving GPU:
+  on SM90 the quantized-input families run the e4m3 dynamic quant;
+  on SM75/80/86 the only families declare bf16 activations, so
+  bf16 inputs pass through **unquantized** (weights-only W8A16
+  serving). Callers relying on the calibrated W8A8 numerics should
+  verify against their serving arch.
 """
 
 from typing import TYPE_CHECKING
@@ -122,9 +126,11 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
             raise RuntimeError(
                 'TurboMind linear channel is unavailable on this installation.'
             ) from err
-        # Retire the previous handles only after the channel check: a failed
-        # update keeps serving the previous good weights instead of leaving
-        # the layer handle-less.
+        # Retire the previous handles only after the channel-import check: an
+        # unavailable channel keeps serving the previous good weights. Pack
+        # failures past this point (shape rejects, finalize errors, OOM)
+        # leave the layer handle-less — forward raises until a corrected
+        # update re-packs — matching the dense and grouped lanes.
         self._release()
         get_linear, fmt_cls = loaded
 
@@ -254,13 +260,27 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
         )
 
 
+_quant_route_reason_cache: dict[tuple[str, int | None], str | None] = {}
+
+
 def _quant_route_reason(lane: str, fp8_block_out: int | None) -> str | None:
-    """Why the registry declines this lane's plan, or None when accepted."""
+    """Why the registry declines this lane's plan, or None when accepted.
+
+    Memoized per (lane, fp8_block_out): the registry verdict is device-
+    deterministic, but each uncached query constructs and destroys a
+    Linear executor (device-wide sync in ``close``) — O(#linears) startup
+    syncs without the cache.
+    """
+    key = (lane, fp8_block_out)
+    if key in _quant_route_reason_cache:
+        return _quant_route_reason_cache[key]
     try:
         from lmdeploy.turbomind.linear import get_linear
         from lmdeploy.turbomind.weight_format import FP8Format, NVFP4Format
     except Exception as e:  # pragma: no cover - import failure path
-        return f'TurboMind linear channel failed to import: {e}'
+        reason = f'TurboMind linear channel failed to import: {e}'
+        _quant_route_reason_cache[key] = reason
+        return reason
     fmt_kwargs, input_dtype, compute_dtype = _lane_plan_kwargs(lane, fp8_block_out)
     fmt_cls = NVFP4Format if lane == 'nvfp4' else FP8Format
     try:
@@ -270,7 +290,10 @@ def _quant_route_reason(lane: str, fp8_block_out: int | None) -> str | None:
             input_dtype=input_dtype,
         )
     except NotImplementedError as e:
-        return f'no GEMM family accepts the {lane} plan: {e}'
+        reason = f'no GEMM family accepts the {lane} plan: {e}'
+        _quant_route_reason_cache[key] = reason
+        return reason
+    _quant_route_reason_cache[key] = None
     return None
 
 
