@@ -47,7 +47,10 @@ from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutpu
 from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
 from lmdeploy.pytorch.weight_loader.model_weight_loader import (
     ModelWeightLoader,
+    finalize_ct_weights,
     load_model_weights,
+    new_ct_normalize_state,
+    normalize_ct_weights,
     process_weights_after_loading,
 )
 from lmdeploy.serve.openai.protocol import (
@@ -419,6 +422,11 @@ class BaseModelAgent:
         trust_remote_code (bool): Trust remote code
     """
 
+    # ct staging across one update transaction (buckets until finished).
+    # Class-level default so agents built through ``__new__`` (engine test
+    # doubles) see ``None`` instead of missing the attribute.
+    _ct_normalize_state: dict | None = None
+
     def __init__(
         self,
         model_path: str,
@@ -501,6 +509,8 @@ class BaseModelAgent:
         self._update_params_ipc_event: torch.cuda.Event | None = None
         self._rl_store_needs_commit = misc_config.empty_init and self._rl_store_versioning_enabled()
         self._checkpoint_engine_zmq_ctx: Any = None
+        # ct staging across one update transaction (buckets until finished)
+        self._ct_normalize_state: dict | None = None
 
         # disaggregated weight-update process groups, keyed by group_name
         self._pending_weight_group: str | None = None
@@ -1692,8 +1702,12 @@ class BaseModelAgent:
         patched_model = build_patched_model(self.model_config, device=device, build_model_ctx=build_model_ctx)
         logger.debug(msg_with_rank(rank, 'loading weights.'))
         if not self.misc_config.empty_init:
+            quant_config = self.model_config.quant_config
+            normalize_ct = (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
+                            and getattr(quant_config, 'group_size', None) == 128)
             load_model_weights(patched_model, model_path, device=device,
-                               runai_config=self.backend_config.model_loader_extra_config)
+                               runai_config=self.backend_config.model_loader_extra_config,
+                               normalize_ct=normalize_ct)
         if adapters is not None:
             logger.debug(msg_with_rank(rank, 'loading adapters.'))
             add_adapters(patched_model, adapters, dtype=self.model_config.dtype, device=device)
@@ -2090,6 +2104,33 @@ class BaseModelAgent:
         if self._rl_store_versioning_enabled():
             self._rl_store_needs_commit = True
 
+    def _ct_normalize(self):
+        """Whether weight streams of this model carry group-128 ct keys.
+
+        Group-128 dense ct checkpoints normalize to the canonical AWQ layout at load time; group-32 packed ct keys (MoE
+        experts) are consumed raw and must pass through untouched.
+        """
+        model_config = getattr(self, 'model_config', None)
+        quant_config = getattr(model_config, 'quant_config', None)
+        return (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
+                and getattr(quant_config, 'group_size', None) == 128)
+
+    def _renamed_update_weights(self, weights, target):
+        """Rename one update stream for ``target``, translating ct keys."""
+        if self._ct_normalize():
+            # One staging state spans the whole update transaction: a module
+            # may arrive split across buckets. Tensors handed to the
+            # normalizer own their storage, so reused IPC buffers cannot
+            # corrupt staged data. _finalize_updated_weights validates the
+            # leftovers and resets the state when the update finishes.
+            if self._ct_normalize_state is None:
+                self._ct_normalize_state = new_ct_normalize_state()
+            renamed = normalize_ct_weights(weights, self._ct_normalize_state)
+            renamed = ModelWeightLoader._rename_weights_iterator(renamed, target)
+        else:
+            renamed = ModelWeightLoader._rename_weights_iterator(weights, target)
+        return list(renamed)
+
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str):
         """Load one externally supplied bucket into the target and draft
         models.
@@ -2108,13 +2149,18 @@ class BaseModelAgent:
                                             (spec_model, draft_weights, 'draft')]:
             if target is None or not target_weights:
                 continue
-            renamed = list(ModelWeightLoader._rename_weights_iterator(target_weights, target))
+            renamed = self._renamed_update_weights(target_weights, target)
             logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
             with torch.inference_mode():
                 target.load_weights(iter(renamed))
 
     def _finalize_updated_modules(self):
         """Finalize refreshed target and draft weights before graph reuse."""
+        # An update transaction that ends with a staged-but-incomplete module
+        # is a corrupt bucket sequence: raise instead of leaving state behind.
+        if self._ct_normalize_state is not None:
+            finalize_ct_weights(self._ct_normalize_state)
+            self._ct_normalize_state = None
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         try:
@@ -2361,7 +2407,7 @@ class BaseModelAgent:
                 if m is None or not w:
                     continue
 
-                w = list(ModelWeightLoader._rename_weights_iterator(w, m))
+                w = self._renamed_update_weights(w, m)
                 logger.debug(f'Update_params: {tag}_num_tensors={len(w)}')
                 m.load_weights(iter(w))
 
