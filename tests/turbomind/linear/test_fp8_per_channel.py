@@ -11,8 +11,15 @@ import math
 import pytest
 import torch
 
-from lmdeploy.turbomind.converter import _build_quantized_formats
-from lmdeploy.turbomind.weight_format import FP8Format
+from lmdeploy import turbomind
+
+if not turbomind.is_available():
+    # The converter/weight_format imports below dereference the native
+    # TurboMind extension at module scope.
+    pytest.skip('TurboMind is not built', allow_module_level=True)
+
+from lmdeploy.turbomind.converter import _build_quantized_formats  # noqa: E402
+from lmdeploy.turbomind.weight_format import FP8Format  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA not available')
 
