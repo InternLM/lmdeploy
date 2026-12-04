@@ -22,12 +22,6 @@ pytestmark = [
 ]
 
 
-def _model_dir():
-    """Resolve the golden checkpoint through the configured model hub."""
-    from lmdeploy.utils import get_model
-
-    return get_model(HF_AWQ_MODEL)
-
 
 def _dump_tiny_reference(tmp_path, tiny_dir):
     """Dump the Triton-path reference for the tiny model in-process.
@@ -45,10 +39,10 @@ def _dump_tiny_reference(tmp_path, tiny_dir):
 
 
 def _make_tiny_model(tmp_path, seed):
-    from lmdeploy.utils import get_model
+    from tests.pytorch.engine.golden_gate_support import model_dir
     from tests.turbomind.tiny_ct import gen_tiny_ct_hf
 
-    tokenizer_src = get_model(HF_AWQ_MODEL)
+    tokenizer_src = model_dir(HF_AWQ_MODEL)
     tiny_dir = os.path.join(str(tmp_path), f'tiny_ct_seed{seed}')
     gen_tiny_ct_hf(tiny_dir, tokenizer_src, seed=seed)
     return tiny_dir
@@ -294,9 +288,11 @@ class TestGoldenGate:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from w4a16_golden import PROMPTS, dump_reference, gate_against, run_engine
 
-        model_dir = _model_dir()
-        reference = dump_reference(model_dir, str(tmp_path / 'awq_ref.json'))
-        results = run_engine(model_dir, PROMPTS, backend='turbomind')
+        from tests.pytorch.engine.golden_gate_support import model_dir
+
+        model_dir_path = model_dir(HF_AWQ_MODEL)
+        reference = dump_reference(model_dir_path, str(tmp_path / 'awq_ref.json'))
+        results = run_engine(model_dir_path, PROMPTS, backend='turbomind')
         gate = gate_against(reference, results)
         assert gate['top1_agreement'] >= 0.97, gate
         # Greedy compares whole 16-token continuations, so one tie flip at the

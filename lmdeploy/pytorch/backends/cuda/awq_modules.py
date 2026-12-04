@@ -71,7 +71,11 @@ class AwqLinearW4A16Impl(LinearW4A16Impl):
 
 def _build_linear_w4a16(spec: LinearW4A16BuildSpec) -> LinearW4A16Impl:
     """Build the selected CUDA W4A16 linear implementation."""
-    state = _envs.tm_kernel_state('w4a16')
+    # Read the same resolved provider the other consumers (_prefer_tm_gemm,
+    # _build_linear_tm_gemm) read. tm_kernel_state re-derives the class from
+    # the raw legacy snapshot, which post-import attribute updates (and the
+    # routing tests) never reach.
+    state = {'auto': 'auto', 'turbomind': 'on'}.get(_envs.w4a16_gemm_backend, 'off')
 
     if state in ('auto', 'on'):
         reason = turbomind_support_reason(spec.in_features, spec.out_features,

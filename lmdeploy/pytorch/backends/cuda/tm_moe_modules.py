@@ -126,6 +126,8 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
         # False until the first pack published. Hot updates must not publish
         # while a concurrent forward may run on any engine stream.
         self._published = False
+        self._ready_event: torch.cuda.Event | None = None
+        self._ready_waited = False
         # None means the fusion probe has not run yet. False is sticky: the
         # SM86 u4 families have no gated-silu block, and re-probing on every
         # hot update would waste a failed pack.
@@ -271,6 +273,13 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
             # after the packing work completes.
             torch.cuda.current_stream().synchronize()
         else:
+            # Initial load: no forward is in flight while weights load, so
+            # the per-module sync is dropped. Record the packing completion
+            # as an event instead; the consuming stream waits on it exactly
+            # once before its first use of the handles.
+            self._ready_event = torch.cuda.Event()
+            self._ready_event.record(torch.cuda.current_stream())
+            self._ready_waited = False
             self._published = True
 
         self._w13 = new_w13
@@ -298,6 +307,12 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
         """Run the routed experts on the blocked slot layout and reduce."""
         if self._w_down is None or (self._w13 is None and (self._w_gate is None or self._w_up is None)):
             raise RuntimeError('update_weights() must run before forward (TM packed expert weights missing)')
+        # Initial load publishes the packed handles while their packing
+        # kernels may still run on the loading stream. Wait on the recorded
+        # readiness event exactly once, before any kernel consumes them.
+        if self._ready_event is not None and not self._ready_waited:
+            self._ready_event.wait(torch.cuda.current_stream())
+            self._ready_waited = True
         linear = self._linear
 
         # Deferred like _get_sorted_idx in blocked_route: kernel modules
