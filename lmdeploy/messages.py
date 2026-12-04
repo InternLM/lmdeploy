@@ -670,7 +670,7 @@ class PytorchEngineConfig:
         assert self.dtype in ['auto', 'float16', 'bfloat16']
         assert self.tp >= 1, 'invalid tp'
         assert self.dcp >= 1, 'invalid dcp'
-        assert self.tp % self.dcp == 0, 'tp must be divisible by dcp'
+        # DistConfig checks DCP divisibility once the attention TP size is known.
         if self.dcp > 1:
             assert self.device_type == 'cuda', 'DCP requires CUDA'
             assert self.kv_transfer_config is None, 'DCP does not support KV-cache connectors'

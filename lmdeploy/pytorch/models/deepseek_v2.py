@@ -189,6 +189,16 @@ def execute_batch(inputs: list, fn, delta_stages: int = 0, exec_type: ExecType =
     return [worker.output for worker in worker_list]
 
 
+def validate_moe_microbatch(config) -> None:
+    """Reject MoE splits that would reuse full-batch DCP metadata."""
+    dist_config = get_dist_manager().current_config()
+    if (dist_config.enable_microbatch and dist_config.dp > 1 and dist_config.dcp > 1
+            and config.first_k_dense_replace < config.num_hidden_layers):
+        raise ValueError('DCP with --enable-microbatch is unsupported for the two-way MoE split: '
+                         'each microbatch needs its own attention metadata. '
+                         'Omit --enable-microbatch.')
+
+
 def get_new_meta(attn_metadata, start_idx: int, end_idx: int):
     new_attn_metadata = deepcopy(attn_metadata)
     new_attn_metadata.block_offsets = attn_metadata.block_offsets[start_idx:end_idx, ...]
@@ -1048,6 +1058,7 @@ class DeepseekV2Model(nn.Module):
 
     def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
         super().__init__()
+        validate_moe_microbatch(config)
         self.config = config
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size

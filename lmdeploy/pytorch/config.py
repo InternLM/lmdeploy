@@ -293,8 +293,6 @@ class DistConfig:
         assert self.dp_rank < self.dp
         assert self.dp >= 1
         assert self.dcp >= 1
-        if self.dcp > 1:
-            assert self.dp == 1 and self.ep == 1, 'DCP currently requires dp=1 and ep=1'
 
         dp = self.dp
         tp = self.tp
@@ -323,8 +321,14 @@ class DistConfig:
         # attn tp
         self.attn_tp = self.attn_tp or self.world_size // dp
         self.tp = self.attn_tp
-        assert self.attn_tp % self.dcp == 0, (
-            f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
+        if self.dcp > 1:
+            if self.attn_tp * dp != world_size:
+                raise ValueError(f'DCP requires attn_tp ({self.attn_tp}) times dp ({dp}) '
+                                 f'to equal world_size ({world_size})')
+            assert self.attn_tp % self.dcp == 0, (
+                f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
+            if ep > 1 and self.moe_tp != 1:
+                raise ValueError('DCP with expert parallelism requires moe_tp_size=1')
         if self.mlp_tp > 1:
             assert (self.mlp_tp >= self.attn_tp
                     and self.mlp_tp % self.attn_tp == 0), (f'mlp_tp {self.mlp_tp}, attn_tp {self.attn_tp}')
@@ -804,7 +808,7 @@ class ModelConfig:
                 replicas = model_config.num_replicate_key_value_heads
                 assert replicas % dist_config.dcp == 0, (
                     'GQA DCP groups must share replicated KV heads: '
-                    f'KV replication factor {replicas} must be divisible by dcp {dist_config.dcp}')
+                    f'KV replication factor {replicas} at attn_tp {tp} must be divisible by dcp {dist_config.dcp}')
             assert model_config.sliding_window < 0, 'DCP does not support sliding-window attention'
             if model_config.mla_index_topk is not None:
                 from lmdeploy.pytorch import envs

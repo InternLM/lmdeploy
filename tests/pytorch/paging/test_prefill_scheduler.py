@@ -48,23 +48,27 @@ def test_scheduler_publishes_cached_tokens_for_accepted_prefix_hit():
 
 
 @pytest.mark.parametrize('no_drop', [False, True])
-def test_scheduler_ar_spec_prefix_hit_obeys_block_drop_policy(no_drop):
+@pytest.mark.parametrize('dcp', [1, 2])
+def test_scheduler_ar_spec_prefix_hit_obeys_block_drop_policy(no_drop, dcp):
     from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
-    block_size = 16
+    block_size = 64
+    page_tokens = block_size * dcp
     strategy = ARSpecSequenceStrategy(recompute_blocks=0 if no_drop else 1)
     seq_meta = SequenceMeta(block_size, strategy=strategy)
     cache_config = CacheConfig(max_batches=1,
                                block_size=block_size,
+                               dcp=dcp,
                                num_cpu_blocks=0,
                                num_gpu_blocks=8,
                                enable_prefix_caching=True)
     scheduler_config = SchedulerConfig(max_batches=1,
-                                       max_session_len=128,
+                                       max_session_len=4 * page_tokens,
                                        max_request_output_len=64,
                                        eviction_type='recompute')
     scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
 
-    token_ids = [1] * block_size + [2] * block_size + [3] * block_size + [4]
+    # A half-full last logical page exposes rounding by the rank-local block size.
+    token_ids = [1] * page_tokens + [2] * page_tokens + [3] * page_tokens + [4] * (page_tokens // 2 + 1)
     cached = scheduler.add_session(0).add_sequence(token_ids)
     scheduler.block_manager.allocate(cached)
     scheduler.block_trie.allocate(cached)
@@ -77,7 +81,7 @@ def test_scheduler_ar_spec_prefix_hit_obeys_block_drop_policy(no_drop):
     output = scheduler.schedule(is_prefill=True)
 
     assert output.running == [seq]
-    expected_hit = block_size * (3 if no_drop else 2)
+    expected_hit = page_tokens * (3 if no_drop else 2)
     assert seq.prefix_cache.recompute_overlap.recompute_blocks == (0 if no_drop else 1)
     assert seq.num_history_ids == expected_hit
     assert seq.cached_tokens == expected_hit

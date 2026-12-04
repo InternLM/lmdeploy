@@ -767,6 +767,26 @@ class TestBlockTrie(BlockTrieTestMixin):
         assert node is not None
         assert node.prefix_len == 0
 
+    @pytest.mark.parametrize('block_size', [64])
+    def test_dcp_logprob_prefix_cannot_resume_inside_an_image(self, cache_config, scheduler_config, seq_meta,
+                                                             block_size):
+        cache_config.dcp = 2
+        scheduler_config.max_session_len = 4 * block_size + 1
+        scheduler = Scheduler(scheduler_config, cache_config, seq_meta)
+        session = scheduler.add_session(0)
+        token_ids = [99] * (4 * block_size + 1)
+        # Scoring starts at 194. Rounding to a 128-token page lands inside [120, 150).
+        image = self._image_multimodals(120, 150, 1.0)
+        cached = session.add_sequence(token_ids, multimodals=image)
+        scheduler.block_manager.allocate(cached)
+        scheduler.block_trie.allocate(cached)
+
+        scored = session.add_sequence(token_ids, multimodals=self._image_multimodals(120, 150, 1.0),
+                                      sampling_param=SamplingParam(num_logprobs=0, logprob_start_len=194))
+        scheduler.block_trie.match(scored)
+        assert scored.num_history_ids == 0
+        assert len(scored.logical_blocks) == 0
+
     def test_match_multimodal_identity_order_is_canonical(self, block_trie, block_mgr, scheduler):
         sess = scheduler.add_session(0)
         block_size = sess.seq_meta.block_size
