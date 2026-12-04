@@ -54,7 +54,7 @@ def prepare_dspark_hf_config(config: Any) -> Any:
     is_raw = speculators_type == 'dspark' or 'DSparkDraftModel' in architectures
     nested = _get(config, 'transformer_layer_config', None)
     if is_raw and nested is not None:
-        backbone_type = _get(nested, 'model_type', None)
+        backbone_type = _get(nested, 'model_type', 'qwen3')
         if backbone_type != 'qwen3':
             raise ValueError(f'DSpark requires a nested Qwen3 draft backbone, got {backbone_type!r}.')
         outer_aux_ids = _get(config, 'aux_hidden_state_layer_ids', None)
@@ -276,13 +276,13 @@ def validate_dspark_prefix_config(model_config, cache_config, specdecode_config,
     if specdecode_config is None or specdecode_config.method != 'dspark':
         return
     family = model_config.hf_config.model_type
-    if family == 'glm5_next':
-        if dist_config.enable_microbatch:
-            raise ValueError('GLM-5.3 DSpark does not support microbatch overlap.')
-        if cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval:
-            raise ValueError('GLM-5.3 DSpark supports aligned prefill checkpoints, not decode checkpoints.')
+    if family == 'glm5_next' and dist_config.enable_microbatch:
+        raise ValueError('GLM-5.3 DSpark does not support microbatch overlap.')
     if not (cache_config.enable_prefix_caching or (cache_config.use_mooncake_store and model_config.states_shapes)):
         return
+    if family == 'glm5_next' and (cache_config.prefix_cache_decode_save_first
+                                  or cache_config.prefix_cache_decode_state_interval):
+        raise ValueError('GLM-5.3 DSpark supports aligned prefill checkpoints, not decode checkpoints.')
     if (family not in ('qwen3_5', 'qwen3_5_moe', 'glm5_next')
             or not model_config.is_gated_delta or cache_config.compact_state_capacity is None
             or model_config.enable_replayssm):

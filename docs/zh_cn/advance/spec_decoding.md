@@ -199,7 +199,7 @@ DSpark 支持在 EP > 1 时使用 Mooncake Store，要求主模型与草稿模�
 GLM-5.3-Flash 使用独立草稿模型 `RedHatAI/GLM-5.3-Flash-speculator.dspark`（每轮最多 8 个提议）。
 本地前缀缓存由每个 attention TP rank 复用自己的对齐 prefill checkpoint，不要求 TP=1。
 Mooncake Store 仍要求主模型与草稿模型的 KV head 复制倍数相同。这组模型在 attention TP4、TP8 下复制倍数不同，请只开本地缓存，不开 Store。
-attention TP1（含 DP/EP）可同时开启两者。该模型请关闭 decode checkpoint。
+attention TP1（含 DP/EP）可同时开启两者。该模型启用本地前缀缓存或 Mooncake Store 时，请关闭 decode checkpoint。
 
 对于该 checkpoint，`PytorchEngineConfig(hf_overrides={"fp32_lm_head": True})` 同时启用主模型和草稿模型的 FP32 输出投影。
 草稿仍使用自身 checkpoint 的输出头，无需为 `SpeculativeConfig` 额外设置精度；草稿主干和 vanilla Markov head 的 W1 嵌入保持原精度，W2 输出投影及其产生的 Markov 偏置使用 FP32。

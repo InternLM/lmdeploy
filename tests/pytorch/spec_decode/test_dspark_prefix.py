@@ -79,6 +79,39 @@ def test_dspark_store_decode_checkpoint_admission(option, value, role, local_pre
         assert _executor(model, cache, spec).cache_config.enable_decode_checkpoints is can_save
 
 
+@pytest.mark.parametrize('local_prefix,store', [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize('option,value', [('prefix_cache_decode_save_first', True),
+                                         ('prefix_cache_decode_state_interval', 64)])
+def test_glm_dspark_decode_options_require_active_cache(local_prefix, store, option, value):
+    from lmdeploy.messages import KVTransferConfig
+
+    model, cache, spec = _prefix_configs()
+    model.hf_config.model_type = 'glm5_next'
+    cache.enable_prefix_caching = local_prefix
+    if store:
+        cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
+    cache.num_state_caches = None
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 4)
+    setattr(cache, option, value)
+    if local_prefix or store:
+        with pytest.raises(ValueError, match='not decode checkpoints'):
+            _executor(model, cache, spec)
+    else:
+        assert not _executor(model, cache, spec).cache_config.enable_decode_checkpoints
+
+
+def test_glm_dspark_microbatch_rejected_without_caches():
+    from lmdeploy.pytorch.config import BackendConfig, MiscConfig
+    from lmdeploy.pytorch.engine.executor.base import ExecutorBase
+
+    model, cache, spec = _prefix_configs()
+    model.hf_config.model_type = 'glm5_next'
+    cache.enable_prefix_caching = False
+    with pytest.raises(ValueError, match='microbatch overlap'):
+        ExecutorBase('', model, cache, BackendConfig(), DistConfig(enable_microbatch=True), MiscConfig(),
+                     specdecode_config=spec)
+
+
 @pytest.mark.parametrize('case', ['family', 'compact', 'indexed', 'gdn', 'replay'])
 def test_dspark_prefix_rejects_unqualified_pairs(case):
     model, cache, spec = _prefix_configs()

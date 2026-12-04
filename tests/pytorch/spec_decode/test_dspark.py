@@ -84,6 +84,14 @@ def test_selected_layers_cannot_fall_back_to_final_hidden(width):
             agent.update_main_model_outputs(output, inputs)
 
 
+def test_raw_dspark_defaults_missing_backbone_type_to_qwen3():
+    cfg = prepare_dspark_hf_config(_raw_config(transformer_layer_config={'hidden_size': 16}))
+    assert cfg.model_type == 'qwen3'
+    assert cfg.architectures == ['Qwen3DSparkModel']
+    assert cfg.hidden_size == 16
+    assert parse_dspark_config(cfg, 3, target_num_layers=80).draft_query_len == 4
+
+
 def test_raw_dspark_rejects_unknown_backbone():
     with pytest.raises(ValueError, match='Qwen3 draft backbone'):
         prepare_dspark_hf_config(_raw_config(transformer_layer_config={'model_type': 'llama'}))
