@@ -9,8 +9,8 @@
 
 namespace turbomind {
 
-class Context;
-class EngineParam;
+struct Context;
+struct EngineParam;
 class LinearWeight;
 class LlamaLinear;
 

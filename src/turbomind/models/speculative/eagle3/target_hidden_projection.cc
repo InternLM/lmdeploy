@@ -9,6 +9,7 @@
 #include "src/turbomind/models/linear_weight.h"
 #include "src/turbomind/models/llama/LlamaLinear.h"
 #include "src/turbomind/models/llama/context.h"
+#include "src/turbomind/models/llama/llama_params.h"
 
 namespace turbomind {
 

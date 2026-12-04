@@ -9,8 +9,8 @@
 
 namespace turbomind {
 
-class Context;
-class EngineParam;
+struct Context;
+struct EngineParam;
 
 /// Shared machinery of the hidden-state taps: the token rows this rank owns
 /// during the target pass, the buffer that captures them, and the padded

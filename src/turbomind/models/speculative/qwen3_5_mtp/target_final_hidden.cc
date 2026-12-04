@@ -5,6 +5,7 @@
 #include "src/turbomind/core/check.h"
 #include "src/turbomind/kernels/core/math.h"
 #include "src/turbomind/models/llama/context.h"
+#include "src/turbomind/models/llama/llama_params.h"
 
 namespace turbomind {
 

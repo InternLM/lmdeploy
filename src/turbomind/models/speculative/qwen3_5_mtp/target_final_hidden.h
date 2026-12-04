@@ -7,8 +7,8 @@
 
 namespace turbomind {
 
-class Context;
-class EngineParam;
+struct Context;
+struct EngineParam;
 
 /// Tap for the target's final normalized hidden: captures this rank's owned
 /// rows of the last decoder layer's output and reunites them for the draft pass.
