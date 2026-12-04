@@ -171,6 +171,18 @@ class TestBlockedCtFp8MergedTp1:
         _, scales, _, _ = module._lane_shards()
         assert [tuple(s.shape) for s in scales] == [(2, 4), (1, 4), (1, 4)]
 
+    def test_fused_checkpoint_scale_splitters_use_scale_rows(self, monkeypatch):
+        _patch_rank_ctx(monkeypatch, tp=1, rank=0)
+        merged = MergedTmQuantLinear(512, [200, 128], lane='ct_fp8', bias=False,
+                                     fp8_blocked=True, device=torch.device('cpu'), is_tp=False)
+        merged_scales = torch.empty(3, 4)
+        assert [part.shape[0] for part in merged.weight_scale.weight_spliter(merged_scales)] == [2, 1]
+
+        qkv = QKVTmQuantLinear(512, 4, 2, 64, 64, lane='ct_fp8', bias=False,
+                               fp8_blocked=True, device=torch.device('cpu'), is_tp=False)
+        qkv_scales = torch.empty(4, 4)
+        assert [part.shape[0] for part in qkv.weight_scale.weight_spliter(qkv_scales)] == [2, 1, 1]
+
 
 def _quantize(w_dense: torch.Tensor):
     """Minimal NVFP4 checkpoint bundle: codes packed two-per-byte, e4m3
