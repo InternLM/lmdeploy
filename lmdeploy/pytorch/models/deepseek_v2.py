@@ -802,6 +802,12 @@ class DeepseekV2MoE(nn.Module):
                 info=None,
                 routed_scaling_factor=type(self).router_routed_scaling_factor,
             )
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('gate_proj', 'up_proj', 'down_proj')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -816,7 +822,8 @@ class DeepseekV2MoE(nn.Module):
             act_func=type(self).fused_moe_act_func,
             output_scale=type(self).fused_moe_output_scale,
             fp32_acc=type(self).fused_moe_fp32_acc,
-            prefix=add_prefix('experts', prefix),
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
         self.shared_experts = None
         if config.n_shared_experts is not None:

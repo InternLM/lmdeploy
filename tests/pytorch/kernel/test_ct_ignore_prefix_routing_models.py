@@ -593,3 +593,51 @@ def test_qwen3_omni_audio_tower_with_ignore_list_constructs():
     layer = tower.layers[0]
     assert isinstance(layer.self_attn.qkv_proj, BaseLinear)
     assert not isinstance(layer.self_attn.out_proj, BaseLinear)
+
+
+def _tiny_llama4_config() -> PretrainedConfig:
+    from transformers.models.llama4 import Llama4Config, Llama4TextConfig, Llama4VisionConfig
+    return Llama4Config(
+        text_config=Llama4TextConfig(hidden_size=128,
+                                     intermediate_size=256,
+                                     num_attention_heads=4,
+                                     num_key_value_heads=2,
+                                     num_hidden_layers=1,
+                                     vocab_size=96,
+                                     pad_token_id=None,
+                                     max_position_embeddings=4096),
+        vision_config=Llama4VisionConfig(hidden_size=128,
+                                         intermediate_size=256,
+                                         num_attention_heads=4,
+                                         num_hidden_layers=1,
+                                         image_size=64,
+                                         patch_size=16,
+                                         num_channels=3,
+                                         vision_output_dim=128))
+
+
+@cuda_required
+def test_llama4_with_ignore_list_constructs():
+    """Llama4 towers root at their checkpoint FQNs, so checkpoint-spelled text-
+    tower rules match and both towers route independently."""
+    from lmdeploy.pytorch.models.llama4 import Llama4ForConditionalGeneration
+    ignore = ['language_model.model.layers.0.self_attn.qkv_proj']
+    config = _tiny_llama4_config()
+    quant_config = _ct_quant_config(ignore)
+    config.quantization_config = quant_config.hf_quant_config
+    config.text_config.quantization_config = quant_config.hf_quant_config
+    config.vision_config.quantization_config = quant_config.hf_quant_config
+    with build_model_context(BuildModelContext(quant_config=quant_config)):
+        model = Llama4ForConditionalGeneration(config, StepContextManager(),
+                                               dtype=torch.float16, device=torch.device('cuda'))
+    # Checkpoint-spelled rule -> the excluded text attn builds dense (plain
+    # .weight), while the unexcluded o_proj goes to the packed lane.
+    text_attn = model.language_model.model.layers[0].self_attn
+    assert not hasattr(text_attn.qkv_proj, 'qweight')
+    assert hasattr(model.language_model.model.layers[0].self_attn.o_proj, 'qweight')
+    # The vision tower is dense-only in this stack; param names still carry
+    # the checkpoint roots (pins the threading).
+    names = dict(model.named_parameters())
+    assert any(name.startswith('language_model.model.layers.') for name in names)
+    assert any(name.startswith('vision_model.model.layers.') for name in names)
+    assert any(name.startswith('language_model.lm_head') for name in names)
