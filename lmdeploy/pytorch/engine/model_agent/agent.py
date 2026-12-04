@@ -2644,7 +2644,12 @@ class BaseModelAgent:
         """Track partial writes on failure and assume custom loaders write."""
         before = self._model_write_marker(model)
         try:
-            model.load_weights(iter(weights))
+            # Initial load runs under ``torch.inference_mode()`` and its
+            # parameter storages are inference tensors. A hot update can run
+            # on a thread without the thread-local mode active, so wrap the
+            # loader writes in the same mode explicitly.
+            with torch.inference_mode():
+                model.load_weights(iter(weights))
         finally:
             if before is None or self._model_write_marker(model) != before:
                 self._weight_update_mutated = True
@@ -2653,7 +2658,14 @@ class BaseModelAgent:
 
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str):
         """Load one externally supplied bucket into the target and draft
-        models."""
+        models.
+
+        The initial load runs under ``torch.inference_mode()`` and its
+        parameter storages are inference tensors; a hot update runs outside
+        that mode, where mutating them is illegal. Wrap the loader writes in
+        the same mode so the update lands regardless of which engine flow
+        created the storages.
+        """
         if weights:
             self._begin_rl_store_weight_update()
         else:
