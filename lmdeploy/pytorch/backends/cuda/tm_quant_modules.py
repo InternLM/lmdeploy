@@ -116,13 +116,15 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
         scale (a divisor) as-is, FP8 per-channel scales arrive as
         ``[N, 1]`` and expand to the kernel's K-grouped layout.
         """
-        self._release()
-
         loaded, err = _load_turbomind_channel(self.lane)
         if loaded is None:
             raise RuntimeError(
                 'TurboMind linear channel is unavailable on this installation.'
             ) from err
+        # Retire the previous handles only after the channel check: a failed
+        # update keeps serving the previous good weights instead of leaving
+        # the layer handle-less.
+        self._release()
         get_linear, fmt_cls = loaded
 
         linear = get_linear()
