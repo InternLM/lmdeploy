@@ -869,7 +869,14 @@ class PiecewiseGraphManager:
         return descriptor in self._plans
 
     def prepare(self, descriptor: Hashable, kwargs: Mapping[str, Any]) -> Any:
-        """Warm up and publish one plan; any failure aborts engine warmup."""
+        """Warm up and publish one plan; any failure aborts engine warmup.
+
+        The eager warmup runs on the stream the capture will use: operators
+        keep stream-bound state (per-stream GEMM workspaces, cached device
+        contexts) whose first construction synchronizes. Created during
+        capture it would invalidate the graph, so every stream the capture may
+        select must have seen one warmup call before capture begins.
+        """
         if self._stream is None:
             stream = torch.cuda.current_stream()
             self._runtime.warmup(descriptor, kwargs)
