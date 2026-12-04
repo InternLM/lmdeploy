@@ -99,8 +99,16 @@ class NCPStack(nn.Module):
                     else:
                         streams = group[index](current, bank, streams, reciprocal, decoding=decoding)
             if self.concept_routes is not None:
-                delta = self.concept_routes[index](aligned_concepts)
-                streams = self.concept_state.add_rows(streams, delta, concept_rows)
+                route = self.concept_routes[index]
+                if concept_rows is None and hasattr(route, 'inject_into'):
+                    if index == len(self.layers) - 1:
+                        final_stream, = route.inject_into((streams[3],), aligned_concepts)
+                        streams = (*streams[:3], final_stream)
+                    else:
+                        streams = route.inject_into(streams, aligned_concepts)
+                else:
+                    delta = route(aligned_concepts)
+                    streams = self.concept_state.add_rows(streams, delta, concept_rows)
             if (index + 1) % self.block_size == 0:
                 history = (*history, current)
         return self.final_norm(streams[3]), history if self.stage != 'decoder' else ()

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """BF16 projection over live rows with explicit FP32 accumulation."""
+import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
@@ -39,6 +40,23 @@ def packed_linear(x, weight, bias=None, *, groups=1, tile_n=None):
     width = weight.shape[0]
     if rows >= 256 and width > 64 and groups == 1:
         return F.linear(x, weight, bias)
+    if (rows > 0 and bias is None and groups == 1 and x.is_cuda and weight.device == x.device
+            and x.dtype == torch.bfloat16 and weight.dtype == x.dtype
+            and width % 32 == 0 and features % 16 == 0
+            and ((width >= 512 and features >= 1536)
+                 or (rows >= 64 and width >= 4096 and features >= 512))
+            and torch.cuda.get_device_capability(x.device) == (9, 0)):
+        # Splitting N into two batched GEMMs prevents cuBLAS split-K on small M while matching
+        # full-K FP32 accumulation bit-for-bit across M=1..255 on Hopper.
+        out_groups = 2
+        group_width = width // out_groups
+        output = x.new_empty((rows, width))
+        x_contig = x.contiguous()
+        w_contig = weight.contiguous().reshape(out_groups, group_width, features)
+        torch.bmm(x_contig.expand(out_groups, -1, -1),
+                  w_contig.transpose(1, 2),
+                  out=output.view(rows, out_groups, group_width).transpose(0, 1))
+        return output
     output = x.new_empty((rows, width))
     if rows:
         if tile_n is None:

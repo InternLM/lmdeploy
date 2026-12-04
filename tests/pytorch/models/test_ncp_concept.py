@@ -307,3 +307,26 @@ def test_prompt_tail_merge_keeps_mixed_request_order_and_concept_clock():
     assert phase.metadata.text.query_lengths == (1, 3, 511)
     assert phase.metadata.concept.query_lengths == (127,)
     assert phase.metadata.next_carry_lengths == (1, 3, 3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('num_streams', [1, 4])
+@pytest.mark.parametrize('prepared_scale', [False, True])
+def test_inject_concept_add_matches_separate_addition(num_streams, prepared_scale):
+    from lmdeploy.pytorch.kernels.cuda.concept_injection import inject_concept, inject_concept_add
+
+    gen = torch.Generator(device='cuda').manual_seed(313 + num_streams)
+    weight = torch.randn(4096, device='cuda', dtype=torch.bfloat16, generator=gen) * 0.1
+    scale = weight + 1.0 if prepared_scale else weight
+    diag = torch.randn(4096, device='cuda', dtype=torch.bfloat16, generator=gen) * 0.2
+    for rows in (0, 1, 7, 32, 64):
+        hidden = torch.randn(rows, 4096, device='cuda', dtype=torch.bfloat16, generator=gen)
+        # Include strided (non-contiguous row stride) streams.
+        backing = torch.randn(rows, num_streams, 4128, device='cuda', dtype=torch.bfloat16, generator=gen)
+        streams = tuple(backing[:, i, :4096] for i in range(num_streams))
+        fused = inject_concept_add(streams, hidden, scale, diag, prepared_scale=prepared_scale)
+        delta = inject_concept(hidden, scale, diag, prepared_scale=prepared_scale) if rows else hidden
+        expected = tuple(stream + delta for stream in streams)
+        assert len(fused) == num_streams
+        for got, want in zip(fused, expected):
+            assert torch.equal(got, want)

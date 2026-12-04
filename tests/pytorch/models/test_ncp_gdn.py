@@ -667,3 +667,27 @@ def test_grouped_gdn_projection_tma_extended_rows(rows, strided):
     graph.replay()
     for obs, ref in zip(actual, expected, strict=True):
         torch.testing.assert_close(obs, ref, atol=6.5e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_gated_rms_norm_handles_variable_prefill_lengths_without_recompile():
+    pytest.importorskip('transformer_engine')
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import _gated_rms_norm_kernel, gated_rms_norm
+    from lmdeploy.pytorch.kernels.cuda.norm_linear import zero_centered_rms_norm
+
+    gen = torch.Generator(device='cuda').manual_seed(521)
+    weight = torch.randn(128, device='cuda', dtype=torch.bfloat16, generator=gen)
+    warm_x = torch.randn(3, 4, 128, device='cuda', dtype=torch.bfloat16, generator=gen)
+    warm_g = torch.randn(3, 512, device='cuda', dtype=torch.bfloat16, generator=gen)
+    gated_rms_norm(warm_x, warm_g, weight, 1e-6)
+    cache_before = len(_gated_rms_norm_kernel.device_caches[torch.cuda.current_device()][0])
+    for tokens in (1, 17, 64, 513):
+        x = torch.randn(tokens, 4, 128, device='cuda', dtype=torch.bfloat16, generator=gen)
+        gate = torch.randn(tokens, 512 + (tokens % 3) * 8, device='cuda', dtype=torch.bfloat16, generator=gen)[:, :512]
+        out = gated_rms_norm(x, gate, weight, 1e-6)
+        norm = zero_centered_rms_norm(x, weight, 1e-6)
+        expected = (norm.float() * torch.nn.functional.silu(gate.reshape_as(x).float())).to(x.dtype)
+        torch.testing.assert_close(out, expected, atol=1e-6, rtol=0.016)
+        assert (out == expected).float().mean().item() > 0.995
+    cache_after = len(_gated_rms_norm_kernel.device_caches[torch.cuda.current_device()][0])
+    assert cache_after == cache_before

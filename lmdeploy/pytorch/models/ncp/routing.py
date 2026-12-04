@@ -131,6 +131,12 @@ class NCPConceptInjection(nn.Module):
             return self.operator(concept, gain, self.final_diag, prepared_scale=True)
         return self.operator(concept, self.norm.weight, self.final_diag)
 
+    def inject_into(self, streams, concept):
+        gain = getattr(self.norm, 'gain', None)
+        if gain is not None:
+            return self.operator.add_into(streams, concept, gain, self.final_diag, prepared_scale=True)
+        return self.operator.add_into(streams, concept, self.norm.weight, self.final_diag)
+
 
 class NCPRoutes(nn.Module):
     """Each self route is registered once, independently of stage execution."""

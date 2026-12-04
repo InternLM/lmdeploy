@@ -16,6 +16,12 @@ class ConceptInjectionImpl(ABC):
         Return owned BF16 [T,D] deltas.
         """
 
+    def forward_add(self, streams: tuple[Tensor, ...], hidden: Tensor, weight: Tensor, diagonal: Tensor, *,
+                    prepared_scale: bool = False) -> tuple[Tensor, ...]:
+        """Compute concept deltas and add them to each aligned stream."""
+        delta = self.forward(hidden, weight, diagonal, prepared_scale=prepared_scale)
+        return tuple(stream + delta for stream in streams)
+
 
 @dataclass(frozen=True)
 class ConceptInjectionBuildSpec(BuildSpec[ConceptInjectionImpl]):

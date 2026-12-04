@@ -66,7 +66,7 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             hidden = (norm.float() * F.silu(z.reshape_as(core).float())).to(core.dtype)
         rows = len(hidden)
         flat = hidden.flatten(-2)
-        if rows >= 128 or (rows >= 64 and weights.output.shape == (4096, 4096)):
+        if rows >= 128 or (rows == 64 and weights.output.shape == (4096, 4096)):
             return F.linear(flat, weights.output)
         tile_n = 32 if decode and rows <= 48 else None
         return packed_linear(flat, weights.output, tile_n=tile_n)

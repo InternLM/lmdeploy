@@ -14,3 +14,7 @@ class ConceptInjection:
     def __call__(self, hidden: Tensor, weight: Tensor, diagonal: Tensor, *,
                  prepared_scale: bool = False) -> Tensor:
         return self.impl.forward(hidden, weight, diagonal, prepared_scale=prepared_scale)
+
+    def add_into(self, streams: tuple[Tensor, ...], hidden: Tensor, weight: Tensor, diagonal: Tensor, *,
+                 prepared_scale: bool = False) -> tuple[Tensor, ...]:
+        return self.impl.forward_add(streams, hidden, weight, diagonal, prepared_scale=prepared_scale)

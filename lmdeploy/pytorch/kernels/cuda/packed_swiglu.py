@@ -76,19 +76,20 @@ def gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor, *, concept_clock: bool
     layout."""
     from .packed_linear import packed_linear
 
+    del concept_clock
     rows, features = x.shape
-    if (rows == 0 or (rows > 64 and not concept_clock) or features != 4096 or weight.shape != (24576, features)
+    if (rows == 0 or features != 4096 or weight.shape != (24576, features)
             or not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != x.dtype
             or not x.is_contiguous() or not weight.is_contiguous()
             or torch.cuda.get_device_capability(x.device) != (9, 0)):
         return swiglu(packed_linear(x, weight))
-    if rows > 64:
-        # Dense gate/up is faster for medium Hopper batches; keep SwiGLU rounding.
+    if rows > 32:
+        # Dense gate/up is faster above 32 rows on Hopper and preserves bit-exact BF16 rounding.
         return swiglu(F.linear(x, weight))
 
     width = weight.size(0) // 2
     block_m = 16 if rows <= 16 else 32
-    block_n, block_k = (32, 128) if rows <= 32 else (64, 64)
+    block_n, block_k = 32, 128
     output = x.new_empty((rows, width))
     _gate_up_swiglu[(triton.cdiv(rows, block_m), width // block_n)](
         x, weight, output, rows, features, width, block_m, block_n, block_k,

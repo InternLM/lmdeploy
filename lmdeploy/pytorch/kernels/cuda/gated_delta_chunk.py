@@ -275,27 +275,25 @@ def conv_update(x, state, weight, slots=None, *, key=None, value=None):
     return output, state
 
 
-@triton.jit
-def _gated_rms_norm_kernel(x, gate, weight, output, EPS: tl.constexpr, HEADS: tl.constexpr,
-                           WIDTH: tl.constexpr, GATE_STRIDE: tl.constexpr, ROWS: tl.constexpr,
-                           ROW_BLOCK: tl.constexpr):
-    rows = tl.program_id(0) * ROW_BLOCK + tl.arange(0, ROW_BLOCK)
-    cols = tl.arange(0, WIDTH)
-    mask = rows[:, None] < ROWS
+@triton.jit(do_not_specialize=['total_rows', 'gate_stride'])
+def _gated_rms_norm_kernel(x, gate, weight, output, total_rows, gate_stride, EPS: tl.constexpr,
+                           HEADS: tl.constexpr, WIDTH: tl.constexpr, ROW_BLOCK: tl.constexpr):
+    rows = tl.program_id(0).to(tl.int64) * ROW_BLOCK + tl.arange(0, ROW_BLOCK).to(tl.int64)
+    cols = tl.arange(0, WIDTH).to(tl.int64)
+    mask = rows[:, None] < total_rows
     offsets = rows[:, None] * WIDTH + cols[None, :]
     values = tl.load(x + offsets, mask, 0.).to(tl.float32)
     gain = 1. + tl.load(weight + cols).to(tl.float32)
     inv_rms = tl.rsqrt(tl.sum(values * values, axis=1) / WIDTH + EPS)
     # TE emits a BF16 normalized activation before the FP32 SiLU multiply.
     norm = (values * inv_rms[:, None] * gain[None, :]).to(tl.bfloat16).to(tl.float32)
-    gate_rows = (rows // HEADS) * GATE_STRIDE + (rows % HEADS) * WIDTH
+    gate_rows = (rows // HEADS) * gate_stride.to(tl.int64) + (rows % HEADS) * WIDTH
     z = tl.load(gate + gate_rows[:, None] + cols[None, :], mask, 0.).to(tl.float32)
     tl.store(output + offsets, norm * (z * tl.sigmoid(z)), mask)
 
 
 def gated_rms_norm(x, gate, weight, eps):
-    """Apply NCP zero-centered RMSNorm and the routed SiLU gate to decode
-    rows."""
+    """Apply NCP zero-centered RMSNorm and the routed SiLU gate to GDN rows."""
     tokens, heads, width = x.shape
     if (not x.is_cuda or x.dtype != torch.bfloat16 or gate.dtype != x.dtype
             or weight.dtype not in (torch.bfloat16, torch.float32) or gate.device != x.device
@@ -308,7 +306,7 @@ def gated_rms_norm(x, gate, weight, eps):
     rows = tokens * heads
     if rows:
         _gated_rms_norm_kernel[(triton.cdiv(rows, 4),)](
-            x, gate, weight, output, eps, heads, width, gate.stride(0), rows, 4,
+            x, gate, weight, output, rows, gate.stride(0), eps, heads, width, 4,
             num_warps=4, enable_fp_fusion=False)
     return output
 

@@ -52,9 +52,10 @@ def test_gate_up_swiglu_matches_materialized_projection():
     from lmdeploy.pytorch.kernels.cuda.packed_swiglu import gate_up_swiglu, swiglu
 
     generator = torch.Generator(device='cuda').manual_seed(439)
-    hidden = torch.randn(66, 4096, device='cuda', dtype=torch.bfloat16, generator=generator)
+    hidden = torch.randn(193, 4096, device='cuda', dtype=torch.bfloat16, generator=generator)
     weight = torch.randn(24576, 4096, device=hidden.device, dtype=hidden.dtype, generator=generator)
-    for rows in (hidden[:1], hidden[:8], hidden[:17], hidden[:32], hidden[:33], hidden[:64], hidden[:65], hidden[::2]):
+    for rows in (hidden[:1], hidden[:8], hidden[:17], hidden[:32], hidden[:33], hidden[:40],
+                 hidden[:64], hidden[:65], hidden[:96], hidden[:128], hidden[:192], hidden[::2]):
         ref = swiglu(packed_linear(rows, weight))
         torch.testing.assert_close(gate_up_swiglu(rows, weight), ref, atol=0, rtol=0)
 
@@ -78,12 +79,33 @@ def test_concept_gate_up_dispatch(monkeypatch):
         return linear(rows, *args, **kwargs)
 
     monkeypatch.setattr(F, 'linear', track)
-    for count in (64, 65, 128, 255, 256):
+    for count in (32, 33, 40, 64, 65, 128, 255, 256):
         rows = x[:count]
         for concept_clock in (False, True):
             calls.clear()
             actual = gate_up_swiglu(rows, weight, concept_clock=concept_clock)
-            uses_linear = count >= 256 or (concept_clock and count > 64)
+            uses_linear = count > 32
             assert calls == ([count] if uses_linear else [])
             if uses_linear:
                 torch.testing.assert_close(actual, swiglu(linear(rows, weight)), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize(('width', 'features'), [(4096, 4096), (4096, 6144), (2048, 4096), (576, 4096), (8192, 512)])
+def test_hopper_packed_linear_bmm_matches_full_linear(width, features):
+    from torch.nn import functional as F
+
+    from lmdeploy.pytorch.kernels.cuda.packed_linear import packed_linear
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('Hopper BF16 dispatch')
+
+    gen = torch.Generator(device='cuda').manual_seed(701 + width + features)
+    x = torch.randn(256, features, dtype=torch.bfloat16, device='cuda', generator=gen)
+    weight = torch.randn(width, features, dtype=x.dtype, device=x.device, generator=gen)
+    ref = F.linear(x, weight)
+    for count in (1, 7, 16, 32, 33, 48, 56, 64, 65, 96, 128, 192, 255):
+        actual = packed_linear(x[:count], weight)
+        torch.testing.assert_close(actual, ref[:count], rtol=0, atol=0)
+    # Non-contiguous slice must also match bit-for-bit.
+    torch.testing.assert_close(packed_linear(x[::3], weight), ref[::3], rtol=0, atol=0)
