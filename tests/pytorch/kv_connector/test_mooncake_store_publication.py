@@ -225,11 +225,17 @@ def test_missing_or_mixed_digest_fails_before_all_ranks_drain(digests):
 class RoutedCompactWire(CompactWire):
     """Only rank zero has R3 objects; both ranks retain the common digest."""
 
+    def __init__(self, store=None, tp=2):
+        super().__init__(store, tp)
+        self.metadata = replace(self.metadata, store_routed_experts=True, routed_experts_shape=(1, 1))
+        self.lookup.key_metadata = self.metadata
+        self.lookup._store_routes = True
+
     def buffers(self, rank, generation):
         import torch
 
         buffers, kwargs = super().buffers(rank, generation)
-        kwargs['key_metadata'] = replace(self.metadata, routed_experts_shape=(1, 1))
+        kwargs['key_metadata'] = replace(self.metadata, routed_experts_shape=(1, 1) if rank == 0 else None)
         if rank == 0:
             kwargs['routed_experts_cache'] = torch.full((34, 64, 1, 1), generation, dtype=torch.uint16)
             buffers = (*buffers[:-1], np.zeros((70, 16), dtype=np.uint8))
@@ -260,3 +266,41 @@ def test_compact_publication_mixed_r3_rejected_locally():
     assert wire.save(0, 80)
     ok, digest, _ = wire.load(0)
     assert not ok and digest is None
+
+
+@pytest.mark.parametrize('r3_first', [False, True])
+def test_compact_publication_r3_toggle_preserves_both_namespaces(r3_first):
+    store = ByteStore()
+    wires = [CompactWire(store), RoutedCompactWire(store)]
+    first, second = wires[::(-1 if r3_first else 1)]
+    first.seed()
+    original = dict(store.data)
+    assert first.hit() == 2048 and second.hit() == 0
+    for generation in (80, 100):
+        for rank in range(2):
+            assert second.save(rank, generation)
+        assert all(store.data[key] == value for key, value in original.items())
+        for wire in wires:
+            assert wire.hit() == 2048
+            loaded = [wire.load(rank) for rank in range(2)]
+            result = KVConnectorOutputAggregator(2).aggregate([output(*row[:2]) for row in loaded])
+            assert result.finished_receiving == {17} and not result.failed_receiving
+
+
+@pytest.mark.parametrize('group', [0, 1, 2])
+def test_tagged_r3_mode_isolates_all_groups_but_preserves_legacy(group):
+    bare = replace(CompactWire().metadata, routed_experts_shape=(1, 1))
+    routed = replace(bare, store_routed_experts=True)
+    digest = bytes(32)
+    for rank in range(2):
+        off = build_store_key(bare, rank, digest, group_id=group)
+        on = build_store_key(routed, rank, digest, group_id=group)
+        assert off != on
+        assert '@publication-v2:r3:0@' in off
+        assert '@publication-v2:r3:1@' in on
+        assert build_store_key(replace(bare, tagged_shards=False), rank, digest, group_id=group) == build_store_key(
+            replace(routed, tagged_shards=False), rank, digest, group_id=group)
+    if group != 2:
+        # Non-output ranks have no R3 tensor, but must use the same mode namespace.
+        assert build_store_key(replace(routed, routed_experts_shape=None), 1, digest,
+                               group_id=group) == build_store_key(routed, 1, digest, group_id=group)

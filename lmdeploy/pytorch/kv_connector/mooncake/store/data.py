@@ -275,6 +275,7 @@ class MooncakeStoreKeyMetadata:
     layout_fingerprint: str = ''
     routed_experts_shape: tuple[int, int] | None = None
     tagged_shards: bool = False
+    store_routed_experts: bool = False
 
     def __post_init__(self) -> None:
         validate_kv_head_replica_num(self.kv_head_replica_num, self.tp_size)
@@ -307,7 +308,10 @@ def build_store_key(
     if group_id == 2:
         layers, topk = metadata.routed_experts_shape
         route_schema = f'@r3:u16-token-layer-topk-v2:{metadata.block_size}:{layers}:{topk}:tp{metadata.tp_size}'
-    publication_schema = '@publication-v1' if metadata.tagged_shards else ''
+    # R3 is part of the publication contract even on ranks without its pool.
+    # Isolate every group: adding R3 to existing KV/state cannot preserve IDs.
+    # v2 also avoids reusing already mixed objects from the old shared namespace.
+    publication_schema = f'@publication-v2:r3:{int(metadata.store_routed_experts)}' if metadata.tagged_shards else ''
     return (
         f'{prefix}{metadata.model_name}{layout}'
         f'@tp_rank:{kv_head_rank}'

@@ -111,16 +111,18 @@ class _CompactBytesStore(BytesStore):
         return [sum(parts) for parts in sizes] if self.get_results is None else results
 
 
-def _worker(tmp_path, monkeypatch, *, device='cpu'):
+def _worker(tmp_path, monkeypatch, *, device='cpu', tp_rank=0, tp_size=1, store_routes=False):
     plan = _plan()
     units, auxiliary = plan.allocate(device)
     config = replace(make_cache_config(write_store_config(tmp_path), num_gpu_blocks=4),
                      compact_state_capacity=plan.capacity, states_shapes=[((3,), torch.float32)],
                      prefill_save_alignment=64)
+    config.kv_transfer_config.kv_connector_extra_config['store_routed_experts'] = store_routes
     monkeypatch.setattr(MooncakeStoreWorker, '_start_lookup_server', lambda self: None)
     store = _CompactBytesStore()
     store.existing_keys = store.values
-    worker = MooncakeStoreWorker(config, store_factory=lambda: store, replicate_config=object())
+    worker = MooncakeStoreWorker(config, store_factory=lambda: store, replicate_config=object(),
+                                 tp_rank=tp_rank, tp_size=tp_size)
     kv = torch.arange(256, dtype=torch.uint8, device=device).reshape(4, 64)
     pool = units.pools[0]
     wrap = (lambda x: x.as_subclass(_HostTensor)) if device == 'cpu' else (lambda x: x)
@@ -420,3 +422,36 @@ def test_adjacent_meaningful_fields_coalesce_without_changing_payload_order():
                              StateCacheSpec('conv', (128,), torch.float16)], SSMStateCapacity(2, 1, 1, 1))
     units, _ = plan.allocate('meta')
     assert units.pools[0].transfer_ranges == ((0, 512),)
+
+
+@pytest.mark.parametrize('routes_enabled', [False, True, None, 0, 1, 0.5, 2, -1, '', 'false', [], [1], {}, {'x': 1}])
+@pytest.mark.parametrize('rank', [0, 1])
+def test_compact_worker_publication_mode_does_not_depend_on_local_r3_pool(tmp_path, monkeypatch,
+                                                                      routes_enabled, rank):
+    worker, store, plan, _, _, kv, pool = _worker(tmp_path, monkeypatch, tp_rank=rank, tp_size=2,
+                                             store_routes=routes_enabled)
+    routes = None
+    if routes_enabled and rank == 0:
+        routes = torch.zeros(4, 64, 2, 3, dtype=torch.uint16).as_subclass(_HostTensor)
+    try:
+        worker.register_kv_caches({'kv': kv}, state_cache_pools=(pool,),
+                                 state_cache_schema=_schema(plan, tp_size=2), routed_experts_cache=routes)
+        metadata = worker.key_metadata
+        if rank == 0:
+            hashes = build_prefix_block_hashes(range(128), 64)
+            expected = replace(metadata, store_routed_experts=bool(routes_enabled))
+            for owner in range(2):
+                for group in (0, 1):
+                    store.values[build_store_key(expected, owner, hashes[0], group_id=group)] = []
+            if routes_enabled:
+                store.values[build_store_key(expected, 0, hashes[0], group_id=2)] = []
+            assert worker.lookup(128, hashes) == 64
+        assert metadata.tagged_shards and metadata.store_routed_experts is bool(routes_enabled)
+        assert worker._store_routes is bool(routes_enabled)
+        assert metadata.routed_experts_shape == ((2, 3) if routes is not None else None)
+        assert worker.kv_send_thread.key_metadata == worker.kv_recv_thread.key_metadata == metadata
+        for group in (0, 1):
+            key = build_store_key(metadata, rank, bytes(32), group_id=group)
+            assert f'@publication-v2:r3:{int(bool(routes_enabled))}@' in key
+    finally:
+        worker.shutdown()

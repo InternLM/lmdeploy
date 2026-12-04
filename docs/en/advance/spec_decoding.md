@@ -286,6 +286,9 @@ a multiple of 1024, keep `prefix_cache_decode_state_interval=0`, and leave
 `kv_connector_extra_config.cache_prefix` identifying both model revisions and
 the weight generation; producers and consumers must use matching identities.
 Store requires one KV-head replica (`kv_head_replica_num=1`).
+Compact Store automatically separates `store_routed_experts` ON/OFF namespaces.
+Upgrading from publication-v1 starts with a cold remote cache; old objects are
+not deleted or repaired, and producers and consumers should run the same protocol version.
 
 For DP/EP, use DP2/EP4/TP2 or DP4/EP4/TP1 and keep dense MLP TP equal to attention
 TP (`mlp_tp_size=2` or `1`, respectively). DCP must remain 1. PCG, prefill

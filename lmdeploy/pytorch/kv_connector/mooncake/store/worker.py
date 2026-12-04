@@ -142,7 +142,7 @@ class MooncakeStoreWorker:
         self._completed_saves: dict[int, bool] = {}
 
         extra_config = kv_transfer_config.kv_connector_extra_config
-        self._store_routes = extra_config.get('store_routed_experts', False)
+        self._store_routes = bool(extra_config.get('store_routed_experts', False))
         cache_prefix = extra_config.get('cache_prefix', '')
         if extra_config.get('rl_weight_versioning', False):
             cache_prefix = build_rl_store_cache_prefix(cache_prefix, extra_config.get('weight_version'))
@@ -152,6 +152,7 @@ class MooncakeStoreWorker:
             tp_size=tp_size,
             block_size=cache_config.block_size,
             kv_head_replica_num=kv_head_replica_num,
+            store_routed_experts=self._store_routes,
         )
 
         if extra_config.get('rl_weight_versioning', False):

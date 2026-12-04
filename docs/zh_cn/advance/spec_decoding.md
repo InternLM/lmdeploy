@@ -363,6 +363,9 @@ lmdeploy serve api_server /path/to/pinned/GLM-5.3-Flash \
 使用 Store 时，显式设置 `kv_connector_extra_config.cache_prefix`，标识 target/draft
 revision 与权重代次，producer 和 consumer 的身份配置必须一致。
 Store 要求 `kv_head_replica_num=1`。
+Compact Store 会自动隔离 `store_routed_experts` ON/OFF 的命名空间。
+从 publication-v1 升级后，远端缓存从冷态重新建立；旧对象不会被删除或修复，
+producer 和 consumer 应使用相同协议版本。
 
 DP/EP 使用 DP2/EP4/TP2 或 DP4/EP4/TP1，dense MLP TP 必须等于 attention TP
 （`mlp_tp_size` 分别为 2 或 1）。DCP 保持为 1。不支持 PCG、prefill microbatch、
