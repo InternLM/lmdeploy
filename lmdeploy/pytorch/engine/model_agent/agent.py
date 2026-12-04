@@ -2963,6 +2963,10 @@ class BaseModelAgent:
             try:
                 self._finalize_updated_modules(loaded_targets=loaded_targets)
             except Exception as exc:
+                # TurboMind repacking closes native allocations captured
+                # graphs still reference; drop the graphs before any raise
+                # path so a failed update can never replay freed memory.
+                self.reset_graph_runner()
                 if not (versioned or can_vote):
                     if abort_on_error:
                         self._abort_updated_models()
