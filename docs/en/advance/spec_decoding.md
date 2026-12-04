@@ -202,8 +202,10 @@ replication factors match. To reuse periodic decode checkpoints, set the same
 Store producer and consumer. A read-only consumer does not need local prefix caching.
 
 GLM-5.3-Flash uses the separate `RedHatAI/GLM-5.3-Flash-speculator.dspark` draft (up to 8 proposals).
-Local prefix caching and Mooncake Store support aligned prefill checkpoints with attention TP=1, including DP/EP.
-Disable periodic decode checkpoints for this target.
+Local prefix caching reuses each attention TP rank's own aligned prefill checkpoints; it does not require TP=1.
+Mooncake Store still requires matching target and draft KV-head replication factors. With this model pair,
+attention TP4 and TP8 have different replication factors: use local prefix caching without Store.
+Attention TP1, including DP/EP, supports both. Disable decode checkpoints for this target.
 
 For this checkpoint, `PytorchEngineConfig(hf_overrides={"fp32_lm_head": True})` enables FP32 output
 projection for both the target and the draft. The draft keeps its own checkpoint head; no additional

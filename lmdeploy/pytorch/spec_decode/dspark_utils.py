@@ -288,9 +288,8 @@ def validate_dspark_prefix_config(model_config, cache_config, specdecode_config,
             or model_config.enable_replayssm):
         raise ValueError('DSpark prefix caching requires a compact Qwen3.5 or GLM-5.3 target without ReplaySSM '
                          'and a stateless Qwen3DSparkModel draft.')
-    if family == 'glm5_next' and dist_config.attn_tp != 1:
-        raise ValueError('GLM-5.3 DSpark prefix caching currently requires attention TP=1.')
     if cache_config.use_mooncake_store:
+        # Local checkpoints stay on each TP rank. Store block ownership uses the target KV replica count.
         target_replicas = model_config.num_replicate_key_value_heads
         draft_replicas = specdecode_config.model_config.num_replicate_key_value_heads
         if target_replicas != draft_replicas:

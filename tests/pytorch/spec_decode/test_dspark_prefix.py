@@ -97,21 +97,27 @@ def test_dspark_prefix_rejects_unqualified_pairs(case):
         _executor(model, cache, spec)
 
 
+@pytest.mark.parametrize('family', ['qwen3_5', 'glm5_next'])
 @pytest.mark.parametrize('tp,local_prefix,store,target_replicas,draft_replicas,rejected', [
     (2, True, False, 1, 1, False),
     (2, False, True, 1, 1, False),
     (2, True, True, 1, 1, False),
-    (4, True, False, 2, 1, False),
+    (4, True, False, 4, 1, False),
     (4, False, True, 2, 2, False),
-    (4, False, True, 2, 1, True),
-    (4, True, True, 2, 1, True),
+    (4, False, True, 4, 1, True),
+    (4, True, True, 4, 1, True),
+    (8, True, False, 8, 1, False),
+    (8, False, True, 8, 1, True),
+    (8, True, True, 8, 1, True),
 ])
-def test_dspark_prefix_attention_tp_topology(tp, local_prefix, store, target_replicas, draft_replicas, rejected):
+def test_dspark_prefix_attention_tp_topology(family, tp, local_prefix, store, target_replicas, draft_replicas,
+                                            rejected):
     from lmdeploy.messages import KVTransferConfig
     from lmdeploy.pytorch.config import BackendConfig, MiscConfig
     from lmdeploy.pytorch.engine.executor.base import ExecutorBase
 
     model, cache, spec = _prefix_configs()
+    model.hf_config.model_type = family
     cache.enable_prefix_caching = local_prefix
     if store:
         cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
@@ -126,6 +132,7 @@ def test_dspark_prefix_attention_tp_topology(tp, local_prefix, store, target_rep
         executor = ExecutorBase('', model, cache, BackendConfig(), DistConfig(tp=tp), MiscConfig(),
                                 specdecode_config=spec)
         assert executor.dist_config.attn_tp == tp
+        assert executor.cache_config.enable_prefix_caching == local_prefix
 
 
 @pytest.mark.parametrize('method,shift,recompute', [
