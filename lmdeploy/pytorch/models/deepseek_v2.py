@@ -809,7 +809,7 @@ class DeepseekV2MoE(nn.Module):
             shared_states = self.shared_experts(hidden_states)
             if self._all_reduce_shared_experts:
                 dist.all_reduce(shared_states, group=self._shared_expert_tp_group)
-            output += shared_states
+            output += shared_states.reshape(output.shape)
         return output
 
     def forward(self, hidden_states: torch.Tensor, all_routed_experts: torch.Tensor = None):

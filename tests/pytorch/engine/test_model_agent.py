@@ -2419,8 +2419,8 @@ class TestModelAgentWakeup:
 
         class _TmLayer:
 
-            def sleep_release(self):
-                events.append('layer_sleep_release')
+            def sleep_release(self, level):
+                events.append(('layer_sleep_release', level))
 
             def sleep_wakeup(self):
                 events.append('layer_sleep_wakeup')
@@ -2490,8 +2490,8 @@ class TestModelAgentWakeup:
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
 
         event_loop.run_until_complete(model_agent.sleep(level=1))
-        assert events.index('layer_sleep_release') < events.index(('main_model', 'to'))
-        assert events.index('layer_sleep_release') < events.index(('spec_model', 'to'))
+        assert events.index(('layer_sleep_release', 1)) < events.index(('main_model', 'to'))
+        assert events.index(('layer_sleep_release', 1)) < events.index(('spec_model', 'to'))
 
         events.clear()
         model_agent.wakeup(tags=['weights'])
