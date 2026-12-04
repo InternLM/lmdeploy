@@ -73,6 +73,15 @@ def test_gptq_to_awq_synthesizes_symmetric_zeros():
     assert bool((qz == AWQ_SYMMETRIC_QZEROS_WORD).all())
 
 
+def test_gptq_to_awq_rejects_missing_asymmetric_zeros():
+    """Asymmetric GPTQ cannot infer per-group zero points."""
+    weight = _make_weight(64, 256, seed=7)
+    qweight, scales, _ = gptq_repack.quantize_gptq(weight, sym=False)
+
+    with pytest.raises(ValueError, match='asymmetric.*qzeros'):
+        gptq_repack.gptq_to_awq(qweight, scales, sym=False)
+
+
 def test_gptq_to_awq_verify_accepts_synthesized_symmetric_zeros():
     """Verify=True must not reject the synthesized symmetric zero words.
 
@@ -396,6 +405,17 @@ def test_normalizer_synthesizes_missing_qzeros():
     assert bool((out['a.qzeros'] == AWQ_SYMMETRIC_QZEROS_WORD).all())
 
 
+def test_normalizer_rejects_missing_asymmetric_zeros():
+    """End-of-stream synthesis is valid only for symmetric GPTQ."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
+
+    shard = [(name, tensor) for name, tensor in _gptq_shard('a.', seed=9)
+             if not name.endswith('qzeros')]
+
+    with pytest.raises(ValueError, match='asymmetric.*qzeros'):
+        list(normalize_gptq_weights(iter(shard), sym=False))
+
+
 def test_normalizer_rejects_unknown_geometry():
     """Shapes matching neither geometry raise with both rules named."""
     from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
@@ -410,7 +430,7 @@ def test_normalizer_rejects_stray_qweight():
     """A qweight without scales means a corrupt stream and raises."""
     from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
 
-    with pytest.raises(ValueError, match='no scales'):
+    with pytest.raises(ValueError, match='missing scales'):
         list(normalize_gptq_weights(iter([('a.qweight', torch.zeros(4, 8, dtype=torch.int32))])))
 
 
@@ -431,7 +451,9 @@ def test_normalizer_consumes_sequential_g_idx():
     from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
 
     shard = _gptq_shard('a.', seed=8)
-    identity = torch.arange(2, dtype=torch.int64)  # two groups, identity order
+    # Channel-sized identity mapping, as AutoGPTQ writes it: K=256 channels
+    # in group_size-128 runs (arange(K) // group_size).
+    identity = torch.arange(256) // 128
     out = dict(normalize_gptq_weights(iter(shard + [('a.g_idx', identity)])))
     assert set(out) == {'a.qweight', 'a.scales', 'a.qzeros'}
 
@@ -549,7 +571,7 @@ def test_finalize_flushes_missing_qzeros_and_rejects_strays():
     # A qweight without scales anywhere is a corrupt sequence: raise.
     state = new_gptq_normalize_state()
     list(normalize_gptq_weights(iter([('b.qweight', torch.zeros(4, 8, dtype=torch.int32))]), state))
-    with pytest.raises(ValueError, match='no scales'):
+    with pytest.raises(ValueError, match='missing scales'):
         list(finalize_gptq_weights(state))
 
 
@@ -587,7 +609,7 @@ def test_gptq_config_rejects_desc_act():
             }})())
 
 
-def test_convert_checkpoint_gathers_shards_and_rewrites_metadata(tmp_path):
+def test_convert_checkpoint_gathers_shards_and_rewrites_metadata(tmp_path, monkeypatch):
     """The offline converter crosses shards, drops identity g_idx, and rewrites
     the config to AWQ."""
     import json
@@ -603,14 +625,23 @@ def test_convert_checkpoint_gathers_shards_and_rewrites_metadata(tmp_path):
     a = _gptq_shard('layers.0.mlp.down_proj.', seed=13)
     save_file({a[0][0]: a[0][1], 'lm_head.weight': torch.zeros(2)},
               str(src / 'model-00001.safetensors'))
-    # scales/qzeros of the same module live in the second shard; identity
-    # g_idx ships alongside, as AutoGPTQ writes it.
+    # scales/qzeros of the same module live in the second shard; the
+    # channel-sized identity g_idx ships alongside, as AutoGPTQ writes it
+    # (arange(K) // group_size for the K=256, group_size=128 shard).
     save_file({a[1][0]: a[1][1], a[2][0]: a[2][1],
-               'layers.0.mlp.down_proj.g_idx': torch.arange(2, dtype=torch.int64)},
+               'layers.0.mlp.down_proj.g_idx': torch.arange(256) // 128},
               str(src / 'model-00002.safetensors'))
     (src / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {}}))
     (src / 'config.json').write_text(json.dumps({
-        'quantization_config': {'quant_method': 'gptq', 'bits': 4, 'desc_act': False}}))
+        'quantization_config': {
+            'quant_method': 'gptq',
+            'bits': 4,
+            'group_size': 128,
+            'desc_act': False,
+            'format': 'gptq_v2',
+            'checkpoint_format': 'gptq_v2',
+        }
+    }))
     # Only the exact basename is rewritten; sibling configs pass through
     # byte for byte.
     (src / 'tokenizer_config.json').write_text('{"do_sample": true}')
@@ -624,12 +655,93 @@ def test_convert_checkpoint_gathers_shards_and_rewrites_metadata(tmp_path):
     converted = load_file(str(dst / 'model.safetensors'))
     assert 'lm_head.weight' in converted
     assert not any(name.endswith('g_idx') for name in converted)
-    reference = dict(normalize_gptq_weights(iter(a)))
+    reference = dict(normalize_gptq_weights(iter(a), checkpoint_format='gptq_v2'))
     for suffix in ('qweight', 'scales', 'qzeros'):
         assert torch.equal(converted[f'layers.0.mlp.down_proj.{suffix}'], reference[f'layers.0.mlp.down_proj.{suffix}'])
     config = json.loads((dst / 'config.json').read_text())
     assert config['quantization_config']['quant_method'] == 'awq'
+    assert config['quantization_config']['version'] == 'gemm'
+    assert 'format' not in config['quantization_config']
+    assert 'checkpoint_format' not in config['quantization_config']
     assert not os.path.exists(dst / 'model.safetensors.index.json')
+
+    from types import SimpleNamespace
+
+    from lmdeploy.messages import TurbomindEngineConfig
+    from lmdeploy.turbomind import converter
+
+    hf_config = SimpleNamespace(to_dict=lambda: config)
+    monkeypatch.setattr(converter, 'get_model_arch', lambda *_args, **_kwargs: ('Stub', hf_config))
+    monkeypatch.setattr(converter, '_build_quantized_formats', lambda *_args: [])
+    monkeypatch.setattr(converter, '_get_executable_dtypes', lambda *_args: ['float16'])
+    monkeypatch.setattr(converter, '_torch_dtype_to_cpp', lambda _dtype: 'float16')
+    monkeypatch.setattr(converter, '_get_and_verify_max_len', lambda *_args: 2048)
+    monkeypatch.setattr(converter, 'TrivialFormat', lambda **_kwargs: object())
+    monkeypatch.setattr(converter, 'WeightFormatResolver', lambda **_kwargs: object())
+    monkeypatch.setattr(converter, 'source_model_config', lambda _config: object())
+    monkeypatch.setattr(converter, 'get_registered_name', lambda *_args, **_kwargs: 'stub')
+    monkeypatch.setattr(converter, 'INPUT_MODELS', {'stub': lambda _config, **_kwargs: object()})
+    engine_config = TurbomindEngineConfig(dtype='float16', devices=[0], language_model_only=True)
+    converter.get_tm_config(str(dst), engine_config)
+
+
+def test_convert_checkpoint_uses_nested_gptq_metadata(tmp_path):
+    import json
+
+    from safetensors.torch import load_file, save_file
+
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
+
+    src = tmp_path / 'src'
+    dst = tmp_path / 'dst'
+    src.mkdir()
+    weights = _gptq_shard('model.layers.0.mlp.', seed=21)
+    save_file(dict(weights), str(src / 'model.safetensors'))
+    nested_quant = {
+        'quant_method': 'gptq',
+        'bits': 4,
+        'group_size': 128,
+        'format': 'gptq_v2',
+        'sym': False,
+    }
+    (src / 'config.json').write_text(json.dumps({'text_config': {
+        'quantization_config': nested_quant
+    }}))
+
+    gptq_repack.convert_checkpoint(str(src), str(dst))
+
+    converted = load_file(str(dst / 'model.safetensors'))
+    reference = dict(normalize_gptq_weights(iter(weights), checkpoint_format='gptq_v2', sym=False))
+    assert all(torch.equal(converted[name], tensor) for name, tensor in reference.items())
+    rewritten = json.loads((dst / 'config.json').read_text())['text_config']['quantization_config']
+    assert rewritten['quant_method'] == 'awq'
+    assert rewritten['version'] == 'gemm'
+    assert 'format' not in rewritten
+
+
+def test_convert_checkpoint_rejects_nested_asymmetric_module_without_zeros(tmp_path):
+    import json
+
+    from safetensors.torch import save_file
+
+    src = tmp_path / 'src'
+    dst = tmp_path / 'dst'
+    src.mkdir()
+    weights = {name: tensor for name, tensor in _gptq_shard('model.layers.0.mlp.', seed=22)
+               if not name.endswith('qzeros')}
+    save_file(weights, str(src / 'model.safetensors'))
+    (src / 'config.json').write_text(json.dumps({'llm_config': {
+        'quantization_config': {
+            'quant_method': 'gptq',
+            'bits': 4,
+            'group_size': 128,
+            'checkpoint_format': 'gptq_v2',
+            'sym': False,
+        }
+    }}))
+
+    with pytest.raises(ValueError, match='asymmetric.*qzeros'):
+        gptq_repack.convert_checkpoint(str(src), str(dst))
 
 
 def test_loader_flushes_leftover_through_rename_pipeline():
@@ -675,3 +787,50 @@ def test_loader_flushes_leftover_through_rename_pipeline():
     reference = dict(normalize_gptq_weights(iter(gptq)))
     for name in ('layers.0.mlp.qweight', 'layers.0.mlp.scales', 'layers.0.mlp.qzeros'):
         assert torch.equal(by_name[f'renamed.{name}'], reference[name]), name
+
+
+def _g_idx(num_groups, run_len):
+    return torch.arange(num_groups * run_len, dtype=torch.int64) // run_len
+
+
+def _mismatch_shard():
+    """K=256 with two 128-wide scale rows: only a run of 128 is consistent."""
+    n, k = 64, 256
+    return [
+        ('m.qweight', torch.zeros((k // 8, n), dtype=torch.int32)),
+        ('m.scales', torch.ones((2, n))),
+        ('m.qzeros', torch.zeros((2, n // 8), dtype=torch.int32)),
+    ]
+
+
+def test_normalizer_rejects_g_idx_run_length_mismatch():
+    """A sequential g_idx whose runs disagree with the scale rows must not
+    repack under the scale-row grouping — silent numeric corruption."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
+
+    stream = [('m.g_idx', _g_idx(4, 64))] + _mismatch_shard()
+    with pytest.raises(ValueError, match='g_idx run length 64'):
+        list(normalize_gptq_weights(iter(stream)))
+
+
+def test_normalizer_rejects_late_g_idx_run_length_mismatch():
+    """Same check when g_idx trails the quant tensors across stream calls."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import (
+        new_gptq_normalize_state,
+        normalize_gptq_weights,
+    )
+
+    state = new_gptq_normalize_state()
+    list(normalize_gptq_weights(iter(_mismatch_shard()), state=state))
+
+    late = [('m.g_idx', _g_idx(4, 64))]
+    with pytest.raises(ValueError, match='grouping is inconsistent'):
+        list(normalize_gptq_weights(iter(late), state=state))
+
+
+def test_normalizer_accepts_consistent_g_idx_run_length():
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
+
+    stream = [('m.g_idx', _g_idx(2, 128))] + _mismatch_shard()
+    out = dict(normalize_gptq_weights(iter(stream)))
+    assert 'm.qweight' in out
