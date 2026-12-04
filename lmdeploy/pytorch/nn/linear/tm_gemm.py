@@ -69,11 +69,11 @@ class TmGemmLinearMixin:
             # route; the identity probe below would run on host while the
             # packed handle lives on device. Callers on this route (MLA
             # absorption) must construct the module with
-            # release_torch_weights=False to keep device-resident storages.
+            # cpu_resident=False to keep device-resident storages.
             raise NotImplementedError(
                 'get_unquantized_weight() is not supported while the module '
                 'is CPU-resident (TurboMind CPU-direct packing route); '
-                'rebuild with release_torch_weights=False.')
+                'rebuild with cpu_resident=False.')
         param = next(self.parameters())
         inputs = torch.eye(self.in_features, dtype=out_dtype, device=param.device)
         outputs = self._forward_default(inputs, all_reduce=False, tp_sizes=None)
