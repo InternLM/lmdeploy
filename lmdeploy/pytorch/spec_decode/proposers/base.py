@@ -123,11 +123,17 @@ class BaseSpecProposer:
         )
         logger.debug('loading weights for draft model.')
         if not empty_init:
-            normalize_ct = (getattr(model_config.quant_config, 'quant_method', None) == 'compressed-tensors'
-                            and getattr(model_config.quant_config, 'group_size', None) == 128)
-            load_model_weights(patched_model, model_path, device=self.device,
+            quant_config = model_config.quant_config
+            normalize_ct = (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
+                            and getattr(quant_config, 'group_size', None) == 128)
+            load_model_weights(patched_model,
+                               model_path,
+                               device=self.device,
                                runai_config=getattr(self, 'model_loader_extra_config', None),
-                               normalize_ct=normalize_ct)
+                               normalize_ct=normalize_ct,
+                               normalize_quant=quant_config is not None and quant_config.load_normalize(),
+                               checkpoint_format=(quant_config.checkpoint_format
+                                                  if quant_config is not None else 'gptq'))
         self.model = patched_model
         self.target_model = target_model
 
