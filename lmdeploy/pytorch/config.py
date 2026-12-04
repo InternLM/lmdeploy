@@ -99,6 +99,26 @@ def normalize_cudagraph_capture_batch_sizes(capture_sizes: list[int] | None, max
     return capture_sizes
 
 
+def _iter_quantization_sources(hf_config: Any) -> list[tuple[str, Any]]:
+    """Collect quantization metadata sources in resolution order.
+
+    The top-level ``quantization_config`` wins; multimodal builders (e.g.
+    Glm4vModelConfigBuilder) keep the outer hf_config, so a nested GPTQ
+    config may also live under ``llm_config`` or ``text_config``. This is
+    the same order ``QuantizationConfig.from_config`` resolves.
+    """
+    sources = []
+    quant_config = getattr(hf_config, 'quantization_config', None)
+    if quant_config is not None:
+        sources.append(('quantization_config', quant_config))
+    for config_name in ('llm_config', 'text_config'):
+        nested_config = getattr(hf_config, config_name, None)
+        nested_quant_config = getattr(nested_config, 'quantization_config', None)
+        if nested_quant_config is not None:
+            sources.append((f'{config_name}.quantization_config', nested_quant_config))
+    return sources
+
+
 def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'auto'):
     """Update the torch dtype from the model config.
 
@@ -108,7 +128,8 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
             `PyTorchEngineConfig.dtype` for detailed info
         device_type (str): The device type. Refer to `PyTorchEngineConfig.device_type` for detailed info
     """
-    quantization_config = getattr(config.hf_config, 'quantization_config', dict())
+    quant_sources = _iter_quantization_sources(config.hf_config)
+    quantization_config = quant_sources[0][1] if quant_sources else dict()
     quant_method = quantization_config.get('quant_method', None)
     if quant_method in ('awq', 'gptq'):
         # The W4A16 linear modules are fp16. A bf16 model dtype would make
@@ -1177,15 +1198,7 @@ class QuantizationConfig:
 
     @classmethod
     def from_config(cls, hf_config: Any):
-        quant_sources = []
-        quant_config = getattr(hf_config, 'quantization_config', None)
-        if quant_config is not None:
-            quant_sources.append(('quantization_config', quant_config))
-        for config_name in ('llm_config', 'text_config'):
-            nested_config = getattr(hf_config, config_name, None)
-            nested_quant_config = getattr(nested_config, 'quantization_config', None)
-            if nested_quant_config is not None:
-                quant_sources.append((f'{config_name}.quantization_config', nested_quant_config))
+        quant_sources = _iter_quantization_sources(hf_config)
 
         # no quant config found in hf config
         if not quant_sources:
@@ -1260,6 +1273,9 @@ class QuantizationConfig:
 
         if ignored_layers is None:
             ignored_layers = quant_config.get('ignored_layers', [])
+            if not ignored_layers:
+                # HF GPTQ (and compressed-tensors) spell exclusion `ignore`.
+                ignored_layers = quant_config.get('ignore', [])
             if not ignored_layers:
                 ignored_layers = quant_config.get('modules_to_not_convert', [])
 

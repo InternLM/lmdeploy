@@ -480,9 +480,11 @@ class BaseModelAgent:
         self._update_params_ipc_tensor: torch.Tensor | None = None
         self._update_params_ipc_event: torch.cuda.Event | None = None
         self._checkpoint_engine_zmq_ctx: Any = None
-        # ct/gptq staging across one update transaction (buckets until finished)
-        self._ct_normalize_state: dict | None = None
-        self._gptq_normalize_state: dict | None = None
+        # ct/gptq staging across one update transaction (buckets until
+        # finished). States are keyed by the 'main'/'draft' destination tag:
+        # each destination stages and flushes its own stream only.
+        self._ct_normalize_state: dict[str, dict] | None = None
+        self._gptq_normalize_state: dict[str, dict] | None = None
 
         # disaggregated weight-update process groups, keyed by group_name
         self._model_update_group: dict[str, dist.ProcessGroup] = {}
@@ -1670,7 +1672,8 @@ class BaseModelAgent:
                                runai_config=self.backend_config.model_loader_extra_config,
                                normalize_ct=normalize_ct,
                                normalize_quant=self._load_normalize(),
-                               checkpoint_format=self._gptq_checkpoint_format())
+                               checkpoint_format=self._gptq_checkpoint_format(),
+                               sym=self._gptq_is_symmetric())
         if adapters is not None:
             logger.debug(msg_with_rank(rank, 'loading adapters.'))
             add_adapters(patched_model, adapters, dtype=self.model_config.dtype, device=device)
@@ -2028,34 +2031,63 @@ class BaseModelAgent:
         self._rl_store_needs_shared_commit = bool(shared and reason == 'sleep')
         logger.info('RL Mooncake Store namespace invalidated: reason=%s version=%s', reason, version)
 
-    def _load_normalize(self) -> bool:
-        model_config = getattr(self, 'model_config', None)
-        quant_config = getattr(model_config, 'quant_config', None)
+    def _update_quant_config(self, tag: str = 'main'):
+        """Return the quantization config owned by an update destination."""
+        if tag == 'main':
+            # Engine test doubles may omit model_config; resolve defensively.
+            model_config = getattr(self, 'model_config', None)
+        elif tag == 'draft':
+            model_config = getattr(self.spec_agent, 'model_config', None)
+        else:
+            raise ValueError(f'unknown weight-update destination: {tag!r}')
+        return getattr(model_config, 'quant_config', None)
+
+    def _load_normalize(self, tag: str = 'main') -> bool:
+        quant_config = self._update_quant_config(tag)
         return quant_config is not None and quant_config.load_normalize()
 
-    def _gptq_checkpoint_format(self) -> str:
-        """Checkpoint format the GPTQ load-time repack must assume."""
-        quant_config = self.model_config.quant_config
+    def _gptq_checkpoint_format(self, tag: str = 'main') -> str:
+        """Checkpoint format the destination's GPTQ repack must assume."""
+        quant_config = self._update_quant_config(tag)
         if quant_config is None or quant_config.quant_method != 'gptq':
             return 'gptq'
         return quant_config.checkpoint_format
 
-    def _renamed_update_weights(self, weights, target):
+    def _gptq_is_symmetric(self, tag: str = 'main') -> bool:
+        """Whether missing GPTQ zero points are valid for the destination."""
+        quant_config = self._update_quant_config(tag)
+        return quant_config is None or bool(quant_config.get('sym', True))
+
+    def _abandon_update_staging(self):
+        """Discard staged ct/gptq state from a failed update transaction.
+
+        A transaction repacks whole modules, so leftovers from a failed stream must not mix with the next checkpoint's
+        tensors: abandon the staging states so the next update starts from a clean slate.
+        """
+        self._ct_normalize_state = None
+        self._gptq_normalize_state = None
+
+    def _renamed_update_weights(self, weights, target, tag: str):
         """Rename one update stream for ``target``, repacking quant keys."""
-        if self._load_normalize():
-            # One staging state per normalizer spans the whole update
-            # transaction: a module may arrive split across buckets. Tensors
-            # handed to the normalizers own their storage, so reused IPC
-            # buffers cannot corrupt staged data. _finalize_updated_weights
+        if self._load_normalize(tag):
+            # One staging state per normalizer AND per destination spans the
+            # whole update transaction: a module may arrive split across
+            # buckets, and each destination must only see its own stream.
+            # Tensors handed to the normalizers own their storage, so reused
+            # IPC buffers cannot corrupt staged data. _finalize_updated_weights
             # validates the leftovers and resets the states when the update
             # finishes.
             if self._ct_normalize_state is None:
-                self._ct_normalize_state = new_ct_normalize_state()
+                self._ct_normalize_state = {}
             if self._gptq_normalize_state is None:
-                self._gptq_normalize_state = new_gptq_normalize_state()
+                self._gptq_normalize_state = {}
+            ct_state = self._ct_normalize_state.setdefault(tag, new_ct_normalize_state())
+            gptq_state = self._gptq_normalize_state.setdefault(tag, new_gptq_normalize_state())
             renamed = normalize_gptq_weights(
-                normalize_ct_weights(weights, self._ct_normalize_state), self._gptq_normalize_state,
-                self._gptq_checkpoint_format())
+                normalize_ct_weights(weights, ct_state),
+                gptq_state,
+                self._gptq_checkpoint_format(tag),
+                self._gptq_is_symmetric(tag))
             renamed = ModelWeightLoader._rename_weights_iterator(renamed, target)
         else:
             renamed = ModelWeightLoader._rename_weights_iterator(weights, target)
@@ -2079,7 +2111,7 @@ class BaseModelAgent:
                                             (spec_model, draft_weights, 'draft')]:
             if target is None or not target_weights:
                 continue
-            renamed = self._renamed_update_weights(target_weights, target)
+            renamed = self._renamed_update_weights(target_weights, target, tag)
             logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
             with torch.inference_mode():
                 target.load_weights(iter(renamed))
@@ -2088,21 +2120,41 @@ class BaseModelAgent:
         """Finalize module-specific weights and invalidate captured graphs."""
         # An update transaction that ends with a staged-but-incomplete module
         # is a corrupt bucket sequence: raise instead of leaving state behind.
-        if self._ct_normalize_state is not None:
-            finalize_ct_weights(self._ct_normalize_state)
-            self._ct_normalize_state = None
-        if self._gptq_normalize_state is not None:
-            # Flushed leftovers still carry data; feed them through the same
-            # load path the shard streams used.
-            leftover = list(finalize_gptq_weights(self._gptq_normalize_state,
-                                                  checkpoint_format=self._gptq_checkpoint_format()))
-            self._gptq_normalize_state = None
-            if leftover:
+        try:
+            if self._ct_normalize_state is not None:
+                for state in self._ct_normalize_state.values():
+                    finalize_ct_weights(state)
+                self._ct_normalize_state = None
+            if self._gptq_normalize_state is not None:
+                # Flushed leftovers still carry data; feed them through the same
+                # load path the shard streams used. Staging happens before the
+                # rename pass (normalize-then-rename), so leftovers carry
+                # checkpoint names: translate them per destination exactly like
+                # the bucket path, and flush each destination's leftovers only
+                # into its own model.
+                leftover = {
+                    tag: list(finalize_gptq_weights(state,
+                                                    checkpoint_format=self._gptq_checkpoint_format(tag),
+                                                    sym=self._gptq_is_symmetric(tag)))
+                    for tag, state in self._gptq_normalize_state.items()
+                }
+                self._gptq_normalize_state = None
                 model = self.patched_model.get_model() if self.patched_model is not None else None
                 spec_model = self.spec_agent.get_model()
-                for target in filter(None, [model, spec_model]):
-                    target.load_weights(
-                        iter(ModelWeightLoader._rename_weights_iterator(leftover, target)))
+                targets = {'main': model, 'draft': spec_model}
+                for tag, tensors in leftover.items():
+                    target = targets[tag]
+                    if target is None or not tensors:
+                        continue
+                    renamed = ModelWeightLoader._rename_weights_iterator(tensors, target)
+                    with torch.inference_mode():
+                        target.load_weights(iter(renamed))
+        except Exception:
+            # A finalize failure must not leave the staging armed: the next
+            # transaction would reuse the stale state (setdefault) and fail
+            # on every subsequent update until engine reload.
+            self._abandon_update_staging()
+            raise
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         try:
@@ -2217,7 +2269,11 @@ class BaseModelAgent:
                 def _load_weights(weights: list[tuple[str, torch.Tensor]]):
                     if reject_reason is not None:
                         raise RuntimeError(reject_reason)
-                    self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
+                    try:
+                        self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
+                    except Exception:
+                        self._abandon_update_staging()
+                        raise
 
                 def _post_hook():
                     self._finalize_updated_weights()
@@ -2305,7 +2361,7 @@ class BaseModelAgent:
                 if m is None or not w:
                     continue
 
-                w = self._renamed_update_weights(w, m)
+                w = self._renamed_update_weights(w, m, tag)
                 logger.debug(f'Update_params: {tag}_num_tensors={len(w)}')
                 m.load_weights(iter(w))
 
@@ -2327,6 +2383,10 @@ class BaseModelAgent:
             try:
                 _apply_bucket()
             except Exception as e:
+                # A failed transaction leaves half-staged modules behind;
+                # abandon them so the next transaction cannot repack a module
+                # from two different checkpoints.
+                self._abandon_update_staging()
                 if not (request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1):
                     raise
                 # Peers may already be waiting to commit. Vote even if this rank
@@ -2412,6 +2472,7 @@ class BaseModelAgent:
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update parameter online.'
             except Exception as e:
+                self._abandon_update_staging()
                 msg = (f'Failed to update parameter online: {e}. The model weights are partially updated; '
                        'please discard them and reload.')
                 logger.exception(msg)
