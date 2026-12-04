@@ -236,6 +236,12 @@ class Glm4MoE(nn.Module):
         )
 
         # build experts
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('gate_proj', 'up_proj', 'down_proj')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -247,7 +253,8 @@ class Glm4MoE(nn.Module):
             quant_config=quantization_config,
             all_reduce=moe_all_reduce,
             layer_idx=layer_idx,
-            prefix=add_prefix('experts', prefix),
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
 
         # build shared experts

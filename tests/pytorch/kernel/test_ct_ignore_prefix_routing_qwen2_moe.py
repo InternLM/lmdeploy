@@ -156,3 +156,69 @@ def test_shared_expert_mixed_sources_raise():
         with pytest.raises(ValueError, match='mixes excluded and quantized'):
             Qwen2MoeMLP(config, dtype=torch.float16, device=torch.device('cuda'),
                         prefix='model.layers.0.mlp.shared_expert')
+
+@cuda_required
+def test_excluded_attention_and_shared_expert_load_dense_full_rank():
+    """Non-Llama dense-fallback loading (D7-8): a Qwen2-MoE model with the
+    whole self_attn and the shared expert of layer 0 excluded builds dense
+    modules and loads their full-rank weights through the model-level
+    ``load_weights``, while the routed experts stay on the quantized route.
+
+    This is the load-path companion of the construction-only tests above:
+    exclusion must survive an actual ``load_weights`` of full-rank
+    checkpoint tensors on a non-Llama, MoE model with a fused qkv and a
+    fused shared-expert gate/up.
+    """
+    from lmdeploy.pytorch.model_inputs import StepContextManager
+    from lmdeploy.pytorch.models.qwen2_moe import Qwen2MoeForCausalLM
+
+    ignore = ['model.layers.0.self_attn', 'model.layers.0.mlp.shared_expert']
+    config = _tiny_qwen2_moe_config(ignore)
+    dev = torch.device('cuda')
+    with build_model_context(BuildModelContext(quant_config=_gptq_quant_config(ignore))):
+        model = Qwen2MoeForCausalLM(config, StepContextManager(), dtype=torch.float16, device=dev)
+    layer = model.model.layers[0]
+    # The excluded modules fall back to the dense BaseLinear family
+    # (QKVBaseLinear / BaseLinear row-parallel); the quantized families are
+    # different classes entirely.
+    assert isinstance(layer.self_attn.qkv_proj, BaseLinear)
+    assert isinstance(layer.self_attn.o_proj, BaseLinear)
+    assert isinstance(layer.mlp.shared_expert.gate_up_proj, MergedBaseLinear)
+    assert isinstance(layer.mlp.shared_expert.down_proj, BaseLinear)
+    # The routed experts stay on the TurboMind quantized route.
+    assert not isinstance(layer.mlp.experts, FusedMoE)
+
+    hidden = 128
+    q_out = 128  # 4 heads x head_dim 32
+    kv_out = 64  # 2 kv heads x head_dim 32
+    intermediate = 128
+    weights = [
+        ('model.layers.0.self_attn.q_proj.weight',
+         torch.randn(q_out, hidden, dtype=torch.float16, device=dev)),
+        ('model.layers.0.self_attn.k_proj.weight',
+         torch.randn(kv_out, hidden, dtype=torch.float16, device=dev)),
+        ('model.layers.0.self_attn.v_proj.weight',
+         torch.randn(kv_out, hidden, dtype=torch.float16, device=dev)),
+        ('model.layers.0.self_attn.o_proj.weight',
+         torch.randn(hidden, hidden, dtype=torch.float16, device=dev)),
+        ('model.layers.0.mlp.shared_expert.gate_proj.weight',
+         torch.randn(intermediate, hidden, dtype=torch.float16, device=dev)),
+        ('model.layers.0.mlp.shared_expert.up_proj.weight',
+         torch.randn(intermediate, hidden, dtype=torch.float16, device=dev)),
+        ('model.layers.0.mlp.shared_expert.down_proj.weight',
+         torch.randn(hidden, intermediate, dtype=torch.float16, device=dev)),
+    ]
+    model.load_weights(weights)
+
+    # The dense fused qkv really received the stacked full-rank weight.
+    qkv_w = layer.self_attn.qkv_proj.weight.data
+    assert qkv_w.shape == (q_out + 2 * kv_out, hidden)
+    assert torch.equal(qkv_w[:q_out], weights[0][1])
+    assert torch.equal(qkv_w[q_out:q_out + kv_out], weights[1][1])
+    assert torch.equal(qkv_w[q_out + kv_out:], weights[2][1])
+    # The dense shared-expert gate/up received both halves; down its own.
+    gate_up_w = layer.mlp.shared_expert.gate_up_proj.weight.data
+    assert gate_up_w.shape == (2 * intermediate, hidden)
+    assert torch.equal(gate_up_w[:intermediate], weights[4][1])
+    assert torch.equal(gate_up_w[intermediate:], weights[5][1])
+    assert torch.equal(layer.mlp.shared_expert.down_proj.weight.data, weights[6][1])

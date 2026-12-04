@@ -175,6 +175,12 @@ class PhiMoESparseMoeBlock(nn.Module):
             prefix=add_prefix('gate', prefix),
         )
 
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('w1', 'w2', 'w3')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -184,7 +190,8 @@ class PhiMoESparseMoeBlock(nn.Module):
             dtype=dtype,
             device=device,
             all_reduce=True,
-            prefix=add_prefix('experts', prefix),
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
 
         self.router_jitter_noise = config.router_jitter_noise
