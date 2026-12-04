@@ -12,7 +12,7 @@ from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.model_inputs import StepContextManager
 from lmdeploy.pytorch.nn import RMSNorm, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
-from lmdeploy.pytorch.nn.moe import build_fused_moe
+from lmdeploy.pytorch.nn.moe import build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .interns1_pro_time_series import InternS1ProTimeSeriesModel
@@ -66,7 +66,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             dtype=dtype,
             device=device,
             quant_config=quantization_config,
-            all_reduce=False,
+            all_reduce=ep_routed_reduce_required(),
             layer_idx=layer_idx,
             prefix=add_prefix('experts', prefix),
         )

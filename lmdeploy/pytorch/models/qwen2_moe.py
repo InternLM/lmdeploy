@@ -9,11 +9,11 @@ from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 
 import lmdeploy.pytorch.distributed as dist
-from lmdeploy.pytorch.distributed import get_tp_world_rank
+from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_proj, build_rowwise_linear
-from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
+from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .utils.cudagraph import CudaGraphMixin
@@ -193,7 +193,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             dtype=dtype,
             device=device,
             quant_config=quantization_config,
-            all_reduce=False,
+            all_reduce=ep_routed_reduce_required(),
         )
 
         intermediate_size = config.shared_expert_intermediate_size
@@ -212,6 +212,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                                                        device=device,
                                                        all_reduce=False)
         world_size, _ = get_tp_world_rank()
+        # Plain EP (dp == 1, moe_tp == 1): the route hands back a complete
+        # routed result and only the attn-TP-sharded shared expert needs a
+        # reduction in forward.
+        dist_ctx = get_dist_manager().current_context()
+        self._plain_ep_reduce_shared = (dist_ctx.dist_config.dp == 1
+                                        and dist_ctx.dist_config.ep > 1)
         if world_size > 1:
             self._all_reduce = True
         else:
@@ -238,6 +244,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # contract) while the fused experts stay [m, n]; normalize the add so
         # the shape no longer depends on which backend impl the selector
         # picked.
+        if self._plain_ep_reduce_shared:
+            # Plain EP: routed is complete on every rank (DeepEP producers
+            # combine inside the dispatcher; the grouped TurboMind route
+            # self-reduced via its all_reduce flag). Reduce only the sharded
+            # shared expert -- all-reducing the sum would multiply the routed
+            # output by EP.
+            dist.all_reduce(shared_states)
+            out_states += shared_states.reshape(out_states.shape)
+            return out_states.reshape(batch_size, sequence_length, -1)
+
         out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch_size, sequence_length, -1)
 
