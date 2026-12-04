@@ -877,8 +877,11 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
 
         # Un-permute slot-major rows to flat route order. Skip sentinels land
         # in the block behind offsets[-1] that no kernel wrote, so zero them
-        # before the weighted reduce.
-        expert_out = torch.zeros((slots, self.hidden_dim), dtype=slot_out.dtype, device=slot_out.device)
+        # before the weighted reduce. sorted_routes is a full permutation of
+        # range(slots) — every row is written by the index_copy_ before any
+        # read, and the invalid rows are zeroed by the masked_fill_ below,
+        # so an empty allocation is safe (the W4A16 route does the same).
+        expert_out = torch.empty((slots, self.hidden_dim), dtype=slot_out.dtype, device=slot_out.device)
         expert_out.index_copy_(0, sorted_routes, slot_out)
         expert_out = expert_out.view(num_tokens, self.top_k, self.hidden_dim)
         expert_out.masked_fill_(~valid.unsqueeze(-1), 0)
