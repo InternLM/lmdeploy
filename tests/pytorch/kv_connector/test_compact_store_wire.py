@@ -111,16 +111,18 @@ class _CompactBytesStore(BytesStore):
         return [sum(parts) for parts in sizes] if self.get_results is None else results
 
 
-def _worker(tmp_path, monkeypatch, *, device='cpu'):
+def _worker(tmp_path, monkeypatch, *, device='cpu', tp_rank=0, tp_size=1, store_routes=False):
     plan = _plan()
     units, auxiliary = plan.allocate(device)
     config = replace(make_cache_config(write_store_config(tmp_path), num_gpu_blocks=4),
                      compact_state_capacity=plan.capacity, states_shapes=[((3,), torch.float32)],
                      prefill_save_alignment=64)
+    config.kv_transfer_config.kv_connector_extra_config['store_routed_experts'] = store_routes
     monkeypatch.setattr(MooncakeStoreWorker, '_start_lookup_server', lambda self: None)
     store = _CompactBytesStore()
     store.existing_keys = store.values
-    worker = MooncakeStoreWorker(config, store_factory=lambda: store, replicate_config=object())
+    worker = MooncakeStoreWorker(config, store_factory=lambda: store, replicate_config=object(),
+                                 tp_rank=tp_rank, tp_size=tp_size)
     kv = torch.arange(256, dtype=torch.uint8, device=device).reshape(4, 64)
     pool = units.pools[0]
     wrap = (lambda x: x.as_subclass(_HostTensor)) if device == 'cpu' else (lambda x: x)
@@ -149,19 +151,22 @@ def test_direct_unit_roundtrip_has_no_snapshot_and_uses_c_not_e(tmp_path, monkey
     worker.kv_send_thread.request_queue.join()
     assert worker.get_finished().completed_save_ids == {11}
     key = build_store_key(worker.key_metadata, 0, hashes[0], group_id=1)
-    assert b''.join(store.values[key]) == expected and len(expected) == 48
+    assert b''.join(store.values[key]) == expected + request.publication_id and len(expected) == 48
     assert build_store_key(worker.key_metadata, 0, hashes[1], group_id=1) not in store.values
     assert worker.lookup(128, hashes) == 64  # complete KV does not invent state at e.
     state_position = store.put_calls[0][0].index(key)
     assert store.put_calls[0][1][state_position] == [payload.data_ptr() + 2 * 512,
-                                                   payload.data_ptr() + 2 * 512 + 256]
-    assert store.put_calls[0][2][state_position] == [24, 24]
+                                                   payload.data_ptr() + 2 * 512 + 256,
+                                                   worker._publication_buffer[0].ctypes.data]
+    assert store.put_calls[0][2][state_position] == [24, 24, 16]
     # Subsequent runtime writes use another private unit; the saved input stays unchanged.
     payload[1].fill_(77)
     load = MooncakeStoreLoadRequest(13, (3,), (hashes[0],), 1, state_unit_id=4)
     worker.start_load_kv(MooncakeStoreConnectorMetadata(load_requests=(load,)))
     worker.kv_recv_thread.request_queue.join()
-    assert worker.get_finished().finished_receiving == {13}
+    completed = worker.get_finished()
+    assert completed.finished_receiving == {13} and not completed.failed_receiving
+    assert len(completed.publication_digests[13]) == 32
     meaningful = torch.zeros(512, dtype=torch.bool)
     for offset, size in pool.transfer_ranges:
         meaningful[offset:offset + size] = True
@@ -293,7 +298,7 @@ def test_real_cuda_event_and_direct_pool_addresses_survive_delayed_store_reader(
                 values = []
                 for pointer, length in zip(pointers, lengths):
                     buffer = ctypes.create_string_buffer(length)
-                    assert runtime.cudaMemcpy(buffer, pointer, length, 2) == 0  # device to host oracle
+                    assert runtime.cudaMemcpy(buffer, pointer, length, 4) == 0  # GPU payload or host tag
                     values.append(buffer.raw)
                 self.values[key] = values
             return [0] * len(keys)
@@ -307,7 +312,7 @@ def test_real_cuda_event_and_direct_pool_addresses_survive_delayed_store_reader(
                 for pointer, length, value in zip(pointers, lengths, self.values[key]):
                     assert len(value) == length
                     buffer = ctypes.create_string_buffer(value)
-                    assert runtime.cudaMemcpy(pointer, buffer, length, 1) == 0  # host to device oracle
+                    assert runtime.cudaMemcpy(pointer, buffer, length, 4) == 0  # GPU payload or host tag
             return [sum(parts) - int(load_result == 'short') for parts in sizes]
 
     worker, _, plan, units, auxiliary, kv, pool = _worker(tmp_path, monkeypatch, device='cuda')
@@ -346,7 +351,7 @@ def test_real_cuda_event_and_direct_pool_addresses_survive_delayed_store_reader(
     worker.kv_send_thread.request_queue.join()
     assert worker.get_finished().completed_save_ids == {17}
     key = build_store_key(worker.key_metadata, 0, h, group_id=1)
-    assert b''.join(store.values[key]) == bytes([37]) * 48
+    assert b''.join(store.values[key]) == bytes([37]) * 48 + request.publication_id
     owner.complete(io)
     assert not owner._units and not owner._banks and not owner._accesses
     target = owner.allocate_bank()
@@ -417,3 +422,36 @@ def test_adjacent_meaningful_fields_coalesce_without_changing_payload_order():
                              StateCacheSpec('conv', (128,), torch.float16)], SSMStateCapacity(2, 1, 1, 1))
     units, _ = plan.allocate('meta')
     assert units.pools[0].transfer_ranges == ((0, 512),)
+
+
+@pytest.mark.parametrize('routes_enabled', [False, True, None, 0, 1, 0.5, 2, -1, '', 'false', [], [1], {}, {'x': 1}])
+@pytest.mark.parametrize('rank', [0, 1])
+def test_compact_worker_publication_mode_does_not_depend_on_local_r3_pool(tmp_path, monkeypatch,
+                                                                      routes_enabled, rank):
+    worker, store, plan, _, _, kv, pool = _worker(tmp_path, monkeypatch, tp_rank=rank, tp_size=2,
+                                             store_routes=routes_enabled)
+    routes = None
+    if routes_enabled and rank == 0:
+        routes = torch.zeros(4, 64, 2, 3, dtype=torch.uint16).as_subclass(_HostTensor)
+    try:
+        worker.register_kv_caches({'kv': kv}, state_cache_pools=(pool,),
+                                 state_cache_schema=_schema(plan, tp_size=2), routed_experts_cache=routes)
+        metadata = worker.key_metadata
+        if rank == 0:
+            hashes = build_prefix_block_hashes(range(128), 64)
+            expected = replace(metadata, store_routed_experts=bool(routes_enabled))
+            for owner in range(2):
+                for group in (0, 1):
+                    store.values[build_store_key(expected, owner, hashes[0], group_id=group)] = []
+            if routes_enabled:
+                store.values[build_store_key(expected, 0, hashes[0], group_id=2)] = []
+            assert worker.lookup(128, hashes) == 64
+        assert metadata.tagged_shards and metadata.store_routed_experts is bool(routes_enabled)
+        assert worker._store_routes is bool(routes_enabled)
+        assert metadata.routed_experts_shape == ((2, 3) if routes is not None else None)
+        assert worker.kv_send_thread.key_metadata == worker.kv_recv_thread.key_metadata == metadata
+        for group in (0, 1):
+            key = build_store_key(metadata, rank, bytes(32), group_id=group)
+            assert f'@publication-v2:r3:{int(bool(routes_enabled))}@' in key
+    finally:
+        worker.shutdown()

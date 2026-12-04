@@ -12,12 +12,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import torch
 
 from lmdeploy.pytorch.kv_connector.base import KVCachePool, KVCacheValue, KVConnectorOutput, RequestId
 from lmdeploy.utils import get_logger
 
 from .data import (
+    PUBLICATION_ID_BYTES,
     MooncakeStoreCompactStateSave,
     MooncakeStoreConfig,
     MooncakeStoreConnectorMetadata,
@@ -134,11 +136,13 @@ class MooncakeStoreWorker:
         self._completed_loads: dict[RequestId, bool] = {}
         self._completed_routes: dict[RequestId, np.ndarray] = {}
         self._routed_experts_cache: torch.Tensor | None = None
+        self._completed_digests: dict[RequestId, bytes] = {}
+        self._publication_buffer: np.ndarray | None = None
         self._inflight_save_ids: set[int] = set()
         self._completed_saves: dict[int, bool] = {}
 
         extra_config = kv_transfer_config.kv_connector_extra_config
-        self._store_routes = extra_config.get('store_routed_experts', False)
+        self._store_routes = bool(extra_config.get('store_routed_experts', False))
         cache_prefix = extra_config.get('cache_prefix', '')
         if extra_config.get('rl_weight_versioning', False):
             cache_prefix = build_rl_store_cache_prefix(cache_prefix, extra_config.get('weight_version'))
@@ -148,6 +152,7 @@ class MooncakeStoreWorker:
             tp_size=tp_size,
             block_size=cache_config.block_size,
             kv_head_replica_num=kv_head_replica_num,
+            store_routed_experts=self._store_routes,
         )
 
         if extra_config.get('rl_weight_versioning', False):
@@ -215,12 +220,15 @@ class MooncakeStoreWorker:
         request_id: RequestId,
         success: bool,
         routed_experts: np.ndarray | None = None,
+        publication_digest: bytes | None = None,
     ) -> None:
         with self._completion_lock:
             self._inflight_loads.discard(request_id)
             self._completed_loads[request_id] = success
             if routed_experts is not None:
                 self._completed_routes[request_id] = routed_experts
+            if success and publication_digest is not None:
+                self._completed_digests[request_id] = publication_digest
 
     def _mark_save_finished(self, save_id: int, success: bool) -> None:
         with self._completion_lock:
@@ -248,6 +256,7 @@ class MooncakeStoreWorker:
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
             completion_callback=self._mark_load_finished,
+            publication_buffer=self._publication_buffer[1:] if self._publication_buffer is not None else None,
             state_registrations=self._registered_state_regions,
             routed_experts_cache=self._routed_experts_cache,
         )
@@ -275,6 +284,7 @@ class MooncakeStoreWorker:
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
             completion_callback=self._mark_save_finished,
+            publication_buffer=self._publication_buffer[0] if self._publication_buffer is not None else None,
             replicate_config=self._replicate_config,
             state_registrations=self._registered_state_regions,
             routed_experts_cache=self._routed_experts_cache,
@@ -537,7 +547,17 @@ class MooncakeStoreWorker:
         if cache_schema:
             self.key_metadata = replace(self.key_metadata, layout_fingerprint=self._layout_fingerprint(
                 kv_caches, state_registrations, row_block_sizes, cache_schema))
-        total = len(registrations) + len(state_registrations) + len(route_registrations)
+        publication_registration = ()
+        if compact:
+            # Registered host tags avoid GPU copies/synchronization in the I/O threads.
+            # Sender and receiver use disjoint rows; GET needs one extra row for state.
+            load_rows = self._cache_config.num_gpu_blocks * (2 if route_shape else 1) + 1
+            rows = 1 + (load_rows if self.kv_role != 'kv_producer' else 0)
+            buf = np.empty((rows, PUBLICATION_ID_BYTES), dtype=np.uint8)
+            self._publication_buffer = buf
+            publication_registration = (MooncakeStoreRegistration('publication_ids', buf.ctypes.data, buf.nbytes),)
+            self.key_metadata = replace(self.key_metadata, tagged_shards=True)
+        total = len(registrations) + len(state_registrations) + len(route_registrations) + len(publication_registration)
         total_bytes = sum(registration.size for registration in registrations)
         total_bytes += sum(registration.size for registration in state_registrations)
         total_bytes += sum(registration.size for registration in route_registrations)
@@ -549,6 +569,9 @@ class MooncakeStoreWorker:
                 index,
                 total,
             )
+        for registration in publication_registration:
+            self._register_buffer(registration, len(registrations) + len(state_registrations) + 1, total)
+            total_bytes += registration.size
         self._registered_regions = registrations
         for index, registration in enumerate(route_registrations, start=total - len(route_registrations) + 1):
             self._register_buffer(registration, index, total)
@@ -635,12 +658,14 @@ class MooncakeStoreWorker:
             self._completed_loads.clear()
             routed_experts = self._completed_routes
             self._completed_routes = {}
+            digests, self._completed_digests = self._completed_digests, {}
             completed_save_ids = set(self._completed_saves)
             failed_save_ids = {save_id for save_id, success in self._completed_saves.items() if not success}
             self._completed_saves.clear()
         return KVConnectorOutput(
             completed_save_ids=completed_save_ids or None,
             finished_receiving=completed_loads or None,
+            publication_digests=digests,
             failed_receiving=failed_receiving,
             failed_save_ids=failed_save_ids,
             routed_experts=routed_experts,
@@ -792,3 +817,4 @@ class MooncakeStoreWorker:
                 *self._rank_fields(), status, (time.perf_counter() - start) * 1000, ret)
         self._transfer_backend.close()
         self._routed_experts_cache = None
+        self._publication_buffer = None

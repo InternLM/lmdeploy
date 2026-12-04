@@ -35,7 +35,8 @@ def _configs(width=1, family='qwen3_5'):
                          states_shapes=model.states_shapes, compact_state_capacity=SSMStateCapacity(4, width))
     spec = None if width == 1 else SimpleNamespace(
         method='deepseek_mtp' if family == 'glm5_next' else 'qwen3_5_mtp', num_speculative_tokens=width - 1,
-        model_config=SimpleNamespace(states_shapes=[], num_layers=1, mla_index_topk=None), cache_config=replace(cache,
+        model_config=SimpleNamespace(states_shapes=[], num_layers=1, mla_index_topk=None,
+                                     hf_config=SimpleNamespace(architectures=[])), cache_config=replace(cache,
                                                                                           compact_state_capacity=None))
     return model, cache, spec
 
@@ -166,6 +167,128 @@ def test_unsupported_selection_rejects_before_worker_creation(case):
         spec.cache_config.compact_state_capacity = cache.compact_state_capacity
     with pytest.raises((ValueError, NotImplementedError)):
         executor._validate_compact_state_config()
+
+
+@pytest.mark.parametrize('family', ['qwen3_5', 'qwen3_5_moe'])
+@pytest.mark.parametrize('draft_layers', [1, 6])
+def test_compact_qwen_dflash_keeps_target_verification_banks(family, draft_layers):
+    model, cache, spec = _configs(8, family)
+    spec.method = 'dflash'
+    spec.model_config.num_layers = draft_layers
+    capacity = cache.compact_state_capacity
+    executor = _executor(model, cache, spec)
+    assert executor.cache_config.compact_state_capacity == capacity
+    assert capacity.bank_width == 8
+    assert spec.cache_config.compact_state_capacity is None
+
+
+@pytest.mark.parametrize('width', [3, 8])
+def test_flash_dflash2_prefill_prefix_uses_only_target_trie(width):
+    model, cache, spec = _configs(width, 'glm5_next')
+    spec.method = 'dflash'
+    spec.model_config.num_layers = 5
+    spec.model_config.hf_config.architectures = ['DFlash2DraftModel']
+    model.prefix_caching_unsupported_reason = 'Unresolved external draft'
+    cache.enable_prefix_caching = True
+    cache.prefix_cache_state_budget = 2
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, width)
+    executor = _executor(model, cache, spec)
+    assert executor.cache_config.enable_prefix_caching
+    assert executor.cache_config.prefix_cache_token_lookahead == 0
+    assert model.prefix_caching_unsupported_reason is None
+    assert not spec.cache_config.enable_prefix_caching
+
+
+@pytest.mark.parametrize('case', ['v1', 'target', 'decode_first', 'decode_interval',
+                                  'alignment', 'budget', 'independent_trie'])
+def test_flash_dflash2_prefill_prefix_keeps_unqualified_modes_closed(case):
+    model, cache, spec = _configs(3, 'glm5_next')
+    spec.method = 'dflash'
+    spec.model_config.hf_config.architectures = ['DFlash2DraftModel']
+    spec.model_config.num_layers = 5
+    cache.enable_prefix_caching = True
+    cache.prefix_cache_state_budget = 2
+    if case == 'v1':
+        spec.model_config.hf_config.architectures = ['DFlashDraftModel']
+        model.hf_config.model_type = 'qwen3_5'  # Existing compact v1 path, not a paired prefix capability.
+    elif case == 'target':
+        model.hf_config.model_type = 'qwen3_5'
+    elif case == 'decode_first':
+        cache.prefix_cache_decode_save_first = True
+    elif case == 'decode_interval':
+        cache.prefix_cache_decode_state_interval = 64
+    elif case == 'alignment':
+        cache.prefill_save_alignment = 64
+    elif case == 'budget':
+        cache.prefix_cache_state_budget = 0
+    else:
+        spec.cache_config.enable_prefix_caching = True
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 3)
+    with pytest.raises(ValueError, match='DFlash2'):
+        _executor(model, cache, spec)
+
+
+@pytest.mark.parametrize('case', ['draft_state', 'draft_compact', 'capacity', 'replay', 'other_target'])
+def test_compact_dflash_retains_state_and_target_guards(case):
+    model, cache, spec = _configs(8)
+    spec.method = 'dflash'
+    spec.model_config.num_layers = 6
+    if case == 'draft_state':
+        spec.model_config.states_shapes = [((2,), torch.float32)]
+    elif case == 'draft_compact':
+        spec.cache_config.compact_state_capacity = cache.compact_state_capacity
+    elif case == 'capacity':
+        cache.compact_state_capacity = SSMStateCapacity(4, 1)
+    elif case == 'replay':
+        model.enable_replayssm = True
+    else:
+        model.hf_config.model_type = 'glm5_next'
+    with pytest.raises((ValueError, NotImplementedError)):
+        _executor(model, cache, spec)
+
+
+@pytest.mark.parametrize('width', [3, 8])
+@pytest.mark.parametrize('prefix', [False, True])
+@pytest.mark.parametrize('role', ['kv_both', 'kv_producer', 'kv_consumer'])
+def test_flash_dflash2_store_admission_with_or_without_local_prefix(width, prefix, role):
+    from lmdeploy.messages import KVTransferConfig
+
+    model, cache, spec = _configs(width, 'glm5_next')
+    spec.method = 'dflash'
+    spec.model_config.num_layers = 5
+    spec.model_config.hf_config.architectures = ['DFlash2DraftModel']
+    cache.enable_prefix_caching = prefix
+    cache.prefix_cache_state_budget = 2 if prefix else 0
+    namespace = 'flash-3f1971b7-bf582e4e-generation0'
+    cache.kv_transfer_config = KVTransferConfig(
+        kv_connector='MooncakeStoreConnector', kv_role=role,
+        kv_connector_extra_config=dict(cache_prefix=namespace))
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, width)
+    executor = _executor(model, cache, spec)
+    assert executor.cache_config.use_mooncake_store
+    assert executor.cache_config.enable_prefix_caching == prefix
+    assert executor.cache_config.prefix_cache_token_lookahead == 0
+    assert not spec.cache_config.enable_prefix_caching
+    assert cache.kv_transfer_config.kv_connector_extra_config['cache_prefix'] == namespace
+
+
+@pytest.mark.parametrize('prefix', [False, True])
+@pytest.mark.parametrize('namespace', [None, '', '  ', 123])
+def test_flash_dflash2_store_requires_explicit_weight_namespace(prefix, namespace):
+    from lmdeploy.messages import KVTransferConfig
+
+    model, cache, spec = _configs(3, 'glm5_next')
+    spec.method = 'dflash'
+    spec.model_config.num_layers = 5
+    spec.model_config.hf_config.architectures = ['DFlash2DraftModel']
+    cache.enable_prefix_caching = prefix
+    cache.prefix_cache_state_budget = 2 if prefix else 0
+    cache.kv_transfer_config = KVTransferConfig(
+        kv_connector='MooncakeStoreConnector', kv_role='kv_both',
+        kv_connector_extra_config=dict(cache_prefix=namespace))
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 3)
+    with pytest.raises(ValueError, match='explicit cache_prefix'):
+        _executor(model, cache, spec)
 
 
 def test_stateless_selection_has_no_capacity_or_worker_metadata():

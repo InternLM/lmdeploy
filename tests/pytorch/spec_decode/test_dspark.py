@@ -605,7 +605,7 @@ def test_dspark_delegates_nongreedy_sampling_to_dflash(monkeypatch):
     )
     output = asyncio.run(
         proposer.propose(
-            SimpleNamespace(is_chunk=False, dp_meta=None),
+            SimpleNamespace(is_chunk=False, is_dummy=False, dp_meta=None),
             extra_inputs,
             sampling,
             proposal_ctx=SimpleNamespace(cache_engine=cache_engine),

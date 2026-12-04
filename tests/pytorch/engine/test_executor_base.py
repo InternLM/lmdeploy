@@ -449,11 +449,12 @@ def test_executor_keeps_prefix_cache_after_deepseek_v4_window_normalization():
     ('eagle', 0), ('eagle3', 0), ('dflash', 0),
 ])
 def test_executor_configures_prefix_cache_lookahead(method, lookahead):
+    # Pair-specific DFlash prefix admission is covered by the compact allocation tests.
     cache_config = CacheConfig(max_batches=1,
                                block_size=64,
                                num_cpu_blocks=0,
                                num_gpu_blocks=0,
-                               enable_prefix_caching=True)
+                               enable_prefix_caching=method != 'dflash')
     model_config = SimpleNamespace(sliding_window=None)
 
     ExecutorBase(model_path='',
@@ -465,7 +466,7 @@ def test_executor_configures_prefix_cache_lookahead(method, lookahead):
                  specdecode_config=(SpecDecodeConfig(model='draft', method=method, num_speculative_tokens=3)
                                     if method is not None else None))
 
-    assert cache_config.enable_prefix_caching
+    assert cache_config.enable_prefix_caching == (method != 'dflash')
     assert cache_config.prefix_cache_token_lookahead == lookahead
 
 

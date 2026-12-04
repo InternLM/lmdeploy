@@ -148,3 +148,39 @@ def test_output_rank_r3_pool_does_not_change_kv_state_schema():
         (plan.layout, ContiguousBlockCacheLayout((routes,), 2))), 1)
     assert _schema(with_routes) == _schema(plan)
     assert with_routes.logical_block_nbytes == plan.logical_block_nbytes + 4 * 2 * 3 * 2
+
+
+@pytest.mark.parametrize('tp', [1, 2])
+@pytest.mark.parametrize('width', [3, 8])
+def test_flash_dflash2_store_keeps_each_attention_rank_joint_shard(monkeypatch, tp, width):
+    import json
+
+    from lmdeploy.pytorch.kv_connector.mooncake.store import data
+
+    agent = _agent(mtp=True)
+    agent.model_config.hf_config.model_type = 'glm5_next'
+    agent.model_config.num_replicate_key_value_heads = tp
+    spec = agent.spec_agent.specdecode_config
+    spec.method = 'dflash'
+    spec.num_speculative_tokens = width - 1
+    spec.model_config = SimpleNamespace(hf_config=SimpleNamespace(
+        architectures=['DFlash2DraftModel'], to_dict=lambda: {'architectures': ['DFlash2DraftModel']}),
+        dtype=torch.bfloat16)
+    agent.dist_config.attn_tp = tp
+    contracts = []
+    original = data.build_compact_store_schema
+
+    def capture(*args, **kwargs):
+        contracts.append(json.loads(kwargs['spec_identity']))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(data, 'build_compact_store_schema', capture)
+    assert agent._get_connector_kv_head_replica_num() == 1
+    assert agent.model_config.num_replicate_key_value_heads == tp  # MLA is still physically replicated.
+    paired = agent._get_compact_store_schema()
+    assert contracts[-1]['paired_layout'] == 'paired-by-attn-rank-v1'
+    assert contracts[-1]['width'] == width - 1
+    spec.method = 'deepseek_mtp'
+    assert agent._get_connector_kv_head_replica_num() == tp
+    assert agent._get_compact_store_schema() != paired
+    assert 'paired_layout' not in contracts[-1]

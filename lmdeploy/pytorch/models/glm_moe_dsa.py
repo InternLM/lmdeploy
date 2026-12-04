@@ -325,6 +325,8 @@ class GlmMoeDsaModel(DeepseekV32Model):
         if is_ascend() and dtype is not None:
             self.norm.to(dtype=dtype)
 
+        self.target_aux_hidden_state_layers = get_build_model_context().spec_model_ctx.target_aux_hidden_state_layers
+
     def forward(
         self,
         input_ids: torch.LongTensor = None,
@@ -341,6 +343,7 @@ class GlmMoeDsaModel(DeepseekV32Model):
         residual = None
         cos, sin = self.rotary_emb(hidden_states, position_ids)
         rotary_pos_emb = (cos[0], sin[0])
+        aux_hidden_states = {}
         for idx, decoder_layer in enumerate(self.layers):
             hidden_states, residual = decoder_layer(
                 hidden_states,
@@ -351,7 +354,15 @@ class GlmMoeDsaModel(DeepseekV32Model):
                 topk_indices_buffer=self.topk_indices_buffer,
                 all_routed_experts=all_routed_experts,
             )
+            if idx in self.target_aux_hidden_state_layers:
+                # Fused add/norm in later layers may mutate residual storage.
+                aux_hidden_states[idx] = (hidden_states + residual if residual is not None
+                                          else hidden_states.clone())
         hidden_states, _ = self.norm(hidden_states, residual)
+        if self.target_aux_hidden_state_layers:
+            return dict(hidden_states=hidden_states,
+                        aux_hidden_states=torch.cat([aux_hidden_states[i]
+                                                     for i in self.target_aux_hidden_state_layers], dim=-1))
         return hidden_states
 
     def forward_microbatch(
@@ -416,7 +427,15 @@ class GlmMoeDsaForCausalLM(DeepseekV32ForCausalLM, PiecewiseCudaGraphMixin):
                                 all_routed_experts=all_routed_experts)
         if all_routed_experts is None:
             return hidden_states
-        return dict(hidden_states=hidden_states, all_routed_experts=all_routed_experts)
+        outputs = hidden_states if isinstance(hidden_states, dict) else dict(hidden_states=hidden_states)
+        outputs['all_routed_experts'] = all_routed_experts
+        return outputs
+
+    def get_outputs_cudagraph(self, output_buffers, input_ids, **kwargs):
+        outputs = super().get_outputs_cudagraph(output_buffers, input_ids, **kwargs)
+        if 'aux_hidden_states' in output_buffers:
+            outputs['aux_hidden_states'] = output_buffers['aux_hidden_states'][:, :input_ids.size(-1)]
+        return outputs
 
     def _load_weight_attention(self, name: str, loaded_weight: torch.Tensor, params_dict: dict[str, nn.Parameter],
                                update_pe_mapping: list):

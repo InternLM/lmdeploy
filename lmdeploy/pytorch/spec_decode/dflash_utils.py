@@ -88,10 +88,12 @@ def _validate_dflash_v1_supported(draft_hf_config: Any, dflash_config: Any) -> N
         raise ValueError('DFlash V1 does not support use_swa forcing non-causal sliding attention; '
                          'checkpoint layer_types must describe the supported attention pattern explicitly.')
 
-    causal_override = dflash_config.get('causal', getattr(draft_hf_config, 'causal', None))
+    causal_override = resolve_dflash_causal(draft_hf_config)
     if causal_override is not None and not isinstance(causal_override, bool):
         raise ValueError(f'DFlash causal override must be boolean, got {causal_override!r}.')
     allowed_patterns = {(default_sliding_window, True), (None, False)}
+    if is_dflash2(draft_hf_config):
+        allowed_patterns.add((default_sliding_window, False))
     for layer_idx, layer_type in enumerate(layer_types):
         sliding_window = default_sliding_window if layer_type == 'sliding_attention' else None
         default_causal = layer_type == 'sliding_attention'
@@ -113,6 +115,26 @@ def parse_dflash_config(draft_hf_config: Any, num_speculative_tokens: int,
     num_target_layers = draft_hf_config.num_target_layers
     dflash_config = draft_hf_config.dflash_config
     _validate_dflash_v1_supported(draft_hf_config, dflash_config)
+    if is_dflash2(draft_hf_config):
+        for name in ('conv_kernel_size', 'conv_group_size', 'selector_rank', 'selector_top_k', 'block_size'):
+            value = dflash_config.get(name, getattr(draft_hf_config, name, None))
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f'DFlash2 {name} must be a positive integer.')
+        if draft_hf_config.hidden_size % dflash_config['conv_group_size']:
+            raise ValueError('DFlash2 hidden_size must be divisible by conv_group_size.')
+        if dflash_config['selector_top_k'] > draft_hf_config.vocab_size:
+            raise ValueError('DFlash2 selector_top_k must not exceed vocab_size.')
+        mask = dflash_config.get('mask_token_id')
+        if isinstance(mask, bool) or not isinstance(mask, int) or not 0 <= mask < draft_hf_config.vocab_size:
+            raise ValueError('DFlash2 mask_token_id must be a valid vocabulary ID.')
+        if (isinstance(num_speculative_tokens, bool) or not isinstance(num_speculative_tokens, int)
+                or num_speculative_tokens < 1):
+            raise ValueError('DFlash2 runtime block must be at least 2.')
+        for name, default in (('input_embedding_scale', 1), ('output_multiplier', 1),
+                              ('final_logit_softcapping', None)):
+            value = dflash_config.get(name, getattr(draft_hf_config, name, default))
+            if value != default:
+                raise ValueError(f'DFlash2 non-default {name} is not supported.')
     if num_target_layers != target_num_layers:
         raise ValueError('DFlash draft/target depth mismatch: '
                          f'draft declares num_target_layers={num_target_layers}, '
@@ -162,9 +184,108 @@ def validate_block_draft_dist_config(dist_config: DistConfig | None, method: str
         raise ValueError('DFlash-family distributed drafting does not support EPLB.')
 
 
-def validate_block_draft_cache_config(cache_config: Any, method: str):
+def validate_block_draft_cache_config(cache_config: Any, method: str, *, allow_prefix: bool = False):
     """Reject quantized draft KV, and prefix reuse for DFlash."""
-    if method == 'dflash' and cache_config.enable_prefix_caching:
-        raise ValueError('DFlash V1 does not support prefix-cache reuse yet. Disable enable_prefix_caching.')
+    if method == 'dflash' and cache_config.enable_prefix_caching and not allow_prefix:
+        raise ValueError('DFlash prefix-cache reuse requires a GLM-5.3-Flash target with a DFlash2 draft. '
+                         'Disable enable_prefix_caching for other target/draft pairs.')
     if int(cache_config.quant_policy) != 0:
         raise ValueError(f'{method} does not support KV-cache quantization yet. Set quant_policy=0.')
+
+
+def is_dflash2(config: Any) -> bool:
+    return 'DFlash2DraftModel' in (getattr(config, 'architectures', None) or ())
+
+
+def is_glm5_dflash2_pair(target_config: Any, draft_config: Any) -> bool:
+    return (target_config.hf_config.model_type == 'glm5_next'
+            and is_dflash2(draft_config.hf_config))
+
+
+def uses_paired_dflash2_store(model_config, cache_config, specdecode_config) -> bool:
+    return (cache_config.use_mooncake_store and specdecode_config is not None
+            and specdecode_config.method == 'dflash'
+            and is_glm5_dflash2_pair(model_config, specdecode_config.model_config))
+
+
+def validate_dflash2_prefix_config(model_config, cache_config, dist_config, specdecode_config) -> bool:
+    """Admit only prefill checkpoints of the compact Flash/DFlash2 pair.
+
+    Target and draft use the same logical page table. The normal model-agent completion follows draft context
+    materialization; scoring batches suppress reservations in InputsMaker instead of publishing target-only checkpoints.
+    """
+    spec = specdecode_config
+    paired_store = uses_paired_dflash2_store(model_config, cache_config, spec)
+    if spec is None or spec.method != 'dflash' or not (cache_config.enable_prefix_caching or paired_store):
+        return False
+    if (not is_glm5_dflash2_pair(model_config, spec.model_config)
+            or not model_config.is_gated_delta or not model_config.state_cache_is_indexed
+            or model_config.enable_replayssm or spec.model_config.states_shapes
+            or cache_config.compact_state_capacity is None):
+        raise ValueError('DFlash2 prefix caching requires a compact GLM-5.3-Flash target and stateless DFlash2 draft.')
+    validate_block_draft_dist_config(dist_config, 'dflash')
+    if (cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval):
+        raise ValueError('DFlash2 currently supports prefill prefix checkpoints only; disable decode checkpoint flags.')
+    if cache_config.prefill_save_alignment % 1024:
+        raise ValueError('GLM-5.3-Flash DFlash2 requires prefill_save_alignment to be a multiple of 1024.')
+    if cache_config.enable_prefix_caching and cache_config.compact_state_capacity.checkpoint_budget <= 0:
+        raise ValueError('DFlash2 prefix caching requires a positive prefix_cache_state_budget.')
+    if spec.cache_config.enable_prefix_caching:
+        raise ValueError('DFlash2 shares the target page table; an independent draft prefix trie is not supported.')
+    if paired_store:
+        extra = cache_config.kv_transfer_config.kv_connector_extra_config
+        prefix = extra.get('cache_prefix')
+        if not isinstance(prefix, str) or not prefix.strip():
+            raise ValueError('DFlash2 Store requires an explicit cache_prefix binding target/draft revisions '
+                             'and the weight generation; do not share it across weight updates.')
+    return True
+
+
+def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_config: Any) -> None:
+    """Keep the first distributed DFlash2 contract local to attention TP.
+
+    The query protocol may skip a context-only replica. Its dense draft must therefore never enter a dense-MLP
+    collective spanning DP replicas. This check uses resolved model/distribution configs, not checkpoint path names.
+    """
+    if dist_config.dp == 1 and dist_config.ep == 1:
+        return
+    if (not is_glm5_dflash2_pair(target_config, draft_config)
+            or not target_config.is_gated_delta or not target_config.state_cache_is_indexed
+            or target_config.enable_replayssm or draft_config.states_shapes):
+        raise ValueError('DFlash2 DP/EP requires a compact GLM-5.3-Flash target and stateless DFlash2 draft.')
+    if (dist_config.dp, dist_config.ep, dist_config.attn_tp) not in ((2, 4, 2), (4, 4, 1)):
+        raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2 or DP4/EP4/TP1.')
+    if dist_config.mlp_tp != dist_config.attn_tp:
+        raise ValueError('DFlash2 DP/EP requires dense MLP TP equal to attention TP; set mlp_tp_size accordingly.')
+    import torch
+    if (target_config.dtype != torch.bfloat16 or draft_config.dtype != torch.bfloat16
+            or target_config.quant_config.quant_method != 'fp8'):
+        raise ValueError('DFlash2 DP/EP requires a native FP8 target with BF16 activations and BF16 draft.')
+
+
+def resolve_dflash_causal(config: Any) -> bool | None:
+    """Normalize published and legacy declarations without silently
+    overriding."""
+    values = []
+    for name in ('is_causal', 'causal'):
+        for value in (config.dflash_config.get(name), getattr(config, name, None)):
+            if value is not None:
+                if not isinstance(value, bool):
+                    raise ValueError('DFlash causal override must be boolean.')
+                values.append(value)
+    if values and any(v != values[0] for v in values):
+        raise ValueError('DFlash conflicting is_causal/causal declarations.')
+    return values[0] if values else None
+
+
+def validate_dflash2_sampling(param):
+    """Reject policies whose hypothetical-prefix semantics are not
+    validated."""
+    if getattr(param, 'response_format', None):
+        raise ValueError('DFlash2 grammar decoding is not supported.')
+    if getattr(param, 'repetition_penalty', 1.0) != 1.0:
+        raise ValueError('DFlash2 repetition_penalty is not supported.')
+    if getattr(param, 'repetition_ngram_size', 0) or getattr(param, 'logits_processors', None):
+        raise ValueError('DFlash2 history-dependent/custom logits processors are not supported.')
+    if getattr(param, 'min_new_tokens', 0):
+        raise ValueError('DFlash2 min_new_tokens is not supported.')

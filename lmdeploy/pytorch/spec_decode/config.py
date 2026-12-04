@@ -77,8 +77,32 @@ def build_specdecode_config(target_model,
             if engine_config.enable_microbatch:
                 raise ValueError('DFlash-family DP/EP does not support microbatch overlap.')
             transfer = cache_config.kv_transfer_config
-            dspark_store = speculative_config.method == 'dspark' and cache_config.use_mooncake_store
-            if (transfer is not None and transfer.is_kv_transfer_instance and not dspark_store
+            from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+            paired_store = (cache_config.use_mooncake_store
+                            and (speculative_config.method == 'dspark'
+                                 or is_dflash2(specdecode_config.model_config.hf_config)))
+            if (transfer is not None and transfer.is_kv_transfer_instance and not paired_store
                     or cache_config.role != EngineRole.Hybrid):
                 raise ValueError('DFlash-family DP/EP does not support KV transfer or PD.')
+    if specdecode_config is not None and speculative_config.method == 'dflash':
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+        if is_dflash2(specdecode_config.model_config.hf_config):
+            from lmdeploy.pytorch.backends.cuda.attention import _enable_fa3
+            head_dim = specdecode_config.model_config.hf_config.head_dim
+            if not _enable_fa3(False, False, 1, head_dim):
+                raise ValueError('DFlash2 requires verified draft FA3; target DSA is independent.')
+            transfer = cache_config.kv_transfer_config
+            if (transfer is not None and transfer.is_kv_transfer_instance and not cache_config.use_mooncake_store
+                    or cache_config.role != EngineRole.Hybrid):
+                raise ValueError('DFlash2 PD disaggregation is not supported.')
+            if (dist_config.dp > 1 or dist_config.ep > 1
+                    or cache_config.enable_prefix_caching or cache_config.use_mooncake_store):
+                # Model/topology compatibility was checked with the resolved
+                # target in from_config. These are serving-mode constraints.
+                if engine_config.piecewise_cudagraph_max_tokens is not None:
+                    raise ValueError('DFlash2 DP/EP or prefix/Store does not support piecewise CUDA Graph.')
+                if engine_config.enable_microbatch:
+                    raise ValueError('DFlash2 DP/EP or prefix/Store does not support microbatch overlap.')
+                if engine_config.enable_replayssm or cache_config.num_cpu_blocks:
+                    raise ValueError('DFlash2 DP/EP does not support ReplaySSM or CPU KV paging.')
     return specdecode_config

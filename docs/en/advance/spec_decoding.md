@@ -199,6 +199,103 @@ replication factors match. To reuse periodic decode checkpoints, set the same
 `prefill_save_alignment` and nonzero `prefix_cache_decode_state_interval` on the
 Store producer and consumer. A read-only consumer does not need local prefix caching.
 
+### DFlash2 (PyTorch, experimental)
+
+DFlash2 uses the same `method='dflash'` / `--speculative-algorithm dflash`
+interface. Checkpoint architecture `DFlash2DraftModel` selects block-local
+convolutions and a conditional candidate selector; `DFlashDraftModel` retains
+the original implementation. Block size includes the anchor: 8 means 7 draft tokens.
+
+Choose the matching target/draft pair; the two GLM-5.3 variants are not interchangeable:
+
+| Target                  | DFlash2 draft                  | Parallelism                    | Prefix reuse                                 |
+| ----------------------- | ------------------------------ | ------------------------------ | -------------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                   | Not supported                                |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2 or DP4/EP4/TP1 | Local and Mooncake Store prefill checkpoints |
+
+#### GLM-5.3
+
+Use **zai-org/GLM-5.3** revision
+`e0b07fd2751b42d5efa199cc02c2b271deadc516` and **incoai/GLM-5.3-DFlash2**
+revision `425aa615ce320caac34400208b30808c8f14f76c`. Use pinned local snapshots.
+The target has native block-128 FP8 weights with BF16 embeddings/head and dynamic
+activation quantization; the draft remains BF16. Target format/HF overrides are
+not propagated into the external draft. In particular, their RoPE theta values
+remain 8,000,000 and 1,000,000 respectively.
+
+```shell
+lmdeploy serve api_server /path/to/pinned/GLM-5.3 \
+  --backend pytorch --tp 8 --dtype bfloat16 \
+  --speculative-algorithm dflash \
+  --speculative-draft-model /path/to/pinned/GLM-5.3-DFlash2 \
+  --speculative-dflash-block-size 8 \
+  --session-len 8192 --max-batch-size 8 --max-prefill-token-num 1024 \
+  --cache-max-entry-count 0.65
+```
+
+Eight H200-class GPUs are the initial full-model qualification topology, **not
+an unconditional capacity or speed guarantee**. Check available memory and
+qualify the chosen context/concurrency envelope. Draft non-causal sliding
+attention requires FA3; GLM target attention remains MLA/DSA. Eager mode is
+available via `--eager-mode`. Runtime block sizes 2 through the checkpoint's
+maximum are accepted. Sampled verification uses the actual conditional draft
+probabilities, including target mass outside the selector's top-K.
+
+For this non-Flash pair, exclusions are DP/EP, prefix caching, Mooncake Store,
+quantized KV/draft/head, PD,
+grammar/custom or history-dependent logit processing, non-default repetition
+penalty, `min_new_tokens`, level-2 sleep and live weight replacement. Level-1
+sleep clears request state and uses pageable CPU offload for this pair to avoid
+pinned-allocation rounding. Qualify the **container** host-memory limit, not only
+host-wide free memory: the TP8 pair requires about 730 GiB of exact weight/buffer
+storage across ranks, plus process and transient headroom. Level-1 sleep is not
+a promise to release every GPU allocation. Temperature, top-p and target top-k
+do not change checkpoint selector K.
+
+The pinned GLM template always starts `<think>` and supports `reasoning_effort`
+`low`, `high`, or `max` (default). It does **not** implement `enable_thinking=false`.
+Do not label that ignored option a non-thinking accuracy run. No VLM or 1M-context
+support claim follows from this text-model integration. Full-model correctness,
+GSM8K accuracy/acceptance and acceleration require separate measured evidence.
+
+#### GLM-5.3-Flash
+
+Use **zai-org/GLM-5.3-Flash** revision
+`3f1971b7b5f7a528c9c4ef6212c8785298a8c24a` with
+**incoai/GLM-5.3-Flash-DFlash2** revision
+`bf582e4eacc1810f76656d1811693ff6c6737d2a`. Keep the native FP8 target,
+BF16 activations and BF16 draft. Flash accepts text and image inputs.
+For example, serve the pinned pair with local prefix caching:
+
+```shell
+lmdeploy serve api_server /path/to/pinned/GLM-5.3-Flash \
+  --backend pytorch --tp 4 --dtype bfloat16 \
+  --speculative-algorithm dflash \
+  --speculative-draft-model /path/to/pinned/GLM-5.3-Flash-DFlash2 \
+  --speculative-dflash-block-size 4 \
+  --enable-prefix-caching --prefix-cache-state-budget 8 \
+  --prefill-save-alignment 1024 \
+  --session-len 32768 --max-batch-size 8 --max-prefill-token-num 1024
+```
+
+Local prefix caching and `MooncakeStoreConnector` can be enabled independently
+or together. Local reuse requires a positive `prefix_cache_state_budget`.
+Only prefill checkpoints are supported: use a `prefill_save_alignment` that is
+a multiple of 1024, keep `prefix_cache_decode_state_interval=0`, and leave
+`prefix_cache_decode_save_first=False`. For Store, set an explicit
+`kv_connector_extra_config.cache_prefix` identifying both model revisions and
+the weight generation; producers and consumers must use matching identities.
+Store requires one KV-head replica (`kv_head_replica_num=1`).
+Compact Store automatically separates `store_routed_experts` ON/OFF namespaces.
+Upgrading from publication-v1 starts with a cold remote cache; old objects are
+not deleted or repaired, and producers and consumers should run the same protocol version.
+
+For DP/EP, use DP2/EP4/TP2 or DP4/EP4/TP1 and keep dense MLP TP equal to attention
+TP (`mlp_tp_size=2` or `1`, respectively). DCP must remain 1. PCG, prefill
+microbatching, EPLB, ReplaySSM, quantized KV/draft/head, PD and live weight
+replacement are not supported. The sampling-policy and level-2 sleep restrictions
+above also apply to Flash; do not send a level-2 sleep request to this service.
+
 ## Guided Decoding with Speculative Decoding
 
 Speculative decoding (MTP) can be combined with [structured output](./structed_output.md) so that the draft tokens proposed by the spec model also respect the grammar constraints (e.g. JSON schema, regex). This significantly improves the acceptance rate compared to running spec decoding without grammar masks.

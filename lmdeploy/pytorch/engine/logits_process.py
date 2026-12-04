@@ -271,6 +271,8 @@ class SamplingInputs:
     batch_size: int = 0
     session_ctx: None | list[dict[str, Any]] = None
     session_to_cleanup: None | list[int] = None
+    # Worker-side identity for speculative proposal rows; immutable within a step loop.
+    sequence_ids: torch.LongTensor | None = None
     # for repetition_penalty and ngram
     generated_ids: torch.Tensor | None = None
     generated_ids_cpu: np.ndarray | None = None
