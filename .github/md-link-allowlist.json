@@ -7,7 +7,7 @@
   ],
   "policy_allow": [
     {
-      "pattern": "^https://github\\.com/BestAnHongjun/LMDeploy-Jetson",
+      "pattern": "^https://github\\.com/BestAnHongjun/LMDeploy-Jetson(?:/|$)",
       "reason": "third-party Jetson port listed under README 'Third-party projects'"
     },
     {

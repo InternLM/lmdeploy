@@ -20,6 +20,7 @@ from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_qkv_proj, bui
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.vl.constants import Modality
 
+from .patch import add_prefix
 from .qwen3_vl import Qwen3VLVisionBlock, Qwen3VLVisionPatchEmbed, Qwen3VLVisionRotaryEmbedding
 from .qwen3_vl_moe import Qwen3VLMoeTextModel
 from .utils.cudagraph import CudaGraphMixin
@@ -39,7 +40,11 @@ def _get_feat_extract_output_lengths(input_lengths):
 class Qwen3OmniMoeAudioAttention(nn.Module):
     """Vision attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         dim = config.d_model
@@ -57,6 +62,7 @@ class Qwen3OmniMoeAudioAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         # rotary embedding
@@ -76,7 +82,8 @@ class Qwen3OmniMoeAudioAttention(nn.Module):
                                              quant_config=quantization_config,
                                              dtype=dtype,
                                              device=device,
-                                             is_tp=True)
+                                             is_tp=True,
+                                             prefix=add_prefix('out_proj', prefix))
 
     def forward(
         self,
@@ -109,10 +116,13 @@ class Qwen3OmniMoeAudioAttention(nn.Module):
 class Qwen3OmniMoeAudioEncoderLayer(nn.Module):
     """Qwen3OmniMoeAudioEncoderLayer."""
 
-    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None) -> None:
+    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None, prefix: str = '') -> None:
         super().__init__()
         self.embed_dim = config.d_model
-        self.self_attn = Qwen3OmniMoeAudioAttention(config, dtype=dtype, device=device)
+        self.self_attn = Qwen3OmniMoeAudioAttention(config,
+                                                    dtype=dtype,
+                                                    device=device,
+                                                    prefix=add_prefix('self_attn', prefix))
         self.self_attn_layer_norm = LayerNorm(self.embed_dim, eps=1e-5, dtype=dtype, device=device)
 
         self.activation_fn = ACT2FN[config.activation_function]
@@ -122,6 +132,7 @@ class Qwen3OmniMoeAudioEncoderLayer(nn.Module):
             bias=True,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('fc1', prefix),
         )
         self.fc2 = build_rowwise_linear(
             config.encoder_ffn_dim,
@@ -129,6 +140,7 @@ class Qwen3OmniMoeAudioEncoderLayer(nn.Module):
             bias=True,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('fc2', prefix),
         )
         self.final_layer_norm = LayerNorm(self.embed_dim, eps=1e-5, dtype=dtype, device=device)
 
@@ -182,7 +194,7 @@ class SinusoidsPositionEmbedding(nn.Module):
 class Qwen3OmniMoeAudioEncoder(nn.Module):
     """Qwen3OmniMoeAudioEncoder."""
 
-    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None) -> None:
+    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None, prefix: str = '') -> None:
         super().__init__()
 
         embed_dim = config.d_model
@@ -191,8 +203,13 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         self.embed_scale = math.sqrt(embed_dim) if config.scale_embedding else 1.0
         self.n_window = config.n_window
         self.positional_embedding = SinusoidsPositionEmbedding(self.max_source_positions, embed_dim)
-        self.layers = nn.ModuleList(
-            [Qwen3OmniMoeAudioEncoderLayer(config, dtype=dtype, device=device) for _ in range(config.encoder_layers)])
+        self.layers = nn.ModuleList([
+            Qwen3OmniMoeAudioEncoderLayer(config,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=add_prefix(f'layers.{idx}', prefix))
+            for idx in range(config.encoder_layers)
+        ])
         self.ln_post = LayerNorm(config.d_model, eps=1e-5, dtype=dtype, device=device)
         self.conv2d1 = nn.Conv2d(1, config.downsample_hidden_size, 3, 2, padding=1, dtype=dtype, device=device)
         self.conv2d2 = nn.Conv2d(config.downsample_hidden_size,
@@ -305,7 +322,8 @@ class Qwen3OmniMoeVisionPatchMerger(nn.Module):
                  config: PretrainedConfig,
                  use_postshuffle_norm=False,
                  dtype: torch.dtype = None,
-                 device: torch.device = None) -> None:
+                 device: torch.device = None,
+                 prefix: str = '') -> None:
         super().__init__()
         self.hidden_size = config.hidden_size * (config.spatial_merge_size**2)
         self.use_postshuffle_norm = use_postshuffle_norm
@@ -321,6 +339,7 @@ class Qwen3OmniMoeVisionPatchMerger(nn.Module):
                 dtype=dtype,
                 device=device,
                 is_tp=True,
+                prefix=add_prefix('mlp.0', prefix),
             ),
             nn.GELU(),
             build_rowwise_linear(
@@ -330,6 +349,7 @@ class Qwen3OmniMoeVisionPatchMerger(nn.Module):
                 dtype=dtype,
                 device=device,
                 is_tp=True,
+                prefix=add_prefix('mlp.2', prefix),
             ),
         ])
 
@@ -344,7 +364,11 @@ class Qwen3OmniMoeVisionPatchMerger(nn.Module):
 class Qwen3OmniMoeVisionEncoder(nn.Module):
     """Vision transformer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
@@ -357,17 +381,28 @@ class Qwen3OmniMoeVisionEncoder(nn.Module):
         head_dim = config.hidden_size // config.num_heads
         self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(head_dim // 2, device=device)
 
-        self.blocks = nn.ModuleList(
-            [Qwen3VLVisionBlock(config, layer_idx, dtype=dtype, device=device) for layer_idx in range(config.depth)])
+        self.blocks = nn.ModuleList([
+            Qwen3VLVisionBlock(config,
+                               layer_idx,
+                               dtype=dtype,
+                               device=device,
+                               prefix=add_prefix(f'blocks.{layer_idx}', prefix))
+            for layer_idx in range(config.depth)
+        ])
         self.merger = Qwen3OmniMoeVisionPatchMerger(config=config,
                                                     use_postshuffle_norm=False,
                                                     dtype=dtype,
-                                                    device=device)
+                                                    device=device,
+                                                    prefix=add_prefix('merger', prefix))
 
         self.deepstack_visual_indexes = config.deepstack_visual_indexes
         self.merger_list = nn.ModuleList([
-            Qwen3OmniMoeVisionPatchMerger(config=config, use_postshuffle_norm=True, dtype=dtype, device=device)
-            for _ in range(len(config.deepstack_visual_indexes))
+            Qwen3OmniMoeVisionPatchMerger(config=config,
+                                          use_postshuffle_norm=True,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=add_prefix(f'deepstack_merger_list.{index}', prefix))
+            for index in range(len(config.deepstack_visual_indexes))
         ])
 
     @staticmethod
@@ -522,6 +557,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(nn.Module, DeployModelMixinV1,
             thinker_config.audio_config,
             dtype=dtype,
             device=device,
+            prefix='thinker.audio_tower',
         )
 
         # build vision encoder
@@ -529,10 +565,14 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(nn.Module, DeployModelMixinV1,
             thinker_config.vision_config,
             dtype=dtype,
             device=device,
+            prefix='thinker.visual',
         )
 
         # build text model
-        self.language_model = Qwen3VLMoeTextModel(thinker_config.text_config, dtype=dtype, device=device)
+        self.language_model = Qwen3VLMoeTextModel(thinker_config.text_config,
+                                                  dtype=dtype,
+                                                  device=device,
+                                                  prefix='thinker.model')
 
         # build lm_head
         self.lm_head = build_rowwise_linear(thinker_config.text_config.hidden_size,
