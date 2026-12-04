@@ -100,7 +100,10 @@ class TmMoeWeights(nn.Module):
         if key in self._loaded_parts:
             if self._loaded_parts == self._expected_keys():
                 # A complete module re-fed from the start is a hot update:
-                # reset the ledger and accept the new stream.
+                # reset the ledger and accept the new stream. This is the
+                # only accepted duplicate shape — the ledger is all-or-
+                # nothing; a partial re-feed lands here, fails this check,
+                # and then fails again at validate_complete during finalize.
                 self._loaded_parts.clear()
             else:
                 raise RuntimeError(f'Duplicate AWQ checkpoint tensor for expert={expert_id}, shard={shard_id}, '
@@ -215,7 +218,13 @@ class FusedMoETmW4A16(FusedMoEBase):
 
     def update_weights(self):
         """Pack the loaded AWQ experts into the TurboMind channel, then spill
-        the torch weights."""
+        the torch weights.
+
+        The expert ledger is all-or-nothing: only a complete re-feed of the
+        module (every expert/shard/part the ledger expects) resets it for a
+        hot update; a partial re-feed fails loudly at ``validate_complete``
+        during the finalize walk. There is no per-expert partial update.
+        """
         if self.gate_up.qweight.numel() == 0:
             # The module was not part of this update bucket; its storages
             # are spilled and packing would read the emptied tensors.
