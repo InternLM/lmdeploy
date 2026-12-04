@@ -744,7 +744,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(nn.Module, DeployModelMixinV1,
             audio_feature_lengths=audio_feature_lengths,
         )
 
-    def rename_weight(self, name: str) -> str:
+    @classmethod
+    def rename_weight(cls, name: str) -> str:
         """Rename weight."""
         if name.startswith('thinker.model.'):
             return 'language_model.' + name[len('thinker.model.'):]

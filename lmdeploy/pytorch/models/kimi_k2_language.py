@@ -407,6 +407,12 @@ class KimiK2MoE(nn.Module):
             self.gate = MoEGate(config, dtype=dtype, device=device, info=eplb_dispatch_info)
         else:
             self.gate = MoEGate(config, dtype=dtype, device=device, info=None)
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('gate_proj', 'up_proj', 'down_proj')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -418,7 +424,8 @@ class KimiK2MoE(nn.Module):
             all_reduce=moe_all_reduce,
             quant_config=quantization_config,
             layer_idx=layer_idx,
-            prefix=add_prefix('experts', prefix),
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
         self.shared_experts = None
         if config.n_shared_experts is not None:
