@@ -55,8 +55,8 @@ def _load_turbomind_channel():
 
 
 class TurbomindGemmW4A16Impl(LinearW4A16Impl):
-    """Adapt AWQ W4A16 parameters to the TurboMind Linear API with spill
-    support and SiLU gate/up fusion."""
+    """Adapt AWQ W4A16 parameters to the TurboMind Linear API with CPU-direct
+    packing and SiLU gate/up fusion."""
 
     # The channel has no one-input-many-weights entry. Keep batched
     # projections on their per-projection fallback.
