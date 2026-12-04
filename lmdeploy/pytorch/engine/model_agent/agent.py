@@ -2137,6 +2137,12 @@ class BaseModelAgent:
         distributed flow, and the ``update_params`` tail) refresh here so a
         PCG runner never serves from cleared plans: replays of missing plans
         fall through to eager decode.
+
+        dp>1 deployments must deliver the same finished update to every DP
+        replica: ``warmup()`` opens with a DP-wide barrier (pre-existing
+        collective semantics), so a replica whose update finished while
+        another replica's update is missing or failed earlier waits at that
+        barrier indefinitely.
         """
         # FusedMoE finalization may replace Parameter objects, and TurboMind
         # repacking closes the native allocations that captured graphs still
