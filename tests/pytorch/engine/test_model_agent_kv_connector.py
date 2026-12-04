@@ -352,8 +352,8 @@ def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch, level):
     agent.state = SimpleNamespace(is_sleeping=False,
                                   to_sleep=SimpleNamespace(clear=lambda: events.append('sleep-clear')))
     mega_moe = SimpleNamespace(release_workspaces=lambda: events.append('release-workspaces'))
-    model = SimpleNamespace(to=lambda **kwargs: events.append(kwargs['device']), mega_moe=mega_moe)
-    spec_model = SimpleNamespace(to=lambda **kwargs: events.append('spec-model-to'))
+    model = SimpleNamespace(to=lambda **kwargs: events.append(kwargs['device']), mega_moe=mega_moe, modules=list)
+    spec_model = SimpleNamespace(to=lambda **kwargs: events.append('spec-model-to'), modules=list)
     agent.patched_model = SimpleNamespace(get_model=lambda: model)
     agent.spec_agent = SimpleNamespace(get_model=lambda: spec_model, cache_engine=object())
     agent.reset_graph_runner = lambda: events.append('reset-graph')
