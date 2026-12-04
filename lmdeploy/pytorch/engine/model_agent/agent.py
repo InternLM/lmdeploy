@@ -3315,7 +3315,6 @@ class BaseModelAgent:
                     self._update_params_ipc_event.record()
 
             return loaded_targets
-
         with self.all_context():
             can_vote = self._has_distributed_error_vote()
             embed_names = self._unfrozen_engram_embed_names() if can_vote else frozenset()
@@ -3627,6 +3626,32 @@ class BaseModelAgent:
         extra = self.cache_config.kv_transfer_config.kv_connector_extra_config
         return bool(weight_version) and extra.get('weight_version') == weight_version
 
+    def _tm_sleep_release(self):
+        """Release TurboMind-packed native handles before the model moves.
+
+        The packed weight is not a registered tensor, so ``Module.to``
+        cannot move or free it. Layers spill their torch weights here so
+        ``_tm_sleep_wakeup`` can re-pack them after the model returns to
+        the device.
+        """
+        model = self.patched_model.get_model()
+        spec_model = self.spec_agent.get_model()
+        for target in filter(None, [model, spec_model]):
+            for mod in target.modules():
+                hook = getattr(mod, 'sleep_release', None)
+                if hook is not None:
+                    hook()
+
+    def _tm_sleep_wakeup(self):
+        """Restore and re-pack TurboMind weights after the model is back."""
+        model = self.patched_model.get_model()
+        spec_model = self.spec_agent.get_model()
+        for target in filter(None, [model, spec_model]):
+            for mod in target.modules():
+                hook = getattr(mod, 'sleep_wakeup', None)
+                if hook is not None:
+                    hook()
+
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         if self.memdecode_agent is not None:
@@ -3666,6 +3691,9 @@ class BaseModelAgent:
             self.pd_runtime = None
             self.state_cache_engine = None
             self.reset_graph_runner()
+            # Release the TurboMind-packed native handles before the model
+            # leaves the device: ``Module.to`` cannot move or free them.
+            self._tm_sleep_release()
             model = self.patched_model.get_model()
             spec_model = self.spec_agent.get_model()
             # Nonblocking D2H uses pinned host allocations. Their power-of-two
@@ -3850,6 +3878,9 @@ class BaseModelAgent:
                             self._rl_store_needs_commit = True
                         self._abort_updated_models()
                     raise
+                # Re-pack TurboMind weights now that the model is back on the
+                # device with its torch weights restored.
+                self._tm_sleep_wakeup()
             else:
                 # user should update weights after wakeup
                 self._rebuild_models_after_level2_sleep()
