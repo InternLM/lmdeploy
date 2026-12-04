@@ -20,9 +20,9 @@ from lmdeploy.pytorch.nn import LayerNorm, RMSNorm
 from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_o_proj, build_qkv_proj, build_rowwise_linear
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
-from .patch import build_model_from_hf_config
+from .patch import add_prefix, build_model_from_hf_config
 from .utils.cudagraph import CudaGraphMixin
-from .utils.model import DeployModelMixinV1, vlm_model
+from .utils.model import DeployModelMixinV1, add_language_root_rules, vlm_model
 
 
 @compile_for_cuda(dynamic=True)
@@ -160,7 +160,11 @@ NORM2FN = {
 class InternVLVisionAttention(nn.Module):
     """Intern vl attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         quantization_config = getattr(config, 'quantization_config', None)
@@ -177,6 +181,7 @@ class InternVLVisionAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         self.use_qk_norm = config.use_qk_norm
@@ -209,7 +214,8 @@ class InternVLVisionAttention(nn.Module):
                                              dtype=dtype,
                                              device=device,
                                              is_tp=True,
-                                             tp_align_size=self.head_dim)
+                                             tp_align_size=self.head_dim,
+                                             prefix=add_prefix('projection_layer', prefix))
 
     def pre_rms_norm(self, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
         """Pre rms norm."""
@@ -268,7 +274,11 @@ class InternVLVisionAttention(nn.Module):
 class InternVLVisionMLP(nn.Module):
     """Intern vl mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
 
         self.config = config
@@ -284,6 +294,7 @@ class InternVLVisionMLP(nn.Module):
             quant_config=quantization_config,
             is_tp=True,
             dp_disable_tp=True,
+            prefix=add_prefix('fc1', prefix),
         )
 
         self.fc2 = build_rowwise_linear(
@@ -295,6 +306,7 @@ class InternVLVisionMLP(nn.Module):
             device=device,
             is_tp=True,
             dp_disable_tp=True,
+            prefix=add_prefix('fc2', prefix),
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -307,15 +319,22 @@ class InternVLVisionMLP(nn.Module):
 class InternVLVisionLayer(nn.Module):
     """Intern vision layer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         self.embed_dim = config.hidden_size
         self.intermediate_size = config.intermediate_size
         self.norm_type = getattr(config, 'norm_type', 'rms_norm')
 
-        self.attention = InternVLVisionAttention(config, dtype=dtype, device=device)
-        self.mlp = InternVLVisionMLP(config, dtype=dtype, device=device)
+        self.attention = InternVLVisionAttention(config,
+                                                 dtype=dtype,
+                                                 device=device,
+                                                 prefix=add_prefix('attention', prefix))
+        self.mlp = InternVLVisionMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
         self.layernorm_before = NORM2FN[self.norm_type](self.embed_dim,
                                                         eps=config.layer_norm_eps,
                                                         dtype=dtype,
@@ -352,11 +371,17 @@ class InternVLVisionLayer(nn.Module):
 class InternVLVisionEncoder(nn.Module):
     """Intern vision encoder."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
-        self.layer = nn.ModuleList(
-            [InternVLVisionLayer(config, dtype=dtype, device=device) for idx in range(config.num_hidden_layers)])
+        self.layer = nn.ModuleList([
+            InternVLVisionLayer(config, dtype=dtype, device=device, prefix=f'{prefix}.layer.{idx}')
+            for idx in range(config.num_hidden_layers)
+        ])
 
     def forward(
         self,
@@ -374,12 +399,16 @@ class InternVLVisionEncoder(nn.Module):
 class InternVLVisionModel(nn.Module):
     """Intern vision model."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
 
         self.embeddings = InternVLVisionEmbeddings(config, dtype=dtype, device=device)
-        self.encoder = InternVLVisionEncoder(config, dtype=dtype, device=device)
+        self.encoder = InternVLVisionEncoder(config, dtype=dtype, device=device, prefix=add_prefix('encoder', prefix))
         self.layernorm = None
         if not config.use_mean_pooling:
             self.layernorm = LayerNorm(config.hidden_size, eps=config.layer_norm_eps, dtype=dtype, device=device)
@@ -404,7 +433,11 @@ class InternVLVisionModel(nn.Module):
 
 class InternVLMultiModalProjector(nn.Module):
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         input_dim = config.vision_config.hidden_size * int(1 / config.downsample_ratio)**2
         self.layer_norm = LayerNorm(input_dim, eps=1e-5, dtype=dtype, device=device)
@@ -420,6 +453,7 @@ class InternVLMultiModalProjector(nn.Module):
             quant_config=quantization_config,
             is_tp=True,
             dp_disable_tp=True,
+            prefix=add_prefix('linear_1', prefix),
         )
 
         self.linear_2 = build_rowwise_linear(
@@ -431,6 +465,7 @@ class InternVLMultiModalProjector(nn.Module):
             device=device,
             is_tp=True,
             dp_disable_tp=True,
+            prefix=add_prefix('linear_2', prefix),
         )
 
     def forward(self, image_features):
@@ -443,6 +478,14 @@ class InternVLMultiModalProjector(nn.Module):
 
 class InternVLForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
+    @classmethod
+    def update_quant_config(cls, quant_config):
+        """Also match text-tower rules against the root-stripped spelling."""
+        quant_config = add_language_root_rules(quant_config, 'model.language_model.')
+        if quant_config is None or quant_config.quant_method == 'compressed-tensors':
+            return quant_config
+        return super().update_quant_config(quant_config)
+
     def __init__(self,
                  config: PretrainedConfig,
                  ctx_mgr: StepContextManager,
@@ -452,8 +495,12 @@ class InternVLForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         self.config = config
         self.ctx_mgr = ctx_mgr
 
-        self.vision_tower = InternVLVisionModel(config.vision_config, dtype=dtype, device=device)
-        self.multi_modal_projector = InternVLMultiModalProjector(config, dtype=dtype, device=device)
+        self.vision_tower = InternVLVisionModel(config.vision_config, dtype=dtype, device=device,
+                                                prefix='model.vision_tower')
+        self.multi_modal_projector = InternVLMultiModalProjector(config,
+                                                                 dtype=dtype,
+                                                                 device=device,
+                                                                 prefix='model.multi_modal_projector')
         self.language_model = build_model_from_hf_config(config.text_config, dtype=dtype, device=device)
         self.lm_head = self.language_model.lm_head
         self.vision_feature_layer = config.vision_feature_layer

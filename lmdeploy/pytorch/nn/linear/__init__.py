@@ -150,6 +150,7 @@ def build_linear(
             all_reduce=all_reduce,
             layer_type=layer_type,
             prefix=prefix,
+            cpu_resident=cpu_resident,
         )
     if quant_method == 'smooth_quant':
         return W8A8Linear(in_features,
@@ -303,6 +304,7 @@ def build_merged_colwise_linear(
     layer_type: str = 'attn',
     prefix: str = '',
     cpu_resident: bool = True,
+    source_suffixes: list[str] = None,
 ):
     """Merge linear."""
     if check_dist and is_tp:
@@ -310,6 +312,12 @@ def build_merged_colwise_linear(
     quant_method = None
     if quant_config is not None:
         quant_config = get_build_model_context().quant_config
+        if source_suffixes and prefix:
+            fused_suffix = prefix.rsplit('.', 1)[-1]
+            source_decisions = _fused_source_decisions(quant_config, prefix, fused_suffix, source_suffixes)
+            if source_decisions is not None and all(decision is None for decision in source_decisions):
+                quant_config = None
+    if quant_config is not None:
         quant_method = quant_config.get_quant_method(prefix, module_kind='linear')
     if dp_gather and quant_method is not None:
         assert quant_method in ['fp8'], (f'Do not support dp_gather with quant_method={quant_method}')
@@ -404,6 +412,30 @@ def build_merged_colwise_linear(
         raise RuntimeError(f'Unsupported quant method: {quant_method}')
 
 
+def _fused_source_decisions(quant_config, prefix: str, fused_suffix: str,
+                            source_suffixes: list[str]) -> list | None:
+    """Resolve ignore rules per source projection name of a fused module.
+
+    Returns None when ignore-rule resolution does not apply (no quant config, no ignore rules, or no usable prefix).
+    Otherwise returns the per-source quant method decisions, raising ValueError on mixed outcomes (partial exclusion of
+    a fused projection is unsupported).
+    """
+    if quant_config is None or not getattr(quant_config, 'ignored_layers', None):
+        return None
+    if not prefix.endswith(fused_suffix):
+        return None
+    stem = prefix[:-len(fused_suffix)]
+    decisions = [quant_config.get_quant_method(stem + suffix, module_kind='linear')
+                 for suffix in source_suffixes]
+    if any(decision is None for decision in decisions) and not all(decision is None
+                                                                   for decision in decisions):
+        ignored = [suffix for suffix, decision in zip(source_suffixes, decisions) if decision is None]
+        raise ValueError(f'Fused module {prefix} mixes excluded and quantized source projections: '
+                         f'excluded {ignored} while the rest stay quantized. '
+                         'Partial exclusion of a fused projection is unsupported.')
+    return decisions
+
+
 def build_qkv_proj(in_features: int,
                    num_q_heads: int,
                    num_kv_heads: int,
@@ -416,14 +448,20 @@ def build_qkv_proj(in_features: int,
                    is_tp: bool = True,
                    num_replicate_kv_heads: int = 1,
                    prefix: str = '',
-                   cpu_resident: bool = True):
+                   cpu_resident: bool = True,
+                   fused_source: bool = False):
     """Build qkv proj."""
     dist_config = get_dist_manager().current_config()
     is_tp = is_tp if dist_config.attn_tp > 1 else False
     quant_method = None
     if quant_config is not None:
         quant_config = get_build_model_context().quant_config
-        quant_method = quant_config.get_quant_method(prefix, module_kind='linear')
+        source_decisions = (None if fused_source else _fused_source_decisions(
+            quant_config, prefix, 'qkv_proj', ['q_proj', 'k_proj', 'v_proj']))
+        if source_decisions is not None and all(decision is None for decision in source_decisions):
+            quant_method = None
+        else:
+            quant_method = quant_config.get_quant_method(prefix, module_kind='linear')
     if head_size_v is None:
         head_size_v = head_size
 
@@ -570,12 +608,21 @@ def build_gateup_linear(
     out_names: list[Any] = None,
     dp_gather: bool = True,
     prefix: str = '',
+    fused_source: bool = False,
+    source_suffixes: list[str] | None = None,
 ):
     """Build gate up linear."""
     dist_config = get_dist_manager().current_config()
     tp, tp_mode = dist_config.get_tp_by_layer('mlp')
     is_tp = is_tp if tp > 1 else False
     dp_gather = dp_gather if is_tp and tp_mode == TPMode.DP_TP else False
+
+    if quant_config is not None and not fused_source:
+        quant_config_obj = get_build_model_context().quant_config
+        source_suffixes = source_suffixes or ['gate_proj', 'up_proj']
+        source_decisions = _fused_source_decisions(quant_config_obj, prefix, prefix.rsplit('.', 1)[-1], source_suffixes)
+        if source_decisions is not None and all(decision is None for decision in source_decisions):
+            quant_config = None
 
     return build_merged_colwise_linear(
         in_features=in_features,

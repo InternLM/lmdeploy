@@ -129,6 +129,7 @@ class Eagle3MLAAttention(KimiK2Attention):
             check_dist=False,
             layer_type='attn',
             prefix=add_prefix('fused_qkv_a_proj_with_mqa', prefix),
+            source_suffixes=['q_a_proj', 'kv_a_proj_with_mqa'],
         )
         # DeepseekV2Attention defaults these two norms to 1e-6.  This draft
         # checkpoint was trained with the model-wide epsilon (1e-5 for K2.6).

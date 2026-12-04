@@ -13,6 +13,7 @@ from lmdeploy.pytorch.nn.linear import build_qkv_proj, build_rowwise_linear
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .llama import LlamaDecoderLayer
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 
 
@@ -23,8 +24,9 @@ class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
-        super().__init__(config, layer_idx, dtype=dtype, device=device, is_tp=False)
+                 device: torch.device = None,
+                 prefix: str = ''):
+        super().__init__(config, layer_idx, dtype=dtype, device=device, is_tp=False, prefix=prefix)
         self.layer_idx = layer_idx
 
         quantization_config = getattr(config, 'quantization_config', None)
@@ -44,6 +46,7 @@ class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
             dtype=dtype,
             device=device,
             is_tp=False,
+            prefix=add_prefix('qkv_proj', add_prefix('self_attn', prefix)),
         )
 
         self.hidden_norm = RMSNorm(config.hidden_size, config.rms_norm_eps, dtype=dtype, device=device)
@@ -80,7 +83,8 @@ class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
 
 class Eagle3LlamaModel(nn.Module):
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         self.dtype = dtype
@@ -93,7 +97,11 @@ class Eagle3LlamaModel(nn.Module):
                                          device=device)
 
         # build layer
-        self.midlayer = Eagle3LlamaDecoderLayer(config, layer_idx=0, dtype=dtype, device=device)
+        self.midlayer = Eagle3LlamaDecoderLayer(config,
+                                                layer_idx=0,
+                                                dtype=dtype,
+                                                device=device,
+                                                prefix=add_prefix('midlayer', prefix))
         target_hidden_size = getattr(config, 'target_hidden_size', config.hidden_size)
         self.fc = build_rowwise_linear(
             target_hidden_size * 3,
@@ -101,6 +109,7 @@ class Eagle3LlamaModel(nn.Module):
             bias=False,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('fc', prefix),
         )
 
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps, dtype=dtype, device=device)
@@ -179,7 +188,8 @@ class Eagle3LlamaForCausalLM(nn.Module, CudaGraphMixin):
                                             config.draft_vocab_size,
                                             bias=False,
                                             dtype=dtype,
-                                            device=device)
+                                            device=device,
+                                            prefix=add_prefix('lm_head', ''))
         self.draft_id_to_target_id = nn.Parameter(
             torch.zeros(self.config.draft_vocab_size, dtype=torch.long, device=device),
             requires_grad=False,

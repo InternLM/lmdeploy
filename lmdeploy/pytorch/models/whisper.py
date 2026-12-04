@@ -9,6 +9,8 @@ from transformers.configuration_utils import PretrainedConfig
 from lmdeploy.pytorch.nn import LayerNorm
 from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_qkv_proj, build_rowwise_linear
 
+from .patch import add_prefix
+
 
 class WhisperAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper."""
@@ -21,6 +23,7 @@ class WhisperAttention(nn.Module):
         config: PretrainedConfig = None,
         dtype: torch.dtype = None,
         device: torch.device = None,
+        prefix: str = '',
     ) -> None:
         super().__init__()
         self.config = config
@@ -44,7 +47,8 @@ class WhisperAttention(nn.Module):
                                        bias=bias,
                                        quant_config=quantization_config,
                                        dtype=dtype,
-                                       device=device)
+                                       device=device,
+                                       prefix=add_prefix('qkv_proj', prefix))
 
         # o_proj
         self.out_proj = build_rowwise_linear(self.embed_dim,
@@ -53,7 +57,8 @@ class WhisperAttention(nn.Module):
                                              quant_config=quantization_config,
                                              dtype=dtype,
                                              device=device,
-                                             is_tp=True)
+                                             is_tp=True,
+                                             prefix=add_prefix('out_proj', prefix))
 
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         """forward."""
@@ -78,7 +83,11 @@ class WhisperAttention(nn.Module):
 
 class WhisperEncoderLayer(nn.Module):
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None) -> None:
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = '') -> None:
         super().__init__()
         self.config = config
         quantization_config = getattr(config, 'quantization_config', None)
@@ -92,6 +101,7 @@ class WhisperEncoderLayer(nn.Module):
             config=config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('self_attn', prefix),
         )
         self.self_attn_layer_norm = LayerNorm(self.embed_dim, dtype=dtype, device=device)
         self.fc1 = build_colwise_linear(
@@ -101,6 +111,7 @@ class WhisperEncoderLayer(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('fc1', prefix),
         )
         self.fc2 = build_rowwise_linear(
             config.encoder_ffn_dim,
@@ -109,6 +120,7 @@ class WhisperEncoderLayer(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('fc2', prefix),
         )
         self.final_layer_norm = LayerNorm(self.embed_dim, dtype=dtype, device=device)
 

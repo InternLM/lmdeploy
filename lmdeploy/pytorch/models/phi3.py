@@ -13,6 +13,7 @@ from lmdeploy.pytorch.nn.linear import build_down_linear, build_gateup_linear, b
 from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding_from_config
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1
 
@@ -20,7 +21,11 @@ from .utils.model import DeployModelMixinV1
 class Phi3Attention(nn.Module):
     """Rewrite module of Phi3Attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -38,6 +43,8 @@ class Phi3Attention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
+            fused_source=True,
         )
 
         # rotary embedding
@@ -60,7 +67,8 @@ class Phi3Attention(nn.Module):
                                    quant_config=quantization_config,
                                    dtype=dtype,
                                    device=device,
-                                   is_tp=True)
+                                   is_tp=True,
+                                   prefix=add_prefix('o_proj', prefix))
 
     def forward(
         self,
@@ -108,7 +116,11 @@ class Phi3Attention(nn.Module):
 class Phi3MLP(nn.Module):
     """mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -120,6 +132,8 @@ class Phi3MLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
+            fused_source=True,
         )
 
         # silu and mul
@@ -132,7 +146,8 @@ class Phi3MLP(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -154,10 +169,13 @@ class Phi3DecoderLayer(nn.Module):
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = Phi3Attention(config, dtype=dtype, device=device)
+        self.self_attn = Phi3Attention(config,
+                                       dtype=dtype,
+                                       device=device,
+                                       prefix=f'model.layers.{layer_idx}.self_attn')
 
         # build MLP
-        self.mlp = Phi3MLP(config, dtype=dtype, device=device)
+        self.mlp = Phi3MLP(config, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}.mlp')
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -294,7 +312,12 @@ class Phi3ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         # build model
         self.model = Phi3Model(config, dtype=dtype, device=device)
         # build lm_head
-        self.lm_head = self.build_lm_head(config.hidden_size, config.vocab_size, bias=False, dtype=dtype, device=device)
+        self.lm_head = self.build_lm_head(config.hidden_size,
+                                          config.vocab_size,
+                                          bias=False,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,
