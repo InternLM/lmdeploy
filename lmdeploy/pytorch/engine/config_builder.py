@@ -108,6 +108,7 @@ class ConfigBuilder:
             device_type=engine_config.device_type,
             piecewise_cudagraph_max_tokens=engine_config.piecewise_cudagraph_max_tokens,
             moe_backend=engine_config.moe_backend,
+            model_loader_extra_config=engine_config.model_loader_extra_config,
         )
         return backend_config
 

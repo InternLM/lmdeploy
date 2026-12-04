@@ -19,7 +19,7 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeDropConnectionRequest,
     DistServeInitRequest,
 )
-from lmdeploy.utils import get_logger, get_model
+from lmdeploy.utils import configure_runai_streamer, get_logger, get_model, is_runai_model
 
 from ..adapter.adapter import AdapterManager
 from ..config import CacheConfig, ModelConfig
@@ -91,6 +91,16 @@ def response_reqs(req_manager: RequestManager,
     req_manager.response(resp)
 
 
+def _validate_runai_speculative_loading(specdecode_config, dist_config, empty_init: bool):
+    """Reject S3 draft loads that only a subset of target TP ranks enter."""
+    if (not empty_init and specdecode_config is not None and specdecode_config.model
+            and is_runai_model(specdecode_config.model) and dist_config.tp > 1
+            and specdecode_config.dist_config.tp == 1):
+        raise ValueError('Run:ai 0.17.0 S3 draft loading requires every target TP rank to participate; '
+                         'a TP=1 draft with target TP>1 loads only on the leader and can deadlock. '
+                         'Use target TP=1 or a draft method that loads on all target ranks.')
+
+
 class Engine(EngineBase):
     """The inference engine of lmdeploy pytorch.
 
@@ -123,6 +133,9 @@ class Engine(EngineBase):
         self.tp = engine_config.tp
         self.dp = engine_config.dp
         self.dp_rank = engine_config.dp_rank
+
+        if is_runai_model(model_path):
+            configure_runai_streamer(engine_config.model_loader_extra_config or {})
 
         # download models and adapters
         if not os.path.exists(model_path):
@@ -178,6 +191,7 @@ class Engine(EngineBase):
                                                                        dist_config,
                                                                        trust_remote_code=trust_remote_code,
                                                                        )
+        _validate_runai_speculative_loading(self.specdecode_config, dist_config, engine_config.empty_init)
 
         # build model agent
         self.executor = build_executor(
