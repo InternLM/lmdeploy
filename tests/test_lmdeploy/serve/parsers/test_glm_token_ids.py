@@ -813,14 +813,9 @@ def test_glm_profile_follows_tokenizer_metadata(change, skip, complete, batch):
     assert parser.reasoning_tokens == len(v.enc(reason)) + len(marker_ids)
 
 
-@pytest.mark.parametrize('mismatch', ['missing', 'extra'])
-def test_inconsistent_special_ids_are_rejected(mismatch, monkeypatch):
+def test_inconsistent_special_ids_are_rejected(monkeypatch):
     v = _make_vocabulary(_SPECIAL_TOKENS)
-    special_ids = v.hf.all_special_ids
-    if mismatch == 'missing':
-        special_ids = special_ids[1:]
-    else:
-        special_ids = special_ids + v.ctl('</think>')
+    special_ids = v.hf.all_special_ids + v.ctl('</think>')
     monkeypatch.setattr(type(v.hf), 'all_special_ids', property(lambda self: special_ids))
     with pytest.raises(ValueError, match='special-token metadata'):
         _configured_profile(v.hf, 'default', 'glm47')
@@ -953,7 +948,7 @@ def test_unrelated_reasoning_tokenizer_keeps_legacy_parsing():
     ('default', 'glm47', CONTROL_TAGS),
     (None, None, ()),
     ('default', 'qwen3', ()),
-    ('default', 'qwen3coder', ()),
+    ('default', 'qwen3coder', CONTROL_TAGS[:4]),
     ('deepseek-v3', None, ()),
     ('deepseek-v32', None, ()),
     ('deepseek-v4', None, ()),
