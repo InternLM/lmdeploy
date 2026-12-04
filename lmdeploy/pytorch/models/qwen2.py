@@ -12,6 +12,7 @@ from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, 
 from lmdeploy.pytorch.nn.linear import build_down_linear, build_gateup_linear, build_o_proj, build_qkv_proj
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
 
@@ -19,7 +20,11 @@ from .utils.model import DeployModelMixinV1, build_embedding
 class Qwen2Attention(nn.Module):
     """Rewrite module of Qwen2Attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -36,7 +41,8 @@ class Qwen2Attention(nn.Module):
                                        quant_config=quantization_config,
                                        dtype=dtype,
                                        device=device,
-                                       num_replicate_kv_heads=num_replicate_kv_heads)
+                                       num_replicate_kv_heads=num_replicate_kv_heads,
+                                       prefix=add_prefix('qkv_proj', prefix))
 
         # rotary embedding
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -57,7 +63,8 @@ class Qwen2Attention(nn.Module):
                                    quant_config=quantization_config,
                                    dtype=dtype,
                                    device=device,
-                                   is_tp=True)
+                                   is_tp=True,
+                                   prefix=add_prefix('o_proj', prefix))
 
     def forward(
         self,
@@ -105,7 +112,11 @@ class Qwen2Attention(nn.Module):
 class Qwen2MLP(nn.Module):
     """mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -117,6 +128,7 @@ class Qwen2MLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
         )
 
         # silu and mul
@@ -129,7 +141,8 @@ class Qwen2MLP(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -145,16 +158,20 @@ class Qwen2DecoderLayer(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = Qwen2Attention(config, dtype=dtype, device=device)
+        self.self_attn = Qwen2Attention(config,
+                                        dtype=dtype,
+                                        device=device,
+                                        prefix=f'model.layers.{layer_idx}.self_attn')
 
         # build MLP
-        self.mlp = Qwen2MLP(config, dtype=dtype, device=device)
+        self.mlp = Qwen2MLP(config, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}.mlp')
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -219,7 +236,7 @@ class Qwen2Model(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            Qwen2DecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            Qwen2DecoderLayer(config, layer_idx, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}')
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -298,7 +315,12 @@ class Qwen2ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         # build model
         self.model = Qwen2Model(config, dtype=dtype, device=device)
         # build lm_head
-        self.lm_head = self.build_lm_head(config.hidden_size, config.vocab_size, bias=False, dtype=dtype, device=device)
+        self.lm_head = self.build_lm_head(config.hidden_size,
+                                          config.vocab_size,
+                                          bias=False,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,

@@ -18,13 +18,18 @@ from lmdeploy.pytorch.nn.linear import (
 )
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
 
 class SDARAttention(nn.Module):
     """attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -42,7 +47,8 @@ class SDARAttention(nn.Module):
                                        quant_config=quantization_config,
                                        dtype=dtype,
                                        device=device,
-                                       num_replicate_kv_heads=num_replicate_kv_heads)
+                                       num_replicate_kv_heads=num_replicate_kv_heads,
+                                       prefix=add_prefix('qkv_proj', prefix))
 
         # rotary embedding
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -65,7 +71,8 @@ class SDARAttention(nn.Module):
                                    quant_config=quantization_config,
                                    dtype=dtype,
                                    device=device,
-                                   is_tp=True)
+                                   is_tp=True,
+                                   prefix=add_prefix('o_proj', prefix))
 
         # q, k norm
         self.q_norm = RMSNorm(head_dim, config.rms_norm_eps, dtype=dtype, device=device)
@@ -119,7 +126,11 @@ class SDARAttention(nn.Module):
 class SDARMLP(nn.Module):
     """mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -131,6 +142,7 @@ class SDARMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
         )
 
         # silu and mul
@@ -143,7 +155,8 @@ class SDARMLP(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -159,16 +172,20 @@ class SDARDecoderLayer(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = SDARAttention(config, dtype=dtype, device=device)
+        self.self_attn = SDARAttention(config,
+                                       dtype=dtype,
+                                       device=device,
+                                       prefix=f'model.layers.{layer_idx}.self_attn')
 
         # build MLP
-        self.mlp = SDARMLP(config, dtype=dtype, device=device)
+        self.mlp = SDARMLP(config, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}.mlp')
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -231,7 +248,7 @@ class SDARModel(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            SDARDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            SDARDecoderLayer(config, layer_idx, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}')
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -315,7 +332,8 @@ class SDARForCausalLM(nn.Module, CudaGraphMixin):
                                             config.vocab_size,
                                             bias=False,
                                             dtype=dtype,
-                                            device=device)
+                                            device=device,
+                                            prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,
