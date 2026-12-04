@@ -16,7 +16,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from lmdeploy.pytorch.backends.cuda.tm_moe_modules import blocked_route
+from lmdeploy import turbomind
+
+if not turbomind.is_available():
+    pytest.skip('TurboMind is not built', allow_module_level=True)
+
+from lmdeploy.pytorch.backends.cuda.tm_moe_modules import blocked_route  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 

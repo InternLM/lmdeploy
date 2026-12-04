@@ -16,9 +16,9 @@ from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_qkv_proj, build_rowwise_linear
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
-from .patch import build_model_from_hf_config
+from .patch import add_prefix, build_model_from_hf_config
 from .utils.cudagraph import CudaGraphMixin
-from .utils.model import DeployModelMixin, vlm_model
+from .utils.model import DeployModelMixin, add_language_root_rules, vlm_model
 
 
 class LlavaMultiModalProjector(nn.Module):
@@ -142,7 +142,7 @@ class CLIPVisionEmbeddings(nn.Module):
 class CLIPAttention(nn.Module):
     """Clip attention."""
 
-    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
         super().__init__()
         self.config = config
         quantization_config = getattr(config, 'quantization_config', None)
@@ -159,6 +159,7 @@ class CLIPAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         self.scale = self.head_dim**-0.5
@@ -170,7 +171,8 @@ class CLIPAttention(nn.Module):
                                              quant_config=quantization_config,
                                              dtype=dtype,
                                              device=device,
-                                             is_tp=True)
+                                             is_tp=True,
+                                             prefix=add_prefix('out_proj', prefix))
 
     def forward(
         self,
@@ -206,7 +208,7 @@ class CLIPAttention(nn.Module):
 class CLIPMLP(nn.Module):
     """Clip mlp."""
 
-    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
         super().__init__()
         self.config = config
         quantization_config = getattr(config, 'quantization_config', None)
@@ -221,6 +223,7 @@ class CLIPMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('fc1', prefix),
         )
         self.fc2 = build_rowwise_linear(
             config.intermediate_size,
@@ -230,6 +233,7 @@ class CLIPMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('fc2', prefix),
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -243,12 +247,12 @@ class CLIPMLP(nn.Module):
 class CLIPEncoderLayer(nn.Module):
     """Clip encoder layer."""
 
-    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
         super().__init__()
         self.embed_dim = config.hidden_size
-        self.self_attn = CLIPAttention(config, dtype=dtype, device=device)
+        self.self_attn = CLIPAttention(config, dtype=dtype, device=device, prefix=add_prefix('self_attn', prefix))
         self.layer_norm1 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps, dtype=dtype, device=device)
-        self.mlp = CLIPMLP(config, dtype=dtype, device=device)
+        self.mlp = CLIPMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
         self.layer_norm2 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps, dtype=dtype, device=device)
 
     def forward(
@@ -279,11 +283,13 @@ class CLIPEncoderLayer(nn.Module):
 class CLIPEncoder(nn.Module):
     """Clip encoder."""
 
-    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
         super().__init__()
         self.config = config
-        self.layers = nn.ModuleList(
-            [CLIPEncoderLayer(config, dtype=dtype, device=device) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([
+            CLIPEncoderLayer(config, dtype=dtype, device=device, prefix=add_prefix(f'layers.{idx}', prefix))
+            for idx in range(config.num_hidden_layers)
+        ])
 
     def forward(
         self,
@@ -310,14 +316,14 @@ class CLIPEncoder(nn.Module):
 class CLIPVisionTransformer(nn.Module):
     """Clip vision transformer."""
 
-    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
         super().__init__()
         self.config = config
         embed_dim = config.hidden_size
 
         self.embeddings = CLIPVisionEmbeddings(config, dtype=dtype, device=device)
         self.pre_layrnorm = nn.LayerNorm(embed_dim, eps=config.layer_norm_eps, dtype=dtype, device=device)
-        self.encoder = CLIPEncoder(config, dtype=dtype, device=device)
+        self.encoder = CLIPEncoder(config, dtype=dtype, device=device, prefix=add_prefix('encoder', prefix))
         self.post_layernorm = nn.LayerNorm(embed_dim, eps=config.layer_norm_eps, dtype=dtype, device=device)
 
     def forward(
@@ -348,9 +354,10 @@ class CLIPVisionTransformer(nn.Module):
 class CLIPVisionModel(nn.Module):
     """Clip vision model."""
 
-    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
         super().__init__()
-        self.vision_model = CLIPVisionTransformer(config, dtype=dtype, device=device)
+        self.vision_model = CLIPVisionTransformer(config, dtype=dtype, device=device,
+                                                  prefix=add_prefix('vision_model', prefix))
 
     def forward(self,
                 pixel_values: torch.FloatTensor,
@@ -363,17 +370,25 @@ class CLIPVisionModel(nn.Module):
                                  vision_feature_layer=vision_feature_layer)
 
 
-def build_vision_model(vision_config, dtype: torch.dtype = None, device: torch.device = None):
+def build_vision_model(vision_config, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
     """Build vision model."""
     model_type = vision_config.model_type
 
     if model_type == 'clip_vision_model':
-        return CLIPVisionModel(vision_config, dtype, device)
+        return CLIPVisionModel(vision_config, dtype, device, prefix=prefix)
     else:
         raise NotImplementedError(f'<{model_type}> is not implemented.')
 
 
 class LlavaForConditionalGeneration(nn.Module, CudaGraphMixin, DeployModelMixin):
+
+    @classmethod
+    def update_quant_config(cls, quant_config):
+        """Also match text-tower rules against the root-stripped spelling."""
+        quant_config = add_language_root_rules(quant_config, 'language_model.')
+        if quant_config is None or quant_config.quant_method == 'compressed-tensors':
+            return quant_config
+        return super().update_quant_config(quant_config)
 
     def __init__(self,
                  config: PretrainedConfig,
@@ -385,7 +400,7 @@ class LlavaForConditionalGeneration(nn.Module, CudaGraphMixin, DeployModelMixin)
         self.ctx_mgr = ctx_mgr
         text_config = config.text_config
 
-        self.vision_tower = build_vision_model(config.vision_config, dtype=dtype, device=device)
+        self.vision_tower = build_vision_model(config.vision_config, dtype=dtype, device=device, prefix='vision_tower')
 
         self.language_model = build_model_from_hf_config(text_config, dtype=dtype, device=device)
 

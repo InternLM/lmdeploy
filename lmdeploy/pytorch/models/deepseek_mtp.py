@@ -20,7 +20,8 @@ from lmdeploy.pytorch.nn.rotary_embedding import get_rope_theta
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.utils import get_logger
 
-from .deepseek_v2 import DeepseekV2DecoderLayer
+from .deepseek_v2 import DeepseekV2DecoderLayer, _permute_mla_rotary_weight
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 
 logger = get_logger('lmdeploy')
@@ -67,6 +68,7 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
         device: torch.device = None,
         decoder_layer_cls=DeepseekV2DecoderLayer,
         build_rotary_embedding_func=build_deepseek_rotary_embedding,
+        prefix: str = '',
     ) -> None:
         super().__init__()
         self.config = config
@@ -90,11 +92,16 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
             device=device,
             is_tp=False,
             quant_config=quantization_config,
+            prefix=add_prefix('eh_proj', prefix),
         )
 
         self.shared_head = SharedHead(config=config, dtype=dtype, device=device)
 
-        self.mtp_block = decoder_layer_cls(config, layer_idx=layer_idx, dtype=dtype, device=device)
+        self.mtp_block = decoder_layer_cls(config,
+                                           layer_idx=layer_idx,
+                                           dtype=dtype,
+                                           device=device,
+                                           prefix=prefix)
 
         self.rotary_emb = build_rotary_embedding_func(config)
 
@@ -141,6 +148,7 @@ class DeepSeekMultiTokenPredictor(nn.Module):
         device: torch.device = None,
         decoder_layer_cls=DeepseekV2DecoderLayer,
         build_rotary_embedding_func=build_deepseek_rotary_embedding,
+        prefix: str = '',
     ):
         super().__init__()
         self.config = config
@@ -156,6 +164,7 @@ class DeepSeekMultiTokenPredictor(nn.Module):
                 device=device,
                 decoder_layer_cls=decoder_layer_cls,
                 build_rotary_embedding_func=build_rotary_embedding_func,
+                prefix=add_prefix(f'layers.{idx}', prefix),
             )
             for idx in range(self.mtp_start_layer_idx, self.mtp_start_layer_idx + self.num_mtp_layers)
         })
@@ -214,6 +223,7 @@ class DeepseekMTPModel(nn.Module, CudaGraphMixin):
         device: torch.device = None,
         decoder_layer_cls=DeepseekV2DecoderLayer,
         build_rotary_embedding_func=build_deepseek_rotary_embedding,
+        prefix: str = '',
     ):
         super().__init__()
         self.config = config
@@ -223,7 +233,8 @@ class DeepseekMTPModel(nn.Module, CudaGraphMixin):
                                                  dtype=dtype,
                                                  device=device,
                                                  decoder_layer_cls=decoder_layer_cls,
-                                                 build_rotary_embedding_func=build_rotary_embedding_func)
+                                                 build_rotary_embedding_func=build_rotary_embedding_func,
+                                                 prefix=add_prefix('model', prefix))
 
     def get_logits(self, hidden_states: torch.Tensor, spec_step_idx: int = 0):
         """Compute logits of the model output."""
@@ -312,28 +323,14 @@ class DeepseekMTPModel(nn.Module, CudaGraphMixin):
         """Load weight attention."""
         device = next(iter(params_dict.values())).device
 
-        def __update_pe(weight, head_dim: int, pe_dim_offset: int):
-            # (num_heads, q_head_dim, input_dim)
-            weight = weight.unflatten(0, (-1, head_dim))
-            # (num_heads, nope_head_dim, input_dim)
-            w_pe = weight[:, pe_dim_offset:]
-            # (num_heads, nope_head_dim//2, 2, input_dim)
-            new_w_pe = w_pe.unflatten(1, (-1, 2))
-            # (num_heads, nope_head_dim, input_dim)
-            new_w_pe = new_w_pe.transpose(1, 2).flatten(1, 2)
-            weight[:, pe_dim_offset:] = new_w_pe
-            weight = weight.flatten(0, 1)
-            return weight
 
         for (mod_name, head_dim, pe_dim_offset) in update_pe_mapping:
             if mod_name not in name:
                 continue
-            if name.endswith('.weight_scale_inv'):
-                weight = loaded_weight
-            else:
-                loaded_weight = loaded_weight.to(device)
-                weight = __update_pe(loaded_weight, head_dim, pe_dim_offset)
             param = params_dict[name]
+            scale_block_out = getattr(param, '_tm_scale_block_out', 1)
+            weight = _permute_mla_rotary_weight(name, loaded_weight, head_dim, pe_dim_offset, device,
+                                                scale_block_out)
             load_weight(param, weight)
             break
         else:
