@@ -200,6 +200,14 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
         down_qzeros: torch.Tensor,
     ):
         """Pack the canonical AWQ expert tensors into the TurboMind channel."""
+        loaded, err = _load_turbomind_channel()
+        if loaded is None:
+            raise RuntimeError(
+                'TurboMind grouped MoE channel is unavailable on this installation.'
+            ) from err
+        # Retire the previous handles only after the channel check: a failed
+        # update keeps serving the previous good weights instead of leaving
+        # the layer handle-less ("update_weights() must run before forward").
         self._release()
 
         num_words = self.ffn_dim // 8
@@ -210,11 +218,6 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
         gate_qzeros = gate_up_qzeros[..., :num_words]
         up_qzeros = gate_up_qzeros[..., num_words:]
 
-        loaded, err = _load_turbomind_channel()
-        if loaded is None:
-            raise RuntimeError(
-                'TurboMind grouped MoE channel is unavailable on this installation.'
-            ) from err
         get_linear, _, _ = loaded
 
         linear = get_linear()
@@ -413,6 +416,14 @@ def turbomind_moe_support_reason(in_features: int, out_features: int, w_bit: int
             return f'{name}: K must be at least {min_k}, but got {in_features_dim}'
         if out_features_dim < min_n:
             return f'{name}: N must be at least {min_n}, but got {out_features_dim}'
+        # The loader allocates floor(K / group_size) scale rows while real
+        # checkpoints carry ceil(K / group_size): a K that is not a group
+        # multiple passes the registry alignment above and then fails at
+        # load with a misleading slicing error. Reject it here, where the
+        # reason is real.
+        if in_features_dim % group_size != 0:
+            return (f'{name}: K must be a multiple of the group size {group_size} so the '
+                    f'scale groups stay coherent, but got {in_features_dim}')
     return None
 
 

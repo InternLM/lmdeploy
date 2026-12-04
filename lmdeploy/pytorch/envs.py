@@ -178,7 +178,9 @@ def parse_tm_kernels(env_value=None):
         env_value = os.getenv('LMDEPLOY_TM_KERNELS', '')
     cached = _TM_KERNELS_PARSE_CACHE.get(env_value)
     if cached is not None:
-        return cached
+        # Return a copy: callers must not be able to mutate the shared
+        # process-wide cache entry through the returned dict.
+        return dict(cached)
     global_state = None
     explicit = dict.fromkeys(_TM_KERNEL_CLASSES)
     decided = set()
@@ -210,7 +212,7 @@ def parse_tm_kernels(env_value=None):
             if state is None:
                 explicit[name] = global_state
     _TM_KERNELS_PARSE_CACHE[env_value] = explicit
-    return explicit
+    return dict(explicit)
 
 
 def _tm_kernel_legacy_state(cls):
