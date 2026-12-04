@@ -381,7 +381,7 @@ def test_auto_route_falls_back_on_bf16(monkeypatch):
     import lmdeploy.pytorch.envs as envs
     from lmdeploy.pytorch.backends.cuda.tm_moe_modules import tm_moe_route
 
-    monkeypatch.setattr(envs, 'w4a16_gemm_backend', 'auto')
+    monkeypatch.setattr(envs, '_w4a16_gemm_backend_legacy', 'auto')
     if torch.cuda.get_device_capability(0)[0] >= 9:
         pytest.skip('SM90+ may carry a bf16 grouped family; the fallback is SM86-specific')
     reason = tm_moe_route(group_size=128, w_bit=4, dtype=torch.bfloat16, hidden_dim=4096, ffn_dim=2048)
@@ -465,7 +465,7 @@ def test_layer_sleep_hooks_delegate_and_keep_spill_steady_state():
     layer.gate_up = gate_up
     layer.down = down
 
-    layer.sleep_release()
+    layer.sleep_release(level=1)
     assert events == ['impl_release']
     assert gate_up.qweight.numel() == 0 and down.qweight.numel() == 0
     resident = layer._spill.resident_bytes
@@ -477,6 +477,9 @@ def test_layer_sleep_hooks_delegate_and_keep_spill_steady_state():
     # hot update (empty storages, CPU copies authoritative).
     assert gate_up.qweight.numel() == 0 and down.qweight.numel() == 0
     assert layer._spill.resident_bytes >= resident
+
+    layer.sleep_release(level=2)
+    assert layer._spill.resident_bytes == 0
 
     # MLA-style exemption keeps the torch copies resident.
     layer2 = FusedMoETmW4A16.__new__(FusedMoETmW4A16)
