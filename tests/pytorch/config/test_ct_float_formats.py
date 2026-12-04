@@ -159,10 +159,11 @@ class TestResolveCtFp8Layout:
         assert _resolve_ct_fp8_layout(_FP8_BLOCK_CONFIG['config_groups']['group_0']['weights']) == \
             (8, None, True, 'float-quantized')
 
-    def test_legacy_group_128(self):
+    def test_rejects_groupwise_128(self):
         weights = dict(_FP8_BLOCK_CONFIG['config_groups']['group_0']['weights'])
-        weights.update(strategy='tensor_group', group_size=128, block_structure=None)
-        assert _resolve_ct_fp8_layout(weights) == (8, 128, True, 'float-quantized')
+        weights.update(strategy='group', group_size=128, block_structure=None)
+        with pytest.raises(ValueError, match='groupwise'):
+            _resolve_ct_fp8_layout(weights)
 
     def test_rejects_unsupported_block_structure(self):
         weights = dict(_FP8_BLOCK_CONFIG['config_groups']['group_0']['weights'])
@@ -230,7 +231,10 @@ class TestParse:
         assert (bits, group_size, ct_format) == (8, None, 'float-quantized')
         assert ignored == ['lm_head']
 
-    def test_fp8_blocked(self):
+    def test_fp8_groupwise_rejected(self):
+        """Groupwise scales `[N, ceil(K/128)]` (strategy tensor_group/group)
+        are not the supported per-channel or 128-by-128 blocked layouts and are
+        rejected loudly before any weight is allocated."""
         config = dict(_FP8_PER_CHANNEL_CONFIG)
         config['config_groups'] = {
             'group_0': {
@@ -248,8 +252,8 @@ class TestParse:
                 },
             }
         }
-        bits, group_size, _, ct_format = _parse_compressed_tensors_config(config)
-        assert (bits, group_size, ct_format) == (8, 128, 'float-quantized')
+        with pytest.raises(ValueError, match='Unsupported groupwise float-quantized layout'):
+            _parse_compressed_tensors_config(config)
 
     def test_pack_quantized_unchanged(self):
         bits, group_size, ignored, ct_format = _parse_compressed_tensors_config(_PACK_QUANTIZED_CONFIG)

@@ -56,6 +56,15 @@ class TmQuantLinearMixin:
         """ct_fp8 scale layout: 1 = per-channel, 128 = blocked."""
         return 128 if getattr(self, 'fp8_blocked', False) else 1
 
+    @property
+    def block_size(self):
+        """Output-channel block factor of the scale layout.
+
+        The qwen3_5 fused-QKV loader divides section sizes by it when a 2-D tensor arrives with its dim0 already shrunk
+        (blocked scales).
+        """
+        return self._fp8_block_out
+
     def _blocked_scale_sections(self, out_features_list):
         """Per-section scale row counts: ceil(N_i / block_out)."""
         block = self._fp8_block_out
@@ -295,6 +304,9 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
         if self.is_tp and not out_features_local:
             world_size, rank = self.get_tp_world_rank()
             if colwise:
+                if out_features % 8 != 0:
+                    raise ValueError('Float-quantized lanes shard the output dim with '
+                                     f'alignment 8; out_features % 8 must be 0, got {out_features}')
                 out_features = get_distribute_size(out_features, world_size, rank, align=8)
             else:
                 in_features = get_distribute_size(in_features,
@@ -363,7 +375,17 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
             weight = chunk_aligned(loaded_weight, world_size, -1, 8)[rank]
             return default_weight_loader(param, weight)
         if weight_type == 'weight_scale':
-            weight = chunk_aligned(loaded_weight, world_size, -1, 1)[rank]
+            # The allocation distributes the input dim through
+            # get_distribute_size (align=16 for nvfp4 groups; the scale
+            # columns inherit that distribution). A plain torch.chunk splits
+            # by ceil-counts instead and disagrees whenever the group count
+            # does not divide the TP degree -- it can even emit fewer chunks
+            # than world_size, leaving the top ranks without a shard.
+            sections = [
+                get_distribute_size(loaded_weight.size(-1), world_size, r, 1)
+                for r in range(world_size)
+            ]
+            weight = loaded_weight.split(sections, dim=-1)[rank]
             return default_weight_loader(param, weight)
         if weight_type == 'weight':
             # fp8 weight: [N, K], split K with the kernel's 128 alignment
@@ -422,8 +444,12 @@ class MergedTmQuantLinear(TmQuantLinear):
         for name, param in self.named_parameters(recurse=False):
             if param is None:
                 continue
-            param.weight_spliter = (self.global_scale_spliter
-                                    if name == 'weight_global_scale' else self.weight_spliter)
+            if name == 'weight_global_scale':
+                param.weight_spliter = self.global_scale_spliter
+            elif name == 'weight_scale' and self._fp8_block_out != 1:
+                param.weight_spliter = self.blocked_scale_spliter
+            else:
+                param.weight_spliter = self.weight_spliter
 
     def weight_spliter(self, loaded_weight: torch.Tensor):
         """Split a fused checkpoint tensor at its original output sections."""
@@ -434,8 +460,14 @@ class MergedTmQuantLinear(TmQuantLinear):
         projection."""
         return (loaded_weight, ) * self.num_shards
 
+    def blocked_scale_spliter(self, loaded_weight: torch.Tensor):
+        """Split a physical fused checkpoint by blocked scale-row counts."""
+        sections = self._blocked_scale_sections(self.split_section)
+        return loaded_weight.split(sections, dim=0)
+
     def _target_shard(self, param: torch.nn.Parameter, idx: int):
-        """View one rank-local target section independently of source chunks."""
+        """View one rank-local target section independently of source
+        chunks."""
         sections = self.all_out_features
         if param._weight_type == 'weight_scale' and self._fp8_block_out != 1:
             sections = self._blocked_scale_sections(sections)
