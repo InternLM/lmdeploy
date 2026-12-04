@@ -238,7 +238,7 @@ class Llama4TextMoe(nn.Module):
         out_states = out_states.sum(1)
 
         shared_states = self.shared_expert(hidden_states)
-        out_states += shared_states
+        out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch, seq_len, -1)
 
         if self.tp > 1:
