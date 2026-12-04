@@ -135,15 +135,21 @@ class TmGemmLinearMixin:
         qweight, scales, qzeros, bias = self.impl.update_weights(self.qweight, self.scales, self.qzeros, self.bias)
         self.register_all_parameters(qweight, scales, qzeros, bias)
 
-    def sleep_release(self):
-        """Release the native packed handle ahead of ``Module.to``.
+    def sleep_release(self, level: int = 1):
+        """Release native and, for level 2, host packing storages.
 
-        The packed weight is not a registered tensor, so the model move cannot free it. CPU-direct modules keep their
-        host-resident storages; MLA-exempt modules keep the registered CUDA copies, which travel with the model move.
+        Level-1 wakeup re-packs from the CPU-direct storages. Level 2 rebuilds the model, so retaining those storages
+        only doubles host memory during rebuild.
         """
         if not isinstance(self.impl, TurbomindGemmW4A16Impl):
             return
         self.impl.sleep_release()
+        if level == 2 and self.cpu_resident:
+            for name in ('qweight', 'scales', 'qzeros'):
+                param = self._parameters.get(name)
+                if param is not None:
+                    self._parameters[name] = torch.nn.Parameter(torch.empty_like(param, device='meta'),
+                                                                requires_grad=False)
 
     def sleep_wakeup(self):
         """Re-pack after the model move.
