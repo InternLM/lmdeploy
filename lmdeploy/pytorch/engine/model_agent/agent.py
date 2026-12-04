@@ -2844,7 +2844,14 @@ class BaseModelAgent:
         return None
 
     def _refresh_updated_graphs(self):
-        """Reset stale graphs and warm active prefill plans when needed."""
+        """Reset stale graphs and warm active prefill plans when needed.
+
+        dp>1 deployments must deliver the same finished update to every DP
+        replica: ``warmup()`` opens with a DP-wide barrier (pre-existing
+        collective semantics), so a replica whose update finished while
+        another replica's update is missing or failed earlier waits at that
+        barrier indefinitely.
+        """
         # FusedMoE finalization may replace Parameter objects, so captured
         # graphs must not retain pointers to the previous weights.
         self.reset_graph_runner()
