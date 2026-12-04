@@ -612,6 +612,8 @@ def test_gptq_config_rejects_desc_act():
 def test_convert_checkpoint_gathers_shards_and_rewrites_metadata(tmp_path, monkeypatch):
     """The offline converter crosses shards, drops identity g_idx, and rewrites
     the config to AWQ."""
+    if not turbomind.is_available():
+        pytest.skip('TurboMind is not built')
     import json
     import os
 
