@@ -691,3 +691,44 @@ def test_gated_rms_norm_handles_variable_prefill_lengths_without_recompile():
         assert (out == expected).float().mean().item() > 0.995
     cache_after = len(_gated_rms_norm_kernel.device_caches[torch.cuda.current_device()][0])
     assert cache_after == cache_before
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize(
+    ('capability', 'dtype', 'rows', 'expect_linear'),
+    [
+        ((8, 0), torch.bfloat16, 64, True),
+        ((8, 0), torch.bfloat16, 96, True),
+        ((8, 0), torch.bfloat16, 127, True),
+        ((9, 0), torch.float16, 96, True),
+        ((9, 0), torch.bfloat16, 64, True),
+        ((9, 0), torch.bfloat16, 96, False),
+        ((9, 0), torch.bfloat16, 127, False),
+        ((9, 0), torch.bfloat16, 128, True),
+    ],
+)
+def test_gdn_finish_output_projection_dispatch(monkeypatch, capability, dtype, rows, expect_linear):
+    from types import SimpleNamespace
+
+    from torch.nn import functional as F
+
+    from lmdeploy.pytorch.backends.cuda.gated_delta_chunk import CudaGatedDeltaChunkImpl
+    from lmdeploy.pytorch.kernels.cuda import norm_linear
+    from lmdeploy.pytorch.kernels.cuda import packed_linear as packed_linear_mod
+
+    spec = SimpleNamespace(num_key_heads=16, key_head_dim=128, num_value_heads=32, value_head_dim=128, norm_eps=1e-6)
+    impl = CudaGatedDeltaChunkImpl(spec)
+    core = torch.zeros(rows, 32, 128, device='cuda', dtype=dtype)
+    z = torch.zeros(rows, 4096, device='cuda', dtype=dtype)
+    weights = SimpleNamespace(
+        output_norm=torch.zeros(128, device='cuda', dtype=dtype),
+        output=torch.zeros(4096, 4096, device='cuda', dtype=dtype),
+    )
+    calls = []
+    monkeypatch.setattr(norm_linear, 'zero_centered_rms_norm', lambda x, w, eps: x)
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device=None: capability)
+    monkeypatch.setattr(F, 'linear', lambda x, w: calls.append('linear') or x)
+    monkeypatch.setattr(packed_linear_mod, 'packed_linear', lambda x, w, tile_n=None: calls.append('packed') or x)
+
+    impl._finish(core, z, weights, decode=False)
+    assert calls == (['linear'] if expect_linear else ['packed'])

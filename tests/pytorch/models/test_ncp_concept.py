@@ -330,3 +330,31 @@ def test_inject_concept_add_matches_separate_addition(num_streams, prepared_scal
         assert len(fused) == num_streams
         for got, want in zip(fused, expected):
             assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('num_streams', [1, 4])
+@pytest.mark.parametrize('prepared_scale', [False, True])
+def test_inject_concept_handles_strided_weights(num_streams, prepared_scale):
+    from lmdeploy.pytorch.kernels.cuda.concept_injection import inject_concept, inject_concept_add
+
+    device = 'cuda'
+    buf = torch.full((8192,), 7.0, device=device, dtype=torch.bfloat16)
+    buf[::2] = 1.0 if prepared_scale else 0.0
+    strided_scale = buf[::2]
+    diag_buf = torch.full((8192,), 7.0, device=device, dtype=torch.bfloat16)
+    diag_buf[::2] = 1.0
+    strided_diag = diag_buf[::2]
+    contig_scale = strided_scale.contiguous()
+    contig_diag = strided_diag.contiguous()
+
+    hidden = torch.ones(3, 4096, device=device, dtype=torch.bfloat16)
+    streams = tuple(torch.zeros(3, 4096, device=device, dtype=torch.bfloat16) for _ in range(num_streams))
+    ref_delta = inject_concept(hidden, contig_scale, contig_diag, prepared_scale=prepared_scale)
+    expected = tuple(stream + ref_delta for stream in streams)
+
+    for w_in, d_in in ((strided_scale, contig_diag), (contig_scale, strided_diag), (strided_scale, strided_diag)):
+        assert torch.equal(inject_concept(hidden, w_in, d_in, prepared_scale=prepared_scale), ref_delta)
+        fused = inject_concept_add(streams, hidden, w_in, d_in, prepared_scale=prepared_scale)
+        for got, want in zip(fused, expected):
+            assert torch.equal(got, want)

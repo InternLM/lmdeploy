@@ -66,7 +66,12 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             hidden = (norm.float() * F.silu(z.reshape_as(core).float())).to(core.dtype)
         rows = len(hidden)
         flat = hidden.flatten(-2)
-        if rows >= 128 or (rows == 64 and weights.output.shape == (4096, 4096)):
+        use_hopper_bmm = (flat.is_cuda and flat.dtype == torch.bfloat16
+                          and weights.output.dtype == flat.dtype
+                          and weights.output.device == flat.device
+                          and torch.cuda.get_device_capability(flat.device) == (9, 0))
+        if rows >= 128 or (weights.output.shape == (4096, 4096)
+                           and (rows == 64 or (rows > 64 and not use_hopper_bmm))):
             return F.linear(flat, weights.output)
         tile_n = 32 if decode and rows <= 48 else None
         return packed_linear(flat, weights.output, tile_n=tile_n)
