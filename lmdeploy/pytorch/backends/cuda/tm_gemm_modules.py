@@ -29,6 +29,10 @@ from .tm_probe import turbomind_support_reason
 
 logger = get_logger('lmdeploy')
 
+# First-fallback reasons already warned at WARNING level (see
+# _build_linear_tm_gemm); repeats log at debug to avoid per-layer spam.
+_fallback_reasons_warned: set[str] = set()
+
 if TYPE_CHECKING:
     from lmdeploy.turbomind.linear import Linear, Weight
 
@@ -124,18 +128,19 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         and the packed handle computes ``silu(x @ gate.T) * (x @ up.T)`` in
         one kernel call.
         """
-        # Retire the previous packed weight first: the device-wide sync in
-        # _release waits for in-flight forwards on any engine stream before
-        # the old native buffers close, so replacement below cannot free
-        # storage that is still being read.
-        self._release()
-
         loaded, err = _load_turbomind_channel()
         if loaded is None:
             raise RuntimeError(
                 'TurboMind linear channel is unavailable on this installation.'
             ) from err
         get_linear, AWQFormat = loaded
+        # Retire the previous packed weight only after the channel check: a
+        # failed update keeps serving the previous good weights instead of
+        # leaving the layer handle-less, matching the MoE and float lanes.
+        # The device-wide sync in _release waits for in-flight forwards on
+        # any engine stream before the old native buffers close, so
+        # replacement below cannot free storage that is still being read.
+        self._release()
 
         linear = get_linear()
         if self._plan is None:
@@ -281,5 +286,14 @@ def _build_linear_tm_gemm(spec: LinearTmGemmBuildSpec) -> LinearW4A16Impl:
     else:
         # Any value other than auto/turbomind keeps the historical Triton path.
         detail = f'backend={provider}'
-    logger.info(f'W4A16 GEMM routing: {label} [{shapes}] -> awq triton ({detail}).')
+    if detail.startswith('fallback:'):
+        # Auto routing silently downgrading a production layer deserves
+        # visibility; warn once per distinct reason, debug afterwards.
+        if detail not in _fallback_reasons_warned:
+            _fallback_reasons_warned.add(detail)
+            logger.warning(f'W4A16 GEMM routing: {label} [{shapes}] -> awq triton ({detail}).')
+        else:
+            logger.debug(f'W4A16 GEMM routing: {label} [{shapes}] -> awq triton ({detail}).')
+    else:
+        logger.info(f'W4A16 GEMM routing: {label} [{shapes}] -> awq triton ({detail}).')
     return AwqLinearW4A16Impl(spec.in_features, spec.out_features, spec.w_bit, spec.group_size)

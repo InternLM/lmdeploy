@@ -113,6 +113,7 @@ Documentation
    advance/long_context.md
    advance/chat_template.md
    advance/debug_turbomind.md
+   advance/w4a16_kernels.md
    advance/structed_output.md
    advance/parser_design.md
    advance/pytorch_multinodes.md
