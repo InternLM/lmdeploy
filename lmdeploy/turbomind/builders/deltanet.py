@@ -82,6 +82,11 @@ class DeltaNetBuilder(Builder):
         q, k, v = split_qkv(in_proj_qkv,
                             num_k_heads=self.config.num_k_heads,
                             num_v_heads=self.config.num_v_heads)
+        # The SM75 NVFP4 kernel uses a row-major packed B (pack extent 1) with
+        # family alignment align_n = 8, so the fused GDN projection needs a
+        # per-shard N divisible by 8 (e.g. 27B 16480 / 2 = 8240) to run
+        # directly on the 4-bit kernel — an unaligned shard would be rejected
+        # by the weight-plan shape constraints, not silently dequantized.
         q, k, v, z, b, a = dequant_mixed(q, k, v, in_proj_z, in_proj_b, in_proj_a,
                                          dtype=self._ctx.dtype)
         fused = fuse_gdn(q, k, v, z, b, a, tp=self.tp.size)
