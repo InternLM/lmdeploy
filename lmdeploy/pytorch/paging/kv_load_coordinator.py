@@ -504,6 +504,10 @@ class KVLoadCoordinator:
         seq.kv_token_limit = record.remote_step
         if self.block_trie.enabled:
             self.block_trie.allocate(seq)
+            from .block_trie.compact_checkpoint import SSMStateCheckpointLifecycle
+            checkpoints = self.block_trie.state_checkpoints
+            if isinstance(checkpoints, SSMStateCheckpointLifecycle):
+                checkpoints.publish_loaded_checkpoint(seq, record.remote_step)
             # The connector excluded the overlap from its reusable boundary.
             # Keep that suffix private when allocating the remaining prefill:
             # another request may have published matching target blocks while

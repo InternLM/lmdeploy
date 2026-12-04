@@ -360,3 +360,5 @@ MODULE_MAP.update({
     'DSparkDraftModel': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.qwen3_dspark.Qwen3DSparkModel',
     'Qwen3DSparkModel': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.qwen3_dspark.Qwen3DSparkModel',
 })
+
+MODULE_MAP.update({'DFlash2DraftModel': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.qwen3_dflash2.DFlash2DraftModel'})

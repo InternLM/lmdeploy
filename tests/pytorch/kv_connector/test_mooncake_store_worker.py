@@ -928,6 +928,76 @@ def test_async_load_writes_target_and_mtp_cache_rows(tmp_path, monkeypatch):
     worker.shutdown()
 
 
+@pytest.mark.parametrize('replicas', [1, 2])
+def test_paired_flash_draft_shards_roundtrip_bytes_and_missing_rank(tmp_path, monkeypatch, replicas,
+                                                                 patch_worker_runtime):
+    """CPU transfer oracle, not a real Mooncake/GPU integration test.
+
+    Replica=2 is the old MLA-only negative control: it loses draft shard B. Replica=1 keeps both joint objects even
+    though target bytes are identical.
+    """
+    class ByteStore(FakeStore):
+        def __init__(self):
+            super().__init__(existing_keys=set())
+            self.values = {}
+
+        def batch_put_from_multi_buffers(self, keys, addresses, sizes, replicate_config):
+            for key, ptrs, lengths in zip(keys, addresses, sizes):
+                self.values[key] = [ctypes.string_at(p, n) for p, n in zip(ptrs, lengths)]
+                self.existing_keys.add(key)
+            return [0] * len(keys)
+
+        def batch_get_into_multi_buffers(self, keys, addresses, sizes):
+            for key, ptrs, lengths in zip(keys, addresses, sizes):
+                for ptr, n, value in zip(ptrs, lengths, self.values[key]):
+                    assert len(value) == n
+                    ctypes.memmove(ptr, value, n)
+            return [0] * len(keys)
+
+    store = ByteStore()
+    path = write_store_config(tmp_path)
+    monkeypatch.setattr(MooncakeStoreWorker, '_start_lookup_server', lambda _: None)
+    monkeypatch.setattr(worker_module.torch.cuda, 'Event', FakeCudaEvent)
+    workers, buffers = [], []
+    hashes = build_prefix_block_hashes(range(64), 64)
+    try:
+        for rank in range(2):
+            target = ctypes.create_string_buffer(b'T' * 256, 256)
+            draft = ctypes.create_string_buffer(bytes([65 + rank]) * 256, 256)
+            buffers.append((target, draft))
+            worker = MooncakeStoreWorker(make_cache_config(path, num_gpu_blocks=4),
+                global_rank=rank, tp_rank=rank, tp_size=2, kv_head_replica_num=replicas,
+                store_factory=lambda: store, replicate_config=object())
+            workers.append(worker)
+            worker.register_kv_caches({'target': FakeTensor(ctypes.addressof(target), size=256),
+                                       'mtp.draft': FakeTensor(ctypes.addressof(draft), size=256)})
+            request = MooncakeStoreSaveRequest(save_id=rank, request_id=rank, start_block=0,
+                block_ids=(1,), logical_block_ids=(1,), block_hashes=hashes)
+            worker.start_save_kv(MooncakeStoreConnectorMetadata(save_requests=(request,)))
+            worker.kv_send_thread.request_queue.join()
+        assert workers[0].lookup(64, hashes) == 64, '\n'.join(
+            message for level, message in patch_worker_runtime.messages if level in ('error', 'exception'))
+        if replicas == 1:
+            key = build_store_key(workers[1].key_metadata, 1, hashes[0])
+            store.existing_keys.remove(key)
+            assert workers[0].lookup(64, hashes) == 0  # An entire draft shard is missing.
+            store.existing_keys.add(key)
+        for rank, worker in enumerate(workers):
+            target, draft = buffers[rank]
+            ctypes.memset(ctypes.addressof(target), 0, 256)
+            ctypes.memset(ctypes.addressof(draft), 0, 256)
+            request = MooncakeStoreLoadRequest(request_id=rank + 10, block_ids=(2,), block_hashes=hashes)
+            worker.start_load_kv(MooncakeStoreConnectorMetadata(load_requests=(request,)))
+            worker.kv_recv_thread.request_queue.join()
+            assert target.raw[128:192] == b'T' * 64
+            expected = bytes([65 + (rank if replicas == 1 else 0)]) * 64
+            assert draft.raw[128:192] == expected
+            assert target.raw[:128] == draft.raw[:128] == bytes(128)
+    finally:
+        for worker in workers:
+            worker.shutdown()
+
+
 @pytest.mark.parametrize('fa_exists', [False, True])
 def test_hybrid_save_keeps_group_zero_format_and_writes_every_state_rank(tmp_path, monkeypatch, fa_exists):
     metadata = MooncakeStoreKeyMetadata('model', 'prefix', 8, 64, kv_head_replica_num=4)

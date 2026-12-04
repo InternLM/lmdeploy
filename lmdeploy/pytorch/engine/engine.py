@@ -439,6 +439,13 @@ class Engine(EngineBase):
         valid_reqs = []
         for req in reqs:
             req_data = req.data
+            if self._is_dflash2():
+                from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_sampling
+                try:
+                    validate_dflash2_sampling(req_data['sampling_param'])
+                except ValueError as exc:
+                    self._response(req.resp, ResponseType.NOT_SUPPORTED, err_msg=str(exc))
+                    continue
             session_id = req_data['session_id']
             if self.scheduler and self.scheduler.get_session(session_id) is None:
                 self._response(req.resp, ResponseType.SESSION_NOT_EXIST)
@@ -571,8 +578,18 @@ class Engine(EngineBase):
         else:
             self.executor.release()
 
+    def _is_dflash2(self):
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+        spec = getattr(self, 'specdecode_config', None)
+        return spec is not None and is_dflash2(spec.model_config.hf_config)
+
+    def _check_dflash2_weight_update(self):
+        if self._is_dflash2():
+            raise ValueError('DFlash2 live weight replacement is not supported; recreate the engine.')
+
     def update_params(self, request: Any):
         """Update params."""
+        self._check_dflash2_weight_update()
         self.executor.update_params(request)
 
     def _get_weights_update_lock(self):
@@ -583,6 +600,7 @@ class Engine(EngineBase):
 
     async def _run_weights_update(self, func, *args):
         """Run one serialized disaggregated weights-update operation."""
+        self._check_dflash2_weight_update()
         async with self._get_weights_update_lock():
             return await asyncio.to_thread(func, *args)
 
@@ -643,6 +661,8 @@ class Engine(EngineBase):
 
     async def sleep(self, level: int = 1):
         """Sleep."""
+        if level != 1 and self._is_dflash2():
+            raise ValueError('DFlash2 supports only level-1 sleep; level-2 storage replacement is not supported.')
         logger.info('PyTorch engine sleep requested: level=%s.', level)
         # log sleep tags so we can resume at the right condition in wakeup.
         self._sleeping_tags = _SLEEPING_TAGS.copy()

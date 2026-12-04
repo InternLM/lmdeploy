@@ -312,9 +312,15 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             raise ValueError('GLM-5.3 MTP requires one checkpoint predictor layer.')
         if enable_replayssm and kwargs.get('spec_method') not in (None, 'deepseek_mtp'):
             raise ValueError('GLM-5.3 ReplaySSM supports deepseek_mtp only.')
-        config = DeepseekV32ModelConfigBuilder.build(
-            text_config, model_path=model_path,
-            **dict(kwargs, is_draft_model=False))
+        external_dflash = kwargs.get('spec_method') == 'dflash' and not is_draft_model
+        build_kwargs = dict(kwargs, is_draft_model=False)
+        if external_dflash:
+            # The base builder admits native MTP only. External DFlash
+            # has its own stateless draft and leaves target depth intact.
+            build_kwargs['spec_method'] = None
+        config = DeepseekV32ModelConfigBuilder.build(text_config, model_path=model_path, **build_kwargs)
+        if external_dflash:
+            config.model_paradigm = 'ar_spec'
 
         tp = kwargs.get('tp', 1)
         num_linear_layers = len(linear_layer_ids)

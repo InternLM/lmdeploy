@@ -46,7 +46,8 @@ class StateBank:
     # access holds, so a later prefetched chunk may reserve another output.
     pending_checkpoint: 'StateReference | None' = None
     pending_load: 'StateAccess | None' = None
-    # One-shot private input (unit ID, exact token boundary), not a shared ref.
+    # One-shot loaded input (unit ID, exact token boundary). After freezing it
+    # can be shared, but the worker still needs this first-prefill source bind.
     loaded_input: tuple[int, int] | None = None
     closing: bool = False
     failed: bool = False
@@ -536,6 +537,34 @@ class SSMStateManager:
             raise ValueError('Loaded input binding requires a live model bank access.')
         for bank in access._banks:
             bank.loaded_input = None
+
+    def freeze_loaded_input(self, bank: StateBank) -> StateReference | None:
+        """Detach a completed native load from future writes, without copying.
+
+        An optional unit replaces the private destination. The loaded unit becomes an immutable checkpoint and remains
+        this request's input. Capacity pressure leaves the ordinary private-input path unchanged.
+        """
+        self._check_bank(bank)
+        if self.capacity.runtime_is_auxiliary or bank.loaded_input is None:
+            return None
+        if bank.accesses or bank.input_ref is not None or bank.pending_checkpoint is not None:
+            raise ValueError('Freezing a loaded input requires an idle, unbound request bank.')
+        if not self.get_num_free_optional():
+            return None
+        unit_id, boundary = bank.loaded_input
+        unit = self._units[unit_id]
+        if unit.bank is not bank or unit.accesses or unit.writers or unit.holders:
+            raise ValueError('Loaded input must still be exclusively owned by its request bank.')
+        replacement = self._allocate_unit()
+        replacement.bank = bank
+        bank.unit_ids = tuple(replacement.unit_id if i == unit_id else i for i in bank.unit_ids)
+        unit.bank = None
+        unit.boundary, unit.phase = boundary, 'ready'
+        reference = self._reference(unit, 'reservation')
+        bank.loaded_input = None
+        self.bind_input(bank, reference)
+        bank.loaded_input = (unit_id, boundary)
+        return reference
 
     def submit_save(self, reference: StateReference, stream: int,
                     wait_for: tuple[StateAccess, ...] = ()) -> StateAccess:

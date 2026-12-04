@@ -285,3 +285,86 @@ if __name__ == '__main__':
   )
   print(response)
 ```
+
+### DFlash2（PyTorch，实验性）
+
+公开接口仍为 `method='dflash'` / `--speculative-algorithm dflash`。
+`DFlash2DraftModel` checkpoint 启用块内动态卷积和条件候选选择器；
+`DFlashDraftModel` 保持原实现。block size 包含 anchor，8 表示 7 个 draft token。
+
+请选择对应的 target/draft 配对；两个 GLM-5.3 版本不能混用：
+
+| Target                  | DFlash2 draft                  | 并行方式                       | Prefix 复用                              |
+| ----------------------- | ------------------------------ | ------------------------------ | ---------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP               | 不支持                                   |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2 或 DP4/EP4/TP1 | 本地及 Mooncake Store prefill checkpoint |
+
+#### GLM-5.3
+
+使用 `zai-org/GLM-5.3`（revision
+`e0b07fd2751b42d5efa199cc02c2b271deadc516`）与 `incoai/GLM-5.3-DFlash2`
+（revision `425aa615ce320caac34400208b30808c8f14f76c`），请使用固定的本地 snapshot。
+Target 为原生 block-128 FP8，动态 activation 量化，embedding/head 为 BF16；draft 为 BF16。
+Target 的 model format / HF overrides 不会污染外部 draft；两者 RoPE theta 分别为
+8,000,000 和 1,000,000。
+
+```shell
+lmdeploy serve api_server /path/to/pinned/GLM-5.3 \
+  --backend pytorch --tp 8 --dtype bfloat16 \
+  --speculative-algorithm dflash \
+  --speculative-draft-model /path/to/pinned/GLM-5.3-DFlash2 \
+  --speculative-dflash-block-size 8 \
+  --session-len 8192 --max-batch-size 8 --max-prefill-token-num 1024 \
+  --cache-max-entry-count 0.65
+```
+
+8 张 H200 是初始全模型验证拓扑，并非无条件的容量/加速保证。需测量可用显存和实际
+context/concurrency 上限。Draft 的非因果滑窗 attention 要求 FA3，target 仍为 MLA/DSA。
+`--eager-mode` 可关闭图执行。允许 runtime block 从 2 到 checkpoint 最大值。
+采样验证使用实际条件 proposal q，而非把采样 draft 当作贪心 point mass。
+
+此非 Flash 配对不支持 DP/EP、prefix caching、Mooncake Store、KV/draft/head 量化、PD、
+grammar、自定义/依赖历史的
+logit processor、非默认 repetition penalty、`min_new_tokens`、level-2 sleep 和在线换权重。
+Level-1 sleep 清理请求状态，本配对使用 pageable CPU offload，避免 pinned 分配取整带来的
+内存膨胀。必须核算**容器** host-memory 上限，而非仅查看整机空闲内存：TP8 全部 rank
+的权重/buffer 精确大小合计约 730 GiB，此外还需进程与临时内存余量。
+Level-1 sleep 不保证释放每一项 GPU 分配。
+Temperature/top-p/target top-k 不会改变 checkpoint 的 selector K。
+
+固定 GLM 模板总以 `<think>` 开始，支持 `reasoning_effort=low/high/max`（默认 max），
+不支持 `enable_thinking=false`；不能把被忽略的参数称为非思考模式验证。
+本特性不承诺 VLM 或 1M context；全模型正确性、GSM8K 准确率/接受率与性能须分别实测。
+
+#### GLM-5.3-Flash
+
+使用 `zai-org/GLM-5.3-Flash`（revision
+`3f1971b7b5f7a528c9c4ef6212c8785298a8c24a`）与
+`incoai/GLM-5.3-Flash-DFlash2`（revision
+`bf582e4eacc1810f76656d1811693ff6c6737d2a`）。保持原生 FP8 target、
+BF16 activation 和 BF16 draft。Flash 可接收文本和图片输入。
+以下示例启用本地 prefix caching：
+
+```shell
+lmdeploy serve api_server /path/to/pinned/GLM-5.3-Flash \
+  --backend pytorch --tp 4 --dtype bfloat16 \
+  --speculative-algorithm dflash \
+  --speculative-draft-model /path/to/pinned/GLM-5.3-Flash-DFlash2 \
+  --speculative-dflash-block-size 4 \
+  --enable-prefix-caching --prefix-cache-state-budget 8 \
+  --prefill-save-alignment 1024 \
+  --session-len 32768 --max-batch-size 8 --max-prefill-token-num 1024
+```
+
+本地 prefix caching 与 `MooncakeStoreConnector` 可以独立或同时启用。
+本地复用需要正数的 `prefix_cache_state_budget`。当前只支持 prefill checkpoint：
+`prefill_save_alignment` 必须是 1024 的整数倍，保持
+`prefix_cache_decode_state_interval=0`、`prefix_cache_decode_save_first=False`。
+使用 Store 时，显式设置 `kv_connector_extra_config.cache_prefix`，标识 target/draft
+revision 与权重代次，producer 和 consumer 的身份配置必须一致。
+Store 要求 `kv_head_replica_num=1`。
+
+DP/EP 使用 DP2/EP4/TP2 或 DP4/EP4/TP1，dense MLP TP 必须等于 attention TP
+（`mlp_tp_size` 分别为 2 或 1）。DCP 保持为 1。不支持 PCG、prefill microbatch、
+EPLB、ReplaySSM、KV/draft/head 量化、PD 和在线换权重。
+上文的采样策略及 level-2 sleep 限制也适用于 Flash；不要向该服务发送 level-2 sleep 请求。

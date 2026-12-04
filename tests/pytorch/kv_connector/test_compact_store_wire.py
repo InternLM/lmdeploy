@@ -149,19 +149,22 @@ def test_direct_unit_roundtrip_has_no_snapshot_and_uses_c_not_e(tmp_path, monkey
     worker.kv_send_thread.request_queue.join()
     assert worker.get_finished().completed_save_ids == {11}
     key = build_store_key(worker.key_metadata, 0, hashes[0], group_id=1)
-    assert b''.join(store.values[key]) == expected and len(expected) == 48
+    assert b''.join(store.values[key]) == expected + request.publication_id and len(expected) == 48
     assert build_store_key(worker.key_metadata, 0, hashes[1], group_id=1) not in store.values
     assert worker.lookup(128, hashes) == 64  # complete KV does not invent state at e.
     state_position = store.put_calls[0][0].index(key)
     assert store.put_calls[0][1][state_position] == [payload.data_ptr() + 2 * 512,
-                                                   payload.data_ptr() + 2 * 512 + 256]
-    assert store.put_calls[0][2][state_position] == [24, 24]
+                                                   payload.data_ptr() + 2 * 512 + 256,
+                                                   worker._publication_buffer[0].ctypes.data]
+    assert store.put_calls[0][2][state_position] == [24, 24, 16]
     # Subsequent runtime writes use another private unit; the saved input stays unchanged.
     payload[1].fill_(77)
     load = MooncakeStoreLoadRequest(13, (3,), (hashes[0],), 1, state_unit_id=4)
     worker.start_load_kv(MooncakeStoreConnectorMetadata(load_requests=(load,)))
     worker.kv_recv_thread.request_queue.join()
-    assert worker.get_finished().finished_receiving == {13}
+    completed = worker.get_finished()
+    assert completed.finished_receiving == {13} and not completed.failed_receiving
+    assert len(completed.publication_digests[13]) == 32
     meaningful = torch.zeros(512, dtype=torch.bool)
     for offset, size in pool.transfer_ranges:
         meaningful[offset:offset + size] = True
@@ -293,7 +296,7 @@ def test_real_cuda_event_and_direct_pool_addresses_survive_delayed_store_reader(
                 values = []
                 for pointer, length in zip(pointers, lengths):
                     buffer = ctypes.create_string_buffer(length)
-                    assert runtime.cudaMemcpy(buffer, pointer, length, 2) == 0  # device to host oracle
+                    assert runtime.cudaMemcpy(buffer, pointer, length, 4) == 0  # GPU payload or host tag
                     values.append(buffer.raw)
                 self.values[key] = values
             return [0] * len(keys)
@@ -307,7 +310,7 @@ def test_real_cuda_event_and_direct_pool_addresses_survive_delayed_store_reader(
                 for pointer, length, value in zip(pointers, lengths, self.values[key]):
                     assert len(value) == length
                     buffer = ctypes.create_string_buffer(value)
-                    assert runtime.cudaMemcpy(pointer, buffer, length, 1) == 0  # host to device oracle
+                    assert runtime.cudaMemcpy(pointer, buffer, length, 4) == 0  # GPU payload or host tag
             return [sum(parts) - int(load_result == 'short') for parts in sizes]
 
     worker, _, plan, units, auxiliary, kv, pool = _worker(tmp_path, monkeypatch, device='cuda')
@@ -346,7 +349,7 @@ def test_real_cuda_event_and_direct_pool_addresses_survive_delayed_store_reader(
     worker.kv_send_thread.request_queue.join()
     assert worker.get_finished().completed_save_ids == {17}
     key = build_store_key(worker.key_metadata, 0, h, group_id=1)
-    assert b''.join(store.values[key]) == bytes([37]) * 48
+    assert b''.join(store.values[key]) == bytes([37]) * 48 + request.publication_id
     owner.complete(io)
     assert not owner._units and not owner._banks and not owner._accesses
     target = owner.allocate_bank()

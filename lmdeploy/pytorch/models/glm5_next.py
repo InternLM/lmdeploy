@@ -1609,6 +1609,7 @@ class Glm5NextModel(nn.Module):
         super().__init__()
         self.config = config
         self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
+        self.aux_hidden_state_layers = get_build_model_context().spec_model_ctx.target_aux_hidden_state_layers
         self.embed_tokens = build_embedding(config.vocab_size,
                                             config.hidden_size,
                                             config.pad_token_id,
@@ -1678,7 +1679,8 @@ class Glm5NextModel(nn.Module):
         fuse_mhc = (small_cuda_batch and self.layers[0].hc_prepost.can_fuse_decode(
             hidden_states, self.norm.weight, attn_metadata.is_decoding))
         prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
-        for layer, past_key_value in zip(self.layers, past_key_values):
+        aux_hidden_states = []
+        for idx, (layer, past_key_value) in enumerate(zip(self.layers, past_key_values)):
             kpool_tail_state = None
             if not layer.is_linear_attention:
                 past_key_value, kpool_tail_state = past_key_value[:-2], past_key_value[-2:]
@@ -1687,8 +1689,18 @@ class Glm5NextModel(nn.Module):
                 kda_metadata=kda_metadata, kpool_tail_state=kpool_tail_state, state_ids=state_ids,
                 kpool_metadata=kpool_metadata, hc_state=hc_state, fuse_mhc=fuse_mhc,
                 prepare_hc_fp32=prepare_hc_fp32, all_routed_experts=all_routed_experts)
-        hidden_states = hidden_states.mean(dim=2)
-        return self.norm(hidden_states)
+            if idx in self.aux_hidden_state_layers:
+                # A fused decode block may have deferred its FFN Post to the
+                # next layer. The trained draft tap needs the completed mHC
+                # residual, not that pending FFN output. Materialize only at
+                # selected boundaries and let the next Pre consume it once.
+                if isinstance(hc_state, tuple):
+                    hidden_states, hc_state = layer.hc_prepost.post(hidden_states, *hc_state)
+                aux_hidden_states.append(hidden_states.mean(dim=2))
+        hidden_states = self.norm(hidden_states.mean(dim=2))
+        if aux_hidden_states:
+            return dict(hidden_states=hidden_states, aux_hidden_states=torch.cat(aux_hidden_states, dim=-1))
+        return hidden_states
 
     def get_input_embeddings(self):
         return self.embed_tokens
@@ -1808,9 +1820,12 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                           state_ids=state_ids,
                           all_routed_experts=all_routed_experts,
                           kpool_all_fit=kpool_all_fit)
-        if all_routed_experts is None and not return_input_embeds:
+        if isinstance(hidden_states, dict):
+            outputs = hidden_states
+        elif all_routed_experts is None and not return_input_embeds:
             return hidden_states
-        outputs = dict(hidden_states=hidden_states)
+        else:
+            outputs = dict(hidden_states=hidden_states)
         if all_routed_experts is not None:
             outputs['all_routed_experts'] = all_routed_experts
         if return_input_embeds:
@@ -1825,6 +1840,8 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         outputs = super().get_outputs_cudagraph(output_buffers, input_ids, **kwargs)
         if 'target_inputs_embeds' in output_buffers:
             outputs['target_inputs_embeds'] = output_buffers['target_inputs_embeds'][:, :input_ids.size(-1)]
+        if 'aux_hidden_states' in output_buffers:
+            outputs['aux_hidden_states'] = output_buffers['aux_hidden_states'][:, :input_ids.size(-1)]
         return outputs
 
     def get_input_processor(self):

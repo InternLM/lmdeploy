@@ -310,6 +310,57 @@ def _prefix_packet(maker, seqs, steps):
                 cache_inputs=maker._prepare_prefill_cache_inputs(seqs, save_steps=steps), kv_connector_metadata=None)
 
 
+@pytest.mark.parametrize('width', [3, 8])
+@pytest.mark.parametrize('warm', [False, True])
+def test_block_draft_scoring_can_restore_but_never_reserves_paired_checkpoint(width, warm):
+    maker, trie, add = _prefix_fixture(width)
+    tokens = list(range(2120))
+    slot = -1
+    if warm:
+        _, slot, _ = _seed_prefix(maker, add, tokens, 2048)
+    reader = add(tokens, match=warm)
+    reader.sampling_param.logprob_start_len = 0
+    reader.sampling_param.num_logprobs = 0
+    reader.sampling_param.max_new_tokens = 0
+    owner = maker.compact_state_manager
+    free_before = owner.get_num_free_optional()
+    packet = _prefix_packet(maker, [reader], (2112,))
+    # Skip reservation at its owner, not just the worker's eventual save call.
+    assert packet['cache_inputs'].ssm_checkpoint_steps == (0,)
+    maker._bind_compact_state(packet)
+    inputs, carrier = packet['inputs'], packet['cache_inputs']
+    assert inputs.ssm_prefill_meta.checkpoint_ids.tolist() == [-1]
+    assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [0]
+    assert not reader.prefix_cache.pending_save.is_pending
+    assert owner.bank_for(reader).pending_checkpoint is None
+    assert owner.get_num_free_optional() == free_before
+    assert inputs.ssm_source_state_ids.tolist() == [slot]
+    assert inputs.history_lengths.tolist() == [2048 if warm else 0]
+    owner.acknowledge(carrier.ssm_state_access_id)
+    maker.state_checkpoints.complete_forward(carrier.ssm_state_access_id)
+
+
+@pytest.mark.parametrize('width', [3, 8])
+@pytest.mark.parametrize('prefix', [False, True])
+def test_block_draft_scoring_does_not_reserve_store_save_ids_or_credits(width, prefix):
+    maker = _maker(width, prefix=prefix, checkpoint_budget=2, block_size=64,
+                   store_role='kv_both', store_credits=2)
+    seq = maker.scheduler.add_session(0).add_sequence(list(range(128)))
+    seq.sampling_param.logprob_start_len = 0
+    seq.sampling_param.num_logprobs = 0
+    seq.sampling_param.max_new_tokens = 0
+    owner, connector = maker.compact_state_manager, maker.scheduler.kv_connector
+    credits = owner.get_num_free_store_saves()
+    packet = maker._make_forward_inputs(True)
+    assert packet['inputs'].ssm_prefill_meta.checkpoint_ids.tolist() == [-1]
+    assert not seq.prefix_cache.pending_save.is_pending
+    assert owner.bank_for(seq).pending_checkpoint is None
+    assert not connector.connector_scheduler._inflight_saves
+    assert owner.get_num_free_store_saves() == credits
+    meta = packet['kv_connector_metadata']
+    assert meta is None or not meta.save_requests
+
+
 @pytest.mark.parametrize('width', [1, 4, 6])
 def test_real_trie_to_inputmaker_checkpoint_source_and_internal_producer_packet(width):
     maker, trie, add = _prefix_fixture(width)
@@ -1415,9 +1466,9 @@ def test_already_admitted_failed_restore_rejects_before_new_forward_submission()
 
 
 
-@pytest.mark.parametrize('width', [1, 4, 6])
-@pytest.mark.parametrize('prefix', [False, True])
-def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix):
+@pytest.mark.parametrize('width', [1, 3, 4, 6, 8])
+@pytest.mark.parametrize('prefix,freeze', [(False, False), (True, False), (True, True)])
+def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix, freeze):
     maker = _maker(width, requests=1, prefix=prefix, checkpoint_budget=2 if prefix else 0)
     scheduler, owner = maker.scheduler, maker.compact_state_manager
     seq = scheduler.add_session(0).add_sequence([1] * 72)
@@ -1427,22 +1478,24 @@ def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix):
     load = owner.submit_load(bank, 64)
     owner.complete(load)
     source = bank.loaded_input[0]
+    retained = owner.freeze_loaded_input(bank) if freeze else None
     seq.set_step(64)
     # This tests the real packet transaction, independently of connector wire.
     inputs = maker.create_model_inputs([seq], True)
     payload = dict(inputs=inputs, delta=None, running=[seq], cache_inputs=None, kv_connector_metadata=None)
     maker._bind_compact_state(payload)
     carrier = payload['cache_inputs']
+    assert inputs.ssm_source_state_ids is not None
     assert inputs.ssm_source_state_ids.tolist() == [source]
     assert carrier.state_restore_plan is carrier.state_save_plan is None
-    assert bank.loaded_input is None and source in bank.unit_ids
+    assert bank.loaded_input is None and (source in bank.unit_ids) != freeze
     runtime = SSMStateCursor(owner.capacity.request_slots)
     device_inputs = inputs.to_device('cuda')
     device_inputs.ssm_state_meta = runtime.bind(
         device_inputs.ssm_state_meta, device_inputs.state_offsets, device_inputs.history_lengths,
         source_ids=inputs.ssm_source_state_ids.cuda())
     assert device_inputs.ssm_state_meta.input_state_ids.tolist() == [source]
-    assert (source in device_inputs.ssm_state_meta.output_state_ids.flatten().tolist())
+    assert (source in device_inputs.ssm_state_meta.output_state_ids.flatten().tolist()) != freeze
     assert len(bank.unit_ids) == (1)
     runtime.advance(device_inputs.ssm_state_meta, device_inputs.state_offsets, torch.tensor([1], device='cuda'))
     # A subsequent packet must retain device current ID, not replay the load.
@@ -1453,11 +1506,13 @@ def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix):
     next_device = follow.to_device('cuda')
     rebound = runtime.bind(next_device.ssm_state_meta, next_device.state_offsets, next_device.history_lengths)
     assert rebound.input_state_ids.tolist() == device_inputs.ssm_state_meta.output_state_ids[:, 0].tolist()
-    assert (rebound.input_state_ids.tolist() == [source])
+    assert (rebound.input_state_ids.tolist() == [source]) != freeze
     torch.cuda.synchronize()
     scheduler.end_session(0)
     owner.acknowledge(carrier.ssm_state_access_id)
     owner.acknowledge(next_payload['cache_inputs'].ssm_state_access_id)
+    if retained is not None:
+        owner.release_reference(retained)
     assert not owner._banks and not owner._units
 
 
