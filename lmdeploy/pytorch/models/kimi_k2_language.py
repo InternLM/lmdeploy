@@ -34,7 +34,7 @@ from lmdeploy.pytorch.nn.linear import (
     build_o_proj,
     build_rowwise_linear,
 )
-from lmdeploy.pytorch.nn.moe import MoeType, build_fused_moe
+from lmdeploy.pytorch.nn.moe import MoeType, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.nn.rotary_embedding import (
     get_rope_parameters,
     get_rope_theta,
@@ -384,7 +384,19 @@ class KimiK2MoE(nn.Module):
         world_size = dist_config.world_size
         self._shared_expert_tp_group = getattr(
             getattr(dist_ctx, 'mlp_tp_group', None), 'gpu_group', None)
-        moe_all_reduce = dp > 1 and dist_config.tp > 1
+        # CONTRACT — routed reduction under EP. Do not "simplify" this flag.
+        # Kimi's EP combine (_combine_expert_outputs) NEVER all-reduces the
+        # routed output: it assumes the producer returned a complete routed
+        # result (the DeepEP contract) and reduces only the TP-sharded shared
+        # expert. The grouped TurboMind routes instead return rank-local
+        # partials, so under plain EP they must perform the single routed sum
+        # themselves — that is what ep_routed_reduce_required() asks for here.
+        # On the DeepEP route the flag is a no-op (moe_reduce returns early at
+        # moe_tp == 1), so it can never cause a double reduction. Removing it
+        # resurfaces a silent per-rank-divergence bug; the contract is pinned
+        # by test_kimi_k2_delegates_plain_ep_routed_reduction and
+        # test_kimi_ep_combine_never_reduces_routed.
+        moe_all_reduce = (dp > 1 and dist_config.tp > 1) or ep_routed_reduce_required()
         if get_dist_manager().current_context().dist_config.enable_eplb:
             eplb_dispatch_info = EPLBManager.get_dispatch_info(
                 ep_rank=dist_ctx.ep_rank,
@@ -463,6 +475,11 @@ class KimiK2MoE(nn.Module):
         # DeepEP dispatch/combine returns a complete routed result to each
         # source rank, while the shared expert remains TP-sharded for DP=1.
         # Reducing their sum would therefore multiply the routed result by EP.
+        # This branch NEVER all-reduces out_states: routed completeness is the
+        # producer's job, and partial-producing routes (the grouped TurboMind
+        # lanes) are told to self-reduce via the all_reduce flag built in
+        # __init__. If logits diverge across ranks under --ep, check that flag
+        # first.
         if getattr(self.experts, 'ep', 1) > 1:
             if shared_states is None:
                 return out_states
