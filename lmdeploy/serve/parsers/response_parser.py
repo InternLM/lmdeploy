@@ -57,36 +57,59 @@ def validate_parser_names(
     return reasoning_parser_name, tool_parser_name
 
 
+def _is_glm_protocol(
+    tokenizer: PreTrainedTokenizerBase | None,
+    tool_parser_cls: type[ToolParser] | None,
+) -> bool:
+    """Recognize the existing GLM protocol independently of ID parsing."""
+    from .reasoning_parser import ReasoningParser
+    from .tool_parser.glm47_tool_parser import Glm47ToolParser
+
+    if tool_parser_cls is Glm47ToolParser:
+        return True
+    if tokenizer is None or tool_parser_cls is not None:
+        return False
+    get_added_vocab = getattr(tokenizer, 'get_added_vocab', None)
+    added = get_added_vocab() if get_added_vocab is not None else {}
+    glm_markers = {'[gMASK]', '<sop>', '<|observation|>'}
+    glm_tags = (ReasoningParser.get_reasoning_open_tag(),
+                ReasoningParser.get_reasoning_close_tag(), *Glm47ToolParser.token_id_terminals)
+    return glm_markers.issubset(added) or set(glm_tags).issubset(added)
+
+
 def _resolve_token_id_terminals(
     tokenizer: PreTrainedTokenizerBase | None,
     reasoning_parser_cls: type[ReasoningParser] | None,
     tool_parser_cls: type[ToolParser] | None,
 ) -> tuple[str, ...]:
-    """Merge declarations and preserve the existing GLM/default entry point."""
+    """Merge declarations and preserve the existing GLM/Qwen/default entry
+    points."""
     from .reasoning_parser import ReasoningParser
     from .tool_parser.glm47_tool_parser import Glm47ToolParser
+    from .tool_parser.qwen3coder_tool_parser import Qwen3CoderToolParser
 
     if tokenizer is None:
         return ()
     reasoning_terminals = getattr(reasoning_parser_cls, 'token_id_terminals', ())
     # Preserve legacy mixed configurations unless reasoning explicitly opts in.
-    if (tool_parser_cls is Glm47ToolParser and reasoning_parser_cls not in (None, ReasoningParser)
+    if (tool_parser_cls in (Glm47ToolParser, Qwen3CoderToolParser)
+            and reasoning_parser_cls not in (None, ReasoningParser)
             and not reasoning_terminals):
         return ()
     terminals = reasoning_terminals + getattr(tool_parser_cls, 'token_id_terminals', ())
-    if reasoning_parser_cls is ReasoningParser and tool_parser_cls in (None, Glm47ToolParser):
+    if reasoning_parser_cls is ReasoningParser and tool_parser_cls in (None, Glm47ToolParser, Qwen3CoderToolParser):
         reasoning_tags = (reasoning_parser_cls.get_reasoning_open_tag(),
                           reasoning_parser_cls.get_reasoning_close_tag())
-        is_glm = tool_parser_cls is Glm47ToolParser
-        if not is_glm:
+        enable_reasoning_ids = (_is_glm_protocol(tokenizer, tool_parser_cls)
+                                or tool_parser_cls is Qwen3CoderToolParser)
+        if not enable_reasoning_ids and getattr(tokenizer, 'is_fast', False):
             get_added_vocab = getattr(tokenizer, 'get_added_vocab', None)
             added = get_added_vocab() if get_added_vocab is not None else {}
-            # Identify the protocol before validating required tags, so a
-            # missing control token cannot silently disable the fix.
-            glm_markers = {'[gMASK]', '<sop>', '<|observation|>'}
-            glm_tags = reasoning_tags + Glm47ToolParser.token_id_terminals
-            is_glm = glm_markers.issubset(added) or set(glm_tags).issubset(added)
-        if is_glm:
+            # These spellings also occur in custom Python tokenizers such as
+            # InternS2's. Preserve their existing default-only parsing path.
+            qwen_thinking_markers = {'<|im_start|>', '<|im_end|>', *reasoning_tags}
+            enable_reasoning_ids = qwen_thinking_markers.issubset(added)
+        if enable_reasoning_ids:
             terminals = reasoning_tags + terminals
     return tuple(dict.fromkeys(terminals))
 
@@ -284,6 +307,7 @@ class BaseResponseParser(ResponseParser):
     supports_required_tool_choice: ClassVar[bool] = True
     _token_profile: ClassVar[TokenIDProfile | None] = None
     _token_profile_key: ClassVar[tuple | None] = None
+    _glm_protocol: ClassVar[bool] = False
     MODE_PLAIN: ClassVar[str] = 'plain'
     MODE_REASONING: ClassVar[str] = 'reasoning'
     MODE_TOOL: ClassVar[str] = 'tool'
@@ -305,6 +329,7 @@ class BaseResponseParser(ResponseParser):
         cls.tool_parser_cls = None
         cls._token_profile = None
         cls._token_profile_key = None
+        cls._glm_protocol = False
 
         if reasoning_parser_name is not None:
             cls.reasoning_parser_cls = ReasoningParserManager.get(reasoning_parser_name)
@@ -324,6 +349,8 @@ class BaseResponseParser(ResponseParser):
             if cls.reasoning_parser_cls is not ReasoningParser or not set(reasoning_tags).issubset(terminals):
                 cls.reasoning_parser_cls.validate_tokenizer(tokenizer)
         cls._token_profile_key = (tokenizer, cls.reasoning_parser_cls, cls.tool_parser_cls)
+        cls._glm_protocol = (
+            cls._token_profile is not None and _is_glm_protocol(tokenizer, cls.tool_parser_cls))
 
     @classmethod
     def chat_template_kwargs_from_request(cls, request: ChatCompletionRequest) -> dict:
@@ -444,6 +471,7 @@ class BaseResponseParser(ResponseParser):
         cls = type(self)
         profile = cls._token_profile if cls._token_profile_key == (cls.tokenizer, rcls, tcls) else None
         self._scanner = TokenIDScanner(cls.tokenizer, profile) if profile is not None else None
+        self._glm_content_stop_enabled = profile is not None and cls._glm_protocol
         self.requires_output_chunks = self._scanner is not None
         terminals = tuple(profile.controls.values()) if profile is not None else ()
         self._pending = ParseBuffer(token_id_terminals=terminals)
@@ -523,7 +551,8 @@ class BaseResponseParser(ResponseParser):
         # A non-streaming content stop collects stream deltas instead of calling parse_complete().
         if not self.request.stream and type(self).parse_complete is not BaseResponseParser.parse_complete:
             return False
-        return (self._scanner is not None and type(self).stream_chunk is BaseResponseParser.stream_chunk
+        return (self._glm_content_stop_enabled and self._scanner is not None
+                and type(self).stream_chunk is BaseResponseParser.stream_chunk
                 and self.reasoning_parser_cls in (None, ReasoningParser)
                 and self.tool_parser_cls in (None, Glm47ToolParser)
                 and not self._plain_text_tags and not self._reasoning_text_tags)
