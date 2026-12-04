@@ -14,12 +14,12 @@ Differences from the AWQ Triton W4A16 implementation:
   ``reduce_scatter_by_tp_sizes`` when a scatter split is requested.
 """
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch import envs as _envs
-from lmdeploy.turbomind.linear import Linear, Weight, get_linear
-from lmdeploy.turbomind.weight_format import AWQFormat
 from lmdeploy.utils import get_logger
 
 from ..awq_modules import LinearW4A16Impl
@@ -28,6 +28,26 @@ from .awq_modules import AwqLinearW4A16Impl
 from .tm_probe import turbomind_support_reason
 
 logger = get_logger('lmdeploy')
+
+if TYPE_CHECKING:
+    from lmdeploy.turbomind.linear import Linear, Weight
+
+
+def _load_turbomind_channel():
+    """Import the TurboMind linear channel, or return the blocker.
+
+    The channel modules import the native ``_turbomind`` extension at
+    module scope, so they cannot be imported on a PyTorch-only
+    installation. Callers must treat ``None`` as "route unavailable" and
+    keep the AWQ Triton fallback usable.
+    """
+    from lmdeploy import turbomind
+    if not turbomind.is_available():
+        return None, turbomind._import_error
+    from lmdeploy.turbomind.linear import get_linear
+    from lmdeploy.turbomind.weight_format import AWQFormat
+
+    return (get_linear, AWQFormat), None
 
 
 class TurbomindGemmW4A16Impl(LinearW4A16Impl):
@@ -75,6 +95,20 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         except Exception:
             pass
 
+    def sleep_release(self):
+        """Free the packed handle so sleep actually releases GPU memory.
+
+        ``ModelAgent.sleep`` moves registered torch Parameters to CPU/meta,
+        but the native packed weight is not a registered tensor and would
+        otherwise stay allocated. The plan is cached, so wakeup re-packs
+        from the restored torch weights without another registry walk.
+        """
+        self._release()
+
+    def sleep_wakeup(self, qweight, scales, qzeros, bias=None):
+        """Re-pack the restored torch weights after wakeup."""
+        return self.update_weights(qweight, scales, qzeros, bias)
+
     def update_weights(
         self,
         qweight,
@@ -88,7 +122,18 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         and the packed handle computes ``silu(x @ gate.T) * (x @ up.T)`` in
         one kernel call.
         """
+        # Retire the previous packed weight first: the device-wide sync in
+        # _release waits for in-flight forwards on any engine stream before
+        # the old native buffers close, so replacement below cannot free
+        # storage that is still being read.
         self._release()
+
+        loaded, err = _load_turbomind_channel()
+        if loaded is None:
+            raise RuntimeError(
+                'TurboMind linear channel is unavailable on this installation.'
+            ) from err
+        get_linear, AWQFormat = loaded
 
         linear = get_linear()
         if self._plan is None:
@@ -141,11 +186,16 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         if weight is None:
             raise RuntimeError('update_weights() must run before forward (TM packed weight missing)')
 
-        # The channel consumes a [m, k] row-major contiguous view. DLPack
+        # The channel consumes a [m, k] row-major contiguous fp16 view. DLPack
         # exports without strides, so a non-contiguous input would be read
-        # with silent layout corruption.
+        # with silent layout corruption. Non-fp16 callers keep the AWQ
+        # Triton contract: convert in, restore the output dtype on the way
+        # out.
         in_shape = x.shape
+        input_dtype = x.dtype
         x = x.flatten(0, -2)
+        if input_dtype != torch.float16:
+            x = x.half()
         if not x.is_contiguous():
             x = x.contiguous()
 
@@ -159,6 +209,8 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         out = out.reshape(in_shape[:-1] + (self.out_features,))
         if out.ndim == 2:
             out = out.unsqueeze(0)
+        if input_dtype != torch.float16:
+            out = out.to(dtype=input_dtype)
 
         if all_reduce:
             if scatter_size is not None:
@@ -194,13 +246,17 @@ def _build_linear_tm_gemm(spec: LinearTmGemmBuildSpec) -> LinearW4A16Impl:
             spec.in_features, spec.out_features, spec.w_bit, spec.group_size, spec.output_dtype
         )
         if reason is None:
-            logger.info(f'W4A16 GEMM routing: {label} [{shapes}] -> turbomind (backend={provider}).')
-            return TurbomindGemmW4A16Impl(
-                spec.in_features,
-                spec.out_features,
-                spec.group_size,
-                fusion_type=spec.fusion_type,
-            )
+            loaded, err = _load_turbomind_channel()
+            if loaded is None:
+                reason = f'TurboMind linear channel failed to import: {err}'
+            else:
+                logger.info(f'W4A16 GEMM routing: {label} [{shapes}] -> turbomind (backend={provider}).')
+                return TurbomindGemmW4A16Impl(
+                    spec.in_features,
+                    spec.out_features,
+                    spec.group_size,
+                    fusion_type=spec.fusion_type,
+                )
         if provider == 'turbomind':
             from lmdeploy import turbomind
 
