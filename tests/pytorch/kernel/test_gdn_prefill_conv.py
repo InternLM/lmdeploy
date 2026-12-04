@@ -472,12 +472,15 @@ def test_piecewise_forward_mixer_single_split_and_padded_replay():
 
     capture_meta = make_meta([bucket], [0], [1])
 
+    def fail_conv(*args, **kwargs):
+        raise AssertionError('unexpected unfused convolution fallback')
+
     def block_forward(h, meta):
         qkv = in_qkv(h)
         b, a = torch.split(in_ba(h), [heads * ratio, heads * ratio], dim=-1)
         y = impl.forward_mixer(
             qkv,
-            conv,
+            fail_conv,
             conv.weight,
             conv.bias,
             'silu',
@@ -552,7 +555,7 @@ def test_piecewise_forward_mixer_single_split_and_padded_replay():
         head_dim,
         ratio,
         True,
-        allow_fused_prefill=True,
+        allow_fused_prefill=False,
     )
     out_ref = out_proj(y_ref.flatten(-2, -1))
 
