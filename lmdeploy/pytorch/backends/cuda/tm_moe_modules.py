@@ -543,6 +543,9 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
         # probe is skipped entirely and gate/up run as two indexed GEMMs.
         self._act_func = act_func
         self._linear = None
+        # The device that owns the packed handles; recorded at the first
+        # successful pack for the __del__ mid-pack-failure fallback.
+        self._pack_device: torch.device | None = None
         self._plan: dict = {}
         self._w_gate: Weight | None = None
         self._w_up: Weight | None = None
@@ -621,13 +624,20 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
                 return
             if linear is not None:
                 # GC may run with another thread-local current device; close
-                # on the device that owns the packed weights. A pack that
-                # failed mid-way leaves handles behind with no linear yet —
-                # still release them on the current device.
+                # on the device that owns the packed weights.
                 with torch.cuda.device(linear.device):
                     self._release()
             else:
-                self._release()
+                # A pack that failed mid-way leaves handles behind with no
+                # linear yet: close them on the recorded pack device so a
+                # mismatched thread-local current device cannot free the
+                # wrong context's memory.
+                device = self._pack_device
+                if device is not None:
+                    with torch.cuda.device(device):
+                        self._release()
+                else:
+                    self._release()
         except Exception:
             pass
 
@@ -641,7 +651,21 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
         down_bias: torch.Tensor | None,
     ):
         """Pack the checkpoint-native MXFP4 expert tensors into the channel."""
+        loaded, err = _load_turbomind_channel()
+        if loaded is None:
+            raise RuntimeError(
+                'TurboMind grouped MoE channel is unavailable on this installation.'
+            ) from err
+        # Retire the previous handles only after the channel check: a failed
+        # update keeps serving the previous good weights instead of leaving
+        # the layer handle-less.
         self._release()
+        get_linear, _, _, _ = loaded
+
+        linear = get_linear()
+        # Record where the packed handles live so __del__ can scope a
+        # stranded mid-pack failure to the right device.
+        self._pack_device = linear.device
 
         # The module deinterleaved the fused output dim at load: the gate
         # rows occupy the first ffn_dim slots, the up rows the second.
@@ -661,14 +685,6 @@ class TurbomindMoeMXFP4Impl(FusedMoETmMXFP4Impl):
                 'and no act_func override is configured. Use the split lane (pass an '
                 'act_func) or drop the bias.')
 
-        loaded, err = _load_turbomind_channel()
-        if loaded is None:
-            raise RuntimeError(
-                'TurboMind grouped MoE channel is unavailable on this installation.'
-            ) from err
-        get_linear, _, _, _ = loaded
-
-        linear = get_linear()
         dtype = self._activation_dtype
         new_w13 = new_w_gate = new_w_up = new_w_down = None
         if self._act_func is None:
