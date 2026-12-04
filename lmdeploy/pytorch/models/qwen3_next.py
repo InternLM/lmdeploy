@@ -21,7 +21,7 @@ from lmdeploy.pytorch.nn.linear import (
     build_qkv_proj,
     build_rowwise_linear,
 )
-from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
+from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.nn.norm import RMSNormGated
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 
@@ -403,7 +403,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             dtype=dtype,
             device=device,
             quant_config=quantization_config,
-            all_reduce=False,
+            all_reduce=ep_routed_reduce_required(),
             layer_idx=layer_idx,
         )
 
@@ -420,7 +420,12 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         # get all reduce
         dist_ctx = get_dist_manager().current_context()
         dp = dist_ctx.dist_config.dp
-        world_size = dist_ctx.dist_config.moe_tp
+        world_size = dist_ctx.dist_config.world_size
+        # Plain EP (dp == 1, moe_tp == 1): the route hands back a complete
+        # routed result and only the attn-TP-sharded shared expert needs a
+        # reduction in forward.
+        self._plain_ep_reduce_shared = (dp == 1
+                                        and dist_ctx.dist_config.ep > 1)
         if dp == 1 and world_size > 1:
             self._all_reduce = True
         else:
@@ -440,6 +445,16 @@ class Qwen3NextSparseMoeBlock(nn.Module):
 
         shared_states = self.shared_expert(hidden_states)
         shared_states = self.shared_expert_gate(hidden_states).sigmoid() * shared_states
+
+        if self._plain_ep_reduce_shared:
+            # Plain EP: routed is complete on every rank (DeepEP producers
+            # combine inside the dispatcher; the grouped TurboMind route
+            # self-reduced via its all_reduce flag). Reduce only the sharded
+            # shared expert -- all-reducing the sum would multiply the routed
+            # output by EP.
+            dist.all_reduce(shared_states)
+            out_states += shared_states.reshape(out_states.shape)
+            return out_states.reshape(batch_size, sequence_length, -1)
 
         out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch_size, sequence_length, -1)
