@@ -331,7 +331,8 @@ class FusedMoETmW4A16(FusedMoEBase):
     def sleep_release(self, level: int = 1):
         """Release packed handles and sleep-level-specific source buffers.
 
-        The packed weights are not registered tensors, so the model move cannot free them. Level 1 keeps the CPU-direct source bytes for re-packing; level 2 releases them before rebuilding the model.
+        Packed handles bypass module moves. Level 1 retains the CPU-direct source bytes for re-packing; level 2 releases
+        them before rebuild.
         """
         self.impl.sleep_release()
         if level == 2:
@@ -409,13 +410,12 @@ class FusedMoETmW4A16(FusedMoEBase):
         if moe_type != MoeType.Default:
             raise NotImplementedError(f'TurboMind W4A16 MoE does not support MoE mode: {moe_type}')
         if self.ep > 1:
-            # Dispatch kept the full token batch on every rank (the
-            # moe-TP gather is a no-op at moe_tp==1) and each rank reduced
-            # only its local experts, so the per-rank outputs are disjoint
-            # partials: one all-reduce across the EP group (== the whole
-            # world in every EP topology) completes the sum. The FP32
-            # expert-reduction contract lives inside the impl; this is the
-            # single outer reduction. DeepEP combine is out of scope.
+            # Every rank owns one expert subset. Either reconstruct routed
+            # output here, or let a caller reduce routed plus TP-sharded
+            # shared output together; never perform both reductions. Kimi-style
+            # callers reduce only shared under EP and set this flag through
+            # ep_routed_reduce_required() — see the CONTRACT comment in
+            # kimi_k2_language.KimiK2MoE.__init__.
             if self.all_reduce:
                 torch.distributed.all_reduce(state['hidden_states'], group=self.ep_group)
             return {'hidden_states': state['hidden_states'], 'moe_type': moe_type}
