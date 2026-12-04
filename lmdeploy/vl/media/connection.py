@@ -2,6 +2,7 @@
 import ipaddress
 import os
 import socket
+import zlib
 from pathlib import Path
 from typing import TypeVar
 from urllib.parse import ParseResult, urljoin, urlparse
@@ -15,6 +16,9 @@ from .image import ImageMediaIO
 from .video import VideoMediaIO
 
 _M = TypeVar('_M')
+
+DEFAULT_MEDIA_MAX_BYTES = 64 * 1024**2
+DEFAULT_VIDEO_MAX_BYTES = 256 * 1024**2
 
 headers = {
     'User-Agent':
@@ -62,18 +66,148 @@ def _close_redirect_body(response, **kwargs):
     return response
 
 
-def _read_http_body(response, max_download_bytes: int) -> bytes:
-    # Older urllib3 versions can inflate a compressed chunk without a bound.
-    # Require identity encoding to keep each decoded chunk bounded.
-    if response.headers.get('Content-Encoding', 'identity').strip().lower() not in ('', 'identity'):
-        raise ValueError('Bounded media downloads require identity Content-Encoding.')
+def _validate_non_negative_int(value: object, error_message: str) -> int:
+    """Validate that a byte budget is a non-negative integer."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(error_message)
+    return value
+
+
+def _read_env_max_bytes(env_name: str) -> int | None:
+    """Parse an optional non-negative byte limit from an environment
+    variable."""
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = int(stripped, 10)
+    except ValueError as exc:
+        raise ValueError(f'{env_name} must be a non-negative integer.') from exc
+    if parsed < 0:
+        raise ValueError(f'{env_name} must be a non-negative integer.')
+    return parsed
+
+
+def _resolve_download_budget(media_io: MediaIO[_M], max_download_bytes: int | None) -> tuple[int, bool]:
+    """Resolve the effective HTTP byte budget and encoding policy."""
+    if max_download_bytes is not None:
+        return _validate_non_negative_int(
+            max_download_bytes, 'max_download_bytes must be a non-negative integer or None.'), True
+
+    server_budget = None
+    if isinstance(media_io, ImageMediaIO):
+        server_budget = _read_env_max_bytes('LMDEPLOY_IMAGE_MAX_BYTES')
+    elif isinstance(media_io, VideoMediaIO):
+        server_budget = _read_env_max_bytes('LMDEPLOY_VIDEO_MAX_BYTES')
+    if server_budget is None:
+        server_budget = _read_env_max_bytes('LMDEPLOY_MEDIA_MAX_BYTES')
+    if server_budget is None:
+        server_budget = DEFAULT_VIDEO_MAX_BYTES if isinstance(media_io, VideoMediaIO) else DEFAULT_MEDIA_MAX_BYTES
+
+    media_kwargs = getattr(media_io, 'kwargs', None)
+    if isinstance(media_kwargs, dict) and media_kwargs.get('max_download_bytes') is not None:
+        req_budget = _validate_non_negative_int(
+            media_kwargs['max_download_bytes'], 'max_download_bytes must be a non-negative integer or None.')
+        server_budget = min(server_budget, req_budget)
+    return server_budget, False
+
+
+def _decompress_http_body(response, max_download_bytes: int, encoding: str) -> bytes:
+    """Stream and decompress a gzip or deflate HTTP response within a byte
+    budget."""
+    raw_obj = getattr(response, 'raw', None)
+    if raw_obj is None or not hasattr(raw_obj, 'stream'):
+        data = bytearray()
+        for chunk in response.iter_content(chunk_size=65536):
+            if len(data) + len(chunk) > max_download_bytes:
+                raise ValueError(f'Media download exceeds the {max_download_bytes}-byte limit.')
+            data.extend(chunk)
+        return bytes(data)
+
+    data = bytearray()
+    raw_bytes = 0
+    wire_limit = max_download_bytes + 65536
+    wbits = (16 + zlib.MAX_WBITS) if encoding in ('gzip', 'x-gzip') else zlib.MAX_WBITS
+    decompressor = zlib.decompressobj(wbits)
+    started = False
+
+    for chunk in raw_obj.stream(65536, decode_content=False):
+        if not chunk:
+            continue
+        raw_bytes += len(chunk)
+        if raw_bytes > wire_limit:
+            raise ValueError(f'Media download exceeds the {max_download_bytes}-byte limit.')
+        pending = chunk
+        while pending:
+            try:
+                out = decompressor.decompress(pending, max_download_bytes + 1 - len(data))
+                started = True
+            except zlib.error as exc:
+                if encoding == 'deflate' and not started:
+                    decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                    started = True
+                    continue
+                raise ValueError('Invalid compressed media payload.') from exc
+            if len(data) + len(out) > max_download_bytes:
+                raise ValueError(f'Media download exceeds the {max_download_bytes}-byte limit.')
+            data.extend(out)
+            if decompressor.unconsumed_tail:
+                pending = decompressor.unconsumed_tail
+            elif decompressor.eof and decompressor.unused_data:
+                if encoding in ('gzip', 'x-gzip'):
+                    pending = decompressor.unused_data
+                    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                else:
+                    raise ValueError('Invalid compressed media payload.')
+            else:
+                pending = b''
+
+    try:
+        tail = decompressor.flush()
+    except zlib.error as exc:
+        raise ValueError('Invalid compressed media payload.') from exc
+    if len(data) + len(tail) > max_download_bytes:
+        raise ValueError(f'Media download exceeds the {max_download_bytes}-byte limit.')
+    data.extend(tail)
+    if encoding in ('gzip', 'x-gzip') and raw_bytes > 0 and not decompressor.eof:
+        raise ValueError('Incomplete gzip media payload.')
+    return bytes(data)
+
+
+def _read_http_body(response, max_download_bytes: int, *, strict_identity: bool = True) -> bytes:
+    raw_encoding = response.headers.get('Content-Encoding', 'identity')
+    encoding = (raw_encoding.strip().lower() or 'identity') if isinstance(raw_encoding, str) else 'identity'
+    if strict_identity:
+        # Older urllib3 versions can inflate a compressed chunk without a bound.
+        # Explicit caller budgets require identity encoding.
+        if encoding != 'identity':
+            raise ValueError('Bounded media downloads require identity Content-Encoding.')
+    elif encoding not in ('identity', 'gzip', 'x-gzip', 'deflate'):
+        raise ValueError(f'Unsupported Content-Encoding for bounded media download: {encoding}')
+
     if 'Transfer-Encoding' not in response.headers:
         try:
             content_length = int(response.headers.get('Content-Length', '0'))
-        except ValueError:
+        except (ValueError, TypeError):
             content_length = 0
-        if content_length > max_download_bytes:
+        wire_limit = max_download_bytes if encoding == 'identity' else max_download_bytes + 65536
+        if content_length > wire_limit:
             raise ValueError(f'Media download exceeds the {max_download_bytes}-byte limit.')
+
+    if (not isinstance(response, requests.Response)
+            and 'iter_content' not in vars(response)
+            and isinstance(getattr(response, 'content', None), (bytes, bytearray))):
+        raw_content = bytes(response.content)
+        if len(raw_content) > max_download_bytes:
+            raise ValueError(f'Media download exceeds the {max_download_bytes}-byte limit.')
+        return raw_content
+
+    if encoding != 'identity':
+        return _decompress_http_body(response, max_download_bytes, encoding)
+
     data = bytearray()
     for chunk in response.iter_content(chunk_size=65536):
         if len(data) + len(chunk) > max_download_bytes:
@@ -84,9 +218,7 @@ def _read_http_body(response, max_download_bytes: int) -> bytes:
 
 def _load_http_url(url_spec: ParseResult, media_io: MediaIO[_M],
                    allowed_media_domains: list[str] | None = None, *, max_download_bytes: int | None = None) -> _M:
-    if max_download_bytes is not None and (isinstance(max_download_bytes, bool)
-                                           or not isinstance(max_download_bytes, int) or max_download_bytes < 0):
-        raise ValueError('max_download_bytes must be a non-negative integer or None.')
+    budget, strict_identity = _resolve_download_budget(media_io, max_download_bytes)
     url = url_spec.geturl()
     allowed_media_domains = {domain.lower() for domain in allowed_media_domains} if allowed_media_domains else None
     fetch_timeout = 10
@@ -95,10 +227,8 @@ def _load_http_url(url_spec: ParseResult, media_io: MediaIO[_M],
     elif isinstance(media_io, VideoMediaIO):
         fetch_timeout = int(os.environ.get('LMDEPLOY_VIDEO_FETCH_TIMEOUT', 30))
 
-    request_headers, request_options = headers, {}
-    if max_download_bytes is not None:
-        request_headers = {**headers, 'Accept-Encoding': 'identity'}
-        request_options = {'stream': True, 'hooks': {'response': _close_redirect_body}}
+    request_headers = {**headers, 'Accept-Encoding': 'identity'} if strict_identity else headers
+    request_options = {'stream': True, 'hooks': {'response': _close_redirect_body}}
     max_redirects = 3
     with requests.Session() as client:
         for _ in range(max_redirects + 1):
@@ -126,7 +256,7 @@ def _load_http_url(url_spec: ParseResult, media_io: MediaIO[_M],
                     continue
 
                 response.raise_for_status()
-                data = response.content if max_download_bytes is None else _read_http_body(response, max_download_bytes)
+                data = _read_http_body(response, budget, strict_identity=strict_identity)
                 return media_io.load_bytes(data)
             finally:
                 response.close()
@@ -174,8 +304,10 @@ def load_from_url(url: str, media_io: MediaIO[_M], allowed_media_domains: list[s
                   max_download_bytes: int | None = None) -> _M:
     """Load media from a HTTP, data or file url.
 
-    An optional HTTP byte budget stops oversized downloads before decoding and requires identity Content-Encoding. Other
-    callers retain unlimited downloads. Data and file URLs remain subject to the media IO's own limits.
+    HTTP(S) downloads stream with a default byte budget (configurable via ``LMDEPLOY_MEDIA_MAX_BYTES``,
+    ``LMDEPLOY_IMAGE_MAX_BYTES``, and ``LMDEPLOY_VIDEO_MAX_BYTES``) to stop oversized payloads before decoding. Explicit
+    ``max_download_bytes`` budgets additionally require identity ``Content-Encoding``. Data and file URLs remain subject
+    to the media IO's own limits.
     """
     url_spec = urlparse(url)
 
