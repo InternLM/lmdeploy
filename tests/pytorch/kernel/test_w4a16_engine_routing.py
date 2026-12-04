@@ -145,12 +145,19 @@ def test_forced_turbomind_raises_on_unsupported(monkeypatch):
 
 @cuda_required
 def test_routing_choice_is_logged_per_module(monkeypatch, caplog):
-    """The per-module routing decision lands in the engine log."""
+    """The per-module routing decision lands in the engine log.
+
+    Per-module lines log at DEBUG; the first fallback per distinct reason additionally escalates to WARNING so a
+    silently downgraded production layer stays visible without per-layer spam.
+    """
     import logging
 
     _set_backend(monkeypatch, 'auto')
     _reject_one_shape(monkeypatch)
-    with caplog.at_level(logging.INFO, logger='lmdeploy'):
+    # The warn-once set is process-wide; earlier tests in this module may
+    # have consumed the reason already.
+    monkeypatch.setattr('lmdeploy.pytorch.backends.cuda.tm_gemm_modules._fallback_reasons_warned', set())
+    with caplog.at_level(logging.DEBUG, logger='lmdeploy'):
         with build_model_context(BuildModelContext(quant_config=_awq_quant_config())):
             build_linear(512,
                          256,
@@ -163,6 +170,9 @@ def test_routing_choice_is_logged_per_module(monkeypatch, caplog):
                          quant_config={},
                          prefix='model.layers.1.mlp.down_proj')
     turbomind_lines = [m for m in caplog.messages if '-> turbomind' in m]
-    fallback_lines = [m for m in caplog.messages if '-> awq triton' in m]
+    fallback_records = [r for r in caplog.records if '-> awq triton' in r.getMessage()]
     assert any('model.layers.0.mlp.down_proj [512x256]' in m for m in turbomind_lines)
-    assert any('model.layers.1.mlp.down_proj [512x4104]' in m and 'fallback' in m for m in fallback_lines)
+    assert any('model.layers.1.mlp.down_proj [512x4104]' in r.getMessage() and 'fallback' in r.getMessage()
+               for r in fallback_records)
+    warnings = [r for r in fallback_records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1, 'the same fallback reason must warn exactly once'

@@ -1935,8 +1935,13 @@ class BaseModelAgent:
             if hasattr(self.patched_model, 'reset'):
                 self.patched_model.reset()
 
-            self.spec_agent.reset_graph_runner()
-            if self.memdecode_agent is not None:
+            # Minimal engine doubles in the unit suite carry no spec or
+            # memdecode graph machinery; dispatch defensively so hot-update
+            # finalization may reset graphs on any agent shape.
+            spec_reset = getattr(self.spec_agent, 'reset_graph_runner', None)
+            if spec_reset is not None:
+                spec_reset()
+            if getattr(self, 'memdecode_agent', None) is not None:
                 self.memdecode_agent.reset_graph_runner()
 
     def _split_updated_weights(self, weights: list[tuple[str, torch.Tensor]]):
@@ -2016,17 +2021,44 @@ class BaseModelAgent:
         """Finalize module-specific weights and invalidate captured graphs."""
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
-        for target in filter(None, [model, spec_model]):
-            process_weights_after_loading(target)
-            torch.cuda.synchronize()
-        self._advance_rl_store_weight_version()
-        # FusedMoE finalization may replace Parameter objects, so captured
-        # graphs must not retain pointers to the previous weights.
+        try:
+            for target in filter(None, [model, spec_model]):
+                # retire_sync=False: the walk pre-syncs once for the whole model
+                # instead of every TurboMind module syncing the device before
+                # closing its old handle (~2 device-wide syncs per module on
+                # RLHF-scale hot updates).
+                process_weights_after_loading(target)
+                torch.cuda.synchronize()
+        except Exception:
+            # A mid-walk failure leaves modules that already re-packed holding
+            # closed native allocations the captured graphs still reference.
+            # Invalidate the graphs before raising so a failed update can
+            # never replay freed memory; serving falls back to eager on the
+            # mixed per-layer state until the operator discards or reloads.
+            self.reset_graph_runner()
+            raise
+        # FusedMoE finalization may replace Parameter objects, and TurboMind
+        # repacking closes the native allocations that captured graphs still
+        # reference, so graphs must be dropped and recaptured before the
+        # next replay.
         self.reset_graph_runner()
+
+    def _advance_version_and_warmup(self, reason: str = 'weights', version: str | None = None,
+                                    local_error: str | None = None):
+        """Publish the RL Store weight version, then refresh PCG warmup.
+
+        All engine-owned update channels (checkpoint-engine IPC, the NCCL
+        distributed flow, and the ``update_params`` tail) publish here so a
+        PCG runner never serves from cleared plans: replays of missing plans
+        fall through to eager decode.
+        """
+        self._advance_rl_store_weight_version(reason=reason, version=version, local_error=local_error)
         # PCG serving never captures missing plans. An active PCG runner must
         # be refreshed here; a sleeping runner has no cache arena and is
         # warmed by KV-cache wakeup instead.
-        if not self.state.is_sleeping and self.patched_model.get_prefill_warmup_token_sizes():
+        state = getattr(self, 'state', None)
+        warmup_sizes = getattr(getattr(self, 'patched_model', None), 'get_prefill_warmup_token_sizes', None)
+        if ((state is None or not state.is_sleeping) and warmup_sizes is not None and warmup_sizes()):
             self.warmup()
 
     def get_checkpoint_engine_status(self) -> dict[str, Any]:
@@ -2099,6 +2131,7 @@ class BaseModelAgent:
 
                 def _post_hook():
                     self._finalize_updated_weights()
+                    self._advance_version_and_warmup()
 
                 worker.update_weights_from_ipc(
                     self._checkpoint_engine_zmq_ctx,
@@ -2210,7 +2243,7 @@ class BaseModelAgent:
                 # failed before loading a tensor (e.g. malformed per-rank IPC).
                 local_error = f'{type(e).__name__}: {e}'
             if request.finished:
-                self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
+                self._advance_version_and_warmup(version=request.weight_version, local_error=local_error)
 
     def init_weights_update_group(self, request: InitWeightsUpdateGroupRequest):
         """Create a NCCL process group with an external trainer for the
@@ -2284,6 +2317,7 @@ class BaseModelAgent:
 
                 if request.finished:
                     self._finalize_updated_weights()
+                    self._advance_version_and_warmup()
 
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update parameter online.'

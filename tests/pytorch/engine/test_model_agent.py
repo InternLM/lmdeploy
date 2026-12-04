@@ -2165,7 +2165,7 @@ class TestResetGraphRunner:
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('empty_cache'))
         monkeypatch.setattr(
             'lmdeploy.pytorch.engine.model_agent.agent.process_weights_after_loading',
-            lambda updated_model: events.append(('finalize', updated_model)),
+            lambda updated_model, retire_sync=True: events.append(('finalize', updated_model)),
         )
 
         request = UpdateWeightsFromDistributedRequest(
