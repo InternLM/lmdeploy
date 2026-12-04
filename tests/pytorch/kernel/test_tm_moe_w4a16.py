@@ -866,11 +866,13 @@ def test_ep_combine_sums_partials_over_ep_group(monkeypatch):
     assert out['hidden_states'] is hidden and bool((hidden == 1).all())
     assert calls == [sentinel]
 
-    # The reduce respects the model's all_reduce=False intent.
+    # The caller may own a combined routed+shared reduction; suppressing the
+    # inner reduction avoids summing routed output twice.
     layer.all_reduce = False
     hidden.zero_()
     out = layer.combine({'hidden_states': hidden, 'moe_type': MoeType.Default})
-    assert calls == [sentinel] and bool((hidden == 0).all())
+    assert out['hidden_states'] is hidden and bool((hidden == 0).all())
+    assert calls == [sentinel]
 
     # DeepEP batch types stay a loud boundary.
     with pytest.raises(NotImplementedError, match='does not support MoE mode'):
@@ -919,3 +921,40 @@ def test_ep_build_guards_stay_loud(dist_kwargs, num_experts, message):
                 group_size=128,
                 layer_idx=0,
             )
+
+
+def test_combine_ep_reduce_contract(monkeypatch):
+    """Route-level contract pin: under EP, combine performs the single routed
+    sum over the EP group iff the caller set all_reduce. Blocks that reduce
+    only shared (Kimi-style) depend on exactly this; blocks that reduce
+    routed+shared at block level keep the flag off, so a regression here
+    either double-reduces or silently returns per-rank partials."""
+    import lmdeploy.pytorch.nn.moe.tm_w4a16 as tm_w4a16
+
+    FusedMoETmW4A16 = tm_w4a16.FusedMoETmW4A16
+    MoeType = tm_w4a16.MoeType
+
+    route = FusedMoETmW4A16.__new__(FusedMoETmW4A16)
+    route.ep = 2
+    route.ep_group = 'ep-group'
+    route.tp = 1
+    route.tp_rank = 0
+    route.tp_group = 'tp-group'
+    route.tp_mode = 'DEFAULT'
+
+    seen = []
+    monkeypatch.setattr(torch.distributed, 'all_reduce',
+                        lambda tensor, group=None: seen.append((tensor, group)))
+
+    state = {'hidden_states': torch.ones((2, 3)), 'moe_type': MoeType.Default}
+
+    route.all_reduce = True
+    out = route.combine(dict(state))
+    assert out['hidden_states'] is state['hidden_states']
+    assert seen == [(state['hidden_states'], 'ep-group')]
+
+    route.all_reduce = False
+    seen.clear()
+    out = route.combine(dict(state))
+    assert out['hidden_states'] is state['hidden_states']
+    assert seen == []
