@@ -101,7 +101,15 @@ def _get_hc_up_gate_mix_small_m(device: torch.device):
     try:
         cutlass_version = Version(package_version('nvidia-cutlass-dsl'))
         if Version('4.8.0') <= cutlass_version < Version('4.9.0') and find_spec('tvm_ffi') is not None:
-            from .qwen4_hc_small_m import build_hc_up_gate_mix_small_m
+            try:
+                from .qwen4_hc_small_m import build_hc_up_gate_mix_small_m
+            except RuntimeError as error:
+                # CuTe raises RuntimeError when the matching CUDA runtime .so is missing.
+                if 'install is incomplete' not in str(error):
+                    raise
+                from lmdeploy.utils import get_logger
+                get_logger('lmdeploy').warning('CuTe DSL runtime unavailable for Qwen4 HC: %s', error)
+                return None
 
             return build_hc_up_gate_mix_small_m(device)
     except (ImportError, InvalidVersion, OSError):

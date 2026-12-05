@@ -273,3 +273,27 @@ def test_gated_residual_matches_nvidia_eager_arithmetic(use_combine):
         assert 'block_inject_weight.weight' not in hc.state_dict()
         with pytest.raises(ValueError, match='injection logits'):
             hc.combine(residual, block, logits)
+
+
+def test_hc_incomplete_optional_runtime_uses_fallback(monkeypatch):
+    import builtins
+
+    from lmdeploy.pytorch.kernels.cuda import qwen4_hc as kernels
+    get_kernel = kernels._get_hc_up_gate_mix_small_m
+    get_kernel.cache_clear()
+    monkeypatch.setattr(torch.version, 'cuda', '13.0')
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (9, 0))
+    monkeypatch.setattr(kernels, 'package_version', lambda name: '4.8.0')
+    monkeypatch.setattr(kernels, 'find_spec', lambda name: object())
+    original = builtins.__import__
+
+    def incomplete(name, *args, **kwargs):
+        if name.endswith('qwen4_hc_small_m'):
+            raise RuntimeError('cu13 install is incomplete: missing libcute_dsl_runtime.so')
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', incomplete)
+    try:
+        assert get_kernel(torch.device('cuda:0')) is None
+    finally:
+        get_kernel.cache_clear()
