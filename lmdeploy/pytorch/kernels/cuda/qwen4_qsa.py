@@ -13,8 +13,8 @@ import triton.language as tl
 
 
 @triton.jit
-def _fill_decode_coordinates(BlockTable, KVLengths, Positions, Slots, table_stride,
-                             PAGE_SIZE: tl.constexpr, BATCH: tl.constexpr, BLOCK: tl.constexpr):
+def _fill_decode_coordinates(BlockTable, KVLengths, Positions, Slots, VisibleGroups, table_stride,
+                             PAGE_SIZE: tl.constexpr, RATIO: tl.constexpr, BATCH: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.arange(0, BLOCK)
     position = tl.load(KVLengths + row, mask=row < BATCH, other=0) - 1
     page = tl.load(BlockTable + row * table_stride + position // PAGE_SIZE,
@@ -22,14 +22,17 @@ def _fill_decode_coordinates(BlockTable, KVLengths, Positions, Slots, table_stri
     slot = tl.where(page >= 0, page * PAGE_SIZE + position % PAGE_SIZE, -1)
     tl.store(Positions + row, position, mask=row < BATCH)
     tl.store(Slots + row, slot, mask=row < BATCH)
+    if VisibleGroups is not None:
+        tl.store(VisibleGroups + row, (position + 1) // RATIO, mask=row < BATCH)
 
 
 def fill_qsa_decode_coordinates(block_table: torch.Tensor, kv_lengths: torch.Tensor, positions: torch.Tensor,
-                                slots: torch.Tensor, page_size: int) -> None:
+                                slots: torch.Tensor, page_size: int, visible_groups: torch.Tensor | None,
+                                ratio: int) -> None:
     """Stage one live position and physical slot per request for replay."""
     batch = kv_lengths.numel()
-    _fill_decode_coordinates[(1,)](block_table, kv_lengths, positions, slots, block_table.stride(0),
-                                   page_size, batch, triton.next_power_of_2(batch), num_warps=1)
+    _fill_decode_coordinates[(1,)](block_table, kv_lengths, positions, slots, visible_groups, block_table.stride(0),
+                                   page_size, ratio, batch, triton.next_power_of_2(batch), num_warps=1)
 
 
 @triton.jit
@@ -204,18 +207,22 @@ def _score_index(
 
 def score_qsa_index(query: torch.Tensor, keys: torch.Tensor, block_table: torch.Tensor, query_starts: torch.Tensor,
                     visible: torch.Tensor, row_begin: int, row_end: int, max_query_len: int, num_columns: int,
-                    topk: int) -> torch.Tensor:
+                    topk: int, out: torch.Tensor | None = None) -> torch.Tensor:
     """Score only causal groups in rows that need top-k selection."""
-    scores = torch.empty((row_end - row_begin, num_columns), device=query.device, dtype=torch.float32)
+    shape = (row_end - row_begin, num_columns)
+    if out is None:
+        out = torch.empty(shape, device=query.device, dtype=torch.float32)
+    elif out.shape != shape:
+        raise ValueError('Qwen4 QSA score buffer does not match the score tile geometry.')
     tile_rows, tile_columns = 4, 64
     grid = (block_table.size(0), triton.cdiv(min(row_end - row_begin, max_query_len), tile_rows),
             triton.cdiv(num_columns, tile_columns))
     _score_index[grid](
-        query, keys, block_table, query_starts, visible, scores, *query.stride()[:2],
-        block_table.stride(0), scores.stride(0), row_begin, row_end, num_columns,
+        query, keys, block_table, query_starts, visible, out, *query.stride()[:2],
+        block_table.stride(0), out.stride(0), row_begin, row_end, num_columns,
         keys.size(1), query.size(1), query.size(2), topk, tile_rows, tile_columns, num_warps=4,
     )
-    return scores
+    return out
 
 
 @triton.jit

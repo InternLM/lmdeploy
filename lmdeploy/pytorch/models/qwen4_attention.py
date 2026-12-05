@@ -26,6 +26,7 @@ _INDEX_CACHE = 'qwen4_qsa_index'
 _PENDING_CACHE = 'qwen4_qsa_pending'
 _CACHE_NAMES = (_K_CACHE, _V_CACHE, _INDEX_CACHE, _PENDING_CACHE)
 _WORKSPACE_BYTES = 32 * 1024**2
+_COMPETITIVE_KV_BUCKETS = (4096, 8192)
 
 
 @cache
@@ -52,6 +53,50 @@ def qsa_decode_graph_width(max_kv_len: int, ratio: int, budget: int) -> int | No
 
 
 @dataclass(frozen=True)
+class Qwen4DecodeGraphGeometry:
+    """Fixed capacity and independent reader and FP8 score widths."""
+
+    kv_capacity: int
+    reader_width: int
+    score_width: int = 0
+
+    @property
+    def key(self) -> tuple[int, ...]:
+        if self.score_width:
+            return self.reader_width, self.score_width
+        return (self.reader_width, )
+
+
+def qsa_graph_warmup_lengths(ratio: int, budget: int) -> tuple[int, ...]:
+    """Return the first live length in each competitive graph bucket."""
+    return (budget + ratio, *(upper + 1 for upper in _COMPETITIVE_KV_BUCKETS[:-1]))
+
+
+def qsa_decode_graph_geometry(max_kv_len: int | None, cache_config, ratio: int,
+                              budget: int) -> Qwen4DecodeGraphGeometry | None:
+    """Cover the complete live context with a bounded graph allocation."""
+    pages = cache_config.num_gpu_blocks - cache_config.num_reserved_gpu_blocks
+    capacity = pages * cache_config.kernel_block_size
+    if max_kv_len is None or not 0 < max_kv_len <= capacity:
+        return None
+    reader_width = budget + ratio - 1
+    if max_kv_len <= reader_width:
+        width = qsa_decode_graph_width(max_kv_len, ratio, budget)
+        return None if width is None else Qwen4DecodeGraphGeometry(min(width, capacity), width)
+    if qsa_graph_tile_size() is not None:
+        for upper in _COMPETITIVE_KV_BUCKETS:
+            if max_kv_len <= upper:
+                bound = min(upper, capacity)
+                return Qwen4DecodeGraphGeometry(bound, reader_width, bound // ratio)
+    return None
+
+
+def _workspace_row_bytes(width: int, score_width: int, topk: int) -> int:
+    """Account for int32 logical indices, FP32 scores and selected groups."""
+    return 4 * (width + 1 + (score_width + topk if score_width else 0))
+
+
+@dataclass(frozen=True)
 class Qwen4AttentionMetadata:
     """Attention coordinates shared by all QSA layers in one forward."""
 
@@ -64,6 +109,8 @@ class Qwen4AttentionMetadata:
     max_query_len: int
     max_kv_len: int
     is_decoding: bool
+    graph_geometry: Qwen4DecodeGraphGeometry | None = None
+    graph_scores: torch.Tensor | None = None
 
     @classmethod
     def build(cls, sequence, num_tokens: int, page_size: int, ratio: int, max_query_len: int, is_decoding: bool):
@@ -114,15 +161,26 @@ class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[Qwen4AttentionMetadata,
         pass
 
     def make_cudagraph_buffer(self, graph_meta, input_buffers, step_context):
-        width = qsa_decode_graph_width(step_context.max_kv_seqlen, self.ratio, self.budget)
-        if width is None or not graph_meta.is_decoding or graph_meta.decode_query_len != 1:
-            raise ValueError('Qwen4 QSA graph metadata requires decode without scored group selection.')
+        geometry = qsa_decode_graph_geometry(step_context.max_kv_seqlen, step_context.cache_config,
+                                             self.ratio, self.budget)
+        if geometry is None or not graph_meta.is_decoding or graph_meta.decode_query_len != 1:
+            raise ValueError('Qwen4 QSA graph metadata requires a supported decode geometry.')
         shape = (graph_meta.max_batchs, )
         positions = torch.empty(shape, dtype=torch.int32, device=graph_meta.device)
         slots = torch.empty_like(positions)
         requests = torch.arange(graph_meta.max_batchs, dtype=torch.int32, device=graph_meta.device)
+        visible_groups, scores = None, None
+        if geometry.score_width:
+            row_bytes = _workspace_row_bytes(geometry.reader_width, geometry.score_width, self.budget // self.ratio)
+            if graph_meta.max_batchs * row_bytes > _WORKSPACE_BYTES:
+                raise ValueError('Qwen4 competitive decode graph exceeds the QSA workspace budget.')
+            visible_groups = torch.empty_like(positions)
+            # QSA layers run in stream order and each writes its own visible
+            # prefix before selection. They can share this graph-owned buffer.
+            scores = torch.empty((*shape, geometry.score_width), dtype=torch.float32, device=graph_meta.device)
         return Qwen4AttentionMetadata(input_buffers['block_offsets'], input_buffers['cu_seqlens_q'],
-                                      requests, positions, None, slots, 1, width, True)
+                                      requests, positions, visible_groups, slots, 1, geometry.kv_capacity, True,
+                                      geometry, scores)
 
     def fill_cudagraph_buffer(self, graph_meta, input_buffers, step_context, buffer):
         if step_context.is_dummy:
@@ -130,11 +188,13 @@ class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[Qwen4AttentionMetadata,
             # The two QSA cache writers also skip this invalid slot.
             buffer.positions.fill_(-1)
             buffer.slots.fill_(-1)
+            if buffer.visible_groups is not None:
+                buffer.visible_groups.zero_()
         else:
             from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import fill_qsa_decode_coordinates
 
             fill_qsa_decode_coordinates(buffer.block_table, input_buffers['kv_seqlens'], buffer.positions,
-                                        buffer.slots, graph_meta.block_size)
+                                        buffer.slots, graph_meta.block_size, buffer.visible_groups, self.ratio)
         return buffer
 
 
@@ -274,11 +334,14 @@ class Qwen4Attention(nn.Module):
         from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import expand_qsa_selection, score_qsa_index
 
         ratio, topk = self.indexer.ratio, self.indexer.block_topk
-        max_groups = metadata.max_kv_len // ratio
-        width = min(metadata.max_kv_len, topk * ratio + ratio - 1)
-        # FlashInfer allocates its own split-KV scratch.
-        bytes_per_row = 4 * (width + 1 + (max_groups + topk if index_query is not None else 0))
-        chunk_rows = max(1, _WORKSPACE_BYTES // bytes_per_row)
+        geometry = metadata.graph_geometry
+        if geometry is None:
+            max_groups = metadata.max_kv_len // ratio if index_query is not None else 0
+            width = min(metadata.max_kv_len, topk * ratio + ratio - 1)
+        else:
+            max_groups, width = geometry.score_width, geometry.reader_width
+        # The reader manages its own split-KV scratch. Bound the selector temporaries here.
+        chunk_rows = max(1, _WORKSPACE_BYTES // _workspace_row_bytes(width, max_groups, topk))
         data_dim = self.head_dim // 2
         key_data, key_scales = key_cache.split((data_dim, self.head_dim // 16), dim=-1)
         val_data, val_scales = value_cache.split((data_dim, self.head_dim // 16), dim=-1)
@@ -292,7 +355,8 @@ class Qwen4Attention(nn.Module):
                 from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import sparse_index_topk
 
                 scores = score_qsa_index(index_query, index_cache, metadata.block_table, metadata.query_starts,
-                                         metadata.visible_groups, start, end, metadata.max_query_len, max_groups, topk)
+                                         metadata.visible_groups, start, end, metadata.max_query_len, max_groups, topk,
+                                         metadata.graph_scores)
                 visible = metadata.visible_groups[start:end]
                 # This selector reads only visible columns, and skips scores
                 # entirely where every complete group fits in the budget.

@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from copy import copy
 from dataclasses import replace
 from typing import Any, NamedTuple
+from weakref import WeakValueDictionary
 
 import torch
 from torch import nn
@@ -23,7 +24,7 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_lo
 from .patch import get_build_model_context
 from .qwen3_5 import Qwen3_5GatedDeltaNet
 from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock, Qwen3_5MoeTopKRouter
-from .qwen4_attention import Qwen4Attention, qsa_decode_graph_width
+from .qwen4_attention import Qwen4Attention, qsa_decode_graph_geometry, qsa_graph_warmup_lengths
 from .qwen4_hc import Qwen4GatedResidual
 from .qwen4_ple import Qwen4PLE, ple_layer_indices
 from .utils.cudagraph import CudaGraphMixin
@@ -182,6 +183,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         self.num_experts = text_config.num_experts
         self.qsa_ratio = text_config.indexer_compress_ratio
         self.qsa_budget = text_config.indexer_budget
+        self._competitive_graphs = WeakValueDictionary()
         self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8)
         self.lm_head = self.build_lm_head(text_config.hidden_size, text_config.vocab_size, dtype=dtype, device=device)
         self._pending_weights: dict[str, _WeightTarget] | None = None
@@ -200,11 +202,20 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         """Return the text token embedding shared by the decoder layers."""
         return self.model.embed_tokens
 
-    def _decode_graph_width(self, context: StepContext) -> int | None:
-        return qsa_decode_graph_width(context.max_kv_seqlen, self.qsa_ratio, self.qsa_budget)
+    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+        return ({}, *(dict(qsa_warmup_len=length) for length in qsa_graph_warmup_lengths(self.qsa_ratio,
+                                                                                       self.qsa_budget)))
 
-    def support_cuda_graph(self, input_ids, **kwargs):
-        """Capture exact BS1/BS2 decode while every causal group fits."""
+    def _decode_graph_geometry(self, context: StepContext, qsa_warmup_len: int | None):
+        max_kv_len = context.max_kv_seqlen
+        if qsa_warmup_len is not None:
+            if not context.is_dummy:
+                raise ValueError('A Qwen4 QSA graph warmup length requires dummy inputs.')
+            max_kv_len = qsa_warmup_len
+        return qsa_decode_graph_geometry(max_kv_len, context.cache_config, self.qsa_ratio, self.qsa_budget)
+
+    def support_cuda_graph(self, input_ids, qsa_warmup_len=None, **kwargs):
+        """Capture exact BS1/BS2 decode with bounded QSA geometry."""
         context = self.ctx_mgr.current_context()
         if (not context.is_decoding or context.dp_meta is not None or context.enable_microbatch
                 or context.max_q_seqlen != 1 or enable_decode_torch_compile):
@@ -219,26 +230,38 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         if (input_ids.numel() != batch_size or batch_size not in (1, 2)
                 or (capture_sizes is not None and batch_size not in capture_sizes)):
             return False
-        return self._decode_graph_width(context) is not None
+        geometry = self._decode_graph_geometry(context, qsa_warmup_len)
+        if geometry is None:
+            return False
+        # Only dummy warmup may create a competitive key. The runner owns
+        # the metadata, so resetting it also drops these weak references.
+        return not geometry.score_width or context.is_dummy or (batch_size, geometry) in self._competitive_graphs
 
-    def get_cudagraph_extra_key(self, **kwargs):
-        return (self._decode_graph_width(self.ctx_mgr.current_context()), )
+    def get_cudagraph_extra_key(self, qsa_warmup_len=None, **kwargs):
+        return self._decode_graph_geometry(self.ctx_mgr.current_context(), qsa_warmup_len).key
 
     def make_buffers_cudagraph(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
-                               inputs_embeds):
+                               inputs_embeds, qsa_warmup_len=None):
         context = self.ctx_mgr.current_context()
         if graph_meta.max_batchs != context.q_seqlens.numel() or graph_meta.max_tokens != input_ids.numel():
             raise ValueError('Qwen4 full CUDA graphs require an exact decode batch size.')
-        width = self._decode_graph_width(context)
-        if width is None:
-            raise ValueError('Qwen4 full CUDA graphs require decode without scored group selection.')
+        geometry = self._decode_graph_geometry(context, qsa_warmup_len)
+        if geometry is None or (geometry.score_width and not context.is_dummy):
+            raise ValueError('Qwen4 competitive decode graphs must be captured during dummy warmup.')
         page_size = graph_meta.block_size
-        graph_meta.num_blocks = min(graph_meta.num_blocks, (width + page_size - 1) // page_size)
-        return super().make_buffers_cudagraph(graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
-                                              inputs_embeds)
+        graph_meta.num_blocks = min(graph_meta.num_blocks, (geometry.kv_capacity + page_size - 1) // page_size)
+        # Supply the bucket to the operator metadata builder only. The live
+        # dummy context stays at length one and later binds invalid slots.
+        build_context = context if qsa_warmup_len is None else replace(context, max_kv_seqlen=qsa_warmup_len)
+        with self.ctx_mgr.context(build_context):
+            buffers = super().make_buffers_cudagraph(graph_meta, input_ids, position_ids, past_key_values,
+                                                     attn_metadata, inputs_embeds)
+        if geometry.score_width:
+            self._competitive_graphs[graph_meta.max_batchs, geometry] = graph_meta
+        return buffers
 
     def fill_buffers_cudagraph(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
-                               inputs_embeds):
+                               inputs_embeds, qsa_warmup_len=None):
         context = self.ctx_mgr.current_context()
         if context.max_kv_seqlen > graph_meta.num_blocks * graph_meta.block_size:
             raise ValueError('Qwen4 CUDA graph block table cannot cover the live KV length.')
@@ -253,7 +276,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return padded
 
     def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, attn_metadata: Any,
-                past_key_values=None, inputs_embeds: torch.Tensor | None = None) -> torch.Tensor:
+                past_key_values=None, inputs_embeds: torch.Tensor | None = None,
+                qsa_warmup_len: int | None = None) -> torch.Tensor:
         """Run a packed token batch with the current scheduler context."""
         if inputs_embeds is not None:
             raise ValueError('Qwen4 currently supports token IDs for text inference only.')

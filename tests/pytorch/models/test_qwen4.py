@@ -19,6 +19,7 @@ from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs
 from lmdeploy.pytorch.models.patch import build_patched_model
 from lmdeploy.pytorch.models.qwen4 import Qwen4MoeTopKRouter
+from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 from lmdeploy.pytorch.strategies.ar import ARStrategyFactory
@@ -135,12 +136,41 @@ def test_qwen4_full_graph_dispatch(monkeypatch, batch, length, overrides, eligib
                           max_kv_seqlen=length, q_seqlens=torch.ones(batch, dtype=torch.long),
                           ssm_state_meta=SSMStateMetadata(state_ids[:, None], state_ids, state_ids[:, None]),
                           ssm_prefill_meta=None)
-    cache_config = SimpleNamespace(cudagraph_capture_batch_sizes=overrides.get('capture_sizes'))
+    cache_config = CacheConfig(3, 64, 0, 160, cudagraph_capture_batch_sizes=overrides.get('capture_sizes'))
+    context_kwargs['is_dummy'] = False
     context = SimpleNamespace(**(context_kwargs | overrides), cache_config=cache_config)
     with model.ctx_mgr.context(context):
         assert model.support_cuda_graph(inputs) is eligible
         if eligible:
             assert model.get_cudagraph_extra_key() == (width, )
+
+
+def test_qwen4_competitive_graph_requires_live_warmup_allocation(monkeypatch):
+    monkeypatch.setattr('lmdeploy.pytorch.models.qwen4_attention.qsa_graph_tile_size', lambda: 64)
+    model, _ = _build_cpu_model()
+    state_ids = torch.arange(2)
+    inputs = torch.zeros((1, 2), dtype=torch.long)
+    cache = CacheConfig(2, 64, 0, 66, num_reserved_gpu_blocks=1)
+    context = SimpleNamespace(is_decoding=True, is_dummy=True, dp_meta=None, enable_microbatch=False,
+                              max_q_seqlen=1, max_kv_seqlen=1, q_seqlens=torch.ones(2, dtype=torch.long),
+                              ssm_state_meta=SSMStateMetadata(state_ids[:, None], state_ids, state_ids[:, None]),
+                              ssm_prefill_meta=None, cache_config=cache)
+    assert model.get_decode_warmup_variants() == ({}, {'qsa_warmup_len': 2052}, {'qsa_warmup_len': 4097})
+    with model.ctx_mgr.context(context):
+        assert model.support_cuda_graph(inputs, qsa_warmup_len=4097)
+        assert model.get_cudagraph_extra_key(qsa_warmup_len=4097) == (2051, 1040)
+        geometry = model._decode_graph_geometry(context, 4097)
+        context.is_dummy = False
+        context.max_kv_seqlen = 4160
+        assert not model.support_cuda_graph(inputs)
+        graph_meta = CudaGraphMeta(2, 2, 65, True, torch.device('cpu'))
+        model._competitive_graphs[2, geometry] = graph_meta
+        assert model.support_cuda_graph(inputs)
+        context.max_kv_seqlen = 4161
+        assert not model.support_cuda_graph(inputs)
+        context.max_kv_seqlen = 4160
+        del graph_meta
+        assert not model.support_cuda_graph(inputs)
 
 
 @pytest.mark.parametrize('fp8', [False, True])
