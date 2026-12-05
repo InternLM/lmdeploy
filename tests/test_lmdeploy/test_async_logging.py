@@ -261,17 +261,25 @@ def file_logger(monkeypatch, tmp_path):
         monkeypatch.setattr(logger, field, [] if field == 'handlers' else getattr(logger, field))
     path = tmp_path / 'logs' / 'server.log'
     monkeypatch.setenv('LMDEPLOY_LOG_FILE', str(path))
-    yield logger, path
+    handlers = []
+
+    def create_logger(**kwargs):
+        utils.get_logger(logger.name, **kwargs)
+        # Retain the handlers we created: pytest/plugins may replace the
+        # logger's handler list or attach their own before fixture teardown.
+        handlers.extend(handler for handler in logger.handlers if isinstance(handler, AsyncLogHandler))
+        return logger, handlers
+
+    yield create_logger, path
     # Finish the file writer before the console writer it reports errors to.
-    for handler in reversed(logger.handlers):
+    for handler in reversed(handlers):
         finish(handler)
 
 
 @pytest.mark.parametrize('failure', ['invalid_directory', 'permission'])
 def test_initial_file_open_failure_is_reported_once_and_recovers(monkeypatch, file_logger, failure):
-    from lmdeploy.utils import get_logger
-
-    logger, path = file_logger
+    create_logger, path = file_logger
+    handlers = []
     output, errors = BlockingStream(), io.StringIO()
     monkeypatch.setattr(sys, 'stdout', output)
     monkeypatch.setattr(sys, 'stderr', errors)
@@ -288,10 +296,10 @@ def test_initial_file_open_failure_is_reported_once_and_recovers(monkeypatch, fi
 
         monkeypatch.setattr(os, 'open', denied_open)
     try:
-        get_logger(logger.name, log_level=logging.ERROR, log_formatter='%(levelname)s:%(message)s')
+        logger, handlers = create_logger(log_level=logging.ERROR, log_formatter='%(levelname)s:%(message)s')
         # Detect configuration failures without waiting for an application log.
         assert output.entered.wait(2)
-        file_handler = logger.handlers[1]
+        file_handler = handlers[1]
         logger.error('first failed file record')
         logger.error('second failed file record')
         # The console is still blocked; the file worker must remain usable.
@@ -309,7 +317,7 @@ def test_initial_file_open_failure_is_reported_once_and_recovers(monkeypatch, fi
         assert not output.release.is_set()
     finally:
         output.release.set()
-        for handler in reversed(logger.handlers):
+        for handler in reversed(handlers):
             finish(handler)
     text = output.getvalue()
     assert text.count('Failed to open log file') == 1
@@ -320,9 +328,7 @@ def test_initial_file_open_failure_is_reported_once_and_recovers(monkeypatch, fi
 
 @pytest.mark.parametrize('operation', ['makedirs', 'open'])
 def test_initial_file_open_cannot_block_logger_creation_logging_or_close(monkeypatch, file_logger, operation):
-    from lmdeploy.utils import get_logger
-
-    logger, path = file_logger
+    create_logger, _ = file_logger
     monkeypatch.setattr(sys, 'stdout', io.StringIO())
     original = getattr(os, operation)
     producer = threading.get_ident()
@@ -338,13 +344,13 @@ def test_initial_file_open_cannot_block_logger_creation_logging_or_close(monkeyp
     monkeypatch.setattr(os, operation, blocked)
     try:
         started = time.monotonic()
-        get_logger(logger.name)
+        logger, handlers = create_logger()
         assert time.monotonic() - started < 0.5
         assert entered.wait(2)
         started = time.monotonic()
         for _ in range(100):
             logger.info('queued during file initialization')
-        for handler in logger.handlers:
+        for handler in handlers:
             handler.close()
         assert time.monotonic() - started < 0.5
     finally:
@@ -402,24 +408,37 @@ def test_uvicorn_formatting_and_application_handlers_are_preserved(monkeypatch):
     monkeypatch.setattr(sys, 'stdout', output)
     monkeypatch.setattr(sys, 'stderr', errors)
     app_logger = logging.getLogger('lmdeploy')
+    app_output = io.StringIO()
+    app_handler = AsyncLogHandler(stream=app_output)
+    monkeypatch.setattr(app_logger, 'handlers', [*app_logger.handlers, app_handler])
     app_handlers = app_logger.handlers[:]
+    # Other tests/plugins may have already closed a registered handler.
+    # Configuration must preserve those states and keep our fresh sink usable.
+    app_closed = [handler._closed for handler in app_handlers]
     loggers = [logging.getLogger(name) for name in ('uvicorn', 'uvicorn.access', 'uvicorn.error')]
     for logger in loggers:
         for field in ('handlers', 'level', 'propagate', 'disabled'):
             monkeypatch.setattr(logger, field, getattr(logger, field))
-    configure_uvicorn_logging()
-    import uvicorn
-    uvicorn.Config(lambda: None, log_config=None, log_level='info')
-    logging.getLogger('uvicorn.access').info('%s - "%s %s HTTP/%s" %d',
-                                           '127.0.0.1:1234', 'GET', '/health', '1.1', 200)
-    logging.getLogger('uvicorn.error').error('server error')
-    for logger in loggers[:2]:
-        finish(logger.handlers[0])
+    try:
+        configure_uvicorn_logging()
+        import uvicorn
+        uvicorn.Config(lambda: None, log_config=None, log_level='info')
+        logging.getLogger('uvicorn.access').info('%s - "%s %s HTTP/%s" %d',
+                                               '127.0.0.1:1234', 'GET', '/health', '1.1', 200)
+        logging.getLogger('uvicorn.error').error('server error')
+        assert app_logger.handlers == app_handlers
+        assert [handler._closed for handler in app_handlers] == app_closed
+        app_handler.handle(record('application logging still works'))
+    finally:
+        finish(app_handler)
+        for logger in loggers[:2]:
+            for handler in logger.handlers:
+                if isinstance(handler, AsyncLogHandler):
+                    finish(handler)
     assert 'GET /health HTTP/1.1' in output.getvalue()
     assert '200 OK' in output.getvalue()
     assert 'server error' in errors.getvalue()
-    assert app_logger.handlers == app_handlers
-    assert all(not handler._closed for handler in app_handlers)
+    assert app_output.getvalue() == 'application logging still works\n'
 
 
 # Load only the stdlib-only handler in subprocesses, avoiding model imports.
