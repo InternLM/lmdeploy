@@ -6,10 +6,7 @@ import torch
 from torch.nn import functional as F
 
 from lmdeploy.pytorch.kernels.cuda import gated_delta_append as _gdn_append
-from lmdeploy.pytorch.kernels.cuda import gated_delta_chunk as _gdn_chunk
 from lmdeploy.pytorch.kernels.cuda import gated_delta_preprocess as _gdn_preprocess
-from lmdeploy.pytorch.kernels.cuda import gated_delta_rule as _gdn_rule
-from lmdeploy.pytorch.kernels.cuda import gdn_prefill_conv as _gdn_conv
 from lmdeploy.pytorch.kernels.cuda import gdn_projection as _gdn_proj
 from lmdeploy.pytorch.kernels.cuda import norm_linear as _norm_linear
 from lmdeploy.pytorch.kernels.cuda import packed_linear as _packed_linear
@@ -47,9 +44,11 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         return [*projected, gate_linear(q, projections[4]), gate_linear(q, projections[5])]
 
     def _prepare(self, convolved, beta, alpha, weights):
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import unit_l2
+
         spec = self.spec
         qk, value = convolved.split((2 * self.key_width, self.value_width), dim=-1)
-        qk = _gdn_chunk.unit_l2(qk.reshape(1, -1, 2 * spec.num_key_heads, spec.key_head_dim))
+        qk = unit_l2(qk.reshape(1, -1, 2 * spec.num_key_heads, spec.key_head_dim))
         query, key = qk.split(spec.num_key_heads, dim=2)
         repeats = spec.num_value_heads // spec.num_key_heads
         query = query.repeat_interleave(repeats, dim=2)
@@ -59,7 +58,9 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         return query, key, value, decay.unsqueeze(0), beta.sigmoid().unsqueeze(0)
 
     def _cold_prepare(self, raw, beta, alpha, weights, state, row_ids, cu, cold_slots):
-        q, k, v, beta, g = _gdn_conv.conv_prepare(
+        from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import conv_prepare
+
+        q, k, v, beta, g = conv_prepare(
             raw[None], weights.convolution, state.conv_state, row_ids, cu, cold_slots,
             beta[None], alpha[None], weights.dt_bias, _neg_exp_a_log(weights),
             head_dim=self.spec.key_head_dim, ratio=self.spec.num_value_heads // self.spec.num_key_heads,
@@ -68,7 +69,9 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
 
     def _finish(self, core, z, weights, *, decode=False):
         if decode:
-            hidden = _gdn_chunk.gated_rms_norm(core, z, weights.output_norm, self.spec.norm_eps)
+            from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import gated_rms_norm
+
+            hidden = gated_rms_norm(core, z, weights.output_norm, self.spec.norm_eps)
         else:
             norm = _norm_linear.zero_centered_rms_norm(core, weights.output_norm, self.spec.norm_eps)
             hidden = (norm.float() * F.silu(z.reshape_as(core).float())).to(core.dtype)
@@ -78,6 +81,9 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         return _packed_linear.packed_linear(flat, weights.output, tile_n=gdn_out_proj_tile_n(len(flat), decode))
 
     def _decode(self, q, k, v, weights, cache, slots):
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import conv_update
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_rule import fused_recurrent_gated_delta_rule
+
         # Z and the two gates use the routed Q input and occupy adjacent weight rows.
         if use_gdn_grouped_decode_proj(q, k, v, weights.projection, self.split_sizes):
             query, key, value, gates = _gdn_proj.grouped_gdn_projection(q, k, v, weights.projection)
@@ -89,8 +95,8 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             value = F.linear(v, v_weight)
             gates = F.linear(q, gate_weight)
         z, beta, alpha = gates.split(self.split_sizes[3:], dim=-1)
-        convolved, _ = _gdn_chunk.conv_update(query.unsqueeze(1), cache.conv_state, weights.convolution, slots,
-                                              key=key, value=value)
+        convolved, _ = conv_update(query.unsqueeze(1), cache.conv_state, weights.convolution, slots,
+                                   key=key, value=value)
         query, key, value = convolved.split((self.key_width, self.key_width, self.value_width), dim=-1)
         spec = self.spec
         query = query.reshape(1, -1, spec.num_key_heads, spec.key_head_dim)
@@ -102,7 +108,7 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         values = query, key, value, decay, beta
         # Keep the singleton time stride independent of batch size in the JIT signature.
         query, key, value, decay, beta = (tensor.squeeze(0).unsqueeze(1) for tensor in values)
-        core, _ = _gdn_rule.fused_recurrent_gated_delta_rule(
+        core, _ = fused_recurrent_gated_delta_rule(
             query, key, value, decay, beta, initial_state=cache.recurrent_state,
             state_indices=slots, output_state_indices=slots[:, None], output_final_state=True,
             transpose_state_layout=True, use_qk_l2norm_in_kernel=True)
@@ -111,14 +117,15 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
     def forward_cold(self, q, k, v, weights, cache, binding):
         """Compute pure-cold output and publish the two states to bound
         slots."""
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule, store_packed_cold_states
+
         query, key, value, z, beta, alpha = self._project(q, k, v, weights)
         raw = torch.cat((query, key, value), dim=-1)
         values = self._cold_prepare(raw, beta, alpha, weights, cache, binding.conv_rows, binding.cu, binding.cold_slots)
-        core, final = _gdn_chunk.chunk_delta_rule(*(x.contiguous() for x in values), None, binding.cu, None,
-                                                  binding.chunks, binding.offsets)
+        core, final = chunk_delta_rule(*(x.contiguous() for x in values), None, binding.cu, None,
+                                       binding.chunks, binding.offsets)
         if binding.packed:
-            _gdn_chunk.store_packed_cold_states(raw, final, binding.cu, binding.slots, cache.conv_state,
-                                                cache.recurrent_state)
+            store_packed_cold_states(raw, final, binding.cu, binding.slots, cache.conv_state, cache.recurrent_state)
         else:
             history_len = cache.conv_state.size(-1)
             requests = len(binding.slots)
@@ -169,6 +176,8 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
     def _run_convolutions(self, raw, convolved, beta, alpha, weights, cache, plan):
         from fla.modules.conv.triton.ops import causal_conv1d_fwd, causal_conv1d_update_states
 
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import conv_append, conv_update
+
         prepared = None
         for group in plan.convolutions:
             if group.kind == 'initial' and group.rows is None:
@@ -179,10 +188,9 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
                 break
             selected = raw if group.rows is None else raw.index_select(0, group.rows)
             if group.kind == 'decode':
-                result, _ = _gdn_chunk.conv_update(selected.unsqueeze(1), cache.conv_state, weights.convolution,
-                                                   group.slots)
+                result, _ = conv_update(selected.unsqueeze(1), cache.conv_state, weights.convolution, group.slots)
             elif group.kind == 'append':
-                result = _gdn_chunk.conv_append(selected, cache.conv_state, weights.convolution, group)
+                result = conv_append(selected, cache.conv_state, weights.convolution, group)
             else:
                 result, _ = causal_conv1d_fwd(selected.unsqueeze(0), weights.convolution, None, None,
                                               activation='silu', cu_seqlens=group.cu_seqlens,
@@ -196,6 +204,8 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         return convolved, prepared
 
     def _run_recurrence(self, convolved, prepared, beta, alpha, weights, cache, plan, checkpoint):
+        from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule
+
         if use_gdn_recurrent_append(plan):
             return _gdn_append.recurrent_append(convolved, alpha, beta, weights.a_log, weights.dt_bias,
                                                 cache.recurrent_state, plan, self.spec)
@@ -203,11 +213,11 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         values = prepared if prepared is not None else self._prepare(convolved, beta, alpha, weights)
         values = tuple(x.contiguous() for x in values)
         if plan.input_slots is None:
-            core, final = _gdn_chunk.chunk_delta_rule(*values, None, plan.cu_seqlens, plan.cu_seqlens_cpu,
-                                                      chunk_indices=plan.chunk_indices)
+            core, final = chunk_delta_rule(*values, None, plan.cu_seqlens, plan.cu_seqlens_cpu,
+                                           chunk_indices=plan.chunk_indices)
             cache.recurrent_state.index_copy_(0, slots, final.transpose(-1, -2).to(cache.recurrent_state.dtype))
         else:
-            core, _ = _gdn_chunk.chunk_delta_rule(
+            core, _ = chunk_delta_rule(
                 *values, None, plan.cu_seqlens, plan.cu_seqlens_cpu, plan.chunk_indices, plan.chunk_offsets,
                 state_pool=cache.recurrent_state.transpose(-1, -2),
                 input_slots=plan.input_slots, output_slots=slots,

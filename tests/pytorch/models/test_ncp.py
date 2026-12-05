@@ -1,5 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -67,6 +70,30 @@ def assert_packed(model, weights):
         assert torch.equal(getattr(model.model.prediction_heads, suffix), expected)
     expected = torch.stack([weights[f'model.codebooks.{i}'] for i in range(model.config.num_codebooks)])
     assert torch.equal(model.model.codebooks, expected)
+
+
+def test_config_and_meta_model_defer_cuda_initialization():
+    # Run in a clean interpreter before any test has loaded CUDA operators.
+    script = """
+import sys
+
+import torch
+
+sys.path.insert(0, 'tests/pytorch/models')
+from test_ncp import make_config, make_model
+from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
+
+config = make_config()
+AutoModelConfigBuilder.build(config)
+assert 'lmdeploy.pytorch.kernels.cuda' not in sys.modules
+assert not torch.cuda.is_initialized()
+
+model = make_model(config, device='meta')
+assert all(p.is_meta for p in model.parameters())
+assert 'fla' not in sys.modules and 'tilelang' not in sys.modules
+assert not torch.cuda.is_initialized()
+"""
+    subprocess.run([sys.executable, '-c', script], cwd=Path(__file__).resolve().parents[3], check=True)
 
 
 def test_registry_structure_and_config():

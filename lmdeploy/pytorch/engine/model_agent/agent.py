@@ -1,7 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import importlib
-import sys
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -2193,16 +2192,9 @@ class BaseModelAgent:
         torch.cuda.empty_cache()
         self.state.to_sleep.clear()
 
-    @staticmethod
-    def _clear_optional_kernel_caches():
-        topk_mod = sys.modules.get('lmdeploy.pytorch.kernels.cuda.ncp.topk_topp')
-        if topk_mod is not None:
-            topk_mod.clear_sampling_cache()
-
     def _release_runtime_caches(self):
         self.shutdown_kv_connector()
         self.reset_graph_runner()
-        self._clear_optional_kernel_caches()
         self.cache_engine = None
         self.state_cache_engine = None
         self.spec_agent.cache_engine = None
@@ -2287,7 +2279,6 @@ class BaseModelAgent:
         """release."""
         self._shutdown_kv_connector()
         self.reset_graph_runner()
-        self._clear_optional_kernel_caches()
         if self._checkpoint_engine_zmq_ctx is not None:
             self._checkpoint_engine_zmq_ctx.destroy(linger=0)
             self._checkpoint_engine_zmq_ctx = None

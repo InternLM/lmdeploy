@@ -11,7 +11,6 @@ from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec
 from lmdeploy.pytorch.configurations.ncp import validate_ncp_config, validate_ncp_geometry
 from lmdeploy.pytorch.distributed import get_dist_manager
-from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import ENCODER_FUSED_INPUT_NORM_MAX_ROWS
 from lmdeploy.pytorch.model_inputs import StatefulWarmupPlan
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.model import DeployModelMixin
@@ -28,6 +27,8 @@ from .decode_graph import NCPGraphMixin, prepare_decode
 from .layers import NCPGatedDeltaNet, NCPLayer, NCPMLAttention, NCPNorm, make_linear, make_parameter, refresh_buffer
 from .metadata import NCPMetadata, NCPRowLayout, build_concept_metadata, iter_ncp_phases
 from .routing import NCPConceptInjection, NCPCrossRoute, NCPRoutes
+
+_ENCODER_FUSED_INPUT_NORM_MAX_ROWS = 64
 
 
 class NCPStack(nn.Module):
@@ -88,7 +89,7 @@ class NCPStack(nn.Module):
         history = (rows,)
         streams = (rows,) * 4
         # Cross mixing and concept injection consume raw Self streams in later stacks.
-        fuse_self = (self.stage == 'encoder' and decoding and len(rows) <= ENCODER_FUSED_INPUT_NORM_MAX_ROWS
+        fuse_self = (self.stage == 'encoder' and decoding and len(rows) <= _ENCODER_FUSED_INPUT_NORM_MAX_ROWS
                      and self_routes[0].operator.supports_input_norm(rows))
         input_norm = None
         for index, layer in enumerate(self.layers):

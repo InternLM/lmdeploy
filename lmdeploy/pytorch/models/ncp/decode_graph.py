@@ -10,7 +10,6 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 
 from .metadata import NCPRowLayout, build_concept_metadata
-from .prefill_graph import NCPStageGraph, packed_prefill_limit, packed_prefill_samples, prefill_capture_sizes
 
 
 @cache
@@ -205,6 +204,8 @@ class NCPGraphMixin(CudaGraphMixin):
         """Yield prefill lengths and paired text and concept decode warmup
         samples."""
         if prefill_cap:
+            from .prefill_graph import packed_prefill_samples, prefill_capture_sizes
+
             prefill_cap = min(prefill_cap, self.model.gdn_workspace.max_rows)
             for rows in prefill_capture_sizes(prefill_cap):
                 yield (0,), (rows,), False
@@ -217,6 +218,8 @@ class NCPGraphMixin(CudaGraphMixin):
     def create_prefill_stage_graphs(self, max_tokens):
         """Create one prefill graph manager per stack using its own row
         budget."""
+        from .prefill_graph import NCPStageGraph, packed_prefill_limit
+
         max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
         # Stages run sequentially against one workspace. Cold GDN captures
         # leave only temporary allocations in this shared pool.

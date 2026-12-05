@@ -13,14 +13,6 @@ import triton.language as tl
 
 # CUDA implementation from vLLM-NCP df58d359. Preserve its cutoff and tie handling.
 _TRITON_TABLE_CACHE: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]] = {}
-_TRITON_BUFFER_CACHE: dict[tuple[torch.device, int, torch.dtype, int], torch.Tensor] = {}
-
-
-def clear_sampling_cache() -> None:
-    """Release cached per-stream Triton top-k/top-p workspace buffers and
-    lookup tables."""
-    _TRITON_BUFFER_CACHE.clear()
-    _TRITON_TABLE_CACHE.clear()
 
 # fmt: off
 _NORMAL_CDF_TO_SIGMA_TABLE = [
@@ -909,32 +901,21 @@ def apply_top_k_top_p_triton(
     num_sm = torch.cuda.get_device_properties(logits.device).multi_processor_count
     NUM_PROGRAMS = min(num_sm, batch_size)
 
-    # Cache per-Triton Program buffer on each device.
+    # Graphs can reference these immutable lookup tables across agent lifetimes.
     stream_key = (logits.device, torch.cuda.current_stream(logits.device).cuda_stream)
-    buf_key = (*stream_key, logits.dtype, vocab_size)
-    buffer = _TRITON_BUFFER_CACHE.get(buf_key)
-    if buffer is None or buffer.shape[0] < NUM_PROGRAMS:
-        size = min(triton.next_power_of_2(NUM_PROGRAMS), num_sm)
-        buffer = logits.new_empty((size, vocab_size))
-        _TRITON_BUFFER_CACHE[buf_key] = buffer
-    if buffer.shape[0] > NUM_PROGRAMS:
-        buffer = buffer[:NUM_PROGRAMS]
-
-    # Cache lookup table entries on each device.
     tables = _TRITON_TABLE_CACHE.get(stream_key)
     if tables is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError('apply_top_k_top_p_triton tables must be warmed on this stream '
                                'before CUDA graph capture.')
-        normal_cdf_to_sigma_table = logits.new_tensor(_NORMAL_CDF_TO_SIGMA_TABLE)
-        percentile_to_std_table = logits.new_tensor(_PERCENTILE_TO_STD_TABLE)
-        _TRITON_TABLE_CACHE[stream_key] = (
-            normal_cdf_to_sigma_table,
-            percentile_to_std_table,
-        )
-    else:
-        normal_cdf_to_sigma_table, percentile_to_std_table = tables
+        tables = _TRITON_TABLE_CACHE.setdefault(stream_key, (
+            logits.new_tensor(_NORMAL_CDF_TO_SIGMA_TABLE),
+            logits.new_tensor(_PERCENTILE_TO_STD_TABLE),
+        ))
+    normal_cdf_to_sigma_table, percentile_to_std_table = tables
 
+    # The allocator reuses eager storage and reserves captured storage in the graph's pool.
+    buffer = logits.new_empty((NUM_PROGRAMS, vocab_size))
     _topk_topp_kernel[(NUM_PROGRAMS,)](
         logits,
         logits.stride(0),

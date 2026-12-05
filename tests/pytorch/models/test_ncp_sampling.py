@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -65,17 +66,43 @@ def test_raw_logprobs_independent_of_batch_sampling():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='NCP sampling requires CUDA')
-def test_sampling_cache_clear_and_capture_guard(monkeypatch):
-    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+def test_sampling_tables_require_warmup(monkeypatch):
     from lmdeploy.pytorch.kernels.cuda.ncp import topk_topp
 
     logits = torch.randn(8, 1024, device='cuda', dtype=torch.float32)
     top_k = torch.full((8, ), 16, device='cuda', dtype=torch.int32)
-    topk_topp.apply_top_k_top_p_triton(logits.clone(), top_k, None)
-    assert topk_topp._TRITON_BUFFER_CACHE and topk_topp._TRITON_TABLE_CACHE
-    BaseModelAgent._clear_optional_kernel_caches()
-    assert not topk_topp._TRITON_BUFFER_CACHE and not topk_topp._TRITON_TABLE_CACHE
-
+    monkeypatch.setattr(topk_topp, '_TRITON_TABLE_CACHE', {})
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
     with pytest.raises(RuntimeError, match='before CUDA graph capture'):
-        topk_topp.apply_top_k_top_p_triton(logits.clone(), top_k, None)
+        topk_topp.apply_top_k_top_p_triton(logits, top_k, None)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='NCP sampling requires CUDA')
+def test_sampling_graph_survives_other_agent_cache_release():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.kernels.cuda.ncp.topk_topp import apply_top_k_top_p_triton
+
+    other = object.__new__(BaseModelAgent)
+    other.shutdown_kv_connector = lambda: None
+    other.reset_graph_runner = lambda: None
+    other.spec_agent = SimpleNamespace(cache_engine=None)
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        logits = torch.randn(16, 32768, device='cuda', dtype=torch.float32)
+        top_k = torch.full((16, ), 16, device='cuda', dtype=torch.int32)
+        next_logits = torch.randn_like(logits)
+        expected = apply_top_k_top_p_triton(next_logits.clone(), top_k, None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = apply_top_k_top_p_triton(logits.clone(), top_k, None)
+        graph.replay()
+        stream.synchronize()
+        other._release_runtime_caches()
+
+        # Reuse any freed storage on the capture stream before replaying with fresh logits.
+        sentinels = [torch.full_like(logits, 1234.) for _ in range(8)]
+        logits.copy_(next_logits)
+        graph.replay()
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        assert all(torch.all(tensor == 1234.) for tensor in sentinels)
