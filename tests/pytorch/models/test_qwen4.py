@@ -17,7 +17,7 @@ from lmdeploy.pytorch.engine.cache_engine.schema import build_state_cache_tensor
 from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs
-from lmdeploy.pytorch.models.patch import build_model_from_hf_config, build_patched_model
+from lmdeploy.pytorch.models.patch import build_patched_model
 from lmdeploy.pytorch.models.qwen4 import Qwen4MoeTopKRouter
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
