@@ -30,7 +30,8 @@ def _grouped_gemma_rmsnorm_kernel(x_ptr, w_ptr, y_ptr, stride_x, HIDDEN: tl.cons
 
 
 def grouped_gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float, hc_count: int) -> torch.Tensor:
-    """Normalize each stream using its checkpoint affine, then store in the input dtype."""
+    """Normalize each stream using its checkpoint affine, then store in the
+    input dtype."""
     width = x.size(-1)
     hidden = width // hc_count
     rows = x.reshape(-1, width)
@@ -108,7 +109,8 @@ def _hc_combine_kernel(res_ptr, block_ptr, inj_ptr, out_ptr, stride_res, stride_
 
 
 def hc_combine(residual: torch.Tensor, block: torch.Tensor, injection: torch.Tensor, hc_count: int) -> torch.Tensor:
-    """Add one block result to each original stream, with its own injection gate."""
+    """Add one block result to each original stream, with its own injection
+    gate."""
     width = residual.size(-1)
     hidden = width // hc_count
     rows = residual.reshape(-1, width)
