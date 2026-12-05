@@ -320,7 +320,8 @@ class Qwen4PLE(nn.Module):
             raise ValueError('Qwen4 FP8 PLE embedding requires a positive finite scale.')
 
     def process_weights_after_loading(self) -> None:
-        """Finish a full update so the next round can reuse its checkpoint keys."""
+        """Finish a full update so the next round can reuse its checkpoint
+        keys."""
         self.validate_weights_loaded()
         self._loaded_weights.clear()
         self._loaded_shards.clear()
