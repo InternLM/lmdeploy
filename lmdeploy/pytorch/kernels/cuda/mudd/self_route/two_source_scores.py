@@ -2,7 +2,7 @@
 """Hopper controller for the eight BF16 scores of a two-source text Self
 route."""
 from ctypes import c_void_p
-from functools import cache, lru_cache
+from functools import cache
 from pathlib import Path
 from threading import Lock
 
@@ -10,6 +10,7 @@ import torch
 
 from lmdeploy.utils import get_logger
 
+from ...utils import is_hopper
 from ..router import router_gelu
 
 # Shared storage for one BF16 input row and an [8, 4096] projection.
@@ -26,7 +27,7 @@ def _result(result):
     return values[0] if values else None
 
 
-@lru_cache(maxsize=1)
+@cache
 def _compile():
     from cuda.bindings import nvrtc
 
@@ -108,7 +109,7 @@ def prepare_text_self_scores(w1):
     if w1.device.type != 'cuda' or w1.dtype != torch.bfloat16 or w1.shape != (8, 4096):
         return None
     with torch.cuda.device(w1.device):
-        if torch.cuda.get_device_capability(w1.device) != (9, 0):
+        if not is_hopper(w1.device):
             return None
         with _init_lock:
             controller = _runtime(w1.device)

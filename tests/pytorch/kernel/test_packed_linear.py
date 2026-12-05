@@ -81,13 +81,12 @@ def test_concept_gate_up_dispatch(monkeypatch):
     monkeypatch.setattr(F, 'linear', track)
     for count in (32, 33, 40, 64, 65, 128, 255, 256):
         rows = x[:count]
-        for concept_clock in (False, True):
-            calls.clear()
-            actual = gate_up_swiglu(rows, weight, concept_clock=concept_clock)
-            uses_linear = count > 32
-            assert calls == ([count] if uses_linear else [])
-            if uses_linear:
-                torch.testing.assert_close(actual, swiglu(linear(rows, weight)), rtol=0, atol=0)
+        calls.clear()
+        actual = gate_up_swiglu(rows, weight)
+        uses_linear = count > 32
+        assert calls == ([count] if uses_linear else [])
+        if uses_linear:
+            torch.testing.assert_close(actual, swiglu(linear(rows, weight)), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')

@@ -6,6 +6,7 @@ import torch
 
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
 from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
+from lmdeploy.pytorch.kernels.cuda.utils import is_hopper
 
 
 class _ColdConvRows:
@@ -152,7 +153,7 @@ class ColdGatedDeltaGraphs:
             key = (*layout, count, False)
         binding = self.bindings.get(key)
         if binding is None:
-            if not preparing or torch.cuda.get_device_capability(example.device) != (9, 0):
+            if not preparing or not is_hopper(example.device):
                 return
             count = key[2]
             padded_key = (*layout, count, False)
@@ -179,7 +180,7 @@ class ColdGatedDeltaGraphs:
     def _bind_packed(self, plan, example, capacity, requests, chunks):
         layouts = self.packed_layouts.get(capacity, {})
         if is_preparing_prefill():
-            if torch.cuda.get_device_capability(example.device) != (9, 0):
+            if not is_hopper(example.device):
                 return
             key = requests, chunks
             if key not in layouts:

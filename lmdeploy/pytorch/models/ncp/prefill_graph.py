@@ -2,8 +2,6 @@
 """Stage-local NCP prefill plans with live attention and cache boundaries."""
 from dataclasses import replace
 
-import torch
-
 from lmdeploy.pytorch.backends.cuda.graph_runner.gated_delta import ColdGatedDeltaGraphs
 from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import (
     PiecewiseGraphBuild,
@@ -13,8 +11,10 @@ from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import (
 )
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
 from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
+from lmdeploy.pytorch.kernels.cuda.utils import is_hopper
 
 from .cache import NCPPrefillChunkPolicy
+from .layers import NCPGatedDeltaNet
 
 _MAX_PACKED_PREFILL_ROWS = 4096
 
@@ -42,7 +42,7 @@ def packed_prefill_samples(max_batch, max_tokens):
     # The layer graph budget is bounded independently of the engine's chunk limit.
     # Warm a sparse and a dense batch at each existing row bucket. Intermediate
     # batch sizes reuse their metadata capacity at replay.
-    if max_batch <= 4 or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+    if max_batch <= 4 or not is_hopper():
         return
     limit = packed_prefill_limit(max_batch, max_tokens)
     for rows in prefill_capture_sizes(max_tokens):
@@ -67,7 +67,7 @@ class NCPStageGraph:
         self.cold_gdn = ColdGatedDeltaGraphs(min(max_tokens, 2048 // divisor), gdn_pool,
                                               max_packed_rows=max_packed_tokens // divisor)
         for layer in stack.layers:
-            if hasattr(layer.attention, 'gdn'):
+            if isinstance(layer.attention, NCPGatedDeltaNet):
                 layer.attention.cold_prefill_graphs = self.cold_gdn
         self.stack = stack
         self.routes = routes

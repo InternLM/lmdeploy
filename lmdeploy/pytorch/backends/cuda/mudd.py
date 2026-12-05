@@ -4,7 +4,14 @@ from functools import cache
 
 import torch
 
+from lmdeploy.pytorch.configurations.ncp import warn_missing_optional_dep
+from lmdeploy.pytorch.kernels.cuda.mudd import router as _mudd_router
+from lmdeploy.pytorch.kernels.cuda.mudd.cross_route import fused as _cross_fused
+from lmdeploy.pytorch.kernels.cuda.mudd.cross_route import ordered as _cross_ordered
+from lmdeploy.pytorch.kernels.cuda.mudd.cross_route import split as _cross_split
 from lmdeploy.pytorch.kernels.cuda.mudd.selection import cross_schedule, supports_fused_routes
+from lmdeploy.pytorch.kernels.cuda.mudd.self_route import ordered as _self_ordered
+from lmdeploy.pytorch.kernels.cuda.mudd.self_route import two_source_scores as _two_source_scores
 
 from ..mudd import (
     CrossMuddBuildSpec,
@@ -33,8 +40,8 @@ def _hopper_self():
         from lmdeploy.pytorch.kernels.cuda.mudd.self_route.hopper import self_mudd
     except ModuleNotFoundError as exc:
         if exc.name in ('cutlass', 'cutlass.cute', 'cuda', 'cuda.bindings'):
-            from lmdeploy.utils import get_logger
-            get_logger('lmdeploy').warning(
+            warn_missing_optional_dep(
+                'hopper_self_mudd',
                 'Optional Hopper Self-MUDD dependency %s is not installed; '
                 'falling back to ordered Triton Self-MUDD kernels.',
                 exc.name,
@@ -68,8 +75,7 @@ class CudaSelfMuddImpl(SelfMuddImpl):
         spec = self.spec
         if (spec.clock == 'text' and spec.num_sources == 2 and spec.compute_streams == 4
                 and spec.eps == 1e-6 and router_w1.is_cuda):
-            from lmdeploy.pytorch.kernels.cuda.mudd.self_route.two_source_scores import prepare_text_self_scores
-            prepared = prepare_text_self_scores(router_w1)
+            prepared = _two_source_scores.prepare_text_self_scores(router_w1)
             if prepared is not None:
                 self.self_scores_runtime, packed = prepared
                 return packed
@@ -89,9 +95,8 @@ class CudaSelfMuddImpl(SelfMuddImpl):
                 self.spec.clock,
                 phase='decode' if decoding else 'prefill',
             )
-        from lmdeploy.pytorch.kernels.cuda.mudd.self_route.ordered import self_mudd_route
-        return self_mudd_route(current, history, weights, self.spec, decoding=decoding,
-                               self_scores_runtime=self.self_scores_runtime, input_norm=input_norm)
+        return _self_ordered.self_mudd_route(current, history, weights, self.spec, decoding=decoding,
+                                             self_scores_runtime=self.self_scores_runtime, input_norm=input_norm)
 
 
 class CudaCrossMuddImpl(CrossMuddImpl):
@@ -99,26 +104,20 @@ class CudaCrossMuddImpl(CrossMuddImpl):
         self.spec = spec
 
     def inverse_rms(self, rows: torch.Tensor) -> torch.Tensor:
-        from lmdeploy.pytorch.kernels.cuda.mudd.router import shared_inverse_rms
-        return shared_inverse_rms(rows, self.spec.eps)
+        return _mudd_router.shared_inverse_rms(rows, self.spec.eps)
 
     def forward(self, current: torch.Tensor, sources: tuple[torch.Tensor, ...], streams: MuddStreams,
                 reciprocal: torch.Tensor, weights: CrossMuddWeights, decoding: bool = False,
                 source_rows: torch.Tensor | None = None) -> MuddStreams:
         if supports_fused_routes(self.spec, current) and len(sources) in (3, 5):
-            from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.fused import (
-                create_cross_gelu_table,
-                cross_route_full,
-            )
-            from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.split import cross_route_split
-
             schedule = cross_schedule(len(sources), current.size(0), torch.cuda.is_current_stream_capturing())
             if schedule == 'full':
-                return cross_route_full(current, sources, streams, reciprocal, weights,
-                                        create_cross_gelu_table(current.device), source_rows=source_rows)
-            return cross_route_split(current, sources, streams, reciprocal, weights,
-                                     separate_coefficients=schedule != 'split',
-                                     tiled_projection=schedule == 'tiled_coefficients', source_rows=source_rows)
-        from lmdeploy.pytorch.kernels.cuda.mudd.cross_route.ordered import cross_route
-        return cross_route(self.spec, weights, current, sources, streams, reciprocal,
-                           decoding=decoding, source_rows=source_rows)
+                return _cross_fused.cross_route_full(current, sources, streams, reciprocal, weights,
+                                                     _cross_fused.create_cross_gelu_table(current.device),
+                                                     source_rows=source_rows)
+            return _cross_split.cross_route_split(current, sources, streams, reciprocal, weights,
+                                                  separate_coefficients=schedule != 'split',
+                                                  tiled_projection=schedule == 'tiled_coefficients',
+                                                  source_rows=source_rows)
+        return _cross_ordered.cross_route(self.spec, weights, current, sources, streams, reciprocal,
+                                          decoding=decoding, source_rows=source_rows)

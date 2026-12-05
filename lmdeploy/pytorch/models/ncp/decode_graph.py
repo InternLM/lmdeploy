@@ -2,7 +2,7 @@
 """Shape selection and state bindings for whole-model NCP decode graphs."""
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import cache
 
 import torch
 
@@ -11,7 +11,7 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
 from .metadata import NCPRowLayout, build_concept_metadata
 
 
-@lru_cache
+@cache
 def text_capture_sizes(max_batch):
     """Bound text padding to seven rows above batch eight."""
     return sorted({min(size, max_batch) for size in (1, 2, 4, *range(8, max_batch + 8, 8))})

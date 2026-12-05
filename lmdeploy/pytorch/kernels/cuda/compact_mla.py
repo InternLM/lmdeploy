@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Paged NCP MLA with per-head key normalization on Hopper."""
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import cache
 from inspect import signature
 from itertools import accumulate
 
@@ -12,6 +12,7 @@ import triton.language as tl
 from lmdeploy.pytorch.backends.attention import AttentionMetadata
 
 from .compact_mla_prefill import ExpandedHistory, expanded_prefill, prepare_expansion
+from .utils import is_hopper
 
 
 @triton.jit(do_not_specialize=['table_stride'], do_not_specialize_on_alignment=['table_stride'])
@@ -132,7 +133,7 @@ def prepare_compact_prefill(metadata, page_size, history, lengths):
     return groups
 
 
-@lru_cache
+@cache
 def _supports_multi_query():
     from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata
     # The shipped multi-query ABI supports both left-aligned query rows and the host length hint.
@@ -176,11 +177,6 @@ def compact_append(query, pages, scales, group, key_weight, value_weight, gain):
     return _restore_value(latent, value_weight)
 
 
-def compact_decode(query, pages, scales, meta, key_weight, value_weight, gain, decode_plan=None):
-    absorbed = _absorb_query(query, key_weight, gain)
-    return decode_absorbed_query(absorbed, pages, scales, meta, value_weight, decode_plan)
-
-
 def decode_absorbed_query(query, pages, scales, meta, value_weight, decode_plan=None, *, restore=None):
     """Run single-query attention and restore V into contiguous token-major
     rows."""
@@ -204,7 +200,7 @@ def decode_absorbed_query(query, pages, scales, meta, value_weight, decode_plan=
             and scale_view.shape == (kv.size(0), width, 24) and scale_view.is_contiguous()
             and scale_view.dtype == torch.float32 and scale_view.device == query.device
             and plan_lengths.device == query.device
-            and torch.cuda.get_device_capability(query.device) == (9, 0)):
+            and is_hopper(query.device)):
         latent, _ = paged_decode_hopper(query, kv, scale_view, plan_table, plan_lengths, 1 / 16)
     else:
         from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata

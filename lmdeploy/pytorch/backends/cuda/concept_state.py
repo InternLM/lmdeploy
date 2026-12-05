@@ -1,6 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """CUDA pooling and publication of per-request concept state."""
+import triton
 from torch import Tensor
+
+from lmdeploy.pytorch.kernels.cuda.concept_state import (
+    add_indexed_rows,
+    align_rows,
+    pool_rows,
+    update_carry,
+    update_latest,
+)
+from lmdeploy.pytorch.kernels.cuda.packed_linear import packed_linear
 
 from ..concept_state import ConceptState, ConceptStateImpl, ConceptStateMetadata
 
@@ -9,22 +19,17 @@ class CudaConceptStateImpl(ConceptStateImpl):
     def add_rows(self, streams, delta, indices):
         if indices is None or not delta.is_cuda:
             return super().add_rows(streams, delta, indices)
-        from lmdeploy.pytorch.kernels.cuda.concept_state import add_indexed_rows
         return add_indexed_rows(streams, delta, indices)
 
     def project_heads(self, hidden: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
         if not hidden.is_cuda:
             return super().project_heads(hidden, weight, bias)
-        from lmdeploy.pytorch.kernels.cuda.packed_linear import packed_linear
         return packed_linear(hidden, weight, bias)
 
     def pool(self, hidden: Tensor, sources: tuple[Tensor, ...], state: ConceptState,
              metadata: ConceptStateMetadata) -> tuple[Tensor, tuple[Tensor, ...]]:
         """Pool hidden and every Encoder source before replacing their
         carries."""
-        import triton
-
-        from lmdeploy.pytorch.kernels.cuda.concept_state import pool_rows, update_carry
         inputs = tuple(value.contiguous() for value in (hidden, *sources))
         bank = state.encoder_bank_pool
         carries = (state.encoder_pool, *(bank.select(2, i) for i in range(len(sources))))
@@ -43,9 +48,6 @@ class CudaConceptStateImpl(ConceptStateImpl):
               metadata: ConceptStateMetadata) -> tuple[Tensor, tuple[Tensor, ...]]:
         """Read old latest and new concept positions, then publish the new
         latest."""
-        import triton
-
-        from lmdeploy.pytorch.kernels.cuda.concept_state import align_rows, update_latest
         inputs = tuple(value.contiguous() for value in (concepts, *sources))
         bank = state.latest_predictor_bank
         latest = (state.latest_concept, *(bank.select(1, i) for i in range(len(sources))))

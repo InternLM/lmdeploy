@@ -111,6 +111,19 @@ def _has_module_spec(name: str) -> bool:
     return True
 
 
+_WARNED_OPTIONAL_DEPS: set[str] = set()
+
+
+def warn_missing_optional_dep(key: str, message: str, *args, always: bool = False) -> None:
+    """Log an optional Hopper dependency fallback without repeating it at
+    backend init."""
+    if not always and key in _WARNED_OPTIONAL_DEPS:
+        return
+    from lmdeploy.utils import get_logger
+    _WARNED_OPTIONAL_DEPS.add(key)
+    get_logger('lmdeploy').warning(message, *args)
+
+
 def check_ncp_runtime(device, config=None):
     """Check the CUDA dependencies used by NCP's explicit operator paths."""
     if str(device).split(':')[0] != 'cuda':
@@ -120,21 +133,23 @@ def check_ncp_runtime(device, config=None):
     for package in ('transformer_engine', 'fla', 'flash_attn_interface'):
         if not _has_module_spec(package):
             raise ImportError(f'NCP execution requires {package}.')
-    import torch
-    if torch.cuda.is_available() and torch.cuda.get_device_capability(device) == (9, 0):
-        from lmdeploy.utils import get_logger
-        logger = get_logger('lmdeploy')
+    from lmdeploy.pytorch.kernels.cuda.utils import is_hopper
+    if is_hopper(device):
         if not _has_module_spec('ncp_flash_mla'):
-            logger.warning(
+            warn_missing_optional_dep(
+                'ncp_flash_mla',
                 'Optional package ncp_flash_mla is not installed on Hopper; '
-                'compact MLA KV cache will be disabled (falling back to expanded FA3 KV cache, ~20x KV memory).'
+                'compact MLA KV cache is disabled (falling back to expanded FA3 KV cache, ~20x KV memory).',
+                always=True,
             )
         missing_cute = [pkg for pkg in ('cutlass.cute', 'cuda.bindings') if not _has_module_spec(pkg)]
         if missing_cute:
-            logger.warning(
+            warn_missing_optional_dep(
+                'hopper_self_mudd',
                 'Optional Hopper Self-MUDD dependencies (%s) are not installed; '
                 'falling back to ordered Triton Self-MUDD kernels.',
                 ', '.join(missing_cute),
+                always=True,
             )
 
 

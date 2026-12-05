@@ -27,7 +27,7 @@
 The output uses fma(state, scale, rounded(local * scale)). Do not replace this with generic fused recurrent decode or
 change the state orientation.
 """
-from functools import lru_cache
+from functools import cache
 
 import torch
 import triton
@@ -133,7 +133,7 @@ def _chunk_output_kernel(
     tl.store(p_o, output.to(p_o.dtype.element_ty), boundary_check=(0, 1))
 
 
-@lru_cache(maxsize=1)
+@cache
 def _output_launcher():
     """Retain source tile choices with an explicit final rounding boundary."""
     return triton.autotune(

@@ -197,7 +197,7 @@ def test_mlp_projects_packed_rows(stage, rows):
 
     from lmdeploy.pytorch.nn.residual_mlp import ResidualMLP
     clock = 'concept' if stage == 'predictor' else 'text'
-    op = ResidualMLP(clock=clock)
+    op = ResidualMLP()
     torch.manual_seed(42)
     def tensor(*shape):
         return torch.randn(*shape, device='cuda', dtype=torch.bfloat16) * 0.02

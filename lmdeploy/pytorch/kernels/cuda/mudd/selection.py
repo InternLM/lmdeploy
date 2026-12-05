@@ -1,18 +1,13 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Hopper BF16 routing schedules, by the rows executed by this call."""
-from functools import lru_cache
-
 import torch
 
-
-@lru_cache(None)
-def _is_hopper(device):
-    return torch.cuda.get_device_capability(device) == (9, 0)
+from ..utils import is_hopper
 
 
 def supports_fused_routes(spec, rows):
     return (spec.eps == 1e-6 and rows.is_cuda and rows.dtype == torch.bfloat16
-            and rows.ndim == 2 and rows.shape[1] == 4096 and _is_hopper(rows.device))
+            and rows.ndim == 2 and rows.shape[1] == 4096 and is_hopper(rows.device))
 
 
 def cross_schedule(sources, rows, captured):

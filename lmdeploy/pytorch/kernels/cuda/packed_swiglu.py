@@ -8,6 +8,9 @@ import triton
 import triton.language as tl
 from torch.nn import functional as F
 
+from .packed_linear import packed_linear
+from .utils import is_hopper
+
 
 @triton.jit
 def _swiglu(
@@ -71,17 +74,14 @@ def _gate_up_swiglu(x, weight, output, rows, features: tl.constexpr, width: tl.c
     tl.store(output + row[:, None] * width + tile + tl.arange(0, BN)[None, :], result, row[:, None] < rows)
 
 
-def gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor, *, concept_clock: bool = False) -> torch.Tensor:
+def gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Project and activate packed FFN rows using the checkpoint's gate/up
     layout."""
-    from .packed_linear import packed_linear
-
-    del concept_clock
     rows, features = x.shape
     if (rows == 0 or features != 4096 or weight.shape != (24576, features)
             or not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != x.dtype
             or not x.is_contiguous() or not weight.is_contiguous()
-            or torch.cuda.get_device_capability(x.device) != (9, 0)):
+            or not is_hopper(x.device)):
         return swiglu(packed_linear(x, weight))
     if rows > 32:
         # Dense gate/up is faster above 32 rows on Hopper and preserves bit-exact BF16 rounding.

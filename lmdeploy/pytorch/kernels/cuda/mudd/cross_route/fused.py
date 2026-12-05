@@ -11,7 +11,7 @@ from triton.language.extra.cuda import libdevice
 
 from lmdeploy.pytorch.backends.mudd import CrossMuddWeights, MuddStreams
 
-from ..inputs import validate_cross_inputs
+from ..inputs import load_gain, validate_cross_inputs
 
 
 @triton.jit
@@ -47,15 +47,6 @@ def create_cross_gelu_table(device: torch.device | str) -> torch.Tensor:
         return _cross_gelu_table(index)
 
 
-@triton.jit
-def _load_gain(ptr, offsets, PREPARED: tl.constexpr):
-    gain = tl.load(ptr + offsets).to(tl.float32)
-    if not PREPARED:
-        # Match the checkpoint's (BF16 parameter + 1) rounding even without prepared weights.
-        gain = (gain + 1.0).to(tl.bfloat16).to(tl.float32)
-    return gain
-
-
 @triton.jit(do_not_specialize=['rows'])
 def _cross_route_full(Current, InvRms, RouterGain, W1, W2, Bias, Sources, Streams, SourceGain, PostGain, Gate,
                       GeluTable, Out, SourceRows, rows, SOURCES: tl.constexpr, HIDDEN: tl.constexpr,
@@ -71,7 +62,7 @@ def _cross_route_full(Current, InvRms, RouterGain, W1, W2, Bias, Sources, Stream
     for block in range(HIDDEN // BLOCK_K):
         features = block * BLOCK_K + tile
         x = tl.load(Current + row * HIDDEN + features).to(tl.float32)
-        gain = _load_gain(RouterGain, features, ROUTER_PREPARED)
+        gain = load_gain(RouterGain, features, ROUTER_PREPARED)
         normalized = ((x * inv) * gain).to(tl.bfloat16).to(tl.float32)
         w1 = tl.load(W1 + channels[:, None] * HIDDEN + features[None, :], channels[:, None] < width, 0)
         proj = tl.fma(w1.to(tl.float32), normalized[None, :], proj)
@@ -85,7 +76,7 @@ def _cross_route_full(Current, InvRms, RouterGain, W1, W2, Bias, Sources, Stream
     scores += tl.load(Bias + channels, channels < width, 0).to(tl.float32)
 
     features = tl.arange(0, HIDDEN)
-    source_gain = _load_gain(SourceGain, features, SOURCE_PREPARED)
+    source_gain = load_gain(SourceGain, features, SOURCE_PREPARED)
     source_row = row if SourceRows is None else tl.load(SourceRows + row)
     normalized_sources = ()
     for source in tl.static_range(SOURCES):
@@ -113,7 +104,7 @@ def _cross_route_full(Current, InvRms, RouterGain, W1, W2, Bias, Sources, Stream
             inv_output = libdevice.rsqrt(tl.sum(mixed * mixed, 0) / HIDDEN + (EPS * denominator) * denominator)
         else:
             inv_output = libdevice.rsqrt(tl.sum(mixed * mixed, 0) / HIDDEN + EPS)
-        post_gain = _load_gain(PostGain, role * HIDDEN + features, POST_PREPARED)
+        post_gain = load_gain(PostGain, role * HIDDEN + features, POST_PREPARED)
         gate = tl.load(Gate + role).to(tl.float32)
         if not GATE_PREPARED:
             gate = libdevice.tanh(gate)

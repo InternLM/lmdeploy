@@ -12,7 +12,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from .packed_linear import packed_linear
+from .packed_linear import grouped_bmm_linear, packed_linear
+from .packed_swiglu import gate_up_swiglu
 
 
 @triton.jit
@@ -276,24 +277,15 @@ def _down_project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     count."""
     rows = hidden.size(0)
     groups = 4
-    out_features, in_features = weight.shape
+    out_features = weight.shape[0]
     if not 0 < rows < 1024 or out_features % groups:
         return packed_linear(hidden, weight)
     # A single GEMM can select a different K reduction at these row counts.
     # Batch independent output-channel groups so each dot product spans the full K.
-    output = hidden.new_empty((rows, out_features))
-    group_width = out_features // groups
-    weights = weight.reshape(groups, group_width, in_features)
-    torch.bmm(hidden.expand(groups, -1, -1),
-              weights.transpose(1, 2),
-              out=output.view(rows, groups, group_width).transpose(0, 1))
-    return output
+    return grouped_bmm_linear(hidden, weight, groups)
 
 
-def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block, prepared_scales=False,
-                 *, concept_clock=False):
-    from .packed_swiglu import gate_up_swiglu
-
+def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc1, fc2, block, prepared_scales=False):
     n = len(residual)
     attention = attention.contiguous()
     residual = residual.contiguous()
@@ -305,7 +297,7 @@ def residual_mlp(attention, residual, attention_scale, post_scale, mlp_scale, fc
         mlp_scale = mlp_scale + 1.0
     post_norm[(n,)](attention, residual, attention_scale, post_scale, sums, normalized, n, 4096,
                     XBLOCK=1, R0_BLOCK=1024, num_warps=8, enable_fp_fusion=True)
-    activated = gate_up_swiglu(normalized, fc1, concept_clock=concept_clock)
+    activated = gate_up_swiglu(normalized, fc1)
     projected = _down_project(activated, fc2)
     output = torch.empty_like(attention)
     finish[(n,)](attention, output, projected, residual, sums, attention_scale, mlp_scale, n, 4096,

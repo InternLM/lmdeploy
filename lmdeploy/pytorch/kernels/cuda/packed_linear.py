@@ -5,6 +5,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from .utils import is_hopper
+
 
 @triton.jit(do_not_specialize=['rows'])
 def _packed_mm(x, weight, bias, output, rows, width: tl.constexpr, features: tl.constexpr,
@@ -31,6 +33,21 @@ def _packed_mm(x, weight, bias, output, rows, width: tl.constexpr, features: tl.
              (row[:, None] < rows) & (col[None, :] < width))
 
 
+def grouped_bmm_linear(x: torch.Tensor, weight: torch.Tensor, groups: int) -> torch.Tensor:
+    """Split output channels into batched full-K GEMMs to avoid small-M
+    split-K."""
+    rows, features = x.shape
+    width = weight.shape[0]
+    group_width = width // groups
+    output = x.new_empty((rows, width))
+    x_contig = x.contiguous()
+    w_contig = weight.contiguous().reshape(groups, group_width, features)
+    torch.bmm(x_contig.expand(groups, -1, -1),
+              w_contig.transpose(1, 2),
+              out=output.view(rows, groups, group_width).transpose(0, 1))
+    return output
+
+
 def packed_linear(x, weight, bias=None, *, groups=1, tile_n=None):
     """Project live rows.
 
@@ -45,18 +62,10 @@ def packed_linear(x, weight, bias=None, *, groups=1, tile_n=None):
             and width % 32 == 0 and features % 16 == 0
             and ((width >= 512 and features >= 1536)
                  or (rows >= 64 and width >= 4096 and features >= 512))
-            and torch.cuda.get_device_capability(x.device) == (9, 0)):
+            and is_hopper(x.device)):
         # Splitting N into two batched GEMMs prevents cuBLAS split-K on small M while matching
         # full-K FP32 accumulation bit-for-bit across M=1..255 on Hopper.
-        out_groups = 2
-        group_width = width // out_groups
-        output = x.new_empty((rows, width))
-        x_contig = x.contiguous()
-        w_contig = weight.contiguous().reshape(out_groups, group_width, features)
-        torch.bmm(x_contig.expand(out_groups, -1, -1),
-                  w_contig.transpose(1, 2),
-                  out=output.view(rows, out_groups, group_width).transpose(0, 1))
-        return output
+        return grouped_bmm_linear(x, weight, 2)
     output = x.new_empty((rows, width))
     if rows:
         if tile_n is None:

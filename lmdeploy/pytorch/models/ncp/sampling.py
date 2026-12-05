@@ -2,6 +2,7 @@
 import torch
 
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor
+from lmdeploy.pytorch.kernels.cuda.ncp import sampling as _ncp_sampling
 
 
 class NCPLogitsProcessor(FusedLogitsProcessor):
@@ -18,8 +19,7 @@ class NCPLogitsProcessor(FusedLogitsProcessor):
 
     @staticmethod
     def _apply_temperature(scores, temperature):
-        from lmdeploy.pytorch.kernels.cuda.ncp.sampling import apply_temperature
-        return apply_temperature(scores, temperature)
+        return _ncp_sampling.apply_temperature(scores, temperature)
 
     @torch.inference_mode()
     def sampling(self, logits):
@@ -27,7 +27,6 @@ class NCPLogitsProcessor(FusedLogitsProcessor):
         if inputs.max_top_k == 1:
             return logits.argmax(-1)
 
-        from lmdeploy.pytorch.kernels.cuda.ncp.sampling import filter_top_k_top_p, sample_gumbel
         k = inputs.top_k
         vocab = logits.size(-1)
         if k is not None:
@@ -40,8 +39,8 @@ class NCPLogitsProcessor(FusedLogitsProcessor):
             threshold = logits.amax(
                 -1, keepdim=True) + inputs.min_p[:, None].log()
             logits = logits.masked_fill(logits < threshold, -float('inf'))
-        scores = filter_top_k_top_p(logits, k, inputs.top_p)
-        ids = sample_gumbel(scores, inputs.random_seeds, inputs.random_offsets)
+        scores = _ncp_sampling.filter_top_k_top_p(logits, k, inputs.top_p)
+        ids = _ncp_sampling.sample_gumbel(scores, inputs.random_seeds, inputs.random_offsets)
         if greedy_ids is not None:
             ids = torch.where(k == 1, greedy_ids, ids)
         return ids

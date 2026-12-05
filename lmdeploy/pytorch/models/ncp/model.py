@@ -6,10 +6,12 @@ import torch
 from torch import nn
 
 from lmdeploy.pytorch.backends.concept_state import ConceptState
-from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
+from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata, GatedDeltaDecodeMetadata
+from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec
 from lmdeploy.pytorch.configurations.ncp import validate_ncp_config, validate_ncp_geometry
 from lmdeploy.pytorch.distributed import get_dist_manager
+from lmdeploy.pytorch.model_inputs import StatefulWarmupPlan
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 from lmdeploy.pytorch.models.utils.model import DeployModelMixin
@@ -17,10 +19,22 @@ from lmdeploy.pytorch.nn.concept_state import ConceptStateOperator
 from lmdeploy.pytorch.nn.embedding import ParallelEmbedding
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaChunkWorkspace
 from lmdeploy.pytorch.nn.mudd import CrossMudd
+from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding_from_config
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 
 from .cache import NCPPrefillChunkPolicy
+from .concept import predict_concept
+from .decode_graph import (
+    NCPDecodeGraphInputs,
+    covering_page_graph,
+    decode_key,
+    prepare_decode,
+    text_capture_sizes,
+    warmup_decode_samples,
+)
 from .layers import NCPGatedDeltaNet, NCPLayer, NCPNorm, make_linear, make_parameter, refresh_buffer
+from .metadata import NCPMetadata, NCPRowLayout, build_concept_metadata, iter_ncp_phases
+from .prefill_graph import NCPStageGraph, packed_prefill_limit, packed_prefill_samples, prefill_capture_sizes
 from .routing import NCPConceptInjection, NCPCrossRoute, NCPRoutes
 
 
@@ -148,7 +162,6 @@ class NCPModel(nn.Module):
     def forward(self, hidden, layouts, concept_metadata, gdn_metadata, mla_metadata, state_caches, block_caches,
                 stage_graphs=None, checkpoints=()):
         """Advance both clocks once for one bounded, packed execution phase."""
-        from .concept import predict_concept
         # Prepare from this forward's bound pages. Capture records preparation so
         # replay uses the updated page table, row order, and lengths of each clock.
         text_mla = self.encoder.layers[3].attention.prepare_compact_plan(mla_metadata[0], block_caches)
@@ -208,7 +221,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             raise ValueError('NCP requires a BF16 LM head for the current numerical contract.')
         self.config = config
         self.ctx_mgr = ctx_mgr
-        from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding_from_config
         with torch.device(device if device is not None else torch.get_default_device()):
             self.rotary = build_rotary_embedding_from_config(config, device)
         if self.rotary.inv_freq.shape != (32,) or self.rotary.inv_freq.dtype != torch.float32:
@@ -311,7 +323,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     route.prepare_norm_gain()
             for layer in stack.layers:
                 layer.prepare_norm_gains()
-                if hasattr(layer.attention, 'conv1d'):
+                if isinstance(layer.attention, NCPGatedDeltaNet):
                     attention = layer.attention
                     master = attention.conv1d.weight.detach()
                     refresh_buffer(attention, 'convolution_weight', master.to(dtype=attention.in_proj.weight.dtype))
@@ -326,15 +338,11 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
     @staticmethod
     def get_default_decode_capture_sizes(max_batch):
         """Return whole-model decode capture sizes in text requests."""
-        from .decode_graph import text_capture_sizes
         return text_capture_sizes(max_batch)
 
     def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=None):
         """Yield prefill lengths and paired text and concept decode warmup
         samples."""
-        from .decode_graph import warmup_decode_samples
-        from .prefill_graph import packed_prefill_samples, prefill_capture_sizes
-
         if prefill_cap:
             prefill_cap = min(prefill_cap, self.model.gdn_workspace.max_rows)
             for rows in prefill_capture_sizes(prefill_cap):
@@ -348,8 +356,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
     def create_prefill_stage_graphs(self, max_tokens):
         """Create one prefill graph manager per stack using its own row
         budget."""
-        from .prefill_graph import NCPStageGraph, packed_prefill_limit
-
         max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
         # Stages run sequentially against one workspace. Cold GDN captures
         # leave only temporary allocations in this shared pool.
@@ -385,7 +391,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
     def get_cudagraph_extra_key(self, ncp_metadata, kernel_block_size, *, pages_per_request=0, **kwargs):
         """Distinguish concept and page-table capacities within a text batch
         bucket."""
-        from .decode_graph import decode_key
         reserved_pages = self._decode_graph_pages(pages_per_request, kernel_block_size)
         return decode_key(ncp_metadata, kernel_block_size, reserved_pages)
 
@@ -395,12 +400,10 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         stacks = (self.model.encoder, self.model.predictor, self.model.decoder)
         if not all(stack.layers[3].attention.compact_cache for stack in stacks):
             return None
-        from .decode_graph import covering_page_graph
         return covering_page_graph(key, runners)
 
     def make_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
         """Allocate fixed input storage for this text/concept graph bucket."""
-        from .decode_graph import NCPDecodeGraphInputs
         graph_meta.step_meta_plan = None
         pages_per_request = (graph_meta.num_blocks + graph_meta.max_batchs - 1) // graph_meta.max_batchs
         reserved_pages = self._decode_graph_pages(pages_per_request, kwargs['kernel_block_size'])
@@ -423,7 +426,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
     def get_stateful_warmup_plans(self, max_batch_size, max_prefill_tokens):
         """Warm a full prefill phase and batched decode across a pooling
         boundary."""
-        from lmdeploy.pytorch.model_inputs import StatefulWarmupPlan
         rows = self.model.gdn_workspace.max_rows
         batch = min(max_batch_size, rows)
         # Warm the largest execution phase, then the request-parallel state
@@ -444,7 +446,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None, context=None):
         """Bind packed inputs to engine-owned state slots and KV pages for this
         step."""
-        from .metadata import NCPMetadata
         context = context or self.ctx_mgr.current_context()
         if context.sequence_info is None:
             raise ValueError('NCP requires authoritative host sequence metadata.')
@@ -461,9 +462,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                 inputs_embeds=None, ncp_metadata=None, sequence_info=None, state_caches=None, block_caches=None,
                 block_offsets=None, kernel_block_size=64, is_dummy=False, output_ranges=None,
                 **kwargs):
-        from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
-
-        from .metadata import NCPRowLayout, build_concept_metadata, iter_ncp_phases
         if not self._weights_ready:
             raise RuntimeError('NCP requires a complete weight load before execution.')
         if ncp_metadata is None or sequence_info is None:
@@ -480,7 +478,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         step = kwargs.get('decode_step')
         if step is None and kwargs.get('is_decoding', False) and self.support_cuda_graph(
                 input_ids=input_ids, ncp_metadata=ncp_metadata, inputs_embeds=inputs_embeds):
-            from .decode_graph import prepare_decode
             step = prepare_decode(self, dict(ncp_metadata=ncp_metadata, block_offsets=block_offsets,
                                              kernel_block_size=kernel_block_size))
         if step is not None:
@@ -498,7 +495,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         result = None
         budget = self.model.gdn_workspace.max_rows
         if not kwargs.get('is_decoding') and not ncp_metadata.fits_single_phase(budget):
-            from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
             if not is_preparing_prefill():
                 ncp_metadata = ncp_metadata.with_prompt_tail(sequence_info, budget, kwargs.get('stage_graphs'))
         phases = iter_ncp_phases(sequence_info, budget, ncp_metadata)

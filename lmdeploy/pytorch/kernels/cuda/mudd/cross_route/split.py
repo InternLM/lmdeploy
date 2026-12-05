@@ -6,15 +6,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ..inputs import validate_cross_inputs
-
-
-@triton.jit
-def _get_gain(ptr, offsets, zero_centered: tl.constexpr):
-    gain = tl.load(ptr + offsets)
-    if zero_centered:
-        gain = (gain.to(tl.float32) + 1.).to(tl.bfloat16)
-    return gain.to(tl.float32)
+from ..inputs import load_gain, validate_cross_inputs
 
 
 @triton.jit
@@ -43,7 +35,7 @@ def _project_and_norm(current, reciprocal, gain, w1, banks, bank_strides, partia
             hidden = task * (4096 // GROUPS) + tl.arange(0, 4096 // GROUPS)
             x = tl.load(current + tile * stride_row + hidden).to(tl.float32)
             inv = tl.load(reciprocal + tile * stride_inv).to(tl.float32)
-            norm = (x * inv * _get_gain(gain, hidden, ZERO_CENTERED)).to(tl.bfloat16)
+            norm = (x * inv * load_gain(gain, hidden, not ZERO_CENTERED)).to(tl.bfloat16)
             weights = tl.load(w1 + columns[:, None] * 4096 + hidden[None, :], columns[:, None] < width, 0.)
             sums = tl.sum(weights.to(tl.float32) * norm.to(tl.float32)[None, :], 1)
             tl.store(partials + (tile * GROUPS + task) * width + columns, sums, columns < width)
@@ -55,7 +47,7 @@ def _project_and_norm(current, reciprocal, gain, w1, banks, bank_strides, partia
                 k = task * (4096 // GROUPS) + block * 64 + tl.arange(0, 64)
                 raw = tl.load(current + batch[:, None] * stride_row + k[None, :], batch[:, None] < rows, 0.)
                 normalized = (raw.to(tl.float32) * inv_batch[:, None] *
-                              _get_gain(gain, k, ZERO_CENTERED)[None, :]).to(tl.bfloat16)
+                              load_gain(gain, k, not ZERO_CENTERED)[None, :]).to(tl.bfloat16)
                 matrix = tl.load(w1 + columns[None, :] * 4096 + k[:, None], columns[None, :] < width, 0.)
                 accumulator = tl.dot(normalized, matrix, accumulator)
             offsets = (batch[:, None] * GROUPS + task) * width + columns[None, :]
@@ -135,7 +127,7 @@ def _score_and_mix(partials, w2, bias, inverse, banks, bank_strides, streams, st
             scale = tl.load(inverse + i * rows + row)
             source = tl.load(banks[i] + source_row * bank_strides[i] + features).to(tl.float32)
             mixed = tl.fma(source, probability * scale, mixed)
-        mixed *= _get_gain(source_gain, features, RAW_SOURCE_GAIN)
+        mixed *= load_gain(source_gain, features, not RAW_SOURCE_GAIN)
         rms = libdevice.rsqrt(tl.sum(mixed * mixed, 0) / 4096. + 1.e-6)
         residual = streams[0]
         stride = stream_strides[0]
@@ -143,7 +135,7 @@ def _score_and_mix(partials, w2, bias, inverse, banks, bank_strides, streams, st
             residual = tl.where(role == i, streams[i], residual)
             stride = tl.where(role == i, stream_strides[i], stride)
         base = tl.load(residual + row * stride + features).to(tl.float32)
-        post = _get_gain(post_gain, role * 4096 + features, RAW_POST_GAIN)
+        post = load_gain(post_gain, role * 4096 + features, not RAW_POST_GAIN)
         multiplier = libdevice.tanh(tl.load(gate + role).to(tl.float32))
         tl.store(output + (role * rows + row) * 4096 + features, tl.fma(multiplier, mixed * rms * post, base))
 
@@ -162,7 +154,7 @@ def _mix_streams(coefficients, banks, bank_strides, streams, stream_strides, sou
         values = tl.load(banks[i] + source_row * bank_strides[i] + hidden).to(tl.float32)
         prob = tl.load(coefficients + (row * 4 + roles) * SOURCES + i)
         mixed = tl.fma(prob[:, None], values[None, :], mixed)
-    mixed *= _get_gain(source_gain, hidden, RAW_SOURCE_GAIN)[None, :]
+    mixed *= load_gain(source_gain, hidden, not RAW_SOURCE_GAIN)[None, :]
     rms = libdevice.rsqrt(tl.sum(mixed * mixed, 1) / 4096. + 1.e-6)
     residual = tl.full((ROLES,), 0, tl.int32) + streams[0]
     stride = tl.full((ROLES,), stream_strides[0], tl.int64)
@@ -170,7 +162,7 @@ def _mix_streams(coefficients, banks, bank_strides, streams, stream_strides, sou
         residual = tl.where(roles == i, streams[i], residual)
         stride = tl.where(roles == i, stream_strides[i], stride)
     base = tl.load(residual[:, None] + row * stride[:, None] + hidden[None, :]).to(tl.float32)
-    post = _get_gain(post_gain, roles[:, None] * 4096 + hidden[None, :], RAW_POST_GAIN)
+    post = load_gain(post_gain, roles[:, None] * 4096 + hidden[None, :], not RAW_POST_GAIN)
     multiplier = libdevice.tanh(tl.load(gate + roles).to(tl.float32))
     y = tl.fma(mixed * rms[:, None] * post, multiplier[:, None], base)
     tl.store(output + (roles[:, None] * rows + row) * 4096 + hidden[None, :], y)

@@ -1,6 +1,18 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Tensor contracts for fused Cross-MUDD routing."""
 import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def load_gain(ptr, offsets, PREPARED: tl.constexpr):
+    """Load a prepared gain or round (zero-centered BF16 weight + 1) to
+    BF16."""
+    gain = tl.load(ptr + offsets).to(tl.float32)
+    if not PREPARED:
+        gain = (gain + 1.0).to(tl.bfloat16).to(tl.float32)
+    return gain
 
 
 def validate_cross_inputs(current, sources, streams, reciprocal, weights, source_rows=None):

@@ -289,7 +289,7 @@ class NCPLayer(nn.Module):
     def __init__(self, config, index, dtype, device, *, layer_id, clock):
         super().__init__()
         self.input_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'zero_centered', dtype, device)
-        self.residual_mlp = ResidualMLP(clock=clock)
+        self.residual_mlp = ResidualMLP()
         attention_cls = NCPMLAttention if index % 4 == 3 else NCPGatedDeltaNet
         self.attention = attention_cls(config, dtype, device, layer_id=layer_id, clock=clock)
         self.post_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'zero_centered', dtype, device)

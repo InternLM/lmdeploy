@@ -161,7 +161,16 @@ def test_compact_decode_graph_rebinds_pages_and_skips_padding(page_size):
     flash_mla = pytest.importorskip('ncp_flash_mla')
     if not hasattr(flash_mla, 'prepare_ncp_decode_metadata'):
         pytest.skip('NCP FlashMLA wheel lacks prepared decode metadata')
-    from lmdeploy.pytorch.kernels.cuda.compact_mla import append_compact_kv, compact_decode, prepare_compact_decode
+    from lmdeploy.pytorch.kernels.cuda.compact_mla import (
+        _absorb_query,
+        append_compact_kv,
+        decode_absorbed_query,
+        prepare_compact_decode,
+    )
+
+    def compact_decode(q, kv, scale_pages, m, key_weight, value_weight, k_gain, decode_plan=None):
+        absorbed = _absorb_query(q, key_weight, k_gain)
+        return decode_absorbed_query(absorbed, kv, scale_pages, m, value_weight, decode_plan)
 
     torch.manual_seed(312)
     history = (page_size - 1, page_size + 1, 2 * page_size + 1, 0)

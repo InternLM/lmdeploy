@@ -61,3 +61,28 @@ def supports_tma(device=None):
 def supports_pdl():
     """Whether Triton programmatic dependent launch is available."""
     return is_cuda() and torch.cuda.get_device_capability()[0] >= 9
+
+
+_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
+
+
+@functools.cache
+def _is_hopper_device(device_index: int) -> bool:
+    return _GET_DEVICE_CAPABILITY(device_index) == (9, 0)
+
+
+def is_hopper(device=None) -> bool:
+    """Return True when ``device`` is a CUDA Hopper (SM90) GPU."""
+    if not torch.cuda.is_available():
+        return False
+    if torch.cuda.get_device_capability is not _GET_DEVICE_CAPABILITY:
+        return torch.cuda.get_device_capability(device) == (9, 0)
+    if device is None:
+        index = torch.cuda.current_device()
+    elif isinstance(device, int):
+        index = device
+    else:
+        index = torch.device(device).index
+        if index is None:
+            index = torch.cuda.current_device()
+    return _is_hopper_device(index)

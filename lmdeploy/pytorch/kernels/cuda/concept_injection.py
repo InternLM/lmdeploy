@@ -12,6 +12,9 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+# IEEE-754 float32 representation of 1e-5 used by the reference concept-route RMSNorm.
+_CONCEPT_ROUTE_EPS = tl.constexpr(9.999999747378752e-06)
+
 
 @triton.jit
 def concept_injection(
@@ -66,7 +69,7 @@ def concept_injection(
         tmp7 = tmp6.to(tl.float32)
         tmp8 = 4096.0
         tmp9 = tmp4 / tmp8
-        tmp10 = 9.999999747378752e-06
+        tmp10 = _CONCEPT_ROUTE_EPS
         tmp11 = tmp9 + tmp10
         tmp12 = libdevice.rsqrt(tmp11)
         tmp13 = tmp7 * tmp12
@@ -91,7 +94,7 @@ def _concept_injection_add(
     cols = tl.arange(0, R0_BLOCK).to(tl.int64)
     hidden = tl.load(in_ptr0 + row * 4096 + cols).to(tl.float32)
     sum_sq = tl.sum(hidden * hidden, axis=0)
-    inv_rms = libdevice.rsqrt(sum_sq / 4096.0 + 9.999999747378752e-06)
+    inv_rms = libdevice.rsqrt(sum_sq / 4096.0 + _CONCEPT_ROUTE_EPS)
     scale = tl.load(in_ptr1 + cols, eviction_policy='evict_last').to(tl.float32)
     diag = tl.load(in_ptr2 + cols, eviction_policy='evict_last').to(tl.float32)
     # Materialize the BF16 delta before stream addition so rounding matches separate add_rows bit-for-bit.
