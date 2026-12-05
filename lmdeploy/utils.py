@@ -408,7 +408,7 @@ def get_max_batch_size(device_type: str):
     Args:
         device_type (str): the type of device
     """
-    assert device_type in ['cuda', 'ascend', 'maca', 'camb']
+    assert device_type in ['cuda', 'ascend', 'maca', 'camb', 'xpu']
     if device_type == 'cuda':
         max_batch_size_map = {'a100': 384, 'a800': 384, 'h100': 1024, 'h800': 1024, 'l20y': 1024, 'h200': 1024}
         import torch
@@ -425,6 +425,8 @@ def get_max_batch_size(device_type: str):
         return 256
     elif device_type == 'camb':
         return 256
+    elif device_type == 'xpu':
+        return 128
 
 
 def is_bf16_supported(device_type: str = 'cuda'):
@@ -467,6 +469,9 @@ def is_bf16_supported(device_type: str = 'cuda'):
         return True
     elif device_type == 'rocm':
         return True
+    elif device_type == 'xpu':
+        import torch
+        return torch.xpu.is_bf16_supported()
     else:
         return False
 

@@ -8,6 +8,7 @@ from ..check_env.model import ModelChecker
 from ..check_env.torch import TorchChecker
 from ..check_env.transformers import TransformersChecker
 from ..config import DistConfig
+from ..devices import get_torch_device_type
 from ..disagg.config import EngineRole
 
 
@@ -32,7 +33,7 @@ class EngineChecker(BaseChecker):
         device_type = engine_config.device_type
 
         # pytorch
-        torch_checker = TorchChecker(logger=logger)
+        torch_checker = TorchChecker(device=get_torch_device_type(device_type), logger=logger)
 
         if device_type == 'cuda':
             # triton
@@ -43,6 +44,8 @@ class EngineChecker(BaseChecker):
             triton_checker = TritonChecker(logger=logger)
             triton_checker.register_required_checker(cuda_checker)
             self.register_required_checker(triton_checker)
+        elif device_type == 'xpu':
+            self.register_required_checker(torch_checker)
         else:
             # deeplink
             from ..check_env.deeplink import DeeplinkChecker

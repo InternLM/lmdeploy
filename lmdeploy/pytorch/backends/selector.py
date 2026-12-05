@@ -23,6 +23,9 @@ def _get_backend() -> type[OpsBackend]:
     if device_type == 'camb':
         from .dlinfer.camb import CambOpsBackend
         return CambOpsBackend
+    if device_type == 'xpu':
+        from .xpu import XpuOpsBackend
+        return XpuOpsBackend
     else:
         raise RuntimeError(f'Unsupported device type: {device_type}')
 
