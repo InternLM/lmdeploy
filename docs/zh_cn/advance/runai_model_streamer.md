@@ -40,6 +40,7 @@ export RUNAI_STREAMER_S3_ENDPOINT=https://s3.example.com
 export AWS_DEFAULT_REGION=us-east-1
 export RUNAI_STREAMER_S3_UNSIGNED=1
 export RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING=0
+export AWS_EC2_METADATA_DISABLED=true
 
 lmdeploy serve api_server s3://my-bucket/my-model \
   --backend pytorch \
@@ -57,8 +58,15 @@ lmdeploy serve api_server s3://my-bucket/my-model \
 带索引权重随后按 `model.safetensors.index.json` 中的对象名直接读取，
 无需再次列举。无索引权重只读取根目录的 `model.safetensors`。
 并发数应按 endpoint 与负载选择，示例中的 `4` 不是通用上限。
+在一次 S3 兼容存储实测中，官方 Run:ai 0.17.0 的原生 S3 客户端在
+`concurrency=8` 读取大张量时出现 `NOT_INITIALIZED` 并停滞；改为
+`concurrency=4` 后，同一张量和 TP=2 服务均加载成功。遇到此错误时可降低
+并发数。匿名访问且不使用 EC2 实例角色时，设置
+`AWS_EC2_METADATA_DISABLED=true` 可避免无谓的实例元数据探测；
+若凭证依赖实例角色，则不要设置。
 
 S3 路径会自动选择 PyTorch Run:ai 加载器，故可省略 `--load-format`。
+未指定时 LMDeploy 默认 `distributed=false`。
 `distributed=false` 时各 rank 将权重流式加载到 CPU；`distributed=true`
 时 Run:ai 将权重加载到 CUDA，并在 GPU 进程组的 rank 间共享读取。
 两种模式都传入 `owned=True`，模型加载代码可保留或修改输出张量。

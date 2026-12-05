@@ -42,6 +42,7 @@ export RUNAI_STREAMER_S3_ENDPOINT=https://s3.example.com
 export AWS_DEFAULT_REGION=us-east-1
 export RUNAI_STREAMER_S3_UNSIGNED=1
 export RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING=0
+export AWS_EC2_METADATA_DISABLED=true
 
 lmdeploy serve api_server s3://my-bucket/my-model \
   --backend pytorch \
@@ -61,10 +62,16 @@ requires `ListBucket` and `GetObject`; indexed weight loading then uses the
 shard names in `model.safetensors.index.json` without a second listing.
 Unindexed weight loading reads only the root `model.safetensors`. Choose
 concurrency for your S3 endpoint and workload; `4` above is an example, not a
-limit.
+limit. On one S3-compatible endpoint, the official Run:ai 0.17.0 S3 client
+stalled on a large tensor at `concurrency=8` with native `NOT_INITIALIZED`
+errors; `concurrency=4` loaded the same tensor and a TP=2 service. Reduce
+concurrency if this error occurs. For anonymous access outside EC2,
+`AWS_EC2_METADATA_DISABLED=true` avoids unnecessary instance-metadata probes;
+omit it when credentials come from an instance role.
 
 S3 paths select the PyTorch Run:ai loader automatically, so `--load-format` is
-optional. With `distributed=false`, each rank streams to CPU. With
+optional. LMDeploy defaults to `distributed=false` when it is omitted. With
+`distributed=false`, each rank streams to CPU. With
 `distributed=true`, Run:ai streams to CUDA and shares reads across ranks in
 the GPU process group. Both modes pass `owned=True`, so model loaders can
 retain or modify yielded tensors. The `concurrency` and `memory_limit`
