@@ -352,6 +352,7 @@ class Qwen4Attention(nn.Module):
         if chunk_rows == 0:
             raise ValueError(f'Qwen4 QSA needs {row_bytes} workspace bytes for one query row. '
                              'Increase LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB.')
+        reader_rows = min(chunk_rows, max(1, _QSA_READER_TILE_BYTES // row_bytes))
         prefill_scores = None
         if index_query is not None and not metadata.is_decoding:
             # Growing contexts otherwise leave hundreds of different large score
@@ -361,13 +362,14 @@ class Qwen4Attention(nn.Module):
             available = _score_workspace_bytes() // 4 - rows * (width + 1 + topk)
             elements = 1 << (rows * max_groups - 1).bit_length()
             if elements > available:
-                elements = max(max_groups, elements // 2)
+                # At least one complete reader tile must fit or the score
+                # partition would change FlashInfer's softmax reduction.
+                elements = max(min(rows, reader_rows) * max_groups, elements // 2)
             chunk_rows = min(chunk_rows, elements // max_groups)
             prefill_scores = torch.empty(elements, device=query.device, dtype=torch.float32)
 
         # FlashInfer selects the softmax split from the number of query rows.
         # Preserve the SM90 reader tiling when batching more index queries.
-        reader_rows = min(chunk_rows, max(1, _QSA_READER_TILE_BYTES // row_bytes))
         chunk_rows = max(1, chunk_rows // reader_rows) * reader_rows
         data_dim = self.head_dim // 2
         key_data, key_scales = key_cache.split((data_dim, self.head_dim // 16), dim=-1)

@@ -503,3 +503,41 @@ def test_qsa_competitive_graph_uses_live_lengths_and_preserves_cutoff_ties():
             else:
                 groups = length // 4
                 assert actual[row].tolist() == [*range(groups), *([-1] * (512 - groups))]
+
+
+def test_prefill_score_budget_preserves_reader_tiles(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda import sparse_index_topk
+
+    model = Qwen4Attention(_config(), device='cpu')
+    metadata = _metadata(_step([list(range(34))], [9], [2048], page_size=64))
+    query = torch.empty(9, 16, 256, dtype=torch.bfloat16)
+    keys = torch.empty(34, 64, 2, 144, dtype=torch.uint8)
+    index_query = torch.zeros(9, 4, 128, dtype=torch.float8_e4m3fn)
+    index_cache = torch.empty(34, 16, 128, dtype=torch.float8_e4m3fn)
+    row_bytes = qwen4_attention._workspace_row_bytes(2051, metadata.max_kv_len // 4, 512)
+    reader_limit = 4 * row_bytes
+    monkeypatch.setattr(qwen4_attention, '_QSA_READER_TILE_BYTES', reader_limit)
+    allocations = []
+    tile_sizes = []
+
+    def score(q, k, table, starts, visible, begin, end, max_query_len, width, topk, out):
+        assert out.shape == (end - begin, width)
+        allocations.append(out.untyped_storage().data_ptr())
+        return out
+
+    monkeypatch.setattr(qwen4_qsa, 'score_qsa_index', score)
+    monkeypatch.setattr(sparse_index_topk, 'sparse_index_topk',
+                        lambda scores, *args, **kwargs: torch.zeros(scores.shape[0], 512, dtype=torch.int32))
+    monkeypatch.setattr(qwen4_qsa, 'expand_qsa_selection',
+                        lambda positions, groups, topk, ratio, width: torch.zeros(len(positions), width + 1))
+
+    def reader(q, *args, **kwargs):
+        tile_sizes.append(q.size(0))
+
+    for limit in (reader_limit, 16 * reader_limit):
+        monkeypatch.setattr(qwen4_attention, '_score_workspace_bytes', lambda limit=limit: limit)
+        model._attend(reader, query, query, keys, keys, index_query, index_cache, metadata)
+        assert tile_sizes == [4, 4, 1]
+        assert len(set(allocations)) == 1
+        tile_sizes.clear()
+        allocations.clear()
