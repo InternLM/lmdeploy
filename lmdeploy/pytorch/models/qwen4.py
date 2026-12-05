@@ -30,7 +30,8 @@ from .utils.model import DeployModelMixinV1, build_embedding
 
 
 class Qwen4DecoderLayer(nn.Module):
-
+    """Apply PLE, hybrid attention and routed MoE updates to the four residual
+    streams."""
     def __init__(self, config, layer_idx: int, dtype: torch.dtype, device: torch.device,
                  prefix: str, ple_embedding_dtype: torch.dtype | None):
         super().__init__()
@@ -56,6 +57,8 @@ class Qwen4DecoderLayer(nn.Module):
     def forward(self, residual: torch.Tensor, input_ids: torch.Tensor, context: StepContext,
                 rotary_pos_emb: tuple[torch.Tensor, torch.Tensor], gated_delta_meta: GatedDeltaMeta,
                 attn_metadata: Any):
+        """Mix streams for each sublayer and inject its output back into the
+        residual."""
         if self.ple is not None:
             residual = self.ple(residual, input_ids, context)
 
@@ -73,7 +76,7 @@ class Qwen4DecoderLayer(nn.Module):
 
 
 class Qwen4TextModel(nn.Module):
-
+    """Qwen4 text decoder with shared token positions and per-layer state."""
     def __init__(self, config, dtype: torch.dtype, device: torch.device, fp8: bool):
         super().__init__()
         self.hc_count = config.hc_count
@@ -91,6 +94,8 @@ class Qwen4TextModel(nn.Module):
         self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
 
     def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, context: StepContext, attn_metadata: Any):
+        """Expand the embeddings into residual streams and collapse them with
+        the final mixer."""
         hidden_states = self.embed_tokens(input_ids)
         cos, sin = self.rotary_emb(hidden_states, position_ids)
         rotary_pos_emb = (cos[0], sin[0])
@@ -105,6 +110,8 @@ class Qwen4TextModel(nn.Module):
 
 
 class _WeightTarget(NamedTuple):
+    """Map a checkpoint key to its parameter and optional projection or expert
+    shard."""
     parameter: str
     shard_id: str | int | None = None
     expert_id: int | None = None
@@ -148,6 +155,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
 
     @classmethod
     def update_quant_config(cls, quant_config: QuantizationConfig | None):
+        """Apply blocked FP8 GEMMs only to routed experts in the official FP8
+        checkpoint."""
         if quant_config is not None and quant_config.quant_method == 'fp8':
             # Only the routed expert GEMMs use LMDeploy's blocked-FP8 backend.
             # The PLE module owns its separately quantized embedding table.
@@ -155,6 +164,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return quant_config
 
     def get_input_embeddings(self):
+        """Return the text token embedding shared by the decoder layers."""
         return self.model.embed_tokens
 
     def support_cuda_graph(self, **kwargs):
@@ -162,14 +172,19 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return False
 
     def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, attn_metadata: Any) -> torch.Tensor:
+        """Run a packed token batch with the current scheduler context."""
         return self.model(input_ids, position_ids, self.ctx_mgr.current_context(), attn_metadata)
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None, context: StepContext = None):
+        """Supply token IDs, positions and paged metadata to the CUDA
+        runner."""
         if inputs_embeds is not None or context.input_embeddings is not None or context.is_chunk_multimodal:
             raise ValueError('Qwen4 currently supports token IDs for text inference only.')
         return dict(input_ids=context.input_ids, position_ids=context.position_ids, attn_metadata=context.attn_metadata)
 
     def _weight_targets(self):
+        """Expand fused LMDeploy parameters into the keys expected in the
+        checkpoint stream."""
         targets = {}
         for name, _ in self.named_parameters():
             if '.ple.' in name:
@@ -237,6 +252,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             del self._pending_weights[name]
 
     def process_weights_after_loading(self):
+        """Verify that all expected text weights arrived across the checkpoint
+        shards."""
         if self._pending_weights is None:
             raise ValueError('Qwen4 checkpoint did not provide weights.')
         if self._pending_weights:

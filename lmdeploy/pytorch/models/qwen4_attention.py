@@ -44,6 +44,8 @@ class Qwen4AttentionMetadata:
 
     @classmethod
     def build(cls, sequence, num_tokens: int, page_size: int, ratio: int, max_query_len: int, is_decoding: bool):
+        """Map each packed token to its request, logical position and physical
+        cache slot."""
         block_table = sequence.block_offsets.to(dtype=torch.int32).contiguous()
         query_starts = sequence.cu_seqlens_q.to(dtype=torch.int32).contiguous()
         max_kv_len = sequence.max_kv_seqlen
@@ -68,9 +70,12 @@ class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[None, Qwen4AttentionMet
 
     @property
     def key(self):
+        """Group layers with the same index compression ratio for shared step
+        preparation."""
         return type(self), self.ratio
 
     def build(self, step_context, sequence_metadata):
+        """Prepare request-relative QSA indices once for this step."""
         if step_context.is_dummy:
             return None
         cache_config = step_context.cache_config
@@ -93,6 +98,8 @@ class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[None, Qwen4AttentionMet
 
 @cache
 def _get_flashinfer_qsa(device: torch.device):
+    """Resolve the Hopper sparse paged reader used for packed NVFP4 keys and
+    values."""
     if device.type != 'cuda' or torch.cuda.get_device_capability(device) != (9, 0):
         raise NotImplementedError('Qwen4 QSA currently requires an NVIDIA SM90 GPU.')
     try:
@@ -118,6 +125,8 @@ class Qwen4Indexer(nn.Module):
         self.rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
     def forward(self, hidden_states, rotary_pos_emb, metadata, pending, compressed, page_size):
+        """Update compressed index keys and project queries when top-k
+        selection is needed."""
         from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import update_qsa_index_cache
 
         query, raw = self.index_qk_proj(hidden_states).split((self.num_heads * self.head_dim, self.head_dim), dim=-1)
@@ -180,12 +189,15 @@ class Qwen4Attention(nn.Module):
         register_step_metadata_impl(self)
 
     def get_step_metadata_provider(self):
+        """Declare the step metadata shared across the QSA layers."""
         return Qwen4AttentionMetaBuilder(self.indexer.ratio)
 
     def bind_step_meta_group(self, group_id: int):
         self._step_meta_group = group_id
 
     def get_block_cache_requests(self, context: BlockCacheRequestContext):
+        """Describe the packed K/V, completed index groups and unfinished-group
+        storage."""
         block_size = context.geometry.kernel_block_size
         ratio = self.indexer.ratio
         if block_size != context.geometry.logical_block_size or block_size % ratio:
@@ -204,16 +216,20 @@ class Qwen4Attention(nn.Module):
         )
 
     def bind_block_cache(self, binding: BlockCacheBinding):
+        """Bind this layer to its rows in the shared cache pool."""
         if binding.cache_name not in _CACHE_NAMES:
             raise ValueError(f'Unexpected Qwen4 QSA cache {binding.cache_name!r}.')
         self._cache_rows[binding.cache_name] = binding.consumer_row
 
     def _get_cache(self, block_caches):
+        """Return this layer’s four physical page views."""
         if block_caches is None or len(self._cache_rows) != len(_CACHE_NAMES):
             raise RuntimeError('Qwen4 QSA block caches are not bound.')
         return tuple(block_caches.row(name, self._cache_rows[name]) for name in _CACHE_NAMES)
 
     def _attend(self, kernel, query, gate, key_cache, value_cache, index_query, index_cache, metadata):
+        """Select causal logical tokens and run the Hopper sparse reader in
+        bounded chunks."""
         from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import expand_qsa_selection, score_qsa_index
 
         ratio, topk = self.indexer.ratio, self.indexer.block_topk
@@ -247,6 +263,8 @@ class Qwen4Attention(nn.Module):
         return output
 
     def forward(self, hidden_states, rotary_pos_emb, attn_metadata):
+        """Project and cache the current tokens, then apply gated sparse
+        attention."""
         context = get_step_ctx_manager().current_context()
         shape = hidden_states.shape
         hidden_states = hidden_states.reshape(-1, shape[-1])

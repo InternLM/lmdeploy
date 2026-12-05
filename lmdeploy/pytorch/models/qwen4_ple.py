@@ -35,6 +35,8 @@ def ple_layer_indices(config) -> list[int]:
 
 
 def _conv_history_size(config) -> int:
+    """Return the number of past tokens spanned by the dilated PLE
+    convolution."""
     return (config.ple_conv_kernel_size - 1) * config.ngram_size
 
 
@@ -81,6 +83,7 @@ def _is_prime(value: int) -> bool:
 
 def _head_vocab_sizes(base: int, num_heads: int, dense_layer_idx: int) -> list[int]:
     # Each PLE layer gets disjoint consecutive primes starting at the configured base.
+    """Compute the disjoint per-head moduli for one PLE layer."""
     primes = []
     candidate = max(2, base)
     while len(primes) < (dense_layer_idx + 1) * num_heads:
@@ -91,6 +94,7 @@ def _head_vocab_sizes(base: int, num_heads: int, dense_layer_idx: int) -> list[i
 
 
 def _hash_multipliers(config, dense_layer_idx: int) -> list[int]:
+    """Derive the per-order integer multipliers used by the checkpoint hash."""
     mask = (1 << 64) - 1
     gamma = 0x9E3779B97F4A7C15
     seed = getattr(config, 'seed', 1234) + 10007 * dense_layer_idx
@@ -106,7 +110,8 @@ def _hash_multipliers(config, dense_layer_idx: int) -> list[int]:
 
 
 class _NGramEmbedding(nn.Module):
-
+    """Gather hashed rows from the sharded checkpoint table in its storage
+    dtype."""
     def __init__(self, config, dense_layer_idx: int, dtype: torch.dtype, device=None):
         super().__init__()
         self.embed_dim = config.ple_embed_dim
@@ -155,6 +160,8 @@ class _NGramEmbedding(nn.Module):
         return torch.cat(row_ids, dim=-1)
 
     def forward(self, input_ids: torch.Tensor, previous_ids: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Hash the current token and its history, then gather and scale the
+        selected rows."""
         row_ids = self.hash_ids(input_ids, previous_ids).flatten()
         weight = self.ngram_embedding.weight
         if weight.dtype == torch.float8_e4m3fn:

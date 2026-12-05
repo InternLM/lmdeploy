@@ -35,6 +35,8 @@ def get_qwen4_quant_config(config):
 
 
 def _validate_cache_config(cache_config):
+    """Check that paged QSA and indexed recurrent states share a supported
+    local cache layout."""
     if cache_config.quant_policy != QuantPolicy.NONE:
         raise ValueError('Qwen4 manages its QSA KV cache format. Set quant_policy=0.')
     if cache_config.role != EngineRole.Hybrid or cache_config.kv_transfer_config is not None:
@@ -46,9 +48,11 @@ def _validate_cache_config(cache_config):
 
 
 class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
+    """Declare the per-request Gated DeltaNet and PLE state pools for Qwen4."""
 
     @classmethod
     def condition(cls, hf_config):
+        """Match the multimodal wrapper and its nested text configuration."""
         return hf_config.model_type in ('qwen4_moe', 'qwen4_moe_text')
 
     @classmethod
@@ -62,6 +66,8 @@ class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
               num_spec_tokens: int = 0,
               enable_replayssm: bool = False,
               **kwargs):
+        """Keep the actual KV head count while allocating only model-owned QSA
+        pages."""
         if tp != 1 or device_type not in ('auto', 'cuda'):
             raise ValueError('Qwen4 text inference requires CUDA with tp=1.')
         if is_draft_model or spec_method is not None or num_spec_tokens:
