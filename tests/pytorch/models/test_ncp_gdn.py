@@ -63,7 +63,6 @@ def test_metadata_grouping_and_empty_concept():
 
 
 def make_gdn_model(rows=256, requests=3):
-    pytest.importorskip('transformer_engine')
     config = make_config(linear_key_head_dim=128, linear_value_head_dim=128)
     context = BuildModelContext(max_batch_size=requests, max_prefill_token_num=rows)
     # This fixture tests the GDN operator with a small input width, not an
@@ -389,8 +388,7 @@ def test_warm_conv_append_matches_four_tap_reference_with_reordered_strided_slot
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA GDN output gate')
 def test_gated_rms_norm_reads_strided_gate_and_rounds_before_silu():
-    from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import gated_rms_norm
-    from lmdeploy.pytorch.kernels.cuda.norm_linear import zero_centered_rms_norm
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import gated_rms_norm, zero_centered_rms_norm
 
     generator = torch.Generator(device='cuda').manual_seed(17)
     options = dict(generator=generator, device='cuda', dtype=torch.bfloat16)
@@ -680,9 +678,11 @@ def test_grouped_gdn_projection_tma_extended_rows(rows, strided):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_gated_rms_norm_handles_variable_prefill_lengths_without_recompile():
-    pytest.importorskip('transformer_engine')
-    from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import _gated_rms_norm_kernel, gated_rms_norm
-    from lmdeploy.pytorch.kernels.cuda.norm_linear import zero_centered_rms_norm
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import (
+        _gated_rms_norm_kernel,
+        gated_rms_norm,
+        zero_centered_rms_norm,
+    )
 
     gen = torch.Generator(device='cuda').manual_seed(521)
     weight = torch.randn(128, device='cuda', dtype=torch.bfloat16, generator=gen)
@@ -722,7 +722,7 @@ def test_gdn_finish_output_projection_dispatch(monkeypatch, capability, dtype, r
     from torch.nn import functional as F
 
     from lmdeploy.pytorch.backends.cuda.gated_delta_chunk import CudaGatedDeltaChunkImpl
-    from lmdeploy.pytorch.kernels.cuda import norm_linear
+    from lmdeploy.pytorch.kernels.cuda import gated_delta_chunk as gdn_chunk_mod
     from lmdeploy.pytorch.kernels.cuda import packed_linear as packed_linear_mod
 
     spec = SimpleNamespace(num_key_heads=16, key_head_dim=128, num_value_heads=32, value_head_dim=128, norm_eps=1e-6)
@@ -734,10 +734,42 @@ def test_gdn_finish_output_projection_dispatch(monkeypatch, capability, dtype, r
         output=torch.zeros(4096, 4096, device='cuda', dtype=dtype),
     )
     calls = []
-    monkeypatch.setattr(norm_linear, 'zero_centered_rms_norm', lambda x, w, eps: x)
+    monkeypatch.setattr(gdn_chunk_mod, 'zero_centered_rms_norm', lambda x, w, eps: x)
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device=None: capability)
     monkeypatch.setattr(F, 'linear', lambda x, w: calls.append('linear') or x)
     monkeypatch.setattr(packed_linear_mod, 'packed_linear', lambda x, w, tile_n=None: calls.append('packed') or x)
 
     impl._finish(core, z, weights, decode=False)
     assert calls == (['linear'] if expect_linear else ['packed'])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_zero_centered_rms_norm_shapes_edges_and_optional_te_parity():
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import zero_centered_rms_norm
+
+    gen = torch.Generator(device='cuda').manual_seed(2026)
+    w = torch.randn(128, device='cuda', dtype=torch.bfloat16, generator=gen) * 0.5
+
+    empty = torch.empty((0, 4, 128), device='cuda', dtype=torch.bfloat16)
+    assert zero_centered_rms_norm(empty, w, 1e-6).shape == (0, 4, 128)
+
+    # Non-128 fallback keeps FP32 (weight + 1).
+    x64 = torch.randn((5, 64), device='cuda', dtype=torch.bfloat16, generator=gen)
+    w64 = torch.randn((64,), device='cuda', dtype=torch.bfloat16, generator=gen) * 0.5
+    xf = x64.float()
+    expected64 = ((xf * torch.rsqrt((xf * xf).mean(-1, keepdim=True) + 1e-6)) * (w64.float() + 1.0)).to(torch.bfloat16)
+    assert torch.equal(zero_centered_rms_norm(x64, w64, 1e-6), expected64)
+
+    # Optional bitwise check against Transformer Engine when present.
+    try:
+        import transformer_engine  # noqa: F401
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.constants import TE_DType
+    except ImportError:
+        return
+
+    for rows in (1, 7, 17, 127, 256):
+        x = torch.randn((rows, 32, 128), device='cuda', dtype=torch.bfloat16, generator=gen)
+        actual = zero_centered_rms_norm(x, w, 1e-6)
+        ref = tex.rmsnorm_fwd(x.view(-1, 128), w, 1e-6, None, None, TE_DType[torch.bfloat16], 0, True)[0].view_as(x)
+        assert torch.equal(actual, ref)

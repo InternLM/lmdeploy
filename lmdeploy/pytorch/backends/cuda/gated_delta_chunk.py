@@ -66,9 +66,9 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
 
             hidden = gated_rms_norm(core, z, weights.output_norm, self.spec.norm_eps)
         else:
-            from lmdeploy.pytorch.kernels.cuda import norm_linear as _norm_linear
+            from lmdeploy.pytorch.kernels.cuda import gated_delta_chunk as _gdn_chunk
 
-            norm = _norm_linear.zero_centered_rms_norm(core, weights.output_norm, self.spec.norm_eps)
+            norm = _gdn_chunk.zero_centered_rms_norm(core, weights.output_norm, self.spec.norm_eps)
             hidden = (norm.float() * F.silu(z.reshape_as(core).float())).to(core.dtype)
         flat = hidden.flatten(-2)
         if use_gdn_dense_out_proj(flat, weights.output):

@@ -448,7 +448,7 @@ def test_check_ncp_runtime_warns_for_missing_hopper_optional_deps(monkeypatch, c
 
     from lmdeploy.pytorch.configurations import ncp as ncp_cfg
 
-    required = {'transformer_engine', 'fla', 'flash_attn_interface'}
+    required = {'fla', 'flash_attn_interface'}
     monkeypatch.setattr(importlib.util, 'find_spec', lambda name: object() if name in required else None)
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
 

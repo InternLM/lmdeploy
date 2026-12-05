@@ -126,7 +126,7 @@ def warn_missing_optional_dep(key: str, message: str, *args, always: bool = Fals
 
 def _check_cuda_ncp_runtime(device):
     """Check CUDA dependencies used by NCP's explicit operator paths."""
-    for package in ('transformer_engine', 'fla', 'flash_attn_interface'):
+    for package in ('fla', 'flash_attn_interface'):
         if not _has_module_spec(package):
             raise ImportError(f'NCP execution requires {package}.')
     from lmdeploy.pytorch.kernels.cuda.utils import is_hopper

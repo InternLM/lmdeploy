@@ -102,7 +102,6 @@ def test_invalid_layout_rejected(histories, counts):
 def test_framework_two_clocks_continuation_and_dummy(monkeypatch):
     from lmdeploy.pytorch.backends.cuda.mla_projection import CudaMLAProjectionImpl
     monkeypatch.setattr(CudaMLAProjectionImpl, 'supports_compact', lambda *args: False)
-    pytest.importorskip('transformer_engine')
     c = make_config(qk_head_dim=192, v_head_dim=256, q_lora_rank=1536, kv_lora_rank=512,
                     num_attention_heads=24, num_key_value_heads=24, hidden_size=4096)
     # Operator fixture: the small-width parameter tree is not a deployable NCP model.

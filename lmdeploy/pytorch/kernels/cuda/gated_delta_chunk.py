@@ -311,6 +311,127 @@ def gated_rms_norm(x, gate, weight, eps):
     return output
 
 
+@triton.jit
+def _shfl_xor_f32(x, mask: tl.constexpr):
+    return tl.inline_asm_elementwise(
+        f'shfl.sync.bfly.b32 $0, $1, {mask}, 0x1f, 0xffffffff;',
+        '=f,f',
+        [x],
+        dtype=tl.float32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _unpack_bf16x4(u64):
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .b32 lo, hi;
+            mov.b64 {lo, hi}, $4;
+            shl.b32 $0, lo, 16;
+            and.b32 $1, lo, 0xffff0000;
+            shl.b32 $2, hi, 16;
+            and.b32 $3, hi, 0xffff0000;
+        }
+        """,
+        '=f,=f,=f,=f,l',
+        [u64],
+        dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _zero_centered_rms_norm_128_bf16_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    rows,
+    eps,
+    BLOCK_ROWS: tl.constexpr,
+):
+    """Match Transformer Engine rmsnorm_fwd_general_kernel (N=128, BF16,
+    zero_centered_gamma=True) bit-for-bit: 1 warp per row, 4 contiguous BF16
+    per lane via 64-bit loads, sequential FMA sum-of-squares, ascending XOR
+    butterfly warp reduction, non-FTZ rsqrt.approx.f32, and FP32 (weight +
+    1)."""
+    pid = tl.program_id(0)
+    r = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]
+    lane = tl.arange(0, 32)[None, :]
+    mask = r < rows
+    offsets = r.to(tl.int64) * 32 + lane
+    x_u64 = tl.load(x_ptr.to(tl.pointer_type(tl.uint64)) + offsets, mask=mask, other=0)
+    w_u64 = tl.load(w_ptr.to(tl.pointer_type(tl.uint64)) + lane)
+    x0, x1, x2, x3 = _unpack_bf16x4(x_u64)
+    acc = x0 * x0
+    acc = tl.fma(x1, x1, acc)
+    acc = tl.fma(x2, x2, acc)
+    acc = tl.fma(x3, x3, acc)
+    acc = acc + _shfl_xor_f32(acc, 1)
+    acc = acc + _shfl_xor_f32(acc, 2)
+    acc = acc + _shfl_xor_f32(acc, 4)
+    acc = acc + _shfl_xor_f32(acc, 8)
+    acc = acc + _shfl_xor_f32(acc, 16)
+    inv = tl.inline_asm_elementwise(
+        'rsqrt.approx.f32 $0, $1;',
+        '=f,f',
+        [tl.fma(acc, 1.0 / 128.0, eps)],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    w0, w1, w2, w3 = _unpack_bf16x4(w_u64)
+    o0 = (x0 * inv) * (w0 + 1.0)
+    o1 = (x1 * inv) * (w1 + 1.0)
+    o2 = (x2 * inv) * (w2 + 1.0)
+    o3 = (x3 * inv) * (w3 + 1.0)
+    out_u64 = tl.inline_asm_elementwise(
+        """
+        {
+            .reg .b32 lo, hi;
+            cvt.rn.bf16x2.f32 lo, $2, $1;
+            cvt.rn.bf16x2.f32 hi, $4, $3;
+            mov.b64 $0, {lo, hi};
+        }
+        """,
+        '=l,f,f,f,f',
+        [o0, o1, o2, o3],
+        dtype=tl.uint64,
+        is_pure=True,
+        pack=1,
+    )
+    tl.store(y_ptr.to(tl.pointer_type(tl.uint64)) + offsets, out_u64, mask=mask)
+
+
+def zero_centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Zero-centered RMSNorm keeping (weight + 1) in FP32.
+
+    For aligned 128-wide CUDA BF16 tensors, uses a warp-per-row Triton kernel bitwise-identical to Transformer Engine
+    2.14 rmsnorm_fwd without requiring transformer_engine.
+    """
+    matrix = x.contiguous().view(-1, x.shape[-1])
+    w = weight.contiguous().view(-1)
+    rows, width = matrix.shape
+    if w.shape != (width,):
+        raise ValueError(f'Expected RMSNorm weight shape ({width},), got {tuple(w.shape)}.')
+    if not rows:
+        return torch.empty_like(x)
+    eps_f = float(eps)
+    if (matrix.is_cuda and w.device == matrix.device and matrix.dtype == torch.bfloat16
+            and w.dtype == torch.bfloat16 and width == 128
+            and matrix.data_ptr() % 8 == 0 and w.data_ptr() % 8 == 0):
+        output = torch.empty_like(matrix)
+        _zero_centered_rms_norm_128_bf16_kernel[(triton.cdiv(rows, 8),)](
+            matrix, w, output, rows, eps_f, BLOCK_ROWS=8, num_warps=8, enable_fp_fusion=False)
+        return output.view(x.shape)
+    xf = matrix.float()
+    inv = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps_f)
+    return ((xf * inv) * (w.float() + 1.0)).to(matrix.dtype).view(x.shape)
+
+
 def unit_l2(x):
     """Use the validated fixed L2 launch, without changing FLA global state."""
     from fla.modules.l2norm import l2norm_fwd_kernel
