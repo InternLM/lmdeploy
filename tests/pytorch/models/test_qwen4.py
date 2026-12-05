@@ -80,8 +80,10 @@ def _build_cpu_model(fp8=False):
     return model, model_config
 
 
-def test_qwen4_config_uses_indexed_state_and_operator_block_caches():
+@pytest.mark.parametrize('sparse_kind', ['full_attention', 'indexed_attention'])
+def test_qwen4_config_uses_indexed_state_and_operator_block_caches(sparse_kind):
     config = _config()
+    config.text_config.layer_types[2] = sparse_kind
     model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
     assert model_config.llm_config is config.text_config
     assert model_config.num_layers == 4

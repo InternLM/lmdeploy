@@ -77,8 +77,11 @@ class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
 
         text = getattr(hf_config, 'text_config', hf_config)
         get_qwen4_quant_config(hf_config)
-        if (len(text.layer_types) != text.num_hidden_layers
-                or set(text.layer_types) != {'linear_attention', 'full_attention'}):
+        # Transformers 5.26 normalizes the on-disk 'full_attention' alias.
+        kinds = set(text.layer_types)
+        sparse = {'full_attention', 'indexed_attention'}
+        if (len(text.layer_types) != text.num_hidden_layers or 'linear_attention' not in kinds
+                or not kinds.intersection(sparse) or not kinds.issubset(sparse | {'linear_attention'})):
             raise ValueError('Qwen4 requires a mixture of Gated DeltaNet and QSA layers.')
         if text.hidden_act != 'silu' or text.output_gate_type != 'sigmoid':
             raise ValueError('Qwen4 requires SiLU for GDN convolution and sigmoid for its output gate.')
