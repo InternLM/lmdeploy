@@ -424,7 +424,8 @@ class MultimodalProcessor:
             # GLM-5.3 renders adjacent text parts without a separator. Preserve
             # them for its default tokenizer/template. Explicit request-level
             # overrides retain the existing string-content input contract.
-            preserve_parts = (isinstance(chat_template, HFChatTemplate) and chat_template.is_glm5_next
+            preserve_parts = (isinstance(chat_template, HFChatTemplate)
+                              and (chat_template.is_glm5_next or chat_template.uses_qwen4_encoder)
                               and chat_template_kwargs.get('chat_template') is None)
             prompt = [self.merge_message_content(msg, preserve_content_parts=preserve_parts) for msg in prompt]
         template_reasoning_effort = reasoning_effort
@@ -432,6 +433,11 @@ class MultimodalProcessor:
             template_reasoning_effort = chat_template_kwargs.pop('reasoning_effort', None)
         else:
             chat_template_kwargs.pop('reasoning_effort', None)
+        if isinstance(chat_template, HFChatTemplate) and chat_template.uses_qwen4_encoder:
+            return chat_template.encode_qwen4_messages(prompt,
+                                                       tools=tools,
+                                                       reasoning_effort=template_reasoning_effort,
+                                                       **chat_template_kwargs)
         prompt = chat_template.messages2prompt(prompt,
                                                tools=tools,
                                                reasoning_effort=template_reasoning_effort,
