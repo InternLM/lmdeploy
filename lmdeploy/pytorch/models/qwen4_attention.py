@@ -27,6 +27,7 @@ _INDEX_CACHE = 'qwen4_qsa_index'
 _PENDING_CACHE = 'qwen4_qsa_pending'
 _CACHE_NAMES = (_K_CACHE, _V_CACHE, _INDEX_CACHE, _PENDING_CACHE)
 _COMPETITIVE_KV_BUCKETS = (4096, 8192)
+_QSA_READER_TILE_BYTES = 32 * 1024**2
 
 
 @cache
@@ -364,6 +365,10 @@ class Qwen4Attention(nn.Module):
             chunk_rows = min(chunk_rows, elements // max_groups)
             prefill_scores = torch.empty(elements, device=query.device, dtype=torch.float32)
 
+        # FlashInfer selects the softmax split from the number of query rows.
+        # Preserve the SM90 reader tiling when batching more index queries.
+        reader_rows = min(chunk_rows, max(1, _QSA_READER_TILE_BYTES // row_bytes))
+        chunk_rows = max(1, chunk_rows // reader_rows) * reader_rows
         data_dim = self.head_dim // 2
         key_data, key_scales = key_cache.split((data_dim, self.head_dim // 16), dim=-1)
         val_data, val_scales = value_cache.split((data_dim, self.head_dim // 16), dim=-1)
@@ -389,11 +394,15 @@ class Qwen4Attention(nn.Module):
                 # and resolve score ties consistently across packed batches.
                 groups = sparse_index_topk(scores, visible, visible, topk, deterministic=True)
                 del scores
-            indices = expand_qsa_selection(metadata.positions[start:end], groups, topk, ratio, width)
-            kernel(query[start:end], key_data, val_data, indices, metadata.block_table,
-                   metadata.token_to_request[start:end], not metadata.is_decoding, output[start:end], 1.0, 1.0,
-                   output_gate=gate[start:end], k_sf=key_scales, v_sf=val_scales, backend='default')
-            del indices
+            for offset in range(start, end, reader_rows):
+                stop = min(offset + reader_rows, end)
+                indices = expand_qsa_selection(
+                    metadata.positions[offset:stop],
+                    None if groups is None else groups[offset - start:stop - start], topk, ratio, width)
+                kernel(query[offset:stop], key_data, val_data, indices, metadata.block_table,
+                       metadata.token_to_request[offset:stop], not metadata.is_decoding, output[offset:stop], 1.0, 1.0,
+                       output_gate=gate[offset:stop], k_sf=key_scales, v_sf=val_scales, backend='default')
+                del indices
         return output
 
     def forward(self, hidden_states, rotary_pos_emb, attn_metadata):
