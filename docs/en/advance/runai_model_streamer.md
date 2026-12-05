@@ -57,9 +57,9 @@ credential file available to every worker. Keep credentials out of model paths
 and launch commands. `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` are also
 accepted as endpoint settings. `RUNAI_STREAMER_S3_ENDPOINT` is mapped only to
 `AWS_ENDPOINT_URL_S3` for boto3 metadata requests, leaving STS unaffected.
-Metadata discovery through `pull_files`
-requires `ListBucket` and `GetObject`; indexed weight loading then uses the
-shard names in `model.safetensors.index.json` without a second listing.
+Metadata discovery requires `ListBucket` and `GetObject`. Cache freshness
+checks require `ListBucket` even on a cache hit. Indexed weight loading uses
+the shard names in `model.safetensors.index.json` without a separate weight listing.
 Unindexed weight loading reads only the root `model.safetensors`. Choose
 concurrency for your S3 endpoint and workload; `4` above is an example, not a
 limit. For anonymous access outside EC2,
@@ -90,10 +90,15 @@ pipe = pipeline('s3://my-bucket/my-model', backend_config=PytorchEngineConfig(
 LMDeploy caches configuration, tokenizer files, and the safetensors index in
 `<system temporary directory>/lmdeploy_runai` by default. Set
 `LMDEPLOY_RUNAI_CACHE_DIR` to choose another location. The cache key uses the
-effective S3 endpoint and URI, and the cache directory keeps the model name for
-chat-template matching. Use versioned or immutable model prefixes. If objects at an existing
-URI change, clear that URI's metadata cache before restarting. Ray workers
-prepare metadata in their own cache; a shared cache is optional.
+effective S3 endpoint, URI, and a signature of the remote metadata objects;
+the directory keeps the model name for chat-template matching. Each S3 startup
+checks object ETags, sizes, and modification times without downloading weights.
+If metadata changes at the same URI, LMDeploy creates a new cache directory and
+retains the old one for running services. Old versions can be removed when no
+service uses them. Use versioned or immutable model prefixes to avoid reading
+weights from different revisions during a concurrent update. Passing a cache
+directory directly skips the S3 freshness check. Ray workers prepare metadata
+in their own cache; a shared cache is optional.
 
 For indexed checkpoints, built-in DeepSeek, GLM, Qwen3.5, and Hy3 MTP drafts
 select their own tensors and indexed shards instead of reading all target

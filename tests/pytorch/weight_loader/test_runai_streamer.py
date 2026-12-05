@@ -56,7 +56,8 @@ def test_runai_s3_metadata_and_selected_weights(tmp_path):
     model_uri = 's3://test-bucket/model'
     pull_mock = Mock(side_effect=pull_metadata)
     fake_runai = SimpleNamespace(pull_files=pull_mock)
-    with patch.dict('sys.modules', {'runai_model_streamer': fake_runai}):
+    with patch.dict('sys.modules', {'runai_model_streamer': fake_runai}), patch(
+            'lmdeploy.utils._get_runai_metadata_signature', return_value='metadata-v1'):
         model_dir = get_model(model_uri, download_dir=str(tmp_path / 'metadata'))
         assert get_model(model_uri, download_dir=str(tmp_path / 'metadata')) == model_dir
         assert pull_mock.call_count == 1
@@ -214,7 +215,8 @@ def test_runai_distributed_keeps_shard_order(tmp_path, monkeypatch):
 
 def test_runai_metadata_download_failure_preserves_cache(tmp_path):
     fake_runai = SimpleNamespace(pull_files=lambda *args, **kwargs: None)
-    with patch.dict('sys.modules', {'runai_model_streamer': fake_runai}):
+    with patch.dict('sys.modules', {'runai_model_streamer': fake_runai}), patch(
+            'lmdeploy.utils._get_runai_metadata_signature', return_value='metadata-v1'):
         with pytest.raises(FileNotFoundError, match='config.json'):
             get_model('s3://test-bucket/missing', download_dir=str(tmp_path))
     assert not list(tmp_path.glob('lmdeploy_runai_*'))
@@ -257,7 +259,8 @@ def test_runai_metadata_cache_is_endpoint_specific(tmp_path, monkeypatch):
     def pull_metadata(_uri, dst, **_kwargs):
         (Path(dst) / 'config.json').write_text(json.dumps({'endpoint': get_runai_s3_endpoint()}))
 
-    with patch.dict('sys.modules', {'runai_model_streamer': SimpleNamespace(pull_files=pull_metadata)}):
+    with patch.dict('sys.modules', {'runai_model_streamer': SimpleNamespace(pull_files=pull_metadata)}), patch(
+            'lmdeploy.utils._get_runai_metadata_signature', return_value='metadata-v1'):
         monkeypatch.setenv('RUNAI_STREAMER_S3_ENDPOINT', 'https://first.example.com')
         configure_runai_streamer()
         first = get_model(uri, download_dir=str(tmp_path))
@@ -269,6 +272,49 @@ def test_runai_metadata_cache_is_endpoint_specific(tmp_path, monkeypatch):
     assert first.endswith('-vicuna-7b')
     from lmdeploy.model import Vicuna
     assert Vicuna.match(first) == 'vicuna'
+
+
+def test_runai_metadata_cache_refreshes_after_remote_change(tmp_path):
+    state = {'config_etag': 'v1', 'config': '{"version": 1}', 'weight_etag': 'weight-v1', 'tokenizer': False}
+    pulls = []
+
+    class S3Client:
+
+        def list_objects_v2(self, **kwargs):
+            assert kwargs['Bucket'] == 'bucket'
+            assert kwargs['Prefix'] == 'model/'
+            objects = [
+                {'Key': 'model/config.json', 'ETag': state['config_etag'], 'Size': len(state['config'])},
+                {'Key': 'model/model.safetensors', 'ETag': state['weight_etag'], 'Size': 100},
+            ]
+            if state['tokenizer']:
+                objects.append({'Key': 'model/tokenizer.json', 'ETag': 'tokenizer-v1', 'Size': 2})
+            return {'Contents': objects, 'IsTruncated': False}
+
+    def pull_metadata(_uri, dst, allow_pattern):
+        assert '*.safetensors' not in allow_pattern
+        pulls.append(state['config_etag'])
+        (Path(dst) / 'config.json').write_text(state['config'])
+        if state['tokenizer']:
+            (Path(dst) / 'tokenizer.json').write_text('{}')
+
+    with patch('boto3.client', return_value=S3Client()), patch.dict(
+            'sys.modules', {'runai_model_streamer': SimpleNamespace(pull_files=pull_metadata)}):
+        first = get_model('s3://bucket/model', download_dir=str(tmp_path))
+        assert get_model('s3://bucket/model', download_dir=str(tmp_path)) == first
+        state['weight_etag'] = 'weight-v2'
+        assert get_model('s3://bucket/model', download_dir=str(tmp_path)) == first
+        state['config_etag'] = 'v2'
+        state['config'] = '{"version": 2}'
+        second = get_model('s3://bucket/model', download_dir=str(tmp_path))
+        state['tokenizer'] = True
+        third = get_model('s3://bucket/model', download_dir=str(tmp_path))
+
+    assert len(pulls) == 3
+    assert len({first, second, third}) == 3
+    assert json.loads(Path(first, 'config.json').read_text()) == {'version': 1}
+    assert json.loads(Path(second, 'config.json').read_text()) == {'version': 2}
+    assert Path(third, 'tokenizer.json').exists()
 
 
 def test_runai_loader_options_do_not_leak_between_engines(tmp_path, monkeypatch):
@@ -318,6 +364,22 @@ def test_runai_tp_draft_guard():
         _validate_runai_speculative_loading(draft, SimpleNamespace(tp=2), False)
     _validate_runai_speculative_loading(draft, SimpleNamespace(tp=1), False)
     _validate_runai_speculative_loading(draft, SimpleNamespace(tp=2), True)
+
+
+def test_runai_mp_draft_guard_precedes_engine_spawn():
+    from lmdeploy.pytorch.engine.engine import ConfigBuilder, Engine
+
+    config = PytorchEngineConfig(tp=2, enable_mp_engine=True)
+    draft = SimpleNamespace(model='s3://bucket/draft', dist_config=SimpleNamespace(tp=1))
+    with patch.object(ConfigBuilder, 'normalize_dp', return_value=config), \
+            patch.object(ConfigBuilder, 'build_dist_config', return_value=SimpleNamespace(tp=2)), \
+            patch.object(ConfigBuilder, 'build_cache_config', return_value=object()), \
+            patch.object(ConfigBuilder, 'build_specdecode_config', return_value=draft), \
+            patch('lmdeploy.pytorch.engine.mp_engine.build_mp_engine') as spawn:
+        with pytest.raises(ValueError, match='can deadlock'):
+            Engine.from_pretrained('/target', engine_config=config,
+                                   speculative_config=SimpleNamespace(model='s3://bucket/draft'))
+    spawn.assert_not_called()
 
 
 def test_runai_cli_rejects_invalid_loader_before_download():

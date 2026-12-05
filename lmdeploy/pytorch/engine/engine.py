@@ -298,7 +298,14 @@ class Engine(EngineBase):
         if engine_config is not None and engine_config.enable_mp_engine:
             # Reject an invalid layout in the caller before launching an engine process.
             engine_config = ConfigBuilder.normalize_dp(engine_config)
-            ConfigBuilder.build_dist_config(engine_config)
+            dist_config = ConfigBuilder.build_dist_config(engine_config)
+            if (speculative_config is not None and speculative_config.model
+                    and is_runai_model(speculative_config.model)):
+                cache_config = ConfigBuilder.build_cache_config(engine_config)
+                specdecode_config = ConfigBuilder.build_specdecode_config(
+                    pretrained_model_name_or_path, speculative_config, engine_config,
+                    cache_config, dist_config, trust_remote_code=trust_remote_code)
+                _validate_runai_speculative_loading(specdecode_config, dist_config, engine_config.empty_init)
             from .mp_engine import build_mp_engine
             backend = engine_config.mp_engine_backend
             return build_mp_engine(

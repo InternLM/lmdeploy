@@ -53,10 +53,10 @@ lmdeploy serve api_server s3://my-bucket/my-model \
 应在每个 worker 上提供实例角色或凭证文件。不要把凭证写进模型路径或
 启动命令。也可用 `AWS_ENDPOINT_URL_S3` 或 `AWS_ENDPOINT_URL` 配置 endpoint。
 `RUNAI_STREAMER_S3_ENDPOINT` 只映射为 `AWS_ENDPOINT_URL_S3` 供 boto3 下载元数据，
-不会影响 STS。`pull_files`
-发现元数据时需要 `ListBucket` 和 `GetObject`；
-带索引权重随后按 `model.safetensors.index.json` 中的对象名直接读取，
-无需再次列举。无索引权重只读取根目录的 `model.safetensors`。
+不会影响 STS。元数据发现需要 `ListBucket` 和 `GetObject` 权限；缓存
+新鲜度检查即使命中缓存仍需要 `ListBucket`。带索引权重随后按 `model.safetensors.index.json`
+中的对象名直接读取，无需单独列举权重。无索引权重只读取根目录的
+`model.safetensors`。
 并发数应按 endpoint 与负载选择，示例中的 `4` 不是通用上限。
 匿名访问且不使用 EC2 实例角色时，设置
 `AWS_EC2_METADATA_DISABLED=true` 可避免无谓的实例元数据探测；
@@ -83,10 +83,13 @@ pipe = pipeline('s3://my-bucket/my-model', backend_config=PytorchEngineConfig(
 
 LMDeploy 默认把配置、tokenizer 文件和 safetensors 索引缓存到
 `<系统临时目录>/lmdeploy_runai`；可用 `LMDEPLOY_RUNAI_CACHE_DIR` 改路径。
-缓存键包含实际 S3 endpoint 和 URI；缓存目录保留模型名，以供聊天模板匹配。
-建议使用带版本且内容不变的模型前缀。如果同一 URI
-下的文件发生变化，重启前应清理该 URI 的元数据缓存。Ray worker 会在自身
-所在节点准备缓存，共享缓存不是必需条件。
+缓存键包含实际 S3 endpoint、URI 和远端元数据对象的签名；缓存目录保留
+模型名，以供聊天模板匹配。每次以 S3 URI 启动时，LMDeploy 根据对象的 ETag、
+大小及修改时间检查变化，无需下载权重。若同一 URI 的元数据变化，LMDeploy
+会建立新缓存目录，并保留旧目录供运行中的服务使用；旧版本不再使用后可清理。
+仍建议使用带版本且内容不变的模型前缀，避免模型更新期间混读不同版本的权重。
+直接传入缓存目录会跳过 S3 新鲜度检查。Ray worker 会在自身节点准备缓存，
+共享缓存不是必需条件。
 
 对于带索引的检查点，现有 DeepSeek、GLM、Qwen3.5、Hy3 的内置 MTP 草稿只
 请求自身张量及所在分片，避免再读主模型全部权重。无索引的单文件检查点无法
