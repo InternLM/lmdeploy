@@ -1,8 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import copy
 import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -77,6 +80,9 @@ def test_config_and_meta_model_defer_cuda_initialization():
     script = """
 import sys
 
+for pkg in ('triton', 'fla', 'tilelang', 'transformer_engine', 'flash_attn_interface'):
+    sys.modules[pkg] = None
+
 import torch
 
 sys.path.insert(0, 'tests/pytorch/models')
@@ -86,11 +92,13 @@ from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
 config = make_config()
 AutoModelConfigBuilder.build(config)
 assert 'lmdeploy.pytorch.kernels.cuda' not in sys.modules
+assert 'lmdeploy.pytorch.backends.cuda.graph_runner' not in sys.modules
 assert not torch.cuda.is_initialized()
 
 model = make_model(config, device='meta')
 assert all(p.is_meta for p in model.parameters())
-assert 'fla' not in sys.modules and 'tilelang' not in sys.modules
+assert 'lmdeploy.pytorch.kernels.cuda' not in sys.modules
+assert 'lmdeploy.pytorch.backends.cuda.graph_runner' not in sys.modules
 assert not torch.cuda.is_initialized()
 """
     subprocess.run([sys.executable, '-c', script], cwd=Path(__file__).resolve().parents[3], check=True)
@@ -104,6 +112,8 @@ def test_registry_structure_and_config():
     assert cfg.prefix_caching_unsupported_reason is None
     with pytest.raises(ValueError, match='CUDA'):
         cfg.check_env_func('cpu')
+    with pytest.raises(ValueError, match='npu'):
+        cfg.check_env_func('npu:0')
     model = make_model(config, device='meta')
     assert isinstance(model, NCPForCausalLM)
     assert all(not p.requires_grad for p in model.parameters())
@@ -453,3 +463,95 @@ def test_check_ncp_runtime_warns_for_missing_hopper_optional_deps(monkeypatch, c
     with caplog.at_level(logging.WARNING, logger='lmdeploy'):
         ncp_cfg.check_ncp_runtime('cuda:0')
     assert caplog.text == ''
+
+
+def test_mla_projection_forwards_compact_methods_and_defaults():
+    from lmdeploy.pytorch.backends.mla_projection import MLAProjectionImpl
+    from lmdeploy.pytorch.nn.mla_projection import MLAProjection
+
+    calls = []
+
+    class _MinimalImpl(MLAProjectionImpl):
+
+        def forward(self, query, key, positions, inv_freq, factor, weights):
+            raise AssertionError('unused')
+
+        def project_output(self, hidden, weight, *, decoding=False):
+            raise AssertionError('unused')
+
+    class _CompactImpl(_MinimalImpl):
+
+        def supports_compact(self, dtype, config) -> bool:
+            calls.append(('supports', dtype, config))
+            return True
+
+        def prepare_compact_plan(self, metadata, page_size, history, lengths):
+            calls.append(('prepare', metadata, page_size, history, lengths))
+            return 'plan-token'
+
+        def forward_compact(self, query, key, positions, inv_freq, factor, weights, content_key_weight, pages, scales,
+                            metadata, history_lengths, query_lengths, compact_plan=None):
+            calls.append(('forward', compact_plan))
+            return 'compact-out'
+
+    minimal = object.__new__(MLAProjection)
+    minimal.impl = _MinimalImpl()
+    assert minimal.supports_compact(torch.bfloat16, None) is False
+    assert minimal.prepare_compact_plan(None, 64, (), ()) is None
+    with pytest.raises(NotImplementedError):
+        minimal.forward_compact(None, None, None, None, 1.0, None, None, None, None, None, (), ())
+
+    compact = object.__new__(MLAProjection)
+    compact.impl = _CompactImpl()
+    assert compact.supports_compact(torch.bfloat16, 'cfg') is True
+    assert compact.prepare_compact_plan('meta', 64, (1,), (2,)) == 'plan-token'
+    assert compact.forward_compact(
+        None, None, None, None, 1.0, None, None, None, None, None, (), (), compact_plan='p') == 'compact-out'
+    assert calls == [
+        ('supports', torch.bfloat16, 'cfg'),
+        ('prepare', 'meta', 64, (1,), (2,)),
+        ('forward', 'p'),
+    ]
+
+
+def test_piecewise_cuda_graph_enable_is_idempotent():
+    model = make_model(make_config(), device='meta')
+    for layer in model.model.encoder.layers:
+        attn = layer.attention
+        assert attn._attention_forward is type(attn)._forward
+        attn.enable_piecewise_cuda_graph()
+        first = attn._attention_forward
+        assert first is not type(attn)._forward
+        attn.enable_piecewise_cuda_graph()
+        assert attn._attention_forward is first
+
+
+@pytest.mark.parametrize('layer_id', [0, 3], ids=['gdn', 'mla'])
+def test_piecewise_attention_copy_uses_own_projection(layer_id, monkeypatch):
+    layer = make_model().model.encoder.layers[layer_id].attention
+    layer.enable_piecewise_cuda_graph()
+    clone = copy.deepcopy(layer)
+
+    # Stop at the device projection and inspect the actual weight forwarded by each layer.
+    projection = Mock(side_effect=StopIteration)
+    if isinstance(layer, NCPGatedDeltaNet):
+        monkeypatch.setattr(type(layer.gdn.impl), 'forward', projection)
+        args = (None, None, None, None, SimpleNamespace(layer=lambda *_: None), None)
+        original_weight, copied_weight = layer.in_proj.weight, clone.in_proj.weight
+    else:
+        monkeypatch.setattr(NCPMLAttention, '_get_attention', lambda *_: None)
+        monkeypatch.setattr(type(layer.mla_projection.impl), 'forward', projection)
+        x = torch.zeros(1, layer.config.hidden_size)
+        args = (x, x, SimpleNamespace(positions=torch.tensor([0]), inv_freq=None, attention_factor=1.), None)
+        original_weight, copied_weight = layer.q_down.weight, clone.q_down.weight
+
+    original_weight.fill_(1)
+    copied_weight.fill_(2)
+    for instance, expected in ((layer, original_weight), (clone, copied_weight), (layer, original_weight)):
+        with pytest.raises(StopIteration):
+            instance(*args)
+        if isinstance(layer, NCPGatedDeltaNet):
+            actual = projection.call_args.args[3].projection
+        else:
+            actual = projection.call_args.args[-1].q_down
+        assert actual is expected

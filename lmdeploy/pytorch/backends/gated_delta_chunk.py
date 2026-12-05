@@ -1,7 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Immutable, per-clock indices for packed GDN append and state publication."""
+"""NCP-specific whole-layer GDN backend interface and packed per-clock indices.
+
+Unlike the shared multi-model ``gated_delta_rule`` core operator (used by Qwen3.5,
+Qwen3-Next, InternS2-Mobius, and Meta-MoE), this interface wraps the full NCP GDN layer
+to accommodate MUDD-routed separate ``(q, k, v)`` inputs, dual-clock mixed
+initial/append/decode convolution grouping, short warm-append routing, strict rounding
+contracts, and mid-chunk ``partial_checkpoint`` snapshots. Alternative hardware backends
+(such as native ``backends/ascend``) register a ``GatedDeltaChunkImpl`` via
+``GatedDeltaChunkBuildSpec`` in ``OpsBackend.build_op``.
+"""
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping

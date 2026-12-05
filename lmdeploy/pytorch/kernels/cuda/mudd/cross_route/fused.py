@@ -2,13 +2,15 @@
 """Single-launch Cross-MUDD for the four row-aligned NCP streams."""
 
 from threading import Lock
+from typing import TYPE_CHECKING
 
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from lmdeploy.pytorch.backends.mudd import CrossMuddWeights, MuddStreams
+if TYPE_CHECKING:
+    from lmdeploy.pytorch.backends.mudd import CrossMuddWeights, MuddStreams
 
 from ..inputs import load_gain, validate_cross_inputs
 
@@ -116,10 +118,10 @@ def _cross_route_full(Current, InvRms, RouterGain, W1, W2, Bias, Sources, Stream
         tl.store(Out + (role * rows + row) * HIDDEN + features, result)
 
 
-def cross_route_full(current: torch.Tensor, sources: tuple[torch.Tensor, ...], streams: MuddStreams,
-                     reciprocal: torch.Tensor, weights: CrossMuddWeights, gelu_table: torch.Tensor, *,
+def cross_route_full(current: torch.Tensor, sources: tuple[torch.Tensor, ...], streams: 'MuddStreams',
+                     reciprocal: torch.Tensor, weights: 'CrossMuddWeights', gelu_table: torch.Tensor, *,
                      gate_tanh: torch.Tensor | None = None, eps: float = 1e-6,
-                     source_rows: torch.Tensor | None = None) -> MuddStreams:
+                     source_rows: torch.Tensor | None = None) -> 'MuddStreams':
     """Mix three or five raw BF16 sources into four gated residual streams.
 
     Rows are independent. The caller supplies current's reciprocal RMS and row-aligned sources and residuals. Optional

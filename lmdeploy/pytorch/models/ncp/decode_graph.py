@@ -103,9 +103,9 @@ def prepare_decode(model, inputs, text_capacity=None, reserved_pages=0):
         if text_capacity < text_rows:
             raise ValueError('The graph text capacity must cover all decode requests.')
         concepts = concept_capacity(concept_rows)
-    text = _prepare_clock(metadata.text, model.model.encoder.layers[3].attention, offsets, block,
+    text = _prepare_clock(metadata.text, model.model.encoder.mla_attention, offsets, block,
                           model.rotary, text_capacity, reserved_pages)
-    concept = _prepare_clock(metadata.concept, model.model.predictor.layers[3].attention, offsets,
+    concept = _prepare_clock(metadata.concept, model.model.predictor.mla_attention, offsets,
                              block // 4, model.rotary, concepts, reserved_pages)
     layouts = (NCPRowLayout('encoder', text_capacity), NCPRowLayout('predictor', concepts),
                NCPRowLayout('decoder', text_capacity))
@@ -130,7 +130,7 @@ class NCPDecodeGraphInputs:
         layouts, routing, gdn, mla = prepare_decode(model, inputs, text_capacity, reserved_pages)
         # The engine can lend a view of its current page table. Captured destinations must own
         # their storage even when every request and every page column happened to fit at capture.
-        encoder, predictor, decoder = (stack.layers[3].attention for stack in
+        encoder, predictor, decoder = (stack.mla_attention for stack in
                                        (model.model.encoder, model.model.predictor, model.model.decoder))
         compact = (encoder.compact_cache and decoder.compact_cache, predictor.compact_cache)
         clocks, schedulers = [], []

@@ -5,19 +5,6 @@
 import torch
 from torch.nn import functional as F
 
-from lmdeploy.pytorch.kernels.cuda import gated_delta_append as _gdn_append
-from lmdeploy.pytorch.kernels.cuda import gated_delta_preprocess as _gdn_preprocess
-from lmdeploy.pytorch.kernels.cuda import gdn_projection as _gdn_proj
-from lmdeploy.pytorch.kernels.cuda import norm_linear as _norm_linear
-from lmdeploy.pytorch.kernels.cuda import packed_linear as _packed_linear
-from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import (
-    GDN_PREFILL_DENSE_PROJ_MIN_ROWS,
-    gdn_out_proj_tile_n,
-    use_gdn_dense_out_proj,
-    use_gdn_grouped_decode_proj,
-    use_gdn_recurrent_append,
-)
-
 from ..gated_delta_chunk import GatedDeltaChunkImpl, GatedDeltaDecodeMetadata
 
 
@@ -36,6 +23,9 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
                             spec.num_value_heads, spec.num_value_heads)
 
     def _project(self, q, k, v, weights):
+        from lmdeploy.pytorch.kernels.cuda import packed_linear as _packed_linear
+        from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import GDN_PREFILL_DENSE_PROJ_MIN_ROWS
+
         # Z and both gates use the routed Q stream.
         projections = weights.projection.split(self.split_sizes, dim=0)
         value_linear = F.linear if len(q) >= GDN_PREFILL_DENSE_PROJ_MIN_ROWS else _packed_linear.packed_linear
@@ -68,11 +58,16 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         return q, k, v, g, beta
 
     def _finish(self, core, z, weights, *, decode=False):
+        from lmdeploy.pytorch.kernels.cuda import packed_linear as _packed_linear
+        from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import gdn_out_proj_tile_n, use_gdn_dense_out_proj
+
         if decode:
             from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import gated_rms_norm
 
             hidden = gated_rms_norm(core, z, weights.output_norm, self.spec.norm_eps)
         else:
+            from lmdeploy.pytorch.kernels.cuda import norm_linear as _norm_linear
+
             norm = _norm_linear.zero_centered_rms_norm(core, weights.output_norm, self.spec.norm_eps)
             hidden = (norm.float() * F.silu(z.reshape_as(core).float())).to(core.dtype)
         flat = hidden.flatten(-2)
@@ -81,8 +76,11 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         return _packed_linear.packed_linear(flat, weights.output, tile_n=gdn_out_proj_tile_n(len(flat), decode))
 
     def _decode(self, q, k, v, weights, cache, slots):
+        from lmdeploy.pytorch.kernels.cuda import gated_delta_preprocess as _gdn_preprocess
+        from lmdeploy.pytorch.kernels.cuda import gdn_projection as _gdn_proj
         from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import conv_update
         from lmdeploy.pytorch.kernels.cuda.gated_delta_rule import fused_recurrent_gated_delta_rule
+        from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import use_gdn_grouped_decode_proj
 
         # Z and the two gates use the routed Q input and occupy adjacent weight rows.
         if use_gdn_grouped_decode_proj(q, k, v, weights.projection, self.split_sizes):
@@ -204,7 +202,9 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         return convolved, prepared
 
     def _run_recurrence(self, convolved, prepared, beta, alpha, weights, cache, plan, checkpoint):
+        from lmdeploy.pytorch.kernels.cuda import gated_delta_append as _gdn_append
         from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule
+        from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import use_gdn_recurrent_append
 
         if use_gdn_recurrent_append(plan):
             return _gdn_append.recurrent_append(convolved, alpha, beta, weights.a_log, weights.dt_bias,

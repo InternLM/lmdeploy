@@ -67,6 +67,7 @@ class NCPStageGraph:
         self.cold_gdn = ColdGatedDeltaGraphs(min(max_tokens, 2048 // divisor), gdn_pool,
                                               max_packed_rows=max_packed_tokens // divisor)
         for layer in stack.layers:
+            layer.attention.enable_piecewise_cuda_graph()
             if isinstance(layer.attention, NCPGatedDeltaNet):
                 layer.attention.cold_prefill_graphs = self.cold_gdn
         self.stack = stack

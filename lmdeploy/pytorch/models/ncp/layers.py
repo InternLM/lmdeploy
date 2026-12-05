@@ -1,17 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NCP attention, normalization and MLP layers."""
+import sys
 from dataclasses import dataclass, replace
+from functools import cache
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from lmdeploy.pytorch.backends.attention import AttentionMetadata
-from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import (
-    PaddedTensorOutputAdapter,
-    eager_boundary,
-    get_piecewise_graph_execution,
-)
 from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
     GatedDeltaChunkState,
@@ -35,6 +32,26 @@ def make_parameter(shape, dtype, device):
 
 def make_linear(in_features, out_features, dtype, device, bias=False):
     return build_linear(in_features, out_features, bias=bias, dtype=dtype, device=device, is_tp=False)
+
+
+_PIECEWISE_MODULE = 'lmdeploy.pytorch.backends.cuda.graph_runner.piecewise'
+
+
+def _active_piecewise_execution():
+    piecewise = sys.modules.get(_PIECEWISE_MODULE)
+    return None if piecewise is None else piecewise.get_piecewise_graph_execution()
+
+
+@cache
+def _piecewise_boundary(forward):
+    """Share the boundary for an unbound layer method without retaining a model
+    instance."""
+    from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import PaddedTensorOutputAdapter, eager_boundary
+
+    return eager_boundary(
+        adapter_factory=PaddedTensorOutputAdapter,
+        reuse_bridge_after_next_step=True,
+    )(forward)
 
 
 def refresh_buffer(module, name, value):
@@ -97,16 +114,22 @@ class NCPGatedDeltaNet(nn.Module):
                                        config.linear_conv_kernel_dim, config.layernorm_epsilon, clock=clock)
         self.gdn = GatedDeltaChunk(spec)
         self.cold_prefill_graphs = None
+        self._attention_forward = type(self)._forward
 
+    def enable_piecewise_cuda_graph(self) -> None:
+        """Install the CUDA piecewise eager boundary lazily."""
+        self._attention_forward = _piecewise_boundary(type(self)._forward)
 
     def get_state_caches(self, named_state_caches):
         return {name: named_state_caches.layer(name, self.layer_id) for name in GDN_STATE_NAMES}
 
-    @eager_boundary(adapter_factory=PaddedTensorOutputAdapter, reuse_bridge_after_next_step=True)
     def forward(self, q, k, v, metadata, state_caches, workspace):
         """Consume new Q/K/V rows against this layer's framework-owned
         state."""
-        execution = get_piecewise_graph_execution()
+        return self._attention_forward(self, q, k, v, metadata, state_caches, workspace)
+
+    def _forward(self, q, k, v, metadata, state_caches, workspace):
+        execution = _active_piecewise_execution()
         if execution is not None:
             if metadata is None:
                 return torch.zeros_like(q)
@@ -164,7 +187,11 @@ class NCPMLAttention(nn.Module):
         self.q_pos_norm = NCPNorm(c.qk_pos_emb_head_dim, c.layernorm_epsilon, 'standard', dtype, device)
         self.k_pos_norm = NCPNorm(c.qk_pos_emb_head_dim, c.layernorm_epsilon, 'standard', dtype, device)
         self.out_proj = make_linear(c.num_attention_heads * c.v_head_dim, c.hidden_size, dtype, device)
+        self._attention_forward = type(self)._forward
 
+    def enable_piecewise_cuda_graph(self) -> None:
+        """Install the CUDA piecewise eager boundary lazily."""
+        self._attention_forward = _piecewise_boundary(type(self)._forward)
 
     def _get_attention(self, device):
         """Resolve the optional CUDA backend without affecting parameter
@@ -199,13 +226,15 @@ class NCPMLAttention(nn.Module):
         if metadata is None or not self.compact_cache:
             return metadata
         pages, _ = self.get_kv_caches(block_caches)
-        plan = self.mla_projection.impl.prepare_compact_plan(metadata.attention, pages.size(1),
-                                                            metadata.history_lengths, metadata.query_lengths)
+        plan = self.mla_projection.prepare_compact_plan(metadata.attention, pages.size(1),
+                                                        metadata.history_lengths, metadata.query_lengths)
         return replace(metadata, compact_plan=plan) if plan is not None else metadata
 
-    @eager_boundary(adapter_factory=PaddedTensorOutputAdapter, reuse_bridge_after_next_step=True)
     def forward(self, q_input, k_input, metadata, block_caches):
-        execution = get_piecewise_graph_execution()
+        return self._attention_forward(self, q_input, k_input, metadata, block_caches)
+
+    def _forward(self, q_input, k_input, metadata, block_caches):
+        execution = _active_piecewise_execution()
         if execution is not None:
             if metadata is None:
                 return torch.zeros_like(q_input)
@@ -226,7 +255,7 @@ class NCPMLAttention(nn.Module):
             if self.content_key_weight is None:
                 self.prepare_key_projection()
             latent, scale = self.get_kv_caches(block_caches)
-            output = self.mla_projection.impl.forward_compact(
+            output = self.mla_projection.forward_compact(
                 q_input, k_input, positions, metadata.inv_freq, metadata.attention_factor, weights,
                 self.content_key_weight, latent, scale, metadata.attention,
                 metadata.history_lengths, metadata.query_lengths, metadata.compact_plan)
@@ -261,7 +290,7 @@ class NCPMLAttention(nn.Module):
         c = self.config
         width = page_size // 4 if self.clock == 'concept' else page_size
         prefix = f'ncp_{self.clock}'
-        self.compact_cache = self.mla_projection.impl.supports_compact(self.q_down.weight.dtype, c)
+        self.compact_cache = self.mla_projection.supports_compact(self.q_down.weight.dtype, c)
         if self.compact_cache:
             return (BlockCacheRequest(f'{prefix}_latent', (width, 1, c.kv_lora_rank + c.qk_pos_emb_head_dim),
                                       self.q_down.weight.dtype, per_row_contiguous=True),

@@ -5,12 +5,6 @@ import torch
 from torch.nn import functional as F
 
 from lmdeploy.pytorch.configurations.ncp import warn_missing_optional_dep
-from lmdeploy.pytorch.kernels.cuda import compact_mla as _compact_mla
-from lmdeploy.pytorch.kernels.cuda import compact_mla_decode as _compact_mla_decode
-from lmdeploy.pytorch.kernels.cuda import mla_projection as _mla_proj
-from lmdeploy.pytorch.kernels.cuda import packed_linear as _packed_linear
-from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import mla_out_proj_tile_n, use_mla_dense_out_proj
-from lmdeploy.pytorch.kernels.cuda.utils import is_hopper
 
 from ..mla_projection import MLAProjectionImpl
 
@@ -45,9 +39,11 @@ def _has_compact_mla() -> bool:
 
 class CudaMLAProjectionImpl(MLAProjectionImpl):
     def forward(self, query, key, positions, inv_freq, factor, weights):
+        from lmdeploy.pytorch.kernels.cuda import mla_projection as _mla_proj
         return _mla_proj.project_mla(query, key, positions, inv_freq, factor, weights)
 
     def supports_compact(self, dtype, config):
+        from lmdeploy.pytorch.kernels.cuda.utils import is_hopper
         if (dtype != torch.bfloat16 or not is_hopper()
                 or (config.qk_head_dim, config.qk_pos_emb_head_dim, config.v_head_dim,
                     config.kv_lora_rank, config.num_attention_heads) != (192, 64, 256, 512, 24)):
@@ -55,12 +51,16 @@ class CudaMLAProjectionImpl(MLAProjectionImpl):
         return _has_compact_mla()
 
     def prepare_compact_plan(self, metadata, page_size, history, lengths):
+        from lmdeploy.pytorch.kernels.cuda import compact_mla as _compact_mla
         if metadata.is_decoding:
             return _compact_mla.prepare_compact_decode(metadata, page_size)
         return _compact_mla.prepare_compact_prefill(metadata, page_size, history, lengths)
 
     def forward_compact(self, query, key, positions, inv_freq, factor, weights, content_key_weight,
                         pages, scales, metadata, history_lengths, query_lengths, compact_plan=None):
+        from lmdeploy.pytorch.kernels.cuda import compact_mla as _compact_mla
+        from lmdeploy.pytorch.kernels.cuda import compact_mla_decode as _compact_mla_decode
+        from lmdeploy.pytorch.kernels.cuda import mla_projection as _mla_proj
 
         heads, key_dim, rank = content_key_weight.shape
         value_weight = weights.kv_up.view(heads, -1, rank)[:, key_dim:]
@@ -106,6 +106,8 @@ class CudaMLAProjectionImpl(MLAProjectionImpl):
         return output
 
     def project_output(self, hidden, weight, *, decoding=False):
+        from lmdeploy.pytorch.kernels.cuda import packed_linear as _packed_linear
+        from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import mla_out_proj_tile_n, use_mla_dense_out_proj
         rows = hidden.size(0)
         if use_mla_dense_out_proj(rows, weight.shape):
             return F.linear(hidden, weight)

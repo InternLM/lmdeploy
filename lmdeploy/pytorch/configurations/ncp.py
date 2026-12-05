@@ -124,12 +124,8 @@ def warn_missing_optional_dep(key: str, message: str, *args, always: bool = Fals
     get_logger('lmdeploy').warning(message, *args)
 
 
-def check_ncp_runtime(device, config=None):
-    """Check the CUDA dependencies used by NCP's explicit operator paths."""
-    if str(device).split(':')[0] != 'cuda':
-        raise ValueError('NCP execution currently requires CUDA.')
-    if config is not None:
-        validate_ncp_geometry(config)
+def _check_cuda_ncp_runtime(device):
+    """Check CUDA dependencies used by NCP's explicit operator paths."""
     for package in ('transformer_engine', 'fla', 'flash_attn_interface'):
         if not _has_module_spec(package):
             raise ImportError(f'NCP execution requires {package}.')
@@ -151,6 +147,24 @@ def check_ncp_runtime(device, config=None):
                 ', '.join(missing_cute),
                 always=True,
             )
+
+
+_DEVICE_RUNTIME_CHECKS = {
+    'cuda': _check_cuda_ncp_runtime,
+}
+
+
+def check_ncp_runtime(device, config=None):
+    """Validate NCP geometry and backend-specific runtime dependencies."""
+    device_type = str(device).split(':', 1)[0]
+    check_device = _DEVICE_RUNTIME_CHECKS.get(device_type)
+    if check_device is None:
+        supported = ', '.join(sorted(_DEVICE_RUNTIME_CHECKS)).upper()
+        raise ValueError(
+            f'NCP execution on device {device_type!r} is not supported yet; currently requires {supported}.')
+    if config is not None:
+        validate_ncp_geometry(config)
+    check_device(device)
 
 
 class NCPModelConfigBuilder(AutoModelConfigBuilder):

@@ -15,5 +15,17 @@ class MLAProjection:
                  weights: MLAProjectionWeights) -> tuple[Tensor, Tensor, Tensor]:
         return self.impl.forward(query, key, positions, inv_freq, factor, weights)
 
+    def supports_compact(self, dtype, config) -> bool:
+        return self.impl.supports_compact(dtype, config)
+
+    def prepare_compact_plan(self, metadata, page_size, history, lengths):
+        return self.impl.prepare_compact_plan(metadata, page_size, history, lengths)
+
+    def forward_compact(self, query, key, positions, inv_freq, factor, weights, content_key_weight,
+                        pages, scales, metadata, history_lengths, query_lengths, compact_plan=None):
+        return self.impl.forward_compact(
+            query, key, positions, inv_freq, factor, weights, content_key_weight,
+            pages, scales, metadata, history_lengths, query_lengths, compact_plan=compact_plan)
+
     def project_output(self, hidden, weight, *, decoding=False):
         return self.impl.project_output(hidden, weight, decoding=decoding)
