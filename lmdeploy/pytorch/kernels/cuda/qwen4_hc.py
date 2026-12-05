@@ -6,9 +6,14 @@
 Source: https://github.com/vllm-project/vllm/blob/f5a4f7dd22f8dffb19d42c4c47365b21b886e2b0/vllm/models/qwen4_exp/nvidia/ops/hc.py
 """
 
+from functools import cache
+from importlib.metadata import version as package_version
+from importlib.util import find_spec
+
 import torch
 import triton
 import triton.language as tl
+from packaging.version import InvalidVersion, Version
 
 
 @triton.jit
@@ -87,6 +92,36 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
     _hc_gate_mix_kernel[(rows.size(0), triton.cdiv(hidden, block_size))](
         rows, gate_rows, out, rows.stride(0), gate_rows.stride(0), hidden, hc_count, block_size)
     return out
+
+
+@cache
+def _get_hc_up_gate_mix_small_m(device: torch.device):
+    if torch.version.cuda is None or torch.cuda.get_device_capability(device) != (9, 0):
+        return None
+    try:
+        cutlass_version = Version(package_version('nvidia-cutlass-dsl'))
+        if Version('4.8.0') <= cutlass_version < Version('4.9.0') and find_spec('tvm_ffi') is not None:
+            from .qwen4_hc_small_m import build_hc_up_gate_mix_small_m
+
+            return build_hc_up_gate_mix_small_m(device)
+    except (ImportError, InvalidVersion, OSError):
+        return None
+    return None
+
+
+def try_hc_up_gate_mix_small_m(low: torch.Tensor, xn: torch.Tensor, weight: torch.Tensor,
+                              hc_count: int) -> torch.Tensor | None:
+    """Use the native Hopper schedule for the Qwen4-35B-A3B decode geometry."""
+    if (hc_count == 4 and low.size(-1) == 256 and 0 < low.numel() <= 16 * 256
+            and xn.size(-1) == 8192 and low.shape[:-1] == xn.shape[:-1] and weight.shape == (8192, 256)
+            and low.dtype == xn.dtype == weight.dtype == torch.bfloat16
+            and low.is_cuda and low.device == xn.device == weight.device
+            and low.is_contiguous() and xn.is_contiguous() and weight.is_contiguous()
+            and low.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0):
+        kernel = _get_hc_up_gate_mix_small_m(low.device)
+        if kernel is not None:
+            return kernel(low, xn, weight)
+    return None
 
 
 @triton.jit

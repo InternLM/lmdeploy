@@ -6,6 +6,7 @@
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.modules import module as nn_module
 
 
 def _use_triton(residual: torch.Tensor) -> bool:
@@ -48,11 +49,20 @@ class Qwen4GatedResidual(nn.Module):
         weight = self.hc_norm.weight
         if (_use_triton(hyper_input) and hyper_input.size(-1) == weight.numel()
                 and weight.device == hyper_input.device and weight.is_contiguous()):
-            from ..kernels.cuda.qwen4_hc import grouped_gemma_rmsnorm, hc_gate_mix, hc_silu
+            from ..kernels.cuda.qwen4_hc import grouped_gemma_rmsnorm, hc_gate_mix, hc_silu, try_hc_up_gate_mix_small_m
 
             normalized = grouped_gemma_rmsnorm(hyper_input, weight, self.hc_norm.eps, self.hc_count)
             lowrank = hc_silu(self.input_mix_weight_down(normalized), self.hc_count, normalized.dtype)
-            mixed = hc_gate_mix(normalized, self.input_mix_weight_up(lowrank), self.hc_count)
+            up = self.input_mix_weight_up
+            mixed = None
+            # Preserve the Linear call when callers instrument or replace it.
+            if (normalized.numel() <= 16 * weight.numel() and type(up) is nn.Linear and up.bias is None
+                    and 'forward' not in vars(up) and not torch.is_autocast_enabled()
+                    and not (up._forward_hooks or up._forward_pre_hooks
+                             or nn_module._global_forward_hooks or nn_module._global_forward_pre_hooks)):
+                mixed = try_hc_up_gate_mix_small_m(lowrank, normalized, up.weight, self.hc_count)
+            if mixed is None:
+                mixed = hc_gate_mix(normalized, up(lowrank), self.hc_count)
         else:
             normalized = self.hc_norm(hyper_input)
             lowrank = self.input_mix_weight_down(normalized)
