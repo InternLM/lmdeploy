@@ -221,6 +221,41 @@ def test_qsa_scores_visible_groups_and_expands_only_topk_plus_tail():
 
 
 @_INTERPRETER
+def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda import sparse_index_topk
+
+    model = Qwen4Attention(_config(), device='cpu')
+    pages = list(range(1, 34))
+    step = _step([pages, [34] + [0] * 32], [1, 1], [2052, 1], page_size=64, is_decoding=True)
+    metadata = _metadata(step)
+    query = torch.zeros(2, 16, 256, dtype=torch.bfloat16)
+    cache = torch.empty(35, 64, 2, 144, dtype=torch.uint8)
+    index_query = torch.zeros(2, 4, 128, dtype=torch.float8_e4m3fn)
+    index_cache = torch.zeros(35, 16, 128, dtype=torch.float8_e4m3fn)
+
+    # All 513 visible groups tie except for group 512. The short row is dense.
+    scores = torch.zeros(2, 513)
+    scores[0, -1] = 1
+    monkeypatch.setattr(qwen4_qsa, 'score_qsa_index', lambda *args: scores)
+
+    def select(values, q_seqlens, kv_seqlens, topk, *, deterministic):
+        assert deterministic
+        assert values is scores and q_seqlens.tolist() == kv_seqlens.tolist() == [513, 0]
+        groups = values[0].argsort(descending=True, stable=True)[:topk].sort().values.int()
+        return torch.stack((groups, torch.full_like(groups, -1)))
+
+    def read(q, k, v, indices, table, request, is_prefill, out, *args, **kwargs):
+        assert not is_prefill and request.tolist() == [0, 1]
+        assert table.tolist() == [pages, [34] + [0] * 32]
+        assert indices[0].tolist() == [*range(2044), *range(2048, 2053), -1, -1, 2049]
+        assert indices[1].tolist() == [0, 1, *([-1] * 2049), 2]
+        out.zero_()
+
+    monkeypatch.setattr(sparse_index_topk, 'sparse_index_topk', select)
+    model._attend(read, query, query, cache, cache, index_query, index_cache, metadata)
+
+
+@_INTERPRETER
 @torch.inference_mode()
 def test_qsa_forward_passes_packed_pages_and_gate_to_sparse_reader(monkeypatch):
     monkeypatch.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)

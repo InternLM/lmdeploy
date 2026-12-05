@@ -18,8 +18,6 @@ from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, RMSNorm
 from lmdeploy.pytorch.nn.rotary_embedding import get_rope_parameters
 
-from .patch import get_build_model_context
-
 _K_CACHE = 'qwen4_qsa_k'
 _V_CACHE = 'qwen4_qsa_v'
 _INDEX_CACHE = 'qwen4_qsa_index'
@@ -185,7 +183,6 @@ class Qwen4Attention(nn.Module):
         self.indexer = Qwen4Indexer(config, dtype, device)
         self._cache_rows: dict[str, int] = {}
         self._step_meta_group: int | None = None
-        self._deterministic = get_build_model_context().enable_deterministic
         register_step_metadata_impl(self)
 
     def get_step_metadata_provider(self):
@@ -254,7 +251,9 @@ class Qwen4Attention(nn.Module):
                 visible = metadata.visible_groups[start:end]
                 # This selector reads only visible columns, and skips scores
                 # entirely where every complete group fits in the budget.
-                groups = sparse_index_topk(scores, visible, visible, topk, deterministic=self._deterministic)
+                # FlashInfer reduces tiles in index order. Emit logical order
+                # and resolve score ties consistently across packed batches.
+                groups = sparse_index_topk(scores, visible, visible, topk, deterministic=True)
                 del scores
             indices = expand_qsa_selection(metadata.positions[start:end], groups, topk, ratio, width)
             kernel(query[start:end], key_data, val_data, indices, metadata.block_table,
