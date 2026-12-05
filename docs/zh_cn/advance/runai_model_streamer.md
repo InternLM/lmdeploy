@@ -58,10 +58,7 @@ lmdeploy serve api_server s3://my-bucket/my-model \
 带索引权重随后按 `model.safetensors.index.json` 中的对象名直接读取，
 无需再次列举。无索引权重只读取根目录的 `model.safetensors`。
 并发数应按 endpoint 与负载选择，示例中的 `4` 不是通用上限。
-在一次 S3 兼容存储实测中，官方 Run:ai 0.17.0 的原生 S3 客户端在
-`concurrency=8` 读取大张量时出现 `NOT_INITIALIZED` 并停滞；改为
-`concurrency=4` 后，同一张量和 TP=2 服务均加载成功。遇到此错误时可降低
-并发数。匿名访问且不使用 EC2 实例角色时，设置
+匿名访问且不使用 EC2 实例角色时，设置
 `AWS_EC2_METADATA_DISABLED=true` 可避免无谓的实例元数据探测；
 若凭证依赖实例角色，则不要设置。
 

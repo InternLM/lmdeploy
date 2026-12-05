@@ -62,10 +62,7 @@ requires `ListBucket` and `GetObject`; indexed weight loading then uses the
 shard names in `model.safetensors.index.json` without a second listing.
 Unindexed weight loading reads only the root `model.safetensors`. Choose
 concurrency for your S3 endpoint and workload; `4` above is an example, not a
-limit. On one S3-compatible endpoint, the official Run:ai 0.17.0 S3 client
-stalled on a large tensor at `concurrency=8` with native `NOT_INITIALIZED`
-errors; `concurrency=4` loaded the same tensor and a TP=2 service. Reduce
-concurrency if this error occurs. For anonymous access outside EC2,
+limit. For anonymous access outside EC2,
 `AWS_EC2_METADATA_DISABLED=true` avoids unnecessary instance-metadata probes;
 omit it when credentials come from an instance role.
 
