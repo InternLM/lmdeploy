@@ -267,6 +267,68 @@ def test_engine_loop_matches_exact_access_and_preserves_prefetched_holds(result)
     assert owner.get_num_free() == owner.capacity.num_units - 1
 
 
+@pytest.mark.parametrize('prefetched', [False, True])
+def test_native_ar_resume_recomputes_only_after_prefetched_decode(prefetched):
+    from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity
+    from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+    from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta
+    from lmdeploy.pytorch.paging.scheduler import Scheduler
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+    strategy = ARSequenceStrategy()
+    cache = CacheConfig(max_batches=1, block_size=16, num_cpu_blocks=0, num_gpu_blocks=16,
+                        states_shapes=[((2,), torch.float32)], num_state_caches=2)
+    cache.compact_state_capacity = SSMStateCapacity(2, 1)
+    scheduler = Scheduler(SchedulerConfig(max_batches=1, max_session_len=128), cache,
+                          SequenceMeta(16, strategy=strategy))
+    seq = scheduler.add_session(0).add_sequence([10, 11, 12])
+    assert scheduler.schedule(is_prefill=True).running == [seq]
+    scheduler.activate_seqs([seq])
+    owner = scheduler.state_manager
+    bank = owner.bank_for(seq)
+    current = owner.submit_prefill((bank,))
+    later = None
+
+    async def prefetch():
+        nonlocal later
+        if not prefetched:
+            return None, None
+        assert owner.promote_to_decode(bank)
+        later = owner.submit_decode((bank,))
+        return dict(inputs=None, delta=object(),
+                    cache_inputs=CacheCheckpointInputs(ssm_state_access_id=later.access_id)), [seq]
+
+    async def output():
+        return BatchedOutputs(torch.tensor([[14]]), torch.tensor([True]), ssm_state_access_id=current.access_id)
+
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.compact_state_manager = owner
+    loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
+    loop.executor = SimpleNamespace(get_output_async=output)
+    loop._prefetch_next_inputs = prefetch
+    loop._finish_forward_output = lambda out, running, inputs, delta: (
+        strategy.update_running(running, out, inputs, delta))
+    packet = dict(inputs=SimpleNamespace(ssm_prefill_meta=None, seq_length=torch.tensor([3]), is_decoding=False),
+                  delta=None, cache_inputs=CacheCheckpointInputs(ssm_state_access_id=current.access_id))
+    asyncio.run(loop._main_loop_get_outputs([seq], packet))
+
+    assert seq.status == MessageStatus.STOPPED
+    assert seq.generated_ids.tolist() == [14]
+    assert seq.num_history_ids == 3 and seq.num_blocks > 0
+    seq.update_token_ids([15, 16])
+    assert seq.all_ids.tolist() == [10, 11, 12, 14, 15, 16]
+    if prefetched:
+        assert seq.num_history_ids == 0 and seq.num_blocks == 0 and seq.logical_state == -1
+        assert not later.finished and owner.get_num_free_runtime_slots() == 0
+        owner.acknowledge(later.access_id)
+        assert owner.get_num_free_runtime_slots() == 1
+    else:
+        assert seq.num_history_ids == 3 and seq.num_blocks > 0 and seq.logical_state >= 0
+    seq.activate()
+    assert scheduler.schedule(is_prefill=True).running == [seq]
+    scheduler.shutdown()
+
+
 @pytest.mark.parametrize('connector', [False, True])
 @pytest.mark.parametrize('access_id', [None, 7])
 def test_ray_dispatch_records_one_combined_completion_marker(monkeypatch, ray_class, connector, access_id):
