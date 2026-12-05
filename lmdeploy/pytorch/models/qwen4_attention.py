@@ -351,6 +351,19 @@ class Qwen4Attention(nn.Module):
         if chunk_rows == 0:
             raise ValueError(f'Qwen4 QSA needs {row_bytes} workspace bytes for one query row. '
                              'Increase LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB.')
+        prefill_scores = None
+        if index_query is not None and not metadata.is_decoding:
+            # Growing contexts otherwise leave hundreds of different large score
+            # allocations in the CUDA caching allocator. Reuse a flat allocation
+            # across chunks; power-of-two sizes can also be recycled across steps.
+            rows = min(chunk_rows, query.size(0))
+            available = _score_workspace_bytes() // 4 - rows * (width + 1 + topk)
+            elements = 1 << (rows * max_groups - 1).bit_length()
+            if elements > available:
+                elements = max(max_groups, elements // 2)
+            chunk_rows = min(chunk_rows, elements // max_groups)
+            prefill_scores = torch.empty(elements, device=query.device, dtype=torch.float32)
+
         data_dim = self.head_dim // 2
         key_data, key_scales = key_cache.split((data_dim, self.head_dim // 16), dim=-1)
         val_data, val_scales = value_cache.split((data_dim, self.head_dim // 16), dim=-1)
@@ -363,9 +376,12 @@ class Qwen4Attention(nn.Module):
             if index_query is not None:
                 from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import sparse_index_topk
 
+                score_buffer = metadata.graph_scores
+                if prefill_scores is not None:
+                    score_buffer = prefill_scores[:(end - start) * max_groups].view(end - start, max_groups)
                 scores = score_qsa_index(index_query, index_cache, metadata.block_table, metadata.query_starts,
                                          metadata.visible_groups, start, end, metadata.max_query_len, max_groups, topk,
-                                         metadata.graph_scores)
+                                         score_buffer)
                 visible = metadata.visible_groups[start:end]
                 # This selector reads only visible columns, and skips scores
                 # entirely where every complete group fits in the budget.
