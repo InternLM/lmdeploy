@@ -301,6 +301,10 @@ class GenerationConfig:
             self.repetition_ngram_threshold = 0
 
 
+# Largest top_k the TurboMind top-k sampling kernel supports.
+TURBOMIND_MAX_TOP_K = 1024
+
+
 @pydantic_dataclass
 class TurbomindEngineConfig:
     """TurboMind Engine config.
