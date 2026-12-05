@@ -346,7 +346,11 @@ class Qwen4Attention(nn.Module):
         else:
             max_groups, width = geometry.score_width, geometry.reader_width
         # The reader manages its own split-KV scratch. Bound the selector temporaries here.
-        chunk_rows = max(1, _score_workspace_bytes() // _workspace_row_bytes(width, max_groups, topk))
+        row_bytes = _workspace_row_bytes(width, max_groups, topk)
+        chunk_rows = _score_workspace_bytes() // row_bytes
+        if chunk_rows == 0:
+            raise ValueError(f'Qwen4 QSA needs {row_bytes} workspace bytes for one query row. '
+                             'Increase LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB.')
         data_dim = self.head_dim // 2
         key_data, key_scales = key_cache.split((data_dim, self.head_dim // 16), dim=-1)
         val_data, val_scales = value_cache.split((data_dim, self.head_dim // 16), dim=-1)

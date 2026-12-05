@@ -318,6 +318,10 @@ def test_qsa_releases_expanded_indices_before_allocating_next_chunk(monkeypatch)
     model._attend(read, query, query, pages, pages, None, None, metadata)
     assert len(chunk_indices) == 2
 
+    monkeypatch.setattr(qwen4_attention, '_score_workspace_bytes', lambda: 8)
+    with pytest.raises(ValueError, match='LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB'):
+        model._attend(read, query, query, pages, pages, None, None, metadata)
+
 
 @_INTERPRETER
 @torch.inference_mode()
