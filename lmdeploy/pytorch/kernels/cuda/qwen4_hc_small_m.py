@@ -130,7 +130,8 @@ def _launch(low: Tensor, xn: Tensor, weight: Tensor, out: Tensor, stream: CUstre
 
 
 def build_hc_up_gate_mix_small_m(device: torch.device):
-    """Compile once per device with a symbolic token count and the current CUDA stream."""
+    """Compile once per device with a symbolic token count and the current CUDA
+    stream."""
     rows = cute.sym_int()
     width = _STREAMS * _HIDDEN
     with torch.cuda.device(device):
