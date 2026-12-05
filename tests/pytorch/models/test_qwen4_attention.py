@@ -255,3 +255,40 @@ def test_qsa_forward_passes_packed_pages_and_gate_to_sparse_reader(monkeypatch):
     with step_ctx_manager(manager), manager.context(step):
         out = model(inputs, _rotary(torch.tensor([0, 1, 0])), attn_metadata)
     torch.testing.assert_close(out, torch.full_like(inputs, 6. * torch.sigmoid(torch.tensor(1.)).item()))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason='Hopper QSA kernel')
+@pytest.mark.parametrize('prefill', [False, True])
+def test_qsa_nvfp4_flashinfer_reader(prefill):
+    sparse = pytest.importorskip('flashinfer.sparse')
+    # Use exactly representable E2M1 groups, with scale 1 in every 16 values.
+    levels = torch.tensor([6., -.5, 1., -1.5, 2., -3., 4., -6.], device='cuda', dtype=torch.bfloat16)
+    pages = torch.tensor([[2, 0]], device='cuda', dtype=torch.int32)
+    ids = torch.arange(67, device='cuda')
+    slots = pages[0, ids // 64] * 64 + ids % 64
+    signs = (1 - 2 * (ids % 2)).to(torch.bfloat16)
+    key = levels.repeat(32).expand(67, 2, 256) * signs[:, None, None]
+    value = key.flip((-1,)).contiguous()
+    caches = [torch.zeros(3, 64, 2, 144, dtype=torch.uint8, device='cuda') for _ in range(2)]
+    for rows, cache in zip((key, value), caches, strict=True):
+        qwen4_qsa.store_qsa_nvfp4(cache, slots, rows)
+        assert (cache.flatten(0, 1)[slots.long()][:, :, 128:] == 0x38).all()
+
+    selected = [0, 7, 62, 64, 65, 66]
+    logical = torch.full((1, 8), -1, dtype=torch.int32, device='cuda')
+    logical[0, :len(selected)] = torch.tensor(selected, device='cuda')
+    logical[0, -1] = len(selected)
+    q = torch.zeros(1, 16, 256, device='cuda', dtype=torch.bfloat16)
+    q[..., 0] = .5
+    gate = torch.ones_like(q)
+    k, v = caches
+    out = sparse.qsa_sparse_paged_attention(
+        q, k[..., :128], v[..., :128], logical, pages, torch.zeros(1, device='cuda', dtype=torch.int32),
+        prefill, k_scale=1., v_scale=1., output_gate=gate,
+        k_sf=k[..., 128:].view(torch.float8_e4m3fn), v_sf=v[..., 128:].view(torch.float8_e4m3fn),
+        backend='default')
+    keys, values = [x[selected].float().repeat_interleave(8, dim=1) for x in (key, value)]
+    scores = (q.float() * keys).sum(dim=-1) / 16
+    expected = (scores.softmax(0)[..., None] * values).sum(0, keepdim=True) * gate.float().sigmoid()
+    torch.testing.assert_close(out.float(), expected, rtol=1e-2, atol=7e-3)
