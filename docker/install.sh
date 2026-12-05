@@ -74,7 +74,7 @@ if [ -f /tmp/requirements/runtime_cuda.txt ]; then
         /tmp/requirements/runtime_cuda.txt > /tmp/requirements/torch.txt
     pip install -r /tmp/requirements/torch.txt \
         --index-url "https://download.pytorch.org/whl/${PYTORCH_CUDA_VERSION}"
-    pip install -r /tmp/requirements/runtime_cuda.txt
+    pip install -r /tmp/requirements/runtime_cuda.txt -r /tmp/requirements/flashinfer_mla.txt
 fi
 
 if [[ "${CUDA_VERSION_SHORT}" == cu13* ]]; then
@@ -85,13 +85,29 @@ else
     pip install mooncake-transfer-engine==0.3.14
 fi
 
-for package in deep_ep deep_gemm flash_attn_3 lmdeploy_router; do
+required_wheels=(deep_ep deep_gemm flash_attn_3 lmdeploy_router)
+if [[ "${CUDA_VERSION_SHORT}" == "cu130" ]]; then
+    required_wheels+=(flash_kda lmdeploy_flashkda)
+fi
+for package in "${required_wheels[@]}"; do
     if ! compgen -G "/wheels/${package}-*.whl" >/dev/null; then
         echo "${package} wheel is missing from /wheels" >&2
         exit 1
     fi
 done
 pip install /wheels/*.whl
+if [[ "${CUDA_VERSION_SHORT}" == "cu130" ]]; then
+    python - <<'PYTHON'
+import torch
+import lmdeploy_flashkda._flashkda_C
+import flash_kda
+
+assert callable(flash_kda.fwd)
+ops = torch.ops._flashkda_C
+assert ops.get_workspace_size.default(1, 1, 1) > 0
+assert [arg.name for arg in ops.fwd.default._schema.arguments][-2:] == ['checkpoint_state', 'checkpoint_offsets']
+PYTHON
+fi
 python - <<'PY'
 import deep_ep
 import deep_gemm
@@ -121,6 +137,7 @@ fi
 python - <<'PY'
 import os
 from importlib.metadata import distributions, version
+from pathlib import Path
 
 import torch
 from packaging.version import Version
@@ -144,6 +161,12 @@ elif expected == 'cu130':
     unexpected = sorted(name for name in installed if name.endswith('-cu12'))
 else:
     raise AssertionError(f'unsupported PYTORCH_CUDA_VERSION: {expected}')
+if Path('/tmp/requirements/flashinfer_mla.txt').is_file():
+    from flashinfer.mla import BatchMLAPagedAttentionWrapper
+
+    # FlashInfer and cuDNN frontend pull the cu12 and cu13 CuTe DSL providers together.
+    unexpected = sorted(set(unexpected) - {'nvidia-cutlass-dsl-libs-cu12', 'nvidia-cutlass-dsl-libs-cu13'})
+    print(f'Validated flashinfer-python {version("flashinfer-python")} with {BatchMLAPagedAttentionWrapper.__name__}')
 assert not unexpected, f'unexpected CUDA packages: {unexpected}'
 nccl_version = version(nccl_package)
 if expected == 'cu126':

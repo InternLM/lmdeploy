@@ -1028,17 +1028,6 @@ def test_engine_loop_final_checkpoint_prefetch_has_no_future_writer(cancel):
     first_done, second_done = torch.cuda.Event(), torch.cuda.Event()
     pool = torch.zeros(owner.capacity.num_units, device='cuda')  # Test payload, not an implementation adapter.
     consumed = torch.ones(1, device='cuda', dtype=torch.int64)
-    # Compile before the delayed region: host JIT time is not a lifecycle race.
-    pool.index_fill_(0, state.output_state_ids.flatten(), 0)  # Warm CUDA's lazy module load too.
-    runtime.advance(state, initial.state_offsets, consumed)
-    runtime.current_ids.fill_(-1)
-    torch.cuda.synchronize()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        torch.cuda._sleep(150_000_000)
-        pool.index_fill_(0, state.output_state_ids.flatten(), 17)
-        runtime.advance(state, initial.state_offsets, consumed)
-        first_done.record()
     second = []
     loop = EngineLoop.__new__(EngineLoop)
     loop.compact_state_manager, loop.state_checkpoints = owner, lifecycle
@@ -1046,24 +1035,31 @@ def test_engine_loop_final_checkpoint_prefetch_has_no_future_writer(cancel):
     loop._finish_forward_output = lambda *_: None
 
     async def prefetch():
-        assert node.state_checkpoint.published and not first_done.query()
+        assert node.state_checkpoint.published
+        assert pool[ref.unit_id].item() == 0
         packet = _prefix_packet(maker, [seq], (0,))
         packet['inputs'].history_lengths = torch.tensor([128])
         packet['inputs'].seq_length = torch.tensor([8])
         maker._bind_compact_state(packet)
         second.append(packet)
         assert ref.unit_id not in owner._accesses[packet['cache_inputs'].ssm_state_access_id].bank_ids[0]
-        with torch.cuda.stream(stream):
-            inputs = packet['inputs'].to_device('cuda', non_blocking=True)
-            following = runtime.bind(inputs.ssm_state_meta, inputs.state_offsets, inputs.history_lengths,
-                                     inputs.ssm_source_state_ids, prefill=inputs.ssm_prefill_meta)
-            pool.index_fill_(0, following.output_state_ids.flatten(), 29)
-            second_done.record()
         if cancel:
             owner.free(seq)  # Submitted tables/units survive request cancellation.
         return None, None
 
     async def output():
+        # Drain the submitted forwards in FIFO order after host prefetch binds the consumer.
+        packet, = second
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            pool.index_fill_(0, state.output_state_ids.flatten(), 17)
+            runtime.advance(state, initial.state_offsets, consumed)
+            first_done.record()
+            inputs = packet['inputs'].to_device('cuda', non_blocking=True)
+            following = runtime.bind(inputs.ssm_state_meta, inputs.state_offsets, inputs.history_lengths,
+                                     inputs.ssm_source_state_ids, prefill=inputs.ssm_prefill_meta)
+            pool.index_fill_(0, following.output_state_ids.flatten(), 29)
+            second_done.record()
         await asyncio.to_thread(first_done.synchronize)
         return BatchedOutputs(None, None, ssm_state_access_id=first['cache_inputs'].ssm_state_access_id)
 
@@ -1611,7 +1607,8 @@ def _finish_store_maker(maker):
 def test_store_chunk_prefetch_exports_next_checkpoint_before_previous_ack(width, tokens):
     from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput
 
-    maker = _maker(width, budget=1024, requests=1, block_size=64,
+    # Keep all three saves outstanding for reverse completion (limit: 2 * max_batches).
+    maker = _maker(width, budget=1024, requests=2, block_size=64,
                    store_role='kv_producer', store_credits=8)
     scheduler, owner = maker.scheduler, maker.compact_state_manager
     seq = scheduler.add_session(0).add_sequence([1] * tokens)

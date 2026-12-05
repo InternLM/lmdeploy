@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from lmdeploy.messages import KVTransferConfig
+from lmdeploy.messages import EventType, KVTransferConfig
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput, KVConnectorStepInput
@@ -235,8 +235,12 @@ def test_hybrid_load_preserves_exact_local_hit_or_restores_exact_remote_boundary
     assert metrics.external_prefix_cache_queries == 21 - local_tokens
     assert metrics.external_prefix_cache_hits == 16 - local_tokens
     assert metrics.external_prefix_cache_hit_rate == pytest.approx((16 - local_tokens) / (21 - local_tokens))
+    assert metrics.external_prefix_cache_loaded_tokens == 0
 
     scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id}))
+    assert scheduler.schedule_metrics.external_prefix_cache_loaded_tokens == 16 - local_tokens
+    scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id}))
+    assert scheduler.schedule_metrics.external_prefix_cache_loaded_tokens == 16 - local_tokens
     assert seq.num_history_ids == seq.cached_tokens == 16
     assert scheduler.schedule_metrics.prefix_cache_hit_rate == pytest.approx(local_tokens / 21)
     assert seq.logical_state == load.state_slot
@@ -350,6 +354,7 @@ def test_failed_hybrid_load_waits_for_all_ranks_then_rematches(make_scheduler, r
     aggregator = KVConnectorOutputAggregator(world_size=2)
     first_rank = KVConnectorOutput(finished_receiving={seq.seq_id}, failed_receiving={seq.seq_id})
     scheduler.update_connector_output(aggregator.aggregate([first_rank, None]))
+    assert scheduler.schedule_metrics.external_prefix_cache_load_failures == 0
     assert seq.status == MessageStatus.WAITING_FOR_REMOTE_KVS
     assert seq.logical_state == load.state_slot
     assert list(seq.logical_blocks.get_real_blocks()) == list(original_blocks)
@@ -362,6 +367,8 @@ def test_failed_hybrid_load_waits_for_all_ranks_then_rematches(make_scheduler, r
     # A later successful rank must not erase the earlier failure.
     scheduler.update_connector_output(aggregator.aggregate([
         None, KVConnectorOutput(finished_receiving={seq.seq_id})]))
+    assert scheduler.schedule_metrics.external_prefix_cache_load_failures == 1
+    assert scheduler.schedule_metrics.external_prefix_cache_loaded_tokens == 0
     assert seq.status == MessageStatus.WAITING
     assert seq.num_history_ids == seq.cached_tokens == seq.num_blocks == 0
     assert seq.logical_state == -1
@@ -623,6 +630,8 @@ def test_cancelled_hybrid_load_retains_destinations_until_terminal(make_schedule
     assert scheduler.block_trie.stats.num_hit_tokens == 0
     assert scheduler.schedule_metrics.external_prefix_cache_queries == 21
     assert scheduler.schedule_metrics.external_prefix_cache_hits == 16
+    assert scheduler.schedule_metrics.external_prefix_cache_loaded_tokens == 0
+    assert scheduler.schedule_metrics.external_prefix_cache_load_failures == 0
 
 
 @pytest.mark.parametrize('rejection', ['pending_lookup', 'capacity', 'metadata_binding'])
@@ -648,3 +657,117 @@ def test_rejected_hybrid_admission_releases_tentative_local_restore(make_schedul
     assert connector.build_connector_meta(KVConnectorStepInput()) is None
     assert scheduler.schedule_metrics.external_prefix_cache_queries == 0
     assert scheduler.schedule_metrics.external_prefix_cache_hits == 0
+
+
+@pytest.mark.parametrize('outcome', ['success', 'worker-failure', 'cancel', 'missing-r3'])
+@pytest.mark.parametrize('routed_experts_start_len', [0, 8, 16, 21])
+def test_remote_r3_publishes_only_after_all_ranks_and_returns_full_history(
+        make_scheduler, outcome, routed_experts_start_len):
+    import numpy as np
+
+    from lmdeploy.pytorch.engine.engine_instance import EngineInstance
+    from lmdeploy.pytorch.engine.request import ResponseType
+    from lmdeploy.pytorch.messages import SamplingParam
+
+    scheduler, connector = make_scheduler()
+    connector._store_routes = True
+    routes = np.arange(16 * 2 * 3, dtype=np.uint16).reshape(16, 2, 3)
+    seq = scheduler.add_session(1).add_sequence(
+        torch.arange(21), sampling_param=SamplingParam(return_routed_experts=True))
+    output = scheduler.schedule(is_prefill=True)
+    assert output.running == []
+    connector.build_connector_meta(output)
+    aggregator = KVConnectorOutputAggregator(world_size=2)
+    first = KVConnectorOutput(finished_receiving={seq.seq_id},
+                              routed_experts={} if outcome == 'missing-r3' else {seq.seq_id: routes},
+                              failed_receiving={seq.seq_id} if outcome == 'worker-failure' else set())
+    scheduler.update_connector_output(aggregator.aggregate([first, None]))
+    assert len(seq.all_routed_experts) == 0
+    if outcome == 'cancel':
+        scheduler.end_session(1)
+    scheduler.update_connector_output(aggregator.aggregate([
+        None, KVConnectorOutput(finished_receiving={seq.seq_id})]))
+    if outcome != 'success':
+        assert len(seq.all_routed_experts) == 0
+        assert seq.cached_tokens == 0
+        if outcome != 'cancel':
+            assert scheduler.schedule(is_prefill=True).running == [seq]
+        return
+    np.testing.assert_array_equal(seq.all_routed_experts.get_real(), routes)
+    assert seq.num_history_ids == 16
+    # Existing terminal EngineInstance path sees restored prefix + new forward.
+    suffix = np.full((5, 2, 3), 7, dtype=np.uint16)
+    seq.append_routed_experts(suffix)
+    complete = np.concatenate((routes, suffix), axis=0)
+    response = SimpleNamespace(type=ResponseType.FINISH, data={'routed_experts': seq.all_routed_experts.get_real()})
+    result = EngineInstance._get_extra_outputs(
+        SimpleNamespace(_enable_transfer_obj_ref=False), response, 22, routed_experts_start_len)
+    np.testing.assert_array_equal(result['routed_experts'], complete[routed_experts_start_len:])
+    # Response cropping must not truncate the restored prefix used by later cache operations.
+    np.testing.assert_array_equal(seq.all_routed_experts.get_real(), complete)
+
+
+@pytest.fixture
+def fa_r3_scheduler():
+    from lmdeploy.pytorch.messages import SamplingParam
+    from lmdeploy.pytorch.prefix_cache_state import MultimodalSpan
+    config = CacheConfig(max_batches=1, block_size=4, num_cpu_blocks=0, num_gpu_blocks=16,
+                         max_prefill_token_num=4, enable_prefix_caching=True,
+                         kv_transfer_config=KVTransferConfig(
+                             kv_connector='MooncakeStoreConnector', kv_role='kv_both',
+                             kv_connector_extra_config={'store_routed_experts': True}))
+    connector = MooncakeStoreScheduler(config)
+    connector.client.lookup = Mock(return_value=16)
+    scheduler = Scheduler(SchedulerConfig(max_batches=1, max_session_len=64, max_request_output_len=16),
+                          config, SequenceMeta(4, strategy=ARSequenceStrategy()), kv_connector=connector)
+    seq = scheduler.add_session(1).add_sequence(
+        torch.arange(25), sampling_param=SamplingParam(return_routed_experts=True))
+    seq.prefix_cache.multimodal_spans = (
+        MultimodalSpan(modality='image', content_hash='img', start=8, end=20),)
+    try:
+        yield scheduler, connector, seq
+    finally:
+        scheduler.end_session(1)
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize('local_step', [0, 6])
+def test_r3_fa_multimodal_clamp_restores_exact_safe_prefix_and_advances(fa_r3_scheduler, local_step):
+    import numpy as np
+    scheduler, connector, seq = fa_r3_scheduler
+    routes = np.arange(16 * 2 * 3, dtype=np.uint16).reshape(16, 2, 3)
+    if local_step:
+        seq.append_routed_experts(routes[:local_step])
+        seq.kv_token_limit = local_step
+        scheduler.block_manager.allocate(seq)
+        scheduler.block_trie.allocate(seq)
+        seq.set_step(local_step)
+        seq.kv_token_limit = None
+    assert scheduler.schedule(is_prefill=True).running == []
+    metadata = connector.build_connector_meta(KVConnectorStepInput())
+    assert metadata.load_requests[0].remote_block_count == 2
+    scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id},
+                                                        routed_experts={seq.seq_id: routes[local_step // 4 * 4:8]}))
+    assert seq.num_history_ids == 8
+    np.testing.assert_array_equal(seq.all_routed_experts.get_real(), routes[:8])
+    assert scheduler.schedule(is_prefill=True).running == [seq]
+
+
+@pytest.mark.parametrize('route_shape', [None, (8, 2), (7, 2, 3)], ids=['missing', 'wrong-rank', 'short'])
+def test_r3_paging_rejection_marks_load_failed_and_recomputes(fa_r3_scheduler, monkeypatch, route_shape):
+    import numpy as np
+
+    monkeypatch.setattr('lmdeploy.pytorch.paging.kv_load_coordinator.TRACE_ENABLED', True)
+    scheduler, connector, seq = fa_r3_scheduler
+    assert scheduler.schedule(is_prefill=True).running == []
+    connector.build_connector_meta(KVConnectorStepInput())
+    # Simulate a corrupt/missing result after a valid plan and successful worker I/O.
+    routes = {} if route_shape is None else {seq.seq_id: np.zeros(route_shape, dtype=np.uint16)}
+    scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id}, routed_experts=routes))
+    assert seq.num_history_ids == len(seq.all_routed_experts) == 0
+    assert connector._next_save_block.get(seq.seq_id, 0) == 0
+    assert scheduler.schedule(is_prefill=True).running == [seq]
+    assert connector.build_connector_meta(KVConnectorStepInput()) is None
+    assert connector.client.lookup.call_count == 1
+    load_events = [event.type for event in seq.engine_events if event.type.name.startswith('KV_LOAD_')]
+    assert load_events == [EventType.KV_LOAD_STARTED, EventType.KV_LOAD_FAILED]

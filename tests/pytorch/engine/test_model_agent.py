@@ -231,6 +231,35 @@ def test_async_forward_disabled_path_keeps_one_sampling_projection():
     assert 'input_logits' not in output
 
 
+@pytest.mark.parametrize('return_routed_experts', [False, True])
+def test_scoring_step_keeps_requested_routed_experts(monkeypatch, return_routed_experts):
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+
+    dist_context = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1, dp=1))
+    monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: dist_context))
+    inputs = _input_logprob_model_inputs([0, 1, 2], [0, 1])
+    routes = torch.arange(6).reshape(3, 1, 2)
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 0
+    agent.need_output = True
+    agent.cache_engine = agent.kv_connector = agent.memdecode_agent = agent.ssm_state_cursor = None
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logprobs')
+    agent._prepare_inputs_prefill = lambda inputs, _: inputs
+
+    async def forward(inputs, **kwargs):
+        return {'logits': torch.zeros(2, 3), 'all_routed_experts': routes}
+
+    outputs = []
+    agent._async_model_forward = forward
+    agent._push_output = outputs.append
+    sampling_inputs = SimpleNamespace(max_num_logprobs=0, logprob_extra_token_ids=None)
+    asyncio.run(agent._async_step(inputs, sampling_inputs=sampling_inputs, return_routed_experts=return_routed_experts))
+
+    output, = outputs
+    assert output.logprobs.indices.flatten().tolist() == [1, 2]
+    assert output.all_routed_experts is (routes if return_routed_experts else None)
+
+
 @pytest.mark.parametrize('mode', ['raw_logits', 'raw_logprobs'])
 @pytest.mark.parametrize('num_logprobs', [0, 1, 2])
 def test_input_compaction_matches_shared_reference(mode, num_logprobs):
@@ -846,7 +875,7 @@ def _make_minimal_build_agent(target_layer_ids, mask_token_id=99):
     )
     agent.need_output = False
     agent.strategy_factory = None
-    agent.cache_config = SimpleNamespace(max_batches=4)
+    agent.cache_config = SimpleNamespace(max_batches=4, kv_transfer_config=None, max_prefill_token_num=8192)
     agent.spec_agent = spec_agent
     return agent
 
@@ -954,6 +983,7 @@ def test_model_forward_orders_kv_and_state_checkpoint_copies(monkeypatch, is_dum
             return {'hidden_states': torch.tensor([0])}
 
     class _CacheEngine:
+        routed_experts_cache = None
         cache_config = SimpleNamespace(quant_policy=0)
         gpu_cache = object()
         block_caches = {}
@@ -1007,6 +1037,60 @@ def test_model_forward_orders_kv_and_state_checkpoint_copies(monkeypatch, is_dum
         assert copy_calls[2][0] == 'kv'
         assert copy_calls[2][1] is save_plan
         assert copy_calls[3] == ('state', (7, ), (8, ))
+
+
+def test_model_forward_r3_ignores_cuda_graph_padding(monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+    from lmdeploy.pytorch.kernels.cuda import routed_experts as routed_module
+
+    inputs = SimpleNamespace(
+        is_dummy=False, ssm_state_meta=None, ssm_prefill_meta=None,
+        seq_length=torch.ones(3, dtype=torch.long),
+        history_lengths=torch.tensor([7, 15, 23]),
+        block_offsets=torch.tensor([[0], [1], [2]]),
+        max_q_seqlen=1,
+    )
+    context = SimpleNamespace(q_seqlens=inputs.seq_length,
+                              q_start_loc=torch.arange(3), position_ids=torch.zeros(3),
+                              is_model_meta_updated=False)
+    routes = torch.zeros((3, 2, 3), dtype=torch.uint16)
+    cache = torch.zeros((3, 64, 2, 3), dtype=torch.uint16)
+
+    class Model:
+        ctx_mgr = SimpleNamespace(build_context=lambda **kwargs: context,
+                                  context=lambda ctx: nullcontext())
+
+        def update_model_metas(self, **kwargs):
+            return []
+
+        def prepare_inputs_for_generation(self, **kwargs):
+            return {}
+
+        def __call__(self, **kwargs):
+            # CUDA graph replay rewrites the context to the padded batch.
+            context.q_seqlens = torch.ones(4, dtype=torch.long)
+            context.q_start_loc = torch.arange(4)
+            return {'all_routed_experts': routes}
+
+    calls = []
+
+    def scatter(actual_routes, actual_cache, starts, lengths, history, blocks, max_q, page_size):
+        assert actual_routes is routes and actual_cache is cache
+        assert lengths is inputs.seq_length
+        assert lengths.numel() == history.numel() == blocks.shape[0] == 3
+        torch.testing.assert_close(starts[:3], torch.arange(3))
+        calls.append((max_q, page_size))
+
+    monkeypatch.setattr(agent_module, 'step_ctx_manager', lambda ctx_mgr: nullcontext())
+    monkeypatch.setattr(agent_module.torch.cuda, 'stream', lambda stream: nullcontext())
+    monkeypatch.setattr(routed_module, 'scatter_routed_experts', scatter)
+    agent_module.model_forward(
+        Model(), inputs, object(),
+        SimpleNamespace(routed_experts_cache=cache, cache_config=SimpleNamespace(quant_policy=0, kernel_block_size=64),
+                        gpu_cache=(), block_caches={}),
+        SimpleNamespace(compact_plan=None, state_caches=(), named_state_caches={}),
+        stream=object())
+    assert calls == [(1, 64)]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
@@ -1184,6 +1268,7 @@ def test_model_forward_cudagraph_checkpoint_publish_restore_and_continue():
 
     class _CacheEngine:
         cache_config = SimpleNamespace(quant_policy=0)
+        routed_experts_cache = None
         gpu_cache = []
         block_caches = {}
 
@@ -1559,6 +1644,49 @@ def test_async_model_forward_preserves_cache_inputs_through_forward_impl():
     assert output['logits'] is hidden_states
 
 
+def test_non_spec_follower_postprocess_has_no_rejection_counts():
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    next_token = torch.tensor([7])
+    extra = SimpleNamespace()
+
+    class _AgentStrategy:
+
+        def make_dummy_next_token(self, inputs, logits, extra_inputs):
+            return next_token, extra_inputs
+
+        def make_extra_outputs(self, extra_inputs):
+            return 'extra-output'
+
+    class _SpecAgent:
+
+        async def async_model_forward(self, inputs, extra_inputs,
+                                      sampling_inputs):
+            return extra_inputs
+
+        def post_broadcast(self, *args, **kwargs):
+            return nullcontext()
+
+        def is_enabled(self):
+            return False
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 1
+    agent.dist_ctx = None
+    agent.agent_strategy = _AgentStrategy()
+    agent.spec_agent = _SpecAgent()
+    agent.model_config = SimpleNamespace(enable_replayssm=False)
+    agent._broadcast_next_token = lambda *args, **kwargs: nullcontext()
+    inputs = SimpleNamespace(is_dummy=False)
+
+    result = asyncio.run(agent._step_postprocess_without_output(
+        inputs, torch.ones(1, 2), extra, None, need_broadcast_next=True))
+
+    assert result == (inputs, next_token, extra, 'extra-output')
+
+
 class TestDrainQueues:
 
     def test_drain_empty_queues(self):
@@ -1879,6 +2007,7 @@ class TestDPForwardMeta:
             'num_tokens',
             'is_sleeping',
             'batch_size',
+            'max_kv_seqlen',
         )
         assert DPForwardMeta.field_names(is_spec_enabled=True, is_microbatch_enabled=False) == (
             'is_decoding',
@@ -1886,6 +2015,7 @@ class TestDPForwardMeta:
             'num_tokens',
             'is_sleeping',
             'batch_size',
+            'max_kv_seqlen',
             'draft_num_tokens',
         )
         assert DPForwardMeta.field_names(is_spec_enabled=False, is_microbatch_enabled=True) == (
@@ -1894,6 +2024,7 @@ class TestDPForwardMeta:
             'num_tokens',
             'is_sleeping',
             'batch_size',
+            'max_kv_seqlen',
             'enable_microbatch',
         )
 
@@ -1905,20 +2036,21 @@ class TestDPForwardMeta:
                              num_tokens=8,
                              is_sleeping=True,
                              batch_size=2,
+                             max_kv_seqlen=2051,
                              draft_num_tokens=7,
                              enable_microbatch=True)
 
-        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=False) == [1, 0, 8, 1, 2]
-        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=False) == [1, 0, 8, 1, 2, 7]
-        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 1]
-        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 7, 1]
+        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=False) == [1, 0, 8, 1, 2, 2051]
+        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=False) == [1, 0, 8, 1, 2, 2051, 7]
+        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 2051, 1]
+        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 2051, 7, 1]
 
     def test_gathered_meta_deserializes_named_columns(self):
         from lmdeploy.pytorch.engine.model_agent.dp_utils import GatheredDPForwardMeta
 
         values = torch.tensor([
-            [1, 0, 8, 0, 2, 7, 1],
-            [1, 0, 6, 1, 3, 6, 1],
+            [1, 0, 8, 0, 2, 2051, 7, 1],
+            [1, 0, 6, 1, 3, 2052, 6, 1],
         ])
         gathered = GatheredDPForwardMeta.from_values(values, is_spec_enabled=True, is_microbatch_enabled=True)
 
@@ -1928,14 +2060,15 @@ class TestDPForwardMeta:
         assert gathered.all_num_tokens == [8, 6]
         assert gathered.all_batch_sizes == [2, 3]
         assert gathered.all_draft_num_tokens == [7, 6]
+        assert int(gathered.max_kv_seqlen.max()) == 2052
         assert gathered.global_enable_microbatch is True
 
     def test_gathered_meta_supports_base_schema(self):
         from lmdeploy.pytorch.engine.model_agent.dp_utils import GatheredDPForwardMeta
 
         values = torch.tensor([
-            [1, 1, 4, 1, 2],
-            [0, 1, 5, 1, 1],
+            [1, 1, 4, 1, 2, 0],
+            [0, 1, 5, 1, 1, 0],
         ])
         gathered = GatheredDPForwardMeta.from_values(values, is_spec_enabled=False, is_microbatch_enabled=False)
 
@@ -1971,7 +2104,7 @@ class TestResetGraphRunner:
                 events.append('memdecode_reset')
 
         agent = BaseModelAgent.__new__(BaseModelAgent)
-        agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+        agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
         agent.patched_model = _PatchedModel()
         agent.spec_agent = _SpecAgent()
         agent.memdecode_agent = _MemDecodeAgent()
@@ -2014,7 +2147,7 @@ class TestResetGraphRunner:
         events = []
         model = object()
         agent = BaseModelAgent.__new__(BaseModelAgent)
-        agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+        agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
         agent._model_update_group = {'update': object()}
         agent.patched_model = SimpleNamespace(
             get_model=lambda: model,
@@ -2141,6 +2274,20 @@ class TestModelAgentWakeup:
         ]
         assert agent.misc_config.empty_init is False
 
+    @pytest.mark.parametrize('tags', [None, ['weights', 'kv_cache'], ['kv_cache', 'weights']])
+    def test_pending_shared_commit_rejects_level2_wakeup_before_rebuilding(self, tags):
+        agent, events, _, _ = self._make_level2_agent((256, 128))
+        agent._rl_store_needs_shared_commit = True
+
+        with pytest.raises(RuntimeError, match='successful full IPC'):
+            agent.wakeup(tags)
+
+        assert not events
+        assert next(agent.patched_model.get_model().parameters()).is_meta
+        agent.wakeup(['weights'])
+        assert events.count('build_model') == 1
+        assert agent._rl_store_needs_shared_commit
+
     def test_level2_wakeup_rejects_changed_cache_block_sizes(self):
         agent, events, _, _ = self._make_level2_agent((512, 128))
 
@@ -2211,6 +2358,7 @@ class TestModelAgentWakeup:
         model_agent.memdecode_agent = None
         model_agent.kv_connector = None
         model_agent.pd_runtime = None
+        model_agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         model_agent.cache_engine = object()
         model_agent.state_cache_engine = object()
         model_agent.patched_model = _PatchedModel()
@@ -2266,6 +2414,7 @@ class TestModelAgentWakeup:
         model_agent.state.is_sleeping = True
         model_agent.dist_config = SimpleNamespace(dp=2)
         model_agent.memdecode_agent = None
+        model_agent.patched_model = SimpleNamespace(get_model=lambda: object())
         model_agent.build_cache_engine = lambda: events.append('build_cache_engine')
 
         def _warmup():
@@ -2314,7 +2463,7 @@ class TestCheckpointEngineWeightUpdate:
                 return self.model
 
         agent = BaseModelAgent.__new__(BaseModelAgent)
-        agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+        agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
         agent.patched_model = _PatchedModel()
         agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
         agent.spec_agent._enabled = False
@@ -2464,7 +2613,7 @@ class TestMemDecodeModelAgentLifecycle:
 
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
         agent, events = self._make_agent(enabled=True)
-        agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+        agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
 
         BaseModelAgent.release(agent)
 
@@ -2617,7 +2766,7 @@ class TestMemDecodeModelAgentLifecycle:
 @pytest.fixture(params=['flat', 'null_llm', 'nested', 'mirrored'])
 def weight_update_agent(request):
     agent = BaseModelAgent.__new__(BaseModelAgent)
-    agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+    agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
     config = SimpleNamespace(num_hidden_layers=5, num_nextn_predict_layers=2)
     # Follower ranks have the draft config but no local proposer.
     agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)

@@ -568,6 +568,7 @@ class PytorchEngineConfig:
             it to True if you want to update weights after create the pipeline
         enable_microbatch: enable microbatch for specified model
         enable_eplb: enable eplb for specified model
+        moe_backend: Routed MoE backend for GLM-5.3-Flash on SM90.
         enable_metrics: enable metrics system
         role: role of engin, options: ['Hybrid', 'Prefill',
             'Decode']. Default to `EngineRole.Hybrid`.
@@ -657,9 +658,14 @@ class PytorchEngineConfig:
     kv_transfer_config: KVTransferConfig | dict[str, Any] | None = None
     piecewise_cudagraph_max_tokens: int | None = None
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
+    moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
 
     def __post_init__(self):
         """Check input validation."""
+        if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
+            raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
+        if self.moe_backend != 'default' and (self.dp, self.ep, self.tp, self.device_type) != (8, 8, 1, 'cuda'):
+            raise ValueError('SM90 MegaMoE requires CUDA and DP8 + EP8 + TP1.')
         if self.kernel_block_size == -1:
             self.kernel_block_size = self.block_size
         assert self.dtype in ['auto', 'float16', 'bfloat16']
@@ -887,6 +893,9 @@ class ScheduleMetrics:
     external_prefix_cache_hits: int = 0
     # Cumulative number of prefix-cache blocks evicted so far (monotonic total).
     num_evicted_blocks: int = 0
+    external_prefix_cache_loaded_tokens: int = 0
+    external_prefix_cache_load_failures: int = 0
+    external_prefix_cache_save_failures: int = 0
 
     # PD receive states are subsets of waiting_seqs, not additional requests.
     pd_queued_seqs: int = 0

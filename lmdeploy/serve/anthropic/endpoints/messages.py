@@ -147,7 +147,8 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
                 thinking_tokens=res.reasoning_tokens,
             ),
             output_ids=res.token_ids if chat_request.return_token_ids else None,
+            prompt_token_ids=chat_runner.prompt_token_ids if chat_request.return_token_ids else None,
             output_token_logprobs=output_token_logprobs,
             routed_experts=res.routed_experts if chat_request.return_routed_experts else None,
         )
-        return response.model_dump()
+        return response.model_dump(exclude={'prompt_token_ids'} if not chat_request.return_token_ids else None)

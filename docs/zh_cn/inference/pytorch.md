@@ -4,7 +4,7 @@
 
 ## 设计
 
-![pytorch arch](https://github.com/grimoire/lmdeploy/blob/media/lmdeploy_pytorch_arch.png?raw=true)
+![pytorch arch](../_static/image/lmdeploy_pytorch_arch.png)
 
 ## API
 
@@ -56,3 +56,15 @@ ModelAgent 有两个重要组件：
 - **S-LoRA**: LoRA adapter 可以帮助我们使用有限的显存来调优大模型，S-LoRA 可以帮助我们在有限的显存中同时使用复数个 LoRA 权重，扩展模型的能力。
 
 - **Quantization**: 量化可以帮助我们进一步减少显存占用，提高推理性能。lmdeploy.pytorch 分支中添加了 w8a8 模型量化的支持，可以阅读 [w8a8](../quantization/w8a8.md) 了解更多细节。
+
+### Hopper 上的 mHC 融合解码
+
+在启动 PyTorch 引擎前设置 `LMDEPLOY_FUSED_MHC_DECODE=1`，可以融合相邻子层的 mHC Post 和 Pre。该选项默认关闭。GLM-5.3-Flash 与 DeepSeek-V4（Flash 和 Pro）共用该选项，适用于 SM90 上每个 rank 有 1–32 个 token 的 BF16 解码。算子支持四路残差流，隐藏宽度为 4096 或 7168。融合实现保留残差写回和 RMSNorm 输入的 BF16 舍入，FP32 归约可能产生微小数值差异。Prefill 和确定性模式沿用原有实现。
+
+### Hopper 上的稀疏 MLA 解码
+
+标准 CUDA Docker 镜像预装 `flashinfer-python==0.7.4`。在 Linux CUDA 环境中使用 pip 安装时，运行 `pip install 'lmdeploy[flashinfer-mla]'` 即可安装该后端。在启动引擎前设置 `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer`，即可在 SM90 上为 BF16 潜变量 KV 缓存（512 维 latent，0 或 64 维 RoPE）选择 FlashInfer FA3 稀疏解码。默认值为 `flashmla`。Prefill、FP8 缓存和上下文并行仍沿用已有实现。FA3 在 CUDA Graph 重放中复用固定地址的调度计划，并按每行当前实际选中的 token 数限制计算。
+
+**显存预算。** 每个 CUDA Graph 的 FA3 plan 需要 128 MiB 浮点工作区，另加调度和索引缓冲。在单张 H200 上，`max_batch_size=1024` 的 12 个默认 decode 捕获档位，单一 BF16 NoPE 配置（64 个头、2,051 列索引）的 plan 合计实测占用 **1,655.8 MiB**。额外的图变体或 draft 模型还可能各自持有 plan。创建 eager plan 的实现实例最多缓存两个条目，按 CUDA stream 隔离；缓存未命中时会先分配新 plan 再淘汰旧条目。
+
+引擎在图预热前就已确定 KV 缓存大小。使用自动 KV 定容时可调低 `cache_max_entry_count`，或减少 `cudagraph_capture_batch_sizes` 的档位，为 plan 留出显存。

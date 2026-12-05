@@ -1307,7 +1307,15 @@ def test_messages_non_stream_with_output_ids_and_routed_experts():
     assert response.status_code == 200
     data = response.json()
     assert data.get('output_ids') == [101, 102]
+    assert data.get('prompt_token_ids') == list(range(8))
     assert data.get('routed_experts') == [[[1, 2, 3]]]
+
+
+def test_messages_non_stream_does_not_add_prompt_ids_without_opt_in():
+    client = _make_client()
+    response = _post_messages(client, messages=[{'role': 'user', 'content': 'Hi'}])
+    assert response.status_code == 200
+    assert 'prompt_token_ids' not in response.json()
 
 
 @pytest.mark.parametrize(
