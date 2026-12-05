@@ -29,6 +29,19 @@ from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
 
 
+class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
+    """Keep the shared-expert contribution in FP32 until HC writes it back."""
+
+    def forward(self, hidden_states: torch.Tensor):
+        shape = hidden_states.shape
+        hidden_states = hidden_states.flatten(0, -2)
+        _, topk_weights, topk_ids = self.gate(hidden_states)
+        routed = self.experts(hidden_states, topk_weights, topk_ids)
+        shared = self.shared_expert(hidden_states)
+        shared_gate = self.shared_expert_gate(hidden_states).float().sigmoid()
+        return torch.addcmul(routed.float(), shared.float(), shared_gate).reshape(shape)
+
+
 class Qwen4DecoderLayer(nn.Module):
     """Apply PLE, hybrid attention and routed MoE updates to the four residual
     streams."""
@@ -52,7 +65,7 @@ class Qwen4DecoderLayer(nn.Module):
 
         self.attn_hyper_connection = Qwen4GatedResidual(config, dtype, device)
         self.mlp_hyper_connection = Qwen4GatedResidual(config, dtype, device)
-        self.mlp = Qwen3_5MoeSparseMoeBlock(config, layer_idx, dtype, device, prefix=f'{prefix}.mlp', is_tp=False)
+        self.mlp = Qwen4SparseMoeBlock(config, layer_idx, dtype, device, prefix=f'{prefix}.mlp', is_tp=False)
 
     def forward(self, residual: torch.Tensor, input_ids: torch.Tensor, context: StepContext,
                 rotary_pos_emb: tuple[torch.Tensor, torch.Tensor], gated_delta_meta: GatedDeltaMeta,

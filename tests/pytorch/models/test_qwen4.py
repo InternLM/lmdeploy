@@ -13,7 +13,7 @@ from lmdeploy.pytorch.engine.cache_engine.layout import ContiguousStateCacheLayo
 from lmdeploy.pytorch.engine.cache_engine.schema import build_state_cache_tensor_specs
 from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.model_inputs import BuildModelContext
-from lmdeploy.pytorch.models.patch import build_model_from_hf_config
+from lmdeploy.pytorch.models.patch import build_patched_model
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 
@@ -73,10 +73,10 @@ def _config(fp8=False):
 def _build_cpu_model(fp8=False):
     config = _config(fp8)
     model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+    model_config.dtype = torch.bfloat16
     build_ctx = BuildModelContext(state_cache_is_indexed=model_config.state_cache_is_indexed,
                                   quant_config=QuantizationConfig.from_config(config))
-    model = build_model_from_hf_config(config, dtype=torch.bfloat16, device=torch.device('cpu'),
-                                       build_model_ctx=build_ctx)
+    model = build_patched_model(model_config, device=torch.device('cpu'), build_model_ctx=build_ctx)
     return model, model_config
 
 
@@ -145,6 +145,21 @@ def test_qwen4_checkpoint_weight_formats(fp8):
 
     with pytest.raises(ValueError, match='duplicate Qwen4 checkpoint tensor'):
         model.load_weights([(prefix + 'linear_attn.in_proj_b.weight', projection_b)])
+
+
+@torch.inference_mode()
+def test_qwen4_shared_expert_sum_retains_fp32_through_the_residual_input(monkeypatch):
+    model, _ = _build_cpu_model()
+    mlp = model.model.layers[0].mlp
+    x = torch.zeros(1, 2, 128, dtype=torch.bfloat16)
+    routed = torch.full((2, 128), 1.0, dtype=torch.bfloat16)
+    shared = torch.full_like(routed, 0.125)
+    gate = torch.full((2, 1), 0.75, dtype=torch.bfloat16)
+    monkeypatch.setattr(mlp.experts, 'forward', lambda *_: routed)
+    monkeypatch.setattr(mlp.shared_expert, 'forward', lambda _: shared)
+    monkeypatch.setattr(mlp.shared_expert_gate, 'forward', lambda _: gate)
+    output = mlp(x)
+    torch.testing.assert_close(output, (routed.float() + shared.float() * gate.float().sigmoid()).view_as(x))
 
 
 @torch.inference_mode()
