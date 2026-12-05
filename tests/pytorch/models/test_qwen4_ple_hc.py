@@ -213,6 +213,36 @@ def test_ple_official_geometry_and_shard_validation():
         model.validate_weights_loaded()
 
 
+@pytest.mark.parametrize('table_dtype', [torch.bfloat16, torch.float8_e4m3fn])
+@torch.inference_mode()
+def test_ple_weight_tracking_restarts_after_a_complete_update(table_dtype):
+    ple = Qwen4PLE(_config(), 1, torch.bfloat16, embedding_dtype=table_dtype)
+    for name, weight in _checkpoint(ple):
+        ple.load_weight(name, weight)
+    ple.process_weights_after_loading()
+
+    second_round = dict(_checkpoint(ple, scale=0.25))
+    shard_name = f'{_TABLE_PREFIX}.shard_0.weight'
+    shard = second_round.pop(shard_name)
+    key_name = 'key_proj.weight'
+    key_weight = -second_round.pop(key_name)
+    ple.load_weight(shard_name, shard)
+    ple.load_weight(key_name, key_weight)
+    with pytest.raises(ValueError, match='duplicate Qwen4 PLE embedding shard'):
+        ple.load_weight(shard_name, shard)
+    with pytest.raises(ValueError, match='duplicate Qwen4 PLE weight'):
+        ple.load_weight(key_name, key_weight)
+    with pytest.raises(ValueError, match='Missing Qwen4 PLE weights'):
+        ple.process_weights_after_loading()
+
+    for name, weight in second_round.items():
+        ple.load_weight(name, weight)
+    ple.process_weights_after_loading()
+    torch.testing.assert_close(ple.key_proj.weight, key_weight)
+    if table_dtype == torch.float8_e4m3fn:
+        torch.testing.assert_close(ple.ple_embedding.ngram_embedding.weight_scale, torch.tensor([0.25]))
+
+
 @pytest.mark.parametrize('use_combine', [True, False])
 @torch.inference_mode()
 def test_gated_residual_matches_nvidia_eager_arithmetic(use_combine):

@@ -319,7 +319,11 @@ class Qwen4PLE(nn.Module):
         if scale is not None and not (scale.isfinite() & (scale > 0)).item():
             raise ValueError('Qwen4 FP8 PLE embedding requires a positive finite scale.')
 
-    process_weights_after_loading = validate_weights_loaded
+    def process_weights_after_loading(self) -> None:
+        """Finish a full update so the next round can reuse its checkpoint keys."""
+        self.validate_weights_loaded()
+        self._loaded_weights.clear()
+        self._loaded_shards.clear()
 
     def _gate(self, hidden_states: torch.Tensor, embeddings: torch.Tensor) -> torch.Tensor:
         key = self.norm_key(self.key_proj(embeddings))
