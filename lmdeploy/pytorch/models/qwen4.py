@@ -268,6 +268,12 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             if target.expert_id is not None:
                 if weight.dtype != param.dtype:
                     raise ValueError(f'{name} must have dtype {param.dtype}, got {weight.dtype}.')
+                # TP1 stores one expert per row. Gate and up each own half of the fused projection.
+                expected_shape = param.shape[1:]
+                if target.shard_id in ('gate', 'up'):
+                    expected_shape = (expected_shape[0] // 2, *expected_shape[1:])
+                if weight.shape != expected_shape:
+                    raise ValueError(f'{name} must have shape {tuple(expected_shape)}, got {tuple(weight.shape)}.')
                 load_weight(param, weight, expert_id=target.expert_id, shard_id=target.shard_id)
             else:
                 if weight.dtype not in (torch.bfloat16, torch.float32):

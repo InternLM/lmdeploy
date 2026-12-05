@@ -71,8 +71,9 @@ def _config(fp8=False):
     return config
 
 
-def _build_cpu_model(fp8=False):
+def _build_cpu_model(fp8=False, **text_overrides):
     config = _config(fp8)
+    config.text_config.update(text_overrides)
     model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
     model_config.dtype = torch.bfloat16
     build_ctx = BuildModelContext(state_cache_is_indexed=model_config.state_cache_is_indexed,
@@ -149,6 +150,29 @@ def test_qwen4_checkpoint_weight_formats(fp8):
 
     with pytest.raises(ValueError, match='duplicate Qwen4 checkpoint tensor'):
         model.load_weights([(prefix + 'linear_attn.in_proj_b.weight', projection_b)])
+
+
+@torch.inference_mode()
+def test_qwen4_fp8_expert_shards_reject_broadcast_and_reshaping():
+    model, _ = _build_cpu_model(fp8=True, hidden_size=256, moe_intermediate_size=384)
+    experts = model.model.layers[0].mlp.experts
+    prefix = 'model.language_model.layers.0.mlp.experts.1.'
+    for name, param, shape in (
+        ('gate_proj.weight', experts.gate_up.weight[1, :384], (384, 256)),
+        ('up_proj.weight', experts.gate_up.weight[1, 384:], (384, 256)),
+        ('down_proj.weight', experts.down.weight[1], (256, 384)),
+        ('gate_proj.weight_scale_inv', experts.gate_up.weight_scale_inv[1, :3], (3, 2)),
+        ('up_proj.weight_scale_inv', experts.gate_up.weight_scale_inv[1, 3:], (3, 2)),
+        ('down_proj.weight_scale_inv', experts.down.weight_scale_inv[1], (2, 3)),
+    ):
+        param.copy_(torch.zeros_like(param))
+        weight = torch.ones(shape).to(param.dtype)
+        for invalid in (weight[:1, :1], weight.T):
+            with pytest.raises(ValueError, match='must have shape'):
+                model.load_weights([(prefix + name, invalid)])
+            torch.testing.assert_close(param.float(), torch.zeros(shape))
+        model.load_weights([(prefix + name, weight)])
+        torch.testing.assert_close(param.float(), weight.float())
 
 
 @torch.inference_mode()
