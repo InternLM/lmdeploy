@@ -24,6 +24,8 @@ class NCPSelfRoute(nn.Module):
         self.router_w1 = make_linear(config.hidden_size, width, dtype, device)
         self.router_w2 = make_linear(width, width, dtype, device)
         self.static_weight = make_parameter((self.compute_streams, self.num_sources), dtype, device)
+        for name in ('router_gain', 'source_gain', 'post_gain', 'padded_router_w1', 'packed_decode_w1'):
+            self.register_buffer(name, None, persistent=False)
         self.operator = SelfMudd(SelfMuddBuildSpec(self.num_sources, self.compute_streams, self.eps,
                                                    clock='concept' if stage == 'predictor' else 'text'))
 
@@ -50,9 +52,8 @@ class NCPSelfRoute(nn.Module):
             return (current,) * 4
         weights = SelfMuddWeights(self.router_norm.weight, self.source_norm.weight, self.router_w1.weight,
                                   self.router_w2.weight, self.static_weight, self.post_norm,
-                                  getattr(self, 'router_gain', None), getattr(self, 'source_gain', None),
-                                  getattr(self, 'post_gain', None), getattr(self, 'padded_router_w1', None),
-                                  getattr(self, 'packed_decode_w1', None))
+                                  self.router_gain, self.source_gain, self.post_gain,
+                                  self.padded_router_w1, self.packed_decode_w1)
         return self.operator(current, history, weights, decoding=decoding, input_norm=input_norm)
 
 
@@ -71,7 +72,8 @@ class NCPCrossRoute(nn.Module):
         self.static_logits = make_parameter((4, num_sources), dtype, device)
         self.router_w1 = make_linear(config.hidden_size, width, dtype, device)
         self.router_w2 = make_linear(width, width, dtype, device)
-        self.register_buffer('padded_router_w1', None, persistent=False)
+        for name in ('padded_router_w1', 'router_gain', 'source_gain', 'post_gain'):
+            self.register_buffer(name, None, persistent=False)
         self.operator = CrossMudd(CrossMuddBuildSpec(self.eps, self.materialize_projection))
 
 
@@ -90,8 +92,7 @@ class NCPCrossRoute(nn.Module):
     def _weights(self):
         return CrossMuddWeights(self.router_norm_weight, self.source_norm_weight, self.router_w1.weight,
                                 self.router_w2.weight, self.static_logits, self.post_norm_weight, self.gate_param,
-                                self.padded_router_w1, getattr(self, 'router_gain', None),
-                                getattr(self, 'source_gain', None), getattr(self, 'post_gain', None))
+                                self.padded_router_w1, self.router_gain, self.source_gain, self.post_gain)
 
     def forward(self, current, sources, streams, reciprocal, decoding=False, source_rows=None):
         if len(sources) != self.num_sources:
@@ -115,13 +116,13 @@ class NCPConceptInjection(nn.Module):
         refresh_buffer(self.norm, 'gain', self.norm.weight + 1.0)
 
     def forward(self, concept):
-        gain = getattr(self.norm, 'gain', None)
+        gain = self.norm.gain
         if gain is not None:
             return self.operator(concept, gain, self.final_diag, prepared_scale=True)
         return self.operator(concept, self.norm.weight, self.final_diag)
 
     def inject_into(self, streams, concept):
-        gain = getattr(self.norm, 'gain', None)
+        gain = self.norm.gain
         if gain is not None:
             return self.operator.add_into(streams, concept, gain, self.final_diag, prepared_scale=True)
         return self.operator.add_into(streams, concept, self.norm.weight, self.final_diag)

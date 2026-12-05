@@ -56,9 +56,25 @@ class CudaGraphMeta:
 class CudaGraphMixin:
     """Mixin class to support cudagraph."""
 
+    decode_graph_limit: int | None = None
+    decode_graph_min_uses: int = 1
+
     def get_cudagraph_extra_key(self, **kwargs) -> tuple:
         """Get model-specific CUDA graph keys."""
         return ()
+
+    def create_prefill_stage_graphs(self, max_tokens: int) -> tuple | None:
+        """Optionally build stage-local prefill CUDA graph managers."""
+        return None
+
+    def get_stateful_graph_samples(self, max_batch: int, prefill_cap: int, decode_sizes=None):
+        """Optionally yield warmup samples for stateful CUDA graphs."""
+        return ()
+
+    def find_compatible_decode_graph(self, key: Any, runners: dict) -> Any | None:
+        """Optionally select an existing captured decode graph compatible with
+        ``key``."""
+        return None
 
     def support_cuda_graph(
         self,

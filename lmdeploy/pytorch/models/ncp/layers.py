@@ -59,15 +59,15 @@ class NCPNorm(nn.Module):
     def __init__(self, width, eps, kind, dtype, device):
         super().__init__()
         self.weight = make_parameter((width,), dtype, device)
+        self.register_buffer('gain', None, persistent=False)
         self.eps = eps
         self.kind = kind
 
+    def effective_gain(self):
+        return self.gain if self.gain is not None else self.weight + 1.0
+
     def forward(self, hidden):
-        if self.kind == 'standard':
-            weight = self.weight
-        else:
-            gain = getattr(self, 'gain', None)
-            weight = gain if gain is not None else self.weight + 1.0
+        weight = self.weight if self.kind == 'standard' else self.effective_gain()
         return F.rms_norm(hidden, (hidden.shape[-1],), weight, self.eps)
 
 class NCPGatedDeltaNet(nn.Module):
@@ -159,10 +159,10 @@ class NCPMLAttention(nn.Module):
         self.kv_down = make_linear(c.hidden_size, c.kv_lora_rank + c.qk_pos_emb_head_dim, dtype, device)
         self.kv_norm = NCPNorm(c.kv_lora_rank, c.layernorm_epsilon, 'zero_centered', dtype, device)
         self.kv_up = make_linear(c.kv_lora_rank, c.num_attention_heads * (c.qk_head_dim + c.v_head_dim), dtype, device)
-        for name in ('q_content_norm', 'k_content_norm'):
-            setattr(self, name, NCPNorm(c.qk_head_dim, c.layernorm_epsilon, 'standard', dtype, device))
-        for name in ('q_pos_norm', 'k_pos_norm'):
-            setattr(self, name, NCPNorm(c.qk_pos_emb_head_dim, c.layernorm_epsilon, 'standard', dtype, device))
+        self.q_content_norm = NCPNorm(c.qk_head_dim, c.layernorm_epsilon, 'standard', dtype, device)
+        self.k_content_norm = NCPNorm(c.qk_head_dim, c.layernorm_epsilon, 'standard', dtype, device)
+        self.q_pos_norm = NCPNorm(c.qk_pos_emb_head_dim, c.layernorm_epsilon, 'standard', dtype, device)
+        self.k_pos_norm = NCPNorm(c.qk_pos_emb_head_dim, c.layernorm_epsilon, 'standard', dtype, device)
         self.out_proj = make_linear(c.num_attention_heads * c.v_head_dim, c.hidden_size, dtype, device)
 
 
@@ -221,7 +221,7 @@ class NCPMLAttention(nn.Module):
                                        self.kv_down.weight, self.kv_norm.weight, self.kv_up.weight,
                                        self.q_content_norm.weight, self.k_content_norm.weight,
                                        self.q_pos_norm.weight, self.k_pos_norm.weight,
-                                       getattr(self.q_norm, 'gain', None), getattr(self.kv_norm, 'gain', None))
+                                       self.q_norm.gain, self.kv_norm.gain)
         if self.compact_cache:
             if self.content_key_weight is None:
                 self.prepare_key_projection()
@@ -303,9 +303,8 @@ class NCPLayer(nn.Module):
             refresh_buffer(norm, 'gain', norm.weight + 1.0)
 
     def decode_input_norm(self):
-        norm = self.input_norm
-        gain = norm.gain if hasattr(norm, 'gain') else norm.weight + 1.0
-        return SelfMuddInputNorm(gain, 3 if isinstance(self.attention, NCPGatedDeltaNet) else 2)
+        return SelfMuddInputNorm(self.input_norm.effective_gain(),
+                                 3 if isinstance(self.attention, NCPGatedDeltaNet) else 2)
 
     def forward(self, streams, row_layout, gdn_metadata, mla_metadata, state_caches, block_caches, workspace,
                 inputs_normalized=False):
@@ -315,16 +314,15 @@ class NCPLayer(nn.Module):
 
         normalized = (q, k, v) if is_gdn else (q, k)
         if not inputs_normalized:
-            norm = self.input_norm
-            input_gain = norm.gain if hasattr(norm, 'gain') else norm.weight + 1.0
             normalized = self.residual_mlp.normalize_streams(
-                normalized, input_gain, block, grouped=isinstance(gdn_metadata, GatedDeltaDecodeMetadata))
+                normalized, self.input_norm.effective_gain(), block,
+                grouped=isinstance(gdn_metadata, GatedDeltaDecodeMetadata))
         q, k = normalized[:2]
         if is_gdn:
             output = self.attention(q, k, normalized[2], gdn_metadata, state_caches, workspace)
         else:
             output = self.attention(q, k, mla_metadata, block_caches)
         norms = (self.self_attn_output_norm, self.post_norm, self.mlp_output_norm)
-        gains = tuple(n.gain if hasattr(n, 'gain') else n.weight + 1.0 for n in norms)
+        gains = tuple(n.effective_gain() for n in norms)
         return self.residual_mlp(output, residual, *gains, self.fc1.weight, self.fc2.weight, block,
                                  prepared_scales=True)

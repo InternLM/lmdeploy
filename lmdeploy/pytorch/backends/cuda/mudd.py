@@ -12,6 +12,7 @@ from lmdeploy.pytorch.kernels.cuda.mudd.cross_route import split as _cross_split
 from lmdeploy.pytorch.kernels.cuda.mudd.selection import cross_schedule, supports_fused_routes
 from lmdeploy.pytorch.kernels.cuda.mudd.self_route import ordered as _self_ordered
 from lmdeploy.pytorch.kernels.cuda.mudd.self_route import two_source_scores as _two_source_scores
+from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import SELF_MUDD_HOPPER_MAX_ROWS
 
 from ..mudd import (
     CrossMuddBuildSpec,
@@ -86,7 +87,7 @@ class CudaSelfMuddImpl(SelfMuddImpl):
                 weights: SelfMuddWeights, decoding: bool = False,
                 input_norm: SelfMuddInputNorm | None = None) -> MuddStreams:
         if (input_norm is None and self.prefill_layout is not None and weights.router_gain is not None
-                and 0 < len(current) <= 4096
+                and 0 < len(current) <= SELF_MUDD_HOPPER_MAX_ROWS
                 and supports_fused_routes(self.spec, current) and _hopper_self() is not None):
             return _hopper_self()(
                 current,

@@ -5,7 +5,11 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from .utils import is_hopper
+from .ncp.dispatch import (
+    PACKED_LINEAR_BMM_GROUPS,
+    PACKED_LINEAR_DENSE_MIN_ROWS,
+    use_hopper_packed_bmm,
+)
 
 
 @triton.jit(do_not_specialize=['rows'])
@@ -55,17 +59,10 @@ def packed_linear(x, weight, bias=None, *, groups=1, tile_n=None):
     """
     rows, features = x.shape
     width = weight.shape[0]
-    if rows >= 256 and width > 64 and groups == 1:
+    if rows >= PACKED_LINEAR_DENSE_MIN_ROWS and width > 64 and groups == 1:
         return F.linear(x, weight, bias)
-    if (rows > 0 and bias is None and groups == 1 and x.is_cuda and weight.device == x.device
-            and x.dtype == torch.bfloat16 and weight.dtype == x.dtype
-            and width % 32 == 0 and features % 16 == 0
-            and ((width >= 512 and features >= 1536)
-                 or (rows >= 64 and width >= 4096 and features >= 512))
-            and is_hopper(x.device)):
-        # Splitting N into two batched GEMMs prevents cuBLAS split-K on small M while matching
-        # full-K FP32 accumulation bit-for-bit across M=1..255 on Hopper.
-        return grouped_bmm_linear(x, weight, 2)
+    if use_hopper_packed_bmm(x, weight, bias, groups):
+        return grouped_bmm_linear(x, weight, PACKED_LINEAR_BMM_GROUPS)
     output = x.new_empty((rows, width))
     if rows:
         if tile_n is None:

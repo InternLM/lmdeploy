@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from .ncp.dispatch import FFN_DOWN_PROJ_BMM_GROUPS, FFN_DOWN_PROJ_BMM_MAX_ROWS
 from .packed_linear import grouped_bmm_linear, packed_linear
 from .packed_swiglu import gate_up_swiglu
 
@@ -276,9 +277,9 @@ def _down_project(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Keep the BF16 down projection stable across changes in active row
     count."""
     rows = hidden.size(0)
-    groups = 4
+    groups = FFN_DOWN_PROJ_BMM_GROUPS
     out_features = weight.shape[0]
-    if not 0 < rows < 1024 or out_features % groups:
+    if not 0 < rows < FFN_DOWN_PROJ_BMM_MAX_ROWS or out_features % groups:
         return packed_linear(hidden, weight)
     # A single GEMM can select a different K reduction at these row counts.
     # Batch independent output-channel groups so each dot product spans the full K.

@@ -15,6 +15,13 @@ import triton.language as tl
 _TRITON_TABLE_CACHE: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _TRITON_BUFFER_CACHE: dict[tuple[torch.device, int, torch.dtype, int], torch.Tensor] = {}
 
+
+def clear_sampling_cache() -> None:
+    """Release cached per-stream Triton top-k/top-p workspace buffers and
+    lookup tables."""
+    _TRITON_BUFFER_CACHE.clear()
+    _TRITON_TABLE_CACHE.clear()
+
 # fmt: off
 _NORMAL_CDF_TO_SIGMA_TABLE = [
   3.656,  3.650,  3.650,  3.650,  3.626,  3.626,  3.626,  3.514,  3.514,  3.503,
@@ -916,6 +923,9 @@ def apply_top_k_top_p_triton(
     # Cache lookup table entries on each device.
     tables = _TRITON_TABLE_CACHE.get(stream_key)
     if tables is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError('apply_top_k_top_p_triton tables must be warmed on this stream '
+                               'before CUDA graph capture.')
         normal_cdf_to_sigma_table = logits.new_tensor(_NORMAL_CDF_TO_SIGMA_TABLE)
         percentile_to_std_table = logits.new_tensor(_PERCENTILE_TO_STD_TABLE)
         _TRITON_TABLE_CACHE[stream_key] = (

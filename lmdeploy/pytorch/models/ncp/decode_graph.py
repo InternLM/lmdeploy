@@ -7,8 +7,10 @@ from functools import cache
 import torch
 
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
+from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 
 from .metadata import NCPRowLayout, build_concept_metadata
+from .prefill_graph import NCPStageGraph, packed_prefill_limit, packed_prefill_samples, prefill_capture_sizes
 
 
 @cache
@@ -185,3 +187,100 @@ class NCPDecodeGraphInputs:
             if scheduler is not None:
                 meta = clock.attention
                 meta.scheduler_metadata.copy_(scheduler(meta))
+
+
+class NCPGraphMixin(CudaGraphMixin):
+    """CUDA graph capture, bucket compatibility and warmup callbacks for
+    NCP."""
+
+    decode_graph_limit = 96
+    decode_graph_min_uses = 8
+
+    @staticmethod
+    def get_default_decode_capture_sizes(max_batch):
+        """Return whole-model decode capture sizes in text requests."""
+        return text_capture_sizes(max_batch)
+
+    def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=None):
+        """Yield prefill lengths and paired text and concept decode warmup
+        samples."""
+        if prefill_cap:
+            prefill_cap = min(prefill_cap, self.model.gdn_workspace.max_rows)
+            for rows in prefill_capture_sizes(prefill_cap):
+                yield (0,), (rows,), False
+            for lengths in packed_prefill_samples(max_batch, prefill_cap):
+                yield (0,) * len(lengths), lengths, False
+        if decode_sizes is None:
+            decode_sizes = self.get_default_decode_capture_sizes(max_batch)
+        yield from warmup_decode_samples(decode_sizes)
+
+    def create_prefill_stage_graphs(self, max_tokens):
+        """Create one prefill graph manager per stack using its own row
+        budget."""
+        max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
+        # Stages run sequentially against one workspace. Cold GDN captures
+        # leave only temporary allocations in this shared pool.
+        gdn_pool = torch.cuda.graph_pool_handle()
+        packed_limit = packed_prefill_limit(self.model.gdn_workspace.max_requests, max_tokens)
+        return tuple(NCPStageGraph(stack, self.model.mudd.routes[stack.stage],
+                                   max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)), gdn_pool,
+                                   max_packed_tokens=packed_limit)
+                     for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
+
+    def support_cuda_graph(self, **kwargs):
+        """Check that all text requests and active concept requests can use
+        whole-model decode."""
+        data = kwargs.get('ncp_metadata')
+        info = kwargs.get('sequence_info')
+        if info is not None and info.state_checkpoints:
+            return False
+        if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
+            return False
+        return (kwargs['input_ids'].numel() == len(data.text.query_lengths)
+                and all(q == 1 for q in data.text.query_lengths)
+                and min(data.text.history_lengths, default=0) > 0
+                and all(h > 0 for h in data.concept.history_lengths))
+
+    def _decode_graph_pages(self, pages_per_request, block_size):
+        # Size the page *indices* for the equal share of this worker's KV pool.
+        # A skewed batch can still select a wider bucket for either clock.
+        stages = (self.model.encoder, self.model.predictor, self.model.decoder)
+        if not all(stack.mla_attention.compact_cache for stack in stages):
+            return 0
+        max_pages = (self.config.max_position_embeddings + block_size - 1) // block_size
+        return min(pages_per_request, max_pages)
+
+    def get_cudagraph_extra_key(self, ncp_metadata, kernel_block_size, *, pages_per_request=0, **kwargs):
+        """Distinguish concept and page-table capacities within a text batch
+        bucket."""
+        reserved_pages = self._decode_graph_pages(pages_per_request, kernel_block_size)
+        return decode_key(ncp_metadata, kernel_block_size, reserved_pages)
+
+    def find_compatible_decode_graph(self, key, runners):
+        """Reuse compact MLA page buffers when all execution dimensions
+        match."""
+        stacks = (self.model.encoder, self.model.predictor, self.model.decoder)
+        if not all(stack.mla_attention.compact_cache for stack in stacks):
+            return None
+        return covering_page_graph(key, runners)
+
+    def make_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
+        """Allocate fixed input storage for this text/concept graph bucket."""
+        graph_meta.step_meta_plan = None
+        pages_per_request = (graph_meta.num_blocks + graph_meta.max_batchs - 1) // graph_meta.max_batchs
+        reserved_pages = self._decode_graph_pages(pages_per_request, kwargs['kernel_block_size'])
+        return dict(ids=input_ids.new_zeros((1, graph_meta.max_batchs)),
+                    bindings=NCPDecodeGraphInputs.allocate(self, kwargs, graph_meta.max_batchs, reserved_pages))
+
+    def fill_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
+        """Refresh the current request records at the captured addresses."""
+        buffers = graph_meta.input_buffers
+        buffers['ids'][:, :input_ids.numel()].copy_(input_ids)
+        bindings = buffers['bindings']
+        bindings.fill(kwargs)
+        return dict(kwargs, input_ids=buffers['ids'], decode_step=bindings.step)
+
+    def update_context_cudagraph(self, graph_meta, context):
+        """Use the bound decode step as the source of attention metadata on
+        both clocks."""
+        pass

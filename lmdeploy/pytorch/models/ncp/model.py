@@ -11,9 +11,9 @@ from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec
 from lmdeploy.pytorch.configurations.ncp import validate_ncp_config, validate_ncp_geometry
 from lmdeploy.pytorch.distributed import get_dist_manager
+from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import ENCODER_FUSED_INPUT_NORM_MAX_ROWS
 from lmdeploy.pytorch.model_inputs import StatefulWarmupPlan
 from lmdeploy.pytorch.models.patch import get_build_model_context
-from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 from lmdeploy.pytorch.models.utils.model import DeployModelMixin
 from lmdeploy.pytorch.nn.concept_state import ConceptStateOperator
 from lmdeploy.pytorch.nn.embedding import ParallelEmbedding
@@ -24,17 +24,9 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_lo
 
 from .cache import NCPPrefillChunkPolicy
 from .concept import predict_concept
-from .decode_graph import (
-    NCPDecodeGraphInputs,
-    covering_page_graph,
-    decode_key,
-    prepare_decode,
-    text_capture_sizes,
-    warmup_decode_samples,
-)
-from .layers import NCPGatedDeltaNet, NCPLayer, NCPNorm, make_linear, make_parameter, refresh_buffer
+from .decode_graph import NCPGraphMixin, prepare_decode
+from .layers import NCPGatedDeltaNet, NCPLayer, NCPMLAttention, NCPNorm, make_linear, make_parameter, refresh_buffer
 from .metadata import NCPMetadata, NCPRowLayout, build_concept_metadata, iter_ncp_phases
-from .prefill_graph import NCPStageGraph, packed_prefill_limit, packed_prefill_samples, prefill_capture_sizes
 from .routing import NCPConceptInjection, NCPCrossRoute, NCPRoutes
 
 
@@ -55,6 +47,8 @@ class NCPStack(nn.Module):
         clock = 'concept' if stage == 'predictor' else 'text'
         self.layers = nn.ModuleList(
             NCPLayer(config, index, dtype, device, layer_id=offset + index, clock=clock) for index in range(depth))
+        self.mla_layer_index = next(
+            i for i, layer in enumerate(self.layers) if isinstance(layer.attention, NCPMLAttention))
         self.final_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'zero_centered', dtype, device)
         self.cross_route_groups = nn.ModuleList(
             nn.ModuleList(NCPCrossRoute(config, count, dtype, device, stage) for _ in range(depth))
@@ -62,6 +56,9 @@ class NCPStack(nn.Module):
         self.concept_routes = (nn.ModuleList(NCPConceptInjection(config, dtype, device) for _ in range(depth))
                                if stage == 'decoder' else None)
 
+    @property
+    def mla_attention(self):
+        return self.layers[self.mla_layer_index].attention
 
     def forward(self, rows, self_routes, row_layout, gdn_metadata, mla_metadata, state_caches,
                 block_caches, workspace, source_banks=(), aligned_concepts=None, concept_rows=None):
@@ -91,7 +88,7 @@ class NCPStack(nn.Module):
         history = (rows,)
         streams = (rows,) * 4
         # Cross mixing and concept injection consume raw Self streams in later stacks.
-        fuse_self = (self.stage == 'encoder' and decoding and len(rows) <= 64
+        fuse_self = (self.stage == 'encoder' and decoding and len(rows) <= ENCODER_FUSED_INPUT_NORM_MAX_ROWS
                      and self_routes[0].operator.supports_input_norm(rows))
         input_norm = None
         for index, layer in enumerate(self.layers):
@@ -164,8 +161,8 @@ class NCPModel(nn.Module):
         """Advance both clocks once for one bounded, packed execution phase."""
         # Prepare from this forward's bound pages. Capture records preparation so
         # replay uses the updated page table, row order, and lengths of each clock.
-        text_mla = self.encoder.layers[3].attention.prepare_compact_plan(mla_metadata[0], block_caches)
-        concept_mla = self.predictor.layers[3].attention.prepare_compact_plan(mla_metadata[1], block_caches)
+        text_mla = self.encoder.mla_attention.prepare_compact_plan(mla_metadata[0], block_caches)
+        concept_mla = self.predictor.mla_attention.prepare_compact_plan(mla_metadata[1], block_caches)
         mla_metadata = (text_mla, concept_mla, text_mla)
         encoder, predictor, decoder = stage_graphs or (self.encoder, self.predictor, self.decoder)
         encoded, encoder_bank = encoder(
@@ -192,7 +189,7 @@ class NCPModel(nn.Module):
         return decoded
 
 
-class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
+class NCPForCausalLM(nn.Module, DeployModelMixin, NCPGraphMixin):
     """LMDeploy-owned NCP structure and complete, shard-aware weight loading.
 
     Packed phases use framework-owned state and pages for both clocks. No HF model or vLLM runtime is constructed or
@@ -200,8 +197,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
     """
 
     supports_lora = False
-    decode_graph_limit = 96
-    decode_graph_min_uses = 8
 
     def __init__(self, config, ctx_mgr, dtype=None, device=None):
         super().__init__()
@@ -335,94 +330,6 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
         self._loaded_names = None
         self._weights_ready = True
 
-    @staticmethod
-    def get_default_decode_capture_sizes(max_batch):
-        """Return whole-model decode capture sizes in text requests."""
-        return text_capture_sizes(max_batch)
-
-    def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=None):
-        """Yield prefill lengths and paired text and concept decode warmup
-        samples."""
-        if prefill_cap:
-            prefill_cap = min(prefill_cap, self.model.gdn_workspace.max_rows)
-            for rows in prefill_capture_sizes(prefill_cap):
-                yield (0,), (rows,), False
-            for lengths in packed_prefill_samples(max_batch, prefill_cap):
-                yield (0,) * len(lengths), lengths, False
-        if decode_sizes is None:
-            decode_sizes = self.get_default_decode_capture_sizes(max_batch)
-        yield from warmup_decode_samples(decode_sizes)
-
-    def create_prefill_stage_graphs(self, max_tokens):
-        """Create one prefill graph manager per stack using its own row
-        budget."""
-        max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
-        # Stages run sequentially against one workspace. Cold GDN captures
-        # leave only temporary allocations in this shared pool.
-        gdn_pool = torch.cuda.graph_pool_handle()
-        packed_limit = packed_prefill_limit(self.model.gdn_workspace.max_requests, max_tokens)
-        return tuple(NCPStageGraph(stack, self.model.mudd.routes[stack.stage],
-                                   max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)), gdn_pool,
-                                   max_packed_tokens=packed_limit)
-                     for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
-
-    def support_cuda_graph(self, **kwargs):
-        """Check that all text requests and active concept requests can use
-        whole-model decode."""
-        data = kwargs.get('ncp_metadata')
-        info = kwargs.get('sequence_info')
-        if info is not None and info.state_checkpoints:
-            return False
-        if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
-            return False
-        return (kwargs['input_ids'].numel() == len(data.text.query_lengths) and
-                all(q == 1 for q in data.text.query_lengths) and min(data.text.history_lengths, default=0) > 0
-                and all(h > 0 for h in data.concept.history_lengths))
-
-    def _decode_graph_pages(self, pages_per_request, block_size):
-        # Size the page *indices* for the equal share of this worker's KV pool.
-        # A skewed batch can still select a wider bucket for either clock.
-        stages = (self.model.encoder, self.model.predictor, self.model.decoder)
-        if not all(stack.layers[3].attention.compact_cache for stack in stages):
-            return 0
-        max_pages = (self.config.max_position_embeddings + block_size - 1) // block_size
-        return min(pages_per_request, max_pages)
-
-    def get_cudagraph_extra_key(self, ncp_metadata, kernel_block_size, *, pages_per_request=0, **kwargs):
-        """Distinguish concept and page-table capacities within a text batch
-        bucket."""
-        reserved_pages = self._decode_graph_pages(pages_per_request, kernel_block_size)
-        return decode_key(ncp_metadata, kernel_block_size, reserved_pages)
-
-    def find_compatible_decode_graph(self, key, runners):
-        """Reuse compact MLA page buffers when all execution dimensions
-        match."""
-        stacks = (self.model.encoder, self.model.predictor, self.model.decoder)
-        if not all(stack.layers[3].attention.compact_cache for stack in stacks):
-            return None
-        return covering_page_graph(key, runners)
-
-    def make_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
-        """Allocate fixed input storage for this text/concept graph bucket."""
-        graph_meta.step_meta_plan = None
-        pages_per_request = (graph_meta.num_blocks + graph_meta.max_batchs - 1) // graph_meta.max_batchs
-        reserved_pages = self._decode_graph_pages(pages_per_request, kwargs['kernel_block_size'])
-        return dict(ids=input_ids.new_zeros((1, graph_meta.max_batchs)),
-                    bindings=NCPDecodeGraphInputs.allocate(self, kwargs, graph_meta.max_batchs, reserved_pages))
-
-    def fill_buffers_cudagraph(self, graph_meta, input_ids, **kwargs):
-        """Refresh the current request records at the captured addresses."""
-        buffers = graph_meta.input_buffers
-        buffers['ids'][:, :input_ids.numel()].copy_(input_ids)
-        bindings = buffers['bindings']
-        bindings.fill(kwargs)
-        return dict(kwargs, input_ids=buffers['ids'], decode_step=bindings.step)
-
-    def update_context_cudagraph(self, graph_meta, context):
-        """Use the bound decode step as the source of attention metadata on
-        both clocks."""
-        pass
-
     def get_stateful_warmup_plans(self, max_batch_size, max_prefill_tokens):
         """Warm a full prefill phase and batched decode across a pooling
         boundary."""
@@ -458,6 +365,71 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     block_offsets=context.block_offsets, kernel_block_size=context.cache_config.kernel_block_size,
                     is_dummy=context.is_dummy, is_decoding=context.global_is_decoding(), output_ranges=None)
 
+    def _resolve_flat_input(self, input_ids, inputs_embeds, count):
+        if inputs_embeds is not None:
+            flat = inputs_embeds.reshape(-1, self.config.hidden_size)
+        elif input_ids is not None:
+            flat = input_ids.flatten()
+        else:
+            raise ValueError('NCP requires token IDs or embeddings.')
+        if len(flat) != count:
+            raise ValueError('NCP packed input rows disagree with sequence metadata.')
+        return flat
+
+    @staticmethod
+    def _plan_phase_checkpoints(phases, sequence_info, state_caches):
+        if not sequence_info.state_checkpoints:
+            return phases, None
+        targets = {slot: mark for slot, mark in zip(sequence_info.state_ids, sequence_info.state_checkpoints)
+                   if mark is not None}
+        if any(dest >= state_caches['latest_concept'].size(0) for _, dest in targets.values()):
+            raise ValueError('NCP checkpoint lies outside the named-state allocation.')
+        # Check both clocks of every phase before mutating any live slot.
+        phases = tuple(phases)
+        return phases, [phase.gdn_checkpoints(targets) for phase in phases]
+
+    def _preserve_unchanged_predictor_slots(self, state_caches, unchanged):
+        # The boundary precedes this phase's first new concept. Preserve input
+        # before any Predictor layer advances. A cold slot may contain stale bytes.
+        for layer in self.model.predictor.layers:
+            if isinstance(layer.attention, NCPGatedDeltaNet):
+                for tensor in layer.attention.get_state_caches(state_caches).values():
+                    for src, dst in unchanged:
+                        if src is None:
+                            tensor[dst].zero_()
+                        else:
+                            tensor[dst].copy_(tensor[src])
+
+    def _build_phase_attention_metadata(self, metadata, pages, kernel_block_size, text_targets, concept_targets,
+                                        device):
+        layers = (self.model.encoder.mla_attention, self.model.predictor.mla_attention)
+        gdn, mla = [], []
+        for stage, layer, divisor, targets in zip((metadata.text, metadata.concept), layers, (1, 4),
+                                                  (text_targets, concept_targets)):
+            if stage.num_tokens:
+                gdn.append(GatedDeltaChunkMetadata.build(stage.history_lengths, stage.query_offsets,
+                                                         stage.state_ids, device, targets))
+                mla.append(layer.prepare_metadata(stage, pages, kernel_block_size // divisor, self.rotary))
+            else:
+                gdn.append(None)
+                mla.append(None)
+        return gdn, mla
+
+    def _run_phase(self, phase, selected, has_embeds, block_offsets, kernel_block_size, state_caches, block_caches,
+                   stage_graphs, checkpoint_plan):
+        metadata = phase.metadata
+        pages = phase.select_block_offsets(block_offsets)
+        text_targets, concept_targets, unchanged = checkpoint_plan if checkpoint_plan else (None, None, ())
+        if unchanged:
+            self._preserve_unchanged_predictor_slots(state_caches, unchanged)
+        gdn, mla = self._build_phase_attention_metadata(metadata, pages, kernel_block_size, text_targets,
+                                                        concept_targets, selected.device)
+        hidden = selected if has_embeds else self.model.embed_tokens(selected)
+        concept_metadata = build_concept_metadata(metadata, selected.device, indexed=metadata.text.num_tokens > 1)
+        layouts = tuple(NCPRowLayout.build(metadata, stage) for stage in ('encoder', 'predictor', 'decoder'))
+        return self.model(hidden, layouts, concept_metadata, (gdn[0], gdn[1], gdn[0]), (mla[0], mla[1], mla[0]),
+                          state_caches, block_caches, stage_graphs, phase.concept_checkpoints(text_targets))
+
     def forward(self, input_ids=None, position_ids=None, past_key_values=None, attn_metadata=None,
                 inputs_embeds=None, ncp_metadata=None, sequence_info=None, state_caches=None, block_caches=None,
                 block_offsets=None, kernel_block_size=64, is_dummy=False, output_ranges=None,
@@ -484,32 +456,19 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
             hidden = self.model.embed_tokens(input_ids.flatten())
             return self.model(hidden, *step, state_caches, block_caches).unsqueeze(0)
         count = ncp_metadata.text.num_tokens
-        if inputs_embeds is not None:
-            flat = inputs_embeds.reshape(-1, self.config.hidden_size)
-        elif input_ids is not None:
-            flat = input_ids.flatten()
-        else:
-            raise ValueError('NCP requires token IDs or embeddings.')
-        if len(flat) != count:
-            raise ValueError('NCP packed input rows disagree with sequence metadata.')
-        result = None
+        flat = self._resolve_flat_input(input_ids, inputs_embeds, count)
         budget = self.model.gdn_workspace.max_rows
-        if not kwargs.get('is_decoding') and not ncp_metadata.fits_single_phase(budget):
-            if not is_preparing_prefill():
-                ncp_metadata = ncp_metadata.with_prompt_tail(sequence_info, budget, kwargs.get('stage_graphs'))
-        phases = iter_ncp_phases(sequence_info, budget, ncp_metadata)
-        checkpoint_plans = None
-        if sequence_info.state_checkpoints:
-            targets = {slot: mark for slot, mark in zip(sequence_info.state_ids, sequence_info.state_checkpoints)
-                       if mark is not None}
-            if any(dest >= state_caches['latest_concept'].size(0) for _, dest in targets.values()):
-                raise ValueError('NCP checkpoint lies outside the named-state allocation.')
-            # Check both clocks of every phase before mutating any live slot.
-            phases = tuple(phases)
-            checkpoint_plans = [phase.gdn_checkpoints(targets) for phase in phases]
+        stage_graphs = kwargs.get('stage_graphs')
+        if not kwargs.get('is_decoding') and not ncp_metadata.fits_single_phase(budget) and not is_preparing_prefill():
+            ncp_metadata = ncp_metadata.with_prompt_tail(sequence_info, budget, stage_graphs)
+        phases, checkpoint_plans = self._plan_phase_checkpoints(
+            iter_ncp_phases(sequence_info, budget, ncp_metadata), sequence_info, state_caches)
+        result = None
+        offsets = ()
         for phase_index, phase in enumerate(phases):
             whole = phase.covers_input(count)
-            metadata = phase.metadata
+            span = None
+            indices = None
             if whole:
                 selected = flat
             else:
@@ -519,37 +478,9 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, CudaGraphMixin):
                     selected = flat.index_select(0, indices)
                 else:
                     selected = flat[span]
-            pages = phase.select_block_offsets(block_offsets)
-            layers = (self.model.encoder.layers[3].attention, self.model.predictor.layers[3].attention)
-            gdn, mla = [], []
-            text_targets, concept_targets, unchanged = (checkpoint_plans[phase_index] if checkpoint_plans else
-                                                       (None, None, ()))
-            if unchanged:
-                # The boundary precedes this phase's first new concept. Preserve input
-                # before any Predictor layer advances. A cold slot may contain stale bytes.
-                for layer in self.model.predictor.layers:
-                    if isinstance(layer.attention, NCPGatedDeltaNet):
-                        for tensor in layer.attention.get_state_caches(state_caches).values():
-                            for src, dst in unchanged:
-                                if src is None:
-                                    tensor[dst].zero_()
-                                else:
-                                    tensor[dst].copy_(tensor[src])
-            for stage, layer, divisor, targets in zip((metadata.text, metadata.concept), layers, (1, 4),
-                                                      (text_targets, concept_targets)):
-                if stage.num_tokens:
-                    gdn.append(GatedDeltaChunkMetadata.build(stage.history_lengths, stage.query_offsets,
-                                                             stage.state_ids, flat.device, targets))
-                    mla.append(layer.prepare_metadata(stage, pages, kernel_block_size // divisor, self.rotary))
-                else:
-                    gdn.append(None)
-                    mla.append(None)
-            hidden = selected if inputs_embeds is not None else self.model.embed_tokens(selected)
-            concept_metadata = build_concept_metadata(metadata, flat.device, indexed=metadata.text.num_tokens > 1)
-            layouts = tuple(NCPRowLayout.build(metadata, stage) for stage in ('encoder', 'predictor', 'decoder'))
-            output = self.model(hidden, layouts, concept_metadata, (gdn[0], gdn[1], gdn[0]),
-                                (mla[0], mla[1], mla[0]), state_caches, block_caches,
-                                kwargs.get('stage_graphs'), phase.concept_checkpoints(text_targets))
+            plan = checkpoint_plans[phase_index] if checkpoint_plans else None
+            output = self._run_phase(phase, selected, inputs_embeds is not None, block_offsets, kernel_block_size,
+                                     state_caches, block_caches, stage_graphs, plan)
             if whole:
                 return output.unsqueeze(0)
             if result is None:

@@ -62,3 +62,20 @@ def test_raw_logprobs_independent_of_batch_sampling():
         if 3 in ks:
             mixed_tokens.append(ids[ks.index(3)].item())
     assert mixed_tokens[0] == mixed_tokens[1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='NCP sampling requires CUDA')
+def test_sampling_cache_clear_and_capture_guard(monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.kernels.cuda.ncp import topk_topp
+
+    logits = torch.randn(8, 1024, device='cuda', dtype=torch.float32)
+    top_k = torch.full((8, ), 16, device='cuda', dtype=torch.int32)
+    topk_topp.apply_top_k_top_p_triton(logits.clone(), top_k, None)
+    assert topk_topp._TRITON_BUFFER_CACHE and topk_topp._TRITON_TABLE_CACHE
+    BaseModelAgent._clear_optional_kernel_caches()
+    assert not topk_topp._TRITON_BUFFER_CACHE and not topk_topp._TRITON_TABLE_CACHE
+
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+    with pytest.raises(RuntimeError, match='before CUDA graph capture'):
+        topk_topp.apply_top_k_top_p_triton(logits.clone(), top_k, None)

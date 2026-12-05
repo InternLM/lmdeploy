@@ -9,6 +9,7 @@ from lmdeploy.pytorch.kernels.cuda import compact_mla as _compact_mla
 from lmdeploy.pytorch.kernels.cuda import compact_mla_decode as _compact_mla_decode
 from lmdeploy.pytorch.kernels.cuda import mla_projection as _mla_proj
 from lmdeploy.pytorch.kernels.cuda import packed_linear as _packed_linear
+from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import mla_out_proj_tile_n, use_mla_dense_out_proj
 from lmdeploy.pytorch.kernels.cuda.utils import is_hopper
 
 from ..mla_projection import MLAProjectionImpl
@@ -106,8 +107,6 @@ class CudaMLAProjectionImpl(MLAProjectionImpl):
 
     def project_output(self, hidden, weight, *, decoding=False):
         rows = hidden.size(0)
-        if rows >= 256 or (rows in (64, 128, 192) and weight.shape == (4096, 6144)):
+        if use_mla_dense_out_proj(rows, weight.shape):
             return F.linear(hidden, weight)
-        # On the Hopper compact path, narrow N tiles expose more independent work for one M tile.
-        tile_n = 16 if decoding and rows <= 16 else None
-        return _packed_linear.packed_linear(hidden, weight, tile_n=tile_n)
+        return _packed_linear.packed_linear(hidden, weight, tile_n=mla_out_proj_tile_n(rows, decoding))

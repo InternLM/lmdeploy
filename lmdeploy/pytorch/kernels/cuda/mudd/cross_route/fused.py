@@ -1,7 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Single-launch Cross-MUDD for the four row-aligned NCP streams."""
 
-from functools import cache
 from threading import Lock
 
 import torch
@@ -23,17 +22,7 @@ def _fill_gelu_table(Table, BLOCK: tl.constexpr):
 
 
 _gelu_table_lock = Lock()
-
-
-@cache
-def _cross_gelu_table(index: int):
-    with torch.cuda.device(index):
-        table = torch.empty(1 << 16, device='cuda', dtype=torch.bfloat16)
-        _fill_gelu_table[(table.numel() // 256,)](table, 256)
-        ready = torch.cuda.Event()
-        ready.record()
-        ready.synchronize()
-    return table
+_GELU_TABLE_CACHE: dict[int, torch.Tensor] = {}
 
 
 def create_cross_gelu_table(device: torch.device | str) -> torch.Tensor:
@@ -43,8 +32,22 @@ def create_cross_gelu_table(device: torch.device | str) -> torch.Tensor:
     if device.type != 'cuda':
         raise ValueError('Cross-MUDD GELU tables require a CUDA device.')
     index = torch.cuda.current_device() if device.index is None else device.index
+    table = _GELU_TABLE_CACHE.get(index)
+    if table is not None:
+        return table
     with _gelu_table_lock:
-        return _cross_gelu_table(index)
+        table = _GELU_TABLE_CACHE.get(index)
+        if table is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError('Cross-MUDD GELU table must be created before CUDA graph capture.')
+            with torch.cuda.device(index):
+                table = torch.empty(1 << 16, device='cuda', dtype=torch.bfloat16)
+                _fill_gelu_table[(table.numel() // 256,)](table, 256)
+                ready = torch.cuda.Event()
+                ready.record()
+                ready.synchronize()
+            _GELU_TABLE_CACHE[index] = table
+        return table
 
 
 @triton.jit(do_not_specialize=['rows'])

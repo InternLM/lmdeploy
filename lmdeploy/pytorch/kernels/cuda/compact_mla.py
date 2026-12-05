@@ -12,7 +12,7 @@ import triton.language as tl
 from lmdeploy.pytorch.backends.attention import AttentionMetadata
 
 from .compact_mla_prefill import ExpandedHistory, expanded_prefill, prepare_expansion
-from .utils import is_hopper
+from .ncp.dispatch import use_compact_mla_append, use_hopper_mla_decode
 
 
 @triton.jit(do_not_specialize=['table_stride'], do_not_specialize_on_alignment=['table_stride'])
@@ -60,17 +60,6 @@ def prepare_compact_decode(metadata, page_size):
     return prepare_ncp_decode_metadata(table, metadata.kv_seqlens, min(64, page_size))
 
 
-def _use_compact_append(history, length, page_size, batch):
-    """Hopper: native 64-position tiles amortize the compact read over longer histories."""
-    if not history:
-        return False
-    if length <= 128:
-        return True
-    if page_size < 64:
-        return False
-    return (history >= 8192 and length <= 160) or (batch == 1 and history >= 32768 and length <= 192)
-
-
 @dataclass(frozen=True)
 class _PrefillGroup:
     rows: slice | torch.Tensor
@@ -87,7 +76,7 @@ def prepare_compact_prefill(metadata, page_size, history, lengths):
     across layers."""
     if not any(history) or not _supports_multi_query():
         return None
-    compact = [_use_compact_append(h, q, page_size, len(lengths)) for h, q in zip(history, lengths)]
+    compact = [use_compact_mla_append(h, q, page_size, len(lengths)) for h, q in zip(history, lengths)]
     short = [i for i, selected in enumerate(compact) if selected]
 
     device = metadata.block_offsets.device
@@ -187,21 +176,9 @@ def decode_absorbed_query(query, pages, scales, meta, value_weight, decode_plan=
     width = min(64, pages.size(1))
     kv = pages.view(-1, width, 1, query.size(-1))
     scale_view = scales.view(-1, width, heads)
-    plan_table = getattr(decode_plan, 'block_table', None)
-    plan_lengths = getattr(decode_plan, 'tiled_lengths', None)
-    if (plan_table is not None and plan_lengths is not None and plan_table.size(0) == query.size(0)
-            and plan_table.size(1) * width >= 4096
-            and (query.size(0) != 1 or width == 16 or plan_table.size(1) * width >= 32768)
-            and getattr(decode_plan, 'page_size', None) == width
-            and query.size(0) >= 1 and query.is_cuda and query.dtype == torch.bfloat16
-            and query.stride(-1) == 1 and query.shape[1:] == (1, 24, 576) and rank == 512
-            and width in (16, 64) and kv.is_contiguous() and kv.dtype == query.dtype
-            and kv.device == query.device and (width != 64 or kv.data_ptr() % 16 == 0)
-            and scale_view.shape == (kv.size(0), width, 24) and scale_view.is_contiguous()
-            and scale_view.dtype == torch.float32 and scale_view.device == query.device
-            and plan_lengths.device == query.device
-            and is_hopper(query.device)):
-        latent, _ = paged_decode_hopper(query, kv, scale_view, plan_table, plan_lengths, 1 / 16)
+    if use_hopper_mla_decode(query, kv, scale_view, rank, width, decode_plan):
+        latent, _ = paged_decode_hopper(
+            query, kv, scale_view, decode_plan.block_table, decode_plan.tiled_lengths, 1 / 16)
     else:
         from ncp_flash_mla import flash_mla_with_kvcache, get_mla_metadata
         if decode_plan is None:

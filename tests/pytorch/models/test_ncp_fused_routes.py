@@ -150,3 +150,17 @@ def test_self_attention_input_norm_replays_reloaded_weights(sources, inputs, mon
     current.copy_(_rows(32, g))
     graph.replay()
     check(result)
+
+
+def test_cross_gelu_table_capture_guard(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda.mudd.cross_route import fused
+
+    monkeypatch.setattr(fused, '_GELU_TABLE_CACHE', {})
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+    with pytest.raises(RuntimeError, match='before CUDA graph capture'):
+        fused.create_cross_gelu_table('cuda:0')
+
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    table = fused.create_cross_gelu_table('cuda:0')
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+    assert fused.create_cross_gelu_table('cuda:0') is table
