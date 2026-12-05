@@ -12,6 +12,7 @@ from functools import cache
 import torch
 from torch import nn
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends.cuda.step_metadata import CudaAttentionMetaBuilder, register_step_metadata_impl
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
@@ -25,7 +26,6 @@ _V_CACHE = 'qwen4_qsa_v'
 _INDEX_CACHE = 'qwen4_qsa_index'
 _PENDING_CACHE = 'qwen4_qsa_pending'
 _CACHE_NAMES = (_K_CACHE, _V_CACHE, _INDEX_CACHE, _PENDING_CACHE)
-_WORKSPACE_BYTES = 32 * 1024**2
 _COMPETITIVE_KV_BUCKETS = (4096, 8192)
 
 
@@ -89,6 +89,11 @@ def qsa_decode_graph_geometry(max_kv_len: int | None, cache_config, ratio: int,
                 bound = min(upper, capacity)
                 return Qwen4DecodeGraphGeometry(bound, reader_width, bound // ratio)
     return None
+
+
+def _score_workspace_bytes() -> int:
+    """Use the sparse score memory budget reserved by the cache planner."""
+    return _envs.dsa_indexer_max_logits_mb * (1 << 20)
 
 
 def _workspace_row_bytes(width: int, score_width: int, topk: int) -> int:
@@ -172,7 +177,7 @@ class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[Qwen4AttentionMetadata,
         visible_groups, scores = None, None
         if geometry.score_width:
             row_bytes = _workspace_row_bytes(geometry.reader_width, geometry.score_width, self.budget // self.ratio)
-            if graph_meta.max_batchs * row_bytes > _WORKSPACE_BYTES:
+            if graph_meta.max_batchs * row_bytes > _score_workspace_bytes():
                 raise ValueError('Qwen4 competitive decode graph exceeds the QSA workspace budget.')
             visible_groups = torch.empty_like(positions)
             # QSA layers run in stream order and each writes its own visible
@@ -341,7 +346,7 @@ class Qwen4Attention(nn.Module):
         else:
             max_groups, width = geometry.score_width, geometry.reader_width
         # The reader manages its own split-KV scratch. Bound the selector temporaries here.
-        chunk_rows = max(1, _WORKSPACE_BYTES // _workspace_row_bytes(width, max_groups, topk))
+        chunk_rows = max(1, _score_workspace_bytes() // _workspace_row_bytes(width, max_groups, topk))
         data_dim = self.head_dim // 2
         key_data, key_scales = key_cache.split((data_dim, self.head_dim // 16), dim=-1)
         val_data, val_scales = value_cache.split((data_dim, self.head_dim // 16), dim=-1)

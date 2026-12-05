@@ -97,6 +97,7 @@ def test_qwen4_config_uses_indexed_state_and_operator_block_caches(sparse_kind):
     assert model_config.num_layers == 4
     assert model_config.num_key_value_heads == 1
     assert model_config.is_gated_delta and model_config.state_cache_is_indexed
+    assert model_config.reserve_dsa_score_workspace
     assert not model_config.use_standard_kv_cache
     assert [(spec.name, spec.shape, spec.dtype, list(spec.layer_ids)) for spec in model_config.state_cache_specs] == [
         ('state_0', (128, 3), torch.bfloat16, [0, 1, 3]),

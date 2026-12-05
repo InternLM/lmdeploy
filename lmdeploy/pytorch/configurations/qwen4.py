@@ -105,6 +105,7 @@ class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
         config.state_cache_is_indexed = True
         config.is_gated_delta = True
         config.use_standard_kv_cache = False
+        config.reserve_dsa_score_workspace = True
         config.sliding_window = -1
         config.prefix_caching_unsupported_reason = 'Qwen4 QSA and PLE state restore has not been validated.'
         config.check_env_func = _check_env_qwen3_next

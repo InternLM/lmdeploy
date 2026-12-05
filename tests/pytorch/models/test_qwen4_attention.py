@@ -313,7 +313,7 @@ def test_qsa_releases_expanded_indices_before_allocating_next_chunk(monkeypatch)
         chunk_indices.append(ref(indices))
         out.zero_()
 
-    monkeypatch.setattr(qwen4_attention, '_WORKSPACE_BYTES', 32)
+    monkeypatch.setattr(qwen4_attention, '_score_workspace_bytes', lambda: 32)
     monkeypatch.setattr(qwen4_qsa, 'expand_qsa_selection', expand)
     model._attend(read, query, query, pages, pages, None, None, metadata)
     assert len(chunk_indices) == 2
