@@ -6,7 +6,7 @@
 from collections.abc import Iterable
 from copy import copy
 from dataclasses import replace
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 from torch import nn
@@ -25,6 +25,7 @@ from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
 from .qwen4_attention import Qwen4Attention
 from .qwen4_hc import Qwen4GatedResidual
 from .qwen4_ple import Qwen4PLE, ple_layer_indices
+from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
 
 
@@ -53,7 +54,8 @@ class Qwen4DecoderLayer(nn.Module):
         self.mlp = Qwen3_5MoeSparseMoeBlock(config, layer_idx, dtype, device, prefix=f'{prefix}.mlp', is_tp=False)
 
     def forward(self, residual: torch.Tensor, input_ids: torch.Tensor, context: StepContext,
-                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor], gated_delta_meta: GatedDeltaMeta):
+                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor], gated_delta_meta: GatedDeltaMeta,
+                attn_metadata: Any):
         if self.ple is not None:
             residual = self.ple(residual, input_ids, context)
 
@@ -63,7 +65,7 @@ class Qwen4DecoderLayer(nn.Module):
             past_state = (state.layer('state_0', self.layer_idx), state.layer('state_1', self.layer_idx))
             attn_output = self.linear_attn(attn_input, past_state, gated_delta_meta)
         else:
-            attn_output = self.self_attn(attn_input, rotary_pos_emb, context.attn_metadata)
+            attn_output = self.self_attn(attn_input, rotary_pos_emb, attn_metadata)
         residual = self.attn_hyper_connection.combine(residual, attn_output, injection)
 
         mlp_input, injection = self.mlp_hyper_connection.mix(residual)
@@ -88,16 +90,16 @@ class Qwen4TextModel(nn.Module):
         self.rotary_emb = build_rotary_embedding_from_config(config, device=device)
         self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
 
-    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, context: StepContext):
+    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, context: StepContext, attn_metadata: Any):
         hidden_states = self.embed_tokens(input_ids)
         cos, sin = self.rotary_emb(hidden_states, position_ids)
         rotary_pos_emb = (cos[0], sin[0])
         gated_delta_meta = self.gated_delta_meta_builder(input_ids.numel(), self.conv_kernel_size,
-                                                         context.state_offsets, context.attn_metadata)
+                                                         context.state_offsets, attn_metadata)
 
         residual = torch.cat([hidden_states] * self.hc_count, dim=-1)
         for layer in self.layers:
-            residual = layer(residual, input_ids, context, rotary_pos_emb, gated_delta_meta)
+            residual = layer(residual, input_ids, context, rotary_pos_emb, gated_delta_meta, attn_metadata)
         hidden_states, _ = self.hyper_connection_mixer.mix(residual)
         return hidden_states
 
@@ -119,7 +121,7 @@ _EXPERT_PROJECTIONS = {
 }
 
 
-class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1):
+class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     """Text inference for the Qwen4 hybrid Gated DeltaNet and QSA model."""
 
     def __init__(self,
@@ -155,13 +157,17 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1):
     def get_input_embeddings(self):
         return self.model.embed_tokens
 
-    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
-        return self.model(input_ids, position_ids, self.ctx_mgr.current_context())
+    def support_cuda_graph(self, **kwargs):
+        """QSA and PLE currently require eager step execution."""
+        return False
+
+    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, attn_metadata: Any) -> torch.Tensor:
+        return self.model(input_ids, position_ids, self.ctx_mgr.current_context(), attn_metadata)
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None, context: StepContext = None):
         if inputs_embeds is not None or context.input_embeddings is not None or context.is_chunk_multimodal:
             raise ValueError('Qwen4 currently supports token IDs for text inference only.')
-        return dict(input_ids=context.input_ids, position_ids=context.position_ids)
+        return dict(input_ids=context.input_ids, position_ids=context.position_ids, attn_metadata=context.attn_metadata)
 
     def _weight_targets(self):
         targets = {}
@@ -236,7 +242,4 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1):
         if self._pending_weights:
             missing = sorted(self._pending_weights)
             raise ValueError(f'Qwen4 checkpoint is missing {len(missing)} tensors, including {missing[:8]}.')
-        for layer in self.model.layers:
-            if layer.ple is not None:
-                layer.ple.validate_weights_loaded()
         self._pending_weights = None

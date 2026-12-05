@@ -1,0 +1,214 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from types import SimpleNamespace
+
+import pytest
+import torch
+from transformers import PretrainedConfig
+
+from lmdeploy.messages import QuantPolicy
+from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
+from lmdeploy.pytorch.config import CacheConfig, QuantizationConfig
+from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
+from lmdeploy.pytorch.engine.cache_engine.layout import ContiguousStateCacheLayout
+from lmdeploy.pytorch.engine.cache_engine.schema import build_state_cache_tensor_specs
+from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
+from lmdeploy.pytorch.model_inputs import BuildModelContext
+from lmdeploy.pytorch.models.patch import build_model_from_hf_config
+from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
+from lmdeploy.pytorch.nn.moe.default import FusedMoE
+
+
+def _config(fp8=False):
+    config = PretrainedConfig(model_type='qwen4_moe', architectures=['Qwen4MoeForConditionalGeneration'],
+                              tie_word_embeddings=False)
+    config.text_config = PretrainedConfig(
+        model_type='qwen4_moe_text',
+        dtype='bfloat16',
+        hidden_size=128,
+        hidden_act='silu',
+        num_hidden_layers=4,
+        layer_types=['linear_attention', 'linear_attention', 'full_attention', 'linear_attention'],
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        mamba_ssm_dtype='float32',
+        output_gate_type='sigmoid',
+        rms_norm_eps=1e-6,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=256,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        indexer_head_dim=128,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        partial_rotary_factor=0.25,
+        max_position_embeddings=256,
+        num_experts=2,
+        num_experts_per_tok=1,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        hc_count=2,
+        hc_lowrank=8,
+        vocab_size=128,
+        bos_token_id=2,
+        eos_token_id=2,
+        pad_token_id=None,
+        ple_layer_ids=[2],
+        ngram_size=3,
+        ple_embed_dim=128,
+        ngram_vocab_size_base=32,
+        heads_per_ngram=2,
+        ple_conv_kernel_size=4,
+        split_ngram_parts=2,
+        make_ngram_vocab_size_divisible_by=4,
+    )
+    if fp8:
+        config.quantization_config = dict(quant_method='fp8', activation_scheme='dynamic', weight_block_size=[128, 128])
+    return config
+
+
+def _build_cpu_model(fp8=False):
+    config = _config(fp8)
+    model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+    build_ctx = BuildModelContext(state_cache_is_indexed=model_config.state_cache_is_indexed,
+                                  quant_config=QuantizationConfig.from_config(config))
+    model = build_model_from_hf_config(config, dtype=torch.bfloat16, device=torch.device('cpu'),
+                                       build_model_ctx=build_ctx)
+    return model, model_config
+
+
+def test_qwen4_config_uses_indexed_state_and_operator_block_caches():
+    config = _config()
+    model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+    assert model_config.llm_config is config.text_config
+    assert model_config.num_layers == 4
+    assert model_config.num_key_value_heads == 1
+    assert model_config.is_gated_delta and model_config.state_cache_is_indexed
+    assert not model_config.use_standard_kv_cache
+    assert [(spec.name, spec.shape, spec.dtype, list(spec.layer_ids)) for spec in model_config.state_cache_specs] == [
+        ('state_0', (128, 3), torch.bfloat16, [0, 1, 3]),
+        ('state_1', (2, 32, 32), torch.float32, [0, 1, 3]),
+        ('qwen4_ple_tokens', (2, ), torch.int64, [1]),
+        ('qwen4_ple_conv', (9, 256), torch.bfloat16, [1]),
+    ]
+    with pytest.raises(ValueError, match='quant_policy=0'):
+        model_config.update_cache_config_func(CacheConfig(1, 64, 0, 0, quant_policy=QuantPolicy.FP8))
+    with pytest.raises(ValueError, match='tp=1'):
+        AutoModelConfigBuilder.build(config, tp=2)
+    with pytest.raises(ValueError, match='speculative'):
+        AutoModelConfigBuilder.build(config, spec_method='qwen3_5_mtp')
+    config.quantization_config = dict(quant_method='modelopt', quant_algo='MIXED_PRECISION')
+    with pytest.raises(ValueError, match='official dynamic'):
+        AutoModelConfigBuilder.build(config)
+
+
+@pytest.mark.parametrize('fp8', [False, True])
+@torch.inference_mode()
+def test_qwen4_checkpoint_weight_formats(fp8):
+    model, _ = _build_cpu_model(fp8)
+    layer = model.model.layers[0]
+    experts = layer.mlp.experts
+    embedding_dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    assert isinstance(experts, FusedMoEBlockedF8 if fp8 else FusedMoE)
+    assert layer.mlp.shared_expert.gate_up_proj.weight.dtype == torch.bfloat16
+    assert layer.linear_attn.in_proj_qkv.weight.dtype == torch.bfloat16
+    assert layer.linear_attn.norm.activation == 'sigmoid'
+    assert layer.linear_attn.conv1d.causal_conv1d_func.activation == 'silu'
+    assert model.model.layers[1].ple.ple_embedding.ngram_embedding.weight.dtype == embedding_dtype
+
+    prefix = 'model.language_model.layers.0.'
+    projection_b = torch.full((2, 128), 3, dtype=torch.bfloat16)
+    projection_a = torch.full((2, 128), 7, dtype=torch.bfloat16)
+    model.load_weights([(prefix + 'linear_attn.in_proj_a.weight', projection_a)])
+    with pytest.raises(ValueError, match='checkpoint is missing'):
+        model.process_weights_after_loading()
+    model.load_weights([(prefix + 'linear_attn.in_proj_b.weight', projection_b)])
+    torch.testing.assert_close(layer.linear_attn.in_proj_ba.weight, torch.cat([projection_b, projection_a]))
+
+    if fp8:
+        weight = torch.full((128, 128), 3, dtype=torch.float32).to(torch.float8_e4m3fn)
+        scale = torch.tensor([[0.25]])
+        gate = prefix + 'mlp.experts.1.gate_proj.'
+        model.load_weights([(gate + 'weight_scale_inv', scale)])
+        with pytest.raises(ValueError, match='must have dtype'):
+            model.load_weights([(gate + 'weight', weight.bfloat16())])
+        model.load_weights([(gate + 'weight', weight)])
+        torch.testing.assert_close(experts.gate_up.weight[1, :128].float(), weight.float())
+        torch.testing.assert_close(experts.gate_up.weight_scale_inv[1, :1], scale)
+    else:
+        weight = torch.arange(2, dtype=torch.bfloat16).view(-1, 1, 1).expand_as(experts.gate_up.weight).clone()
+        model.load_weights([(prefix + 'mlp.experts.gate_up_proj', weight)])
+        torch.testing.assert_close(experts.gate_up.weight, weight)
+
+    with pytest.raises(ValueError, match='duplicate Qwen4 checkpoint tensor'):
+        model.load_weights([(prefix + 'linear_attn.in_proj_b.weight', projection_b)])
+
+
+@torch.inference_mode()
+def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
+    model, model_config = _build_cpu_model()
+    specs = build_state_cache_tensor_specs(model_config.states_shapes, model_config.state_cache_specs)
+    tensors = ContiguousStateCacheLayout(specs).allocate(2, device='cpu').tensor_views
+    state = NamedCacheView(specs, tensors)
+    for layer_id in (0, 1, 3):
+        state.layer('state_0', layer_id).fill_(layer_id)
+
+    metadata = SimpleNamespace(block_offsets=torch.zeros(1, 1, dtype=torch.long))
+    context = SimpleNamespace(input_ids=torch.tensor([[1, 2]]), position_ids=torch.tensor([[0, 1]]),
+                              input_embeddings=None, is_chunk_multimodal=False, attn_metadata=metadata,
+                              state_offsets=torch.tensor([1]), named_state_caches=state,
+                              global_is_decoding=lambda: False)
+    events = []
+    gdn_metadata = object()
+
+    def build_gdn_meta(num_tokens, kernel_size, state_ids, attn_metadata):
+        assert num_tokens == 2 and kernel_size == 4
+        assert state_ids is context.state_offsets and attn_metadata is metadata
+        return gdn_metadata
+
+    def gdn(hidden_states, past_state, meta):
+        assert meta is gdn_metadata and past_state[1].dtype == torch.float32
+        events.append(('gdn', int(past_state[0][0, 0, 0])))
+        return torch.zeros_like(hidden_states)
+
+    def qsa(hidden_states, rotary_pos_emb, attn_metadata):
+        assert attn_metadata is metadata and metadata.block_offsets.dtype == torch.int32
+        assert rotary_pos_emb[0].shape == (2, 64)
+        events.append(('qsa', 2))
+        return torch.zeros_like(hidden_states)
+
+    def ple(residual, input_ids, layer_context):
+        assert input_ids is context.input_ids and layer_context is context
+        events.append(('ple', 1))
+        return residual + 1
+
+    model.model.embed_tokens.weight.fill_(1)
+    monkeypatch.setattr(model.model, 'gated_delta_meta_builder', build_gdn_meta)
+    for layer in model.model.layers:
+        if layer.is_linear_attention:
+            monkeypatch.setattr(layer.linear_attn, 'forward', gdn)
+        else:
+            monkeypatch.setattr(layer.self_attn, 'forward', qsa)
+        monkeypatch.setattr(layer.mlp, 'forward', torch.zeros_like)
+    monkeypatch.setattr(model.model.layers[1].ple, 'forward', ple)
+
+    def final_mix(residual):
+        torch.testing.assert_close(residual, torch.full_like(residual, 2))
+        events.append(('mix', 4))
+        return residual[..., :128], None
+
+    monkeypatch.setattr(model.model.hyper_connection_mixer, 'mix', final_mix)
+    # Bypass the runner's GPU pool allocation and execute its real eager path.
+    runner = object.__new__(CUDAGraphRunner)
+    runner.model = model
+    runner.ctx_mgr = model.ctx_mgr
+    runner.enable_graph = model.support_cuda_graph
+    runner._piecewise_graph_manager = None
+    with model.ctx_mgr.context(context):
+        inputs = runner.prepare_inputs_for_generation([], context=context)
+        output = runner(**inputs)
+    assert events == [('gdn', 0), ('ple', 1), ('gdn', 1), ('qsa', 2), ('gdn', 3), ('mix', 4)]
+    torch.testing.assert_close(output['hidden_states'], torch.full((1, 2, 128), 2, dtype=torch.bfloat16))
