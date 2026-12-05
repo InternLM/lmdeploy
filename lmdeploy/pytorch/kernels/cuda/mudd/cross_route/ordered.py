@@ -20,7 +20,7 @@ from .reductions import (
 from .shared import cross_mix_shared
 
 
-def cross_scores(current, reciprocal, weights, materialize_projection):
+def cross_scores(current, reciprocal, weights, materialize_projection, *, padded_router_w1=None):
     x = current.reshape(-1, 4096).contiguous()
     n = len(x)
     sources = weights.static_logits.shape[-1]
@@ -37,7 +37,7 @@ def cross_scores(current, reciprocal, weights, materialize_projection):
         enable_fp_fusion=True,
     )
     if materialize_projection:
-        router_w1 = weights.padded_router_w1
+        router_w1 = padded_router_w1
         if router_w1 is None:
             router_w1 = F.pad(weights.router_w1, (0, 0, 0, -width % 8))
         raw = packed_linear(norm, router_w1)
@@ -55,7 +55,8 @@ def cross_scores(current, reciprocal, weights, materialize_projection):
     return scores.view(n, 4, sources)
 
 
-def cross_route(spec, weights, current, bank, streams, reciprocal, decoding=False, source_rows=None):
+def cross_route(spec, weights, current, bank, streams, reciprocal, decoding=False, source_rows=None,
+                padded_router_w1=None):
     x = current.reshape(-1, 4096)
     n = len(x)
     if source_rows is not None and len(bank) != 5:
@@ -66,7 +67,8 @@ def cross_route(spec, weights, current, bank, streams, reciprocal, decoding=Fals
         gain = weights.router_gain if weights.router_gain is not None else weights.router_norm + 1.0
         scores = decode_scores(x, reciprocal, gain, weights.router_w1, weights.router_w2, spec.materialize_projection)
         return decode_mix(scores, weights, bank, streams, spec.materialize_projection)
-    scores = cross_scores(current, reciprocal, weights, spec.materialize_projection)
+    scores = cross_scores(current, reciprocal, weights, spec.materialize_projection,
+                          padded_router_w1=padded_router_w1)
     temp = torch.empty((4, n, 4096), device=x.device, dtype=torch.float32)
     out = torch.empty((4, n, 4096), device=x.device, dtype=x.dtype)
     S = len(bank)

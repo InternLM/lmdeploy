@@ -24,11 +24,8 @@ class SelfMudd:
     def supports_input_norm(self, current: Tensor) -> bool:
         return self.impl.supports_input_norm(current)
 
-    def prepare_prefill_weights(self, w1: Tensor, w2: Tensor):
-        self.impl.prepare_prefill_weights(w1, w2)
-
-    def prepare_decode_weights(self, router_w1: Tensor) -> Tensor | None:
-        return self.impl.prepare_decode_weights(router_w1)
+    def prepare_weights(self, router_w1: Tensor, router_w2: Tensor) -> None:
+        self.impl.prepare_weights(router_w1, router_w2)
 
     def __call__(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights,
                  decoding: bool = False, input_norm: SelfMuddInputNorm | None = None) -> MuddStreams:
@@ -41,6 +38,9 @@ class CrossMudd:
     def __init__(self, spec: CrossMuddBuildSpec):
         self.impl = get_backend().build_op(spec,
             enable_deterministic=get_build_model_context().enable_deterministic)
+
+    def prepare_weights(self, router_w1: Tensor, router_w2: Tensor) -> None:
+        self.impl.prepare_weights(router_w1, router_w2)
 
     def inverse_rms(self, rows: Tensor) -> Tensor:
         return self.impl.inverse_rms(rows)

@@ -25,7 +25,7 @@ def _split_project(x, weight, out, rows: tl.constexpr, width: tl.constexpr,
              (row[:, None] < rows) & (col[None, :] < width))
 
 
-def decode_self_scores(normalized, weights, spec, pair_bias=None):
+def decode_self_scores(normalized, weights, spec, pair_bias=None, padded_router_w1=None):
     """Project live decode rows with the same W1 accumulation as the Self
     router."""
     rows = normalized.size(0)
@@ -46,7 +46,7 @@ def decode_self_scores(normalized, weights, spec, pair_bias=None):
         # shape and let the fused epilogue consume the stored BF16 values.
         projection = weights.router_w1
         if spec.compute_streams == 1:
-            projection = weights.padded_router_w1
+            projection = padded_router_w1
             if projection is None:
                 projection = F.pad(weights.router_w1, (0, 0, 0, -width % 8))
         partials = F.linear(normalized, projection)[:, :width].contiguous()

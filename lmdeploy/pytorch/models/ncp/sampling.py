@@ -1,11 +1,24 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from functools import cache
+
 import torch
 
+from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.backends.ncp_sampling import NCPSamplingBuildSpec
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor
 
 
+@cache
+def _sampler_for_backend(backend):
+    return backend.build_op(NCPSamplingBuildSpec())
+
+
+def _get_sampler():
+    return _sampler_for_backend(get_backend())
+
+
 class NCPLogitsProcessor(FusedLogitsProcessor):
-    """Match the CUDA vLLM-NCP V2 target sampler in ordinary autoregressive
+    """Match the target vLLM-NCP V2 sampler in ordinary autoregressive
     decoding."""
 
     seed_bits = 64
@@ -18,9 +31,7 @@ class NCPLogitsProcessor(FusedLogitsProcessor):
 
     @staticmethod
     def _apply_temperature(scores, temperature):
-        from lmdeploy.pytorch.kernels.cuda.ncp.sampling import apply_temperature
-
-        return apply_temperature(scores, temperature)
+        return _get_sampler().apply_temperature(scores, temperature)
 
     @torch.inference_mode()
     def sampling(self, logits):
@@ -28,8 +39,7 @@ class NCPLogitsProcessor(FusedLogitsProcessor):
         if inputs.max_top_k == 1:
             return logits.argmax(-1)
 
-        from lmdeploy.pytorch.kernels.cuda.ncp.sampling import filter_top_k_top_p, sample_gumbel
-
+        sampler = _get_sampler()
         k = inputs.top_k
         vocab = logits.size(-1)
         if k is not None:
@@ -42,8 +52,9 @@ class NCPLogitsProcessor(FusedLogitsProcessor):
             threshold = logits.amax(
                 -1, keepdim=True) + inputs.min_p[:, None].log()
             logits = logits.masked_fill(logits < threshold, -float('inf'))
-        scores = filter_top_k_top_p(logits, k, inputs.top_p)
-        ids = sample_gumbel(scores, inputs.random_seeds, inputs.random_offsets)
+        scores = sampler.filter_top_k_top_p(logits, k, inputs.top_p)
+        ids = sampler.sample_gumbel(scores, inputs.random_seeds,
+                                    inputs.random_offsets)
         if greedy_ids is not None:
             ids = torch.where(k == 1, greedy_ids, ids)
         return ids

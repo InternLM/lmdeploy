@@ -224,3 +224,12 @@ def test_yarn_long_positions(positions):
         expected = ((vector * angles.cos() + perpendicular * angles.sin()) * rotary.mscale).bfloat16()
         torch.testing.assert_close(actual[..., 192:], expected, rtol=0, atol=0)
     assert torch.equal(rotated[2], unrotated[2])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA FA3 attention')
+def test_paged_prefill_defaults_num_splits_to_one():
+    pytest.importorskip('flash_attn_interface')
+    from lmdeploy.pytorch.nn.attention import Attention
+
+    attention = Attention(2, 64, paged_prefill=True, device='cuda')
+    assert attention.impl.num_splits == 1

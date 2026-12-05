@@ -43,8 +43,17 @@ def test_metadata_grouping_and_empty_concept():
     assert sum(g.rows.numel() for g in plan.convolutions) == 69
     assert plan.input_slots.tolist() == [0, 2, 1]
     assert [g.slots.tolist() for g in plan.convolutions] == [[4], [2], [1]]
+    assert plan._chunk_indices is None
+    assert plan._chunk_offsets is None
+    assert plan.convolutions[1]._conv_chunks is None
     assert plan.chunk_indices.tolist() == [[0, 0], [0, 1], [1, 0], [2, 0]]
     assert plan.chunk_offsets.tolist() == [0, 2, 3, 4]
+    assert plan.convolutions[1].conv_chunks.tolist() == [[0, 0]]
+    eager = GatedDeltaChunkMetadata.build([0, 66, 127], [0, 65, 68, 69], [4, 2, 1], 'cpu', include_chunk_indices=True)
+    assert eager._chunk_indices is not None
+    assert torch.equal(eager.chunk_indices, plan.chunk_indices)
+    assert torch.equal(eager.chunk_offsets, plan.chunk_offsets)
+    assert torch.equal(eager.convolutions[1].conv_chunks, plan.convolutions[1].conv_chunks)
     cold = GatedDeltaChunkMetadata.build([0, 0], [0, 65, 68], [4, 2], 'cpu')
     assert cold.input_slots is None
     assert cold.convolutions[0].rows is None

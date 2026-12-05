@@ -28,8 +28,6 @@ class SelfMuddWeights:
     router_gain: Tensor | None = None
     source_gain: Tensor | None = None
     post_gain: Tensor | None = None
-    padded_router_w1: Tensor | None = None
-    packed_decode_w1: Tensor | None = None
 
 
 class SelfMuddInputNorm(NamedTuple):
@@ -47,15 +45,9 @@ class SelfMuddImpl(ABC):
         attention layer."""
         return False
 
-    def prepare_prefill_weights(self, w1: Tensor, w2: Tensor):
-        """Refresh optional packed Self router layouts after loading model
-        weights."""
-
-
-    def prepare_decode_weights(self, router_w1: Tensor) -> Tensor | None:
-        """Return an optional backend layout to refresh after each complete
-        weight load."""
-        return None
+    def prepare_weights(self, router_w1: Tensor, router_w2: Tensor) -> None:
+        """Refresh optional backend-private packed router layouts after loading
+        model weights."""
 
     @abstractmethod
     def forward(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights,
@@ -87,8 +79,7 @@ class CrossMuddWeights:
     """Borrowed BF16 parameters for S cross-stage sources and W=4*S.
 
     router_norm and source_norm are [D]; router_w1 is [W, D], router_w2 [W, W], static_logits [4, S], post_norm [4, D],
-    and gate [4]. The optional decoder W1 has W rounded up to a multiple of eight. All parameters are read-only and on
-    the input device.
+    and gate [4]. All parameters are read-only and on the input device.
     """
     router_norm: Tensor
     source_norm: Tensor
@@ -97,7 +88,6 @@ class CrossMuddWeights:
     static_logits: Tensor
     post_norm: Tensor
     gate: Tensor
-    padded_router_w1: Tensor | None = None
     router_gain: Tensor | None = None
     source_gain: Tensor | None = None
     post_gain: Tensor | None = None
@@ -105,6 +95,10 @@ class CrossMuddWeights:
 
 class CrossMuddImpl(ABC):
     """Route row-aligned sources; the caller owns causal position alignment."""
+
+    def prepare_weights(self, router_w1: Tensor, router_w2: Tensor) -> None:
+        """Refresh optional backend-private packed router layouts after loading
+        model weights."""
 
     @abstractmethod
     def inverse_rms(self, rows: Tensor) -> Tensor:

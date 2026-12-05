@@ -23,7 +23,7 @@ from lmdeploy.pytorch.nn.linear import build_linear
 from lmdeploy.pytorch.nn.mla_projection import MLAProjection
 from lmdeploy.pytorch.nn.residual_mlp import ResidualMLP
 
-from .cache import GDN_STATE_NAMES
+from .cache import GDN_STATE_NAMES, NCPPrefillChunkPolicy
 
 
 def make_parameter(shape, dtype, device):
@@ -141,7 +141,7 @@ class NCPGatedDeltaNet(nn.Module):
         if execution is not None:
             n = execution.raw_tokens
             if self.cold_prefill_graphs is not None:
-                result = self.cold_prefill_graphs.run(self.gdn.impl, q, k, v, weights, state)
+                result = self.cold_prefill_graphs.run(self.gdn, q, k, v, weights, state)
                 if result is not None:
                     return result if n == len(result) else result[:n]
             q, k, v = q[:n], k[:n], v[:n]
@@ -200,7 +200,7 @@ class NCPMLAttention(nn.Module):
             from lmdeploy.pytorch.nn.attention import Attention
             c = self.config
             self.attention = Attention(c.num_attention_heads, c.qk_head_dim + c.qk_pos_emb_head_dim,
-                                       v_head_size=c.v_head_dim, paged_prefill=True, num_splits=1, device=device)
+                                       v_head_size=c.v_head_dim, paged_prefill=True, device=device)
         return self.attention
 
     def prepare_metadata(self, stage, block_offsets, page_size, rotary, *, decode_padding=0):
@@ -285,7 +285,7 @@ class NCPMLAttention(nn.Module):
 
     def get_block_cache_requests(self, context):
         page_size = context.geometry.kernel_block_size
-        if page_size not in (64, 128, 256):
+        if page_size not in NCPPrefillChunkPolicy.supported_kernel_block_sizes:
             raise ValueError('NCP text kernel page must be 64, 128 or 256 tokens.')
         c = self.config
         width = page_size // 4 if self.clock == 'concept' else page_size

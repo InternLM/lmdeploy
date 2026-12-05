@@ -69,8 +69,20 @@ class CudaMLAProjectionImpl(MLAProjectionImpl):
             projection = _decode_projection()
             if (projection is not None and pages.is_contiguous() and scales.is_contiguous()
                     and metadata.block_offsets.stride(1) == 1 and weights.q_down.size(0) == 1536):
+                decode_weights = {
+                    'q_down': weights.q_down,
+                    'kv_down': weights.kv_down,
+                    'q_norm': weights.q_norm,
+                    'kv_norm': weights.kv_norm,
+                    'k_pos_norm': weights.k_pos_norm,
+                    'q_up': weights.q_up,
+                    'q_content_norm': weights.q_content_norm,
+                    'k_content_norm': weights.k_content_norm,
+                    'q_pos_norm': weights.q_pos_norm,
+                    'key_weight': content_key_weight,
+                }
                 absorbed = projection.write_mla_query(
-                    query, key, positions, inv_freq, factor, dict(vars(weights), key_weight=content_key_weight),
+                    query, key, positions, inv_freq, factor, decode_weights,
                     pages, scales, metadata.block_offsets, metadata.kv_seqlens)
                 return _compact_mla.decode_absorbed_query(absorbed, pages, scales, metadata, value_weight,
                                                           compact_plan, restore=projection.restore_v)

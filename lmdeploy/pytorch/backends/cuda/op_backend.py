@@ -60,6 +60,7 @@ class CudaOpsBackend(DefaultOpsBackend):
         from ..moe_router import RouterGemmBuildSpec, RouterNoauxTCBuildSpec
         from ..mudd import CrossMuddBuildSpec, SelfMuddBuildSpec
         from ..multinomial_sampling import MultinomialSamplingBuildSpec
+        from ..ncp_sampling import NCPSamplingBuildSpec
         from ..norm import RMSNormBuildSpec, RMSNormGatedBuildSpec
         from ..nsa import NSAIndexFP8BuildSpec
         from ..qmodules import LinearW8A8BuildSpec, RMSNormW8A8BuildSpec
@@ -105,6 +106,9 @@ class CudaOpsBackend(DefaultOpsBackend):
         if isinstance(spec, MultinomialSamplingBuildSpec):
             from .multinomial_sampling import TritonMultinomialSamplingImpl
             return cast(ImplT, TritonMultinomialSamplingImpl())
+        if isinstance(spec, NCPSamplingBuildSpec):
+            from .ncp_sampling import CudaNCPSamplingImpl
+            return cast(ImplT, CudaNCPSamplingImpl())
         if isinstance(spec, RejectionSamplingBuildSpec):
             from .rejection_sampling import CudaRejectionSamplingImpl
             return cast(ImplT, CudaRejectionSamplingImpl())

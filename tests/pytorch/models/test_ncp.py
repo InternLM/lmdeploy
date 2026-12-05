@@ -328,8 +328,9 @@ def test_model_selection_and_reloading():
     model.load_weights(generation.items())
     model.update_weights()
     rows = generation[name].size(0)
-    assert torch.equal(router.padded_router_w1[:rows], generation[name])
-    assert not router.padded_router_w1[rows:].count_nonzero()
+    packed = router.operator.impl.padded_router_w1
+    assert torch.equal(packed[:rows], generation[name])
+    assert not packed[rows:].count_nonzero()
     model.load_weights([(aux, weights[aux])])
     with pytest.raises(ValueError, match='Invalid auxiliary'):
         model.load_weights([(aux, weights[aux])])
@@ -363,7 +364,7 @@ def test_reloads_routing_buffers_in_place():
                   (route.source_gain, route.source_norm_weight)]
         for gain, master in scales:
             assert torch.equal(gain, master + 1)
-        packed = route.padded_router_w1
+        packed = route.operator.impl.padded_router_w1
         assert torch.equal(packed[:route.router_w1.weight.size(0)], route.router_w1.weight)
         current = [gain.data_ptr() for gain, _ in scales] + [packed.data_ptr()]
         if pointers is not None:

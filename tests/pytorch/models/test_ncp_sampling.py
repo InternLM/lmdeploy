@@ -106,3 +106,54 @@ def test_sampling_graph_survives_other_agent_cache_release():
         graph.replay()
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
         assert all(torch.all(tensor == 1234.) for tensor in sentinels)
+
+
+def test_ncp_logits_processor_dispatches_via_backend_on_cpu(monkeypatch):
+    from lmdeploy.pytorch.backends.ncp_sampling import (
+        NCPSamplingBuildSpec,
+        NCPSamplingImpl,
+        filter_top_k_top_p_sort,
+    )
+    from lmdeploy.pytorch.models.ncp import sampling as ncp_sampling
+
+    calls = []
+
+    class FakeSampler(NCPSamplingImpl):
+        def apply_temperature(self, scores, temperature):
+            calls.append('temp')
+            return scores / temperature[:, None]
+
+        def filter_top_k_top_p(self, scores, k, p):
+            calls.append('filter')
+            return filter_top_k_top_p_sort(scores, k, p)
+
+        def sample_gumbel(self, scores, seeds, offsets):
+            calls.append('gumbel')
+            return scores.argmax(-1)
+
+    class FakeBackend:
+        @staticmethod
+        def build_op(spec):
+            assert isinstance(spec, NCPSamplingBuildSpec)
+            return FakeSampler()
+
+    ncp_sampling._sampler_for_backend.cache_clear()
+    monkeypatch.setattr(ncp_sampling, 'get_backend', lambda: FakeBackend)
+    try:
+        inputs = SamplingInputs(
+            temperature=torch.tensor([0.5]),
+            top_k=torch.tensor([2]),
+            top_p=torch.tensor([0.9]),
+            max_top_k=2,
+            random_seeds=torch.tensor([7]),
+            random_offsets=torch.tensor([1]),
+            logits_processors=[None],
+            max_num_logprobs=-1,
+        )
+        proc = NCPLogitsProcessor(inputs)
+        scores = torch.tensor([[1.0, 3.0, 2.0, -5.0]], dtype=torch.bfloat16)
+        processed, _ = asyncio.run(proc(scores))
+        assert proc.sampling(processed).tolist() == [1]
+        assert calls == ['temp', 'filter', 'gumbel']
+    finally:
+        ncp_sampling._sampler_for_backend.cache_clear()

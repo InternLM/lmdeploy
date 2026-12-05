@@ -40,6 +40,7 @@ FFN_DOWN_PROJ_BMM_GROUPS = 4
 
 # MUDD routing thresholds.
 SELF_MUDD_HOPPER_MAX_ROWS = 4096
+SELF_MUDD_INPUT_NORM_MAX_ROWS = 64
 
 
 def use_hopper_packed_bmm(x: torch.Tensor, weight: torch.Tensor, bias, groups: int) -> bool:

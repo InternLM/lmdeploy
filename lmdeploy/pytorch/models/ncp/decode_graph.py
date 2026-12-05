@@ -6,6 +6,7 @@ from functools import cache
 
 import torch
 
+from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 
@@ -233,6 +234,8 @@ class NCPGraphMixin(CudaGraphMixin):
     def support_cuda_graph(self, **kwargs):
         """Check that all text requests and active concept requests can use
         whole-model decode."""
+        if get_backend().get_name() != 'cuda':
+            return False
         data = kwargs.get('ncp_metadata')
         info = kwargs.get('sequence_info')
         if info is not None and info.state_checkpoints:

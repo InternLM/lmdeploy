@@ -28,8 +28,6 @@ from .layers import NCPGatedDeltaNet, NCPLayer, NCPMLAttention, NCPNorm, make_li
 from .metadata import NCPMetadata, NCPRowLayout, build_concept_metadata, iter_ncp_phases
 from .routing import NCPConceptInjection, NCPCrossRoute, NCPRoutes
 
-_ENCODER_FUSED_INPUT_NORM_MAX_ROWS = 64
-
 
 class NCPStack(nn.Module):
     """Encoder, Predictor or Decoder parameter tree; routes have unique
@@ -89,15 +87,15 @@ class NCPStack(nn.Module):
         history = (rows,)
         streams = (rows,) * 4
         # Cross mixing and concept injection consume raw Self streams in later stacks.
-        fuse_self = (self.stage == 'encoder' and decoding and len(rows) <= _ENCODER_FUSED_INPUT_NORM_MAX_ROWS
-                     and self_routes[0].operator.supports_input_norm(rows))
+        can_fuse_self = self.stage == 'encoder' and decoding
         input_norm = None
         for index, layer in enumerate(self.layers):
             current = layer(streams, row_layout, gdn_metadata, mla_metadata, state_caches, block_caches, workspace,
                             input_norm is not None)
             route = self_routes[index]
             input_norm = (self.layers[index + 1].decode_input_norm()
-                          if fuse_self and index + 1 < len(self.layers) and route.num_sources in (2, 3) else None)
+                          if can_fuse_self and index + 1 < len(self.layers)
+                          and route.operator.supports_input_norm(current) else None)
             if input_norm is None:
                 streams = route(current, history, decoding=decoding)
             else:

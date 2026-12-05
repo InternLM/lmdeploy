@@ -78,12 +78,6 @@ def filter_top_k_top_p(scores: torch.Tensor, k: torch.Tensor | None,
         return apply_top_k_top_p_triton(scores, k, p)
 
     # V2 uses ascending PyTorch sort for batches smaller than eight.
-    ordered, ids = scores.sort(dim=-1)
-    if k is not None:
-        threshold = ordered.gather(1, (scores.size(1) - k.long()).unsqueeze(1))
-        ordered.masked_fill_(ordered < threshold, -float('inf'))
-    if p is not None:
-        low_tail = ordered.softmax(-1).cumsum(-1) <= (1. - p[:, None])
-        low_tail[:, -1] = False
-        ordered.masked_fill_(low_tail, -float('inf'))
-    return scores.scatter_(1, ids, ordered)
+    from lmdeploy.pytorch.backends.ncp_sampling import filter_top_k_top_p_sort
+
+    return filter_top_k_top_p_sort(scores, k, p)

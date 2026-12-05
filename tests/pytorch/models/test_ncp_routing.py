@@ -307,7 +307,9 @@ def test_text_self_route_graph_uses_reloaded_projection(packed_layout, monkeypat
     route.prepare_router_weights()
     assert route.operator.impl.self_scores_runtime is not None
     assert 'packed_decode_w1' not in route.state_dict()
-    address = route.packed_decode_w1.data_ptr()
+    assert not hasattr(route, 'packed_decode_w1')
+    assert not hasattr(route, 'padded_router_w1')
+    address = route.operator.impl.packed_decode_w1.data_ptr()
     x = torch.randn(7, 4096, device='cuda', dtype=torch.bfloat16, generator=generator)
     history = (torch.randn(x.shape, device=x.device, dtype=x.dtype, generator=generator),)
     before = route(x, history, decoding=True)
@@ -320,7 +322,7 @@ def test_text_self_route_graph_uses_reloaded_projection(packed_layout, monkeypat
     route.prepare_router_weights()
     reference.load_state_dict(route.state_dict())
     reference.prepare_router_weights()
-    assert route.packed_decode_w1.data_ptr() == address
+    assert route.operator.impl.packed_decode_w1.data_ptr() == address
     graph.replay()
     expected = reference(x, history, decoding=True)
     assert any(not torch.equal(a, b) for a, b in zip(before, expected))

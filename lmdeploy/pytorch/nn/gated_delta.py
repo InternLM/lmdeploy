@@ -257,5 +257,8 @@ class GatedDeltaChunk:
         self.impl = get_backend().build_op(spec,
                                            enable_deterministic=get_build_model_context().enable_deterministic)
 
+    def forward_cold(self, q, k, v, weights, state, binding):
+        return self.impl.forward_cold(q, k, v, weights, state, binding)
+
     def __call__(self, q, k, v, weights, state, metadata, workspace):
         return self.impl.forward(q, k, v, weights, state, metadata, workspace)

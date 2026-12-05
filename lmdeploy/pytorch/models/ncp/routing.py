@@ -1,6 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Explicit Self-MUDD, Cross-MUDD and concept injection modules."""
-import torch
 from torch import nn
 
 from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec, CrossMuddWeights, SelfMuddBuildSpec, SelfMuddWeights
@@ -24,36 +23,27 @@ class NCPSelfRoute(nn.Module):
         self.router_w1 = make_linear(config.hidden_size, width, dtype, device)
         self.router_w2 = make_linear(width, width, dtype, device)
         self.static_weight = make_parameter((self.compute_streams, self.num_sources), dtype, device)
-        for name in ('router_gain', 'source_gain', 'post_gain', 'padded_router_w1', 'packed_decode_w1'):
+        for name in ('router_gain', 'source_gain', 'post_gain'):
             self.register_buffer(name, None, persistent=False)
         self.operator = SelfMudd(SelfMuddBuildSpec(self.num_sources, self.compute_streams, self.eps,
                                                    clock='concept' if stage == 'predictor' else 'text'))
-
 
     def prepare_router_weights(self):
         refresh_buffer(self, 'router_gain', self.router_norm.weight + 1.0)
         refresh_buffer(self, 'source_gain', self.source_norm.weight + 1.0)
         refresh_buffer(self, 'post_gain', self.post_norm + 1.0)
-        self.operator.prepare_prefill_weights(self.router_w1.weight, self.router_w2.weight)
-        packed = self.operator.prepare_decode_weights(self.router_w1.weight)
-        if packed is not None:
-            refresh_buffer(self, 'packed_decode_w1', packed)
-        if self.compute_streams == 1 and self.num_sources in (3, 5):
-            weight = self.router_w1.weight
-            refresh_buffer(self, 'padded_router_w1', torch.nn.functional.pad(weight, (0, 0, 0, 8 - weight.size(0))))
+        self.operator.prepare_weights(self.router_w1.weight, self.router_w2.weight)
 
     def forward(self, current, history, decoding=False, input_norm=None):
         if len(history) + 1 != self.num_sources or any(x.shape != current.shape for x in history):
             raise ValueError('Self-MUDD history must contain the configured depth sources at the same positions.')
-        if (current.ndim != 2 or current.shape[-1] != 4096 or current.dtype != torch.bfloat16
-                or not current.is_cuda or self.eps != 1e-6 or not 2 <= self.num_sources <= 5):
-            raise ValueError('Self-MUDD requires CUDA BF16 packed rows with width 4096 and epsilon 1e-6.')
+        if current.ndim != 2:
+            raise ValueError('Self-MUDD expects rank-2 packed hidden rows.')
         if not len(current):
             return (current,) * 4
         weights = SelfMuddWeights(self.router_norm.weight, self.source_norm.weight, self.router_w1.weight,
                                   self.router_w2.weight, self.static_weight, self.post_norm,
-                                  self.router_gain, self.source_gain, self.post_gain,
-                                  self.padded_router_w1, self.packed_decode_w1)
+                                  self.router_gain, self.source_gain, self.post_gain)
         return self.operator(current, history, weights, decoding=decoding, input_norm=input_norm)
 
 
@@ -72,27 +62,20 @@ class NCPCrossRoute(nn.Module):
         self.static_logits = make_parameter((4, num_sources), dtype, device)
         self.router_w1 = make_linear(config.hidden_size, width, dtype, device)
         self.router_w2 = make_linear(width, width, dtype, device)
-        for name in ('padded_router_w1', 'router_gain', 'source_gain', 'post_gain'):
+        for name in ('router_gain', 'source_gain', 'post_gain'):
             self.register_buffer(name, None, persistent=False)
         self.operator = CrossMudd(CrossMuddBuildSpec(self.eps, self.materialize_projection))
-
-
-    def prepare_router_projection(self):
-        """Pack static decoder W1 once per complete weight load."""
-        weight = self.router_w1.weight
-        refresh_buffer(self, 'padded_router_w1', torch.nn.functional.pad(weight, (0, 0, 0, -weight.size(0) % 8)))
 
     def prepare_router_weights(self):
         refresh_buffer(self, 'router_gain', self.router_norm_weight + 1.0)
         refresh_buffer(self, 'source_gain', self.source_norm_weight + 1.0)
         refresh_buffer(self, 'post_gain', self.post_norm_weight + 1.0)
-        if self.materialize_projection:
-            self.prepare_router_projection()
+        self.operator.prepare_weights(self.router_w1.weight, self.router_w2.weight)
 
     def _weights(self):
         return CrossMuddWeights(self.router_norm_weight, self.source_norm_weight, self.router_w1.weight,
                                 self.router_w2.weight, self.static_logits, self.post_norm_weight, self.gate_param,
-                                self.padded_router_w1, self.router_gain, self.source_gain, self.post_gain)
+                                self.router_gain, self.source_gain, self.post_gain)
 
     def forward(self, current, sources, streams, reciprocal, decoding=False, source_rows=None):
         if len(sources) != self.num_sources:

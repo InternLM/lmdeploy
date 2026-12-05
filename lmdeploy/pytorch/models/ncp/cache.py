@@ -15,12 +15,14 @@ class NCPPrefillChunkPolicy:
     chunk_sizes = (4096, 8192, 16384)
     shared_rows = chunk_sizes[0]
     max_rows = chunk_sizes[-1]
+    bytes_per_row_factor = 512
+    supported_kernel_block_sizes = (64, 128, 256)
 
     @classmethod
     def select_capacity(cls, configured_rows: int, headroom: int, hidden_size: int) -> int:
         # Above 4K the H200 allocator high-water mark grew by up to 12.33 GiB
         # per extra 8K rows at width 4096. Round up for temporary and graph pools.
-        bytes_per_row = 512 * hidden_size
+        bytes_per_row = cls.bytes_per_row_factor * hidden_size
         for rows in reversed(cls.chunk_sizes[1:]):
             if rows <= configured_rows and rows * bytes_per_row <= headroom:
                 return rows
@@ -57,7 +59,7 @@ def validate_cache_config(cache_config):
     """Keep text/concept page geometry and unsupported reuse paths explicit."""
     if cache_config.device_type != 'cuda':
         raise ValueError('NCP cache execution currently requires CUDA.')
-    if cache_config.kernel_block_size not in (64, 128, 256):
+    if cache_config.kernel_block_size not in NCPPrefillChunkPolicy.supported_kernel_block_sizes:
         raise ValueError('NCP requires text kernel pages of 64, 128 or 256 tokens (concept pages are one quarter).')
     if cache_config.block_size % cache_config.kernel_block_size:
         raise ValueError('NCP scheduler blocks must be a multiple of the text kernel page.')

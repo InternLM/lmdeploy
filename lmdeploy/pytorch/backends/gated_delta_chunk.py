@@ -48,7 +48,22 @@ class GatedDeltaSequenceBatch:
     rows: torch.Tensor | None
     cu_seqlens_cpu: torch.Tensor
     cu_seqlens: torch.Tensor
-    conv_chunks: torch.Tensor | None
+    counts: tuple[int, ...] = ()
+    _conv_chunks: torch.Tensor | None = None
+
+    @cached_property
+    def conv_chunks(self) -> torch.Tensor | None:
+        if self._conv_chunks is not None:
+            return self._conv_chunks
+        if self.kind != 'append':
+            return None
+        size = self.conv_chunk_size
+        values = [
+            value for row, count in enumerate(self.counts)
+            for chunk in range((count + size - 1) // size)
+            for value in (row, chunk)
+        ]
+        return torch.tensor(values, dtype=torch.int32, device=self.cu_seqlens.device).view(-1, 2)
 
 
 @dataclass(frozen=True)
@@ -108,21 +123,45 @@ class GatedDeltaCheckpoint:
 
 @dataclass(frozen=True)
 class GatedDeltaChunkMetadata:
+    chunk_size = 64
+
     state_ids: torch.Tensor
     state_ids_cpu: tuple[int, ...]
     starts: tuple[int, ...]
+    counts: tuple[int, ...]
     num_tokens: int
     # Set only for a prefill batch in which every request has a prior state.
     max_warm_append: int | None
     decode_only: bool
     # Mixed batches use zero for a cold request. All-cold batches need no input slots.
     input_slots: torch.Tensor | None
-    chunk_indices: torch.Tensor
-    chunk_offsets: torch.Tensor
     cu_seqlens: torch.Tensor
     cu_seqlens_cpu: torch.Tensor
     convolutions: tuple[GatedDeltaSequenceBatch, ...]
     checkpoint: GatedDeltaCheckpoint | None = None
+    _chunk_indices: torch.Tensor | None = None
+    _chunk_offsets: torch.Tensor | None = None
+
+    @cached_property
+    def _chunk_layout(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._chunk_indices is not None and self._chunk_offsets is not None:
+            return self._chunk_indices, self._chunk_offsets
+        pool = _IndexPool(torch.int32)
+        size = self.chunk_size
+        chunk_counts = [(length + size - 1) // size for length in self.counts] if not self.decode_only else []
+        chunks = pool.add(value for i, count in enumerate(chunk_counts)
+                          for chunk in range(count) for value in (i, chunk))
+        chunk_offsets = pool.add(accumulate(chunk_counts, initial=0))
+        pool.upload(self.cu_seqlens.device)
+        return pool.gpu[chunks].view(-1, 2), pool.gpu[chunk_offsets]
+
+    @cached_property
+    def chunk_indices(self) -> torch.Tensor:
+        return self._chunk_layout[0]
+
+    @cached_property
+    def chunk_offsets(self) -> torch.Tensor:
+        return self._chunk_layout[1]
 
     @cached_property
     def cold_conv_rows(self):
@@ -132,7 +171,7 @@ class GatedDeltaChunkMetadata:
         return rows, cu.new_full((len(self.starts),), -1)
 
     @classmethod
-    def build(cls, starts, offsets, state_ids, device, checkpoints=None):
+    def build(cls, starts, offsets, state_ids, device, checkpoints=None, *, include_chunk_indices: bool = False):
         starts, offsets = tuple(map(int, starts)), tuple(map(int, offsets))
         counts = tuple(b - a for a, b in zip(offsets, offsets[1:]))
         if (len(offsets) != len(starts) + 1 or offsets[0] != 0 or any(s < 0 for s in starts)
@@ -153,39 +192,45 @@ class GatedDeltaChunkMetadata:
             for kind in ('initial', 'append', 'decode'):
                 members = [i for i, k in enumerate(kinds) if k == kind]
                 if members:
+                    member_counts = tuple(counts[i] for i in members)
                     rows = (indices.add(j for i in members for j in range(offsets[i], offsets[i + 1]))
                             if len(members) < len(starts) else None)
-                    lengths = (0, *accumulate(counts[i] for i in members))
+                    lengths = (0, *accumulate(member_counts))
                     group_slots = indices.add(state_ids[i] for i in members)
                     conv_chunks = None
-                    if kind == 'append':
+                    if include_chunk_indices and kind == 'append':
                         size = GatedDeltaSequenceBatch.conv_chunk_size
-                        conv_chunks = cumulative.add(value for row, i in enumerate(members)
-                                                     for chunk in range((counts[i] + size - 1) // size)
+                        conv_chunks = cumulative.add(value for row, count in enumerate(member_counts)
+                                                     for chunk in range((count + size - 1) // size)
                                                      for value in (row, chunk))
-                    groups.append((kind, group_slots, rows, cumulative.add(lengths), conv_chunks))
+                    groups.append((kind, group_slots, rows, cumulative.add(lengths), member_counts, conv_chunks))
         checkpoint = GatedDeltaCheckpoint.build(checkpoints, state_ids, counts, offsets, starts, device)
         slots = indices.add(state_ids)
         input_slots = (indices.add(slot if start else 0 for slot, start in zip(state_ids, starts))
                        if (any(starts) or (checkpoint is not None and checkpoint.ids is not None))
                        and not decode_only else None)
-        chunk_counts = [(length + 63) // 64 for length in counts] if not decode_only else []
-        chunks = cumulative.add(value for i, count in enumerate(chunk_counts)
-                                for chunk in range(count) for value in (i, chunk))
-        chunk_offsets = cumulative.add(accumulate(chunk_counts, initial=0))
+        chunks = chunk_offsets = None
+        if include_chunk_indices:
+            size = cls.chunk_size
+            chunk_counts = [(length + size - 1) // size for length in counts] if not decode_only else []
+            chunks = cumulative.add(value for i, count in enumerate(chunk_counts)
+                                    for chunk in range(count) for value in (i, chunk))
+            chunk_offsets = cumulative.add(accumulate(chunk_counts, initial=0))
         indices.upload(device)
         cumulative.upload(device)
         convolutions = tuple(GatedDeltaSequenceBatch(kind, indices.gpu[members],
                                                      indices.gpu[rows] if rows is not None else None,
                                                      cumulative.cpu[span], cumulative.gpu[span],
+                                                     member_counts,
                                                      cumulative.gpu[conv_chunks].view(-1, 2)
                                                      if conv_chunks is not None else None)
-                             for kind, members, rows, span, conv_chunks in groups)
+                             for kind, members, rows, span, member_counts, conv_chunks in groups)
         max_warm_append = max(counts) if counts and all(starts) and not decode_only else None
-        return cls(indices.gpu[slots], state_ids, starts, offsets[-1], max_warm_append, decode_only,
+        return cls(indices.gpu[slots], state_ids, starts, counts, offsets[-1], max_warm_append, decode_only,
                    indices.gpu[input_slots] if input_slots is not None else None,
-                   cumulative.gpu[chunks].view(-1, 2), cumulative.gpu[chunk_offsets],
-                   cumulative.gpu[cu], cumulative.cpu[cu], convolutions, checkpoint)
+                   cumulative.gpu[cu], cumulative.cpu[cu], convolutions, checkpoint,
+                   cumulative.gpu[chunks].view(-1, 2) if chunks is not None else None,
+                   cumulative.gpu[chunk_offsets] if chunk_offsets is not None else None)
 
 
 @dataclass(frozen=True)

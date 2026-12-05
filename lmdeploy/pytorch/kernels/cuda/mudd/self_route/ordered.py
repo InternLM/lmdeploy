@@ -66,16 +66,17 @@ def _two_source_scores(spec, weights, x, gamma, decoding):
     return sums, probs
 
 
-def _route_two_sources(spec, weights, current, history, decoding=False, self_scores_runtime=None, input_norm=None):
+def _route_two_sources(spec, weights, current, history, decoding=False, self_scores_runtime=None, input_norm=None,
+                       packed_decode_w1=None):
     assert (spec.num_sources, spec.compute_streams) == (2, 4)
     x = current.reshape(-1, 4096).contiguous()
     n = len(x)
     gamma = (weights.router_gain if weights.router_gain is not None else weights.router_norm + 1.0)
     sw = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0)
     pw = (weights.post_gain if weights.post_gain is not None else weights.post_norm + 1.0)
-    if (decoding and 0 < n <= 64 and self_scores_runtime is not None and weights.packed_decode_w1 is not None
+    if (decoding and 0 < n <= 64 and self_scores_runtime is not None and packed_decode_w1 is not None
             and self_scores_runtime.device == x.device):
-        sums, probs = self_scores_runtime(x, gamma, weights.packed_decode_w1, weights.router_w2, weights.static_weight)
+        sums, probs = self_scores_runtime(x, gamma, packed_decode_w1, weights.router_w2, weights.static_weight)
     else:
         sums, probs = _two_source_scores(spec, weights, x, gamma, decoding)
     if input_norm is not None:
@@ -106,7 +107,7 @@ def _route_two_sources(spec, weights, current, history, decoding=False, self_sco
     return tuple(v.view_as(current) for v in output.unbind())
 
 
-def _route_three_source_final(spec, weights, current, history, decoding=False):
+def _route_three_source_final(spec, weights, current, history, decoding=False, padded_router_w1=None):
     assert (spec.num_sources, spec.compute_streams) == (3, 1)
     x = current.reshape(-1, 4096).contiguous()
     n = len(x)
@@ -125,9 +126,9 @@ def _route_three_source_final(spec, weights, current, history, decoding=False):
         enable_fp_fusion=True,
     )
     if decoding and 0 < n <= 64:
-        scores = decode_self_scores(norm, weights, spec)
+        scores = decode_self_scores(norm, weights, spec, padded_router_w1=padded_router_w1)
     else:
-        weight = weights.padded_router_w1
+        weight = padded_router_w1
         if weight is None:
             weight = F.pad(weights.router_w1, (0, 0, 0, 8 - 3))
         project = packed_linear if spec.clock == 'text' else project_concept_router
@@ -169,7 +170,7 @@ def _route_three_source_final(spec, weights, current, history, decoding=False):
     return (out.view_as(current),) * 4
 
 
-def _route_concept_sources(spec, weights, current, history, decoding=False):
+def _route_concept_sources(spec, weights, current, history, decoding=False, padded_router_w1=None):
     S, R = spec.num_sources, spec.compute_streams
     assert spec.clock == 'concept' and S != 2
     x = current.reshape(-1, 4096).contiguous()
@@ -189,7 +190,7 @@ def _route_concept_sources(spec, weights, current, history, decoding=False):
         enable_fp_fusion=True,
     )
     if decoding and 0 < n <= 64:
-        scores = decode_self_scores(norm, weights, spec)
+        scores = decode_self_scores(norm, weights, spec, padded_router_w1=padded_router_w1)
     else:
         if R == 4:
             hidden = project_concept_router(norm, weights.router_w1)
@@ -198,7 +199,7 @@ def _route_concept_sources(spec, weights, current, history, decoding=False):
                 hidden, hidden.numel(), XBLOCK=block, num_warps=4, enable_fp_fusion=True
             )
         else:
-            weight = weights.padded_router_w1
+            weight = padded_router_w1
             if weight is None:
                 weight = F.pad(weights.router_w1, (0, 0, 0, 8 - 5))
             raw = F.linear(norm, weight)
@@ -328,15 +329,19 @@ def _route_concept_sources(spec, weights, current, history, decoding=False):
     return result * 4 if R == 1 else result
 
 
-def self_mudd_route(current, history, weights, spec, decoding=False, self_scores_runtime=None, input_norm=None):
+def self_mudd_route(current, history, weights, spec, decoding=False, self_scores_runtime=None, input_norm=None,
+                    padded_router_w1=None, packed_decode_w1=None):
     key = spec.num_sources, spec.compute_streams
     if input_norm is not None and not (decoding and spec.clock == 'text' and key in ((2, 4), (3, 4))
                                        and input_norm.num_streams in (2, 3)):
         raise ValueError('Fused Self writeback requires a two- or three-source text decode route.')
     if key == (2, 4):
-        return _route_two_sources(spec, weights, current, history, decoding, self_scores_runtime, input_norm)
+        return _route_two_sources(spec, weights, current, history, decoding, self_scores_runtime, input_norm,
+                                  packed_decode_w1=packed_decode_w1)
     if key == (3, 1):
-        return _route_three_source_final(spec, weights, current, history, decoding=decoding)
+        return _route_three_source_final(spec, weights, current, history, decoding=decoding,
+                                         padded_router_w1=padded_router_w1)
     if spec.clock == 'concept':
-        return _route_concept_sources(spec, weights, current, history, decoding=decoding)
+        return _route_concept_sources(spec, weights, current, history, decoding=decoding,
+                                      padded_router_w1=padded_router_w1)
     return route_text_sources(spec, weights, current, history, decoding=decoding, input_norm=input_norm)
