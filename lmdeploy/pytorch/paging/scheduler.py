@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain, islice
 from typing import TYPE_CHECKING
 
@@ -438,6 +439,7 @@ class Scheduler:
         assert session_id in self.sessions
         session = self.sessions[session_id]
         connector = self.kv_connector
+        state_manager = self.state_manager
         for seq in session.sequences.values():
             # A lookup owns no GPU destinations and can be cancelled directly.
             if connector is not None:
@@ -446,6 +448,17 @@ class Scheduler:
             # until all ranks terminate instead of making its blocks evictable.
             if self.kv_load_coordinator.defer_stop_if_loading(seq):
                 continue
+            if (isinstance(state_manager, SSMStateManager) and state_manager.capacity.bank_width == 1
+                    and state_manager.is_allocated(seq)):
+                bank = state_manager.bank_for(seq)
+                if any(access.bank_ids for access in bank.accesses):
+                    # ADD_MESSAGE can run before the old forward is acknowledged.
+                    # A single native unit may already contain uncommitted history.
+                    seq._recompute_compact_on_resume = True
+                    if bank.release_stopped_blocks is None:
+                        blocks = seq.logical_blocks.get_real_blocks().copy()
+                        self.block_manager.pin_logical_blocks(blocks)
+                        bank.release_stopped_blocks = partial(self.block_manager.release_logical_blocks, blocks)
             seq.state.stop()
 
     def end_session(self, session_id: int):

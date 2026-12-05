@@ -329,6 +329,110 @@ def test_native_ar_resume_recomputes_only_after_prefetched_decode(prefetched):
     scheduler.shutdown()
 
 
+@pytest.mark.parametrize('mode', ['native_ar', 'native_ar_drained', 'idle_native_ar', 'noncompact_ar', 'ar_spec'])
+def test_explicit_stop_before_worker_ack_recomputes_native_ar(mode):
+    from lmdeploy.messages import ResponseType
+    from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity
+    from lmdeploy.pytorch.disagg.config import EngineRole
+    from lmdeploy.pytorch.engine.engine import Engine
+    from lmdeploy.pytorch.engine.request import Request, RequestType, Response
+    from lmdeploy.pytorch.messages import MessageStatus, SamplingParam, SequenceMeta, UpdateTokenMode
+    from lmdeploy.pytorch.paging.scheduler import Scheduler
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+    from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
+
+    speculative = mode == 'ar_spec'
+    recompute = mode in ('native_ar', 'native_ar_drained')
+    strategy = ARSpecSequenceStrategy() if speculative else ARSequenceStrategy()
+    cache = CacheConfig(max_batches=1, block_size=16, num_cpu_blocks=0, num_gpu_blocks=16,
+                        states_shapes=[((2,), torch.float32)], num_state_caches=2, enable_prefix_caching=False)
+    width = 2 if speculative else 1
+    if mode != 'noncompact_ar':
+        cache.compact_state_capacity = SSMStateCapacity(2, width)
+    scheduler = Scheduler(SchedulerConfig(max_batches=1, max_session_len=128), cache,
+                          SequenceMeta(16, strategy=strategy))
+    engine = Engine.__new__(Engine)
+    engine.scheduler = scheduler
+    engine.engine_config = SimpleNamespace(role=EngineRole.Hybrid)
+    engine.executor = SimpleNamespace(model_config=SimpleNamespace(enable_replayssm=False))
+    engine.specdecode_config = SimpleNamespace(method='qwen3_5_mtp') if speculative else None
+    engine.max_session_len = 128
+    engine.req_manager = engine._bind_request_manager()
+
+    def request(kind, **data):
+        resp = Response(ResponseType.INTERNAL_ENGINE_ERROR, 0, asyncio.Event())
+        engine.req_manager.process_request(kind, [Request(kind, 0, dict(session_id=0, **data), resp)])
+        return resp
+
+    def add_message(ids):
+        return request(RequestType.ADD_MESSAGE, token_ids=ids, sampling_param=SamplingParam(max_new_tokens=4),
+                       adapter_name=None)
+
+    assert request(RequestType.ADD_SESSION).type == ResponseType.SUCCESS
+    original = add_message([10, 11, 12])
+    [seq] = scheduler.schedule(is_prefill=True).running
+    scheduler.activate_seqs([seq])
+    seq.update_token_ids([14], mode=UpdateTokenMode.PREFILL, draft_token_ids=[99] if speculative else None)
+    assert seq.num_history_ids == 3 and seq.generated_ids.tolist() == [14]
+
+    owner = scheduler.state_manager
+    accesses = []
+    if recompute or speculative:
+        assert scheduler.schedule_running([seq]) == [True]
+        bank = owner.bank_for(seq)
+        accesses.append(owner.submit_decode((bank,)))
+        if recompute:
+            accesses.append(owner.submit_decode((bank,)))
+    blocks = seq.logical_blocks.get_real_blocks().copy()
+    allocator = scheduler.block_manager.allocator
+
+    # Cancel while the simulated worker still owns the old decode.
+    stopped = request(RequestType.STOP_SESSION)
+    assert stopped.event.is_set() and stopped.type == ResponseType.SUCCESS
+    assert original.type == ResponseType.CANCEL
+    assert seq.status == MessageStatus.STOPPED
+    if recompute:
+        assert request(RequestType.STOP_SESSION).type == ResponseType.SUCCESS
+        assert not bank.closing
+        assert allocator.get_ref_count(blocks).tolist() == [2] * len(blocks)
+    if mode == 'native_ar_drained':
+        for access in accesses:
+            owner.acknowledge(access.access_id)
+        assert not bank.closing and allocator.get_ref_count(blocks).tolist() == [1] * len(blocks)
+    resumed = add_message([15, 16])
+    assert seq.resp is resumed and seq.status == MessageStatus.WAITING
+    assert seq.all_ids.tolist() == [10, 11, 12, 14, 15, 16]
+    if recompute:
+        assert seq.num_history_ids == 0 and seq.logical_state == -1 and seq.num_blocks == 0
+    else:
+        assert seq.num_history_ids == 3 and seq.logical_state >= 0
+        assert allocator.get_ref_count(blocks).tolist() == [1] * len(blocks)
+    if mode == 'native_ar':
+        # Neither the old state nor its KV allocations can be reused until
+        # both submissions finish, even though the new message has arrived.
+        assert bank.closing and owner.get_num_free_runtime_slots() == 0
+        assert allocator.get_ref_count(blocks).tolist() == [1] * len(blocks)
+        assert scheduler.schedule(is_prefill=True).running == []
+        first, last = accesses
+        owner.acknowledge(first.access_id)
+        assert not last.finished and owner.get_num_free_runtime_slots() == 0
+        assert allocator.get_ref_count(blocks).tolist() == [1] * len(blocks)
+        owner.acknowledge(last.access_id)
+        assert owner.get_num_free_runtime_slots() == 1
+        assert allocator.get_ref_count(blocks).tolist() == [0] * len(blocks)
+        late_output = BatchedOutputs(torch.tensor([[99]]), torch.tensor([False]), ssm_state_access_id=last.access_id)
+        strategy.update_running([seq], late_output, None,
+                                SimpleNamespace(seq_length=torch.tensor([1]), is_decoding=True))
+        assert seq.status == MessageStatus.WAITING and seq.generated_ids.size == 0
+    elif speculative:
+        owner.acknowledge(accesses[0].access_id)
+    if recompute:
+        assert allocator.get_ref_count(blocks).tolist() == [0] * len(blocks)
+    assert scheduler.schedule(is_prefill=True).running == [seq]
+    assert seq.token_ids.tolist() == ([10, 11, 12, 14, 15, 16] if recompute else [14, 15, 16])
+    scheduler.shutdown()
+
+
 @pytest.mark.parametrize('connector', [False, True])
 @pytest.mark.parametrize('access_id', [None, 7])
 def test_ray_dispatch_records_one_combined_completion_marker(monkeypatch, ray_class, connector, access_id):

@@ -5,6 +5,7 @@ Private banks belong to requests. Checkpoints remove write permission before pub
 accesses independently delay recycling. The caller reports *actual* forward/I/O completion, not dispatch completion.
 """
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -54,6 +55,8 @@ class StateBank:
     # Prefill owns only its current/output units. Decode admission grows this
     # bank before a fixed-width device ring may be submitted.
     phase: Literal['prefill', 'decode'] = 'decode'
+    # A stopped request may drop its page table before these accesses finish.
+    release_stopped_blocks: Callable[[], None] | None = field(default=None, repr=False)
 
 
 @dataclass(eq=False)
@@ -762,7 +765,12 @@ class SSMStateManager:
             self.allocator.free(unit.unit_id)
 
     def _retire_bank(self, bank: StateBank) -> None:
-        if bank.closing and not bank.accesses:
+        if bank.accesses:
+            return
+        if bank.release_stopped_blocks is not None:
+            bank.release_stopped_blocks()
+            bank.release_stopped_blocks = None
+        if bank.closing:
             for unit_id in bank.unit_ids:
                 unit = self._units.get(unit_id)
                 if unit is not None and unit.bank is bank:
