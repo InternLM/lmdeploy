@@ -199,6 +199,8 @@ def test_ple_official_geometry_and_shard_validation():
     model = Qwen4PLE(_config(), 1, torch.bfloat16, embedding_dtype=fp8)
     with pytest.raises(ValueError, match='Missing Qwen4 PLE weights'):
         model.validate_weights_loaded()
+    with pytest.raises(ValueError, match='key_proj.weight has unsupported dtype'):
+        model.load_weight('key_proj.weight', torch.empty_like(model.key_proj.weight, dtype=fp8))
     with pytest.raises(ValueError, match='expected torch.float8'):
         model.load_weight(f'{_TABLE_PREFIX}.shard_0.weight', torch.empty(30, 2, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match='shape'):

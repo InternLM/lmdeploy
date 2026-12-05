@@ -23,6 +23,7 @@ PLE_TOKEN_STATE = 'qwen4_ple_tokens'
 PLE_CONV_STATE = 'qwen4_ple_conv'
 _TABLE_WEIGHT = 'ple_embedding.ngram_embedding.weight'
 _TABLE_SHARD = re.compile(r'ple_embedding\.ngram_embedding\.shard_([0-9]+)\.weight')
+_UNQUANTIZED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 def ple_layer_indices(config) -> list[int]:
@@ -244,7 +245,7 @@ class Qwen4PLE(nn.Module):
         self.num_shards = config.split_ngram_parts
         dense_layer_idx = ple_layer_indices(config).index(layer_idx)
         embedding_dtype = dtype if embedding_dtype is None else embedding_dtype
-        if embedding_dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn):
+        if embedding_dtype not in (*_UNQUANTIZED_DTYPES, torch.float8_e4m3fn):
             raise ValueError(f'Unsupported Qwen4 PLE embedding dtype {embedding_dtype}.')
         self.ple_embedding = _NGramEmbedding(config, dense_layer_idx, embedding_dtype, device)
         self._table_rows = self.ple_embedding.ngram_embedding.weight.shape[0]
@@ -281,8 +282,9 @@ class Qwen4PLE(nn.Module):
             if name not in weights:
                 raise ValueError(f'Unknown Qwen4 PLE weight {name}.')
             target = weights[name]
-            if target.dtype == torch.long and loaded_weight.dtype != target.dtype:
-                raise ValueError(f'Qwen4 PLE hash metadata {name} must have dtype int64.')
+            supported_dtypes = (torch.long, ) if target.dtype == torch.long else _UNQUANTIZED_DTYPES
+            if loaded_weight.dtype not in supported_dtypes:
+                raise ValueError(f'Qwen4 PLE weight {name} has unsupported dtype {loaded_weight.dtype}.')
         if target.shape != loaded_weight.shape:
             raise ValueError(f'Qwen4 PLE weight {name} has shape {loaded_weight.shape}, expected {target.shape}.')
         target.copy_(loaded_weight)
@@ -320,7 +322,10 @@ class Qwen4PLE(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor, context: 'StepContext') -> torch.Tensor:
         input_ids = input_ids.reshape(-1).long()
-        hidden = hidden_states.reshape(-1, self.hidden_size * self.hc_count)
+        channels = self.hidden_size * self.hc_count
+        if hidden_states.shape[-1] != channels:
+            raise ValueError(f'Qwen4 PLE expects {channels} residual channels, got {hidden_states.shape[-1]}.')
+        hidden = hidden_states.reshape(-1, channels)
         if input_ids.numel() != hidden.shape[0]:
             raise ValueError('Qwen4 PLE requires one input ID for every hidden-state row.')
         if input_ids.numel() == 0:
