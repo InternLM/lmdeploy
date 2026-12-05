@@ -8,6 +8,11 @@ import torch.nn.functional as F
 from torch import nn
 
 
+def _use_triton(residual: torch.Tensor) -> bool:
+    return (residual.is_cuda and torch.version.cuda is not None and residual.dtype == torch.bfloat16
+            and residual.numel() > 0 and residual.stride(-1) == 1 and not torch.is_grad_enabled())
+
+
 class GroupedGemmaRMSNorm(nn.Module):
     """Normalize each residual stream with its own offset scale."""
 
@@ -40,13 +45,22 @@ class Qwen4GatedResidual(nn.Module):
 
     def mix(self, hyper_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return a normalized block input and per-stream injection logits."""
-        normalized = self.hc_norm(hyper_input)
-        lowrank = self.input_mix_weight_down(normalized)
-        lowrank = F.silu(lowrank.float() / self.hc_count).to(normalized.dtype)
-        logits = self.input_mix_weight_up(lowrank)
-        streams = normalized.float().unflatten(-1, (self.hc_count, self.hidden_size))
-        gates = logits.float().sigmoid().reshape_as(streams)
-        mixed = (streams * gates).mean(dim=-2).to(hyper_input.dtype)
+        weight = self.hc_norm.weight
+        if (_use_triton(hyper_input) and hyper_input.size(-1) == weight.numel()
+                and weight.device == hyper_input.device and weight.is_contiguous()):
+            from ..kernels.cuda.qwen4_hc import grouped_gemma_rmsnorm, hc_gate_mix, hc_silu
+
+            normalized = grouped_gemma_rmsnorm(hyper_input, weight, self.hc_norm.eps, self.hc_count)
+            lowrank = hc_silu(self.input_mix_weight_down(normalized), self.hc_count, normalized.dtype)
+            mixed = hc_gate_mix(normalized, self.input_mix_weight_up(lowrank), self.hc_count)
+        else:
+            normalized = self.hc_norm(hyper_input)
+            lowrank = self.input_mix_weight_down(normalized)
+            lowrank = F.silu(lowrank.float() / self.hc_count).to(normalized.dtype)
+            logits = self.input_mix_weight_up(lowrank)
+            streams = normalized.float().unflatten(-1, (self.hc_count, self.hidden_size))
+            gates = logits.float().sigmoid().reshape_as(streams)
+            mixed = (streams * gates).mean(dim=-2).to(hyper_input.dtype)
         injection = None if self.block_inject_weight is None else self.block_inject_weight(normalized)
         return mixed, injection
 
@@ -54,6 +68,16 @@ class Qwen4GatedResidual(nn.Module):
         """Apply a block result to the same unnormalized residual streams."""
         if self.block_inject_weight is None or injection is None:
             raise ValueError('Qwen4 gated residual combine requires injection logits from mix().')
+        leading_shape = hyper_input.shape[:-1]
+        if (_use_triton(hyper_input) and hyper_input.size(-1) == self.hc_count * self.hidden_size
+                and block_output.shape == (*leading_shape, self.hidden_size)
+                and injection.shape == (*leading_shape, self.hc_count)
+                and block_output.device == injection.device == hyper_input.device
+                and block_output.stride(-1) == injection.stride(-1) == 1):
+            from ..kernels.cuda.qwen4_hc import hc_combine
+
+            return hc_combine(hyper_input, block_output, injection, self.hc_count)
+
         streams = hyper_input.float().unflatten(-1, (self.hc_count, self.hidden_size))
         gates = 2.0 * torch.sigmoid(injection.float() / self.hc_count)
         combined = torch.addcmul(streams, block_output.float().unsqueeze(-2), gates.unsqueeze(-1))
