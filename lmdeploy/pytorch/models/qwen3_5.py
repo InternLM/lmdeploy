@@ -482,7 +482,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     @torch.no_grad()
     def process_weights_after_loading(self):
-        """Refresh a materialized decay tensor in place after a weight update."""
+        """Refresh a materialized decay tensor in place after a weight
+        update."""
         if self.A_log_exp is not None:
             self.A_log_exp.copy_(-self.A_log.float().exp())
 
