@@ -8,3 +8,4 @@ On Other Platforms
    ascend/get_started.md
    maca/get_started.md
    camb/get_started.md
+   xpu/get_started.md

@@ -30,6 +30,9 @@ BLOCKS_PER_SM = {
 
 @functools.lru_cache
 def get_device_props(device=None):
+    if is_xpu():
+        return _get_xpu_device_props(device)
+
     if device is None:
         device = torch.cuda.current_device()
 
@@ -46,8 +49,31 @@ def get_device_props(device=None):
     return out
 
 
+def _get_xpu_device_props(device=None):
+    """Get the launch properties of an Intel GPU.
+
+    Xe-cores take the place of SMs, and the warp limits are the defaults used for unknown CUDA devices. XPU has no
+    compute capability, so ``(0, 0)`` selects the generic kernel configs.
+    """
+    if device is None:
+        device = torch.xpu.current_device()
+
+    props = torch.xpu.get_device_properties(device)
+    warps_per_sm = 32
+    return dict(
+        multi_processor_count=props.gpu_subslice_count,
+        compute_capability=(0, 0),
+        warps_per_sm=warps_per_sm,
+        blocks_per_sm=warps_per_sm // 2,
+    )
+
+
 def is_cuda():
     return triton.runtime.driver.active.get_current_target().backend == 'cuda'
+
+
+def is_xpu():
+    return triton.runtime.driver.active.get_current_target().backend == 'xpu'
 
 
 @functools.lru_cache
