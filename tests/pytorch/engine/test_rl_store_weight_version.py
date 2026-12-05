@@ -185,7 +185,8 @@ def test_external_version_works_without_cross_engine_opt_in():
 
 @pytest.mark.parametrize('finished', [False, True])
 @pytest.mark.parametrize('version', [None, 'step-17'])
-def test_update_params_commits_request_version_only_after_finalization(finished, version, monkeypatch):
+@pytest.mark.parametrize('sleeping', [False, True])
+def test_update_params_commits_request_version_only_after_finalization(finished, version, sleeping, monkeypatch):
     import base64
     import pickle
     from contextlib import nullcontext
@@ -195,26 +196,38 @@ def test_update_params_commits_request_version_only_after_finalization(finished,
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True, 'weight_version': 'private'})
     agent._rl_store_needs_shared_commit = True
     model = object()
-    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    agent.patched_model = SimpleNamespace(get_model=lambda: model, get_prefill_warmup_token_sizes=lambda: [16])
     agent.spec_agent = SimpleNamespace(get_model=lambda: None)
     agent._split_updated_weights = lambda weights: (weights, [])
     agent.all_context = nullcontext
+    agent.state = SimpleNamespace(is_sleeping=sleeping)
     agent._update_params_ipc_tensor = object()
     agent._update_params_ipc_event = object()
-    finalized = []
+    events = []
+
     def finalize(target):
         assert target is model
         assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'private'
-        finalized.append(target)
+        events.append('finalize')
+
+    def reset():
+        assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] != 'private'
+        events.append('reset')
+
+    agent.reset_graph_runner = reset
+    agent.warmup = lambda: events.append('warmup')
     monkeypatch.setattr(module, 'process_weights_after_loading', finalize)
-    monkeypatch.setattr(module.torch.cuda, 'synchronize', lambda: None)
-    monkeypatch.setattr(module.torch.cuda, 'empty_cache', lambda: None)
+    monkeypatch.setattr(module.torch.cuda, 'synchronize', lambda: events.append('synchronize'))
+    monkeypatch.setattr(module.torch.cuda, 'empty_cache', lambda: events.append('empty_cache'))
     payload = base64.b64encode(pickle.dumps([])).decode()
     request = UpdateParamsRequest(serialized_named_tensors=payload, finished=finished, weight_version=version)
     agent.update_params(request)
     actual = agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version']
     if finished:
-        assert finalized == [model]
+        expected_events = ['finalize', 'synchronize', 'reset']
+        if not sleeping:
+            expected_events.append('warmup')
+        assert events == [*expected_events, 'empty_cache']
         if version is not None:
             assert actual == version
         else:
@@ -222,7 +235,8 @@ def test_update_params_commits_request_version_only_after_finalization(finished,
         assert agent._rl_store_needs_shared_commit is False
         assert agent._update_params_ipc_tensor is None and agent._update_params_ipc_event is None
     else:
-        assert not finalized and actual == 'private'
+        assert events == ['empty_cache']
+        assert actual == 'private'
         assert agent._rl_store_needs_shared_commit is True
 
 
@@ -248,6 +262,33 @@ def test_update_params_failed_finalizer_does_not_commit_version(monkeypatch):
     assert agent._rl_store_needs_shared_commit is True
 
 
+def test_update_params_without_store_skips_graph_refresh_if_peer_failed(monkeypatch):
+    import base64
+    import pickle
+    from contextlib import nullcontext
+
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest
+
+    agent = make_agent(world_size=2)
+    agent.patched_model = SimpleNamespace(get_model=object)
+    agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+    agent._split_updated_weights = lambda weights: (weights, [])
+    agent.all_context = nullcontext
+    agent.reset_graph_runner = Mock()
+    monkeypatch.setattr(module, 'process_weights_after_loading', Mock())
+    monkeypatch.setattr(module.torch.cuda, 'synchronize', Mock())
+
+    def gather(errors, local_error, group):
+        assert local_error is None and group is agent.dist_ctx.cpu_group
+        errors[:] = [None, 'RuntimeError: finalizer failed']
+
+    monkeypatch.setattr(module.dist, 'all_gather_object', gather)
+    request = UpdateParamsRequest(serialized_named_tensors=base64.b64encode(pickle.dumps([])).decode(), finished=True)
+    with pytest.raises(RuntimeError, match='Weight update failed on rank 1'):
+        agent.update_params(request)
+    agent.reset_graph_runner.assert_not_called()
+
+
 def _exercise_failed_tp_commit(rank, rendezvous):
     import base64
     import pickle
@@ -271,8 +312,10 @@ def _exercise_failed_tp_commit(rank, rendezvous):
         model = torch.nn.Linear(1, 1, bias=False)
         model.load_weights = lambda weights: model.load_state_dict(dict(weights))
         a.patched_model = SimpleNamespace(get_model=lambda: model)
+        a.state = SimpleNamespace(is_sleeping=True)
         a.spec_agent = SimpleNamespace(get_model=lambda: None)
         a._split_updated_weights = lambda weights: (weights, [])
+        a.reset_graph_runner = dist.barrier
         a.all_context = nullcontext
         cfg = a.cache_config.kv_transfer_config.kv_connector_extra_config
         a.memdecode_agent = None
