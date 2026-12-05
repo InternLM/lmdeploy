@@ -21,6 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from lmdeploy._logging import configure_uvicorn_logging
 from lmdeploy.pytorch.disagg.config import DistServeRDMAConfig, EngineRole, RDMALinkType, ServingStrategy
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol, MigrationRequest
 from lmdeploy.pytorch.disagg.conn.proxy_conn import PDConnectionPool
@@ -947,7 +948,9 @@ def proxy(server_name: str = '0.0.0.0',
 
     logger.setLevel(log_level)
     uvicorn_log_level = os.getenv('UVICORN_LOG_LEVEL', 'info').lower()
+    configure_uvicorn_logging()
     uvicorn.run(app=app,
+                log_config=None,
                 host=server_name,
                 port=server_port,
                 log_level=uvicorn_log_level,

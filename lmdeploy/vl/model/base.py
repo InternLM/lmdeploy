@@ -10,6 +10,7 @@ from mmengine import Registry
 from transformers import AutoConfig, AutoTokenizer
 
 from lmdeploy.archs import get_model_arch
+from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 from lmdeploy.vl.model.preprocess_utils import (
     get_expanded_input_ids,
@@ -17,6 +18,8 @@ from lmdeploy.vl.model.preprocess_utils import (
     get_mm_items_offset,
     get_processor_kwargs,
 )
+
+logger = get_logger('lmdeploy')
 
 VISION_MODELS = Registry('vision_model')
 
@@ -100,8 +103,7 @@ class VisionModel(ABC):
                 tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=trust_remote_code)
                 pad_token_id = getattr(tokenizer, 'pad_token_id', None)
             except Exception as e:
-                print(e)
-                pass
+                logger.warning('Failed to load tokenizer pad_token_id: %s', e)
         return pad_token_id
 
     @abstractmethod

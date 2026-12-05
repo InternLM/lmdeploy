@@ -6,6 +6,9 @@ import torch
 from transformers import AutoConfig, AutoTokenizer
 
 from lmdeploy.lite.utils.calib_dataloader import get_calib_loaders
+from lmdeploy.utils import get_logger
+
+logger = get_logger('lmdeploy')
 
 
 def auto_gptq(model: str,
@@ -63,7 +66,7 @@ def auto_gptq(model: str,
     quantized_model_dir = work_dir
 
     tokenizer = AutoTokenizer.from_pretrained(pretrained_model_dir, trust_remote_code=trust_remote_code)
-    print('Loading calibrate dataset ...')
+    logger.info('Loading calibrate dataset ...')
     calib_loader = get_calib_loaders(calib_dataset, tokenizer, nsamples=calib_samples, seqlen=calib_seqlen)
     attention_mask = [1] * calib_seqlen
     examples = [dict(input_ids=data.flatten().tolist(), attention_mask=attention_mask) for data in calib_loader]
