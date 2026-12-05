@@ -21,7 +21,7 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_lo
 
 from .patch import get_build_model_context
 from .qwen3_5 import Qwen3_5GatedDeltaNet
-from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
+from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock, Qwen3_5MoeTopKRouter
 from .qwen4_attention import Qwen4Attention
 from .qwen4_hc import Qwen4GatedResidual
 from .qwen4_ple import Qwen4PLE, ple_layer_indices
@@ -29,8 +29,25 @@ from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
 
 
+class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
+    """Use the lowest expert ID to break ties in the softmax scores."""
+
+    def _route(self, scores):
+        if scores.is_cuda and (self.num_experts, self.top_k) == (256, 8):
+            from lmdeploy.pytorch.kernels.cuda.moe.route_single_group import fused_single_group_topk_router
+
+            return fused_single_group_topk_router(scores, None, num_experts=self.num_experts,
+                                                  top_k=self.top_k, routed_scaling_factor=1.0)
+
+        weights, indices = scores.sort(dim=-1, descending=True, stable=True)
+        weights = weights[:, :self.top_k]
+        return weights / weights.sum(dim=-1, keepdim=True), indices[:, :self.top_k]
+
+
 class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
     """Keep the shared-expert contribution in FP32 until HC writes it back."""
+
+    router_cls = Qwen4MoeTopKRouter
 
     def forward(self, hidden_states: torch.Tensor):
         shape = hidden_states.shape

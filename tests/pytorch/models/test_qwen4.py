@@ -14,6 +14,7 @@ from lmdeploy.pytorch.engine.cache_engine.schema import build_state_cache_tensor
 from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.model_inputs import BuildModelContext
 from lmdeploy.pytorch.models.patch import build_patched_model
+from lmdeploy.pytorch.models.qwen4 import Qwen4MoeTopKRouter
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 
@@ -114,6 +115,7 @@ def test_qwen4_checkpoint_weight_formats(fp8):
     layer = model.model.layers[0]
     experts = layer.mlp.experts
     embedding_dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    assert isinstance(layer.mlp.gate, Qwen4MoeTopKRouter)
     assert isinstance(experts, FusedMoEBlockedF8 if fp8 else FusedMoE)
     assert layer.mlp.shared_expert.gate_up_proj.weight.dtype == torch.bfloat16
     assert layer.linear_attn.in_proj_qkv.weight.dtype == torch.bfloat16
@@ -147,6 +149,21 @@ def test_qwen4_checkpoint_weight_formats(fp8):
 
     with pytest.raises(ValueError, match='duplicate Qwen4 checkpoint tensor'):
         model.load_weights([(prefix + 'linear_attn.in_proj_b.weight', projection_b)])
+
+
+@torch.inference_mode()
+def test_qwen4_router_prefers_lower_expert_ids_at_the_cutoff():
+    config = SimpleNamespace(hidden_size=1, num_experts=256, num_experts_per_tok=8)
+    router = Qwen4MoeTopKRouter(config, dtype=torch.bfloat16)
+    high_ids = [4, 17, 19, 97, 113, 147, 206]
+    router.weight[high_ids] = 2
+    router.weight[[18, 66, 101]] = 1
+
+    scores, weights, ids = router(torch.tensor([[1], [0]], dtype=torch.bfloat16))
+    expected_ids = torch.tensor([high_ids + [18], list(range(8))])
+    torch.testing.assert_close(ids, expected_ids)
+    selected_scores = scores.gather(-1, expected_ids)
+    torch.testing.assert_close(weights, selected_scores / selected_scores.sum(dim=-1, keepdim=True))
 
 
 @torch.inference_mode()
