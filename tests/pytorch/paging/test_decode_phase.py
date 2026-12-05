@@ -84,7 +84,7 @@ def test_default_phase_scheduling_scoped_to_four_token_clock():
             ),
             model_config=SimpleNamespace(
                 decode_phase_period=period, requires_sequence_info=period == 4,
-                supports_mixed_prefill=period == 4, use_mrope=False,
+                supports_mixed_prefill=period == 4, use_mrope=False, enable_replayssm=False,
             ),
         )
 

@@ -243,6 +243,8 @@ def test_session_append_checks_window_before_changing_stopped_sequence():
     engine = object.__new__(Engine)
     engine.scheduler = maker.scheduler
     engine.max_session_len = 8
+    engine.specdecode_config = None
+    engine.executor = SimpleNamespace(model_config=SimpleNamespace(model_paradigm='ar', enable_replayssm=False))
     engine.engine_config = SimpleNamespace(role=EngineRole.Hybrid)
     engine._response = Mock()
     seq = start_decode(maker, 1)[0]

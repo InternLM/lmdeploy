@@ -70,10 +70,8 @@ class StateCheckpointLifecycle:
         self._state_manager = state_manager
         self._index = index
         self._snapshot_match_data = snapshot_match_data
-        # Cumulative frozen partial-KV blocks released by evicting a
-        # checkpoint. Only the shared eviction loop counts them, so discarding a
-        # reservation, replacing a checkpoint, or clearing the trie does not.
-        self.num_frozen_blocks_evicted = 0
+        # Count KV blocks returned to the allocator by checkpoint eviction.
+        self.num_evicted_blocks = 0
 
     def prepare_restore_batch(self, seqs: list[SchedulerSequence]) -> CheckpointCopyPlan:
         """Pin selected restores and expose their logical copy pairs."""
@@ -521,7 +519,7 @@ class StateCheckpointLifecycle:
                        node.state_checkpoint.last_access_time, id(node), node) for node in eligible]
         heapq.heapify(candidates)
         evicted = 0
-        free_before = self._allocator.get_num_free_blocks() if count_blocks else 0
+        free_before = self._allocator.get_num_free_blocks()
         while candidates and evicted < limit:
             _, _, _, _, node = heapq.heappop(candidates)
             if not self._is_evictable_checkpoint(node):
@@ -529,11 +527,13 @@ class StateCheckpointLifecycle:
             checkpoint = node.state_checkpoint
             logger.debug('Evict SSM prefix-cache checkpoint: adapter=%s step=%s state_idx=%s block_id=%s',
                          node.adapter_name, checkpoint.step, checkpoint.slot, checkpoint.frozen_block_id)
-            has_frozen_tail = checkpoint.frozen_block_id >= 0
             self.release_checkpoint(node)
-            if has_frozen_tail:
-                self.num_frozen_blocks_evicted += 1
-            evicted = self._allocator.get_num_free_blocks() - free_before if count_blocks else evicted + 1
+            # A checkpoint can own several KV pages. Pages still held by a request stay allocated.
+            free_after = self._allocator.get_num_free_blocks()
+            released = free_after - free_before
+            self.num_evicted_blocks += released
+            evicted += released if count_blocks else 1
+            free_before = free_after
         return evicted
 
     def _reserve_checkpoint(self, node: Node, step: int, *, seq: SchedulerSequence | None = None):

@@ -795,6 +795,44 @@ class TestStateCheckpointLifecycle(BlockTrieTestMixin):
         # the KV-pressure path must not add it a second time.
         assert block_trie.num_evicted_blocks == 1
 
+    @pytest.mark.parametrize(('pressure', 'end_session', 'expected_blocks'), [
+        ('kv', True, 2),
+        ('state', True, 2),
+        ('state', False, 0),
+    ])
+    def test_evicted_blocks_count_released_private_pages(self, ssm_scheduler, pressure, end_session, expected_blocks):
+        scheduler = ssm_scheduler
+        scheduler.seq_meta.prefix_cache_save_prompt_tail = True
+        block_size = scheduler.seq_meta.block_size
+        manager = scheduler.block_manager
+        trie = scheduler.block_trie
+        prefix = [1] * (2 * block_size)
+        seed = scheduler.add_session(0).add_sequence(prefix)
+        manager.allocate(seed)
+        trie.allocate(seed)
+        scheduler.end_session(0)
+
+        # Recompute the same prefix into private pages, then publish a checkpoint using both pages.
+        seq = scheduler.add_session(1).add_sequence(prefix + [2] * block_size)
+        manager.allocate(seq)
+        trie.allocate(seq)
+        assert trie.state_checkpoints.reserve_save(seq, step=3 * block_size) >= 0
+        node = seq.prefix_cache.pending_save.node
+        assert trie.state_checkpoints.publish_save(seq)
+        assert len(node.state_checkpoint.private_blocks) == 2
+        if end_session:
+            scheduler.end_session(1)
+
+        free_before = manager.get_num_free_gpu_blocks()
+        assert trie.num_evicted_blocks == 0
+        if pressure == 'kv':
+            assert trie.evict(1) == 2
+        else:
+            assert trie.state_checkpoints.evict(1) == 1
+        assert node.state_checkpoint is None
+        assert manager.get_num_free_gpu_blocks() - free_before == expected_blocks
+        assert trie.num_evicted_blocks == expected_blocks
+
     def test_evicted_blocks_ignores_discarded_save(self, ssm_scheduler):
         block_mgr = ssm_scheduler.block_manager
         block_trie = ssm_scheduler.block_trie

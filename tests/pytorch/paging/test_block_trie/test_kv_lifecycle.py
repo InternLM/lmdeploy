@@ -91,9 +91,11 @@ def test_pressure_reclaims_shadowed_prefix_without_moving_runtime_pages(ssm_sche
     leaf.parent.state_checkpoint = None
     assert trie.evict_recompute_overlap(seq, 3) == 0
     assert leaf.is_attached() and manager.get_num_free_gpu_blocks() == free
+    assert trie.num_evicted_blocks == 0
 
     assert trie.evict_recompute_overlap(seq, 2) == 2
     assert manager.get_num_free_gpu_blocks() == free + 2
+    assert trie.num_evicted_blocks == 2
     assert not leaf.is_attached() and not seq.prefix_cache.recompute_overlap.trie_block_map
     trie.allocate(seq)
     np.testing.assert_array_equal(seq.logical_blocks[:3], pages)

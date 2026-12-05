@@ -208,8 +208,8 @@ class BlockTrie:
 
     @property
     def num_evicted_blocks(self) -> int:
-        """Cumulative blocks evicted, including checkpoint-frozen tails."""
-        return self._kv_evicted_blocks + self._state_checkpoints.num_frozen_blocks_evicted
+        """Cumulative KV blocks freed by trie and checkpoint eviction."""
+        return self._kv_evicted_blocks + self._state_checkpoints.num_evicted_blocks
 
     def _record_match_stats(self, seq: SchedulerSequence, query_tokens: int, hit_tokens: int = 0):
         """Record a user-visible prefix-cache match attempt."""
@@ -795,10 +795,12 @@ class BlockTrie:
         if reclaimed < num_blocks:
             return 0
 
+        free_before = self.allocator.get_num_free_blocks()
         for idx, leaf in cut:
             self._kv_lifecycle.detach_leaf(leaf)
             overlap.pop(idx, None)
         self.allocator.free(np.array([leaf.block_id for _, leaf in cut]))
+        self._kv_evicted_blocks += self.allocator.get_num_free_blocks() - free_before
         seq.prefix_cache.trie_cursor = node
         if node.parent is not None and not node.children:
             self.leaves.add(node)
@@ -819,8 +821,6 @@ class BlockTrie:
         kv_evicted = 0
         if evicted < max_num_blocks:
             kv_evicted = self._kv_lifecycle.evict(max_num_blocks - evicted)
-        # Every eviction path (KV pressure here, state pressure inside the
-        # checkpoint lifecycle) funnels through the shared eviction loops, so
-        # the counter never sees a release that is not an eviction.
+        # Checkpoint eviction already accounted for its own released blocks.
         self._kv_evicted_blocks += kv_evicted
         return evicted + kv_evicted
