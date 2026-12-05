@@ -20,7 +20,7 @@ class AsyncLogHandler(logging.Handler):
     can hold their buffer locks and hang (or abort) Python's final stream flush during interpreter shutdown.
     """
 
-    def __init__(self, stream=None, filename=None, mode='a', capacity=8192):
+    def __init__(self, stream=None, filename=None, mode='a', capacity=8192, error_handler=None):
         if capacity <= 0:
             raise ValueError('Log queue capacity must be positive')
         if mode not in ('a', 'w', 'x'):
@@ -35,6 +35,18 @@ class AsyncLogHandler(logging.Handler):
         self._queue = queue.Queue(maxsize=capacity)
         self._thread = None
         self._fd = None
+        # Initial file-open errors go only to this asynchronous console sink,
+        # never back through the logger (which would enqueue them to this file).
+        self._error_handler = error_handler
+
+    def start(self):
+        """Start the writer without waiting for file initialization or
+        output."""
+        with self.lock:
+            if not self._closed and self._thread is None:
+                thread = threading.Thread(target=self._run, name='lmdeploy-log-writer', daemon=True)
+                thread.start()
+                self._thread = thread
 
     def _at_fork_reinit(self):
         super()._at_fork_reinit()
@@ -72,8 +84,7 @@ class AsyncLogHandler(logging.Handler):
                     return
                 self._queue.put_nowait(message)
                 if self._thread is None:
-                    self._thread = threading.Thread(target=self._run, name='lmdeploy-log-writer', daemon=True)
-                    self._thread.start()
+                    self.start()
         except Exception:
             # Never use logging.handleError(): it can synchronously write stderr.
             self.dropped_records += 1
@@ -110,6 +121,15 @@ class AsyncLogHandler(logging.Handler):
 
     def _run(self):
         try:
+            if self.filename is not None and self._fd is None:
+                try:
+                    self._open()
+                except Exception as exc:
+                    if self._error_handler is not None:
+                        self._error_handler.handle(logging.LogRecord(
+                            'lmdeploy', logging.ERROR, __file__, 0,
+                            'Failed to open log file %r: %s. File logging will retry on subsequent records.',
+                            (self.filename, str(exc)), None))
             while True:
                 try:
                     # A put wakes get immediately; this timeout only lets an

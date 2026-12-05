@@ -7,6 +7,8 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -247,6 +249,152 @@ def test_file_creation_and_failure_run_off_the_producer_thread(monkeypatch, tmp_
     invalid.handle(record('drop'))
     finish(invalid)
     assert invalid.failed_records == 1
+
+
+@pytest.fixture
+def file_logger(monkeypatch, tmp_path):
+    from lmdeploy import utils
+
+    logger = logging.getLogger('test_async_file')
+    monkeypatch.setattr(utils, 'logger_initialized', utils.logger_initialized.copy())
+    for field in ('handlers', 'level', 'propagate', 'disabled'):
+        monkeypatch.setattr(logger, field, [] if field == 'handlers' else getattr(logger, field))
+    path = tmp_path / 'logs' / 'server.log'
+    monkeypatch.setenv('LMDEPLOY_LOG_FILE', str(path))
+    yield logger, path
+    # Finish the file writer before the console writer it reports errors to.
+    for handler in reversed(logger.handlers):
+        finish(handler)
+
+
+@pytest.mark.parametrize('failure', ['invalid_directory', 'permission'])
+def test_initial_file_open_failure_is_reported_once_and_recovers(monkeypatch, file_logger, failure):
+    from lmdeploy.utils import get_logger
+
+    logger, path = file_logger
+    output, errors = BlockingStream(), io.StringIO()
+    monkeypatch.setattr(sys, 'stdout', output)
+    monkeypatch.setattr(sys, 'stderr', errors)
+    if failure == 'invalid_directory':
+        path.parent.write_text('not a directory')
+    else:
+        original_open = os.open
+        allow_open = False
+
+        def denied_open(filename, *args, **kwargs):
+            if filename == str(path) and not allow_open:
+                raise PermissionError('permission denied for test log file')
+            return original_open(filename, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'open', denied_open)
+    try:
+        get_logger(logger.name, log_level=logging.ERROR, log_formatter='%(levelname)s:%(message)s')
+        # Detect configuration failures without waiting for an application log.
+        assert output.entered.wait(2)
+        file_handler = logger.handlers[1]
+        logger.error('first failed file record')
+        logger.error('second failed file record')
+        # The console is still blocked; the file worker must remain usable.
+        deadline = time.monotonic() + 2
+        while file_handler.failed_records < 2:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        if failure == 'invalid_directory':
+            path.parent.unlink()
+        else:
+            allow_open = True
+        logger.error('recovered file record')
+        finish(file_handler)
+        assert path.read_text() == 'ERROR:recovered file record\n'
+        assert not output.release.is_set()
+    finally:
+        output.release.set()
+        for handler in reversed(logger.handlers):
+            finish(handler)
+    text = output.getvalue()
+    assert text.count('Failed to open log file') == 1
+    assert str(path) in text
+    assert 'ERROR' in text
+    assert errors.getvalue() == ''
+
+
+@pytest.mark.parametrize('operation', ['makedirs', 'open'])
+def test_initial_file_open_cannot_block_logger_creation_logging_or_close(monkeypatch, file_logger, operation):
+    from lmdeploy.utils import get_logger
+
+    logger, path = file_logger
+    monkeypatch.setattr(sys, 'stdout', io.StringIO())
+    original = getattr(os, operation)
+    producer = threading.get_ident()
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked(*args, **kwargs):
+        assert threading.get_ident() != producer
+        entered.set()
+        if not release.wait(10):
+            raise TimeoutError('Test did not release file initialization')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(os, operation, blocked)
+    try:
+        started = time.monotonic()
+        get_logger(logger.name)
+        assert time.monotonic() - started < 0.5
+        assert entered.wait(2)
+        started = time.monotonic()
+        for _ in range(100):
+            logger.info('queued during file initialization')
+        for handler in logger.handlers:
+            handler.close()
+        assert time.monotonic() - started < 0.5
+    finally:
+        release.set()
+
+
+def test_api_startup_hint_is_visible_at_default_level_without_blocking(monkeypatch):
+    from fastapi import APIRouter
+
+    from lmdeploy import trace
+    from lmdeploy.serve.openai import api_server
+
+    output, errors = io.StringIO(), BlockingStream()
+    monkeypatch.setattr(sys, 'stdout', output)
+    monkeypatch.setattr(sys, 'stderr', errors)
+    for name in ('UVICORN_LOG_LEVEL', 'WEB_CONCURRENCY', 'TM_LOG_LEVEL'):
+        monkeypatch.delenv(name, raising=False)
+    loggers = [logging.getLogger(name) for name in ('uvicorn', 'uvicorn.access', 'uvicorn.error')]
+    for logger in loggers:
+        for field in ('handlers', 'level', 'propagate', 'disabled'):
+            monkeypatch.setattr(logger, field, getattr(logger, field))
+    app_handler = AsyncLogHandler(stream=output)
+    monkeypatch.setattr(api_server.logger, 'handlers', [app_handler])
+    monkeypatch.setattr(api_server.logger, 'level', api_server.logger.level)
+    monkeypatch.setattr(trace, 'ENABLED', False)
+    monkeypatch.setattr(api_server, 'resolve_default_gen_config', lambda *args: {})
+    monkeypatch.setattr(api_server, 'handle_torchrun', lambda: None)
+    monkeypatch.setattr(api_server, 'get_task', lambda *args, **kwargs: (None, Mock()))
+    monkeypatch.setattr(api_server, 'set_parsers', lambda *args: None)
+    for name in ('create_openai_router', 'create_anthropic_router', 'create_responses_router'):
+        monkeypatch.setattr(api_server, name, lambda *args: APIRouter())
+    run = Mock()
+    monkeypatch.setattr(api_server, 'APIServer', lambda *args, **kwargs: SimpleNamespace(started=True, run=run))
+    try:
+        api_server.serve('unused', server_name='127.0.0.1', server_port=23333)
+        run.assert_called_once()
+        assert api_server.logger.level == logging.ERROR
+        api_server.logger.info('ordinary info remains hidden')
+        assert errors.entered.wait(2)
+        assert not errors.release.is_set()
+    finally:
+        errors.release.set()
+        finish(app_handler)
+        for logger in loggers[:2]:
+            for handler in logger.handlers:
+                if isinstance(handler, AsyncLogHandler):
+                    finish(handler)
+    assert errors.getvalue().count('Please open http://127.0.0.1:23333') == 1
+    assert 'INFO' in errors.getvalue()
+    assert 'ordinary info remains hidden' not in output.getvalue()
 
 
 def test_uvicorn_formatting_and_application_handlers_are_preserved(monkeypatch):

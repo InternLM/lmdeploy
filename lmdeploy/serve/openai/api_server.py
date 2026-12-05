@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
@@ -524,8 +525,6 @@ def serve(model_path: str,
     if proxy_url is not None:
         server_context.proxy_url = proxy_url
         server_context.api_server_url = f'{http_or_https}://{server_name}:{server_port}'  # noqa
-    logger.info('Please open %s://%s:%s in a browser for detailed API usage.',
-                http_or_https, server_name, server_port)
     configure_uvicorn_logging()
     config = uvicorn.Config(app=app,
                             log_config=None,
@@ -540,6 +539,11 @@ def serve(model_path: str,
         logger.error('Multiple Uvicorn workers are not supported. Set WEB_CONCURRENCY=1 and use --dp for replicas.')
         server_context.async_engine.close()
         raise SystemExit(3)
+    # Keep the startup hint visible with LMDeploy's default ERROR level, using
+    # the same asynchronous sink and log level as Uvicorn's other startup messages.
+    logging.getLogger('uvicorn.error').info(
+        'Please open %s://%s:%s in a browser for detailed API usage.',
+        http_or_https, server_name, server_port)
     server = APIServer(config, draining=server_context.draining)
     try:
         server.run()

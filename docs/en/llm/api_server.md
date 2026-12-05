@@ -53,7 +53,10 @@ use background writers. Each output has a queue of at most 8192 records. A full
 queue drops new records, including errors; formatting and output failures also
 drop records without writing a fallback message to stderr. Shutdown does not
 wait for log output, so queued records may be lost on exit. File creation for
-`LMDEPLOY_LOG_FILE` also runs in the writer thread.
+`LMDEPLOY_LOG_FILE` also runs in the writer thread, starting when the logger is
+initialized. An initial file-open failure is reported once through the asynchronous
+console handler; later records retry opening the file without repeating the diagnostic.
+Logger initialization does not wait for the file to open or the diagnostic to be printed.
 
 Records are formatted in the calling thread, so the queue holds immutable text
 instead of references to mutable arguments, extra fields, or exception objects.

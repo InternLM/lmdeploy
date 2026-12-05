@@ -180,7 +180,7 @@ def get_logger(name: str | None = None,
         # Here, the default behaviour of the official logger is 'a'. Thus, we
         # provide an interface to change the file mode to the default
         # behaviour.
-        file_handler = AsyncLogHandler(filename=log_file, mode=file_mode)
+        file_handler = AsyncLogHandler(filename=log_file, mode=file_mode, error_handler=stream_handler)
         handlers.append(file_handler)
 
     formatter = ColorFormatter(log_formatter)
@@ -195,6 +195,10 @@ def get_logger(name: str | None = None,
     logger.setLevel(log_level)
     logger.propagate = False
     logger_initialized[name] = True
+    if log_file is not None:
+        # Detect invalid paths during startup even before the first log record.
+        # Configure both handlers first so the diagnostic uses the normal format.
+        file_handler.start()
 
     return logger
 
