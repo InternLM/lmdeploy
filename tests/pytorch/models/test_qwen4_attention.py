@@ -6,6 +6,7 @@ Run kernel cases with TRITON_INTERPRET=1.
 
 import os
 from types import SimpleNamespace
+from weakref import ref
 
 import pytest
 import torch
@@ -253,6 +254,27 @@ def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch):
 
     monkeypatch.setattr(sparse_index_topk, 'sparse_index_topk', select)
     model._attend(read, query, query, cache, cache, index_query, index_cache, metadata)
+
+
+def test_qsa_releases_expanded_indices_before_allocating_next_chunk(monkeypatch):
+    model = Qwen4Attention(_config(), device='cpu')
+    metadata = _metadata(_step([[0]], [3], [0]))
+    query = torch.zeros(3, 16, 256, dtype=torch.bfloat16)
+    pages = torch.empty(1, 8, 2, 144, dtype=torch.uint8)
+    chunk_indices = []
+
+    def expand(positions, groups, topk, ratio, width):
+        assert all(indices() is None for indices in chunk_indices)
+        return torch.empty((positions.numel(), width + 1), dtype=torch.int32)
+
+    def read(q, k, v, indices, table, request, is_prefill, out, *args, **kwargs):
+        chunk_indices.append(ref(indices))
+        out.zero_()
+
+    monkeypatch.setattr(qwen4_attention, '_WORKSPACE_BYTES', 32)
+    monkeypatch.setattr(qwen4_qsa, 'expand_qsa_selection', expand)
+    model._attend(read, query, query, pages, pages, None, None, metadata)
+    assert len(chunk_indices) == 2
 
 
 @_INTERPRETER

@@ -232,6 +232,7 @@ class Qwen4Attention(nn.Module):
         ratio, topk = self.indexer.ratio, self.indexer.block_topk
         max_groups = metadata.max_kv_len // ratio
         width = min(metadata.max_kv_len, topk * ratio + ratio - 1)
+        # FlashInfer allocates its own split-KV scratch.
         bytes_per_row = 4 * (width + 1 + (max_groups + topk if index_query is not None else 0))
         chunk_rows = max(1, _WORKSPACE_BYTES // bytes_per_row)
         data_dim = self.head_dim // 2
@@ -259,6 +260,7 @@ class Qwen4Attention(nn.Module):
             kernel(query[start:end], key_data, val_data, indices, metadata.block_table,
                    metadata.token_to_request[start:end], not metadata.is_decoding, output[start:end], 1.0, 1.0,
                    output_gate=gate[start:end], k_sf=key_scales, v_sf=val_scales, backend='default')
+            del indices
         return output
 
     def forward(self, hidden_states, rotary_pos_emb, attn_metadata):
