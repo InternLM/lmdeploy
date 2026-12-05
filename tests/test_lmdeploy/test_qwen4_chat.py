@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from lmdeploy.model import HFChatTemplate
+from lmdeploy.serve.anthropic.adapter import count_input_tokens
 from lmdeploy.serve.processors import MultimodalProcessor
 
 
@@ -31,3 +32,4 @@ def test_qwen4_uses_segment_token_ids(continue_assistant):
         messages, tokenize=True, add_generation_prompt=not continue_assistant, tools=None, reasoning_effort='high')
     template.tokenizer.decode.assert_called_once_with(ids)
     assert result == dict(prompt='rendered', input_ids=ids)
+    assert count_input_tokens(Mock(chat_template=template), messages) == len(ids)

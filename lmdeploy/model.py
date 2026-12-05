@@ -793,7 +793,7 @@ class HFChatTemplate(BaseChatTemplate):
             if hasattr(self.tokenizer, 'eot_token') and self.tokenizer.eot_token is not None:
                 self.stop_words.append(self.tokenizer.eot_token)
             arch, _ = get_model_arch(model_path)
-            self.uses_qwen4_encoder = type(self.tokenizer).__name__ == 'Qwen4Tokenizer'
+            self.uses_qwen4_encoder = arch in ('Qwen4MoeForConditionalGeneration', 'Qwen4MoeForCausalLM')
             self.is_gpt_oss = arch == 'GptOssForCausalLM'
             # GLM-5.3-Flash's multimodal architecture, not the text-only GLM-5.3.
             self.is_glm5_next = arch == 'Glm5NextForConditionalGeneration'
@@ -806,6 +806,8 @@ class HFChatTemplate(BaseChatTemplate):
         """Keep data and protocol segments distinct in the Qwen4 tokenizer."""
         if isinstance(messages, str):
             messages = [dict(role='user', content=messages)]
+        if not messages:
+            raise ValueError('Qwen4 chat encoding requires at least one message.')
         continue_assistant = messages[-1]['role'] == 'assistant'
         ids = self.tokenizer.apply_chat_template(messages,
                                                  tokenize=True,
@@ -814,10 +816,10 @@ class HFChatTemplate(BaseChatTemplate):
         if continue_assistant:
             # Qwen4 terminates each historical assistant turn with IM_END and a newline.
             suffix = self.tokenizer.encode('<|im_end|>\n')
-            if ids[-len(suffix):] != suffix:
+            if not suffix or ids[-len(suffix):] != suffix:
                 raise ValueError('Unexpected Qwen4 assistant turn terminator.')
             ids = ids[:-len(suffix)]
-        return dict(prompt=self.tokenizer.decode(ids), input_ids=ids)
+        return ids
 
     def prepare_multimodal_messages(self, messages: list[dict]) -> list[dict]:
         """Match GLM-5.3-Flash tool rendering order before collecting media.

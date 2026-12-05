@@ -480,9 +480,13 @@ def count_input_tokens(async_engine,
     # Tool schemas are rendered into the prompt by the chat template, so a
     # count that leaves them out is not the count the same request produces.
     # `tools` arrives in the model-specific shape `render_count_tools` builds.
-    prompt = async_engine.chat_template.messages2prompt(messages,
-                                                        tools=tools,
-                                                        **(chat_template_kwargs or {}))
+    from lmdeploy.model import HFChatTemplate
+    template = async_engine.chat_template
+    if isinstance(template, HFChatTemplate) and template.uses_qwen4_encoder:
+        return len(template.encode_qwen4_messages(messages, tools=tools, **(chat_template_kwargs or {})))
+    prompt = template.messages2prompt(messages,
+                                      tools=tools,
+                                      **(chat_template_kwargs or {}))
     token_ids = async_engine.tokenizer.encode(prompt, add_bos=True)
     return len(token_ids)
 
