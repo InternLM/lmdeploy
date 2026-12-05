@@ -299,7 +299,8 @@ def test_qsa_forward_passes_packed_pages_and_gate_to_sparse_reader(monkeypatch):
                     reason='Hopper QSA kernel')
 @pytest.mark.parametrize('prefill', [False, True])
 def test_qsa_nvfp4_flashinfer_reader(prefill):
-    sparse = pytest.importorskip('flashinfer.sparse')
+    pytest.importorskip('flashinfer', minversion='0.7.6')
+    from flashinfer.sparse import qsa_sparse_paged_attention
     # Use exactly representable E2M1 groups, with scale 1 in every 16 values.
     levels = torch.tensor([6., -.5, 1., -1.5, 2., -3., 4., -6.], device='cuda', dtype=torch.bfloat16)
     pages = torch.tensor([[2, 0]], device='cuda', dtype=torch.int32)
@@ -321,7 +322,7 @@ def test_qsa_nvfp4_flashinfer_reader(prefill):
     q[..., 0] = .5
     gate = torch.ones_like(q)
     k, v = caches
-    out = sparse.qsa_sparse_paged_attention(
+    out = qsa_sparse_paged_attention(
         q, k[..., :128], v[..., :128], logical, pages, torch.zeros(1, device='cuda', dtype=torch.int32),
         prefill, k_scale=1., v_scale=1., output_gate=gate,
         k_sf=k[..., 128:].view(torch.float8_e4m3fn), v_sf=v[..., 128:].view(torch.float8_e4m3fn),
