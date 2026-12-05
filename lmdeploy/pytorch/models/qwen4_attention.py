@@ -1,0 +1,277 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 text sparse attention with operator-owned paged NVFP4 K/V.
+
+The projection and indexer semantics follow the Apache-2.0 Qwen4
+implementations in vLLM (qwen4_exp/nvidia) and SGLang (layers/attention/qsa).
+"""
+
+from dataclasses import dataclass
+from functools import cache
+
+import torch
+from torch import nn
+
+from lmdeploy.pytorch.backends.cuda.step_metadata import CudaAttentionMetaBuilder, register_step_metadata_impl
+from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
+from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
+from lmdeploy.pytorch.nn import ApplyRotaryEmb, RMSNorm
+from lmdeploy.pytorch.nn.rotary_embedding import get_rope_parameters
+
+from .patch import get_build_model_context
+
+_K_CACHE = 'qwen4_qsa_k'
+_V_CACHE = 'qwen4_qsa_v'
+_INDEX_CACHE = 'qwen4_qsa_index'
+_PENDING_CACHE = 'qwen4_qsa_pending'
+_CACHE_NAMES = (_K_CACHE, _V_CACHE, _INDEX_CACHE, _PENDING_CACHE)
+_WORKSPACE_BYTES = 32 * 1024**2
+
+
+@dataclass(frozen=True)
+class Qwen4AttentionMetadata:
+    """Attention coordinates shared by all QSA layers in one forward."""
+
+    block_table: torch.Tensor
+    query_starts: torch.Tensor
+    token_to_request: torch.Tensor
+    positions: torch.Tensor
+    visible_groups: torch.Tensor
+    slots: torch.Tensor
+    max_query_len: int
+    max_kv_len: int
+    is_decoding: bool
+
+    @classmethod
+    def build(cls, sequence, num_tokens: int, page_size: int, ratio: int, max_query_len: int, is_decoding: bool):
+        block_table = sequence.block_offsets.to(dtype=torch.int32).contiguous()
+        query_starts = sequence.cu_seqlens_q.to(dtype=torch.int32).contiguous()
+        max_kv_len = sequence.max_kv_seqlen
+        if not 0 < max_kv_len <= block_table.size(1) * page_size:
+            raise ValueError('Qwen4 QSA requires a block table covering the full KV length.')
+
+        rows = torch.arange(num_tokens, device=block_table.device, dtype=torch.int32)
+        requests = torch.searchsorted(query_starts[1:], rows, right=True, out_int32=True)
+        history = (sequence.kv_seqlens - sequence.q_seqlens).to(torch.int32)
+        positions = history[requests] + rows - query_starts[requests]
+        pages = block_table[requests, positions // page_size]
+        slots = pages * page_size + positions % page_size
+        return cls(block_table, query_starts, requests, positions, (positions + 1) // ratio, slots,
+                   max_query_len, max_kv_len, is_decoding)
+
+
+@dataclass(frozen=True)
+class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[None, Qwen4AttentionMetadata | None]):
+    """Build eager QSA metadata once from the worker's live paged inputs."""
+
+    ratio: int
+
+    @property
+    def key(self):
+        return type(self), self.ratio
+
+    def build(self, step_context, sequence_metadata):
+        if step_context.is_dummy:
+            return None
+        cache_config = step_context.cache_config
+        if cache_config.window_size > 0 or step_context.kv_quant_policy:
+            raise ValueError('Qwen4 QSA requires the full block table and quant_policy=0.')
+        return Qwen4AttentionMetadata.build(
+            sequence_metadata, step_context.input_ids.numel(), cache_config.kernel_block_size, self.ratio,
+            step_context.max_q_seqlen, step_context.is_decoding,
+        )
+
+    def apply_legacy_metadata(self, attn_metadata, metadata):
+        pass
+
+    def make_cudagraph_buffer(self, graph_meta, input_buffers, step_context):
+        raise NotImplementedError('Qwen4 QSA currently requires eager execution.')
+
+    def fill_cudagraph_buffer(self, graph_meta, input_buffers, step_context, buffer):
+        raise NotImplementedError('Qwen4 QSA currently requires eager execution.')
+
+
+@cache
+def _get_flashinfer_qsa(device: torch.device):
+    if device.type != 'cuda' or torch.cuda.get_device_capability(device) != (9, 0):
+        raise NotImplementedError('Qwen4 QSA currently requires an NVIDIA SM90 GPU.')
+    try:
+        from flashinfer.sparse import qsa_sparse_paged_attention
+    except ImportError as exc:
+        raise ImportError("Install 'lmdeploy[flashinfer-qsa]' for Qwen4 QSA on SM90.") from exc
+    return qsa_sparse_paged_attention
+
+
+class Qwen4Indexer(nn.Module):
+    """Project index queries and form one FP8 index key per completed group."""
+
+    def __init__(self, config, dtype: torch.dtype, device: torch.device | None):
+        super().__init__()
+        self.num_heads = config.indexer_n_heads
+        self.head_dim = config.indexer_head_dim
+        self.ratio = config.indexer_compress_ratio
+        self.block_topk = config.indexer_budget // self.ratio
+        self.index_qk_proj = nn.Linear(config.hidden_size, (self.num_heads + 1) * self.head_dim,
+                                      bias=False, dtype=dtype, device=device)
+        self.q_layernorm = RMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
+        self.k_layernorm = RMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
+        self.rotary = ApplyRotaryEmb(enable_fp32_compute=True)
+
+    def forward(self, hidden_states, rotary_pos_emb, metadata, pending, compressed, page_size):
+        from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import update_qsa_index_cache
+
+        query, raw = self.index_qk_proj(hidden_states).split((self.num_heads * self.head_dim, self.head_dim), dim=-1)
+        update_qsa_index_cache(pending, compressed, raw, rotary_pos_emb, self.k_layernorm.weight,
+                               self.k_layernorm.eps, metadata.slots, metadata.token_to_request,
+                               metadata.query_starts, page_size, self.ratio)
+        if metadata.max_kv_len // self.ratio <= self.block_topk:
+            return None
+        query = self.q_layernorm(query.unflatten(-1, (self.num_heads, self.head_dim)).contiguous())
+        self.rotary.forward_single(query[..., :rotary_pos_emb[0].size(-1)], *rotary_pos_emb)
+        return query.to(torch.float8_e4m3fn)
+
+
+class Qwen4Attention(nn.Module):
+    """Gated GQA over selected complete groups and the causal open group."""
+
+    def __init__(self, config, dtype: torch.dtype | None = None, device: torch.device | None = None):
+        super().__init__()
+        dtype = torch.bfloat16 if dtype is None else dtype
+        if dtype != torch.bfloat16:
+            raise NotImplementedError('Qwen4 QSA requires BF16 activations.')
+        if not getattr(config, 'is_causal', True) or getattr(config, 'attention_bias', False):
+            raise NotImplementedError('Qwen4 QSA requires causal, bias-free attention.')
+        if getattr(config, 'output_gate_type', 'sigmoid') != 'sigmoid':
+            raise NotImplementedError('Qwen4 QSA requires sigmoid output gating.')
+        if device is not None and torch.device(device).type == 'cuda':
+            _get_flashinfer_qsa(torch.device(device))
+
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_key_value_heads
+        self.head_dim = config.head_dim
+        if (self.head_dim != 256 or self.num_kv_heads <= 0 or self.num_heads <= 0
+                or self.num_heads % self.num_kv_heads or self.num_heads // self.num_kv_heads > 16):
+            raise NotImplementedError('Unsupported Qwen4 QSA attention head geometry.')
+        index_geometry = (config.indexer_n_heads, config.indexer_kv_heads, config.indexer_head_dim,
+                          config.indexer_compress_ratio, config.indexer_budget)
+        if index_geometry != (4, 1, 128, 4, 2048):
+            raise NotImplementedError(f'Unsupported Qwen4 QSA indexer geometry {index_geometry}.')
+        rope_params = get_rope_parameters(config) or {}
+        rotary_factor = getattr(config, 'partial_rotary_factor', None)
+        if rotary_factor is None:
+            rotary_factor = rope_params.get('partial_rotary_factor', 1.0)
+        self.rotary_dim = int(self.head_dim * rotary_factor)
+        if self.rotary_dim != 64:
+            raise NotImplementedError('Qwen4 QSA requires a 64-dimensional rotary subspace.')
+
+        q_size = self.num_heads * self.head_dim
+        kv_size = self.num_kv_heads * self.head_dim
+        self.q_proj = nn.Linear(config.hidden_size, 2 * q_size, bias=False, dtype=dtype, device=device)
+        self.k_proj = nn.Linear(config.hidden_size, kv_size, bias=False, dtype=dtype, device=device)
+        self.v_proj = nn.Linear(config.hidden_size, kv_size, bias=False, dtype=dtype, device=device)
+        self.o_proj = nn.Linear(q_size, config.hidden_size, bias=False, dtype=dtype, device=device)
+        self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
+        self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
+        self.rotary = ApplyRotaryEmb(enable_fp32_compute=True)
+        self.indexer = Qwen4Indexer(config, dtype, device)
+        self._cache_rows: dict[str, int] = {}
+        self._step_meta_group: int | None = None
+        self._deterministic = get_build_model_context().enable_deterministic
+        register_step_metadata_impl(self)
+
+    def get_step_metadata_provider(self):
+        return Qwen4AttentionMetaBuilder(self.indexer.ratio)
+
+    def bind_step_meta_group(self, group_id: int):
+        self._step_meta_group = group_id
+
+    def get_block_cache_requests(self, context: BlockCacheRequestContext):
+        block_size = context.geometry.kernel_block_size
+        ratio = self.indexer.ratio
+        if block_size != context.geometry.logical_block_size or block_size % ratio:
+            raise ValueError('Qwen4 QSA requires matching logical/kernel block sizes divisible by the index ratio.')
+        packed_dim = self.head_dim // 2 + self.head_dim // 16
+        kv_shape = (block_size, self.num_kv_heads, packed_dim)
+        groups_per_page = block_size // ratio
+        pending_dim = (ratio - 1) * self.indexer.head_dim + self.rotary_dim
+        return (
+            BlockCacheRequest(_K_CACHE, kv_shape, torch.uint8, per_row_contiguous=True),
+            BlockCacheRequest(_V_CACHE, kv_shape, torch.uint8, per_row_contiguous=True),
+            BlockCacheRequest(_INDEX_CACHE, (groups_per_page, self.indexer.head_dim), torch.float8_e4m3fn,
+                              per_row_contiguous=True),
+            BlockCacheRequest(_PENDING_CACHE, (groups_per_page, pending_dim), torch.bfloat16,
+                              per_row_contiguous=True),
+        )
+
+    def bind_block_cache(self, binding: BlockCacheBinding):
+        if binding.cache_name not in _CACHE_NAMES:
+            raise ValueError(f'Unexpected Qwen4 QSA cache {binding.cache_name!r}.')
+        self._cache_rows[binding.cache_name] = binding.consumer_row
+
+    def _get_cache(self, block_caches):
+        if block_caches is None or len(self._cache_rows) != len(_CACHE_NAMES):
+            raise RuntimeError('Qwen4 QSA block caches are not bound.')
+        return tuple(block_caches.row(name, self._cache_rows[name]) for name in _CACHE_NAMES)
+
+    def _attend(self, kernel, query, gate, key_cache, value_cache, index_query, index_cache, metadata):
+        from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import expand_qsa_selection, score_qsa_index
+
+        ratio, topk = self.indexer.ratio, self.indexer.block_topk
+        max_groups = metadata.max_kv_len // ratio
+        width = min(metadata.max_kv_len, topk * ratio + ratio - 1)
+        bytes_per_row = 4 * (width + 1 + (max_groups + topk if index_query is not None else 0))
+        chunk_rows = max(1, _WORKSPACE_BYTES // bytes_per_row)
+        data_dim = self.head_dim // 2
+        key_data, key_scales = key_cache.split((data_dim, self.head_dim // 16), dim=-1)
+        val_data, val_scales = value_cache.split((data_dim, self.head_dim // 16), dim=-1)
+        key_scales = key_scales.view(torch.float8_e4m3fn)
+        val_scales = val_scales.view(torch.float8_e4m3fn)
+        output = torch.empty_like(query)
+        for start in range(0, query.size(0), chunk_rows):
+            end = min(start + chunk_rows, query.size(0))
+            groups = None
+            if index_query is not None:
+                from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import sparse_index_topk
+
+                scores = score_qsa_index(index_query, index_cache, metadata.block_table, metadata.query_starts,
+                                         metadata.visible_groups, start, end, metadata.max_query_len, max_groups, topk)
+                visible = metadata.visible_groups[start:end]
+                # This selector reads only visible columns, and skips scores
+                # entirely where every complete group fits in the budget.
+                groups = sparse_index_topk(scores, visible, visible, topk, deterministic=self._deterministic)
+                del scores
+            indices = expand_qsa_selection(metadata.positions[start:end], groups, topk, ratio, width)
+            kernel(query[start:end], key_data, val_data, indices, metadata.block_table,
+                   metadata.token_to_request[start:end], not metadata.is_decoding, output[start:end], 1.0, 1.0,
+                   output_gate=gate[start:end], k_sf=key_scales, v_sf=val_scales, backend='default')
+        return output
+
+    def forward(self, hidden_states, rotary_pos_emb, attn_metadata):
+        context = get_step_ctx_manager().current_context()
+        shape = hidden_states.shape
+        hidden_states = hidden_states.reshape(-1, shape[-1])
+        cos, sin = (x.reshape(-1, self.rotary_dim).contiguous() for x in rotary_pos_emb)
+        q, gate = self.q_proj(hidden_states).unflatten(-1, (self.num_heads, 2, self.head_dim)).unbind(dim=2)
+        k = self.k_proj(hidden_states).unflatten(-1, (self.num_kv_heads, self.head_dim))
+        v = self.v_proj(hidden_states).unflatten(-1, (self.num_kv_heads, self.head_dim))
+        q = self.q_norm(q.contiguous())
+        k = self.k_norm(k)
+        self.rotary(q[..., :self.rotary_dim], k[..., :self.rotary_dim], cos, sin)
+        if context.is_dummy:
+            # Profiling inputs can alias a reserved physical block across
+            # requests. They never publish index or K/V rows.
+            return self.o_proj(torch.zeros_like(q).flatten(1)).reshape(shape)
+        if self._step_meta_group is None:
+            raise RuntimeError('Qwen4 QSA step metadata was not registered.')
+        metadata = attn_metadata.kernel_metadata[self._step_meta_group]
+        kernel = _get_flashinfer_qsa(q.device)
+        key_cache, value_cache, index_cache, pending = self._get_cache(context.block_caches)
+        page_size = key_cache.size(1)
+
+        from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import store_qsa_nvfp4
+
+        index_query = self.indexer(hidden_states, (cos, sin), metadata, pending, index_cache, page_size)
+        store_qsa_nvfp4(key_cache, metadata.slots, k)
+        store_qsa_nvfp4(value_cache, metadata.slots, v)
+        out = self._attend(kernel, q, gate.contiguous(), key_cache, value_cache, index_query, index_cache, metadata)
+        return self.o_proj(out.flatten(1)).reshape(shape)

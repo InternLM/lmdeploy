@@ -1,0 +1,257 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""CPU contracts for Qwen4 paged QSA. Run kernel cases with TRITON_INTERPRET=1."""
+
+import os
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from lmdeploy.pytorch.backends.cuda.step_metadata import CudaSequenceMetadata, collect_step_metadata
+from lmdeploy.pytorch.backends.default.op_backend import DefaultOpsBackend
+from lmdeploy.pytorch.config import CacheConfig
+from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
+from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
+from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
+from lmdeploy.pytorch.kernels.cuda import qwen4_qsa
+from lmdeploy.pytorch.model_inputs import StepContextManager, step_ctx_manager
+from lmdeploy.pytorch.models import qwen4_attention
+from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4AttentionMetadata
+from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
+
+_INTERPRETER = pytest.mark.skipif(os.getenv('TRITON_INTERPRET') != '1', reason='enable the Triton CPU interpreter')
+
+
+def _config(**overrides):
+    config = dict(hidden_size=16, num_attention_heads=16, num_key_value_heads=2, head_dim=256, rms_norm_eps=1e-6,
+                  indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128, indexer_compress_ratio=4,
+                  indexer_budget=2048, rope_parameters={'partial_rotary_factor': 0.25})
+    return SimpleNamespace(**(config | overrides))
+
+
+def _step(block_table, query_lens, history_lens, page_size=8, is_decoding=False):
+    query_lens = torch.tensor(query_lens, dtype=torch.int32)
+    kv_lens = query_lens + torch.tensor(history_lens, dtype=torch.int32)
+    rows = int(query_lens.sum())
+    return SimpleNamespace(block_offsets=torch.tensor(block_table), q_seqlens=query_lens, kv_seqlens=kv_lens,
+                           q_start_loc=query_lens.cumsum(0) - query_lens, sum_kv_seqlen=int(kv_lens.sum()),
+                           max_kv_seqlen=int(kv_lens.max()), max_q_seqlen=int(query_lens.max()),
+                           input_ids=torch.zeros((1, rows), dtype=torch.int64), is_decoding=is_decoding,
+                           is_dummy=False, kv_quant_policy=0, cache_config=_cache_config(page_size))
+
+
+def _cache_config(block_size):
+    return CacheConfig(max_batches=3, block_size=block_size, num_cpu_blocks=0, num_gpu_blocks=10)
+
+
+def _metadata(step):
+    return Qwen4AttentionMetadata.build(CudaSequenceMetadata.from_step_context(step), step.input_ids.numel(),
+                                       step.cache_config.block_size, 4, step.max_q_seqlen, step.is_decoding)
+
+
+def _cache_plan(model, block_size=8):
+    return build_block_cache_plan(SimpleNamespace(use_standard_kv_cache=False, num_layers=40),
+                                  _cache_config(block_size), 1,
+                                  request_collector=lambda context: collect_block_cache_requests(model, context))
+
+
+def test_qsa_plans_only_operator_rows_and_reuses_metadata():
+    manager = StepContextManager()
+    with collect_step_metadata(manager):
+        layers = nn.ModuleList(Qwen4Attention(_config(), device='cpu') for _ in range(2))
+    assert len(manager.backend_step_meta_plan.attention_builders) == 1
+    assert layers[0]._step_meta_group == layers[1]._step_meta_group == 0
+
+    plan = _cache_plan(layers)
+    assert plan.model_cache_indices == ()
+    assert plan.logical_block_nbytes == 2 * 8 * 832
+    allocation = plan.allocate(10, 'cpu')
+    view = NamedCacheView(plan.tensor_specs, allocation.tensor_views)
+    k, v, index, pending = layers[1]._get_cache(view)
+    assert k.dtype == v.dtype == torch.uint8
+    assert k.shape == v.shape == (10, 8, 2, 144)
+    assert index.shape == (10, 2, 128) and index.dtype == torch.float8_e4m3fn
+    assert pending.shape == (10, 2, 448) and pending.dtype == torch.bfloat16
+    k.fill_(42)
+    assert not torch.any(layers[0]._get_cache(view)[0])
+
+    with pytest.raises(ValueError, match='matching logical/kernel block sizes'):
+        _cache_plan(layers, block_size=6)
+    with pytest.raises(NotImplementedError, match='requires eager'):
+        manager.backend_step_meta_plan.make_cudagraph_buffers(None, None, None)
+
+
+def test_qsa_metadata_uses_request_relative_causality_and_physical_pages():
+    step = _step([[5, 1], [3, 4], [8, 2]], [3, 1, 2], [6, 11, 0])
+    meta = _metadata(step)
+    assert meta.query_starts.tolist() == [0, 3, 4, 6]
+    assert meta.token_to_request.tolist() == [0, 0, 0, 1, 2, 2]
+    assert meta.positions.tolist() == [6, 7, 8, 11, 0, 1]
+    assert meta.visible_groups.tolist() == [1, 2, 2, 3, 0, 0]
+    assert meta.slots.tolist() == [46, 47, 8, 35, 64, 65]
+
+
+def test_qsa_norm_load_uses_checkpoint_offsets():
+    model = Qwen4Attention(_config(), device='cpu')
+    for norm in (model.q_norm, model.k_norm, model.indexer.q_layernorm, model.indexer.k_layernorm):
+        offset = torch.linspace(-1, 0.24, norm.weight.numel(), dtype=torch.bfloat16)
+        load_weight(norm.weight, offset)
+        assert norm.weight.dtype == torch.float32
+        torch.testing.assert_close(norm.weight, offset.float() + 1, rtol=0, atol=0)
+
+
+@_INTERPRETER
+def test_qsa_nvfp4_packed_ties_scales_and_slot_mask():
+    # Each group has scale 1. The inputs include every exact E2M1 midpoint.
+    values = torch.tensor([0, .25, .5, .75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 5, 6, -2],
+                          dtype=torch.bfloat16)
+    rows = values.repeat(3, 2, 16)
+    rows[1, 1].mul_(2)
+    cache = torch.full((3, 8, 2, 144), 255, dtype=torch.uint8)
+    qwen4_qsa.store_qsa_nvfp4(cache, torch.tensor([-1, 18, 24], dtype=torch.int32), rows)
+    expected = torch.tensor([0x00, 0x21, 0x22, 0x43, 0x44, 0x65, 0x66, 0xc7] * 16, dtype=torch.uint8)
+    torch.testing.assert_close(cache[2, 2, :, :128], expected.expand(2, -1))
+    assert cache[2, 2, :, 128:].view(torch.float8_e4m3fn).float()[:, 0].tolist() == [1, 2]
+    cache[2, 2].fill_(255)
+    assert torch.all(cache == 255)
+
+
+def _rotary(positions):
+    freqs = positions.float().unsqueeze(-1) * torch.linspace(.002, .86, 32)
+    angles = torch.cat((freqs, freqs), dim=-1)
+    return angles.cos().bfloat16(), angles.sin().bfloat16()
+
+
+@_INTERPRETER
+def test_qsa_compression_matches_full_prefill_after_partial_page_copy():
+    generator = torch.Generator().manual_seed(71)
+    request_a = torch.randn(13, 128, generator=generator).bfloat16()
+    request_b = torch.randn(5, 128, generator=generator).bfloat16()
+    model = Qwen4Attention(_config(), device='cpu')
+    plan = _cache_plan(model)
+    norm = torch.linspace(.25, 1.8, 128)
+
+    def new_cache():
+        allocation = plan.allocate(7, 'cpu')
+        return NamedCacheView(plan.tensor_specs, allocation.tensor_views)
+
+    def update(view, step, raw):
+        _, _, index, pending = model._get_cache(view)
+        meta = _metadata(step)
+        qwen4_qsa.update_qsa_index_cache(pending, index, raw, _rotary(meta.positions), norm, 1e-6, meta.slots,
+                                        meta.token_to_request, meta.query_starts, step.cache_config.block_size, 4)
+
+    full = new_cache()
+    update(full, _step([[3, 1], [5, 0]], [13, 5], [0, 0]), torch.cat((request_a, request_b)))
+    full_index = model._get_cache(full)[2].view(torch.uint8)
+
+    split = new_cache()
+    update(split, _step([[3, 0], [5, 0]], [3, 2], [0, 0]), torch.cat((request_a[:3], request_b[:2])))
+    for cache in model._get_cache(split):
+        cache[4].copy_(cache[3])
+        cache[3].zero_()
+    update(split, _step([[5, 0], [4, 6]], [3, 10], [2, 3]), torch.cat((request_b[2:], request_a[3:])))
+    split_index = model._get_cache(split)[2].view(torch.uint8)
+
+    torch.testing.assert_close(split_index[[4, 6, 5]], full_index[[3, 1, 5]], rtol=0, atol=0)
+    assert torch.count_nonzero(full_index[3]) > 0
+
+
+@_INTERPRETER
+def test_qsa_pools_then_normalizes_and_rotates_at_group_start():
+    # Keep the expected values exactly representable in BF16 and E4M3.
+    # Triton's CPU interpreter emulates casts without NVIDIA's rounding.
+    signs = torch.tensor([1., -1., 1., 1.], dtype=torch.bfloat16).repeat_interleave(32)
+    raw = torch.tensor([1., 3., -1., 1.], dtype=torch.bfloat16)[:, None] * signs[None, :]
+    scale = torch.tensor([.5, 1., 2., .25]).repeat_interleave(32)
+    cos = torch.ones(4, 64, dtype=torch.bfloat16)
+    sin = torch.zeros_like(cos)
+    cos[0], sin[0] = 0, 1
+    pending = torch.zeros(2, 1, 448, dtype=torch.bfloat16)
+    index = torch.zeros(2, 1, 128, dtype=torch.float8_e4m3fn)
+    meta = _metadata(_step([[1]], [4], [0], page_size=4))
+    qwen4_qsa.update_qsa_index_cache(pending, index, raw, (cos, sin), scale, 0., meta.slots, meta.token_to_request,
+                                    meta.query_starts, 4, 4)
+    expected = torch.cat((scale[32:64], scale[:32], scale[64:]))
+    torch.testing.assert_close(index[1, 0].float(), expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_qsa_index_query_preserves_the_unrotated_half(monkeypatch):
+    monkeypatch.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
+    monkeypatch.setattr(qwen4_qsa, 'update_qsa_index_cache', lambda *args: None)
+    indexer = Qwen4Attention(_config(), device='cpu').indexer
+    # Gate zero-rotation with sin=0. Exactly one sign change distinguishes
+    # the passthrough half from an accidental zero/garbage fill.
+    indexer.index_qk_proj.weight.zero_()
+    indexer.index_qk_proj.weight[:, 0].fill_(1.)
+    indexer.index_qk_proj.weight[64:128, 0].fill_(-1.)
+    meta = SimpleNamespace(max_kv_len=2052, slots=None, token_to_request=None, query_starts=None)
+    query = indexer(torch.ones(1, 16, dtype=torch.bfloat16), _rotary(torch.tensor([0])), meta, None, None, 8)
+    assert torch.all(query[0, 0, :64].float() == 1.)
+    assert torch.all(query[0, 0, 64:].float() == -1.)
+    assert torch.all(query[0, 1:].float() == 1.)
+
+
+@_INTERPRETER
+def test_qsa_scores_visible_groups_and_expands_only_topk_plus_tail():
+    dtype = torch.float8_e4m3fn
+    query = torch.tensor([[1., -2., 3., 0.]]).reshape(1, 4, 1).expand(4, -1, 128).contiguous().to(dtype)
+    keys = torch.tensor([[1., 2., 3., 4.], [-1., -2., -3., -4.], [5., -6., 7., -8.]])
+    cache = keys.unsqueeze(-1).expand(-1, -1, 128).contiguous().to(dtype)
+    table = torch.tensor([[2, 0], [1, 2]], dtype=torch.int32)
+    starts = torch.tensor([0, 3, 4], dtype=torch.int32)
+    visible = torch.tensor([2, 5, 7, 6], dtype=torch.int32)
+    scores = qwen4_qsa.score_qsa_index(query, cache, table, starts, visible, 1, 4, 3, 7, 2)
+    for score, groups, count in zip(scores, [keys[[2, 0]], keys[[2, 0]], keys[[1, 2]]], visible[1:].tolist()):
+        expected = (groups.flatten()[:count, None] * torch.tensor([1., -2., 3., 0.])).relu().sum(dim=-1) * 128
+        torch.testing.assert_close(score[:count], expected, rtol=0, atol=0)
+    best = torch.stack([score[:length].topk(2).indices for score, length in zip(scores, visible[1:].tolist())]).int()
+    positions = 4 * visible[1:] + torch.tensor([1, 0, 2], dtype=torch.int32)
+    expanded = qwen4_qsa.expand_qsa_selection(positions, best, 2, 4, 11)
+    for chosen, row, pos in zip(best.tolist(), expanded.tolist(), positions.tolist()):
+        expected = [4 * group + i for group in chosen for i in range(4)]
+        expected += list(range((pos + 1) // 4 * 4, pos + 1))
+        assert row[:-1] == expected + [-1] * (11 - len(expected))
+        assert row[-1] == len(expected)
+
+
+@_INTERPRETER
+@torch.inference_mode()
+def test_qsa_forward_passes_packed_pages_and_gate_to_sparse_reader(monkeypatch):
+    monkeypatch.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
+    manager = StepContextManager()
+    with collect_step_metadata(manager):
+        model = Qwen4Attention(_config(), device='cpu')
+    model.q_proj.weight.zero_()
+    model.q_proj.weight.view(16, 2, 256, 16)[:, 1, :, 0].fill_(1.)
+    model.k_proj.weight.zero_()
+    model.v_proj.weight.zero_()
+    model.v_proj.weight[:, 0].fill_(6.)
+    model.o_proj.weight.zero_()
+    model.o_proj.weight[:, 0].fill_(1.)
+    step = _step([[2], [1]], [2, 1], [0, 0])
+    plan = _cache_plan(model)
+    step.block_caches = NamedCacheView(plan.tensor_specs, plan.allocate(3, 'cpu').tensor_views)
+    attn_metadata = SimpleNamespace()
+    manager.backend_step_meta_plan.prepare(step, CudaSequenceMetadata.from_step_context(step), attn_metadata)
+
+    def sparse_reader(q, k, v, indices, table, request, prefill, out, k_scale, v_scale, *, output_gate, k_sf, v_sf,
+                      backend):
+        assert q.shape == output_gate.shape == (3, 16, 256)
+        assert backend == 'default' and prefill and k_scale == v_scale == 1.
+        assert k.shape == v.shape == (3, 8, 2, 128) and k.dtype == v.dtype == torch.uint8
+        assert k_sf.shape == v_sf.shape == (3, 8, 2, 16) and k_sf.dtype == v_sf.dtype == torch.float8_e4m3fn
+        assert table.tolist() == [[2], [1]] and request.tolist() == [0, 0, 1]
+        assert indices.tolist() == [[0, -1, 1], [0, 1, 2], [0, -1, 1]]
+        assert torch.all(output_gate == 1)
+        assert torch.all(v[2, :2] == 0x77) and torch.all(v[1, :1] == 0x77)
+        assert torch.all(v_sf[2, :2].float() == 1.)
+        out.copy_((6. * output_gate.float().sigmoid()).bfloat16())
+
+    monkeypatch.setattr(qwen4_attention, '_get_flashinfer_qsa', lambda device: sparse_reader)
+    inputs = torch.ones(1, 3, 16, dtype=torch.bfloat16)
+    with step_ctx_manager(manager), manager.context(step):
+        out = model(inputs, _rotary(torch.tensor([0, 1, 0])), attn_metadata)
+    torch.testing.assert_close(out, torch.full_like(inputs, 6. * torch.sigmoid(torch.tensor(1.)).item()))
