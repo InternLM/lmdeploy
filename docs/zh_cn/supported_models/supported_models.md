@@ -129,7 +129,7 @@
 |                Phi-3.5-vision                |      4.2B       | MLLM |    Yes    |   Yes   |   No    |  -   |   -   |
 |                     SDAR                     |    1.7B-30B     | LLM  |    Yes    |   Yes   |   No    |  -   |   -   |
 
-Qwen4-35B-A3B 支持单卡 H200 文本生成，可加载 BF16 或官方 FP8 权重。安装 `flashinfer-qsa` 扩展依赖以启用原生 NVFP4 KV Cache。启动参数为 `--backend pytorch --language-model-only --trust-remote-code --eager-mode --max-batch-size 2 --session-len 4096`。N-gram 嵌入表存放在 GPU 上，聊天输入由权重目录中的 Python tokenizer 编码。
+Qwen4-35B-A3B 支持单卡 H200 文本生成，可加载 BF16 或官方 FP8 权重。安装 `flashinfer-qsa` 扩展依赖以启用原生 NVFP4 KV Cache。启动参数为 `--backend pytorch --language-model-only --trust-remote-code --max-batch-size 2 --session-len 4096`。当实际 batch size 为 1 或 2、每个请求的 KV 长度均不超过 2,051 时，单 token decode 可复用 CUDA Graph。其他步骤走 eager，`--eager-mode` 可关闭图回放。N-gram 嵌入表存放在 GPU 上，聊天输入由权重目录中的 Python tokenizer 编码。
 
 Intern-Decision 需通过 `--task intern-decision` 启用，提供 OpenAI Decisions 子集和 Systemone HTTP 接口。该行描述决策评分能力，GPU 已测精度为 BF16，`-` 表示量化模式尚未验证。模型与验证范围见 [Intern-Decision 文档](../llm/intern_decision.md#支持的模型)。
 
