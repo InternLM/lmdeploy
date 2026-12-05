@@ -388,3 +388,18 @@ def test_qwen4_full_graph_replays_live_qsa_gdn_and_ple_state():
     finally:
         stream.synchronize()
         graph.reset()
+
+
+@torch.inference_mode()
+def test_qwen4_reload_refreshes_materialized_gdn_decay():
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+    model, _ = _build_cpu_model()
+    gdn = model.model.layers[0].linear_attn
+    gdn.A_log.zero_()
+    previous = gdn.get_A_log_exp()
+    torch.testing.assert_close(previous, -torch.ones_like(previous))
+    model.load_weights([('model.language_model.layers.0.linear_attn.A_log', torch.ones_like(gdn.A_log))])
+    process_weights_after_loading(gdn)
+    assert gdn.get_A_log_exp().data_ptr() == previous.data_ptr()
+    torch.testing.assert_close(previous, -torch.ones_like(previous).exp())
