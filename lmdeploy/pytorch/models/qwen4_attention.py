@@ -17,13 +17,38 @@ from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, Block
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, RMSNorm
 from lmdeploy.pytorch.nn.rotary_embedding import get_rope_parameters
+from lmdeploy.utils import get_logger
 
+logger = get_logger('lmdeploy')
 _K_CACHE = 'qwen4_qsa_k'
 _V_CACHE = 'qwen4_qsa_v'
 _INDEX_CACHE = 'qwen4_qsa_index'
 _PENDING_CACHE = 'qwen4_qsa_pending'
 _CACHE_NAMES = (_K_CACHE, _V_CACHE, _INDEX_CACHE, _PENDING_CACHE)
 _WORKSPACE_BYTES = 32 * 1024**2
+
+
+@cache
+def qsa_graph_tile_size() -> int | None:
+    """Use the NVFP4 split geometry verified for the SM90 reader."""
+    import flashinfer
+
+    if flashinfer.__version__ != '0.7.6':
+        logger.warning('Qwen4 decode CUDA graphs require FlashInfer 0.7.6 for matching NVFP4 split geometry. '
+                       'Using eager attention with FlashInfer %s.', flashinfer.__version__)
+        return None
+    return 64
+
+
+def qsa_decode_graph_width(max_kv_len: int, ratio: int, budget: int) -> int | None:
+    """Find a graph width with the same reader tile count as eager decode."""
+    max_unscored_len = budget + ratio - 1
+    if not 0 < max_kv_len <= max_unscored_len:
+        return None
+    tile_size = qsa_graph_tile_size()
+    if tile_size is None:
+        return None
+    return min(((max_kv_len + tile_size - 1) // tile_size) * tile_size, max_unscored_len)
 
 
 @dataclass(frozen=True)
@@ -34,7 +59,7 @@ class Qwen4AttentionMetadata:
     query_starts: torch.Tensor
     token_to_request: torch.Tensor
     positions: torch.Tensor
-    visible_groups: torch.Tensor
+    visible_groups: torch.Tensor | None
     slots: torch.Tensor
     max_query_len: int
     max_kv_len: int
@@ -61,16 +86,17 @@ class Qwen4AttentionMetadata:
 
 
 @dataclass(frozen=True)
-class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[None, Qwen4AttentionMetadata | None]):
-    """Build eager QSA metadata once from the worker's live paged inputs."""
+class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[Qwen4AttentionMetadata, Qwen4AttentionMetadata | None]):
+    """Build QSA metadata once per worker step."""
 
     ratio: int
+    budget: int
 
     @property
     def key(self):
         """Group layers with the same index compression ratio for shared step
         preparation."""
-        return type(self), self.ratio
+        return type(self), self.ratio, self.budget
 
     def build(self, step_context, sequence_metadata):
         """Prepare request-relative QSA indices once for this step."""
@@ -88,10 +114,28 @@ class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[None, Qwen4AttentionMet
         pass
 
     def make_cudagraph_buffer(self, graph_meta, input_buffers, step_context):
-        raise NotImplementedError('Qwen4 QSA currently requires eager execution.')
+        width = qsa_decode_graph_width(step_context.max_kv_seqlen, self.ratio, self.budget)
+        if width is None or not graph_meta.is_decoding or graph_meta.decode_query_len != 1:
+            raise ValueError('Qwen4 QSA graph metadata requires decode without scored group selection.')
+        shape = (graph_meta.max_batchs, )
+        positions = torch.empty(shape, dtype=torch.int32, device=graph_meta.device)
+        slots = torch.empty_like(positions)
+        requests = torch.arange(graph_meta.max_batchs, dtype=torch.int32, device=graph_meta.device)
+        return Qwen4AttentionMetadata(input_buffers['block_offsets'], input_buffers['cu_seqlens_q'],
+                                      requests, positions, None, slots, 1, width, True)
 
     def fill_cudagraph_buffer(self, graph_meta, input_buffers, step_context, buffer):
-        raise NotImplementedError('Qwen4 QSA currently requires eager execution.')
+        if step_context.is_dummy:
+            # A zero-length FlashInfer row has no valid logical indices.
+            # The two QSA cache writers also skip this invalid slot.
+            buffer.positions.fill_(-1)
+            buffer.slots.fill_(-1)
+        else:
+            from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import fill_qsa_decode_coordinates
+
+            fill_qsa_decode_coordinates(buffer.block_table, input_buffers['kv_seqlens'], buffer.positions,
+                                        buffer.slots, graph_meta.block_size)
+        return buffer
 
 
 @cache
@@ -187,7 +231,7 @@ class Qwen4Attention(nn.Module):
 
     def get_step_metadata_provider(self):
         """Declare the step metadata shared across the QSA layers."""
-        return Qwen4AttentionMetaBuilder(self.indexer.ratio)
+        return Qwen4AttentionMetaBuilder(self.indexer.ratio, self.indexer.ratio * self.indexer.block_topk)
 
     def bind_step_meta_group(self, group_id: int):
         self._step_meta_group = group_id
@@ -276,13 +320,14 @@ class Qwen4Attention(nn.Module):
         q = self.q_norm(q.contiguous())
         k = self.k_norm(k)
         self.rotary(q[..., :self.rotary_dim], k[..., :self.rotary_dim], cos, sin)
-        if context.is_dummy:
+        group = self._step_meta_group
+        metadata = None if group is None else attn_metadata.kernel_metadata[group]
+        if metadata is None and context.is_dummy:
             # Profiling inputs can alias a reserved physical block across
             # requests. They never publish index or K/V rows.
             return self.o_proj(torch.zeros_like(q).flatten(1)).reshape(shape)
-        if self._step_meta_group is None:
+        if metadata is None:
             raise RuntimeError('Qwen4 QSA step metadata was not registered.')
-        metadata = attn_metadata.kernel_metadata[self._step_meta_group]
         kernel = _get_flashinfer_qsa(q.device)
         key_cache, value_cache, index_cache, pending = self._get_cache(context.block_caches)
         page_size = key_cache.size(1)

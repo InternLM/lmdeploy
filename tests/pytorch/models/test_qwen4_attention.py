@@ -21,7 +21,7 @@ from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.kernels.cuda import qwen4_qsa
 from lmdeploy.pytorch.model_inputs import StepContextManager, step_ctx_manager
 from lmdeploy.pytorch.models import qwen4_attention
-from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4AttentionMetadata
+from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4AttentionMetaBuilder, Qwen4AttentionMetadata
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 _INTERPRETER = pytest.mark.skipif(os.getenv('TRITON_INTERPRET') != '1', reason='enable the Triton CPU interpreter')
@@ -82,8 +82,39 @@ def test_qsa_plans_only_operator_rows_and_reuses_metadata():
 
     with pytest.raises(ValueError, match='matching logical/kernel block sizes'):
         _cache_plan(layers, block_size=6)
-    with pytest.raises(NotImplementedError, match='requires eager'):
-        manager.backend_step_meta_plan.make_cudagraph_buffers(None, None, None)
+
+
+@_INTERPRETER
+def test_qsa_graph_metadata_reuses_storage_and_masks_dummy_rows(monkeypatch):
+    monkeypatch.setattr(qwen4_attention, 'qsa_graph_tile_size', lambda: 64)
+    builder = Qwen4AttentionMetaBuilder(4, 2048)
+    graph_meta = SimpleNamespace(is_decoding=True, decode_query_len=1, max_batchs=2, device='cpu', block_size=64)
+    live = _step([[2, 4], [6, 7]], [1, 1], [64, 6], page_size=64, is_decoding=True)
+    sequence = CudaSequenceMetadata.from_step_context(live)
+    buffers = dict(block_offsets=sequence.block_offsets, cu_seqlens_q=sequence.cu_seqlens_q,
+                   kv_seqlens=sequence.kv_seqlens)
+    graph = builder.make_cudagraph_buffer(graph_meta, buffers, live)
+    assert graph.max_kv_len == 128
+    for flip in (False, True):
+        if flip:
+            for name in ('block_offsets', 'kv_seqlens'):
+                target = buffers[name]
+                target.copy_(target.flip(0))
+        assert builder.fill_cudagraph_buffer(graph_meta, buffers, live, graph) is graph
+        eager = builder.build(live, sequence)
+        for name in ('positions', 'slots', 'token_to_request', 'query_starts'):
+            torch.testing.assert_close(getattr(graph, name), getattr(eager, name), rtol=0, atol=0)
+
+    live.is_dummy = True
+    builder.fill_cudagraph_buffer(graph_meta, buffers, live, graph)
+    assert graph.slots.tolist() == [-1, -1]
+    selected = qwen4_qsa.expand_qsa_selection(graph.positions, None, 512, 4, graph.max_kv_len)
+    assert selected[:, -1].tolist() == [0, 0]
+    assert (selected[:, :-1] == -1).all()
+
+    live.max_kv_seqlen = 2052
+    with pytest.raises(ValueError, match='scored group selection'):
+        builder.make_cudagraph_buffer(graph_meta, buffers, live)
 
 
 def test_qsa_metadata_uses_request_relative_causality_and_physical_pages():
@@ -353,3 +384,53 @@ def test_qsa_nvfp4_flashinfer_reader(prefill):
     scores = (q.float() * keys).sum(dim=-1) / 16
     expected = (scores.softmax(0)[..., None] * values).sum(0, keepdim=True) * gate.float().sigmoid()
     torch.testing.assert_close(out.float(), expected, rtol=1e-2, atol=7e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason='Hopper QSA kernel')
+@pytest.mark.parametrize('length', [63, 65, 2049])
+@torch.inference_mode()
+def test_qsa_nvfp4_graph_width_preserves_eager_splits(length):
+    sparse = pytest.importorskip('flashinfer.sparse')
+    width = qwen4_attention.qsa_decode_graph_width(length, 4, 2048)
+    if width is None:
+        pytest.skip('FlashInfer graph split geometry is unavailable')
+    device = torch.device('cuda')
+    page_count = (width + 63) // 64
+    table = torch.arange(2 * page_count, dtype=torch.int32, device=device).reshape(2, page_count)
+    value_shape = (2 * page_count, 64, 2, 144)
+    k, v = (torch.randint(256, value_shape, device=device, dtype=torch.uint8) for _ in range(2))
+    k[..., 128:].fill_(0x38)
+    v[..., 128:].fill_(0x38)
+    q = torch.randn(2, 16, 256, device=device, dtype=torch.bfloat16)
+    gate = torch.randn_like(q)
+    request = torch.arange(2, device=device, dtype=torch.int32)
+    positions = torch.full_like(request, -1)
+    out = torch.empty_like(q)
+
+    def attend(selection_width, output=None):
+        indices = qwen4_qsa.expand_qsa_selection(positions, None, 512, 4, selection_width)
+        return sparse.qsa_sparse_paged_attention(
+            q, k[..., :128], v[..., :128], indices, table, request,
+            False, output, k_scale=1., v_scale=1., output_gate=gate,
+            k_sf=k[..., 128:].view(torch.float8_e4m3fn), v_sf=v[..., 128:].view(torch.float8_e4m3fn),
+            backend='default')
+
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        attend(width, out)
+    with torch.cuda.graph(graph, stream=stream):
+        attend(width, out)
+
+    graph.replay()
+    torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
+    positions.copy_(torch.tensor([length - 1, 6], device=device))
+    graph.replay()
+    expected = attend(length)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    positions.copy_(positions.flip(0))
+    graph.replay()
+    expected = attend(length)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

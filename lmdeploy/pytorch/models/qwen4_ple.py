@@ -199,9 +199,18 @@ class _PLEBatch:
             self.output_states = state_meta.output_state_ids[:, 0]
         self.has_history = (self.input_states > 0) & (context.kv_seqlens > self.lengths)
         self.prefill = context.ssm_prefill_meta
+        self.decode_offsets = None
+        if input_ids.is_cuda and context.is_decoding:
+            self.decode_offsets = torch.zeros_like(self.input_states)
 
     def with_history(self, current: torch.Tensor, cache: torch.Tensor, padding: int) -> torch.Tensor:
-        history = cache.index_select(0, self.input_states.clamp_min(0))
+        if self.decode_offsets is not None:
+            from ..backends.cuda.gated_delta_rule import _state_select
+
+            # Compact dummy rows have ID -1 and must not load a state row.
+            history = _state_select(cache.unsqueeze(1), self.input_states, self.decode_offsets)
+        else:
+            history = cache.index_select(0, self.input_states.clamp_min(0))
         mask_shape = (self.rows.numel(), ) + (1, ) * (history.ndim - 1)
         history.masked_fill_(~self.has_history.view(mask_shape), padding)
         return torch.cat((current, history.flatten(0, 1)), dim=0)

@@ -13,6 +13,26 @@ import triton.language as tl
 
 
 @triton.jit
+def _fill_decode_coordinates(BlockTable, KVLengths, Positions, Slots, table_stride,
+                             PAGE_SIZE: tl.constexpr, BATCH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.arange(0, BLOCK)
+    position = tl.load(KVLengths + row, mask=row < BATCH, other=0) - 1
+    page = tl.load(BlockTable + row * table_stride + position // PAGE_SIZE,
+                   mask=(row < BATCH) & (position >= 0), other=-1)
+    slot = tl.where(page >= 0, page * PAGE_SIZE + position % PAGE_SIZE, -1)
+    tl.store(Positions + row, position, mask=row < BATCH)
+    tl.store(Slots + row, slot, mask=row < BATCH)
+
+
+def fill_qsa_decode_coordinates(block_table: torch.Tensor, kv_lengths: torch.Tensor, positions: torch.Tensor,
+                                slots: torch.Tensor, page_size: int) -> None:
+    """Stage one live position and physical slot per request for replay."""
+    batch = kv_lengths.numel()
+    _fill_decode_coordinates[(1,)](block_table, kv_lengths, positions, slots, block_table.stride(0),
+                                   page_size, batch, triton.next_power_of_2(batch), num_warps=1)
+
+
+@triton.jit
 def _store_nvfp4(cache, slots, rows, stride_row, stride_head, num_pages,
                  PAGE_SIZE: tl.constexpr, KV_HEADS: tl.constexpr, HEAD_DIM: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
