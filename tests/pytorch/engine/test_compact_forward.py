@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateCursor, SSMStateMetadata
+from lmdeploy.pytorch.config import BackendConfig
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs, StepContextManager
@@ -106,7 +107,7 @@ def test_worker_consumes_bindings_before_forward(monkeypatch, decoding):
     class ReachedForward(Exception):
         pass
 
-    async def forward(inputs, return_logits, cache_inputs):
+    async def forward(inputs, return_logits, cache_inputs, sampling_inputs=None):
         assert len(bindings) == 1 and bindings[0] is ids
         assert inputs.ssm_source_state_ids is None
         assert cache_inputs.ssm_state_access_id == 1
@@ -176,8 +177,10 @@ def _environment(monkeypatch, width):
     recurrent[0].zero_()
     model = _RecurrentModel(conv, recurrent, width)
     model_config = SimpleNamespace(vocab_size=16, use_mla_fp8_cache=False, use_flash_mla=False, mla_index_topk=None,
-                                   model_paradigm='ar', states_shapes=[(1,)], use_mrope=False, block_size=64)
-    cache = SimpleNamespace(cache_config=SimpleNamespace(window_size=0, quant_policy=0), gpu_cache=[], block_caches={})
+                                   model_paradigm='ar', enable_replayssm=False, states_shapes=[(1,)], use_mrope=False,
+                                   block_size=64)
+    cache = SimpleNamespace(cache_config=SimpleNamespace(window_size=0, quant_policy=0), gpu_cache=[],
+                            block_caches={}, routed_experts_cache=None)
     state_cache = SimpleNamespace(compact_plan=SimpleNamespace(unit_specs=(object(),)),
                                   state_caches=[conv, recurrent], named_state_caches={})
     return model, model_config, cache, state_cache
@@ -401,7 +404,8 @@ def test_zero_resource_plan_keeps_stateless_model_forward_without_ids(monkeypatc
 
     monkeypatch.setattr(module, 'step_ctx_manager', lambda mgr: nullcontext())
     monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
-    cache = SimpleNamespace(cache_config=SimpleNamespace(quant_policy=0), gpu_cache=[], block_caches={})
+    cache = SimpleNamespace(cache_config=SimpleNamespace(quant_policy=0), gpu_cache=[], block_caches={},
+                            routed_experts_cache=None)
     state_cache = SimpleNamespace(compact_plan=SimpleNamespace(unit_specs=()), state_caches=[], named_state_caches={})
     output = model_forward(Stateless(), inputs, None, cache, state_cache, stream=object())
     assert output['hidden_states'].shape == (1, 1, 2)
@@ -444,7 +448,8 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
     agent.kv_connector = agent.memdecode_agent = None
     agent.cache_engine = cache
     agent.cache_config = SimpleNamespace(role=module.EngineRole.Hybrid)
-    agent.spec_agent = SimpleNamespace(cache_engine=None, is_enabled=lambda: False)
+    agent.spec_agent = SimpleNamespace(cache_engine=None, is_enabled=lambda: False,
+                                       get_proposal_method=lambda: None)
     agent._prev_chunk_output = None
     agent.ssm_state_cursor = SSMStateCursor(1100)
     agent._out_que = asyncio.Queue()
@@ -474,7 +479,7 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
     monkeypatch.setattr(module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: SimpleNamespace(
         dist_config=SimpleNamespace(attn_tp=1, dp=1))))
 
-    async def forward(inputs, return_logits, cache_inputs=None):
+    async def forward(inputs, return_logits, cache_inputs=None, sampling_inputs=None):
         assert inputs.ssm_source_state_ids is None
         output = model_forward(model, inputs, config, cache, state_cache, cache_inputs=cache_inputs)
         actual.append(output['hidden_states'].clone())
@@ -681,6 +686,7 @@ def test_prefill_mode_checked_against_allocation_without_previous_state(compact_
 def test_prefill_warmup_prepares_layout_before_forward(monkeypatch, sizes, bank_width, dp):
     agent = _warmup_agent(bank_width)
     agent.rank = 1
+    agent.backend_config = BackendConfig()
     agent.cache_config = SimpleNamespace(max_batches=3)
     agent.dist_config = SimpleNamespace(dp=dp, world_size=dp)
     agent.patched_model = SimpleNamespace(get_prefill_warmup_token_sizes=lambda: sizes)

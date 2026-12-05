@@ -1,9 +1,9 @@
 <div align="center">
-  <img src="docs/en/_static/image/lmdeploy-logo.svg" width="450"/>
+  <img src="https://raw.githubusercontent.com/InternLM/lmdeploy/main/docs/en/_static/image/lmdeploy-logo.svg" width="450"/>
 
 [![PyPI](https://img.shields.io/pypi/v/lmdeploy)](https://pypi.org/project/lmdeploy)
 ![PyPI - Downloads](https://img.shields.io/pypi/dm/lmdeploy)
-[![license](https://img.shields.io/github/license/InternLM/lmdeploy.svg)](./LICENSE)
+[![license](https://img.shields.io/github/license/InternLM/lmdeploy.svg)](LICENSE)
 [![issue resolution](https://img.shields.io/github/issues-closed/InternLM/lmdeploy.svg)](https://github.com/InternLM/lmdeploy/issues?q=is%3Aissue%20is%3Aclosed)
 [![open issues](https://img.shields.io/github/issues/InternLM/lmdeploy.svg)](https://github.com/InternLM/lmdeploy/issues?q=is%3Aissue%20is%3Aopen)
 

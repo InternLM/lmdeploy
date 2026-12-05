@@ -1,3 +1,9 @@
 
 include lmdeploy/bin/*
 include lmdeploy/pytorch/kernels/cuda/mudd/self_route/two_source_scores.cu
+
+recursive-include requirements *.txt
+recursive-include lmdeploy/pytorch/kernels/ascend *.md
+recursive-include lmdeploy/pytorch/kernels/ascend LICENSE
+recursive-include tests/pytorch/ascend *.py
+recursive-include tools/ascend *.py

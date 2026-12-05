@@ -6,6 +6,8 @@ Speculative decoding is an optimization technique that introcude a lightweight d
 This is an experimental feature in lmdeploy.
 :::
 
+On the PyTorch CUDA backend, `GenerationConfig.random_seed` (or `seed` in the OpenAI API) controls draft acceptance, rejected-token recovery, and bonus-token sampling. Random numbers are tied to each request's seed and token position, independently of other requests. Repeating the same seed reproduces sampling when logits and draft tokens are identical; changes in batching, hardware, or model computation can still change the output. Enabling speculative decoding does not guarantee the same token sequence as ordinary autoregressive decoding with the same seed.
+
 ## Examples
 
 Here are some examples.
@@ -106,6 +108,8 @@ deepseek-ai/DeepSeek-V3 \
 
 ### DFlash
 
+DFlash supports DP/EP parallel inference.
+
 For DFlash, the block size is the complete draft query/target verification
 window. It includes one current target token, so a block size of 8 proposes
 seven new draft tokens. The block size must not exceed the maximum declared by
@@ -144,6 +148,56 @@ Qwen/Qwen3.5-35B-A3B \
 When a DFlash block size is provided, it overrides
 `--speculative-num-draft-tokens` by setting the number of newly proposed
 tokens to `block_size - 1`.
+
+### DSpark
+
+DSpark uses a parallel DFlash-style draft backbone followed by a lightweight
+left-to-right Markov correction. The first LMDeploy implementation uses a
+fixed verification window. Draft proposals are deterministic, while target
+verification supports both greedy and non-greedy sampling through the common
+rejection sampler. Qwen3.5 uses a separate DSpark draft checkpoint.
+
+```python
+from lmdeploy import PytorchEngineConfig, pipeline
+from lmdeploy.messages import SpeculativeConfig
+
+def main():
+    model = 'Qwen/Qwen3.5-35B-A3B'
+    pipe = pipeline(
+        model,
+        backend_config=PytorchEngineConfig(tp=2),
+        speculative_config=SpeculativeConfig(
+            method='dspark',
+            model='jinzex/Qwen3.5-35B-A3B-DSpark',
+            num_speculative_tokens=3,
+        ),
+    )
+
+
+if __name__ == '__main__':
+    main()
+```
+
+```shell
+lmdeploy serve api_server Qwen/Qwen3.5-35B-A3B \
+  --backend pytorch \
+  --tp 2 \
+  --speculative-algorithm dspark \
+  --speculative-draft-model jinzex/Qwen3.5-35B-A3B-DSpark \
+  --speculative-num-draft-tokens 3
+```
+
+DSpark enables CUDA Graph by default and supports DP/EP parallel inference.
+Qwen3.5 with a `Qwen3DSparkModel` draft also supports local prefix caching, including with DP/EP.
+
+Local DSpark prefix caching reuses aligned prefill checkpoints only. Enable it with
+`enable_prefix_caching=True` (or `--enable-prefix-caching`) and use
+`prefix_cache_state_budget` to reserve additional checkpoint capacity.
+
+DSpark supports Mooncake Store with EP > 1 when the target and draft KV-head
+replication factors match. To reuse periodic decode checkpoints, set the same
+`prefill_save_alignment` and nonzero `prefix_cache_decode_state_interval` on the
+Store producer and consumer. A read-only consumer does not need local prefix caching.
 
 ## Guided Decoding with Speculative Decoding
 

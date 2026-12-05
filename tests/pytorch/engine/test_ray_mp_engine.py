@@ -1,13 +1,86 @@
 import asyncio
 from contextlib import suppress
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import ray
 
 from lmdeploy.messages import EngineOutput, ResponseType
+from lmdeploy.pytorch.engine.engine_instance import SharedStore
 from lmdeploy.pytorch.engine.mp_engine.base_worker import (
     EngineOutputGather,
     StreamMailbox,
     StreamPollResult,
 )
 from lmdeploy.pytorch.engine.mp_engine.ray_engine import RayEngineWorker, RayMPEngine
+
+
+@pytest.mark.parametrize('settings,expected', [
+    ({}, 1),
+    (dict(tp=4), 4),
+    (dict(tp=8, dp=2), 4),
+    (dict(tp=8, dp=2, mlp_tp_size=4), 2),
+    (dict(tp=4, dp=4, ep=8), 2),
+    (dict(tp=1, dp=2, ep=8), 4),
+])
+@pytest.mark.parametrize('external', [False, True])
+def test_ray_mp_allocates_attention_workers(monkeypatch, settings, expected, external):
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.pytorch import ray as ray_utils
+
+    external_pg = SimpleNamespace(bundle_specs=[{'GPU': 1.0}] * 8) if external else None
+    monkeypatch.setattr(ray, 'is_initialized', lambda: True)
+    monkeypatch.setattr(ray, 'cluster_resources', lambda: {'GPU': 8})
+    monkeypatch.setattr(ray.util, 'get_current_placement_group', lambda: external_pg)
+    monkeypatch.setattr(ray.util, 'get_node_ip_address', lambda: '127.0.0.1')
+    placement_group = Mock(side_effect=lambda specs, **kwargs: SimpleNamespace(bundle_specs=specs))
+    monkeypatch.setattr(ray.util, 'placement_group', placement_group)
+    monkeypatch.setattr(ray_utils, '_wait_until_pg_ready', Mock())
+    config = PytorchEngineConfig(**settings) if settings else None
+    ctx = RayMPEngine._init_ray(None, config)
+    if external:
+        assert ctx.get_placement_group() is external_pg
+        placement_group.assert_not_called()
+    else:
+        assert len(ctx.get_placement_group().bundle_specs) == expected
+
+
+def test_shared_store_returns_a_consumable_ref_for_the_accepted_prefix(monkeypatch):
+    objects = {}
+
+    def put(data):
+        ref = ray.ObjectRef.from_random()
+        objects[ref] = data
+        return ref
+
+    monkeypatch.setattr(ray, 'put', put)
+    monkeypatch.setattr(ray, 'get', objects.__getitem__)
+    store = SharedStore()
+    key = store.put([10, 20, 30])
+    assert store.truncate(key, 3) == key
+    prefix = store.truncate(key, 2)
+    assert objects[ray.ObjectRef(bytes.fromhex(prefix))] == [10, 20]
+    assert store.get(prefix) == [10, 20]
+    with pytest.raises(KeyError):
+        store.get(key)
+
+
+def test_trimming_a_legacy_store_does_not_lease_an_engine_instance(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from lmdeploy.pytorch.engine import engine_instance
+    from lmdeploy.pytorch.engine.mp_engine.base_worker import EngineWorkerBase
+
+    get = AsyncMock(return_value=[10, 20, 30])
+    put = AsyncMock(return_value='prefix')
+    store = SimpleNamespace(get=SimpleNamespace(remote=get), put=SimpleNamespace(remote=put))
+    monkeypatch.setattr(engine_instance, '_SHARED_STORE', store)
+    worker = EngineWorkerBase.__new__(EngineWorkerBase)
+    assert asyncio.run(worker.trim_routed_experts('full', 2)) == 'prefix'
+    get.assert_awaited_once_with('full')
+    put.assert_awaited_once_with([10, 20])
 
 
 def _make_worker(stream=None):

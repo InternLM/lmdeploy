@@ -31,6 +31,10 @@ class DPMeta:
     dp_is_decoding: bool = False
     dp_batches: list[int] = None
     dp_draft_num_tokens: list[int] = None
+    # Immutable host plan for DFlash-family phases; never graph-mutated.
+    block_plan: Any = None
+    max_kv_seqlen: int | None = None
+    dp_token_counts: tuple[int, ...] | None = None
 
     @staticmethod
     def _gather_tp_sizes(tp: int, seqlen: int, num_tokens: list[int], dist_ctx: dist.DistContext, layer_type: str):
@@ -61,7 +65,7 @@ class DPMeta:
         else:
             moe_tp_sizes = cls._gather_tp_sizes(moe_tp, seqlen, num_tokens, dist_ctx, layer_type='moe')
 
-        return DPMeta(tp_sizes=tp_sizes, moe_tp_sizes=moe_tp_sizes)
+        return DPMeta(tp_sizes=tp_sizes, moe_tp_sizes=moe_tp_sizes, dp_token_counts=tuple(num_tokens))
 
     def sync_tp_size(self, tp_size: int):
         self.tp_sizes = [tp_size] * len(self.tp_sizes)
@@ -485,6 +489,9 @@ class StepContext:
     # named views for operator-owned block caches and configured state caches
     block_caches: Mapping[str, torch.Tensor] | None = None
     named_state_caches: Mapping[str, torch.Tensor] | None = None
+    # Per-row standard ReplaySSM checkpoint publication request. CUDA graphs
+    # replace this runtime tensor with a fixed-address padded input buffer.
+    replayssm_force_flush: torch.BoolTensor | None = None
 
     # mrope
     mrope_position_ids: torch.Tensor | None = None
@@ -677,6 +684,9 @@ class BuildModelContext:
     max_batch_size: int = 0
     max_prefill_token_num: int = 0
     spec_model_ctx: SpecModelBuildContext = field(default_factory=SpecModelBuildContext)
+    replayssm_buffer_len: int = 16
+    moe_backend: str = 'default'
+    max_prefill_token_num: int = 0
 
     @property
     def deep_ep_max_tokens_per_rank(self) -> int:

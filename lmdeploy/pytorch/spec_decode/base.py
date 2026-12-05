@@ -18,6 +18,7 @@ def _build_draft_dist_ctx(dist_ctx: DistContext, specdecode_config: SpecDecodeCo
         return None
 
     draft_dist_config = specdecode_config.dist_config
+    draft_dist_config.communication_backend = dist_ctx.dist_config.communication_backend
     if specdecode_config.method in ('qwen3_5_mtp', 'hy3_mtp') or draft_dist_config == dist_ctx.dist_config:
         return dist_ctx
 
@@ -63,6 +64,20 @@ class BaseSpecModelAgent:
 
     def is_enabled(self):
         return self._enabled
+
+    def get_proposal_method(self):
+        """Return the proposal protocol, including on proposer-less followers.
+
+        Resolve the registered class rather than a rank-local instance so DP participants agree on the metadata schema.
+        Disabled spec returns None.
+        """
+        if self.method is None:
+            return None
+        from .proposers.base import SPEC_PROPOSERS
+        proposer_cls = SPEC_PROPOSERS.get(self.method)
+        if proposer_cls is None:
+            raise ValueError(f'{self.method} not found in {SPEC_PROPOSERS.module_dict.keys()}')
+        return proposer_cls.proposal_method
 
     def split_updated_weights(self, weights: list[tuple[str, torch.Tensor]]):
         """Route HF-named update tensors before model-specific renaming."""

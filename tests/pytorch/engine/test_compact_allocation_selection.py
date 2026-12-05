@@ -45,6 +45,32 @@ def _executor(model, cache, spec=None, **kwargs):
                          specdecode_config=spec, **kwargs)
 
 
+@pytest.mark.parametrize('family', ['qwen3_5', 'glm5_next'])
+@pytest.mark.parametrize('width', [1, 6])
+@pytest.mark.parametrize('replay', [False, True])
+@pytest.mark.parametrize('first', [False, True])
+@pytest.mark.parametrize('interval', [0, 64])
+@pytest.mark.parametrize('store', [False, True])
+def test_decode_snapshot_policy_validates_replay_representation(family, width, replay, first, interval, store):
+    from lmdeploy.messages import KVTransferConfig
+
+    model, cache, spec = _configs(width, family)
+    model.enable_replayssm = replay
+    cache.enable_prefix_caching = True
+    cache.prefix_cache_state_budget = 1
+    cache.prefix_cache_decode_save_first = first
+    cache.prefix_cache_decode_state_interval = interval
+    if store:
+        cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, width, runtime_is_auxiliary=replay)
+    unsupported = replay and (first or interval > 0) and (first or store or width > 1)
+    if unsupported:
+        with pytest.raises(NotImplementedError, match='ReplaySSM decode checkpoints currently require AR interval'):
+            _executor(model, cache, spec)
+    else:
+        _executor(model, cache, spec)
+
+
 @pytest.mark.parametrize('width', [1, 4, 6])
 @pytest.mark.parametrize('family', ['qwen3_5', 'glm5_next'])
 @pytest.mark.parametrize('from_factory', [False, True])
@@ -131,7 +157,7 @@ def test_unsupported_selection_rejects_before_worker_creation(case):
     elif case == 'capacity':
         cache.compact_state_capacity = SSMStateCapacity(3, 4)
     elif case == 'method':
-        spec.method = 'dflash'
+        spec.method = 'eagle3'
     elif case == 'draft_state':
         spec.model_config.states_shapes = [((2,), torch.float32)]
     elif case == 'draft_layers':
@@ -308,7 +334,8 @@ def test_stateless_worker_build_allocates_no_state_ids_or_compact_schema(monkeyp
     monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(
         current_context=lambda: SimpleNamespace(attn_tp_group=SimpleNamespace(rank=0))))
     kv = {'layer.k': object(), 'layer.v': object()}
-    monkeypatch.setattr(agent_module, 'CacheEngine', lambda *args, **kwargs: SimpleNamespace(connector_kv_caches=kv))
+    cache_engine = SimpleNamespace(connector_kv_caches=kv, routed_experts_cache=None)
+    monkeypatch.setattr(agent_module, 'CacheEngine', lambda *args, **kwargs: cache_engine)
     monkeypatch.setattr(agent_module, 'build_kv_connector', lambda *args, **kwargs: connector)
     # Legacy empty-layout selection is allowed; tensor allocation is not.
     monkeypatch.setattr(torch, 'empty', forbidden)
@@ -536,3 +563,20 @@ def test_config_update_hook_cannot_change_retained_compact_capacity(monkeypatch,
     with pytest.raises(ValueError, match='preserve configured M/B/S'):
         executor.update_configs()
     assert cache.compact_state_capacity is capacity
+
+
+@pytest.mark.parametrize(('method', 'architecture'), [('dflash', 'DFlashDraftModel'),
+                                                    ('dspark', 'Qwen3DSparkModel')])
+def test_compact_target_accepts_stateless_block_draft(method, architecture):
+    model, cache, spec = _configs(4)
+    spec.method = method
+    spec.model_config.num_layers = 5
+    spec.model_config.hf_config = SimpleNamespace(architectures=[architecture])
+    executor = ExecutorBase.__new__(ExecutorBase)
+    executor.cache_config, executor.model_config = cache, model
+    executor.specdecode_config, executor.device_type = spec, 'cuda'
+    executor.misc_config = MiscConfig()
+    executor._validate_compact_state_config()
+    spec.model_config.states_shapes = [((2,), torch.float32)]
+    with pytest.raises(NotImplementedError, match='stateless draft'):
+        executor._validate_compact_state_config()

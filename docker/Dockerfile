@@ -3,6 +3,7 @@ ARG IMAGE_TYPE=final
 ARG CUDA_VERSION=cu128
 
 FROM nvidia/cuda:13.0.3-devel-ubuntu24.04 AS cu130
+ENV FLA_FLASH_KDA=0
 ENV CUDA_VERSION_SHORT=cu130
 ENV PYTORCH_CUDA_VERSION=cu130
 
@@ -59,8 +60,10 @@ RUN mkdir -p /wheels
 
 # Does not use lmdeploy sources; base on runtime-deps-pip so it is not invalidated by app code changes.
 FROM runtime-deps-pip AS thirdparty-wheels
+ARG MAX_JOBS
 
 COPY docker/prepare_3rdparty_wheel.sh /tmp/prepare_3rdparty_wheel.sh
+COPY docker/flashkda /tmp/flashkda
 
 RUN --mount=type=cache,target=/root/.cache \
     bash /tmp/prepare_3rdparty_wheel.sh
@@ -72,6 +75,7 @@ RUN --mount=type=cache,target=/root/.cache \
 # runner shutdown). Serializing halves peak memory. Only /wheels is consumed
 # downstream, so the final image is unchanged.
 FROM thirdparty-wheels AS lmdeploy-wheel
+ARG CMAKE_BUILD_PARALLEL_LEVEL
 
 COPY . /opt/lmdeploy
 WORKDIR /opt/lmdeploy
@@ -86,6 +90,7 @@ COPY --from=lmdeploy-wheel /wheels /wheels
 
 # Runtime image
 FROM nvidia/cuda:13.0.3-base-ubuntu24.04 AS cu130-base
+ENV FLA_FLASH_KDA=0
 ENV CUDA_VERSION_SHORT=cu130
 ENV PYTORCH_CUDA_VERSION=cu130
 
@@ -105,7 +110,7 @@ ENV PYTHON_VERSION=${PYTHON_VERSION}
 # Install the CUDA runtime requirements explicitly so torch is selected from
 # the matching PyTorch CUDA index before local wheels resolve dependencies.
 # Some dependencies such as timm (required by InternVL models) are listed in requirements/serve.txt.
-COPY requirements/common.txt requirements/runtime_cuda.txt requirements/serve.txt /tmp/requirements/
+COPY requirements/common.txt requirements/runtime_cuda.txt requirements/serve.txt requirements/flashinfer_mla.txt /tmp/requirements/
 COPY docker/install.sh /tmp/install.sh
 RUN --mount=type=cache,target=/root/.cache \
     --mount=type=bind,target=/wheels,from=wheels,source=/wheels \
@@ -114,4 +119,22 @@ RUN --mount=type=cache,target=/root/.cache \
 # explicitly set ptxas path for triton
 ENV PATH=/opt/py3/bin:$PATH
 ENV TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
+# Opt-in target: --target final-deepgemm-megamoe --build-arg CUDA_VERSION=cu130
+# Override the pin only with a full commit from the SM90 provider fork.
+# Build after the other C++ wheels to avoid simultaneous compiler peaks in CI.
+FROM lmdeploy-wheel AS deepgemm-mega-wheel
+ARG DEEPGEMM_MEGA_COMMIT=9730551156ca630c794aa6466043c705000ebdde
+RUN test "$CUDA_VERSION_SHORT" = cu130 && apt-get update && \
+    apt-get install -y --no-install-recommends libdw-dev libelf-dev && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/root/.cache \
+    --mount=type=bind,source=docker/build_deepgemm_mega.sh,target=/tmp/build_deepgemm_mega.sh \
+    bash /tmp/build_deepgemm_mega.sh "$DEEPGEMM_MEGA_COMMIT" /mega-wheels
+
+FROM final AS final-deepgemm-megamoe
+RUN --mount=type=bind,from=deepgemm-mega-wheel,source=/mega-wheels,target=/mega-wheels \
+    --mount=type=bind,source=docker/check_deepgemm_mega.py,target=/tmp/check_deepgemm_mega.py \
+    python -m pip install --no-deps --no-index /mega-wheels/deep_gemm_mega-*.whl && \
+    python /tmp/check_deepgemm_mega.py deep_gemm deep_gemm_mega && \
+    python /tmp/check_deepgemm_mega.py deep_gemm_mega deep_gemm
+
 FROM ${IMAGE_TYPE}

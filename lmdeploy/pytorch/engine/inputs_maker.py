@@ -145,6 +145,7 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     decode_phase_scheduling: str = 'off'
+    enable_replayssm: bool = False
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -169,7 +170,7 @@ class InputsMakerConfig:
             enable_prefix_caching=cache_config.enable_prefix_caching,
             prefix_cache_decode_state_interval=cache_config.prefix_cache_decode_state_interval,
             is_ssm=len(cache_config.states_shapes) > 0,
-            prefill_checkpoint_policy=cache_config.prefill_checkpoint_policy,
+            prefill_checkpoint_policy=getattr(cache_config, 'prefill_checkpoint_policy', None),
             shared_prefill_chunk_size=(chunk_policy.shared_rows if chunk_policy is not None
                                        and cache_config.max_prefill_token_num > chunk_policy.shared_rows else None),
             decode_phase_scheduling=(getattr(engine.engine_config, 'decode_phase_scheduling', 'off')
@@ -181,11 +182,12 @@ class InputsMakerConfig:
                                   and engine.specdecode_config is None
                                   and (not cache_config.enable_prefix_caching
                                        or cache_config.prefix_cache_save_prompt_tail
-                                       or cache_config.prefill_checkpoint_policy is not None)),
+                                       or getattr(cache_config, 'prefill_checkpoint_policy', None) is not None)),
             enable_decode_checkpoints=cache_config.enable_decode_checkpoints,
             dp=engine.dist_config.dp,
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
             use_mrope=model_config.use_mrope,
+            enable_replayssm=model_config.enable_replayssm,
             **kwargs,
         )
 
@@ -683,6 +685,8 @@ class _ForwardInputsTask:
                 chunk_size, multimodals = maker.long_context_chunker.next_chunk_size()
                 (result.inputs, result.extra_inputs,
                  result.cache_inputs) = self._build_chunk_inputs(running, chunk_size, multimodals)
+                # Drop the previous turn's decode row before this chunk reactivates it.
+                result.delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
                 result.inputs.is_first_chunk = True
                 result.inputs.is_chunk_multimodal = maker.long_context_chunker.has_multimodal
                 maker._short_prefill_turns_since_long_chunk = 0

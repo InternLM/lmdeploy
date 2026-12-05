@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import socket
 import threading
 import time
@@ -22,12 +24,16 @@ from .data import (
     MooncakeStoreKeyMetadata,
     MooncakeStoreRegistration,
     MooncakeStoreStateRegistration,
+    build_rl_store_cache_prefix,
     build_store_key,
 )
 from .lookup import LookupKeyServer
+from .transfer_backend import TransferBackend, build_transfer_backend
 from .worker_threads import KVCacheStoreRecvingThread, KVCacheStoreSendingThread
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from lmdeploy.messages import KVTransferConfig
     from lmdeploy.pytorch.config import CacheConfig
 
@@ -61,6 +67,30 @@ def _get_local_hostname() -> str:
         except OSError:
             continue
     raise RuntimeError('cannot determine the local hostname for Mooncake Store')
+
+
+def _resolve_device_backend(extra_config: Mapping[str, Any], device_type: str) -> str:
+    """Resolve the Mooncake transfer backend from the engine device.
+
+    ``device_backend`` may be set explicitly in ``kv_connector_extra_config`` to
+    ``'cuda'`` or ``'ascend'``, and must match ``CacheConfig.device_type``: a
+    mismatched override would hand device addresses of one kind to a Store built
+    for the other. The default ``'auto'`` follows the engine device so the same
+    configuration works on both H200 and A3 without changes.
+    """
+    expected = 'ascend' if device_type == 'ascend' else 'cuda'
+    backend = extra_config.get('device_backend', 'auto')
+    if backend not in ('auto', 'cuda', 'ascend'):
+        raise ValueError(
+            "device_backend must be one of 'auto', 'cuda', 'ascend', "
+            f'got {backend!r}')
+    if backend == 'auto':
+        return expected
+    if backend != expected:
+        raise ValueError(
+            f'device_backend={backend!r} does not match the engine device {device_type!r}; '
+            f"use device_backend={expected!r} or 'auto'")
+    return backend
 
 
 class MooncakeStoreWorker:
@@ -102,24 +132,54 @@ class MooncakeStoreWorker:
         self._completion_lock = threading.Lock()
         self._inflight_loads: set[RequestId] = set()
         self._completed_loads: dict[RequestId, bool] = {}
+        self._completed_routes: dict[RequestId, np.ndarray] = {}
+        self._routed_experts_cache: torch.Tensor | None = None
         self._inflight_save_ids: set[int] = set()
         self._completed_saves: dict[int, bool] = {}
 
         extra_config = kv_transfer_config.kv_connector_extra_config
+        self._store_routes = extra_config.get('store_routed_experts', False)
+        cache_prefix = extra_config.get('cache_prefix', '')
+        if extra_config.get('rl_weight_versioning', False):
+            cache_prefix = build_rl_store_cache_prefix(cache_prefix, extra_config.get('weight_version'))
         self.key_metadata = MooncakeStoreKeyMetadata(
             model_name=extra_config.get('model_name', 'unnamed-model'),
-            cache_prefix=extra_config.get('cache_prefix', ''),
+            cache_prefix=cache_prefix,
             tp_size=tp_size,
             block_size=cache_config.block_size,
             kv_head_replica_num=kv_head_replica_num,
         )
 
+        if extra_config.get('rl_weight_versioning', False):
+            logger.info('Mooncake Store namespace: model=%s cache_prefix=%s',
+                        self.key_metadata.model_name, self.key_metadata.cache_prefix)
+
         config_path = extra_config.get('mooncake_config_path')
         self.store_config = MooncakeStoreConfig.load_from_config(config_path)
+        self._transfer_backend: TransferBackend = build_transfer_backend(
+            _resolve_device_backend(extra_config, cache_config.device_type))
+        if self._transfer_backend.device_type == 'cuda' and self.store_config.protocol == 'ascend':
+            raise ValueError(
+                "device_backend='cuda' is incompatible with protocol='ascend'; "
+                "use device_backend='ascend' or an 'rdma'/'tcp' protocol in the "
+                'Mooncake config')
         local_hostname = _get_local_hostname()
         factory = store_factory if store_factory is not None else _load_mooncake_store_factory()
         self.store: Any | None = self._create_store(factory)
         self._setup_store(self.store, local_hostname)
+        # Put placement is left to the master (or a caller-supplied policy).
+        # Cross-segment transfers are handled natively by fabric-mem mode
+        # (ASCEND_ENABLE_USE_FABRIC_MEM=1), the only supported Ascend path: the
+        # HIXL fabric segment is reachable from every process, so a put landing
+        # on another worker's segment no longer needs the CANN RTS IPC + HCCL
+        # device-memory export that fails on this stack.  The earlier
+        # per-worker preferred_segment pin is therefore removed; caller-supplied
+        # replicate policies are still respected untouched.
+        if getattr(self._transfer_backend, 'use_fabric_mem', False):
+            logger.info(
+                'Mooncake Store fabric-mem mode active (HIXL fabric segments); '
+                'master placement is unrestricted and cross-segment transfers '
+                'use the fabric path')
 
     def _rank_fields(self) -> tuple[int, int, int]:
         return self.global_rank, self.tp_rank, self.tp_size
@@ -154,10 +214,13 @@ class MooncakeStoreWorker:
         self,
         request_id: RequestId,
         success: bool,
+        routed_experts: np.ndarray | None = None,
     ) -> None:
         with self._completion_lock:
             self._inflight_loads.discard(request_id)
             self._completed_loads[request_id] = success
+            if routed_experts is not None:
+                self._completed_routes[request_id] = routed_experts
 
     def _mark_save_finished(self, save_id: int, success: bool) -> None:
         with self._completion_lock:
@@ -186,6 +249,7 @@ class MooncakeStoreWorker:
             tp_size=self.tp_size,
             completion_callback=self._mark_load_finished,
             state_registrations=self._registered_state_regions,
+            routed_experts_cache=self._routed_experts_cache,
         )
         receiver.start()
         self.kv_recv_thread = receiver
@@ -213,6 +277,7 @@ class MooncakeStoreWorker:
             completion_callback=self._mark_save_finished,
             replicate_config=self._replicate_config,
             state_registrations=self._registered_state_regions,
+            routed_experts_cache=self._routed_experts_cache,
         )
         sender.start()
         self.kv_send_thread = sender
@@ -248,15 +313,7 @@ class MooncakeStoreWorker:
             config.master_server_address,
         )
         start = time.perf_counter()
-        ret = store.setup(
-            local_hostname,
-            config.metadata_server,
-            config.global_segment_size,
-            config.local_buffer_size,
-            config.protocol,
-            config.device_name,
-            config.master_server_address,
-        )
+        ret = self._transfer_backend.setup_store(store, config, local_hostname)
 
         status = 'ok' if ret == 0 else 'error'
         log = logger.info if ret == 0 else logger.error
@@ -296,8 +353,14 @@ class MooncakeStoreWorker:
         registrations = []
         backing_storages = set()
         for name, row in cls._iter_cache_rows(kv_caches):
-            if not row.is_cuda:
-                raise ValueError(f'KV cache row {name!r} must be a CUDA tensor')
+            # Accept both real tensors (``row.device`` is a ``torch.device``) and
+            # the string-device fakes used in tests; normalize to a bare type
+            # such as 'cuda' or 'npu' before validating.
+            device_type = str(row.device).split(':')[0]
+            if device_type not in ('cuda', 'npu') and not row.is_cuda:
+                raise ValueError(
+                    f'KV cache row {name!r} must be a CUDA tensor or NPU tensor, '
+                    f'got device {device_type!r}')
             if not row.is_contiguous():
                 raise ValueError(f'KV cache row {name!r} must be contiguous')
             registrations.append(
@@ -321,8 +384,13 @@ class MooncakeStoreWorker:
             tensor = pool.tensor
             if not torch.is_tensor(tensor):
                 raise TypeError(f'state cache pool {index} must be a tensor')
-            if not tensor.is_cuda:
-                raise ValueError(f'state cache pool {index} must be a CUDA tensor')
+            # Same device rule as KV rows above: NPU state pools register like
+            # CUDA ones, and CUDA-only host-memory test doubles keep working.
+            device_type = str(tensor.device).split(':')[0]
+            if device_type not in ('cuda', 'npu') and not tensor.is_cuda:
+                raise ValueError(
+                    f'state cache pool {index} must be a CUDA or NPU tensor, '
+                    f'got device {device_type!r}')
             if not tensor.is_contiguous():
                 raise ValueError(f'state cache pool {index} must be contiguous')
             entry_axis = int(pool.entry_axis)
@@ -367,7 +435,7 @@ class MooncakeStoreWorker:
             registration.size,
         )
         start = time.perf_counter()
-        ret = self.store.register_buffer(registration.address, registration.size)
+        ret = self._transfer_backend.register_buffer(self.store, registration)
 
         status = 'ok' if ret == 0 else 'error'
         log = logger.info if ret == 0 else logger.error
@@ -386,12 +454,37 @@ class MooncakeStoreWorker:
             raise RuntimeError(
                 f'Mooncake register_buffer failed for {registration.name!r} with return code {ret}')
 
+    def _layout_fingerprint(self, kv_caches, state_registrations, row_block_sizes, cache_schema):
+        """Identify the wire format, not addresses, capacities, or cache
+        policy."""
+        config = self._cache_config
+        layout = dict(
+            protocol='lmdeploy-mooncake-full-state-v1',
+            schema=cache_schema,
+            tp_size=self.tp_size,
+            kv_head_replica_num=self.key_metadata.kv_head_replica_num,
+            block_size=config.block_size,
+            kernel_block_size=config.kernel_block_size,
+            dcp=config.dcp,
+            quant_policy=int(config.quant_policy),
+            token_lookahead=config.prefix_cache_token_lookahead,
+            replay_buffer_len=config.replayssm_buffer_len if config.enable_replayssm else None,
+            states_shapes=config.states_shapes,
+            kv_rows=[(name, str(row.dtype), size)
+                     for (name, row), size in zip(self._iter_cache_rows(kv_caches), row_block_sizes)],
+            state_rows=[(r.name, r.size // (r.slot_count * r.slot_size), r.slot_size, r.transfer_ranges)
+                        for r in state_registrations],
+        )
+        return hashlib.sha256(json.dumps(layout, sort_keys=True, default=str).encode()).hexdigest()
+
     def register_kv_caches(
         self,
         kv_caches: Mapping[str, KVCacheValue],
         *,
         state_cache_pools: Sequence[KVCachePool] = (),
+        cache_schema: str = '',
         state_cache_schema: str | None = None,
+        routed_experts_cache: torch.Tensor | None = None,
     ) -> None:
         """Register standard KV rows and owning linear-attention pools."""
         if not kv_caches and not state_cache_pools:
@@ -420,14 +513,34 @@ class MooncakeStoreWorker:
                 if offset < end or size <= 0 or offset + size > tensor.stride(0):
                     raise ValueError('Compact Store field ranges must be ordered, disjoint and within each unit.')
                 end = offset + size
-        self.key_metadata = replace(self.key_metadata, state_schema=state_cache_schema)
+        route_shape = None
+        route_registrations = ()
+        if self._store_routes and self.tp_rank == 0:
+            if routed_experts_cache is None:
+                raise ValueError('R3 Store requires a GPU block pool on the output rank.')
+            if (routed_experts_cache.dtype != torch.uint16 or routed_experts_cache.ndim != 4
+                    or tuple(routed_experts_cache.shape[:2]) !=
+                    (self._cache_config.num_gpu_blocks, self._cache_config.block_size)):
+                raise ValueError('R3 pool must have shape [blocks, block_size, layers, topk] and dtype uint16.')
+            route_registrations, _ = self._build_registrations({'routed_experts': routed_experts_cache})
+            route_shape = tuple(routed_experts_cache.shape[-2:])
+        elif routed_experts_cache is not None:
+            raise ValueError('Only the output rank may register an enabled R3 pool.')
+        self._routed_experts_cache = routed_experts_cache
+        self.key_metadata = replace(self.key_metadata, state_schema=state_cache_schema,
+                                    routed_experts_shape=route_shape)
         registrations, backing_storages = (
             self._build_registrations(kv_caches) if kv_caches else ((), 0))
         state_registrations, state_backing_storages = self._build_state_registrations(state_cache_pools)
         row_block_sizes = self._prepare_transfer_layout(registrations) if registrations else ()
-        total = len(registrations) + len(state_registrations)
+        # Publish the same immutable identity to lookup and both transfer threads.
+        if cache_schema:
+            self.key_metadata = replace(self.key_metadata, layout_fingerprint=self._layout_fingerprint(
+                kv_caches, state_registrations, row_block_sizes, cache_schema))
+        total = len(registrations) + len(state_registrations) + len(route_registrations)
         total_bytes = sum(registration.size for registration in registrations)
         total_bytes += sum(registration.size for registration in state_registrations)
+        total_bytes += sum(registration.size for registration in route_registrations)
         for index, registration in enumerate(registrations, start=1):
             self._register_buffer(registration, index, total)
         for index, registration in enumerate(state_registrations, start=len(registrations) + 1):
@@ -437,6 +550,8 @@ class MooncakeStoreWorker:
                 total,
             )
         self._registered_regions = registrations
+        for index, registration in enumerate(route_registrations, start=total - len(route_registrations) + 1):
+            self._register_buffer(registration, index, total)
         self._row_block_sizes = row_block_sizes
         self._registered_state_regions = state_registrations
         if registrations:
@@ -463,8 +578,8 @@ class MooncakeStoreWorker:
         if connector_metadata.load_requests and receiver is None:
             raise RuntimeError('Mooncake KV-cache receiver is not initialized')
         ready_event = None
-        if any(request.state_destination is not None for request in connector_metadata.load_requests):
-            ready_event = torch.cuda.Event()
+        if connector_metadata.load_requests:
+            ready_event = self._transfer_backend.make_ready_event()
             ready_event.record()
         for request in connector_metadata.load_requests:
             request_id = request.request_id
@@ -473,7 +588,12 @@ class MooncakeStoreWorker:
                     continue
                 self._inflight_loads.add(request_id)
             assert receiver is not None
-            receiver.add_request(request, ready_event)
+            try:
+                receiver.add_request(request, ready_event)
+            except Exception:
+                ready_event.synchronize()
+                self._mark_load_finished(request_id, False)
+                raise
 
     def start_save_kv(self, connector_metadata: MooncakeStoreConnectorMetadata) -> None:
         """Fence the compute stream and submit immutable full-block saves."""
@@ -489,7 +609,7 @@ class MooncakeStoreWorker:
         if sender is None:
             raise RuntimeError('Mooncake KV-cache sender is not initialized')
 
-        ready_event = torch.cuda.Event()
+        ready_event = self._transfer_backend.make_ready_event()
         ready_event.record()
         for request in requests:
             save_id = request.save_id
@@ -500,15 +620,21 @@ class MooncakeStoreWorker:
             try:
                 sender.add_request(request, ready_event)
             except Exception:
+                ready_event.synchronize()
                 self._mark_save_finished(save_id, False)
                 raise
 
     def get_finished(self) -> KVConnectorOutput:
         """Return rank-local terminal transfer progress since the last poll."""
+        for thread in (self.kv_send_thread, self.kv_recv_thread):
+            if thread is not None and thread.fatal_error is not None:
+                raise thread.fatal_error
         with self._completion_lock:
             completed_loads = set(self._completed_loads)
             failed_receiving = {request_id for request_id, success in self._completed_loads.items() if not success}
             self._completed_loads.clear()
+            routed_experts = self._completed_routes
+            self._completed_routes = {}
             completed_save_ids = set(self._completed_saves)
             failed_save_ids = {save_id for save_id, success in self._completed_saves.items() if not success}
             self._completed_saves.clear()
@@ -517,6 +643,7 @@ class MooncakeStoreWorker:
             finished_receiving=completed_loads or None,
             failed_receiving=failed_receiving,
             failed_save_ids=failed_save_ids,
+            routed_experts=routed_experts,
         )
 
     def lookup(self, token_len: int, block_hashes: Sequence[bytes], *, recompute_blocks: int = 0) -> int:
@@ -556,6 +683,10 @@ class MooncakeStoreWorker:
                     state_interval_blocks - 1, full_blocks - recompute_blocks, state_interval_blocks)
                 for rank in range(self.tp_size)
             )
+        route_offset = len(keys)
+        if self._store_routes:
+            keys.extend(build_store_key(key_metadata, 0, digest, group_id=2)
+                        for digest in block_hashes[:full_blocks - recompute_blocks])
         logger.info(
             'Mooncake Store interaction before: operation=lookup_batch_is_exist '
             'global_rank=%d tp_rank=%d tp_size=%d token_len=%d blocks=%d candidate_keys=%d',
@@ -597,6 +728,11 @@ class MooncakeStoreWorker:
         # The final MTP row depends on the following token. Apply the sequence's
         # rewind policy once, before choosing an exact recurrent-state boundary.
         matched_blocks = max(0, matched_blocks - recompute_blocks)
+        if self._store_routes:
+            for block_index in range(matched_blocks):
+                if exists_states[route_offset + block_index] != 1:
+                    matched_blocks = block_index
+                    break
         matched_tokens = matched_blocks * block_size
         if is_hybrid:
             matched_tokens = 0
@@ -623,41 +759,36 @@ class MooncakeStoreWorker:
         return matched_tokens
 
     def shutdown(self) -> None:
-        """Release Mooncake resources exactly once."""
+        """Release Mooncake resources exactly once.
+
+        Transfer threads drain and join before the backend closes the store.
+        """
         lookup_server = self.lookup_server
         self.lookup_server = None
         if lookup_server is not None:
             lookup_server.close()
 
         receiver = self.kv_recv_thread
-        self.kv_recv_thread = None
         if receiver is not None:
             receiver.close()
+            self.kv_recv_thread = None
 
         sender = self.kv_send_thread
-        self.kv_send_thread = None
         if sender is not None:
             sender.close()
+            self.kv_send_thread = None
 
         store = self.store
         self.store = None
         if store is not None:
-            self._close_store(store)
-
-    def _close_store(self, store: Any) -> None:
-        logger.info(
-            'Mooncake Store interaction before: operation=close global_rank=%d tp_rank=%d tp_size=%d',
-            *self._rank_fields(),
-        )
-        start = time.perf_counter()
-        ret = store.close()
-        status = 'ok' if ret in (None, 0) else 'error'
-        log = logger.info if status == 'ok' else logger.warning
-        log(
-            'Mooncake Store interaction after: operation=close global_rank=%d tp_rank=%d tp_size=%d '
-            'status=%s elapsed_ms=%.3f ret=%s',
-            *self._rank_fields(),
-            status,
-            (time.perf_counter() - start) * 1000,
-            ret,
-        )
+            logger.info('Mooncake Store interaction before: operation=close global_rank=%d tp_rank=%d tp_size=%d',
+                        *self._rank_fields())
+            start = time.perf_counter()
+            ret = self._transfer_backend.close_store(store)
+            status = 'ok' if ret in (None, 0) else 'error'
+            log = logger.info if status == 'ok' else logger.warning
+            log('Mooncake Store interaction after: operation=close global_rank=%d tp_rank=%d tp_size=%d '
+                'status=%s elapsed_ms=%.3f ret=%s',
+                *self._rank_fields(), status, (time.perf_counter() - start) * 1000, ret)
+        self._transfer_backend.close()
+        self._routed_experts_cache = None
