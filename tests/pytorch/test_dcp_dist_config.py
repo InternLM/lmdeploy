@@ -33,10 +33,10 @@ def test_dcp_ep_requires_whole_experts():
         DistConfig(tp=8, dp=2, ep=8, moe_tp=4, dcp=2)
 
 
-@pytest.mark.parametrize('tp,dp,dcp', [(8, 2, 8), (4, 2, 4), (8, 4, 4)])
-def test_dcp_rejects_bad_attn_tp_divisibility(tp, dp, dcp):
+@pytest.mark.parametrize('tp,dcp', [(8, 8), (12, 4)], ids=['dcp-exceeds-attn-tp', 'uneven-groups'])
+def test_dcp_rejects_bad_attn_tp_divisibility(tp, dcp):
     with pytest.raises(AssertionError, match='attn_tp .*must be divisible by dcp'):
-        DistConfig(tp=tp, dp=dp, dcp=dcp)
+        DistConfig(tp=tp, dp=2, dcp=dcp)
 
 
 def _gqa_hf_config(num_kv_heads=4, num_heads=64):

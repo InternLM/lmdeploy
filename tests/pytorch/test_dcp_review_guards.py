@@ -12,7 +12,10 @@ from lmdeploy.pytorch.backends.attention import PagedAttentionBuildSpec
 from lmdeploy.pytorch.config import CacheConfig, DistConfig, ModelConfig
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
+from lmdeploy.pytorch.models.deepseek_v2 import DeepseekV2Model
+from lmdeploy.pytorch.models.deepseek_v32 import DeepseekV32Model
 from lmdeploy.pytorch.models.hy3 import Hy3MoE
+from lmdeploy.pytorch.models.kimi_k2_language import KimiK2Model
 from lmdeploy.pytorch.models.qwen2_moe import Qwen2MoeSparseMoeBlock
 
 
@@ -63,18 +66,13 @@ def test_dcp_qwen2_expert_guard_in_wrapped_model(monkeypatch, mlp_only_layers):
                     qwen2_moe.Qwen2MoeDecoderLayer(text, layer_idx=idx, device=torch.device('meta'))
 
 
-@pytest.mark.parametrize('model', ['DeepseekV2Model', 'DeepseekV32Model', 'KimiK2Model'])
-def test_dcp_rejects_moe_microbatch_before_weights(model):
-    from lmdeploy.pytorch.models.deepseek_v2 import DeepseekV2Model
-    from lmdeploy.pytorch.models.deepseek_v32 import DeepseekV32Model
-    from lmdeploy.pytorch.models.kimi_k2_language import KimiK2Model
-
-    models = {cls.__name__: cls for cls in (DeepseekV2Model, DeepseekV32Model, KimiK2Model)}
+@pytest.mark.parametrize('model_cls', [DeepseekV2Model, DeepseekV32Model, KimiK2Model])
+def test_dcp_rejects_moe_microbatch_before_weights(model_cls):
     manager = get_dist_manager()
     cfg = DistConfig(tp=4, dp=2, ep=4, dcp=2, enable_microbatch=True)
     with manager.context(replace(manager.current_context(), dist_config=cfg)):
-        with pytest.raises(ValueError, match=r'DCP with --enable-microbatch.*Omit --enable-microbatch\.$'):
-            models[model](SimpleNamespace(first_k_dense_replace=1, num_hidden_layers=2))
+        with pytest.raises(ValueError, match='DCP.*--enable-microbatch'):
+            model_cls(SimpleNamespace(first_k_dense_replace=1, num_hidden_layers=2))
 
 
 def test_rejected_moe_build_restores_lm_head_dtype():

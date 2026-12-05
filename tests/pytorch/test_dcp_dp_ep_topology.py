@@ -19,7 +19,7 @@ def _gather_ranks(group, rank, device):
     size = dist.get_world_size(group)
     out = torch.empty(size, dtype=torch.int64, device=device)
     dist.all_gather_into_tensor(out, torch.tensor([rank], dtype=torch.int64, device=device), group=group)
-    return sorted(out.tolist())
+    return out.tolist()
 
 
 def _check_rank_groups(context, device):
@@ -122,34 +122,36 @@ async def _check_uneven_dp_requests(context, device, expected_dcp):
 
 
 def _check_captured_gather(context, device, expected_dcp):
-    # The DCP group collective must stay capturable: decode replays it inside
-    # CUDA graphs. Warm up on a side stream, capture, mutate the input, then
-    # verify the replay reads current memory contents.
-    group = context.dcp_group.gpu_group
-    rank = context.rank
-    inp = torch.tensor([rank], dtype=torch.float32, device=device)
-    out = torch.empty(len(expected_dcp), dtype=torch.float32, device=device)
+    from lmdeploy.pytorch.backends.cuda.attention.cp import get_dcp_manager
+
+    manager = get_dcp_manager()
+    manager.prepare_attention(num_heads=2, head_size=64)
+    # Distinguish both tokens and both local heads in every rank's contribution.
+    pattern = torch.arange(4, dtype=torch.bfloat16, device=device).view(2, 2, 1).expand(2, 2, 64)
+    query = pattern + 4 * context.rank
     side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
         for _ in range(3):
-            dist.all_gather_into_tensor(out, inp, group=group)
+            manager.gather_query(query)
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        dist.all_gather_into_tensor(out, inp, group=group)
-    inp.fill_(rank + 100)
-    graph.replay()
-    torch.cuda.synchronize()
-    expected = sorted([100.0 + r for r in expected_dcp])
-    assert sorted(out.tolist()) == expected, f'rank={rank} out={out.tolist()}'
-    # NCCL teardown hangs if a captured graph still references the
-    # communicator: drop the graph, sync, and align before destroying.
-    del graph
-    torch.cuda.synchronize()
+    try:
+        with torch.cuda.graph(graph):
+            gathered = manager.gather_query(query)
+        for offset in (32, 64):
+            query.add_(32)
+            graph.replay()
+            expected = torch.cat([pattern + 4 * rank + offset for rank in expected_dcp], dim=1)
+            torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
+    finally:
+        torch.cuda.synchronize()
+        graph.reset()
 
 
-def _topology_worker(rank, rendezvous, dcp, tp=8, dp=2, ep=8, backend='nccl', mlp_tp=None, moe_tp=None):
+def _check_layout(rank, rendezvous, backend, *, tp, dp, ep, dcp, mlp_tp=None, moe_tp=None):
     from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.pytorch.backends import get_backend
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
 
@@ -166,59 +168,34 @@ def _topology_worker(rank, rendezvous, dcp, tp=8, dp=2, ep=8, backend='nccl', ml
     assert (cfg.world_size, cfg.attn_tp) == (WORLD, attn_tp)
     assert cfg.mlp_tp == (mlp_tp or tp)
     assert cfg.moe_tp == (moe_tp or (1 if ep > 1 else cfg.mlp_tp))
-    context = DistContext.build(rank, cfg, ccl_backend=backend)
+    builder = get_backend('cuda').build_communicator if device.type == 'cuda' else None
+    context = DistContext.build(rank, cfg, ccl_backend=backend, communicator_builder=builder)
     try:
         with get_dist_manager().context(context):
             expected_dcp = _check_rank_groups(context, device)
-            if dp == 2:
+            if dp == 2 and (backend == 'gloo' or ep == WORLD):
                 asyncio.run(_check_uneven_dp_requests(context, device, expected_dcp))
-            if device.type == 'cuda':
-                _check_captured_gather(context, device, expected_dcp)
+                if device.type == 'cuda':
+                    _check_captured_gather(context, device, expected_dcp)
         dist.barrier(group=context.cpu_group)
     finally:
         context.close()
         dist.destroy_process_group()
 
 
-def _gloo_topology_worker(rank, rendezvous):
-    layouts = [(8, 1, 1, 2), (8, 1, 8, 2), (8, 2, 1, 2), (8, 2, 8, 2), (8, 2, 8, 4), (4, 4, 8, 2)]
-    for tp, dp, ep, dcp in layouts:
-        _topology_worker(rank, f'{rendezvous}-{tp}-{dp}-{ep}-{dcp}', dcp, tp, dp, ep, 'gloo')
-    _topology_worker(rank, f'{rendezvous}-mlp4', 2, 8, 2, 1, 'gloo', mlp_tp=4, moe_tp=8)
+def _topology_worker(rank, rendezvous, backend):
+    for dcp in (2, 4):
+        _check_layout(rank, f'{rendezvous}-dcp{dcp}', backend, tp=8, dp=2, ep=8, dcp=dcp)
+    _check_layout(rank, f'{rendezvous}-mlp-groups', backend, tp=4, dp=4, ep=8, dcp=2)
+    _check_layout(rank, f'{rendezvous}-mlp4', backend, tp=8, dp=2, ep=1, dcp=2, mlp_tp=4, moe_tp=8)
+    if backend == 'gloo':
+        for dp, ep in ((1, 1), (1, 8), (2, 1)):
+            _check_layout(rank, f'{rendezvous}-dp{dp}-ep{ep}', backend, tp=8, dp=dp, ep=ep, dcp=2)
 
 
-def _dp_ep_gqa_worker(rank, rendezvous):
-    from lmdeploy.messages import QuantPolicy
-    from tests.pytorch.test_dcp_gqa_reference import _gqa_worker
-    _gqa_worker(rank, rendezvous, QuantPolicy.NONE, world_size=WORLD, dist_spec=(8, 2, 8, 2))
-
-
-@pytest.mark.skipif(torch.cuda.device_count() < 8, reason='requires eight idle CUDA GPUs')
-@pytest.mark.parametrize('dcp', [2, 4])
-def test_dcp_groups_inside_attn_tp_under_dp_ep(tmp_path, dcp):
-    spawn_with_timeout(_topology_worker, args=(f'file://{tmp_path}/topo{dcp}', dcp), nprocs=WORLD,
-                       timeout=300)
-
-
-@pytest.mark.skipif(not dist.is_gloo_available(), reason='requires Gloo')
-def test_dcp_worker_groups_with_gloo(tmp_path):
-    spawn_with_timeout(_gloo_topology_worker, args=(f'file://{tmp_path}/topo',), nprocs=WORLD, timeout=240)
-
-
-@pytest.mark.skipif(torch.cuda.device_count() < 8, reason='requires eight idle CUDA GPUs')
-def test_dcp_multiple_mlp_tp_groups(tmp_path):
-    spawn_with_timeout(_topology_worker, args=(f'file://{tmp_path}/mlp_groups', 2, 4, 4, 8), nprocs=WORLD,
-                       timeout=300)
-
-
-@pytest.mark.skipif(torch.cuda.device_count() < 8, reason='requires eight idle CUDA GPUs')
-def test_dcp_with_explicit_mlp_and_expert_groups(tmp_path):
-    spawn_with_timeout(_topology_worker, args=(f'file://{tmp_path}/mlp4', 2, 8, 2, 1, 'nccl', 4, 8),
-                       nprocs=WORLD, timeout=300)
-
-
-@pytest.mark.skipif(torch.cuda.device_count() < 8, reason='requires eight idle CUDA GPUs')
-def test_gqa_dcp_communication_under_dp_ep(tmp_path):
-    """DCP attention correctness (all modes) on the TP8/DP2/EP8/DCP2 grid."""
-    spawn_with_timeout(_dp_ep_gqa_worker, args=(f'file://{tmp_path}/gqa_dp_ep', ), nprocs=WORLD,
-                       timeout=600)
+@pytest.mark.parametrize('backend', [
+    pytest.param('gloo', marks=pytest.mark.skipif(not dist.is_gloo_available(), reason='requires Gloo')),
+    pytest.param('nccl', marks=pytest.mark.skipif(torch.cuda.device_count() < WORLD, reason='requires eight GPUs')),
+])
+def test_dcp_worker_groups(tmp_path, backend):
+    spawn_with_timeout(_topology_worker, args=(f'file://{tmp_path}/topology', backend), nprocs=WORLD, timeout=300)

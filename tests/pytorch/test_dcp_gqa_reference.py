@@ -61,7 +61,7 @@ def _dense_reference(query, key, value, history):
     return torch.einsum('hqk,khd->qhd', scores.softmax(-1), value.expand(-1, query.size(1), -1).float())
 
 
-def _gqa_worker(rank, rendezvous, quant_policy, world_size=2, use_fa3=False, dist_spec=None):
+def _gqa_worker(rank, rendezvous, quant_policy, world_size=2, use_fa3=False, dp=1, ep=1):
     from lmdeploy.pytorch.backends.cp_utils import build_dcp_prefix_chunks, get_dcp_local_seq_lens
     from lmdeploy.pytorch.backends.cuda.attention.cp import DCPAttentionImpl
     from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionImpl, TritonAttentionMetadata
@@ -72,11 +72,7 @@ def _gqa_worker(rank, rendezvous, quant_policy, world_size=2, use_fa3=False, dis
     torch.cuda.set_device(rank)
     dist.init_process_group('nccl', init_method=rendezvous, rank=rank, world_size=world_size,
                             timeout=timedelta(seconds=60))
-    if dist_spec is None:
-        dist_config = DistConfig(tp=world_size, dcp=2)
-    else:
-        tp, dp, ep, dcp = dist_spec
-        dist_config = DistConfig(tp=tp, dp=dp, ep=ep, dcp=dcp, dp_rank=rank // (world_size // dp))
+    dist_config = DistConfig(tp=world_size, dp=dp, ep=ep, dcp=2, dp_rank=rank // (world_size // dp))
     context = DistContext.build(rank, dist_config)
     dcp_rank = context.dcp_group.rank
     manager = get_dist_manager()
@@ -212,9 +208,11 @@ def test_gqa_dcp_cache_and_attention_reference(tmp_path, quant_policy, use_fa3):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 8, reason='requires eight CUDA GPUs')
-def test_gqa_tp8_dcp2_groups(tmp_path):
+@pytest.mark.parametrize('dp,ep', [(1, 1), (2, 8)], ids=['tp-only', 'dp2-ep8'])
+def test_gqa_tp8_dcp2_groups(tmp_path, dp, ep):
     # Each DCP pair shares one KV head; different pairs use different K/V.
-    spawn_with_timeout(_gqa_worker, args=(f'file://{tmp_path}/gqa_tp8', QuantPolicy.NONE, 8), nprocs=8)
+    spawn_with_timeout(_gqa_worker, args=(f'file://{tmp_path}/gqa_tp8', QuantPolicy.NONE, 8, False, dp, ep),
+                       nprocs=8, timeout=600)
 
 
 def _scheduled_page_steps(scheduler):
@@ -367,11 +365,6 @@ def _scheduled_gqa_worker(rank, rendezvous, speculative=False):
                     oracle_lse = scores.masked_fill(~visible[:, None], -torch.inf).logsumexp(-1)
                     torch.testing.assert_close(lse, oracle_lse, rtol=0.001, atol=0.002)
                     assert (local_output[counts == 0] == 0).all()
-                    finite = oracle_lse.isfinite()
-                    lse_error = (lse[finite] - oracle_lse[finite]).abs().max().item() if finite.any() else 0.0
-                    output_error = (output.float() - reference).abs().max().item()
-                    print(f'GQA paging rank={rank} end={end} local_counts={counts.tolist()} '
-                          f'max_abs_lse={lse_error:.6g} max_abs_output={output_error:.6g}', flush=True)
     finally:
         context.close()
         dist.destroy_process_group()

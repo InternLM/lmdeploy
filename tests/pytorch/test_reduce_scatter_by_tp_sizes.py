@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from dataclasses import replace
 from datetime import timedelta
+from itertools import product
 
 import pytest
 import torch
@@ -46,14 +47,14 @@ def _check_result(output, expected, partials, original, cpu_group):
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
         torch.testing.assert_close(partials, original, rtol=0, atol=0)
     except AssertionError as exc:
-        error = f'rank {dist.get_rank()}: {exc}'
+        error = f'rank {dist.get_rank()}, {partials.dtype}: {exc}'
     # Propagate failures before any rank enters the next collective or cleanup.
     errors = [None] * dist.get_world_size()
     dist.all_gather_object(errors, error, group=cpu_group)
     assert not any(errors), '\n'.join(filter(None, errors))
 
 
-def _reduce_scatter_worker(rank, rendezvous, dtype):
+def _reduce_scatter_worker(rank, rendezvous):
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     device = torch.device('cuda', rank)
@@ -62,7 +63,7 @@ def _reduce_scatter_worker(rank, rendezvous, dtype):
     cpu_group = dist.new_group(backend='gloo', timeout=timedelta(seconds=60))
     manager = get_dist_manager()
     try:
-        for sizes in ([32, 1], [1, 32], [3, 3], [1, 3, 2, 4]):
+        for dtype, sizes in product((torch.float32, torch.bfloat16), ([32, 1], [1, 32], [3, 3], [1, 3, 2, 4])):
             config = DistConfig(tp=4, dp=len(sizes), dcp=1)
             replica = rank // config.attn_tp
             start = sum(sizes[:replica])
@@ -99,7 +100,5 @@ def _reduce_scatter_worker(rank, rendezvous, dtype):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason='requires four idle CUDA GPUs')
-@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16], ids=['fp32', 'bf16'])
-def test_reduce_scatter_matches_reference_on_cuda(tmp_path, dtype):
-    spawn_with_timeout(_reduce_scatter_worker, args=(f'file://{tmp_path}/reduce-scatter', dtype),
-                       nprocs=4, timeout=180)
+def test_reduce_scatter_matches_reference_on_cuda(tmp_path):
+    spawn_with_timeout(_reduce_scatter_worker, args=(f'file://{tmp_path}/reduce-scatter',), nprocs=4, timeout=180)
