@@ -80,6 +80,7 @@ The following tables detail the models supported by LMDeploy's TurboMind engine 
 |                    QWen2                     |   0.5B - 72B    | LLM  |    Yes    |   Yes   |   No    | Yes  |  Yes  |
 |                   Qwen2.5                    |   0.5B - 72B    | LLM  |    Yes    |   Yes   |   No    | Yes  |  Yes  |
 |                    Qwen3                     |   0.6B - 235B   | LLM  |    Yes    |   Yes   |  Yes\*  |  -   | Yes\* |
+|                Qwen4-35B-A3B                 |     35B-A3B     | LLM  |   BF16    |    -    |    -    | FP8  |   -   |
 |                  QWen3-Next                  |       80B       | LLM  |    Yes    |   No    |   No    |  No  |  No   |
 |                   QWen2-VL                   |     2B, 7B      | MLLM |    Yes    |   Yes   |   No    |  No  |  Yes  |
 |                  QWen2.5-VL                  |    3B - 72B     | MLLM |    Yes    |   No    |   No    |  No  |  No   |
@@ -126,6 +127,8 @@ The following tables detail the models supported by LMDeploy's TurboMind engine 
 |                GLM-4.7-Flash                 |       30B       | LLM  |    Yes    |   No    |   No    |  No  |  No   |
 |                    GLM-5                     |      754B       | LLM  |    Yes    |   No    |   No    |  No  |  No   |
 |                   GLM-5.2                    |      754B       | LLM  |    Yes    |   No    |   No    |  No  |  No   |
+
+Qwen4-35B-A3B supports text generation on a single Hopper H200 using the BF16 or official FP8 checkpoint. Install the `flashinfer-qsa` extra for the native NVFP4 KV cache. Use `--backend pytorch --language-model-only --trust-remote-code --eager-mode`. The N-gram embedding table resides on the GPU. The tokenizer uses the checkpoint’s Python chat encoder.
 
 Intern-Decision requires `--task intern-decision` and exposes the OpenAI Decisions subset and Systemone HTTP APIs. Its row describes decision scoring; BF16 is the tested GPU precision, and `-` marks unvalidated quantization modes. See the [checkpoint and validation matrix](../llm/intern_decision.md#supported-checkpoints).
 

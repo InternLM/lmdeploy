@@ -81,6 +81,7 @@
 |                    QWen2                     |   0.5B - 72B    | LLM  |    Yes    |   Yes   |   No    | Yes  |  Yes  |
 |                   Qwen2.5                    |   0.5B - 72B    | LLM  |    Yes    |   Yes   |   No    | Yes  |  Yes  |
 |                    Qwen3                     |   0.6B - 235B   | LLM  |    Yes    |   Yes   |  Yes\*  |  -   |  Yes  |
+|                Qwen4-35B-A3B                 |     35B-A3B     | LLM  |   BF16    |    -    |    -    | FP8  |   -   |
 |                   QWen3.5                    |    0.8B-397B    | MLLM |    Yes    |   No    |   No    |  No  |  No   |
 |                  Qwen3-Omni                  |     30B-A3B     | MLLM |    Yes    |   No    |   No    |  No  |  No   |
 |                  QWen3-Next                  |       80B       | LLM  |    Yes    |   No    |   No    |  No  |  No   |
@@ -127,6 +128,8 @@
 |                 Phi-3.5-MoE                  |     16x3.8B     | LLM  |    Yes    |   Yes   |   No    |  -   |   -   |
 |                Phi-3.5-vision                |      4.2B       | MLLM |    Yes    |   Yes   |   No    |  -   |   -   |
 |                     SDAR                     |    1.7B-30B     | LLM  |    Yes    |   Yes   |   No    |  -   |   -   |
+
+Qwen4-35B-A3B 支持单卡 H200 文本生成，可加载 BF16 或官方 FP8 权重。安装 `flashinfer-qsa` 扩展依赖以启用原生 NVFP4 KV Cache。启动参数为 `--backend pytorch --language-model-only --trust-remote-code --eager-mode`。N-gram 嵌入表存放在 GPU 上，聊天输入由权重目录中的 Python tokenizer 编码。
 
 Intern-Decision 需通过 `--task intern-decision` 启用，提供 OpenAI Decisions 子集和 Systemone HTTP 接口。该行描述决策评分能力，GPU 已测精度为 BF16，`-` 表示量化模式尚未验证。模型与验证范围见 [Intern-Decision 文档](../llm/intern_decision.md#支持的模型)。
 
