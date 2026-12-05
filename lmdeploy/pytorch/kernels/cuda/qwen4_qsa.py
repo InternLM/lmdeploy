@@ -221,7 +221,8 @@ def _expand_selection(Positions, Groups, Output, stride_out,
 
 def expand_qsa_selection(positions: torch.Tensor, groups: torch.Tensor | None, topk: int, ratio: int,
                          width: int) -> torch.Tensor:
-    """Expand selected groups and the causal tail into FlashInfer's row format."""
+    """Expand selected groups and the causal tail into FlashInfer's row
+    format."""
     rows = positions.numel()
     out = torch.empty((rows, width + 1), dtype=torch.int32, device=positions.device)
     _expand_selection[(rows,)](positions, groups, out, out.stride(0), topk, ratio, width, groups is not None)

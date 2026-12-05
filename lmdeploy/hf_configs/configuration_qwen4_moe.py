@@ -1,7 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Read the nested Qwen4 checkpoint config on Transformers versions before Qwen4."""
-from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (Qwen3_5MoeConfig, Qwen3_5MoeTextConfig,
-                                                                        Qwen3_5MoeVisionConfig)
+"""Read the nested Qwen4 checkpoint config on Transformers versions before
+Qwen4."""
+from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
+    Qwen3_5MoeConfig,
+    Qwen3_5MoeTextConfig,
+    Qwen3_5MoeVisionConfig,
+)
 
 
 class Qwen4MoeTextConfig(Qwen3_5MoeTextConfig):

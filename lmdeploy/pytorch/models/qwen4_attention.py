@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 text sparse attention with operator-owned paged NVFP4 K/V.
 
-The projection and indexer semantics follow the Apache-2.0 Qwen4
-implementations in vLLM (qwen4_exp/nvidia) and SGLang (layers/attention/qsa).
+The projection and indexer semantics follow the Apache-2.0 Qwen4 implementations in vLLM (qwen4_exp/nvidia) and SGLang
+(layers/attention/qsa).
 """
 
 from dataclasses import dataclass

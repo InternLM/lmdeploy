@@ -1,5 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""CPU contracts for Qwen4 paged QSA. Run kernel cases with TRITON_INTERPRET=1."""
+"""CPU contracts for Qwen4 paged QSA.
+
+Run kernel cases with TRITON_INTERPRET=1.
+"""
 
 import os
 from types import SimpleNamespace

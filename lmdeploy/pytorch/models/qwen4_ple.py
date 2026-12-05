@@ -200,7 +200,8 @@ class _PLEBatch:
         return torch.cat((current, history.flatten(0, 1)), dim=0)
 
     def indices(self, rows: torch.Tensor, positions: torch.Tensor, width: int) -> torch.Tensor:
-        """Resolve positions relative to this query into packed tokens or its prior window."""
+        """Resolve positions relative to this query into packed tokens or its
+        prior window."""
         return torch.where(positions >= 0, self.starts[rows] + positions,
                            self.num_tokens + rows * width + positions + width)
 
@@ -265,7 +266,8 @@ class Qwen4PLE(nn.Module):
 
     @torch.no_grad()
     def load_weight(self, name: str, loaded_weight: torch.Tensor) -> None:
-        """Load one PLE-relative checkpoint key without materializing a full source table."""
+        """Load one PLE-relative checkpoint key without materializing a full
+        source table."""
         shard = _TABLE_SHARD.fullmatch(name)
         if shard is not None:
             index = int(shard[1])
@@ -294,7 +296,8 @@ class Qwen4PLE(nn.Module):
             self._loaded_weights.add(name)
 
     def validate_weights_loaded(self) -> None:
-        """Validate completeness only after the outer loader streams all checkpoint files."""
+        """Validate completeness only after the outer loader streams all
+        checkpoint files."""
         required = (set(dict(self.named_parameters())) | set(dict(self.named_buffers()))) - {_TABLE_WEIGHT}
         missing = required - self._loaded_weights
         missing_shards = set(range(self.num_shards)) - self._loaded_shards
