@@ -1,0 +1,436 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from types import SimpleNamespace
+
+import pytest
+import torch
+from transformers import PretrainedConfig
+
+from lmdeploy.messages import QuantPolicy
+from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
+from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.config import BackendConfig, CacheConfig, QuantizationConfig
+from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
+from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
+from lmdeploy.pytorch.engine.cache_engine.layout import ContiguousStateCacheLayout, PackedStateCacheLayout
+from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
+from lmdeploy.pytorch.engine.cache_engine.schema import build_state_cache_tensor_specs
+from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
+from lmdeploy.pytorch.engine.model_agent.agent import model_forward
+from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs
+from lmdeploy.pytorch.models.patch import build_patched_model
+from lmdeploy.pytorch.models.qwen4 import Qwen4MoeTopKRouter
+from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
+from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
+from lmdeploy.pytorch.nn.moe.default import FusedMoE
+from lmdeploy.pytorch.strategies.ar import ARStrategyFactory
+
+
+def _config(fp8=False):
+    config = PretrainedConfig(model_type='qwen4_moe', architectures=['Qwen4MoeForConditionalGeneration'],
+                              tie_word_embeddings=False)
+    config.text_config = PretrainedConfig(
+        model_type='qwen4_moe_text',
+        dtype='bfloat16',
+        hidden_size=128,
+        hidden_act='silu',
+        num_hidden_layers=4,
+        layer_types=['linear_attention', 'linear_attention', 'full_attention', 'linear_attention'],
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        mamba_ssm_dtype='float32',
+        output_gate_type='sigmoid',
+        rms_norm_eps=1e-6,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=256,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        indexer_head_dim=128,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        partial_rotary_factor=0.25,
+        max_position_embeddings=256,
+        num_experts=2,
+        num_experts_per_tok=1,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        hc_count=2,
+        hc_lowrank=8,
+        vocab_size=128,
+        bos_token_id=2,
+        eos_token_id=2,
+        pad_token_id=None,
+        ple_layer_ids=[2],
+        ngram_size=3,
+        ple_embed_dim=128,
+        ngram_vocab_size_base=32,
+        heads_per_ngram=2,
+        ple_conv_kernel_size=4,
+        split_ngram_parts=2,
+        make_ngram_vocab_size_divisible_by=4,
+    )
+    if fp8:
+        config.quantization_config = dict(quant_method='fp8', activation_scheme='dynamic', weight_block_size=[128, 128])
+    return config
+
+
+def _build_cpu_model(fp8=False, **text_overrides):
+    config = _config(fp8)
+    config.text_config.update(text_overrides)
+    model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+    model_config.dtype = torch.bfloat16
+    build_ctx = BuildModelContext(state_cache_is_indexed=model_config.state_cache_is_indexed,
+                                  quant_config=QuantizationConfig.from_config(config))
+    model = build_patched_model(model_config, device=torch.device('cpu'), build_model_ctx=build_ctx)
+    return model, model_config
+
+
+@pytest.mark.parametrize('sparse_kind', ['full_attention', 'indexed_attention'])
+def test_qwen4_config_uses_indexed_state_and_operator_block_caches(sparse_kind):
+    config = _config()
+    config.text_config.layer_types[2] = sparse_kind
+    model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+    assert model_config.llm_config is config.text_config
+    assert model_config.num_layers == 4
+    assert model_config.num_key_value_heads == 1
+    assert model_config.is_gated_delta and model_config.state_cache_is_indexed
+    assert model_config.reserve_dsa_score_workspace
+    assert not model_config.use_standard_kv_cache
+    assert [(spec.name, spec.shape, spec.dtype, list(spec.layer_ids)) for spec in model_config.state_cache_specs] == [
+        ('state_0', (128, 3), torch.bfloat16, [0, 1, 3]),
+        ('state_1', (2, 32, 32), torch.float32, [0, 1, 3]),
+        ('qwen4_ple_tokens', (2, ), torch.int64, [1]),
+        ('qwen4_ple_conv', (9, 256), torch.bfloat16, [1]),
+    ]
+    with pytest.raises(ValueError, match='quant_policy=0'):
+        model_config.update_cache_config_func(CacheConfig(1, 64, 0, 0, quant_policy=QuantPolicy.FP8))
+    with pytest.raises(ValueError, match='tp=1'):
+        AutoModelConfigBuilder.build(config, tp=2)
+    with pytest.raises(ValueError, match='speculative'):
+        AutoModelConfigBuilder.build(config, spec_method='qwen3_5_mtp')
+    config.quantization_config = dict(quant_method='modelopt', quant_algo='MIXED_PRECISION')
+    with pytest.raises(ValueError, match='official dynamic'):
+        AutoModelConfigBuilder.build(config)
+
+
+@pytest.mark.parametrize(
+    'batch,length,overrides,eligible,width', [
+        (1, 64, {}, True, 64),
+        (2, 65, {}, True, 128),
+        (2, 2051, {}, True, 2051),
+        (2, 2052, {}, False, None),
+        (3, 24, {}, False, None),
+        (1, 24, {'capture_sizes': [2]}, False, None),
+        (2, 24, {'is_decoding': False}, False, None),
+        (2, 24, {'max_q_seqlen': 2}, False, None),
+        (2, 24, {'ssm_state_meta': None}, False, None),
+    ])
+def test_qwen4_full_graph_dispatch(monkeypatch, batch, length, overrides, eligible, width):
+    monkeypatch.setattr('lmdeploy.pytorch.models.qwen4_attention.qsa_graph_tile_size', lambda: 64)
+    model, _ = _build_cpu_model()
+    state_ids = torch.arange(batch)
+    inputs = torch.zeros((1, batch), dtype=torch.long)
+    context_kwargs = dict(is_decoding=True, dp_meta=None, enable_microbatch=False, max_q_seqlen=1,
+                          max_kv_seqlen=length, q_seqlens=torch.ones(batch, dtype=torch.long),
+                          ssm_state_meta=SSMStateMetadata(state_ids[:, None], state_ids, state_ids[:, None]),
+                          ssm_prefill_meta=None)
+    cache_config = CacheConfig(3, 64, 0, 160, cudagraph_capture_batch_sizes=overrides.get('capture_sizes'))
+    context_kwargs['is_dummy'] = False
+    context = SimpleNamespace(**(context_kwargs | overrides), cache_config=cache_config)
+    with model.ctx_mgr.context(context):
+        assert model.support_cuda_graph(inputs) is eligible
+        if eligible:
+            assert model.get_cudagraph_extra_key() == (width, )
+
+
+def test_qwen4_competitive_graph_requires_live_warmup_allocation(monkeypatch):
+    monkeypatch.setattr('lmdeploy.pytorch.models.qwen4_attention.qsa_graph_tile_size', lambda: 64)
+    model, _ = _build_cpu_model()
+    state_ids = torch.arange(2)
+    inputs = torch.zeros((1, 2), dtype=torch.long)
+    cache = CacheConfig(2, 64, 0, 66, num_reserved_gpu_blocks=1)
+    context = SimpleNamespace(is_decoding=True, is_dummy=True, dp_meta=None, enable_microbatch=False,
+                              max_q_seqlen=1, max_kv_seqlen=1, q_seqlens=torch.ones(2, dtype=torch.long),
+                              ssm_state_meta=SSMStateMetadata(state_ids[:, None], state_ids, state_ids[:, None]),
+                              ssm_prefill_meta=None, cache_config=cache)
+    assert model.get_decode_warmup_variants() == ({}, {'qsa_warmup_len': 2052}, {'qsa_warmup_len': 4097})
+    with model.ctx_mgr.context(context):
+        assert model.support_cuda_graph(inputs, qsa_warmup_len=4097)
+        assert model.get_cudagraph_extra_key(qsa_warmup_len=4097) == (2051, 1040)
+        geometry = model._decode_graph_geometry(context, 4097)
+        context.is_dummy = False
+        context.max_kv_seqlen = 4160
+        assert not model.support_cuda_graph(inputs)
+        graph_meta = CudaGraphMeta(2, 2, 65, True, torch.device('cpu'))
+        model._competitive_graphs[2, geometry] = graph_meta
+        assert model.support_cuda_graph(inputs)
+        context.max_kv_seqlen = 4161
+        assert not model.support_cuda_graph(inputs)
+        context.max_kv_seqlen = 4160
+        del graph_meta
+        assert not model.support_cuda_graph(inputs)
+
+
+@pytest.mark.parametrize('fp8', [False, True])
+@torch.inference_mode()
+def test_qwen4_checkpoint_weight_formats(fp8):
+    model, _ = _build_cpu_model(fp8)
+    layer = model.model.layers[0]
+    experts = layer.mlp.experts
+    embedding_dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    assert isinstance(layer.mlp.gate, Qwen4MoeTopKRouter)
+    assert isinstance(experts, FusedMoEBlockedF8 if fp8 else FusedMoE)
+    assert layer.mlp.shared_expert.gate_up_proj.weight.dtype == torch.bfloat16
+    assert layer.linear_attn.in_proj_qkv.weight.dtype == torch.bfloat16
+    assert layer.linear_attn.norm.activation == 'sigmoid'
+    assert layer.linear_attn.conv1d.causal_conv1d_func.activation == 'silu'
+    assert model.model.layers[1].ple.ple_embedding.ngram_embedding.weight.dtype == embedding_dtype
+
+    prefix = 'model.language_model.layers.0.'
+    projection_b = torch.full((2, 128), 3, dtype=torch.bfloat16)
+    projection_a = torch.full((2, 128), 7, dtype=torch.bfloat16)
+    model.load_weights([(prefix + 'linear_attn.in_proj_a.weight', projection_a)])
+    with pytest.raises(ValueError, match='checkpoint is missing'):
+        model.process_weights_after_loading()
+    model.load_weights([(prefix + 'linear_attn.in_proj_b.weight', projection_b)])
+    torch.testing.assert_close(layer.linear_attn.in_proj_ba.weight, torch.cat([projection_b, projection_a]))
+
+    if fp8:
+        weight = torch.full((128, 128), 3, dtype=torch.float32).to(torch.float8_e4m3fn)
+        scale = torch.tensor([[0.25]])
+        gate = prefix + 'mlp.experts.1.gate_proj.'
+        model.load_weights([(gate + 'weight_scale_inv', scale)])
+        with pytest.raises(ValueError, match='must have dtype'):
+            model.load_weights([(gate + 'weight', weight.bfloat16())])
+        model.load_weights([(gate + 'weight', weight)])
+        torch.testing.assert_close(experts.gate_up.weight[1, :128].float(), weight.float())
+        torch.testing.assert_close(experts.gate_up.weight_scale_inv[1, :1], scale)
+    else:
+        weight = torch.arange(2, dtype=torch.bfloat16).view(-1, 1, 1).expand_as(experts.gate_up.weight).clone()
+        model.load_weights([(prefix + 'mlp.experts.gate_up_proj', weight)])
+        torch.testing.assert_close(experts.gate_up.weight, weight)
+
+    with pytest.raises(ValueError, match='duplicate Qwen4 checkpoint tensor'):
+        model.load_weights([(prefix + 'linear_attn.in_proj_b.weight', projection_b)])
+
+
+@torch.inference_mode()
+def test_qwen4_fp8_expert_shards_reject_broadcast_and_reshaping():
+    model, _ = _build_cpu_model(fp8=True, hidden_size=256, moe_intermediate_size=384)
+    experts = model.model.layers[0].mlp.experts
+    prefix = 'model.language_model.layers.0.mlp.experts.1.'
+    for name, param, shape in (
+        ('gate_proj.weight', experts.gate_up.weight[1, :384], (384, 256)),
+        ('up_proj.weight', experts.gate_up.weight[1, 384:], (384, 256)),
+        ('down_proj.weight', experts.down.weight[1], (256, 384)),
+        ('gate_proj.weight_scale_inv', experts.gate_up.weight_scale_inv[1, :3], (3, 2)),
+        ('up_proj.weight_scale_inv', experts.gate_up.weight_scale_inv[1, 3:], (3, 2)),
+        ('down_proj.weight_scale_inv', experts.down.weight_scale_inv[1], (2, 3)),
+    ):
+        param.copy_(torch.zeros_like(param))
+        weight = torch.ones(shape).to(param.dtype)
+        for invalid in (weight[:1, :1], weight.T):
+            with pytest.raises(ValueError, match='must have shape'):
+                model.load_weights([(prefix + name, invalid)])
+            torch.testing.assert_close(param.float(), torch.zeros(shape))
+        model.load_weights([(prefix + name, weight)])
+        torch.testing.assert_close(param.float(), weight.float())
+
+
+@torch.inference_mode()
+def test_qwen4_router_prefers_lower_expert_ids_at_the_cutoff():
+    config = SimpleNamespace(hidden_size=1, num_experts=256, num_experts_per_tok=8)
+    router = Qwen4MoeTopKRouter(config, dtype=torch.bfloat16)
+    high_ids = [4, 17, 19, 97, 113, 147, 206]
+    router.weight[high_ids] = 2
+    router.weight[[18, 66, 101]] = 1
+
+    scores, weights, ids = router(torch.tensor([[1], [0]], dtype=torch.bfloat16))
+    expected_ids = torch.tensor([high_ids + [18], list(range(8))])
+    torch.testing.assert_close(ids, expected_ids)
+    selected_scores = scores.gather(-1, expected_ids)
+    torch.testing.assert_close(weights, selected_scores / selected_scores.sum(dim=-1, keepdim=True))
+
+
+@torch.inference_mode()
+def test_qwen4_shared_expert_sum_retains_fp32_through_the_residual_input(monkeypatch):
+    model, _ = _build_cpu_model()
+    mlp = model.model.layers[0].mlp
+    x = torch.zeros(1, 2, 128, dtype=torch.bfloat16)
+    routed = torch.full((2, 128), 1.0, dtype=torch.bfloat16)
+    shared = torch.full_like(routed, 0.125)
+    gate = torch.full((2, 1), 0.75, dtype=torch.bfloat16)
+    monkeypatch.setattr(mlp.experts, 'forward', lambda *_: routed)
+    monkeypatch.setattr(mlp.shared_expert, 'forward', lambda _: shared)
+    monkeypatch.setattr(mlp.shared_expert_gate, 'forward', lambda _: gate)
+    output = mlp(x)
+    torch.testing.assert_close(output, (routed.float() + shared.float() * gate.float().sigmoid()).view_as(x))
+
+
+@torch.inference_mode()
+def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
+    model, model_config = _build_cpu_model()
+    specs = build_state_cache_tensor_specs(model_config.states_shapes, model_config.state_cache_specs)
+    tensors = ContiguousStateCacheLayout(specs).allocate(2, device='cpu').tensor_views
+    state = NamedCacheView(specs, tensors)
+    for layer_id in (0, 1, 3):
+        state.layer('state_0', layer_id).fill_(layer_id)
+
+    metadata = SimpleNamespace(block_offsets=torch.zeros(1, 1, dtype=torch.long))
+    context = SimpleNamespace(input_ids=torch.tensor([[1, 2]]), position_ids=torch.tensor([[0, 1]]),
+                              input_embeddings=None, is_chunk_multimodal=False, attn_metadata=metadata,
+                              state_offsets=torch.tensor([1]), named_state_caches=state,
+                              global_is_decoding=lambda: False)
+    events = []
+    gdn_metadata = object()
+
+    def build_gdn_meta(num_tokens, kernel_size, state_ids, attn_metadata):
+        assert num_tokens == 2 and kernel_size == 4
+        assert state_ids is context.state_offsets and attn_metadata is metadata
+        return gdn_metadata
+
+    def gdn(hidden_states, past_state, meta):
+        assert meta is gdn_metadata and past_state[1].dtype == torch.float32
+        events.append(('gdn', int(past_state[0][0, 0, 0])))
+        return torch.zeros_like(hidden_states)
+
+    def qsa(hidden_states, rotary_pos_emb, attn_metadata):
+        assert attn_metadata is metadata and metadata.block_offsets.dtype == torch.int32
+        assert rotary_pos_emb[0].shape == (2, 64)
+        events.append(('qsa', 2))
+        return torch.zeros_like(hidden_states)
+
+    def ple(residual, input_ids, layer_context):
+        assert input_ids is context.input_ids and layer_context is context
+        events.append(('ple', 1))
+        return residual + 1
+
+    model.model.embed_tokens.weight.fill_(1)
+    monkeypatch.setattr(model.model, 'gated_delta_meta_builder', build_gdn_meta)
+    for layer in model.model.layers:
+        if layer.is_linear_attention:
+            monkeypatch.setattr(layer.linear_attn, 'forward', gdn)
+        else:
+            monkeypatch.setattr(layer.self_attn, 'forward', qsa)
+        monkeypatch.setattr(layer.mlp, 'forward', torch.zeros_like)
+    monkeypatch.setattr(model.model.layers[1].ple, 'forward', ple)
+
+    def final_mix(residual):
+        torch.testing.assert_close(residual, torch.full_like(residual, 2))
+        events.append(('mix', 4))
+        return residual[..., :128], None
+
+    monkeypatch.setattr(model.model.hyper_connection_mixer, 'mix', final_mix)
+    # Bypass the runner's GPU pool allocation and execute its real eager path.
+    runner = object.__new__(CUDAGraphRunner)
+    runner.model = model
+    runner.ctx_mgr = model.ctx_mgr
+    runner.enable_graph = model.support_cuda_graph
+    runner._piecewise_graph_manager = None
+    with model.ctx_mgr.context(context):
+        inputs = runner.prepare_inputs_for_generation([], context=context)
+        output = runner(**inputs)
+    assert events == [('gdn', 0), ('ple', 1), ('gdn', 1), ('qsa', 2), ('gdn', 3), ('mix', 4)]
+    torch.testing.assert_close(output['hidden_states'], torch.full((1, 2, 128), 2, dtype=torch.bfloat16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason='Hopper Qwen4 CUDA graph')
+@torch.inference_mode()
+def test_qwen4_full_graph_replays_live_qsa_gdn_and_ple_state():
+    from lmdeploy.pytorch.models.qwen4_attention import qsa_graph_tile_size
+    pytest.importorskip('flashinfer.sparse')
+    if qsa_graph_tile_size() is None:
+        pytest.skip('FlashInfer graph split geometry is unavailable')
+    device = torch.device('cuda')
+    config = _config()
+    model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+    cache_config = CacheConfig(max_batches=2, block_size=64, num_cpu_blocks=0, num_gpu_blocks=4)
+    model_config.hf_config = config
+    model_config.dtype = torch.bfloat16
+    model_config.block_size = cache_config.block_size
+    build_ctx = BuildModelContext(state_cache_is_indexed=True, strategy_factory=ARStrategyFactory(model_config))
+    model = build_patched_model(model_config, device=device, build_model_ctx=build_ctx)
+    generator = torch.Generator(device=device).manual_seed(91)
+    for param in model.parameters():
+        param.uniform_(-0.06, 0.06, generator=generator)
+    for layer in model.model.layers:
+        layer.mlp.experts.update_weights()
+    state_specs = build_state_cache_tensor_specs(model_config.states_shapes, model_config.state_cache_specs)
+    block_plan = build_block_cache_plan(
+        model_config, cache_config, 1, request_collector=lambda ctx: collect_block_cache_requests(model, ctx))
+    graph = CUDAGraphRunner(model, model_config, cache_config, BackendConfig(eager_mode=False), device)
+    eager = CUDAGraphRunner(model, model_config, cache_config, BackendConfig(eager_mode=True), device)
+
+    def make_caches():
+        block = block_plan.allocate(4, device)
+        state = PackedStateCacheLayout(state_specs).allocate(8, device)
+        cache = SimpleNamespace(gpu_cache=[], cache_config=cache_config, routed_experts_cache=None,
+                                block_caches=NamedCacheView(block_plan.tensor_specs, block.tensor_views))
+        state_cache = SimpleNamespace(state_caches=[], compact_plan=SimpleNamespace(unit_specs=(True, )),
+                                      named_state_caches=NamedCacheView(state_specs, state.tensor_views))
+        return cache, state_cache, (*block.pools, *state.pools)
+
+    graph_cache, graph_state, graph_pools = make_caches()
+    eager_cache, eager_state, eager_pools = make_caches()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def step(ids, lengths, history, pages, src, dst, *, decode, dummy=False):
+        lengths_gpu = torch.tensor(lengths, device=device)
+        dst_gpu = torch.tensor(dst, device=device)
+        kv_lengths = [start + length for start, length in zip(history, lengths, strict=True)]
+        compact = SSMStateMetadata(dst_gpu[:, None], torch.tensor(src, device=device), dst_gpu[:, None])
+        prefill = None if decode else SSMPrefillMetadata.from_lengths(lengths, history).to_device(device)
+        inputs = ModelInputs(input_ids=torch.tensor([ids], device=device), seq_length=lengths_gpu,
+                             history_lengths=torch.tensor(history, device=device),
+                             block_offsets=torch.tensor(pages, device=device)[:, None],
+                             is_decoding=decode, num_ignored_history=torch.zeros_like(lengths_gpu),
+                             max_q_seqlen=max(lengths), max_kv_seqlen=max(kv_lengths), sum_kv_seqlen=sum(kv_lengths),
+                             state_offsets=dst_gpu, ssm_state_meta=compact, ssm_prefill_meta=prefill, is_dummy=dummy)
+        stream.wait_stream(torch.cuda.current_stream())
+        actual = model_forward(graph, inputs, model_config, graph_cache, graph_state, stream)['hidden_states']
+        torch.cuda.current_stream().wait_stream(stream)
+        if not dummy:
+            expected = model_forward(eager, inputs, model_config, eager_cache, eager_state)['hidden_states']
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for actual_pool, expected_pool in zip(graph_pools, eager_pools, strict=True):
+            torch.testing.assert_close(actual_pool.tensor.view(torch.uint8), expected_pool.tensor.view(torch.uint8))
+
+    try:
+        for batch in (1, 2):
+            step([17] * batch, [1] * batch, [0] * batch, [1] * batch, [-1] * batch, [-1] * batch,
+                 decode=True, dummy=True)
+        assert len(graph._full_graph_runners) == 2
+        assert all(bucket._graph is not None for bucket in graph._full_graph_runners.values())
+
+        step([5, 6, 7, 11, 12], [3, 2], [0, 0], [1, 2], [0, 0], [1, 2], decode=False)
+        step([8, 13], [1, 1], [3, 2], [1, 2], [1, 2], [3, 4], decode=True)
+        step([14, 9], [1, 1], [3, 4], [2, 1], [4, 3], [2, 1], decode=True)
+        step([10], [1], [5], [1], [1], [3], decode=True)
+
+        # A new request reuses the former second request's page and state unit.
+        step([30, 31, 32], [3], [0], [2], [0], [2], decode=False)
+        step([33, 15], [1, 1], [3, 6], [2, 1], [2, 3], [4, 1], decode=True)
+        assert len(graph._full_graph_runners) == 2
+    finally:
+        stream.synchronize()
+        graph.reset()
+
+
+@torch.inference_mode()
+def test_qwen4_reload_refreshes_materialized_gdn_decay():
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+    model, _ = _build_cpu_model()
+    gdn = model.model.layers[0].linear_attn
+    gdn.A_log.zero_()
+    previous = gdn.get_A_log_exp()
+    torch.testing.assert_close(previous, -torch.ones_like(previous))
+    model.load_weights([('model.language_model.layers.0.linear_attn.A_log', torch.ones_like(gdn.A_log))])
+    process_weights_after_loading(gdn)
+    assert gdn.get_A_log_exp().data_ptr() == previous.data_ptr()
+    torch.testing.assert_close(previous, -torch.ones_like(previous).exp())

@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -27,6 +27,13 @@ SeqList = list[SchedulerSequence]
 
 @dataclass
 class SchedulerSequenceDefault(SchedulerSequence):
+
+    _recompute_compact_on_resume: bool = field(default=False, init=False, repr=False)
+
+    def _discard_stale_compact_state(self) -> None:
+        if self._recompute_compact_on_resume:
+            self.state.release_paging_resources()
+            self._recompute_compact_on_resume = False
 
     def update_token_ids(self,
                          token_ids: Tensor,
@@ -68,6 +75,8 @@ class SchedulerSequenceDefault(SchedulerSequence):
             self.num_new_tokens += num_token_ids
 
         self.history_cache.append(token_ids)
+        if mode == UpdateTokenMode.INPUTS:
+            self._discard_stale_compact_state()
 
         if model_meta is not None:
             self.model_meta = model_meta

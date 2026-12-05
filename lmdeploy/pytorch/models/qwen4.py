@@ -1,0 +1,377 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Qwen4 residual data flow follows the Apache-2.0 vLLM and SGLang implementations.
+
+from collections.abc import Iterable
+from copy import copy
+from dataclasses import replace
+from typing import Any, NamedTuple
+from weakref import WeakValueDictionary
+
+import torch
+from torch import nn
+
+from lmdeploy.pytorch.config import QuantizationConfig
+from lmdeploy.pytorch.configurations.qwen4 import get_qwen4_quant_config
+from lmdeploy.pytorch.distributed import get_dist_manager
+from lmdeploy.pytorch.envs import enable_decode_torch_compile
+from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
+from lmdeploy.pytorch.nn import build_rotary_embedding_from_config
+from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
+from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
+
+from .patch import get_build_model_context
+from .qwen3_5 import Qwen3_5GatedDeltaNet
+from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock, Qwen3_5MoeTopKRouter
+from .qwen4_attention import Qwen4Attention, qsa_decode_graph_geometry, qsa_graph_warmup_lengths
+from .qwen4_hc import Qwen4GatedResidual
+from .qwen4_ple import Qwen4PLE, ple_layer_indices
+from .utils.cudagraph import CudaGraphMixin
+from .utils.model import DeployModelMixinV1, build_embedding
+
+
+class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
+    """Use the lowest expert ID to break ties in the softmax scores."""
+
+    def _route(self, scores):
+        if scores.is_cuda and (self.num_experts, self.top_k) == (256, 8):
+            from lmdeploy.pytorch.kernels.cuda.moe.route_single_group import fused_single_group_topk_router
+
+            return fused_single_group_topk_router(scores, None, num_experts=self.num_experts,
+                                                  top_k=self.top_k, routed_scaling_factor=1.0)
+
+        weights, indices = scores.sort(dim=-1, descending=True, stable=True)
+        weights = weights[:, :self.top_k]
+        return weights / weights.sum(dim=-1, keepdim=True), indices[:, :self.top_k]
+
+
+class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
+    """Keep the shared-expert contribution in FP32 until HC writes it back."""
+
+    router_cls = Qwen4MoeTopKRouter
+
+    def forward(self, hidden_states: torch.Tensor):
+        shape = hidden_states.shape
+        hidden_states = hidden_states.flatten(0, -2)
+        _, topk_weights, topk_ids = self.gate(hidden_states)
+        routed = self.experts(hidden_states, topk_weights, topk_ids)
+        shared = self.shared_expert(hidden_states)
+        shared_gate = self.shared_expert_gate(hidden_states).float().sigmoid()
+        return torch.addcmul(routed.float(), shared.float(), shared_gate).reshape(shape)
+
+
+class Qwen4DecoderLayer(nn.Module):
+    """Apply PLE, hybrid attention and routed MoE updates to the four residual
+    streams."""
+    def __init__(self, config, layer_idx: int, dtype: torch.dtype, device: torch.device,
+                 prefix: str, ple_embedding_dtype: torch.dtype | None):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.is_linear_attention = config.layer_types[layer_idx] == 'linear_attention'
+        if self.is_linear_attention:
+            self.linear_attn = Qwen3_5GatedDeltaNet(config,
+                                                  layer_idx,
+                                                  dtype=dtype,
+                                                  device=device,
+                                                  output_gate_activation=config.output_gate_type)
+        else:
+            self.self_attn = Qwen4Attention(config, dtype=dtype, device=device)
+
+        self.ple = None
+        if ple_embedding_dtype is not None:
+            self.ple = Qwen4PLE(config, layer_idx, dtype, device, embedding_dtype=ple_embedding_dtype)
+
+        self.attn_hyper_connection = Qwen4GatedResidual(config, dtype, device)
+        self.mlp_hyper_connection = Qwen4GatedResidual(config, dtype, device)
+        self.mlp = Qwen4SparseMoeBlock(config, layer_idx, dtype, device, prefix=f'{prefix}.mlp', is_tp=False)
+
+    def forward(self, residual: torch.Tensor, input_ids: torch.Tensor, context: StepContext,
+                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor], gated_delta_meta: GatedDeltaMeta,
+                attn_metadata: Any):
+        """Mix streams for each sublayer and inject its output back into the
+        residual."""
+        if self.ple is not None:
+            residual = self.ple(residual, input_ids, context)
+
+        attn_input, injection = self.attn_hyper_connection.mix(residual)
+        if self.is_linear_attention:
+            state = context.named_state_caches
+            past_state = (state.layer('state_0', self.layer_idx), state.layer('state_1', self.layer_idx))
+            attn_output = self.linear_attn(attn_input, past_state, gated_delta_meta)
+        else:
+            attn_output = self.self_attn(attn_input, rotary_pos_emb, attn_metadata)
+        residual = self.attn_hyper_connection.combine(residual, attn_output, injection)
+
+        mlp_input, injection = self.mlp_hyper_connection.mix(residual)
+        return self.mlp_hyper_connection.combine(residual, self.mlp(mlp_input), injection)
+
+
+class Qwen4TextModel(nn.Module):
+    """Qwen4 text decoder with shared token positions and per-layer state."""
+    def __init__(self, config, dtype: torch.dtype, device: torch.device, fp8: bool):
+        super().__init__()
+        self.hc_count = config.hc_count
+        self.conv_kernel_size = config.linear_conv_kernel_dim
+        self.embed_tokens = build_embedding(config.vocab_size, config.hidden_size, config.pad_token_id, dtype, device)
+
+        ple_layers = set(ple_layer_indices(config))
+        ple_dtype = torch.float8_e4m3fn if fp8 else dtype
+        self.layers = nn.ModuleList(
+            Qwen4DecoderLayer(config, i, dtype, device, f'model.language_model.layers.{i}',
+                              ple_dtype if i in ple_layers else None)
+            for i in range(config.num_hidden_layers))
+        self.hyper_connection_mixer = Qwen4GatedResidual(config, dtype, device, use_combine=False)
+        self.rotary_emb = build_rotary_embedding_from_config(config, device=device)
+        self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
+
+    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, context: StepContext, attn_metadata: Any):
+        """Expand the embeddings into residual streams and collapse them with
+        the final mixer."""
+        hidden_states = self.embed_tokens(input_ids)
+        cos, sin = self.rotary_emb(hidden_states, position_ids)
+        rotary_pos_emb = (cos[0], sin[0])
+        gated_delta_meta = self.gated_delta_meta_builder(input_ids.numel(), self.conv_kernel_size,
+                                                         context.state_offsets, attn_metadata)
+
+        residual = torch.cat([hidden_states] * self.hc_count, dim=-1)
+        for layer in self.layers:
+            residual = layer(residual, input_ids, context, rotary_pos_emb, gated_delta_meta, attn_metadata)
+        hidden_states, _ = self.hyper_connection_mixer.mix(residual)
+        return hidden_states
+
+
+class _WeightTarget(NamedTuple):
+    """Map a checkpoint key to its parameter and optional projection or expert
+    shard."""
+    parameter: str
+    shard_id: str | int | None = None
+    expert_id: int | None = None
+
+
+_STACKED_LINEAR_WEIGHTS = {
+    '.linear_attn.in_proj_ba.weight': (('.linear_attn.in_proj_b.weight', 'b'), ('.linear_attn.in_proj_a.weight', 'a')),
+    '.mlp.shared_expert.gate_up_proj.weight': (('.mlp.shared_expert.gate_proj.weight', 0),
+                                              ('.mlp.shared_expert.up_proj.weight', 1)),
+}
+_EXPERT_PROJECTIONS = {
+    'gate_up': (('gate_proj', 'gate'), ('up_proj', 'up')),
+    'down': (('down_proj', 'down'), ),
+}
+
+
+class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphMixin):
+    """Text inference for the Qwen4 hybrid Gated DeltaNet and QSA model."""
+
+    def __init__(self,
+                 config,
+                 ctx_mgr: StepContextManager,
+                 dtype: torch.dtype = torch.bfloat16,
+                 device: torch.device | None = None):
+        super().__init__()
+        if dtype != torch.bfloat16 or get_dist_manager().current_context().dist_config.world_size != 1:
+            raise ValueError('Qwen4 text inference requires BF16 activations on a single CUDA device.')
+        if get_build_model_context().enable_return_routed_experts:
+            raise ValueError('Qwen4 does not yet support returning routed expert IDs.')
+
+        self.config = config
+        self.ctx_mgr = ctx_mgr
+        quant_config = get_qwen4_quant_config(config)
+        text_config = copy(getattr(config, 'text_config', config))
+        text_config.quantization_config = quant_config
+        self.fp8 = quant_config is not None
+        self.num_experts = text_config.num_experts
+        self.qsa_ratio = text_config.indexer_compress_ratio
+        self.qsa_budget = text_config.indexer_budget
+        self._competitive_graphs = WeakValueDictionary()
+        self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8)
+        self.lm_head = self.build_lm_head(text_config.hidden_size, text_config.vocab_size, dtype=dtype, device=device)
+        self._pending_weights: dict[str, _WeightTarget] | None = None
+
+    @classmethod
+    def update_quant_config(cls, quant_config: QuantizationConfig | None):
+        """Apply blocked FP8 GEMMs only to routed experts in the official FP8
+        checkpoint."""
+        if quant_config is not None and quant_config.quant_method == 'fp8':
+            # Only the routed expert GEMMs use LMDeploy's blocked-FP8 backend.
+            # The PLE module owns its separately quantized embedding table.
+            return replace(quant_config, fp8_quant_scope='moe_only', ignored_layers=[])
+        return quant_config
+
+    def get_input_embeddings(self):
+        """Return the text token embedding shared by the decoder layers."""
+        return self.model.embed_tokens
+
+    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+        return ({}, *(dict(qsa_warmup_len=length) for length in qsa_graph_warmup_lengths(self.qsa_ratio,
+                                                                                       self.qsa_budget)))
+
+    def _decode_graph_geometry(self, context: StepContext, qsa_warmup_len: int | None):
+        max_kv_len = context.max_kv_seqlen
+        if qsa_warmup_len is not None:
+            if not context.is_dummy:
+                raise ValueError('A Qwen4 QSA graph warmup length requires dummy inputs.')
+            max_kv_len = qsa_warmup_len
+        return qsa_decode_graph_geometry(max_kv_len, context.cache_config, self.qsa_ratio, self.qsa_budget)
+
+    def support_cuda_graph(self, input_ids, qsa_warmup_len=None, **kwargs):
+        """Capture exact BS1/BS2 decode with bounded QSA geometry."""
+        context = self.ctx_mgr.current_context()
+        if (not context.is_decoding or context.dp_meta is not None or context.enable_microbatch
+                or context.max_q_seqlen != 1 or enable_decode_torch_compile):
+            return False
+        compact = context.ssm_state_meta
+        if (compact is None or compact.runtime_is_auxiliary or compact.partial_bank
+                or compact.output_state_ids.shape[1] != 1 or context.ssm_prefill_meta is not None):
+            return False
+        batch_size = context.q_seqlens.numel()
+        capture_sizes = context.cache_config.cudagraph_capture_batch_sizes
+        # Padding would also change the GEMM/MoE input shape for real requests.
+        if (input_ids.numel() != batch_size or batch_size not in (1, 2)
+                or (capture_sizes is not None and batch_size not in capture_sizes)):
+            return False
+        geometry = self._decode_graph_geometry(context, qsa_warmup_len)
+        if geometry is None:
+            return False
+        # Only dummy warmup may create a competitive key. The runner owns
+        # the metadata, so resetting it also drops these weak references.
+        return not geometry.score_width or context.is_dummy or (batch_size, geometry) in self._competitive_graphs
+
+    def get_cudagraph_extra_key(self, qsa_warmup_len=None, **kwargs):
+        return self._decode_graph_geometry(self.ctx_mgr.current_context(), qsa_warmup_len).key
+
+    def make_buffers_cudagraph(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
+                               inputs_embeds, qsa_warmup_len=None):
+        context = self.ctx_mgr.current_context()
+        if graph_meta.max_batchs != context.q_seqlens.numel() or graph_meta.max_tokens != input_ids.numel():
+            raise ValueError('Qwen4 full CUDA graphs require an exact decode batch size.')
+        geometry = self._decode_graph_geometry(context, qsa_warmup_len)
+        if geometry is None or (geometry.score_width and not context.is_dummy):
+            raise ValueError('Qwen4 competitive decode graphs must be captured during dummy warmup.')
+        page_size = graph_meta.block_size
+        graph_meta.num_blocks = min(graph_meta.num_blocks, (geometry.kv_capacity + page_size - 1) // page_size)
+        # Supply the bucket to the operator metadata builder only. The live
+        # dummy context stays at length one and later binds invalid slots.
+        build_context = context if qsa_warmup_len is None else replace(context, max_kv_seqlen=qsa_warmup_len)
+        with self.ctx_mgr.context(build_context):
+            buffers = super().make_buffers_cudagraph(graph_meta, input_ids, position_ids, past_key_values,
+                                                     attn_metadata, inputs_embeds)
+        if geometry.score_width:
+            self._competitive_graphs[graph_meta.max_batchs, geometry] = graph_meta
+        return buffers
+
+    def fill_buffers_cudagraph(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
+                               inputs_embeds, qsa_warmup_len=None):
+        context = self.ctx_mgr.current_context()
+        if context.max_kv_seqlen > graph_meta.num_blocks * graph_meta.block_size:
+            raise ValueError('Qwen4 CUDA graph block table cannot cover the live KV length.')
+        metadata = copy(attn_metadata)
+        # The scheduler can reserve extra pages. Only unused columns are
+        # omitted, and the original table is kept for the eager path.
+        metadata.block_offsets = attn_metadata.block_offsets[:, :graph_meta.num_blocks]
+        padded = super().fill_buffers_cudagraph(graph_meta, input_ids, position_ids, past_key_values, metadata,
+                                                inputs_embeds,
+                                                state_ids=context.state_offsets)
+        padded.pop('state_ids')
+        return padded
+
+    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, attn_metadata: Any,
+                past_key_values=None, inputs_embeds: torch.Tensor | None = None,
+                qsa_warmup_len: int | None = None) -> torch.Tensor:
+        """Run a packed token batch with the current scheduler context."""
+        if inputs_embeds is not None:
+            raise ValueError('Qwen4 currently supports token IDs for text inference only.')
+        return self.model(input_ids, position_ids, self.ctx_mgr.current_context(), attn_metadata)
+
+    def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None, context: StepContext = None):
+        """Supply token IDs, positions and paged metadata to the CUDA
+        runner."""
+        if inputs_embeds is not None or context.input_embeddings is not None or context.is_chunk_multimodal:
+            raise ValueError('Qwen4 currently supports token IDs for text inference only.')
+        return dict(input_ids=context.input_ids, position_ids=context.position_ids, attn_metadata=context.attn_metadata,
+                    past_key_values=past_key_values, inputs_embeds=None)
+
+    def _weight_targets(self):
+        """Expand fused LMDeploy parameters into the keys expected in the
+        checkpoint stream."""
+        targets = {}
+        for name, _ in self.named_parameters():
+            if '.ple.' in name:
+                continue
+            if '.mlp.experts.' in name:
+                prefix, kind = name.split('.mlp.experts.', 1)
+                projection, field = kind.split('.')
+                prefix += '.mlp.experts'
+                if self.fp8:
+                    for i in range(self.num_experts):
+                        for checkpoint_proj, shard in _EXPERT_PROJECTIONS[projection]:
+                            targets[f'{prefix}.{i}.{checkpoint_proj}.{field}'] = _WeightTarget(name, shard, i)
+                else:
+                    checkpoint_proj = {'gate_up': 'gate_up_proj', 'down': 'down_proj'}[projection]
+                    targets[f'{prefix}.{checkpoint_proj}'] = _WeightTarget(name)
+                continue
+
+            for suffix, shards in _STACKED_LINEAR_WEIGHTS.items():
+                if name.endswith(suffix):
+                    prefix = name.removesuffix(suffix)
+                    for checkpoint_suffix, shard in shards:
+                        targets[prefix + checkpoint_suffix] = _WeightTarget(name, shard)
+                    break
+            else:
+                if name != 'lm_head.weight' or not getattr(self.config, 'tie_word_embeddings', False):
+                    targets[name] = _WeightTarget(name)
+        return targets
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        """Stream one checkpoint shard, preserving its source dtypes."""
+        if self._pending_weights is None:
+            self._pending_weights = self._weight_targets()
+        params = dict(self.named_parameters())
+
+        for name, weight in weights:
+            if name.startswith(('model.visual.', 'visual.', 'mtp.')):
+                continue
+            if name.startswith('model.language_model.'):
+                name = 'model.' + name.removeprefix('model.language_model.')
+            if name == 'lm_head.weight' and getattr(self.config, 'tie_word_embeddings', False):
+                continue
+            if '.ple.' in name:
+                module, key = name.split('.ple.', 1)
+                self.get_submodule(module + '.ple').load_weight(key, weight)
+                continue
+
+            target = self._pending_weights.get(name)
+            if target is None:
+                raise ValueError(f'Unexpected or duplicate Qwen4 checkpoint tensor: {name}')
+            param = params[target.parameter]
+            if target.expert_id is not None:
+                if weight.dtype != param.dtype:
+                    raise ValueError(f'{name} must have dtype {param.dtype}, got {weight.dtype}.')
+                # TP1 stores one expert per row. Gate and up each own half of the fused projection.
+                expected_shape = param.shape[1:]
+                if target.shard_id in ('gate', 'up'):
+                    expected_shape = (expected_shape[0] // 2, *expected_shape[1:])
+                if weight.shape != expected_shape:
+                    raise ValueError(f'{name} must have shape {tuple(expected_shape)}, got {tuple(weight.shape)}.')
+                load_weight(param, weight, expert_id=target.expert_id, shard_id=target.shard_id)
+            else:
+                if weight.dtype not in (torch.bfloat16, torch.float32):
+                    raise ValueError(f'{name} must have BF16 or FP32 storage, got {weight.dtype}.')
+                if target.shard_id is not None:
+                    load_weight(param, weight, shard_id=target.shard_id)
+                elif name.endswith(('.mlp.experts.gate_up_proj', '.mlp.experts.down_proj')):
+                    # Already in the fused TP1 layout, including expert axis.
+                    default_weight_loader(param, weight)
+                else:
+                    load_weight(param, weight)
+            del self._pending_weights[name]
+
+    def process_weights_after_loading(self):
+        """Verify that all expected text weights arrived across the checkpoint
+        shards."""
+        if self._pending_weights is None:
+            raise ValueError('Qwen4 checkpoint did not provide weights.')
+        if self._pending_weights:
+            missing = sorted(self._pending_weights)
+            raise ValueError(f'Qwen4 checkpoint is missing {len(missing)} tensors, including {missing[:8]}.')
+        self._pending_weights = None

@@ -581,6 +581,13 @@ class EngineLoop:
         elif has_model_work:
             self.state_checkpoints.unpin_saves(running)
         step_outputs = self._finish_forward_output(out, running, model_inputs, delta)
+        if (next_running and forward_inputs['delta'] is not None and self.compact_state_manager is not None
+                and self.compact_state_manager.capacity.bank_width == 1):
+            for seq in next_running:
+                if seq.status == MessageStatus.STOPPED:
+                    # The queued decode can advance the single native state
+                    # unit past the prefix retained by the stopped sequence.
+                    seq._recompute_compact_on_resume = True
         if cache_inputs is not None and cache_inputs.decode_save_id is not None:
             self.scheduler.decode_checkpoints.finish(
                 cache_inputs.decode_save_id, out.decode_checkpoint_mask if out is not None else None)
