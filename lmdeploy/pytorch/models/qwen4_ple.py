@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ..qwen4_prefill import LONG_PREFILL_TOKENS
 from .qwen4_hc import GroupedGemmaRMSNorm
 
 if TYPE_CHECKING:
@@ -397,20 +398,32 @@ class Qwen4PLE(nn.Module):
         embeddings = self.ple_embedding(input_ids, past_ids, hidden.dtype)
         gated_value = self._gate(hidden, embeddings)
         conv_input = self.norm_conv(gated_value)
-        conv_source = batch.with_history(conv_input, conv_cache, 0)
 
-        # Advance by the N-gram size between taps. State contains the last
-        # (kernel_size - 1) * dilation normalized gated rows, oldest first.
-        conv = torch.zeros_like(conv_input, dtype=torch.float32)
-        weights = self.conv1d.weight[:, 0].float().unbind(-1)
-        for tap, weight in enumerate(weights[:-1]):
-            delay = self.conv_history_size - tap * self.dilation
-            indices = batch.indices(batch.token_rows, batch.token_positions - delay, self.conv_history_size)
-            conv.addcmul_(conv_source.index_select(0, indices), weight)
-        conv.addcmul_(conv_input, weights[-1])
-        output = hidden + (gated_value + F.silu(conv.to(hidden.dtype)))
+        output = None
+        if (hidden.is_cuda and torch.version.cuda is not None and self.dilation == 3 and batch.prefill is not None
+                and batch.prefill.checkpoint_ids is None and batch.lengths.numel() == 1 and not context.is_dummy
+                and input_ids.numel() == context.max_q_seqlen and input_ids.numel() in LONG_PREFILL_TOKENS):
+            from ..kernels.cuda.qwen4_ple import try_ple_prefill_conv_residual
+
+            output = try_ple_prefill_conv_residual(conv_input, hidden, gated_value, self.conv1d.weight[:, 0],
+                                                  conv_cache, batch.input_states, batch.has_history)
+
+        if output is None:
+            conv_source = batch.with_history(conv_input, conv_cache, 0)
+            # State contains the normalized gated rows preceding this query, oldest first.
+            conv = torch.zeros_like(conv_input, dtype=torch.float32)
+            weights = self.conv1d.weight[:, 0].float().unbind(-1)
+            for tap, weight in enumerate(weights[:-1]):
+                delay = self.conv_history_size - tap * self.dilation
+                indices = batch.indices(batch.token_rows, batch.token_positions - delay, self.conv_history_size)
+                conv.addcmul_(conv_source.index_select(0, indices), weight)
+            conv.addcmul_(conv_input, weights[-1])
+            output = hidden + (gated_value + F.silu(conv.to(hidden.dtype)))
+            output = torch.where(batch.valid_tokens[:, None], output, hidden)
+        else:
+            # A complete single packed row supplies all nine final history positions.
+            conv_source = conv_input
 
         batch.save(token_source, token_cache)
         batch.save(conv_source, conv_cache)
-        output = torch.where(batch.valid_tokens[:, None], output, hidden)
         return output.reshape_as(hidden_states)
