@@ -33,6 +33,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .utils import get_device_props
+
 
 @triton.jit
 def _sigmoid_rms_norm_kernel(X, Z, W, Y, x_stride, z_stride, eps: tl.constexpr, WIDTH: tl.constexpr):
@@ -52,4 +54,41 @@ def sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor, 
     output = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     _sigmoid_rms_norm_kernel[(num_rows,)](
         x, gate, weight, output, x.stride(0), gate.stride(0), eps, width, num_warps=1)
+    return output
+
+
+@triton.jit
+def _prefill_sigmoid_rms_norm(X, Z, W, Y, SeqIdx, CumulativeLengths, Sources, nrows, x_stride, z_stride,
+                              eps: tl.constexpr, HEADS: tl.constexpr, WIDTH: tl.constexpr, ROWS: tl.constexpr,
+                              LOWER: tl.constexpr, UPPER: tl.constexpr):
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, WIDTH)
+    valid = rows < nrows
+    seq = tl.load(SeqIdx + rows // HEADS, valid, 0)
+    start = tl.load(CumulativeLengths + seq)
+    end = tl.load(CumulativeLengths + seq + 1)
+    # Use the complete fresh request's length for its reduction geometry.
+    # Decode, continuation and the immutable zero slot all retain their own
+    # scheduler semantics when requests are packed in a different order.
+    head_rows = (end - start) * HEADS
+    valid = valid & (tl.load(Sources + seq) == 0) & (head_rows > LOWER) & (head_rows <= UPPER)
+    x = tl.load(X + rows[:, None] * x_stride + cols[None, :], valid[:, None], 0.).to(tl.float32)
+    w = tl.load(W + cols).to(tl.float32)
+    z = tl.load(Z + rows[:, None] * z_stride + cols[None, :], valid[:, None], 0.).to(tl.float32)
+    var = tl.sum(x * x, axis=1) / WIDTH
+    y = x * tl.rsqrt(var + eps)[:, None]
+    y = (y * w[None, :]) * tl.sigmoid(z)
+    tl.store(Y + rows[:, None] * WIDTH + cols[None, :], y, valid[:, None])
+
+
+def prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, source, heads):
+    """Apply the Hopper prefill reduction chosen by each fresh request's geometry."""
+    output = sigmoid_rms_norm(x, weight, gate, eps)
+    num_rows, width = x.shape
+    cutoff = 2 * get_device_props(x.device.index)['multi_processor_count']
+    for rows, lower, upper in ((2, cutoff, 2 * cutoff), (4, 2 * cutoff, num_rows)):
+        if num_rows > lower:
+            _prefill_sigmoid_rms_norm[(triton.cdiv(num_rows, rows), )](
+                x, gate, weight, output, seq_idx, cu_seqlens, source, num_rows, x.stride(0), gate.stride(0),
+                eps, heads, width, rows, lower, upper, num_warps=1)
     return output

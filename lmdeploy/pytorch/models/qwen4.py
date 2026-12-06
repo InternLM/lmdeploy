@@ -39,7 +39,7 @@ from .utils.model import DeployModelMixinV1, build_embedding
 class Qwen4GatedRMSNorm(RMSNormGated):
     """Keep the Hopper GDN head reduction independent of the FLA autotuning cache."""
 
-    def forward(self, x, z, residual=None, prenorm=False, residual_in_fp32=False):
+    def forward(self, x, z, residual=None, prenorm=False, residual_in_fp32=False, *, prefill_layout=None):
         if (x.is_cuda and torch.version.cuda is not None and not torch.is_grad_enabled()
                 and self.activation == 'sigmoid' and self.hidden_size == 128 and self.weight is not None
                 and residual is None and not prenorm and not residual_in_fp32
@@ -47,8 +47,10 @@ class Qwen4GatedRMSNorm(RMSNormGated):
                 and x.dtype == z.dtype == self.weight.dtype == torch.bfloat16
                 and x.device == z.device == self.weight.device and x.stride(1) == z.stride(1) == 1
                 and self.weight.is_contiguous() and torch.cuda.get_device_capability(x.device) == (9, 0)):
-            from ..kernels.cuda.qwen4_gated_norm import sigmoid_rms_norm
+            from ..kernels.cuda.qwen4_gated_norm import prefill_sigmoid_rms_norm, sigmoid_rms_norm
 
+            if prefill_layout is not None:
+                return prefill_sigmoid_rms_norm(x, self.weight, z, self.eps, *prefill_layout)
             return sigmoid_rms_norm(x, self.weight, z, self.eps)
         return super().forward(x, z, residual, prenorm, residual_in_fp32)
 
@@ -130,7 +132,9 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             valid = (source >= 0) & (source < state.size(0)) & (dest > 0) & (cu_seqlens.diff() > 0)
             _state_scatter(units, dest, offsets.masked_fill(~valid, -1), final)
 
-        normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
+        prefill_layout = None if prefill is None else (prefill.seq_idx, prefill.cu_seqlens, source, self.num_v_heads)
+        normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim),
+                           prefill_layout=prefill_layout)
         return self.out_proj(normed.reshape(z.shape).flatten(-2))
 
 
