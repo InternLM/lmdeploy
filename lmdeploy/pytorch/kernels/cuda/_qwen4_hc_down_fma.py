@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Source: vLLM Qwen4 release f247de72ba79b767ef778ec3b8ae042f77f56c13
-"""Adapted from vllm/model_executor/kernels/linear/cute_dsl/_ll_bf16_dotprod.py.
+"""Adapted from
+vllm/model_executor/kernels/linear/cute_dsl/_ll_bf16_dotprod.py.
 
-Fuses the Qwen4Exp mHC SiLU epilogue (SiLU(x/HC) on columns < rank, passthrough
-elsewhere, with the production bf16 rounding boundary) into the FMA kernel.
-Output is bf16 instead of fp32.
+Fuses the Qwen4Exp mHC SiLU epilogue (SiLU(x/HC) on columns < rank, passthrough elsewhere, with the production bf16
+rounding boundary) into the FMA kernel. Output is bf16 instead of fp32.
 """
 
 import cutlass

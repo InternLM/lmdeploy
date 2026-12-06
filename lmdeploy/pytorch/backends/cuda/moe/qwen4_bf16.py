@@ -43,10 +43,11 @@ class Qwen4Bf16MoEImpl(TritonFusedMoEImpl):
 
     @staticmethod
     def load_gate_up(param: torch.Tensor, loaded_weight: torch.Tensor):
-        """Load the fused checkpoint tensor into interleaved 32-row up/gate blocks.
+        """Load the fused checkpoint tensor into interleaved 32-row up/gate
+        blocks.
 
-        Layout from vLLM Qwen4 release f247de72, quantization/utils/flashinfer_utils.py.
-        Each load starts with the source checkpoint order, including on reload.
+        Layout from vLLM Qwen4 release f247de72, quantization/utils/flashinfer_utils.py. Each load starts with the
+        source checkpoint order, including on reload.
         """
         if param.shape != loaded_weight.shape:
             raise ValueError(f'Expected Qwen4 gate/up weight {tuple(param.shape)}, got {tuple(loaded_weight.shape)}')

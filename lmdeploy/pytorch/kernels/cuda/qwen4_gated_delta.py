@@ -103,7 +103,8 @@ def _prefill_qkv(X, W, State, Lengths, SeqIdx, Sources, Q, K, V, ROW_STRIDE: tl.
 
 
 def prefill_qkv(x, weight, conv, cu_seqlens, seq_idx, source, key_heads, value_heads):
-    """Apply the width-four convolution and normalize Q/K before BF16 storage."""
+    """Apply the width-four convolution and normalize Q/K before BF16
+    storage."""
     rows = x.shape[0]
     q = x.new_empty((rows, key_heads, 128))
     k = torch.empty_like(q)
@@ -234,7 +235,8 @@ def _decode_recurrent(X, A, B, LogA, Bias, State, Sources, Targets, Out, X_STRID
 
 
 def decode_recurrent(x, a, b, a_log, dt_bias, state, source, dest, key_heads, value_heads):
-    """Run a single packed update, retaining FP32 state between decode steps."""
+    """Run a single packed update, retaining FP32 state between decode
+    steps."""
     out = x.new_empty((x.shape[0], value_heads, 128))
     _decode_recurrent[(32, x.shape[0] * value_heads)](
         x, a, b, a_log, dt_bias, state, source, dest, out, x.stride(0), a.stride(0), b.stride(0), state.stride(0),

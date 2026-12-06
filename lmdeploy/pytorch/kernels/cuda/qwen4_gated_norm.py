@@ -152,7 +152,8 @@ def _launch_prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, 
 
 
 def prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, source, heads):
-    """Apply per-request prefill geometry using the scheduler's packed metadata."""
+    """Apply per-request prefill geometry using the scheduler's packed
+    metadata."""
     error = _input_error(x, weight, gate)
     if error is not None:
         raise ValueError(error)

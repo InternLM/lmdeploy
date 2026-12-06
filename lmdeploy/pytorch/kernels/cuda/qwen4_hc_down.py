@@ -48,7 +48,8 @@ def _compile(device: torch.device, tokens: int):
 
 
 def hc_down_silu(x: torch.Tensor, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return BF16 low-rank activations and injection logits on the current stream."""
+    """Return BF16 low-rank activations and injection logits on the current
+    stream."""
     tokens = x.size(0)
     # The MMA specializations accept a symbolic token count. Reuse one
     # compiled kernel for all token counts in each launch geometry.

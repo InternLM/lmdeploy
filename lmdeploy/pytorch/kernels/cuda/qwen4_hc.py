@@ -222,7 +222,8 @@ def _shared_moe_combine(routed_ptr, shared_ptr, gate_ptr, out_ptr, WIDTH: tl.con
 
 
 def hc_shared_moe_combine(routed: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """Keep the sigmoid and shared/routed sum in FP32 for the residual update."""
+    """Keep the sigmoid and shared/routed sum in FP32 for the residual
+    update."""
     rows, width = routed.shape
     out = routed.new_empty((rows, width), dtype=torch.float32)
     _shared_moe_combine[(rows, triton.cdiv(width, 512))](routed, shared, gate, out, width, 512)

@@ -4,10 +4,9 @@
 # Source: vLLM Qwen4 release f247de72ba79b767ef778ec3b8ae042f77f56c13
 """Adapted from vllm/model_executor/kernels/linear/cute_dsl/_ll_bf16_splitk.py.
 
-Fuses the Qwen4Exp mHC SiLU epilogue (SiLU(x/HC) on columns < rank, passthrough
-elsewhere, with the production bf16 rounding boundary) into the split-K kernel,
-applied after the cluster reduction where the final fp32 result materializes.
-Output is bf16 instead of fp32.
+Fuses the Qwen4Exp mHC SiLU epilogue (SiLU(x/HC) on columns < rank, passthrough elsewhere, with the production bf16
+rounding boundary) into the split-K kernel, applied after the cluster reduction where the final fp32 result
+materializes. Output is bf16 instead of fp32.
 """
 
 import math
@@ -37,8 +36,8 @@ def st_shared_remote_f32(remote_addr, val, *, loc=None, ip=None):
     _llvm.inline_asm(
         i32,
         [addr_ir, val_ir],
-        "st.shared::cluster.f32 [$0], $1; mov.u32 $2, 0;",
-        "r,f,=r",
+        'st.shared::cluster.f32 [$0], $1; mov.u32 $2, 0;',
+        'r,f,=r',
         has_side_effects=True,  # keep the inline store ordered
         loc=loc,
         ip=ip,
