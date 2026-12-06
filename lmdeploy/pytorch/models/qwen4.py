@@ -25,7 +25,7 @@ from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilde
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 from lmdeploy.pytorch.nn.norm import RMSNormGated
-from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS, hopper_chunk_gdn
+from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS, hopper_chunk_gdn, qwen4_prefill_tokens
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
@@ -85,7 +85,7 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             return super().forward(hidden_states, past_key_value, meta)
 
         tokens = hidden_states.shape[1]
-        if not (0 < tokens <= 48 or tokens in LONG_PREFILL_TOKENS):
+        if not (0 < tokens <= 48 or tokens in qwen4_prefill_tokens()):
             return super().forward(hidden_states, past_key_value, meta)
 
         from ..backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
@@ -422,7 +422,7 @@ class Qwen4TextModel(nn.Module):
                 and not torch.is_grad_enabled() and _sm90(residual.device)):
             tokens = input_ids.numel()
             short_decode = 0 < tokens <= 16 and context.global_is_decoding()
-            long_prefill = tokens in LONG_PREFILL_TOKENS and not context.is_decoding and not context.is_dummy
+            long_prefill = not context.is_decoding and not context.is_dummy and tokens in qwen4_prefill_tokens(context)
             # The fused path carries an optional normalized value between layers.
             # Hooks and replaced forwards still see the original tensor-only call.
             use_fused_hc = (

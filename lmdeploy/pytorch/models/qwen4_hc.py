@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.modules import module as nn_module
 
-from ..qwen4_prefill import LONG_PREFILL_TOKENS, is_qwen4_long_prefill
+from ..qwen4_prefill import is_qwen4_long_prefill, qwen4_prefill_tokens
 
 
 def _use_triton(residual: torch.Tensor) -> bool:
@@ -208,7 +208,7 @@ class Qwen4GatedResidual(nn.Module):
             short = hyper_input.ndim == 3 and hyper_input.size(0) == 1 and 0 < hyper_input.size(1) <= 16
             # The short projection can leave padding between its four logits.
             # Keep the existing contiguous-injection contract for long prefill.
-            if short or (hyper_input.numel() // 8192 in LONG_PREFILL_TOKENS and injection.is_contiguous()):
+            if short or (injection.is_contiguous() and hyper_input.numel() // 8192 in qwen4_prefill_tokens()):
                 from ..kernels.cuda.qwen4_hc import _try_hc_combine_norm_sm90
 
                 norm = next_hc.hc_norm

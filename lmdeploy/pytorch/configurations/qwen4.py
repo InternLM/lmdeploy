@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections.abc import Mapping
+from functools import partial
 
 import torch
 
@@ -34,7 +35,7 @@ def get_qwen4_quant_config(config):
     return quant_config
 
 
-def _validate_cache_config(cache_config):
+def _validate_cache_config(cache_config, *, use_mrope=False):
     """Check that paged QSA and indexed recurrent states share a supported
     local cache layout."""
     if cache_config.quant_policy != QuantPolicy.NONE:
@@ -48,11 +49,16 @@ def _validate_cache_config(cache_config):
     if cache_config.enable_prefix_caching:
         if cache_config.prefill_save_alignment % cache_config.block_size:
             raise ValueError('Qwen4 prefill_save_alignment must be a multiple of the cache block size.')
-        from lmdeploy.pytorch.qwen4_prefill import plan_qwen4_prefill_dispatch
+        from lmdeploy.pytorch.qwen4_prefill import (
+            LONG_PREFILL_TOKENS,
+            MULTIMODAL_PREFILL_TOKENS,
+            plan_qwen4_prefill_dispatch,
+        )
 
         cache_config.prefix_cache_block_aligned = True
         cache_config.prefix_cache_exact_kv = True
-        cache_config.prefill_checkpoint_planner = plan_qwen4_prefill_dispatch
+        prefill_tokens = MULTIMODAL_PREFILL_TOKENS if use_mrope else LONG_PREFILL_TOKENS
+        cache_config.prefill_checkpoint_planner = partial(plan_qwen4_prefill_dispatch, prefill_tokens=prefill_tokens)
 
 
 class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
@@ -118,5 +124,5 @@ class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
         config.reserve_dsa_score_workspace = True
         config.sliding_window = -1
         config.check_env_func = _check_env_qwen3_next
-        config.update_cache_config_func = _validate_cache_config
+        config.update_cache_config_func = partial(_validate_cache_config, use_mrope=config.use_mrope)
         return config

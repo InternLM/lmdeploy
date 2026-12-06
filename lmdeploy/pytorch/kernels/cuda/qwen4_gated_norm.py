@@ -33,7 +33,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ...qwen4_prefill import LONG_PREFILL_TOKENS
+from ...qwen4_prefill import qwen4_prefill_tokens
 from .utils import get_device_props
 
 
@@ -137,8 +137,9 @@ def _launch_prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, 
     num_rows, width = x.shape
     cutoff = 2 * get_device_props(x.device.index)['multi_processor_count']
     long_cutoff = num_rows
-    if heads == 32 and num_rows // heads in LONG_PREFILL_TOKENS:
-        long_cutoff = LONG_PREFILL_TOKENS.start * heads - 1
+    prefill_tokens = qwen4_prefill_tokens()
+    if heads == 32 and num_rows // heads in prefill_tokens:
+        long_cutoff = prefill_tokens.start * heads - 1
     # Keep the original short rounding even when a short sequence shares
     # this launch with a long one. The order is chosen per fresh request.
     for rows, lower, upper, pair_squares in ((2, cutoff, 2 * cutoff, False),

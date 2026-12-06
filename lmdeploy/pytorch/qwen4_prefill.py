@@ -11,6 +11,19 @@ import torch
 from .model_inputs import get_step_ctx_manager
 
 LONG_PREFILL_TOKENS = range(512, 4353)
+MULTIMODAL_PREFILL_TOKENS = range(49, LONG_PREFILL_TOKENS.stop)
+
+
+def qwen4_prefill_tokens(context=None):
+    """Return the native prefill range for the current request batch."""
+    if context is None:
+        manager = get_step_ctx_manager()
+        context = manager.current_context() if manager is not None else None
+    if getattr(getattr(context, 'model_config', None), 'use_mrope', False) and not context.is_chunk:
+        # Image prompts commonly fall between the short and long text paths
+        # even before image spans are packed with other requests.
+        return MULTIMODAL_PREFILL_TOKENS
+    return LONG_PREFILL_TOKENS
 
 
 @cache
@@ -32,14 +45,14 @@ def _supports_periodic_checkpoints():
     return scan is not None and required <= signature(scan).parameters.keys()
 
 
-def plan_qwen4_prefill_checkpoints(lengths, histories, steps, *, is_chunk):
+def plan_qwen4_prefill_checkpoints(lengths, histories, steps, *, is_chunk, prefill_tokens=LONG_PREFILL_TOKENS):
     """Plan native exports without changing the packed forward.
 
     The SM90 API exports every N tokens. Use at most one FP32 scratch row per input row for the batch, including exports
     that will be discarded. If a common period would exceed that budget, prefer the latest offset and skip incompatible
     reservations. Short and chunked indexed prefills export their own exact offsets.
     """
-    if is_chunk or sum(lengths) not in LONG_PREFILL_TOKENS:
+    if is_chunk or sum(lengths) not in prefill_tokens:
         return steps, {}
     offsets = tuple(step - history if history < step < history + length else 0
                     for length, history, step in zip(lengths, histories, steps, strict=True))
@@ -68,12 +81,14 @@ def plan_qwen4_prefill_checkpoints(lengths, histories, steps, *, is_chunk):
                                       checkpoint_requests=torch.tensor(requests, dtype=torch.int64))
 
 
-def plan_qwen4_prefill_dispatch(lengths, histories, steps, *, is_chunk, indexed_restores):
+def plan_qwen4_prefill_dispatch(lengths, histories, steps, *, is_chunk, indexed_restores,
+                                prefill_tokens=LONG_PREFILL_TOKENS):
     """Keep a short batch of indexed restores on the indexed GDN path."""
     tokens = sum(lengths)
     use_indexed = 0 < tokens <= 48 and bool(indexed_restores) and all(indexed_restores)
-    native_shape = not is_chunk and (0 < tokens <= 48 or tokens in LONG_PREFILL_TOKENS)
-    planned, metadata = plan_qwen4_prefill_checkpoints(lengths, histories, steps, is_chunk=is_chunk)
+    native_shape = not is_chunk and (0 < tokens <= 48 or tokens in prefill_tokens)
+    planned, metadata = plan_qwen4_prefill_checkpoints(lengths, histories, steps, is_chunk=is_chunk,
+                                                       prefill_tokens=prefill_tokens)
     metadata['use_indexed_gdn'] = use_indexed
     indexed_checkpoint = use_indexed or not native_shape or hopper_chunk_gdn() is None
     return planned, metadata, indexed_checkpoint
@@ -81,10 +96,10 @@ def plan_qwen4_prefill_dispatch(lengths, histories, steps, *, is_chunk, indexed_
 
 def is_qwen4_long_prefill(tokens: int) -> bool:
     """Select a complete, bounded prefill backed by the compact state plan."""
-    if tokens not in LONG_PREFILL_TOKENS:
+    if not 49 <= tokens < LONG_PREFILL_TOKENS.stop:
         return False
     manager = get_step_ctx_manager()
     context = manager.current_context() if manager is not None else None
     if context is None or context.is_decoding or context.is_chunk:
         return False
-    return context.ssm_prefill_meta is not None
+    return context.ssm_prefill_meta is not None and tokens in qwen4_prefill_tokens(context)
