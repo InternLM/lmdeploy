@@ -54,11 +54,14 @@ def _prefill_qkv(X, W, State, Lengths, SeqIdx, Sources, Q, K, V, ROW_STRIDE: tl.
     slot = tl.load(Sources + sequence)
     offset = tl.arange(0, 32) * 4
     channel = head * 128 + offset
-    args: tl.constexpr = (ROW_STRIDE, UNIT_STRIDE, CHANNEL_STRIDE, TAP_STRIDE, UNITS)
-    y0 = _prefill_channel(X, W, State, token, start, channel, slot, *args)
-    y1 = _prefill_channel(X, W, State, token, start, channel + 1, slot, *args)
-    y2 = _prefill_channel(X, W, State, token, start, channel + 2, slot, *args)
-    y3 = _prefill_channel(X, W, State, token, start, channel + 3, slot, *args)
+    y0 = _prefill_channel(X, W, State, token, start, channel, slot, ROW_STRIDE,
+                          UNIT_STRIDE, CHANNEL_STRIDE, TAP_STRIDE, UNITS)
+    y1 = _prefill_channel(X, W, State, token, start, channel + 1, slot, ROW_STRIDE,
+                          UNIT_STRIDE, CHANNEL_STRIDE, TAP_STRIDE, UNITS)
+    y2 = _prefill_channel(X, W, State, token, start, channel + 2, slot, ROW_STRIDE,
+                          UNIT_STRIDE, CHANNEL_STRIDE, TAP_STRIDE, UNITS)
+    y3 = _prefill_channel(X, W, State, token, start, channel + 3, slot, ROW_STRIDE,
+                          UNIT_STRIDE, CHANNEL_STRIDE, TAP_STRIDE, UNITS)
     if head < 2 * KEY_HEADS:
         # The first contracted pair rounds channel 1's square before adding
         # channel 0's product. Reversing the pair changes BF16 midpoint ties.
