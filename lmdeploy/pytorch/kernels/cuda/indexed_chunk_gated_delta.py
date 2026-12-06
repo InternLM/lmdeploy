@@ -38,8 +38,8 @@ def _wide_output_kernel():
 
 
 def _try_wide_gdn_output(q, k, v, h, g, scale, cu_seqlens, chunk_indices, state_v_first):
-    if (q.shape[0] != 1 or q.shape[1] < 512 or q.shape[1] % 64 or q.shape[2:] != (32, 128)
-            or v.shape != q.shape or q.dtype != torch.bfloat16 or not q.is_cuda or not state_v_first or cu_seqlens is None
+    if (q.shape[0] != 1 or q.shape[1] < 512 or q.shape[1] % 64 or q.shape[2:] not in ((16, 128), (32, 128))
+            or k.shape != q.shape or v.shape != (*q.shape[:2], 32, 128) or q.dtype != torch.bfloat16 or not q.is_cuda or not state_v_first or cu_seqlens is None
             or cu_seqlens.numel() != 2 or not _is_h200(q.device)):
         return None
     kernel = _wide_output_kernel()
@@ -49,7 +49,7 @@ def _try_wide_gdn_output(q, k, v, h, g, scale, cu_seqlens, chunk_indices, state_
     # Use the same four K=32 partial products per output. A single value tile
     # per head shares all Q/K loads and the intra-chunk QK product across V.
     kernel[(1, len(chunk_indices), 32)](q, k, v, h, g, None, output, cu_seqlens, chunk_indices, scale,
-                                        q.size(1), 32, 32, 128, 128, 64, 32, 128, True, False, True, True,
+                                        q.size(1), q.size(2), 32, 128, 128, 64, 32, 128, True, False, True, True,
                                         num_warps=8, num_stages=3)
     return output
 

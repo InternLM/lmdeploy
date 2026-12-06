@@ -147,7 +147,7 @@ def prefill_gates(a, b, a_log, dt_bias):
 def _indexed_prefill_conv_qkv(X, Weight, History, Source, Out, TOKENS: tl.constexpr, SLOTS: tl.constexpr,
                              X_STRIDE: tl.constexpr, SLOT_STRIDE: tl.constexpr, CHANNEL_STRIDE: tl.constexpr,
                              TAP_STRIDE: tl.constexpr, FIRST_CHANNEL: tl.constexpr, VALUE: tl.constexpr,
-                             BT: tl.constexpr, BC: tl.constexpr):
+                             GROUPED_QK: tl.constexpr, BT: tl.constexpr, BC: tl.constexpr):
     token_tile, head = tl.program_id(0), tl.program_id(1)
     row = token_tile * BT + tl.arange(0, BT)
     feature = tl.arange(0, BC)
@@ -177,9 +177,13 @@ def _indexed_prefill_conv_qkv(X, Weight, History, Source, Out, TOKENS: tl.conste
         x = conv.to(tl.float32)
         inverse_norm = 1.0 / tl.sqrt(tl.sum(x * x, axis=1) + 1e-6)
         x = x * inverse_norm[:, None]
-        offset = row[:, None] * 4096 + (2 * head) * BC + feature[None, :]
-        tl.store(Out + offset, x, mask)
-        tl.store(Out + offset + BC, x, mask)
+        if GROUPED_QK:
+            offset = row[:, None] * 2048 + head * BC + feature[None, :]
+            tl.store(Out + offset, x, mask)
+        else:
+            offset = row[:, None] * 4096 + (2 * head) * BC + feature[None, :]
+            tl.store(Out + offset, x, mask)
+            tl.store(Out + offset + BC, x, mask)
 
 
 @triton.jit
@@ -197,10 +201,12 @@ def _indexed_prefill_gates(A, B, LogScale, Bias, G, Beta, N: tl.constexpr,
     tl.store(Beta + index, beta, mask)
 
 
-def indexed_prefill_inputs(x, weight, conv, source, a, b, a_log_exp, dt_bias):
+def indexed_prefill_inputs(x, weight, conv, source, a, b, a_log_exp, dt_bias, *, grouped_qk=False):
     """Prepare one indexed Qwen4 prefill with the existing BF16 and FP32 boundaries."""
     rows = x.size(0)
-    q, k, v = (x.new_empty((1, rows, 32, 128)) for _ in range(3))
+    q_heads = 16 if grouped_qk else 32
+    q, k = (x.new_empty((1, rows, q_heads, 128)) for _ in range(2))
+    v = x.new_empty((1, rows, 32, 128))
     bt = 16
     for output, first_channel in ((q, 0), (k, 2048), (v, 4096)):
         value = first_channel == 4096
@@ -208,7 +214,7 @@ def indexed_prefill_inputs(x, weight, conv, source, a, b, a_log_exp, dt_bias):
         blocks = (4096 if value else 2048) // bc
         _indexed_prefill_conv_qkv[(triton.cdiv(rows, bt), blocks)](
             x, weight, conv, source, output, rows, conv.size(0), x.stride(0), *conv.stride(),
-            first_channel, value, bt, bc, num_warps=4)
+            first_channel, value, grouped_qk, bt, bc, num_warps=4)
     log_decay = a.new_empty((1, rows, 32), dtype=torch.float32)
     beta = b.new_empty((1, rows, 32))
     _indexed_prefill_gates[(triton.cdiv(a.numel(), 256),)](

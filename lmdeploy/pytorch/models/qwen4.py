@@ -132,8 +132,12 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
         elif is_chunk:
             from ..kernels.cuda.causal_conv1d import _export_conv_history
             from ..kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_gated_delta_rule
+            from ..kernels.cuda.indexed_chunk_state import _is_h200
 
-            prepared = gdn.indexed_prefill_inputs(x, taps, conv, source, a, b, self.get_A_log_exp(), self.dt_bias)
+            # The wide FLA output kernel addresses one Q/K head per value-head group.
+            grouped_qk = tokens in (4032, 4096) and _is_h200(x.device)
+            prepared = gdn.indexed_prefill_inputs(x, taps, conv, source, a, b, self.get_A_log_exp(), self.dt_bias,
+                                                  grouped_qk=grouped_qk)
             export = _export_conv_history(self.conv_dim, 4, x.dtype, x.stride(0), conv.stride(), source.dtype, False)
             export(x.T, conv, source, dest, prefill.cu_seqlens, None, None)
             core = indexed_chunk_gated_delta_rule(
