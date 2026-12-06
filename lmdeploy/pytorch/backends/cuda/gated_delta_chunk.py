@@ -5,7 +5,7 @@
 import torch
 from torch.nn import functional as F
 
-from ..gated_delta_chunk import GatedDeltaChunkImpl, GatedDeltaDecodeMetadata
+from ..gated_delta_chunk import GatedDeltaChunkImpl, GatedDeltaChunkMetadata, GatedDeltaDecodeMetadata
 
 
 def _neg_exp_a_log(weights):
@@ -21,6 +21,19 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         self.value_width = spec.num_value_heads * spec.value_head_dim
         self.split_sizes = (self.key_width, self.key_width, self.value_width, self.value_width,
                             spec.num_value_heads, spec.num_value_heads)
+
+    def build_metadata(self, starts, offsets, state_ids, device, checkpoints=None):
+        from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import use_gdn_recurrent_append
+
+        starts_t = tuple(map(int, starts))
+        offsets_t = tuple(map(int, offsets))
+        counts = tuple(b - a for a, b in zip(offsets_t, offsets_t[1:]))
+        valid = (bool(counts) and len(offsets_t) == len(starts_t) + 1
+                 and offsets_t[0] == 0 and all(s > 0 for s in starts_t) and all(n > 0 for n in counts))
+        recurrent = (valid and not all(n == 1 for n in counts)
+                     and use_gdn_recurrent_append(max(counts), offsets_t[-1], torch.device(device)))
+        return GatedDeltaChunkMetadata.build(starts_t, offsets_t, state_ids, device, checkpoints,
+                                             include_chunk_indices=not recurrent, include_conv_chunks=True)
 
     def _project(self, q, k, v, weights):
         from lmdeploy.pytorch.kernels.cuda import packed_linear as _packed_linear
@@ -206,7 +219,7 @@ class CudaGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import chunk_delta_rule
         from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import use_gdn_recurrent_append
 
-        if use_gdn_recurrent_append(plan):
+        if use_gdn_recurrent_append(plan.max_warm_append, plan.num_tokens, plan.state_ids.device):
             return _gdn_append.recurrent_append(convolved, alpha, beta, weights.a_log, weights.dt_bias,
                                                 cache.recurrent_state, plan, self.spec)
         slots = plan.state_ids

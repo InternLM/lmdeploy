@@ -106,6 +106,7 @@ def test_framework_two_clocks_continuation_and_dummy(monkeypatch):
                     num_attention_heads=24, num_key_value_heads=24, hidden_size=4096)
     # Operator fixture: the small-width parameter tree is not a deployable NCP model.
     base = make_model(c, device='cpu').cuda()
+    assert base.model.encoder.mla_attention._get_attention(torch.device('cuda')).impl.num_splits == 1
 
     class MLAConsumer(type(base)):
         def prepare_inputs_for_generation(self, *args, **kwargs):
@@ -226,9 +227,10 @@ def test_yarn_long_positions(positions):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA FA3 attention')
-def test_paged_prefill_defaults_num_splits_to_one():
+@pytest.mark.parametrize('num_splits', [0, 1, 2])
+def test_paged_prefill_respects_num_splits(num_splits):
     pytest.importorskip('flash_attn_interface')
     from lmdeploy.pytorch.nn.attention import Attention
 
-    attention = Attention(2, 64, paged_prefill=True, device='cuda')
-    assert attention.impl.num_splits == 1
+    attention = Attention(2, 64, paged_prefill=True, num_splits=num_splits, device='cuda')
+    assert attention.impl.num_splits == num_splits

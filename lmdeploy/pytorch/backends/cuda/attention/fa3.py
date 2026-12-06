@@ -299,7 +299,7 @@ class FA3Impl(TritonAttentionImpl):
         if num_splits < 0 or (num_splits and not paged_prefill):
             raise ValueError('A fixed nonnegative split policy requires the all-paged FA3 path.')
         self.paged_prefill = paged_prefill
-        self.num_splits = 1 if (paged_prefill and num_splits == 0) else num_splits
+        self.num_splits = num_splits
         super().__init__(
             num_heads=num_heads,
             head_size=head_size,

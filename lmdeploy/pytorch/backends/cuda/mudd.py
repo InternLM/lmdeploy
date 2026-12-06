@@ -56,13 +56,19 @@ def _refresh_tensor(existing: torch.Tensor | None, value: torch.Tensor) -> torch
     return existing
 
 
-class CudaSelfMuddImpl(SelfMuddImpl):
+class CudaSelfMuddImpl(torch.nn.Module, SelfMuddImpl):
     def __init__(self, spec: SelfMuddBuildSpec):
-        self.prefill_layout = None
+        super().__init__()
         self.spec = spec
         self.self_scores_runtime = None
-        self.packed_decode_w1 = None
-        self.padded_router_w1 = None
+        for name in ('packed_decode_w1', 'padded_router_w1', 'prefill_w1', 'prefill_w1_fragments', 'prefill_w2'):
+            self.register_buffer(name, None, persistent=False)
+
+    @property
+    def prefill_layout(self):
+        if self.prefill_w1 is None:
+            return None
+        return self.prefill_w1, self.prefill_w1_fragments, self.prefill_w2
 
     def supports_input_norm(self, current: torch.Tensor) -> bool:
         from lmdeploy.pytorch.kernels.cuda.mudd.selection import supports_fused_routes
@@ -78,12 +84,11 @@ class CudaSelfMuddImpl(SelfMuddImpl):
         if supports_fused_routes(spec, router_w1) and _hopper_self() is not None:
             from lmdeploy.pytorch.kernels.cuda.mudd.self_route.hopper import prepare_prefill_layout
             layout = prepare_prefill_layout(router_w1, router_w2, spec.num_sources, spec.compute_streams)
-            if self.prefill_layout is None or len(self.prefill_layout) != len(layout):
-                self.prefill_layout = layout
-            else:
-                self.prefill_layout = tuple(
-                    _refresh_tensor(dst, src) for dst, src in zip(self.prefill_layout, layout)
-                )
+            if self.prefill_layout is not None:
+                layout = tuple(_refresh_tensor(dst, src) for dst, src in zip(self.prefill_layout, layout))
+            self.prefill_w1, self.prefill_w1_fragments, self.prefill_w2 = layout
+        else:
+            self.prefill_w1 = self.prefill_w1_fragments = self.prefill_w2 = None
         if (spec.clock == 'text' and spec.num_sources == 2 and spec.compute_streams == 4
                 and spec.eps == 1e-6 and router_w1.is_cuda):
             from lmdeploy.pytorch.kernels.cuda.mudd.self_route import two_source_scores as _two_source_scores
@@ -144,10 +149,11 @@ class CudaSelfMuddImpl(SelfMuddImpl):
         )
 
 
-class CudaCrossMuddImpl(CrossMuddImpl):
+class CudaCrossMuddImpl(torch.nn.Module, CrossMuddImpl):
     def __init__(self, spec: CrossMuddBuildSpec):
+        super().__init__()
         self.spec = spec
-        self.padded_router_w1 = None
+        self.register_buffer('padded_router_w1', None, persistent=False)
 
     def prepare_weights(self, router_w1: torch.Tensor, router_w2: torch.Tensor) -> None:
         if self.spec.materialize_projection:

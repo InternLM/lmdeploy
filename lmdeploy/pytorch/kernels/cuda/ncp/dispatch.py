@@ -57,12 +57,13 @@ def use_hopper_packed_bmm(x: torch.Tensor, weight: torch.Tensor, bias, groups: i
             and is_hopper(x.device))
 
 
-def use_gdn_recurrent_append(plan) -> bool:
+def use_gdn_recurrent_append(max_warm_append, num_tokens, device) -> bool:
     """Measured per clock on Hopper; keep cold rows on chunk arithmetic."""
-    return (plan.max_warm_append is not None
-            and plan.max_warm_append <= GDN_RECURRENT_APPEND_MAX_WARM
-            and plan.num_tokens <= GDN_RECURRENT_APPEND_MAX_TOKENS
-            and is_hopper(plan.state_ids.device))
+    return (max_warm_append is not None
+            and max_warm_append <= GDN_RECURRENT_APPEND_MAX_WARM
+            and num_tokens <= GDN_RECURRENT_APPEND_MAX_TOKENS
+            and device.type == 'cuda'
+            and is_hopper(device))
 
 
 def use_gdn_dense_out_proj(flat: torch.Tensor, weight: torch.Tensor) -> bool:

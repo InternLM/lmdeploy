@@ -54,12 +54,56 @@ def test_metadata_grouping_and_empty_concept():
     assert torch.equal(eager.chunk_indices, plan.chunk_indices)
     assert torch.equal(eager.chunk_offsets, plan.chunk_offsets)
     assert torch.equal(eager.convolutions[1].conv_chunks, plan.convolutions[1].conv_chunks)
+    conv_only = GatedDeltaChunkMetadata.build([0, 66, 127], [0, 65, 68, 69], [4, 2, 1], 'cpu',
+                                              include_chunk_indices=False, include_conv_chunks=True)
+    assert conv_only._chunk_indices is conv_only._chunk_offsets is None
+    assert conv_only.convolutions[1]._conv_chunks is not None
+    assert torch.equal(conv_only.convolutions[1].conv_chunks, plan.convolutions[1].conv_chunks)
     cold = GatedDeltaChunkMetadata.build([0, 0], [0, 65, 68], [4, 2], 'cpu')
     assert cold.input_slots is None
     assert cold.convolutions[0].rows is None
     empty = GatedDeltaChunkMetadata.build([], [0], [], 'cpu')
     assert empty.num_tokens == 0
     assert not empty.convolutions
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason='Hopper append dispatch')
+@pytest.mark.parametrize(('starts', 'offsets', 'recurrent'), [
+    ([4096], [0, 256], True),
+    ([4096], [0, 257], False),
+    ([4096, 1024], [0, 256, 512], True),
+    ([4096, 1024, 24], [0, 256, 512, 513], False),
+    ([0, 4096], [0, 8, 136], False),
+    ([0], [0, 512], False),
+    ([4096], [0, 1], False),
+])
+def test_gdn_operator_packs_indices_for_selected_path(starts, offsets, recurrent):
+    from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkBuildSpec
+    from lmdeploy.pytorch.kernels.cuda.ncp.dispatch import use_gdn_recurrent_append
+    from lmdeploy.pytorch.nn.gated_delta import GatedDeltaChunk
+
+    op = GatedDeltaChunk(GatedDeltaChunkBuildSpec(1, 2, 128, 128, 4, 1e-6))
+    slots = tuple(range(1, len(starts) + 1))
+    ref = GatedDeltaChunkMetadata.build(starts, offsets, slots, 'cpu')
+    plan = op.build_metadata(starts, offsets, slots, 'cuda')
+    assert use_gdn_recurrent_append(plan.max_warm_append, plan.num_tokens, plan.state_ids.device) is recurrent
+    base = plan.cu_seqlens.untyped_storage().data_ptr()
+
+    def check_index(actual, expected):
+        assert actual.untyped_storage().data_ptr() == base
+        assert torch.equal(actual.cpu(), expected)
+
+    if recurrent or plan.decode_only:
+        assert plan._chunk_indices is plan._chunk_offsets is None
+    else:
+        check_index(plan.chunk_indices, ref.chunk_indices)
+        check_index(plan.chunk_offsets, ref.chunk_offsets)
+    for group, expected in zip(plan.convolutions, ref.convolutions):
+        if group.kind == 'append':
+            check_index(group.conv_chunks, expected.conv_chunks)
+        else:
+            assert group.conv_chunks is None
 
 
 def make_gdn_model(rows=256, requests=3):
@@ -744,7 +788,7 @@ def test_gdn_finish_output_projection_dispatch(monkeypatch, capability, dtype, r
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-def test_zero_centered_rms_norm_shapes_edges_and_optional_te_parity():
+def test_zero_centered_rms_norm_empty_and_fallback():
     from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import zero_centered_rms_norm
 
     gen = torch.Generator(device='cuda').manual_seed(2026)
@@ -760,14 +804,36 @@ def test_zero_centered_rms_norm_shapes_edges_and_optional_te_parity():
     expected64 = ((xf * torch.rsqrt((xf * xf).mean(-1, keepdim=True) + 1e-6)) * (w64.float() + 1.0)).to(torch.bfloat16)
     assert torch.equal(zero_centered_rms_norm(x64, w64, 1e-6), expected64)
 
-    # Optional bitwise check against Transformer Engine when present.
-    try:
-        import transformer_engine  # noqa: F401
-        import transformer_engine_torch as tex
-        from transformer_engine.pytorch.constants import TE_DType
-    except ImportError:
-        return
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_zero_centered_rms_norm_bf16_reference():
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import zero_centered_rms_norm
+
+    def expand(values):
+        return torch.tensor(values, dtype=torch.bfloat16, device='cuda').repeat_interleave(32, dim=-1)
+
+    # Frozen TE 2.14.1 rmsnorm_fwd outputs on H200 with zero_centered_gamma=True.
+    # Nine rows exercise the last partially populated block. The first gamma
+    # distinguishes FP32 addition from rounding (1 + weight) early in BF16.
+    x = expand([[0.001, -0.002, 0.003, -0.004], [1, -1.5, 2.25, -3.5], [0.125, -0.5, 64, -12]])
+    w = expand([0.00390625, -0.125, -1.25, 0.5])
+    expected = expand([[0.34375, -0.6015625, -0.2578125, -2.0625],
+                       [0.443359375, -0.578125, -0.248046875, -2.3125],
+                       [0.0038604736328125, -0.013427734375, -0.4921875, -0.5546875]])
+    torch.testing.assert_close(zero_centered_rms_norm(x.repeat(3, 1), w, 1e-6), expected.repeat(3, 1),
+                               rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_zero_centered_rms_norm_te_parity():
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_chunk import zero_centered_rms_norm
+
+    pytest.importorskip('transformer_engine')
+    tex = pytest.importorskip('transformer_engine_torch')
+    TE_DType = pytest.importorskip('transformer_engine.pytorch.constants').TE_DType
+
+    gen = torch.Generator(device='cuda').manual_seed(2026)
+    w = torch.randn(128, device='cuda', dtype=torch.bfloat16, generator=gen) * 0.5
     for rows in (1, 7, 17, 127, 256):
         x = torch.randn((rows, 32, 128), device='cuda', dtype=torch.bfloat16, generator=gen)
         actual = zero_centered_rms_norm(x, w, 1e-6)

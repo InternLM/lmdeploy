@@ -309,6 +309,14 @@ def test_text_self_route_graph_uses_reloaded_projection(packed_layout, monkeypat
     assert 'packed_decode_w1' not in route.state_dict()
     assert not hasattr(route, 'packed_decode_w1')
     assert not hasattr(route, 'padded_router_w1')
+    keys = set(reference.state_dict())
+    for device in ('cpu', 'cuda'):
+        route.to(device)
+        impl = route.operator.impl
+        assert impl.packed_decode_w1.device.type == device
+        for tensor in impl.prefill_layout or ():
+            assert tensor.device.type == device
+        assert set(route.state_dict()) == keys
     address = route.operator.impl.packed_decode_w1.data_ptr()
     x = torch.randn(7, 4096, device='cuda', dtype=torch.bfloat16, generator=generator)
     history = (torch.randn(x.shape, device=x.device, dtype=x.dtype, generator=generator),)
@@ -328,3 +336,18 @@ def test_text_self_route_graph_uses_reloaded_projection(packed_layout, monkeypat
     assert any(not torch.equal(a, b) for a, b in zip(before, expected))
     for actual, ref in zip(captured, expected):
         torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('kind', ['self', 'cross'])
+def test_padded_router_projection_moves_to_meta(kind):
+    config = make_config()
+    if kind == 'self':
+        route = NCPSelfRoute(config, 7, 8, torch.bfloat16, 'cpu')
+    else:
+        route = NCPCrossRoute(config, 3, torch.bfloat16, 'cpu', 'decoder')
+    keys = set(route.state_dict())
+    route.prepare_router_weights()
+    assert route.operator.impl.padded_router_w1.device.type == 'cpu'
+    route.to('meta')
+    assert route.operator.impl.padded_router_w1.device.type == 'meta'
+    assert set(route.state_dict()) == keys

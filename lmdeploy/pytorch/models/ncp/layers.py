@@ -200,7 +200,7 @@ class NCPMLAttention(nn.Module):
             from lmdeploy.pytorch.nn.attention import Attention
             c = self.config
             self.attention = Attention(c.num_attention_heads, c.qk_head_dim + c.qk_pos_emb_head_dim,
-                                       v_head_size=c.v_head_dim, paged_prefill=True, device=device)
+                                       v_head_size=c.v_head_dim, paged_prefill=True, num_splits=1, device=device)
         return self.attention
 
     def prepare_metadata(self, stage, block_offsets, page_size, rotary, *, decode_padding=0):

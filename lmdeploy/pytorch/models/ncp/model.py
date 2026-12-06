@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from lmdeploy.pytorch.backends.concept_state import ConceptState
-from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata, GatedDeltaDecodeMetadata
+from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
 from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec
 from lmdeploy.pytorch.configurations.ncp import validate_ncp_config, validate_ncp_geometry
@@ -46,6 +46,8 @@ class NCPStack(nn.Module):
         clock = 'concept' if stage == 'predictor' else 'text'
         self.layers = nn.ModuleList(
             NCPLayer(config, index, dtype, device, layer_id=offset + index, clock=clock) for index in range(depth))
+        self.gdn_layer_index = next(
+            i for i, layer in enumerate(self.layers) if isinstance(layer.attention, NCPGatedDeltaNet))
         self.mla_layer_index = next(
             i for i, layer in enumerate(self.layers) if isinstance(layer.attention, NCPMLAttention))
         self.final_norm = NCPNorm(config.hidden_size, config.layernorm_epsilon, 'zero_centered', dtype, device)
@@ -54,6 +56,10 @@ class NCPStack(nn.Module):
             for count in source_counts)
         self.concept_routes = (nn.ModuleList(NCPConceptInjection(config, dtype, device) for _ in range(depth))
                                if stage == 'decoder' else None)
+
+    @property
+    def gdn_attention(self):
+        return self.layers[self.gdn_layer_index].attention
 
     @property
     def mla_attention(self):
@@ -401,14 +407,16 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, NCPGraphMixin):
 
     def _build_phase_attention_metadata(self, metadata, pages, kernel_block_size, text_targets, concept_targets,
                                         device):
-        layers = (self.model.encoder.mla_attention, self.model.predictor.mla_attention)
+        stacks = (self.model.encoder, self.model.predictor)
         gdn, mla = [], []
-        for stage, layer, divisor, targets in zip((metadata.text, metadata.concept), layers, (1, 4),
+        for stage, stack, divisor, targets in zip((metadata.text, metadata.concept), stacks, (1, 4),
                                                   (text_targets, concept_targets)):
             if stage.num_tokens:
-                gdn.append(GatedDeltaChunkMetadata.build(stage.history_lengths, stage.query_offsets,
-                                                         stage.state_ids, device, targets))
-                mla.append(layer.prepare_metadata(stage, pages, kernel_block_size // divisor, self.rotary))
+                operator = stack.gdn_attention.gdn
+                gdn.append(operator.build_metadata(stage.history_lengths, stage.query_offsets,
+                                                   stage.state_ids, device, targets))
+                mla.append(stack.mla_attention.prepare_metadata(stage, pages, kernel_block_size // divisor,
+                                                                self.rotary))
             else:
                 gdn.append(None)
                 mla.append(None)

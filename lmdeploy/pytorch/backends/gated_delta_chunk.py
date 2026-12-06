@@ -23,6 +23,13 @@ import torch
 from .base import BuildSpec
 
 
+def _chunk_pairs(counts, size):
+    for row, count in enumerate(counts):
+        for chunk in range((count + size - 1) // size):
+            yield row
+            yield chunk
+
+
 class _IndexPool:
     def __init__(self, dtype):
         self.dtype = dtype
@@ -57,12 +64,7 @@ class GatedDeltaSequenceBatch:
             return self._conv_chunks
         if self.kind != 'append':
             return None
-        size = self.conv_chunk_size
-        values = [
-            value for row, count in enumerate(self.counts)
-            for chunk in range((count + size - 1) // size)
-            for value in (row, chunk)
-        ]
+        values = list(_chunk_pairs(self.counts, self.conv_chunk_size))
         return torch.tensor(values, dtype=torch.int32, device=self.cu_seqlens.device).view(-1, 2)
 
 
@@ -142,16 +144,19 @@ class GatedDeltaChunkMetadata:
     _chunk_indices: torch.Tensor | None = None
     _chunk_offsets: torch.Tensor | None = None
 
+    @classmethod
+    def _pack_chunks(cls, pool, counts):
+        size = cls.chunk_size
+        chunks = pool.add(_chunk_pairs(counts, size))
+        offsets = pool.add(accumulate(((n + size - 1) // size for n in counts), initial=0))
+        return chunks, offsets
+
     @cached_property
     def _chunk_layout(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self._chunk_indices is not None and self._chunk_offsets is not None:
             return self._chunk_indices, self._chunk_offsets
         pool = _IndexPool(torch.int32)
-        size = self.chunk_size
-        chunk_counts = [(length + size - 1) // size for length in self.counts] if not self.decode_only else []
-        chunks = pool.add(value for i, count in enumerate(chunk_counts)
-                          for chunk in range(count) for value in (i, chunk))
-        chunk_offsets = pool.add(accumulate(chunk_counts, initial=0))
+        chunks, chunk_offsets = self._pack_chunks(pool, () if self.decode_only else self.counts)
         pool.upload(self.cu_seqlens.device)
         return pool.gpu[chunks].view(-1, 2), pool.gpu[chunk_offsets]
 
@@ -171,7 +176,15 @@ class GatedDeltaChunkMetadata:
         return rows, cu.new_full((len(self.starts),), -1)
 
     @classmethod
-    def build(cls, starts, offsets, state_ids, device, checkpoints=None, *, include_chunk_indices: bool = False):
+    def build(cls, starts, offsets, state_ids, device, checkpoints=None, *, include_chunk_indices: bool = False,
+              include_conv_chunks: bool | None = None):
+        """Pack requested indices with sequence lengths in a single int32
+        upload.
+
+        Omitted chunk or convolution indices are materialized lazily on first access.
+        """
+        if include_conv_chunks is None:
+            include_conv_chunks = include_chunk_indices
         starts, offsets = tuple(map(int, starts)), tuple(map(int, offsets))
         counts = tuple(b - a for a, b in zip(offsets, offsets[1:]))
         if (len(offsets) != len(starts) + 1 or offsets[0] != 0 or any(s < 0 for s in starts)
@@ -198,11 +211,9 @@ class GatedDeltaChunkMetadata:
                     lengths = (0, *accumulate(member_counts))
                     group_slots = indices.add(state_ids[i] for i in members)
                     conv_chunks = None
-                    if include_chunk_indices and kind == 'append':
+                    if include_conv_chunks and kind == 'append':
                         size = GatedDeltaSequenceBatch.conv_chunk_size
-                        conv_chunks = cumulative.add(value for row, count in enumerate(member_counts)
-                                                     for chunk in range((count + size - 1) // size)
-                                                     for value in (row, chunk))
+                        conv_chunks = cumulative.add(_chunk_pairs(member_counts, size))
                     groups.append((kind, group_slots, rows, cumulative.add(lengths), member_counts, conv_chunks))
         checkpoint = GatedDeltaCheckpoint.build(checkpoints, state_ids, counts, offsets, starts, device)
         slots = indices.add(state_ids)
@@ -210,12 +221,9 @@ class GatedDeltaChunkMetadata:
                        if (any(starts) or (checkpoint is not None and checkpoint.ids is not None))
                        and not decode_only else None)
         chunks = chunk_offsets = None
-        if include_chunk_indices:
-            size = cls.chunk_size
-            chunk_counts = [(length + size - 1) // size for length in counts] if not decode_only else []
-            chunks = cumulative.add(value for i, count in enumerate(chunk_counts)
-                                    for chunk in range(count) for value in (i, chunk))
-            chunk_offsets = cumulative.add(accumulate(chunk_counts, initial=0))
+        max_warm_append = max(counts) if counts and all(starts) and not decode_only else None
+        if include_chunk_indices and counts and not decode_only:
+            chunks, chunk_offsets = cls._pack_chunks(cumulative, counts)
         indices.upload(device)
         cumulative.upload(device)
         convolutions = tuple(GatedDeltaSequenceBatch(kind, indices.gpu[members],
@@ -225,7 +233,6 @@ class GatedDeltaChunkMetadata:
                                                      cumulative.gpu[conv_chunks].view(-1, 2)
                                                      if conv_chunks is not None else None)
                              for kind, members, rows, span, member_counts, conv_chunks in groups)
-        max_warm_append = max(counts) if counts and all(starts) and not decode_only else None
         return cls(indices.gpu[slots], state_ids, starts, counts, offsets[-1], max_warm_append, decode_only,
                    indices.gpu[input_slots] if input_slots is not None else None,
                    cumulative.gpu[cu], cumulative.cpu[cu], convolutions, checkpoint,
@@ -258,6 +265,10 @@ class GatedDeltaChunkWeights:
 
 
 class GatedDeltaChunkImpl(ABC):
+    def build_metadata(self, starts, offsets, state_ids, device, checkpoints=None):
+        """Prepare metadata shared by all GDN layers on one clock."""
+        return GatedDeltaChunkMetadata.build(starts, offsets, state_ids, device, checkpoints)
+
     @abstractmethod
     def forward(self, q, k, v, weights, state, metadata, workspace):
         """Run a complete GDN layer for packed new Q/K/V input rows [T, D].
