@@ -289,15 +289,15 @@ class Qwen3VLVisionModel(nn.Module):
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
         self.qwen4_numerics = qwen4_numerics
+        self.patch_embed = Qwen3VLVisionPatchEmbed(config=config, dtype=dtype, device=device,
+                                                   use_linear_projection=qwen4_numerics)
+        vision_device = self.patch_embed.proj.weight.device
         self.use_fa3 = False
-        if (qwen4_numerics and device is not None and device.type == 'cuda' and torch.version.cuda is not None
-                and torch.cuda.get_device_capability(device) == (9, 0)):
+        if (qwen4_numerics and vision_device.type == 'cuda' and torch.version.cuda is not None
+                and torch.cuda.get_device_capability(vision_device) == (9, 0)):
             from lmdeploy.pytorch.backends.cuda.attention import use_fa3
 
             self.use_fa3 = use_fa3
-
-        self.patch_embed = Qwen3VLVisionPatchEmbed(config=config, dtype=dtype, device=device,
-                                                   use_linear_projection=qwen4_numerics)
 
         self.pos_embed = nn.Embedding(config.num_position_embeddings, config.hidden_size, dtype=dtype, device=device)
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)

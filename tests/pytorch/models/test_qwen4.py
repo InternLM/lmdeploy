@@ -78,7 +78,7 @@ def _config(fp8=False):
     return config
 
 
-def _build_cpu_model(fp8=False, *, multimodal=False, language_model_only=False, **text_overrides):
+def _build_cpu_model(fp8=False, *, multimodal=False, language_model_only=False, device=None, **text_overrides):
     config = _config(fp8)
     if multimodal:
         config.vision_config = PretrainedConfig(
@@ -95,7 +95,8 @@ def _build_cpu_model(fp8=False, *, multimodal=False, language_model_only=False, 
     build_ctx = BuildModelContext(language_model_only=language_model_only,
                                   state_cache_is_indexed=model_config.state_cache_is_indexed,
                                   quant_config=QuantizationConfig.from_config(config))
-    model = build_patched_model(model_config, device=torch.device('cpu'), build_model_ctx=build_ctx)
+    cpu = torch.device('cpu') if device is None else device
+    model = build_patched_model(model_config, device=cpu, build_model_ctx=build_ctx)
     return model, model_config
 
 
@@ -331,7 +332,7 @@ def test_qwen4_checkpoint_weight_formats(fp8):
 @pytest.mark.parametrize('fp8', [False, True])
 @torch.inference_mode()
 def test_qwen4_vision_weights_stay_bf16(fp8):
-    model, config = _build_cpu_model(fp8, multimodal=True)
+    model, config = _build_cpu_model(fp8, multimodal=True, device='cpu')
     assert config.use_mrope
     assert model.visual.patch_embed.use_linear_projection
     param = model.visual.blocks[0].attn.qkv.weight
