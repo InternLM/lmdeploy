@@ -7,7 +7,13 @@ import pytest
 import torch
 
 from lmdeploy.vl.constants import Modality
-from lmdeploy.vl.model.preprocess_utils import get_expanded_mm_items, get_override_size, get_processor_kwargs
+from lmdeploy.vl.model.preprocess_utils import (
+    MAX_PIXEL_BUDGET,
+    get_expanded_mm_items,
+    get_override_size,
+    get_processor_kwargs,
+)
+from lmdeploy.vl.model.qwen2 import Qwen2VLModel
 
 
 def test_processor_kwargs_preserve_pixel_aliases_and_copy_options():
@@ -94,6 +100,63 @@ def test_processor_kwargs_preserve_legacy_pixel_alias_semantics(options):
     processor = SimpleNamespace(size={'shortest_edge': 64, 'longest_edge': 1024})
     size = get_override_size(processor, options, 'image')
     assert get_processor_kwargs(processor, options, 'image') == ({} if size is None else {'size': size})
+
+
+def test_processor_kwargs_enforce_absolute_pixel_budget_limit():
+    processor = SimpleNamespace(size={'shortest_edge': 64, 'longest_edge': 1024})
+    assert get_processor_kwargs(processor, {'max_pixels': MAX_PIXEL_BUDGET}, 'image') == {
+        'size': {'shortest_edge': 64, 'longest_edge': MAX_PIXEL_BUDGET}}
+    for key in ('min_pixels', 'max_pixels'):
+        with pytest.raises(ValueError, match=f'{key} cannot exceed'):
+            get_processor_kwargs(processor, {key: MAX_PIXEL_BUDGET + 1}, 'image')
+    with pytest.raises(ValueError, match=r'\[video\] max_pixels cannot exceed'):
+        get_processor_kwargs(processor, {'max_pixels': MAX_PIXEL_BUDGET + 1}, 'video')
+
+
+@pytest.mark.parametrize('key', ['shortest_edge', 'longest_edge'])
+def test_processor_kwargs_limit_direct_request_size(key):
+    processor = SimpleNamespace(size={'shortest_edge': 64, 'longest_edge': 1024})
+    with pytest.raises(ValueError, match=f'{key} cannot exceed'):
+        get_processor_kwargs(processor, {'size': {key: MAX_PIXEL_BUDGET + 1}}, 'image')
+
+
+def test_processor_kwargs_limit_does_not_reject_server_owned_defaults():
+    processor = SimpleNamespace(size={'shortest_edge': 64, 'longest_edge': 1 << 31})
+    assert get_processor_kwargs(processor, {}, 'image') == {}
+
+
+def test_qwen2_legacy_preprocess_rejects_oversized_pixel_budget_before_processor():
+    from PIL import Image
+
+    image_processor = Mock()
+    model = Qwen2VLModel.__new__(Qwen2VLModel)
+    model.processor = SimpleNamespace(image_processor=image_processor)
+    messages = [{
+        'role': 'user',
+        'content': [{'type': 'image', 'data': Image.new('RGB', (8, 8)),
+                     'max_pixels': MAX_PIXEL_BUDGET + 1}],
+    }]
+    with pytest.raises(ValueError, match=r'\[image\] max_pixels cannot exceed'):
+        model.preprocess(messages)
+    image_processor.assert_not_called()
+
+
+def test_qwen2_legacy_preprocess_keeps_bounded_pixel_override():
+    from PIL import Image
+
+    image_processor = Mock(return_value={'image_grid_thw': torch.tensor([[1, 4, 4]])})
+    model = Qwen2VLModel.__new__(Qwen2VLModel)
+    model.processor = SimpleNamespace(image_processor=image_processor)
+    model.processor.image_processor.merge_size = 2
+    model.image_token_id = 42
+    image = Image.new('RGB', (8, 8))
+    messages = [{'role': 'user', 'content': [
+        {'type': 'image', 'data': image, 'max_pixels': 256}]}]
+
+    model.preprocess(messages)
+
+    image_processor.assert_called_once_with(
+        images=[image], return_tensors='pt', max_pixels=256)
 
 
 def test_processor_kwargs_ignore_loader_owned_options_without_mutating_request(monkeypatch):

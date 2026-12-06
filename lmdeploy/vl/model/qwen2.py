@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from lmdeploy.vl.model.base import VISION_MODELS, VisionModel
+from lmdeploy.vl.model.preprocess_utils import validate_pixel_budget
 
 
 @VISION_MODELS.register_module()
@@ -23,6 +24,8 @@ class Qwen2VLModel(VisionModel):
         outputs = []
         for modality, image, params in images:
             image_kwargs = {key: params[key] for key in params.keys() if key in optional_keys}
+            for key, value in image_kwargs.items():
+                validate_pixel_budget(key, value, modality)
             result = self.processor.image_processor(images=[image], return_tensors='pt', **image_kwargs)
             merge_length = self.processor.image_processor.merge_size**2
             image_tokens = result['image_grid_thw'].prod(dim=1) // merge_length
