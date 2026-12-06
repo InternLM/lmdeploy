@@ -78,7 +78,9 @@ class Qwen2_5_VLVisionAttention(nn.Module):
                  config: PretrainedConfig,
                  dtype: torch.dtype = None,
                  device: torch.device = None,
-                 prefix: str = ''):
+                 prefix: str = '',
+                 *,
+                 enable_fp32_rotary: bool = False):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         dim = config.hidden_size
@@ -98,7 +100,7 @@ class Qwen2_5_VLVisionAttention(nn.Module):
                                   prefix=add_prefix('qkv', prefix))
 
         # rotary embedding
-        self.apply_rotary_pos_emb = ApplyRotaryEmb()
+        self.apply_rotary_pos_emb = ApplyRotaryEmb(enable_fp32_compute=enable_fp32_rotary)
 
         # attention
         self.attention = FlashAttention(
@@ -119,8 +121,12 @@ class Qwen2_5_VLVisionAttention(nn.Module):
             prefix=add_prefix('proj', prefix),
         )
 
-    def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor,
-                rotary_pos_emb: tuple[torch.FloatTensor, torch.FloatTensor]) -> torch.Tensor:
+    def forward(self,
+                hidden_states: torch.Tensor,
+                cu_seqlens: torch.Tensor,
+                rotary_pos_emb: tuple[torch.FloatTensor, torch.FloatTensor],
+                *,
+                fa3_max_seqlen: int | None = None) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
         # qkv proj
         qkv_states = self.qkv(hidden_states)
@@ -131,13 +137,24 @@ class Qwen2_5_VLVisionAttention(nn.Module):
         cos, sin = rotary_pos_emb
         q, k = self.apply_rotary_pos_emb(q, k, cos, sin)
 
-        attn_output = self.attention(
-            q,
-            k,
-            v,
-            q_start_loc=cu_seqlens[:-1],
-            q_seqlens=cu_seqlens[1:] - cu_seqlens[:-1],
-        )
+        if fa3_max_seqlen is None:
+            attn_output = self.attention(q,
+                                         k,
+                                         v,
+                                         q_start_loc=cu_seqlens[:-1],
+                                         q_seqlens=cu_seqlens[1:] - cu_seqlens[:-1])
+        else:
+            from lmdeploy.pytorch.third_party.flash_attn_interface import flash_attn_varlen_func
+
+            attn_output = flash_attn_varlen_func(q.contiguous(),
+                                                k.contiguous(),
+                                                v,
+                                                cu_seqlens_q=cu_seqlens,
+                                                cu_seqlens_k=cu_seqlens,
+                                                max_seqlen_q=fa3_max_seqlen,
+                                                max_seqlen_k=fa3_max_seqlen,
+                                                softmax_scale=self.head_dim**-0.5,
+                                                causal=False)
 
         attn_output = attn_output.reshape(seq_length, -1)
 

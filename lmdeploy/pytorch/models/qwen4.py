@@ -542,7 +542,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                     or getattr(vision_config, 'deepstack_visual_indexes', None)):
                 raise ValueError('Unsupported Qwen4 vision geometry. Expected a 2x2 merge and no DeepStack.')
             self.visual = Qwen3VLVisionModel(vision_config, dtype=dtype, device=device, prefix='model.visual',
-                                            norm_eps=text_config.rms_norm_eps, linear_patch_projection=True)
+                                            norm_eps=text_config.rms_norm_eps, qwen4_numerics=True)
             self.input_processor = Qwen4ImageInputProcessor(config, dtype)
         self._pending_weights: dict[str, _WeightTarget] | None = None
         if hopper_reference:
@@ -684,11 +684,14 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         pixels = torch.cat([image.data for _, image in images]).to(inputs_embeds)
         freqs = self.visual.rot_pos_emb(grid_thw).repeat(1, 2)
         pos_embeds = self.visual.fast_pos_embed_interpolate(grid_thw.tolist())
-        cu_seqlens = grid_thw.prod(dim=-1).cumsum(dim=0, dtype=torch.int32).to(pixels.device)
+        patch_lengths = grid_thw.prod(dim=-1)
+        cu_seqlens = patch_lengths.cumsum(dim=0, dtype=torch.int32).to(pixels.device)
+        attention_kwargs = {'fa3_max_seqlen': int(patch_lengths.max())} if self.visual.use_fa3 else {}
         image_embeds, _ = self.visual(pixels,
                                       cu_seqlens=cu_seqlens,
                                       rotary_pos_emb=(freqs.cos().to(pixels), freqs.sin().to(pixels)),
-                                      pos_embeds=pos_embeds)
+                                      pos_embeds=pos_embeds,
+                                      **attention_kwargs)
         # Image spans use absolute request indices. Convert to packed indices
         # after subtracting the cached/chunked history of each request.
         packed_starts = context.q_start_loc - (context.kv_seqlens - context.q_seqlens)

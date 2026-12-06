@@ -199,24 +199,33 @@ class Qwen3VLVisionBlock(nn.Module):
         device: torch.device = None,
         prefix: str = '',
         norm_eps: float = 1e-6,
+        *,
+        enable_fp32_rotary: bool = False,
     ):
         super().__init__()
         self.layer_idx = layer_idx
         self.norm1 = LayerNorm(config.hidden_size, eps=norm_eps, dtype=dtype, device=device)
         self.norm2 = LayerNorm(config.hidden_size, eps=norm_eps, dtype=dtype, device=device)
 
-        self.attn = Qwen3VLVisionAttention(config, dtype=dtype, device=device, prefix=add_prefix('attn', prefix))
+        self.attn = Qwen3VLVisionAttention(config,
+                                           dtype=dtype,
+                                           device=device,
+                                           prefix=add_prefix('attn', prefix),
+                                           enable_fp32_rotary=enable_fp32_rotary)
 
         self.mlp = Qwen3VLVisionMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
 
     def forward(self,
                 hidden_states: torch.Tensor,
                 cu_seqlens: torch.Tensor,
-                rotary_pos_emb: torch.Tensor | None = None) -> torch.Tensor:
+                rotary_pos_emb: torch.Tensor | None = None,
+                *,
+                fa3_max_seqlen: int | None = None) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
             rotary_pos_emb=rotary_pos_emb,
+            fa3_max_seqlen=fa3_max_seqlen,
         )
         hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
         return hidden_states
@@ -275,13 +284,20 @@ class Qwen3VLVisionModel(nn.Module):
                  prefix: str = '',
                  norm_eps: float = 1e-6,
                  *,
-                 linear_patch_projection: bool = False):
+                 qwen4_numerics: bool = False):
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
+        self.qwen4_numerics = qwen4_numerics
+        self.use_fa3 = False
+        if (qwen4_numerics and device is not None and device.type == 'cuda' and torch.version.cuda is not None
+                and torch.cuda.get_device_capability(device) == (9, 0)):
+            from lmdeploy.pytorch.backends.cuda.attention import use_fa3
+
+            self.use_fa3 = use_fa3
 
         self.patch_embed = Qwen3VLVisionPatchEmbed(config=config, dtype=dtype, device=device,
-                                                   use_linear_projection=linear_patch_projection)
+                                                   use_linear_projection=qwen4_numerics)
 
         self.pos_embed = nn.Embedding(config.num_position_embeddings, config.hidden_size, dtype=dtype, device=device)
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
@@ -295,7 +311,8 @@ class Qwen3VLVisionModel(nn.Module):
                                dtype=dtype,
                                device=device,
                                prefix=add_prefix(f'blocks.{layer_idx}', prefix),
-                               norm_eps=norm_eps) for layer_idx in range(config.depth)
+                               norm_eps=norm_eps,
+                               enable_fp32_rotary=qwen4_numerics) for layer_idx in range(config.depth)
         ])
         self.merger = Qwen3VLVisionPatchMerger(config=config,
                                                use_postshuffle_norm=False,
@@ -359,6 +376,17 @@ class Qwen3VLVisionModel(nn.Module):
 
         return rotary_pos_emb
 
+    def _pos_embed_axis(self, size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        end = self.num_grid_per_side - 1
+        if self.qwen4_numerics:
+            steps = torch.arange(size, dtype=torch.float32, device=device)
+            scale = end / (size - 1) if size > 1 else 0.0
+            lower = (steps * scale).long()
+            return lower, torch.add(-lower.float(), steps, alpha=scale)
+        positions = torch.linspace(0, end, size, dtype=torch.float32, device=device)
+        lower = positions.long()
+        return lower, positions - lower
+
     # copy from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3_vl.py#L474
     def fast_pos_embed_interpolate(self, grid_thw: list[list[int]]) -> torch.Tensor:
         num_grid_per_side = self.num_grid_per_side
@@ -368,16 +396,10 @@ class Qwen3VLVisionModel(nn.Module):
 
         outputs = []
         for t, h, w in grid_thw:
-            h_idxs = torch.linspace(0, num_grid_per_side - 1, h, dtype=torch.float32, device=device)
-            w_idxs = torch.linspace(0, num_grid_per_side - 1, w, dtype=torch.float32, device=device)
-
-            h_floor = h_idxs.to(torch.long)
-            w_floor = w_idxs.to(torch.long)
+            h_floor, dh = self._pos_embed_axis(h, device)
+            w_floor, dw = self._pos_embed_axis(w, device)
             h_ceil = torch.clamp(h_floor + 1, max=num_grid_per_side - 1)
             w_ceil = torch.clamp(w_floor + 1, max=num_grid_per_side - 1)
-
-            dh = h_idxs - h_floor
-            dw = w_idxs - w_floor
 
             # Create meshgrid view for all h, w vars
             dh_grid, dw_grid = torch.meshgrid(dh, dw, indexing='ij')
@@ -392,8 +414,12 @@ class Qwen3VLVisionModel(nn.Module):
             # we reuse w11 here to avoid duplicate
             # dh_grid * dw_grid computation
             w11 = dh_grid * dw_grid
-            w10 = dh_grid - w11
-            w01 = dw_grid - w11
+            if self.qwen4_numerics:
+                w10 = torch.addcmul(dh_grid, dh_grid, dw_grid, value=-1)
+                w01 = torch.addcmul(dw_grid, dh_grid, dw_grid, value=-1)
+            else:
+                w10 = dh_grid - w11
+                w01 = dw_grid - w11
             w00 = 1 - dh_grid - w01
 
             h_grid = torch.stack([h_floor_grid, h_floor_grid, h_ceil_grid, h_ceil_grid])
@@ -406,7 +432,12 @@ class Qwen3VLVisionModel(nn.Module):
 
             embeds = self.pos_embed(indices)
             embeds *= weights
-            combined = embeds.sum(dim=0)
+            if self.qwen4_numerics:
+                # The Qwen4 reference rounds each corner addition to the embedding dtype.
+                e00, e01, e10, e11 = embeds.unbind(dim=0)
+                combined = e00 + e01 + e10 + e11
+            else:
+                combined = embeds.sum(dim=0)
 
             combined = combined.reshape(h // m_size, m_size, w // m_size, m_size, hidden_dim)
             combined = combined.permute(0, 2, 1, 3, 4).reshape(1, -1, hidden_dim)
@@ -415,8 +446,13 @@ class Qwen3VLVisionModel(nn.Module):
 
         return torch.cat(outputs, dim=0)
 
-    def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor, rotary_pos_emb: torch.Tensor,
-                pos_embeds: torch.Tensor) -> torch.Tensor:
+    def forward(self,
+                hidden_states: torch.Tensor,
+                cu_seqlens: torch.Tensor,
+                rotary_pos_emb: torch.Tensor,
+                pos_embeds: torch.Tensor,
+                *,
+                fa3_max_seqlen: int | None = None) -> torch.Tensor:
         """forward."""
         hidden_states = self.patch_embed(hidden_states)
         hidden_states = hidden_states + pos_embeds
@@ -424,7 +460,10 @@ class Qwen3VLVisionModel(nn.Module):
 
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
-            hidden_states = blk(hidden_states, cu_seqlens=cu_seqlens, rotary_pos_emb=rotary_pos_emb)
+            hidden_states = blk(hidden_states,
+                                cu_seqlens=cu_seqlens,
+                                rotary_pos_emb=rotary_pos_emb,
+                                fa3_max_seqlen=fa3_max_seqlen)
             if hasattr(self, 'deepstack_visual_indexes') and layer_num in self.deepstack_visual_indexes:
                 deepstack_merge_idx = self.deepstack_visual_indexes.index(layer_num)
                 deepstack_feature = self.deepstack_merger_list[deepstack_merge_idx](hidden_states)
