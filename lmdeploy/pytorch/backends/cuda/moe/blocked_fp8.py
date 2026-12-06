@@ -22,6 +22,7 @@ from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import fused_moe_blocked_fp8,
 from lmdeploy.pytorch.kernels.cuda.moe.ep_fp8 import fused_moe_v3_fp8
 from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import _renormalize
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
+from lmdeploy.pytorch.qwen4_prefill import is_qwen4_long_prefill
 from lmdeploy.utils import get_logger
 
 from ..step_metadata import register_piecewise_graph_impl
@@ -394,7 +395,8 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         """forward."""
         input_size = hidden_states.shape
         hidden_states = hidden_states.flatten(0, -2)
-        if (self.use_qwen4_fp8 and hidden_states.size(0) <= 48 and hidden_states.dtype == torch.bfloat16
+        rows = hidden_states.size(0)
+        if (self.use_qwen4_fp8 and (rows <= 48 or is_qwen4_long_prefill(rows)) and hidden_states.dtype == torch.bfloat16
                 and topk_weights.dtype == torch.float32 and expert_list is None
                 and gate_up_bias is None and down_bias is None and act_func is None):
             output = fused_moe_blocked_fp8_ue8m0(hidden_states, gate_up_weights, gate_up_scale, down_weights,

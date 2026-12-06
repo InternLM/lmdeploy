@@ -891,10 +891,11 @@ def fused_moe_blocked_fp8_ue8m0(hidden_states: torch.Tensor,
         return hidden_states.new_empty((0, width))
     experts, gate_width, _ = w13.shape
     top_k = topk_ids.shape[1]
-    # Keep the Hopper W @ A order. A 16-row tile avoids the FP16 MMA
-    # lowering that Triton 3.7 uses for an eight-row tile.
-    config = dict(block_m=16, block_n=64 if tokens <= 3 else 128,
-                  num_stages=4 if tokens == 1 else 3, transpose_mma=True)
+    # Use the measured W @ A layout for the smaller tiles. A 16-row minimum
+    # avoids the FP16 MMA lowering that Triton 3.7 uses for an eight-row tile.
+    block_m = 64 if tokens > 768 else 32 if tokens > 384 else 16
+    config = dict(block_m=block_m, block_n=64 if tokens <= 3 else 128,
+                  num_stages=4 if tokens == 1 or block_m == 64 else 3, transpose_mma=block_m < 64)
     sorted_idx, _, exp_end, block_end, block_expert_ids, block_offsets = _get_sorted_idx_blocks(
         topk_ids, experts, experts, 0, config['block_m'])
     routing = dict(sorted_idx=sorted_idx, exp_end=exp_end, block_end=block_end, block_expert_ids=block_expert_ids,
