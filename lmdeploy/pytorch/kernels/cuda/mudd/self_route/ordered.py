@@ -14,7 +14,6 @@ from ...packed_linear import packed_linear
 from ..router import project_concept_router, router_gelu
 from ..source_reductions import padded_gelu, self_source_mix, softmax_stats
 from .controller import decode_self_scores
-from .final_projection import gelu3, mix3final
 from .text import route_text_sources
 from .two_source_ops import self2_mix, self2_norm, self2_prob
 
@@ -77,19 +76,14 @@ def _route_two_sources(spec, weights, current, history, decoding=False, self_sco
     output = x.new_empty((4, n, 4096))
     self2_mix[(n,)](
         history[0].contiguous(),
-        sw,
-        probs,
+        sw.contiguous(),
+        probs.contiguous(),
         x,
         sums,
-        sw,
-        pw[0],
-        pw[1],
-        pw[2],
-        pw[3],
-        *scratch.unbind(),
-        *output.unbind(),
+        pw.contiguous(),
+        scratch,
+        output,
         n,
-        4096,
         XBLOCK=1,
         R0_BLOCK=1024,
         num_warps=8,
@@ -125,10 +119,12 @@ def _route_three_source_final(spec, weights, current, history, decoding=False, p
         project = packed_linear if spec.clock == 'text' else project_concept_router
         raw = project(norm, weight)
         hidden = x.new_empty((n, 3))
-        gelu3[(triton.cdiv(n * 3, 128),)](
+        padded_gelu[(triton.cdiv(n * 3, 128),)](
             raw,
             hidden,
             n * 3,
+            WIDTH=3,
+            PADDED_WIDTH=8,
             XBLOCK=128,
             num_warps=4,
             enable_fp_fusion=True,
@@ -136,23 +132,26 @@ def _route_three_source_final(spec, weights, current, history, decoding=False, p
         scores = F.linear(hidden, weights.router_w2)
     temp = x.new_empty(x.shape, dtype=torch.float32)
     out = torch.empty_like(x)
-    sw = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0)
-    pw = (weights.post_gain if weights.post_gain is not None else weights.post_norm + 1.0)
-    mix3final[(n,)](
-        scores,
-        weights.static_weight,
-        history[0].contiguous(),
-        history[1].contiguous(),
-        sw,
-        sw,
+    sw = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0).contiguous()
+    pw = (weights.post_gain if weights.post_gain is not None else weights.post_norm + 1.0).contiguous()
+    self_source_mix[(n,)](
         x,
         sums,
         sw,
+        scores,
+        weights.static_weight.contiguous(),
+        None,
+        None,
         pw,
         temp,
         out,
+        history[0].contiguous(),
+        history[1].contiguous(),
+        None,
+        None,
         n,
-        4096,
+        NUM_SOURCES=3,
+        NUM_STREAMS=1,
         XBLOCK=1,
         R0_BLOCK=1024,
         num_warps=8,

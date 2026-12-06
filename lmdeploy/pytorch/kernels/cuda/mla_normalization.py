@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""BF16 fusion arithmetic for the NCP 4096-wide profile.
+"""Parameterized BF16 MLA normalization and rotary kernels.
 
 Reduction layout and BF16 materialization points are part of the reference contract. Keep them explicit across Triton
 compiler versions.
@@ -13,387 +13,190 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def kvnorm(in_ptr0, in_ptr1, out_ptr1, xnumel, r0_numel, XBLOCK: tl.constexpr):
-    R0_BLOCK: tl.constexpr = 512
-    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
-    xmask = xindex < xnumel
-    r0_index = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
-    tl.full([XBLOCK, R0_BLOCK], True, tl.int1)
-    r0_1 = r0_index
-    x0 = xindex
-    tmp0 = tl.load(in_ptr0 + (r0_1 + 576 * x0), xmask, other=0.0).to(tl.float32)
-    tmp13 = tl.load(in_ptr1 + (r0_1), None, eviction_policy='evict_last').to(tl.float32)
-    tmp1 = tmp0.to(tl.float32)
-    tmp2 = tmp1 * tmp1
-    tmp3 = tl.broadcast_to(tmp2, [XBLOCK, R0_BLOCK])
-    tmp5 = tl.where(xmask, tmp3, 0)
-    tmp6 = tl.sum(tmp5, 1)[:, None].to(tl.float32)
-    tmp7 = 512.0
-    tmp8 = tmp6 / tmp7
-    tmp9 = 9.999999974752427e-07
-    tmp10 = tmp8 + tmp9
-    tmp11 = libdevice.rsqrt(tmp10)
-    tmp12 = tmp1 * tmp11
-    tmp14 = tmp13.to(tl.float32)
-    tmp15 = tmp12 * tmp14
-    tmp16 = tmp15.to(tl.float32)
-    tl.store(out_ptr1 + (r0_1 + 512 * x0), tmp16, xmask)
+def _inv_rms(sum_sq, dim: tl.constexpr):
+    return libdevice.rsqrt((sum_sq / dim) + 9.999999974752427e-07)
 
 
 @triton.jit
-def qnorm(
-    in_out_ptr0, in_ptr0, xnumel, r0_numel, XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr
+def _tiled_sum_sq(
+    ptr,
+    row_off,
+    xmask,
+    r0_base,
+    DIM: tl.constexpr,
+    XBLOCK: tl.constexpr,
+    R0_BLOCK: tl.constexpr,
 ):
-    r0_numel = 1536
-    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
-    xmask = xindex < xnumel
+    acc = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
+    for r0_offset in range(0, DIM, R0_BLOCK):
+        r0 = r0_offset + r0_base
+        mask = (r0 < DIM) & xmask
+        val = tl.load(ptr + (row_off + r0), mask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+        acc = tl.where(mask, acc + val * val, acc)
+    return tl.sum(acc, 1)[:, None]
+
+
+@triton.jit
+def _deinterleave_pos_norm(
+    x_ptr,
+    weight_ptr,
+    out_ptr,
+    xnumel,
+    ROW_STRIDE: tl.constexpr,
+    COL_OFFSET: tl.constexpr,
+    XBLOCK: tl.constexpr,
+):
+    """RMSNorm 64 positional channels and split even/odd pairs into halves."""
+    row = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
+    xmask = row < xnumel
+    col = tl.arange(0, 64)[None, :].to(tl.int64)
+    base = COL_OFFSET + ROW_STRIDE * row
+
+    raw = tl.load(x_ptr + (base + col), xmask, other=0.0).to(tl.float32)
+    inv_rms = _inv_rms(tl.sum(tl.where(xmask, raw * raw, 0.0), 1)[:, None], 64.0)
+
+    is_even = col < 32
+    even_col = 2 * col
+    odd_col = 1 + 2 * (col - 32)
+    even_val = (
+        tl.load(x_ptr + (base + even_col), is_even & xmask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+        * inv_rms
+    ) * tl.load(
+        weight_ptr + tl.broadcast_to(even_col, [XBLOCK, 64]), is_even & xmask, eviction_policy='evict_last', other=0.0
+    ).to(tl.float32)
+    odd_val = (
+        tl.load(x_ptr + (base + odd_col), (~is_even) & xmask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+        * inv_rms
+    ) * tl.load(
+        weight_ptr + tl.broadcast_to(odd_col, [XBLOCK, 64]), (~is_even) & xmask, eviction_policy='evict_last', other=0.0
+    ).to(tl.float32)
+    tl.store(out_ptr + (col + 64 * row), tl.where(is_even, even_val, odd_val), xmask)
+
+
+@triton.jit
+def _rotate_half(ptr, base_off, col, xmask):
+    is_first = col < 32
+    hi = -tl.load(ptr + (32 + base_off + col), is_first & xmask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+    lo = tl.load(ptr + (base_off + (col - 32)), (~is_first) & xmask, eviction_policy='evict_last', other=0.0).to(
+        tl.float32
+    )
+    return tl.where(is_first, hi, lo)
+
+
+@triton.jit
+def kvnorm(x_ptr, weight_ptr, out_ptr, xnumel, r0_numel, XBLOCK: tl.constexpr):
+    """RMSNorm the 512-wide latent prefix of packed 576-wide KV projections."""
+    row = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
+    xmask = row < xnumel
+    col = tl.arange(0, 512)[None, :].to(tl.int64)
+    val = tl.load(x_ptr + (col + 576 * row), xmask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + col, None, eviction_policy='evict_last').to(tl.float32)
+    inv_rms = _inv_rms(tl.sum(tl.where(xmask, val * val, 0.0), 1)[:, None], 512.0)
+    tl.store(out_ptr + (col + 512 * row), (val * inv_rms) * weight, xmask)
+
+
+@triton.jit
+def qnorm(x_ptr, weight_ptr, xnumel, r0_numel, XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
+    """In-place RMSNorm over 1536-wide Q down-projections."""
+    row = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
+    xmask = row < xnumel
     r0_base = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
-    x0 = xindex
-    _tmp4 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
-    for r0_offset in range(0, r0_numel, R0_BLOCK):
-        r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        r0_1 = r0_index
-        tmp0 = tl.load(
-            in_out_ptr0 + (r0_1 + 1536 * x0),
-            r0_mask & xmask,
-            eviction_policy='evict_last',
-            other=0.0,
-        ).to(tl.float32)
-        tmp1 = tmp0.to(tl.float32)
-        tmp2 = tmp1 * tmp1
-        tmp3 = tl.broadcast_to(tmp2, [XBLOCK, R0_BLOCK])
-        tmp5 = _tmp4 + tmp3
-        _tmp4 = tl.where(r0_mask & xmask, tmp5, _tmp4)
-    tmp4 = tl.sum(_tmp4, 1)[:, None]
-    for r0_offset in range(0, r0_numel, R0_BLOCK):
-        r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        r0_1 = r0_index
-        tmp6 = tl.load(
-            in_out_ptr0 + (r0_1 + 1536 * x0),
-            r0_mask & xmask,
-            eviction_policy='evict_first',
-            other=0.0,
-        ).to(tl.float32)
-        tmp14 = tl.load(
-            in_ptr0 + (r0_1), r0_mask, eviction_policy='evict_last', other=0.0
-        ).to(tl.float32)
-        tmp7 = tmp6.to(tl.float32)
-        tmp8 = 1536.0
-        tmp9 = tmp4 / tmp8
-        tmp10 = 9.999999974752427e-07
-        tmp11 = tmp9 + tmp10
-        tmp12 = libdevice.rsqrt(tmp11)
-        tmp13 = tmp7 * tmp12
-        tmp15 = tmp14.to(tl.float32)
-        tmp16 = tmp13 * tmp15
-        tmp17 = tmp16.to(tl.float32)
-        tl.store(in_out_ptr0 + (r0_1 + 1536 * x0), tmp17, r0_mask & xmask)
+    row_off = 1536 * row
+    inv_rms = _inv_rms(_tiled_sum_sq(x_ptr, row_off, xmask, r0_base, 1536, XBLOCK, R0_BLOCK), 1536.0)
+    for r0_offset in range(0, 1536, R0_BLOCK):
+        r0 = r0_offset + r0_base
+        r0_mask = r0 < 1536
+        mask = r0_mask & xmask
+        val = tl.load(x_ptr + (row_off + r0), mask, eviction_policy='evict_first', other=0.0).to(tl.float32)
+        weight = tl.load(weight_ptr + r0, r0_mask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+        tl.store(x_ptr + (row_off + r0), (val * inv_rms) * weight, mask)
 
 
 @triton.jit
-def qpos(in_ptr0, in_ptr1, out_ptr1, xnumel, r0_numel, XBLOCK: tl.constexpr):
-    R0_BLOCK: tl.constexpr = 64
-    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
-    xmask = xindex < xnumel
-    r0_index = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
-    tl.full([XBLOCK, R0_BLOCK], True, tl.int1)
-    r0_1 = r0_index
-    x0 = xindex
-    tmp0 = tl.load(in_ptr0 + (192 + r0_1 + 256 * x0), xmask, other=0.0).to(tl.float32)
-    tmp1 = tmp0.to(tl.float32)
-    tmp2 = tmp1 * tmp1
-    tmp3 = tl.broadcast_to(tmp2, [XBLOCK, R0_BLOCK])
-    tmp5 = tl.where(xmask, tmp3, 0)
-    tmp6 = tl.sum(tmp5, 1)[:, None].to(tl.float32)
-    tmp7 = r0_1
-    tl.full([1, 1], 0, tl.int64)
-    tmp10 = tl.full([1, 1], 32, tl.int64)
-    tmp11 = tmp7 < tmp10
-    tmp12 = tl.load(
-        in_ptr0 + (192 + 2 * (r0_1) + 256 * x0),
-        tmp11 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp13 = tmp12.to(tl.float32)
-    tmp14 = 64.0
-    tmp15 = tmp6 / tmp14
-    tmp16 = 9.999999974752427e-07
-    tmp17 = tmp15 + tmp16
-    tmp18 = libdevice.rsqrt(tmp17)
-    tmp19 = tmp13 * tmp18
-    tmp20 = tl.load(
-        in_ptr1 + (tl.broadcast_to(2 * (r0_1), [XBLOCK, R0_BLOCK])),
-        tmp11 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp21 = tmp20.to(tl.float32)
-    tmp22 = tmp19 * tmp21
-    tmp23 = tmp22.to(tl.float32)
-    tmp24 = tl.full(tmp23.shape, 0.0, tmp23.dtype)
-    tmp25 = tl.where(tmp11, tmp23, tmp24)
-    tmp26 = tmp7 >= tmp10
-    tl.full([1, 1], 64, tl.int64)
-    tmp29 = tl.load(
-        in_ptr0 + (193 + 2 * ((-32) + r0_1) + 256 * x0),
-        tmp26 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp30 = tmp29.to(tl.float32)
-    tmp31 = 64.0
-    tmp32 = tmp6 / tmp31
-    tmp33 = 9.999999974752427e-07
-    tmp34 = tmp32 + tmp33
-    tmp35 = libdevice.rsqrt(tmp34)
-    tmp36 = tmp30 * tmp35
-    tmp37 = tl.load(
-        in_ptr1 + (tl.broadcast_to(1 + 2 * ((-32) + r0_1), [XBLOCK, R0_BLOCK])),
-        tmp26 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp38 = tmp37.to(tl.float32)
-    tmp39 = tmp36 * tmp38
-    tmp40 = tmp39.to(tl.float32)
-    tmp41 = tl.full(tmp40.shape, 0.0, tmp40.dtype)
-    tmp42 = tl.where(tmp26, tmp40, tmp41)
-    tmp43 = tl.where(tmp11, tmp25, tmp42)
-    tl.store(out_ptr1 + (r0_1 + 64 * x0), tmp43, xmask)
+def qpos(x_ptr, weight_ptr, out_ptr, xnumel, r0_numel, XBLOCK: tl.constexpr):
+    """RMSNorm and deinterleave Q positional channels ``[192:256]``."""
+    _deinterleave_pos_norm(x_ptr, weight_ptr, out_ptr, xnumel, 256, 192, XBLOCK)
 
 
 @triton.jit
-def kpos(in_ptr0, in_ptr1, out_ptr1, xnumel, r0_numel, XBLOCK: tl.constexpr):
-    R0_BLOCK: tl.constexpr = 64
-    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
-    xmask = xindex < xnumel
-    r0_index = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
-    tl.full([XBLOCK, R0_BLOCK], True, tl.int1)
-    r0_1 = r0_index
-    x0 = xindex
-    tmp0 = tl.load(in_ptr0 + (512 + r0_1 + 576 * x0), xmask, other=0.0).to(tl.float32)
-    tmp1 = tmp0.to(tl.float32)
-    tmp2 = tmp1 * tmp1
-    tmp3 = tl.broadcast_to(tmp2, [XBLOCK, R0_BLOCK])
-    tmp5 = tl.where(xmask, tmp3, 0)
-    tmp6 = tl.sum(tmp5, 1)[:, None].to(tl.float32)
-    tmp7 = r0_1
-    tl.full([1, 1], 0, tl.int64)
-    tmp10 = tl.full([1, 1], 32, tl.int64)
-    tmp11 = tmp7 < tmp10
-    tmp12 = tl.load(
-        in_ptr0 + (512 + 2 * (r0_1) + 576 * x0),
-        tmp11 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp13 = tmp12.to(tl.float32)
-    tmp14 = 64.0
-    tmp15 = tmp6 / tmp14
-    tmp16 = 9.999999974752427e-07
-    tmp17 = tmp15 + tmp16
-    tmp18 = libdevice.rsqrt(tmp17)
-    tmp19 = tmp13 * tmp18
-    tmp20 = tl.load(
-        in_ptr1 + (tl.broadcast_to(2 * (r0_1), [XBLOCK, R0_BLOCK])),
-        tmp11 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp21 = tmp20.to(tl.float32)
-    tmp22 = tmp19 * tmp21
-    tmp23 = tmp22.to(tl.float32)
-    tmp24 = tl.full(tmp23.shape, 0.0, tmp23.dtype)
-    tmp25 = tl.where(tmp11, tmp23, tmp24)
-    tmp26 = tmp7 >= tmp10
-    tl.full([1, 1], 64, tl.int64)
-    tmp29 = tl.load(
-        in_ptr0 + (513 + 2 * ((-32) + r0_1) + 576 * x0),
-        tmp26 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp30 = tmp29.to(tl.float32)
-    tmp31 = 64.0
-    tmp32 = tmp6 / tmp31
-    tmp33 = 9.999999974752427e-07
-    tmp34 = tmp32 + tmp33
-    tmp35 = libdevice.rsqrt(tmp34)
-    tmp36 = tmp30 * tmp35
-    tmp37 = tl.load(
-        in_ptr1 + (tl.broadcast_to(1 + 2 * ((-32) + r0_1), [XBLOCK, R0_BLOCK])),
-        tmp26 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp38 = tmp37.to(tl.float32)
-    tmp39 = tmp36 * tmp38
-    tmp40 = tmp39.to(tl.float32)
-    tmp41 = tl.full(tmp40.shape, 0.0, tmp40.dtype)
-    tmp42 = tl.where(tmp26, tmp40, tmp41)
-    tmp43 = tl.where(tmp11, tmp25, tmp42)
-    tl.store(out_ptr1 + (r0_1 + 64 * x0), tmp43, xmask)
+def kpos(x_ptr, weight_ptr, out_ptr, xnumel, r0_numel, XBLOCK: tl.constexpr):
+    """RMSNorm and deinterleave K positional channels ``[512:576]``."""
+    _deinterleave_pos_norm(x_ptr, weight_ptr, out_ptr, xnumel, 576, 512, XBLOCK)
 
 
 @triton.jit
 def qcontent(
-    in_ptr0,
-    in_ptr1,
-    out_ptr1,
+    x_ptr,
+    weight_ptr,
+    out_ptr,
     xnumel,
     r0_numel,
     XBLOCK: tl.constexpr,
     R0_BLOCK: tl.constexpr,
     gain=None,
 ):
-    r0_numel = 192
-    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
-    xmask = xindex < xnumel
+    """RMSNorm 192-wide Q content heads, optionally folding BF16 K gain."""
+    row = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
+    xmask = row < xnumel
     r0_base = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
-    x0 = xindex
-    _tmp4 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
-    for r0_offset in range(0, r0_numel, R0_BLOCK):
-        r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        r0_1 = r0_index
-        tmp0 = tl.load(
-            in_ptr0 + (r0_1 + 256 * x0),
-            r0_mask & xmask,
-            eviction_policy='evict_last',
-            other=0.0,
-        ).to(tl.float32)
-        tmp1 = tmp0.to(tl.float32)
-        tmp2 = tmp1 * tmp1
-        tmp3 = tl.broadcast_to(tmp2, [XBLOCK, R0_BLOCK])
-        tmp5 = _tmp4 + tmp3
-        _tmp4 = tl.where(r0_mask & xmask, tmp5, _tmp4)
-    tmp4 = tl.sum(_tmp4, 1)[:, None]
-    for r0_offset in range(0, r0_numel, R0_BLOCK):
-        r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        r0_1 = r0_index
-        tmp6 = tl.load(
-            in_ptr0 + (r0_1 + 256 * x0),
-            r0_mask & xmask,
-            eviction_policy='evict_first',
-            other=0.0,
-        ).to(tl.float32)
-        tmp14 = tl.load(
-            in_ptr1 + (r0_1), r0_mask, eviction_policy='evict_last', other=0.0
-        ).to(tl.float32)
-        tmp7 = tmp6.to(tl.float32)
-        tmp8 = 192.0
-        tmp9 = tmp4 / tmp8
-        tmp10 = 9.999999974752427e-07
-        tmp11 = tmp9 + tmp10
-        tmp12 = libdevice.rsqrt(tmp11)
-        tmp13 = tmp7 * tmp12
-        tmp15 = tmp14.to(tl.float32)
-        tmp16 = tmp13 * tmp15
-        tmp17 = tmp16.to(tl.float32)
+    in_off = 256 * row
+    inv_rms = _inv_rms(_tiled_sum_sq(x_ptr, in_off, xmask, r0_base, 192, XBLOCK, R0_BLOCK), 192.0)
+    for r0_offset in range(0, 192, R0_BLOCK):
+        r0 = r0_offset + r0_base
+        r0_mask = r0 < 192
+        mask = r0_mask & xmask
+        val = tl.load(x_ptr + (in_off + r0), mask, eviction_policy='evict_first', other=0.0).to(tl.float32)
+        weight = tl.load(weight_ptr + r0, r0_mask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+        normed = (val * inv_rms) * weight
         if gain is not None:
             # Absorption multiplies the BF16-rounded normalized Q by the BF16 K gain.
-            adjusted = tmp17.to(tl.bfloat16).to(tl.float32) * tl.load(gain + r0_1, r0_mask, 0).to(tl.float32)
-            tl.store(out_ptr1 + r0_1 + 192 * x0, adjusted, r0_mask & xmask)
+            adjusted = normed.to(tl.bfloat16).to(tl.float32) * tl.load(gain + r0, r0_mask, 0.0).to(tl.float32)
+            tl.store(out_ptr + (192 * row + r0), adjusted, mask)
         else:
-            tl.store(out_ptr1 + (r0_1 + 256 * x0), tmp17, r0_mask & xmask)
+            tl.store(out_ptr + (in_off + r0), normed, mask)
 
 
 @triton.jit
 def rope(
-    in_ptr0,
-    in_ptr1,
-    in_ptr2,
-    in_ptr3,
-    out_ptr0,
-    out_ptr1,
+    q_ptr,
+    positions_ptr,
+    inv_freq_ptr,
+    k_ptr,
+    q_out_ptr,
+    k_out_ptr,
     xnumel,
     attention_factor: tl.constexpr,
     XBLOCK: tl.constexpr,
 ):
-    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:].to(tl.int64)
-    xmask = xindex < xnumel
-    x3 = xindex
-    x2 = xindex // 1536
-    x0 = xindex % 64
-    x4 = xindex // 64
-    tmp0 = tl.load(in_ptr0 + (x3), xmask).to(tl.float32)
-    tmp1 = tl.load(in_ptr1 + (x2), xmask, eviction_policy='evict_last')
-    tmp3 = tl.load(in_ptr2 + (x3 % 32), xmask, eviction_policy='evict_last')
-    tmp28 = tl.load(in_ptr3 + (x0 + 64 * x2), xmask, eviction_policy='evict_last').to(
-        tl.float32
-    )
-    tmp2 = tmp1.to(tl.float32)
-    tmp4 = tmp2 * tmp3
-    tmp5 = tl.cos(tmp4)
-    tmp6 = tmp5.to(tl.float32)
-    tmp7 = tmp0 * tmp6
-    tmp8 = x0
-    tl.full([1], 0, tl.int64)
-    tmp11 = tl.full([1], 32, tl.int64)
-    tmp12 = tmp8 < tmp11
-    tmp13 = tl.load(
-        in_ptr0 + (32 + 64 * x4 + (x0)),
-        tmp12 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp14 = -tmp13
-    tmp15 = tl.full(tmp14.shape, 0.0, tmp14.dtype)
-    tmp16 = tl.where(tmp12, tmp14, tmp15)
-    tmp17 = tmp8 >= tmp11
-    tl.full([1], 64, tl.int64)
-    tmp20 = tl.load(
-        in_ptr0 + (64 * x4 + ((-32) + x0)),
-        tmp17 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp21 = tl.where(tmp12, tmp16, tmp20)
-    tmp22 = tl.sin(tmp4)
-    tmp23 = tmp22.to(tl.float32)
-    tmp24 = tmp21 * tmp23
-    tmp25 = tmp7 + tmp24
-    tmp26 = attention_factor
-    tmp27 = tmp25 * tmp26
-    tmp29 = tmp28 * tmp6
-    tmp30 = tl.load(
-        in_ptr3 + (32 + 64 * x2 + (x0)),
-        tmp12 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp31 = -tmp30
-    tmp32 = tl.full(tmp31.shape, 0.0, tmp31.dtype)
-    tmp33 = tl.where(tmp12, tmp31, tmp32)
-    tmp34 = tl.load(
-        in_ptr3 + (64 * x2 + ((-32) + x0)),
-        tmp17 & xmask,
-        eviction_policy='evict_last',
-        other=0.0,
-    ).to(tl.float32)
-    tmp35 = tl.where(tmp12, tmp33, tmp34)
-    tmp36 = tmp35 * tmp23
-    tmp37 = tmp29 + tmp36
-    tmp38 = tmp37 * tmp26
-    tl.store(out_ptr0 + (x0 + 256 * x4), tmp27, xmask)
-    tl.store(out_ptr1 + (x0 + 256 * x4), tmp38, xmask)
+    """Apply scaled rotary embedding to deinterleaved 64-wide Q and K heads."""
+    idx = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK).to(tl.int64)
+    xmask = idx < xnumel
+    token = idx // 1536
+    head = idx // 64
+    col = idx % 64
+
+    q_val = tl.load(q_ptr + idx, xmask).to(tl.float32)
+    pos = tl.load(positions_ptr + token, xmask, eviction_policy='evict_last').to(tl.float32)
+    freq = tl.load(inv_freq_ptr + (idx % 32), xmask, eviction_policy='evict_last')
+    k_val = tl.load(k_ptr + (col + 64 * token), xmask, eviction_policy='evict_last').to(tl.float32)
+
+    angle = pos * freq
+    cos_val = tl.cos(angle)
+    sin_val = tl.sin(angle)
+    q_rot = _rotate_half(q_ptr, 64 * head, col, xmask)
+    k_rot = _rotate_half(k_ptr, 64 * token, col, xmask)
+
+    q_out = (q_val * cos_val + q_rot * sin_val) * attention_factor
+    k_out = (k_val * cos_val + k_rot * sin_val) * attention_factor
+    tl.store(q_out_ptr + (col + 256 * head), q_out, xmask)
+    tl.store(k_out_ptr + (col + 256 * head), k_out, xmask)
 
 
 @triton.jit
 def kcontent(
-    in_ptr0,
-    in_ptr1,
-    out_ptr1,
+    x_ptr,
+    weight_ptr,
+    out_ptr,
     xnumel,
     r0_numel,
     XBLOCK: tl.constexpr,
@@ -406,63 +209,32 @@ def kcontent(
     table_stride: tl.constexpr = 0,
     page_size: tl.constexpr = 0,
 ):
-    r0_numel = 192
-    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
-    xmask = xindex < xnumel
+    """RMSNorm 192-wide K content heads with optional paged inverse-RMS
+    write."""
+    row = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
+    xmask = row < xnumel
     r0_base = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
-    x0 = xindex
-    _tmp4 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
-    for r0_offset in range(0, r0_numel, R0_BLOCK):
-        r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        r0_1 = r0_index
-        tmp0 = tl.load(
-            in_ptr0 + (r0_1 + KEY_STRIDE * x0),
-            r0_mask & xmask,
-            eviction_policy='evict_last',
-            other=0.0,
-        ).to(tl.float32)
-        tmp1 = tmp0.to(tl.float32)
-        tmp2 = tmp1 * tmp1
-        tmp3 = tl.broadcast_to(tmp2, [XBLOCK, R0_BLOCK])
-        tmp5 = _tmp4 + tmp3
-        _tmp4 = tl.where(r0_mask & xmask, tmp5, _tmp4)
-    tmp4 = tl.sum(_tmp4, 1)[:, None]
+    in_off = KEY_STRIDE * row
+    inv_rms = _inv_rms(_tiled_sum_sq(x_ptr, in_off, xmask, r0_base, 192, XBLOCK, R0_BLOCK), 192.0)
+
     if scale_ptr is not None:
-        inverse = libdevice.rsqrt(tmp4 / 192.0 + 1.e-6)
-        head = tl.reshape(x0, (XBLOCK,))
+        head = tl.reshape(row, (XBLOCK,))
         valid = tl.reshape(xmask, (XBLOCK,))
         if table is not None:
-            row = head // 24
-            length = tl.load(totals + row, valid, 0)
+            seq = head // 24
+            length = tl.load(totals + seq, valid, 0)
             valid = valid & (length > 0)
             pos = tl.maximum(length - 1, 0)
-            page = tl.load(table + row * table_stride + pos // page_size, valid, 0).to(tl.int64)
+            page = tl.load(table + seq * table_stride + pos // page_size, valid, 0).to(tl.int64)
             head = (page * page_size + pos % page_size) * 24 + head % 24
-        tl.store(scale_ptr + head, tl.reshape(inverse, (XBLOCK,)), valid)
+        tl.store(scale_ptr + head, tl.reshape(inv_rms, (XBLOCK,)), valid)
+
     if WRITE_KEY:
-        for r0_offset in range(0, r0_numel, R0_BLOCK):
-            r0_index = r0_offset + r0_base
-            r0_mask = r0_index < r0_numel
-            r0_1 = r0_index
-            tmp6 = tl.load(
-                in_ptr0 + (r0_1 + KEY_STRIDE * x0),
-                r0_mask & xmask,
-                eviction_policy='evict_first',
-                other=0.0,
-            ).to(tl.float32)
-            tmp14 = tl.load(
-                in_ptr1 + (r0_1), r0_mask, eviction_policy='evict_last', other=0.0
-            ).to(tl.float32)
-            tmp7 = tmp6.to(tl.float32)
-            tmp8 = 192.0
-            tmp9 = tmp4 / tmp8
-            tmp10 = 9.999999974752427e-07
-            tmp11 = tmp9 + tmp10
-            tmp12 = libdevice.rsqrt(tmp11)
-            tmp13 = tmp7 * tmp12
-            tmp15 = tmp14.to(tl.float32)
-            tmp16 = tmp13 * tmp15
-            tmp17 = tmp16.to(tl.float32)
-            tl.store(out_ptr1 + (r0_1 + 256 * x0), tmp17, r0_mask & xmask)
+        out_off = 256 * row
+        for r0_offset in range(0, 192, R0_BLOCK):
+            r0 = r0_offset + r0_base
+            r0_mask = r0 < 192
+            mask = r0_mask & xmask
+            val = tl.load(x_ptr + (in_off + r0), mask, eviction_policy='evict_first', other=0.0).to(tl.float32)
+            weight = tl.load(weight_ptr + r0, r0_mask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+            tl.store(out_ptr + (out_off + r0), (val * inv_rms) * weight, mask)

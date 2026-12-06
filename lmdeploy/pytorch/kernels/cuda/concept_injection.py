@@ -18,72 +18,44 @@ _CONCEPT_ROUTE_EPS = tl.constexpr(9.999999747378752e-06)
 
 @triton.jit
 def concept_injection(
-    in_ptr0,
-    in_ptr1,
-    in_ptr2,
-    out_ptr1,
+    x_ptr,
+    scale_ptr,
+    diag_ptr,
+    out_ptr,
     xnumel,
     r0_numel,
     XBLOCK: tl.constexpr,
     R0_BLOCK: tl.constexpr,
 ):
-    r0_numel = 4096
-    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
-    xmask = xindex < xnumel
+    """RMSNorm 4096-wide concept hidden states and apply gain and diagonal."""
+    row = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
+    xmask = row < xnumel
     r0_base = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
-    x0 = xindex
-    _tmp4 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
-    for r0_offset in range(0, r0_numel, R0_BLOCK):
-        r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        r0_1 = r0_index
-        tmp0 = tl.load(
-            in_ptr0 + (r0_1 + 4096 * x0),
-            r0_mask & xmask,
-            eviction_policy='evict_last',
-            other=0.0,
-        ).to(tl.float32)
-        tmp1 = tmp0.to(tl.float32)
-        tmp2 = tmp1 * tmp1
-        tmp3 = tl.broadcast_to(tmp2, [XBLOCK, R0_BLOCK])
-        tmp5 = _tmp4 + tmp3
-        _tmp4 = tl.where(r0_mask, tmp5, _tmp4)
-    tmp4 = tl.sum(_tmp4, 1)[:, None]
-    for r0_offset in range(0, r0_numel, R0_BLOCK):
-        r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        r0_1 = r0_index
-        tmp6 = tl.load(
-            in_ptr0 + (r0_1 + 4096 * x0),
-            r0_mask & xmask,
-            eviction_policy='evict_first',
-            other=0.0,
-        ).to(tl.float32)
-        tmp14 = tl.load(
-            in_ptr1 + (r0_1), r0_mask & xmask, eviction_policy='evict_last', other=0.0
-        ).to(tl.float32)
-        tmp18 = tl.load(
-            in_ptr2 + (r0_1), r0_mask & xmask, eviction_policy='evict_last', other=0.0
-        ).to(tl.float32)
-        tmp7 = tmp6.to(tl.float32)
-        tmp8 = 4096.0
-        tmp9 = tmp4 / tmp8
-        tmp10 = _CONCEPT_ROUTE_EPS
-        tmp11 = tmp9 + tmp10
-        tmp12 = libdevice.rsqrt(tmp11)
-        tmp13 = tmp7 * tmp12
-        tmp15 = tmp14.to(tl.float32)
-        tmp16 = tmp13 * tmp15
-        tmp17 = tmp16.to(tl.float32)
-        tmp19 = tmp17 * tmp18
-        tl.store(out_ptr1 + (r0_1 + 4096 * x0), tmp19, r0_mask & xmask)
+    row_off = 4096 * row
+
+    acc = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
+    for r0_offset in range(0, 4096, R0_BLOCK):
+        r0 = r0_offset + r0_base
+        mask = (r0 < 4096) & xmask
+        val = tl.load(x_ptr + (row_off + r0), mask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+        acc = tl.where(mask, acc + val * val, acc)
+    inv_rms = libdevice.rsqrt((tl.sum(acc, 1)[:, None] / 4096.0) + _CONCEPT_ROUTE_EPS)
+
+    for r0_offset in range(0, 4096, R0_BLOCK):
+        r0 = r0_offset + r0_base
+        r0_mask = r0 < 4096
+        mask = r0_mask & xmask
+        val = tl.load(x_ptr + (row_off + r0), mask, eviction_policy='evict_first', other=0.0).to(tl.float32)
+        scale = tl.load(scale_ptr + r0, r0_mask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+        diag = tl.load(diag_ptr + r0, r0_mask, eviction_policy='evict_last', other=0.0).to(tl.float32)
+        tl.store(out_ptr + (row_off + r0), ((val * inv_rms) * scale) * diag, mask)
+
 
 @triton.jit(do_not_specialize=['s0_stride', 's1_stride', 's2_stride', 's3_stride'])
 def _concept_injection_add(
-    in_ptr0,
-    in_ptr1,
-    in_ptr2,
+    x_ptr,
+    scale_ptr,
+    diag_ptr,
     s0_ptr, s1_ptr, s2_ptr, s3_ptr,
     o0_ptr, o1_ptr, o2_ptr, o3_ptr,
     s0_stride, s1_stride, s2_stride, s3_stride,
@@ -92,11 +64,11 @@ def _concept_injection_add(
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, R0_BLOCK).to(tl.int64)
-    hidden = tl.load(in_ptr0 + row * 4096 + cols).to(tl.float32)
+    hidden = tl.load(x_ptr + row * 4096 + cols).to(tl.float32)
     sum_sq = tl.sum(hidden * hidden, axis=0)
     inv_rms = libdevice.rsqrt(sum_sq / 4096.0 + _CONCEPT_ROUTE_EPS)
-    scale = tl.load(in_ptr1 + cols, eviction_policy='evict_last').to(tl.float32)
-    diag = tl.load(in_ptr2 + cols, eviction_policy='evict_last').to(tl.float32)
+    scale = tl.load(scale_ptr + cols, eviction_policy='evict_last').to(tl.float32)
+    diag = tl.load(diag_ptr + cols, eviction_policy='evict_last').to(tl.float32)
     # Materialize the BF16 delta before stream addition so rounding matches separate add_rows bit-for-bit.
     delta = ((hidden * inv_rms) * scale * diag).to(tl.bfloat16).to(tl.float32)
     out_off = row * 4096 + cols

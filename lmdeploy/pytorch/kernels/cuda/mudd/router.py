@@ -95,23 +95,13 @@ def shared_inverse_rms(current, eps):
 
 
 @triton.jit
-def router_gelu(in_out_ptr0, xnumel, XBLOCK: tl.constexpr):
-    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:].to(tl.int64)
-    xmask = xindex < xnumel
-    x0 = xindex
-    tmp0 = tl.load(in_out_ptr0 + (x0), xmask).to(tl.float32)
-    tmp1 = tmp0.to(tl.float32)
-    tmp2 = 0.5
-    tmp3 = tmp1 * tmp2
-    tmp4 = 0.7071067811865476
-    tmp5 = tmp1 * tmp4
-    tmp6 = libdevice.erf(tmp5)
-    tmp7 = 1.0
-    tmp8 = tmp6 + tmp7
-    tmp9 = tmp3 * tmp8
-    tmp10 = tmp9.to(tl.float32)
-    tl.store(in_out_ptr0 + (x0), tmp10, xmask)
+def router_gelu(data_ptr, numel, XBLOCK: tl.constexpr):
+    """Apply exact erf GELU in place."""
+    idx = tl.program_id(0).to(tl.int64) * XBLOCK + tl.arange(0, XBLOCK).to(tl.int64)
+    mask = idx < numel
+    val = tl.load(data_ptr + idx, mask).to(tl.float32)
+    out = (val * 0.5) * (libdevice.erf(val * 0.7071067811865476) + 1.0)
+    tl.store(data_ptr + idx, out, mask)
 
 
 @triton.jit
