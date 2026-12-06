@@ -122,6 +122,26 @@ def test_preprocess_reports_media_input_error_detail():
     asyncio.run(_run())
 
 
+def test_preprocess_reports_invalid_media_option_as_invalid_request():
+
+    class _PromptProcessor:
+
+        async def get_prompt_input(self, **kwargs):
+            raise ValueError('num_frames must be a positive integer, got -1.')
+
+    async def _run():
+        engine = _engine(_PromptProcessor())
+        with pytest.raises(RequestError) as exc_info:
+            await engine.preprocess('hello', 9)
+
+        assert exc_info.value.code is ErrorCode.INVALID_REQUEST
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.message == 'num_frames must be a positive integer, got -1.'
+        assert engine.session_mgr.sessions == {}
+
+    asyncio.run(_run())
+
+
 def test_preprocess_hides_internal_file_errors():
     # Same exception type as a user-path failure, but raised against a
     # server-internal temp file: decoding an HTTP/base64 video stages the bytes
