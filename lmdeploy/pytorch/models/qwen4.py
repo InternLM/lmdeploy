@@ -33,19 +33,17 @@ from .utils.model import DeployModelMixinV1, build_embedding
 
 
 class Qwen4GatedRMSNorm(RMSNormGated):
-    """Keep the Hopper GDN head reduction independent of the FLA autotuning cache."""
+    """Keep the Hopper head reduction independent of FLA autotuning."""
 
     def forward(self, x, z, residual=None, prenorm=False, residual_in_fp32=False):
         if (x.is_cuda and torch.version.cuda is not None and not torch.is_grad_enabled()
                 and self.activation == 'sigmoid' and self.hidden_size == 128 and self.weight is not None
-                and residual is None and not prenorm and not residual_in_fp32
-                and x.ndim == 2 and x.shape == z.shape and x.shape[1] == 128 and x.numel() > 0
-                and x.dtype == z.dtype == self.weight.dtype == torch.bfloat16
-                and x.device == z.device == self.weight.device and x.stride(1) == z.stride(1) == 1
-                and self.weight.is_contiguous() and torch.cuda.get_device_capability(x.device) == (9, 0)):
-            from ..kernels.cuda.qwen4_gated_norm import sigmoid_rms_norm
+                and residual is None and not prenorm and not residual_in_fp32):
+            from ..kernels.cuda.qwen4_gated_norm import try_sigmoid_rms_norm
 
-            return sigmoid_rms_norm(x, self.weight, z, self.eps)
+            output = try_sigmoid_rms_norm(x, self.weight, z, self.eps)
+            if output is not None:
+                return output
         return super().forward(x, z, residual, prenorm, residual_in_fp32)
 
 
