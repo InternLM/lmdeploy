@@ -35,6 +35,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from .gated_delta_preprocess import gated_delta_beta_decay
+
 
 @triton.jit
 def _prefill_channel(X, W, State, token, start, channel, slot, ROW_STRIDE: tl.constexpr,
@@ -139,6 +141,79 @@ def prefill_gates(a, b, a_log, dt_bias):
     _prefill_gates[(triton.cdiv(a.numel(), 128), )](
         a, b, a_log, dt_bias, decay, beta, a.numel(), a.shape[-1], a.stride(0), b.stride(0), 128)
     return decay, beta
+
+
+@triton.jit
+def _indexed_prefill_conv_qkv(X, Weight, History, Source, Out, TOKENS: tl.constexpr, SLOTS: tl.constexpr,
+                             X_STRIDE: tl.constexpr, SLOT_STRIDE: tl.constexpr, CHANNEL_STRIDE: tl.constexpr,
+                             TAP_STRIDE: tl.constexpr, FIRST_CHANNEL: tl.constexpr, VALUE: tl.constexpr,
+                             BT: tl.constexpr, BC: tl.constexpr):
+    token_tile, head = tl.program_id(0), tl.program_id(1)
+    row = token_tile * BT + tl.arange(0, BT)
+    feature = tl.arange(0, BC)
+    channel = FIRST_CHANNEL + head * BC + feature
+    mask = row[:, None] < TOKENS
+    acc = tl.full((BT, BC), 0, tl.float32)
+    slot = tl.load(Source, token_tile == 0, other=-1).to(tl.int64)
+    for tap in tl.static_range(4):
+        position = row + tap - 3
+        weight = tl.load(Weight + channel * 4 + tap).to(tl.float32)
+        current = tl.load(X + position[:, None] * X_STRIDE + channel[None, :],
+                          mask & (position[:, None] >= 0), other=0)
+        if tap < 3:
+            previous = tl.load(History + slot * SLOT_STRIDE + channel[None, :] * CHANNEL_STRIDE
+                               + (row + tap)[:, None] * TAP_STRIDE,
+                               (position[:, None] < 0) & (slot >= 0) & (slot < SLOTS), other=0)
+            current = tl.where(position[:, None] >= 0, current, previous)
+        acc = tl.fma(weight[None, :], current.to(tl.float32), acc)
+
+    # TileLang compiles the continuation's SiLU with CUDA fast math. Its
+    # BF16 convolution output is the input to the subsequent Q/K normalization.
+    sigmoid = libdevice.fast_dividef(1.0, 1.0 + libdevice.fast_expf(-acc))
+    conv = (sigmoid * acc).to(tl.bfloat16)
+    if VALUE:
+        tl.store(Out + row[:, None] * 4096 + head * BC + feature[None, :], conv, mask)
+    else:
+        x = conv.to(tl.float32)
+        inverse_norm = 1.0 / tl.sqrt(tl.sum(x * x, axis=1) + 1e-6)
+        x = x * inverse_norm[:, None]
+        offset = row[:, None] * 4096 + (2 * head) * BC + feature[None, :]
+        tl.store(Out + offset, x, mask)
+        tl.store(Out + offset + BC, x, mask)
+
+
+@triton.jit
+def _indexed_prefill_gates(A, B, LogScale, Bias, G, Beta, N: tl.constexpr,
+                           A_STRIDE: tl.constexpr, B_STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row, head = index // 32, index % 32
+    mask = index < N
+    a = tl.load(A + row * A_STRIDE + head, mask, other=0).to(tl.float32)
+    b = tl.load(B + row * B_STRIDE + head, mask, other=0).to(tl.float32)
+    dt = tl.load(Bias + head).to(tl.float32)
+    log_scale = tl.load(LogScale + head).to(tl.float32)
+    beta, g = gated_delta_beta_decay(b, a, dt, log_scale)
+    tl.store(G + index, g, mask)
+    tl.store(Beta + index, beta, mask)
+
+
+def indexed_prefill_inputs(x, weight, conv, source, a, b, a_log_exp, dt_bias):
+    """Prepare one indexed Qwen4 prefill with the existing BF16 and FP32 boundaries."""
+    rows = x.size(0)
+    q, k, v = (x.new_empty((1, rows, 32, 128)) for _ in range(3))
+    bt = 16
+    for output, first_channel in ((q, 0), (k, 2048), (v, 4096)):
+        value = first_channel == 4096
+        bc = 512 if value else 128
+        blocks = (4096 if value else 2048) // bc
+        _indexed_prefill_conv_qkv[(triton.cdiv(rows, bt), blocks)](
+            x, weight, conv, source, output, rows, conv.size(0), x.stride(0), *conv.stride(),
+            first_channel, value, bt, bc, num_warps=4)
+    log_decay = a.new_empty((1, rows, 32), dtype=torch.float32)
+    beta = b.new_empty((1, rows, 32))
+    _indexed_prefill_gates[(triton.cdiv(a.numel(), 256),)](
+        a, b, a_log_exp, dt_bias, log_decay, beta, a.numel(), a.stride(0), b.stride(0), 256)
+    return q, k, v, log_decay, beta
 
 
 @triton.jit

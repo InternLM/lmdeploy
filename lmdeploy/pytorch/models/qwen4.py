@@ -73,8 +73,8 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
 
         The SM90 path consumes ``[1, tokens, hidden]`` with BF16 convolution history ``[slots, channels, 3]``
         and FP32 recurrent state ``[slots, value_heads, 128, 128]`` in value-by-key order. Scheduler IDs select
-        the source and destination slots for each request. Slot zero is read-only. Chunked prefills use the
-        indexed implementation. Complete native prefills can export intermediate checkpoints as an additional output.
+        the source and destination slots for each request. Slot zero is read-only. Eligible single-sequence chunks
+        use fused input preparation with indexed FLA. Native complete prefills can export intermediate checkpoints.
         """
         if (not _sm90(hidden_states.device) or hidden_states.dtype != torch.bfloat16 or torch.is_grad_enabled()
                 or hidden_states.ndim != 3 or hidden_states.shape[0] != 1
@@ -97,11 +97,16 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             return super().forward(hidden_states, past_key_value, meta)
         chunk_gdn = None
         if not meta.is_decoding:
-            if is_chunk or prefill.use_indexed_gdn:
-                return super().forward(hidden_states, past_key_value, meta)
-            chunk_gdn = self._hopper_chunk_gdn()
-            if chunk_gdn is None:
-                return super().forward(hidden_states, past_key_value, meta)
+            if is_chunk:
+                if (prefill.checkpoint_ids is not None or tokens < LONG_PREFILL_TOKENS.start or tokens % 64
+                        or prefill.cu_seqlens.numel() != 2 or self.conv1d.causal_conv1d_func.activation != 'silu'):
+                    return super().forward(hidden_states, past_key_value, meta)
+            else:
+                if prefill.use_indexed_gdn:
+                    return super().forward(hidden_states, past_key_value, meta)
+                chunk_gdn = self._hopper_chunk_gdn()
+                if chunk_gdn is None:
+                    return super().forward(hidden_states, past_key_value, meta)
 
         conv, state = past_key_value[:2]
         taps = self.conv1d.weight[:, 0]
@@ -124,6 +129,16 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             filtered = gdn.decode_conv(x, taps, conv, source, dest)
             core = gdn.decode_recurrent(filtered, a, b, self.A_log, self.dt_bias, state, source, dest,
                                         self.num_k_heads, self.num_v_heads)
+        elif is_chunk:
+            from ..kernels.cuda.causal_conv1d import _export_conv_history
+            from ..kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_gated_delta_rule
+
+            prepared = gdn.indexed_prefill_inputs(x, taps, conv, source, a, b, self.get_A_log_exp(), self.dt_bias)
+            export = _export_conv_history(self.conv_dim, 4, x.dtype, x.stride(0), conv.stride(), source.dtype, False)
+            export(x.T, conv, source, dest, prefill.cu_seqlens, None, None)
+            core = indexed_chunk_gated_delta_rule(
+                *prepared, state, source, dest, state_v_first=True, cu_seqlens=prefill.cu_seqlens,
+                chunk_indices=prefill.chunk_indices, chunk_offsets=prefill.chunk_offsets)
         else:
             from ..backends.cuda.gated_delta_rule import _state_scatter, _state_select
             from ..kernels.cuda.causal_conv1d import _export_conv_history
@@ -167,7 +182,9 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
                          & (checkpoint_dest != dest[rows]))
                 _state_scatter(units, checkpoint_dest.masked_fill(~valid, -1), torch.zeros_like(requests), checkpoints)
 
-        prefill_layout = None if prefill is None else (prefill.seq_idx, prefill.cu_seqlens, source, self.num_v_heads)
+        prefill_layout = None
+        if prefill is not None and not is_chunk:
+            prefill_layout = prefill.seq_idx, prefill.cu_seqlens, source, self.num_v_heads
         normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim),
                            prefill_layout=prefill_layout)
         return self.out_proj(normed.reshape(z.shape).flatten(-2))
