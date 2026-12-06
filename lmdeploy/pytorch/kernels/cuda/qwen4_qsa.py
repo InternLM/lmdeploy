@@ -253,9 +253,9 @@ def update_qsa_index_cache(
 ) -> None:
     """Maintain one open-group BF16 scratch per page and E4M3 complete groups.
 
-    Decode executes a single token per request and either updates scratch or closes the group. Prefill first
-    closes groups, then publishes its tail on the same stream. A chunk can read an old partial group and leave
-    a new one in the same physical page. Ordering the launches keeps the old raw keys live through that read.
+    Decode executes a single token per request and either updates scratch or closes the group. Prefill first closes
+    groups, then publishes its tail on the same stream. A chunk can read an old partial group and leave a new one in the
+    same physical page. Ordering the launches keeps the old raw keys live through that read.
     """
     cos, sin = rotary_pos_emb
     rope_half = cos.size(1) // 2

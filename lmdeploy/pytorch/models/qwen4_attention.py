@@ -63,7 +63,8 @@ class Qwen4DecodeGraphGeometry:
 
     @property
     def key(self) -> tuple[int, ...]:
-        """With exact batch size, the reader width fixes the SM90 split shape."""
+        """With exact batch size, the reader width fixes the SM90 split
+        shape."""
         if self.score_width:
             return self.reader_width, self.score_width
         return (self.reader_width, )
