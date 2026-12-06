@@ -131,7 +131,9 @@
 
 Qwen4-35B-A3B 支持单卡 H200 文本生成，可加载 BF16 或官方 FP8 权重。安装 `flashinfer-qsa` 扩展依赖以启用原生 NVFP4 KV Cache。启动参数为 `--backend pytorch --language-model-only --trust-remote-code --max-batch-size 4 --session-len 20480`。使用 FlashInfer 0.7.6 时，实际 batch size 为 1 至 4 的单 token decode 可复用 CUDA Graph。超过 2,051 token 时使用竞争式稀疏选择，graph 桶上限为 4,096、8,192、12,288、16,384 和 20,480 token。引擎按需捕获额外桶，超出容量或捕获预算时使用 eager 执行。`--eager-mode` 可关闭图回放。引擎为稀疏打分预留工作显存（`LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB`，默认 512 MiB）。N-gram 嵌入表存放在 GPU 上，聊天输入由权重目录中的 Python tokenizer 编码。
 
-Qwen4 长输入 prefill 可使用 FlashInfer 0.7.6 的稳定 top-k 算子。该路径支持已安装的 AOT 算子和本地编译的算子。在具有 Ninja、C++ 编译器、NVCC 和 cuRAND 头文件的 CUDA 开发镜像中，可在启动服务前编译 SM90a 算子。预编译和服务进程需使用相同的 FlashInfer 工作目录和软件版本。FlashInfer 0.7.6 在加载本地 JIT 产物时通过 Ninja 检查依赖，使用该产物的服务环境需保留 CUDA 编译工具链。
+Qwen4 在 Hopper 上处理长输入时，适用的负载可使用 Linux CUDA 构建提供的可选 CUB 选组算子。运行时先检查模块 ABI，临界分数相同的组优先选取较小的逻辑 ID，超出采样算子处理范围的行沿用已有的稳定选组路径。已安装的 FlashInfer 源码与支持版本匹配时，混合 split 的 NVFP4 读取路径可复用其原始计算实现。
+
+LMDeploy 也可使用 FlashInfer 0.7.6 的稳定 top-k 算子。该路径支持已安装的 AOT 算子和本地编译的算子。在具有 Ninja、C++ 编译器、NVCC 和 cuRAND 头文件的 CUDA 开发镜像中，可在启动服务前编译 SM90a 算子。预编译和服务进程需使用相同的 FlashInfer 工作目录和软件版本。FlashInfer 0.7.6 在加载本地 JIT 产物时通过 Ninja 检查依赖，使用该产物的服务环境需保留 CUDA 编译工具链。
 
 ```bash
 FLASHINFER_CUDA_ARCH_LIST=9.0a python -c 'from flashinfer.topk import get_topk_module; get_topk_module()'
