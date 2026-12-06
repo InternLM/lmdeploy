@@ -19,6 +19,7 @@ from lmdeploy.pytorch.envs import enable_decode_torch_compile
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
+from lmdeploy.pytorch.nn.norm import RMSNormGated
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 
 from .patch import get_build_model_context
@@ -29,6 +30,27 @@ from .qwen4_hc import Qwen4GatedResidual
 from .qwen4_ple import Qwen4PLE, ple_layer_indices
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
+
+
+class Qwen4GatedRMSNorm(RMSNormGated):
+    """Keep the Hopper GDN head reduction independent of the FLA autotuning cache."""
+
+    def forward(self, x, z, residual=None, prenorm=False, residual_in_fp32=False):
+        if (x.is_cuda and torch.version.cuda is not None and not torch.is_grad_enabled()
+                and self.activation == 'sigmoid' and self.hidden_size == 128 and self.weight is not None
+                and residual is None and not prenorm and not residual_in_fp32
+                and x.ndim == 2 and x.shape == z.shape and x.shape[1] == 128 and x.numel() > 0
+                and x.dtype == z.dtype == self.weight.dtype == torch.bfloat16
+                and x.device == z.device == self.weight.device and x.stride(1) == z.stride(1) == 1
+                and self.weight.is_contiguous() and torch.cuda.get_device_capability(x.device) == (9, 0)):
+            from ..kernels.cuda.qwen4_gated_norm import sigmoid_rms_norm
+
+            return sigmoid_rms_norm(x, self.weight, z, self.eps)
+        return super().forward(x, z, residual, prenorm, residual_in_fp32)
+
+
+class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
+    norm_cls = Qwen4GatedRMSNorm
 
 
 class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
@@ -70,7 +92,7 @@ class Qwen4DecoderLayer(nn.Module):
         self.layer_idx = layer_idx
         self.is_linear_attention = config.layer_types[layer_idx] == 'linear_attention'
         if self.is_linear_attention:
-            self.linear_attn = Qwen3_5GatedDeltaNet(config,
+            self.linear_attn = Qwen4GatedDeltaNet(config,
                                                   layer_idx,
                                                   dtype=dtype,
                                                   device=device,

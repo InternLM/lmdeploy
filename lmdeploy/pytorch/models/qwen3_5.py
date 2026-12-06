@@ -384,6 +384,8 @@ class Qwen3_5MLP(nn.Module):
 class Qwen3_5GatedDeltaNet(nn.Module):
     """Gated deltanet."""
 
+    norm_cls = RMSNormGated
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -459,11 +461,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.make_params(self.num_v_heads, device=device)
         self.A_log_exp = None
 
-        self.norm = RMSNormGated(self.head_v_dim,
-                                 eps=self.layer_norm_epsilon,
-                                 activation=output_gate_activation or self.activation,
-                                 dtype=dtype,
-                                 device=device)
+        self.norm = self.norm_cls(self.head_v_dim,
+                                  eps=self.layer_norm_epsilon,
+                                  activation=output_gate_activation or self.activation,
+                                  dtype=dtype,
+                                  device=device)
         self.out_proj = build_o_proj(self.value_dim,
                                      self.hidden_size,
                                      bias=False,
