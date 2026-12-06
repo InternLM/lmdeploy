@@ -287,6 +287,78 @@ def test_decode_self_route_matches_reference(stage, index, depth, count):
     assert all(torch.equal(x, y) for x, y in zip(actual, expected))
 
 
+def _self_mudd_reference(current, history, router_norm, source_norm, post_norm, w1, w2, bias):
+    """PyTorch reference for the three- and five-source four-output routes."""
+    from torch.nn import functional as F
+
+    def normalize(x, weight):
+        xf = x.float()
+        inv = (xf.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
+        return xf * inv * (weight + 1).float()
+
+    dtype = current.dtype
+    norm = normalize(current, router_norm).to(dtype)
+    hidden = F.linear(norm.float(), w1.float()).to(dtype)
+    hidden = F.gelu(hidden.float()).to(dtype)
+    scores = F.linear(hidden.float(), w2.float()).to(dtype).view(len(current), *bias.shape)
+    probs = (scores.float() + bias.float()).softmax(-1)
+    sources = [normalize(x, source_norm) for x in (*history, current)]
+    outputs = []
+    for role in range(4):
+        mixed = sum(probs[:, role, i:i + 1] * x for i, x in enumerate(sources))
+        outputs.append((current.float() + normalize(mixed, post_norm[role])).to(dtype))
+    return tuple(outputs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason='Hopper Self-MUDD routing')
+@pytest.mark.parametrize('sources,rows', [
+    (3, 33), (3, 34),  # Four outputs cross the small-row threshold at 34 rows.
+    (5, 511), (5, 512), (5, 513), (5, 528),  # Fused, dedicated, partial tile, full tile.
+])
+@torch.inference_mode()
+def test_hopper_self_mudd_prefill_boundaries(sources, rows):
+    pytest.importorskip('cutlass.cute')
+    pytest.importorskip('cuda.bindings.driver')
+    from lmdeploy.pytorch.kernels.cuda.mudd.self_route.hopper import prepare_prefill_layout, self_mudd
+
+    generator = torch.Generator(device='cuda').manual_seed(734 + sources)
+
+    def rand(*shape):
+        return torch.randn(shape, generator=generator, device='cuda', dtype=torch.bfloat16)
+
+    width = 4096
+    w1, w2 = rand(4 * sources, width) / 64, rand(4 * sources, 4 * sources) / 8
+    bias = rand(4, sources) / 4
+    router_norm, source_norm, post_norm = rand(width) / 8, rand(width) / 8, rand(4, width) / 8
+    weights = dict(router_norm=router_norm, router_gain=router_norm + 1, source_gain=source_norm + 1,
+                   post_gain=post_norm + 1, router_w1=w1, router_w2=w2, static_weight=bias,
+                   prefill_layout=prepare_prefill_layout(w1, w2, sources, 4))
+    current = rand(rows, width)
+    history = tuple(rand(rows, width) for _ in range(sources - 1))
+
+    def run():
+        clock = 'text' if sources == 3 else 'concept'
+        return self_mudd(current, history, weights, clock, phase='prefill')
+
+    def check(outputs):
+        expected = _self_mudd_reference(current, history, router_norm, source_norm, post_norm, w1, w2, bias)
+        assert len(outputs) == 4
+        for actual, ref in zip(outputs, expected):
+            torch.testing.assert_close(actual, ref, atol=0.035, rtol=0.02)
+            delta = actual.float() - ref.float()
+            assert delta.norm() <= 0.012 * ref.float().norm()
+
+    check(run())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for x in (current, *history):
+        x.copy_(rand(rows, width))
+    graph.replay()
+    check(captured)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
                     reason='Hopper two-source Self routing')
 @torch.inference_mode()

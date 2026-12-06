@@ -32,14 +32,6 @@ def max_fp32(a, b, *, loc=None, ip=None):
     return cutlass.Float32(_mlir_arith.maxnumf(left, right, loc=loc, ip=ip))
 
 
-@dsl_user_op
-def min_i32(a, b, *, loc=None, ip=None):
-    """Signed 32-bit integer min for row-coordinate clamps."""
-    left = cutlass.Int32(a).ir_value(loc=loc, ip=ip)
-    right = cutlass.Int32(b).ir_value(loc=loc, ip=ip)
-    return cutlass.Int32(_mlir_arith.minsi(left, right, loc=loc, ip=ip))
-
-
 def tbitcast(t, dtype):
     """Element-wise bit reinterpretation of a TensorSSA (same total width)."""
     return cute.TensorSSA(_dsl_arith.bitcast(t.ir_value(), dtype.mlir_type), t.shape, dtype)

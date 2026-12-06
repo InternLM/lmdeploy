@@ -12,7 +12,7 @@ from cutlass import BFloat16, Float32, Int32
 from cutlass.cute.runtime import make_ptr
 from triton.language.extra.cuda import libdevice
 
-from .hopper_dsl import ADD, DEFAULT_EPS, HIDDEN_DIM, max_fp32, min_i32
+from .hopper_dsl import ADD, DEFAULT_EPS, HIDDEN_DIM, max_fp32
 from .hopper_fused_plans import select_fused_kernel
 from .hopper_router5 import get_router5
 
@@ -25,7 +25,6 @@ _R5_BM = 2
 _R5_THREADS = 256
 _LG4_MIX_V2 = frozenset({(2, 4), (3, 4), (4, 4), (5, 4)})
 _LG4_MIX_LEAN_V2 = frozenset({(5, 1)})
-_LG4_MIX_256 = frozenset({(5, 4), (3, 1)})
 _large_row_COMPILED = {}
 _lg4_COMPILED = {}
 
@@ -360,233 +359,12 @@ class LargeRowPlan:
                 self._p(inner.gs, bf), self._p(inner.gp, bf),
                 self._p(inner.out4[0], bf), self._p(inner.out4[1], bf),
                 self._p(inner.out4[2], bf), self._p(inner.out4[3], bf))
-        if inner.mix_kind == 'pipe':
-            inner.mix(*args, Int32(inner.M), Int32(inner.pipe_ctas), CUstream(stream))
-        else:
-            inner.mix(*args, Int32(inner.M), CUstream(stream))
+        inner.mix(*args, Int32(inner.M), CUstream(stream))
         return tuple(o.view_as(inner._current) for o in inner.out4)
 
 
-def _cute_mix_kind(S, R):
-    """Measured M=4096 choice (probe/int_batch1.log,
-    notes/iter2-integrator.md):
-
-    the persistent double-buffered mix wins only at S=5 / R=4 and the register-lean mix only for the single-role finals;
-    every other case keeps the parent mix.
-    """
-    if R == 1:
-        return 'lean'
-    if S == 5:
-        return 'pipe'
-    return 'base'
-
-
 _cute_COMPILED = {}
-
-
-def _cute_make_mix_pipe(S, R, threads=512, stream=False, row_stride=None):
-    ST_MODE = (cute.nvgpu.StoreCacheMode.STREAMING if stream
-               else cute.nvgpu.StoreCacheMode.WRITE_BACK)
-    LD_MODE = (cute.nvgpu.LoadCacheMode.STREAMING if stream
-               else cute.nvgpu.LoadCacheMode.ALWAYS)
-    # .cs (STREAMING) already implies an evict-first policy; PTX rejects
-    # combining it with an explicit L1::evict_first modifier.
-    LD_EVICT = cute.nvgpu.CacheEvictionPriority.EVICT_NORMAL
-    """Persistent, double-buffered version of `self_mudd_cute._make_mix`.
-
-    Same arithmetic and rounding as the shipped kernel; only the scheduling
-    changes: each CTA walks rows with a grid stride and issues the next row's
-    cp.async source copies before computing the current row.
-    """
-    vec = 8
-    nvec = HIDDEN_DIM // (threads * vec)
-    warps = threads // 32
-    slots = S + R
-    smem_bytes = 2 * S * HIDDEN_DIM * 2 + warps * slots * 4
-
-    @cute.kernel
-    def kernel(history_0: cute.Tensor, history_1: cute.Tensor, history_2: cute.Tensor, history_3: cute.Tensor,
-               current_tensor: cute.Tensor, mSc: cute.Tensor, source_gain: cute.Tensor, post_gain: cute.Tensor,
-               output_0: cute.Tensor, output_1: cute.Tensor, output_2: cute.Tensor, output_3: cute.Tensor,
-               view: cute.Layout, tl_shape: cute.Shape, M: Int32):
-        tidx, _, _ = cute.arch.thread_idx()
-        pid, _, _ = cute.arch.block_idx()
-        gx, _, _ = cute.arch.grid_dim()
-        warp = cute.arch.warp_idx()
-        lane = cute.arch.lane_idx()
-        smem = utils.SmemAllocator()
-        sRed = smem.allocate_tensor(Float32, cute.make_layout((warps, slots)), byte_alignment=4)
-        sX = smem.allocate_tensor(BFloat16, cute.make_ordered_layout((2 * S, HIDDEN_DIM), order=(1, 0)),
-                                  byte_alignment=16)
-        catom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=128)
-        gasync = cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(), BFloat16,
-                                     num_bits_per_copy=128)
-        tiled = cute.make_tiled_copy(catom, view, tl_shape)
-        thr = tiled.get_slice(tidx)
-        tiled_a = cute.make_tiled_copy(gasync, view, tl_shape)
-        thra = tiled_a.get_slice(tidx)
-        catom_g = cute.make_copy_atom(cute.nvgpu.CopyG2ROp(), BFloat16, num_bits_per_copy=128,
-                                      load_cache_mode=LD_MODE, l1c_evict_priority=LD_EVICT)
-        catom_s = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), BFloat16, num_bits_per_copy=128,
-                                      store_cache_mode=ST_MODE)
-        tiled_g = cute.make_tiled_copy(catom_g, view, tl_shape)
-        thrg = tiled_g.get_slice(tidx)
-        tiled_s = cute.make_tiled_copy(catom_s, view, tl_shape)
-        thrs = tiled_s.get_slice(tidx)
-        srcs = [history_0, history_1, history_2, history_3][:S - 1] + [current_tensor]
-
-        # ---- prologue: stage row `pid` into buffer 0
-        for i in cutlass.range_constexpr(S):
-            cute.copy(gasync, thra.partition_S(cute.local_tile(srcs[i], tl_shape, (pid, 0))),
-                      thra.partition_D(cute.local_tile(sX, tl_shape, (i, 0))))
-        cute.arch.cp_async_commit_group()
-
-        nitems = (M - pid + gx - 1) // gx
-        for idx in cutlass.range(0, nitems, 1):
-            row = pid + idx * gx
-            buf = idx % 2
-            nbuf = (idx + 1) % 2
-            # prefetch the next row (clamped on the last iteration) into nbuf
-            nrow = min_i32(row + gx, M - 1)
-            for i in cutlass.range_constexpr(S):
-                cute.copy(gasync, thra.partition_S(cute.local_tile(srcs[i], tl_shape, (nrow, 0))),
-                          thra.partition_D(cute.local_tile(sX, tl_shape, (nbuf * S + i, 0))))
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(1)
-            cute.arch.barrier()
-
-            # ---- row sums of squares for every source (buffer buf)
-            xf = []
-            for i in cutlass.range_constexpr(S):
-                tile = cute.local_tile(sX, tl_shape, (buf * S + i, 0))
-                fr = cute.make_fragment_like(thr.partition_S(tile))
-                cute.copy(catom, thr.partition_S(tile), fr)
-                x = fr.load().to(Float32)
-                xf.append(x)
-                sRed[warp, i] = cute.arch.warp_reduction(
-                    (x * x).reduce(cute.ReductionOp.ADD, init_val=Float32(0.0),
-                                   reduction_profile=0), ADD, threads_in_group=32)
-            cute.arch.barrier()
-            inv = []
-            for i in cutlass.range_constexpr(S):
-                v = Float32(0.0)
-                if lane < warps:
-                    v = sRed[lane, i]
-                inv.append(cute.math.rsqrt(
-                    cute.arch.warp_reduction(v, ADD, threads_in_group=32) / HIDDEN_DIM + DEFAULT_EPS,
-                    fastmath=True))
-
-            # ---- mix
-            m = []
-            for r in cutlass.range_constexpr(R):
-                acc = xf[0] * (mSc[row, r * S].to(Float32) * inv[0])
-                for i in cutlass.range_constexpr(1, S):
-                    acc = acc + xf[i] * (mSc[row, r * S + i].to(Float32) * inv[i])
-                m.append(acc)
-            gs = thrg.partition_S(cute.local_tile(source_gain, tl_shape, (0, 0)))
-            frg = cute.make_fragment_like(gs)
-            cute.copy(catom_g, gs, frg)
-            gsv = frg.load().to(Float32)
-            mm = []
-            for r in cutlass.range_constexpr(R):
-                mv = m[r] * gsv
-                mm.append(mv)
-                sRed[warp, S + r] = cute.arch.warp_reduction(
-                    (mv * mv).reduce(cute.ReductionOp.ADD, init_val=Float32(0.0),
-                                     reduction_profile=0), ADD, threads_in_group=32)
-            cute.arch.barrier()
-            io = []
-            for r in cutlass.range_constexpr(R):
-                v = Float32(0.0)
-                if lane < warps:
-                    v = sRed[lane, S + r]
-                io.append(cute.math.rsqrt(
-                    cute.arch.warp_reduction(v, ADD, threads_in_group=32) / HIDDEN_DIM + DEFAULT_EPS,
-                    fastmath=True))
-            outs = [output_0, output_1, output_2, output_3][:R]
-            xc = xf[S - 1]
-            for r in cutlass.range_constexpr(R):
-                mv = mm[r]
-                if S == 4:
-                    mv = mv.to(BFloat16).to(Float32)
-                tO = thrs.partition_D(cute.local_tile(outs[r], tl_shape, (row, 0)))
-                frO = cute.make_fragment_like(tO)
-                gp = cute.make_fragment_like(frg)
-                cute.copy(catom_g, thrg.partition_S(cute.local_tile(post_gain, tl_shape, (r, 0))), gp)
-                frO.store((xc + (mv * io[r]) * gp.load().to(Float32)).to(BFloat16))
-                cute.copy(catom_s, frO, tO)
-            # all threads must be done reading buffer `buf` before it is
-            # refilled two iterations from now
-            cute.arch.barrier()
-
-    @cute.jit
-    def launch(h0p: cute.Pointer, h1p: cute.Pointer, h2p: cute.Pointer, h3p: cute.Pointer,
-               curp: cute.Pointer, scp: cute.Pointer, gsp: cute.Pointer, gpp: cute.Pointer,
-               o0p: cute.Pointer, o1p: cute.Pointer, o2p: cute.Pointer, o3p: cute.Pointer,
-               M: Int32, nctas: Int32, stream):
-        view = cute.make_layout(((threads, 1), (vec, nvec)),
-                                stride=((vec, 1), (1, vec * threads)))
-        tl_shape = (1, HIDDEN_DIM)
-        W = S * R
-        history_0 = cute.make_tensor(h0p, cute.make_layout((M, HIDDEN_DIM), stride=(HIDDEN_DIM, 1)))
-        history_1 = cute.make_tensor(h1p, cute.make_layout((M, HIDDEN_DIM), stride=(HIDDEN_DIM, 1)))
-        history_2 = cute.make_tensor(h2p, cute.make_layout((M, HIDDEN_DIM), stride=(HIDDEN_DIM, 1)))
-        history_3 = cute.make_tensor(h3p, cute.make_layout((M, HIDDEN_DIM), stride=(HIDDEN_DIM, 1)))
-        current_tensor = cute.make_tensor(curp, cute.make_layout((M, HIDDEN_DIM), stride=(HIDDEN_DIM, 1)))
-        mSc = cute.make_tensor(scp, cute.make_layout((M, W), stride=(W, 1)))
-        source_gain = cute.make_tensor(gsp, cute.make_layout((1, HIDDEN_DIM), stride=(HIDDEN_DIM, 1)))
-        post_gain = cute.make_tensor(gpp, cute.make_layout((R, HIDDEN_DIM), stride=(HIDDEN_DIM, 1)))
-        rs = HIDDEN_DIM if row_stride is None else row_stride
-        output_0 = cute.make_tensor(o0p, cute.make_layout((M, HIDDEN_DIM), stride=(rs, 1)))
-        output_1 = cute.make_tensor(o1p, cute.make_layout((M, HIDDEN_DIM), stride=(rs, 1)))
-        output_2 = cute.make_tensor(o2p, cute.make_layout((M, HIDDEN_DIM), stride=(rs, 1)))
-        output_3 = cute.make_tensor(o3p, cute.make_layout((M, HIDDEN_DIM), stride=(rs, 1)))
-        kernel(
-            history_0,
-            history_1,
-            history_2,
-            history_3,
-            current_tensor,
-            mSc,
-            source_gain,
-            post_gain,
-            output_0,
-            output_1,
-            output_2,
-            output_3,
-            view,
-            tl_shape,
-            M,
-        ).launch(grid=[nctas, 1, 1], block=[threads, 1, 1], smem=smem_bytes, stream=stream)
-
-    return launch
-
-
-_cute_PIPE_CTAS = 0
-
-
-def _cute_get_mix_pipe(S, R, threads):
-    key = ('pipe', S, R, threads)
-    if key not in _cute_COMPILED:
-        from cuda.bindings.driver import CUstream
-        launch = _cute_make_mix_pipe(S, R, threads)
-        ptr_b = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
-        ptr_f = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16)
-        stream = CUstream(torch.cuda.current_stream().cuda_stream)
-        _cute_COMPILED[key] = cute.compile(
-            launch, ptr_b, ptr_b, ptr_b, ptr_b, ptr_b, ptr_f, ptr_b, ptr_b,
-            ptr_b, ptr_b, ptr_b, ptr_b, Int32(1), Int32(_cute_PIPE_CTAS), stream)
-    return _cute_COMPILED[key]
-
-
 _cute_MIX_THREADS = 512
-
-
-def _cute_pipe_ctas():
-    """Persistent grid size: one CTA per SM (SELF_MUDD_PIPE_CTAS override kept for tests)."""
-    if _cute_PIPE_CTAS:
-        return _cute_PIPE_CTAS
-    return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
 def _cute_make_mix_lean(S, R, threads=512, stream=False, row_stride=None):
@@ -1666,8 +1444,6 @@ class LargeRowInnerPlan:
         self.w2flat = self.w2.view(-1)
         self.stflat = self.st.view(-1)
         self.mix = None
-        self.mix_kind = None
-        self.pipe_ctas = None
         self.fused = None
         self._r5 = None
         if compile_mix:
@@ -1684,24 +1460,15 @@ class LargeRowInnerPlan:
     def _select_mix(self) -> None:
         key = (self.S, self.R)
         if key in _LG4_MIX_V2:
-            self.mix_kind = 'base'
             self.mix = _lg4_get_mix_v2(self.S, self.R, _lg4_v2_threads(self.S, self.R))
         elif key in _LG4_MIX_LEAN_V2:
-            self.mix_kind = 'lean'
             self.mix = _lg4_get_mix_lean_v2(self.S, self.R, _lg4_lean_threads(self.S, self.R))
-        elif key in _LG4_MIX_256:
-            self.mix_kind = 'base'
+        elif key == (3, 1):
             self.mix = _cute_get_mix(self.S, self.R, 256)
+        elif self.R == 1:
+            self.mix = _cute_get_mix_lean(self.S, self.R, _cute_MIX_THREADS)
         else:
-            kind = _cute_mix_kind(self.S, self.R)
-            self.mix_kind = kind
-            if kind == 'pipe':
-                self.mix = _cute_get_mix_pipe(self.S, self.R, _cute_MIX_THREADS)
-                self.pipe_ctas = min(_cute_pipe_ctas(), self.M)
-            elif kind == 'lean':
-                self.mix = _cute_get_mix_lean(self.S, self.R, _cute_MIX_THREADS)
-            else:
-                self.mix = _cute_get_mix(self.S, self.R, _cute_MIX_THREADS)
+            self.mix = _cute_get_mix(self.S, self.R, _cute_MIX_THREADS)
 
     def _p(self, t, dt):
         key = (id(t), dt)
@@ -1748,8 +1515,5 @@ class LargeRowInnerPlan:
             self._p(self.out4[0], bf), self._p(self.out4[1], bf),
             self._p(self.out4[2], bf), self._p(self.out4[3], bf),
         )
-        if self.mix_kind == 'pipe':
-            self.mix(*args, Int32(M), Int32(self.pipe_ctas), CUstream(stream))
-        else:
-            self.mix(*args, Int32(M), CUstream(stream))
+        self.mix(*args, Int32(M), CUstream(stream))
         return tuple(o.view_as(self._current) for o in self.out4)
