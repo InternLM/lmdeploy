@@ -288,9 +288,15 @@ def score_qsa_index(query: torch.Tensor, keys: torch.Tensor, block_table: torch.
         out = torch.empty(shape, device=query.device, dtype=torch.float32)
     elif out.shape != shape:
         raise ValueError('Qwen4 QSA score buffer does not match the score tile geometry.')
-    tile_rows, tile_columns = 4, 64
-    grid = (block_table.size(0), triton.cdiv(min(row_end - row_begin, max_query_len), tile_rows),
-            triton.cdiv(num_columns, tile_columns))
+    query_rows = min(row_end - row_begin, max_query_len)
+    # A wider FP8 WGMMA tile reuses the same 64 index keys across eight
+    # times as many query rows, without changing the reduction dimensions.
+    long_hopper_prefill = (not fp16_decode and query_rows >= 128 and num_columns >= 4096
+                           and query.is_cuda and torch.version.cuda is not None
+                           and torch.cuda.get_device_capability(query.device) == (9, 0))
+    tile_rows = 32 if long_hopper_prefill else 4
+    tile_columns = 64
+    grid = (block_table.size(0), triton.cdiv(query_rows, tile_rows), triton.cdiv(num_columns, tile_columns))
     _score_index[grid](
         query, keys, block_table, query_starts, visible, out, *query.stride()[:2],
         block_table.stride(0), out.stride(0), row_begin, row_end, num_columns,
