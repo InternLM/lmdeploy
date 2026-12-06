@@ -131,6 +131,14 @@
 
 Qwen4-35B-A3B 支持单卡 H200 文本生成，可加载 BF16 或官方 FP8 权重。安装 `flashinfer-qsa` 扩展依赖以启用原生 NVFP4 KV Cache。启动参数为 `--backend pytorch --language-model-only --trust-remote-code --max-batch-size 4 --session-len 20480`。使用 FlashInfer 0.7.6 时，实际 batch size 为 1 至 4 的单 token decode 可复用 CUDA Graph。超过 2,051 token 时使用竞争式稀疏选择，graph 桶上限为 4,096、8,192、12,288、16,384 和 20,480 token。引擎按需捕获额外桶，超出容量或捕获预算时使用 eager 执行。`--eager-mode` 可关闭图回放。引擎为稀疏打分预留工作显存（`LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB`，默认 512 MiB）。N-gram 嵌入表存放在 GPU 上，聊天输入由权重目录中的 Python tokenizer 编码。
 
+Qwen4 长输入 prefill 可使用 FlashInfer 0.7.6 的稳定 top-k 算子。该路径支持已安装的 AOT 算子和本地编译的算子。在具有 Ninja、C++ 编译器、NVCC 和 cuRAND 头文件的 CUDA 开发镜像中，可在启动服务前编译 SM90a 算子。预编译和服务进程需使用相同的 FlashInfer 工作目录和软件版本。
+
+```bash
+FLASHINFER_CUDA_ARCH_LIST=9.0a python -c 'from flashinfer.topk import get_topk_module; get_topk_module()'
+```
+
+首次遇到适用的长请求时，LMDeploy 会通过实际计算检查临界分数相同的组是否按约定选取。可选算子不可用时，长输入 prefill 使用已有的确定性选组实现。
+
 Intern-Decision 需通过 `--task intern-decision` 启用，提供 OpenAI Decisions 子集和 Systemone HTTP 接口。该行描述决策评分能力，GPU 已测精度为 BF16，`-` 表示量化模式尚未验证。模型与验证范围见 [Intern-Decision 文档](../llm/intern_decision.md#支持的模型)。
 
 ```{note}
