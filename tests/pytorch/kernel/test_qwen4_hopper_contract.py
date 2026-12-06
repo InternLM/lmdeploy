@@ -7,12 +7,16 @@ pytestmark = pytest.mark.skipif(
 
 
 @torch.inference_mode()
-def test_short_prefill_gated_norm_uses_request_lengths_under_batch_reordering():
+@pytest.mark.parametrize('include_long_request', [False, True])
+def test_prefill_gated_norm_uses_request_lengths_under_batch_reordering(include_long_request):
     from lmdeploy.pytorch.kernels.cuda.qwen4_gated_norm import prefill_sigmoid_rms_norm, sigmoid_rms_norm
+    from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS
 
     heads = 32
     cutoff = 2 * torch.cuda.get_device_properties('cuda').multi_processor_count
     lengths = [cutoff // heads, cutoff // heads + 1, (2 * cutoff) // heads + 1]
+    if include_long_request:
+        lengths.append(LONG_PREFILL_TOKENS.start)
     options = dict(device='cuda', dtype=torch.bfloat16, generator=torch.Generator(device='cuda').manual_seed(553))
     inputs = [(torch.randn(length * heads, 128, **options), torch.randn(length * heads, 128, **options))
               for length in lengths]
@@ -28,13 +32,15 @@ def test_short_prefill_gated_norm_uses_request_lengths_under_batch_reordering():
         return result.split([n * heads for n in lengths_in_order])
 
     independent = [run([i], [0])[0] for i in range(len(lengths))]
-    for order in ([0, 1, 2], [2, 1, 0]):
-        packed = run(order, [0, 0, 0])
+    order = list(range(len(lengths)))
+    for order in (order, order[::-1]):
+        packed = run(order, [0] * len(order))
         for result, index in zip(packed, order, strict=True):
             assert torch.equal(result.view(torch.int16), independent[index].view(torch.int16))
 
-    continued = run([1], [1])[0]
-    x, gate = inputs[1]
+    index = len(lengths) - 1
+    continued = run([index], [1])[0]
+    x, gate = inputs[index]
     assert torch.equal(continued.view(torch.int16), sigmoid_rms_norm(x, weight, gate, 1e-6).view(torch.int16))
 
 

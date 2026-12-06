@@ -300,8 +300,9 @@ class Qwen4Attention(nn.Module):
         self.k_proj = nn.Linear(config.hidden_size, kv_size, bias=False, dtype=dtype, device=device)
         self.v_proj = nn.Linear(config.hidden_size, kv_size, bias=False, dtype=dtype, device=device)
         self.o_proj = nn.Linear(q_size, config.hidden_size, bias=False, dtype=dtype, device=device)
-        self.q_norm = _QsaMainRMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
-        self.k_norm = _QsaMainRMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
+        norm_kwargs = dict(dtype=dtype, device=device, offset_weight=True)
+        self.q_norm = _QsaMainRMSNorm(self.head_dim, config.rms_norm_eps, **norm_kwargs)
+        self.k_norm = _QsaMainRMSNorm(self.head_dim, config.rms_norm_eps, **norm_kwargs)
         self.rotary = ApplyRotaryEmb(enable_fp32_compute=True)
         self.indexer = Qwen4Indexer(config, dtype, device)
         self._cache_rows: dict[str, int] = {}
