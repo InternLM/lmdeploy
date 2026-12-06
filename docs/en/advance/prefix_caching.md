@@ -120,6 +120,8 @@ Checkpoint export preserves the normal prefill chunks. Complete Hopper
 prefills use the native Gated DeltaNet checkpoint output. The export uses
 bounded scratch space for one layer and skips reservations that do not fit
 the native export interval.
+Short prefill batches that resume entirely from indexed GDN checkpoints
+continue on the indexed GDN path.
 
 ## Sharing Mooncake Store across instances
 

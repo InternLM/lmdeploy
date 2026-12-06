@@ -27,3 +27,17 @@ def test_qwen4_periodic_checkpoint_plan(monkeypatch, lengths, histories, steps, 
 def test_qwen4_optional_export_does_not_request_a_different_prefill_backend(monkeypatch, length, is_chunk, expected):
     monkeypatch.setattr(qwen4_prefill, '_supports_periodic_checkpoints', lambda: False)
     assert qwen4_prefill.plan_qwen4_prefill_checkpoints([length], [0], (64,), is_chunk=is_chunk) == (expected, {})
+
+
+@pytest.mark.parametrize('lengths,restores,use_indexed', [
+    ([45], (True,), True),
+    ([45], (False,), False),
+    ([20, 25], (True, True), True),
+    ([20, 25], (True, False), False),
+    ([51], (True,), False),
+])
+def test_qwen4_short_indexed_restore_dispatch(monkeypatch, lengths, restores, use_indexed):
+    monkeypatch.setattr(qwen4_prefill, 'hopper_chunk_gdn', lambda: object())
+    _, options, _ = qwen4_prefill.plan_qwen4_prefill_dispatch(
+        lengths, [64] * len(lengths), (0,) * len(lengths), is_chunk=False, indexed_restores=restores)
+    assert options['use_indexed_gdn'] is use_indexed

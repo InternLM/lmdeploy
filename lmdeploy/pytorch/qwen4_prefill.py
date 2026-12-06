@@ -68,6 +68,17 @@ def plan_qwen4_prefill_checkpoints(lengths, histories, steps, *, is_chunk):
                                       checkpoint_requests=torch.tensor(requests, dtype=torch.int64))
 
 
+def plan_qwen4_prefill_dispatch(lengths, histories, steps, *, is_chunk, indexed_restores):
+    """Keep a short batch of indexed restores on the indexed GDN path."""
+    tokens = sum(lengths)
+    use_indexed = 0 < tokens <= 48 and bool(indexed_restores) and all(indexed_restores)
+    native_shape = not is_chunk and (0 < tokens <= 48 or tokens in LONG_PREFILL_TOKENS)
+    planned, metadata = plan_qwen4_prefill_checkpoints(lengths, histories, steps, is_chunk=is_chunk)
+    metadata['use_indexed_gdn'] = use_indexed
+    indexed_checkpoint = use_indexed or not native_shape or hopper_chunk_gdn() is None
+    return planned, metadata, indexed_checkpoint
+
+
 def is_qwen4_long_prefill(tokens: int) -> bool:
     """Select a complete, bounded prefill backed by the compact state plan."""
     if tokens not in LONG_PREFILL_TOKENS:

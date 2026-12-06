@@ -153,6 +153,7 @@ class SSMPrefillMetadata:
     checkpoint_interval: int = 0
     checkpoint_cu_starts: torch.Tensor | None = None
     checkpoint_requests: torch.Tensor | None = None
+    use_indexed_gdn: bool = False
     needs_interior_checkpoint: bool = field(init=False, default=True)
 
     def __post_init__(self):
