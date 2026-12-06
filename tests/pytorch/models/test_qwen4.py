@@ -372,6 +372,14 @@ def test_flattened_vision_patch_projection_preserves_checkpoint_layout():
 
 
 @torch.inference_mode()
+def test_qwen4_vision_merger_gelu_negative_tail():
+    model, _ = _build_cpu_model(multimodal=True)
+    values = torch.tensor([-5.25, -3.140625, 0.0, 0.75], dtype=torch.bfloat16)
+    expected = torch.nn.functional.gelu(values.double()).to(values.dtype)
+    torch.testing.assert_close(model.visual.merger.act_fn(values), expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
 def test_qwen4_merges_images_at_packed_offsets(monkeypatch):
     from lmdeploy.vl.constants import Modality
 

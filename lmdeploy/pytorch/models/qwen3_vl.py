@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+import math
 from collections.abc import Iterable
 from functools import lru_cache
 from typing import Any
@@ -231,6 +232,14 @@ class Qwen3VLVisionBlock(nn.Module):
         return hidden_states
 
 
+class _ErfcGELU(nn.Module):
+    """Evaluate exact GELU with a stable negative tail."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        value = x.float()
+        return (0.5 * value * torch.erfc(-value * math.sqrt(0.5))).to(x.dtype)
+
+
 class Qwen3VLVisionPatchMerger(nn.Module):
 
     def __init__(self,
@@ -239,7 +248,9 @@ class Qwen3VLVisionPatchMerger(nn.Module):
                  dtype: torch.dtype = None,
                  device: torch.device = None,
                  prefix: str = '',
-                 norm_eps: float = 1e-6) -> None:
+                 norm_eps: float = 1e-6,
+                 *,
+                 erfc_gelu: bool = False) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size * (config.spatial_merge_size**2)
         self.use_postshuffle_norm = use_postshuffle_norm
@@ -256,7 +267,7 @@ class Qwen3VLVisionPatchMerger(nn.Module):
             is_tp=True,
             prefix=add_prefix('linear_fc1', prefix),
         )
-        self.act_fn = nn.GELU()
+        self.act_fn = _ErfcGELU() if erfc_gelu else nn.GELU()
         self.linear_fc2 = build_rowwise_linear(
             self.hidden_size,
             config.out_hidden_size,
@@ -319,7 +330,8 @@ class Qwen3VLVisionModel(nn.Module):
                                                dtype=dtype,
                                                device=device,
                                                prefix=add_prefix('merger', prefix),
-                                               norm_eps=norm_eps)
+                                               norm_eps=norm_eps,
+                                               erfc_gelu=qwen4_numerics)
 
         if hasattr(config, 'deepstack_visual_indexes'):
             self.deepstack_visual_indexes = config.deepstack_visual_indexes
