@@ -12,16 +12,7 @@ from torch.nn import functional as F
 
 from ...packed_linear import packed_linear
 from ..router import project_concept_router, router_gelu
-from ..source_reductions import (
-    gelu5final,
-    mix3,
-    mix4,
-    mix5,
-    mix5final,
-    stats3,
-    stats4,
-    stats5,
-)
+from ..source_reductions import padded_gelu, self_source_mix, softmax_stats
 from .controller import decode_self_scores
 from .final_projection import gelu3, mix3final
 from .text import route_text_sources
@@ -204,10 +195,12 @@ def _route_concept_sources(spec, weights, current, history, decoding=False, padd
                 weight = F.pad(weights.router_w1, (0, 0, 0, 8 - 5))
             raw = F.linear(norm, weight)
             hidden = x.new_empty((n, 5))
-            gelu5final[(triton.cdiv(hidden.numel(), 256),)](
+            padded_gelu[(triton.cdiv(hidden.numel(), 256),)](
                 raw,
                 hidden,
                 hidden.numel(),
+                WIDTH=5,
+                PADDED_WIDTH=8,
                 XBLOCK=256,
                 num_warps=4,
                 enable_fp_fusion=True,
@@ -217,114 +210,49 @@ def _route_concept_sources(spec, weights, current, history, decoding=False, padd
         from .decode import decode_self_mix
         return decode_self_mix(current, history, scores, sums, weights)
     h = [z.contiguous() for z in history]
-    sw = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0)
-    pw = (weights.post_gain if weights.post_gain is not None else weights.post_norm + 1.0)
+    sw = (weights.source_gain if weights.source_gain is not None else weights.source_norm + 1.0).contiguous()
+    pw = (weights.post_gain if weights.post_gain is not None else weights.post_norm + 1.0).contiguous()
+    static_weight = weights.static_weight.contiguous()
     out = x.new_empty((R, n, 4096))
-    if (S, R) != (4, 4):
-        scratch = x.new_empty((R, n, 4096), dtype=torch.float32)
-    if R == 1:
-        mix5final[(n,)](
-            scores,
-            weights.static_weight,
-            h[0],
-            h[2],
-            h[3],
-            h[1],
-            sw,
-            sw,
-            sw,
-            sw,
-            x,
-            sums,
-            sw,
-            pw,
-            *scratch.unbind(),
-            *out.unbind(),
-            n,
-            4096,
-            XBLOCK=1,
-            R0_BLOCK=1024,
-            num_warps=8,
-            enable_fp_fusion=True,
-        )
-    else:
+    scratch = out if (S, R) == (4, 4) else x.new_empty((R, n, 4096), dtype=torch.float32)
+    mx = tot = None
+    if R == 4:
         mx = x.new_empty((n, 4), dtype=torch.float32)
         tot = torch.empty_like(mx)
-        {3: stats3, 4: stats4, 5: stats5}[S][(triton.cdiv(n * 4, 128),)](
+        softmax_stats[(triton.cdiv(n * 4, 128),)](
             scores,
-            weights.static_weight,
+            static_weight,
             mx,
             tot,
             n * 4,
+            NUM_SOURCES=S,
             XBLOCK=128,
             num_warps=4,
             enable_fp_fusion=True,
         )
-        if S == 3:
-            args = [
-                h[0],
-                h[1],
-                sw,
-                scores,
-                weights.static_weight,
-                mx,
-                tot,
-                sw,
-                x,
-                sums,
-                sw,
-                *pw.unbind(),
-                *scratch.unbind(),
-                *out.unbind(),
-            ]
-        elif S == 4:
-            args = [
-                *out.unbind(),
-                h[0],
-                h[2],
-                h[1],
-                sw,
-                scores,
-                weights.static_weight,
-                mx,
-                tot,
-                sw,
-                sw,
-                x,
-                sums,
-                sw,
-                *pw.unbind(),
-            ]
-        else:
-            args = [
-                h[0],
-                h[2],
-                h[3],
-                h[1],
-                sw,
-                scores,
-                weights.static_weight,
-                mx,
-                tot,
-                sw,
-                sw,
-                sw,
-                x,
-                sums,
-                sw,
-                *pw.unbind(),
-                *scratch.unbind(),
-                *out.unbind(),
-            ]
-        {3: mix3, 4: mix4, 5: mix5}[S][(n,)](
-            *args,
-            n,
-            4096,
-            XBLOCK=1,
-            R0_BLOCK=512 if S == 4 else 1024,
-            num_warps=8,
-            enable_fp_fusion=True,
-        )
+    self_source_mix[(n,)](
+        x,
+        sums,
+        sw,
+        scores,
+        static_weight,
+        mx,
+        tot,
+        pw,
+        scratch,
+        out,
+        h[0],
+        h[1],
+        h[2] if S >= 4 else None,
+        h[3] if S >= 5 else None,
+        n,
+        NUM_SOURCES=S,
+        NUM_STREAMS=R,
+        XBLOCK=1,
+        R0_BLOCK=512 if (S, R) == (4, 4) else 1024,
+        num_warps=8,
+        enable_fp_fusion=True,
+    )
     result = tuple(v.view_as(current) for v in out.unbind())
     return result * 4 if R == 1 else result
 
