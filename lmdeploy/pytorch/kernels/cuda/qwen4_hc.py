@@ -235,16 +235,74 @@ def _hc_combine_norm_sm90(Residual, Block, Injection, Weight, Out, Normalized, B
     tl.store(Normalized + offset, _gemma_rmsnorm_sm90(updated.to(tl.float32), weight, EPS, True))
 
 
-def hc_combine_norm_sm90(residual: torch.Tensor, block: torch.Tensor, injection: torch.Tensor, weight: torch.Tensor,
-                         eps: float) -> tuple[torch.Tensor, torch.Tensor]:
-    """Write the BF16 residual and its next HC normalization in a single
-    pass."""
-    updated = torch.empty_like(residual)
-    normalized = torch.empty_like(residual)
-    _hc_combine_norm_sm90[(residual.numel() // 2048,)](
-        residual, block, injection, weight, updated, normalized, block.stride(-2), injection.stride(-2),
-        eps, num_warps=4)
-    return updated, normalized
+def _try_hc_combine_norm_sm90(
+    residual: torch.Tensor,
+    block: torch.Tensor,
+    injection: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Launch compatible strided tensors in an SM90 inference device
+    context."""
+    leading_shape = residual.shape[:-1]
+    if (residual.ndim == 0 or residual.size(-1) != 8192 or block.shape != (*leading_shape, 2048)
+            or injection.shape != (*leading_shape, 4) or weight.shape != (8192, )
+            or residual.dtype != torch.bfloat16 or injection.dtype != torch.bfloat16
+            or weight.dtype != torch.bfloat16 or block.dtype not in (torch.bfloat16, torch.float32)
+            or not (residual.device == block.device == injection.device == weight.device)
+            or not residual.is_contiguous() or not block.is_contiguous() or not weight.is_contiguous()
+            or injection.stride(-1) != 1):
+        return None
+
+    if injection.ndim == 1:
+        stride_inj = 4
+    elif injection.ndim == 2 or (injection.ndim == 3 and injection.size(0) == 1):
+        stride_inj = injection.stride(-2)
+    else:
+        # A single row stride must describe the flattened leading axes. A
+        # view checks this without materializing a copy of the injection.
+        try:
+            stride_inj = injection.view(-1, 4).stride(0)
+        except RuntimeError:
+            return None
+
+    out = residual.new_empty(residual.shape)
+    normalized = residual.new_empty(residual.shape)
+    programs = residual.numel() // 2048
+    if programs:
+        _hc_combine_norm_sm90[(programs, )](
+            residual, block, injection, weight, out, normalized, 2048, stride_inj, eps, num_warps=4)
+    return out, normalized
+
+
+def hc_combine_norm_sm90(residual: torch.Tensor, block: torch.Tensor, injection: torch.Tensor,
+                        weight: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Update four residual streams and apply the successor's tiled RMSNorm.
+
+    Residual and block are contiguous with matching leading axes and last dimensions of 8192 and 2048. Injection has the
+    same leading axes and four logits at unit inner stride. Padding between rows is allowed when the flattened rows have
+    one stride. The contiguous norm weight has shape (8192,). Residual, injection and weight are BF16 and block is BF16
+    or FP32. All operands are on the current SM90 CUDA device.
+
+    Both outputs are fresh contiguous BF16 tensors shaped like residual. Empty batches return empty outputs. Invalid
+    inputs raise ValueError before launch.
+    """
+    from .utils import get_device_props
+
+    tensors = (residual, block, injection, weight)
+    if any(not isinstance(t, torch.Tensor) or t.layout != torch.strided or t.is_nested or t.is_neg() for t in tensors):
+        raise ValueError('HC combine and norm requires strided tensors without nested or lazy negative views.')
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        raise ValueError('HC combine and norm requires inference inputs without autograd.')
+    if (not residual.is_cuda or torch.version.cuda is None or residual.device.index != torch.cuda.current_device()
+            or get_device_props(residual.device)['compute_capability'] != (9, 0)):
+        raise ValueError('HC combine and norm requires the current SM90 CUDA device.')
+    output = _try_hc_combine_norm_sm90(residual, block, injection, weight, eps)
+    if output is None:
+        raise ValueError('HC combine and norm requires contiguous BF16 residual [..., 8192], contiguous BF16/FP32 '
+                         'block [..., 2048], BF16 injection [..., 4] with unit inner and uniform row stride, and '
+                         'contiguous BF16 weight [8192] with matching leading axes and device.')
+    return output
 
 
 @triton.jit

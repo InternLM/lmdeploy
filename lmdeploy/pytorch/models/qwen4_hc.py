@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.modules import module as nn_module
 
-from ..qwen4_prefill import is_qwen4_long_prefill
+from ..qwen4_prefill import LONG_PREFILL_TOKENS, is_qwen4_long_prefill
 
 
 def _use_triton(residual: torch.Tensor) -> bool:
@@ -191,22 +191,28 @@ class Qwen4GatedResidual(nn.Module):
         combined = torch.addcmul(streams, block_output.float().unsqueeze(-2), gates.unsqueeze(-1))
         return combined.flatten(-2).to(hyper_input.dtype)
 
-    def combine_and_normalize(self, hyper_input: torch.Tensor, block_output: torch.Tensor, injection: torch.Tensor,
-                              next_hc: 'Qwen4GatedResidual') -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Apply the current writeback and optionally prepare the next HC
-        read."""
-        weight = next_hc.hc_norm.weight
-        leading = hyper_input.shape[:-1]
-        if (self.block_inject_weight is not None and injection is not None and _use_triton(hyper_input)
+    def combine_and_normalize(
+        self,
+        hyper_input: torch.Tensor,
+        block_output: torch.Tensor,
+        injection: torch.Tensor,
+        next_hc: 'Qwen4GatedResidual | None',
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Write back and optionally prepare the next HC read."""
+        if (type(self) is Qwen4GatedResidual and type(next_hc) is Qwen4GatedResidual
+                and 'mix' not in vars(next_hc) and 'combine' not in vars(self)
+                and next_hc.tiled_norm is True and type(next_hc.hc_norm) is GroupedGemmaRMSNorm
+                and self.block_inject_weight is not None and injection is not None
                 and (self.hc_count, self.hidden_size, next_hc.hc_count, next_hc.hidden_size) == (4, 2048, 4, 2048)
-                and next_hc.tiled_norm is True and _sm90(hyper_input.device)
-                and hyper_input.shape[-1] == 8192 and hyper_input.is_contiguous()
-                and block_output.shape == (*leading, 2048) and block_output.is_contiguous()
-                and block_output.dtype in (torch.bfloat16, torch.float32)
-                and injection.shape == (*leading, 4) and injection.is_contiguous() and injection.dtype == torch.bfloat16
-                and weight.shape == (8192,) and weight.is_contiguous() and weight.dtype == torch.bfloat16
-                and block_output.device == injection.device == weight.device == hyper_input.device):
-            from ..kernels.cuda.qwen4_hc import hc_combine_norm_sm90
+                and not torch.is_grad_enabled() and _sm90(hyper_input.device)):
+            short = hyper_input.ndim == 3 and hyper_input.size(0) == 1 and 0 < hyper_input.size(1) <= 16
+            # The short projection can leave padding between its four logits.
+            # Keep the existing contiguous-injection contract for long prefill.
+            if short or (hyper_input.numel() // 8192 in LONG_PREFILL_TOKENS and injection.is_contiguous()):
+                from ..kernels.cuda.qwen4_hc import _try_hc_combine_norm_sm90
 
-            return hc_combine_norm_sm90(hyper_input, block_output, injection, weight, next_hc.hc_norm.eps)
+                norm = next_hc.hc_norm
+                fused = _try_hc_combine_norm_sm90(hyper_input, block_output, injection, norm.weight, norm.eps)
+                if fused is not None:
+                    return fused
         return self.combine(hyper_input, block_output, injection), None

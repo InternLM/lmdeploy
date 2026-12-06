@@ -462,6 +462,50 @@ def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
     torch.testing.assert_close(output['hidden_states'], torch.full((1, 2, 128), 2, dtype=torch.bfloat16))
 
 
+@pytest.mark.parametrize('tokens', [2, 512])
+@pytest.mark.parametrize('observer', ['lambda', 'hook'])
+@torch.inference_mode()
+def test_qwen4_hc_fusion_preserves_legacy_layer_dispatch(monkeypatch, tokens, observer):
+    from lmdeploy.pytorch.models import qwen4
+
+    text = qwen4.Qwen4TextModel.__new__(qwen4.Qwen4TextModel)
+    torch.nn.Module.__init__(text)
+    text.hc_count = 4
+    text.conv_kernel_size = 4
+    text.embed_tokens = lambda ids: torch.zeros((*ids.shape, 2048), dtype=torch.bfloat16)
+    text.rotary_emb = lambda hidden, positions: (hidden, hidden)
+    text.gated_delta_meta_builder = lambda *args: None
+    text.hyper_connection_mixer = SimpleNamespace(mix=lambda residual: (residual[..., :2048], None))
+    layer = qwen4.Qwen4DecoderLayer.__new__(qwen4.Qwen4DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.ple = None
+    text.layers = torch.nn.ModuleList([layer])
+    calls = []
+
+    def legacy_forward(residual, *args):
+        calls.append('forward')
+        return residual
+
+    if observer == 'lambda':
+        monkeypatch.setattr(layer, 'forward', legacy_forward)
+    else:
+        monkeypatch.setattr(type(layer), 'forward', lambda self, *args: legacy_forward(*args))
+
+        def observe(module, inputs, result):
+            assert module is layer and result is inputs[0]
+            calls.append('hook')
+
+        layer.register_forward_hook(observe)
+
+    monkeypatch.setattr(qwen4, '_sm90', lambda device: True)
+    decoding = tokens == 2
+    context = SimpleNamespace(state_offsets=None, global_is_decoding=lambda: decoding,
+                              is_decoding=decoding, is_dummy=False)
+    ids = torch.ones(1, tokens, dtype=torch.int64)
+    assert text(ids, ids, context, None).shape == (1, tokens, 2048)
+    assert calls == (['forward'] if observer == 'lambda' else ['forward', 'hook'])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
                     reason='Hopper Qwen4 CUDA graph')
 @torch.inference_mode()

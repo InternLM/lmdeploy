@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from packaging.version import Version
 from torch import nn
+from torch.nn.modules import module as nn_module
 
 from lmdeploy.pytorch.config import QuantizationConfig
 from lmdeploy.pytorch.configurations.qwen4 import get_qwen4_quant_config
@@ -351,11 +352,12 @@ class Qwen4DecoderLayer(nn.Module):
         residual."""
         if self.ple is not None:
             residual = self.ple(residual, input_ids, context)
+            normalized = None
 
-        if normalized is None:
-            attn_input, injection = self.attn_hyper_connection.mix(residual)
-        else:
-            attn_input, injection = self.attn_hyper_connection.mix(residual, normalized=normalized)
+        attn_hc = self.attn_hyper_connection
+        mlp_hc = self.mlp_hyper_connection
+        attn_input, injection = (attn_hc.mix(residual) if normalized is None
+                                 else attn_hc.mix(residual, normalized=normalized))
         if self.is_linear_attention:
             state = context.named_state_caches
             past_state = (state.layer('state_0', self.layer_idx), state.layer('state_1', self.layer_idx))
@@ -363,16 +365,17 @@ class Qwen4DecoderLayer(nn.Module):
         else:
             attn_output = self.self_attn(attn_input, rotary_pos_emb, attn_metadata)
         if fuse_hc:
-            residual, normalized = self.attn_hyper_connection.combine_and_normalize(
-                residual, attn_output, injection, self.mlp_hyper_connection)
-            mlp_input, injection = self.mlp_hyper_connection.mix(residual, normalized=normalized)
+            residual, normalized = attn_hc.combine_and_normalize(residual, attn_output, injection, mlp_hc)
         else:
-            residual = self.attn_hyper_connection.combine(residual, attn_output, injection)
-            mlp_input, injection = self.mlp_hyper_connection.mix(residual)
+            residual = attn_hc.combine(residual, attn_output, injection)
+            normalized = None
+
+        mlp_input, injection = (mlp_hc.mix(residual) if normalized is None
+                                else mlp_hc.mix(residual, normalized=normalized))
         mlp_output = self.mlp(mlp_input)
         if next_hc is not None:
-            return self.mlp_hyper_connection.combine_and_normalize(residual, mlp_output, injection, next_hc)
-        return self.mlp_hyper_connection.combine(residual, mlp_output, injection)
+            return mlp_hc.combine_and_normalize(residual, mlp_output, injection, next_hc)
+        return mlp_hc.combine(residual, mlp_output, injection)
 
 
 class Qwen4TextModel(nn.Module):
@@ -404,27 +407,39 @@ class Qwen4TextModel(nn.Module):
 
         residual = torch.cat([hidden_states] * self.hc_count, dim=-1)
         layer_args = input_ids, context, rotary_pos_emb, gated_delta_meta, attn_metadata
-        if (input_ids.numel() in LONG_PREFILL_TOKENS and residual.dtype == torch.bfloat16
-                and not torch.is_grad_enabled() and _sm90(residual.device)
-                and not context.is_decoding and not context.is_dummy):
-            normalized = None
+        use_fused_hc = False
+        if (residual.dtype == torch.bfloat16 and residual.size(-1) == 8192
+                and not torch.is_grad_enabled() and _sm90(residual.device)):
+            tokens = input_ids.numel()
+            short_decode = 0 < tokens <= 16 and context.global_is_decoding()
+            long_prefill = tokens in LONG_PREFILL_TOKENS and not context.is_decoding and not context.is_dummy
+            # The fused path carries an optional normalized value between layers.
+            # Hooks and replaced forwards still see the original tensor-only call.
+            use_fused_hc = (
+                (short_decode or long_prefill)
+                and not (nn_module._global_forward_hooks or nn_module._global_forward_pre_hooks)
+                and all(type(layer) is Qwen4DecoderLayer and 'forward' not in vars(layer)
+                        and not (layer._forward_hooks or layer._forward_pre_hooks) for layer in self.layers))
+
+        normalized = None
+        mixer = self.hyper_connection_mixer
+        if use_fused_hc:
             for i, layer in enumerate(self.layers):
-                if i + 1 == len(self.layers):
-                    next_hc = self.hyper_connection_mixer
-                else:
+                next_hc = mixer
+                if i + 1 < len(self.layers):
                     next_layer = self.layers[i + 1]
+                    # PLE changes the residual before the following HC read.
                     next_hc = next_layer.attn_hyper_connection if next_layer.ple is None else None
-                if next_hc is not None:
-                    residual, normalized = layer(residual, *layer_args, normalized=normalized, next_hc=next_hc,
-                                                 fuse_hc=True)
-                else:
+                if next_hc is None:
                     residual = layer(residual, *layer_args, normalized=normalized, fuse_hc=True)
                     normalized = None
-            hidden_states, _ = self.hyper_connection_mixer.mix(residual, normalized=normalized)
+                else:
+                    residual, normalized = layer(residual, *layer_args, normalized=normalized, next_hc=next_hc,
+                                                 fuse_hc=True)
         else:
             for layer in self.layers:
                 residual = layer(residual, *layer_args)
-            hidden_states, _ = self.hyper_connection_mixer.mix(residual)
+        hidden_states, _ = mixer.mix(residual) if normalized is None else mixer.mix(residual, normalized=normalized)
         return hidden_states
 
 
