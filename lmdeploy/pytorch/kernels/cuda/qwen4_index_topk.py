@@ -107,6 +107,43 @@ def _finish_group_order(Scores, Visible, Groups, width, K: tl.constexpr, SCAN: t
     tl.store(groups + lane, tl.where(ordered == 2147483647, -1, ordered))
 
 
+@triton.jit
+def _prepare_failed_groups(Flags, Visible, Lengths, Offsets, rows, width, BLOCK: tl.constexpr):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mode = tl.load(Flags + row, row < rows, other=0)
+    visible = tl.load(Visible + row, row < rows, other=0)
+    failed = (mode >= 1) & (mode <= 3)
+    tl.store(Lengths + row, tl.where(failed, tl.minimum(tl.maximum(visible, 0), width), 0), row < rows)
+    tl.store(Offsets + row, 0, row < rows)
+
+
+@triton.jit
+def _finish_failed_groups(Scores, Lengths, Fallback, Groups, width, K: tl.constexpr):
+    """Only the rows sent to the mature selector need order repair."""
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(Lengths + row) > 0:
+        col = row * K + tl.arange(0, K)
+        tl.store(Groups + col, tl.load(Fallback + col))
+        tl.debug_barrier()
+        _finish_group_order(Scores, Lengths, Groups, width, K, 1024)
+
+
+@cache
+def _prepare_sampled_topk(device: torch.device):
+    """Resolve the optional native library on the first eligible prefill."""
+    try:
+        from .qwen4_sampled_topk import load_qwen4_sampled_topk
+
+        run = load_qwen4_sampled_topk()
+        if run is None:
+            return None
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        get_logger('lmdeploy').warning('Qwen4 sampled selector setup failed: %s', str(exc).partition('\n')[0])
+        return None
+    get_logger('lmdeploy').info('Qwen4 long prefill uses CUB selection with stable fallback on %s.', device)
+    return run
+
+
 def _min_prefill_selector_rows(width: int) -> int:
     """Conservative Hopper crossover for the measured score and select
     chain."""
@@ -119,25 +156,53 @@ def _min_prefill_selector_rows(width: int) -> int:
     return 2048
 
 
+def _prefill_topk_vendor_eligible(scores: torch.Tensor, k: int) -> bool:
+    rows, width = scores.shape
+    return (k == _TOPK and rows >= _min_prefill_selector_rows(width) and _MIN_COLUMNS <= width <= _MAX_COLUMNS
+            and scores.is_cuda and scores.is_contiguous() and scores.data_ptr() % 16 == 0
+            and torch.version.cuda is not None and torch.cuda.get_device_capability(scores.device) == (9, 0)
+            and os.environ.get('FLASHINFER_TOPK_ALGO') in (None, 'default'))
+
+
+def _try_sampled_qwen4_topk(scores: torch.Tensor, visible: torch.Tensor, k: int) -> torch.Tensor | None:
+    rows, width = scores.shape
+    if width < 98304 or not _prefill_topk_vendor_eligible(scores, k):
+        return None
+    with torch.cuda.device(scores.device):
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        backend = _prepare_flashinfer_topk(scores.device)
+        sample = _prepare_sampled_topk(scores.device) if backend is not None else None
+        if sample is None:
+            return None
+        visible = visible.contiguous()
+        groups, flags = sample(scores, visible)
+        lengths, offsets = torch.empty_like(visible), torch.empty_like(visible)
+        _prepare_failed_groups[(triton.cdiv(rows, 256), )](flags, visible, lengths, offsets, rows, width, 256)
+        select, small = backend
+        # Successful CUB rows have zero fallback length. Slow rows use the same
+        # score storage and stable tie policy as the established selector.
+        fallback = select(scores, offsets, lengths, k, tie_break=small)
+        _finish_failed_groups[(rows, )](scores, lengths, fallback, groups, width, k, num_warps=4)
+        return groups
+
+
 def _try_flashinfer_qwen4_topk(scores: torch.Tensor, visible: torch.Tensor, k: int) -> torch.Tensor | None:
     """Use only the audited eager, contiguous long-prefill geometry."""
+    if not _prefill_topk_vendor_eligible(scores, k):
+        return None
     rows, width = scores.shape
-    min_rows = _min_prefill_selector_rows(width)
-    if (k != _TOPK or rows < min_rows or not _MIN_COLUMNS <= width <= _MAX_COLUMNS
-            or not scores.is_cuda or not scores.is_contiguous() or scores.data_ptr() % 16
-            or torch.version.cuda is None or torch.cuda.get_device_capability(scores.device) != (9, 0)
-            or torch.cuda.is_current_stream_capturing()
-            or os.environ.get('FLASHINFER_TOPK_ALGO') not in (None, 'default')):
-        return None
-
-    backend = _prepare_flashinfer_topk(scores.device)
-    if backend is None:
-        return None
-    select, small = backend
-    lengths = visible.clamp(0, width).contiguous()
-    groups = select(scores, torch.zeros_like(lengths), lengths, k, tie_break=small)
-    _finish_group_order[(rows, )](scores, lengths, groups, width, k, 1024, num_warps=4)
-    return groups
+    with torch.cuda.device(scores.device):
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        backend = _prepare_flashinfer_topk(scores.device)
+        if backend is None:
+            return None
+        select, small = backend
+        lengths = visible.clamp(0, width).contiguous()
+        groups = select(scores, torch.zeros_like(lengths), lengths, k, tie_break=small)
+        _finish_group_order[(rows, )](scores, lengths, groups, width, k, 1024, num_warps=4)
+        return groups
 
 
 def qwen4_finite_prefill_index_topk(scores: torch.Tensor, visible: torch.Tensor, k: int) -> torch.Tensor:
@@ -151,7 +216,9 @@ def qwen4_finite_prefill_index_topk(scores: torch.Tensor, visible: torch.Tensor,
             or visible.device != scores.device):
         raise ValueError('Qwen4 prefill top-k requires FP32 rows and one int32 visible count per row.')
 
-    groups = _try_flashinfer_qwen4_topk(scores, visible, k)
+    groups = _try_sampled_qwen4_topk(scores, visible, k)
+    if groups is None:
+        groups = _try_flashinfer_qwen4_topk(scores, visible, k)
     if groups is not None:
         return groups
 

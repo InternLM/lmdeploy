@@ -33,3 +33,26 @@ def test_qwen4_topk_other_geometry_skips_vendor_setup(monkeypatch):
     assert selector._try_flashinfer_qwen4_topk(scores, visible, 512) is None
     with pytest.raises(ValueError, match='one int32 visible count'):
         selector.qwen4_finite_prefill_index_topk(scores, visible[:1], 512)
+
+
+def test_qwen4_sampled_selector_absent_binary_uses_published_selector(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda import qwen4_sampled_topk
+
+    monkeypatch.setattr(qwen4_sampled_topk.Path, 'is_file', lambda path: False)
+    scores = torch.empty((1, 9))
+    visible = torch.ones(1, dtype=torch.int32)
+    expected = torch.zeros((1, 512), dtype=torch.int32)
+    monkeypatch.setattr(selector, '_try_flashinfer_qwen4_topk', lambda *args: expected)
+    assert qwen4_sampled_topk.load_qwen4_sampled_topk() is None
+    assert selector.qwen4_finite_prefill_index_topk(scores, visible, 512) is expected
+
+
+def test_qwen4_sampled_selector_rejects_incompatible_abi(monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.kernels.cuda import qwen4_sampled_topk
+
+    monkeypatch.setattr(qwen4_sampled_topk.Path, 'is_file', lambda path: True)
+    monkeypatch.setattr(qwen4_sampled_topk.ctypes, 'CDLL',
+                        lambda _: SimpleNamespace(lmdeploy_qwen4_sampled_topk_abi=lambda: 999))
+    assert qwen4_sampled_topk.load_qwen4_sampled_topk() is None
