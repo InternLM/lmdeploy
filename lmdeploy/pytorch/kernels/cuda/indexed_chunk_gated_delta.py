@@ -5,7 +5,10 @@ Only the common state propagation is LMDeploy-owned. Gate scans, WY transforms a
 installed FLA implementations. Neither entry point gathers initial states nor stages/scatters dense final states. The
 caller owns destination validation and supplies prebuilt packed chunk metadata.
 """
+from functools import cache
+
 import torch
+import triton
 from fla.modules.l2norm import l2norm_fwd
 from fla.ops.common.chunk_o import chunk_fwd_o
 from fla.ops.common.gate import fused_beta_sigmoid
@@ -16,13 +19,46 @@ from fla.ops.kda.gate import kda_gate_chunk_cumsum
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 
-from .indexed_chunk_state import indexed_chunk_state_fwd
+from .indexed_chunk_state import _is_h200, indexed_chunk_state_fwd
+
+
+@cache
+def _wide_output_kernel():
+    """Resolve the installed FLA 0.5.2 JIT kernel under its dispatch wrappers."""
+    try:
+        from fla.ops.common.chunk_o import chunk_fwd_kernel_o
+    except ImportError:
+        return None
+    kernel = getattr(getattr(chunk_fwd_kernel_o, 'fn', None), 'fn', None)
+    args = ['q', 'k', 'v', 'h', 'g', 'g_gamma', 'o', 'cu_seqlens', 'chunk_indices', 'scale', 'T', 'H', 'HV',
+            'K', 'V', 'BT', 'BK', 'BV', 'USE_G', 'USE_G_GAMMA', 'STATE_V_FIRST', 'IS_VARLEN']
+    if isinstance(kernel, triton.runtime.JITFunction) and kernel.arg_names == args:
+        return kernel
+    return None
+
+
+def _try_wide_gdn_output(q, k, v, h, g, scale, cu_seqlens, chunk_indices, state_v_first):
+    if (q.shape[0] != 1 or q.shape[1] < 512 or q.shape[1] % 64 or q.shape[2:] != (32, 128)
+            or v.shape != q.shape or q.dtype != torch.bfloat16 or not q.is_cuda or not state_v_first or cu_seqlens is None
+            or cu_seqlens.numel() != 2 or not _is_h200(q.device)):
+        return None
+    kernel = _wide_output_kernel()
+    if kernel is None:
+        return None
+    output = torch.empty_like(v)
+    # Use the same four K=32 partial products per output. A single value tile
+    # per head shares all Q/K loads and the intra-chunk QK product across V.
+    kernel[(1, len(chunk_indices), 32)](q, k, v, h, g, None, output, cu_seqlens, chunk_indices, scale,
+                                        q.size(1), 32, 32, 128, 128, 64, 32, 128, True, False, True, True,
+                                        num_warps=8, num_stages=3)
+    return output
 
 
 @torch.inference_mode()
 def indexed_chunk_gated_delta_rule(q, k, v, g, beta, pool, input_ids, final_ids, *, scale=None,
                                   state_v_first=False, cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
-                                  checkpoint_ids=None, checkpoint_offsets=None, checkpoint_pool=None):
+                                  checkpoint_ids=None, checkpoint_offsets=None, checkpoint_pool=None,
+                                  prefer_wide_output=False):
     """GDN with preprocessed q/k, log decay g and sigmoid beta (Qwen path)."""
     if cu_seqlens is not None and (chunk_indices is None or chunk_offsets is None):
         raise ValueError('Indexed varlen prefill requires prebuilt chunk metadata.')
@@ -37,6 +73,10 @@ def indexed_chunk_gated_delta_rule(q, k, v, g, beta, pool, input_ids, final_ids,
         k, w, u, pool, input_ids, final_ids, g=g, state_v_first=state_v_first,
         cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, chunk_offsets=chunk_offsets,
         checkpoint_ids=checkpoint_ids, checkpoint_offsets=checkpoint_offsets, checkpoint_pool=checkpoint_pool)
+    if prefer_wide_output:
+        output = _try_wide_gdn_output(q, k, v_new, h, g, scale, cu_seqlens, chunk_indices, state_v_first)
+        if output is not None:
+            return output
     return chunk_fwd_o(q=q, k=k, v=v_new, h=h, g=g, scale=scale,
                        state_v_first=state_v_first, **common).to(q.dtype)
 

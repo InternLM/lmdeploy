@@ -138,7 +138,7 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             export(x.T, conv, source, dest, prefill.cu_seqlens, None, None)
             core = indexed_chunk_gated_delta_rule(
                 *prepared, state, source, dest, state_v_first=True, cu_seqlens=prefill.cu_seqlens,
-                chunk_indices=prefill.chunk_indices, chunk_offsets=prefill.chunk_offsets)
+                chunk_indices=prefill.chunk_indices, chunk_offsets=prefill.chunk_offsets, prefer_wide_output=True)
         else:
             from ..backends.cuda.gated_delta_rule import _state_scatter, _state_select
             from ..kernels.cuda.causal_conv1d import _export_conv_history
