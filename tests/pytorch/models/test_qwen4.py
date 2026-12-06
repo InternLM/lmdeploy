@@ -160,6 +160,32 @@ def test_qwen4_config_uses_indexed_state_and_operator_block_caches(sparse_kind):
         AutoModelConfigBuilder.build(config)
 
 
+def test_qwen4_local_prefix_config_requires_full_qsa_pages():
+    from lmdeploy.messages import KVTransferConfig
+    from lmdeploy.pytorch.disagg.config import EngineRole
+
+    model_config = AutoModelConfigBuilder.build(_config(), device_type='cuda')
+    assert model_config.prefix_caching_unsupported_reason is None
+    cache = CacheConfig(2, 64, 0, 16, enable_prefix_caching=True, prefill_save_alignment=64)
+    model_config.update_cache_config_func(cache)
+    assert cache.enable_prefix_caching and cache.prefix_cache_block_aligned and cache.prefix_cache_exact_kv
+    cache.prefill_save_alignment = 68
+    with pytest.raises(ValueError, match='prefill_save_alignment'):
+        model_config.update_cache_config_func(cache)
+
+    cache.enable_prefix_caching = False
+    model_config.update_cache_config_func(cache)
+    cache.enable_prefix_caching = True
+    cache.prefill_save_alignment = 64
+    cache.role = EngineRole.Prefill
+    with pytest.raises(ValueError, match='without KV transfer'):
+        model_config.update_cache_config_func(cache)
+    cache.role = EngineRole.Hybrid
+    cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
+    with pytest.raises(ValueError, match='without KV transfer'):
+        model_config.update_cache_config_func(cache)
+
+
 @pytest.mark.parametrize(
     'batch,length,overrides,eligible,width', [
         (1, 64, {}, True, 64),

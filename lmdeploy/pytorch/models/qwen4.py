@@ -108,7 +108,7 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             return super().forward(hidden_states, past_key_value, meta)
         chunk_gdn = None
         if not meta.is_decoding:
-            if is_chunk or prefill.checkpoint_ids is not None:
+            if is_chunk or prefill.needs_interior_checkpoint:
                 return super().forward(hidden_states, past_key_value, meta)
             chunk_gdn = self._hopper_chunk_gdn()
             if chunk_gdn is None:

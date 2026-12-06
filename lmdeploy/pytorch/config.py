@@ -194,6 +194,8 @@ class CacheConfig:
     mooncake_state_save_slots: int = 8
     # Model-owned checkpoint validity constraint, independent of prefill chunking.
     prefix_cache_block_aligned: bool = False
+    # Preserve the producer's physical KV path and wait for compact state completion.
+    prefix_cache_exact_kv: bool = False
     prefix_cache_token_lookahead: int = 0
     # Requested feature flag; validated before allocating model/cache resources.
     enable_replayssm: bool = False

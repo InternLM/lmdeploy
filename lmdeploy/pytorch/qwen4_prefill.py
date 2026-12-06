@@ -15,4 +15,4 @@ def is_qwen4_long_prefill(tokens: int) -> bool:
     if context is None or context.is_decoding or context.is_chunk:
         return False
     prefill = context.ssm_prefill_meta
-    return prefill is not None and prefill.checkpoint_ids is None
+    return prefill is not None and not prefill.needs_interior_checkpoint

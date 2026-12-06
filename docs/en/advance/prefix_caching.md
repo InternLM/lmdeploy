@@ -100,6 +100,22 @@ Changing prefill, PCG padding, batch shapes or parallel topology can change
 FP8 generation trajectories; compare task accuracy and MTP acceptance as well
 as cache hits rather than assuming bitwise-identical outputs or a guaranteed speedup.
 
+## Qwen4-35B-A3B
+
+Enable local prefix caching on a single H200 with `--enable-prefix-caching`.
+Qwen4 reuses completed NVFP4 QSA pages together with a compact GDN and PLE
+checkpoint at the same token boundary. Set `--prefill-save-alignment` to a
+multiple of the page size (64 tokens by default). The default checkpoint
+alignment is 1,024 tokens. Set `--prefix-cache-state-budget` to reserve
+additional checkpoint units when serving concurrent requests.
+
+A hit skips to the deepest saved full-page boundary and keeps at least one
+prompt token for the last-token scores. Partial pages are recomputed in
+private pages, including any unfinished QSA index group. The resumed suffix
+can use a different prefill shape from an uncached request, which can affect
+floating-point results. Use `cached_tokens` to report the number of skipped
+prompt tokens. Qwen4's prefix cache is local to the hybrid engine.
+
 ## Sharing Mooncake Store across instances
 
 Start one [Mooncake master](https://kvcache-ai.github.io/Mooncake/deployment/mooncake-store-deployment-guide.html).

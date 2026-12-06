@@ -45,6 +45,11 @@ def _validate_cache_config(cache_config):
         raise ValueError('Qwen4 does not yet support ReplaySSM.')
     if cache_config.block_size != cache_config.kernel_block_size or cache_config.block_size % 4:
         raise ValueError('Qwen4 requires matching scheduler and kernel cache block sizes divisible by 4.')
+    if cache_config.enable_prefix_caching:
+        if cache_config.prefill_save_alignment % cache_config.block_size:
+            raise ValueError('Qwen4 prefill_save_alignment must be a multiple of the cache block size.')
+        cache_config.prefix_cache_block_aligned = True
+        cache_config.prefix_cache_exact_kv = True
 
 
 class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
@@ -107,7 +112,6 @@ class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
         config.use_standard_kv_cache = False
         config.reserve_dsa_score_workspace = True
         config.sliding_window = -1
-        config.prefix_caching_unsupported_reason = 'Qwen4 QSA and PLE state restore has not been validated.'
         config.check_env_func = _check_env_qwen3_next
         config.update_cache_config_func = _validate_cache_config
         return config
