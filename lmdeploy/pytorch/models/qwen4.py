@@ -28,10 +28,12 @@ from lmdeploy.pytorch.nn.norm import RMSNormGated
 from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS, hopper_chunk_gdn
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 from lmdeploy.utils import get_logger
+from lmdeploy.vl.constants import Modality
 
 from .patch import get_build_model_context
 from .qwen3_5 import Qwen3_5GatedDeltaNet
 from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock, Qwen3_5MoeTopKRouter
+from .qwen3_vl import Qwen3VLInputProcessor, Qwen3VLVisionModel
 from .qwen4_attention import Qwen4Attention, qsa_decode_graph_geometry, qsa_graph_warmup_lengths
 from .qwen4_hc import Qwen4GatedResidual, _sm90
 from .qwen4_ple import Qwen4PLE, ple_layer_indices
@@ -396,10 +398,18 @@ class Qwen4TextModel(nn.Module):
         self.rotary_emb = build_rotary_embedding_from_config(config, device=device)
         self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
 
-    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, context: StepContext, attn_metadata: Any):
+    def forward(self,
+                input_ids: torch.Tensor,
+                position_ids: torch.Tensor,
+                context: StepContext,
+                attn_metadata: Any,
+                inputs_embeds: torch.Tensor | None = None,
+                mrope_position_ids: torch.Tensor | None = None):
         """Expand the embeddings into residual streams and collapse them with
         the final mixer."""
-        hidden_states = self.embed_tokens(input_ids)
+        hidden_states = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        if mrope_position_ids is not None:
+            position_ids = mrope_position_ids.unsqueeze(1)
         cos, sin = self.rotary_emb(hidden_states, position_ids)
         rotary_pos_emb = (cos[0], sin[0])
         gated_delta_meta = self.gated_delta_meta_builder(input_ids.numel(), self.conv_kernel_size,
@@ -462,8 +472,34 @@ _EXPERT_PROJECTIONS = {
 }
 
 
+class Qwen4ImageInputProcessor(Qwen3VLInputProcessor):
+    """Validate image spans before constructing scheduler inputs."""
+
+    def preprocess_input(self, input_ids, input_multimodals=None, **kwargs):
+        if input_multimodals and any(item.get('modality') != Modality.IMAGE for item in input_multimodals):
+            raise ValueError('Qwen4 supports image inputs only.')
+        return super().preprocess_input(input_ids, input_multimodals, **kwargs)
+
+    def _make_image_mm_data(self, input_mm):
+        grid = input_mm['image_grid_thw']
+        if grid.shape != (3,):
+            raise ValueError('Qwen4 requires one THW grid per image.')
+        t, h, w = grid.tolist()
+        start, end = input_mm['offset']
+        if t != 1 or h <= 0 or w <= 0 or h % 2 or w % 2 or end - start != h * w // 4:
+            raise ValueError('Qwen4 image span must match its spatially merged THW grid.')
+        vision = self.config.vision_config
+        patch_width = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+        if input_mm['pixel_values'].shape != (h * w, patch_width):
+            raise ValueError('Qwen4 image patch tensor must match its THW grid.')
+        data = super()._make_image_mm_data(input_mm)
+        # Keep the small grid on the host for visual batching and interpolation.
+        data.meta['grid_thw'] = (t, h, w)
+        return data
+
+
 class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphMixin):
-    """Text inference for the Qwen4 hybrid Gated DeltaNet and QSA model."""
+    """Qwen4 image and text inference with Gated DeltaNet and QSA."""
 
     cudagraph_exact_batch_sizes = (1, 2, 3, 4)
     _max_short_graphs_per_new_batch = 8
@@ -476,7 +512,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                  device: torch.device | None = None):
         super().__init__()
         if dtype != torch.bfloat16 or get_dist_manager().current_context().dist_config.world_size != 1:
-            raise ValueError('Qwen4 text inference requires BF16 activations on a single CUDA device.')
+            raise ValueError('Qwen4 requires BF16 activations on a single CUDA device.')
         if get_build_model_context().enable_return_routed_experts:
             raise ValueError('Qwen4 does not yet support returning routed expert IDs.')
 
@@ -498,6 +534,16 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         self.qsa_budget = text_config.indexer_budget
         self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8, hopper_reference=hopper_reference)
         self.lm_head = self.build_lm_head(text_config.hidden_size, text_config.vocab_size, dtype=dtype, device=device)
+        self.visual = None
+        self.input_processor = None
+        vision_config = getattr(config, 'vision_config', None)
+        if vision_config is not None and not get_build_model_context().language_model_only:
+            if (vision_config.spatial_merge_size != 2 or vision_config.out_hidden_size != text_config.hidden_size
+                    or getattr(vision_config, 'deepstack_visual_indexes', None)):
+                raise ValueError('Unsupported Qwen4 vision geometry. Expected a 2x2 merge and no DeepStack.')
+            self.visual = Qwen3VLVisionModel(vision_config, dtype=dtype, device=device, prefix='model.visual',
+                                            norm_eps=text_config.rms_norm_eps)
+            self.input_processor = Qwen4ImageInputProcessor(config, dtype)
         self._pending_weights: dict[str, _WeightTarget] | None = None
         if hopper_reference:
             get_logger('lmdeploy').info('Qwen4 numeric mode: hopper_reference')
@@ -516,6 +562,10 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         """Return the text token embedding shared by the decoder layers."""
         return self.model.embed_tokens
 
+    def get_input_processor(self):
+        """Return the PyTorch image input processor when the tower is enabled."""
+        return self.input_processor
+
     def get_decode_warmup_variants(self, batch_size: int | None = None) -> tuple[dict, ...]:
         """Keep BS1/2 warmup and materialize the other buckets on demand."""
         if batch_size is not None and batch_size > 2:
@@ -531,10 +581,10 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             max_kv_len = qsa_warmup_len
         return qsa_decode_graph_geometry(max_kv_len, context.cache_config, self.qsa_ratio, self.qsa_budget)
 
-    def support_cuda_graph(self, input_ids, qsa_warmup_len=None, **kwargs):
+    def support_cuda_graph(self, input_ids, qsa_warmup_len=None, inputs_embeds=None, **kwargs):
         """Capture exact single-token decode with bounded QSA geometry."""
         context = self.ctx_mgr.current_context()
-        if (not context.is_decoding or context.dp_meta is not None or context.enable_microbatch
+        if (inputs_embeds is not None or not context.is_decoding or context.dp_meta is not None or context.enable_microbatch
                 or context.max_q_seqlen != 1 or enable_decode_torch_compile):
             return False
         compact = context.ssm_state_meta
@@ -576,7 +626,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return self._decode_graph_geometry(self.ctx_mgr.current_context(), qsa_warmup_len).key
 
     def make_buffers_cudagraph(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
-                               inputs_embeds, qsa_warmup_len=None):
+                               inputs_embeds, qsa_warmup_len=None, mrope_position_ids=None):
         """Allocate exact-batch decode buffers bounded by the QSA KV bucket.
 
         The warmup length sizes the QSA metadata during dummy capture. A live cache miss uses its own geometry.
@@ -597,7 +647,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                                                   attn_metadata, inputs_embeds)
 
     def fill_buffers_cudagraph(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
-                               inputs_embeds, qsa_warmup_len=None):
+                               inputs_embeds, qsa_warmup_len=None, mrope_position_ids=None):
         """Stage live block offsets and scheduler state IDs for replay.
 
         Check that the live KV length fits the captured page capacity before slicing the block table to the number of
@@ -612,25 +662,55 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         metadata.block_offsets = attn_metadata.block_offsets[:, :graph_meta.num_blocks]
         padded = super().fill_buffers_cudagraph(graph_meta, input_ids, position_ids, past_key_values, metadata,
                                                 inputs_embeds,
+                                                mrope_position_ids=mrope_position_ids,
                                                 state_ids=context.state_offsets)
         padded.pop('state_ids')
         return padded
 
     def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, attn_metadata: Any,
                 past_key_values=None, inputs_embeds: torch.Tensor | None = None,
-                qsa_warmup_len: int | None = None) -> torch.Tensor:
+                qsa_warmup_len: int | None = None, mrope_position_ids: torch.Tensor | None = None) -> torch.Tensor:
         """Run a packed token batch with the current scheduler context."""
-        if inputs_embeds is not None:
-            raise ValueError('Qwen4 currently supports token IDs for text inference only.')
-        return self.model(input_ids, position_ids, self.ctx_mgr.current_context(), attn_metadata)
+        if inputs_embeds is not None and self.visual is None:
+            raise ValueError('Qwen4 text-only mode requires token IDs.')
+        return self.model(input_ids, position_ids, self.ctx_mgr.current_context(), attn_metadata,
+                          inputs_embeds=inputs_embeds, mrope_position_ids=mrope_position_ids)
+
+    def _embed_images(self, images, context: StepContext):
+        """Encode packed patches and replace exactly their prompt rows."""
+        grid_thw = torch.tensor([image.meta['grid_thw'] for _, image in images], device='cpu')
+        inputs_embeds = self.get_input_embeddings()(context.input_ids)
+        pixels = torch.cat([image.data for _, image in images]).to(inputs_embeds)
+        freqs = self.visual.rot_pos_emb(grid_thw).repeat(1, 2)
+        pos_embeds = self.visual.fast_pos_embed_interpolate(grid_thw.tolist())
+        cu_seqlens = grid_thw.prod(dim=-1).cumsum(dim=0, dtype=torch.int32).to(pixels.device)
+        image_embeds, _ = self.visual(pixels,
+                                      cu_seqlens=cu_seqlens,
+                                      rotary_pos_emb=(freqs.cos().to(pixels), freqs.sin().to(pixels)),
+                                      pos_embeds=pos_embeds)
+        # Image spans use absolute request indices. Convert to packed indices
+        # after subtracting the cached/chunked history of each request.
+        packed_starts = context.q_start_loc - (context.kv_seqlens - context.q_seqlens)
+        rows = torch.cat([torch.arange(image.start, image.end, device=pixels.device) + packed_starts[request]
+                          for request, image in images])
+        inputs_embeds.index_copy_(1, rows, image_embeds.to(inputs_embeds).unsqueeze(0))
+        return inputs_embeds
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None, context: StepContext = None):
-        """Supply token IDs, positions and paged metadata to the CUDA
-        runner."""
-        if inputs_embeds is not None or context.input_embeddings is not None or context.is_chunk_multimodal:
-            raise ValueError('Qwen4 currently supports token IDs for text inference only.')
+        """Supply packed input IDs and any image-projected embeddings."""
+        if inputs_embeds is not None or context.input_embeddings is not None:
+            raise ValueError('Qwen4 does not support external input embeddings.')
+        images = [(index, item) for index, request in enumerate(context.input_multimodals or ())
+                  for item in request.get('mm_data', ())]
+        if images:
+            if self.visual is None or context.mrope_position_ids is None:
+                raise ValueError('Qwen4 image inputs require the vision tower and multimodal RoPE.')
+            inputs_embeds = self._embed_images(images, context)
+        # PLE hashes the unmodified IDs. The rotary tables feed both the main
+        # QSA and its indexer, while the step metadata owns the cache slots.
         return dict(input_ids=context.input_ids, position_ids=context.position_ids, attn_metadata=context.attn_metadata,
-                    past_key_values=past_key_values, inputs_embeds=None)
+                    past_key_values=past_key_values, inputs_embeds=inputs_embeds,
+                    mrope_position_ids=context.mrope_position_ids)
 
     def _weight_targets(self):
         """Expand fused LMDeploy parameters into the keys expected in the
@@ -670,7 +750,11 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         params = dict(self.named_parameters())
 
         for name, weight in weights:
-            if name.startswith(('model.visual.', 'visual.', 'mtp.')):
+            if name.startswith(('model.visual.', 'visual.')):
+                if self.visual is None:
+                    continue
+                name = name.removeprefix('model.')
+            if name.startswith('mtp.'):
                 continue
             if name.startswith('model.language_model.'):
                 name = 'model.' + name.removeprefix('model.language_model.')
@@ -685,7 +769,14 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             if target is None:
                 raise ValueError(f'Unexpected or duplicate Qwen4 checkpoint tensor: {name}')
             param = params[target.parameter]
-            if target.expert_id is not None:
+            if name.startswith('visual.'):
+                # The official FP8 export also stores the entire tower in BF16.
+                # At TP1 even its packed QKV tensors match the checkpoint layout.
+                if weight.dtype != torch.bfloat16 or weight.shape != param.shape:
+                    raise ValueError(f'{name} must be BF16 with shape {tuple(param.shape)}; '
+                                     f'got {weight.dtype} and {tuple(weight.shape)}.')
+                default_weight_loader(param, weight)
+            elif target.expert_id is not None:
                 if weight.dtype != param.dtype:
                     raise ValueError(f'{name} must have dtype {param.dtype}, got {weight.dtype}.')
                 # TP1 stores one expert per row. Gate and up each own half of the fused projection.
@@ -705,8 +796,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             del self._pending_weights[name]
 
     def process_weights_after_loading(self):
-        """Verify that all expected text weights arrived across the checkpoint
-        shards."""
+        """Verify that all expected model weights arrived across the shards."""
         if self._pending_weights is None:
             raise ValueError('Qwen4 checkpoint did not provide weights.')
         if self._pending_weights:

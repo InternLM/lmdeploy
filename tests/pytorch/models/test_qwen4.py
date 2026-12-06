@@ -406,7 +406,8 @@ def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
 
     metadata = SimpleNamespace(block_offsets=torch.zeros(1, 1, dtype=torch.long))
     context = SimpleNamespace(input_ids=torch.tensor([[1, 2]]), position_ids=torch.tensor([[0, 1]]),
-                              input_embeddings=None, is_chunk_multimodal=False, attn_metadata=metadata,
+                              input_embeddings=None, input_multimodals=None, mrope_position_ids=None,
+                              attn_metadata=metadata,
                               is_chunk=False, state_offsets=torch.tensor([1]), named_state_caches=state,
                               global_is_decoding=lambda: False)
     events = []

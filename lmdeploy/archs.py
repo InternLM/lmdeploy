@@ -88,6 +88,8 @@ def check_vl_llm(backend: str, config: dict) -> bool:
         return True
 
     arch = config['architectures'][0]
+    if arch == 'Qwen4MoeForConditionalGeneration':
+        return backend == 'pytorch' and config.get('vision_config') is not None
     supported_archs = set([
         'LlavaLlamaForCausalLM', 'LlavaMistralForCausalLM', 'CogVLMForCausalLM', 'InternVLChatModel', 'MiniCPMV',
         'LlavaForConditionalGeneration', 'LlavaNextForConditionalGeneration', 'Phi3VForCausalLM',

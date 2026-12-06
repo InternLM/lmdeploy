@@ -187,11 +187,12 @@ class Qwen3VLVisionBlock(nn.Module):
         dtype: torch.dtype = None,
         device: torch.device = None,
         prefix: str = '',
+        norm_eps: float = 1e-6,
     ):
         super().__init__()
         self.layer_idx = layer_idx
-        self.norm1 = LayerNorm(config.hidden_size, eps=1e-6, dtype=dtype, device=device)
-        self.norm2 = LayerNorm(config.hidden_size, eps=1e-6, dtype=dtype, device=device)
+        self.norm1 = LayerNorm(config.hidden_size, eps=norm_eps, dtype=dtype, device=device)
+        self.norm2 = LayerNorm(config.hidden_size, eps=norm_eps, dtype=dtype, device=device)
 
         self.attn = Qwen3VLVisionAttention(config, dtype=dtype, device=device, prefix=add_prefix('attn', prefix))
 
@@ -217,12 +218,13 @@ class Qwen3VLVisionPatchMerger(nn.Module):
                  use_postshuffle_norm=False,
                  dtype: torch.dtype = None,
                  device: torch.device = None,
-                 prefix: str = '') -> None:
+                 prefix: str = '',
+                 norm_eps: float = 1e-6) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size * (config.spatial_merge_size**2)
         self.use_postshuffle_norm = use_postshuffle_norm
         self.norm = LayerNorm(self.hidden_size if use_postshuffle_norm else config.hidden_size,
-                              eps=1e-6,
+                              eps=norm_eps,
                               dtype=dtype,
                               device=device)
         self.linear_fc1 = build_colwise_linear(
@@ -259,7 +261,8 @@ class Qwen3VLVisionModel(nn.Module):
                  config: PretrainedConfig,
                  dtype: torch.dtype = None,
                  device: torch.device = None,
-                 prefix: str = ''):
+                 prefix: str = '',
+                 norm_eps: float = 1e-6):
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
@@ -277,13 +280,15 @@ class Qwen3VLVisionModel(nn.Module):
                                layer_idx,
                                dtype=dtype,
                                device=device,
-                               prefix=add_prefix(f'blocks.{layer_idx}', prefix)) for layer_idx in range(config.depth)
+                               prefix=add_prefix(f'blocks.{layer_idx}', prefix),
+                               norm_eps=norm_eps) for layer_idx in range(config.depth)
         ])
         self.merger = Qwen3VLVisionPatchMerger(config=config,
                                                use_postshuffle_norm=False,
                                                dtype=dtype,
                                                device=device,
-                                               prefix=add_prefix('merger', prefix))
+                                               prefix=add_prefix('merger', prefix),
+                                               norm_eps=norm_eps)
 
         if hasattr(config, 'deepstack_visual_indexes'):
             self.deepstack_visual_indexes = config.deepstack_visual_indexes
@@ -292,7 +297,8 @@ class Qwen3VLVisionModel(nn.Module):
                                          use_postshuffle_norm=True,
                                          dtype=dtype,
                                          device=device,
-                                         prefix=add_prefix(f'deepstack_merger_list.{dvi}', prefix))
+                                         prefix=add_prefix(f'deepstack_merger_list.{dvi}', prefix),
+                                         norm_eps=norm_eps)
                 for dvi in range(len(config.deepstack_visual_indexes))
             ])
 

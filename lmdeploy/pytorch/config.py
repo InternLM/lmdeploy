@@ -695,6 +695,7 @@ class ModelConfig:
         model_format: str = None,
         device_type: str = 'auto',
         block_size: int = 64,
+        language_model_only: bool = False,
     ):
         """Instantiate one of the configuration classes of the library from a
         pretrained model configuration.
@@ -737,6 +738,7 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
+            language_model_only=language_model_only,
         )
         fp32_lm_head = False
         if hf_overrides is not None:
@@ -769,6 +771,7 @@ class ModelConfig:
         num_spec_tokens: int = 0,
         enable_replayssm: bool = False,
         replayssm_buffer_len: int = 16,
+        language_model_only: bool = False,
     ):
         """From huggingface config."""
         from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
@@ -786,6 +789,7 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
+            language_model_only=language_model_only,
         )
 
         if model_config.k_head_dim is None:

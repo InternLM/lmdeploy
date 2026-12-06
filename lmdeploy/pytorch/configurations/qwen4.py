@@ -73,6 +73,7 @@ class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
               spec_method: str | None = None,
               num_spec_tokens: int = 0,
               enable_replayssm: bool = False,
+              language_model_only: bool = False,
               **kwargs):
         """Keep the actual KV head count while allocating only model-owned QSA
         pages."""
@@ -99,6 +100,7 @@ class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
         from lmdeploy.pytorch.models.qwen4_ple import ple_state_cache_specs
 
         config = DefaultModelConfigBuilder.build(text, model_path, tp=tp)
+        config.use_mrope = not language_model_only and getattr(hf_config, 'vision_config', None) is not None
         gdn_layers = [i for i, kind in enumerate(text.layer_types) if kind == 'linear_attention']
         key_dim = text.linear_key_head_dim * text.linear_num_key_heads
         value_dim = text.linear_value_head_dim * text.linear_num_value_heads
