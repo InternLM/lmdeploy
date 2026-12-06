@@ -123,6 +123,7 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
 
 @cache
 def has_sm90_hc_cute(device: torch.device) -> bool:
+    """Check for the CuTe DSL 4.8 runtime and TVM FFI used by SM90 HC."""
     if torch.version.cuda is None or torch.cuda.get_device_capability(device) != (9, 0):
         return False
     try:

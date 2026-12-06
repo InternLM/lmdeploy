@@ -72,7 +72,11 @@ def _store_nvfp4(cache, slots, rows, stride_row, stride_head, num_pages,
 
 
 def store_qsa_nvfp4(cache: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -> None:
-    """Write packed E2M1 data and its per-16-element E4M3 scales."""
+    """Pack ``[tokens, kv_heads, head_dim]`` into the paged K or V cache.
+
+    Each uint8 head row stores ``head_dim // 2`` E2M1 data bytes followed by ``head_dim // 16`` E4M3 scale bytes.
+    The E2M1 codes use round-to-nearest-even against the rounded scales. Invalid physical slots are skipped.
+    """
     _store_nvfp4[(rows.size(0), rows.size(1))](cache, slots, rows, rows.stride(0), rows.stride(1),
                                              cache.size(0), cache.size(1), rows.size(1), rows.size(2))
 
@@ -204,7 +208,12 @@ def update_qsa_index_cache(
     *,
     bf16_index_rope: bool = False,
 ) -> None:
-    """Save raw keys and publish each newly completed group's pooled key."""
+    """Maintain pending BF16 keys and one E4M3 key per complete group.
+
+    A pending row holds ``ratio - 1`` raw keys and the first token's RoPE coefficients. The last member publishes
+    the averaged key after RMS normalization and rotation at the first member's position. The pooled, normalized
+    and rotated values each round to BF16 before the E4M3 store. Members from the current step come from ``raw``.
+    """
     cos, sin = rotary_pos_emb
     _update_index_cache[(raw.size(0),)](
         raw, cos, sin, norm_scale, slots, token_to_request, query_starts, pending, compressed,
@@ -269,7 +278,11 @@ def score_qsa_index(query: torch.Tensor, keys: torch.Tensor, block_table: torch.
                     visible: torch.Tensor, row_begin: int, row_end: int, max_query_len: int, num_columns: int,
                     topk: int, out: torch.Tensor | None = None, *,
                     fp16_decode: bool = False) -> torch.Tensor:
-    """Score only causal groups in rows that need top-k selection."""
+    """Write an FP32 score tile of shape ``[row_end - row_begin, num_columns]``.
+
+    Only rows with ``visible > topk`` have scores, and only their leading ``visible`` columns are written.
+    Reference decode converts E4M3 inputs exactly to FP16 for FP32-accumulating MMA.
+    """
     shape = (row_end - row_begin, num_columns)
     if out is None:
         out = torch.empty(shape, device=query.device, dtype=torch.float32)

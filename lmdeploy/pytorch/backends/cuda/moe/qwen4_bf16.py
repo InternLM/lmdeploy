@@ -30,6 +30,7 @@ def _flashinfer_moe():
 
 @cache
 def has_flashinfer_moe() -> bool:
+    """Probe for the pre-routed SM90 BF16 API with caller-owned output."""
     try:
         _flashinfer_moe()
     except (ImportError, OSError) as error:
@@ -59,11 +60,17 @@ class Qwen4Bf16MoEImpl(TritonFusedMoEImpl):
         target[:, :, 1].copy_(gate.unflatten(1, (groups, _INTERLEAVE)))
 
     def update_weights(self, gate_up_weights, down_weights):
+        """Keep the loader's up/gate interleave and down strides."""
         # The loader has already produced FlashInfer's required strides.
         return gate_up_weights, down_weights
 
     def forward(self, hidden_states, topk_weights, topk_ids, gate_up_weights, down_weights,
                 gate_up_bias=None, down_bias=None, expert_list=None, act_func=None):
+        """Evaluate preselected experts for ``[tokens, hidden]`` activations.
+
+        Route weights and expert IDs both have shape ``[tokens, top_k]``. Both schedules read the same 32-row
+        up/gate interleave. FlashInfer handles up to 48 tokens and supported complete long prefills.
+        """
         rows = hidden_states.size(0)
         if rows == 0:
             return torch.empty_like(hidden_states)

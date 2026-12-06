@@ -48,8 +48,11 @@ def _compile(device: torch.device, tokens: int):
 
 
 def hc_down_silu(x: torch.Tensor, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return BF16 low-rank activations and injection logits on the current
-    stream."""
+    """Project BF16 ``[tokens, 8192]`` rows with ``[260, 8192]`` weights.
+
+    Round the FP32 projection to BF16 before applying SiLU to the first 256 columns scaled by ``1/4``. The four
+    remaining columns hold the injection logits. The two returned BF16 views share a row stride of 272.
+    """
     tokens = x.size(0)
     # The MMA specializations accept a symbolic token count. Reuse one
     # compiled kernel for all token counts in each launch geometry.

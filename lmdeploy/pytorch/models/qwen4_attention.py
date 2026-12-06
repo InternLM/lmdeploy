@@ -63,6 +63,7 @@ class Qwen4DecodeGraphGeometry:
 
     @property
     def key(self) -> tuple[int, ...]:
+        """Key by reader width, adding score width for competitive buckets."""
         if self.score_width:
             return self.reader_width, self.score_width
         return (self.reader_width, )
@@ -164,9 +165,16 @@ class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[Qwen4AttentionMetadata,
         )
 
     def apply_legacy_metadata(self, attn_metadata, metadata):
+        """Leave QSA coordinates in the step plan's typed metadata tuple."""
         pass
 
     def make_cudagraph_buffer(self, graph_meta, input_buffers, step_context):
+        """Allocate fixed-address QSA metadata for single-token decode.
+
+        Positions and physical slots are int32 vectors of length ``max_batchs``. Competitive buckets also
+        allocate a visible-group count per request and FP32 scratch of shape ``[max_batchs, score_width]`` shared
+        by the QSA layers in stream order.
+        """
         geometry = qsa_decode_graph_geometry(step_context.max_kv_seqlen, step_context.cache_config,
                                              self.ratio, self.budget)
         if geometry is None or not graph_meta.is_decoding or graph_meta.decode_query_len != 1:
@@ -189,6 +197,11 @@ class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[Qwen4AttentionMetadata,
                                       geometry, scores)
 
     def fill_cudagraph_buffer(self, graph_meta, input_buffers, step_context, buffer):
+        """Refresh positions and physical cache slots in the captured buffers.
+
+        Live coordinates come from the staged KV lengths and block table. Dummy rows use position and slot
+        ``-1`` so cache writers skip them. Competitive buffers also set the dummy visible-group count to zero.
+        """
         if step_context.is_dummy:
             # A zero-length FlashInfer row has no valid logical indices.
             # The two QSA cache writers also skip this invalid slot.
@@ -319,6 +332,7 @@ class Qwen4Attention(nn.Module):
         return Qwen4AttentionMetaBuilder(self.indexer.ratio, self.indexer.ratio * self.indexer.block_topk)
 
     def bind_step_meta_group(self, group_id: int):
+        """Record this layer's index into the step plan's metadata tuple."""
         self._step_meta_group = group_id
 
     def get_block_cache_requests(self, context: BlockCacheRequestContext):

@@ -172,7 +172,11 @@ def _decode_conv(X, W, State, Sources, Targets, Out, CHANNELS: tl.constexpr, ROW
 
 
 def decode_conv(x, weight, conv, source, dest):
-    """Advance only the private destination of each valid decode row."""
+    """Filter BF16 projections and shift three cached inputs per channel.
+
+    Round each of the four convolution products to BF16 before summing in FP32 and applying SiLU. Return a BF16
+    tensor shaped like ``x`` and save the shifted history to valid nonzero destination slots.
+    """
     channels = x.shape[-1]
     out = x.new_empty(x.shape)
     _decode_conv[(x.shape[0], triton.cdiv(channels, 256))](
@@ -235,8 +239,11 @@ def _decode_recurrent(X, A, B, LogA, Bias, State, Sources, Targets, Out, X_STRID
 
 
 def decode_recurrent(x, a, b, a_log, dt_bias, state, source, dest, key_heads, value_heads):
-    """Run a single packed update, retaining FP32 state between decode
-    steps."""
+    """Run one recurrent update from each packed Q/K/V projection row.
+
+    Q/K normalization and recurrent contractions use paired FP32 dot products. Return BF16 with shape
+    ``[tokens, value_heads, 128]`` and write FP32 state to valid nonzero destination slots.
+    """
     out = x.new_empty((x.shape[0], value_heads, 128))
     _decode_recurrent[(32, x.shape[0] * value_heads)](
         x, a, b, a_log, dt_bias, state, source, dest, out, x.stride(0), a.stride(0), b.stride(0), state.stride(0),

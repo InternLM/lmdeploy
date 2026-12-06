@@ -204,6 +204,11 @@ class _PLEBatch:
             self.decode_offsets = torch.zeros_like(self.input_states)
 
     def with_history(self, current: torch.Tensor, cache: torch.Tensor, padding: int) -> torch.Tensor:
+        """Append each request's input-slot window to the packed token rows.
+
+        The history suffix is flattened in request order. Fresh and dummy requests receive the caller's padding value in
+        place of a saved window.
+        """
         if self.decode_offsets is not None:
             from ..backends.cuda.gated_delta_rule import _state_select
 
@@ -222,6 +227,10 @@ class _PLEBatch:
                            self.num_tokens + rows * width + positions + width)
 
     def save(self, source: torch.Tensor, cache: torch.Tensor) -> None:
+        """Save each history window at its request's output boundary.
+
+        A prefill may also publish a window at its interior checkpoint offset. Valid writes use positive slot IDs.
+        """
         width = cache.shape[1]
         lags = torch.arange(-width, 0, device=source.device)
 
@@ -358,6 +367,13 @@ class Qwen4PLE(nn.Module):
         return (gate * value).flatten(-2)
 
     def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor, context: 'StepContext') -> torch.Tensor:
+        """Add the PLE update to ``[..., hc_count * hidden_size]`` activations.
+
+        Each row consumes one token ID. The request state supplies ``ngram_size - 1`` past IDs and
+        ``(kernel_size - 1) * ngram_size`` normalized gated rows for the dilated convolution. The convolution
+        accumulates in FP32 and casts to the activation dtype before SiLU. Publish the updated lookback windows
+        through the scheduler's state slots and return the original shape.
+        """
         input_ids = input_ids.reshape(-1).long()
         channels = self.hidden_size * self.hc_count
         if hidden_states.shape[-1] != channels:

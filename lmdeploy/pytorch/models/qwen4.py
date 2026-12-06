@@ -46,6 +46,12 @@ class Qwen4GatedRMSNorm(RMSNormGated):
     hopper_reference = False
 
     def forward(self, x, z, residual=None, prenorm=False, residual_in_fp32=False, *, prefill_layout=None):
+        """Normalize head activations and apply the sigmoid output gate.
+
+        The Hopper path takes matching BF16 ``[rows, 128]`` tensors and rounds the FP32 gated result to BF16.
+        In default mode, ``prefill_layout`` supplies token-to-request indices, cumulative query lengths,
+        source slots and the value head count for choosing the reduction per request.
+        """
         if (x.is_cuda and torch.version.cuda is not None and not torch.is_grad_enabled()
                 and self.activation == 'sigmoid' and self.hidden_size == 128 and self.weight is not None
                 and residual is None and not prenorm and not residual_in_fp32):
@@ -59,6 +65,7 @@ class Qwen4GatedRMSNorm(RMSNormGated):
 
 
 class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
+    """Add an SM90 compact-state path to packed Gated DeltaNet."""
     norm_cls = Qwen4GatedRMSNorm
 
     @staticmethod
@@ -74,6 +81,13 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
         return None
 
     def forward(self, hidden_states, past_key_value, meta, *, is_chunk=False):
+        """Apply the recurrent update and return projected packed activations.
+
+        The SM90 path consumes ``[1, tokens, hidden]`` with BF16 convolution history ``[slots, channels, 3]``
+        and FP32 recurrent state ``[slots, value_heads, 128, 128]`` in value-by-key order. Scheduler IDs select
+        the source and destination slots for each request. Slot zero is read-only. Chunked prefills and
+        prefills that publish intermediate checkpoints use the base implementation.
+        """
         if (not _sm90(hidden_states.device) or hidden_states.dtype != torch.bfloat16 or torch.is_grad_enabled()
                 or hidden_states.ndim != 3 or hidden_states.shape[0] != 1
                 or (self.head_k_dim, self.head_v_dim, self.conv_kernel_size) != (128, 128, 4)):
@@ -168,6 +182,11 @@ class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
         return qwen4_topk_softmax
 
     def forward(self, hidden_states):
+        """Route packed tokens and renormalize their top-k scores.
+
+        Return FP32 softmax scores of shape ``[tokens, num_experts]`` and selected weights and IDs of shape
+        ``[tokens, top_k]``. The native SM90 softmax schedule handles BF16 logits with 256 experts and top-8.
+        """
         if (hidden_states.is_cuda and hidden_states.dtype == self.weight.dtype == torch.bfloat16
                 and (self.num_experts, self.top_k) == (256, 8)):
             router = self._sm90_router(hidden_states.device)
@@ -242,6 +261,11 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
             get_logger('lmdeploy').info('Using Qwen4 H200 FP8 experts for short batches and complete long prefills.')
 
     def forward(self, hidden_states: torch.Tensor):
+        """Return the FP32 expert sum with the input shape restored.
+
+        Each token's shared expert uses one sigmoid gate broadcast over the hidden features. The caller applies the HC
+        residual writeback to this FP32 result before rounding to the residual dtype.
+        """
         shape = hidden_states.shape
         hidden_states = hidden_states.flatten(0, -2)
         _, topk_weights, topk_ids = self.gate(hidden_states)
@@ -414,6 +438,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return self.model.embed_tokens
 
     def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+        """Include a dummy warmup length per competitive QSA bucket."""
         return ({}, *(dict(qsa_warmup_len=length) for length in qsa_graph_warmup_lengths(self.qsa_ratio,
                                                                                        self.qsa_budget)))
 
@@ -449,10 +474,16 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return not geometry.score_width or context.is_dummy or (batch_size, geometry) in self._competitive_graphs
 
     def get_cudagraph_extra_key(self, qsa_warmup_len=None, **kwargs):
+        """Add QSA buffer geometry to the runner's batch-based capture key."""
         return self._decode_graph_geometry(self.ctx_mgr.current_context(), qsa_warmup_len).key
 
     def make_buffers_cudagraph(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
                                inputs_embeds, qsa_warmup_len=None):
+        """Allocate exact-batch decode buffers bounded by the QSA KV bucket.
+
+        The warmup length sizes the QSA metadata during dummy capture. Register competitive geometry by batch size so
+        live requests can replay a graph with the matching reader and score widths.
+        """
         context = self.ctx_mgr.current_context()
         if graph_meta.max_batchs != context.q_seqlens.numel() or graph_meta.max_tokens != input_ids.numel():
             raise ValueError('Qwen4 full CUDA graphs require an exact decode batch size.')
@@ -473,6 +504,11 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
 
     def fill_buffers_cudagraph(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
                                inputs_embeds, qsa_warmup_len=None):
+        """Stage live block offsets and scheduler state IDs for replay.
+
+        Check that the live KV length fits the captured page capacity before slicing the block table to the number of
+        columns allocated at capture.
+        """
         context = self.ctx_mgr.current_context()
         if context.max_kv_seqlen > graph_meta.num_blocks * graph_meta.block_size:
             raise ValueError('Qwen4 CUDA graph block table cannot cover the live KV length.')

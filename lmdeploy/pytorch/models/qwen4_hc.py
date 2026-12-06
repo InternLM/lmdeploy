@@ -54,6 +54,11 @@ class GroupedGemmaRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.zeros(hc_count * hidden_size, dtype=dtype, device=device))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Normalize the streams packed along the final dimension.
+
+        Compute the inverse RMS in FP32 per ``hidden_size`` features, apply the per-channel scale ``1 + weight``
+        and return the original shape and dtype.
+        """
         streams = hidden_states.float().unflatten(-1, (-1, self.hidden_size))
         inverse_rms = torch.rsqrt(streams.square().mean(dim=-1, keepdim=True) + self.eps)
         normalized = (streams * inverse_rms).flatten(-2)
@@ -94,6 +99,12 @@ class Qwen4GatedResidual(nn.Module):
 
     @torch.no_grad()
     def process_weights_after_loading(self):
+        """Pack the SM90 down and injection projections into one BF16 buffer.
+
+        The ``[272, 8192]`` buffer holds 256 down rows, four injection rows and 12 zero rows for the long-prefill
+        GEMM geometry. Both checkpoint parameters become views of their slices, so weight reloads update the
+        packed kernel inputs through the same parameters.
+        """
         if self.block_inject_weight is None:
             return
         down = self.input_mix_weight_down.weight

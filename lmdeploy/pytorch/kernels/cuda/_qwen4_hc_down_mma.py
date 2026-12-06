@@ -23,6 +23,7 @@ from cutlass.pipeline import sm90 as pipeline
 # Map a local smem address to the same peer CTA DSMEM offset.
 @dsl_user_op
 def set_block_rank(smem_ptr, peer_rank, *, loc=None, ip=None):
+    """Encode a peer's split-K reduction slot as a 32-bit cluster address."""
     dsmem_ptr = cute.arch.map_dsmem_ptr(smem_ptr, peer_rank, loc=loc, ip=ip)
     return cutlass.Int32(dsmem_ptr.toint(loc=loc, ip=ip))
 
@@ -30,6 +31,7 @@ def set_block_rank(smem_ptr, peer_rank, *, loc=None, ip=None):
 # Plain DSMEM store; mbarrier helpers do not model this reduction.
 @dsl_user_op
 def st_shared_remote_f32(remote_addr, val, *, loc=None, ip=None):
+    """Write one FP32 partial before the caller's cluster synchronization."""
     i32 = _ir.IntegerType.get_signless(32)
     addr_ir = remote_addr.ir_value(loc=loc, ip=ip)
     val_ir = val.ir_value(loc=loc, ip=ip)
@@ -245,6 +247,11 @@ class HcDownSiluMma:
         rank: cutlass.Constexpr,
         hc: cutlass.Constexpr,
     ):
+        """Assign K tiles round-robin within the output tile's CTA cluster.
+
+        Each CTA publishes its FP32 tile to peer shared memory. The cluster synchronizes before the epilogue reduces the
+        split-K partials and rounds the projection to BF16.
+        """
         bM, bN, bK = self.tile_m, self.tile_n, self.tile_k
         num_stages = self.num_stages
         tidx, _, _ = cute.arch.thread_idx()

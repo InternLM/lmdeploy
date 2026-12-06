@@ -164,6 +164,11 @@ class HcDownSiluFma:
         rank: cutlass.Constexpr,
         hc: cutlass.Constexpr,
     ):
+        """Compute one output column per CTA across all token rows.
+
+        Each thread accumulates vectorized K fragments in FP32 per token. Warp partials are folded in shared memory
+        before the thread-zero epilogue writes the output column.
+        """
         tidx, _, _ = cute.arch.thread_idx()
         n_idx, _, _ = cute.arch.block_idx()
         wid = cute.arch.warp_idx()
