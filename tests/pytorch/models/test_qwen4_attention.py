@@ -60,23 +60,26 @@ def _cache_plan(model, block_size=8):
                                   request_collector=lambda context: collect_block_cache_requests(model, context))
 
 
-def test_qsa_plans_only_operator_rows_and_reuses_metadata():
+@pytest.mark.parametrize('block_size', [8, 64])
+def test_qsa_plans_only_operator_rows_and_reuses_metadata(block_size):
     manager = StepContextManager()
     with collect_step_metadata(manager):
         layers = nn.ModuleList(Qwen4Attention(_config(), device='cpu') for _ in range(2))
     assert len(manager.backend_step_meta_plan.attention_builders) == 1
     assert layers[0]._step_meta_group == layers[1]._step_meta_group == 0
 
-    plan = _cache_plan(layers)
+    plan = _cache_plan(layers, block_size)
     assert plan.model_cache_indices == ()
-    assert plan.logical_block_nbytes == 2 * 8 * 832
+    layer_page_bytes = 2 * block_size * 2 * 144 + (block_size // 4) * 128 + 448 * 2
+    assert plan.logical_block_nbytes == 2 * layer_page_bytes
     allocation = plan.allocate(10, 'cpu')
+    assert allocation.nbytes == 10 * plan.logical_block_nbytes
     view = NamedCacheView(plan.tensor_specs, allocation.tensor_views)
     k, v, index, pending = layers[1]._get_cache(view)
     assert k.dtype == v.dtype == torch.uint8
-    assert k.shape == v.shape == (10, 8, 2, 144)
-    assert index.shape == (10, 2, 128) and index.dtype == torch.float8_e4m3fn
-    assert pending.shape == (10, 2, 448) and pending.dtype == torch.bfloat16
+    assert k.shape == v.shape == (10, block_size, 2, 144)
+    assert index.shape == (10, block_size // 4, 128) and index.dtype == torch.float8_e4m3fn
+    assert pending.shape == (10, 1, 448) and pending.dtype == torch.bfloat16
     k.fill_(42)
     assert not torch.any(layers[0]._get_cache(view)[0])
 
@@ -205,6 +208,10 @@ def test_qsa_compression_matches_full_prefill_after_partial_page_copy():
 
     torch.testing.assert_close(split_index[[4, 6, 5]], full_index[[3, 1, 5]], rtol=0, atol=0)
     assert torch.count_nonzero(full_index[3]) > 0
+    full_tail = model._get_cache(full)[3][[1, 5], 0]
+    split_tail = model._get_cache(split)[3][[6, 5], 0]
+    for span in (slice(None, 128), slice(-64, None)):
+        torch.testing.assert_close(split_tail[:, span], full_tail[:, span], rtol=0, atol=0)
 
 
 @_INTERPRETER
@@ -229,14 +236,14 @@ def test_qsa_pools_then_normalizes_and_rotates_at_group_start():
 @torch.inference_mode()
 def test_qsa_index_query_preserves_the_unrotated_half(monkeypatch):
     monkeypatch.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
-    monkeypatch.setattr(qwen4_qsa, 'update_qsa_index_cache', lambda *args, bf16_index_rope=False: None)
+    monkeypatch.setattr(qwen4_qsa, 'update_qsa_index_cache', lambda *args, **kwargs: None)
     indexer = Qwen4Attention(_config(), device='cpu').indexer
     # Gate zero-rotation with sin=0. Exactly one sign change distinguishes
     # the passthrough half from an accidental zero/garbage fill.
     indexer.index_qk_proj.weight.zero_()
     indexer.index_qk_proj.weight[:, 0].fill_(1.)
     indexer.index_qk_proj.weight[64:128, 0].fill_(-1.)
-    meta = SimpleNamespace(max_kv_len=2052, slots=None, token_to_request=None, query_starts=None)
+    meta = SimpleNamespace(max_kv_len=2052, slots=None, token_to_request=None, query_starts=None, is_decoding=False)
     query = indexer(torch.ones(1, 16, dtype=torch.bfloat16), _rotary(torch.tensor([0])), meta, None, None, 8)
     assert torch.all(query[0, 0, :64].float() == 1.)
     assert torch.all(query[0, 0, 64:].float() == -1.)

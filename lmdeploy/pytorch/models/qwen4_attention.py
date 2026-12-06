@@ -277,7 +277,8 @@ class Qwen4Indexer(nn.Module):
         query, raw = self.index_qk_proj(hidden_states).split((self.num_heads * self.head_dim, self.head_dim), dim=-1)
         update_qsa_index_cache(pending, compressed, raw, rotary_pos_emb, self.k_layernorm.weight,
                                self.k_layernorm.eps, metadata.slots, metadata.token_to_request,
-                               metadata.query_starts, page_size, self.ratio, bf16_index_rope=self.hopper_reference)
+                               metadata.query_starts, page_size, self.ratio, bf16_index_rope=self.hopper_reference,
+                               is_decoding=metadata.is_decoding and metadata.max_query_len == 1)
         if metadata.max_kv_len // self.ratio <= self.block_topk:
             return None
         query = self.q_layernorm(query.unflatten(-1, (self.num_heads, self.head_dim)).contiguous())
@@ -374,7 +375,7 @@ class Qwen4Attention(nn.Module):
             BlockCacheRequest(_V_CACHE, kv_shape, torch.uint8, per_row_contiguous=True),
             BlockCacheRequest(_INDEX_CACHE, (groups_per_page, self.indexer.head_dim), torch.float8_e4m3fn,
                               per_row_contiguous=True),
-            BlockCacheRequest(_PENDING_CACHE, (groups_per_page, pending_dim), torch.bfloat16,
+            BlockCacheRequest(_PENDING_CACHE, (1, pending_dim), torch.bfloat16,
                               per_row_contiguous=True),
         )
 

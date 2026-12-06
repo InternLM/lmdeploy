@@ -131,11 +131,21 @@ def rotate_qsa_index_query(query: torch.Tensor, rotary_pos_emb: tuple[torch.Tens
 
 
 @triton.jit
+def _store_index_group_rope(Rope, Cos, Sin, row, stride_cos, stride_sin, ROPE_HALF: tl.constexpr):
+    dims = tl.arange(0, ROPE_HALF)
+    row = row.to(tl.int64)
+    cos = tl.load(Cos + row * stride_cos + dims)
+    sin = tl.load(Sin + row * stride_sin + dims)
+    tl.store(Rope + dims, cos)
+    tl.store(Rope + ROPE_HALF + dims, sin)
+
+
+@triton.jit
 def _update_index_cache(
     Raw, Cos, Sin, Scale, Slots, TokenToRequest, QueryStarts, Pending, Compressed,
-    stride_raw, stride_cos, stride_sin, eps,
+    stride_raw, stride_cos, stride_sin, stride_pending, eps,
     PAGES: tl.constexpr, PAGE_SIZE: tl.constexpr, RATIO: tl.constexpr,
-    HEAD_DIM: tl.constexpr, ROPE_HALF: tl.constexpr, BF16_INDEX_ROPE: tl.constexpr,
+    HEAD_DIM: tl.constexpr, ROPE_HALF: tl.constexpr, BF16_INDEX_ROPE: tl.constexpr, DECODE: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.load(Slots + row).to(tl.int64)
@@ -144,26 +154,23 @@ def _update_index_cache(
 
     group = slot // RATIO
     member = slot % RATIO
-    pending = Pending + group * ((RATIO - 1) * HEAD_DIM + 2 * ROPE_HALF)
+    pending = Pending + (slot // PAGE_SIZE) * stride_pending
     rope = pending + (RATIO - 1) * HEAD_DIM
     dims = tl.arange(0, HEAD_DIM)
-    rotary_dims = tl.arange(0, ROPE_HALF)
     if member < RATIO - 1:
-        raw_key = tl.load(Raw + row.to(tl.int64) * stride_raw + dims)
-        tl.store(pending + member * HEAD_DIM + dims, raw_key)
-        if member == 0:
-            raw_cos = tl.load(Cos + row.to(tl.int64) * stride_cos + rotary_dims)
-            raw_sin = tl.load(Sin + row.to(tl.int64) * stride_sin + rotary_dims)
-            tl.store(rope + rotary_dims, raw_cos)
-            tl.store(rope + ROPE_HALF + rotary_dims, raw_sin)
+        if DECODE:
+            raw_key = tl.load(Raw + row.to(tl.int64) * stride_raw + dims)
+            tl.store(pending + member * HEAD_DIM + dims, raw_key)
+            if member == 0:
+                _store_index_group_rope(rope, Cos, Sin, row, stride_cos, stride_sin, ROPE_HALF)
     else:
         request = tl.load(TokenToRequest + row)
         query_start = tl.load(QueryStarts + request)
         group_start = row - (RATIO - 1)
         members = tl.arange(0, RATIO)
         input_rows = group_start + members
-        # Read newly projected members directly. Only reads from earlier
-        # forwards may use the pending page, so the stores above cannot race.
+        # Read current members from raw. During prefill the older partial
+        # group is still in the page scratch until the tail writer runs.
         source = tl.where(input_rows >= query_start,
                           Raw + input_rows.to(tl.int64) * stride_raw,
                           pending + members * HEAD_DIM)
@@ -193,6 +200,41 @@ def _update_index_cache(
         tl.store(Compressed + group * HEAD_DIM + dims, key)
 
 
+@triton.jit
+def _write_index_pending_tail(
+    Raw, Cos, Sin, Slots, QueryStarts, Pending,
+    stride_raw, stride_cos, stride_sin, stride_pending,
+    PAGES: tl.constexpr, PAGE_SIZE: tl.constexpr, RATIO: tl.constexpr, HEAD_DIM: tl.constexpr, ROPE_HALF: tl.constexpr,
+):
+    request = tl.program_id(0)
+    first = tl.load(QueryStarts + request)
+    last = tl.load(QueryStarts + request + 1) - 1
+    if last < first:
+        return
+    slot = tl.load(Slots + last).to(tl.int64)
+    if slot < 0 or slot >= PAGES * PAGE_SIZE:
+        return
+    last_member = slot % RATIO
+    if last_member == RATIO - 1:
+        return
+
+    page = slot // PAGE_SIZE
+    pending = Pending + page * stride_pending
+    group_start = last - last_member
+    members = tl.arange(0, RATIO)
+    rows = group_start + members
+    live = (rows >= first) & (members <= last_member)
+    tail_slots = tl.load(Slots + rows, mask=live, other=-1)
+    live &= tail_slots == slot - last_member + members
+    dims = tl.arange(0, HEAD_DIM)
+    raw = tl.load(Raw + rows[:, None] * stride_raw + dims[None, :], mask=live[:, None], other=0)
+    tl.store(pending + members[:, None] * HEAD_DIM + dims[None, :], raw, mask=live[:, None])
+    first_slot = tl.load(Slots + group_start, mask=group_start >= first, other=-1)
+    if first_slot == slot - last_member:
+        rope = pending + (RATIO - 1) * HEAD_DIM
+        _store_index_group_rope(rope, Cos, Sin, group_start, stride_cos, stride_sin, ROPE_HALF)
+
+
 def update_qsa_index_cache(
     pending: torch.Tensor,
     compressed: torch.Tensor,
@@ -207,20 +249,30 @@ def update_qsa_index_cache(
     ratio: int,
     *,
     bf16_index_rope: bool = False,
+    is_decoding: bool = False,
 ) -> None:
-    """Maintain pending BF16 keys and one E4M3 key per complete group.
+    """Maintain one open-group BF16 scratch per page and E4M3 complete groups.
 
-    A pending row holds ``ratio - 1`` raw keys and the first token's RoPE coefficients. The last member publishes
-    the averaged key after RMS normalization and rotation at the first member's position. The pooled, normalized
-    and rotated values each round to BF16 before the E4M3 store. Members from the current step come from ``raw``.
+    Decode executes a single token per request and either updates scratch or closes the group. Prefill first
+    closes groups, then publishes its tail on the same stream. A chunk can read an old partial group and leave
+    a new one in the same physical page. Ordering the launches keeps the old raw keys live through that read.
     """
     cos, sin = rotary_pos_emb
+    rope_half = cos.size(1) // 2
+    pending_width = (ratio - 1) * raw.size(1) + 2 * rope_half
+    if pending.shape != (compressed.size(0), 1, pending_width):
+        raise ValueError('Qwen4 index cache requires one pending group per page.')
     _update_index_cache[(raw.size(0),)](
         raw, cos, sin, norm_scale, slots, token_to_request, query_starts, pending, compressed,
-        raw.stride(0), cos.stride(0), sin.stride(0), eps,
-        compressed.size(0), page_size, ratio, raw.size(1), cos.size(1) // 2, bf16_index_rope,
+        raw.stride(0), cos.stride(0), sin.stride(0), pending.stride(0), eps,
+        compressed.size(0), page_size, ratio, raw.size(1), rope_half, bf16_index_rope, is_decoding,
         num_warps=4, enable_fp_fusion=False,
     )
+    if not is_decoding:
+        _write_index_pending_tail[(query_starts.numel() - 1,)](
+            raw, cos, sin, slots, query_starts, pending, raw.stride(0), cos.stride(0), sin.stride(0), pending.stride(0),
+            compressed.size(0), page_size, ratio, raw.size(1), rope_half, num_warps=4,
+        )
 
 
 @triton.jit(do_not_specialize=['row_begin', 'row_end', 'num_columns'])
