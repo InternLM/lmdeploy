@@ -582,3 +582,13 @@ def test_prefill_score_budget_preserves_reader_tiles(monkeypatch):
         assert len(set(allocations)) == 1
         tile_sizes.clear()
         allocations.clear()
+
+
+@pytest.mark.parametrize(('rows', 'tile_rows', 'expected'), [
+    (4096, 442, 4096),  # All tiles, including the tail, use one split.
+    (450, 442, 442),   # Preserve the eight-row tail's original split.
+    (4096, 31, 31),    # Preserve the large-context, multi-split reduction.
+    (66, 66, 66),      # A single tile already uses its original split.
+])
+def test_qsa_coalesces_only_single_split_reader_tiles(rows, tile_rows, expected):
+    assert qwen4_attention._coalesced_reader_rows(rows, tile_rows, 67) == expected

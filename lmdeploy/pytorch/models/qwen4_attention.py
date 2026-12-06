@@ -230,6 +230,23 @@ def _get_flashinfer_qsa(device: torch.device):
     return qsa_sparse_paged_attention
 
 
+@cache
+def _qsa_single_split_min_rows(device: torch.device, num_kv_heads: int) -> int | None:
+    """Return the minimum rows for one NVFP4 split in the audited reader."""
+    if device.type != 'cuda' or qsa_graph_tile_size() is None:
+        return None
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    return sm_count // num_kv_heads + 1
+
+
+def _coalesced_reader_rows(rows: int, old_rows: int, min_single_split: int | None) -> int:
+    """Join one-split tiles while preserving a short multi-split tail."""
+    if min_single_split is None or old_rows < min_single_split or rows <= old_rows:
+        return old_rows
+    tail = rows % old_rows
+    return rows - tail if 0 < tail < min_single_split else rows
+
+
 class Qwen4Indexer(nn.Module):
     """Project index queries and form one FP8 index key per completed group."""
 
@@ -410,6 +427,9 @@ class Qwen4Attention(nn.Module):
         key_scales = key_scales.view(torch.float8_e4m3fn)
         val_scales = val_scales.view(torch.float8_e4m3fn)
         output = torch.empty_like(query)
+        single_split_min_rows = None
+        if prefill_scores is not None and query.size(0) > reader_rows:
+            single_split_min_rows = _qsa_single_split_min_rows(query.device, key_cache.size(2))
         for start in range(0, query.size(0), chunk_rows):
             end = min(start + chunk_rows, query.size(0))
             groups = None
@@ -429,8 +449,11 @@ class Qwen4Attention(nn.Module):
                 # and resolve score ties consistently across packed batches.
                 groups = sparse_index_topk(scores, visible, visible, topk, deterministic=True)
                 del scores
-            for offset in range(start, end, reader_rows):
-                stop = min(offset + reader_rows, end)
+            # One split uses the original per-query softmax order independent
+            # of batch size. Keep the old grouping for every multi-split row.
+            merged_reader_rows = _coalesced_reader_rows(end - start, reader_rows, single_split_min_rows)
+            for offset in range(start, end, merged_reader_rows):
+                stop = min(offset + merged_reader_rows, end)
                 indices = expand_qsa_selection(
                     metadata.positions[offset:stop],
                     None if groups is None else groups[offset - start:stop - start], topk, ratio, width)
