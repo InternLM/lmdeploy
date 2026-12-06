@@ -807,13 +807,13 @@ class BaseModelAgent:
                 logprobs_mode=self.misc_config.logprobs_mode,
                 guided_decoding_manager=self.guided_decoding_manager,
             )
-            origin_logits = logits
-            logits, raw_logprobs = await logits_processor(origin_logits)
+            emits_token = not inputs.is_chunk or inputs.is_last_chunk
+            logits, raw_logprobs = await logits_processor(logits, apply_custom_processors=emits_token)
             next_token_ids = logits_processor.sampling(logits)
             # A non-final prefill chunk generates nothing: committing its sampled
             # token would advance the guided-decoding grammar and constrain the
             # real last chunk. Compact-state paths never sample a mid chunk.
-            if not (inputs.is_chunk and not inputs.is_last_chunk):
+            if emits_token:
                 await logits_processor.accept_guided_tokens(next_token_ids)
             logprobs = logits_processor.compute_logprobs(raw_logprobs, next_token_ids)
             if logprobs is not None:

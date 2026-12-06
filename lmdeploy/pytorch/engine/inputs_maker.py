@@ -1593,15 +1593,17 @@ class InputsMakerAsync:
         """Make forward inputs for ModelAgent._async_step_background()"""
         return _ForwardInputsTask(self, prefill, enable_empty, self.busy_prefill_budget()).run()
 
+    def _interleaved_prefill_enabled(self):
+        return getattr(self.config, 'interleaved_prefill_tokens', 0) > 0 and self.config.role == EngineRole.Hybrid
+
     def busy_prefill_budget(self) -> int | None:
         """Limit admission and first-chunk allocation only while real decode
         rows exist."""
-        budget = getattr(self.config, 'interleaved_prefill_tokens', 0)
-        if not budget or self.config.role != EngineRole.Hybrid:
+        if not self._interleaved_prefill_enabled():
             return None
         if not any(seq.status == MessageStatus.RUNNING for seq in self.running_seqs):
             return None
-        return min(budget, self.config.max_prefill_token_num)
+        return min(self.config.interleaved_prefill_tokens, self.config.max_prefill_token_num)
 
     def observe_dp_round(self, round_id: int | None, prefetched_running: 'SeqList | None' = None):
         """Estimate the next round from the last nonempty collective on the
@@ -1662,8 +1664,9 @@ class InputsMakerAsync:
         if num_ready + num_running < max_batches * 0.5:
             return True
 
-        # decoding
-        self._decode_count += 1
+        # Interleaving counts decode after the executor accepts the submission.
+        if not self._interleaved_prefill_enabled():
+            self._decode_count += 1
         return False
 
     def do_prefill_chunked(self):
@@ -1700,7 +1703,7 @@ class InputsMakerAsync:
             self._last_compact_decode_banks = None
             raise
         self._last_forward_kind = self._forward_kind(inputs, forward_inputs['delta'])
-        if getattr(self.config, 'interleaved_prefill_tokens', 0) and self.config.role == EngineRole.Hybrid:
+        if self._interleaved_prefill_enabled():
             self._record_interleaved_dispatch(inputs)
         self.scheduler.tick()
         self.forward_inputs = forward_inputs
@@ -1715,8 +1718,10 @@ class InputsMakerAsync:
             self._next_dp_round += 1
         if self._last_forward_kind == 'decode':
             self._decode_turn_pending = False
-            if self.config.dp_prefill_period > 1 and (self.scheduler.has_waiting()
-                                                      or self.long_context_chunker.enabled()):
+            waiting = self.scheduler.has_waiting()
+            if waiting:
+                self._decode_count += 1
+            if self.config.dp_prefill_period > 1 and (waiting or self.long_context_chunker.enabled()):
                 self._deferred_prefill_rounds += 1
             else:
                 self._deferred_prefill_rounds = 0
@@ -1726,8 +1731,8 @@ class InputsMakerAsync:
 
     async def send_next_inputs(self):
         result = await self._send_next_inputs_impl()
-        if (result[1] is None and getattr(self.config, 'interleaved_prefill_tokens', 0)
-                and self.config.role == EngineRole.Hybrid and self.to_evict_seqs and self.scheduler.has_waiting()):
+        if (result[1] is None and self._interleaved_prefill_enabled()
+                and self.to_evict_seqs and self.scheduler.has_waiting()):
             # No earlier forward is in flight on this entry point. Finish the
             # rejected decode rows before admitting any of them again. During
             # prefetch the engine must wait for the current output to do this.

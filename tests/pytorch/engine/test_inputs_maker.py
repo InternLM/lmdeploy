@@ -2137,6 +2137,7 @@ def test_interleaved_accounting_tracks_submitted_work_and_worker_feedback():
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
     maker.config = SimpleNamespace(dp_prefill_period=2)
     maker.scheduler = SimpleNamespace(has_waiting=lambda: True)
+    maker._decode_count = 0
     maker._decode_turn_pending = False
     maker._deferred_prefill_rounds = 0
     maker.observe_dp_round(41, [object()])
@@ -2150,10 +2151,12 @@ def test_interleaved_accounting_tracks_submitted_work_and_worker_feedback():
     maker._last_forward_kind = None
     maker._record_interleaved_dispatch(None)  # connector-only poll
     assert (maker._decode_turn_pending, maker._next_dp_round) == (True, None)
+    assert maker._decode_count == 0
     maker.observe_dp_round(43)
     maker._last_forward_kind = 'decode'
     maker._record_interleaved_dispatch(None)  # real decode delta
     assert (maker._decode_turn_pending, maker._deferred_prefill_rounds, maker._next_dp_round) == (False, 1, 45)
+    assert maker._decode_count == 1
     maker.observe_dp_round(48)
     assert maker._next_dp_round == 49
 

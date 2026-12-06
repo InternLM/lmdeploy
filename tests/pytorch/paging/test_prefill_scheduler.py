@@ -1066,6 +1066,82 @@ def _submit_round(maker):
     return payload, rows
 
 
+@pytest.mark.parametrize('busy_budget,chunk_lengths', [(0, [64]), (32, [32, 32])])
+def test_chunking_preserves_stateful_logits_processor_first_token(monkeypatch, busy_budget, chunk_lengths):
+    from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    scheduler, _ = _make_prefix_cache_scheduler(max_batches=4, max_prefill_token_num=128, num_gpu_blocks=32)
+    maker = _make_hybrid_inputs_maker(scheduler, busy_budget)
+    scheduler.add_session(0).add_sequence([7])
+    _submit_round(maker)
+    target = scheduler.add_session(1).add_sequence(range(64))
+    calls = []
+
+    def select_token(ids, scores):
+        allowed = 0 if not calls else 1
+        calls.append(allowed)
+        scores.fill_(-float('inf'))
+        scores[allowed] = 0
+        return scores
+
+    target.sampling_param.logits_processors = [select_token]
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.spec_agent = SimpleNamespace(is_enabled=lambda: False)
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logits')
+    agent.guided_decoding_manager = None
+    agent.agent_strategy = maker.model_agent_strategy
+    # CPU tensors are already ready for Python callbacks.
+    monkeypatch.setattr(FusedLogitsProcessor, '_wait_stream_once', AsyncMock())
+    sizes = []
+    call_counts = []
+    for _ in range(4):  # Single-rank scheduling, with no DP round feedback.
+        payload, rows = _submit_round(maker)
+        if payload['inputs'] is None:
+            continue
+        assert rows == [target]
+        inputs = payload['inputs']
+        sizes.append(inputs.max_q_seqlen)
+        ids, _, _, _ = asyncio.run(agent.async_sampling_logits(
+            torch.zeros(1, 2), inputs, payload['extra_inputs'], payload['sampling_inputs']))
+        call_counts.append(len(calls))
+        if not inputs.is_chunk or inputs.is_last_chunk:
+            assert ids.tolist() == [0]
+            break
+    assert call_counts == [0] * (len(chunk_lengths) - 1) + [1]
+    assert sizes == chunk_lengths
+    assert calls == [0]
+    scheduler.shutdown()
+
+
+@pytest.mark.parametrize('period,interval', [(4, 1), (0, 3)])
+def test_protected_decode_submissions_count_toward_prefill_interval(period, interval):
+    scheduler, _ = _make_prefix_cache_scheduler(max_batches=32, max_prefill_token_num=128, num_gpu_blocks=64)
+    maker = _make_hybrid_inputs_maker(scheduler, busy_budget=32)
+    maker.config.dp_prefill_period = period
+    maker.config.prefill_interval = interval
+    active = [scheduler.add_session(i).add_sequence([i]) for i in range(16)]
+    _, rows = _submit_round(maker)
+    assert rows == active
+    waiter = scheduler.add_session(16).add_sequence([16])
+
+    maker.observe_dp_round(40)
+    maker.executor.forward_async.side_effect = RuntimeError('dispatch failed')
+    with pytest.raises(RuntimeError, match='dispatch failed'):
+        _submit_round(maker)
+    assert maker._decode_count == 0
+    maker.executor.forward_async.side_effect = None
+
+    for upcoming in range(41, 45):
+        maker.observe_dp_round(upcoming - 1)
+        payload, rows = _submit_round(maker)
+        if upcoming < 44:
+            assert payload['delta'] is not None and rows == active
+        else:
+            assert payload['inputs'] is not None and rows == [waiter]
+    scheduler.shutdown()
+
+
 def test_cached_image_tail_preserves_the_active_long_prefill():
     scheduler, _ = _make_prefix_cache_scheduler(max_batches=4, max_prefill_token_num=128, num_gpu_blocks=40)
     maker = _make_hybrid_inputs_maker(scheduler, busy_budget=32)
