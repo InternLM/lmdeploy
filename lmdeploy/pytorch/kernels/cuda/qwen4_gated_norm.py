@@ -48,13 +48,54 @@ def _sigmoid_rms_norm_kernel(X, Z, W, Y, x_stride, z_stride, eps: tl.constexpr, 
     tl.store(Y + row * WIDTH + cols, y * tl.sigmoid(gate))
 
 
-def sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor, eps: float) -> torch.Tensor:
-    """Use one warp per head so additional batch rows cannot change its reduction order."""
+def _input_error(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor) -> str | None:
+    tensors = (x, gate, weight)
+    if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):
+        return 'x, gate and weight must be torch.Tensor instances.'
+    if any(tensor.layout != torch.strided or tensor.is_nested or tensor.is_neg() for tensor in tensors):
+        return 'x, gate and weight must be strided tensors without nested or lazy negative views.'
+    if x.ndim != 2 or x.size(1) != 128 or x.size(0) == 0:
+        return 'x must have shape (rows, 128) with at least one row.'
+    if gate.shape != x.shape:
+        return 'gate must have the same shape as x.'
+    if x.stride(1) != 1 or gate.stride(1) != 1:
+        return 'x and gate must have unit inner stride.'
+    if weight.shape != (128,) or not weight.is_contiguous():
+        return 'weight must be a contiguous tensor of shape (128,).'
+    if not (x.dtype == gate.dtype == weight.dtype == torch.bfloat16):
+        return 'x, gate and weight must have dtype torch.bfloat16.'
+    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
+        return 'sigmoid_rms_norm has no autograd support. Use it under torch.no_grad().'
+    if not x.is_cuda or torch.version.cuda is None or not (x.device == gate.device == weight.device):
+        return 'x, gate and weight must be on the same NVIDIA CUDA device.'
+    if x.device.index != torch.cuda.current_device():
+        return 'x, gate and weight must be on the current CUDA device.'
+    if torch.cuda.get_device_capability(x.device) != (9, 0):
+        return 'sigmoid_rms_norm requires CUDA compute capability 9.0 (Hopper).'
+    return None
+
+
+def _launch_sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor, eps: float) -> torch.Tensor:
     num_rows, width = x.shape
     output = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     _sigmoid_rms_norm_kernel[(num_rows,)](
         x, gate, weight, output, x.stride(0), gate.stride(0), eps, width, num_warps=1)
     return output
+
+
+def sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor, eps: float) -> torch.Tensor:
+    """Apply sigmoid-gated RMSNorm to BF16 rows on Hopper.
+
+    Each row corresponds to one head. One warp per row keeps the reduction order independent of the batch size.
+    ``x`` and ``gate`` have matching nonempty shapes ``(rows, 128)`` and unit inner strides. ``weight`` is
+    contiguous with shape ``(128,)``. All inputs use BF16 on the current CUDA device. The result is a newly
+    allocated contiguous tensor with the shape, dtype and device of ``x``. Unsupported inputs raise ``ValueError``
+    before launch. Call under ``torch.no_grad()`` when using tensors that require gradients.
+    """
+    error = _input_error(x, weight, gate)
+    if error is not None:
+        raise ValueError(error)
+    return _launch_sigmoid_rms_norm(x, weight, gate, eps)
 
 
 @triton.jit
@@ -80,9 +121,8 @@ def _prefill_sigmoid_rms_norm(X, Z, W, Y, SeqIdx, CumulativeLengths, Sources, nr
     tl.store(Y + rows[:, None] * WIDTH + cols[None, :], y, valid[:, None])
 
 
-def prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, source, heads):
-    """Apply the Hopper prefill reduction chosen by each fresh request's geometry."""
-    output = sigmoid_rms_norm(x, weight, gate, eps)
+def _launch_prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, source, heads):
+    output = _launch_sigmoid_rms_norm(x, weight, gate, eps)
     num_rows, width = x.shape
     cutoff = 2 * get_device_props(x.device.index)['multi_processor_count']
     for rows, lower, upper in ((2, cutoff, 2 * cutoff), (4, 2 * cutoff, num_rows)):
@@ -91,3 +131,21 @@ def prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, source, 
                 x, gate, weight, output, seq_idx, cu_seqlens, source, num_rows, x.stride(0), gate.stride(0),
                 eps, heads, width, rows, lower, upper, num_warps=1)
     return output
+
+
+def prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, source, heads):
+    """Apply per-request prefill geometry using the scheduler's packed metadata."""
+    error = _input_error(x, weight, gate)
+    if error is not None:
+        raise ValueError(error)
+    return _launch_prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, source, heads)
+
+
+def try_sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor | None, eps: float,
+                         *, prefill_layout=None) -> torch.Tensor | None:
+    """Use the Hopper kernel when supported, otherwise return None."""
+    if _input_error(x, weight, gate) is not None:
+        return None
+    if prefill_layout is not None:
+        return _launch_prefill_sigmoid_rms_norm(x, weight, gate, eps, *prefill_layout)
+    return _launch_sigmoid_rms_norm(x, weight, gate, eps)
