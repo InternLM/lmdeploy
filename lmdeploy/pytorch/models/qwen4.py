@@ -236,7 +236,7 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
             and w1.shape == (256, 1024, 2048) and w2.shape == (256, 2048, 512)
             and s1.shape == (256, 8, 16) and s2.shape == (256, 16, 4))
         if impl.use_qwen4_fp8 and self.layer_idx == 0:
-            get_logger('lmdeploy').info('Using Qwen4 H200 routed FP8 experts for short batches and complete long prefills.')
+            get_logger('lmdeploy').info('Using Qwen4 H200 FP8 experts for short batches and complete long prefills.')
 
     def forward(self, hidden_states: torch.Tensor):
         shape = hidden_states.shape
