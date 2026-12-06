@@ -88,6 +88,40 @@ def _build_cpu_model(fp8=False, **text_overrides):
     return model, model_config
 
 
+@pytest.mark.parametrize('numerics, message', [('unknown', 'must be default or hopper_reference'),
+                                               ('hopper_reference', 'requires an NVIDIA SM90 GPU')])
+def test_qwen4_rejects_unsupported_numerics_on_cpu(numerics, message):
+    config = _config()
+    config.lmdeploy_qwen4_numerics = numerics
+    model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+    model_config.dtype = torch.bfloat16
+    with pytest.raises(ValueError, match=message):
+        build_patched_model(model_config, device=torch.device('cpu'))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason='Requires CUDA SM90')
+def test_qwen4_hopper_reference_is_selected_per_model():
+    from lmdeploy.pytorch.config import override_hf_config
+
+    def build(hopper_reference):
+        config = _config()
+        config.text_config.linear_key_head_dim = 128
+        config.text_config.linear_value_head_dim = 128
+        model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+        model_config.dtype = torch.bfloat16
+        if hopper_reference:
+            override_hf_config(model_config.hf_config, {'lmdeploy_qwen4_numerics': 'hopper_reference'})
+        build_ctx = BuildModelContext(state_cache_is_indexed=True)
+        return build_patched_model(model_config, device=torch.device('cuda'), build_model_ctx=build_ctx)
+
+    default, reference = build(False), build(True)
+    for model, expected in ((default, False), (reference, True), (build(False), False)):
+        assert model.model.layers[0].linear_attn.norm.hopper_reference is expected
+        assert model.model.layers[2].self_attn.hopper_reference is expected
+        assert model.model.layers[2].self_attn.indexer.hopper_reference is expected
+
+
 @pytest.mark.parametrize('sparse_kind', ['full_attention', 'indexed_attention'])
 def test_qwen4_config_uses_indexed_state_and_operator_block_caches(sparse_kind):
     config = _config()
@@ -240,19 +274,44 @@ def test_qwen4_fp8_expert_shards_reject_broadcast_and_reshaping():
         torch.testing.assert_close(param.float(), weight.float())
 
 
+_sm90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+
+
+@pytest.mark.parametrize('device', [
+    'cpu', pytest.param('cuda', marks=pytest.mark.skipif(not _sm90, reason='SM90 only')),
+])
 @torch.inference_mode()
-def test_qwen4_router_prefers_lower_expert_ids_at_the_cutoff():
+def test_qwen4_router_prefers_lower_expert_ids_at_the_cutoff(device):
     config = SimpleNamespace(hidden_size=1, num_experts=256, num_experts_per_tok=8)
-    router = Qwen4MoeTopKRouter(config, dtype=torch.bfloat16)
+    router = Qwen4MoeTopKRouter(config, dtype=torch.bfloat16, device=device)
     high_ids = [4, 17, 19, 97, 113, 147, 206]
     router.weight[high_ids] = 2
     router.weight[[18, 66, 101]] = 1
 
-    scores, weights, ids = router(torch.tensor([[1], [0]], dtype=torch.bfloat16))
-    expected_ids = torch.tensor([high_ids + [18], list(range(8))])
+    scores, weights, ids = router(torch.tensor([[1], [0]], dtype=torch.bfloat16, device=device))
+    expected_ids = torch.tensor([high_ids + [18], list(range(8))], device=device)
     torch.testing.assert_close(ids, expected_ids)
     selected_scores = scores.gather(-1, expected_ids)
     torch.testing.assert_close(weights, selected_scores / selected_scores.sum(dim=-1, keepdim=True))
+
+
+@pytest.mark.skipif(not _sm90 or Qwen4MoeTopKRouter._sm90_router(torch.device('cuda')) is None,
+                    reason='Requires SM90 and Triton 3.7')
+@torch.inference_mode()
+def test_qwen4_sm90_router_breaks_rounded_score_ties_and_renormalizes():
+    config = SimpleNamespace(hidden_size=1, num_experts=256, num_experts_per_tok=8)
+    router = Qwen4MoeTopKRouter(config, dtype=torch.bfloat16, device='cuda')
+    router.weight.fill_(-10)
+    router.weight[:9] = 0
+    router.weight[8] = 2.0**-25
+
+    scores, weights, ids = router(torch.ones((1, 1), dtype=torch.bfloat16, device='cuda'))
+
+    # Expert 8 has a greater logit, but expf rounds its neighbors to the same score.
+    assert torch.equal(scores[:, :9], scores[:, :1].expand(-1, 9))
+    assert ids.tolist() == [list(range(8))]
+    # The release accumulates and normalizes the FP32 scores before returning them.
+    assert weights.view(torch.int32).tolist() == [[0x3E000001] * 8]
 
 
 @torch.inference_mode()
@@ -282,7 +341,7 @@ def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
     metadata = SimpleNamespace(block_offsets=torch.zeros(1, 1, dtype=torch.long))
     context = SimpleNamespace(input_ids=torch.tensor([[1, 2]]), position_ids=torch.tensor([[0, 1]]),
                               input_embeddings=None, is_chunk_multimodal=False, attn_metadata=metadata,
-                              state_offsets=torch.tensor([1]), named_state_caches=state,
+                              is_chunk=False, state_offsets=torch.tensor([1]), named_state_caches=state,
                               global_is_decoding=lambda: False)
     events = []
     gdn_metadata = object()
@@ -292,8 +351,8 @@ def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
         assert state_ids is context.state_offsets and attn_metadata is metadata
         return gdn_metadata
 
-    def gdn(hidden_states, past_state, meta):
-        assert meta is gdn_metadata and past_state[1].dtype == torch.float32
+    def gdn(hidden_states, past_state, meta, *, is_chunk):
+        assert meta is gdn_metadata and past_state[1].dtype == torch.float32 and not is_chunk
         events.append(('gdn', int(past_state[0][0, 0, 0])))
         return torch.zeros_like(hidden_states)
 

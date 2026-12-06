@@ -78,11 +78,50 @@ def store_qsa_nvfp4(cache: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor
 
 
 @triton.jit
+def _index_rope_bf16_fma(x, cos, sin, dims, HALF: tl.constexpr):
+    # The two halves lower to different BF16 FMA operand orders in the
+    # packaged SM90 QSA preparation. Round the standalone product first.
+    lower = dims < HALF
+    partner = tl.gather(x, (dims + HALF) % (2 * HALF), axis=0)
+    a = tl.where(lower, x, partner)
+    b = tl.where(lower, cos, sin)
+    c = tl.where(lower, partner, x)
+    d = tl.where(lower, sin, cos)
+    product = (c.to(tl.float32) * d.to(tl.float32)).to(tl.bfloat16)
+    addend = tl.where(lower, -product, product)
+    return tl.where(dims < 2 * HALF, tl.fma(a, b, addend), x)
+
+
+@triton.jit
+def _rotate_qsa_index_query(Query, Cos, Sin, Out, stride_q, stride_h, stride_cos, stride_sin,
+                            D: tl.constexpr, HALF: tl.constexpr, HEADS: tl.constexpr):
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    dims = tl.arange(0, D)
+    values = tl.load(Query + row * stride_q + head * stride_h + dims)
+    cos = tl.load(Cos + row * stride_cos + dims % HALF)
+    sin = tl.load(Sin + row * stride_sin + dims % HALF)
+    result = _index_rope_bf16_fma(values, cos, sin, dims, HALF)
+    tl.store(Out + (row * HEADS + head) * D + dims, result)
+
+
+def rotate_qsa_index_query(query, rotary_pos_emb):
+    """Round the index-query RoPE in BF16 before storing E4M3."""
+    cos, sin = rotary_pos_emb
+    rows, heads, dims = query.shape
+    result = torch.empty(query.shape, dtype=torch.float8_e4m3fn, device=query.device)
+    _rotate_qsa_index_query[(rows, heads)](
+        query, cos, sin, result, *query.stride()[:2], cos.stride(0), sin.stride(0),
+        dims, cos.size(1) // 2, heads, num_warps=1)
+    return result
+
+
+@triton.jit
 def _update_index_cache(
     Raw, Cos, Sin, Scale, Slots, TokenToRequest, QueryStarts, Pending, Compressed,
     stride_raw, stride_cos, stride_sin, eps,
     PAGES: tl.constexpr, PAGE_SIZE: tl.constexpr, RATIO: tl.constexpr,
-    HEAD_DIM: tl.constexpr, ROPE_HALF: tl.constexpr,
+    HEAD_DIM: tl.constexpr, ROPE_HALF: tl.constexpr, BF16_INDEX_ROPE: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.load(Slots + row).to(tl.int64)
@@ -118,7 +157,7 @@ def _update_index_cache(
         pooled = (tl.sum(keys, axis=0) / RATIO).to(tl.bfloat16).to(tl.float32)
         inv_rms = tl.rsqrt(tl.sum(pooled * pooled, axis=0) / HEAD_DIM + eps)
         scale = tl.load(Scale + dims).to(tl.float32)
-        normalized = (pooled * inv_rms * scale).to(tl.bfloat16).to(tl.float32)
+        normalized = (pooled * inv_rms * scale).to(tl.bfloat16)
 
         if group_start >= query_start:
             cos_base = Cos + group_start.to(tl.int64) * stride_cos
@@ -126,12 +165,16 @@ def _update_index_cache(
         else:
             cos_base = rope
             sin_base = rope + ROPE_HALF
-        cos = tl.load(cos_base + dims % ROPE_HALF).to(tl.float32)
-        sin = tl.load(sin_base + dims % ROPE_HALF).to(tl.float32)
-        rotated = tl.gather(normalized, (dims + ROPE_HALF) % (2 * ROPE_HALF), axis=0)
-        rotated = tl.where(dims < ROPE_HALF, -rotated, rotated)
-        key = tl.where(dims < 2 * ROPE_HALF, normalized * cos + rotated * sin, normalized)
-        # The unfused reference rounds RoPE to BF16 before casting to E4M3.
+        cos = tl.load(cos_base + dims % ROPE_HALF)
+        sin = tl.load(sin_base + dims % ROPE_HALF)
+        if BF16_INDEX_ROPE:
+            key = _index_rope_bf16_fma(normalized, cos, sin, dims, ROPE_HALF)
+        else:
+            normalized = normalized.to(tl.float32)
+            rotated = tl.gather(normalized, (dims + ROPE_HALF) % (2 * ROPE_HALF), axis=0)
+            rotated = tl.where(dims < ROPE_HALF, -rotated, rotated)
+            key = tl.where(dims < 2 * ROPE_HALF,
+                           normalized * cos.to(tl.float32) + rotated * sin.to(tl.float32), normalized)
         key = key.to(tl.bfloat16).to(Compressed.dtype.element_ty)
         tl.store(Compressed + group * HEAD_DIM + dims, key)
 
@@ -148,13 +191,15 @@ def update_qsa_index_cache(
     query_starts: torch.Tensor,
     page_size: int,
     ratio: int,
+    *,
+    bf16_index_rope: bool = False,
 ) -> None:
     """Save raw keys and publish each newly completed group's pooled key."""
     cos, sin = rotary_pos_emb
     _update_index_cache[(raw.size(0),)](
         raw, cos, sin, norm_scale, slots, token_to_request, query_starts, pending, compressed,
         raw.stride(0), cos.stride(0), sin.stride(0), eps,
-        compressed.size(0), page_size, ratio, raw.size(1), cos.size(1) // 2,
+        compressed.size(0), page_size, ratio, raw.size(1), cos.size(1) // 2, bf16_index_rope,
         num_warps=4, enable_fp_fusion=False,
     )
 
@@ -165,7 +210,7 @@ def _score_index(
     stride_query_row, stride_query_head, stride_table_row, stride_scores_row,
     row_begin, row_end, num_columns,
     GROUPS_PER_PAGE: tl.constexpr, HEADS: tl.constexpr, HEAD_DIM: tl.constexpr,
-    TOPK: tl.constexpr, TILE_ROWS: tl.constexpr, TILE_COLUMNS: tl.constexpr,
+    TOPK: tl.constexpr, TILE_ROWS: tl.constexpr, TILE_COLUMNS: tl.constexpr, FP16_DECODE: tl.constexpr,
 ):
     request = tl.program_id(0)
     request_begin = tl.maximum(tl.load(QueryStarts + request), row_begin)
@@ -196,7 +241,12 @@ def _score_index(
         mask=q_rows[None, :] < request_end,
         other=0.0,
     )
-    dot = tl.dot(key, q, out_dtype=tl.float32)
+    if FP16_DECODE:
+        # E4M3 is exactly representable in FP16. One warp uses the same
+        # mma.sync FP16-input, FP32-accumulator path as native SM90 decode.
+        dot = tl.dot(key.to(tl.float16), q.to(tl.float16), out_dtype=tl.float32)
+    else:
+        dot = tl.dot(key, q, out_dtype=tl.float32)
     score = tl.sum(tl.reshape(tl.maximum(dot, 0.0), (TILE_COLUMNS, TILE_ROWS, HEADS)), axis=2)
     tl.store(
         Scores + (rows - row_begin)[None, :] * stride_scores_row + columns[:, None],
@@ -207,7 +257,8 @@ def _score_index(
 
 def score_qsa_index(query: torch.Tensor, keys: torch.Tensor, block_table: torch.Tensor, query_starts: torch.Tensor,
                     visible: torch.Tensor, row_begin: int, row_end: int, max_query_len: int, num_columns: int,
-                    topk: int, out: torch.Tensor | None = None) -> torch.Tensor:
+                    topk: int, out: torch.Tensor | None = None, *,
+                    fp16_decode: bool = False) -> torch.Tensor:
     """Score only causal groups in rows that need top-k selection."""
     shape = (row_end - row_begin, num_columns)
     if out is None:
@@ -220,7 +271,8 @@ def score_qsa_index(query: torch.Tensor, keys: torch.Tensor, block_table: torch.
     _score_index[grid](
         query, keys, block_table, query_starts, visible, out, *query.stride()[:2],
         block_table.stride(0), out.stride(0), row_begin, row_end, num_columns,
-        keys.size(1), query.size(1), query.size(2), topk, tile_rows, tile_columns, num_warps=4,
+        keys.size(1), query.size(1), query.size(2), topk, tile_rows, tile_columns, fp16_decode,
+        num_warps=1 if fp16_decode else 4,
     )
     return out
 

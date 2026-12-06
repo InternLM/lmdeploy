@@ -6,10 +6,14 @@
 from collections.abc import Iterable
 from copy import copy
 from dataclasses import replace
+from functools import cache
+from inspect import signature
 from typing import Any, NamedTuple
 from weakref import WeakValueDictionary
 
 import torch
+import torch.nn.functional as F
+from packaging.version import Version
 from torch import nn
 
 from lmdeploy.pytorch.config import QuantizationConfig
@@ -19,14 +23,18 @@ from lmdeploy.pytorch.envs import enable_decode_torch_compile
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
+from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
+from lmdeploy.pytorch.nn.moe.default import FusedMoE
 from lmdeploy.pytorch.nn.norm import RMSNormGated
+from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
+from lmdeploy.utils import get_logger
 
 from .patch import get_build_model_context
 from .qwen3_5 import Qwen3_5GatedDeltaNet
 from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock, Qwen3_5MoeTopKRouter
 from .qwen4_attention import Qwen4Attention, qsa_decode_graph_geometry, qsa_graph_warmup_lengths
-from .qwen4_hc import Qwen4GatedResidual
+from .qwen4_hc import Qwen4GatedResidual, _sm90
 from .qwen4_ple import Qwen4PLE, ple_layer_indices
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
@@ -35,13 +43,16 @@ from .utils.model import DeployModelMixinV1, build_embedding
 class Qwen4GatedRMSNorm(RMSNormGated):
     """Keep the Hopper head reduction independent of FLA autotuning."""
 
-    def forward(self, x, z, residual=None, prenorm=False, residual_in_fp32=False):
+    hopper_reference = False
+
+    def forward(self, x, z, residual=None, prenorm=False, residual_in_fp32=False, *, prefill_layout=None):
         if (x.is_cuda and torch.version.cuda is not None and not torch.is_grad_enabled()
                 and self.activation == 'sigmoid' and self.hidden_size == 128 and self.weight is not None
                 and residual is None and not prenorm and not residual_in_fp32):
             from ..kernels.cuda.qwen4_gated_norm import try_sigmoid_rms_norm
 
-            output = try_sigmoid_rms_norm(x, self.weight, z, self.eps)
+            output = try_sigmoid_rms_norm(x, self.weight, z, self.eps, prefill_layout=prefill_layout,
+                                          hopper_reference=self.hopper_reference)
             if output is not None:
                 return output
         return super().forward(x, z, residual, prenorm, residual_in_fp32)
@@ -50,9 +61,120 @@ class Qwen4GatedRMSNorm(RMSNormGated):
 class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
     norm_cls = Qwen4GatedRMSNorm
 
+    @staticmethod
+    @cache
+    def _hopper_chunk_gdn():
+        try:
+            from flashinfer.gdn_prefill import chunk_gated_delta_rule
+        except (ImportError, OSError):
+            return None
+        required = {'initial_state', 'cu_seqlens', 'output_final_state', 'backend'}
+        if required <= signature(chunk_gated_delta_rule).parameters.keys():
+            return chunk_gated_delta_rule
+        return None
+
+    def forward(self, hidden_states, past_key_value, meta, *, is_chunk=False):
+        if (not _sm90(hidden_states.device) or hidden_states.dtype != torch.bfloat16 or torch.is_grad_enabled()
+                or hidden_states.ndim != 3 or hidden_states.shape[0] != 1
+                or (self.head_k_dim, self.head_v_dim, self.conv_kernel_size) != (128, 128, 4)):
+            return super().forward(hidden_states, past_key_value, meta)
+
+        tokens = hidden_states.shape[1]
+        if not (0 < tokens <= 48 or tokens in LONG_PREFILL_TOKENS):
+            return super().forward(hidden_states, past_key_value, meta)
+
+        from ..backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
+
+        if not isinstance(meta, CudaCompactGatedDeltaMeta) or not isinstance(past_key_value, tuple):
+            return super().forward(hidden_states, past_key_value, meta)
+        if tokens > 48 and (meta.is_decoding or (self.num_k_heads, self.num_v_heads) != (16, 32)):
+            return super().forward(hidden_states, past_key_value, meta)
+        ids = meta.ssm_state_meta
+        prefill = meta.ssm_prefill_meta
+        if ids.runtime_is_auxiliary or ids.output_state_ids.shape[1] != 1:
+            return super().forward(hidden_states, past_key_value, meta)
+        chunk_gdn = None
+        if not meta.is_decoding:
+            if is_chunk or prefill.checkpoint_ids is not None:
+                return super().forward(hidden_states, past_key_value, meta)
+            chunk_gdn = self._hopper_chunk_gdn()
+            if chunk_gdn is None:
+                return super().forward(hidden_states, past_key_value, meta)
+
+        conv, state = past_key_value[:2]
+        taps = self.conv1d.weight[:, 0]
+        if (self.conv1d.bias is not None or taps.dtype != torch.bfloat16 or not taps.is_contiguous()
+                or conv.dtype != torch.bfloat16 or conv.shape[1:] != (self.conv_dim, 3)
+                or state.dtype != torch.float32 or state.shape[1:] != (self.num_v_heads, 128, 128)
+                or state.stride()[1:] != (128 * 128, 128, 1) or conv.shape[0] != state.shape[0]
+                or not taps.device == conv.device == state.device == hidden_states.device
+                or ids.input_state_ids.device != hidden_states.device):
+            return super().forward(hidden_states, past_key_value, meta)
+
+        from ..kernels.cuda import qwen4_gated_delta as gdn
+
+        x = self.in_proj_qkv(hidden_states)[0]
+        z = self.in_proj_z(hidden_states).unflatten(-1, (-1, self.head_v_dim))
+        b, a = self.fix_ba_ordering(self.in_proj_ba(hidden_states))
+        a, b = a[0], b[0]
+        source, dest = ids.input_state_ids, ids.output_state_ids[:, 0]
+        if meta.is_decoding:
+            filtered = gdn.decode_conv(x, taps, conv, source, dest)
+            core = gdn.decode_recurrent(filtered, a, b, self.A_log, self.dt_bias, state, source, dest,
+                                        self.num_k_heads, self.num_v_heads)
+        else:
+            from ..backends.cuda.gated_delta_rule import _state_scatter, _state_select
+            from ..kernels.cuda.causal_conv1d import _export_conv_history
+
+            cu_seqlens = prefill.cu_seqlens
+            q, k, v = gdn.prefill_qkv(x, taps, conv, cu_seqlens, prefill.seq_idx, source,
+                                      self.num_k_heads, self.num_v_heads)
+            decay, beta = gdn.prefill_gates(a, b, self.A_log, self.dt_bias)
+            units = state.unsqueeze(1)
+            offsets = torch.zeros_like(source)
+            initial = _state_select(units, source, offsets)
+            # Use the public SM90 dispatcher. For sparse batches it selects
+            # the CP scan, whose rounding differs from the non-CP scan.
+            core, final = chunk_gdn(q, k, v, decay, beta, initial_state=initial, cu_seqlens=cu_seqlens.int(),
+                                    output_final_state=True, backend='flashinfer')
+            # Export after preparing both outputs. An output can alias its
+            # request's input slot, and slot zero is read-only.
+            export = _export_conv_history(self.conv_dim, 4, x.dtype, x.stride(0), conv.stride(), source.dtype, False)
+            export(x.T, conv, source, dest, cu_seqlens, None, None)
+            valid = (source >= 0) & (source < state.size(0)) & (dest > 0) & (cu_seqlens.diff() > 0)
+            _state_scatter(units, dest, offsets.masked_fill(~valid, -1), final)
+
+        prefill_layout = None if prefill is None else (prefill.seq_idx, prefill.cu_seqlens, source, self.num_v_heads)
+        normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim),
+                           prefill_layout=prefill_layout)
+        return self.out_proj(normed.reshape(z.shape).flatten(-2))
+
 
 class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
     """Use the lowest expert ID to break ties in the softmax scores."""
+
+    @staticmethod
+    @cache
+    def _sm90_router(device: torch.device):
+        if torch.version.cuda is None or torch.cuda.get_device_capability(device) != (9, 0):
+            return None
+        import triton
+
+        # Older Gluon releases cannot infer all layouts in the warp reshape.
+        if Version(triton.__version__) < Version('3.7.0'):
+            return None
+        from lmdeploy.pytorch.kernels.cuda.moe.qwen4_router import qwen4_topk_softmax
+
+        return qwen4_topk_softmax
+
+    def forward(self, hidden_states):
+        if (hidden_states.is_cuda and hidden_states.dtype == self.weight.dtype == torch.bfloat16
+                and (self.num_experts, self.top_k) == (256, 8)):
+            router = self._sm90_router(hidden_states.device)
+            if router is not None:
+                logits = F.linear(hidden_states.reshape(-1, self.hidden_dim), self.weight)
+                return router(logits)
+        return super().forward(hidden_states)
 
     def _route(self, scores):
         if scores.is_cuda and (self.num_experts, self.top_k) == (256, 8):
@@ -71,21 +193,77 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
 
     router_cls = Qwen4MoeTopKRouter
 
+    def __init__(self, config, layer_idx, dtype=None, device=None, prefix='', is_tp=True):
+        super().__init__(config, layer_idx, dtype, device, prefix, is_tp)
+        experts = self.experts
+        if type(experts) is not FusedMoE:
+            return
+        # Qwen4 BF16 checkpoints provide full TP1 tensors, which go through
+        # the selected layout's loader even when weights are refreshed.
+        experts.gate_up.weight.weight_loader = default_weight_loader
+        experts.down.weight.weight_loader = default_weight_loader
+        weight = experts.gate_up.weight
+        if (weight.dtype == torch.bfloat16 and _sm90(weight.device) and experts.tp == experts.ep_size == 1
+                and experts.expert_list is None and experts.act_func is None
+                and experts.gate_up.bias is None and experts.down.bias is None
+                and (self.num_experts, self.top_k, self.hidden_dim, self.ffn_dim) == (256, 8, 2048, 512)):
+            from ..backends.cuda.moe.default import TritonFusedMoEImpl
+            from ..backends.cuda.moe.qwen4_bf16 import Qwen4Bf16MoEImpl, has_flashinfer_moe
+
+            if type(experts.impl) is TritonFusedMoEImpl and has_flashinfer_moe():
+                experts.impl = Qwen4Bf16MoEImpl(self.top_k, self.num_experts)
+                weight.weight_loader = experts.impl.load_gate_up
+
+    def process_weights_after_loading(self):
+        """Select the Hopper FP8 arithmetic using the loaded expert layout."""
+        experts = self.experts
+        if type(experts) is not FusedMoEBlockedF8 or not _sm90(experts.gate_up.weight.device):
+            return
+
+        import triton
+
+        from ..backends.cuda.moe.blocked_fp8 import TritonFusedMoEBlockedF8Impl
+
+        impl = experts.impl
+        if type(impl) is not TritonFusedMoEBlockedF8Impl:
+            return
+        w1, w2 = experts.gate_up.weight, experts.down.weight
+        s1, s2 = experts.gate_up.weight_scale_inv, experts.down.weight_scale_inv
+        impl.use_qwen4_fp8 = (
+            Version(triton.__version__) >= Version('3.7.0') and 'H200' in torch.cuda.get_device_name(w1.device)
+            and experts.tp == experts.ep_size == 1 and experts.expert_list is None and experts.act_func is None
+            and experts.gate_up.bias is None and experts.down.bias is None
+            and impl.block_size == 128 and impl.scale_fmt is None and impl.top_k == 8
+            and not impl.renormalize and not impl.fp32_acc and impl.output_scale == 1.0
+            and w1.dtype == w2.dtype == torch.float8_e4m3fn and s1.dtype == s2.dtype == torch.float32
+            and w1.shape == (256, 1024, 2048) and w2.shape == (256, 2048, 512)
+            and s1.shape == (256, 8, 16) and s2.shape == (256, 16, 4))
+        if impl.use_qwen4_fp8 and self.layer_idx == 0:
+            get_logger('lmdeploy').info('Using Qwen4 H200 FP8 experts for short batches and complete long prefills.')
+
     def forward(self, hidden_states: torch.Tensor):
         shape = hidden_states.shape
         hidden_states = hidden_states.flatten(0, -2)
         _, topk_weights, topk_ids = self.gate(hidden_states)
         routed = self.experts(hidden_states, topk_weights, topk_ids)
         shared = self.shared_expert(hidden_states)
-        shared_gate = self.shared_expert_gate(hidden_states).float().sigmoid()
-        return torch.addcmul(routed.float(), shared.float(), shared_gate).reshape(shape)
+        gate = self.shared_expert_gate(hidden_states)
+        if (routed.shape == shared.shape == hidden_states.shape and gate.shape == (routed.shape[0], 1)
+                and routed.numel() > 0 and routed.dtype == shared.dtype == gate.dtype == torch.bfloat16
+                and routed.device == shared.device == gate.device and _sm90(routed.device)
+                and routed.is_contiguous() and shared.is_contiguous() and gate.is_contiguous()
+                and not torch.is_grad_enabled()):
+            from ..kernels.cuda.qwen4_hc import hc_shared_moe_combine
+
+            return hc_shared_moe_combine(routed, shared, gate).reshape(shape)
+        return torch.addcmul(routed.float(), shared.float(), gate.float().sigmoid()).reshape(shape)
 
 
 class Qwen4DecoderLayer(nn.Module):
     """Apply PLE, hybrid attention and routed MoE updates to the four residual
     streams."""
     def __init__(self, config, layer_idx: int, dtype: torch.dtype, device: torch.device,
-                 prefix: str, ple_embedding_dtype: torch.dtype | None):
+                 prefix: str, ple_embedding_dtype: torch.dtype | None, *, hopper_reference: bool = False):
         super().__init__()
         self.layer_idx = layer_idx
         self.is_linear_attention = config.layer_types[layer_idx] == 'linear_attention'
@@ -95,15 +273,19 @@ class Qwen4DecoderLayer(nn.Module):
                                                   dtype=dtype,
                                                   device=device,
                                                   output_gate_activation=config.output_gate_type)
+            self.linear_attn.norm.hopper_reference = hopper_reference
         else:
-            self.self_attn = Qwen4Attention(config, dtype=dtype, device=device)
+            self.self_attn = Qwen4Attention(config, dtype=dtype, device=device, hopper_reference=hopper_reference)
 
         self.ple = None
         if ple_embedding_dtype is not None:
             self.ple = Qwen4PLE(config, layer_idx, dtype, device, embedding_dtype=ple_embedding_dtype)
 
-        self.attn_hyper_connection = Qwen4GatedResidual(config, dtype, device)
-        self.mlp_hyper_connection = Qwen4GatedResidual(config, dtype, device)
+        # The embedding split and PLE addition start a fresh HC read. Other
+        # reads have the four-tile reduction of the preceding residual update.
+        self.attn_hyper_connection = Qwen4GatedResidual(config, dtype, device,
+                                                       tiled_norm=layer_idx > 0 and self.ple is None)
+        self.mlp_hyper_connection = Qwen4GatedResidual(config, dtype, device, tiled_norm=True)
         self.mlp = Qwen4SparseMoeBlock(config, layer_idx, dtype, device, prefix=f'{prefix}.mlp', is_tp=False)
 
     def forward(self, residual: torch.Tensor, input_ids: torch.Tensor, context: StepContext,
@@ -118,7 +300,7 @@ class Qwen4DecoderLayer(nn.Module):
         if self.is_linear_attention:
             state = context.named_state_caches
             past_state = (state.layer('state_0', self.layer_idx), state.layer('state_1', self.layer_idx))
-            attn_output = self.linear_attn(attn_input, past_state, gated_delta_meta)
+            attn_output = self.linear_attn(attn_input, past_state, gated_delta_meta, is_chunk=context.is_chunk)
         else:
             attn_output = self.self_attn(attn_input, rotary_pos_emb, attn_metadata)
         residual = self.attn_hyper_connection.combine(residual, attn_output, injection)
@@ -129,7 +311,7 @@ class Qwen4DecoderLayer(nn.Module):
 
 class Qwen4TextModel(nn.Module):
     """Qwen4 text decoder with shared token positions and per-layer state."""
-    def __init__(self, config, dtype: torch.dtype, device: torch.device, fp8: bool):
+    def __init__(self, config, dtype: torch.dtype, device: torch.device, fp8: bool, *, hopper_reference: bool = False):
         super().__init__()
         self.hc_count = config.hc_count
         self.conv_kernel_size = config.linear_conv_kernel_dim
@@ -139,9 +321,9 @@ class Qwen4TextModel(nn.Module):
         ple_dtype = torch.float8_e4m3fn if fp8 else dtype
         self.layers = nn.ModuleList(
             Qwen4DecoderLayer(config, i, dtype, device, f'model.language_model.layers.{i}',
-                              ple_dtype if i in ple_layers else None)
+                              ple_dtype if i in ple_layers else None, hopper_reference=hopper_reference)
             for i in range(config.num_hidden_layers))
-        self.hyper_connection_mixer = Qwen4GatedResidual(config, dtype, device, use_combine=False)
+        self.hyper_connection_mixer = Qwen4GatedResidual(config, dtype, device, use_combine=False, tiled_norm=True)
         self.rotary_emb = build_rotary_embedding_from_config(config, device=device)
         self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
 
@@ -199,14 +381,23 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         quant_config = get_qwen4_quant_config(config)
         text_config = copy(getattr(config, 'text_config', config))
         text_config.quantization_config = quant_config
+        self.numerics = getattr(config, 'lmdeploy_qwen4_numerics', 'default')
+        if self.numerics not in ('default', 'hopper_reference'):
+            raise ValueError('lmdeploy_qwen4_numerics must be default or hopper_reference.')
+        hopper_reference = self.numerics == 'hopper_reference'
+        if hopper_reference and (device is None or not _sm90(torch.device(device))
+                                 or text_config.linear_value_head_dim != 128):
+            raise ValueError('Qwen4 hopper_reference requires an NVIDIA SM90 GPU and 128-wide GDN value heads.')
         self.fp8 = quant_config is not None
         self.num_experts = text_config.num_experts
         self.qsa_ratio = text_config.indexer_compress_ratio
         self.qsa_budget = text_config.indexer_budget
         self._competitive_graphs = WeakValueDictionary()
-        self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8)
+        self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8, hopper_reference=hopper_reference)
         self.lm_head = self.build_lm_head(text_config.hidden_size, text_config.vocab_size, dtype=dtype, device=device)
         self._pending_weights: dict[str, _WeightTarget] | None = None
+        if hopper_reference:
+            get_logger('lmdeploy').info('Qwen4 numeric mode: hopper_reference')
 
     @classmethod
     def update_quant_config(cls, quant_config: QuantizationConfig | None):
@@ -379,9 +570,6 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                     raise ValueError(f'{name} must have BF16 or FP32 storage, got {weight.dtype}.')
                 if target.shard_id is not None:
                     load_weight(param, weight, shard_id=target.shard_id)
-                elif name.endswith(('.mlp.experts.gate_up_proj', '.mlp.experts.down_proj')):
-                    # Already in the fused TP1 layout, including expert axis.
-                    default_weight_loader(param, weight)
                 else:
                     load_weight(param, weight)
             del self._pending_weights[name]

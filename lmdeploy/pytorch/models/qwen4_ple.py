@@ -246,6 +246,19 @@ class _PLEBatch:
             write(ids.masked_fill(~valid, -1), offset.clamp_min(0).minimum(self.lengths))
 
 
+class _PLEConvRMSNorm(GroupedGemmaRMSNorm):
+    """Use the Hopper PLE reduction order for convolution inputs."""
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda and torch.version.cuda is not None:
+            from ..kernels.cuda.qwen4_ple import try_ple_conv_rmsnorm
+
+            result = try_ple_conv_rmsnorm(hidden_states, self.weight, self.hidden_size, self.eps)
+            if result is not None:
+                return result
+        return super().forward(hidden_states)
+
+
 class Qwen4PLE(nn.Module):
     """Add gated N-gram features and their causal depthwise convolution."""
 
@@ -276,7 +289,7 @@ class Qwen4PLE(nn.Module):
         norm_args = (self.hidden_size, self.hc_count, config.rms_norm_eps, dtype, device)
         self.norm_key = GroupedGemmaRMSNorm(*norm_args)
         self.norm_query = GroupedGemmaRMSNorm(*norm_args)
-        self.norm_conv = GroupedGemmaRMSNorm(*norm_args)
+        self.norm_conv = _PLEConvRMSNorm(*norm_args)
         self.conv1d = nn.Conv1d(hyper_size, hyper_size, config.ple_conv_kernel_size, dilation=self.dilation,
                                 groups=hyper_size, bias=False, dtype=dtype, device=device)
 

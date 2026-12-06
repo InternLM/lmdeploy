@@ -18,10 +18,11 @@ from lmdeploy.pytorch.backends.moe import FusedMoEBlockedF8BuildSpec, FusedMoEBl
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul_masked_post_quant_fwd
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import per_token_group_quant_fp8, quant_fp8
-from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import fused_moe_blocked_fp8
+from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import fused_moe_blocked_fp8, fused_moe_blocked_fp8_ue8m0
 from lmdeploy.pytorch.kernels.cuda.moe.ep_fp8 import fused_moe_v3_fp8
 from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import _renormalize
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
+from lmdeploy.pytorch.qwen4_prefill import is_qwen4_long_prefill
 from lmdeploy.utils import get_logger
 
 from ..step_metadata import register_piecewise_graph_impl
@@ -369,6 +370,7 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         self.out_dtype = out_dtype
         self.output_scale = output_scale
         self.fp32_acc = fp32_acc
+        self.use_qwen4_fp8 = False
 
     def ep_expert_list(self, world_size: int, rank: int):
         """Experts list of current rank."""
@@ -393,6 +395,13 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         """forward."""
         input_size = hidden_states.shape
         hidden_states = hidden_states.flatten(0, -2)
+        rows = hidden_states.size(0)
+        if (self.use_qwen4_fp8 and (rows <= 48 or is_qwen4_long_prefill(rows)) and hidden_states.dtype == torch.bfloat16
+                and topk_weights.dtype == torch.float32 and expert_list is None
+                and gate_up_bias is None and down_bias is None and act_func is None):
+            output = fused_moe_blocked_fp8_ue8m0(hidden_states, gate_up_weights, gate_up_scale, down_weights,
+                                                 down_scale, topk_weights, topk_ids)
+            return output.unflatten(0, input_size[:-1])
         input_quant, input_scale = quant_fp8(hidden_states,
                                              self.block_size,
                                              dtype=gate_up_weights.dtype,

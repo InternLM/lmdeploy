@@ -577,8 +577,10 @@ class PytorchEngineConfig:
         mp_engine_backend: backend of mp engine, options:
             ['mp', 'ray']. Default to `mp`.
         model_format: weight quantization policy, options: ['fp8'].
-        hf_overrides: Huggingface overrides for the model.
-            It can be used to override the default config of the model,
+        hf_overrides: Overrides for the in-memory Hugging Face model config.
+            For Qwen4 on CUDA SM90, ``{'lmdeploy_qwen4_numerics': 'hopper_reference'}``
+            selects the physical-batch GDN reduction and reference QSA indexer arithmetic.
+            The default uses request-local prefill reductions and the existing indexer arithmetic.
         language_model_only: Whether to run as text-only LLM without loading
             vision/multimodal encoder modules. Default to False.
         logprobs_mode: The mode of logprob, options: ['raw_logits', 'raw_logprobs']

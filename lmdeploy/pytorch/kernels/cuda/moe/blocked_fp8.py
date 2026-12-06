@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-# modify from: https://github.com/vllm-project/vllm
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Group-scaled arithmetic follows vLLM's fused_moe_kernel at f247de72b.
 from collections.abc import Callable
 
 import torch
@@ -256,6 +258,7 @@ def fused_moe_blocked_fp8_compact_kernel(
     B_scale,
     bias,
     C,
+    RoutedWeights,
     SortedIdx,
     ExpEnd,
     BlockEnd,
@@ -289,6 +292,7 @@ def fused_moe_blocked_fp8_compact_kernel(
     reindex_a: tl.constexpr,
     reindex_c: tl.constexpr,
     TRANSPOSE_MMA: tl.constexpr,
+    GROUP_SCALED_ACCUM: tl.constexpr,
 ):
     """Compact routed-block MoE kernel for blocked FP8 weights."""
     block_id = tl.program_id(0)
@@ -332,21 +336,25 @@ def fused_moe_blocked_fp8_compact_kernel(
     else:
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-    a_scale = tl.load(as_ptrs, mask=mask_sid, other=1.0)
-    b_scale = tl.load(bs_ptrs)
-    acc_scale0 = a_scale * b_scale
+    if not GROUP_SCALED_ACCUM:
+        a_scale = tl.load(as_ptrs, mask=mask_sid, other=1.0)
+        b_scale = tl.load(bs_ptrs)
+        acc_scale0 = a_scale * b_scale
 
-    k_start = BLOCK_SIZE_K
-    offs_ksa = k_start // group_ak
-    offs_ksb = k_start // group_bk
-    a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=mask_sid & (k_start < K), other=1.0)
-    b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
-    acc_scale1 = tl.maximum(a_scale * b_scale, 1e-12)
-    acc_ratio = acc_scale0 / acc_scale1
-    acc_scale = acc_scale1
+        k_start = BLOCK_SIZE_K
+        offs_ksa = k_start // group_ak
+        offs_ksb = k_start // group_bk
+        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=mask_sid & (k_start < K), other=1.0)
+        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
+        acc_scale1 = tl.maximum(a_scale * b_scale, 1e-12)
+        acc_ratio = acc_scale0 / acc_scale1
+        acc_scale = acc_scale1
 
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        k_start = (k + 2) * BLOCK_SIZE_K
+        if GROUP_SCALED_ACCUM:
+            k_start = k * BLOCK_SIZE_K
+        else:
+            k_start = (k + 2) * BLOCK_SIZE_K
         offs_ksa = k_start // group_ak
         offs_ksb = k_start // group_bk
         a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=mask_sid & (k_start < K), other=1.0)
@@ -357,32 +365,45 @@ def fused_moe_blocked_fp8_compact_kernel(
                         mask=(offs_k[:, None] < K - k * BLOCK_SIZE_K) & mask_sid[None, :],
                         other=0.0)
             b = tl.load(b_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
-            accumulator = tl.dot(b, a, acc=accumulator)
-            accumulator *= acc_ratio[None, :]
+            if GROUP_SCALED_ACCUM:
+                accumulator += tl.dot(b, a) * b_scale * a_scale[None, :]
+            else:
+                accumulator = tl.dot(b, a, acc=accumulator)
+                accumulator *= acc_ratio[None, :]
         else:
             a = tl.load(a_ptrs,
                         mask=mask_sid[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
                         other=0.0)
             b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
-            accumulator = tl.dot(a, b, acc=accumulator)
-            accumulator *= acc_ratio[:, None]
+            if GROUP_SCALED_ACCUM:
+                accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale
+            else:
+                accumulator = tl.dot(a, b, acc=accumulator)
+                accumulator *= acc_ratio[:, None]
 
-        new_acc_scale = tl.maximum(a_scale * b_scale, 1e-12)
-        acc_ratio = acc_scale / new_acc_scale
-        acc_scale = new_acc_scale
+        if not GROUP_SCALED_ACCUM:
+            new_acc_scale = tl.maximum(a_scale * b_scale, 1e-12)
+            acc_ratio = acc_scale / new_acc_scale
+            acc_scale = new_acc_scale
 
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
 
     if TRANSPOSE_MMA:
         accumulator = tl.trans(accumulator, (1, 0))
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
+    if GROUP_SCALED_ACCUM:
+        c = accumulator
+    else:
+        c = accumulator * (acc_ratio * acc_scale)[:, None]
 
     if bias is not None:
         bias_ptrs = bias + local_exp * stride_bie + offs_bn * stride_bin
         bias_val = tl.load(bias_ptrs).to(accumulator.dtype)
         c += bias_val[None]
 
+    if RoutedWeights is not None:
+        router_weight = tl.load(RoutedWeights + sid, mask=mask_sid, other=0)
+        c *= router_weight[:, None]
     c = c.to(C.dtype.element_ty)
 
     if reindex_c:
@@ -414,6 +435,9 @@ def fused_moe_blocked_fp8_compact_kernel_launcher(
     num_warps: int = 4,
     num_stages: int = 3,
     transpose_mma: bool = False,
+    *,
+    group_scaled_accum: bool = False,
+    routed_weights: torch.Tensor | None = None,
 ):
     """Launch compact routed-block MoE kernel for blocked FP8 weights."""
     E, N, K = B.shape
@@ -431,6 +455,8 @@ def fused_moe_blocked_fp8_compact_kernel_launcher(
     group_bk = K // B_scale.size(2)
     group_bn = N // B_scale.size(1)
     assert block_n <= group_bn and group_bn % block_n == 0
+    assert not group_scaled_accum or group_ak == group_bk
+    assert routed_weights is None or routed_weights.is_contiguous()
 
     A = A.flatten(0, -2)
     C = C.flatten(0, -2)
@@ -445,6 +471,7 @@ def fused_moe_blocked_fp8_compact_kernel_launcher(
         B_scale,
         bias,
         C,
+        routed_weights,
         sorted_idx,
         exp_end,
         block_end,
@@ -475,6 +502,7 @@ def fused_moe_blocked_fp8_compact_kernel_launcher(
         reindex_a=reindex_a,
         reindex_c=reindex_c,
         TRANSPOSE_MMA=transpose_mma,
+        GROUP_SCALED_ACCUM=group_scaled_accum,
         BLOCK_SIZE_M=block_m,
         BLOCK_SIZE_N=block_n,
         BLOCK_SIZE_K=group_bk,
@@ -828,3 +856,62 @@ def fused_moe_blocked_fp8(input: torch.Tensor,
                      fp32_acc=fp32_acc,
                      output_scale=output_scale)
     return ret
+
+
+@triton.jit
+def _sum_bf16_moe_routes(rows, output, width: tl.constexpr, top_k: tl.constexpr, block_n: tl.constexpr):
+    token = tl.program_id(0)
+    cols = tl.program_id(1) * block_n + tl.arange(0, block_n)
+    ptr = rows + token * top_k * width + cols
+    total = tl.full((block_n,), 0, tl.float32)
+    for slot in tl.static_range(top_k):
+        total += tl.load(ptr + slot * width, cols < width, 0).to(tl.float32)
+    tl.store(output + token * width + cols, total, cols < width)
+
+
+def sum_bf16_moe_routes(rows: torch.Tensor):
+    """Sum already weighted BF16 rows in router slot order."""
+    tokens, top_k, width = rows.shape
+    output = rows.new_empty((tokens, width))
+    block_n = 256
+    _sum_bf16_moe_routes[(tokens, triton.cdiv(width, block_n))](rows, output, width, top_k, block_n)
+    return output
+
+
+def fused_moe_blocked_fp8_ue8m0(hidden_states: torch.Tensor,
+                              w13: torch.Tensor,
+                              w13_scale: torch.Tensor,
+                              w2: torch.Tensor,
+                              w2_scale: torch.Tensor,
+                              topk_weights: torch.Tensor,
+                              topk_ids: torch.Tensor):
+    """TP1 Qwen4 FP8 experts with 128-wide groups and SM90 arithmetic."""
+    tokens, width = hidden_states.shape
+    if not tokens:
+        return hidden_states.new_empty((0, width))
+    experts, gate_width, _ = w13.shape
+    top_k = topk_ids.shape[1]
+    # Use the measured W @ A layout for the smaller tiles. A 16-row minimum
+    # avoids the FP16 MMA lowering that Triton 3.7 uses for an eight-row tile.
+    block_m = 64 if tokens > 768 else 32 if tokens > 384 else 16
+    config = dict(block_m=block_m, block_n=64 if tokens <= 3 else 128,
+                  num_stages=4 if tokens == 1 or block_m == 64 else 3, transpose_mma=block_m < 64)
+    sorted_idx, _, exp_end, block_end, block_expert_ids, block_offsets = _get_sorted_idx_blocks(
+        topk_ids, experts, experts, 0, config['block_m'])
+    routing = dict(sorted_idx=sorted_idx, exp_end=exp_end, block_end=block_end, block_expert_ids=block_expert_ids,
+                   block_offsets=block_offsets)
+    quant = dict(group_size=128, dtype=w13.dtype, scale_fmt='ue8m0', ue8m0_min_scale=1e-10)
+
+    a1, a1_scale = quant_fp8(hidden_states, **quant)
+    gate_up = hidden_states.new_empty((tokens * top_k, gate_width))
+    fused_moe_blocked_fp8_compact_kernel_launcher(a1, a1_scale, w13, w13_scale, gate_up, **routing,
+                                                 top_k=top_k, reindex_a=True, reindex_c=False,
+                                                 group_scaled_accum=True, **config)
+    activated = silu_and_mul(gate_up, precise_silu=True)
+    a2, a2_scale = quant_fp8(activated, **quant)
+
+    down = hidden_states.new_empty((tokens, top_k, width))
+    fused_moe_blocked_fp8_compact_kernel_launcher(a2, a2_scale, w2, w2_scale, down, **routing,
+                                                 reindex_a=False, reindex_c=True, group_scaled_accum=True,
+                                                 routed_weights=topk_weights.contiguous(), **config)
+    return sum_bf16_moe_routes(down)

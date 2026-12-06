@@ -52,9 +52,12 @@ def test_qwen4_gated_norm(rows):
     ('other_arch', r'CUDA compute capability 9\.0'),
     ('sparse_gate', 'must be strided tensors'),
     ('negative_view', 'lazy negative views'),
+    ('none_gate', 'must be torch.Tensor instances'),
+    ('non_tensor_gate', 'must be torch.Tensor instances'),
+    ('requires_grad', 'has no autograd support'),
 ])
 def test_qwen4_gated_norm_rejects_unsupported_inputs(case, message, monkeypatch):
-    from lmdeploy.pytorch.kernels.cuda.qwen4_gated_norm import sigmoid_rms_norm
+    from lmdeploy.pytorch.kernels.cuda.qwen4_gated_norm import sigmoid_rms_norm, try_sigmoid_rms_norm
 
     rows = 0 if case == 'empty' else 2
     width = 96 if case == 'width' else 128
@@ -86,14 +89,21 @@ def test_qwen4_gated_norm_rejects_unsupported_inputs(case, message, monkeypatch)
         gate = torch.zeros_like(gate).to_sparse()
     elif case == 'negative_view':
         gate = torch._neg_view(gate)
+    elif case == 'none_gate':
+        gate = None
+    elif case == 'non_tensor_gate':
+        gate = []
+    elif case == 'requires_grad':
+        weight.requires_grad_()
 
     with pytest.raises(ValueError, match=message):
         sigmoid_rms_norm(x, weight, gate, 1e-6)
+    assert try_sigmoid_rms_norm(x, weight, gate, 1e-6) is None
 
 
 @pytest.mark.parametrize('case', [
     'width', 'weight_stride', 'activation', 'residual', 'prenorm', 'fp8', 'other_arch',
-    'gate_inner_stride', 'weight_shape',
+    'gate_inner_stride', 'weight_shape', 'none_gate',
 ])
 @torch.inference_mode()
 def test_qwen4_gated_norm_fallback(case, monkeypatch):
@@ -112,6 +122,8 @@ def test_qwen4_gated_norm_fallback(case, monkeypatch):
         layer.weight = torch.nn.Parameter(layer.weight[:-1])
     if case == 'gate_inner_stride':
         gate = torch.ones((2, width * 2), device=x.device, dtype=x.dtype)[:, ::2]
+    if case == 'none_gate':
+        gate = None
     if case == 'fp8':
         x = x.to(torch.float8_e4m3fn)
     if case == 'other_arch':
@@ -128,6 +140,8 @@ def test_qwen4_gated_norm_fallback(case, monkeypatch):
 
     monkeypatch.setattr(layer.impl, 'forward', fallback)
     assert layer(x, gate, residual=residual, prenorm=prenorm) is expected
+    # Dispatch validates the same inputs before considering prefill metadata.
+    assert layer(x, gate, residual=residual, prenorm=prenorm, prefill_layout=()) is expected
 
 
 def test_qwen35_gated_norm_default():

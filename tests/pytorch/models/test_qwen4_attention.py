@@ -226,7 +226,7 @@ def test_qsa_pools_then_normalizes_and_rotates_at_group_start():
 @torch.inference_mode()
 def test_qsa_index_query_preserves_the_unrotated_half(monkeypatch):
     monkeypatch.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
-    monkeypatch.setattr(qwen4_qsa, 'update_qsa_index_cache', lambda *args: None)
+    monkeypatch.setattr(qwen4_qsa, 'update_qsa_index_cache', lambda *args, bf16_index_rope=False: None)
     indexer = Qwen4Attention(_config(), device='cpu').indexer
     # Gate zero-rotation with sin=0. Exactly one sign change distinguishes
     # the passthrough half from an accidental zero/garbage fill.
@@ -264,10 +264,11 @@ def test_qsa_scores_visible_groups_and_expands_only_topk_plus_tail():
 
 
 @_INTERPRETER
-def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch):
+@pytest.mark.parametrize('hopper_reference', [False, True])
+def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch, hopper_reference):
     from lmdeploy.pytorch.kernels.cuda import sparse_index_topk
 
-    model = Qwen4Attention(_config(), device='cpu')
+    model = Qwen4Attention(_config(), device='cpu', hopper_reference=hopper_reference)
     pages = list(range(1, 34))
     step = _step([pages, [34] + [0] * 32], [1, 1], [2052, 1], page_size=64, is_decoding=True)
     metadata = _metadata(step)
@@ -279,7 +280,11 @@ def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch):
     # All 513 visible groups tie except for group 512. The short row is dense.
     scores = torch.zeros(2, 513)
     scores[0, -1] = 1
-    monkeypatch.setattr(qwen4_qsa, 'score_qsa_index', lambda *args: scores)
+    def score(*args, fp16_decode=False):
+        assert fp16_decode is hopper_reference
+        return scores
+
+    monkeypatch.setattr(qwen4_qsa, 'score_qsa_index', score)
 
     def select(values, q_seqlens, kv_seqlens, topk, *, deterministic):
         assert deterministic
@@ -520,7 +525,7 @@ def test_prefill_score_budget_preserves_reader_tiles(monkeypatch):
     allocations = []
     tile_sizes = []
 
-    def score(q, k, table, starts, visible, begin, end, max_query_len, width, topk, out):
+    def score(q, k, table, starts, visible, begin, end, max_query_len, width, topk, out, *, fp16_decode=False):
         assert out.shape == (end - begin, width)
         allocations.append(out.untyped_storage().data_ptr())
         return out
