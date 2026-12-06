@@ -6,6 +6,38 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason='Requires CUDA SM90')
 
 
+@torch.inference_mode()
+def test_short_prefill_gated_norm_uses_request_lengths_under_batch_reordering():
+    from lmdeploy.pytorch.kernels.cuda.qwen4_gated_norm import prefill_sigmoid_rms_norm, sigmoid_rms_norm
+
+    heads = 32
+    cutoff = 2 * torch.cuda.get_device_properties('cuda').multi_processor_count
+    lengths = [cutoff // heads, cutoff // heads + 1, (2 * cutoff) // heads + 1]
+    options = dict(device='cuda', dtype=torch.bfloat16, generator=torch.Generator(device='cuda').manual_seed(553))
+    inputs = [(torch.randn(length * heads, 128, **options), torch.randn(length * heads, 128, **options))
+              for length in lengths]
+    weight = torch.randn(128, **options)
+
+    def run(order, sources):
+        lengths_in_order = [lengths[i] for i in order]
+        x, gate = (torch.cat([inputs[i][j] for i in order]) for j in (0, 1))
+        lengths_tensor = torch.tensor(lengths_in_order, device='cuda')
+        cu = torch.cat((lengths_tensor.new_zeros(1), lengths_tensor.cumsum(0)))
+        seq = torch.arange(len(order), device='cuda', dtype=torch.int32).repeat_interleave(lengths_tensor)
+        result = prefill_sigmoid_rms_norm(x, weight, gate, 1e-6, seq, cu, torch.tensor(sources, device='cuda'), heads)
+        return result.split([n * heads for n in lengths_in_order])
+
+    independent = [run([i], [0])[0] for i in range(len(lengths))]
+    for order in ([0, 1, 2], [2, 1, 0]):
+        packed = run(order, [0, 0, 0])
+        for result, index in zip(packed, order, strict=True):
+            assert torch.equal(result.view(torch.int16), independent[index].view(torch.int16))
+
+    continued = run([1], [1])[0]
+    x, gate = inputs[1]
+    assert torch.equal(continued.view(torch.int16), sigmoid_rms_norm(x, weight, gate, 1e-6).view(torch.int16))
+
+
 @pytest.mark.parametrize('rows', [49, 192])
 @torch.inference_mode()
 def test_interleaved_bf16_experts_keep_the_triton_fallback_after_two_loads(rows):
