@@ -102,22 +102,33 @@ def test_processor_kwargs_preserve_legacy_pixel_alias_semantics(options):
     assert get_processor_kwargs(processor, options, 'image') == ({} if size is None else {'size': size})
 
 
-def test_processor_kwargs_enforce_absolute_pixel_budget_limit():
+@pytest.mark.parametrize('number_type', [int, float])
+def test_processor_kwargs_enforce_absolute_pixel_budget_limit(number_type):
     processor = SimpleNamespace(size={'shortest_edge': 64, 'longest_edge': 1024})
-    assert get_processor_kwargs(processor, {'max_pixels': MAX_PIXEL_BUDGET}, 'image') == {
-        'size': {'shortest_edge': 64, 'longest_edge': MAX_PIXEL_BUDGET}}
+    limit = number_type(MAX_PIXEL_BUDGET)
+    above_limit = number_type(MAX_PIXEL_BUDGET + 1)
+    assert get_processor_kwargs(processor, {'max_pixels': limit}, 'image') == {
+        'size': {'shortest_edge': 64, 'longest_edge': limit}}
     for key in ('min_pixels', 'max_pixels'):
         with pytest.raises(ValueError, match=f'{key} cannot exceed'):
-            get_processor_kwargs(processor, {key: MAX_PIXEL_BUDGET + 1}, 'image')
+            get_processor_kwargs(processor, {key: above_limit}, 'image')
     with pytest.raises(ValueError, match=r'\[video\] max_pixels cannot exceed'):
-        get_processor_kwargs(processor, {'max_pixels': MAX_PIXEL_BUDGET + 1}, 'video')
+        get_processor_kwargs(processor, {'max_pixels': above_limit}, 'video')
 
 
 @pytest.mark.parametrize('key', ['shortest_edge', 'longest_edge'])
-def test_processor_kwargs_limit_direct_request_size(key):
+@pytest.mark.parametrize('value', [MAX_PIXEL_BUDGET + 1, float(MAX_PIXEL_BUDGET + 1)])
+def test_processor_kwargs_limit_direct_request_size(key, value):
     processor = SimpleNamespace(size={'shortest_edge': 64, 'longest_edge': 1024})
     with pytest.raises(ValueError, match=f'{key} cannot exceed'):
-        get_processor_kwargs(processor, {'size': {key: MAX_PIXEL_BUDGET + 1}}, 'image')
+        get_processor_kwargs(processor, {'size': {key: value}}, 'image')
+
+
+@pytest.mark.parametrize('value', [float('nan'), float('inf'), -float('inf')])
+def test_processor_kwargs_reject_non_finite_pixel_budget(value):
+    processor = SimpleNamespace(size={'shortest_edge': 64, 'longest_edge': 1024})
+    with pytest.raises(ValueError, match='max_pixels must be finite'):
+        get_processor_kwargs(processor, {'max_pixels': value}, 'image')
 
 
 def test_processor_kwargs_limit_does_not_reject_server_owned_defaults():
@@ -125,7 +136,8 @@ def test_processor_kwargs_limit_does_not_reject_server_owned_defaults():
     assert get_processor_kwargs(processor, {}, 'image') == {}
 
 
-def test_qwen2_legacy_preprocess_rejects_oversized_pixel_budget_before_processor():
+@pytest.mark.parametrize('value', [MAX_PIXEL_BUDGET + 1, float(MAX_PIXEL_BUDGET + 1)])
+def test_qwen2_legacy_preprocess_rejects_oversized_pixel_budget_before_processor(value):
     from PIL import Image
 
     image_processor = Mock()
@@ -133,8 +145,7 @@ def test_qwen2_legacy_preprocess_rejects_oversized_pixel_budget_before_processor
     model.processor = SimpleNamespace(image_processor=image_processor)
     messages = [{
         'role': 'user',
-        'content': [{'type': 'image', 'data': Image.new('RGB', (8, 8)),
-                     'max_pixels': MAX_PIXEL_BUDGET + 1}],
+        'content': [{'type': 'image', 'data': Image.new('RGB', (8, 8)), 'max_pixels': value}],
     }]
     with pytest.raises(ValueError, match=r'\[image\] max_pixels cannot exceed'):
         model.preprocess(messages)

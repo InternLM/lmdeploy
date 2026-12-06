@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from copy import deepcopy
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -19,9 +20,11 @@ MAX_PIXEL_BUDGET = 64 * 1024 * 1024
 
 
 def validate_pixel_budget(key: str, value: Any, modality: str = '') -> None:
-    """Reject an oversized request-controlled image or video budget."""
+    """Reject oversized and non-finite request-controlled pixel budgets."""
     tag = f'[{modality}] ' if modality else ''
-    if isinstance(value, int) and not isinstance(value, bool) and value > MAX_PIXEL_BUDGET:
+    if isinstance(value, float) and not isfinite(value):
+        raise ValueError(f'{tag}{key} must be finite.')
+    if isinstance(value, (int, float)) and value > MAX_PIXEL_BUDGET:
         raise ValueError(f'{tag}{key} cannot exceed {MAX_PIXEL_BUDGET}.')
 
 
