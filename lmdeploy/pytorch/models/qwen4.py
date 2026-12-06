@@ -22,9 +22,11 @@ from lmdeploy.pytorch.envs import enable_decode_torch_compile
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
+from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 from lmdeploy.pytorch.nn.norm import RMSNormGated
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
+from lmdeploy.utils import get_logger
 
 from .patch import get_build_model_context
 from .qwen3_5 import Qwen3_5GatedDeltaNet
@@ -201,6 +203,33 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
             if type(experts.impl) is TritonFusedMoEImpl and has_flashinfer_moe():
                 experts.impl = Qwen4Bf16MoEImpl(self.top_k, self.num_experts)
                 weight.weight_loader = experts.impl.load_gate_up
+
+    def process_weights_after_loading(self):
+        """Select the short-batch FP8 arithmetic using the loaded expert layout."""
+        experts = self.experts
+        if type(experts) is not FusedMoEBlockedF8 or not _sm90(experts.gate_up.weight.device):
+            return
+
+        import triton
+
+        from ..backends.cuda.moe.blocked_fp8 import TritonFusedMoEBlockedF8Impl
+
+        impl = experts.impl
+        if type(impl) is not TritonFusedMoEBlockedF8Impl:
+            return
+        w1, w2 = experts.gate_up.weight, experts.down.weight
+        s1, s2 = experts.gate_up.weight_scale_inv, experts.down.weight_scale_inv
+        impl.use_qwen4_fp8 = (
+            Version(triton.__version__) >= Version('3.7.0') and 'H200' in torch.cuda.get_device_name(w1.device)
+            and experts.tp == experts.ep_size == 1 and experts.expert_list is None and experts.act_func is None
+            and experts.gate_up.bias is None and experts.down.bias is None
+            and impl.block_size == 128 and impl.scale_fmt is None and impl.top_k == 8
+            and not impl.renormalize and not impl.fp32_acc and impl.output_scale == 1.0
+            and w1.dtype == w2.dtype == torch.float8_e4m3fn and s1.dtype == s2.dtype == torch.float32
+            and w1.shape == (256, 1024, 2048) and w2.shape == (256, 2048, 512)
+            and s1.shape == (256, 8, 16) and s2.shape == (256, 16, 4))
+        if impl.use_qwen4_fp8 and self.layer_idx == 0:
+            get_logger('lmdeploy').info('Using Qwen4 H200 routed FP8 experts for batches of up to 48 tokens.')
 
     def forward(self, hidden_states: torch.Tensor):
         shape = hidden_states.shape

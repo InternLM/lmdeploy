@@ -23,6 +23,7 @@ def _silu_and_mul_kernel(
     BLOCK_SIZE_N: tl.constexpr,
     SWIGLU_LIMIT: tl.constexpr,
     PRECISE_MUL: tl.constexpr,
+    PRECISE_SILU: tl.constexpr,
     GATE_UP_INTERLEAVE: tl.constexpr,
     UP_FIRST: tl.constexpr,
 ):
@@ -58,11 +59,14 @@ def _silu_and_mul_kernel(
         # exp expect fp32
         gate = gate.to(tl.float32)
 
-        if PRECISE_MUL:
+        if PRECISE_SILU:
+            gate = tl.div_rn(gate, 1 + libdevice.exp(-gate))
+        elif PRECISE_MUL:
             exp_neg_gate = libdevice.exp(-gate)
+            gate = gate / (1 + exp_neg_gate)
         else:
             exp_neg_gate = fast_expf(-gate)
-        gate = gate / (1 + exp_neg_gate)
+            gate = gate / (1 + exp_neg_gate)
         if not PRECISE_MUL:
             gate = gate.to(gateup_ptr.dtype.element_ty)
         out = gate * up
@@ -80,8 +84,9 @@ def silu_and_mul(gate_up: torch.Tensor,
                  precise_mul: bool = False,
                  gate_up_interleave: int = 0,
                  *,
-                 up_first: bool = False):
-    """Silu and mul."""
+                 up_first: bool = False,
+                 precise_silu: bool = False):
+    """Apply SwiGLU with the requested layout and rounding boundaries."""
     assert gate_up.dim() == 2
 
     M = gate_up.size(0)
@@ -112,6 +117,7 @@ def silu_and_mul(gate_up: torch.Tensor,
                                BLOCK_SIZE_N=BLOCK_SIZE_N,
                                SWIGLU_LIMIT=swiglu_limit,
                                PRECISE_MUL=precise_mul,
+                               PRECISE_SILU=precise_silu,
                                GATE_UP_INTERLEAVE=gate_up_interleave,
                                UP_FIRST=up_first,
                                num_warps=num_warps,
