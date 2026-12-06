@@ -10,6 +10,8 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.modules import module as nn_module
 
+from ..qwen4_prefill import is_qwen4_long_prefill
+
 
 def _use_triton(residual: torch.Tensor) -> bool:
     return (residual.is_cuda and torch.version.cuda is not None and residual.dtype == torch.bfloat16
@@ -83,6 +85,7 @@ class Qwen4GatedResidual(nn.Module):
         inject = self.block_inject_weight.weight
         if (down.device == inject.device == packed.device and down.dtype == inject.dtype == packed.dtype
                 and down.shape == (256, 8192) and inject.shape == (4, 8192)
+                and packed.shape == (272, 8192)
                 and down.is_contiguous() and inject.is_contiguous() and packed.is_contiguous()
                 and down.data_ptr() == packed.data_ptr()
                 and inject.data_ptr() == packed.data_ptr() + down.numel() * down.element_size()):
@@ -97,13 +100,13 @@ class Qwen4GatedResidual(nn.Module):
         inject = self.block_inject_weight.weight
         if (self.tiled_norm is None or not _sm90(down.device) or down.dtype != torch.bfloat16
                 or (down.shape, inject.shape) != ((256, 8192), (4, 8192))
-                or _get_hc_down_silu(down.device) is None or self._packed_weights() is not None):
+                or inject.device != down.device or inject.dtype != down.dtype or self._packed_weights() is not None):
             return
         # The same storage serves the fused kernel and the original Linear
         # calls. Preserve both Parameter objects and checkpoint names on reload.
-        packed = torch.cat((down, inject))
+        packed = torch.cat((down, inject, down.new_zeros((12, down.shape[1]))))
         down.data = packed[:256]
-        inject.data = packed[256:]
+        inject.data = packed[256:260]
         self._down_inject_weight = packed
 
     def mix(self, hyper_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -118,16 +121,24 @@ class Qwen4GatedResidual(nn.Module):
             normalized = grouped_gemma_rmsnorm(hyper_input, weight, self.hc_norm.eps, self.hc_count, tiled=tiled_norm)
             down, inject = self.input_mix_weight_down, self.block_inject_weight
             rows = normalized.numel() // weight.numel()
-            packed = self._packed_weights() if rows <= 48 else None
-            down_silu = None
-            if packed is not None and _plain_linear(down) and _plain_linear(inject):
-                down_silu = _get_hc_down_silu(normalized.device)
-            if down_silu is None:
-                lowrank = hc_silu(down(normalized), self.hc_count, normalized.dtype)
-            else:
-                lowrank, injection = down_silu(normalized.view(rows, -1), packed)
+            long_prefill = is_qwen4_long_prefill(rows)
+            packed = self._packed_weights() if rows <= 48 or long_prefill else None
+            if packed is not None and not (_plain_linear(down) and _plain_linear(inject)):
+                packed = None
+            down_silu = _get_hc_down_silu(normalized.device) if packed is not None and not long_prefill else None
+            if down_silu is not None:
+                lowrank, injection = down_silu(normalized.view(rows, -1), packed[:260])
                 lowrank = lowrank.view(*normalized.shape[:-1], -1)
                 injection = injection.view(*normalized.shape[:-1], self.hc_count)
+            else:
+                if packed is not None and long_prefill:
+                    # The padded output extent selects the reference cuBLAS reduction.
+                    projected = F.linear(normalized, packed)
+                    down_logits, injection, _ = projected.split((256, 4, 12), dim=-1)
+                    injection = injection.contiguous()
+                else:
+                    down_logits = down(normalized)
+                lowrank = hc_silu(down_logits, self.hc_count, normalized.dtype)
             up = self.input_mix_weight_up
             mixed = None
             # Preserve the Linear call when callers instrument or replace it.

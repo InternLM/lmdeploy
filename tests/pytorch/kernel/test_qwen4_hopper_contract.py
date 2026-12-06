@@ -91,14 +91,17 @@ def test_hc_weight_reload_updates_both_linear_views_and_fused_storage():
     assert packed is not None
     assert packed.data_ptr() == down.data_ptr()
     assert inject.storage_offset() == 256 * 8192
-    assert torch.all(packed[:256] == 1) and torch.all(packed[256:] == 2)
+    assert packed.shape == (272, 8192)
+    assert torch.all(packed[:256] == 1) and torch.all(packed[256:260] == 2)
+    assert torch.count_nonzero(packed[260:]) == 0
 
     down.fill_(3)
     inject.fill_(4)
     hc.process_weights_after_loading()
     assert hc._packed_weights() is packed
     assert hc.input_mix_weight_down.weight is down and hc.block_inject_weight.weight is inject
-    assert torch.all(packed[:256] == 3) and torch.all(packed[256:] == 4)
+    assert torch.all(packed[:256] == 3) and torch.all(packed[256:260] == 4)
+    assert torch.count_nonzero(packed[260:]) == 0
     assert '_down_inject_weight' not in hc.state_dict()
 
 
