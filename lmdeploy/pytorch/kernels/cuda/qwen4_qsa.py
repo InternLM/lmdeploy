@@ -108,8 +108,8 @@ def _rotate_qsa_index_query(Query, Cos, Sin, Out, stride_q, stride_h, stride_cos
 def rotate_qsa_index_query(query: torch.Tensor, rotary_pos_emb: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
     """Rotate the first 64 of 128 BF16 query features and return E4M3.
 
-    Cosine and sine use split-half RoPE tables of shape [rows, 64].
-    Rows and heads may be padded, with a unit stride across features.
+    Cosine and sine use split-half RoPE tables of shape [rows, 64]. Rows and heads may be padded, with a unit stride
+    across features.
     """
     cos, sin = rotary_pos_emb
     if (query.ndim != 3 or query.numel() == 0 or query.size(-1) != 128
