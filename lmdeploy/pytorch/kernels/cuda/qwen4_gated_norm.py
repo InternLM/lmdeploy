@@ -159,11 +159,46 @@ def prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, source, 
     return _launch_prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, source, heads)
 
 
+@triton.jit
+def _hopper_reference_norm(X, Z, W, Y, M, SX, SZ, EPS: tl.constexpr, ROWS: tl.constexpr):
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, 128)
+    mask = rows[:, None] < M
+    x = tl.load(X + rows[:, None] * SX + cols[None, :], mask, 0.).to(tl.float32)
+    z = tl.load(Z + rows[:, None] * SZ + cols[None, :], mask, 0.).to(tl.float32)
+    w = tl.load(W + cols).to(tl.float32)
+    # Changing the physical batch changes the reference's lane layout and
+    # the number of adjacent square pairs reduced by a lane.
+    if ROWS == 1:
+        left, right = tl.split(tl.reshape(x, (1, 32, 2, 2)))
+        lo, hi = tl.split(tl.fma(left, left, right * right))
+    else:
+        left, right = tl.split(tl.reshape(x, (ROWS, 16, 4, 2)))
+        pairs = tl.fma(left, left, right * right)
+        even, odd = tl.split(tl.reshape(pairs, (ROWS, 16, 2, 2)))
+        lo, hi = tl.split(even + odd)
+    inv = tl.rsqrt(tl.sum(lo + hi, axis=1) / 128.0 + EPS)
+    output = ((x * inv[:, None]) * w[None, :]) * tl.sigmoid(z)
+    tl.store(Y + rows[:, None] * 128 + cols[None, :], output, mask)
+
+
+def _launch_hopper_reference_norm(x, weight, gate, eps):
+    num_rows = x.shape[0]
+    sms = get_device_props(x.device.index)['multi_processor_count']
+    rows = min(4, triton.next_power_of_2(triton.cdiv(num_rows, 2 * sms)))
+    out = x.new_empty(x.shape)
+    _hopper_reference_norm[(triton.cdiv(num_rows, rows), )](
+        x, gate, weight, out, num_rows, x.stride(0), gate.stride(0), eps, rows, num_warps=1)
+    return out
+
+
 def try_sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor | None, eps: float,
-                         *, prefill_layout=None) -> torch.Tensor | None:
+                         *, prefill_layout=None, hopper_reference: bool = False) -> torch.Tensor | None:
     """Use the Hopper kernel when supported, otherwise return None."""
     if _input_error(x, weight, gate) is not None:
         return None
+    if hopper_reference:
+        return _launch_hopper_reference_norm(x, weight, gate, eps)
     if prefill_layout is not None:
         return _launch_prefill_sigmoid_rms_norm(x, weight, gate, eps, *prefill_layout)
     return _launch_sigmoid_rms_norm(x, weight, gate, eps)

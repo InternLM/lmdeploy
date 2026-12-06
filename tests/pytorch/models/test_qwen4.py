@@ -88,6 +88,40 @@ def _build_cpu_model(fp8=False, **text_overrides):
     return model, model_config
 
 
+@pytest.mark.parametrize('numerics, message', [('unknown', 'must be default or hopper_reference'),
+                                               ('hopper_reference', 'requires an NVIDIA SM90 GPU')])
+def test_qwen4_rejects_unsupported_numerics_on_cpu(numerics, message):
+    config = _config()
+    config.lmdeploy_qwen4_numerics = numerics
+    model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+    model_config.dtype = torch.bfloat16
+    with pytest.raises(ValueError, match=message):
+        build_patched_model(model_config, device=torch.device('cpu'))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason='Requires CUDA SM90')
+def test_qwen4_hopper_reference_is_selected_per_model():
+    from lmdeploy.pytorch.config import override_hf_config
+
+    def build(hopper_reference):
+        config = _config()
+        config.text_config.linear_key_head_dim = 128
+        config.text_config.linear_value_head_dim = 128
+        model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+        model_config.dtype = torch.bfloat16
+        if hopper_reference:
+            override_hf_config(model_config.hf_config, {'lmdeploy_qwen4_numerics': 'hopper_reference'})
+        build_ctx = BuildModelContext(state_cache_is_indexed=True)
+        return build_patched_model(model_config, device=torch.device('cuda'), build_model_ctx=build_ctx)
+
+    default, reference = build(False), build(True)
+    for model, expected in ((default, False), (reference, True), (build(False), False)):
+        assert model.model.layers[0].linear_attn.norm.hopper_reference is expected
+        assert model.model.layers[2].self_attn.hopper_reference is expected
+        assert model.model.layers[2].self_attn.indexer.hopper_reference is expected
+
+
 @pytest.mark.parametrize('sparse_kind', ['full_attention', 'indexed_attention'])
 def test_qwen4_config_uses_indexed_state_and_operator_block_caches(sparse_kind):
     config = _config()

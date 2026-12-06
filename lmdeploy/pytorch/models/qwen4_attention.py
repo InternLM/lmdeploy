@@ -220,8 +220,9 @@ def _get_flashinfer_qsa(device: torch.device):
 class Qwen4Indexer(nn.Module):
     """Project index queries and form one FP8 index key per completed group."""
 
-    def __init__(self, config, dtype: torch.dtype, device: torch.device | None):
+    def __init__(self, config, dtype: torch.dtype, device: torch.device | None, *, hopper_reference: bool = False):
         super().__init__()
+        self.hopper_reference = hopper_reference
         self.num_heads = config.indexer_n_heads
         self.head_dim = config.indexer_head_dim
         self.ratio = config.indexer_compress_ratio
@@ -235,15 +236,17 @@ class Qwen4Indexer(nn.Module):
     def forward(self, hidden_states, rotary_pos_emb, metadata, pending, compressed, page_size):
         """Update compressed index keys and project queries when top-k
         selection is needed."""
-        from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import update_qsa_index_cache
+        from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import rotate_qsa_index_query, update_qsa_index_cache
 
         query, raw = self.index_qk_proj(hidden_states).split((self.num_heads * self.head_dim, self.head_dim), dim=-1)
         update_qsa_index_cache(pending, compressed, raw, rotary_pos_emb, self.k_layernorm.weight,
                                self.k_layernorm.eps, metadata.slots, metadata.token_to_request,
-                               metadata.query_starts, page_size, self.ratio)
+                               metadata.query_starts, page_size, self.ratio, bf16_index_rope=self.hopper_reference)
         if metadata.max_kv_len // self.ratio <= self.block_topk:
             return None
         query = self.q_layernorm(query.unflatten(-1, (self.num_heads, self.head_dim)).contiguous())
+        if self.hopper_reference:
+            return rotate_qsa_index_query(query, rotary_pos_emb)
         self.rotary.forward_single(query[..., :rotary_pos_emb[0].size(-1)], *rotary_pos_emb)
         return query.to(torch.float8_e4m3fn)
 
@@ -264,8 +267,10 @@ class _QsaMainRMSNorm(RMSNorm):
 class Qwen4Attention(nn.Module):
     """Gated GQA over selected complete groups and the causal open group."""
 
-    def __init__(self, config, dtype: torch.dtype | None = None, device: torch.device | None = None):
+    def __init__(self, config, dtype: torch.dtype | None = None, device: torch.device | None = None, *,
+                 hopper_reference: bool = False):
         super().__init__()
+        self.hopper_reference = hopper_reference
         dtype = torch.bfloat16 if dtype is None else dtype
         if dtype != torch.bfloat16:
             raise NotImplementedError('Qwen4 QSA requires BF16 activations.')
@@ -304,7 +309,7 @@ class Qwen4Attention(nn.Module):
         self.q_norm = _QsaMainRMSNorm(self.head_dim, config.rms_norm_eps, **norm_kwargs)
         self.k_norm = _QsaMainRMSNorm(self.head_dim, config.rms_norm_eps, **norm_kwargs)
         self.rotary = ApplyRotaryEmb(enable_fp32_compute=True)
-        self.indexer = Qwen4Indexer(config, dtype, device)
+        self.indexer = Qwen4Indexer(config, dtype, device, hopper_reference=hopper_reference)
         self._cache_rows: dict[str, int] = {}
         self._step_meta_group: int | None = None
         register_step_metadata_impl(self)
@@ -402,7 +407,7 @@ class Qwen4Attention(nn.Module):
                     score_buffer = prefill_scores[:(end - start) * max_groups].view(end - start, max_groups)
                 scores = score_qsa_index(index_query, index_cache, metadata.block_table, metadata.query_starts,
                                          metadata.visible_groups, start, end, metadata.max_query_len, max_groups, topk,
-                                         score_buffer)
+                                         score_buffer, fp16_decode=self.hopper_reference and metadata.is_decoding)
                 visible = metadata.visible_groups[start:end]
                 # This selector reads only visible columns, and skips scores
                 # entirely where every complete group fits in the budget.

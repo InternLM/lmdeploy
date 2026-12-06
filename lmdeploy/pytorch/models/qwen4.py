@@ -43,13 +43,16 @@ from .utils.model import DeployModelMixinV1, build_embedding
 class Qwen4GatedRMSNorm(RMSNormGated):
     """Keep the Hopper head reduction independent of FLA autotuning."""
 
+    hopper_reference = False
+
     def forward(self, x, z, residual=None, prenorm=False, residual_in_fp32=False, *, prefill_layout=None):
         if (x.is_cuda and torch.version.cuda is not None and not torch.is_grad_enabled()
                 and self.activation == 'sigmoid' and self.hidden_size == 128 and self.weight is not None
                 and residual is None and not prenorm and not residual_in_fp32):
             from ..kernels.cuda.qwen4_gated_norm import try_sigmoid_rms_norm
 
-            output = try_sigmoid_rms_norm(x, self.weight, z, self.eps, prefill_layout=prefill_layout)
+            output = try_sigmoid_rms_norm(x, self.weight, z, self.eps, prefill_layout=prefill_layout,
+                                          hopper_reference=self.hopper_reference)
             if output is not None:
                 return output
         return super().forward(x, z, residual, prenorm, residual_in_fp32)
@@ -260,7 +263,7 @@ class Qwen4DecoderLayer(nn.Module):
     """Apply PLE, hybrid attention and routed MoE updates to the four residual
     streams."""
     def __init__(self, config, layer_idx: int, dtype: torch.dtype, device: torch.device,
-                 prefix: str, ple_embedding_dtype: torch.dtype | None):
+                 prefix: str, ple_embedding_dtype: torch.dtype | None, *, hopper_reference: bool = False):
         super().__init__()
         self.layer_idx = layer_idx
         self.is_linear_attention = config.layer_types[layer_idx] == 'linear_attention'
@@ -270,8 +273,9 @@ class Qwen4DecoderLayer(nn.Module):
                                                   dtype=dtype,
                                                   device=device,
                                                   output_gate_activation=config.output_gate_type)
+            self.linear_attn.norm.hopper_reference = hopper_reference
         else:
-            self.self_attn = Qwen4Attention(config, dtype=dtype, device=device)
+            self.self_attn = Qwen4Attention(config, dtype=dtype, device=device, hopper_reference=hopper_reference)
 
         self.ple = None
         if ple_embedding_dtype is not None:
@@ -307,7 +311,7 @@ class Qwen4DecoderLayer(nn.Module):
 
 class Qwen4TextModel(nn.Module):
     """Qwen4 text decoder with shared token positions and per-layer state."""
-    def __init__(self, config, dtype: torch.dtype, device: torch.device, fp8: bool):
+    def __init__(self, config, dtype: torch.dtype, device: torch.device, fp8: bool, *, hopper_reference: bool = False):
         super().__init__()
         self.hc_count = config.hc_count
         self.conv_kernel_size = config.linear_conv_kernel_dim
@@ -317,7 +321,7 @@ class Qwen4TextModel(nn.Module):
         ple_dtype = torch.float8_e4m3fn if fp8 else dtype
         self.layers = nn.ModuleList(
             Qwen4DecoderLayer(config, i, dtype, device, f'model.language_model.layers.{i}',
-                              ple_dtype if i in ple_layers else None)
+                              ple_dtype if i in ple_layers else None, hopper_reference=hopper_reference)
             for i in range(config.num_hidden_layers))
         self.hyper_connection_mixer = Qwen4GatedResidual(config, dtype, device, use_combine=False, tiled_norm=True)
         self.rotary_emb = build_rotary_embedding_from_config(config, device=device)
@@ -377,14 +381,23 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         quant_config = get_qwen4_quant_config(config)
         text_config = copy(getattr(config, 'text_config', config))
         text_config.quantization_config = quant_config
+        self.numerics = getattr(config, 'lmdeploy_qwen4_numerics', 'default')
+        if self.numerics not in ('default', 'hopper_reference'):
+            raise ValueError('lmdeploy_qwen4_numerics must be default or hopper_reference.')
+        hopper_reference = self.numerics == 'hopper_reference'
+        if hopper_reference and (device is None or not _sm90(torch.device(device))
+                                 or text_config.linear_value_head_dim != 128):
+            raise ValueError('Qwen4 hopper_reference requires an NVIDIA SM90 GPU and 128-wide GDN value heads.')
         self.fp8 = quant_config is not None
         self.num_experts = text_config.num_experts
         self.qsa_ratio = text_config.indexer_compress_ratio
         self.qsa_budget = text_config.indexer_budget
         self._competitive_graphs = WeakValueDictionary()
-        self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8)
+        self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8, hopper_reference=hopper_reference)
         self.lm_head = self.build_lm_head(text_config.hidden_size, text_config.vocab_size, dtype=dtype, device=device)
         self._pending_weights: dict[str, _WeightTarget] | None = None
+        if hopper_reference:
+            get_logger('lmdeploy').info('Qwen4 numeric mode: hopper_reference')
 
     @classmethod
     def update_quant_config(cls, quant_config: QuantizationConfig | None):
