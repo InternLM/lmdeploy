@@ -18,6 +18,7 @@ from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs
 from lmdeploy.pytorch.models.patch import build_patched_model
+from lmdeploy.pytorch.models.qwen3_vl import Qwen3VLVisionPatchEmbed
 from lmdeploy.pytorch.models.qwen4 import Qwen4GatedRMSNorm, Qwen4MoeTopKRouter
 from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4Indexer
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
@@ -332,6 +333,7 @@ def test_qwen4_checkpoint_weight_formats(fp8):
 def test_qwen4_vision_weights_stay_bf16(fp8):
     model, config = _build_cpu_model(fp8, multimodal=True)
     assert config.use_mrope
+    assert model.visual.patch_embed.use_linear_projection
     param = model.visual.blocks[0].attn.qkv.weight
     key = 'model.visual.blocks.0.attn.qkv.weight'
     weight = torch.arange(param.numel()).reshape_as(param).remainder(13)
@@ -345,6 +347,27 @@ def test_qwen4_vision_weights_stay_bf16(fp8):
     text_model, config = _build_cpu_model(fp8, multimodal=True, language_model_only=True)
     assert not config.use_mrope and text_model.visual is None
     text_model.load_weights([(key, weight.bfloat16())])
+
+
+@torch.inference_mode()
+def test_flattened_vision_patch_projection_preserves_checkpoint_layout():
+    config = SimpleNamespace(patch_size=2, temporal_patch_size=2, in_channels=3, hidden_size=32)
+    patch_embed = Qwen3VLVisionPatchEmbed(config, dtype=torch.bfloat16, use_linear_projection=True)
+    pixels = torch.arange(96, dtype=torch.float32).reshape(4, 24) / 128 - 0.5
+    weight = torch.arange(768, dtype=torch.float32).reshape(32, 3, 2, 2, 2) / 1024
+    bias = torch.arange(32, dtype=torch.float32) / 32
+    patch_embed.proj.weight.copy_(weight)
+    patch_embed.proj.bias.copy_(bias)
+    expected = torch.nn.functional.linear(pixels.bfloat16(), weight.bfloat16().flatten(1), bias.bfloat16())
+    torch.testing.assert_close(patch_embed(pixels), expected, rtol=0, atol=0)
+
+    qwen3_patch = Qwen3VLVisionPatchEmbed(config, dtype=torch.bfloat16)
+    qwen3_patch.load_state_dict(patch_embed.state_dict(), strict=True)
+    reference = qwen3_patch.proj(pixels.bfloat16().reshape(4, 3, 2, 2, 2)).reshape(4, 32)
+    calls = []
+    qwen3_patch.proj.register_forward_hook(lambda *_: calls.append(True))
+    torch.testing.assert_close(qwen3_patch(pixels), reference, rtol=0, atol=0)
+    assert calls == [True]
 
 
 @torch.inference_mode()

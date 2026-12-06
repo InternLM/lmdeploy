@@ -110,12 +110,18 @@ class Qwen3VLTextModel(Qwen3model):
 
 class Qwen3VLVisionPatchEmbed(nn.Module):
 
-    def __init__(self, config, dtype: torch.dtype = None, device: torch.device = None) -> None:
+    def __init__(self,
+                 config,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 *,
+                 use_linear_projection: bool = False) -> None:
         super().__init__()
         self.patch_size = config.patch_size
         self.temporal_patch_size = config.temporal_patch_size
         self.in_channels = config.in_channels
         self.embed_dim = config.hidden_size
+        self.use_linear_projection = use_linear_projection
 
         kernel_size = [self.temporal_patch_size, self.patch_size, self.patch_size]
         self.proj = nn.Conv3d(self.in_channels,
@@ -128,6 +134,11 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         target_dtype = self.proj.weight.dtype
+        if self.use_linear_projection:
+            # Each input row is already one complete, non-overlapping patch.
+            weight = self.proj.weight.flatten(1)
+            patches = hidden_states.view(-1, weight.size(1)).to(dtype=target_dtype)
+            return torch.nn.functional.linear(patches, weight, self.proj.bias)
         hidden_states = hidden_states.view(-1, self.in_channels, self.temporal_patch_size, self.patch_size,
                                            self.patch_size)
         hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
@@ -262,12 +273,15 @@ class Qwen3VLVisionModel(nn.Module):
                  dtype: torch.dtype = None,
                  device: torch.device = None,
                  prefix: str = '',
-                 norm_eps: float = 1e-6):
+                 norm_eps: float = 1e-6,
+                 *,
+                 linear_patch_projection: bool = False):
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
 
-        self.patch_embed = Qwen3VLVisionPatchEmbed(config=config, dtype=dtype, device=device)
+        self.patch_embed = Qwen3VLVisionPatchEmbed(config=config, dtype=dtype, device=device,
+                                                   use_linear_projection=linear_patch_projection)
 
         self.pos_embed = nn.Embedding(config.num_position_embeddings, config.hidden_size, dtype=dtype, device=device)
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)

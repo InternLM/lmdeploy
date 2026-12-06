@@ -542,7 +542,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                     or getattr(vision_config, 'deepstack_visual_indexes', None)):
                 raise ValueError('Unsupported Qwen4 vision geometry. Expected a 2x2 merge and no DeepStack.')
             self.visual = Qwen3VLVisionModel(vision_config, dtype=dtype, device=device, prefix='model.visual',
-                                            norm_eps=text_config.rms_norm_eps)
+                                            norm_eps=text_config.rms_norm_eps, linear_patch_projection=True)
             self.input_processor = Qwen4ImageInputProcessor(config, dtype)
         self._pending_weights: dict[str, _WeightTarget] | None = None
         if hopper_reference:
