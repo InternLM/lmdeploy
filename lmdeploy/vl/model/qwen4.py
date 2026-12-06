@@ -16,10 +16,11 @@ class Qwen4VisionModel(VisionModel):
 
     def build_preprocessor(self, trust_remote_code: bool = False):
         self.processor = AutoProcessor.from_pretrained(self.model_path, trust_remote_code=trust_remote_code)
-        if self.processor.image_token_id != self.hf_config.image_token_id:
+        self.image_token_id = self.processor.image_token_id
+        if self.image_token_id != self.hf_config.image_token_id:
             raise ValueError('Qwen4 processor and model must use the same image token ID.')
         self.mm_tokens = MultimodalSpecialTokens(image_token=self.processor.image_token,
-                                                  image_token_id=self.processor.image_token_id)
+                                                  image_token_id=self.image_token_id)
 
     @staticmethod
     def get_input_prompt(messages, chat_template, tools=None, chat_template_kwargs=None):

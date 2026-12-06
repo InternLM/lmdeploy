@@ -84,7 +84,7 @@ class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
         """Keep the actual KV head count while allocating only model-owned QSA
         pages."""
         if tp != 1 or device_type not in ('auto', 'cuda'):
-            raise ValueError('Qwen4 text inference requires CUDA with tp=1.')
+            raise ValueError('Qwen4 requires CUDA with tp=1.')
         if is_draft_model or spec_method is not None or num_spec_tokens:
             raise ValueError('Qwen4 does not yet support speculative decoding.')
         if enable_replayssm:
