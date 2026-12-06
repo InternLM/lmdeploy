@@ -456,6 +456,42 @@ def test_qsa_nvfp4_graph_width_preserves_eager_splits(length):
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+def test_qsa_index_query_rope_rejects_wrong_table_geometry():
+    query = torch.empty(2, 4, 128, dtype=torch.bfloat16)
+    cos = torch.empty(2, 64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match='nonempty'):
+        qwen4_qsa.rotate_qsa_index_query(query, (cos, cos[:1]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason='Hopper QSA indexer')
+def test_qsa_index_query_rope_rounds_only_rotary_features():
+    device = torch.device('cuda')
+    generator = torch.Generator(device=device).manual_seed(23)
+    query = torch.randn(3, 4, 136, dtype=torch.bfloat16, device=device, generator=generator)[..., 4:132]
+    angles = torch.linspace(-3, 2, 3 * 32, device=device).reshape(3, 1, 32)
+    cos = torch.empty(3, 72, dtype=query.dtype, device=device)[:, 4:68]
+    sin = torch.empty(3, 80, dtype=query.dtype, device=device)[:, 8:72]
+    cos.copy_(angles[:, 0].cos().repeat(1, 2))
+    sin.copy_(angles[:, 0].sin().repeat(1, 2))
+
+    lower, upper, tail = query.split((32, 32, 64), dim=-1)
+    c, s = (table[:, None, :32].double() for table in (cos, sin))
+    lower, upper = lower.double(), upper.double()
+    rotated_lower = (lower * c - (upper * s).bfloat16().double()).bfloat16()
+    rotated_upper = (lower * s + (upper * c).bfloat16().double()).bfloat16()
+    expected = torch.cat((rotated_lower, rotated_upper, tail), dim=-1).to(torch.float8_e4m3fn)
+    actual = qwen4_qsa.rotate_qsa_index_query(query, (cos, sin))
+    assert actual.dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0)
+
+    for bad_query, bad_tables in ((query.cpu(), (cos, sin)), (query.half(), (cos, sin)),
+                                  (query, (cos.cpu(), sin)),
+                                  (query, (cos, torch.empty(3, 128, dtype=query.dtype, device=device)[:, ::2]))):
+        with pytest.raises(ValueError, match='unit feature strides'):
+            qwen4_qsa.rotate_qsa_index_query(bad_query, bad_tables)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
                     reason='Hopper QSA indexer')
 @torch.inference_mode()

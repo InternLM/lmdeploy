@@ -8,7 +8,7 @@ from transformers import PretrainedConfig
 from lmdeploy.messages import QuantPolicy
 from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
-from lmdeploy.pytorch.config import BackendConfig, CacheConfig, QuantizationConfig
+from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig, QuantizationConfig
 from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
 from lmdeploy.pytorch.engine.cache_engine.layout import ContiguousStateCacheLayout, PackedStateCacheLayout
@@ -18,7 +18,8 @@ from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs
 from lmdeploy.pytorch.models.patch import build_patched_model
-from lmdeploy.pytorch.models.qwen4 import Qwen4MoeTopKRouter
+from lmdeploy.pytorch.models.qwen4 import Qwen4GatedRMSNorm, Qwen4MoeTopKRouter
+from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4Indexer
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
@@ -104,22 +105,34 @@ def test_qwen4_rejects_unsupported_numerics_on_cpu(numerics, message):
 def test_qwen4_hopper_reference_is_selected_per_model():
     from lmdeploy.pytorch.config import override_hf_config
 
-    def build(hopper_reference):
+    def build(hopper_reference, value_head_dim=128):
         config = _config()
         config.text_config.linear_key_head_dim = 128
-        config.text_config.linear_value_head_dim = 128
+        config.text_config.linear_value_head_dim = value_head_dim
         model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
         model_config.dtype = torch.bfloat16
         if hopper_reference:
             override_hf_config(model_config.hf_config, {'lmdeploy_qwen4_numerics': 'hopper_reference'})
         build_ctx = BuildModelContext(state_cache_is_indexed=True)
-        return build_patched_model(model_config, device=torch.device('cuda'), build_model_ctx=build_ctx)
+        return build_patched_model(model_config, build_model_ctx=build_ctx)
 
     default, reference = build(False), build(True)
     for model, expected in ((default, False), (reference, True), (build(False), False)):
-        assert model.model.layers[0].linear_attn.norm.hopper_reference is expected
-        assert model.model.layers[2].self_attn.hopper_reference is expected
-        assert model.model.layers[2].self_attn.indexer.hopper_reference is expected
+        for module_type, count in ((Qwen4GatedRMSNorm, 3), (Qwen4Attention, 1), (Qwen4Indexer, 1)):
+            modes = [module.hopper_reference for module in model.modules() if isinstance(module, module_type)]
+            assert modes == [expected] * count
+    with pytest.raises(ValueError, match='128-wide GDN value heads'):
+        build(True, value_head_dim=64)
+
+
+@pytest.mark.parametrize('spec_options', [
+    {'is_draft_model': True},
+    {'spec_method': 'qwen3_5_mtp'},
+    {'num_spec_tokens': 1},
+])
+def test_qwen4_rejects_speculative_config(spec_options):
+    with pytest.raises(ValueError, match='Qwen4 does not yet support speculative decoding'):
+        ModelConfig.from_hf_config(_config(), device_type='cuda', **spec_options)
 
 
 @pytest.mark.parametrize('sparse_kind', ['full_attention', 'indexed_attention'])
@@ -143,8 +156,6 @@ def test_qwen4_config_uses_indexed_state_and_operator_block_caches(sparse_kind):
         model_config.update_cache_config_func(CacheConfig(1, 64, 0, 0, quant_policy=QuantPolicy.FP8))
     with pytest.raises(ValueError, match='tp=1'):
         AutoModelConfigBuilder.build(config, tp=2)
-    with pytest.raises(ValueError, match='speculative'):
-        AutoModelConfigBuilder.build(config, spec_method='qwen3_5_mtp')
     config.quantization_config = dict(quant_method='modelopt', quant_algo='MIXED_PRECISION')
     with pytest.raises(ValueError, match='official dynamic'):
         AutoModelConfigBuilder.build(config)
