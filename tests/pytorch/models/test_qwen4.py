@@ -20,7 +20,6 @@ from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs
 from lmdeploy.pytorch.models.patch import build_patched_model
 from lmdeploy.pytorch.models.qwen4 import Qwen4GatedRMSNorm, Qwen4MoeTopKRouter
 from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4Indexer
-from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 from lmdeploy.pytorch.strategies.ar import ARStrategyFactory
@@ -166,9 +165,15 @@ def test_qwen4_config_uses_indexed_state_and_operator_block_caches(sparse_kind):
         (1, 64, {}, True, 64),
         (2, 65, {}, True, 128),
         (2, 2051, {}, True, 2051),
-        (2, 2052, {}, False, None),
-        (3, 24, {}, False, None),
+        (2, 2052, {}, True, 2051),
+        (3, 24, {}, True, 64),
+        (4, 16416, {}, True, 2051),
+        (4, 20480, {}, True, 2051),
+        (4, 20481, {}, False, None),
+        (5, 24, {}, False, None),
         (1, 24, {'capture_sizes': [2]}, False, None),
+        (3, 24, {'capture_sizes': [1, 2, 4]}, False, None),
+        (3, 24, {'capture_sizes': [3, 4]}, True, 64),
         (2, 24, {'is_decoding': False}, False, None),
         (2, 24, {'max_q_seqlen': 2}, False, None),
         (2, 24, {'ssm_state_meta': None}, False, None),
@@ -182,16 +187,16 @@ def test_qwen4_full_graph_dispatch(monkeypatch, batch, length, overrides, eligib
                           max_kv_seqlen=length, q_seqlens=torch.ones(batch, dtype=torch.long),
                           ssm_state_meta=SSMStateMetadata(state_ids[:, None], state_ids, state_ids[:, None]),
                           ssm_prefill_meta=None)
-    cache_config = CacheConfig(3, 64, 0, 160, cudagraph_capture_batch_sizes=overrides.get('capture_sizes'))
+    cache_config = CacheConfig(4, 64, 0, 400, cudagraph_capture_batch_sizes=overrides.get('capture_sizes'))
     context_kwargs['is_dummy'] = False
     context = SimpleNamespace(**(context_kwargs | overrides), cache_config=cache_config)
     with model.ctx_mgr.context(context):
         assert model.support_cuda_graph(inputs) is eligible
         if eligible:
-            assert model.get_cudagraph_extra_key() == (width, )
+            assert model.get_cudagraph_extra_key()[0] == width
 
 
-def test_qwen4_competitive_graph_requires_live_warmup_allocation(monkeypatch):
+def test_qwen4_competitive_graph_capacity_uses_only_usable_pages(monkeypatch):
     monkeypatch.setattr('lmdeploy.pytorch.models.qwen4_attention.qsa_graph_tile_size', lambda: 64)
     model, _ = _build_cpu_model()
     state_ids = torch.arange(2)
@@ -201,22 +206,46 @@ def test_qwen4_competitive_graph_requires_live_warmup_allocation(monkeypatch):
                               max_q_seqlen=1, max_kv_seqlen=1, q_seqlens=torch.ones(2, dtype=torch.long),
                               ssm_state_meta=SSMStateMetadata(state_ids[:, None], state_ids, state_ids[:, None]),
                               ssm_prefill_meta=None, cache_config=cache)
-    assert model.get_decode_warmup_variants() == ({}, {'qsa_warmup_len': 2052}, {'qsa_warmup_len': 4097})
+    assert model.get_decode_warmup_variants(2) == ({}, {'qsa_warmup_len': 2052}, {'qsa_warmup_len': 4097})
+    assert model.get_decode_warmup_variants(4) == ({},)
     with model.ctx_mgr.context(context):
         assert model.support_cuda_graph(inputs, qsa_warmup_len=4097)
         assert model.get_cudagraph_extra_key(qsa_warmup_len=4097) == (2051, 1040)
-        geometry = model._decode_graph_geometry(context, 4097)
         context.is_dummy = False
         context.max_kv_seqlen = 4160
-        assert not model.support_cuda_graph(inputs)
-        graph_meta = CudaGraphMeta(2, 2, 65, True, torch.device('cpu'))
-        model._competitive_graphs[2, geometry] = graph_meta
         assert model.support_cuda_graph(inputs)
+        assert model.get_cudagraph_extra_key() == (2051, 1040)
         context.max_kv_seqlen = 4161
         assert not model.support_cuda_graph(inputs)
-        context.max_kv_seqlen = 4160
-        del graph_meta
-        assert not model.support_cuda_graph(inputs)
+
+
+@pytest.mark.parametrize('max_batches,configured,expected', [
+    (4, None, [1, 2, 3, 4]),
+    (4, [1, 3], [1, 3, 4]),
+    (4, [1, 2, 4], [1, 2, 4]),
+    (8, None, [1, 2, 3, 4]),
+])
+def test_qwen4_runner_uses_exact_capture_batches(max_batches, configured, expected):
+    runner = object.__new__(CUDAGraphRunner)
+    runner.model, _ = _build_cpu_model()
+    runner.cache_config = CacheConfig(max_batches, 64, 0, 400, cudagraph_capture_batch_sizes=configured)
+    assert runner.get_capture_batch_sizes() == expected
+    for batch in expected:
+        assert runner._get_capture_tokens(batch) == batch
+
+
+def test_qwen4_only_admits_new_graphs_with_device_headroom(monkeypatch):
+    model, _ = _build_cpu_model()
+    available = 0
+    device = torch.device('cuda')
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda _: (available, 100 * 1024**3))
+    keys = [(3, True, False, 1, width) for width in range(64, 8 * 64 + 1, 64)]
+    key = (3, True, False, 1, 9 * 64)
+    assert not model.can_capture_cudagraph(key, (), device)
+    available = 20 * 1024**3
+    assert model.can_capture_cudagraph(key, (), device)
+    assert not model.can_capture_cudagraph(key, keys, device)
+    assert model.can_capture_cudagraph((3, True, False, 1, 2051, 5120), keys, device)
 
 
 @pytest.mark.parametrize('fp8', [False, True])

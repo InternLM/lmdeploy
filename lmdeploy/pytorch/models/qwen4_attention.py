@@ -26,7 +26,7 @@ _V_CACHE = 'qwen4_qsa_v'
 _INDEX_CACHE = 'qwen4_qsa_index'
 _PENDING_CACHE = 'qwen4_qsa_pending'
 _CACHE_NAMES = (_K_CACHE, _V_CACHE, _INDEX_CACHE, _PENDING_CACHE)
-_COMPETITIVE_KV_BUCKETS = (4096, 8192)
+_COMPETITIVE_KV_BUCKETS = (4096, 8192, 12288, 16384, 20480)
 _QSA_READER_TILE_BYTES = 32 * 1024**2
 
 
@@ -63,15 +63,20 @@ class Qwen4DecodeGraphGeometry:
 
     @property
     def key(self) -> tuple[int, ...]:
-        """Key by reader width, adding score width for competitive buckets."""
+        """With exact batch size, the reader width fixes the SM90 split shape."""
         if self.score_width:
             return self.reader_width, self.score_width
         return (self.reader_width, )
 
+    def fits_workspace(self, batch_size: int, topk: int) -> bool:
+        """Keep the same number of rows in each split-KV launch as eager."""
+        row_bytes = _workspace_row_bytes(self.reader_width, self.score_width, topk)
+        return batch_size * row_bytes <= min(_QSA_READER_TILE_BYTES, _score_workspace_bytes())
+
 
 def qsa_graph_warmup_lengths(ratio: int, budget: int) -> tuple[int, ...]:
-    """Return the first live length in each competitive graph bucket."""
-    return (budget + ratio, *(upper + 1 for upper in _COMPETITIVE_KV_BUCKETS[:-1]))
+    """Keep the original two competitive warmup buckets for BS1/2."""
+    return budget + ratio, _COMPETITIVE_KV_BUCKETS[0] + 1
 
 
 def qsa_decode_graph_geometry(max_kv_len: int | None, cache_config, ratio: int,
@@ -89,6 +94,8 @@ def qsa_decode_graph_geometry(max_kv_len: int | None, cache_config, ratio: int,
         for upper in _COMPETITIVE_KV_BUCKETS:
             if max_kv_len <= upper:
                 bound = min(upper, capacity)
+                # Eager uses the saturated reader width throughout this range.
+                # Only the score grid and logical block table need more columns.
                 return Qwen4DecodeGraphGeometry(bound, reader_width, bound // ratio)
     return None
 
@@ -183,11 +190,10 @@ class Qwen4AttentionMetaBuilder(CudaAttentionMetaBuilder[Qwen4AttentionMetadata,
         positions = torch.empty(shape, dtype=torch.int32, device=graph_meta.device)
         slots = torch.empty_like(positions)
         requests = torch.arange(graph_meta.max_batchs, dtype=torch.int32, device=graph_meta.device)
+        if not geometry.fits_workspace(graph_meta.max_batchs, self.budget // self.ratio):
+            raise ValueError('Qwen4 decode graph exceeds the QSA workspace budget.')
         visible_groups, scores = None, None
         if geometry.score_width:
-            row_bytes = _workspace_row_bytes(geometry.reader_width, geometry.score_width, self.budget // self.ratio)
-            if graph_meta.max_batchs * row_bytes > _score_workspace_bytes():
-                raise ValueError('Qwen4 competitive decode graph exceeds the QSA workspace budget.')
             visible_groups = torch.empty_like(positions)
             # QSA layers run in stream order and each writes its own visible
             # prefix before selection. They can share this graph-owned buffer.

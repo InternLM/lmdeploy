@@ -85,7 +85,10 @@ def test_qsa_plans_only_operator_rows_and_reuses_metadata():
 
 
 @_INTERPRETER
-@pytest.mark.parametrize('length,width,score_width', [(65, 128, 0), (2052, 2051, 1024), (4097, 2051, 2048)])
+@pytest.mark.parametrize('length,width,score_width', [
+    (65, 128, 0), (2052, 2051, 1024), (4097, 2051, 2048),
+    (8193, 2051, 3072), (12289, 2051, 4096), (16416, 2051, 5120)
+])
 def test_qsa_graph_metadata_reuses_storage_and_masks_dummy_rows(monkeypatch, length, width, score_width):
     monkeypatch.setattr(qwen4_attention, 'qsa_graph_tile_size', lambda: 64)
     builder = Qwen4AttentionMetaBuilder(4, 2048)
@@ -93,7 +96,7 @@ def test_qsa_graph_metadata_reuses_storage_and_masks_dummy_rows(monkeypatch, len
     pages = ((score_width * 4 or width) + 63) // 64
     table = torch.arange(2 * pages).reshape(pages, 2).T.flip((1, )).tolist()
     live = _step(table, [1, 1], [length - 1, 6], page_size=64, is_decoding=True)
-    live.cache_config.num_gpu_blocks = 256
+    live.cache_config.num_gpu_blocks = 321
     sequence = CudaSequenceMetadata.from_step_context(live)
     buffers = dict(block_offsets=sequence.block_offsets, cu_seqlens_q=sequence.cu_seqlens_q,
                    kv_seqlens=sequence.kv_seqlens)
@@ -123,7 +126,7 @@ def test_qsa_graph_metadata_reuses_storage_and_masks_dummy_rows(monkeypatch, len
 
     if score_width:
         assert graph.visible_groups.tolist() == [0, 0]
-    live.max_kv_seqlen = 8193
+    live.max_kv_seqlen = 20481
     with pytest.raises(ValueError, match='supported decode geometry'):
         builder.make_cudagraph_buffer(graph_meta, buffers, live)
 
@@ -409,22 +412,23 @@ def test_qsa_nvfp4_flashinfer_reader(prefill):
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
                     reason='Hopper QSA kernel')
 @pytest.mark.parametrize('length', [63, 65, 2049])
+@pytest.mark.parametrize('batch', [2, 3, 4])
 @torch.inference_mode()
-def test_qsa_nvfp4_graph_width_preserves_eager_splits(length):
+def test_qsa_nvfp4_graph_width_preserves_eager_splits(length, batch):
     sparse = pytest.importorskip('flashinfer.sparse')
     width = qwen4_attention.qsa_decode_graph_width(length, 4, 2048)
     if width is None:
         pytest.skip('FlashInfer graph split geometry is unavailable')
     device = torch.device('cuda')
     page_count = (width + 63) // 64
-    table = torch.arange(2 * page_count, dtype=torch.int32, device=device).reshape(2, page_count)
-    value_shape = (2 * page_count, 64, 2, 144)
+    table = torch.arange(batch * page_count, dtype=torch.int32, device=device).reshape(batch, page_count)
+    value_shape = (batch * page_count, 64, 2, 144)
     k, v = (torch.randint(256, value_shape, device=device, dtype=torch.uint8) for _ in range(2))
     k[..., 128:].fill_(0x38)
     v[..., 128:].fill_(0x38)
-    q = torch.randn(2, 16, 256, device=device, dtype=torch.bfloat16)
+    q = torch.randn(batch, 16, 256, device=device, dtype=torch.bfloat16)
     gate = torch.randn_like(q)
-    request = torch.arange(2, device=device, dtype=torch.int32)
+    request = torch.arange(batch, device=device, dtype=torch.int32)
     positions = torch.full_like(request, -1)
     out = torch.empty_like(q)
 
@@ -446,7 +450,7 @@ def test_qsa_nvfp4_graph_width_preserves_eager_splits(length):
 
     graph.replay()
     torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
-    positions.copy_(torch.tensor([length - 1, 6], device=device))
+    positions.copy_(torch.tensor([length - 1, *range(6, 6 + batch - 1)], device=device))
     graph.replay()
     expected = attend(length)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
@@ -494,29 +498,29 @@ def test_qsa_index_query_rope_rounds_only_rotary_features():
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
                     reason='Hopper QSA indexer')
+@pytest.mark.parametrize('batch,score_width', [(2, 2048), (3, 3072), (4, 5120)])
 @torch.inference_mode()
-def test_qsa_competitive_graph_uses_live_lengths_and_preserves_cutoff_ties():
+def test_qsa_competitive_graph_uses_live_lengths_and_preserves_cutoff_ties(batch, score_width):
     from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import sparse_index_topk
 
     device = torch.device('cuda')
-    score_width = 2048
     page_size = 64
-    page_count = 128
-    table = torch.arange(2 * page_count, dtype=torch.int32, device=device).reshape(page_count, 2).T.flip((1, ))
+    page_count = score_width * 4 // page_size
+    table = torch.arange(batch * page_count, dtype=torch.int32, device=device).reshape(page_count, batch).T.flip((1, ))
     table = table.contiguous()
-    keys = torch.zeros((2 * page_count, page_size // 4, 128), dtype=torch.uint8, device=device)
+    keys = torch.zeros((batch * page_count, page_size // 4, 128), dtype=torch.uint8, device=device)
     # A high-scoring group past the cutoff and zero-score ties everywhere else.
     keys[table[:, 32].long(), 0] = 0x38  # E4M3 1.0
     keys = keys.view(torch.float8_e4m3fn)
-    query = torch.ones((2, 4, 128), device=device).to(keys.dtype)
-    starts = torch.arange(3, dtype=torch.int32, device=device)
-    lengths = torch.zeros(2, dtype=torch.int32, device=device)
+    query = torch.ones((batch, 4, 128), device=device).to(keys.dtype)
+    starts = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    lengths = torch.zeros(batch, dtype=torch.int32, device=device)
     positions, slots, visible = (torch.empty_like(lengths) for _ in range(3))
-    scratch = torch.full((2, score_width), float('inf'), device=device)
+    scratch = torch.full((batch, score_width), float('inf'), device=device)
 
     def select(width, out=None):
         qwen4_qsa.fill_qsa_decode_coordinates(table, lengths, positions, slots, page_size, visible, 4)
-        scores = qwen4_qsa.score_qsa_index(query, keys, table, starts, visible, 0, 2, 1, width, 512, out)
+        scores = qwen4_qsa.score_qsa_index(query, keys, table, starts, visible, 0, batch, 1, width, 512, out)
         return sparse_index_topk(scores, visible, visible, 512, deterministic=True)
 
     graph = torch.cuda.CUDAGraph()
@@ -529,8 +533,9 @@ def test_qsa_competitive_graph_uses_live_lengths_and_preserves_cutoff_ties():
 
     graph.replay()
     assert (actual == -1).all()
-    assert slots.tolist() == [-1, -1]
-    for values in ([2052, 11], [67, 4099], [8190, 2051]):
+    assert slots.tolist() == [-1] * batch
+    for values in ([2052, 11, 19, 10], [67, 4099, 2051, 24], [score_width * 4 - 1, 2051, 79, 89]):
+        values = values[:batch]
         table.copy_(table.flip((0, )))
         lengths.copy_(torch.tensor(values, device=device))
         graph.replay()

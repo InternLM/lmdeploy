@@ -244,6 +244,9 @@ class CUDAGraphRunner(GraphRunner):
         graph_key = self.get_graph_key(**kwargs)
         runner = self._full_graph_runners.get(graph_key)
         if runner is None:
+            can_capture = getattr(self.model, 'can_capture_cudagraph', None)
+            if can_capture is not None and not can_capture(graph_key, self._full_graph_runners.keys(), self.device):
+                return self._forward_eager(**kwargs)
             return self._capture_full_graph(graph_key, kwargs)
 
         return runner.forward(**kwargs)
@@ -274,12 +277,12 @@ class CUDAGraphRunner(GraphRunner):
         # warmup output instead of replaying and applying the update twice.
         return output
 
-    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+    def get_decode_warmup_variants(self, batch_size: int | None = None) -> tuple[dict, ...]:
         if self.backend_config.device_type == 'cuda' and not self.backend_config.eager_mode:
             get_variants = getattr(self.model, 'get_decode_warmup_variants', None)
             if get_variants is not None:
-                return get_variants()
-        return super().get_decode_warmup_variants()
+                return get_variants(batch_size)
+        return super().get_decode_warmup_variants(batch_size)
 
     def __call__(self, **kwargs):
         """Run one model forward through the selected execution path."""
@@ -341,8 +344,12 @@ class CUDAGraphRunner(GraphRunner):
 
     def get_capture_batch_sizes(self) -> list[int]:
         """Capture batch sizes."""
-        if self.cache_config.cudagraph_capture_batch_sizes is not None:
-            self.cache_config.cudagraph_capture_batch_sizes = normalize_cudagraph_capture_batch_sizes(
-                self.cache_config.cudagraph_capture_batch_sizes, self.cache_config.max_batches)
-            return self.cache_config.cudagraph_capture_batch_sizes
-        return _get_capture_batch_size_impl(self.cache_config.max_batches)
+        max_batches = self.cache_config.max_batches
+        configured = self.cache_config.cudagraph_capture_batch_sizes
+        if configured is not None:
+            configured = normalize_cudagraph_capture_batch_sizes(configured, max_batches)
+            self.cache_config.cudagraph_capture_batch_sizes = configured
+        exact_sizes = getattr(self.model, 'cudagraph_exact_batch_sizes', None)
+        if exact_sizes is not None:
+            return [size for size in exact_sizes if size <= max_batches and (configured is None or size in configured)]
+        return configured if configured is not None else _get_capture_batch_size_impl(max_batches)
