@@ -1,3 +1,4 @@
+# Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Source: vLLM Qwen4 release f247de72ba79b767ef778ec3b8ae042f77f56c13

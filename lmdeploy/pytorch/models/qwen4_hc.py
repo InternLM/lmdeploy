@@ -18,7 +18,8 @@ def _use_triton(residual: torch.Tensor) -> bool:
 
 @cache
 def _sm90(device: torch.device) -> bool:
-    return device.type == 'cuda' and torch.version.cuda is not None and torch.cuda.get_device_capability(device) == (9, 0)
+    return (device.type == 'cuda' and torch.version.cuda is not None
+            and torch.cuda.get_device_capability(device) == (9, 0))
 
 
 def _plain_linear(module: nn.Module) -> bool:

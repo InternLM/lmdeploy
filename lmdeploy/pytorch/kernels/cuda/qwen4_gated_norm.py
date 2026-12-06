@@ -67,9 +67,8 @@ def _prefill_sigmoid_rms_norm(X, Z, W, Y, SeqIdx, CumulativeLengths, Sources, nr
     seq = tl.load(SeqIdx + rows // HEADS, valid, 0)
     start = tl.load(CumulativeLengths + seq)
     end = tl.load(CumulativeLengths + seq + 1)
-    # Use the complete fresh request's length for its reduction geometry.
-    # Decode, continuation and the immutable zero slot all retain their own
-    # scheduler semantics when requests are packed in a different order.
+    # The zero source slot identifies a fresh request, so its length covers
+    # its complete prefill even when packed with other requests.
     head_rows = (end - start) * HEADS
     valid = valid & (tl.load(Sources + seq) == 0) & (head_rows > LOWER) & (head_rows <= UPPER)
     x = tl.load(X + rows[:, None] * x_stride + cols[None, :], valid[:, None], 0.).to(tl.float32)

@@ -1,3 +1,4 @@
+# Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Source: vLLM Qwen4 release f247de72ba79b767ef778ec3b8ae042f77f56c13
@@ -38,44 +39,21 @@ class HcDownSiluFma:
         k: int,
         threadblock_size: int = 128,
         main_vec_width: int = 8,
-        tail_vec_width: int = 4,
         prefetch_weights: bool = False,
-        rank: int = 320,
+        rank: int = 256,
         hc: int = 4,
     ):
+        vector_tile = threadblock_size * main_vec_width
+        if k % vector_tile != 0:
+            raise ValueError('Qwen4 HC down projections need complete vector tiles.')
         self.threadblock_size = threadblock_size
         self.main_vec_width = main_vec_width
-        self.tail_vec_width = tail_vec_width
         self.prefetch_weights = prefetch_weights
         self.rank = rank
         self.hc = hc
         self.num_warps = threadblock_size // cute.arch.WARP_SIZE
-        self._init_k_tiles(k)
+        self.main_tiles = k // vector_tile
         self.main_prefetch_tiles = min(self.main_tiles, 8)
-
-    def _vectorized_elems(self, k_extent: int, vec_width: int) -> int:
-        vector_tile = vec_width * self.threadblock_size
-        return (k_extent // vector_tile) * vector_tile
-
-    def _init_k_tiles(self, k: int) -> None:
-        """Split K into vector loops, scalar rounds, and ragged tail."""
-        self.k_main_elems = self._vectorized_elems(k, self.main_vec_width)
-        self.k_after_main = k - self.k_main_elems
-        self.k_tail_elems = self._vectorized_elems(
-            self.k_after_main, self.tail_vec_width
-        )
-        self.k_done_all = self.k_main_elems + self.k_tail_elems
-        self.scalar_rem = k - self.k_done_all
-        self.ks_full = self.scalar_rem // self.threadblock_size
-        self.ks_part = self.scalar_rem % self.threadblock_size
-        self.k_scalar_full = self.ks_full * self.threadblock_size
-        self.k_part_offset = self.k_done_all + self.k_scalar_full
-        self.main_tiles = self.k_main_elems // (
-            self.main_vec_width * self.threadblock_size
-        )
-        self.tail_tiles = self.k_tail_elems // (
-            self.tail_vec_width * self.threadblock_size
-        )
 
     @cute.jit
     def _vector_fma(
@@ -85,7 +63,6 @@ class HcDownSiluFma:
         tB: cute.Tensor,
         M: cutlass.Constexpr,
         num_tiles: cutlass.Constexpr,
-        align_bytes: cutlass.Constexpr,
     ):
         for tile in cutlass.range_constexpr(num_tiles):
             bt = tB[None, tile]
@@ -141,26 +118,6 @@ class HcDownSiluFma:
         tB = cute.logical_divide(gB_vec, (None, (None, threadblock_size)))
         return tA[None, (None, (tidx, None))], tB[n_idx, (None, (tidx, None))]
 
-    def _make_k_slice(
-        self,
-        gX: cute.Tensor,
-        k_offset: cutlass.Constexpr,
-        k_extent: cutlass.Constexpr,
-    ):
-        k_layout_extent: cutlass.Constexpr = (
-            1 if const_expr(k_extent == 0) else k_extent
-        )
-
-        if const_expr(k_offset == 0):
-            return cute.local_tile(
-                gX, (cute.size(gX, mode=[0]), k_layout_extent), (0, 0)
-            )
-        return cute.local_tile(
-            cute.domain_offset((0, k_offset), gX),
-            (cute.size(gX, mode=[0]), k_layout_extent),
-            (0, 0),
-        )
-
     @cute.jit
     def __call__(
         self,
@@ -178,18 +135,10 @@ class HcDownSiluFma:
             gC,
             M,
             self.main_vec_width,
-            self.tail_vec_width,
             self.threadblock_size,
             self.num_warps,
-            self.k_main_elems,
-            self.k_tail_elems,
-            self.k_done_all,
-            self.ks_full,
-            self.ks_part,
-            self.k_scalar_full,
-            self.k_part_offset,
+            K_dim,
             self.main_tiles,
-            self.tail_tiles,
             self.rank,
             self.hc,
         ).launch(
@@ -208,18 +157,10 @@ class HcDownSiluFma:
         gC: cute.Tensor,
         M: cutlass.Constexpr,
         main_vec_width: cutlass.Constexpr,
-        tail_vec_width: cutlass.Constexpr,
         threadblock_size: cutlass.Constexpr,
         num_warps: cutlass.Constexpr,
-        k_main_elems: cutlass.Constexpr,
-        k_tail_elems: cutlass.Constexpr,
-        k_done_all: cutlass.Constexpr,
-        ks_full: cutlass.Constexpr,
-        ks_part: cutlass.Constexpr,
-        k_scalar_full: cutlass.Constexpr,
-        k_part_offset: cutlass.Constexpr,
+        k_extent: cutlass.Constexpr,
         main_tiles: cutlass.Constexpr,
-        tail_tiles: cutlass.Constexpr,
         rank: cutlass.Constexpr,
         hc: cutlass.Constexpr,
     ):
@@ -231,72 +172,22 @@ class HcDownSiluFma:
         acc = cute.make_rmem_tensor((M,), cutlass.Float32)
         acc.fill(0.0)
 
-        if const_expr(k_main_elems > 0):
-            gA_main = self._make_k_slice(gA, 0, k_main_elems)
-            gB_main = self._make_k_slice(gB, 0, k_main_elems)
-            gA_vec = cute.logical_divide(gA_main, (None, main_vec_width))
-            gB_vec = cute.logical_divide(gB_main, (None, main_vec_width))
-            tA, tB = self._make_thread_vector_slice(
-                gA_vec, gB_vec, tidx, n_idx, threadblock_size
+        gA_main = cute.local_tile(gA, (cute.size(gA, mode=[0]), k_extent), (0, 0))
+        gB_main = cute.local_tile(gB, (cute.size(gB, mode=[0]), k_extent), (0, 0))
+        gA_vec = cute.logical_divide(gA_main, (None, main_vec_width))
+        gB_vec = cute.logical_divide(gB_main, (None, main_vec_width))
+        tA, tB = self._make_thread_vector_slice(gA_vec, gB_vec, tidx, n_idx, threadblock_size)
+        if const_expr(self.prefetch_weights):
+            prefetch_tiles: cutlass.Constexpr = self.main_prefetch_tiles
+            prefetched_b = cute.make_rmem_tensor(
+                cute.make_layout((prefetch_tiles, main_vec_width), stride=(main_vec_width, 1)),
+                cutlass.BFloat16,
             )
-            if const_expr(self.prefetch_weights):
-                prefetch_tiles: cutlass.Constexpr = self.main_prefetch_tiles
-                prefetched_b = cute.make_rmem_tensor(
-                    cute.make_layout(
-                        (prefetch_tiles, main_vec_width),
-                        stride=(main_vec_width, 1),
-                    ),
-                    cutlass.BFloat16,
-                )
-                for tile in cutlass.range_constexpr(prefetch_tiles):
-                    cute.autovec_copy(tB[None, tile], prefetched_b[tile, None])
-
-
-        # 128-bit vectorized main loop
-        if const_expr(k_main_elems > 0):
-            if const_expr(self.prefetch_weights):
-                self._vector_fma_prefetched(
-                    acc,
-                    tA,
-                    tB,
-                    prefetched_b,
-                    M,
-                    main_tiles,
-                    prefetch_tiles,
-                )
-            else:
-                self._vector_fma(acc, tA, tB, M, main_tiles, 16)
-
-        # 64-bit vectorized tail (K remainder after main loop)
-        if const_expr(k_tail_elems > 0):
-            gA_tail = self._make_k_slice(gA, k_main_elems, k_tail_elems)
-            gB_tail = self._make_k_slice(gB, k_main_elems, k_tail_elems)
-            gA_tail_vec = cute.logical_divide(gA_tail, (None, tail_vec_width))
-            gB_tail_vec = cute.logical_divide(gB_tail, (None, tail_vec_width))
-            tA_t, tB_t = self._make_thread_vector_slice(
-                gA_tail_vec, gB_tail_vec, tidx, n_idx, threadblock_size
-            )
-            self._vector_fma(acc, tA_t, tB_t, M, tail_tiles, 8)
-
-        # Full scalar rounds use CuTe width-1 tiles; KS_PART is the ragged tail.
-        if const_expr(ks_full > 0):
-            gA_scalar = self._make_k_slice(gA, k_done_all, k_scalar_full)
-            gB_scalar = self._make_k_slice(gB, k_done_all, k_scalar_full)
-            gA_scalar_vec = cute.logical_divide(gA_scalar, (None, 1))
-            gB_scalar_vec = cute.logical_divide(gB_scalar, (None, 1))
-            tA_s, tB_s = self._make_thread_vector_slice(
-                gA_scalar_vec, gB_scalar_vec, tidx, n_idx, threadblock_size
-            )
-            self._vector_fma(acc, tA_s, tB_s, M, ks_full, 2)
-
-        # Only threads below KS_PART load the ragged tail.
-        if const_expr(ks_part > 0):
-            gA_part = self._make_k_slice(gA, k_part_offset, ks_part)
-            gB_part = self._make_k_slice(gB, k_part_offset, ks_part)
-            if tidx < ks_part:
-                bv2 = gB_part[n_idx, tidx].to(cutlass.Float32)
-                for m in cutlass.range_constexpr(M):
-                    acc[m] = acc[m] + gA_part[m, tidx].to(cutlass.Float32) * bv2
+            for tile in cutlass.range_constexpr(prefetch_tiles):
+                cute.autovec_copy(tB[None, tile], prefetched_b[tile, None])
+            self._vector_fma_prefetched(acc, tA, tB, prefetched_b, M, main_tiles, prefetch_tiles)
+        else:
+            self._vector_fma(acc, tA, tB, M, main_tiles)
 
         # Intra-warp shuffle reduction
         for m in cutlass.range_constexpr(M):

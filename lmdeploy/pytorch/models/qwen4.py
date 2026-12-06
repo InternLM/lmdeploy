@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from copy import copy
 from dataclasses import replace
 from functools import cache
+from inspect import signature
 from typing import Any, NamedTuple
 from weakref import WeakValueDictionary
 
@@ -67,7 +68,10 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             from flashinfer.gdn_prefill import chunk_gated_delta_rule
         except (ImportError, OSError):
             return None
-        return chunk_gated_delta_rule
+        required = {'initial_state', 'cu_seqlens', 'output_final_state', 'backend'}
+        if required <= signature(chunk_gated_delta_rule).parameters.keys():
+            return chunk_gated_delta_rule
+        return None
 
     def forward(self, hidden_states, past_key_value, meta, *, is_chunk=False):
         if (not _sm90(hidden_states.device) or hidden_states.dtype != torch.bfloat16 or torch.is_grad_enabled()
@@ -98,7 +102,8 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
                 or conv.dtype != torch.bfloat16 or conv.shape[1:] != (self.conv_dim, 3)
                 or state.dtype != torch.float32 or state.shape[1:] != (self.num_v_heads, 128, 128)
                 or state.stride()[1:] != (128 * 128, 128, 1) or conv.shape[0] != state.shape[0]
-                or not taps.device == conv.device == state.device == ids.input_state_ids.device == hidden_states.device):
+                or not taps.device == conv.device == state.device == hidden_states.device
+                or ids.input_state_ids.device != hidden_states.device):
             return super().forward(hidden_states, past_key_value, meta)
 
         from ..kernels.cuda import qwen4_gated_delta as gdn
@@ -120,10 +125,6 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             q, k, v = gdn.prefill_qkv(x, taps, conv, cu_seqlens, prefill.seq_idx, source,
                                       self.num_k_heads, self.num_v_heads)
             decay, beta = gdn.prefill_gates(a, b, self.A_log, self.dt_bias)
-            # Export after convolution reads are complete. The engine can
-            # reserve a destination aliasing this request's own source.
-            export = _export_conv_history(self.conv_dim, 4, x.dtype, x.stride(0), conv.stride(), source.dtype, False)
-            export(x.T, conv, source, dest, cu_seqlens, None, None)
             units = state.unsqueeze(1)
             offsets = torch.zeros_like(source)
             initial = _state_select(units, source, offsets)
@@ -131,6 +132,10 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             # the CP scan, whose rounding differs from the non-CP scan.
             core, final = chunk_gdn(q, k, v, decay, beta, initial_state=initial, cu_seqlens=cu_seqlens.int(),
                                     output_final_state=True, backend='flashinfer')
+            # Export after preparing both outputs. An output can alias its
+            # request's input slot, and slot zero is read-only.
+            export = _export_conv_history(self.conv_dim, 4, x.dtype, x.stride(0), conv.stride(), source.dtype, False)
+            export(x.T, conv, source, dest, cu_seqlens, None, None)
             valid = (source >= 0) & (source < state.size(0)) & (dest > 0) & (cu_seqlens.diff() > 0)
             _state_scatter(units, dest, offsets.masked_fill(~valid, -1), final)
 
