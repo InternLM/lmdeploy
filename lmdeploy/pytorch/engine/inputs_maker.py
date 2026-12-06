@@ -168,7 +168,7 @@ class InputsMakerConfig:
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
-            prefill_checkpoint_planner=cache_config.prefill_checkpoint_planner,
+            prefill_checkpoint_planner=getattr(cache_config, 'prefill_checkpoint_planner', None),
             **kwargs,
         )
 
