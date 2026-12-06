@@ -123,8 +123,10 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             units = state.unsqueeze(1)
             offsets = torch.zeros_like(source)
             initial = _state_select(units, source, offsets)
+            # Use the public SM90 dispatcher. For sparse batches it selects
+            # the CP scan, whose rounding differs from the non-CP scan.
             core, final = chunk_gdn(q, k, v, decay, beta, initial_state=initial, cu_seqlens=cu_seqlens.int(),
-                                    output_final_state=True, use_cp=False, backend='flashinfer')
+                                    output_final_state=True, backend='flashinfer')
             valid = (source >= 0) & (source < state.size(0)) & (dest > 0) & (cu_seqlens.diff() > 0)
             _state_scatter(units, dest, offsets.masked_fill(~valid, -1), final)
 
