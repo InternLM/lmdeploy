@@ -105,9 +105,19 @@ def _rotate_qsa_index_query(Query, Cos, Sin, Out, stride_q, stride_h, stride_cos
     tl.store(Out + (row * HEADS + head) * D + dims, result)
 
 
-def rotate_qsa_index_query(query, rotary_pos_emb):
-    """Round the index-query RoPE in BF16 before storing E4M3."""
+def rotate_qsa_index_query(query: torch.Tensor, rotary_pos_emb: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """Rotate the first 64 of 128 BF16 query features and return E4M3.
+
+    Cosine and sine use split-half RoPE tables of shape [rows, 64].
+    Rows and heads may be padded, with a unit stride across features.
+    """
     cos, sin = rotary_pos_emb
+    if (query.ndim != 3 or query.numel() == 0 or query.size(-1) != 128
+            or cos.shape != (query.size(0), 64) or sin.shape != cos.shape):
+        raise ValueError('Qwen4 index-query RoPE requires nonempty [rows, heads, 128] queries and [rows, 64] tables.')
+    if not query.is_cuda or any(t.device != query.device or t.dtype != torch.bfloat16 or t.layout != torch.strided
+                                or t.stride(-1) != 1 for t in (query, cos, sin)):
+        raise ValueError('Qwen4 index-query RoPE requires BF16 tensors on one CUDA device with unit feature strides.')
     rows, heads, dims = query.shape
     result = torch.empty(query.shape, dtype=torch.float8_e4m3fn, device=query.device)
     _rotate_qsa_index_query[(rows, heads)](
