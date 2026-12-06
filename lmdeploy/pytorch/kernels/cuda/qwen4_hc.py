@@ -237,7 +237,8 @@ def _hc_combine_norm_sm90(Residual, Block, Injection, Weight, Out, Normalized, B
 
 def hc_combine_norm_sm90(residual: torch.Tensor, block: torch.Tensor, injection: torch.Tensor, weight: torch.Tensor,
                          eps: float) -> tuple[torch.Tensor, torch.Tensor]:
-    """Write the BF16 residual and its next HC normalization in a single pass."""
+    """Write the BF16 residual and its next HC normalization in a single
+    pass."""
     updated = torch.empty_like(residual)
     normalized = torch.empty_like(residual)
     _hc_combine_norm_sm90[(residual.numel() // 2048,)](

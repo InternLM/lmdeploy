@@ -24,7 +24,8 @@ from .indexed_chunk_state import _is_h200, indexed_chunk_state_fwd
 
 @cache
 def _wide_output_kernel():
-    """Resolve the installed FLA 0.5.2 JIT kernel under its dispatch wrappers."""
+    """Resolve the installed FLA 0.5.2 JIT kernel under its dispatch
+    wrappers."""
     try:
         from fla.ops.common.chunk_o import chunk_fwd_kernel_o
     except ImportError:
@@ -39,7 +40,8 @@ def _wide_output_kernel():
 
 def _try_wide_gdn_output(q, k, v, h, g, scale, cu_seqlens, chunk_indices, state_v_first):
     if (q.shape[0] != 1 or q.shape[1] < 512 or q.shape[1] % 64 or q.shape[2:] not in ((16, 128), (32, 128))
-            or k.shape != q.shape or v.shape != (*q.shape[:2], 32, 128) or q.dtype != torch.bfloat16 or not q.is_cuda or not state_v_first or cu_seqlens is None
+            or k.shape != q.shape or v.shape != (*q.shape[:2], 32, 128) or q.dtype != torch.bfloat16
+            or not q.is_cuda or not state_v_first or cu_seqlens is None
             or cu_seqlens.numel() != 2 or not _is_h200(q.device)):
         return None
     kernel = _wide_output_kernel()

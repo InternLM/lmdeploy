@@ -193,7 +193,8 @@ class Qwen4GatedResidual(nn.Module):
 
     def combine_and_normalize(self, hyper_input: torch.Tensor, block_output: torch.Tensor, injection: torch.Tensor,
                               next_hc: 'Qwen4GatedResidual') -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Apply the current writeback and optionally prepare the next HC read."""
+        """Apply the current writeback and optionally prepare the next HC
+        read."""
         weight = next_hc.hc_norm.weight
         leading = hyper_input.shape[:-1]
         if (self.block_inject_weight is not None and injection is not None and _use_triton(hyper_input)

@@ -18,32 +18,32 @@
 
 namespace {
 
-constexpr int kThreads = 512;
-constexpr int kSample = 4096;
-constexpr int kCapacity = 4096;
-constexpr int kTopK = 512;
-constexpr int kTarget = kCapacity / 2;
-constexpr int kIdBits = 18;
-constexpr unsigned kIdMask = (1u << kIdBits) - 1;
-constexpr unsigned kWarp = 0xffffffffu;
-using Scan = cub::BlockScan<int, kThreads>;
-using Sort = cub::BlockRadixSort<unsigned, kThreads, 1>;
+constexpr int      kThreads  = 512;
+constexpr int      kSample   = 4096;
+constexpr int      kCapacity = 4096;
+constexpr int      kTopK     = 512;
+constexpr int      kTarget   = kCapacity / 2;
+constexpr int      kIdBits   = 18;
+constexpr unsigned kIdMask   = (1u << kIdBits) - 1;
+constexpr unsigned kWarp     = 0xffffffffu;
+using Scan                   = cub::BlockScan<int, kThreads>;
+using Sort                   = cub::BlockRadixSort<unsigned, kThreads, 1>;
 
 struct Storage {
     // Candidates are no longer needed when the final ID sort starts.
     union {
         struct {
-            uint2 candidates[kCapacity];
+            uint2             candidates[kCapacity];
             Scan::TempStorage scan;
         } select;
         Sort::TempStorage sort;
     } work;
-    int histogram[2048];
+    int      histogram[2048];
     unsigned ids[kTopK];
-    int count;
-    int equal_count;
-    int rank;
-    int bin;
+    int      count;
+    int      equal_count;
+    int      rank;
+    int      bin;
 };
 
 __device__ unsigned score_key(float value)
@@ -58,14 +58,14 @@ __device__ unsigned score_key(float value)
 __device__ unsigned coarse_bin(float value)
 {
     const unsigned bits = __half_as_ushort(__float2half_rn(value));
-    const unsigned key = (bits & 0x8000u) ? bits ^ 0xffffu : bits ^ 0x8000u;
+    const unsigned key  = (bits & 0x8000u) ? bits ^ 0xffffu : bits ^ 0x8000u;
     return key >> 5;
 }
 
 __device__ unsigned sample_floor(int bin)
 {
-    const unsigned key = static_cast<unsigned>(bin) << 5;
-    const auto bits = static_cast<unsigned short>((key & 0x8000u) ? key ^ 0x8000u : key ^ 0xffffu);
+    const unsigned key  = static_cast<unsigned>(bin) << 5;
+    const auto     bits = static_cast<unsigned short>((key & 0x8000u) ? key ^ 0x8000u : key ^ 0xffffu);
     return score_key(__half2float(__ushort_as_half(bits)));
 }
 
@@ -85,8 +85,8 @@ template<int Bins>
 __device__ void select_bin(Storage& s)
 {
     constexpr int items = (Bins + kThreads - 1) / kThreads;
-    const int base = Bins - 1 - threadIdx.x * items;
-    int sums[items];
+    const int     base  = Bins - 1 - threadIdx.x * items;
+    int           sums[items];
 #pragma unroll
     for (int j = 0; j < items; ++j) {
         sums[j] = base >= j ? s.histogram[base - j] : 0;
@@ -98,7 +98,7 @@ __device__ void select_bin(Storage& s)
     for (int j = 0; j < items; ++j) {
         const int bin = base - j;
         if (bin >= 0 && sums[j] >= rank && sums[j] - s.histogram[bin] < rank) {
-            s.bin = bin;
+            s.bin  = bin;
             s.rank = rank - (sums[j] - s.histogram[bin]);
         }
     }
@@ -107,8 +107,8 @@ __device__ void select_bin(Storage& s)
 
 __device__ int warp_reserve(Storage& s, int hits, int equals)
 {
-    const int lane = threadIdx.x & 31;
-    int inclusive = hits | (equals << 16);
+    const int lane      = threadIdx.x & 31;
+    int       inclusive = hits | (equals << 16);
 #pragma unroll
     for (int delta = 1; delta < 32; delta *= 2) {
         const int previous = __shfl_up_sync(kWarp, inclusive, delta);
@@ -135,26 +135,27 @@ __device__ float score_from_key(unsigned key)
 
 __device__ void gather(Storage& s, const float* row, int length, float cutoff)
 {
-    constexpr int items = 16;
-    const int tid = threadIdx.x;
-    const bool aligned = (reinterpret_cast<uintptr_t>(row) & 15) == 0;
+    constexpr int items   = 16;
+    const int     tid     = threadIdx.x;
+    const bool    aligned = (reinterpret_cast<uintptr_t>(row) & 15) == 0;
     for (int base = 0; base < length; base += kThreads * items) {
-        float score[items];
-        unsigned hits = 0;
+        float    score[items];
+        unsigned hits   = 0;
         unsigned equals = 0;
 #pragma unroll
         for (int j = 0; j < items; j += 4) {
             const int i = base + (tid + (j / 4) * kThreads) * 4;
-            float4 v{};
+            float4    v{};
             if (aligned && base + kThreads * items <= length) {
                 v = *reinterpret_cast<const float4*>(row + i);
-            } else {
+            }
+            else {
                 v.x = i < length ? row[i] : 0.0f;
                 v.y = i + 1 < length ? row[i + 1] : 0.0f;
                 v.z = i + 2 < length ? row[i + 2] : 0.0f;
                 v.w = i + 3 < length ? row[i + 3] : 0.0f;
             }
-            score[j] = v.x;
+            score[j]     = v.x;
             score[j + 1] = v.y;
             score[j + 2] = v.z;
             score[j + 3] = v.w;
@@ -170,8 +171,8 @@ __device__ void gather(Storage& s, const float* row, int length, float cutoff)
         }
         int offset = warp_reserve(s, __popc(hits), __popc(equals));
         while (hits && offset < kCapacity) {
-            const int j = __ffs(hits) - 1;
-            const int id = base + (tid + (j / 4) * kThreads) * 4 + (j % 4);
+            const int j                        = __ffs(hits) - 1;
+            const int id                       = base + (tid + (j / 4) * kThreads) * 4 + (j % 4);
             s.work.select.candidates[offset++] = make_uint2(id, score_key(score[j]));
             hits &= hits - 1;
         }
@@ -193,11 +194,11 @@ __device__ uint2 candidate_at(const Storage& s, const float* row, int i, int len
 template<bool Buffered, bool Tie>
 __device__ unsigned refine(Storage& s, const float* row, int count, unsigned cutoff)
 {
-    constexpr int bits = Tie ? 9 : 8;
-    constexpr unsigned mask = (1u << bits) - 1;
-    constexpr int high = Tie ? 9 : 24;
-    unsigned prefix = 0;
-    unsigned seen = 0;
+    constexpr int      bits   = Tie ? 9 : 8;
+    constexpr unsigned mask   = (1u << bits) - 1;
+    constexpr int      high   = Tie ? 9 : 24;
+    unsigned           prefix = 0;
+    unsigned           seen   = 0;
 #pragma unroll
     for (int shift = high; shift >= 0; shift -= bits) {
         if (threadIdx.x <= mask) {
@@ -205,10 +206,10 @@ __device__ unsigned refine(Storage& s, const float* row, int count, unsigned cut
         }
         __syncthreads();
         for (int base = 0; base < count; base += kThreads) {
-            const int i = base + threadIdx.x;
-            const uint2 pair = candidate_at<Buffered>(s, row, i, count);
-            const unsigned key = Tie ? kIdMask - pair.x : pair.y;
-            const bool active = i < count && (!Tie || pair.y == cutoff) && (key & seen) == prefix;
+            const int      i      = base + threadIdx.x;
+            const uint2    pair   = candidate_at<Buffered>(s, row, i, count);
+            const unsigned key    = Tie ? kIdMask - pair.x : pair.y;
+            const bool     active = i < count && (!Tie || pair.y == cutoff) && (key & seen) == prefix;
             histogram_add(s.histogram, (key >> shift) & mask, active);
         }
         __syncthreads();
@@ -227,8 +228,8 @@ __device__ void select_and_emit(Storage& s, const float* row, int32_t* dst, int 
     }
     __syncthreads();
     const unsigned cutoff = refine<Buffered, false>(s, row, count, 0);
-    const int tied = s.histogram[s.bin];
-    const int need = s.rank;
+    const int      tied   = s.histogram[s.bin];
+    const int      need   = s.rank;
     __syncthreads();
     if (tied == count) {
         if constexpr (!Buffered) {
@@ -248,12 +249,12 @@ __device__ void select_and_emit(Storage& s, const float* row, int32_t* dst, int 
     }
     __syncthreads();
     for (int base = 0; base < count; base += kThreads) {
-        const int i = base + threadIdx.x;
-        const uint2 pair = candidate_at<Buffered>(s, row, i, count);
-        const bool keep = i < count && (pair.y > cutoff || (pair.y == cutoff && pair.x <= last_tie));
-        const unsigned mask = __ballot_sync(kWarp, keep);
-        const int lane = threadIdx.x & 31;
-        int offset = 0;
+        const int      i      = base + threadIdx.x;
+        const uint2    pair   = candidate_at<Buffered>(s, row, i, count);
+        const bool     keep   = i < count && (pair.y > cutoff || (pair.y == cutoff && pair.x <= last_tie));
+        const unsigned mask   = __ballot_sync(kWarp, keep);
+        const int      lane   = threadIdx.x & 31;
+        int            offset = 0;
         if (lane == 0 && mask) {
             offset = atomicAdd(&s.count, __popc(mask));
         }
@@ -268,8 +269,8 @@ __device__ void select_and_emit(Storage& s, const float* row, int32_t* dst, int 
     dst[threadIdx.x] = ids[0];
 }
 
-__device__ void emit_pivot_ties(Storage& s, const float* row, int32_t* dst,
-                                       int length, float cutoff, int strict_count, int equal_count)
+__device__ void
+emit_pivot_ties(Storage& s, const float* row, int32_t* dst, int length, float cutoff, int strict_count, int equal_count)
 {
     const int tid = threadIdx.x;
     if (equal_count == length) {
@@ -281,9 +282,9 @@ __device__ void emit_pivot_ties(Storage& s, const float* row, int32_t* dst,
     }
     int seen = 0;
     for (int base = 0; base < length && seen < kTopK - strict_count; base += kThreads) {
-        const int id = base + tid;
+        const int  id   = base + tid;
         const bool keep = id < length && row[id] == cutoff;
-        int before, total;
+        int        before, total;
         Scan(s.work.select.scan).ExclusiveSum(static_cast<int>(keep), before, total);
         if (keep && strict_count + seen + before < kTopK) {
             s.ids[strict_count + seen + before] = id;
@@ -296,14 +297,14 @@ __device__ void emit_pivot_ties(Storage& s, const float* row, int32_t* dst,
     dst[tid] = ids[0];
 }
 
-__device__ __forceinline__ void dispatch_row(
-    const float* scores, const int32_t* lengths, int32_t* output, uint8_t* fallback, int64_t stride, int width)
+__device__ __forceinline__ void
+dispatch_row(const float* scores, const int32_t* lengths, int32_t* output, uint8_t* fallback, int64_t stride, int width)
 {
     __shared__ Storage s;
-    const int tid = threadIdx.x;
-    const int length = max(0, min(lengths[blockIdx.x], width));
-    const float* row = scores + blockIdx.x * stride;
-    int32_t* dst = output + static_cast<int64_t>(blockIdx.x) * kTopK;
+    const int          tid    = threadIdx.x;
+    const int          length = max(0, min(lengths[blockIdx.x], width));
+    const float*       row    = scores + blockIdx.x * stride;
+    int32_t*           dst    = output + static_cast<int64_t>(blockIdx.x) * kTopK;
     if (length <= kTopK) {
         dst[tid] = tid < length ? tid : -1;
         if (fallback && tid == 0) {
@@ -320,8 +321,8 @@ __device__ __forceinline__ void dispatch_row(
     }
     const int sample_rank = max(1, kTarget * kSample / length);
     if (tid == 0) {
-        s.rank = sample_rank;
-        s.count = 0;
+        s.rank        = sample_rank;
+        s.count       = 0;
         s.equal_count = 0;
     }
     for (int bin = tid; bin < 2048; bin += kThreads) {
@@ -330,15 +331,15 @@ __device__ __forceinline__ void dispatch_row(
     __syncthreads();
 
     for (int i = tid; i < kSample; i += kThreads) {
-        const int index = (i / 32) * (length / (kSample / 32)) + i % 32;
-        const float value = row[index];
+        const int   index           = (i / 32) * (length / (kSample / 32)) + i % 32;
+        const float value           = row[index];
         s.work.select.candidates[i] = make_uint2(index, score_key(value));
         histogram_add(s.histogram, coarse_bin(value), true);
     }
     __syncthreads();
     select_bin<2048>(s);
-    const int admitted = sample_rank - s.rank + s.histogram[s.bin];
-    unsigned approximate = sample_floor(s.bin);
+    const int admitted    = sample_rank - s.rank + s.histogram[s.bin];
+    unsigned  approximate = sample_floor(s.bin);
     __syncthreads();
     // Tighten an unusually populous coarse bin using the original FP32 sample.
     if (static_cast<int64_t>(admitted) * length > static_cast<int64_t>(kCapacity) * kSample) {
@@ -355,7 +356,7 @@ __device__ __forceinline__ void dispatch_row(
     const int count = s.count, equals = s.equal_count;
     // The guessed cutoff only rejects smaller scores. It is safe to solve
     // the exact rank in shared memory when the full candidate set fits.
-    const bool buffered = count >= kTopK && count <= kCapacity;
+    const bool buffered  = count >= kTopK && count <= kCapacity;
     const bool use_pivot = count < kTopK && count + equals >= kTopK;
     __syncthreads();
     if (fallback && tid == 0) {
@@ -363,7 +364,8 @@ __device__ __forceinline__ void dispatch_row(
     }
     if (buffered) {
         select_and_emit<true>(s, row, dst, count);
-    } else if (use_pivot) {
+    }
+    else if (use_pivot) {
         emit_pivot_ties(s, row, dst, length, cutoff, count, equals);
     }
     // Rows outside the bounded result are dispatched together through the
@@ -385,18 +387,26 @@ extern "C" int lmdeploy_qwen4_sampled_topk_abi()
     return 1;
 }
 
-extern "C" int lmdeploy_qwen4_sampled_topk(const float* scores, const int32_t* lengths, int32_t* output,
-                                         uint8_t* fallback, int rows, int width, int64_t stride,
-                                         int device, cudaStream_t stream)
+extern "C" int lmdeploy_qwen4_sampled_topk(const float*   scores,
+                                           const int32_t* lengths,
+                                           int32_t*       output,
+                                           uint8_t*       fallback,
+                                           int            rows,
+                                           int            width,
+                                           int64_t        stride,
+                                           int            device,
+                                           cudaStream_t   stream)
 {
     if (!scores || !lengths || !output || !fallback || rows <= 0 || width <= 0 || width > (1 << kIdBits)
         || stride < width || stride > INT64_MAX / rows
         || ((reinterpret_cast<uintptr_t>(scores) | reinterpret_cast<uintptr_t>(lengths)
-             | reinterpret_cast<uintptr_t>(output)) & 3) != 0) {
+             | reinterpret_cast<uintptr_t>(output))
+            & 3)
+               != 0) {
         return cudaErrorInvalidValue;
     }
-    int current = -1;
-    auto status = cudaGetDevice(&current);
+    int  current = -1;
+    auto status  = cudaGetDevice(&current);
     if (status != cudaSuccess) {
         return status;
     }
@@ -405,7 +415,7 @@ extern "C" int lmdeploy_qwen4_sampled_topk(const float* scores, const int32_t* l
     }
 #if CUDART_VERSION >= 12080
     int owner = -1;
-    status = cudaStreamGetDevice(stream, &owner);
+    status    = cudaStreamGetDevice(stream, &owner);
     if (status != cudaSuccess) {
         return status;
     }

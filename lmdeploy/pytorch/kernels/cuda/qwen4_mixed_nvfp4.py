@@ -18,9 +18,8 @@ _FLASHINFER_QSA_HEADER_SHA256 = 'e3b4241a4dc80de1e126fb05cacd10c3a7eead560dfa2b0
 def _reader_source(header: bytes) -> str | None:
     """Adapt the installed FlashInfer kernel entries, preserving their bodies.
 
-    The SHA covers the entire FlashInfer 0.7.6 header at
-    ebf047a43bf84a2d0a635d25c697b51f4addded9. Keep its notice and annotate
-    our launch-only modifications in the source passed to the compiler.
+    The SHA covers the entire FlashInfer 0.7.6 header at ebf047a43bf84a2d0a635d25c697b51f4addded9. Keep its notice and
+    annotate our launch-only modifications in the source passed to the compiler.
     """
     if sha256(header).hexdigest() != _FLASHINFER_QSA_HEADER_SHA256:
         return None
@@ -112,7 +111,8 @@ def _compile_reader(include: Path, source: str):
         @T.prim_func
         def qwen4_mixed_nvfp4_reader(Q: T.StridedTensor[(rows, 16, 256), (q_stride, 256, 1), T.bfloat16],
                       Key: T.StridedTensor[(blocks, 64, 2, 144), (page_stride, token_stride, head_stride, 1), T.uint8],
-                      Value: T.StridedTensor[(blocks, 64, 2, 144), (page_stride, token_stride, head_stride, 1), T.uint8],
+                      Value: T.StridedTensor[(blocks, 64, 2, 144),
+                                             (page_stride, token_stride, head_stride, 1), T.uint8],
                       Indices: T.Tensor[(rows, index_width), T.int32],
                       BlockMap: T.StridedTensor[(requests, table_width), (table_stride, 1), T.int32],
                       Request: T.Tensor[(rows,), T.int32],
@@ -131,7 +131,8 @@ def _compile_reader(include: Path, source: str):
             with T.Kernel(rows, 16, threads=32, prelude=cuda_source):
                 T.evaluate(T.call_extern('int32', 'flashinfer::qsa_sparse_paged::merge_qwen4_window',
                                          Gate.data, T.access_ptr(Out, 'w'), T.access_ptr(Partial, 'rw'),
-                                         T.access_ptr(Lse, 'rw'), rows, out_stride, full_rows, full_splits, tail_splits))
+                                         T.access_ptr(Lse, 'rw'), rows, out_stride, full_rows, full_splits,
+                                         tail_splits))
 
         return qwen4_mixed_nvfp4_reader
 

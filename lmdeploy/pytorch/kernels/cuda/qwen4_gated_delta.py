@@ -202,7 +202,8 @@ def _indexed_prefill_gates(A, B, LogScale, Bias, G, Beta, N: tl.constexpr,
 
 
 def indexed_prefill_inputs(x, weight, conv, source, a, b, a_log_exp, dt_bias, *, grouped_qk=False):
-    """Prepare one indexed Qwen4 prefill with the existing BF16 and FP32 boundaries."""
+    """Prepare one indexed Qwen4 prefill with the existing BF16 and FP32
+    boundaries."""
     rows = x.size(0)
     q_heads = 16 if grouped_qk else 32
     q, k = (x.new_empty((1, rows, q_heads, 128)) for _ in range(2))
