@@ -53,6 +53,7 @@ def test_exact_kv_never_publishes_a_checkpoint_with_another_request_pages():
     _, access = _submit(owner, producer)
     lifecycle.publish_save(producer)
     owner.acknowledge(access.access_id)
+    producer_node = producer.prefix_cache.trie_cursor
 
     # The branch matches the first page's IDs but has no state at that boundary.
     branch_tokens = tokens[:64] + [3] * 100
@@ -68,6 +69,12 @@ def test_exact_kv_never_publishes_a_checkpoint_with_another_request_pages():
     trie.allocate(branch)
     assert branch.prefix_cache.trie_cursor.prefix_len == 0
     assert lifecycle.evict(1) == 1
+    assert producer_node.is_attached()
+    retry = scheduler.add_session(2).add_sequence(tokens)
+    trie.match(retry)
+    assert retry.num_history_ids == 0 and retry.num_blocks == 0
+    assert not retry.prefix_cache.restore.is_selected
+
     trie.allocate(branch)
     node = branch.prefix_cache.trie_cursor
     assert node.prefix_len == 128 and node.block_id == branch.logical_blocks[1]
