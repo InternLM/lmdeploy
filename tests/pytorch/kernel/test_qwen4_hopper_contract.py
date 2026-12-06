@@ -107,50 +107,150 @@ def test_gdn_decode_graph_owns_only_valid_destinations_with_strided_pools():
     from lmdeploy.pytorch.kernels.cuda.qwen4_gated_delta import decode_conv, decode_recurrent
 
     gen = torch.Generator(device='cuda').manual_seed(286)
-    units, key_heads, value_heads = 7, 2, 4
+    units, key_heads, value_heads = 12, 2, 4
     channels = (2 * key_heads + value_heads) * 128
 
     def rand(shape, dtype):
         return torch.randn(shape, generator=gen, device='cuda', dtype=dtype) * 0.125
 
-    # The layer view has both a nonzero storage offset and a per-unit gap.
-    conv_backing = rand((units, 2, channels, 3), torch.bfloat16)
-    recurrent_backing = rand((units, 2, value_heads, 128, 128), torch.float32)
-    conv, recurrent = conv_backing[:, 1], recurrent_backing[:, 1]
-    source = torch.tensor([1, 2, -1, units, 3, 4], device='cuda')
-    dest = torch.tensor([5, 2, 6, 6, 0, units], device='cuda')
-    x = rand((6, channels), torch.bfloat16)
+    # Both pools have a nonzero storage offset, a per-unit gap, and an
+    # allocated neighbor past the last legal unit to detect boundary writes.
+    conv_backing = rand((units + 1, 2, channels, 3), torch.bfloat16)
+    recurrent_backing = rand((units + 1, 2, value_heads, 128, 128), torch.float32)
+    conv, recurrent = conv_backing[:units, 1], recurrent_backing[:units, 1]
+    conv[0].zero_()
+    recurrent[0].zero_()
+    source_ids = [1, 2, -1, units, 3, 4, 1, 0, 3, units - 2]
+    dest_ids = [5, 2, 6, 8, 0, units, -1, 7, -2, units - 1]
+    source = torch.tensor(source_ids, device='cuda')
+    dest = torch.tensor(dest_ids, device='cuda')
+    rows = len(source_ids)
+    x = rand((rows, channels), torch.bfloat16)
     weight = rand((channels, 4), torch.bfloat16)
-    a = rand((6, value_heads), torch.bfloat16)
-    b = rand((6, value_heads), torch.bfloat16)
+    a = rand((rows, value_heads), torch.bfloat16)
+    b = rand((rows, value_heads), torch.bfloat16)
     a_log = rand((value_heads,), torch.float32)
     dt_bias = rand((value_heads,), torch.float32)
 
-    def run():
-        filtered = decode_conv(x, weight, conv, source, dest)
-        return decode_recurrent(filtered, a, b, a_log, dt_bias, recurrent, source, dest, key_heads, value_heads)
+    def run(x_row, a_row, b_row, conv_pool, state_pool, src, dst):
+        filtered = decode_conv(x_row, weight, conv_pool, src, dst)
+        out = decode_recurrent(filtered, a_row, b_row, a_log, dt_bias, state_pool, src, dst, key_heads, value_heads)
+        return filtered, out
 
     before_conv, before_state = conv_backing.clone(), recurrent_backing.clone()
-    eager = run()
+    eager = run(x, a, b, conv, recurrent, source, dest)
     after_conv, after_state = conv_backing.clone(), recurrent_backing.clone()
-    untouched = [0, 1, 3, 4, 6]
-    assert torch.equal(after_conv[untouched], before_conv[untouched])
-    assert torch.equal(after_state[untouched], before_state[untouched])
-    assert torch.equal(after_conv[:, 0], before_conv[:, 0])
-    assert torch.equal(after_state[:, 0], before_state[:, 0])
-    assert torch.equal(after_conv[5, 1, :, :-1], before_conv[1, 1, :, 1:])
-    assert torch.equal(after_conv[5, 1, :, -1], x[0])
-    assert torch.equal(after_conv[2, 1, :, -1], x[1])
-    assert not torch.equal(after_state[5, 1], before_state[5, 1])
-    assert not torch.equal(after_state[2, 1], before_state[2, 1])
-    assert torch.count_nonzero(eager[2:4]) == 0
+    expected_conv, expected_state = before_conv.clone(), before_state.clone()
+    for i, (src, dst) in enumerate(zip(source_ids, dest_ids, strict=True)):
+        if not 0 <= src < units:
+            assert all(torch.count_nonzero(value[i]) == 0 for value in eager)
+            continue
+        # A private scratch destination observes the same read even when
+        # the submitted destination is zero, negative or out of range.
+        isolated_conv = before_conv.clone()
+        isolated_state = before_state.clone()
+        reference_dst = torch.tensor([6], device='cuda')
+        isolated = run(x[i:i+1], a[i:i+1], b[i:i+1], isolated_conv[:units, 1], isolated_state[:units, 1],
+                       source[i:i+1], reference_dst)
+        for actual, expected in zip(eager, isolated, strict=True):
+            assert torch.equal(actual[i:i+1].view(torch.int16), expected.view(torch.int16))
+        if 0 < dst < units:
+            expected_conv[dst, 1] = isolated_conv[6, 1]
+            expected_state[dst, 1] = isolated_state[6, 1]
+            assert torch.equal(expected_conv[dst, 1, :, :2], before_conv[src, 1, :, 1:])
+            assert torch.equal(expected_conv[dst, 1, :, 2], x[i])
+            assert not torch.equal(expected_state[dst, 1], before_state[dst, 1])
+    assert torch.equal(after_conv.view(torch.int16), expected_conv.view(torch.int16))
+    assert torch.equal(after_state.view(torch.int32), expected_state.view(torch.int32))
 
     conv_backing.copy_(before_conv)
     recurrent_backing.copy_(before_state)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = run()
+        captured = run(x, a, b, conv, recurrent, source, dest)
     graph.replay()
-    assert torch.equal(eager.view(torch.int16), captured.view(torch.int16))
-    assert torch.equal(after_conv.view(torch.int16), conv_backing.view(torch.int16))
-    assert torch.equal(after_state.view(torch.int32), recurrent_backing.view(torch.int32))
+    for actual, expected in zip(captured, eager, strict=True):
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(conv_backing.view(torch.int16), expected_conv.view(torch.int16))
+    assert torch.equal(recurrent_backing.view(torch.int32), expected_state.view(torch.int32))
+
+    # Change the device buffers at the same addresses after capture.
+    conv_backing.copy_(before_conv)
+    recurrent_backing.copy_(before_state)
+    source.fill_(-1)
+    dest.fill_(units - 1)
+    graph.replay()
+    assert all(torch.count_nonzero(value) == 0 for value in captured)
+    assert torch.equal(conv_backing.view(torch.int16), before_conv.view(torch.int16))
+    assert torch.equal(recurrent_backing.view(torch.int32), before_state.view(torch.int32))
+
+
+@torch.inference_mode()
+def test_gdn_native_prefill_exports_only_owned_nonempty_rows(monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
+    from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+    from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
+    from lmdeploy.pytorch.model_inputs import BuildModelContext
+    from lmdeploy.pytorch.models.patch import build_model_context
+    from lmdeploy.pytorch.models.qwen4 import Qwen4GatedDeltaNet
+
+    config = SimpleNamespace(hidden_size=128, hidden_act='silu', rms_norm_eps=1e-6, linear_conv_kernel_dim=4,
+                             linear_key_head_dim=128, linear_value_head_dim=128, linear_num_key_heads=2,
+                             linear_num_value_heads=4)
+    device = torch.device('cuda')
+    chunk_gdn = Qwen4GatedDeltaNet._hopper_chunk_gdn()
+    if chunk_gdn is None:
+        pytest.skip('Requires the FlashInfer Hopper GDN API')
+    build_ctx = BuildModelContext(state_cache_is_indexed=True)
+    with get_device_manager().context(DeviceContext('cuda')), build_model_context(build_ctx):
+        layer = Qwen4GatedDeltaNet(config, 0, torch.bfloat16, device, output_gate_activation='sigmoid')
+    gen = torch.Generator(device=device).manual_seed(854)
+    for param in layer.parameters():
+        param.uniform_(-0.12, 0.12, generator=gen)
+
+    units = 10
+    lengths = [0, 1, 2, 3, 1, 2, 2, 1, 4]
+    source_ids = [2, 1, 0, 3, 4, 2, -1, units, 5]
+    dest_ids = [8, 1, 7, 0, -1, units, 6, 9, 9]
+    source = torch.tensor(source_ids, device=device)
+    dest = torch.tensor(dest_ids, device=device)[:, None]
+    prefill = SSMPrefillMetadata.from_lengths(lengths, [0 if i == 0 else 8 for i in source_ids]).to_device(device)
+    ids = SSMStateMetadata(dest, source, dest)
+    meta = CudaCompactGatedDeltaMeta(sum(lengths), False, ids, prefill)
+
+    conv_backing = torch.randn((units + 1, 2, layer.conv_dim, 3), device=device, dtype=torch.bfloat16, generator=gen)
+    ssm_backing = torch.randn((units + 1, 2, layer.num_v_heads, 128, 128), device=device, generator=gen) * 0.125
+    conv, ssm = conv_backing[:units, 1], ssm_backing[:units, 1]
+    conv[0].zero_()
+    ssm[0].zero_()
+    hidden = torch.randn((1, sum(lengths), config.hidden_size), device=device, dtype=torch.bfloat16, generator=gen)
+    projected = layer.in_proj_qkv(hidden)[0]
+    expected_conv, expected_ssm = conv_backing.clone(), ssm_backing.clone()
+    events = []
+
+    def scan(*args, **kwargs):
+        initial = kwargs['initial_state'].clone()
+        core, final = chunk_gdn(*args, **kwargs)
+        events.append((initial, final))
+        return core, final
+
+    monkeypatch.setattr(layer, '_hopper_chunk_gdn', lambda: scan)
+    out = layer(hidden, (conv, ssm), meta)
+    assert out.shape == hidden.shape and torch.isfinite(out).all()
+    ((initial, final),) = events
+    start = 0
+    for i, (length, src, dst) in enumerate(zip(lengths, source_ids, dest_ids, strict=True)):
+        valid_source = 0 <= src < units
+        if valid_source:
+            assert torch.equal(initial[i], expected_ssm[src, 1])
+        else:
+            assert torch.count_nonzero(initial[i]) == 0
+        if valid_source and 0 < dst < units and length:
+            qkv = projected[start:start+length].T
+            expected_conv[dst, 1] = torch.cat((expected_conv[src, 1], qkv), dim=-1)[:, -3:]
+            expected_ssm[dst, 1] = final[i]
+        start += length
+    assert torch.equal(conv_backing.view(torch.int16), expected_conv.view(torch.int16))
+    assert torch.equal(ssm_backing.view(torch.int32), expected_ssm.view(torch.int32))
