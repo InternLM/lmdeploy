@@ -476,7 +476,14 @@ class Qwen4Attention(nn.Module):
                 # Keep the audited reader splits. The score workspace already
                 # accounts for expanded indices for each row in this window.
                 all_indices = expand_qsa_selection(metadata.positions[start:end], groups, topk, ratio, width)
-            for offset in range(start, end, merged_reader_rows):
+            consumed = 0
+            if all_indices is not None and merged_reader_rows == reader_rows:
+                from lmdeploy.pytorch.kernels.cuda.qwen4_mixed_nvfp4 import read_qwen4_nvfp4_window
+
+                consumed = read_qwen4_nvfp4_window(
+                    query[start:end], key_cache, value_cache, all_indices, metadata.block_table,
+                    metadata.token_to_request[start:end], gate[start:end], output[start:end], reader_rows)
+            for offset in range(start + consumed, end, merged_reader_rows):
                 stop = min(offset + merged_reader_rows, end)
                 if all_indices is None:
                     indices = expand_qsa_selection(
