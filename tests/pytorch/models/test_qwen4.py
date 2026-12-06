@@ -77,12 +77,22 @@ def _config(fp8=False):
     return config
 
 
-def _build_cpu_model(fp8=False, **text_overrides):
+def _build_cpu_model(fp8=False, *, multimodal=False, language_model_only=False, **text_overrides):
     config = _config(fp8)
+    if multimodal:
+        config.vision_config = PretrainedConfig(
+            hidden_size=32, intermediate_size=64, hidden_act='gelu_pytorch_tanh',
+            out_hidden_size=128, num_heads=4, num_position_embeddings=16, depth=1,
+            patch_size=2, temporal_patch_size=2, in_channels=3, spatial_merge_size=2,
+            deepstack_visual_indexes=[])
+        config.image_token_id = 127
+        config.text_config.rope_parameters = dict(
+            rope_type='default', mrope_section=[11, 11, 10], mrope_interleaved=True)
     config.text_config.update(text_overrides)
-    model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
+    model_config = AutoModelConfigBuilder.build(config, device_type='cuda', language_model_only=language_model_only)
     model_config.dtype = torch.bfloat16
-    build_ctx = BuildModelContext(state_cache_is_indexed=model_config.state_cache_is_indexed,
+    build_ctx = BuildModelContext(language_model_only=language_model_only,
+                                  state_cache_is_indexed=model_config.state_cache_is_indexed,
                                   quant_config=QuantizationConfig.from_config(config))
     model = build_patched_model(model_config, device=torch.device('cpu'), build_model_ctx=build_ctx)
     return model, model_config
@@ -315,6 +325,66 @@ def test_qwen4_checkpoint_weight_formats(fp8):
 
     with pytest.raises(ValueError, match='duplicate Qwen4 checkpoint tensor'):
         model.load_weights([(prefix + 'linear_attn.in_proj_b.weight', projection_b)])
+
+
+@pytest.mark.parametrize('fp8', [False, True])
+@torch.inference_mode()
+def test_qwen4_vision_weights_stay_bf16(fp8):
+    model, config = _build_cpu_model(fp8, multimodal=True)
+    assert config.use_mrope
+    param = model.visual.blocks[0].attn.qkv.weight
+    key = 'model.visual.blocks.0.attn.qkv.weight'
+    weight = torch.arange(param.numel()).reshape_as(param).remainder(13)
+    with pytest.raises(ValueError, match='must be BF16'):
+        model.load_weights([(key, weight.float())])
+    model.load_weights([(key, weight.bfloat16())])
+    torch.testing.assert_close(param, weight.bfloat16())
+    with pytest.raises(ValueError, match='duplicate Qwen4 checkpoint tensor'):
+        model.load_weights([(key, weight.bfloat16())])
+
+    text_model, config = _build_cpu_model(fp8, multimodal=True, language_model_only=True)
+    assert not config.use_mrope and text_model.visual is None
+    text_model.load_weights([(key, weight.bfloat16())])
+
+
+@torch.inference_mode()
+def test_qwen4_merges_images_at_packed_offsets(monkeypatch):
+    from lmdeploy.vl.constants import Modality
+
+    model, _ = _build_cpu_model(multimodal=True)
+    model.get_input_embeddings().weight.fill_(1)
+    placeholder = model.config.image_token_id
+
+    def image(start, height, width):
+        return dict(modality=Modality.IMAGE, offset=(start, start + 2), image_token_id=placeholder,
+                    pixel_values=torch.ones(8, 24), image_grid_thw=torch.tensor([1, height, width]))
+
+    processor = model.get_input_processor()
+    images = [processor.preprocess_input([], [item]).input_multimodals
+              for item in (image(5, 2, 4), image(18, 4, 2))]
+    assert images[0]['mm_data'][0].mrope_pos_ids.tolist() == [[0, 0, 0], [0, 0, 1]]
+    assert images[1]['mm_data'][0].mrope_pos_ids.tolist() == [[0, 0, 0], [0, 1, 0]]
+    expected_rows = torch.arange(2, 6, dtype=torch.bfloat16).reshape(-1, 1).expand(4, 128)
+
+    def visual(pixels, *, cu_seqlens, rotary_pos_emb, pos_embeds):
+        assert pixels.shape == (16, 24)
+        assert cu_seqlens.tolist() == [8, 16]
+        return expected_rows, []
+
+    monkeypatch.setattr(model.visual, 'forward', visual)
+    # A plain text request contains the same ID and must keep its token embedding.
+    input_ids = torch.tensor([[1, placeholder, placeholder, 2, placeholder, 3, 4, 5, placeholder, placeholder]])
+    context = SimpleNamespace(input_ids=input_ids, position_ids=torch.arange(10)[None],
+                              mrope_position_ids=torch.zeros(3, 10, dtype=torch.long), input_embeddings=None,
+                              input_multimodals=[images[0], {}, images[1]], q_start_loc=torch.tensor([0, 4, 6]),
+                              q_seqlens=torch.tensor([4, 2, 4]), kv_seqlens=torch.tensor([8, 2, 20]),
+                              attn_metadata=None)
+    prepared = model.prepare_inputs_for_generation([], context=context)
+    expected = torch.ones((1, 10, 128), dtype=torch.bfloat16)
+    expected[0, [1, 2, 8, 9]] = expected_rows
+    torch.testing.assert_close(prepared['inputs_embeds'], expected)
+    assert prepared['input_ids'] is input_ids
+    assert prepared['mrope_position_ids'] is context.mrope_position_ids
 
 
 @torch.inference_mode()

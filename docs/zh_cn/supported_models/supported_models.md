@@ -81,7 +81,7 @@
 |                    QWen2                     |   0.5B - 72B    | LLM  |    Yes    |   Yes   |   No    | Yes  |  Yes  |
 |                   Qwen2.5                    |   0.5B - 72B    | LLM  |    Yes    |   Yes   |   No    | Yes  |  Yes  |
 |                    Qwen3                     |   0.6B - 235B   | LLM  |    Yes    |   Yes   |  Yes\*  |  -   |  Yes  |
-|                Qwen4-35B-A3B                 |     35B-A3B     | LLM  |   BF16    |    -    |    -    | FP8  |   -   |
+|                Qwen4-35B-A3B                 |     35B-A3B     | MLLM |   BF16    |    -    |    -    | FP8  |   -   |
 |                   QWen3.5                    |    0.8B-397B    | MLLM |    Yes    |   No    |   No    |  No  |  No   |
 |                  Qwen3-Omni                  |     30B-A3B     | MLLM |    Yes    |   No    |   No    |  No  |  No   |
 |                  QWen3-Next                  |       80B       | LLM  |    Yes    |   No    |   No    |  No  |  No   |
@@ -129,7 +129,11 @@
 |                Phi-3.5-vision                |      4.2B       | MLLM |    Yes    |   Yes   |   No    |  -   |   -   |
 |                     SDAR                     |    1.7B-30B     | LLM  |    Yes    |   Yes   |   No    |  -   |   -   |
 
-Qwen4-35B-A3B 支持单卡 H200 文本生成，可加载 BF16 或官方 FP8 权重。安装 `flashinfer-qsa` 扩展依赖以启用原生 NVFP4 KV Cache。启动参数为 `--backend pytorch --language-model-only --trust-remote-code --max-batch-size 4 --session-len 20480`。使用 FlashInfer 0.7.6 时，实际 batch size 为 1 至 4 的单 token decode 可复用 CUDA Graph。超过 2,051 token 时使用竞争式稀疏选择，graph 桶上限为 4,096、8,192、12,288、16,384 和 20,480 token。引擎按需捕获额外桶，超出容量或捕获预算时使用 eager 执行。`--eager-mode` 可关闭图回放。引擎为稀疏打分预留工作显存（`LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB`，默认 512 MiB）。N-gram 嵌入表存放在 GPU 上，聊天输入由权重目录中的 Python tokenizer 编码。
+Qwen4-35B-A3B 在单卡 H200 的 PyTorch 后端接受文本和静态图像。BF16 与官方 FP8 权重均使用 BF16 视觉编码器。安装 `flashinfer-qsa` 扩展依赖以启用原生 NVFP4 KV Cache。聊天输入由权重目录中的 Python tokenizer 编码。
+
+可通过 [Python pipeline 和 chat 接口](../multi_modal/vl_pipeline.md) 传入图片，也可向 `/v1/chat/completions` 提交 `image_url` 内容。服务启动参数为 `--backend pytorch --trust-remote-code --max-batch-size 4 --session-len 6144`，同一配置也可处理纯文本请求。在 `PytorchEngineConfig` 中设置 `language_model_only=True` 或启动时传入 `--language-model-only` 可仅加载文本解码器。验收范围为静态图像与文本，视频和音频未验收。
+
+使用 FlashInfer 0.7.6 时，实际 batch size 为 1 至 4 的单 token decode 可复用 CUDA Graph。超过 2,051 token 时使用竞争式稀疏选择，graph 桶上限为 4,096、8,192、12,288、16,384 和 20,480 token。引擎按需捕获额外桶，超出容量或捕获预算时使用 eager 执行。`--eager-mode` 可关闭图回放。引擎为稀疏打分预留工作显存（`LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB`，默认 512 MiB）。N-gram 嵌入表存放在 GPU 上。
 
 Qwen4 在 Hopper 上处理长输入时，适用的负载可使用 Linux CUDA 构建提供的可选 CUB 选组算子。运行时先检查模块 ABI，临界分数相同的组优先选取较小的逻辑 ID，超出采样算子处理范围的行沿用已有的稳定选组路径。已安装的 FlashInfer 源码与支持版本匹配时，混合 split 的 NVFP4 读取路径可复用其原始计算实现。
 

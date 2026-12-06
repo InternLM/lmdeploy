@@ -143,7 +143,7 @@ def build_executor(
         block_size=cache_config.block_size,
         enable_replayssm=cache_config.enable_replayssm,
         replayssm_buffer_len=cache_config.replayssm_buffer_len,
-        language_model_only=misc_config.language_model_only,
+        language_model_only=getattr(misc_config, 'language_model_only', False),
     )
 
     if cache_config.enable_replayssm:

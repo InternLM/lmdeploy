@@ -708,6 +708,7 @@ class ModelConfig:
                 activations. Refer to `PyTorchEngineConfig` for details
             hf_overrides (dict[str, Any]): overrides for the HF config.
             model_format (str): the quantization format of the model.
+            language_model_only (bool): configure the model for text-only inputs.
         """
         from transformers import AutoConfig
 

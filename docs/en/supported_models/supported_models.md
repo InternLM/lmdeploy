@@ -80,7 +80,7 @@ The following tables detail the models supported by LMDeploy's TurboMind engine 
 |                    QWen2                     |   0.5B - 72B    | LLM  |    Yes    |   Yes   |   No    | Yes  |  Yes  |
 |                   Qwen2.5                    |   0.5B - 72B    | LLM  |    Yes    |   Yes   |   No    | Yes  |  Yes  |
 |                    Qwen3                     |   0.6B - 235B   | LLM  |    Yes    |   Yes   |  Yes\*  |  -   | Yes\* |
-|                Qwen4-35B-A3B                 |     35B-A3B     | LLM  |   BF16    |    -    |    -    | FP8  |   -   |
+|                Qwen4-35B-A3B                 |     35B-A3B     | MLLM |   BF16    |    -    |    -    | FP8  |   -   |
 |                  QWen3-Next                  |       80B       | LLM  |    Yes    |   No    |   No    |  No  |  No   |
 |                   QWen2-VL                   |     2B, 7B      | MLLM |    Yes    |   Yes   |   No    |  No  |  Yes  |
 |                  QWen2.5-VL                  |    3B - 72B     | MLLM |    Yes    |   No    |   No    |  No  |  No   |
@@ -128,7 +128,11 @@ The following tables detail the models supported by LMDeploy's TurboMind engine 
 |                    GLM-5                     |      754B       | LLM  |    Yes    |   No    |   No    |  No  |  No   |
 |                   GLM-5.2                    |      754B       | LLM  |    Yes    |   No    |   No    |  No  |  No   |
 
-Qwen4-35B-A3B supports text generation on a single Hopper H200 using the BF16 or official FP8 checkpoint. Install the `flashinfer-qsa` extra for the native NVFP4 KV cache. Use `--backend pytorch --language-model-only --trust-remote-code --max-batch-size 4 --session-len 20480`. With FlashInfer 0.7.6, single-token decode can replay CUDA graphs for exact batches of one through four requests. Contexts beyond 2,051 tokens use competitive sparse selection with graph buckets at 4,096, 8,192, 12,288, 16,384 and 20,480 tokens. The engine captures additional buckets on demand and uses eager execution when a capture exceeds its capacity or memory budget. Use `--eager-mode` to disable replay. The cache planner reserves the sparse score workspace (`LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB`, default 512 MiB). The N-gram embedding table resides on the GPU. The tokenizer uses the checkpoint's Python chat encoder.
+Qwen4-35B-A3B accepts text and still images on the PyTorch backend on a single Hopper H200. Both the BF16 and official FP8 checkpoints use a BF16 vision encoder. Install the `flashinfer-qsa` extra for the native NVFP4 KV cache. The tokenizer uses the checkpoint's Python chat encoder.
+
+Pass images to the [Python pipeline and chat APIs](../multi_modal/vl_pipeline.md) or send an `image_url` content part to `/v1/chat/completions`. Start the server with `--backend pytorch --trust-remote-code --max-batch-size 4 --session-len 6144`. The same configuration accepts text-only requests. Set `language_model_only=True` in `PytorchEngineConfig` or pass `--language-model-only` to load only the text decoder. Image support covers still images. Video and audio are outside the validated scope.
+
+With FlashInfer 0.7.6, single-token decode can replay CUDA graphs for exact batches of one through four requests. Contexts beyond 2,051 tokens use competitive sparse selection with graph buckets at 4,096, 8,192, 12,288, 16,384 and 20,480 tokens. The engine captures additional buckets on demand and uses eager execution when a capture exceeds its capacity or memory budget. Use `--eager-mode` to disable replay. The cache planner reserves the sparse score workspace (`LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB`, default 512 MiB). The N-gram embedding table resides on the GPU.
 
 For long Qwen4 prefill, eligible Hopper workloads can use the optional CUB selector included by the Linux CUDA build. The runtime checks the module ABI, selects the lowest group IDs at a cutoff tie and retains the existing stable selection path for rows outside the sampled kernel’s range. A mixed-split NVFP4 reader can reuse the installed FlashInfer header when its source matches the supported revision.
 

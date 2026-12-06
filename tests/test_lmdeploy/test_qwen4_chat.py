@@ -3,10 +3,14 @@ import asyncio
 from unittest.mock import Mock
 
 import pytest
+import torch
+from PIL import Image
 
 from lmdeploy.model import HFChatTemplate
 from lmdeploy.serve.anthropic.adapter import count_input_tokens
 from lmdeploy.serve.processors import MultimodalProcessor
+from lmdeploy.vl.model.base import MultimodalSpecialTokens
+from lmdeploy.vl.model.qwen4 import Qwen4VisionModel
 
 
 @pytest.mark.parametrize('continue_assistant', [False, True])
@@ -42,6 +46,43 @@ def test_qwen4_explicit_jinja_override(hf_media_template):
     messages = [dict(role='user', content='<think>')]
     ids = template.encode_qwen4_messages(messages, chat_template='override')
     assert ids == template.tokenizer.encode('override', add_special_tokens=False)
+
+
+def test_qwen4_expands_images_from_segment_ids_in_prompt_order():
+    image_id = 248056
+    template = HFChatTemplate.__new__(HFChatTemplate)
+    template.uses_qwen4_encoder = True
+    template.is_glm5_next = False
+    template.tokenizer = Mock()
+    segment_ids = [10, image_id, 11, image_id, 12]
+    template.tokenizer.apply_chat_template.return_value = segment_ids
+    first = Image.new('RGB', (64, 32), 'red')
+    second = Image.new('RGB', (32, 96), 'blue')
+    vision = Qwen4VisionModel.__new__(Qwen4VisionModel)
+    vision.mm_feature_dtype = torch.bfloat16
+    vision.mm_tokens = MultimodalSpecialTokens(image_token='<|image_pad|>', image_token_id=image_id)
+    expanded = [10, image_id, image_id, 11, image_id, image_id, image_id, 12]
+    vision.processor = Mock(return_value=dict(input_ids=torch.tensor([expanded]),
+                                              pixel_values=torch.arange(20).float().unsqueeze(-1),
+                                              image_grid_thw=torch.tensor([[1, 2, 4], [1, 6, 2]])))
+    encoder = Mock(model=vision, _uses_new_preprocess=True)
+
+    async def preprocess(messages, **kwargs):
+        return vision.preprocess(messages, **kwargs)
+
+    encoder.preprocess = preprocess
+    processor = MultimodalProcessor(None, template, encoder, backend='pytorch')
+    message = dict(role='user', content=[dict(type='image_data', image_data={'data': first}),
+                                        dict(type='text', text='literal <|image_pad|>'),
+                                        dict(type='image_data', image_data={'data': second})])
+    result = asyncio.run(processor.get_prompt_input([message], do_preprocess=True))
+    vision.processor.assert_called_once_with(input_ids=segment_ids, images=[first, second],
+                                             images_kwargs={}, return_tensors='pt')
+    assert result['input_ids'] == expanded
+    items = result['multimodal']
+    assert [item['offset'] for item in items] == [(1, 3), (4, 7)]
+    assert [item['pixel_values'][0].item() for item in items] == [0, 8]
+    assert all(item['pixel_values'].dtype == torch.bfloat16 for item in items)
 
 
 def test_encode_endpoint_uses_qwen4_segment_ids():

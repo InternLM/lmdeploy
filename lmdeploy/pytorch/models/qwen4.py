@@ -563,7 +563,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return self.model.embed_tokens
 
     def get_input_processor(self):
-        """Return the PyTorch image input processor when the tower is enabled."""
+        """Return the PyTorch image input processor when the tower is
+        enabled."""
         return self.input_processor
 
     def get_decode_warmup_variants(self, batch_size: int | None = None) -> tuple[dict, ...]:
@@ -584,8 +585,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
     def support_cuda_graph(self, input_ids, qsa_warmup_len=None, inputs_embeds=None, **kwargs):
         """Capture exact single-token decode with bounded QSA geometry."""
         context = self.ctx_mgr.current_context()
-        if (inputs_embeds is not None or not context.is_decoding or context.dp_meta is not None or context.enable_microbatch
-                or context.max_q_seqlen != 1 or enable_decode_torch_compile):
+        if (inputs_embeds is not None or not context.is_decoding or context.dp_meta is not None
+                or context.enable_microbatch or context.max_q_seqlen != 1 or enable_decode_torch_compile):
             return False
         compact = context.ssm_state_meta
         if (compact is None or compact.runtime_is_auxiliary or compact.partial_bank
