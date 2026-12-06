@@ -163,6 +163,8 @@ def get_decode_save_step(seq: 'SchedulerSequence', min_step: int, max_step: int)
 
 def limit_long_context_checkpoint(seq: 'SchedulerSequence', limit: int) -> int:
     """Cut only when an internal checkpoint cannot be exported directly."""
+    if seq._seq_meta.preserve_prefill_chunks:
+        return limit
     alignment = seq._seq_meta.prefill_save_alignment
     if alignment and seq._seq_meta.enable_prefix_caching and not seq._seq_meta.prefill_save_last_only:
         # Matching leaves at least one input for logits, so an identical prompt
@@ -227,7 +229,7 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
     if save_end is not None and start < save_end <= end:
         if stride and (save_end == end or (save_end - start) % stride == 0):
             checkpoint_step = save_end
-        else:
+        elif not seq._seq_meta.preserve_prefill_chunks:
             # Unsupported internal offsets keep the legacy cut. Last-only
             # policy still selects the same turn-wide checkpoint in both modes.
             end = save_end

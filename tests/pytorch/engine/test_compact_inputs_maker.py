@@ -794,6 +794,31 @@ def test_compact_prefill_save_alignment_allows_mixed_checkpoint_batch():
         _finish_store_maker(maker)
 
 
+def test_periodic_prefill_export_filters_before_reserving_slots(monkeypatch):
+    from lmdeploy.pytorch import qwen4_prefill
+
+    monkeypatch.setattr(qwen4_prefill, '_supports_periodic_checkpoints', lambda: True)
+    maker = _maker(1, budget=1200, prefix=True, block_size=64, checkpoint_budget=2)
+    maker.config.prefill_checkpoint_planner = qwen4_prefill.plan_qwen4_prefill_checkpoints
+    scheduler = maker.scheduler
+    scheduler.seq_meta.preserve_prefill_chunks = True
+    seqs = [scheduler.add_session(index).add_sequence([index] * length)
+            for index, length in enumerate((512, 547))]
+    try:
+        packet = maker._make_forward_inputs(True)
+        assert packet['running'] == seqs
+        assert packet['inputs'].seq_length.tolist() == [512, 547]
+        meta = packet['inputs'].ssm_prefill_meta
+        assert meta.checkpoint_interval == 512
+        assert meta.checkpoint_cu_starts.tolist() == [0, 1, 2]
+        assert meta.checkpoint_requests.tolist() == [-1, 1]
+        assert meta.checkpoint_ids[0] == -1 and meta.checkpoint_ids[1] > 0
+        assert not seqs[0].prefix_cache.pending_save.is_pending
+        assert seqs[1].prefix_cache.pending_save.step == 512
+    finally:
+        _finish_store_maker(maker)
+
+
 @pytest.mark.parametrize('compact', [False, True])
 def test_real_scheduler_and_inputmaker_emit_72_or_legacy_checkpoint_cut(compact):
     maker = _maker(1, budget=4096, prefix=True, block_size=64, checkpoint_budget=4, compact=compact)

@@ -8,7 +8,7 @@ metadata, dispatches it to the executor, and updates local running state.
 """
 import logging
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -139,6 +139,7 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     enable_replayssm: bool = False
+    prefill_checkpoint_planner: Callable | None = None
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -167,6 +168,7 @@ class InputsMakerConfig:
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
+            prefill_checkpoint_planner=cache_config.prefill_checkpoint_planner,
             **kwargs,
         )
 
@@ -1042,6 +1044,7 @@ class InputsMakerAsync:
                     torch.tensor(submitted_banks, dtype=torch.int64))
         state = None
         prefill = None
+        periodic = {}
         if inputs is not None:
             if inputs.is_decoding or inputs.ssm_state_meta is not None:
                 raise ValueError('Fresh compact packets must be unbound prefills; decode uses a delta.')
@@ -1063,6 +1066,9 @@ class InputsMakerAsync:
                         checkpoint = restore.node.state_checkpoint
                         if checkpoint is None or checkpoint.step != history:
                             raise ValueError('Compact source boundary must equal the prefill history length.')
+                planner = self.config.prefill_checkpoint_planner
+                if planner is not None:
+                    steps, periodic = planner(lengths, histories, steps, is_chunk=inputs.is_chunk)
             offsets = None if steps is None else [step - history if step else 0
                                                   for step, history in zip(steps, histories)]
             # Validate every export BEFORE reserving units, binding sources or
@@ -1132,7 +1138,7 @@ class InputsMakerAsync:
                             store_only.append(reference)
                     checkpoints = tuple(checkpoints)
                 ids = [reference.unit_id if reference is not None else -1 for reference in checkpoints]
-                prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64))
+                prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64), **periodic)
                 source_ids = torch.tensor(sources, dtype=torch.int64)
                 carrier = replace(carrier,
                                   kv_restore_plan=(self._make_kv_prefix_cache_copy_plan(restore_pairs)

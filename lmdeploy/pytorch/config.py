@@ -196,6 +196,8 @@ class CacheConfig:
     prefix_cache_block_aligned: bool = False
     # Preserve the producer's physical KV path and wait for compact state completion.
     prefix_cache_exact_kv: bool = False
+    # Model hook for checkpoint exports that observe the ordinary prefill plan.
+    prefill_checkpoint_planner: Callable | None = None
     prefix_cache_token_lookahead: int = 0
     # Requested feature flag; validated before allocating model/cache resources.
     enable_replayssm: bool = False

@@ -8,7 +8,7 @@ import torch
 
 import lmdeploy.pytorch.paging.prefill_scheduler as prefill_scheduler_module
 from lmdeploy.messages import KVTransferConfig
-from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
+from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step, plan_long_context_chunk
 from lmdeploy.pytorch.messages import InputEmbeddings, MessageStatus, SequenceMeta, UpdateTokenMode
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
@@ -622,6 +622,31 @@ def test_prefill_state_save_alignment_is_shared(hybrid, prefix_caching, store, e
         assert chunker.next_chunk_size()[0] == end - seq.num_history_ids
         assert chunker.is_last_chunk() == (end == ends[-1])
         seq.set_step(end)
+    scheduler.shutdown()
+
+
+@pytest.mark.parametrize('last_only', [False, True])
+def test_observed_prefill_checkpoint_does_not_cut_unaligned_geometry(last_only):
+    from lmdeploy.pytorch.engine.inputs_maker import LongContextChunker
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+    cache = CacheConfig(1, 64, 0, 64, max_prefill_token_num=610, enable_prefix_caching=True,
+                        prefill_save_last_only=last_only, prefill_save_alignment=64,
+                        states_shapes=[((2,), torch.float32)], num_state_caches=3,
+                        compact_state_capacity=SSMStateCapacity(3, 1),
+                        prefill_checkpoint_planner=lambda *args: None)
+    scheduler = Scheduler(SchedulerConfig(max_batches=1, max_session_len=4096), cache,
+                          seq_meta=SequenceMeta(64, strategy=ARSequenceStrategy()))
+    seq = scheduler.add_session(0).add_sequence(range(800))
+    assert scheduler.schedule(is_prefill=True).running == [seq]
+    assert seq.kv_token_limit == 610
+    maker = LongContextChunker(610)
+    maker.set_seq(seq)
+    assert maker.next_chunk_size()[0] == 610
+    assert plan_long_context_chunk(seq, 610).checkpoint_step == (0 if last_only else 576)
+    seq.set_step(610)
+    plan = plan_long_context_chunk(seq, 610)
+    assert plan.is_last_chunk and plan.chunk_size == 190 and plan.checkpoint_step == 0
     scheduler.shutdown()
 
 

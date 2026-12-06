@@ -263,3 +263,76 @@ def test_gdn_native_prefill_exports_only_owned_nonempty_rows(monkeypatch):
         start += length
     assert torch.equal(conv_backing.view(torch.int16), expected_conv.view(torch.int16))
     assert torch.equal(ssm_backing.view(torch.int32), expected_ssm.view(torch.int32))
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(('lengths', 'steps'), [([547, 65], (512, 64)), ([115] * 5, (64,) * 5)])
+def test_native_gdn_checkpoint_observes_the_same_packed_prefill(monkeypatch, lengths, steps):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
+    from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+    from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
+    from lmdeploy.pytorch.model_inputs import BuildModelContext
+    from lmdeploy.pytorch.models.patch import build_model_context
+    from lmdeploy.pytorch.models.qwen4 import Qwen4GatedDeltaNet
+    from lmdeploy.pytorch.qwen4_prefill import _supports_periodic_checkpoints, plan_qwen4_prefill_checkpoints
+
+    if not _supports_periodic_checkpoints():
+        pytest.skip('Requires the FlashInfer periodic checkpoint API')
+    device = torch.device('cuda')
+    config = SimpleNamespace(hidden_size=128, hidden_act='silu', rms_norm_eps=1e-6, linear_conv_kernel_dim=4,
+                             linear_key_head_dim=128, linear_value_head_dim=128, linear_num_key_heads=16,
+                             linear_num_value_heads=32)
+    with get_device_manager().context(DeviceContext('cuda')), build_model_context(
+            BuildModelContext(state_cache_is_indexed=True)):
+        layer = Qwen4GatedDeltaNet(config, 0, torch.bfloat16, device, output_gate_activation='sigmoid')
+    gen = torch.Generator(device=device).manual_seed(716)
+    for param in layer.parameters():
+        param.uniform_(-0.1, 0.1, generator=gen)
+
+    batch = len(lengths)
+    histories = [64] * batch
+    steps, layout = plan_qwen4_prefill_checkpoints(lengths, histories, tuple(64 + n for n in steps), is_chunk=False)
+    checkpoint_ids = [2 * batch + row + 1 if step else -1 for row, step in enumerate(steps)]
+    base = SSMPrefillMetadata.from_lengths(lengths, histories)
+    observed = SSMPrefillMetadata.from_lengths(
+        lengths, histories, checkpoint_ids=checkpoint_ids,
+        checkpoint_offsets=[step - history if step else 0 for step, history in zip(steps, histories, strict=True)])
+    observed = replace(observed, **layout)
+    sources = torch.arange(1, batch + 1, device=device)
+    targets = (sources + batch)[:, None].contiguous()
+    ids = SSMStateMetadata(targets, sources, targets)
+    units = 3 * batch + 2
+    conv = torch.randn(units, layer.conv_dim, 3, device=device, dtype=torch.bfloat16, generator=gen)
+    state = torch.randn(units, 32, 128, 128, device=device, generator=gen) * 0.01
+    hidden = torch.randn(1, sum(lengths), 128, device=device, dtype=torch.bfloat16, generator=gen)
+    scan = layer._hopper_chunk_gdn()
+    scratch = []
+
+    def observe(*args, **kwargs):
+        result = scan(*args, **kwargs)
+        scratch.append(kwargs.get('state_checkpoints'))
+        return result
+
+    monkeypatch.setattr(layer, '_hopper_chunk_gdn', lambda: observe)
+
+    def run(prefill):
+        pool = conv.clone(), state.clone()
+        meta = CudaCompactGatedDeltaMeta(sum(lengths), False, ids, prefill.to_device(device))
+        return layer(hidden, pool, meta), pool
+
+    baseline, expected = run(base)
+    output, pools = run(observed)
+    assert torch.equal(output, baseline)
+    assert scratch[0] is None and scratch[1].size(0) <= batch
+    qkv = layer.in_proj_qkv(hidden)[0]
+    for index, row in enumerate(observed.checkpoint_requests.tolist()):
+        if row >= 0:
+            boundary = base.cu_seqlens[row].item() + steps[row] - histories[row]
+            slot = checkpoint_ids[row]
+            expected[0][slot] = qkv[boundary - 3:boundary].T
+            expected[1][slot] = scratch[1][index]
+    assert torch.equal(pools[0].view(torch.int16), expected[0].view(torch.int16))
+    assert torch.equal(pools[1].view(torch.int32), expected[1].view(torch.int32))

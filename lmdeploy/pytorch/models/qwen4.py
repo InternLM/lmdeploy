@@ -7,7 +7,6 @@ from collections.abc import Iterable
 from copy import copy
 from dataclasses import replace
 from functools import cache
-from inspect import signature
 from typing import Any, NamedTuple
 
 import torch
@@ -25,7 +24,7 @@ from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilde
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 from lmdeploy.pytorch.nn.norm import RMSNormGated
-from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS
+from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS, hopper_chunk_gdn
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 from lmdeploy.utils import get_logger
 
@@ -67,25 +66,15 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
     """Add an SM90 compact-state path to packed Gated DeltaNet."""
     norm_cls = Qwen4GatedRMSNorm
 
-    @staticmethod
-    @cache
-    def _hopper_chunk_gdn():
-        try:
-            from flashinfer.gdn_prefill import chunk_gated_delta_rule
-        except (ImportError, OSError):
-            return None
-        required = {'initial_state', 'cu_seqlens', 'output_final_state', 'backend'}
-        if required <= signature(chunk_gated_delta_rule).parameters.keys():
-            return chunk_gated_delta_rule
-        return None
+    _hopper_chunk_gdn = staticmethod(hopper_chunk_gdn)
 
     def forward(self, hidden_states, past_key_value, meta, *, is_chunk=False):
         """Apply the recurrent update and return projected packed activations.
 
         The SM90 path consumes ``[1, tokens, hidden]`` with BF16 convolution history ``[slots, channels, 3]``
         and FP32 recurrent state ``[slots, value_heads, 128, 128]`` in value-by-key order. Scheduler IDs select
-        the source and destination slots for each request. Slot zero is read-only. Chunked prefills and
-        prefills that publish intermediate checkpoints use the base implementation.
+        the source and destination slots for each request. Slot zero is read-only. Chunked prefills use the
+        indexed implementation. Complete native prefills can export intermediate checkpoints as an additional output.
         """
         if (not _sm90(hidden_states.device) or hidden_states.dtype != torch.bfloat16 or torch.is_grad_enabled()
                 or hidden_states.ndim != 3 or hidden_states.shape[0] != 1
@@ -108,7 +97,7 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             return super().forward(hidden_states, past_key_value, meta)
         chunk_gdn = None
         if not meta.is_decoding:
-            if is_chunk or prefill.needs_interior_checkpoint:
+            if is_chunk:
                 return super().forward(hidden_states, past_key_value, meta)
             chunk_gdn = self._hopper_chunk_gdn()
             if chunk_gdn is None:
@@ -146,16 +135,37 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             units = state.unsqueeze(1)
             offsets = torch.zeros_like(source)
             initial = _state_select(units, source, offsets)
+            checkpoints = None
+            checkpoint_kwargs = {}
+            if prefill.needs_interior_checkpoint:
+                if not prefill.checkpoint_interval:
+                    raise ValueError('Native Qwen4 GDN checkpoints require a periodic export plan.')
+                requests = prefill.checkpoint_requests
+                checkpoints = state.new_empty((requests.numel(), *state.shape[1:]))
+                checkpoint_kwargs = dict(state_checkpoints=checkpoints,
+                                         checkpoint_cu_starts=prefill.checkpoint_cu_starts,
+                                         checkpoint_every_n_tokens=prefill.checkpoint_interval)
             # Use the public SM90 dispatcher. For sparse batches it selects
             # the CP scan, whose rounding differs from the non-CP scan.
             core, final = chunk_gdn(q, k, v, decay, beta, initial_state=initial, cu_seqlens=cu_seqlens.int(),
-                                    output_final_state=True, backend='flashinfer')
+                                    output_final_state=True, backend='flashinfer', **checkpoint_kwargs)
             # Export after preparing both outputs. An output can alias its
             # request's input slot, and slot zero is read-only.
-            export = _export_conv_history(self.conv_dim, 4, x.dtype, x.stride(0), conv.stride(), source.dtype, False)
-            export(x.T, conv, source, dest, cu_seqlens, None, None)
+            has_checkpoints = checkpoints is not None
+            export = _export_conv_history(self.conv_dim, 4, x.dtype, x.stride(0), conv.stride(), source.dtype,
+                                          has_checkpoints)
+            export(x.T, conv, source, dest, cu_seqlens, prefill.checkpoint_ids if has_checkpoints else None,
+                   prefill.checkpoint_offsets if has_checkpoints else None)
             valid = (source >= 0) & (source < state.size(0)) & (dest > 0) & (cu_seqlens.diff() > 0)
             _state_scatter(units, dest, offsets.masked_fill(~valid, -1), final)
+            if has_checkpoints:
+                rows = requests.clamp_min(0)
+                checkpoint_dest = prefill.checkpoint_ids[rows]
+                checkpoint_source = source[rows]
+                valid = ((requests >= 0) & (checkpoint_source >= 0) & (checkpoint_source < state.size(0))
+                         & (checkpoint_dest > 0) & (checkpoint_dest != checkpoint_source)
+                         & (checkpoint_dest != dest[rows]))
+                _state_scatter(units, checkpoint_dest.masked_fill(~valid, -1), torch.zeros_like(requests), checkpoints)
 
         prefill_layout = None if prefill is None else (prefill.seq_idx, prefill.cu_seqlens, source, self.num_v_heads)
         normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim),

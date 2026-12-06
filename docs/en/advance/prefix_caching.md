@@ -116,6 +116,11 @@ can use a different prefill shape from an uncached request, which can affect
 floating-point results. Use `cached_tokens` to report the number of skipped
 prompt tokens. Qwen4's prefix cache is local to the hybrid engine.
 
+Checkpoint export preserves the normal prefill chunks. Complete Hopper
+prefills use the native Gated DeltaNet checkpoint output. The export uses
+bounded scratch space for one layer and skips reservations that do not fit
+the native export interval.
+
 ## Sharing Mooncake Store across instances
 
 Start one [Mooncake master](https://kvcache-ai.github.io/Mooncake/deployment/mooncake-store-deployment-guide.html).
