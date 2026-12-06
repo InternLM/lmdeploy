@@ -314,7 +314,9 @@ class Qwen3VLVisionModel(nn.Module):
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
 
         head_dim = config.hidden_size // config.num_heads
-        self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(head_dim // 2, device=device)
+        # CPU and CUDA power round differently for some of the vision frequencies.
+        self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(head_dim // 2, device=device,
+                                                          compute_on_device=qwen4_numerics)
 
         self.blocks = nn.ModuleList([
             Qwen3VLVisionBlock(config,

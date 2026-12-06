@@ -18,7 +18,7 @@ from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs
 from lmdeploy.pytorch.models.patch import build_patched_model
-from lmdeploy.pytorch.models.qwen3_vl import Qwen3VLVisionPatchEmbed
+from lmdeploy.pytorch.models.qwen3_vl import Qwen3VLVisionModel, Qwen3VLVisionPatchEmbed
 from lmdeploy.pytorch.models.qwen4 import Qwen4GatedRMSNorm, Qwen4MoeTopKRouter
 from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4Indexer
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
@@ -377,6 +377,17 @@ def test_qwen4_vision_merger_gelu_negative_tail():
     values = torch.tensor([-5.25, -3.140625, 0.0, 0.75], dtype=torch.bfloat16)
     expected = torch.nn.functional.gelu(values.double()).to(values.dtype)
     torch.testing.assert_close(model.visual.merger.act_fn(values), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='Qwen4 vision rotary device arithmetic')
+def test_qwen4_vision_rotary_builds_inverse_frequencies_on_device():
+    config = PretrainedConfig(hidden_size=72, intermediate_size=128, hidden_act='gelu_pytorch_tanh',
+                              out_hidden_size=128, num_heads=1, num_position_embeddings=16, depth=1,
+                              patch_size=2, temporal_patch_size=2, in_channels=3, spatial_merge_size=2)
+    vision = Qwen3VLVisionModel(config, dtype=torch.bfloat16, device='cuda', qwen4_numerics=True)
+    exponents = torch.arange(0, 36, 2, device='cuda', dtype=torch.float32) / 36
+    expected = (10000.0**exponents).reciprocal()
+    torch.testing.assert_close(vision.rotary_pos_emb.inv_freq, expected, rtol=0, atol=0)
 
 
 @torch.inference_mode()
