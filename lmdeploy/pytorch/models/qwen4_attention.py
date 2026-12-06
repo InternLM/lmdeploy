@@ -248,6 +248,19 @@ class Qwen4Indexer(nn.Module):
         return query.to(torch.float8_e4m3fn)
 
 
+class _QsaMainRMSNorm(RMSNorm):
+    """Normalize the main Q/K projections with the Hopper Qwen4 arithmetic."""
+
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+        if residual is None and x.is_cuda and torch.version.cuda is not None:
+            from lmdeploy.pytorch.kernels.cuda.qwen4_qsa_main import try_qsa_main_rms_norm
+
+            out = try_qsa_main_rms_norm(x, self.weight, self.eps)
+            if out is not None:
+                return out
+        return super().forward(x, residual)
+
+
 class Qwen4Attention(nn.Module):
     """Gated GQA over selected complete groups and the causal open group."""
 
@@ -287,8 +300,8 @@ class Qwen4Attention(nn.Module):
         self.k_proj = nn.Linear(config.hidden_size, kv_size, bias=False, dtype=dtype, device=device)
         self.v_proj = nn.Linear(config.hidden_size, kv_size, bias=False, dtype=dtype, device=device)
         self.o_proj = nn.Linear(q_size, config.hidden_size, bias=False, dtype=dtype, device=device)
-        self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
-        self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
+        self.q_norm = _QsaMainRMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
+        self.k_norm = _QsaMainRMSNorm(self.head_dim, config.rms_norm_eps, dtype=dtype, device=device, offset_weight=True)
         self.rotary = ApplyRotaryEmb(enable_fp32_compute=True)
         self.indexer = Qwen4Indexer(config, dtype, device)
         self._cache_rows: dict[str, int] = {}
