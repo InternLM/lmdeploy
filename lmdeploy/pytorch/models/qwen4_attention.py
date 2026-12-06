@@ -423,6 +423,11 @@ class Qwen4Attention(nn.Module):
                 # At least one complete reader tile must fit or the score
                 # partition would change FlashInfer's softmax reduction.
                 elements = max(min(rows, reader_rows) * max_groups, elements // 2)
+                # Reuse one near-budget bucket for very wide score matrices.
+                # Score boundaries still align to the original reader tiles.
+                wide_bucket = (_score_workspace_bytes() // 64) * 15
+                if max_groups >= 131072 and wide_bucket <= available:
+                    elements = max(elements, wide_bucket)
             chunk_rows = min(chunk_rows, elements // max_groups)
             prefill_scores = torch.empty(elements, device=query.device, dtype=torch.float32)
 
@@ -455,20 +460,35 @@ class Qwen4Attention(nn.Module):
                 # entirely where every complete group fits in the budget.
                 # FlashInfer reduces tiles in index order. Emit logical order
                 # and resolve score ties consistently across packed batches.
-                groups = sparse_index_topk(scores, visible, visible, topk, deterministic=True)
+                if (prefill_scores is not None and index_query.dtype == torch.float8_e4m3fn
+                        and index_cache.dtype == torch.float8_e4m3fn):
+                    from lmdeploy.pytorch.kernels.cuda.qwen4_index_topk import qwen4_finite_prefill_index_topk
+
+                    groups = qwen4_finite_prefill_index_topk(scores, visible, topk)
+                else:
+                    groups = sparse_index_topk(scores, visible, visible, topk, deterministic=True)
                 del scores
             # One split uses the original per-query softmax order independent
             # of batch size. Keep the old grouping for every multi-split row.
             merged_reader_rows = _coalesced_reader_rows(end - start, reader_rows, single_split_min_rows)
+            all_indices = None
+            if prefill_scores is not None and max_groups >= 131072 and end - start > merged_reader_rows:
+                # Keep the audited reader splits. The score workspace already
+                # accounts for expanded indices for each row in this window.
+                all_indices = expand_qsa_selection(metadata.positions[start:end], groups, topk, ratio, width)
             for offset in range(start, end, merged_reader_rows):
                 stop = min(offset + merged_reader_rows, end)
-                indices = expand_qsa_selection(
-                    metadata.positions[offset:stop],
-                    None if groups is None else groups[offset - start:stop - start], topk, ratio, width)
+                if all_indices is None:
+                    indices = expand_qsa_selection(
+                        metadata.positions[offset:stop],
+                        None if groups is None else groups[offset - start:stop - start], topk, ratio, width)
+                else:
+                    indices = all_indices[offset - start:stop - start]
                 kernel(query[offset:stop], key_data, val_data, indices, metadata.block_table,
                        metadata.token_to_request[offset:stop], not metadata.is_decoding, output[offset:stop], 1.0, 1.0,
                        output_gate=gate[offset:stop], k_sf=key_scales, v_sf=val_scales, backend='default')
                 del indices
+            del all_indices
         return output
 
     def forward(self, hidden_states, rotary_pos_emb, attn_metadata):

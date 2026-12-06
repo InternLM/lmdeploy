@@ -318,7 +318,12 @@ def _score_index(
         dot = tl.dot(key.to(tl.float16), q.to(tl.float16), out_dtype=tl.float32)
     else:
         dot = tl.dot(key, q, out_dtype=tl.float32)
-    score = tl.sum(tl.reshape(tl.maximum(dot, 0.0), (TILE_COLUMNS, TILE_ROWS, HEADS)), axis=2)
+    # E4M3FN has no infinities. Even at its maximum magnitude 448,
+    # the 128 products per head and the four-head sum fit in FP32.
+    # Keep the default non-propagating maximum explicit: a NaN dot
+    # contributes zero instead of reaching the finite-score selector.
+    relu = tl.maximum(dot, 0.0, propagate_nan=tl.PropagateNan.NONE)
+    score = tl.sum(tl.reshape(relu, (TILE_COLUMNS, TILE_ROWS, HEADS)), axis=2)
     tl.store(
         Scores + (rows - row_begin)[None, :] * stride_scores_row + columns[:, None],
         score,
