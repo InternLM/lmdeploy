@@ -323,23 +323,35 @@ class Qwen4DecoderLayer(nn.Module):
 
     def forward(self, residual: torch.Tensor, input_ids: torch.Tensor, context: StepContext,
                 rotary_pos_emb: tuple[torch.Tensor, torch.Tensor], gated_delta_meta: GatedDeltaMeta,
-                attn_metadata: Any):
+                attn_metadata: Any, *, normalized: torch.Tensor | None = None,
+                next_hc: Qwen4GatedResidual | None = None, fuse_hc: bool = False
+                ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """Mix streams for each sublayer and inject its output back into the
         residual."""
         if self.ple is not None:
             residual = self.ple(residual, input_ids, context)
 
-        attn_input, injection = self.attn_hyper_connection.mix(residual)
+        if normalized is None:
+            attn_input, injection = self.attn_hyper_connection.mix(residual)
+        else:
+            attn_input, injection = self.attn_hyper_connection.mix(residual, normalized=normalized)
         if self.is_linear_attention:
             state = context.named_state_caches
             past_state = (state.layer('state_0', self.layer_idx), state.layer('state_1', self.layer_idx))
             attn_output = self.linear_attn(attn_input, past_state, gated_delta_meta, is_chunk=context.is_chunk)
         else:
             attn_output = self.self_attn(attn_input, rotary_pos_emb, attn_metadata)
-        residual = self.attn_hyper_connection.combine(residual, attn_output, injection)
-
-        mlp_input, injection = self.mlp_hyper_connection.mix(residual)
-        return self.mlp_hyper_connection.combine(residual, self.mlp(mlp_input), injection)
+        if fuse_hc:
+            residual, normalized = self.attn_hyper_connection.combine_and_normalize(
+                residual, attn_output, injection, self.mlp_hyper_connection)
+            mlp_input, injection = self.mlp_hyper_connection.mix(residual, normalized=normalized)
+        else:
+            residual = self.attn_hyper_connection.combine(residual, attn_output, injection)
+            mlp_input, injection = self.mlp_hyper_connection.mix(residual)
+        mlp_output = self.mlp(mlp_input)
+        if next_hc is not None:
+            return self.mlp_hyper_connection.combine_and_normalize(residual, mlp_output, injection, next_hc)
+        return self.mlp_hyper_connection.combine(residual, mlp_output, injection)
 
 
 class Qwen4TextModel(nn.Module):
@@ -370,9 +382,28 @@ class Qwen4TextModel(nn.Module):
                                                          context.state_offsets, attn_metadata)
 
         residual = torch.cat([hidden_states] * self.hc_count, dim=-1)
-        for layer in self.layers:
-            residual = layer(residual, input_ids, context, rotary_pos_emb, gated_delta_meta, attn_metadata)
-        hidden_states, _ = self.hyper_connection_mixer.mix(residual)
+        layer_args = input_ids, context, rotary_pos_emb, gated_delta_meta, attn_metadata
+        if (input_ids.numel() in LONG_PREFILL_TOKENS and residual.dtype == torch.bfloat16
+                and not torch.is_grad_enabled() and _sm90(residual.device)
+                and not context.is_decoding and not context.is_dummy):
+            normalized = None
+            for i, layer in enumerate(self.layers):
+                if i + 1 == len(self.layers):
+                    next_hc = self.hyper_connection_mixer
+                else:
+                    next_layer = self.layers[i + 1]
+                    next_hc = next_layer.attn_hyper_connection if next_layer.ple is None else None
+                if next_hc is not None:
+                    residual, normalized = layer(residual, *layer_args, normalized=normalized, next_hc=next_hc,
+                                                 fuse_hc=True)
+                else:
+                    residual = layer(residual, *layer_args, normalized=normalized, fuse_hc=True)
+                    normalized = None
+            hidden_states, _ = self.hyper_connection_mixer.mix(residual, normalized=normalized)
+        else:
+            for layer in self.layers:
+                residual = layer(residual, *layer_args)
+            hidden_states, _ = self.hyper_connection_mixer.mix(residual)
         return hidden_states
 
 

@@ -35,11 +35,7 @@ def _grouped_gemma_rmsnorm_kernel(x_ptr, w_ptr, y_ptr, stride_x, HIDDEN: tl.cons
 
 
 @triton.jit
-def _grouped_gemma_rmsnorm_sm90(x_ptr, w_ptr, y_ptr, EPS: tl.constexpr, TILED: tl.constexpr):
-    stream_row = tl.program_id(0).to(tl.int64)
-    feature = tl.arange(0, 2048)
-    x = tl.load(x_ptr + stream_row * 2048 + feature).to(tl.float32)
-    weight = tl.load(w_ptr + (stream_row % 4) * 2048 + feature).to(tl.float32)
+def _gemma_rmsnorm_sm90(x, weight, EPS: tl.constexpr, TILED: tl.constexpr):
     squares = x * x
     # Reduce consecutive pairs before the cross-lane sum. A flat reduction
     # gives the compiler latitude to contract the local squares into an FMA chain.
@@ -53,7 +49,17 @@ def _grouped_gemma_rmsnorm_sm90(x_ptr, w_ptr, y_ptr, EPS: tl.constexpr, TILED: t
         lo, hi = tl.split(tl.trans(tl.reshape(lo + hi, (2, 128))))
         total = tl.sum(lo + hi, axis=0)
     normalized = x * tl.rsqrt(total / 2048 + EPS)
-    tl.store(y_ptr + stream_row * 2048 + feature, tl.fma(normalized, weight, normalized))
+    return tl.fma(normalized, weight, normalized)
+
+
+@triton.jit
+def _grouped_gemma_rmsnorm_sm90(x_ptr, w_ptr, y_ptr, EPS: tl.constexpr, TILED: tl.constexpr):
+    stream_row = tl.program_id(0).to(tl.int64)
+    feature = tl.arange(0, 2048)
+    offset = stream_row * 2048 + feature
+    x = tl.load(x_ptr + offset).to(tl.float32)
+    weight = tl.load(w_ptr + (stream_row % 4) * 2048 + feature).to(tl.float32)
+    tl.store(y_ptr + offset, _gemma_rmsnorm_sm90(x, weight, EPS, TILED))
 
 
 def grouped_gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float, hc_count: int,
@@ -209,6 +215,35 @@ def hc_combine(residual: torch.Tensor, block: torch.Tensor, injection: torch.Ten
         rows, block_rows, injection_rows, out, rows.stride(0), block_rows.stride(0), injection_rows.stride(0),
         hidden, hc_count, triton.next_power_of_2(hc_count), block_size)
     return out
+
+
+@triton.jit
+def _hc_combine_norm_sm90(Residual, Block, Injection, Weight, Out, Normalized, BLOCK_STRIDE: tl.constexpr,
+                         INJ_STRIDE: tl.constexpr, EPS: tl.constexpr):
+    stream_row = tl.program_id(0).to(tl.int64)
+    row, stream = stream_row // 4, stream_row % 4
+    feature = tl.arange(0, 2048)
+    offset = stream_row * 2048 + feature
+    block = tl.load(Block + row * BLOCK_STRIDE + feature).to(tl.float32)
+    residual = tl.load(Residual + offset).to(tl.float32)
+    injection = tl.load(Injection + row * INJ_STRIDE + stream).to(tl.float32)
+    weight = tl.load(Weight + stream * 2048 + feature).to(tl.float32)
+    gate = 2.0 * tl.sigmoid(injection / 4)
+    # Normalize the rounded residual, as if the two operators ran separately.
+    updated = tl.fma(block, gate, residual).to(tl.bfloat16)
+    tl.store(Out + offset, updated)
+    tl.store(Normalized + offset, _gemma_rmsnorm_sm90(updated.to(tl.float32), weight, EPS, True))
+
+
+def hc_combine_norm_sm90(residual: torch.Tensor, block: torch.Tensor, injection: torch.Tensor, weight: torch.Tensor,
+                         eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Write the BF16 residual and its next HC normalization in a single pass."""
+    updated = torch.empty_like(residual)
+    normalized = torch.empty_like(residual)
+    _hc_combine_norm_sm90[(residual.numel() // 2048,)](
+        residual, block, injection, weight, updated, normalized, block.stride(-2), injection.stride(-2),
+        eps, num_warps=4)
+    return updated, normalized
 
 
 @triton.jit

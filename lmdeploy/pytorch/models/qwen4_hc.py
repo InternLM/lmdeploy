@@ -120,7 +120,8 @@ class Qwen4GatedResidual(nn.Module):
         inject.data = packed[256:260]
         self._down_inject_weight = packed
 
-    def mix(self, hyper_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def mix(self, hyper_input: torch.Tensor, *, normalized: torch.Tensor | None = None
+            ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return a normalized block input and per-stream injection logits."""
         weight = self.hc_norm.weight
         injection = None
@@ -128,8 +129,10 @@ class Qwen4GatedResidual(nn.Module):
                 and weight.device == hyper_input.device and weight.is_contiguous()):
             from ..kernels.cuda.qwen4_hc import grouped_gemma_rmsnorm, hc_gate_mix, hc_silu, try_hc_up_gate_mix_small_m
 
-            tiled_norm = self.tiled_norm if _sm90(hyper_input.device) else None
-            normalized = grouped_gemma_rmsnorm(hyper_input, weight, self.hc_norm.eps, self.hc_count, tiled=tiled_norm)
+            if normalized is None:
+                tiled_norm = self.tiled_norm if _sm90(hyper_input.device) else None
+                normalized = grouped_gemma_rmsnorm(hyper_input, weight, self.hc_norm.eps, self.hc_count,
+                                                    tiled=tiled_norm)
             down, inject = self.input_mix_weight_down, self.block_inject_weight
             rows = normalized.numel() // weight.numel()
             long_prefill = is_qwen4_long_prefill(rows)
@@ -187,3 +190,22 @@ class Qwen4GatedResidual(nn.Module):
         gates = 2.0 * torch.sigmoid(injection.float() / self.hc_count)
         combined = torch.addcmul(streams, block_output.float().unsqueeze(-2), gates.unsqueeze(-1))
         return combined.flatten(-2).to(hyper_input.dtype)
+
+    def combine_and_normalize(self, hyper_input: torch.Tensor, block_output: torch.Tensor, injection: torch.Tensor,
+                              next_hc: 'Qwen4GatedResidual') -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Apply the current writeback and optionally prepare the next HC read."""
+        weight = next_hc.hc_norm.weight
+        leading = hyper_input.shape[:-1]
+        if (self.block_inject_weight is not None and injection is not None and _use_triton(hyper_input)
+                and (self.hc_count, self.hidden_size, next_hc.hc_count, next_hc.hidden_size) == (4, 2048, 4, 2048)
+                and next_hc.tiled_norm is True and _sm90(hyper_input.device)
+                and hyper_input.shape[-1] == 8192 and hyper_input.is_contiguous()
+                and block_output.shape == (*leading, 2048) and block_output.is_contiguous()
+                and block_output.dtype in (torch.bfloat16, torch.float32)
+                and injection.shape == (*leading, 4) and injection.is_contiguous() and injection.dtype == torch.bfloat16
+                and weight.shape == (8192,) and weight.is_contiguous() and weight.dtype == torch.bfloat16
+                and block_output.device == injection.device == weight.device == hyper_input.device):
+            from ..kernels.cuda.qwen4_hc import hc_combine_norm_sm90
+
+            return hc_combine_norm_sm90(hyper_input, block_output, injection, weight, next_hc.hc_norm.eps)
+        return self.combine(hyper_input, block_output, injection), None
