@@ -33,6 +33,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ...qwen4_prefill import LONG_PREFILL_TOKENS
 from .utils import get_device_props
 
 
@@ -101,7 +102,7 @@ def sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor, 
 @triton.jit
 def _prefill_sigmoid_rms_norm(X, Z, W, Y, SeqIdx, CumulativeLengths, Sources, nrows, x_stride, z_stride,
                               eps: tl.constexpr, HEADS: tl.constexpr, WIDTH: tl.constexpr, ROWS: tl.constexpr,
-                              LOWER: tl.constexpr, UPPER: tl.constexpr):
+                              LOWER: tl.constexpr, UPPER: tl.constexpr, PAIR_SQUARES: tl.constexpr):
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     cols = tl.arange(0, WIDTH)
     valid = rows < nrows
@@ -115,7 +116,17 @@ def _prefill_sigmoid_rms_norm(X, Z, W, Y, SeqIdx, CumulativeLengths, Sources, nr
     x = tl.load(X + rows[:, None] * x_stride + cols[None, :], valid[:, None], 0.).to(tl.float32)
     w = tl.load(W + cols).to(tl.float32)
     z = tl.load(Z + rows[:, None] * z_stride + cols[None, :], valid[:, None], 0.).to(tl.float32)
-    var = tl.sum(x * x, axis=1) / WIDTH
+    if PAIR_SQUARES:
+        # The release's four-row SM90 layout forms four adjacent square
+        # pairs per lane and sums them as a balanced tree before shuffling.
+        left, right = tl.split(tl.reshape(x, (ROWS, 16, 4, 2)))
+        pairs = tl.fma(left, left, right * right)
+        even, odd = tl.split(tl.reshape(pairs, (ROWS, 16, 2, 2)))
+        lo, hi = tl.split(even + odd)
+        square_sum = tl.sum(lo + hi, axis=1)
+    else:
+        square_sum = tl.sum(x * x, axis=1)
+    var = square_sum / WIDTH
     y = x * tl.rsqrt(var + eps)[:, None]
     y = (y * w[None, :]) * tl.sigmoid(z)
     tl.store(Y + rows[:, None] * WIDTH + cols[None, :], y, valid[:, None])
@@ -125,11 +136,18 @@ def _launch_prefill_sigmoid_rms_norm(x, weight, gate, eps, seq_idx, cu_seqlens, 
     output = _launch_sigmoid_rms_norm(x, weight, gate, eps)
     num_rows, width = x.shape
     cutoff = 2 * get_device_props(x.device.index)['multi_processor_count']
-    for rows, lower, upper in ((2, cutoff, 2 * cutoff), (4, 2 * cutoff, num_rows)):
-        if num_rows > lower:
+    long_cutoff = num_rows
+    if heads == 32 and num_rows // heads in LONG_PREFILL_TOKENS:
+        long_cutoff = LONG_PREFILL_TOKENS.start * heads - 1
+    # Keep the original short rounding even when a short sequence shares
+    # this launch with a long one. The order is chosen per fresh request.
+    for rows, lower, upper, pair_squares in ((2, cutoff, 2 * cutoff, False),
+                                             (4, 2 * cutoff, long_cutoff, False),
+                                             (4, long_cutoff, num_rows, True)):
+        if num_rows > lower and upper > lower:
             _prefill_sigmoid_rms_norm[(triton.cdiv(num_rows, rows), )](
                 x, gate, weight, output, seq_idx, cu_seqlens, source, num_rows, x.stride(0), gate.stride(0),
-                eps, heads, width, rows, lower, upper, num_warps=1)
+                eps, heads, width, rows, lower, upper, pair_squares, num_warps=1)
     return output
 
 

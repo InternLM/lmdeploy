@@ -26,6 +26,7 @@ from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilde
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 from lmdeploy.pytorch.nn.norm import RMSNormGated
+from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 from lmdeploy.utils import get_logger
 
@@ -72,13 +73,18 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
     def forward(self, hidden_states, past_key_value, meta, *, is_chunk=False):
         if (not _sm90(hidden_states.device) or hidden_states.dtype != torch.bfloat16 or torch.is_grad_enabled()
                 or hidden_states.ndim != 3 or hidden_states.shape[0] != 1
-                or not 0 < hidden_states.shape[1] <= 48
                 or (self.head_k_dim, self.head_v_dim, self.conv_kernel_size) != (128, 128, 4)):
+            return super().forward(hidden_states, past_key_value, meta)
+
+        tokens = hidden_states.shape[1]
+        if not (0 < tokens <= 48 or tokens in LONG_PREFILL_TOKENS):
             return super().forward(hidden_states, past_key_value, meta)
 
         from ..backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
 
         if not isinstance(meta, CudaCompactGatedDeltaMeta) or not isinstance(past_key_value, tuple):
+            return super().forward(hidden_states, past_key_value, meta)
+        if tokens > 48 and (meta.is_decoding or (self.num_k_heads, self.num_v_heads) != (16, 32)):
             return super().forward(hidden_states, past_key_value, meta)
         ids = meta.ssm_state_meta
         prefill = meta.ssm_prefill_meta
@@ -206,7 +212,7 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
                 weight.weight_loader = experts.impl.load_gate_up
 
     def process_weights_after_loading(self):
-        """Select the short-batch FP8 arithmetic using the loaded expert layout."""
+        """Select the Hopper FP8 arithmetic using the loaded expert layout."""
         experts = self.experts
         if type(experts) is not FusedMoEBlockedF8 or not _sm90(experts.gate_up.weight.device):
             return
@@ -230,7 +236,7 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
             and w1.shape == (256, 1024, 2048) and w2.shape == (256, 2048, 512)
             and s1.shape == (256, 8, 16) and s2.shape == (256, 16, 4))
         if impl.use_qwen4_fp8 and self.layer_idx == 0:
-            get_logger('lmdeploy').info('Using Qwen4 H200 routed FP8 experts for batches of up to 48 tokens.')
+            get_logger('lmdeploy').info('Using Qwen4 H200 routed FP8 experts for short batches and complete long prefills.')
 
     def forward(self, hidden_states: torch.Tensor):
         shape = hidden_states.shape
