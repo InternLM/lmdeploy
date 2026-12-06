@@ -6,10 +6,13 @@
 from collections.abc import Iterable
 from copy import copy
 from dataclasses import replace
+from functools import cache
 from typing import Any, NamedTuple
 from weakref import WeakValueDictionary
 
 import torch
+import torch.nn.functional as F
+from packaging.version import Version
 from torch import nn
 
 from lmdeploy.pytorch.config import QuantizationConfig
@@ -55,6 +58,29 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
 
 class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
     """Use the lowest expert ID to break ties in the softmax scores."""
+
+    @staticmethod
+    @cache
+    def _sm90_router(device: torch.device):
+        if torch.version.cuda is None or torch.cuda.get_device_capability(device) != (9, 0):
+            return None
+        import triton
+
+        # Older Gluon releases cannot infer all layouts in the warp reshape.
+        if Version(triton.__version__) < Version('3.7.0'):
+            return None
+        from lmdeploy.pytorch.kernels.cuda.moe.qwen4_router import qwen4_topk_softmax
+
+        return qwen4_topk_softmax
+
+    def forward(self, hidden_states):
+        if (hidden_states.is_cuda and hidden_states.dtype == self.weight.dtype == torch.bfloat16
+                and (self.num_experts, self.top_k) == (256, 8)):
+            router = self._sm90_router(hidden_states.device)
+            if router is not None:
+                logits = F.linear(hidden_states.reshape(-1, self.hidden_dim), self.weight)
+                return router(logits)
+        return super().forward(hidden_states)
 
     def _route(self, scores):
         if scores.is_cuda and (self.num_experts, self.top_k) == (256, 8):
