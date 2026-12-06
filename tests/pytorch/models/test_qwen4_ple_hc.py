@@ -281,6 +281,7 @@ def test_hc_incomplete_optional_runtime_uses_fallback(monkeypatch):
     from lmdeploy.pytorch.kernels.cuda import qwen4_hc as kernels
     get_kernel = kernels._get_hc_up_gate_mix_small_m
     get_kernel.cache_clear()
+    kernels.has_sm90_hc_cute.cache_clear()
     monkeypatch.setattr(torch.version, 'cuda', '13.0')
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (9, 0))
     monkeypatch.setattr(kernels, 'package_version', lambda name: '4.8.0')
@@ -297,3 +298,4 @@ def test_hc_incomplete_optional_runtime_uses_fallback(monkeypatch):
         assert get_kernel(torch.device('cuda:0')) is None
     finally:
         get_kernel.cache_clear()
+        kernels.has_sm90_hc_cute.cache_clear()

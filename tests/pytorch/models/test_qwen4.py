@@ -307,7 +307,7 @@ def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
     metadata = SimpleNamespace(block_offsets=torch.zeros(1, 1, dtype=torch.long))
     context = SimpleNamespace(input_ids=torch.tensor([[1, 2]]), position_ids=torch.tensor([[0, 1]]),
                               input_embeddings=None, is_chunk_multimodal=False, attn_metadata=metadata,
-                              state_offsets=torch.tensor([1]), named_state_caches=state,
+                              is_chunk=False, state_offsets=torch.tensor([1]), named_state_caches=state,
                               global_is_decoding=lambda: False)
     events = []
     gdn_metadata = object()
@@ -317,8 +317,8 @@ def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
         assert state_ids is context.state_offsets and attn_metadata is metadata
         return gdn_metadata
 
-    def gdn(hidden_states, past_state, meta):
-        assert meta is gdn_metadata and past_state[1].dtype == torch.float32
+    def gdn(hidden_states, past_state, meta, *, is_chunk):
+        assert meta is gdn_metadata and past_state[1].dtype == torch.float32 and not is_chunk
         events.append(('gdn', int(past_state[0][0, 0, 0])))
         return torch.zeros_like(hidden_states)
 

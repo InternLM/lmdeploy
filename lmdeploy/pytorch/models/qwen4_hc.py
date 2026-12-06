@@ -3,6 +3,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4 gated residuals, adapted from vLLM's Qwen4 hyperconnections."""
 
+from functools import cache
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -12,6 +14,31 @@ from torch.nn.modules import module as nn_module
 def _use_triton(residual: torch.Tensor) -> bool:
     return (residual.is_cuda and torch.version.cuda is not None and residual.dtype == torch.bfloat16
             and residual.numel() > 0 and residual.stride(-1) == 1 and not torch.is_grad_enabled())
+
+
+@cache
+def _sm90(device: torch.device) -> bool:
+    return device.type == 'cuda' and torch.version.cuda is not None and torch.cuda.get_device_capability(device) == (9, 0)
+
+
+def _plain_linear(module: nn.Module) -> bool:
+    return (type(module) is nn.Linear and module.bias is None and 'forward' not in vars(module)
+            and not (module._forward_hooks or module._forward_pre_hooks
+                     or nn_module._global_forward_hooks or nn_module._global_forward_pre_hooks)
+            and not torch.is_autocast_enabled())
+
+
+@cache
+def _get_hc_down_silu(device: torch.device):
+    from ..kernels.cuda.qwen4_hc import has_sm90_hc_cute
+
+    if has_sm90_hc_cute(device):
+        try:
+            from ..kernels.cuda.qwen4_hc_down import hc_down_silu
+        except (ImportError, OSError):
+            return None
+        return hc_down_silu
+    return None
 
 
 class GroupedGemmaRMSNorm(nn.Module):
@@ -33,34 +60,78 @@ class GroupedGemmaRMSNorm(nn.Module):
 class Qwen4GatedResidual(nn.Module):
     """Read from the residual streams and gate the corresponding write back."""
 
-    def __init__(self, config, dtype: torch.dtype, device=None, *, use_combine: bool = True):
+    def __init__(self, config, dtype: torch.dtype, device=None, *, use_combine: bool = True,
+                 tiled_norm: bool | None = None):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.hc_count = config.hc_count
+        self.tiled_norm = tiled_norm
         hyper_size = self.hc_count * self.hidden_size
         linear_kwargs = dict(bias=False, dtype=dtype, device=device)
         self.hc_norm = GroupedGemmaRMSNorm(self.hidden_size, self.hc_count, config.rms_norm_eps, dtype, device)
         self.input_mix_weight_down = nn.Linear(hyper_size, config.hc_lowrank, **linear_kwargs)
         self.input_mix_weight_up = nn.Linear(config.hc_lowrank, hyper_size, **linear_kwargs)
         self.block_inject_weight = nn.Linear(hyper_size, self.hc_count, **linear_kwargs) if use_combine else None
+        self.register_buffer('_down_inject_weight', None, persistent=False)
+
+    def _packed_weights(self) -> torch.Tensor | None:
+        packed = self._down_inject_weight
+        if packed is None:
+            return None
+        down = self.input_mix_weight_down.weight
+        inject = self.block_inject_weight.weight
+        if (down.device == inject.device == packed.device and down.dtype == inject.dtype == packed.dtype
+                and down.shape == (256, 8192) and inject.shape == (4, 8192)
+                and down.is_contiguous() and inject.is_contiguous() and packed.is_contiguous()
+                and down.data_ptr() == packed.data_ptr()
+                and inject.data_ptr() == packed.data_ptr() + down.numel() * down.element_size()):
+            return packed
+        return None
+
+    @torch.no_grad()
+    def process_weights_after_loading(self):
+        if self.block_inject_weight is None:
+            return
+        down = self.input_mix_weight_down.weight
+        inject = self.block_inject_weight.weight
+        if (self.tiled_norm is None or not _sm90(down.device) or down.dtype != torch.bfloat16
+                or (down.shape, inject.shape) != ((256, 8192), (4, 8192))
+                or _get_hc_down_silu(down.device) is None or self._packed_weights() is not None):
+            return
+        # The same storage serves the fused kernel and the original Linear
+        # calls. Preserve both Parameter objects and checkpoint names on reload.
+        packed = torch.cat((down, inject))
+        down.data = packed[:256]
+        inject.data = packed[256:]
+        self._down_inject_weight = packed
 
     def mix(self, hyper_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return a normalized block input and per-stream injection logits."""
         weight = self.hc_norm.weight
+        injection = None
         if (_use_triton(hyper_input) and hyper_input.size(-1) == weight.numel()
                 and weight.device == hyper_input.device and weight.is_contiguous()):
             from ..kernels.cuda.qwen4_hc import grouped_gemma_rmsnorm, hc_gate_mix, hc_silu, try_hc_up_gate_mix_small_m
 
-            normalized = grouped_gemma_rmsnorm(hyper_input, weight, self.hc_norm.eps, self.hc_count)
-            lowrank = hc_silu(self.input_mix_weight_down(normalized), self.hc_count, normalized.dtype)
+            tiled_norm = self.tiled_norm if _sm90(hyper_input.device) else None
+            normalized = grouped_gemma_rmsnorm(hyper_input, weight, self.hc_norm.eps, self.hc_count, tiled=tiled_norm)
+            down, inject = self.input_mix_weight_down, self.block_inject_weight
+            rows = normalized.numel() // weight.numel()
+            packed = self._packed_weights() if rows <= 48 else None
+            down_silu = None
+            if packed is not None and _plain_linear(down) and _plain_linear(inject):
+                down_silu = _get_hc_down_silu(normalized.device)
+            if down_silu is None:
+                lowrank = hc_silu(down(normalized), self.hc_count, normalized.dtype)
+            else:
+                lowrank, injection = down_silu(normalized.view(rows, -1), packed)
+                lowrank = lowrank.view(*normalized.shape[:-1], -1)
+                injection = injection.view(*normalized.shape[:-1], self.hc_count)
             up = self.input_mix_weight_up
             mixed = None
             # Preserve the Linear call when callers instrument or replace it.
-            if (normalized.numel() <= 16 * weight.numel() and type(up) is nn.Linear and up.bias is None
-                    and 'forward' not in vars(up) and not torch.is_autocast_enabled()
-                    and not (up._forward_hooks or up._forward_pre_hooks
-                             or nn_module._global_forward_hooks or nn_module._global_forward_pre_hooks)):
-                mixed = try_hc_up_gate_mix_small_m(lowrank, normalized, up.weight, self.hc_count)
+            if rows <= 16 and _plain_linear(up):
+                mixed = try_hc_up_gate_mix_small_m(lowrank.contiguous(), normalized, up.weight, self.hc_count)
             if mixed is None:
                 mixed = hc_gate_mix(normalized, up(lowrank), self.hc_count)
         else:
@@ -71,7 +142,8 @@ class Qwen4GatedResidual(nn.Module):
             streams = normalized.float().unflatten(-1, (self.hc_count, self.hidden_size))
             gates = logits.float().sigmoid().reshape_as(streams)
             mixed = (streams * gates).mean(dim=-2).to(hyper_input.dtype)
-        injection = None if self.block_inject_weight is None else self.block_inject_weight(normalized)
+        if injection is None and self.block_inject_weight is not None:
+            injection = self.block_inject_weight(normalized)
         return mixed, injection
 
     def combine(self, hyper_input: torch.Tensor, block_output: torch.Tensor, injection: torch.Tensor) -> torch.Tensor:

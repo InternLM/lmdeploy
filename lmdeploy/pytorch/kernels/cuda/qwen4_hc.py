@@ -34,15 +34,42 @@ def _grouped_gemma_rmsnorm_kernel(x_ptr, w_ptr, y_ptr, stride_x, HIDDEN: tl.cons
     tl.store(y_ptr + row * (HC * HIDDEN) + offsets, y, mask)
 
 
-def grouped_gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float, hc_count: int) -> torch.Tensor:
+@triton.jit
+def _grouped_gemma_rmsnorm_sm90(x_ptr, w_ptr, y_ptr, EPS: tl.constexpr, TILED: tl.constexpr):
+    stream_row = tl.program_id(0).to(tl.int64)
+    feature = tl.arange(0, 2048)
+    x = tl.load(x_ptr + stream_row * 2048 + feature).to(tl.float32)
+    weight = tl.load(w_ptr + (stream_row % 4) * 2048 + feature).to(tl.float32)
+    squares = x * x
+    # Reduce consecutive pairs before the cross-lane sum. A flat reduction
+    # gives the compiler latitude to contract the local squares into an FMA chain.
+    lo, hi = tl.split(tl.reshape(squares, (1024, 2)))
+    lo, hi = tl.split(tl.reshape(lo + hi, (512, 2)))
+    lo, hi = tl.split(tl.reshape(lo + hi, (256, 2)))
+    if TILED:
+        tiles = tl.reshape(lo + hi, (4, 64))
+        total = tl.sum(tl.sum(tiles, axis=1), axis=0)
+    else:
+        lo, hi = tl.split(tl.trans(tl.reshape(lo + hi, (2, 128))))
+        total = tl.sum(lo + hi, axis=0)
+    normalized = x * tl.rsqrt(total / 2048 + EPS)
+    tl.store(y_ptr + stream_row * 2048 + feature, tl.fma(normalized, weight, normalized))
+
+
+def grouped_gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float, hc_count: int,
+                          *, tiled: bool | None = None) -> torch.Tensor:
     """Normalize each stream using its checkpoint affine, then store in the
     input dtype."""
     width = x.size(-1)
     hidden = width // hc_count
     rows = x.reshape(-1, width)
     out = x.new_empty(x.shape)
-    _grouped_gemma_rmsnorm_kernel[(rows.size(0) * hc_count, )](
-        rows, weight, out, rows.stride(0), hidden, hc_count, eps, triton.next_power_of_2(hidden))
+    grid = (rows.size(0) * hc_count, )
+    if tiled is not None and (hc_count, hidden) == (4, 2048) and x.is_contiguous():
+        _grouped_gemma_rmsnorm_sm90[grid](rows, weight, out, eps, tiled, num_warps=4)
+    else:
+        _grouped_gemma_rmsnorm_kernel[grid](
+            rows, weight, out, rows.stride(0), hidden, hc_count, eps, triton.next_power_of_2(hidden))
     return out
 
 
@@ -95,25 +122,41 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
 
 
 @cache
-def _get_hc_up_gate_mix_small_m(device: torch.device):
+def has_sm90_hc_cute(device: torch.device) -> bool:
     if torch.version.cuda is None or torch.cuda.get_device_capability(device) != (9, 0):
-        return None
+        return False
     try:
         cutlass_version = Version(package_version('nvidia-cutlass-dsl'))
-        if Version('4.8.0') <= cutlass_version < Version('4.9.0') and find_spec('tvm_ffi') is not None:
-            try:
-                from .qwen4_hc_small_m import build_hc_up_gate_mix_small_m
-            except RuntimeError as error:
-                # CuTe raises RuntimeError when the matching CUDA runtime .so is missing.
-                if 'install is incomplete' not in str(error):
-                    raise
-                from lmdeploy.utils import get_logger
-                get_logger('lmdeploy').warning('CuTe DSL runtime unavailable for Qwen4 HC: %s', error)
-                return None
-
-            return build_hc_up_gate_mix_small_m(device)
+        if not (Version('4.8.0') <= cutlass_version < Version('4.9.0') and find_spec('tvm_ffi') is not None):
+            return False
+        try:
+            import cutlass.cute  # noqa: F401
+        except RuntimeError as error:
+            # CuTe raises RuntimeError when the matching CUDA runtime .so is missing.
+            if 'install is incomplete' not in str(error):
+                raise
+            from lmdeploy.utils import get_logger
+            get_logger('lmdeploy').warning('CuTe DSL runtime unavailable for Qwen4 HC: %s', error)
+            return False
     except (ImportError, InvalidVersion, OSError):
-        return None
+        return False
+    return True
+
+
+@cache
+def _get_hc_up_gate_mix_small_m(device: torch.device):
+    if has_sm90_hc_cute(device):
+        try:
+            from .qwen4_hc_small_m import build_hc_up_gate_mix_small_m
+        except (ImportError, OSError):
+            return None
+        except RuntimeError as error:
+            if 'install is incomplete' not in str(error):
+                raise
+            from lmdeploy.utils import get_logger
+            get_logger('lmdeploy').warning('CuTe DSL runtime unavailable for Qwen4 HC: %s', error)
+            return None
+        return build_hc_up_gate_mix_small_m(device)
     return None
 
 
@@ -164,4 +207,23 @@ def hc_combine(residual: torch.Tensor, block: torch.Tensor, injection: torch.Ten
     _hc_combine_kernel[(rows.size(0), triton.cdiv(hidden, block_size))](
         rows, block_rows, injection_rows, out, rows.stride(0), block_rows.stride(0), injection_rows.stride(0),
         hidden, hc_count, triton.next_power_of_2(hc_count), block_size)
+    return out
+
+
+@triton.jit
+def _shared_moe_combine(routed_ptr, shared_ptr, gate_ptr, out_ptr, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    feature = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    offset = row * WIDTH + feature
+    gate = tl.sigmoid(tl.load(gate_ptr + row).to(tl.float32))
+    shared = tl.load(shared_ptr + offset, feature < WIDTH, 0).to(tl.float32)
+    routed = tl.load(routed_ptr + offset, feature < WIDTH, 0).to(tl.float32)
+    tl.store(out_ptr + offset, tl.fma(gate, shared, routed), feature < WIDTH)
+
+
+def hc_shared_moe_combine(routed: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Keep the sigmoid and shared/routed sum in FP32 for the residual update."""
+    rows, width = routed.shape
+    out = routed.new_empty((rows, width), dtype=torch.float32)
+    _shared_moe_combine[(rows, triton.cdiv(width, 512))](routed, shared, gate, out, width, 512)
     return out

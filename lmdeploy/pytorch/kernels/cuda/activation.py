@@ -24,6 +24,7 @@ def _silu_and_mul_kernel(
     SWIGLU_LIMIT: tl.constexpr,
     PRECISE_MUL: tl.constexpr,
     GATE_UP_INTERLEAVE: tl.constexpr,
+    UP_FIRST: tl.constexpr,
 ):
     """Silu and mul kernel."""
     n_block_id = tl.program_id(0)
@@ -43,8 +44,9 @@ def _silu_and_mul_kernel(
     else:
         weight_col = offs_n
         up_offset = N
-    gate_ptrs = gateup_ptr + m_id_start * stride_gum + weight_col * stride_gun
-    up_ptrs = gate_ptrs + up_offset * stride_gun
+    first = gateup_ptr + m_id_start * stride_gum + weight_col * stride_gun
+    second = first + up_offset * stride_gun
+    gate_ptrs, up_ptrs = (second, first) if UP_FIRST else (first, second)
     out_ptrs = out_ptr + m_id_start * stride_om + offs_n * stride_on
 
     for _ in tl.range(m_id_start, M, m_id_stride):
@@ -76,7 +78,9 @@ def silu_and_mul(gate_up: torch.Tensor,
                  out: torch.Tensor = None,
                  swiglu_limit: float | None = None,
                  precise_mul: bool = False,
-                 gate_up_interleave: int = 0):
+                 gate_up_interleave: int = 0,
+                 *,
+                 up_first: bool = False):
     """Silu and mul."""
     assert gate_up.dim() == 2
 
@@ -109,6 +113,7 @@ def silu_and_mul(gate_up: torch.Tensor,
                                SWIGLU_LIMIT=swiglu_limit,
                                PRECISE_MUL=precise_mul,
                                GATE_UP_INTERLEAVE=gate_up_interleave,
+                               UP_FIRST=up_first,
                                num_warps=num_warps,
                                num_stages=num_stages)
 
