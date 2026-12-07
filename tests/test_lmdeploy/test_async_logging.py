@@ -276,6 +276,43 @@ def file_logger(monkeypatch, tmp_path):
         finish(handler)
 
 
+@pytest.mark.parametrize('source', ['argument', 'environment'])
+def test_relative_file_path_is_fixed_before_background_open(monkeypatch, tmp_path, file_logger, source):
+    create_logger, _ = file_logger
+    initial, changed = tmp_path / 'initial', tmp_path / 'changed'
+    initial.mkdir()
+    changed.mkdir()
+    monkeypatch.chdir(initial)
+    monkeypatch.setattr(sys, 'stdout', io.StringIO())
+    relative = os.path.join('logs', 'server.log')
+    if source == 'environment':
+        monkeypatch.setenv('LMDEPLOY_LOG_FILE', relative)
+    mkdir = os.makedirs
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_mkdir(*args, **kwargs):
+        entered.set()
+        if not release.wait(10):
+            raise TimeoutError('Test did not release file initialization')
+        return mkdir(*args, **kwargs)
+
+    monkeypatch.setattr(os, 'makedirs', blocked_mkdir)
+    handlers = []
+    try:
+        kwargs = {'log_file': relative} if source == 'argument' else {}
+        logger, handlers = create_logger(log_formatter='%(message)s', **kwargs)
+        assert entered.wait(2)
+        # Change cwd after initialization returns but before any file I/O.
+        monkeypatch.chdir(changed)
+        logger.info('queued after changing cwd')
+    finally:
+        release.set()
+        for handler in reversed(handlers):
+            finish(handler)
+    assert (initial / relative).read_text() == 'queued after changing cwd\n'
+    assert not (changed / 'logs').exists()
+
+
 @pytest.mark.parametrize('failure', ['invalid_directory', 'permission'])
 def test_initial_file_open_failure_is_reported_once_and_recovers(monkeypatch, file_logger, failure):
     create_logger, path = file_logger
@@ -321,7 +358,7 @@ def test_initial_file_open_failure_is_reported_once_and_recovers(monkeypatch, fi
             finish(handler)
     text = output.getvalue()
     assert text.count('Failed to open log file') == 1
-    assert str(path) in text
+    assert repr(str(path)) in text
     assert 'ERROR' in text
     assert errors.getvalue() == ''
 

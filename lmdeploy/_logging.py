@@ -27,7 +27,9 @@ class AsyncLogHandler(logging.Handler):
             raise ValueError('Log file mode must be a, w, or x')
         super().__init__()
         self.stream = stream if stream is not None else sys.stdout
-        self.filename = os.path.expanduser(filename) if filename is not None else None
+        # Like FileHandler, keep the initialization directory if cwd changes
+        # before the writer opens the file (or retries a failed open).
+        self.filename = os.path.abspath(os.path.expanduser(filename)) if filename is not None else None
         self.mode = mode
         self.capacity = capacity
         self.dropped_records = 0
