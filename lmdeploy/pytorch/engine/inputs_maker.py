@@ -8,7 +8,7 @@ metadata, dispatches it to the executor, and updates local running state.
 """
 import logging
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -139,6 +139,7 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     enable_replayssm: bool = False
+    prefill_checkpoint_planner: Callable | None = None
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -167,6 +168,7 @@ class InputsMakerConfig:
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
+            prefill_checkpoint_planner=getattr(cache_config, 'prefill_checkpoint_planner', None),
             **kwargs,
         )
 
@@ -1042,6 +1044,8 @@ class InputsMakerAsync:
                     torch.tensor(submitted_banks, dtype=torch.int64))
         state = None
         prefill = None
+        prefill_options = {}
+        indexed_checkpoint = False
         if inputs is not None:
             if inputs.is_decoding or inputs.ssm_state_meta is not None:
                 raise ValueError('Fresh compact packets must be unbound prefills; decode uses a delta.')
@@ -1063,6 +1067,13 @@ class InputsMakerAsync:
                         checkpoint = restore.node.state_checkpoint
                         if checkpoint is None or checkpoint.step != history:
                             raise ValueError('Compact source boundary must equal the prefill history length.')
+                planner = self.config.prefill_checkpoint_planner
+                if planner is not None:
+                    restores = [seq.prefix_cache.restore for seq in running]
+                    indexed_restores = tuple(restore.is_selected and restore.node.state_checkpoint.indexed_gdn
+                                             for restore in restores)
+                    steps, prefill_options, indexed_checkpoint = planner(
+                        lengths, histories, steps, is_chunk=inputs.is_chunk, indexed_restores=indexed_restores)
             offsets = None if steps is None else [step - history if step else 0
                                                   for step, history in zip(steps, histories)]
             # Validate every export BEFORE reserving units, binding sources or
@@ -1116,8 +1127,18 @@ class InputsMakerAsync:
                     sources.append(self.state_checkpoints.bind_restore(seq))
                     bound.append((bank, restore, checkpoint, was_pinned))
                 restore_pairs, save_pairs = self.state_checkpoints.prepare_prefill(running, steps)
-                checkpoints = tuple(seq.prefix_cache.pending_save.node.state_checkpoint.state_reference
-                                    if seq.prefix_cache.pending_save.is_pending else None for seq in running)
+                checkpoints = []
+                for seq in running:
+                    pending = seq.prefix_cache.pending_save
+                    if not pending.is_pending:
+                        checkpoints.append(None)
+                        continue
+                    checkpoint = pending.node.state_checkpoint
+                    reference = checkpoint.state_reference
+                    if indexed_checkpoint and reference.phase == 'reserved':
+                        checkpoint.indexed_gdn = True
+                    checkpoints.append(reference)
+                checkpoints = tuple(checkpoints)
                 if connector_token_lens is not None:
                     store_steps = self.scheduler.kv_connector.plan_compact_save_steps(
                         running, connector_token_lens, steps, skipped=store_skipped)
@@ -1132,7 +1153,7 @@ class InputsMakerAsync:
                             store_only.append(reference)
                     checkpoints = tuple(checkpoints)
                 ids = [reference.unit_id if reference is not None else -1 for reference in checkpoints]
-                prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64))
+                prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64), **prefill_options)
                 source_ids = torch.tensor(sources, dtype=torch.int64)
                 carrier = replace(carrier,
                                   kv_restore_plan=(self._make_kv_prefix_cache_copy_plan(restore_pairs)

@@ -1958,7 +1958,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return torch.cat(
             [chunks_by_flat_index[index] for index in prompt_order], dim=0)
 
-    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+    def get_decode_warmup_variants(self, batch_size: int | None = None) -> tuple[dict, ...]:
         # Select both graphs with the same safe dummy KV lengths and block table.
         return ({'kpool_all_fit': False}, {'kpool_all_fit': True})
 

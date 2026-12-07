@@ -1,0 +1,13 @@
+Qwen4 sampled selector
+Copyright (c) OpenMMLab. All rights reserved.
+Copyright contributors to the vLLM project
+
+Adapted under the Apache License, Version 2.0, from:
+https://github.com/vllm-project/vllm/blob/f247de72ba79b767ef778ec3b8ae042f77f56c13/csrc/attention/dsa/topk/sampled_topk.cuh
+Source SHA-256:
+a32d73d2a3fdf7d5f48d83884de7564d1a57fdde228addd7c88ca26cd2a2e5b2
+
+LMDeploy uses CUB to bound and select the sampled candidates, orders score ties
+by logical index, and sends unresolved rows through its stable FlashInfer
+selector. The prebuilt module exposes a versioned CUDA stream ABI. It does
+not link or load vLLM. See the Apache-2.0 LICENSE distributed with LMDeploy.

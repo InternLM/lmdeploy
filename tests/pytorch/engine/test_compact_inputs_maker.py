@@ -794,6 +794,61 @@ def test_compact_prefill_save_alignment_allows_mixed_checkpoint_batch():
         _finish_store_maker(maker)
 
 
+def test_periodic_prefill_export_filters_before_reserving_slots(monkeypatch):
+    from lmdeploy.pytorch import qwen4_prefill
+
+    monkeypatch.setattr(qwen4_prefill, '_supports_periodic_checkpoints', lambda: True)
+    maker = _maker(1, budget=1200, prefix=True, block_size=64, checkpoint_budget=2)
+    maker.config.prefill_checkpoint_planner = qwen4_prefill.plan_qwen4_prefill_dispatch
+    scheduler = maker.scheduler
+    scheduler.seq_meta.preserve_prefill_chunks = True
+    seqs = [scheduler.add_session(index).add_sequence([index] * length)
+            for index, length in enumerate((512, 547))]
+    try:
+        packet = maker._make_forward_inputs(True)
+        assert packet['running'] == seqs
+        assert packet['inputs'].seq_length.tolist() == [512, 547]
+        meta = packet['inputs'].ssm_prefill_meta
+        assert meta.checkpoint_interval == 512
+        assert meta.checkpoint_cu_starts.tolist() == [0, 1, 2]
+        assert meta.checkpoint_requests.tolist() == [-1, 1]
+        assert meta.checkpoint_ids[0] == -1 and meta.checkpoint_ids[1] > 0
+        assert not seqs[0].prefix_cache.pending_save.is_pending
+        assert seqs[1].prefix_cache.pending_save.step == 512
+    finally:
+        _finish_store_maker(maker)
+
+
+def test_short_restore_uses_only_the_published_prefill_route():
+    from lmdeploy.pytorch.qwen4_prefill import plan_qwen4_prefill_dispatch
+
+    maker = _maker(1, budget=256, prefix=True, block_size=64, checkpoint_budget=2)
+    maker.config.prefill_checkpoint_planner = plan_qwen4_prefill_dispatch
+    scheduler, owner = maker.scheduler, maker.compact_state_manager
+    tokens = list(range(109))
+    producer = scheduler.add_session(0).add_sequence(tokens)
+    try:
+        packet = maker._make_forward_inputs(True)
+        assert packet['running'] == [producer]
+        assert not packet['inputs'].ssm_prefill_meta.use_indexed_gdn
+        checkpoint = producer.prefix_cache.pending_save.node.state_checkpoint
+        assert checkpoint.indexed_gdn and checkpoint.step == 64
+        ticket = packet['cache_inputs'].ssm_state_access_id
+        maker.state_checkpoints.publish_forward(ticket)
+        owner.acknowledge(ticket)
+        maker.state_checkpoints.complete_forward(ticket)
+        scheduler.end_session(0)
+
+        consumer = scheduler.add_session(1).add_sequence(tokens)
+        packet = maker._make_forward_inputs(True)
+        assert packet['running'] == [consumer]
+        inputs = packet['inputs']
+        assert inputs.seq_length.tolist() == [45] and consumer.cached_tokens == 64
+        assert inputs.ssm_prefill_meta.use_indexed_gdn
+    finally:
+        _finish_store_maker(maker)
+
+
 @pytest.mark.parametrize('compact', [False, True])
 def test_real_scheduler_and_inputmaker_emit_72_or_legacy_checkpoint_cut(compact):
     maker = _maker(1, budget=4096, prefix=True, block_size=64, checkpoint_budget=4, compact=compact)

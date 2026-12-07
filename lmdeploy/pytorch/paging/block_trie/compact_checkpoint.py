@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from lmdeploy.pytorch.messages import SchedulerSequence
+from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
 
 from ..compact_state import SSMStateManager, StateAccess, StateBank, StateReference
 from .checkpoint import checkpoint_anchor_step
@@ -42,15 +42,18 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
 
     A node owns a reservation until its whole forward is submitted, then an
     immutable trie reference. Consumers acquire their own physical references.
+    Exact-KV users admit readers after the producer's completion so cancelled
+    producers can withdraw their checkpoints before another request binds them.
     Unpublished failed producers can retire while still executing: their state
     access holds and deferred frozen-KV tails survive until real completion.
     """
 
-    def __init__(self, *, attach_decode_checkpoint=None, **kwargs):
+    def __init__(self, *, attach_decode_checkpoint=None, exact_kv=False, **kwargs):
         super().__init__(**kwargs)
         if not isinstance(self._state_manager, SSMStateManager):
             raise TypeError('Compact checkpoints require the unified state owner.')
         self._attach_decode_checkpoint = attach_decode_checkpoint
+        self._exact_kv = exact_kv
         self._retired_tails: list[NodeStateCheckpoint] = []
         self._forwards: dict[int, _ForwardCheckpointHolds] = {}
         self._failed_nodes: dict[Node, NodeStateCheckpoint] = {}
@@ -143,6 +146,16 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         if not hold.access.finished:
             raise RuntimeError('Compact checkpoint pins require actual owner completion.')
         del self._forwards[access_id]
+        if self._exact_kv:
+            for seq, node, checkpoint in hold.saves:
+                if seq.status == MessageStatus.STOPPED and node.state_checkpoint is checkpoint:
+                    self.release_checkpoint(node)
+            for reservation in hold.decode_saves:
+                node = reservation.published_node
+                checkpoint = None if node is None else node.state_checkpoint
+                if (reservation.seq.status == MessageStatus.STOPPED and checkpoint is not None
+                        and checkpoint.state_reference.shares_storage(reservation.reference)):
+                    self.release_checkpoint(node)
         if hold.decode_saves:
             # A failed/discarded dispatch may never have reached publication.
             # Actual completion now permits releasing its reservation/old pin.

@@ -67,6 +67,22 @@ def test_stopped_sequence_keeps_bank_until_evicted_not_until_batch_reindex():
         owner.bank_for(first)
 
 
+def test_exact_kv_end_session_keeps_private_tail_until_forward_completes():
+    scheduler = _scheduler(width=1, requests=1, enable_prefix_caching=True,
+                           prefix_cache_block_aligned=True, prefix_cache_exact_kv=True)
+    owner = scheduler.state_manager
+    seq = scheduler.add_session(0).add_sequence([1] * 17)
+    assert scheduler.schedule(is_prefill=True).running == [seq]
+    full, tail = seq.logical_blocks.get_real_blocks()
+    access = owner.submit_prefill((owner.bank_for(seq),))
+    scheduler.end_session(0)
+    assert scheduler.block_manager.allocator.get_ref_count(full) == 2  # Trie plus the submitted work.
+    assert scheduler.block_manager.allocator.get_ref_count(tail) == 1
+    owner.acknowledge(access.access_id)
+    assert scheduler.block_manager.allocator.get_ref_count(full) == 1
+    assert scheduler.block_manager.allocator.get_ref_count(tail) == 0
+
+
 @pytest.mark.parametrize('case', ['connector', 'geometry', 'stateless'])
 def test_unintegrated_scheduler_modes_fail_before_allocating_pools(case):
     config = CacheConfig(max_batches=1, block_size=16, num_cpu_blocks=0, num_gpu_blocks=32,

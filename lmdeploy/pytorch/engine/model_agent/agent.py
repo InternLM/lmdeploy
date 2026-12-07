@@ -650,7 +650,7 @@ class BaseModelAgent:
                     inputs.build_dp_meta([num_tokens] * world_size)
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
-                for overrides in self.patched_model.get_decode_warmup_variants():
+                for overrides in self.patched_model.get_decode_warmup_variants(num_tokens):
                     self._forward_impl(inputs, decode_warmup_kwargs=overrides)
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')

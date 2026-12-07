@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain, islice
 from typing import TYPE_CHECKING
 
@@ -112,6 +113,7 @@ class Scheduler:
         seq_meta.compact_prefill_checkpoint_stride = (
             64 if compact_capacity is not None and (cache_config.enable_prefix_caching
                                                    or cache_config.num_store_state_caches) else 0)
+        seq_meta.preserve_prefill_chunks = cache_config.prefill_checkpoint_planner is not None
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)
 
@@ -136,7 +138,8 @@ class Scheduler:
         self.block_trie = BlockTrie(allocator=self.block_manager.allocator,
                                    block_size=scheduler_block_size,
                                    enabled=self.cache_config.enable_prefix_caching,
-                                   checkpoint_state_manager=checkpoint_state_manager)
+                                   checkpoint_state_manager=checkpoint_state_manager,
+                                   exact_kv=cache_config.prefix_cache_exact_kv)
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
             block_manager=self.block_manager,
@@ -429,6 +432,20 @@ class Scheduler:
             valid_mask[idx] = False
         return valid_mask
 
+    def _hold_stopped_compact_blocks(self, seq):
+        state_manager = self.state_manager
+        if (not isinstance(state_manager, SSMStateManager) or state_manager.capacity.bank_width != 1
+                or not state_manager.is_allocated(seq)):
+            return
+        bank = state_manager.bank_for(seq)
+        if any(access.bank_ids for access in bank.accesses):
+            # A queued forward can outlive cancellation and overwrite private progress.
+            seq._recompute_compact_on_resume = True
+            if bank.release_stopped_blocks is None:
+                blocks = seq.logical_blocks.get_real_blocks().copy()
+                self.block_manager.pin_logical_blocks(blocks)
+                bank.release_stopped_blocks = partial(self.block_manager.release_logical_blocks, blocks)
+
     def stop_session(self, session_id: int):
         """Stop session.
 
@@ -446,6 +463,7 @@ class Scheduler:
             # until all ranks terminate instead of making its blocks evictable.
             if self.kv_load_coordinator.defer_stop_if_loading(seq):
                 continue
+            self._hold_stopped_compact_blocks(seq)
             seq.state.stop()
 
     def end_session(self, session_id: int):
@@ -467,6 +485,8 @@ class Scheduler:
             if self.kv_load_coordinator.defer_end_if_loading(seq):
                 continue
             # stop session so it won't get scheduled again
+            if self.cache_config.prefix_cache_exact_kv:
+                self._hold_stopped_compact_blocks(seq)
             seq.state.stop()
             session.end_sequence(seq)
         if not session.sequences:

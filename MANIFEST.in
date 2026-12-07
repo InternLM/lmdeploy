@@ -6,3 +6,6 @@ recursive-include lmdeploy/pytorch/kernels/ascend *.md
 recursive-include lmdeploy/pytorch/kernels/ascend LICENSE
 recursive-include tests/pytorch/ascend *.py
 recursive-include tools/ascend *.py
+
+include lmdeploy/pytorch/kernels/cuda/qwen4_mixed_nvfp4.cuh
+recursive-include src/pytorch/qwen4_selector CMakeLists.txt *.cu *.map NOTICE

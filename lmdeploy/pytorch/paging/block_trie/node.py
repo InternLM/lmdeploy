@@ -36,6 +36,8 @@ class NodeStateCheckpoint:
     last_access_time: float = 0.0
     # Unified mode owns a physical immutable unit, not a reusable snapshot slot.
     state_reference: StateReference | None = None
+    # Qwen4 can continue a short restore with the producer's indexed GDN.
+    indexed_gdn: bool = False
 
 
 class Node:

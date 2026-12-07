@@ -176,6 +176,7 @@ if __name__ == '__main__':
     }
     if get_target_device() == 'cuda':
         extras_require['flashinfer-mla'] = parse_requirements('requirements/flashinfer_mla.txt')
+        extras_require['flashinfer-qsa'] = parse_requirements('requirements/flashinfer_qsa.txt')
 
     setup(
         name='lmdeploy',

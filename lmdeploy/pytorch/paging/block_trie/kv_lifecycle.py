@@ -101,6 +101,23 @@ class KVBlockLifecycle:
             access_time = self.allocator.get_access_time(parent.block_id)
             heapq.heappush(candidate_heap, (access_time, id(parent), parent))
 
+    def evict_unreferenced_branch(self, root: Node) -> int:
+        """Reclaim an idle branch without state checkpoints before replacing
+        its KV."""
+        pending = [root]
+        nodes = []
+        while pending:
+            node = pending.pop()
+            if node.state_checkpoint is not None or int(self.allocator.get_ref_count(node.block_id)) != 1:
+                return 0
+            nodes.append(node)
+            pending.extend(node.children.values())
+        for node in reversed(nodes):
+            self.leaves.discard(node)
+            node.detach_leaf()
+        self.allocator.free(np.array([node.block_id for node in nodes], dtype=np.int64))
+        return len(nodes)
+
     def evict(self, max_num_blocks: int):
         """Evict least-recently-used trie-owned KV leaf blocks."""
         if len(self.leaves) == 0:
