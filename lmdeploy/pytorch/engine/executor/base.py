@@ -258,6 +258,11 @@ class ExecutorBase:
         """Release resources."""
         raise NotImplementedError('Not Implemented.')
 
+    def terminate(self):
+        """Stop isolated workers without releasing live allocations in-
+        process."""
+        raise RuntimeError('Cannot terminate an in-process executor with live PD holds; stop the host process.')
+
     async def forward_async(self, inputs):
         """Start forward."""
         raise NotImplementedError('Not Implemented')

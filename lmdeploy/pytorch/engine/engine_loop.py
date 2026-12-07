@@ -11,7 +11,7 @@ import torch
 from torch.profiler import record_function
 
 from lmdeploy.messages import RequestMetrics
-from lmdeploy.pytorch.disagg.config import PD_RENEW_INTERVAL, EngineRole
+from lmdeploy.pytorch.disagg.config import PD_RENEW_INTERVAL, PD_SHUTDOWN_TIMEOUT, EngineRole
 from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch, PDTransferResult
 from lmdeploy.pytorch.messages import MessageStatus, UpdateTokenMode
@@ -100,6 +100,7 @@ class EngineLoopConfig:
     num_speculative_tokens: int | None = None
     enable_metrics: bool = False
     enable_transfer_obj_ref: bool = False
+    attn_tp: int = 1
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -114,6 +115,7 @@ class EngineLoopConfig:
             num_speculative_tokens=num_speculative_tokens,
             enable_metrics=engine.engine_config.enable_metrics,
             enable_transfer_obj_ref=engine.engine_config.enable_transfer_obj_ref,
+            attn_tp=engine.dist_config.attn_tp,
         )
 
 
@@ -696,6 +698,7 @@ class EngineLoop:
                               if self.config.num_speculative_tokens else [])
                     handoff = self.scheduler.pd_coordinator.publish(
                         seq, self.engine_conn.cache_schema, ids,
+                        attn_tp=self.config.attn_tp,
                         draft_token_ids=drafts, first_token_logprobs=response.logprobs)
                     response.pd_handoff = handoff.model_dump()
         if cache_inputs is not None and cache_inputs.decode_save_id is not None:
@@ -1076,6 +1079,36 @@ class EngineLoop:
             # Make sure task finished/cancelled here.
             # Error might happen if executor release before executor wait_tasks finish.
             await cancel_async_tasks(tasks)
+
+    async def drain_pd_transfers(self, timeout=PD_SHUTDOWN_TIMEOUT):
+        """Let cancelled requests renew and finish before stopping their
+        workers.
+
+        A timeout leaves every hold intact. The caller must terminate isolated workers or retain the in-process engine.
+        asyncio.wait does not cancel native jobs when the grace period expires.
+        """
+        owner = self.scheduler.pd_coordinator
+        deadline = time.monotonic() + timeout
+        while owner.has_pending() or self._pd_receive_tasks or self._pd_native_jobs:
+            for seq in owner.expire_exports(time.monotonic()):
+                self.scheduler.end_session(seq.session_id)
+            notifications, owner.notifications = owner.notifications, []
+            for peer, request in notifications:
+                self.engine_conn.queue_control(peer, request)
+            tasks = {task for task in self._pd_receive_tasks | self._pd_native_jobs if not task.done()}
+            if not owner.has_pending() and not tasks:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                transfers = list(owner.exports) + [r.request.handoff.transfer_id for r in owner.receives.values()]
+                logger.error('PD shutdown drain timed out: native_jobs=%d transfers=%s status=%s. '
+                             'Retaining cache holds; worker process termination is required.',
+                             len(self._pd_native_jobs), transfers[:8], owner.snapshot())
+                raise RuntimeError('PD shutdown timed out; cache holds require worker process termination.')
+            if tasks:
+                await asyncio.wait(tasks, timeout=min(remaining, 0.1))
+            else:
+                await asyncio.sleep(min(remaining, 0.1))
 
     def stop(self):
         """Stop all loops."""

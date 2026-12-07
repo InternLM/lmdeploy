@@ -262,6 +262,7 @@ def test_cancelled_shutdown_does_not_cancel_shielded_producer():
 @pytest.mark.parametrize('drain_error', [False, True])
 def test_plain_store_shutdown_requires_drain_before_releasing_paging(monkeypatch, drain_error):
     scheduler = Mock(cache_config=SimpleNamespace(use_mooncake_store=True, compact_state_capacity=None))
+    scheduler.pd_coordinator.has_pending.return_value = False
     scheduler.get_sessions.return_value = []
     engine = _engine(monkeypatch, scheduler, drain_error=drain_error)
     if drain_error:

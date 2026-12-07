@@ -132,6 +132,15 @@ class PDHandoff(BaseModel):
     auxiliary_id: int | None = None
     legacy_state_id: int | None = None
 
+    def validate_state_layout(self, attn_tp: int, *, compact: bool):
+        """Require a complete state description before acquiring transfer
+        holds."""
+        if compact:
+            if len(self.state_ids) != attn_tp or self.auxiliary_id is None or self.legacy_state_id is not None:
+                raise ValueError('Compact PD handoff requires one state ID per attention TP rank and an auxiliary ID.')
+        elif self.state_ids or self.auxiliary_id is not None:
+            raise ValueError('Non-compact PD handoff cannot contain compact state IDs.')
+
     @model_validator(mode='after')
     def validate_boundary(self):
         if self.valid_token_count != self.prompt_token_count:

@@ -589,6 +589,13 @@ class RayExecutor(ExecutorBase):
 
         self.ray_ctx.shutdown()
 
+    def terminate(self):
+        """Destroy workers whose native PD completion could not be
+        established."""
+        for worker in self.workers:
+            ray.kill(worker, no_restart=True)
+        self.ray_ctx.shutdown()
+
     def _compile_dag(self):
         """Compile dag."""
         from ray.dag.input_node import InputNode

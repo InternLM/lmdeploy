@@ -300,6 +300,34 @@ def test_runner_collect_preserves_empty_replay_handoff():
     assert asyncio.run(run()).pd_handoff == output.pd_handoff
 
 
+@pytest.mark.parametrize('empty_finish', [False, True])
+def test_content_stop_collect_preserves_pd_handoff_without_matching(empty_finish):
+    class Parser(_Parser):
+        supports_glm_content_stop = True
+        preview_stop_text = None
+
+    context = _FakeServerContext(Parser)
+    context.async_engine.tokenizer = SimpleNamespace(encode=lambda word, add_bos: [2, 3])
+    handoff = {'version': 4, 'transfer_id': 'prefill-export', 'first_token_id': 1}
+    if empty_finish:
+        output = context.async_engine.outputs[0]
+        output.finish_reason = None
+        context.async_engine.outputs.append(SimpleNamespace(
+            **(vars(output) | dict(response='', token_ids=[], finish_reason='length'))))
+    context.async_engine.outputs[-1].pd_handoff = handoff
+
+    async def run():
+        runner = await ChatRunner.prepare(context, _request(stop='STOP_HERE'),
+                                          ChatRunnerOptions(match_glm_content_stop=True))
+        result = await runner.collect()
+        assert not runner.content_stop.matched
+        return result
+
+    result = asyncio.run(run())
+    assert result.pd_handoff == handoff
+    assert result.text == 'ok' and result.token_ids == [1]
+
+
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('names,finish_reason,stop_sequence,valid', [
     ([], 'stop', None, False),

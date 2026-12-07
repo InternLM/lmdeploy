@@ -561,7 +561,8 @@ class Engine(EngineBase):
                 if migration_request:
                     if migration_request.handoff is not None:
                         try:
-                            scheduler.pd_coordinator.validate_receive(msg, self.engine_conn.cache_schema)
+                            scheduler.pd_coordinator.validate_receive(
+                                msg, self.engine_conn.cache_schema, attn_tp=self.dist_config.attn_tp)
                             num_drafts = self.engine_strategy.get_num_decode_tokens() - 1
                             if len(migration_request.handoff.draft_token_ids) != num_drafts:
                                 raise ValueError('PD draft count does not match the decode strategy.')
@@ -788,19 +789,28 @@ class Engine(EngineBase):
             original_error = sys.exc_info()[1]
             try:
                 try:
-                    if engine_loop is not None:
-                        engine_loop.stop()
-                    if self.scheduler.pd_coordinator.has_pending() or self.cache_config.use_mooncake_store:
-                        self._block_new_inputs()
-                        self._cancel_and_end_all_sessions()
-                        self.scheduler.pd_coordinator.require_drained()
+                    needs_drain = self.scheduler.pd_coordinator.has_pending() or self.cache_config.use_mooncake_store
+                    try:
+                        if needs_drain:
+                            self._block_new_inputs()
+                            self._cancel_and_end_all_sessions()
+                            if engine_loop is not None and self.scheduler.pd_coordinator.has_pending():
+                                await engine_loop.drain_pd_transfers()
+                            self.scheduler.pd_coordinator.require_drained()
+                    finally:
+                        if engine_loop is not None:
+                            engine_loop.stop()
+                    if needs_drain:
                         await self.executor.drain_for_shutdown()
                         self.scheduler.finish_kv_transfers_after_worker_drain()
                 except BaseException:
                     # A failed drain is not proof that scheduler leases can
                     # be released. Leave them intact while stopping workers.
                     try:
-                        self.executor.release()
+                        if self.scheduler.pd_coordinator.has_pending():
+                            self.executor.terminate()
+                        else:
+                            self.executor.release()
                     except BaseException:
                         logger.exception('Executor release also failed after shutdown drain failed.')
                     raise

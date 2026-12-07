@@ -19,6 +19,7 @@ class PDWorkerRuntime:
 
     def __init__(self, target, draft, state, model_config, dist_config, spec_config):
         self.rank, self.tp_rank = target.rank, target.tp_rank
+        self.attn_tp = dist_config.attn_tp
         self.cache_config = target.cache_config
         self.pages_per_block = target.block_cache_plan.kernel_blocks_per_logical_block
         groups = dict(target=target.gpu_allocation.pools)
@@ -72,23 +73,31 @@ class PDWorkerRuntime:
         results = []
         for receive in batch.receives:
             handoff = receive.handoff
-            remote = self.remote_endpoints[receive.remote_engine_id]
-            if handoff.cache_schema != self.schema or handoff.block_size != self.cache_config.block_size:
-                raise ValueError('PD handoff does not match the connected cache schema.')
-            pairs = [(src * self.pages_per_block + page, dst * self.pages_per_block + page)
-                     for src, dst in receive.block_pairs for page in range(self.pages_per_block)]
-            groups = dict(target=pairs, draft=pairs)
-            if receive.state_id is not None:
-                groups['state'] = [(handoff.state_ids[self.tp_rank], receive.state_id)]
-            if receive.auxiliary_id is not None:
-                groups['auxiliary'] = [(handoff.auxiliary_id, receive.auxiliary_id)]
-            if receive.legacy_state_id is not None:
-                groups['legacy_state'] = [(handoff.legacy_state_id, receive.legacy_state_id)]
-            for pool in self.pool_infos:
-                if pool.group not in groups:
-                    raise ValueError(f'PD handoff is missing {pool.group} destinations.')
             begin = perf_counter()
-            plan = build_cache_pool_assignments(self.pool_infos, remote.cache_pools, (), group_pairs=groups)
+            try:
+                remote = self.remote_endpoints[receive.remote_engine_id]
+                if handoff.cache_schema != self.schema or handoff.block_size != self.cache_config.block_size:
+                    raise ValueError('PD handoff does not match the connected cache schema.')
+                compact = any(pool.group == 'state' for pool in self.pool_infos)
+                handoff.validate_state_layout(self.attn_tp, compact=compact)
+                pairs = [(src * self.pages_per_block + page, dst * self.pages_per_block + page)
+                         for src, dst in receive.block_pairs for page in range(self.pages_per_block)]
+                groups = dict(target=pairs, draft=pairs)
+                if receive.state_id is not None:
+                    groups['state'] = [(handoff.state_ids[self.tp_rank], receive.state_id)]
+                if receive.auxiliary_id is not None:
+                    groups['auxiliary'] = [(handoff.auxiliary_id, receive.auxiliary_id)]
+                if receive.legacy_state_id is not None:
+                    groups['legacy_state'] = [(handoff.legacy_state_id, receive.legacy_state_id)]
+                for pool in self.pool_infos:
+                    if pool.group not in groups:
+                        raise ValueError(f'PD handoff is missing {pool.group} destinations.')
+                plan = build_cache_pool_assignments(self.pool_infos, remote.cache_pools, (), group_pairs=groups)
+            except (ValueError, RuntimeError) as error:
+                # No native I/O was submitted on this rank, so its destinations are safe to release.
+                results.append(PDTransferResult(transfer_id=handoff.transfer_id, status='failed_drained',
+                                                error=str(error)))
+                continue
             prepared = perf_counter()
             result = await self.backend.p2p_migrate(MigrationAssignment(
                 protocol=batch.protocol, remote_engine_id=receive.remote_engine_id, batch=plan,

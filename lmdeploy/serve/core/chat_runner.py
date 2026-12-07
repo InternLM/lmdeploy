@@ -345,6 +345,7 @@ class ChatRunner:
             routed_experts=last.routed_experts,
             cache_block_ids=cache_blocks,
             remote_token_ids=remote_ids,
+            pd_handoff=last.pd_handoff,
             reasoning_tokens=last.reasoning_tokens,
             stop_sequence=last.stop_sequence,
         )

@@ -104,9 +104,10 @@ class PDCoordinator:
         self.external_prefix_cache_hits = 0
         self.notifications: list[tuple[str, PDControlRequest]] = []
 
-    def validate_receive(self, seq, cache_schema):
+    def validate_receive(self, seq, cache_schema, *, attn_tp=1):
         """Reject handoffs that mismatch the prompt or execution schema."""
         handoff = seq.migration_request.handoff
+        handoff.validate_state_layout(attn_tp, compact=isinstance(self.state_manager, SSMStateManager))
         if (handoff.cache_schema != cache_schema or handoff.block_size != seq.block_size
                 or handoff.prompt_token_count != seq.num_valid_ids
                 or (handoff.mrope_position_delta is not None) != seq._seq_meta.use_mrope
@@ -217,7 +218,8 @@ class PDCoordinator:
             self.block_manager.release_logical_blocks(receive.logical_blocks)
         del self.receives[receive.sequence.seq_id]
 
-    def publish(self, seq, cache_schema, state_ids, *, draft_token_ids=(), first_token_logprobs=None) -> PDHandoff:
+    def publish(self, seq, cache_schema, state_ids, *, attn_tp=1,
+                draft_token_ids=(), first_token_logprobs=None) -> PDHandoff:
         """Pin the completed prompt cache and publish its decode handoff.
 
         Repeated calls for the same sequence return its existing handoff without acquiring additional holds. Compact
@@ -247,6 +249,7 @@ class PDCoordinator:
                                                   if seq._seq_meta.use_mrope else None),
                             state_ids=state_ids if compact and boundary else [], auxiliary_id=auxiliary,
                             legacy_state_id=legacy)
+        handoff.validate_state_layout(attn_tp, compact=compact)
         access = None
         if auxiliary is not None:
             bank = self.state_manager.bank_for(seq)
