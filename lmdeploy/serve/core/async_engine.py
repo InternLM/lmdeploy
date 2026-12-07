@@ -393,18 +393,28 @@ class AsyncEngine:
         await self.session_mgr.async_abort_all()
         logger.info('stopped all sessions')
 
-    async def sleep(self, level: int = 1):
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep the model.
 
         Args:
             level (int): The sleep level. Level 1 sleep will offload the model
                 weights and discard the kv cache. Level 2 sleep will
                 discard both the model weights and the kv cache.
+            weight_version (str): Expected committed Store version to retain at level 1.
         """
+        if weight_version is not None:
+            if level != 1 or not weight_version:
+                raise RequestError(ErrorCode.INVALID_REQUEST, 'weight_version requires level 1 and a non-empty value.')
+            if self.backend != 'pytorch' or not await self.engine.can_reuse_weight_version(weight_version):
+                raise RequestError(ErrorCode.REQUEST_CONFLICT,
+                                   'Expected weight version is not committed on every worker.')
         self.is_sleeping = True
         self.sleeping_tags = {'weights', 'kv_cache'}
         await self.stop_all_session()
-        await self.engine.sleep(level)
+        if weight_version is None:
+            await self.engine.sleep(level)
+        else:
+            await self.engine.sleep(level, weight_version=weight_version)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wake up the model.

@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import torch
@@ -285,3 +285,16 @@ def test_engine_instance_new_request_after_sleep_returns_cancel(event_loop):
     assert len(outputs) == 1
     assert outputs[0].status == ResponseType.CANCEL
     assert engine.req_manager._loop_task is None
+
+
+def test_mismatched_sleep_does_not_drain_or_end_sessions(event_loop):
+    engine, resp = _build_sleeping_test_engine(event_loop)
+    engine.executor.can_reuse_weight_version = AsyncMock(return_value=False)
+
+    with pytest.raises(ValueError, match='not committed'):
+        event_loop.run_until_complete(engine.sleep(level=1, weight_version='stale'))
+
+    assert not engine.events and not engine._sleeping_tags
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_SESSION)
+    assert not engine.scheduler.ended_sessions and not resp.is_done

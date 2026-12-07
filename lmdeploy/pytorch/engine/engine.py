@@ -641,10 +641,18 @@ class Engine(EngineBase):
         logger.info('PyTorch engine sleep cleanup cancelled %s active responses and ended %s sessions.',
                     num_cancelled, len(session_ids))
 
-    async def sleep(self, level: int = 1):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        return await self.executor.can_reuse_weight_version(weight_version)
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         logger.info('PyTorch engine sleep requested: level=%s.', level)
         # log sleep tags so we can resume at the right condition in wakeup.
+        if weight_version is not None:
+            if level != 1 or not weight_version:
+                raise ValueError('Committed-weight reuse requires level 1 and a non-empty weight_version')
+            if not await self.can_reuse_weight_version(weight_version):
+                raise ValueError('Expected weight version is not committed on every worker')
         self._sleeping_tags = _SLEEPING_TAGS.copy()
         # block ADD_MESSAGE and ADD_SESSION
         self._block_new_inputs()
@@ -653,7 +661,10 @@ class Engine(EngineBase):
             logger.info('PyTorch engine loop drained for sleep.')
         # cancel all remain sessions
         self._cancel_and_end_all_sessions()
-        await self.executor.sleep(level)
+        if weight_version is None:
+            await self.executor.sleep(level)
+        else:
+            await self.executor.sleep(level, weight_version=weight_version)
         self.scheduler.reset_cache_after_worker_drain()
         if self._engine_loop is not None:
             self._engine_loop.reset_runtime_state()

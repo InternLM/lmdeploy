@@ -8,7 +8,8 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
-from lmdeploy.serve.openai.errors import create_error_response
+from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.openai.errors import create_error_response, create_request_error_response
 from lmdeploy.serve.openai.protocol import (
     AbortRequest,
     DestroyWeightsUpdateGroupRequest,
@@ -211,7 +212,14 @@ def register(router: APIRouter, server_context) -> None:
                 HTTPStatus.BAD_REQUEST,
                 'The "level" query parameter must be 1 or 2.')
         async_engine = server_context.async_engine
-        await async_engine.sleep(level)
+        weight_version = raw_request.query_params.get('weight_version')
+        if weight_version is not None:
+            try:
+                await async_engine.sleep(level, weight_version=weight_version)
+            except RequestError as exc:
+                return create_request_error_response(exc, param='weight_version')
+        else:
+            await async_engine.sleep(level)
         return Response(status_code=200)
 
     @router.post('/wakeup', dependencies=[Depends(validate_json_request)])

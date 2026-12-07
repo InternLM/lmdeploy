@@ -2279,7 +2279,7 @@ class TestModelAgentWakeup:
         agent, events, _, _ = self._make_level2_agent((256, 128))
         agent._rl_store_needs_shared_commit = True
 
-        with pytest.raises(RuntimeError, match='successful full IPC'):
+        with pytest.raises(RuntimeError, match='successful full weight commit'):
             agent.wakeup(tags)
 
         assert not events
@@ -2478,22 +2478,43 @@ class TestCheckpointEngineWeightUpdate:
         agent.reset_graph_runner = lambda: events.append('reset_graph_runner')
         return agent
 
-    def test_update_receives_buckets_and_finalizes_once(self, monkeypatch):
+    @pytest.mark.parametrize('store,version,fail', [
+        (False, None, None), (True, None, None), (True, 'step-42', None),
+        (True, 'step-42', 'transfer'), (True, 'step-42', 'last-bucket'), (True, 'step-42', 'graph'),
+    ])
+    def test_update_receives_buckets_and_finalizes_once(self, monkeypatch, store, version, fail):
         from lmdeploy.pytorch.engine.model_agent import agent as agent_module
         from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
 
         events = []
         agent = self._make_agent(events)
 
-        class _Context:
-            pass
-
-        context = _Context()
+        extra = {'rl_weight_versioning': True, 'rl_share_across_engines': True, 'weight_version': 'previous'}
+        if store:
+            agent.cache_config.kv_transfer_config = SimpleNamespace(kv_connector='MooncakeStoreConnector',
+                                                                    kv_connector_extra_config=extra)
+            agent.kv_connector = None
+            agent.dist_config = SimpleNamespace(world_size=1)
+            agent.dist_ctx = SimpleNamespace(rank=0)
+        context = object()
 
         def _update_weights_from_ipc(zmq_ctx, zmq_handle, device_id, *, run, post_hook):
             events.append(('receiver', zmq_ctx, zmq_handle, device_id))
-            run([('model.weight', torch.ones(1))])
-            post_hook()
+            if fail == 'last-bucket':
+                # CE 0.4.2 may consume a final bucket error while closing its socket.
+                agent.patched_model.model.load_weights = Mock(side_effect=RuntimeError('injected last-bucket failure'))
+                with pytest.raises(RuntimeError, match='injected'):
+                    run([('model.weight', torch.ones(1))])
+            else:
+                run([('model.weight', torch.ones(1))])
+            if store:
+                assert not agent.can_reuse_weight_version('previous')
+            if fail == 'transfer':
+                raise RuntimeError('injected transfer failure after a bucket')
+            if fail == 'graph':
+                agent.reset_graph_runner = Mock(side_effect=RuntimeError('injected graph failure'))
+            if post_hook is not None:
+                post_hook()
 
         modules = {
             'zmq': SimpleNamespace(Context=lambda: context),
@@ -2508,9 +2529,18 @@ class TestCheckpointEngineWeightUpdate:
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('synchronize'))
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('empty_cache'))
         request = UpdateWeightsFromIPCRequest(
-            zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'})
+            zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'}, weight_version=version)
 
         success, message = agent.update_weights_from_ipc(request)
+        if fail:
+            assert not success and f'injected {fail} failure' in message
+            assert extra['weight_version'] == 'previous' and not agent.can_reuse_weight_version('previous')
+            assert ('module_update_weights' in events) == (fail == 'graph')
+            return
+        if store:
+            committed = extra['weight_version']
+            assert committed == version if version is not None else committed not in (None, '', 'previous')
+            assert agent.can_reuse_weight_version(committed)
 
         assert success is True
         assert message == 'Succeeded to update weights from checkpoint-engine IPC.'

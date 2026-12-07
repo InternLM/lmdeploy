@@ -457,9 +457,14 @@ class RayExecutor(ExecutorBase):
         """Build cache engine."""
         self.collective_rpc('warmup')
 
-    async def sleep(self, level: int = 1):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        votes = await self.collective_rpc_async('can_reuse_weight_version', (weight_version, ))
+        return bool(votes) and all(votes)
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
-        await self.collective_rpc_async('sleep', (level, ))
+        args = (level, ) if weight_version is None else (level, weight_version)
+        await self.collective_rpc_async('sleep', args)
         # Workers drain their queues while sleeping, so their driver-side step
         # markers and partially aggregated completions are stale as well.
         self._output_steps.clear()

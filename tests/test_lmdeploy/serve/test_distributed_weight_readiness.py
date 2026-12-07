@@ -65,3 +65,26 @@ def test_transfer_exception_does_not_complete_weights():
     engine.engine.complete_weights_update.assert_not_called()
     assert engine.sleeping_tags == {'weights', 'kv_cache'}
     assert engine.is_sleeping
+
+
+@pytest.mark.parametrize('level,version,status', [(1, 'stale', 409), (1, '', 400), (2, 'v1', 400)])
+def test_rejected_versioned_sleep_preserves_serving_state(level, version, status):
+    engine, _ = make_endpoint(tags=())
+    engine.stop_all_session = AsyncMock()
+    engine.engine.sleep = AsyncMock()
+    engine.engine.can_reuse_weight_version = AsyncMock(return_value=False)
+    router = APIRouter()
+    register(router, SimpleNamespace(async_engine=engine))
+    sleep = next(route.endpoint for route in router.routes if route.path == '/sleep')
+
+    request = SimpleNamespace(query_params={'level': str(level), 'weight_version': version})
+    response = asyncio.run(sleep(request))
+
+    assert response.status_code == status
+    assert not engine.is_sleeping and not engine.sleeping_tags
+    engine.stop_all_session.assert_not_awaited()
+    engine.engine.sleep.assert_not_awaited()
+    if status == 409:
+        engine.engine.can_reuse_weight_version.assert_awaited_once_with(version)
+    else:
+        engine.engine.can_reuse_weight_version.assert_not_awaited()

@@ -91,7 +91,7 @@ class TestCrossEngineStoreEpoch:
         a._advance_rl_store_weight_version(reason='sleep')
         assert a.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] != 'a' * 32
         a.memdecode_agent = None
-        with pytest.raises(RuntimeError, match='successful full IPC'):
+        with pytest.raises(RuntimeError, match='successful full weight commit'):
             a.wakeup(tags=['kv_cache'])
         a._advance_rl_store_weight_version(version='b' * 32)
         assert a._rl_store_needs_shared_commit is False
@@ -291,7 +291,7 @@ def _exercise_failed_tp_commit(rank, rendezvous):
                 assert not a._rl_store_needs_shared_commit
                 if failure == 'finalize':
                     update(3.)
-                    with pytest.raises(RuntimeError, match='successful full IPC'):
+                    with pytest.raises(RuntimeError, match='successful full weight commit'):
                         a.wakeup(tags=['kv_cache'])
 
                 def finalize(_):
@@ -302,7 +302,7 @@ def _exercise_failed_tp_commit(rank, rendezvous):
                     with pytest.raises(RuntimeError, match='weight update failed on rank 1'):
                         update(3., version='rejected', invalid_peer=failure == 'deserialize')
                 assert cfg['weight_version'] == 'previous' and a._rl_store_needs_shared_commit
-                with pytest.raises(RuntimeError, match='successful full IPC'):
+                with pytest.raises(RuntimeError, match='successful full weight commit'):
                     a.wakeup(tags=['kv_cache'])
 
             update(7., version='fresh')
