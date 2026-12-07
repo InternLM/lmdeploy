@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import shortuuid
 
@@ -19,7 +19,6 @@ from .protocol import (
     MessageTextBlock,
     MessageThinkingBlock,
     MessageToolUseBlock,
-    ReasoningEffort,
     ToolChoiceParam,
     ToolChoiceToolParam,
     ToolParam,
@@ -437,18 +436,25 @@ def to_lmdeploy_messages(
     return lm_messages
 
 
+_InternalReasoningEffort = Literal['low', 'medium', 'high', 'max']
+_INTERNAL_REASONING_EFFORTS: frozenset[str] = frozenset({'low', 'medium', 'high', 'max'})
+
+
 def resolve_thinking(
     request: MessagesRequest | CountTokensRequest,
     async_engine,
-) -> tuple[ReasoningEffort | None, dict[str, bool] | None]:
+) -> tuple[_InternalReasoningEffort | None, dict[str, bool] | None]:
     """Use the same thinking settings for generation and token counting."""
     effort = request.output_config.effort if request.output_config is not None else None
     validate_reasoning_effort(async_engine, effort)
+    resolved_effort: _InternalReasoningEffort | None = (
+        effort if effort in _INTERNAL_REASONING_EFFORTS else None
+    )
     if request.thinking is None:
-        return effort, None
+        return resolved_effort, None
     if request.thinking.type == 'disabled':
         return None, {'enable_thinking': False}
-    return effort, {'enable_thinking': True}
+    return resolved_effort, {'enable_thinking': True}
 
 
 def render_count_tools(response_parser_cls, tools: list[Tool] | None) -> list[dict] | None:

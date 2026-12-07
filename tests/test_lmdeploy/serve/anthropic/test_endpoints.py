@@ -1515,7 +1515,7 @@ def test_messages_glm_effort_renders_the_same_prompt_for_counting_and_generation
 @pytest.mark.parametrize('post', [_post_messages, _post_count_tokens])
 @pytest.mark.parametrize('effort, error_fragment', [
     ('medium', "Unsupported reasoning_effort 'medium'"),
-    ('xhigh', 'output_config.effort:'),
+    ('xhigh', "Unsupported reasoning_effort 'xhigh'"),
     ('invalid', 'output_config.effort:'),
 ])
 def test_messages_glm_rejects_unsupported_effort_even_with_thinking_disabled(post, effort, error_fragment):
@@ -1568,8 +1568,9 @@ def test_messages_gpt_oss_effort_renders_the_same_prompt_for_counting_and_genera
 
 
 @pytest.mark.parametrize('post', [_post_messages, _post_count_tokens])
+@pytest.mark.parametrize('effort', ['max', 'xhigh'])
 @pytest.mark.parametrize('thinking', [None, {'type': 'disabled'}])
-def test_messages_gpt_oss_rejects_max_effort_before_rendering(hf_media_template, post, thinking):
+def test_messages_gpt_oss_rejects_unsupported_effort_before_rendering(hf_media_template, post, effort, thinking):
     template = hf_media_template('gpt_oss')
     context = _FakeServerContext(chat_template=template)
     engine = context.async_engine
@@ -1577,18 +1578,50 @@ def test_messages_gpt_oss_rejects_max_effort_before_rendering(hf_media_template,
     engine.tokenizer.encode = Mock(wraps=engine.tokenizer.encode)
     client = _make_client(server_context=context)
 
-    options = {'output_config': {'effort': 'max'}}
+    options = {'output_config': {'effort': effort}}
     if thinking is not None:
         options['thinking'] = thinking
     response = post(client, **options)
 
     assert response.status_code == 400
     assert response.json()['error']['type'] == 'invalid_request_error'
-    assert "Unsupported reasoning_effort 'max'" in response.json()['error']['message']
+    assert f'Unsupported reasoning_effort {effort!r}' in response.json()['error']['message']
     assert 'Supported efforts are low, medium and high.' in response.json()['error']['message']
     assert engine.preprocess_calls == []
     assert engine.generate_calls == []
     assert engine.tokenizer.encode.call_count == 0
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('thinking', [None, {'type': 'enabled'}, {'type': 'disabled'}])
+def test_messages_preserves_xhigh_compat_for_other_models(stream, thinking):
+    template = _ThinkingChatTemplate()
+    template.messages2prompt = Mock(wraps=template.messages2prompt)
+    context = _FakeServerContext(chat_template=template)
+    engine = context.async_engine
+    engine.arch = 'Qwen3ForCausalLM'
+    client = _make_client(server_context=context)
+
+    base_options = {} if thinking is None else {'thinking': thinking}
+    xhigh_options = {**base_options, 'output_config': {'effort': 'xhigh'}}
+
+    baseline_count = _post_count_tokens(client, **base_options)
+    xhigh_count = _post_count_tokens(client, **xhigh_options)
+    assert baseline_count.status_code == 200
+    assert xhigh_count.status_code == 200
+    assert xhigh_count.json() == baseline_count.json()
+    assert 'reasoning_effort' not in template.messages2prompt.call_args.kwargs
+
+    if stream:
+        status, body = _stream_messages_body(client, **xhigh_options)
+        assert 'event: message_stop' in body
+    else:
+        status = _post_messages(client, **xhigh_options).status_code
+    assert status == 200
+    (_, kwargs), = engine.preprocess_calls
+    assert kwargs['reasoning_effort'] is None
+    expected_template_kwargs = None if thinking is None else {'enable_thinking': thinking['type'] != 'disabled'}
+    assert kwargs['chat_template_kwargs'] == expected_template_kwargs
 
 
 @pytest.mark.parametrize('stream', [False, True])

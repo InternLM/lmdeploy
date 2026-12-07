@@ -12,7 +12,7 @@ from pydantic_core import PydanticCustomError
 
 RoutedExperts = list[list[list[int]]] | str | None
 MessageStopReason = Literal['end_turn', 'max_tokens', 'stop_sequence', 'tool_use', 'parse_error']
-ReasoningEffort = Literal['low', 'medium', 'high', 'max']
+ReasoningEffort = Literal['low', 'medium', 'high', 'xhigh', 'max']
 LOCAL_THINKING_SIGNATURE = 'lmdeploy-local'
 
 

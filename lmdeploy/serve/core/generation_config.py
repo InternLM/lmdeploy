@@ -25,9 +25,16 @@ _SUPPORTED_REASONING_EFFORTS_BY_ARCH: dict[str, tuple[str, ...]] = {
 }
 
 
-def validate_reasoning_effort(engine, effort: str | None) -> None:
+def validate_reasoning_effort(
+    engine,
+    effort: str | None,
+    *,
+    has_custom_template: bool = False,
+) -> None:
     """Reject unsupported architecture-specific reasoning effort levels."""
     if effort is None:
+        return
+    if has_custom_template and engine.arch == 'GptOssForCausalLM':
         return
     supported = _SUPPORTED_REASONING_EFFORTS_BY_ARCH.get(engine.arch)
     if supported is None or effort in supported:
