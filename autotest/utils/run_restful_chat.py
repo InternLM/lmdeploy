@@ -1201,7 +1201,8 @@ def _run_tools_case(log_path, port: int = DEFAULT_PORT):
 
 
 def proxy_health_check(url):
-    """Check whether the router is accepting requests before workers register."""
+    """Check whether the router is accepting requests before workers
+    register."""
     try:
         import requests
         response = requests.get(f'{url}/liveness', timeout=5)

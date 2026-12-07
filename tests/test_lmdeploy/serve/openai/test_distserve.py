@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Prefill cache-owner IDs let the engine release the matching scheduler session.
+"""Prefill cache-owner IDs let the engine release the matching scheduler
+session.
 
 Only generation is simulated; no model, CUDA, or RDMA is needed.
 """
