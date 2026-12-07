@@ -1120,8 +1120,52 @@ def _get_transpose_m_limit(k):
     return 8
 
 
-def _launch_single_partition(a_quant, a_scale, b_quant, b_scale, output):
+def _launch_single_partition_kernel(
+    a_quant,
+    a_scale,
+    b_quant,
+    b_scale,
+    output,
+    *,
+    transpose_output: bool,
+    block_m: int,
+    block_n: int,
+    num_buffers: int,
+    num_warps: int = 4,
+):
     m, n = output.shape
+    k = a_quant.size(-1)
+    if transpose_output:
+        a_desc, b_desc, d_desc = _make_transposed_small_descriptors(
+            a_quant,
+            b_quant,
+            output,
+            block_m,
+            block_n,
+        )
+        grid = (triton.cdiv(m, block_n), triton.cdiv(n, block_m))
+    else:
+        a_desc, b_desc, d_desc = _make_matrix_descriptors(a_quant, b_quant, output, block_m, block_n)
+        grid = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))
+    _fp8_gemm_nt_single_partition_kernel[grid](
+        a_desc,
+        a_scale,
+        b_desc,
+        b_scale,
+        d_desc,
+        m,
+        k,
+        *a_scale.stride(),
+        *b_scale.stride(),
+        transpose_output=transpose_output,
+        scale_block_n=SCALE_BLOCK_N,
+        num_buffers=num_buffers,
+        num_warps=num_warps,
+    )
+
+
+def _launch_single_partition(a_quant, a_scale, b_quant, b_scale, output):
+    m, _ = output.shape
     k = a_quant.size(-1)
     transpose_output = m <= _get_transpose_m_limit(k) and k >= 4096
     block_m = 64
@@ -1139,35 +1183,17 @@ def _launch_single_partition(a_quant, a_scale, b_quant, b_scale, output):
     else:
         block_n = 64
         num_buffers = 6
-    num_warps = 4
-
-    if transpose_output:
-        a_desc, b_desc, d_desc = _make_transposed_small_descriptors(
-            a_quant,
-            b_quant,
-            output,
-            block_m,
-            block_n,
-        )
-    else:
-        a_desc, b_desc, d_desc = _make_matrix_descriptors(a_quant, b_quant, output, block_m, block_n)
-    grid = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))
-    if transpose_output:
-        grid = (triton.cdiv(m, block_n), triton.cdiv(n, block_m))
-    _fp8_gemm_nt_single_partition_kernel[grid](
-        a_desc,
+    _launch_single_partition_kernel(
+        a_quant,
         a_scale,
-        b_desc,
+        b_quant,
         b_scale,
-        d_desc,
-        m,
-        k,
-        *a_scale.stride(),
-        *b_scale.stride(),
+        output,
         transpose_output=transpose_output,
-        scale_block_n=SCALE_BLOCK_N,
+        block_m=block_m,
+        block_n=block_n,
         num_buffers=num_buffers,
-        num_warps=num_warps,
+        num_warps=4,
     )
 
 
@@ -1320,6 +1346,28 @@ def fp8_gemm_nt(a, b, d, c, *, num_sms=None):
         _launch_warp_specialized(a_quant, a_scale, b_quant, b_scale, d)
     else:
         _launch_persistent(a_quant, a_scale, b_quant, b_scale, d, num_sms)
+
+
+def fp8_gemm_nt_swapab(a, b, d, *, block_n: int, num_buffers: int = 8):
+    """Launch Hopper transposed single-partition FP8 GEMM for small M."""
+    if block_n not in (8, 16):
+        raise ValueError(f'block_n must be 8 or 16, got {block_n}')
+    if d.size(0) == 0:
+        return
+    a_quant, a_scale = a
+    b_quant, b_scale = b
+    _launch_single_partition_kernel(
+        a_quant,
+        a_scale,
+        b_quant,
+        b_scale,
+        d,
+        transpose_output=True,
+        block_m=64,
+        block_n=block_n,
+        num_buffers=num_buffers,
+        num_warps=4,
+    )
 
 
 def grouped_fp8_gemm_nt_masked(a, b, output, masked_m):
