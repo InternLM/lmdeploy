@@ -1,6 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import json
+
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
-from lmdeploy.utils import get_max_batch_size
+from lmdeploy.utils import configure_runai_streamer, get_max_batch_size, is_runai_model
 
 from .cli import CLI
 from .utils import (
@@ -11,6 +13,18 @@ from .utils import (
     get_lora_adapters,
     get_speculative_config,
 )
+
+
+def validate_runai_cli_model(args) -> bool:
+    """Reject unsupported loader/backend combinations before model download."""
+    is_s3_model = is_runai_model(args.model_path)
+    if args.load_format == 'runai_streamer' and not is_s3_model:
+        raise ValueError('--load-format runai_streamer currently requires an s3:// model path.')
+    if args.model_loader_extra_config is not None and not is_s3_model:
+        raise ValueError('--model-loader-extra-config requires an s3:// model path.')
+    if is_s3_model and args.backend == 'turbomind':
+        raise ValueError('S3 model paths are supported only by the PyTorch engine; remove --backend turbomind.')
+    return is_s3_model
 
 
 class SubCliServe:
@@ -121,6 +135,12 @@ class SubCliServe:
 
         # pytorch engine args
         pt_group = parser.add_argument_group('PyTorch engine arguments')
+        pt_group.add_argument('--load-format', choices=['auto', 'runai_streamer'], default='auto',
+                              help='auto loads local weights from disk and selects Run:ai for S3 paths; '
+                              'runai_streamer requires an S3 safetensors model.')
+        pt_group.add_argument('--model-loader-extra-config', type=json.loads, default=None,
+                              help='Run:ai options: concurrency, memory_limit (JSON object). '
+                              'distributed=true uses Run:ai GPU rank sharing.')
 
         ArgumentHelper.adapters(pt_group)
         ArgumentHelper.device(pt_group)
@@ -262,7 +282,10 @@ class SubCliServe:
 
         max_batch_size = args.max_batch_size if args.max_batch_size \
             else get_max_batch_size(args.device)
-        backend = args.backend
+        is_s3_model = validate_runai_cli_model(args)
+        if is_s3_model:
+            configure_runai_streamer({} if args.model_loader_extra_config is None else args.model_loader_extra_config)
+        backend = 'pytorch' if is_s3_model else args.backend
         if args.task is not None:
             # task protocols score through input logprobs, which only the PyTorch engine provides
             backend = 'pytorch'
@@ -327,6 +350,8 @@ class SubCliServe:
                 dllm_confidence_threshold=args.dllm_confidence_threshold,
                 enable_return_routed_experts=args.enable_return_routed_experts,
                 distributed_executor_backend=args.distributed_executor_backend,
+                download_dir=args.download_dir,
+                model_loader_extra_config=args.model_loader_extra_config,
                 kv_transfer_config=kv_transfer_config,
                 communication_backend=args.communication_backend,
             )

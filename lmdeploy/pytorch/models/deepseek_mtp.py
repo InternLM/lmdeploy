@@ -199,6 +199,13 @@ class DeepSeekMultiTokenPredictor(nn.Module):
 class DeepseekMTPModel(nn.Module, CudaGraphMixin):
     """DeepSeek MTP model."""
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Skip target layers when streaming an MTP draft from the same
+        checkpoint."""
+        start = self.config.num_hidden_layers
+        count = getattr(self.config, 'num_nextn_predict_layers', 1)
+        return not any(f'.layers.{idx}.' in name for idx in range(start, start + count))
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -335,13 +342,6 @@ class DeepseekMTPModel(nn.Module, CudaGraphMixin):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         """Load weights."""
-
-        def __skip_nextn(name, nextn_keys):
-            for nextn_key in nextn_keys:
-                if nextn_key in name:
-                    return True
-            return False
-
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             ('.gate_up_proj', '.gate_proj', 0),
@@ -366,15 +366,10 @@ class DeepseekMTPModel(nn.Module, CudaGraphMixin):
             down_param = ('.experts.down', f'.experts.{exp_id}.down_proj', exp_id, 'down')
             expert_params_mapping += [gate_param, up_param, down_param]
 
-        num_hidden_layers = self.config.num_hidden_layers
-
-        num_nextn_predict_layers = getattr(self.config, 'num_nextn_predict_layers', 1)
-        nextn_keys = [f'.layers.{num_hidden_layers+i}' for i in range(num_nextn_predict_layers)]
-
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
             # keep nextn
-            if not __skip_nextn(name, nextn_keys):
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if '.layers' in name:
                 layer_idx = int(name.split('layers.')[1].split('.')[0])

@@ -121,6 +121,9 @@ pip install ninja einops packaging
 if [ -f /tmp/requirements/serve.txt ]; then
     pip install -r /tmp/requirements/serve.txt
 fi
+if [ -f /tmp/requirements/runai_streamer.txt ]; then
+    python -m pip install -r /tmp/requirements/runai_streamer.txt
+fi
 
 # PyTorch cu130 pins an older NCCL release in its wheel metadata. Check the
 # declared dependencies before intentionally upgrading NCCL for GIN support.

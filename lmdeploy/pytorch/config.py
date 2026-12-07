@@ -152,6 +152,7 @@ class BackendConfig:
     piecewise_cudagraph_max_tokens: int | None = None
     enable_deterministic: bool = False
     moe_backend: str = 'default'
+    model_loader_extra_config: dict[str, Any] | None = None
 
 
 @dataclass

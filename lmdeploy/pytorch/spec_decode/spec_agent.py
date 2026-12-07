@@ -116,6 +116,7 @@ class SpecModelAgent(BaseSpecModelAgent):
         self.guided_helper = GuidedSpecHelper(guided_decoding_manager)
         self.rejection_sampler = RejectionSampler(backend_config.device_type)
         self.proposer = build_specdecode_proposer(specdecode_config, device=device)
+        self.proposer.model_loader_extra_config = backend_config.model_loader_extra_config
         self.proposer.guided_helper = self.guided_helper
 
         # make dummy meta
