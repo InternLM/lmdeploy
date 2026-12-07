@@ -556,11 +556,7 @@ class AsyncEngine:
 
             chat_template_kwargs = chat_template_kwargs or {}
             effort = reasoning_effort if reasoning_effort is not None else chat_template_kwargs.get('reasoning_effort')
-            validate_reasoning_effort(
-                self,
-                effort,
-                has_custom_template=bool(chat_template_kwargs.get('chat_template')),
-            )
+            validate_reasoning_effort(self, effort)
             if enable_thinking is not None:
                 logger.warning('enable_thinking is deprecated, use chat_template_kwargs["enable_thinking"] instead')
                 if chat_template_kwargs.get('enable_thinking') is None:

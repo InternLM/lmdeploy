@@ -21,7 +21,6 @@ _GENERATION_CONFIG_FIELDS = {field.name for field in dataclasses.fields(Generati
 
 _SUPPORTED_REASONING_EFFORTS_BY_ARCH: dict[str, tuple[str, ...]] = {
     'Glm5NextForConditionalGeneration': ('low', 'high', 'max'),
-    'GptOssForCausalLM': ('low', 'medium', 'high'),
 }
 
 
@@ -29,14 +28,13 @@ def validate_reasoning_effort(
     engine,
     effort: str | None,
     *,
-    has_custom_template: bool = False,
+    supported_by_arch: dict[str, tuple[str, ...]] | None = None,
 ) -> None:
     """Reject unsupported architecture-specific reasoning effort levels."""
     if effort is None:
         return
-    if has_custom_template and engine.arch == 'GptOssForCausalLM':
-        return
-    supported = _SUPPORTED_REASONING_EFFORTS_BY_ARCH.get(engine.arch)
+    efforts_by_arch = _SUPPORTED_REASONING_EFFORTS_BY_ARCH if supported_by_arch is None else supported_by_arch
+    supported = efforts_by_arch.get(engine.arch)
     if supported is None or effort in supported:
         return
     model_label = f' for {engine.model_name}' if engine._has_configured_model_name else ''

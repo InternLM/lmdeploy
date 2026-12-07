@@ -413,49 +413,6 @@ def test_other_models_still_accept_medium_effort(preprocessing_client, arch):
     assert engine.session_mgr.sessions == {}
 
 
-@pytest.mark.parametrize('api', ['chat/completions', 'responses'])
-@pytest.mark.parametrize('stream', [False, True])
-def test_gpt_oss_rejects_max_effort_before_preprocessing(preprocessing_client, api, stream):
-    client, engine = preprocessing_client
-    engine.arch = 'GptOssForCausalLM'
-    messages = [dict(role='user', content='hi')]
-    payload = dict(model='fake-model', stream=stream)
-    if api == 'responses':
-        payload.update(input=messages, reasoning={'effort': 'max'}, max_output_tokens=16)
-    else:
-        payload.update(messages=messages, reasoning_effort='max', max_completion_tokens=16)
-    response = client.post('/v1/' + api, json=payload)
-
-    assert response.status_code == 400, response.text
-    error = response.json()
-    if api == 'responses':
-        error = error['error']
-    assert error['type'] == 'invalid_request_error'
-    assert error['message'] == ("Unsupported reasoning_effort 'max'. "
-                                'Supported efforts are low, medium and high.')
-    assert engine.call_count == 0
-    assert engine.session_mgr.sessions == {}
-
-
-@pytest.mark.parametrize('options, expected_status', [
-    ({'reasoning_effort': 'low'}, 200),
-    ({'reasoning_effort': 'medium'}, 200),
-    ({'reasoning_effort': 'high'}, 200),
-    ({'chat_template_kwargs': {'reasoning_effort': 'max'}}, 400),
-    ({'reasoning_effort': 'max', 'chat_template_kwargs': {'chat_template': None}}, 400),
-    ({'reasoning_effort': 'max', 'chat_template_kwargs': {'chat_template': ''}}, 400),
-])
-def test_gpt_oss_effort_validation_honors_supported_levels(preprocessing_client, options, expected_status):
-    client, engine = preprocessing_client
-    engine.arch = 'GptOssForCausalLM'
-    response = client.post('/v1/chat/completions', json=dict(
-        model='fake-model', messages=[dict(role='user', content='hi')], max_completion_tokens=16, **options))
-
-    assert response.status_code == expected_status, response.text
-    assert engine.call_count == (1 if expected_status == 200 else 0)
-    assert engine.session_mgr.sessions == {}
-
-
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('use_template_effort', [False, True])
 def test_gpt_oss_explicit_chat_template_preserves_effort_aliases(
@@ -491,4 +448,43 @@ def test_gpt_oss_explicit_chat_template_preserves_effort_aliases(
     assert engine.session_mgr.sessions == {}
     rendered_prompt = encode.call_args.args[0]
     assert 'Reasoning: high\n' in rendered_prompt
+    assert 'Reasoning: max' not in rendered_prompt
+
+
+@pytest.mark.parametrize('api', ['chat/completions', 'responses'])
+@pytest.mark.parametrize('stream', [False, True])
+def test_gpt_oss_deployed_chat_template_preserves_effort_aliases(
+        preprocessing_client, hf_media_template, api, stream):
+    client, engine = preprocessing_client
+    engine.arch = 'GptOssForCausalLM'
+    stock_template = hf_media_template('gpt_oss')
+    alias_source = stock_template.tokenizer.chat_template.replace(
+        '{{- "Reasoning: " + reasoning_effort + "\\n\\n" }}',
+        '{%- if reasoning_effort == "max" %}{%- set reasoning_effort = "high" %}{%- endif %}\n'
+        '    {{- "Reasoning: " + reasoning_effort + "\\n\\n" }}',
+        1,
+    )
+    assert alias_source != stock_template.tokenizer.chat_template
+    deployed_template = hf_media_template('gpt_oss', source=alias_source)
+    encode = Mock(return_value=[1])
+    engine.chat_template = deployed_template
+    engine.prompt_processor = MultimodalProcessor(
+        tokenizer=SimpleNamespace(encode=encode),
+        chat_template=deployed_template,
+        vl_encoder=object(),
+    )
+    messages = [dict(role='user', content='hi')]
+    payload = dict(model='fake-model', stream=stream)
+    if api == 'responses':
+        payload.update(input=messages, reasoning={'effort': 'max'}, max_output_tokens=16)
+    else:
+        payload.update(messages=messages, reasoning_effort='max', max_completion_tokens=16)
+
+    response = client.post('/v1/' + api, json=payload)
+
+    assert response.status_code == 200, response.text
+    assert engine.call_count == 1
+    assert engine.session_mgr.sessions == {}
+    rendered_prompt = encode.call_args.args[0]
+    assert 'Reasoning: high\n\n' in rendered_prompt
     assert 'Reasoning: max' not in rendered_prompt

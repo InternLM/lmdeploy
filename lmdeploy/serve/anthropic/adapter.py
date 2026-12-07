@@ -438,6 +438,10 @@ def to_lmdeploy_messages(
 
 _InternalReasoningEffort = Literal['low', 'medium', 'high', 'max']
 _INTERNAL_REASONING_EFFORTS: frozenset[str] = frozenset({'low', 'medium', 'high', 'max'})
+_ANTHROPIC_REASONING_EFFORTS_BY_ARCH: dict[str, tuple[str, ...]] = {
+    'Glm5NextForConditionalGeneration': ('low', 'high', 'max'),
+    'GptOssForCausalLM': ('low', 'medium', 'high'),
+}
 
 
 def resolve_thinking(
@@ -446,7 +450,7 @@ def resolve_thinking(
 ) -> tuple[_InternalReasoningEffort | None, dict[str, bool] | None]:
     """Use the same thinking settings for generation and token counting."""
     effort = request.output_config.effort if request.output_config is not None else None
-    validate_reasoning_effort(async_engine, effort)
+    validate_reasoning_effort(async_engine, effort, supported_by_arch=_ANTHROPIC_REASONING_EFFORTS_BY_ARCH)
     resolved_effort: _InternalReasoningEffort | None = (
         effort if effort in _INTERNAL_REASONING_EFFORTS else None
     )
