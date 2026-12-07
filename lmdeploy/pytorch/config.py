@@ -779,6 +779,7 @@ class ModelConfig:
             hf_config,
             model_path,
             tp=tp,
+            dcp=dist_config.dcp,
             is_draft_model=is_draft_model,
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,

@@ -81,7 +81,8 @@ Qwen3-235B-A22B has four KV heads. At `--tp 8 --dp 2`, `attn_tp=4` and each KV h
   With DCP, these layers require matching attention and routed-expert TP widths to avoid counting the routed output more than once.
 - MLA requires NVIDIA Hopper/SM90 GPUs, FlashMLA, and BF16 activations.
   Sparse DSA also requires compatible DeepGEMM and TileLang top-k kernels
-  (top-k 512 or 2048).
+  (top-k 512 or 2048). Use `--dcp 1` for GLM-5.3-Flash, whose KPool
+  attention reads an unsharded KV cache.
 - GQA uses Triton for decode and FlashAttention-3, when available, for prefill,
   with a Triton prefill fallback. It supports BF16/FP16 activations and
   unquantized or per-tensor FP8 KV cache (`--quant-policy fp8` for E4M3,

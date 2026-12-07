@@ -9,6 +9,23 @@ from lmdeploy.pytorch.config import DistConfig, ModelConfig
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 
 
+@pytest.mark.parametrize('draft', [False, True], ids=['target', 'mtp'])
+@pytest.mark.parametrize('dcp', [1, 2])
+def test_glm5_kpool_dcp_config(monkeypatch, draft, dcp):
+    from lmdeploy.hf_configs.configuration_glm5_next import Glm5NextConfig
+
+    monkeypatch.setattr('lmdeploy.pytorch.configurations.deepseek_v2.flash_mla_available', lambda: True)
+    hf = Glm5NextConfig(architectures=['Glm5NextForConditionalGeneration'])
+    kwargs = dict(dist_config=DistConfig(tp=4, dcp=dcp), is_draft_model=draft,
+                  spec_method='deepseek_mtp' if draft else None)
+    if dcp == 1:
+        cfg = ModelConfig.from_hf_config(hf, **kwargs)
+        assert cfg.use_flash_mla
+    else:
+        with pytest.raises(ValueError, match='KPool.*dcp=1'):
+            ModelConfig.from_hf_config(hf, **kwargs)
+
+
 @pytest.mark.parametrize('dcp', [1, 2])
 @pytest.mark.parametrize('params,expected', [
     (dict(tp=8, dp=2, ep=8), (8, 4, 8, 1)),
