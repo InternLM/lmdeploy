@@ -162,10 +162,12 @@ class PDControlRequest(BaseModel):
     """Bind source grants and receiver aborts to a transfer and its
     incarnations."""
 
-    action: Literal['claim', 'revoke', 'release', 'abort']
+    action: Literal['claim', 'renew', 'revoke', 'release', 'abort']
     transfer_id: str
     engine_epoch: str
     receiver_epoch: str = ''
+    # Unique within receiver_epoch. Router revocations do not name a receiver.
+    receiver_seq_id: int | None = None
     receiver_engine_id: str = ''
     reason: str = ''
 

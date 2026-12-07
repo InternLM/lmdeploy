@@ -41,6 +41,7 @@ class PDExport:
     logical_blocks: np.ndarray
     state_access: StateAccess | None
     receiver_epoch: str = ''
+    receiver_seq_id: int | None = None
     receiver_engine_id: str = ''
     revoked: bool = False
     published_at: float = field(default_factory=monotonic)
@@ -70,15 +71,15 @@ class PDReceive:
 
     @property
     def quarantined(self):
-        """Whether a failed receive is held pending completion or expiry."""
+        """Whether a failed receive is held pending proof of drain."""
         return self.failed_at is not None
 
 
 class PDCoordinator:
     """Serialize grants/cancellation on the scheduler loop and pin allocations.
 
-    Failed receives and abandoned grants have a bounded hold. Expiry deliberately favors availability over proof of DMA
-    completion; it releases only this transaction's references, never another Store or request owner's holds.
+    Receivers renew source leases until native I/O drains, including after cancellation. Source expiry bounds abandoned
+    grants. Destination reuse requires proof of drain.
     """
 
     def __init__(self, block_manager, state_manager):
@@ -177,7 +178,7 @@ class PDCoordinator:
         receive = self.receives.get(seq.seq_id)
         if receive is None or result.transfer_id != receive.request.handoff.transfer_id:
             return 'stale'
-        if result.status == 'completion_unknown':
+        if result.status not in ('completed', 'failed_drained'):
             self.quarantine_receive(seq, result.error or 'PD native completion is unknown.')
             return 'quarantined'
         success = (result.status == 'completed' and receive.logical_blocks is not None
@@ -205,17 +206,6 @@ class PDCoordinator:
             receive.failed_at = monotonic()
             receive.error = reason
             receive.changed.set()
-
-    def expire_receive(self, seq, transfer_id, now):
-        """Apply the availability deadline without claiming native DMA
-        drained."""
-        receive = self.receives.get(seq.seq_id)
-        if (receive is None or receive.request.handoff.transfer_id != transfer_id
-                or receive.failed_at is None or now - receive.failed_at < self.release_timeout):
-            return False
-        self._release_receive(receive, success=False)
-        self.forced_releases += 1
-        return True
 
     def _release_receive(self, receive, *, success):
         """Finalize the state load and release this receive's cache holds."""
@@ -285,7 +275,8 @@ class PDCoordinator:
                 raise ValueError('PD receiver incarnation has changed.')
             for receive in self.receives.values():
                 handoff = receive.request.handoff
-                if handoff.transfer_id == request.transfer_id and handoff.engine_epoch == request.engine_epoch:
+                if (handoff.transfer_id == request.transfer_id and handoff.engine_epoch == request.engine_epoch
+                        and (request.receiver_seq_id is None or receive.sequence.seq_id == request.receiver_seq_id)):
                     self.quarantine_receive(receive.sequence, request.reason or 'Prefill abandoned this transfer.')
                     break
             return None
@@ -297,12 +288,23 @@ class PDCoordinator:
             raise ValueError('PD engine incarnation has changed.')
         export = self.exports.get(request.transfer_id)
         if export is None:
-            if request.action == 'claim':
-                logger.error('PD claim rejected: transfer_id=%s reason=export_not_found '
+            if request.action in ('claim', 'renew'):
+                logger.error('PD grant rejected: transfer_id=%s reason=export_not_found '
                              'request_engine_epoch=%s local_engine_epoch=%s receiver_engine_id=%s '
                              'receiver_epoch=%s', request.transfer_id, request.engine_epoch, self.epoch,
                              request.receiver_engine_id, request.receiver_epoch)
                 raise ValueError('PD export is no longer available.')
+            return None
+        same_reader = (export.receiver_epoch == request.receiver_epoch
+                       and export.receiver_seq_id == request.receiver_seq_id)
+        if request.action == 'renew':
+            if not export.receiver_epoch or not same_reader:
+                raise ValueError('Only the granted receiver can renew a PD export.')
+            now = monotonic()
+            if now - export.renewed_at >= self.release_timeout:
+                raise ValueError('PD source lease expired before renewal.')
+            # A revoked request can still own submitted DMA. Renewal grants no new reader.
+            export.renewed_at = now
             return None
         if request.action == 'claim':
             if not request.receiver_epoch or export.revoked:
@@ -312,17 +314,22 @@ class PDCoordinator:
                              export.revoked, export.reason, request.receiver_engine_id,
                              request.receiver_epoch)
                 raise ValueError(export.reason or 'PD export was revoked or has no receiver incarnation.')
-            if export.receiver_epoch and export.receiver_epoch != request.receiver_epoch:
+            if export.receiver_epoch and not same_reader:
                 logger.error('PD claim rejected: transfer_id=%s reason=already_claimed '
                              'claimed_receiver_engine_id=%s claimed_receiver_epoch=%s '
-                             'request_receiver_engine_id=%s request_receiver_epoch=%s', request.transfer_id,
+                             'request_receiver_engine_id=%s request_receiver_epoch=%s '
+                             'claimed_seq_id=%s request_seq_id=%s', request.transfer_id,
                              export.receiver_engine_id, export.receiver_epoch,
-                             request.receiver_engine_id, request.receiver_epoch)
+                             request.receiver_engine_id, request.receiver_epoch,
+                             export.receiver_seq_id, request.receiver_seq_id)
                 raise ValueError('PD export is already claimed by another receiver.')
             now = monotonic()
+            if now - export.renewed_at >= self.release_timeout:
+                raise ValueError('PD source lease expired before claim.')
             idle_before_renewal = max(0.0, now - export.renewed_at)
             initial_claim = not export.receiver_epoch
             export.receiver_epoch = request.receiver_epoch
+            export.receiver_seq_id = request.receiver_seq_id
             export.receiver_engine_id = request.receiver_engine_id
             export.renewed_at = now
             if initial_claim:
@@ -338,9 +345,10 @@ class PDCoordinator:
                              idle_before_renewal)
             return None
         if request.action == 'revoke':
+            if request.receiver_epoch and export.receiver_epoch and not same_reader:
+                raise ValueError('Only the granted receiver can revoke its PD read.')
             if not export.revoked:
                 export.revoked = True
-                export.renewed_at = monotonic()
                 export.reason = request.reason or 'Prefill request was cancelled.'
                 logger.info('PD export revoked: transfer_id=%s session_id=%s seq_id=%s '
                             'receiver_engine_id=%s receiver_epoch=%s reason=%s',
@@ -349,11 +357,12 @@ class PDCoordinator:
                 if export.receiver_engine_id:
                     self.notifications.append((export.receiver_engine_id, PDControlRequest(
                         action='abort', transfer_id=request.transfer_id, engine_epoch=self.epoch,
-                        receiver_epoch=export.receiver_epoch, reason=export.reason)))
+                        receiver_epoch=export.receiver_epoch, receiver_seq_id=export.receiver_seq_id,
+                        reason=export.reason)))
             if export.receiver_epoch:
                 return None
             return self._release_export(export, reason='unclaimed_revoke')
-        elif not export.receiver_epoch or export.receiver_epoch != request.receiver_epoch:
+        elif not export.receiver_epoch or not same_reader:
             logger.error('PD control rejected: action=%s transfer_id=%s reason=receiver_mismatch '
                          'claimed_receiver_engine_id=%s claimed_receiver_epoch=%s '
                          'request_receiver_engine_id=%s request_receiver_epoch=%s', request.action,
@@ -387,8 +396,11 @@ class PDCoordinator:
         return bool(self.exports or self.receives)
 
     def expire_exports(self, now: float) -> list:
-        """Reclaim unclaimed exports and grants whose receiver stopped
-        renewing."""
+        """Reclaim sources after 300 seconds without renewal, even after
+        cancellation.
+
+        This availability fallback cannot prove remote DMA has drained.
+        """
         expired = [export for export in self.exports.values()
                    if now - export.renewed_at >= self.release_timeout]
         self.forced_releases += sum(bool(export.receiver_epoch) for export in expired)

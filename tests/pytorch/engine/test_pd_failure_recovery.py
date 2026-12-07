@@ -88,66 +88,158 @@ def test_received_first_token_logprobs_use_normal_response_assembly(max_new_toke
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('force', [False, True])
-def test_cancelled_receive_late_completion_cannot_release_reused_blocks(force):
+@pytest.mark.parametrize('terminal', ['completed', 'failed_drained'])
+def test_cancelled_receive_survives_300s_on_both_peers_until_drain(terminal, monkeypatch):
+    import time
+
+    from lmdeploy.pytorch.engine import engine_loop
+    from lmdeploy.pytorch.paging import pd_coordinator
+
     async def run():
-        started = asyncio.Event()
-        completion = asyncio.get_running_loop().create_future()
+        started, complete = asyncio.Event(), asyncio.Event()
 
         async def migrate(batch):
             started.set()
-            await completion
-            return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status='completed')]
+            await complete.wait()
+            return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status=terminal)]
 
         loop, prefill, seq, responses = make_transfer(migrate)
-        owner = loop.scheduler.pd_coordinator
+        owner, source = loop.scheduler.pd_coordinator, prefill.pd_coordinator
+        clock = [monotonic()]
+        monkeypatch.setattr(engine_loop, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+        monkeypatch.setattr(pd_coordinator, 'monotonic', lambda: clock[0])
+        controls = []
+        control = loop.engine_conn.control
+
+        async def record(peer, request):
+            controls.append(request.action)
+            await control(peer, request)
+
+        loop.engine_conn.control = record
         task = asyncio.create_task(loop._receive_handoff(seq))
         await asyncio.wait_for(started.wait(), 2)
-        transfer_id = seq.migration_request.handoff.transfer_id
-        owner.control(PDControlRequest(action='abort', transfer_id=transfer_id,
-                                       engine_epoch=prefill.pd_coordinator.epoch, receiver_epoch=owner.epoch,
-                                       reason='Prefill cancelled'))
-        if force:
-            owner.release_timeout = 0
-        else:
-            completion.set_result(None)
-        await asyncio.wait_for(task, 3)
+        assert controls == ['claim']
+        loop.scheduler.end_session(seq.session_id)
+        async def wait_for_error():
+            while not responses:
+                await asyncio.sleep(.01)
+
+        await asyncio.wait_for(wait_for_error(), 3)
         await loop.engine_conn.flush_controls()
-        assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
-        assert owner.snapshot()['forced_releases'] == int(force)
-        assert not owner.has_pending() and not prefill.pd_coordinator.has_pending()
+        assert source.exports[seq.migration_request.handoff.transfer_id].revoked
+        for _ in range(11):
+            clock[0] += 31
+            previous = len(controls)
+
+            async def wait_for_renewal():
+                while len(controls) == previous:
+                    await asyncio.sleep(.01)
+
+            await asyncio.wait_for(wait_for_renewal(), 2)
+            assert controls[-1] == 'renew'
+            assert source.expire_exports(clock[0]) == []
+        assert owner.snapshot()['oldest_quarantine_seconds'] == 341
+        assert owner.snapshot()['pinned_blocks'] == 3 and source.snapshot()['pinned_blocks'] == 2
+        assert not task.done() and responses == [ResponseType.INTERNAL_ENGINE_ERROR]
+        complete.set()
+        await asyncio.wait_for(task, 2)
+        await loop.engine_conn.flush_controls()
+        assert controls == ['claim', 'revoke'] + ['renew'] * 11 + ['release']
+        assert not owner.has_pending() and not source.has_pending()
+        assert owner.forced_releases == source.forced_releases == 0
         assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == 8
         assert prefill.block_manager.get_num_free_gpu_blocks() == 8
-
-        replacement = loop.scheduler.add_session(3).add_sequence(np.arange(9))
-        loop.scheduler.block_manager.allocate(replacement)
-        free = loop.scheduler.block_manager.get_num_free_gpu_blocks()
-        if force:
-            assert loop._pd_native_jobs
-            completion.set_result(None)
-            await asyncio.gather(*loop._pd_native_jobs)
-        assert loop.scheduler.get_session(3) is not None
-        assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == free
-        assert owner.finish_receive(seq, PDTransferResult(transfer_id=transfer_id, status='completed')) == 'stale'
+        assert loop.resp_queue.empty()
 
     asyncio.run(run())
 
 
-def test_unknown_native_result_expires_without_stopping_decode():
+@pytest.mark.parametrize('recover', [False, True])
+def test_renewal_loss_keeps_destination_until_drain(recover, monkeypatch):
+    import time
+
+    from lmdeploy.pytorch.engine import engine_loop
+    from lmdeploy.pytorch.paging import pd_coordinator
+
+    async def run():
+        started, complete, attempted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def migrate(batch):
+            started.set()
+            await complete.wait()
+            return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status='completed')]
+
+        loop, prefill, seq, responses = make_transfer(migrate)
+        owner, source = loop.scheduler.pd_coordinator, prefill.pd_coordinator
+        clock = [monotonic()]
+        monkeypatch.setattr(engine_loop, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+        monkeypatch.setattr(pd_coordinator, 'monotonic', lambda: clock[0])
+        control = loop.engine_conn.control
+        renewals = []
+
+        async def unreliable(peer, request):
+            if request.action == 'renew':
+                renewals.append(request)
+                attempted.set()
+                if len(renewals) == 1:
+                    raise ConnectionError('control channel interrupted')
+            await control(peer, request)
+
+        loop.engine_conn.control = unreliable
+        task = asyncio.create_task(loop._receive_handoff(seq))
+        await asyncio.wait_for(started.wait(), 2)
+        clock[0] += 31
+        await asyncio.wait_for(attempted.wait(), 2)
+        await loop.engine_conn.flush_controls()
+        if recover:
+            clock[0] += 6
+            attempted.clear()
+            await asyncio.wait_for(attempted.wait(), 2)
+            assert source.expire_exports(clock[0]) == []
+        else:
+            clock[0] += 300
+            expired, = source.expire_exports(clock[0])
+            prefill.end_session(expired.session_id)
+        assert owner.snapshot()['pinned_blocks'] == 3
+        assert responses == [ResponseType.INTERNAL_ENGINE_ERROR] and not task.done()
+        complete.set()
+        await asyncio.wait_for(task, 2)
+        await loop.engine_conn.flush_controls()
+        assert not owner.has_pending() and not source.has_pending()
+        assert source.forced_releases == int(not recover) and owner.forced_releases == 0
+        assert loop.resp_queue.empty()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('outcome', ['no_ticket', 'wrong_transfer', 'rpc_lost'])
+def test_unknown_without_ticket_keeps_destinations_and_allows_source_expiry(outcome):
     async def run():
         async def migrate(batch):
+            # Immediately run the escalation path after native submission.
             loop.scheduler.pd_coordinator.release_timeout = 0
+            if outcome == 'rpc_lost':
+                raise ConnectionError('worker disappeared')
+            if outcome == 'wrong_transfer':
+                return [PDTransferResult(transfer_id='other', status='completed')]
             return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id,
-                                     status='completion_unknown', error='native failed')]
+                                     status='completion_unknown', error='no drain ticket')]
 
         loop, prefill, seq, responses = make_transfer(migrate)
         await asyncio.wait_for(loop._receive_handoff(seq), 2)
         await loop.engine_conn.flush_controls()
-        assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
-        assert not loop.stop_event.is_set()
-        assert loop.scheduler.pd_coordinator.snapshot()['quarantined'] == 0
-        assert loop.scheduler.pd_coordinator.forced_releases == 1
-        assert not prefill.pd_coordinator.has_pending()
+        assert responses == [ResponseType.INTERNAL_ENGINE_ERROR] and not loop.stop_event.is_set()
+        owner, source = loop.scheduler.pd_coordinator, prefill.pd_coordinator
+        assert owner.snapshot()['quarantined'] == 1
+        assert len(source.exports) == 1
+        for coordinator in (owner, source):
+            assert coordinator.forced_releases == 0
+            with pytest.raises(RuntimeError, match='PD cache is still owned'):
+                coordinator.require_drained()
+        expired, = source.expire_exports(float('inf'))
+        prefill.end_session(expired.session_id)
+        assert not source.has_pending() and source.forced_releases == 1
+        assert owner.snapshot()['pinned_blocks'] == 3
         replacement = loop.scheduler.add_session(3).add_sequence(np.arange(9))
         assert loop.scheduler.schedule(is_prefill=True).running == [replacement]
 
@@ -166,13 +258,42 @@ def test_prefill_abort_before_submission_returns_reason_without_native_io():
         handoff = seq.migration_request.handoff
         owner.control(PDControlRequest(action='abort', transfer_id=handoff.transfer_id,
                                        engine_epoch=handoff.engine_epoch, receiver_epoch=owner.epoch,
-                                       reason='Prefill admission failed'))
+                                       receiver_seq_id=seq.seq_id, reason='Prefill admission failed'))
         await loop._receive_handoff(seq)
         await loop.engine_conn.flush_controls()
         assert not submissions
         assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
         assert seq.resp.err_msg == 'Prefill admission failed'
         assert not owner.has_pending() and not prefill.pd_coordinator.has_pending()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('race', ['lost_ack', 'cancel_before_ack'])
+def test_unconfirmed_or_cancelled_claim_never_submits(race):
+    async def run():
+        async def migrate(batch):
+            pytest.fail('Native I/O requires a confirmed claim and a live receive')
+
+        loop, prefill, seq, responses = make_transfer(migrate)
+        control = loop.engine_conn.control
+        actions = []
+
+        async def grant(peer, request):
+            actions.append(request.action)
+            await control(peer, request)
+            if request.action == 'claim':
+                if race == 'lost_ack':
+                    raise asyncio.TimeoutError('ACK lost after P committed the claim')
+                loop.scheduler.end_session(seq.session_id)
+
+        loop.engine_conn.control = grant
+        await asyncio.wait_for(loop._receive_handoff(seq), 2)
+        await loop.engine_conn.flush_controls()
+        assert actions == ['claim', 'release']
+        assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
+        assert not loop.scheduler.pd_coordinator.has_pending()
+        assert not prefill.pd_coordinator.has_pending()
 
     asyncio.run(run())
 
@@ -326,7 +447,7 @@ def test_queued_receive_renews_across_multiple_leases_without_allocating_kv(monk
 
         async def acknowledge(peer, request):
             await control(peer, request)
-            if request.action == 'claim':
+            if request.action in ('claim', 'renew'):
                 claimed.set()
 
         loop.engine_conn.control = acknowledge
@@ -346,9 +467,10 @@ def test_queued_receive_renews_across_multiple_leases_without_allocating_kv(monk
         assert loop.scheduler.schedule_migration() == [seq]
         assert receive.request.deadline > time.time()
         await asyncio.wait_for(started.wait(), 2)
-        claimed.clear()
         clock[0] += 31
+        claimed.clear()
         await asyncio.wait_for(claimed.wait(), 2)
+        assert prefill.pd_coordinator.expire_exports(clock[0]) == []
         complete.set()
         await asyncio.wait_for(task, 2)
         await loop.engine_conn.flush_controls()
@@ -373,7 +495,7 @@ def test_cancel_during_queued_claim_waits_for_ack_then_releases(action):
 
         async def delayed_ack(peer, request):
             await control(peer, request)
-            if request.action == 'claim':
+            if request.action in ('claim', 'renew'):
                 claimed.set()
                 await ack.wait()
 
@@ -383,7 +505,7 @@ def test_cancel_during_queued_claim_waits_for_ack_then_releases(action):
         if action == 'abort':
             owner.control(PDControlRequest(action='abort', transfer_id=receive.request.handoff.transfer_id,
                                           engine_epoch=receive.request.handoff.engine_epoch,
-                                          receiver_epoch=owner.epoch, reason='P cancelled'))
+                                          receiver_epoch=owner.epoch, receiver_seq_id=seq.seq_id, reason='P cancelled'))
         elif action == 'stop':
             loop.scheduler.stop_session(seq.session_id)
         else:
@@ -427,7 +549,7 @@ def test_queued_claim_retry_and_deadlines(failure, monkeypatch):
         control = loop.engine_conn.control
 
         async def fail_claim(peer, request):
-            if request.action == 'claim':
+            if request.action in ('claim', 'renew'):
                 calls.append(request)
                 if failure == 'epoch_changed':
                     raise ValueError('PD engine incarnation has changed.')

@@ -244,6 +244,7 @@ def test_batch_failure_and_rank_exception_do_not_claim_drain(backend, assignment
     engine.batch_transfer_sync_read.assert_called_once_with('peer:1234', [1010], [2020], [30])
     merged = aggregate_transfer_results([[result], RuntimeError('rank lost')], ['op'])
     assert merged[0].status == 'completion_unknown'
+    assert aggregate_transfer_results([], ['op'])[0].status == 'completion_unknown'
 
 
 def test_expired_submission_never_waits_for_a_slot_or_calls_native(backend, assignment):
@@ -281,22 +282,29 @@ def test_unknown_transfer_does_not_disable_other_requests(backend, assignment, f
 
 
 @pytest.mark.parametrize('transfer_engine', ['scatter'], indirect=True)
-@pytest.mark.parametrize('terminal', ['COMPLETED', 'FAILED_DRAINED'])
-def test_scatter_ticket_drains_after_cancellation_without_blocking_other_transfers(backend, assignment, terminal):
+@pytest.mark.parametrize(('initial', 'terminal'), [
+    ('COMPLETION_UNKNOWN', 'COMPLETED'), ('COMPLETED', 'FAILED_DRAINED'),
+])
+def test_scatter_ticket_drains_after_cancellation_without_blocking_other_transfers(backend, assignment, initial,
+                                                                                  terminal):
     async def run():
         ready = Event()
 
         class Ticket:
             drained = False
-            status = SimpleNamespace(name='COMPLETION_UNKNOWN')
+            status = SimpleNamespace(name=initial)
 
         ticket = Ticket()
+        poll_error = Event()
         completed = Ticket()
         completed.drained = True
         completed.status = SimpleNamespace(name='COMPLETED')
 
         def drain(timeout_ms):
             assert timeout_ms == 0
+            if not poll_error.is_set():
+                poll_error.set()
+                raise RuntimeError('transient ticket query failure')
             if ready.is_set():
                 ticket.drained = True
                 ticket.status.name = terminal
@@ -313,6 +321,7 @@ def test_scatter_ticket_drains_after_cancellation_without_blocking_other_transfe
 
         try:
             await asyncio.wait_for(wait_for_ticket(), timeout=3)
+            assert await asyncio.to_thread(poll_error.wait, 2)
             job.cancel()
             healthy = assignment.model_copy(update=dict(remote_engine_id='other', transfer_id='healthy'))
             assert (await asyncio.wait_for(backend.p2p_migrate(healthy), timeout=1)).status == 'completed'

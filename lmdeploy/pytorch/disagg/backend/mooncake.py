@@ -226,24 +226,31 @@ class MooncakeMigrationManagement:
         # An unknown ticket owns native work; dropping it can block with the GIL
         # held. Poll without occupying a submission slot or a native thread while
         # idle, so an unhealthy peer does not prevent healthy transfers.
-        try:
-            while not ticket.drained:
-                try:
-                    await asyncio.sleep(0.1)
-                except asyncio.CancelledError:
-                    pass
+        poll_interval = 0.1
+        while True:
+            try:
+                await asyncio.sleep(poll_interval)
                 await self._wait_native(loop.run_in_executor(resources.executor, ticket.drain, 0))
-        except Exception as error:
-            result.error = f'Mooncake scatter drain failed: {error}'
-            return result
-        result.status = ticket.status.name.lower()
+                if ticket.drained:
+                    status = ticket.status.name.lower()
+                    if status in ('completed', 'failed_drained'):
+                        result.status = status
+                        break
+                poll_interval = 0.1
+            except asyncio.CancelledError:
+                continue
+            except Exception as error:
+                if poll_interval == 0.1:
+                    logger.warning('Mooncake ticket query failed; retaining and retrying: transfer_id=%s error=%s',
+                                   assignment.transfer_id, error)
+                poll_interval = 1.0
         result.error = '' if result.status == 'completed' else 'Mooncake scatter read failed after draining.'
         resources.pending_tickets.remove(ticket)
         return result
 
     @staticmethod
     async def _wait_native(future):
-        # Paging owns logical cancellation and its 300-second deadline. Shield
+        # Paging owns logical cancellation and retains blocks until drain. Shield
         # each native Future directly: a child Task would also be cancelled by
         # worker shutdown, losing the physical outcome and releasing its slot.
         while True:
@@ -295,7 +302,9 @@ class MooncakeMigrationManagement:
                     [[t.target_offset for t in fragments[k]] for k in keys],
                     [[t.length for t in fragments[k]] for k in keys])
                 resources.pending_tickets.add(ticket)
-                result.status = ticket.status.name.lower()
+                status = ticket.status.name.lower()
+                result.status = (status if status in ('completed', 'failed_drained') and ticket.drained
+                                 else 'completion_unknown')
                 if result.status != 'completed':
                     result.error = f'Mooncake scatter read to {self.remote_url}: {result.status}.'
             else:
@@ -335,8 +344,7 @@ class MooncakeBackend(MigrationBackendImpl):
     async def p2p_migrate(self, assignment: MigrationAssignment, async_op: bool = False):
         result = await self.links[assignment.remote_engine_id].p2p_migrate(assignment, async_op=async_op)
         if result.status == 'completion_unknown':
-            # Block reuse follows the scheduler's bounded quarantine policy.
-            # Whole-pool unregistration still requires physical completion.
+            # No terminal proof is available for this submission or its pool.
             self.resources.has_unknown_completion = True
         return result
 

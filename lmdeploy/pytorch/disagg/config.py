@@ -4,6 +4,7 @@ import enum
 from pydantic import BaseModel
 
 PD_TRANSFER_TIMEOUT = 180.0
+# Source leases expire without renewal. Destination holds still require native drain.
 PD_RELEASE_TIMEOUT = 300.0
 PD_RENEW_INTERVAL = 30.0
 

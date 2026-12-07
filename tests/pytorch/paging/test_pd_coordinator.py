@@ -191,7 +191,8 @@ def test_external_cache_metrics_count_only_received_nonlocal_tokens(prompt_token
 def test_granted_export_survives_real_session_end_and_rejects_wrong_receiver():
     scheduler, seq, handoff = make_export()
     owner = scheduler.pd_coordinator
-    request = dict(transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch, receiver_epoch='decode')
+    request = dict(transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch, receiver_epoch='decode',
+                   receiver_seq_id=0)
     owner.control(PDControlRequest(action='claim', **request))
     free = scheduler.block_manager.get_num_free_gpu_blocks()
     scheduler.end_session(seq.session_id)
@@ -220,6 +221,39 @@ def test_revoke_before_grant_prevents_late_reader():
         scheduler.pd_coordinator.control(PDControlRequest(
             action='claim', transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch,
             receiver_epoch='late'))
+
+
+def test_renewal_after_revoke_keeps_only_the_original_reader_until_expiry(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr('lmdeploy.pytorch.paging.pd_coordinator.monotonic', lambda: clock[0])
+    scheduler, seq, handoff = make_export()
+    owner = scheduler.pd_coordinator
+    claim = PDControlRequest(action='claim', transfer_id=handoff.transfer_id,
+                             engine_epoch=owner.epoch, receiver_epoch='decode', receiver_seq_id=0)
+    renew = claim.model_copy(update=dict(action='renew'))
+    with pytest.raises(ValueError, match='granted receiver'):
+        owner.control(renew)
+    owner.control(claim)
+    for action in ('claim', 'renew', 'revoke', 'release'):
+        with pytest.raises(ValueError):
+            owner.control(claim.model_copy(update=dict(action=action, receiver_seq_id=1)))
+    owner.control(claim.model_copy(update=dict(action='revoke')))
+    with pytest.raises(ValueError, match='cancelled'):
+        owner.control(claim)
+    for _ in range(4):
+        clock[0] += 200
+        owner.control(renew)
+        assert owner.expire_exports(clock[0]) == []
+    assert owner.exports[handoff.transfer_id].revoked
+    clock[0] += 300
+    with pytest.raises(ValueError, match='expired'):
+        owner.control(renew)
+    assert owner.expire_exports(clock[0]) == [seq]
+    scheduler.end_session(seq.session_id)
+    assert owner.forced_releases == 1
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
+    with pytest.raises(ValueError, match='no longer available'):
+        owner.control(renew)
 
 
 @pytest.mark.parametrize('status', ['failed_drained', 'completion_unknown'])
@@ -257,8 +291,10 @@ def test_receive_reuses_prefix_and_cancellation_retains_private_destination(stat
         scheduler.end_session(2)
         assert action == 'quarantined' and owner.snapshot()['quarantined'] == 1
         assert scheduler.block_manager.get_num_free_gpu_blocks() == free
-        assert not owner.expire_receive(seq, 'read', receive.failed_at + 299)
-        assert owner.expire_receive(seq, 'read', receive.failed_at + 300)
+        assert owner.holds(seq)
+        with pytest.raises(RuntimeError, match='PD cache is still owned'):
+            owner.require_drained()
+        assert owner.finish_receive(seq, PDTransferResult(transfer_id='read', status='failed_drained')) == 'end'
         scheduler.end_session(2)
         assert scheduler.block_manager.get_num_free_gpu_blocks() == free + 1
         assert owner.finish_receive(seq, PDTransferResult(transfer_id='read', status='completed')) == 'stale'
@@ -270,8 +306,8 @@ def test_receive_reuses_prefix_and_cancellation_retains_private_destination(stat
 
 
 @pytest.mark.parametrize('compact', [False, True])
-@pytest.mark.parametrize('expire', [False, True])
-def test_receive_state_lifetime_through_direct_decode_or_expiry(compact, expire, monkeypatch):
+@pytest.mark.parametrize('late_drain', [False, True])
+def test_receive_state_lifetime_through_direct_decode_or_late_drain(compact, late_drain, monkeypatch):
     cache = CacheConfig(max_batches=1, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0,
                         states_shapes=[((2,), torch.float32)], num_state_caches=2,
                         enable_prefix_caching=True,
@@ -294,10 +330,12 @@ def test_receive_state_lifetime_through_direct_decode_or_expiry(compact, expire,
         bank = scheduler.state_manager.bank_for(seq)
         assert bank.pending_load is not None and bank.loaded_input is None
     result = PDTransferResult(transfer_id='read', status='completed')
-    if expire:
+    if late_drain:
         owner = scheduler.pd_coordinator
         assert owner.finish_receive(seq, result.model_copy(update={'status': 'completion_unknown'})) == 'quarantined'
-        assert owner.expire_receive(seq, 'read', owner.receives[seq.seq_id].failed_at + 300)
+        with pytest.raises(RuntimeError, match='PD cache is still owned'):
+            owner.require_drained()
+        assert owner.finish_receive(seq, result) == 'error'
         scheduler.end_session(2)
         replacement = scheduler.add_session(3).add_sequence(np.arange(10))
         scheduler.block_manager.allocate(replacement)
@@ -329,7 +367,7 @@ def test_grant_renewal_abort_and_expiry_preserve_other_owners(monkeypatch):
     scheduler, seq, handoff = make_export()
     owner = scheduler.pd_coordinator
     control = dict(transfer_id=handoff.transfer_id, engine_epoch=owner.epoch,
-                   receiver_epoch='decode', receiver_engine_id='decode-endpoint')
+                   receiver_epoch='decode', receiver_engine_id='decode-endpoint', receiver_seq_id=0)
     owner.control(PDControlRequest(action='claim', **control))
     clock[0] = 390
     owner.control(PDControlRequest(action='claim', **control))
@@ -366,7 +404,8 @@ def test_export_removal_logs_identify_the_transfer_and_reason(reason, monkeypatc
     monkeypatch.setattr(pd_coordinator, 'logger', log)
     scheduler, seq, handoff = make_export()
     owner = scheduler.pd_coordinator
-    control = dict(transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch, receiver_epoch='decode')
+    control = dict(transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch, receiver_epoch='decode',
+                   receiver_seq_id=0)
     if reason.startswith('receiver_'):
         owner.control(PDControlRequest(action='claim', **control))
     if reason.endswith(('timeout', 'expired')):

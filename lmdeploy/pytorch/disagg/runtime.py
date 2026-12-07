@@ -128,8 +128,9 @@ def aggregate_transfer_results(rank_results, transfer_ids):
     for index, transfer_id in enumerate(transfer_ids):
         results = [rank[index] for rank in rank_results
                    if not isinstance(rank, BaseException) and len(rank) == len(transfer_ids)]
-        if (len(results) != len(rank_results)
-                or any(r.transfer_id != transfer_id or r.status == 'completion_unknown' for r in results)):
+        if (not results or len(results) != len(rank_results)
+                or any(r.transfer_id != transfer_id or r.status not in ('completed', 'failed_drained')
+                       for r in results)):
             status = 'completion_unknown'
         elif any(r.status == 'failed_drained' for r in results):
             status = 'failed_drained'
