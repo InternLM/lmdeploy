@@ -502,6 +502,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
     """Qwen4 image and text inference with Gated DeltaNet and QSA."""
 
     cudagraph_exact_batch_sizes = (1, 2, 3, 4)
+    _max_exact_decode_graph_batch_size = 32
     _max_short_graphs_per_new_batch = 8
     _extra_graph_headroom_bytes = 512 * 1024**2
 
@@ -574,6 +575,14 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return ({}, *(dict(qsa_warmup_len=length) for length in qsa_graph_warmup_lengths(self.qsa_ratio,
                                                                                        self.qsa_budget)))
 
+    def get_cudagraph_exact_batch_sizes(self, cache_config) -> list[int]:
+        """Allow larger exact shapes only when the engine config selects them."""
+        sizes = cache_config.cudagraph_capture_batch_sizes
+        if sizes is None:
+            sizes = self.cudagraph_exact_batch_sizes
+        limit = min(cache_config.max_batches, self._max_exact_decode_graph_batch_size)
+        return [size for size in sizes if size <= limit]
+
     def _decode_graph_geometry(self, context: StepContext, qsa_warmup_len: int | None):
         max_kv_len = context.max_kv_seqlen
         if qsa_warmup_len is not None:
@@ -593,12 +602,9 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                 or compact.output_state_ids.shape[1] != 1 or context.ssm_prefill_meta is not None):
             return False
         batch_size = context.q_seqlens.numel()
-        cache_config = context.cache_config
-        capture_sizes = cache_config.cudagraph_capture_batch_sizes
         # Padding would also change the GEMM/MoE input shape for real requests.
-        if (input_ids.numel() != batch_size or batch_size not in self.cudagraph_exact_batch_sizes
-                or batch_size > cache_config.max_batches
-                or (capture_sizes is not None and batch_size not in capture_sizes)):
+        if (input_ids.numel() != batch_size
+                or batch_size not in self.get_cudagraph_exact_batch_sizes(context.cache_config)):
             return False
         geometry = self._decode_graph_geometry(context, qsa_warmup_len)
         return geometry is not None and geometry.fits_workspace(batch_size, self.qsa_budget // self.qsa_ratio)

@@ -209,6 +209,13 @@ def test_qwen4_local_prefix_config_requires_full_qsa_pages():
         (4, 20480, {}, True, 2051),
         (4, 20481, {}, False, None),
         (5, 24, {}, False, None),
+        (8, 8192, {'capture_sizes': [8, 16, 32]}, True, 2051),
+        (16, 8193, {'capture_sizes': [8, 16, 32]}, True, 2051),
+        (32, 9216, {'capture_sizes': [8, 16, 32]}, True, 2051),
+        (15, 9216, {'capture_sizes': [8, 16, 32]}, False, None),
+        (29, 9216, {'capture_sizes': [8, 16, 29, 32]}, True, 2051),
+        (32, 20481, {'capture_sizes': [8, 16, 32]}, False, None),
+        (33, 9216, {'capture_sizes': [32, 33]}, False, None),
         (1, 24, {'capture_sizes': [2]}, False, None),
         (3, 24, {'capture_sizes': [1, 2, 4]}, False, None),
         (3, 24, {'capture_sizes': [3, 4]}, True, 64),
@@ -225,7 +232,8 @@ def test_qwen4_full_graph_dispatch(monkeypatch, batch, length, overrides, eligib
                           max_kv_seqlen=length, q_seqlens=torch.ones(batch, dtype=torch.long),
                           ssm_state_meta=SSMStateMetadata(state_ids[:, None], state_ids, state_ids[:, None]),
                           ssm_prefill_meta=None)
-    cache_config = CacheConfig(4, 64, 0, 400, cudagraph_capture_batch_sizes=overrides.get('capture_sizes'))
+    configured = overrides.get('capture_sizes')
+    cache_config = CacheConfig(max(configured or [4]), 64, 0, 400, cudagraph_capture_batch_sizes=configured)
     context_kwargs['is_dummy'] = False
     context = SimpleNamespace(**(context_kwargs | overrides), cache_config=cache_config)
     with model.ctx_mgr.context(context):
@@ -262,6 +270,9 @@ def test_qwen4_competitive_graph_capacity_uses_only_usable_pages(monkeypatch):
     (4, [1, 3], [1, 3, 4]),
     (4, [1, 2, 4], [1, 2, 4]),
     (8, None, [1, 2, 3, 4]),
+    (32, None, [1, 2, 3, 4]),
+    (32, [1, 4, 7, 8, 16], [1, 4, 7, 8, 16, 32]),
+    (40, [1, 4, 8, 16, 32], [1, 4, 8, 16, 32]),
 ])
 def test_qwen4_runner_uses_exact_capture_batches(max_batches, configured, expected):
     runner = object.__new__(CUDAGraphRunner)

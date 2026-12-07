@@ -349,7 +349,11 @@ class CUDAGraphRunner(GraphRunner):
         if configured is not None:
             configured = normalize_cudagraph_capture_batch_sizes(configured, max_batches)
             self.cache_config.cudagraph_capture_batch_sizes = configured
-        exact_sizes = getattr(getattr(self, 'model', None), 'cudagraph_exact_batch_sizes', None)
+        model = getattr(self, 'model', None)
+        get_exact_sizes = getattr(model, 'get_cudagraph_exact_batch_sizes', None)
+        if get_exact_sizes is not None:
+            return get_exact_sizes(self.cache_config)
+        exact_sizes = getattr(model, 'cudagraph_exact_batch_sizes', None)
         if exact_sizes is not None:
             return [size for size in exact_sizes if size <= max_batches and (configured is None or size in configured)]
         return configured if configured is not None else _get_capture_batch_size_impl(max_batches)
