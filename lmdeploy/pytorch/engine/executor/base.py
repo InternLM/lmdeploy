@@ -359,6 +359,10 @@ class ExecutorBase:
         )
 
     def _get_dflash2_runtime_size(self, num_tokens):
+        """Estimate transient DFlash2 feature and selector memory in bytes.
+
+        Resident weights and persistent proposal buffers are excluded because they are already reflected in free memory.
+        """
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
         spec = getattr(self, 'specdecode_config', None)
         model_config = getattr(spec, 'model_config', None)

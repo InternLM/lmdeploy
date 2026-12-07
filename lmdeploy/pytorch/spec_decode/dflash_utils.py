@@ -194,15 +194,19 @@ def validate_block_draft_cache_config(cache_config: Any, method: str, *, allow_p
 
 
 def is_dflash2(config: Any) -> bool:
+    """Return whether the Hugging Face config declares a DFlash2 draft."""
     return 'DFlash2DraftModel' in (getattr(config, 'architectures', None) or ())
 
 
 def is_glm5_dflash2_pair(target_config: Any, draft_config: Any) -> bool:
+    """Return whether model configs pair GLM-5.3-Flash with a DFlash2 draft."""
     return (target_config.hf_config.model_type == 'glm5_next'
             and is_dflash2(draft_config.hf_config))
 
 
 def uses_paired_dflash2_store(model_config, cache_config, specdecode_config) -> bool:
+    """Return whether Mooncake Store is enabled for the paired Flash/DFlash2
+    path."""
     return (cache_config.use_mooncake_store and specdecode_config is not None
             and specdecode_config.method == 'dflash'
             and is_glm5_dflash2_pair(model_config, specdecode_config.model_config))

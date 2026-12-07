@@ -74,9 +74,10 @@ def test_noncausal_gqa_guard(monkeypatch, dcp):
 def test_speculative_dcp_layout_guard(monkeypatch, tmp_path, dcp, method, arch):
     from lmdeploy.pytorch.spec_decode import config as module
 
-    monkeypatch.setattr(module, 'config_from_pretrained',
-                        lambda *args, **kwargs: SimpleNamespace(architectures=[arch]))
-    build_draft = Mock()
+    hf_config = SimpleNamespace(architectures=[arch])
+    monkeypatch.setattr(module, 'config_from_pretrained', lambda *args, **kwargs: hf_config)
+    draft_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
+    build_draft = Mock(return_value=draft_config)
     monkeypatch.setattr(module.SpecDecodeConfig, 'from_config', build_draft)
     dist_config = DistConfig(tp=8, dcp=dcp)
     incompatible = dcp > 1 and (method in ('dflash', 'dspark') or arch == 'Eagle3LlamaForCausalLM')
@@ -90,5 +91,5 @@ def test_speculative_dcp_layout_guard(monkeypatch, tmp_path, dcp, method, arch):
             ConfigBuilder.build_specdecode_config(**kwargs)
         build_draft.assert_not_called()
     else:
-        ConfigBuilder.build_specdecode_config(**kwargs)
+        assert ConfigBuilder.build_specdecode_config(**kwargs) is draft_config
         assert build_draft.call_args.kwargs['dist_config'].dcp == dcp

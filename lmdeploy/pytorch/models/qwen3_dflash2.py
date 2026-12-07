@@ -20,6 +20,8 @@ class DFlashGroupedConv(nn.Module):
     """Two dynamic grouped causal filters conditioned on the same input."""
 
     def __init__(self, hidden_size, kernel_size, group_size, dtype=None, device=None):
+        """Allocate two base filters and their shared input-conditioned kernel
+        projection."""
         super().__init__()
         self.kernel_size = kernel_size
         self.group_size = group_size
@@ -29,6 +31,11 @@ class DFlashGroupedConv(nn.Module):
                                             bias=False, dtype=dtype, device=device)
 
     def _convolve(self, hidden, dynamic, base):
+        """Apply one causal filter independently to each query block.
+
+        The hidden tensor has shape (batch, length, width); dynamic coefficients have shape (batch, length, kernel_size,
+        width // group_size) and are shared within each channel group. Missing left-context values are zero.
+        """
         batch, length, width = hidden.shape
         blocks = hidden.reshape(batch, length, width // self.group_size, self.group_size)
         output = torch.zeros_like(blocks)
@@ -41,11 +48,14 @@ class DFlashGroupedConv(nn.Module):
         return output.reshape_as(hidden)
 
     def prepare(self, hidden):
+        """Apply the first filter and return the second filter's dynamic
+        coefficients."""
         dynamic = self.kernel_projection(hidden).reshape(*hidden.shape[:2], 2, self.kernel_size,
                                                         hidden.shape[-1] // self.group_size)
         return self._convolve(hidden, dynamic[:, :, 0], self.base_kernel[0]), dynamic[:, :, 1]
 
     def finish(self, hidden, dynamic):
+        """Apply the second filter using coefficients saved by prepare."""
         return self._convolve(hidden, dynamic, self.base_kernel[1])
 
 
@@ -53,6 +63,8 @@ class CandidateSelector(nn.Module):
     """Successor-by-successor policy; not a maximum-score global path."""
 
     def __init__(self, config, dtype=None, device=None):
+        """Allocate predecessor/successor codebooks and the hidden-state
+        projection."""
         super().__init__()
         rank = config.dflash_config['selector_rank']
         self.top_k = config.dflash_config['selector_top_k']
@@ -63,6 +75,16 @@ class CandidateSelector(nn.Module):
         self.hidden_projection = nn.Linear(config.hidden_size, rank, bias=False, dtype=dtype, device=device)
 
     def select(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None):
+        """Select a conditional token path and retain its exact proposal
+        probabilities.
+
+        Hidden states and global logits have shapes (batch, steps, hidden_size) and (batch, steps, vocab_size). Anchors
+        and sampling policies are per-row. Seeds, when supplied with offsets, select the request-owned stateless RNG
+        path.
+
+        Returns selected IDs (batch, steps), candidate IDs and conditional q (both batch, steps, top_k). Each step
+        conditions on the previous selection; greedy rows use point-mass q for verification.
+        """
         # Sorted top-K gives a repeatable candidate-order tie rule. IDs are from
         # the global target logits API, not rank-local vocabulary shards.
         unary, candidates = logits.topk(self.top_k, dim=-1, sorted=True)
@@ -95,14 +117,18 @@ class CandidateSelector(nn.Module):
 
 
 class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
+    """Wrap draft attention and MLP with block-local dynamic convolutions."""
 
     def __init__(self, config, layer_idx, dtype=None, device=None, prefix=''):
+        """Build the draft decoder and its attention/MLP convolution pairs."""
         super().__init__(config, layer_idx, dtype=dtype, device=device, prefix=prefix)
         args = (config.hidden_size, config.dflash_config['conv_kernel_size'], config.dflash_config['conv_group_size'])
         self.attention_conv = DFlashGroupedConv(*args, dtype=dtype, device=device)
         self.mlp_conv = DFlashGroupedConv(*args, dtype=dtype, device=device)
 
     def forward(self, hidden_states, rotary_pos_emb, past_key_value, attn_metadata, residual=None):
+        """Return hidden states and residuals using metadata-defined fixed
+        query blocks."""
         # Metadata carries fixed query width for eager AND padded graph blocks.
         length = attn_metadata.max_q_seqlen
         shape = hidden_states.shape
@@ -123,22 +149,34 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
 
 
 class DFlash2DraftModel(DFlashDraftModel):
+    """DFlash draft with dynamic convolutions and conditional candidate
+    selection."""
+
     decoder_layer_cls = DFlash2Qwen3DecoderLayer
     # Full GLM offload must not round every host tensor to a pinned allocator bucket.
     prefer_pageable_cpu_offload = True
 
     def __init__(self, config, ctx_mgr, dtype=None, device=None, prefix=''):
+        """Build the DFlash2 decoder, selector and initially empty graph
+        buckets."""
         super().__init__(config, ctx_mgr, dtype=dtype, device=device, prefix=prefix)
         self.candidate_selector = CandidateSelector(config, dtype=dtype, device=device)
         self.selector_graphs = {}
 
     def select_proposal(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None):
+        """Use the smallest captured batch bucket that fits, or select
+        eagerly."""
         for batch, graph in sorted(self.selector_graphs.items()):
             if batch >= hidden.size(0) and graph.graph is not None:
                 return graph.replay(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets)
         return self.candidate_selector.select(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        """Load one checkpoint shard, checking convolution and selector shapes.
+
+        Track normalized names across shards; the post-load hook checks completeness only after all shards have been
+        loaded.
+        """
         required = {name for name, _ in self.named_parameters()
                     if '_conv.' in name or name.startswith('candidate_selector.')}
         # ModelWeightLoader invokes this method once per checkpoint shard.
@@ -148,6 +186,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         params = dict(self.named_parameters())
 
         def normalized():
+            """Yield normalized checkpoint entries and record their names for
+            completeness checks."""
             for name, weight in weights:
                 name = _normalize_dflash_weight_name(name)
                 if name is None:
@@ -186,6 +226,8 @@ class DFlash2SelectorGraph:
     policies."""
 
     def __init__(self, selector, batch, steps, hidden_size, vocab_size, dtype, logit_dtype, device):
+        """Allocate fixed-shape input and policy buffers for one selector graph
+        bucket."""
         self.selector = selector
         self.hidden = torch.zeros(batch, steps, hidden_size, dtype=dtype, device=device)
         self.logits = torch.zeros(batch, steps, vocab_size, dtype=logit_dtype, device=device)
@@ -197,10 +239,13 @@ class DFlash2SelectorGraph:
         self.graph = None
 
     def _run(self):
+        """Run selection using the graph-owned input and sampling-policy
+        buffers."""
         return self.selector.select(self.hidden, self.logits, self.anchors, self.temperature, self.greedy,
                                     self.seeds, self.offsets)
 
     def capture(self):
+        """Warm up selection on a side stream, then capture its CUDA graph."""
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
@@ -212,6 +257,12 @@ class DFlash2SelectorGraph:
             self.outputs = self._run()
 
     def replay(self, hidden, logits, anchors, temperature, greedy, seeds=None, offsets=None):
+        """Copy live inputs, replay selection and return cloned live-row
+        outputs.
+
+        Clones prevent the next replay from overwriting retained proposal state. Seeds and offsets must be supplied
+        together; omitting them resets both RNG buffers to zero.
+        """
         batch = hidden.size(0)
         self.hidden[:batch].copy_(hidden)
         self.logits[:batch].copy_(logits)

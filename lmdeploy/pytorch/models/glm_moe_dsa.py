@@ -432,6 +432,8 @@ class GlmMoeDsaForCausalLM(DeepseekV32ForCausalLM, PiecewiseCudaGraphMixin):
         return outputs
 
     def get_outputs_cudagraph(self, output_buffers, input_ids, **kwargs):
+        """Return graph outputs with auxiliary features sliced to the live
+        token count."""
         outputs = super().get_outputs_cudagraph(output_buffers, input_ids, **kwargs)
         if 'aux_hidden_states' in output_buffers:
             outputs['aux_hidden_states'] = output_buffers['aux_hidden_states'][:, :input_ids.size(-1)]

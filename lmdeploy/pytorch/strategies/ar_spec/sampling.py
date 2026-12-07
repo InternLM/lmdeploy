@@ -16,6 +16,8 @@ class ARSpecSamplingStrategy(ARSamplingStrategy):
         self.num_spec_tokens = num_spec_tokens
 
     def make_sampling_inputs(self, seqs: SeqList):
+        """Attach CPU-built sequence IDs to the sampling inputs for proposal
+        identity checks."""
         inputs = super().make_sampling_inputs(seqs)
         # Built on CPU with the sampling policy and transferred once, never a
         # GPU-to-host read or per-verification host copy.

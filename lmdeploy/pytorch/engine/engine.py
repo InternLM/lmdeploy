@@ -579,11 +579,15 @@ class Engine(EngineBase):
             self.executor.release()
 
     def _is_dflash2(self):
+        """Return whether the configured draft uses the DFlash2
+        architecture."""
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
         spec = getattr(self, 'specdecode_config', None)
         return spec is not None and is_dflash2(spec.model_config.hf_config)
 
     def _check_dflash2_weight_update(self):
+        """Reject live weight replacement for DFlash2; it requires engine
+        recreation."""
         if self._is_dflash2():
             raise ValueError('DFlash2 live weight replacement is not supported; recreate the engine.')
 
