@@ -358,10 +358,13 @@ def _get_runai_metadata_signature(model_uri: str) -> str:
         raise ValueError(f'Invalid S3 model URI: {model_uri}')
     prefix = parsed.path.lstrip('/').rstrip('/')
     prefix = f'{prefix}/' if prefix else ''
-    unsigned = os.getenv('RUNAI_STREAMER_S3_UNSIGNED', '').lower() in ('1', 'true', 'yes')
-    client = boto3.client('s3',
-                          endpoint_url=get_runai_s3_endpoint(),
-                          config=Config(signature_version=UNSIGNED) if unsigned else None)
+    # Match the boto3 overrides used by Run:ai 0.17.0 pull_files().
+    config = {}
+    if os.getenv('RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING') == '0':
+        config['s3'] = {'addressing_style': 'path'}
+    if os.getenv('RUNAI_STREAMER_S3_UNSIGNED') == '1':
+        config['signature_version'] = UNSIGNED
+    client = boto3.client('s3', endpoint_url=get_runai_s3_endpoint(), config=Config(**config) if config else None)
     records = []
     continuation = None
     while True:
@@ -446,6 +449,12 @@ def get_runai_model_uri(model_dir: str) -> str | None:
     model_uri = data.get('model_uri') if isinstance(data, dict) else None
     if not isinstance(model_uri, str) or not model_uri.startswith('s3://'):
         raise ValueError(f'Invalid Run:ai model URI in {source_file}')
+    if 's3_endpoint' not in data:
+        raise ValueError(f'Run:ai metadata cache has no recorded S3 endpoint: {model_dir}. '
+                         f'Pass {model_uri} to prepare metadata for the current endpoint.')
+    if data['s3_endpoint'] != get_runai_s3_endpoint():
+        raise ValueError(f'Run:ai metadata cache belongs to a different S3 endpoint: {model_dir}. '
+                         f'Pass {model_uri} to prepare metadata for the current endpoint.')
     return model_uri
 
 

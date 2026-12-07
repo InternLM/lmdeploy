@@ -7,17 +7,14 @@ official `runai-model-streamer[s3]==0.17.0` release. Install the optional extra:
 pip install 'lmdeploy[runai-streamer]'
 ```
 
-For serving image builds that install the LMDeploy wheel with `pip --no-deps`,
-install `requirements/serve.txt` before the wheel:
+The CUDA and Ascend A3 release images install the Run:ai dependencies from
+`requirements/runai_streamer.txt`. For a custom S3 serving image, install the
+PyTorch build for your device before installing the serving and Run:ai requirements:
 
 ```bash
-pip install -r requirements/serve.txt
+pip install -r requirements/serve.txt -r requirements/runai_streamer.txt
 pip install --no-deps /path/to/lmdeploy.whl
 ```
-
-The serving requirements list both official Run:ai 0.17.0 wheels and their S3
-runtime dependencies. `requirements_cuda.txt` already includes the serving
-requirements. LMDeploy's CUDA runtime supplies PyTorch.
 
 Run:ai loads weights at startup. [Checkpoint Engine](checkpoint_engine.md)
 receives weight updates while a service is running. This feature adds no model
@@ -97,7 +94,10 @@ If metadata changes at the same URI, LMDeploy creates a new cache directory and
 retains the old one for running services. Old versions can be removed when no
 service uses them. Use versioned or immutable model prefixes to avoid reading
 weights from different revisions during a concurrent update. Passing a cache
-directory directly skips the S3 freshness check. Ray workers prepare metadata
+directory directly skips the S3 freshness check and requires the recorded S3
+endpoint to match the current endpoint. If you change endpoints or have an older
+cache without a recorded endpoint, pass the original `s3://` URI to prepare a
+cache for the current endpoint. Ray workers prepare metadata
 in their own cache; a shared cache is optional.
 
 For indexed checkpoints, built-in DeepSeek, GLM, Qwen3.5, and Hy3 MTP drafts

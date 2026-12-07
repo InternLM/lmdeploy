@@ -1,6 +1,6 @@
 
 # Complete Run:ai 0.17.0 S3 dependencies for pip --no-deps image builds.
-# LMDeploy's CUDA runtime supplies PyTorch.
+# The image supplies its device-specific PyTorch build.
 boto3
 botocore
 humanize

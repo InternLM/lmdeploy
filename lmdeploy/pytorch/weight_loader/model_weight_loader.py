@@ -198,6 +198,9 @@ class ModelWeightLoader:
         """Load model weights implementation."""
         assert hasattr(model, 'load_weights')
         if self._runai_uri is not None:
+            # Recheck the cache binding if the caller changed endpoints after creating the loader.
+            if get_runai_model_uri(self.model_path) != self._runai_uri:
+                raise ValueError(f'Run:ai metadata cache source changed: {self.model_path}')
             self._load_runai_weights(model, device, runai_config or {})
             return
         paths = self._shard_paths

@@ -7,17 +7,13 @@ LMDeploy 的 PyTorch 后端可用官方原版 `runai-model-streamer[s3]==0.17.0`
 pip install 'lmdeploy[runai-streamer]'
 ```
 
-若服务镜像使用 `pip --no-deps` 安装 LMDeploy wheel，请先安装
-`requirements/serve.txt`：
+CUDA 和昇腾 A3 发布镜像从 `requirements/runai_streamer.txt` 安装 Run:ai 依赖。
+构建自定义 S3 服务镜像时，先安装适配设备的 PyTorch，再安装服务与 Run:ai 依赖。
 
 ```bash
-pip install -r requirements/serve.txt
+pip install -r requirements/serve.txt -r requirements/runai_streamer.txt
 pip install --no-deps /path/to/lmdeploy.whl
 ```
-
-服务依赖文件列出了两个完整版本号为 0.17.0 的官方 Run:ai wheel 及其 S3
-运行依赖；`requirements_cuda.txt` 已包含该服务依赖文件。PyTorch 由
-LMDeploy 的 CUDA 运行依赖提供。
 
 Run:ai 用于启动时加载权重；[Checkpoint Engine](checkpoint_engine.md) 用于服务
 运行期间接收权重更新。本功能不增加模型架构或投机解码方法。
@@ -88,7 +84,9 @@ LMDeploy 默认把配置、tokenizer 文件和 safetensors 索引缓存到
 大小及修改时间检查变化，无需下载权重。若同一 URI 的元数据变化，LMDeploy
 会建立新缓存目录，并保留旧目录供运行中的服务使用；旧版本不再使用后可清理。
 仍建议使用带版本且内容不变的模型前缀，避免模型更新期间混读不同版本的权重。
-直接传入缓存目录会跳过 S3 新鲜度检查。Ray worker 会在自身节点准备缓存，
+直接传入缓存目录会跳过 S3 新鲜度检查，并校验记录的 endpoint 与当前设置一致。
+如果切换了 endpoint，或者旧缓存没有记录 endpoint，请传入原始 `s3://` URI，
+以准备当前 endpoint 的缓存。Ray worker 会在自身节点准备缓存，
 共享缓存不是必需条件。
 
 对于带索引的检查点，现有 DeepSeek、GLM、Qwen3.5、Hy3 的内置 MTP 草稿只

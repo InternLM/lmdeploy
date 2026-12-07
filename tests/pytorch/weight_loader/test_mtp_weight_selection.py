@@ -14,6 +14,7 @@ from lmdeploy.pytorch.models.glm_moe_dsa_mtp import GlmMoeDsaMTPModel
 from lmdeploy.pytorch.models.hy3_mtp import HYV3MTP
 from lmdeploy.pytorch.models.qwen3_5_mtp import Qwen3_5MTPModel
 from lmdeploy.pytorch.weight_loader.model_weight_loader import ModelWeightLoader
+from lmdeploy.utils import get_runai_s3_endpoint
 
 
 @pytest.mark.parametrize('model_cls',
@@ -42,7 +43,8 @@ def test_hy3_mtp_skips_shared_and_target_weights():
 
 def test_runai_streamer_receives_only_mtp_tensors(tmp_path):
     model_uri = 's3://test-bucket/model'
-    (tmp_path / '.lmdeploy_runai_source.json').write_text(json.dumps({'model_uri': model_uri}))
+    source = {'model_uri': model_uri, 's3_endpoint': get_runai_s3_endpoint()}
+    (tmp_path / '.lmdeploy_runai_source.json').write_text(json.dumps(source))
     (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({
         'weight_map': {
             'model.layers.0.mlp.weight': 'target.safetensors',

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ from lmdeploy.archs import autoget_backend_config
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.weight_loader.model_weight_loader import ModelWeightLoader
 from lmdeploy.utils import (
+    _get_runai_metadata_signature,
     configure_runai_streamer,
     get_model,
     get_runai_model_uri,
@@ -22,6 +24,11 @@ from lmdeploy.utils import (
     get_runai_s3_endpoint,
     is_runai_model,
 )
+
+
+def _write_cache_source(model_dir, model_uri):
+    marker = {'model_uri': model_uri, 's3_endpoint': get_runai_s3_endpoint()}
+    (model_dir / '.lmdeploy_runai_source.json').write_text(json.dumps(marker))
 
 
 class _Model(torch.nn.Module):
@@ -119,7 +126,7 @@ def test_runai_s3_metadata_and_selected_weights(tmp_path):
 def test_runai_s3_metadata_selects_pytorch_backend(tmp_path):
     model_dir = tmp_path / 'metadata'
     model_dir.mkdir()
-    (model_dir / '.lmdeploy_runai_source.json').write_text(json.dumps({'model_uri': 's3://test-bucket/model'}))
+    _write_cache_source(model_dir, 's3://test-bucket/model')
     with patch('lmdeploy.turbomind.is_available', return_value=True) as available:
         backend, config = autoget_backend_config(str(model_dir))
     assert backend == 'pytorch'
@@ -129,7 +136,7 @@ def test_runai_s3_metadata_selects_pytorch_backend(tmp_path):
 
 def test_runai_single_file_ignores_other_safetensors(tmp_path):
     model_uri = 's3://test-bucket/model'
-    (tmp_path / '.lmdeploy_runai_source.json').write_text(json.dumps({'model_uri': model_uri}))
+    _write_cache_source(tmp_path, model_uri)
     requested = []
 
     class FakeStreamer:
@@ -158,7 +165,7 @@ def test_runai_single_file_ignores_other_safetensors(tmp_path):
 
 def test_runai_missing_shard_error_has_model_context(tmp_path):
     model_uri = 's3://test-bucket/missing-model'
-    (tmp_path / '.lmdeploy_runai_source.json').write_text(json.dumps({'model_uri': model_uri}))
+    _write_cache_source(tmp_path, model_uri)
 
     class FakeStreamer:
 
@@ -182,7 +189,7 @@ def test_runai_missing_shard_error_has_model_context(tmp_path):
 
 def test_runai_distributed_keeps_shard_order(tmp_path, monkeypatch):
     model_uri = 's3://test-bucket/model'
-    (tmp_path / '.lmdeploy_runai_source.json').write_text(json.dumps({'model_uri': model_uri}))
+    _write_cache_source(tmp_path, model_uri)
     (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({
         'weight_map': {'z': 'model-00002.safetensors', 'a': 'model-00001.safetensors'}
     }))
@@ -240,7 +247,7 @@ def test_runai_extra_config_validation():
 
 
 def test_runai_s3_endpoint_does_not_override_sts(monkeypatch):
-    import boto3
+    boto3 = pytest.importorskip('boto3')
 
     monkeypatch.setenv('RUNAI_STREAMER_S3_ENDPOINT', 'https://s3.example.com')
     monkeypatch.delenv('AWS_ENDPOINT_URL', raising=False)
@@ -274,7 +281,81 @@ def test_runai_metadata_cache_is_endpoint_specific(tmp_path, monkeypatch):
     assert Vicuna.match(first) == 'vicuna'
 
 
+@pytest.mark.parametrize(('original', 'current'), [
+    ('https://a.example.com', 'https://b.example.com'),
+    (None, 'https://b.example.com'),
+    ('https://a.example.com', None),
+])
+def test_runai_direct_cache_requires_matching_endpoint(tmp_path, monkeypatch, original, current):
+    for key in ('RUNAI_STREAMER_S3_ENDPOINT', 'AWS_ENDPOINT_URL_S3', 'AWS_ENDPOINT_URL'):
+        monkeypatch.delenv(key, raising=False)
+    if original is not None:
+        monkeypatch.setenv('AWS_ENDPOINT_URL_S3', original)
+    uri = 's3://bucket/model'
+    _write_cache_source(tmp_path, uri)
+    assert get_runai_model_uri(tmp_path) == uri
+    loader = ModelWeightLoader(str(tmp_path))
+
+    if current is None:
+        monkeypatch.delenv('AWS_ENDPOINT_URL_S3')
+    else:
+        monkeypatch.setenv('AWS_ENDPOINT_URL_S3', current)
+    with pytest.raises(ValueError, match=f'different S3 endpoint.*{uri}'):
+        ModelWeightLoader(str(tmp_path))
+    with pytest.raises(ValueError, match=f'different S3 endpoint.*{uri}'):
+        loader.load_model_weights(_Model())
+
+
+def test_runai_legacy_cache_requires_original_uri(tmp_path):
+    uri = 's3://bucket/model'
+    (tmp_path / '.lmdeploy_runai_source.json').write_text(json.dumps({'model_uri': uri}))
+    with pytest.raises(ValueError, match=f'no recorded S3 endpoint.*{uri}'):
+        get_runai_model_uri(tmp_path)
+
+
+@pytest.mark.parametrize(('profile_style', 'virtual', 'unsigned', 'host', 'path', 'signed'), [
+    ('virtual', '0', '1', 'store.example.com', '/bucket', False),
+    ('virtual', '0', '0', 'store.example.com', '/bucket', True),
+    ('virtual', '1', 'true', 'bucket.store.example.com', '/', True),
+    ('path', '1', '1', 'store.example.com', '/bucket', False),
+])
+def test_runai_metadata_requests_match_pull_files(tmp_path, monkeypatch, profile_style, virtual, unsigned,
+                                                  host, path, signed):
+    boto3 = pytest.importorskip('boto3')
+    pytest.importorskip('runai_model_streamer_s3')
+    runai = pytest.importorskip('runai_model_streamer')
+    config = tmp_path / 'aws-config'
+    config.write_text(f'[default]\ns3 =\n    addressing_style = {profile_style}\n')
+    monkeypatch.setenv('AWS_CONFIG_FILE', str(config))
+    monkeypatch.setenv('AWS_PROFILE', 'default')
+    monkeypatch.setenv('RUNAI_STREAMER_S3_ENDPOINT', 'https://store.example.com')
+    monkeypatch.setenv('RUNAI_STREAMER_NO_BOTO3_SESSION', '1')
+    monkeypatch.setenv('RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING', virtual)
+    monkeypatch.setenv('RUNAI_STREAMER_S3_UNSIGNED', unsigned)
+    monkeypatch.setenv('AWS_ENDPOINT_URL_S3', 'https://store.example.com')
+    session = boto3.Session(aws_access_key_id='test', aws_secret_access_key='test', region_name='us-east-1')
+    monkeypatch.setattr(boto3, 'DEFAULT_SESSION', session)
+    requests = []
+
+    class RequestCaptured(Exception):
+        pass
+
+    def capture(request, **kwargs):
+        url = urlsplit(request.url)
+        requests.append((url.netloc, url.path, 'Authorization' in request.headers))
+        raise RequestCaptured
+
+    session.events.register('before-send.s3', capture)
+    uri = 's3://bucket/model'
+    with pytest.raises(RequestCaptured):
+        _get_runai_metadata_signature(uri)
+    with pytest.raises(RequestCaptured):
+        runai.pull_files(uri, str(tmp_path))
+    assert requests == [(host, path, signed)] * 2
+
+
 def test_runai_metadata_cache_refreshes_after_remote_change(tmp_path):
+    pytest.importorskip('boto3')
     state = {'config_etag': 'v1', 'config': '{"version": 1}', 'weight_etag': 'weight-v1', 'tokenizer': False}
     pulls = []
 
@@ -320,7 +401,7 @@ def test_runai_metadata_cache_refreshes_after_remote_change(tmp_path):
 def test_runai_loader_options_do_not_leak_between_engines(tmp_path, monkeypatch):
     monkeypatch.setenv('RUNAI_STREAMER_CONCURRENCY', '2')
     monkeypatch.delenv('RUNAI_STREAMER_MEMORY_LIMIT', raising=False)
-    (tmp_path / '.lmdeploy_runai_source.json').write_text(json.dumps({'model_uri': 's3://bucket/model'}))
+    _write_cache_source(tmp_path, 's3://bucket/model')
     seen = []
 
     class FakeStreamer:
