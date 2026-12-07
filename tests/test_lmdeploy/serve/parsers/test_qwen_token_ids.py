@@ -2,6 +2,7 @@
 """Qwen control-ID parsing and compatibility with shared parser classes."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from types import SimpleNamespace
@@ -10,7 +11,9 @@ import pytest
 from tokenizers import AddedToken, Tokenizer, decoders, models, normalizers, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
+from lmdeploy._guided_decoding import compile_response_format
 from lmdeploy.messages import GenerationConfig
+from lmdeploy.serve.core.chat_runner import ChatRunner
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 from lmdeploy.serve.parsers.response_parser import BaseResponseParser
 from lmdeploy.tokenizer import DetokenizeState, HuggingFaceTokenizer
@@ -43,16 +46,17 @@ def vocabulary():
                            ctl=lambda tag: [hf.get_added_vocab()[tag]])
 
 
-def make_parser(v, reasoning='default', tool='qwen3coder'):
+def make_parser(v, reasoning='default', tool='qwen3coder', **request_kwargs):
     class Parser(BaseResponseParser):
         pass
 
     Parser.set_parsers(reasoning, tool, v.hf)
-    return Parser(ChatCompletionRequest(model='test', messages=[], tools=TOOLS, tool_choice='auto'))
+    options = dict(model='test', messages=[], tools=TOOLS, tool_choice='auto')
+    options.update(request_kwargs)
+    return Parser(ChatCompletionRequest(**options))
 
 
-def parse_ids(v, parser, ids, batch, complete, skip=True):
-    parser.bind_generation_config(GenerationConfig(skip_special_tokens=skip))
+def native_chunks(v, ids, batch, skip=True, spaces=True):
     all_ids = v.ctl('<think>')
     state = DetokenizeState(len(all_ids))
     rows = []
@@ -61,9 +65,15 @@ def parse_ids(v, parser, ids, batch, complete, skip=True):
         all_ids.extend(part)
         text, state = v.lm.detokenize_incrementally(
             all_ids, state, skip_special_tokens=skip,
-            spaces_between_special_tokens=parser.request.spaces_between_special_tokens)
+            spaces_between_special_tokens=spaces)
         rows.append((text, part, False))
     rows.append(('', [], True))
+    return rows
+
+
+def parse_ids(v, parser, ids, batch, complete, skip=True):
+    parser.bind_generation_config(GenerationConfig(skip_special_tokens=skip))
+    rows = native_chunks(v, ids, batch, skip, parser.request.spaces_between_special_tokens)
     if complete:
         content, calls, reason = parser.parse_complete(
             ''.join(row[0] for row in rows), ids, output_chunks=rows)
@@ -190,3 +200,124 @@ def test_glm_stop_configuration_is_kept_per_request(vocabulary):
     assert old_glm.supports_glm_content_stop
     Parser.set_parsers(None, None, None)
     assert not Parser(request).supports_glm_content_stop
+
+
+@pytest.fixture
+def grammar_context(vocabulary):
+    import xgrammar as xgr
+
+    vocabulary.hf.eos_token = '<|im_end|>'
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(vocabulary.hf))
+    return vocabulary, compiler
+
+
+def accepts_ids(grammar, ids, eos):
+    import xgrammar as xgr
+
+    matcher = xgr.GrammarMatcher(grammar)
+    mask = xgr.allocate_token_bitmask(1, grammar.tokenizer_info.vocab_size)
+    for token_id in [*ids, eos]:
+        matcher.fill_next_token_bitmask(mask)
+        allowed = bool((int(mask[0, token_id // 32]) >> (token_id % 32)) & 1)
+        assert matcher.accept_token(token_id) == allowed
+        if not allowed:
+            return False
+    return matcher.is_terminated()
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('thinking', [False, True])
+@pytest.mark.parametrize('choice', ['required', {'type': 'function', 'function': {'name': 'save_note'}}])
+def test_mandatory_grammar_and_runner_share_control_ids(grammar_context, stream, thinking, choice):
+    v, compiler = grammar_context
+    parser = make_parser(v, tool_choice=choice, stream=stream,
+                         chat_template_kwargs={'enable_thinking': thinking})
+    grammar = compile_response_format(compiler, parser.request.response_format)
+    value = 'A </tool_call> B <tool_call> C </think>'
+    payload = '\n<function=save_note>\n<parameter=text>\n' + value + '\n</parameter>\n</function>\n'
+    parts = [v.ctl('<tool_call>'), v.enc(payload), v.ctl('</tool_call>')]
+    tags = [(0, '<tool_call>'), (2, '</tool_call>')]
+    if thinking:
+        parts = [v.enc('Quote </think> here.'), v.ctl('</think>'), v.enc('\n\n'), *parts]
+        tags = [(1, '</think>'), (3, '<tool_call>'), (5, '</tool_call>')]
+    ids = [token_id for part in parts for token_id in part]
+    assert accepts_ids(grammar, ids, v.hf.eos_token_id)
+    for index, tag in tags:
+        literal = parts.copy()
+        literal[index] = v.enc(tag)
+        assert not accepts_ids(grammar, [i for part in literal for i in part], v.hf.eos_token_id)
+
+    config = GenerationConfig(skip_special_tokens=True)
+    parser.bind_generation_config(config)
+    removed = []
+
+    async def generate():
+        for text, part, final in native_chunks(v, ids, 3):
+            yield SimpleNamespace(response=text, token_ids=part, finish_reason='stop' if final else None,
+                                  input_token_len=1, generate_token_len=len(ids), cached_tokens=0,
+                                  logprobs=None, routed_experts=None, cache_block_ids=None)
+
+    async def run():
+        runner = ChatRunner(parser.request, parser, config, object(), generate(),
+                            SimpleNamespace(remove=removed.append))
+        if stream:
+            chunks = [chunk async for chunk in runner.stream()]
+            assert chunks[-1].finish_reason == 'tool_calls'
+            return parser.tool_parser.build_tool_calls([
+                call for chunk in chunks for call in chunk.delta_message.tool_calls or []])
+        result = await runner.collect()
+        assert result.finish_reason == 'tool_calls'
+        return result.tool_calls
+
+    calls = asyncio.run(run())
+    assert len(calls) == 1
+    assert calls[0].function.name == 'save_note'
+    assert json.loads(calls[0].function.arguments) == {'text': value}
+    assert len(removed) == 1
+
+
+@pytest.mark.parametrize('constraint', ['const', 'enum'])
+def test_mandatory_grammar_keeps_literal_schema_values(grammar_context, constraint):
+    v, compiler = grammar_context
+    value = 'A </tool_call> B </think>'
+    tools = copy.deepcopy(TOOLS)
+    schema = tools[0]['function']['parameters']
+    schema['properties']['text'][constraint] = [value] if constraint == 'enum' else value
+    schema['required'] = ['text']
+    parser = make_parser(v, tools=tools, tool_choice='required', chat_template_kwargs={'enable_thinking': False})
+    grammar = compile_response_format(compiler, parser.request.response_format)
+    ids = (v.ctl('<tool_call>') + v.enc(
+        '\n<function=save_note>\n<parameter=text>\n' + value + '\n</parameter>\n</function>\n')
+        + v.ctl('</tool_call>'))
+    assert accepts_ids(grammar, ids, v.hf.eos_token_id)
+
+
+def test_required_grammar_allows_multiple_declared_tools(grammar_context):
+    v, compiler = grammar_context
+    tools = copy.deepcopy(TOOLS)
+    tools.append(copy.deepcopy(tools[0]))
+    tools[1]['function']['name'] = 'other_note'
+    parser = make_parser(v, tools=tools, tool_choice='required', chat_template_kwargs={'enable_thinking': False})
+    grammar = compile_response_format(compiler, parser.request.response_format)
+
+    def call(name):
+        return (v.ctl('<tool_call>') + v.enc(
+            f'\n<function={name}>\n<parameter=text>\nhello\n</parameter>\n</function>\n') + v.ctl('</tool_call>'))
+
+    assert accepts_ids(grammar, v.enc('Before') + call('save_note') + v.enc('Between')
+                       + call('other_note') + v.enc('After'), v.hf.eos_token_id)
+    assert not accepts_ids(grammar, v.enc(CALL), v.hf.eos_token_id)
+    assert not accepts_ids(grammar, call('undeclared'), v.hf.eos_token_id)
+    named = make_parser(v, tools=tools, tool_choice={'type': 'function', 'function': {'name': 'other_note'}},
+                        chat_template_kwargs={'enable_thinking': False})
+    grammar = compile_response_format(compiler, named.request.response_format)
+    assert accepts_ids(grammar, call('other_note'), v.hf.eos_token_id)
+    assert not accepts_ids(grammar, call('save_note'), v.hf.eos_token_id)
+    assert not accepts_ids(grammar, call('other_note') * 2, v.hf.eos_token_id)
+
+
+@pytest.mark.parametrize(('reasoning', 'tool'), [('default', 'interns2-preview'), ('deepseek-v3', 'qwen3coder')])
+def test_legacy_mandatory_grammar_is_not_rewritten(vocabulary, reasoning, tool):
+    parser = make_parser(vocabulary, reasoning=reasoning, tool=tool, tool_choice='required')
+    assert not parser.requires_output_chunks
+    assert '_token_id_only' not in parser.request.response_format

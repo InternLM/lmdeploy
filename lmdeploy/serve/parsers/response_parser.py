@@ -376,6 +376,9 @@ class BaseResponseParser(ResponseParser):
     def __init__(self, request: ChatCompletionRequest):
         rcls = type(self).reasoning_parser_cls
         tcls = type(self).tool_parser_cls
+        # Use only the profile validated for this tokenizer/parser combination.
+        cls = type(self)
+        profile = cls._token_profile if cls._token_profile_key == (cls.tokenizer, rcls, tcls) else None
         named_tool_choice = isinstance(request.tool_choice, ToolChoice)
         mandatory_tool_choice = request.tool_choice == 'required' or named_tool_choice
         response_format = request.response_format
@@ -425,6 +428,7 @@ class BaseResponseParser(ResponseParser):
 
         self.request = normalize_chat_request(self.request)
         if mandatory_tool_choice:
+            assert self.tool_parser is not None  # Validated above.
             if isinstance(request.tool_choice, ToolChoice):
                 required_response_format = self.tool_parser.build_named_response_format(
                     request.tools or [], request.tool_choice, reasoning=self.reasoning_enabled,
@@ -432,6 +436,9 @@ class BaseResponseParser(ResponseParser):
             else:
                 required_response_format = self.tool_parser.build_required_response_format(
                     request.tools or [], reasoning=self.reasoning_enabled)
+            if profile is not None:
+                required_response_format = self.tool_parser.constrain_token_id_boundaries(
+                    required_response_format, profile.controls)
             # Internal structural tags override client response_format because
             # an engine can apply only one guided-decoding constraint.
             self.request = self.request.model_copy(update={'response_format': required_response_format})
@@ -466,10 +473,6 @@ class BaseResponseParser(ResponseParser):
         else:
             self._mode = self.MODE_PLAIN
         self._tool_return_mode: str = self._mode
-        # A profile is valid only for the tokenizer and parser classes checked
-        # together at configuration time (including reasoning-only GLM).
-        cls = type(self)
-        profile = cls._token_profile if cls._token_profile_key == (cls.tokenizer, rcls, tcls) else None
         self._scanner = TokenIDScanner(cls.tokenizer, profile) if profile is not None else None
         self._glm_content_stop_enabled = profile is not None and cls._glm_protocol
         self.requires_output_chunks = self._scanner is not None
@@ -568,8 +571,7 @@ class BaseResponseParser(ResponseParser):
         async for token_id in following_ids:
             if token_id is None or scanner.profile.controls.get(token_id) == self._tool_open_tag:
                 return
-            text = scanner.tokenizer.decode([token_id], skip_special_tokens=scanner.skip_special_tokens,
-                                            clean_up_tokenization_spaces=False)
+            text = scanner.decode([token_id], scanner.skip_special_tokens)
             if text.strip('\n'):
                 break
         self._after_tool_block = False

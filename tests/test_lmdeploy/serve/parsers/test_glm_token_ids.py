@@ -662,13 +662,13 @@ def test_scanner_fast_path_cache_and_block_repair(vocabulary, monkeypatch):
     v = vocabulary
     scanner = TokenIDScanner(v.hf, _configured_profile(v.hf, 'default', None))
     calls = []
-    decode = scanner._decode
+    decode = scanner.decode
 
     def counted(ids, skip):
         calls.append(tuple(ids))
         return decode(ids, skip)
 
-    monkeypatch.setattr(scanner, '_decode', counted)
+    monkeypatch.setattr(scanner, 'decode', counted)
     scanner.scan('ordinary', v.enc('ordinary'))
     assert calls == []
     ids = v.enc('🧑') + v.ctl('</think>') + v.enc('A </think> B')
@@ -1312,3 +1312,66 @@ def test_recorded_argument_boundaries(vocabulary, skip, chunking, complete):
     assert parsed(parser, native_id_batches(v, batches, skip=skip), complete) == (
         '', ' that.', [('save_note', {'text': 'a </tool_call> b </arg_value> c'})])
     assert parser.reasoning_tokens == 2
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('skip', [False, True])
+@pytest.mark.parametrize('batch', [1, 1000])
+def test_stop_lookahead_preserves_backend_only_special_id(monkeypatch, stream, skip, batch):
+    from contextlib import asynccontextmanager
+
+    from lmdeploy.messages import EngineOutput, ResponseType
+    from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
+
+    tag = '<backend_only>'
+    v = _make_vocabulary(_SPECIAL_TOKENS | {tag}, added_tokens=_SPECIAL_TOKENS | _ORDINARY_ADDED_TOKENS | {tag})
+    special_ids = [token_id for token_id in v.hf.all_special_ids if token_id != v.ctl(tag)[0]]
+    monkeypatch.setattr(type(v.hf), 'all_special_ids', property(lambda self: special_ids))
+    parser = make_parser(v, thinking=False)
+    parser.request = parser.request.model_copy(update={'stream': stream, 'stop': ['\n\n'], 'return_token_ids': True})
+    config = GenerationConfig(skip_special_tokens=skip)
+    parser.bind_generation_config(config)
+    call = (v.ctl('<tool_call>') + v.enc('get_weather') + v.ctl('<arg_key>') + v.enc('text')
+            + v.ctl('</arg_key>') + v.ctl('<arg_value>') + v.enc('hello')
+            + v.ctl('</arg_value>') + v.ctl('</tool_call>'))
+    expected = call + v.enc('\n\n')
+    ids = expected + v.ctl(tag) + call
+
+    @asynccontextmanager
+    async def request_handle():
+        async def cancel(session_id):
+            pass
+        yield SimpleNamespace(async_cancel=cancel)
+
+    @asynccontextmanager
+    async def safe_run(*args, **kwargs):
+        async def generate():
+            for start in range(0, len(ids), batch):
+                yield EngineOutput(ResponseType.SUCCESS, ids[start:start + batch])
+            yield EngineOutput(ResponseType.FINISH, v.ctl('<|endoftext|>'))
+        yield generate()
+
+    session = SimpleNamespace(session_id=1, epoch=None, request_handle=request_handle)
+    engine = AsyncEngine.__new__(AsyncEngine)
+    engine.session_mgr = SimpleNamespace(remove=lambda session: None)
+    engine.tokenizer = v.lm
+    engine.safe_run = safe_run
+    engine.num_spec_token = 5
+    engine.request_logger = SimpleNamespace(log_response=lambda *args: None)
+    stop = ChatContentStop(['\n\n'], False, parser.preview_stop_text, parser.resolve_content_separator)
+    prep = PreprocessedRequest(session=session, inputs={'input_ids': v.ctl('<think>')}, input_token_len=1,
+                               gen_config=config, adapter_name=None)
+    runner = ChatRunner(parser.request, parser, config, session, engine.generate(prep, content_stop=stop),
+                        engine.session_mgr, content_stop=stop)
+
+    async def run():
+        if stream:
+            chunks = [chunk async for chunk in runner.stream()]
+            return [i for chunk in chunks for i in chunk.token_ids], chunks[-1]
+        result = await runner.collect()
+        return result.token_ids, result
+
+    actual, last = asyncio.run(run())
+    assert last.stop_sequence == '\n\n'
+    assert actual == expected
+    assert last.generate_token_len == len(expected)

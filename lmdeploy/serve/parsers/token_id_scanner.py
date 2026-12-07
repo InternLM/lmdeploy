@@ -92,8 +92,9 @@ class TokenIDScanner:
         self._cache: dict[int, str] = {}
         self._waiting: list[int] = []
 
-    def _decode(self, ids: list[int], skip: bool) -> str:
-        if skip:
+    def decode(self, ids: list[int], skip_special_tokens: bool) -> str:
+        """Decode with native incremental decoding's special-ID filtering."""
+        if skip_special_tokens:
             ids = [token_id for token_id in ids if token_id not in self.profile.special_ids]
         return self.tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
@@ -102,7 +103,7 @@ class TokenIDScanner:
         scanner."""
         if self._waiting or not self.control_ids.isdisjoint(ids):
             return None
-        text = self._decode(ids, self.skip_special_tokens)
+        text = self.decode(ids, self.skip_special_tokens)
         # An incomplete byte sequence can hide an earlier stop in the native
         # incremental decoder. Let individual tokens determine its boundary.
         return text if text and '\ufffd' not in text else None
@@ -138,7 +139,7 @@ class TokenIDScanner:
             else:
                 value = self._cache.get(token_id)
                 if value is None:
-                    value = self._decode([token_id], False)
+                    value = self.decode([token_id], False)
                     self._cache[token_id] = value
             if token_id in self.profile.controls:
                 control_indices.append(i)
@@ -163,7 +164,7 @@ class TokenIDScanner:
                 text_end = text_offsets[i + 1] if i + 1 < len(control_indices) else len(reconstructed)
                 segment = reconstructed[text_offsets[i]:text_end]
                 if not segment.startswith(tag) or not text.endswith(segment, 0, right):
-                    segment = self._decode(ids[begin:end], skip)
+                    segment = self.decode(ids[begin:end], skip)
                 if not segment.startswith(tag) or not text.endswith(segment, 0, right):
                     raise ValueError('Cannot align control IDs with decoded output')
                 right -= len(segment)
