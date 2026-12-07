@@ -354,6 +354,19 @@ def test_runai_metadata_requests_match_pull_files(tmp_path, monkeypatch, profile
     assert requests == [(host, path, signed)] * 2
 
 
+def test_runai_metadata_cache_uses_full_signature(tmp_path):
+    def pull_metadata(_uri, dst, **_kwargs):
+        (Path(dst) / 'config.json').write_text('{}')
+
+    uri = 's3://bucket/model'
+    with patch.dict('sys.modules', {'runai_model_streamer': SimpleNamespace(pull_files=pull_metadata)}), patch(
+            'lmdeploy.utils._get_runai_metadata_signature', return_value='0' * 64) as signature:
+        first = get_model(uri, download_dir=str(tmp_path))
+        signature.return_value = '0' * 63 + '1'
+        second = get_model(uri, download_dir=str(tmp_path))
+    assert first != second
+
+
 def test_runai_metadata_cache_refreshes_after_remote_change(tmp_path):
     pytest.importorskip('boto3')
     state = {'config_etag': 'v1', 'config': '{"version": 1}', 'weight_etag': 'weight-v1', 'tokenizer': False}

@@ -409,7 +409,7 @@ def _get_runai_s3_model(model_uri: str, download_dir: str | None = None) -> str:
     cache_key = hashlib.sha256(f'{endpoint or ""}\0{model_uri}'.encode()).hexdigest()
     metadata_signature = _get_runai_metadata_signature(model_uri)
     model_name = re.sub(r'[^A-Za-z0-9._-]', '-', model_uri.rstrip('/').rsplit('/', 1)[-1])[:64]
-    model_dir = os.path.join(cache_root, f's3-{cache_key[:16]}-{metadata_signature[:16]}-{model_name}')
+    model_dir = os.path.join(cache_root, f's3-{cache_key[:16]}-{metadata_signature}-{model_name}')
     with open(model_dir + '.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if os.path.isdir(model_dir):
