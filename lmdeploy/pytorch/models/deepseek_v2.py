@@ -10,7 +10,6 @@ import torch
 from torch import nn
 
 import lmdeploy.pytorch.distributed as dist
-from lmdeploy.pytorch.devices import is_ascend
 from lmdeploy.pytorch.distributed import get_dist_manager, get_ep_world_rank, get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager, get_step_ctx_manager
 from lmdeploy.pytorch.nn import (
@@ -796,20 +795,12 @@ class DeepseekV2MoE(nn.Module):
                 dtype=dtype,
                 device=device,
                 is_shared_expert=True,
+                all_reduce=all_reduce,
                 prefix=add_prefix('shared_experts', prefix),
             )
 
-        if all_reduce and dp == 1 and world_size > 1:
-            self._all_reduce = True
-        else:
-            self._all_reduce = False
-        self._shared_expert_tp_group = None
-        self._all_reduce_shared_experts = False
-        if is_ascend():
-            self._all_reduce = all_reduce and dp == 1 and world_size > 1 and dist_config.ep == 1
-            self._all_reduce_shared_experts = all_reduce and dp == 1 and dist_config.ep > 1 and dist_config.mlp_tp > 1
-            if self._all_reduce_shared_experts:
-                self._shared_expert_tp_group = dist_ctx.mlp_tp_group.gpu_group
+        # Plain TP leaves both contributions partial. EP already returns complete routed outputs.
+        self._all_reduce = all_reduce and dp == 1 and world_size > 1 and dist_config.ep == 1
 
     def forward(self, hidden_states: torch.Tensor, all_routed_experts: torch.Tensor = None):
         """forward."""
@@ -827,10 +818,7 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if self.shared_experts is not None:
-            shared_states = self.shared_experts(hidden_states)
-            if self._all_reduce_shared_experts:
-                dist.all_reduce(shared_states, group=self._shared_expert_tp_group)
-            out_states += shared_states
+            out_states += self.shared_experts(hidden_states)
         out_states = out_states.reshape(batch_size, sequence_length, -1)
 
         if self._all_reduce:
@@ -854,16 +842,10 @@ class DeepseekV2MLP(nn.Module):
         quantization_config = getattr(config, 'quantization_config', None)
         if is_shared_expert:
             dist_config = get_dist_manager().current_config()
-            dp = dist_config.dp
-            if dp == 1:
-                # split weight, do all reduce in moe
-                is_tp = True
-                all_reduce = False
-            else:
-                # TODO: support shared-expert TP under DP. Until shared-expert
-                # partials join the routed-expert reduction, keep the MLP replicated.
-                is_tp = False
-                all_reduce = False
+            # DP replicas compute the full shared expert. Under standalone EP,
+            # reduce its row-parallel projection before adding the routed output.
+            is_tp = dist_config.dp == 1
+            all_reduce = all_reduce and is_tp and dist_config.ep > 1
         else:
             is_tp = True
 
