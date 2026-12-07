@@ -153,7 +153,7 @@ class MooncakeStoreScheduler:
         candidates."""
         interval = self._cache_config.store_checkpoint_interval
         options = dict(recompute_blocks=recompute_blocks)
-        if interval and _envs.store_checkpoint_keep:
+        if interval:
             limit = (get_last_prefill_save_step(request) or 0) - interval
             if limit > 0:
                 options['coverage_limit'] = limit
@@ -559,8 +559,8 @@ class MooncakeStoreScheduler:
         return MooncakeStoreConnectorMetadata(save_requests=saves)
 
     def _is_interval_save(self, seq, boundary: int) -> bool:
-        interval = _envs.store_checkpoint_interval
-        if interval <= 0 or boundary <= 0 or not self._cache_config.prefill_save_last_only:
+        interval = self._cache_config.store_checkpoint_interval
+        if interval <= 0 or boundary <= 0:
             return False
         return boundary in store_grid_points(get_last_prefill_save_step(seq), interval, _envs.store_checkpoint_keep,
                                              seq.prefix_cache.store_prefill_predecessor)
@@ -582,7 +582,7 @@ class MooncakeStoreScheduler:
         credits = min(owner.get_num_free_store_saves(), self._max_pending_saves - len(self._inflight_saves))
         interval_credits = 0
         free_units = 0
-        if _envs.store_checkpoint_interval > 0 and _envs.store_checkpoint_keep != 0:
+        if self._cache_config.store_checkpoint_interval:
             # Optional saves hold a checkpoint plus an asynchronous I/O lease.
             # Reserve most of each rank's Store credits for ordinary publication.
             inflight = sum(not op.save.block_ids for op in self._inflight_saves.values())
@@ -664,11 +664,7 @@ class MooncakeStoreScheduler:
             request_id = int(seq.seq_id)
             first_block = self._next_save_block.get(request_id, 0)
             is_decode_save = step_input.is_decode_checkpoint or (
-                not self._cache_config.store_checkpoint_interval and self._cache_config.prefix_cache_decode_save_first
-                and boundary == seq.input_end_pos)
-            interval = self._cache_config.store_checkpoint_interval
-            if is_decode_save and interval and (_envs.store_checkpoint_keep == 0 or boundary % interval):
-                continue
+                self._cache_config.prefix_cache_decode_save_first and boundary == seq.input_end_pos)
             state_only = not is_decode_save and self._is_interval_save(seq, boundary)
             if is_decode_save:
                 if seq.prefix_cache.decode_store_save_pending or owner.get_num_free_store_saves() <= len(sources):
@@ -905,7 +901,7 @@ class MooncakeStoreScheduler:
             if not success:
                 self._next_save_block[save.request_id] = min(
                     self._next_save_block[save.request_id], save.start_block)
-            elif current_turn and not self._cache_config.store_checkpoint_interval:
+            elif current_turn:
                 request.prefix_cache.last_decode_save_step = max(
                     request.prefix_cache.last_decode_save_step, save.state.boundary_tokens)
 

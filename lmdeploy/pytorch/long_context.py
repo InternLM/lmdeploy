@@ -162,17 +162,6 @@ def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int
     return 0
 
 
-def get_store_decode_step(seq: 'SchedulerSequence', minimum: int, maximum: int) -> int | None:
-    """First absolute Store grid boundary retained by this forward after the
-    prompt."""
-    interval = seq._seq_meta.store_checkpoint_interval
-    if interval <= 0 or envs.store_checkpoint_keep == 0 or seq.logprob_start_pos >= 0:
-        return None
-    earliest = max(minimum, seq.input_end_pos, 1)
-    grid = (earliest + interval - 1) // interval * interval
-    return grid if grid <= maximum and seq.is_prefix_cache_boundary_safe(grid) else None
-
-
 def get_decode_save_step(seq: 'SchedulerSequence', min_step: int, max_step: int) -> int | None:
     """Choose a checkpoint within the state history retained by one forward.
 

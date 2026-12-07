@@ -13,7 +13,6 @@ from lmdeploy.pytorch.engine.engine_loop import EngineLoop, EngineLoopConfig
 from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput
 from lmdeploy.pytorch.kv_connector.base import KVConnectorOutputAggregator
-from lmdeploy.pytorch.kv_connector.factory import prepare_kv_connector_config
 from lmdeploy.pytorch.kv_connector.mooncake.store.scheduler import MooncakeStoreScheduler
 from lmdeploy.pytorch.long_context import get_decode_save_step
 from lmdeploy.pytorch.messages import InputEmbeddings, SequenceMeta, UpdateTokenMode
@@ -24,7 +23,7 @@ from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
 
 def _scheduler(local=True, store=False, *, speculative=True, alignment=128, interval=64,
                save_first=True, last_only=True, compact=False, num_gpu_blocks=32,
-               state_budget=8, num_state_caches=16, store_role='kv_producer'):
+               state_budget=8, num_state_caches=16):
     cache = CacheConfig(max_batches=2, block_size=64, num_cpu_blocks=0, num_gpu_blocks=num_gpu_blocks,
                         num_state_caches=num_state_caches, states_shapes=[((2,), torch.float32)],
                         enable_prefix_caching=local, prefix_cache_state_budget=state_budget,
@@ -33,10 +32,9 @@ def _scheduler(local=True, store=False, *, speculative=True, alignment=128, inte
                         prefix_cache_decode_save_first=save_first, prefix_cache_decode_state_interval=interval,
                         mooncake_state_save_slots=2,
                         kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector',
-                                                           kv_role=store_role) if store else None)
+                                                           kv_role='kv_producer') if store else None)
     if compact:
         cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 4 if speculative else 1)
-    prepare_kv_connector_config(cache)
     strategy = ARSpecSequenceStrategy() if speculative else ARSequenceStrategy()
     return Scheduler(SchedulerConfig(max_batches=2, max_session_len=4096), cache,
                      seq_meta=SequenceMeta(64, strategy=strategy),
@@ -740,61 +738,6 @@ def test_terminal_checkpoint_respects_the_truncated_accepted_prefix(stop_pos):
     assert seq.prefix_cache.last_decode_save_step == (256 if stop_pos == 2 else -1)
 
 
-@pytest.mark.parametrize(('output_length', 'expected_saves'), [
-    pytest.param(25, [], id='missing-successor'),
-    pytest.param(26, [(26, 384)], id='terminal-boundary'),
-    pytest.param(27, [(26, 384)], id='nonterminal-boundary'),
-])
-def test_store_grid_queues_last_accepted_decode_checkpoint(monkeypatch, output_length, expected_saves):
-    from lmdeploy.pytorch import envs
-
-    monkeypatch.setattr(envs, 'store_checkpoint_interval', 128)
-    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
-    scheduler = _scheduler(store=True, store_role='kv_both', compact=True, alignment=64, interval=0, save_first=False)
-    seq = scheduler.add_session(0).add_sequence(list(range(359)))
-    owner = scheduler.state_manager
-    owner.allocate(seq)
-    bank = owner.bank_for(seq)
-    assert owner.promote_to_decode(bank)
-    scheduler.block_manager.allocate(seq, prealloc_size=8)
-    seq.activate()
-    scheduler.activate_seqs([seq])
-    seq.update_token_ids([50], draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.PREFILL)
-    copied = []
-    queued = []
-    try:
-        for output_count in range(2, output_length + 1):
-            previous = seq.num_history_ids
-            scheduler.block_manager.allocate(seq, prealloc_size=8)
-            access = owner.submit_decode((bank,))
-            reserved = scheduler.decode_checkpoints.prepare(
-                [seq], None, SimpleNamespace(max_q_seqlen=4), access_id=access.access_id)
-            owner.acknowledge(access.access_id)
-            last = output_count == output_length
-            seq.update_token_ids([51], draft_token_ids=[] if last else [51, 52, 53],
-                                 stop_pos=0 if last else -1, mode=UpdateTokenMode.DECODE)
-            # EngineLoop handles the stop token before confirming the worker's checkpoint copy.
-            if last:
-                seq.finish()
-            if reserved is not None:
-                batch_id, plan = reserved
-                steps = plan[1]
-                mask = (previous < steps) & (steps <= seq.num_history_ids)
-                copied.extend((output_count, step) for step in steps[mask].tolist())
-                scheduler.decode_checkpoints.finish(batch_id, mask)
-            metadata = scheduler.build_connector_meta([])
-            if metadata and metadata.save_requests:
-                queued.extend((output_count, save.state.boundary_tokens) for save in metadata.save_requests)
-                scheduler.update_connector_output(KVConnectorOutput(
-                    completed_save_ids={save.save_id for save in metadata.save_requests}))
-        assert seq.num_new_tokens == output_length
-        assert copied == expected_saves
-        assert queued == expected_saves
-    finally:
-        scheduler.end_session(0)
-        scheduler.kv_connector.shutdown()
-
-
 @pytest.mark.parametrize('copied', [None, False, True])
 def test_engine_always_prefetches_before_checkpoint_confirmation(copied):
     events = []
@@ -928,45 +871,3 @@ def test_decode_publication_preserves_blocks_used_by_prefetched_forward():
     # after both temporary copy pins and Store leases have been released.
     refs = scheduler.block_manager.allocator.get_ref_count(prefetched_blocks[1])
     assert (refs > 0).all()
-
-
-@pytest.mark.parametrize('save_first', [False, True])
-@pytest.mark.parametrize('keep', [-1, 0, 1, 2])
-def test_store_grid_and_local_decode_have_independent_boundaries(monkeypatch, save_first, keep):
-    from lmdeploy.pytorch import envs
-
-    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
-    monkeypatch.setattr(envs, 'store_checkpoint_keep', keep)
-    scheduler = _scheduler(local=True, store=True, compact=True, alignment=64,
-                           interval=0, save_first=save_first)
-    assert scheduler.cache_config.enable_decode_checkpoints == (save_first or keep != 0)
-    owner = scheduler.state_manager
-    seq = scheduler.add_session(0).add_sequence(list(range(190)))
-    owner.allocate(seq)
-    bank = owner.bank_for(seq)
-    assert owner.promote_to_decode(bank)
-    seq.update_token_ids([50], draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.PREFILL)
-
-    for step, want_local, want_store in [(192, save_first, False), (256, False, keep != 0)]:
-        seq.update_token_ids([51] * (step - 2 - seq.num_history_ids),
-                             draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.DECODE)
-        scheduler.block_manager.allocate(seq, prealloc_size=8)
-        access = owner.submit_decode((bank,))
-        reserved = scheduler.decode_checkpoints.prepare(
-            [seq], None, SimpleNamespace(max_q_seqlen=4), access_id=access.access_id)
-        owner.acknowledge(access.access_id)
-        seq.update_token_ids([51, 52, 53], draft_token_ids=[54, 55, 56], mode=UpdateTokenMode.DECODE)
-        if want_local or want_store:
-            batch_id, plan = reserved
-            assert plan[1].tolist() == [step]
-            scheduler.decode_checkpoints.finish(batch_id, torch.tensor([True]))
-        else:
-            assert reserved is None
-        metadata = scheduler.build_connector_meta([])
-        if want_store:
-            save, = metadata.save_requests
-            assert save.state.boundary_tokens == step and save.block_ids
-            scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
-        else:
-            assert metadata is None or not metadata.save_requests
-        assert seq.prefix_cache.last_decode_save_step == (192 if save_first else -1)

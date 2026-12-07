@@ -46,10 +46,10 @@ export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
 export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 ```
 
-| 环境变量                             | 默认值 | 含义                                                                                                                          |
-| ------------------------------------ | -----: | ----------------------------------------------------------------------------------------------------------------------------- |
-| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` |    `0` | 间隔 D，以 token 计。它决定 prefill 候选间距、判断已有覆盖的距离，以及 Store 的绝对 decode 网格。0 关闭额外网格保存。         |
-| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     |    `2` | 每个 prompt 最多检查的内部 prefill 候选数量。正数 N 表示最多 N 个，-1 表示不限个数，0 关闭额外的 prefill 和 decode 网格保存。 |
+| 环境变量                             | 默认值 | 含义                                                                                                                      |
+| ------------------------------------ | -----: | ------------------------------------------------------------------------------------------------------------------------- |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` |    `0` | 间隔 D，以 token 计。它决定 prefill 候选间距和判断已有覆盖的距离。0 关闭 Mooncake 的额外 prefill 保存。                   |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     |    `2` | 每个 prompt 最多检查的内部 prefill 候选数量。正数 N 表示最多 N 个，-1 表示不限个数，0 关闭 Mooncake 的额外 prefill 保存。 |
 
 从常规对齐 prefill 边界 E 开始，由深到浅尝试正位置 E−D、E−2D 等。对候选 T，如果同一 token 前缀上有可恢复的 Store 状态 S，且 **0 ≤ T−S \< D**，就结束本轮选点，保留此前已选的位置。距离恰好 D 仍可选中 T。
 
@@ -57,7 +57,9 @@ export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 
 D 应同时对齐 compact 导出步长（64 tokens）和 prefill 保存粒度。查询基于 prompt 内容键核对连续的 attention KV 和精确状态分片。按前向顺序导出安全的已选点，每次 forward 每行最多导出一个快照；需要导出两个位置时可切分 chunk。内部 prefill PUT 只写 state。传输额度、多模态边界及后继 token 会影响实际发布。原始输入 embeddings 跳过额外保存。
 
-decode 阶段，Store 可以在序列绝对位置为 D 的整数倍时发布已确认的状态及所需 KV。本地 HBM 的 `--prefix-cache-decode-save-first` 和 `--prefix-cache-decode-state-interval` 独立配置。KEEP 限制 prefill 候选；长生成仍可发布更多 decode 状态。各分支和轮次按内容复用，历史对象由 Mooncake 原生容量淘汰管理。
+这两个环境变量只控制 Mooncake Store 的额外 prefill 保存点。前向计算临时使用 GPU 状态缓冲区完成导出；本地 HBM prefix cache 沿用已有的 prefill 保留策略。
+
+decode 阶段由已有的 `--prefix-cache-decode-save-first` 和 `--prefix-cache-decode-state-interval` 选择保存位置，已启用的本地前缀缓存与可写的 Mooncake Store 均可使用这些位置。两个 CLI 选项都取默认值（关、0）时，decode 不额外保存 checkpoint。Store 对象由 Mooncake 原生容量淘汰管理。
 
 ## GLM-5.3-Flash
 

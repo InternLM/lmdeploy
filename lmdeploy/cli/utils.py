@@ -633,7 +633,7 @@ class ArgumentHelper:
                                    'With --prefix-cache-decode-save-first, count from the last successful checkpoint; '
                                    'otherwise use absolute token positions. 0 disables periodic saves. '
                                    'Need not be a multiple of --prefill-save-alignment. '
-                                   'Applies to local prefix caching and to Mooncake when its Store grid is disabled.')
+                                   'Applies to local prefix caching and Mooncake Store in the PyTorch engine.')
 
     @staticmethod
     def prefix_cache_decode_save_first(parser):
@@ -643,7 +643,7 @@ class ArgumentHelper:
                                    help='Save at the first safe --prefill-save-alignment boundary at or after '
                                    'each prompt once decode has verified its dependencies. With '
                                    '--prefix-cache-decode-state-interval 0, save only this first checkpoint per turn. '
-                                   'Disabled by default. The Mooncake Store grid selects its own decode positions.')
+                                   'Disabled by default. Only used by the PyTorch engine.')
 
     @staticmethod
     def prefill_save_alignment(parser):

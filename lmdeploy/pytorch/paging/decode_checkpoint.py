@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from lmdeploy.pytorch.kv_connector.base import KVConnectorStepInput
-from lmdeploy.pytorch.long_context import get_decode_save_step, get_store_decode_step
+from lmdeploy.pytorch.long_context import get_decode_save_step
 from lmdeploy.pytorch.messages import SchedulerSequence
 
 from .compact_state import SSMStateManager, StateReference
@@ -82,40 +82,32 @@ class DecodeCheckpointCoordinator:
                 maximum = min(seq.num_all_ids + delta.max_q_seqlen,
                               len(seq.logical_blocks) * self.block_trie.block_size)
             step = get_decode_save_step(seq, minimum, maximum)
+            if step is None:
+                continue
+            pending = seq.prefix_cache.pending_save
+            # Embedding-only inputs do not yet have a Store content identity.
             store = self.connector is not None and not seq.history_embeddings
             if compact:
                 owner = self.state_manager
                 if (owner.capacity.max_update_tokens == 1 and not seq._seq_meta.prefix_cache_decode_save_first
                         and not seq._seq_meta.enable_mooncake_store):
                     continue  # InputsMaker retains the direct-output AR interval path.
-                local_step = step if self.block_trie.enabled else None
-                store_step = step
-                if seq._seq_meta.store_checkpoint_interval:
-                    store_step = get_store_decode_step(seq, minimum, maximum)
-                if local_step is None and store_step is None:
+                local = self.block_trie.enabled and not (pending.is_pending and pending.step == step)
+                store = (store and owner.get_num_free_store_saves() > 0
+                         and not seq.prefix_cache.decode_store_save_pending)
+                if not local and not store:
                     continue
-                if not store or seq.prefix_cache.decode_store_save_pending or owner.get_num_free_store_saves() == 0:
-                    store_step = None
-                pending = seq.prefix_cache.pending_save
-                if pending.is_pending and pending.step == local_step:
-                    local_step = None
-                for boundary in dict.fromkeys((local_step, store_step)):
-                    if boundary is None:
-                        continue
-                    reference = checkpoints.reserve_decode_snapshot(seq, boundary, access_id=access_id)
-                    if reference is None:
-                        continue
-                    blocks = seq.logical_blocks.get_real_blocks()[:boundary // self.block_trie.block_size].copy()
-                    self.block_manager.pin_logical_blocks(blocks)
-                    snapshots.append(_Snapshot(seq, seq.input_end_pos, boundary, int(seq.logical_state),
-                                               reference.unit_id if local_step == boundary else -1,
-                                               reference.unit_id if store_step == boundary else -1,
-                                               blocks, len(copies), reference))
-                    copies.append((row, boundary, -1, reference.unit_id))
+                reference = checkpoints.reserve_decode_snapshot(seq, step, access_id=access_id)
+                if reference is None:
+                    continue
+                blocks = seq.logical_blocks.get_real_blocks()[:step // self.block_trie.block_size].copy()
+                self.block_manager.pin_logical_blocks(blocks)
+                snapshots.append(_Snapshot(seq, seq.input_end_pos, step, int(seq.logical_state),
+                                           reference.unit_id if local else -1, reference.unit_id if store else -1,
+                                           blocks, len(copies), reference))
+                # The worker resolves the exact source unit from its verified output table.
+                copies.append((row, step, -1, reference.unit_id))
                 continue
-            if step is None:
-                continue
-            pending = seq.prefix_cache.pending_save
             local_slot = (-1 if pending.is_pending and pending.step == step
                           else checkpoints.reserve_decode_snapshot())
             store_slot = self.connector.reserve_decode_snapshot(seq) if store else -1

@@ -57,10 +57,10 @@ export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
 export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 ```
 
-| Variable                             | Default | Meaning                                                                                                                                                                          |
-| ------------------------------------ | ------: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` |     `0` | Distance D in tokens between prefill candidates and the coverage distance for early stopping. It also sets the absolute Store decode grid. Zero disables extra grid saves.       |
-| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     |     `2` | Maximum number of internal prefill positions to consider per prompt. Positive N tries at most N, -1 removes the count limit, and 0 disables extra prefill and decode grid saves. |
+| Variable                             | Default | Meaning                                                                                                                                                                |
+| ------------------------------------ | ------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` |     `0` | Distance D in tokens between prefill candidates and the coverage distance for early stopping. Zero disables these extra Store prefill saves.                           |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     |     `2` | Maximum number of internal prefill positions to consider per prompt. Positive N tries at most N, -1 removes the count limit, and 0 disables extra Store prefill saves. |
 
 For the ordinary aligned prefill boundary E, try positive positions E−D, E−2D, …, deepest first.
 Stop at the first candidate T with a recoverable state S on the same prefix satisfying **0 ≤ T−S \< D**.
@@ -75,10 +75,13 @@ Safe selected positions are exported in forward order, at most one snapshot per 
 split to serve two positions. An internal prefill PUT carries state only. Available transfer credits,
 multimodal boundaries and token lookahead affect publication. Raw input embeddings skip these extra saves.
 
-During decode, the Store can publish accepted state and the required KV at absolute multiples of D.
-The local HBM options `--prefix-cache-decode-save-first` and `--prefix-cache-decode-state-interval` remain
-independent. KEEP limits prefill candidates; a long generation can publish additional decode states.
-Branches and turns share content-addressed objects. Mooncake manages their lifetime through native eviction.
+These two variables select extra prefill checkpoints for Mooncake Store only. The forward uses a temporary
+GPU state buffer for the transfer. Local HBM prefix caching retains its existing prefill policy.
+
+During decode, `--prefix-cache-decode-save-first` and `--prefix-cache-decode-state-interval` select the
+save boundaries for both the enabled local prefix cache and a writable Mooncake Store. With both CLI options
+at their defaults (off and 0), decode creates no additional checkpoints. Mooncake manages Store residency
+through native eviction.
 
 ## GLM-5.3-Flash
 

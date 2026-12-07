@@ -68,6 +68,29 @@ def test_interval_snapshots_do_not_advance_kv_watermark(
         _finish_store_maker(maker)
 
 
+def test_internal_prefill_checkpoints_are_store_only(monkeypatch):
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
+    maker, _ = _interval_maker(width=1, budget=128, requests=3, prefix=True, checkpoint_budget=4, store_credits=4)
+    paging = maker.scheduler
+    tokens = list(range(705))
+    seq = paging.add_session(0).add_sequence(tokens)
+    try:
+        assert not paging.cache_config.enable_decode_checkpoints
+        saved = []
+        for _ in range(6):
+            for save in _advance(maker, seq):
+                saved.append(save.state.boundary_tokens)
+                paging.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+        assert saved == [192, 448, 704]
+        for session_id, (prefix, expected_hit) in enumerate(((450, 0), (705, 704)), start=1):
+            reader = paging.add_session(session_id).add_sequence(tokens[:prefix] + [999])
+            paging.block_trie.match(reader)
+            assert reader.num_history_ids == expected_hit
+    finally:
+        _finish_store_maker(maker)
+
+
 def test_interval_leaves_last_optional_unit_for_ordinary_save(monkeypatch):
     monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 128)
