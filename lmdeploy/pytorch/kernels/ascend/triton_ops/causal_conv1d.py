@@ -7,6 +7,8 @@
 #   Original source: https://github.com/Dao-AILab/causal-conv1d
 # mypy: ignore-errors
 
+import logging
+import os
 from typing import Any
 
 import torch
@@ -15,6 +17,56 @@ import triton
 import triton.language as tl
 
 PAD_SLOT_ID = -1
+
+logger = logging.getLogger(__name__)
+
+_CONV_WB_BLOCK = 1024
+_conv_wb_disabled = False
+
+
+@triton.jit(do_not_specialize=['dim'])
+def _conv_state_write_kernel(state_ptr, tail_ptr, idx_ptr, woff_ptr,
+                             s_line, s_dim, s_tok,
+                             t_s0, t_s1, t_s2,
+                             dim, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    """``state[idx[b], :, w_off[b, c]] = tail[b, :, c]`` in one launch.
+
+    The torch form of this advanced-index setitem lands on ViewCopyAiCpu and
+    costs ~1.77 ms per layer at prefill batch sizes.
+    """
+    b = tl.program_id(0).to(tl.int64)
+    f = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    m = f < dim
+    slot = tl.load(idx_ptr + b)
+    for c in tl.static_range(WIDTH):
+        w = tl.load(woff_ptr + b * WIDTH + c)
+        dst = state_ptr + slot * s_line + f * s_dim + w * s_tok
+        src = tail_ptr + b * t_s0 + f * t_s1 + c * t_s2
+        tl.store(dst, tl.load(src, mask=m, other=0), mask=m)
+
+
+def _write_conv_state(state: torch.Tensor, tail: torch.Tensor,
+                      idx: torch.Tensor, w_off: torch.Tensor,
+                      dim: int) -> bool:
+    """Ring write-back in one kernel; False keeps the torch setitem path."""
+    global _conv_wb_disabled
+    if (_conv_wb_disabled or tail.numel() == 0
+            or os.environ.get('LMD_CONV_WB_KERNEL', '1') != '1'
+            or state.device.type != 'npu'):
+        return False
+    try:
+        _conv_state_write_kernel[(idx.numel(),
+                                  triton.cdiv(dim, _CONV_WB_BLOCK))](
+            state, tail, idx, w_off,
+            state.stride(0), state.stride(1), state.stride(2),
+            tail.stride(0), tail.stride(1), tail.stride(2),
+            dim, WIDTH=w_off.size(1), BLOCK=_CONV_WB_BLOCK)
+        return True
+    except Exception as exc:  # noqa: BLE001 - keep the torch fallback
+        _conv_wb_disabled = True
+        logger.warning('Ascend conv-state ring write disabled (%r); falling '
+                       'back to the batched setitem.', exc)
+        return False
 
 
 def causal_conv1d_ref(
@@ -159,8 +211,12 @@ def _prefill_batched(x, weight, bias, conv_states, has_initial_state,
             tail = xin[:, pos.reshape(-1)].reshape(dim, len(lens), width).permute(1, 0, 2)
         else:
             tail = _tail(pos)
-        state[(idx[:, None], slice(None), w_off)] = tail.permute(0, 2, 1).to(
-            conv_states.dtype).contiguous()
+        tail = tail.to(conv_states.dtype)
+        if not _write_conv_state(state, tail, idx, w_off, dim):
+            # shortcut: n<=2 requests could use a per-request scatter_ instead;
+            # this setitem is fine at those sizes.
+            state[(idx[:, None], slice(None), w_off)] = tail.permute(
+                0, 2, 1).contiguous()
     else:
         tail = _tail(ends.unsqueeze(1) - (width - 1) + torch.arange(width - 1, device=dev))
         state[idx, :, :width - 1] = tail.to(conv_states.dtype)
