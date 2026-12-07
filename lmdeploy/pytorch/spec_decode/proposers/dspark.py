@@ -1,6 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Fixed-window DSpark block proposer."""
 
+from dataclasses import replace
+
 import torch
 
 from lmdeploy.utils import get_logger
@@ -34,6 +36,9 @@ class DSpark(DFlash):
         head."""
         if target_model is None:
             raise RuntimeError('DSpark requires the target model for shared modules.')
+        if build_model_ctx is not None:
+            # External DSpark checkpoints own their quantization and layer exclusions.
+            build_model_ctx = replace(build_model_ctx, quant_config=self.specdecode_config.model_config.quant_config)
         BaseSpecProposer.build_model(self,
                                      empty_init,
                                      target_model=target_model,
@@ -44,7 +49,8 @@ class DSpark(DFlash):
         if output_head is None:
             output_head = getattr(target_model, 'lm_head', None)
         self.model.set_output_head(output_head)
-        logger.info('Using target embeddings and output head for DSpark draft.')
+        logger.info('Using target embeddings and %s output head for DSpark draft.',
+                    'draft' if self.model.has_own_output_head else 'target')
 
     @property
     def draft_query_len(self) -> int:

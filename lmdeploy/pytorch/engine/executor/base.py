@@ -76,7 +76,7 @@ class ExecutorBase:
             and specdecode_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'))
         self._validate_compact_state_config()
         from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
-        validate_dspark_prefix_config(model_config, cache_config, specdecode_config)
+        validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
         store = cache_config.use_mooncake_store
         # CacheConfig.states_shapes is bound later; use the resolved target here.
         checkpoints_enabled = store or (cache_config.enable_prefix_caching and (
