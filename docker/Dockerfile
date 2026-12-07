@@ -1,6 +1,9 @@
 # Base images
 ARG IMAGE_TYPE=final
 ARG CUDA_VERSION=cu128
+ARG PILOT_BASE=pilot-base
+ARG PILOT_WHEEL=pilot-wheel-turbomind
+ARG DEEPGEMM_BUILDER_STAGE=lmdeploy-wheel
 
 FROM nvidia/cuda:13.0.3-devel-ubuntu24.04 AS cu130
 ENV FLA_FLASH_KDA=0
@@ -66,7 +69,8 @@ COPY docker/prepare_3rdparty_wheel.sh /tmp/prepare_3rdparty_wheel.sh
 COPY docker/flashkda /tmp/flashkda
 
 RUN --mount=type=cache,target=/root/.cache \
-    bash /tmp/prepare_3rdparty_wheel.sh
+    --mount=type=secret,id=pip_config,target=/etc/pip.conf \
+    bash -e /tmp/prepare_3rdparty_wheel.sh
 
 # Full tree for local package build.
 # Base on thirdparty-wheels (not runtime-deps-pip) to force buildx to build
@@ -103,7 +107,7 @@ FROM cu130-base AS cu13-base
 FROM cu128-base AS cu12.8-base
 FROM cu128-base AS cu12-base
 
-FROM ${CUDA_VERSION}-base AS final
+FROM ${CUDA_VERSION}-base AS runtime-base
 ARG PYTHON_VERSION=3.12
 ENV PYTHON_VERSION=${PYTHON_VERSION}
 
@@ -113,17 +117,18 @@ ENV PYTHON_VERSION=${PYTHON_VERSION}
 COPY requirements/common.txt requirements/runtime_cuda.txt requirements/serve.txt requirements/flashinfer_mla.txt /tmp/requirements/
 COPY requirements/runai_streamer.txt /tmp/requirements/
 COPY docker/install.sh /tmp/install.sh
+ENV PATH=/opt/py3/bin:$PATH
+ENV TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
+
+FROM runtime-base AS final
 RUN --mount=type=cache,target=/root/.cache \
     --mount=type=bind,target=/wheels,from=wheels,source=/wheels \
     /tmp/install.sh
 
-# explicitly set ptxas path for triton
-ENV PATH=/opt/py3/bin:$PATH
-ENV TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
 # Opt-in target: --target final-deepgemm-megamoe --build-arg CUDA_VERSION=cu130
 # Override the pin only with a full commit from the SM90 provider fork.
 # Build after the other C++ wheels to avoid simultaneous compiler peaks in CI.
-FROM lmdeploy-wheel AS deepgemm-mega-wheel
+FROM ${DEEPGEMM_BUILDER_STAGE} AS deepgemm-mega-wheel
 ARG DEEPGEMM_MEGA_COMMIT=9730551156ca630c794aa6466043c705000ebdde
 RUN test "$CUDA_VERSION_SHORT" = cu130 && apt-get update && \
     apt-get install -y --no-install-recommends libdw-dev libelf-dev && rm -rf /var/lib/apt/lists/*
@@ -137,5 +142,63 @@ RUN --mount=type=bind,from=deepgemm-mega-wheel,source=/mega-wheels,target=/mega-
     python -m pip install --no-deps --no-index /mega-wheels/deep_gemm_mega-*.whl && \
     python /tmp/check_deepgemm_mega.py deep_gemm deep_gemm_mega && \
     python /tmp/check_deepgemm_mega.py deep_gemm_mega deep_gemm
+
+# H200 pilot targets. The dependency image contains no LMDeploy distribution.
+FROM runtime-base AS pilot-base
+RUN --mount=type=cache,target=/root/.cache \
+    --mount=type=secret,id=pip_config,target=/etc/pip.conf \
+    --mount=type=bind,target=/wheels,from=thirdparty-wheels,source=/wheels \
+    --mount=type=bind,source=docker/cuda13_pilot_abi.py,target=/tmp/pilot-abi.py \
+    test "$CUDA_VERSION_SHORT" = cu130 && /tmp/install.sh --dependencies-only && \
+    python /tmp/pilot-abi.py > /etc/lmdeploy-build-abi.json
+
+FROM pilot-base AS pilot-base-megamoe
+RUN --mount=type=bind,from=deepgemm-mega-wheel,source=/mega-wheels,target=/mega-wheels \
+    --mount=type=bind,source=docker/check_deepgemm_mega.py,target=/tmp/check_deepgemm_mega.py \
+    python -m pip install --no-deps --no-index /mega-wheels/deep_gemm_mega-*.whl && \
+    python /tmp/check_deepgemm_mega.py deep_gemm deep_gemm_mega && \
+    python /tmp/check_deepgemm_mega.py deep_gemm_mega deep_gemm
+
+FROM ${PILOT_BASE} AS pilot-selected-base
+
+FROM runtime-deps-pip AS pilot-turbomind
+ARG CMAKE_BUILD_PARALLEL_LEVEL=2
+WORKDIR /opt/turbomind-src
+COPY requirements/build.txt /tmp/build-requirements.txt
+COPY --from=pilot-selected-base /etc/lmdeploy-build-abi.json /tmp/runtime-abi.json
+RUN --mount=type=cache,target=/root/.cache \
+    --mount=type=secret,id=pip_config,target=/etc/pip.conf \
+    --mount=type=bind,source=docker/cuda13_pilot_abi.py,target=/tmp/pilot-abi.py \
+    nccl="$(python -c 'import json; print(json.load(open("/tmp/runtime-abi.json"))["nccl"])')" && \
+    python -m pip install -r /tmp/build-requirements.txt "cmake<4.0" ninja "nvidia-nccl-cu13==$nccl" && \
+    python /tmp/pilot-abi.py > /tmp/builder-abi.json && diff -u /tmp/runtime-abi.json /tmp/builder-abi.json
+COPY CMakeLists.txt ./
+COPY cmake ./cmake
+COPY src ./src
+RUN --mount=type=bind,source=docker/build_turbomind_h200.sh,target=/tmp/build_turbomind_h200.sh \
+    bash /tmp/build_turbomind_h200.sh
+
+FROM dev AS pilot-wheel-builder
+WORKDIR /opt/lmdeploy
+COPY requirements/build.txt /tmp/build-requirements.txt
+RUN --mount=type=cache,target=/root/.cache \
+    --mount=type=secret,id=pip_config,target=/etc/pip.conf \
+    python -m pip install -r /tmp/build-requirements.txt wheel
+COPY . .
+
+FROM pilot-wheel-builder AS pilot-wheel-pytorch
+RUN DISABLE_TURBOMIND=1 python -m build --wheel --no-isolation --outdir /release-wheels
+
+FROM pilot-wheel-builder AS pilot-wheel-turbomind
+RUN --mount=type=bind,from=pilot-turbomind,source=/turbomind,target=/turbomind \
+    LMDEPLOY_TURBOMIND_PREBUILT=/turbomind python -m build --wheel --no-isolation --outdir /release-wheels
+
+FROM ${PILOT_WHEEL} AS pilot-wheel
+
+FROM pilot-selected-base AS pilot-release
+RUN --mount=type=bind,from=pilot-wheel,source=/release-wheels,target=/release-wheels \
+    test -f /etc/lmdeploy-build-abi.json && \
+    python -m pip install --force-reinstall --no-deps --no-index /release-wheels/lmdeploy-*.whl && \
+    python -c 'import lmdeploy.pytorch.third_party.flash_attn_interface'
 
 FROM ${IMAGE_TYPE}

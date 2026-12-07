@@ -1,0 +1,162 @@
+name: CUDA 13 H200 image pilot
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'requirements/**'
+      - 'requirements_cuda.txt'
+      - 'docker/**'
+      - 'lmdeploy/**'
+      - 'src/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'setup.py'
+      - 'pyproject.toml'
+      - 'MANIFEST.in'
+      - 'README.md'
+      - '.dockerignore'
+      - '.github/workflows/docker_cuda13_pilot.yml'
+  workflow_dispatch:
+    inputs:
+      turbomind:
+        description: TurboMind build mode
+        type: choice
+        options: [auto, rebuild, disabled]
+        default: auto
+      deepgemm_megamoe:
+        description: Include the optional SM90 DeepGEMM MegaMoE provider
+        type: boolean
+        default: false
+
+concurrency:
+  group: cuda13-h200-image-pilot
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.names.outputs.image }}@${{ steps.candidate.outputs.digest }}
+      turbomind: ${{ steps.names.outputs.turbomind }}
+      megamoe: ${{ steps.names.outputs.megamoe }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Make space for CUDA builds
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          docker-images: false
+          swap-storage: false
+      - name: Add swap for CUDA compilation
+        run: |
+          sudo fallocate -l 32G /swapfile-lmdeploy-pilot
+          sudo chmod 600 /swapfile-lmdeploy-pilot
+          sudo mkswap /swapfile-lmdeploy-pilot
+          sudo swapon /swapfile-lmdeploy-pilot
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Select pilot targets
+        id: names
+        env:
+          TURBOMIND: ${{ inputs.turbomind || 'auto' }}
+          MEGAMOE: ${{ inputs.deepgemm_megamoe || false }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-cuda13-h200-pilot"
+          base=pilot-base
+          wheel=pilot-wheel-turbomind
+          turbomind=enabled
+          if [[ "$MEGAMOE" == true ]]; then
+            base=pilot-base-megamoe
+          fi
+          if [[ "$TURBOMIND" == disabled ]]; then
+            wheel=pilot-wheel-pytorch
+            turbomind=disabled
+          fi
+          {
+            echo "image=$image"
+            echo "base=$base"
+            echo "wheel=$wheel"
+            echo "turbomind=$turbomind"
+            echo "megamoe=$MEGAMOE"
+            echo "run_tag=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build dependency base
+        id: base
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: ${{ steps.names.outputs.base }}
+          platforms: linux/amd64
+          build-args: |
+            CUDA_VERSION=cu130
+            DEEPGEMM_BUILDER_STAGE=thirdparty-wheels
+          push: true
+          provenance: false
+          tags: ${{ steps.names.outputs.image }}:base-${{ steps.names.outputs.run_tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=registry,ref=${{ steps.names.outputs.image }}:cache-${{ steps.names.outputs.base }}
+          cache-to: type=registry,ref=${{ steps.names.outputs.image }}:cache-${{ steps.names.outputs.base }},mode=max
+      - name: Assemble candidate from the base digest
+        id: candidate
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: pilot-release
+          platforms: linux/amd64
+          build-args: |
+            CUDA_VERSION=cu130
+            PILOT_BASE=${{ steps.names.outputs.image }}@${{ steps.base.outputs.digest }}
+            PILOT_WHEEL=${{ steps.names.outputs.wheel }}
+          no-cache-filters: ${{ inputs.turbomind == 'rebuild' && 'pilot-turbomind' || '' }}
+          push: true
+          tags: ${{ steps.names.outputs.image }}:candidate-${{ github.sha }}-${{ steps.names.outputs.run_tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.base.digest=${{ steps.base.outputs.digest }}
+          cache-from: |
+            type=registry,ref=${{ steps.names.outputs.image }}:cache-${{ steps.names.outputs.base }}
+            type=registry,ref=${{ steps.names.outputs.image }}:cache-${{ steps.names.outputs.wheel }}
+          cache-to: type=registry,ref=${{ steps.names.outputs.image }}:cache-${{ steps.names.outputs.wheel }},mode=max
+
+  h200-smoke:
+    needs: build
+    runs-on: [self-hosted, "${{ vars.LMDEPLOY_H200_RUNNER_LABEL || 'linux-h200' }}"]
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Validate candidate on H200
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          TURBOMIND: ${{ needs.build.outputs.turbomind }}
+          MEGAMOE: ${{ needs.build.outputs.megamoe }}
+        run: |
+          options=()
+          if [[ "$MEGAMOE" == true ]]; then
+            options+=(--megamoe)
+          fi
+          docker run --rm --gpus all --network none --entrypoint python \
+            -v "$PWD/docker/check_cuda13_pilot.py:/check_cuda13_pilot.py:ro" \
+            "$IMAGE" /check_cuda13_pilot.py --turbomind "$TURBOMIND" "${options[@]}"
+          echo "Validated candidate \`$IMAGE\` on H200" >> "$GITHUB_STEP_SUMMARY"
