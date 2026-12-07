@@ -319,3 +319,48 @@ def test_two_rank_final_bucket_failure_then_full_refresh(tmp_path):
     if not dist.is_gloo_available():
         pytest.skip('requires Gloo')
     mp.spawn(_exercise_failed_tp_commit, args=((tmp_path / 'gloo').as_uri(),), nprocs=2)
+
+
+def _exercise_distributed_graph_reset_failure(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch
+    import torch.distributed as dist
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=30))
+    try:
+        agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
+                            'weight_version': 'old'}, world_size=2, rank=rank)
+        agent.dist_ctx.cpu_group = dist.group.WORLD
+        model = torch.nn.Linear(1, 1, bias=False)
+        model.load_weights = lambda weights: model.load_state_dict(dict(weights))
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+        agent._split_updated_weights = lambda weights: (weights, [])
+        agent._finalize_updated_modules = Mock()
+        agent.state = SimpleNamespace(is_sleeping=True)
+        agent.reset_graph_runner = Mock(side_effect=RuntimeError('graph reset failed') if rank == 1 else None)
+
+        def refresh(weight, version):
+            agent._load_updated_weight_bucket([('weight', torch.tensor([[weight]]))], 'test')
+            agent._finalize_updated_weights(weight_version=version)
+
+        with pytest.raises(RuntimeError, match='rank 1: RuntimeError: graph reset failed'):
+            refresh(3., 'rejected')
+        assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'old'
+        assert not agent.can_reuse_weight_version('old') and not agent.can_reuse_weight_version('rejected')
+
+        agent.reset_graph_runner.side_effect = None
+        refresh(7., 'fresh')
+        assert model.weight.item() == 7. and agent.can_reuse_weight_version('fresh')
+    finally:
+        dist.destroy_process_group()
+
+
+def test_distributed_graph_reset_failure_blocks_reuse_on_all_ranks(tmp_path):
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(_exercise_distributed_graph_reset_failure, args=((tmp_path / 'gloo').as_uri(),), nprocs=2)

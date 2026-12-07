@@ -2037,12 +2037,12 @@ class BaseModelAgent:
         local_error = None
         try:
             self._finalize_updated_modules()
+            self._refresh_updated_graphs()
         except Exception as exc:
             if not self._rl_store_versioning_enabled():
                 raise
             local_error = f'{type(exc).__name__}: {exc}'
         self._advance_rl_store_weight_version(version=weight_version, local_error=local_error)
-        self._refresh_updated_graphs()
 
     def get_checkpoint_engine_status(self) -> dict[str, Any]:
         """Return local readiness for checkpoint-engine CUDA IPC updates."""
