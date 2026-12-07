@@ -116,16 +116,18 @@ class TestGlm5NextRoutedExperts:
         model = bare(Glm5NextForConditionalGeneration)
         routes = torch.arange(8 * 3 * 2).reshape(8, 3, 2).to(torch.uint16)
         buffers = dict(hidden_states=torch.randn(1, 8, 4), all_routed_experts=routes,
-                       target_inputs_embeds=torch.randn(1, 8, 4))
+                       target_inputs_embeds=torch.randn(1, 8, 4), aux_hidden_states=torch.randn(1, 8, 24))
         out = model.get_outputs_cudagraph(buffers, torch.zeros(1, 3, dtype=torch.long))
         assert out['all_routed_experts'].shape == (3, 3, 2)
         torch.testing.assert_close(out['all_routed_experts'].int(), routes[:3].int())
         routes.zero_()
         assert out['all_routed_experts'].int().sum() > 0
         assert out['target_inputs_embeds'].shape == (1, 3, 4)
+        torch.testing.assert_close(out['aux_hidden_states'], buffers['aux_hidden_states'][:, :3])
 
     def test_backbone_forwards_routes_across_hybrid_layers(self):
         model = bare(Glm5NextModel)
+        model.aux_hidden_state_layers = frozenset()
         model.config = SimpleNamespace(hc_mult=2, linear_conv_kernel_dim=4)
         model.embed_tokens = nn.Embedding(16, 4)
         model.layers = nn.ModuleList([CaptureLayer(i) for i in range(3)])
@@ -138,6 +140,48 @@ class TestGlm5NextRoutedExperts:
         torch.testing.assert_close(out, model.embed_tokens(ids), rtol=0, atol=0)
         for layer in range(3):
             assert torch.all(routes[:, layer].int() == layer)
+
+    @pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason='requires CUDA graph replay'))])
+    def test_glm_dspark_contracts_completed_streams_before_norm(self, device):
+        class ToyBlock(nn.Module):
+            is_linear_attention = True
+            hc_prepost = SimpleNamespace(can_fuse_decode=lambda *a: False)
+
+            def forward(self, x, **kwargs):
+                assert kwargs['materialize_ffn_post'] == (self.index in backbone.aux_hidden_state_layers)
+                streams = torch.arange(4, device=x.device).reshape(1, 1, 4, 1)
+                return x + streams + 1, torch.full_like(x, float('nan'))
+
+        model = bare(Glm5NextForConditionalGeneration)
+        model.config = SimpleNamespace(num_hidden_layers=45, num_experts_per_tok=2)
+        model.enable_return_routed_experts = True
+        backbone = model.model = bare(Glm5NextModel)
+        backbone.config = SimpleNamespace(hc_mult=4, linear_conv_kernel_dim=4, index_topk=4)
+        backbone.layers = nn.ModuleList([ToyBlock() for _ in range(45)])
+        for idx, block in enumerate(backbone.layers):
+            block.index = idx
+        backbone.norm = nn.LayerNorm(4, device=device, dtype=torch.bfloat16)
+        backbone.gated_delta_meta_builder = lambda *a: None
+        ids = torch.tensor([[1, 3, 4]], device=device)
+        embeds = torch.arange(12, device=device, dtype=torch.bfloat16).reshape(1, 3, 4)
+        kwargs = dict(inputs_embeds=embeds, return_input_embeds=True, state_ids=ids[:, 0],
+                      attn_metadata=SimpleNamespace(is_decoding=False, max_kv_seqlen=3))
+        backbone.aux_hidden_state_layers = frozenset()
+        base = model(ids, ids, [()] * 45, **kwargs)
+        selected = (20, 28, 32, 36, 40, 44)
+        backbone.aux_hidden_state_layers = frozenset(i - 1 for i in selected)
+        out = model(ids, ids, [()] * 45, **kwargs)
+        for k in base:
+            torch.testing.assert_close(out[k], base[k], atol=0, rtol=0)
+        if device == 'cuda':
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = model(ids, ids, [()] * 45, **kwargs)
+            embeds.add_(1)
+            graph.replay()
+        expected = torch.cat([embeds.float() + i * 2.5 for i in selected], dim=-1).to(embeds.dtype)
+        torch.testing.assert_close(out['aux_hidden_states'], expected, rtol=0, atol=0)
 
     def test_moe_captures_logical_ids_without_changing_outputs(self):
         moe = bare(Glm5NextMoE)
@@ -175,6 +219,27 @@ class TestGlm5NextRoutedExperts:
         torch.testing.assert_close(out, x)
         if not dense:
             assert layer.mlp.seen is routes
+
+    @pytest.mark.parametrize('idx,tap,defer_ffn', [(1, False, True), (1, True, False), (2, False, False)])
+    def test_fused_decode_materializes_ffn_at_aux_and_final_layers(self, idx, tap, defer_ffn):
+        layer = bare(Glm5NextDecoderLayer)
+        layer.config = SimpleNamespace(num_hidden_layers=3)
+        layer.layer_idx = idx
+        layer.is_linear_attention = True
+        layer.self_attn, layer.mlp = Attention(), nn.Identity()
+        for kind in ('attn', 'ffn'):
+            for field in ('fn', 'scale', 'base', 'projection'):
+                setattr(layer, f'hc_{kind}_{field}', None)
+        layer.input_layernorm = layer.post_attention_layernorm = Norm()
+        deferred = []
+
+        def post(x, residual, post, comb, fp32, defer):
+            deferred.append(defer)
+            return x, None
+
+        layer.hc_prepost = SimpleNamespace(pre_with_norm=lambda x, *a, **kw: (x, x, None, None), post=post)
+        layer(torch.zeros(1, 1, 4), (), None, None, fuse_mhc=True, materialize_ffn_post=tap)
+        assert deferred == [True, defer_ffn]
 
     def test_mtp_decoder_does_not_capture_draft_routes(self):
         layer = bare(Glm5NextMTPDecoderLayer)

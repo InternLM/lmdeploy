@@ -81,7 +81,7 @@ class ExecutorBase:
             # Replace its conservative method-only rejection after pair validation.
             model_config.prefix_caching_unsupported_reason = None
         from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
-        validate_dspark_prefix_config(model_config, cache_config, specdecode_config)
+        validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
         store = cache_config.use_mooncake_store
         # CacheConfig.states_shapes is bound later; use the resolved target here.
         checkpoints_enabled = store or (cache_config.enable_prefix_caching and (

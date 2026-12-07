@@ -158,7 +158,8 @@ def test_flash_post_block_mhc_taps_are_immutable_and_before_norm():
 
 
 def test_flash_taps_materialize_deferred_post_exactly_once():
-    """Exercise the main #5216 layer return contract without GPU dispatch."""
+    """Exercise the main layer-level materialization contract without GPU
+    dispatch."""
     class DeferredBlock(nn.Module):
         is_linear_attention = True
 
@@ -172,14 +173,14 @@ def test_flash_taps_materialize_deferred_post_exactly_once():
             self.posts += 1
             return residual * comb + x.unsqueeze(2) * post, None
 
-        def forward(self, hidden_states, hc_state=None, **kwargs):
+        def forward(self, hidden_states, hc_state=None, materialize_ffn_post=False, **kwargs):
             if isinstance(hc_state, tuple):
                 # Upstream normally fuses this pending Post into the next Pre.
                 residual, post, comb = hc_state
                 hidden_states = residual * comb + hidden_states.unsqueeze(2) * post
             raw = hidden_states.mean(2) + self.index + 1
             pending = (hidden_states, .5, .5)
-            if self.index == 44:
+            if materialize_ffn_post or self.index == 44:
                 return self.post(raw, *pending)
             return raw, pending
 

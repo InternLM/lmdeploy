@@ -66,6 +66,23 @@ sed 's/{{HUGGING_FACE_HUB_TOKEN}}/<your token>/' k8s/deployment.yaml | kubectl c
 
 示例中模型数据来源于node上的本地磁盘（hostPath），多副本部署时考虑替换为高可用共享存储，通过[PersistentVolume](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)方式挂载到容器中。
 
+### 日志输出
+
+LMDeploy 的 Python 日志、周期性吞吐统计，以及 Uvicorn 的访问和错误日志均由后台线程输出。
+每个输出队列最多保存 8192 条记录；队列满时丢弃新日志（包括错误日志），格式化或输出失败时也丢弃，
+不会同步向 stderr 打印兜底错误。退出时不等待日志输出，因此尚未输出的记录可能丢失。
+`LMDEPLOY_LOG_FILE` 指定文件的创建操作在 logger 初始化时启动的后台线程中执行。
+首次打开文件失败时，通过异步控制台 handler 报告一次错误；后续日志会重试打开文件，但不重复报告该错误。
+logger 初始化不会等待文件打开或错误提示输出。
+
+日志在调用线程完成格式化，队列只保存确定的字符串，不保留可变参数、额外字段或异常对象的引用。
+后台线程有日志就按入队顺序逐条输出，不等待固定周期或攒批；0.1 秒的空闲超时仅用于检查关闭状态，
+新日志入队会立即唤醒线程。生产者只在入队和初始化日志线程时短暂持锁，格式化和输出 I/O 均不持有该锁。
+
+`--log-level` 控制 LMDeploy 日志（包括吞吐统计），`UVICORN_LOG_LEVEL` 控制 Uvicorn 日志。
+API 端口和独立 monitoring 端口共用 Uvicorn 日志处理器。
+上述保证适用于这些 Python 日志处理器；第三方库和原生后端日志使用各自的输出策略。
+
 ## RESTful API
 
 LMDeploy 的 RESTful API 兼容了 OpenAI 以下 3 个接口：

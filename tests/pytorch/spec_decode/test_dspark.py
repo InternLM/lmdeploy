@@ -50,6 +50,66 @@ def _raw_config(**kwargs):
     return SimpleNamespace(**values)
 
 
+@pytest.mark.parametrize('anchor,n', [(True, 1), (True, 3), (True, 7), (True, 8), (True, 9),
+                                      (False, 1), (False, 3), (False, 7), (False, 8)])
+def test_raw_capacity_uses_trained_query_rows(anchor, n):
+    cfg = prepare_dspark_hf_config(_raw_config(sample_from_anchor=anchor))
+    q = n if anchor else n + 1
+    if q > cfg.block_size:
+        with pytest.raises(ValueError, match=f'required={q}, capacity=8'):
+            parse_dspark_config(cfg, n, target_num_layers=80)
+    else:
+        parsed = parse_dspark_config(cfg, n, target_num_layers=80)
+        assert (parsed.draft_query_len, parsed.verify_block_len) == (q, n + 1)
+
+
+@pytest.mark.parametrize('width', [None, 4, 8])
+def test_selected_layers_cannot_fall_back_to_final_hidden(width):
+    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
+
+    agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
+    agent._enabled, agent.method = True, 'dspark'
+    agent.specdecode_config = SimpleNamespace(target_layer_ids=(0, 2))
+    ids = torch.tensor([[1, 2, 3]])
+    inputs = SimpleNamespace(is_decoding=True, input_ids=ids)
+    output = {'hidden_states': torch.zeros(1, 3, 4)}
+    if width:
+        output['aux_hidden_states'] = torch.ones(1, 3, width)
+    if width == 8:
+        target, draft = agent.update_main_model_outputs(output, inputs)
+        assert not target.any()
+        assert draft['hidden_states'].all()
+    else:
+        with pytest.raises(RuntimeError, match='expected aux_hidden_states'):
+            agent.update_main_model_outputs(output, inputs)
+
+
+def test_raw_dspark_defaults_missing_backbone_type_to_qwen3():
+    cfg = prepare_dspark_hf_config(_raw_config(transformer_layer_config={'hidden_size': 16}))
+    assert cfg.model_type == 'qwen3'
+    assert cfg.architectures == ['Qwen3DSparkModel']
+    assert cfg.hidden_size == 16
+    assert parse_dspark_config(cfg, 3, target_num_layers=80).draft_query_len == 4
+
+
+def test_raw_dspark_rejects_unknown_backbone():
+    with pytest.raises(ValueError, match='Qwen3 draft backbone'):
+        prepare_dspark_hf_config(_raw_config(transformer_layer_config={'model_type': 'llama'}))
+
+
+def test_raw_dspark_checks_declared_multimodal_verifier():
+    cfg = prepare_dspark_hf_config(_raw_config(speculators_config={
+        'verifier': {'architectures': ['Glm5NextForConditionalGeneration']}}))
+    parsed = parse_dspark_config(cfg, 3, target_num_layers=80)
+    text = dict(hidden_size=16, num_hidden_layers=80, vocab_size=100)
+    target = dict(architectures=['Glm5NextForConditionalGeneration'], text_config=text)
+    validate_dspark_target_config(cfg, target, parsed)
+    with pytest.raises(ValueError, match='target architecture'):
+        validate_dspark_target_config(cfg, dict(target, architectures=['Other']), parsed)
+    with pytest.raises(ValueError, match='hidden-size mismatch'):
+        validate_dspark_target_config(cfg, dict(target, text_config=dict(text, hidden_size=32)), parsed)
+
+
 def test_parse_current_speculators_dspark_layout():
     cfg = _raw_config(sample_from_anchor=True)
     prepare_dspark_hf_config(cfg)
@@ -148,7 +208,8 @@ def test_parse_native_dense_qwen_dspark_uses_gamma_capacity():
 
 def test_parse_dspark_rejects_capacity_and_bad_layers():
     with pytest.raises(ValueError, match='required=8, capacity=7'):
-        parse_dspark_config(_raw_config(block_size=7), 7, target_num_layers=80)
+        cfg = prepare_dspark_hf_config(_raw_config(block_size=7))
+        parse_dspark_config(cfg, 7, target_num_layers=80)
     with pytest.raises(ValueError, match='strictly increasing'):
         cfg = prepare_dspark_hf_config(_raw_config(aux_hidden_state_layer_ids=[42, 41]))
         parse_dspark_config(cfg, 5, target_num_layers=43)
@@ -170,7 +231,8 @@ def test_dspark_rejects_empty_init_before_resolving_checkpoint():
 def test_flat_alias_and_effective_aux_ids(monkeypatch, nested, override):
     from transformers import PretrainedConfig
 
-    backbone = {'target_layer_ids': [1, 3], 'aux_hidden_state_layer_ids': [2, 4]} if nested else None
+    backbone = (dict(model_type='qwen3', target_layer_ids=[1, 3], aux_hidden_state_layer_ids=[2, 4])
+                if nested else None)
     draft = PretrainedConfig(**vars(_raw_config(transformer_layer_config=backbone, speculators_model_type=None)))
     if not override:
         del draft.aux_hidden_state_layer_ids
@@ -195,6 +257,8 @@ def test_specdecode_config_stores_resolved_dspark_fields(monkeypatch):
     draft = SimpleNamespace(hf_config=prepare_dspark_hf_config(_raw_config(sample_from_anchor=True)))
     target = SimpleNamespace(num_layers=4,
                              llm_config=SimpleNamespace(num_hidden_layers=80))
+
+    target.hf_config = target.llm_config
 
     def from_pretrained(model, **kwargs):
         return draft if kwargs['is_draft_model'] else target
@@ -276,6 +340,8 @@ def test_specdecode_config_rejects_native_draft_target_hidden_mismatch(
             vocab_size=100,
         ),
     )
+
+    target.hf_config = target.llm_config
 
     def from_pretrained(model, **kwargs):
         return draft if kwargs['is_draft_model'] else target
@@ -675,6 +741,37 @@ def test_block_draft_config_checks_device_and_method_architecture(monkeypatch, m
         SpecDecodeConfig.from_config(method, 3, 'draft', cfg)
 
 
+@pytest.mark.parametrize('fp32', [False, True])
+def test_dspark_checkpoint_head_uses_build_precision(fp32):
+    from transformers import Qwen3Config
+
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
+    from lmdeploy.pytorch.models.patch import build_model_context
+
+    cfg = Qwen3Config(vocab_size=32, hidden_size=8, num_hidden_layers=0, num_attention_heads=2,
+                      num_key_value_heads=1, head_dim=4, draft_vocab_size=32, markov_rank=4,
+                      markov_head_type='vanilla', dspark_sample_from_anchor=True,
+                      dspark_draft_query_len=8, dspark_num_speculative_tokens=8)
+    ctx = SpecModelBuildContext(target_aux_hidden_state_layers=(0,), speculative_mask_token_id=31)
+    with build_model_context(BuildModelContext(spec_model_ctx=ctx, fp32_lm_head=fp32)):
+        model = Qwen3DSparkModel(cfg, ctx_mgr=None, dtype=torch.bfloat16, device='cpu')
+
+    weight = torch.arange(256, dtype=torch.bfloat16).reshape(32, 8)
+    model.load_weights([('lm_head.weight', weight)])
+    own_head = model.output_head
+    model.set_output_head(torch.nn.Linear(8, 32, bias=False))
+    assert model.has_own_output_head and model.output_head is own_head
+    dtype = torch.float32 if fp32 else torch.bfloat16
+    assert own_head.weight.dtype == dtype
+    assert model.markov_head.markov_w1.weight.dtype == torch.bfloat16
+    assert model.markov_head.markov_w2.weight.dtype == dtype
+    bias, _ = model.sequential_head_step(torch.tensor([1]), None, None)
+    assert bias.dtype == dtype
+    hidden = torch.ones(1, 2, 8, dtype=torch.bfloat16)
+    torch.testing.assert_close(model.compute_base_logits(hidden),
+                               torch.nn.functional.linear(hidden.to(dtype), weight.to(dtype)))
+
+
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
 def test_dspark_shared_fp32_head(dtype):
     model = Qwen3DSparkModel.__new__(Qwen3DSparkModel)
@@ -689,6 +786,160 @@ def test_dspark_shared_fp32_head(dtype):
     torch.testing.assert_close(model.compute_base_logits(hidden), head(hidden.float()))
 
 
+@pytest.mark.parametrize('draft_fp8,target_ignores_fc,draft_ignores_fc,expected', [
+    (False, False, False, torch.bfloat16),
+    (True, True, False, torch.float8_e4m3fn),
+    (True, False, True, torch.bfloat16),
+])
+def test_dspark_build_uses_independent_quant_config(monkeypatch, draft_fp8, target_ignores_fc, draft_ignores_fc,
+                                                   expected):
+    from transformers import Qwen3Config
+
+    from lmdeploy.pytorch.config import QuantizationConfig
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
+    from lmdeploy.pytorch.models.patch import build_model_context
+    from lmdeploy.pytorch.spec_decode.proposers import base
+
+    quant = dict(quant_method='fp8', weight_block_size=(128, 128), quant_dtype=torch.float8_e4m3fn)
+    target_q = QuantizationConfig(**quant, ignored_layers=['fc'] if target_ignores_fc else [])
+    draft_q = QuantizationConfig(**(quant if draft_fp8 else {}), ignored_layers=['fc'] if draft_ignores_fc else [])
+    ctx = BuildModelContext(quant_config=target_q, fp32_lm_head=True,
+                            spec_model_ctx=SpecModelBuildContext(target_aux_hidden_state_layers=(0,),
+                                                                 speculative_mask_token_id=255))
+    hf = Qwen3Config(vocab_size=256, hidden_size=128, num_hidden_layers=0, draft_vocab_size=256,
+                     markov_rank=8, markov_head_type='vanilla', dspark_sample_from_anchor=True,
+                     dspark_draft_query_len=5, dspark_num_speculative_tokens=5)
+    if draft_fp8:
+        hf.quantization_config = quant
+    cfg = SimpleNamespace(hf_config=hf, quant_config=draft_q, custom_module_map=None)
+
+    def build_model(config, device, build_model_ctx):
+        with build_model_context(build_model_ctx):
+            return Qwen3DSparkModel(config.hf_config, ctx_mgr=None, dtype=torch.bfloat16, device=device)
+
+    monkeypatch.setattr(base, 'build_patched_model', build_model)
+    proposer = DSpark(SimpleNamespace(model_config=cfg, model='unused', num_speculative_tokens=5), device='cpu')
+    target = SimpleNamespace(get_input_embeddings=lambda: None, lm_head=torch.nn.Identity())
+    proposer.build_model(empty_init=True, target_model=target, build_model_ctx=ctx)
+    assert ctx.quant_config is target_q
+    assert proposer.model.fc.weight.dtype == expected
+    assert proposer.model.markov_head.markov_w2.weight.dtype == torch.float32
+
+
+@pytest.mark.parametrize('checkpoint,expected_fc,expected_core', [
+    ('default', torch.bfloat16, torch.bfloat16),
+    ('online', torch.bfloat16, torch.float8_e4m3fn),
+    ('online_extra', torch.bfloat16, torch.float8_e4m3fn),
+    ('offline', torch.float8_e4m3fn, torch.float8_e4m3fn),
+])
+def test_dspark_public_fp8_projection_scope(tmp_path, monkeypatch, checkpoint, expected_fc, expected_core):
+    from transformers import Qwen3Config
+
+    from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+    from lmdeploy.pytorch.config import DistConfig, QuantizationConfig
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
+    from lmdeploy.pytorch.spec_decode.config import build_specdecode_config
+
+    monkeypatch.setattr('lmdeploy.pytorch.config.is_bf16_supported', lambda _: True)
+    draft, target = tmp_path / 'draft', tmp_path / 'target'
+    quant = dict(quant_method='fp8', fmt='e4m3', weight_block_size=[128, 128])
+    dims = dict(vocab_size=256, hidden_size=128, intermediate_size=256, num_attention_heads=2,
+                num_key_value_heads=1, head_dim=64, num_hidden_layers=5, dtype='bfloat16')
+    target_hf = Qwen3Config(**dims, architectures=['Qwen3ForCausalLM'],
+                            quantization_config={**quant, 'modules_to_not_convert': ['fc']})
+    target_hf.save_pretrained(target)
+    hf = Qwen3Config(**dims, architectures=['Qwen3DSparkModel'], draft_vocab_size=256, markov_rank=8,
+                     target_layer_ids=[0, 3], mask_token_id=255, markov_head_type='vanilla',
+                     block_size=4, sample_from_anchor=True)
+    excluded_proj = 'layers.2.mlp.down_proj'
+    if checkpoint == 'offline':
+        hf.quantization_config = {**quant, 'modules_to_not_convert': [excluded_proj]}
+    hf.save_pretrained(draft)
+    overrides = {'quantization_config': {'ignored_layers': [excluded_proj]}} if checkpoint == 'online_extra' else None
+    cfg = build_specdecode_config(str(target), SpeculativeConfig(method='dspark', model=str(draft),
+                                                                 num_speculative_tokens=3),
+                                  PytorchEngineConfig(model_format=None if checkpoint == 'default' else 'fp8',
+                                                      hf_overrides=overrides),
+                                  CacheConfig(8, 64, 0, 64, kernel_block_size=64), DistConfig())
+    if checkpoint != 'default':
+        # The HF config also feeds the serialized Mooncake cache identity.
+        policy = cfg.model_config.hf_config.to_dict()['quantization_config']
+        expected = {'online': ['fc'], 'online_extra': [excluded_proj, 'fc'], 'offline': [excluded_proj]}
+        assert (policy.get('ignored_layers') or policy['modules_to_not_convert']) == expected[checkpoint]
+    target_q = QuantizationConfig.from_config(target_hf)
+    ctx = BuildModelContext(quant_config=target_q, fp32_lm_head=True, spec_model_ctx=SpecModelBuildContext(
+        target_aux_hidden_state_layers=cfg.target_layer_ids, speculative_mask_token_id=cfg.mask_token_id))
+    proposer = DSpark(cfg, device='cpu')
+    embedding = torch.nn.Embedding(256, 128, dtype=torch.bfloat16)
+    head = torch.nn.Linear(128, 256, bias=False, dtype=torch.float32)
+    proposer.build_model(empty_init=True, target_model=SimpleNamespace(get_input_embeddings=lambda: embedding,
+                                                                       lm_head=head), build_model_ctx=ctx)
+    model = proposer.model
+    assert ctx.quant_config is target_q and target_q.ignored_layers == ['fc']
+    assert len(model.layers) == 5
+    excluded = model.get_submodule(excluded_proj) if checkpoint in ('online_extra', 'offline') else None
+    for layer in model.layers:
+        # QKV and gate/up are fused: these four modules represent seven HF matrices.
+        for proj in (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.gate_up_proj, layer.mlp.down_proj):
+            assert proj.weight.dtype == (torch.bfloat16 if proj is excluded else expected_core)
+    assert model.fc.weight.dtype == expected_fc
+    assert all(p.dtype == torch.bfloat16 for n, p in model.named_parameters() if 'norm' in n)
+    assert model.get_input_embeddings().weight.dtype == model.markov_head.markov_w1.weight.dtype == torch.bfloat16
+    assert model.output_head.weight.dtype == model.markov_head.markov_w2.weight.dtype == torch.float32
+
+
+def _build_quantized_dspark(quant):
+    from transformers import Qwen3Config
+
+    from lmdeploy.pytorch.config import QuantizationConfig
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
+    from lmdeploy.pytorch.models.patch import build_model_context
+
+    cfg = Qwen3Config(vocab_size=256, hidden_size=128, num_hidden_layers=0,
+                      draft_vocab_size=256, markov_rank=8, markov_head_type='vanilla',
+                      dspark_sample_from_anchor=True, dspark_draft_query_len=5,
+                      dspark_num_speculative_tokens=5, quantization_config=quant)
+    ctx = SpecModelBuildContext(target_aux_hidden_state_layers=(0,), speculative_mask_token_id=255)
+    with build_model_context(BuildModelContext(spec_model_ctx=ctx, quant_config=QuantizationConfig(**quant))):
+        return Qwen3DSparkModel(cfg, ctx_mgr=None, dtype=torch.float16, device='cpu')
+
+
+@pytest.mark.parametrize('missing', ['qweight', 'scales', 'qzeros'])
+def test_dspark_awq_fc_validation_across_shards(missing):
+    model = _build_quantized_dspark(dict(quant_method='awq', bits=4, group_size=128))
+    fields = dict(model.fc.named_parameters())
+    assert set(fields) == {'qweight', 'scales', 'qzeros'}
+    model.load_weights((f'markov_head.{k}', torch.ones_like(v)) for k, v in model.markov_head.named_parameters())
+    model.load_weights((f'model.fc.{k}', torch.ones_like(v)) for k, v in fields.items() if k != missing)
+    # A failed load must not count the missing field as present.
+    with pytest.raises(AssertionError, match='Attempted to load weight'):
+        model.load_weights([(f'model.fc.{missing}', fields[missing].new_empty(0))])
+    with pytest.raises(ValueError, match=rf'weights: fc\.{missing}\.$'):
+        model.process_weights_after_loading()
+    model.load_weights([(f'model.fc.{missing}', torch.ones_like(fields[missing]))])
+    model.process_weights_after_loading()
+    for p in fields.values():
+        torch.testing.assert_close(p, torch.ones_like(p))
+
+
+@pytest.mark.parametrize('online', [True, False])
+def test_dspark_block_fp8_fc_generated_or_checkpoint_scale(online):
+    model = _build_quantized_dspark(dict(quant_method='fp8', weight_block_size=[128, 128],
+                                         quant_dtype=torch.float8_e4m3fn))
+    fc = model.fc
+    fc.weight_scale_inv.data.fill_(float('nan'))
+    model.load_weights((f'markov_head.{k}', torch.ones_like(v)) for k, v in model.markov_head.named_parameters())
+    weight = torch.ones_like(fc.weight, dtype=torch.bfloat16 if online else fc.weight.dtype)
+    model.load_weights([('fc.weight', weight)])
+    if not online:
+        with pytest.raises(ValueError, match=r'weights: fc\.weight_scale_inv\.$'):
+            model.process_weights_after_loading()
+        model.load_weights([('fc.weight_scale_inv', torch.ones_like(fc.weight_scale_inv))])
+    model.process_weights_after_loading()
+    # This one-block projection should reconstruct the source in both formats.
+    torch.testing.assert_close(fc.weight.float() * fc.weight_scale_inv, torch.ones_like(weight, dtype=torch.float32))
+
+
 @pytest.mark.parametrize('kind,projection', [('gated', 'gate_proj'), ('rnn', 'joint_proj')])
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
 def test_dspark_weight_validation_runs_after_all_shards(kind, projection, device):
@@ -700,6 +951,7 @@ def test_dspark_weight_validation_runs_after_all_shards(kind, projection, device
     model = Qwen3DSparkModel.__new__(Qwen3DSparkModel)
     torch.nn.Module.__init__(model)
     model.markov_head = {'gated': GatedMarkovHead, 'rnn': RNNMarkovHead}[kind](8, 4, 2, 4, device=device)
+    model.fc = torch.nn.Linear(8, 4, bias=False, device=device)
     model.output_head = torch.nn.Linear(4, 4, bias=False, device=device)
     model.draft_id_to_target_id = torch.nn.Parameter(
         torch.zeros(4, dtype=torch.long, device=device), requires_grad=False)
@@ -711,6 +963,9 @@ def test_dspark_weight_validation_runs_after_all_shards(kind, projection, device
         process_weights_after_loading(model)
     model.load_weights([(n, w) for n, w in weights.items() if f'.{projection}.' in n])
     model.load_weights([('d2t', weights['draft_id_to_target_id']), ('lm_head.weight', weights['output_head.weight'])])
+    with pytest.raises(ValueError, match='fc.weight'):
+        process_weights_after_loading(model)
+    model.load_weights([('fc.weight', weights['fc.weight'])])
     process_weights_after_loading(model)
     model.set_output_head(None)
     assert model.map_draft_to_target(torch.tensor([0, 2], device=device)).tolist() == [1, 3]
@@ -767,3 +1022,15 @@ def test_dspark_decode_scheduler_covers_query_crossing_page(interval, expected, 
         assert target[p1, 0, 0, 0].item() == -1
         assert draft[p0, 58:64, 0, 0].tolist() == [-2, 1, 2, 3, 4, 5]
         assert draft[p1, :2, 0, 0].tolist() == [6, -2]
+
+
+@pytest.mark.parametrize('arch,anchor,causal,expected', [
+    ('Glm5NextForConditionalGeneration', True, True, True),
+    ('Glm5NextForConditionalGeneration', False, True, False),
+    ('Glm5NextForConditionalGeneration', True, False, False),
+    ('Qwen3_5ForConditionalGeneration', True, True, False),
+])
+def test_dspark_training_window_contract(arch, anchor, causal, expected):
+    cfg = prepare_dspark_hf_config(_raw_config(sample_from_anchor=anchor, sliding_window_non_causal=not causal,
+                                              speculators_config={'verifier': {'architectures': [arch]}}))
+    assert cfg.dflash_config.get('block_anchor_window', False) == expected

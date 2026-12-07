@@ -14,6 +14,9 @@ from lmdeploy.lite.utils import (
     concat_decoder_layer_outputs,
     split_decoder_layer_inputs,
 )
+from lmdeploy.utils import get_logger
+
+logger = get_logger('lmdeploy')
 
 
 class CalibrationContext:
@@ -167,8 +170,7 @@ class CalibrationContext:
             mod.to('cpu')
             torch.cuda.empty_cache()
             max_memory = torch.cuda.max_memory_allocated(device=self.device) / 1024 / 1024 / 1024
-            print(f'{m_name}, samples: {samples}, '
-                  f'max gpu memory: {max_memory:.2f} GB')
+            logger.info('%s, samples: %s, max gpu memory: %.2f GB', m_name, samples, max_memory)
             return outputs
 
         for layer in self.name2layer.values():
@@ -290,8 +292,8 @@ def auto_scale_block(module, module_kwargs, w_bit, w_group_size, input_feat, mod
             ratio = ratio / n_grid
             w_mean_pow = w_mean.pow(1 - ratio)
             if w_mean_pow.min().item() == 0:
-                print('w_mean.pow(1 - ratio).min is zero, '
-                      'clamping w_mean.pow(1 - ratio) to 1e-4')
+                logger.warning('w_mean.pow(1 - ratio).min is zero, '
+                               'clamping w_mean.pow(1 - ratio) to 1e-4')
                 w_mean_pow = w_mean_pow.clamp(min=1e-4)
             scales = (x_max.pow(ratio) / w_mean_pow).clamp(min=1e-4).view(-1)
 
@@ -311,7 +313,7 @@ def auto_scale_block(module, module_kwargs, w_bit, w_group_size, input_feat, mod
                 best_ratio = ratio
             block.load_state_dict(org_sd)
         if best_ratio == -1:
-            print(history)
+            logger.error('Scale search failed; loss history: %s', history)
             raise Exception
         return best_ratio
 
@@ -437,8 +439,7 @@ class CalibrationContextV2(CalibrationContext):
             gc.collect()
             torch.cuda.empty_cache()
             max_memory = torch.cuda.max_memory_allocated(device=self.device) / (1 << 30)
-            print(f'{m_name}, samples: {samples}, '
-                  f'max gpu memory: {max_memory:.2f} GB')
+            logger.info('%s, samples: %s, max gpu memory: %.2f GB', m_name, samples, max_memory)
             return outputs
 
         for layer in self.name2layer.values():
