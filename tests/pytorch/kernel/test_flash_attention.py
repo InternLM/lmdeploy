@@ -116,7 +116,7 @@ def test_attention_partition_merge_ignores_empty_nan_outputs():
 @pytest.mark.parametrize('head_dim_k', [50, 96, 100])
 @pytest.mark.parametrize('causal', [False, True])
 def test_flash_attention_non_power_of_two_head_dim_k_boundary_check(head_dim_k, causal):
-    """Regression test for axis-0 boundary check on transposed k_ptrs (#5265)."""
+    """Verify axis-0 boundary check on transposed k_ptrs (#5265)."""
     from lmdeploy.pytorch.kernels.cuda.flashattention import flash_attn_varlen_func
 
     device = 'cuda'
