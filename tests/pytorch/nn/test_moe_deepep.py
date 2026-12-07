@@ -61,12 +61,13 @@ def test_deepseek_expert_reduction(tmp_path):
 
 def test_dist_checker_requires_deepep_and_deepgemm(monkeypatch):
     from lmdeploy.pytorch.check_env import dist as dist_check
+    from lmdeploy.pytorch.config import DistConfig
 
     failures = []
     monkeypatch.setattr(dist_check, 'is_deep_ep_installed', lambda: False)
     monkeypatch.setattr(dist_check, 'is_deep_gemm_installed', lambda: True)
 
-    checker = dist_check.DistChecker(tp=1, dp=1, ep=2, distributed_executor_backend='ray', device_type='cuda')
+    checker = dist_check.DistChecker(DistConfig(ep=2), distributed_executor_backend='ray', device_type='cuda')
     monkeypatch.setattr(checker, 'log_and_exit', lambda **kwargs: failures.append(kwargs))
 
     checker.check()
@@ -422,10 +423,11 @@ def test_fp8_ep_builder_passes_activation_dtype_and_scale_fmt(monkeypatch, fp32_
     from lmdeploy.pytorch.backends.cuda.moe import blocked_fp8
 
     calls = []
+    moe = SimpleNamespace()
 
     def fake_build_deepep_moe(*args, **kwargs):
         calls.append((args, kwargs))
-        return 'moe'
+        return moe
 
     monkeypatch.setattr(blocked_fp8, '_build_deepep_moe', fake_build_deepep_moe)
     impl = blocked_fp8.FusedDeepEpMoEBlockedF8Impl.__new__(blocked_fp8.FusedDeepEpMoEBlockedF8Impl)
@@ -441,8 +443,11 @@ def test_fp8_ep_builder_passes_activation_dtype_and_scale_fmt(monkeypatch, fp32_
     impl.num_max_dispatch_tokens_per_rank = 256
     impl.layer_idx = 3
     impl.fp32_acc = fp32_acc
+    impl.prefill_gate_up_projection = None
 
-    assert impl.fusedmoe_build(low_latency_mode=low_latency_mode) == 'moe'
+    assert impl.fusedmoe_build(low_latency_mode=low_latency_mode) is moe
+    if not low_latency_mode:
+        assert moe.gate_up_projection is None
 
     assert calls[0][0][0] is low_latency_mode
     assert calls[0][1]['fp32_acc'] is fp32_acc

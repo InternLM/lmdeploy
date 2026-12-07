@@ -168,6 +168,15 @@ else:
     extra_setup_deps = []
 
 if __name__ == '__main__':
+    extras_require = {
+        'all': parse_requirements(f'requirements_{get_target_device()}.txt'),
+        'lite': parse_requirements('requirements/lite.txt'),
+        'serve': parse_requirements('requirements/serve.txt'),
+        'runai-streamer': parse_requirements('requirements/runai_streamer.txt'),
+    }
+    if get_target_device() == 'cuda':
+        extras_require['flashinfer-mla'] = parse_requirements('requirements/flashinfer_mla.txt')
+
     setup(
         name='lmdeploy',
         version=get_version(),
@@ -181,11 +190,7 @@ if __name__ == '__main__':
         setup_requires=parse_requirements('requirements/build.txt') + extra_setup_deps,
         tests_require=parse_requirements('requirements/test.txt'),
         install_requires=parse_requirements(f'requirements/runtime_{get_target_device()}.txt') + extra_deps,
-        extras_require={
-            'all': parse_requirements(f'requirements_{get_target_device()}.txt'),
-            'lite': parse_requirements('requirements/lite.txt'),
-            'serve': parse_requirements('requirements/serve.txt'),
-        },
+        extras_require=extras_require,
         classifiers=[
             'Programming Language :: Python :: 3.10',
             'Programming Language :: Python :: 3.11',

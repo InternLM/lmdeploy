@@ -314,9 +314,13 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             raise ValueError('GLM-5.3 MTP requires one checkpoint predictor layer.')
         if enable_replayssm and kwargs.get('spec_method') not in (None, 'deepseek_mtp'):
             raise ValueError('GLM-5.3 ReplaySSM supports deepseek_mtp only.')
+        # The V3.2 helper builds the target MLA layout. DSpark has a separate
+        # Qwen3 checkpoint, not a DeepSeek predictor in this checkpoint.
+        spec_method = kwargs.get('spec_method')
+        layout_method = None if spec_method == 'dspark' else spec_method
         config = DeepseekV32ModelConfigBuilder.build(
             text_config, model_path=model_path,
-            **dict(kwargs, is_draft_model=False))
+            **dict(kwargs, is_draft_model=False, spec_method=layout_method))
 
         tp = kwargs.get('tp', 1)
         num_linear_layers = len(linear_layer_ids)
@@ -387,9 +391,9 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
                 config, linear_layer_ids, local_heads, head_dim, conv_kernel_size,
                 num_spec_tokens, kwargs.get('replayssm_buffer_len', 16))
         config.update_cache_config_func = update_cache_config
-        if kwargs.get('spec_method') not in (None, 'deepseek_mtp'):
+        if spec_method not in (None, 'deepseek_mtp', 'dspark'):
             config.prefix_caching_unsupported_reason = (
-                'GLM-5.3 prefix caching supports AR and deepseek_mtp only.')
+                'GLM-5.3 prefix caching supports AR, deepseek_mtp and DSpark only.')
         config.check_env_func = _check_env_glm5_next
         config.hf_config = hf_config
         config.llm_config = text_config

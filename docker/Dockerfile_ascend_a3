@@ -23,7 +23,9 @@ ENV HCCL_CONNECT_TIMEOUT=7200 \
 
 COPY . /opt/lmdeploy
 WORKDIR /opt/lmdeploy
+# pip 25.2+ resumes partial wheel downloads from the Ascend mirror by default.
 RUN --mount=type=cache,target=/root/.cache/pip \
+    python -I -m pip install --index-url https://pypi.org/simple 'pip>=25.2' && \
     python -I -m pip download --no-deps --only-binary=:all: \
         --dest /tmp/ascend-wheels --index-url https://download.pytorch.org/whl/cpu \
         -c requirements/ascend_a3_constraints.txt \
@@ -35,7 +37,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python -I -m pip install --index-url https://pypi.org/simple \
         --find-links /tmp/ascend-wheels \
         -c requirements/ascend_a3_constraints.txt \
-        -r requirements/ascend_kernels.txt . pyarrow && \
+        -r requirements/ascend_kernels.txt -r requirements/runai_streamer.txt . pyarrow && \
     python -I -m pip check && \
     (cd /tmp && python -c "import importlib.util; assert importlib.util.find_spec('dlinfer') is None; assert importlib.util.find_spec('triton_ascend_kernels') is None; import lmdeploy, numpy, pandas, pyarrow, ray") && \
     rm -rf /tmp/ascend-wheels

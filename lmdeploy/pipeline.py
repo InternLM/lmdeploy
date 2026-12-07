@@ -20,7 +20,7 @@ from .messages import GenerationConfig, PytorchEngineConfig, Response, Speculati
 from .model import ChatTemplateConfig
 from .serve.core.exceptions import ErrorCode, RequestError
 from .serve.processors import MultimodalProcessor
-from .utils import get_logger, get_model
+from .utils import configure_runai_streamer, get_logger, get_model, is_runai_model
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -59,6 +59,9 @@ class Pipeline:
 
         os.environ.setdefault('TM_LOG_LEVEL', log_level)
         logger.setLevel(log_level)
+
+        if is_runai_model(model_path) and isinstance(backend_config, PytorchEngineConfig):
+            configure_runai_streamer(backend_config.model_loader_extra_config or {})
 
         # Download model if the path does not exist locally
         if not os.path.exists(model_path):

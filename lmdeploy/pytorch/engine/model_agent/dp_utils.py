@@ -37,6 +37,7 @@ class DPForwardMeta:
     num_tokens: int
     is_sleeping: bool
     batch_size: int
+    max_kv_seqlen: int
     draft_num_tokens: int | None = None
     enable_microbatch: bool | None = None
     block_query_ready: bool = False
@@ -47,6 +48,7 @@ class DPForwardMeta:
         'num_tokens',
         'is_sleeping',
         'batch_size',
+        'max_kv_seqlen',
     )
     SPEC_FIELDS: ClassVar[tuple[str, ...]] = (
         'draft_num_tokens',
@@ -76,6 +78,7 @@ class DPForwardMeta:
             'num_tokens': self.num_tokens,
             'is_sleeping': int(self.is_sleeping),
             'batch_size': self.batch_size,
+            'max_kv_seqlen': self.max_kv_seqlen,
             'draft_num_tokens': self.draft_num_tokens if self.draft_num_tokens is not None else self.num_tokens,
             'enable_microbatch': int(self.enable_microbatch or False),
             'block_query_ready': int(self.block_query_ready),
@@ -99,6 +102,7 @@ class GatheredDPForwardMeta:
     num_tokens: torch.Tensor
     is_sleeping: torch.Tensor
     batch_size: torch.Tensor
+    max_kv_seqlen: torch.Tensor
     draft_num_tokens: torch.Tensor | None = None
     enable_microbatch: torch.Tensor | None = None
     block_query_ready: torch.Tensor | None = None

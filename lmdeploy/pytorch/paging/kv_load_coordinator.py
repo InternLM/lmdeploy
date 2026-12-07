@@ -469,6 +469,20 @@ class KVLoadCoordinator:
                 if not cancelled:
                     self.num_failed_loads += 1
             else:
+                if record.seq.return_routed_experts:
+                    routes = result.routed_experts
+                    start = record.load_start_step
+                    if (routes is None or routes.ndim != 3 or len(routes) != record.remote_step - start
+                            or len(record.seq.all_routed_experts) < start):
+                        if self.connector is not None:
+                            self.connector.reject_load_result(result.request_id)
+                        if TRACE_ENABLED:
+                            record.seq.record_event(EventType.KV_LOAD_FAILED)
+                        self._rollback(record)
+                        self._finish_cancelled_or_failed(record)
+                        continue
+                    record.seq.all_routed_experts.resize(start)
+                    record.seq.append_routed_experts(routes)
                 self._publish(record)
                 self.num_loaded_tokens += record.remote_step - record.load_start_step
                 if TRACE_ENABLED:

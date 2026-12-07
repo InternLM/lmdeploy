@@ -151,6 +151,8 @@ class BackendConfig:
     device_type: str = 'cuda'
     piecewise_cudagraph_max_tokens: int | None = None
     enable_deterministic: bool = False
+    moe_backend: str = 'default'
+    model_loader_extra_config: dict[str, Any] | None = None
 
 
 @dataclass
@@ -723,7 +725,10 @@ class ModelConfig:
             hf_config = AutoConfig.from_pretrained(pretrained_model_name_or_path)
 
         # update quantization config
+        checkpoint_quant = getattr(hf_config, 'quantization_config', None)
         hf_config = _patch_quantization_config(hf_config, model_format=model_format)
+        online_dspark = (is_draft_model and spec_method == 'dspark' and model_format == 'fp8'
+                         and getattr(hf_config, 'quantization_config', None) is not checkpoint_quant)
 
         model_config = cls.from_hf_config(
             hf_config,
@@ -742,6 +747,15 @@ class ModelConfig:
             logger.warning(f'Overriding HF config with {hf_overrides}')
             fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
             override_hf_config(model_config.hf_config, hf_overrides)
+
+        if online_dspark:
+            # Only the backbone is quantized online. Keep the exclusion in the HF
+            # policy (also serialized for Store identity), alongside user overrides.
+            policy = model_config.hf_config.quantization_config
+            key = 'ignored_layers' if policy.get('ignored_layers') else 'modules_to_not_convert'
+            excluded = policy.get(key) or []
+            if 'fc' not in excluded:
+                policy[key] = [*excluded, 'fc']
 
         # for fp32 head
         model_config.fp32_lm_head = fp32_lm_head
@@ -1059,7 +1073,7 @@ class SpecDecodeConfig:
             )
             validate_dspark_target_config(
                 model_config.hf_config,
-                target_model_config.llm_config,
+                target_model_config.hf_config,
                 dspark_config,
             )
             target_layer_ids = dspark_config.target_layer_ids

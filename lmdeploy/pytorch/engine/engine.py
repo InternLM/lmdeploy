@@ -19,7 +19,7 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeDropConnectionRequest,
     DistServeInitRequest,
 )
-from lmdeploy.utils import get_logger, get_model
+from lmdeploy.utils import configure_runai_streamer, get_logger, get_model, is_runai_model
 
 from ..adapter.adapter import AdapterManager
 from ..config import CacheConfig, ModelConfig
@@ -91,6 +91,16 @@ def response_reqs(req_manager: RequestManager,
     req_manager.response(resp)
 
 
+def _validate_runai_speculative_loading(specdecode_config, dist_config, empty_init: bool):
+    """Reject S3 draft loads that only a subset of target TP ranks enter."""
+    if (not empty_init and specdecode_config is not None and specdecode_config.model
+            and is_runai_model(specdecode_config.model) and dist_config.tp > 1
+            and specdecode_config.dist_config.tp == 1):
+        raise ValueError('Run:ai 0.17.0 S3 draft loading requires every target TP rank to participate; '
+                         'a TP=1 draft with target TP>1 loads only on the leader and can deadlock. '
+                         'Use target TP=1 or a draft method that loads on all target ranks.')
+
+
 class Engine(EngineBase):
     """The inference engine of lmdeploy pytorch.
 
@@ -107,8 +117,8 @@ class Engine(EngineBase):
         trust_remote_code: bool = False,
         speculative_config: SpeculativeConfig = None,
     ) -> None:
-        # make sure engine config exist
         engine_config = ConfigBuilder.update_engine_config(engine_config)
+        dist_config = ConfigBuilder.build_dist_config(engine_config)
 
         # frequently gc would cause latency spike
         # default threshold (700, 10, 10)
@@ -116,9 +126,16 @@ class Engine(EngineBase):
         gc.set_threshold(10000, 100, 100)
 
         # dist args
+        logger.info('PyTorch parallel configuration: requested_tp=%d, world_size=%d, dp=%d, '
+                    'attn_tp=%d, mlp_tp=%d, moe_tp=%d, ep=%d, dcp=%d',
+                    engine_config.tp, dist_config.world_size, dist_config.dp, dist_config.attn_tp,
+                    dist_config.mlp_tp, dist_config.moe_tp, dist_config.ep, dist_config.dcp)
         self.tp = engine_config.tp
         self.dp = engine_config.dp
         self.dp_rank = engine_config.dp_rank
+
+        if is_runai_model(model_path):
+            configure_runai_streamer(engine_config.model_loader_extra_config or {})
 
         # download models and adapters
         if not os.path.exists(model_path):
@@ -131,6 +148,7 @@ class Engine(EngineBase):
         # check environment
         checker = EngineChecker(model_path=model_path,
                                 engine_config=engine_config,
+                                dist_config=dist_config,
                                 trust_remote_code=trust_remote_code,
                                 logger=logger)
         checker.handle()
@@ -139,7 +157,6 @@ class Engine(EngineBase):
         scheduler_config = ConfigBuilder.build_scheduler_config(engine_config)
         cache_config = ConfigBuilder.build_cache_config(engine_config)
         backend_config = ConfigBuilder.build_backend_config(engine_config)
-        dist_config = ConfigBuilder.build_dist_config(engine_config)
         distributed_executor_backend = engine_config.distributed_executor_backend
         transfer_config = cache_config.kv_transfer_config
         if (distributed_executor_backend is None and transfer_config is not None
@@ -174,6 +191,7 @@ class Engine(EngineBase):
                                                                        dist_config,
                                                                        trust_remote_code=trust_remote_code,
                                                                        )
+        _validate_runai_speculative_loading(self.specdecode_config, dist_config, engine_config.empty_init)
 
         # build model agent
         self.executor = build_executor(
@@ -278,6 +296,16 @@ class Engine(EngineBase):
             trust_remote_code (bool): Trust remote code
         """
         if engine_config is not None and engine_config.enable_mp_engine:
+            # Reject an invalid layout in the caller before launching an engine process.
+            engine_config = ConfigBuilder.normalize_dp(engine_config)
+            dist_config = ConfigBuilder.build_dist_config(engine_config)
+            if (speculative_config is not None and speculative_config.model
+                    and is_runai_model(speculative_config.model)):
+                cache_config = ConfigBuilder.build_cache_config(engine_config)
+                specdecode_config = ConfigBuilder.build_specdecode_config(
+                    pretrained_model_name_or_path, speculative_config, engine_config,
+                    cache_config, dist_config, trust_remote_code=trust_remote_code)
+                _validate_runai_speculative_loading(specdecode_config, dist_config, engine_config.empty_init)
             from .mp_engine import build_mp_engine
             backend = engine_config.mp_engine_backend
             return build_mp_engine(
@@ -703,18 +731,18 @@ class Engine(EngineBase):
                 try:
                     if engine_loop is not None:
                         engine_loop.stop()
-                    if (self.cache_config.compact_state_capacity is not None
-                            and self.cache_config.use_mooncake_store):
+                    if self.cache_config.use_mooncake_store:
                         self._block_new_inputs()
                         self._cancel_and_end_all_sessions()
                         await self.executor.drain_for_shutdown()
                         self.scheduler.finish_kv_transfers_after_worker_drain()
                 except BaseException:
-                    # Do not turn a failed drain into a terminal ownership proof.
+                    # A failed drain is not proof that scheduler leases can
+                    # be released. Leave them intact while stopping workers.
                     try:
-                        self._loop_finally()
+                        self.executor.release()
                     except BaseException:
-                        logger.exception('Additional cleanup failure after shutdown drain failed.')
+                        logger.exception('Executor release also failed after shutdown drain failed.')
                     raise
                 else:
                     self._loop_finally()

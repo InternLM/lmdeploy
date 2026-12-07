@@ -54,21 +54,22 @@ def prepare_dspark_hf_config(config: Any) -> Any:
     is_raw = speculators_type == 'dspark' or 'DSparkDraftModel' in architectures
     nested = _get(config, 'transformer_layer_config', None)
     if is_raw and nested is not None:
+        backbone_type = _get(nested, 'model_type', 'qwen3')
+        if backbone_type != 'qwen3':
+            raise ValueError(f'DSpark requires a nested Qwen3 draft backbone, got {backbone_type!r}.')
         outer_aux_ids = _get(config, 'aux_hidden_state_layer_ids', None)
         for name, value in _as_dict(nested).items():
             if name.startswith('_') or (name == 'aux_hidden_state_layer_ids' and outer_aux_ids is not None):
                 continue
             _set(config, name, value)
         _set(config, 'architectures', ['Qwen3DSparkModel'])
-        _set(config, 'model_type', _get(nested, 'model_type', 'qwen3'))
+        _set(config, 'model_type', backbone_type)
         # Standalone raw drafts can omit generation tokens. They do not
         # control stopping, but the shared model-config builder reads them.
         for name in ('bos_token_id', 'eos_token_id'):
             _set(config, name, _get(config, name, None))
 
-        # Raw Speculators checkpoints express ``block_size`` as the complete
-        # verifier capacity.  The explicit field remains the source of truth
-        # for query-layout selection in ``parse_dspark_config``.
+        # Older raw checkpoints omit the flag and use a non-predicting anchor.
         if _get(config, 'sample_from_anchor', None) is None:
             _set(config, 'sample_from_anchor', False)
     aux_ids = _get(config, 'aux_hidden_state_layer_ids', None)
@@ -87,6 +88,13 @@ def prepare_dspark_hf_config(config: Any) -> Any:
             'target_layer_ids': _get(config, 'target_layer_ids', None),
             'causal': not bool(_get(config, 'sliding_window_non_causal', True)),
         })
+    # Speculators GLM-5.3 (b9c51bc) anchors the history window at the
+    # beginning of the proposal block, not at each causal query position.
+    verifier = _get(_get(config, 'speculators_config'), 'verifier')
+    if (is_raw and nested is not None and _get(config, 'sample_from_anchor', False)
+            and 'Glm5NextForConditionalGeneration' in (_get(verifier, 'architectures') or ())
+            and not _get(config, 'sliding_window_non_causal', True)):
+        _get(config, 'dflash_config')['block_anchor_window'] = True
     dflash_config = _as_dict(_get(config, 'dflash_config'))
     window = dflash_config.get('swa_window_size')
     if (dflash_config.get('use_swa') is True and window is not None
@@ -151,11 +159,10 @@ def parse_dspark_config(draft_hf_config: Any, num_speculative_tokens: int,
     verify_block_len = num_speculative_tokens + 1
     draft_query_len = (num_speculative_tokens
                        if sample_from_anchor else verify_block_len)
-    # Native-dense block size is gamma. Raw Speculators block size is
-    # the complete trained verifier window. ``prepare_dspark_hf_config`` may
-    # normalize the raw architecture name, so retain the schema markers above.
-    required_capacity = (verify_block_len if raw_speculators else
-                         num_speculative_tokens)
+    # Speculators trains block_size query rows. An anchor consumes a row
+    # without predicting only when sample_from_anchor is false. Native
+    # checkpoints instead declare gamma (the number of proposal tokens).
+    required_capacity = draft_query_len if raw_speculators else num_speculative_tokens
     if required_capacity > block_capacity:
         raise ValueError('DSpark requested block exceeds checkpoint capacity: '
                          f'required={required_capacity}, capacity={block_capacity}.')
@@ -207,6 +214,11 @@ def validate_dspark_target_config(
 ) -> None:
     """Validate the external draft's declared target contract."""
     _reject_v4(target_hf_config)
+    verifier = _get(_get(draft_hf_config, 'speculators_config', None), 'verifier', None)
+    expected_archs = _get(verifier, 'architectures', None)
+    if expected_archs and not set(expected_archs).intersection(_get(target_hf_config, 'architectures', ()) or ()):
+        raise ValueError(f'DSpark checkpoint requires target architecture in {expected_archs!r}.')
+    target_hf_config = _get(target_hf_config, 'text_config', target_hf_config)
     target_num_layers = _get(target_hf_config, 'num_hidden_layers', None)
     declared_num_layers = _get(draft_hf_config, 'num_target_layers', None)
     if (declared_num_layers is not None and target_num_layers is not None
@@ -259,18 +271,25 @@ def validate_dspark_target_config(
             f'target_vocab_size={target_vocab_size}.')
 
 
-def validate_dspark_prefix_config(model_config, cache_config, specdecode_config):
+def validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config):
     """Admit qualified local, aligned target/draft checkpoint pairs."""
-    if (specdecode_config is None or specdecode_config.method != 'dspark'
-            or not (cache_config.enable_prefix_caching
-                    or (cache_config.use_mooncake_store and model_config.states_shapes))):
+    if specdecode_config is None or specdecode_config.method != 'dspark':
         return
-    if (model_config.hf_config.model_type not in ('qwen3_5', 'qwen3_5_moe')
+    family = model_config.hf_config.model_type
+    if family == 'glm5_next' and dist_config.enable_microbatch:
+        raise ValueError('GLM-5.3 DSpark does not support microbatch overlap.')
+    if not (cache_config.enable_prefix_caching or (cache_config.use_mooncake_store and model_config.states_shapes)):
+        return
+    if family == 'glm5_next' and (cache_config.prefix_cache_decode_save_first
+                                  or cache_config.prefix_cache_decode_state_interval):
+        raise ValueError('GLM-5.3 DSpark supports aligned prefill checkpoints, not decode checkpoints.')
+    if (family not in ('qwen3_5', 'qwen3_5_moe', 'glm5_next')
             or not model_config.is_gated_delta or cache_config.compact_state_capacity is None
             or model_config.enable_replayssm):
-        raise ValueError('DSpark prefix caching requires a compact Qwen3.5 target without ReplaySSM '
+        raise ValueError('DSpark prefix caching requires a compact Qwen3.5 or GLM-5.3 target without ReplaySSM '
                          'and a stateless Qwen3DSparkModel draft.')
     if cache_config.use_mooncake_store:
+        # Local checkpoints stay on each TP rank. Store block ownership uses the target KV replica count.
         target_replicas = model_config.num_replicate_key_value_heads
         draft_replicas = specdecode_config.model_config.num_replicate_key_value_heads
         if target_replicas != draft_replicas:
