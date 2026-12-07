@@ -46,6 +46,23 @@ sed 's/{{HUGGING_FACE_HUB_TOKEN}}/<your token>/' k8s/deployment.yaml | kubectl c
 
 In the example above the model data is placed on the local disk of the node (hostPath). Consider replacing it with high-availability shared storage if multiple replicas are desired, and the storage can be mounted into container using [PersistentVolume](https://kubernetes.io/docs/concepts/storage/persistent-volumes/).
 
+### Output token limits
+
+Use `--max-output-tokens` to cap each generated sequence on
+`/v1/messages`, `/v1/responses`, and `/v1/chat/completions`.
+Use `--default-max-output-tokens` when a Responses or Chat Completions
+request omits its output limit. Messages requires `max_tokens`.
+
+```shell
+lmdeploy serve api_server /path/to/model --session-len 524288 \
+    --max-output-tokens 131072 --default-max-output-tokens 32768
+```
+
+The effective limit is the smallest of the request limit or configured default,
+the server cap, and the context remaining after prompt rendering and preprocessing.
+Reasoning, text, and generated tool calls share this limit. With neither flag
+set, requests without an output limit can use the remaining context.
+
 ### Logging
 
 LMDeploy's Python logs, periodic throughput logs, and Uvicorn access/error logs

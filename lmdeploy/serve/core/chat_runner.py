@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.serve.core.generation_config import build_generation_config
@@ -16,6 +16,9 @@ from lmdeploy.serve.utils.request_cleanup import cleanup_result_generators
 
 from .content_stop import ChatContentStop
 from .exceptions import ErrorCode, RequestError
+
+if TYPE_CHECKING:
+    from lmdeploy.serve.observability.request_trace import RequestTrace
 
 
 @dataclass
@@ -82,6 +85,7 @@ class ChatRunner:
     prompt_text: str | None = None
     prompt_token_ids: list[int] | None = None
     content_stop: ChatContentStop | None = None
+    trace: RequestTrace | None = None
     _closed: bool = False
 
     @classmethod
@@ -137,6 +141,10 @@ class ChatRunner:
             adapter_name = parsed_request.model
 
         engine_messages = None if options.input_ids is not None else parsed_request.messages
+        preprocess_kwargs = options.preprocess_kwargs
+        output_token_limits = getattr(server_context, 'output_token_limits', None)
+        if output_token_limits is not None:
+            preprocess_kwargs = dict(preprocess_kwargs, output_token_limits=output_token_limits)
         session = server_context.create_session(parsed_request.session_id)
         try:
             preprocessed = await server_context.async_engine.preprocess(
@@ -152,7 +160,7 @@ class ChatRunner:
                 input_ids=options.input_ids,
                 media_io_kwargs=parsed_request.media_io_kwargs,
                 mm_processor_kwargs=parsed_request.mm_processor_kwargs,
-                **options.preprocess_kwargs,
+                **preprocess_kwargs,
             )
             if getattr(response_parser, 'requires_output_chunks', False):
                 response_parser.bind_generation_config(preprocessed.gen_config)
@@ -183,6 +191,7 @@ class ChatRunner:
             content_stop=content_stop,
             prompt_text=preprocessed.inputs.get('prompt') if parsed_request.return_prompt_text else None,
             prompt_token_ids=prompt_token_ids,
+            trace=getattr(preprocessed, 'trace', None),
         )
 
     async def close(self) -> None:
@@ -288,6 +297,8 @@ class ChatRunner:
                         stop_sequence=stop_sequence if is_last_delta else None,
                     )
         finally:
+            if self.trace is not None:
+                self.trace.reasoning_tokens = self.response_parser.reasoning_tokens
             await self.close()
 
     async def _collect_content_stream(self, raw_request) -> ChatResult:
@@ -391,6 +402,9 @@ class ChatRunner:
                      for call in tool_calls or []]
             self._validate_named_tool_output(names, final_res.finish_reason, getattr(final_res, 'stop_sequence', None))
 
+        reasoning_tokens = self.response_parser.reasoning_tokens
+        if self.trace is not None:
+            self.trace.reasoning_tokens = reasoning_tokens
         return ChatResult(
             text=text,
             tool_calls=tool_calls,
@@ -404,7 +418,7 @@ class ChatRunner:
             routed_experts=final_res.routed_experts,
             cache_block_ids=cache_block_ids,
             remote_token_ids=remote_token_ids,
-            reasoning_tokens=self.response_parser.reasoning_tokens,
+            reasoning_tokens=reasoning_tokens,
             stop_sequence=getattr(final_res, 'stop_sequence', None),
         )
 

@@ -302,7 +302,9 @@ class RequestTrace:
         self.prompt_tokens = self.cached_tokens = None
         self.generated_tokens = 0  # Native count, including stop tokens; used for timing.
         self.output_tokens = None  # API count from GenOut, after stop-token filtering.
+        self.requested_max_output_tokens = None
         self.max_output_tokens = None
+        self.reasoning_tokens = None
         self.finish_reason = None
         self.finished = False
         self.engine_status = None
@@ -476,6 +478,7 @@ class RequestTrace:
              engine_timestamps=dict(queued=self.queued, scheduled=self.scheduled,
                                     first_token=self.first_token, last_token=self.last_token),
              input_tokens=self.prompt_tokens, output_tokens=self.output_tokens,
+             requested_max_output_tokens=self.requested_max_output_tokens,
              cached_tokens=self.cached_tokens, max_output_tokens=self.max_output_tokens,
              token_counts_complete=self.token_counts_complete)
 
@@ -495,6 +498,7 @@ def trace_preprocess(func):
         trace.backend = getattr(engine, 'backend', None)
         trace.base_model = otel_trace.metadata_string(getattr(engine, 'model_name', None))
         trace.model = otel_trace.metadata_string(model or kwargs.get('adapter_name') or trace.base_model)
+        trace.requested_max_output_tokens = getattr(kwargs.get('gen_config'), 'max_new_tokens', None)
         try:
             request = await func(*args, **kwargs)
         except BaseException as exc:
@@ -692,6 +696,7 @@ class RequestTraceMiddleware:
                         if not trace.finished:
                             trace.finish('error' if status == 'error' else 'cancelled')
                         observed = trace.output_observation
+                        otel_trace.attributes(trace.otel_span, {'lmdeploy.reasoning_tokens': trace.reasoning_tokens})
                         otel_trace.finish(trace.otel_span,
                                           trace.engine_status, end_ns=trace.end_ns,
                                           http_status=status_code,
@@ -699,6 +704,7 @@ class RequestTraceMiddleware:
                         emit('request_finished', trace.request_id, **trace.log_context, path=scope['path'],
                              prompt_index=trace.prompt_index, choice_index=trace.choice_index,
                              status=status, http_status=status_code,
+                             reasoning_tokens=trace.reasoning_tokens,
                              disconnected=disconnected, http_received_unix_seconds=received_unix,
                              http_first_body_seconds=interval(start, first_body), http_total_seconds=http_total,
                              **(observed.summary() if observed is not None else _EMPTY_OUTPUT_SUMMARY))

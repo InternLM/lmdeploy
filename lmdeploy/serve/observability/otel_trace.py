@@ -214,6 +214,8 @@ def finish_engine(t, status):
              'gen_ai.usage.input_tokens': t.prompt_tokens, 'gen_ai.usage.output_tokens': t.output_tokens,
              'gen_ai.usage.cached_tokens': t.cached_tokens, 'lmdeploy.backend': t.backend,
              'gen_ai.usage.cache_read.input_tokens': t.cached_tokens,
+             'lmdeploy.requested_max_output_tokens': t.requested_max_output_tokens,
+             'lmdeploy.max_output_tokens': t.max_output_tokens,
              'lmdeploy.finish_reason': t.finish_reason,
              'lmdeploy.token_counts_complete': t.token_counts_complete,
              'gen_ai.latency.e2e': t.elapsed_seconds,
@@ -299,12 +301,13 @@ def finish_http(outcome, status, http_status, elapsed, observation):
                 t.token_counts_complete for t in traces)
             # API choices share an input but each contributes its own output.
             inputs = [t for t in traces if t.choice_index in (None, 0)]
-            for key, field, selected in (('input_tokens', 'prompt_tokens', inputs),
-                                         ('cached_tokens', 'cached_tokens', inputs),
-                                         ('output_tokens', 'output_tokens', traces)):
+            for key, field, selected in (('gen_ai.usage.input_tokens', 'prompt_tokens', inputs),
+                                         ('gen_ai.usage.cached_tokens', 'cached_tokens', inputs),
+                                         ('gen_ai.usage.output_tokens', 'output_tokens', traces),
+                                         ('lmdeploy.reasoning_tokens', 'reasoning_tokens', traces)):
                 values = [getattr(t, field) for t in selected]
                 if values and all(v is not None for v in values):
-                    attrs['gen_ai.usage.' + key] = sum(values)
+                    attrs[key] = sum(values)
             if 'gen_ai.usage.cached_tokens' in attrs:
                 attrs['gen_ai.usage.cache_read.input_tokens'] = attrs['gen_ai.usage.cached_tokens']
             models = {t.model for t in traces if t.model}

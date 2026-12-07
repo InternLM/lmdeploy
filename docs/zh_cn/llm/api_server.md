@@ -66,6 +66,21 @@ sed 's/{{HUGGING_FACE_HUB_TOKEN}}/<your token>/' k8s/deployment.yaml | kubectl c
 
 示例中模型数据来源于node上的本地磁盘（hostPath），多副本部署时考虑替换为高可用共享存储，通过[PersistentVolume](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)方式挂载到容器中。
 
+### 单轮输出上限
+
+`--max-output-tokens` 为 `/v1/messages`、`/v1/responses` 和
+`/v1/chat/completions` 的每条生成序列设置输出上限。
+Responses 或 Chat Completions 请求省略输出上限时，使用
+`--default-max-output-tokens` 配置的默认值。Messages 请求须提供 `max_tokens`。
+
+```shell
+lmdeploy serve api_server /path/to/model --session-len 524288 \
+    --max-output-tokens 131072 --default-max-output-tokens 32768
+```
+
+实际限额取请求值或默认值、服务端输出上限、输入预处理后剩余上下文三个值中的最小值。
+思考、正文和生成的工具调用共享这份额度。两个参数都省略时，省略输出上限的请求可以使用剩余上下文。
+
 ### 日志输出
 
 LMDeploy 的 Python 日志、周期性吞吐统计，以及 Uvicorn 的访问和错误日志均由后台线程输出。

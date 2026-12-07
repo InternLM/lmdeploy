@@ -94,6 +94,15 @@ class SubCliServe:
                             'engine’s tasks once the maximum number of concurrent requests is '
                             'reached, regardless of any additional requests sent by clients '
                             'concurrently during that time. Default to None.')
+        parser.add_argument('--max-output-tokens',
+                            type=int,
+                            default=None,
+                            help='Server output token cap for Messages, Responses and Chat Completions.')
+        parser.add_argument('--default-max-output-tokens',
+                            type=int,
+                            default=None,
+                            help='Default output token limit for Responses and Chat Completions '
+                            'requests that omit one.')
         parser.add_argument('--allowed-media-domains',
                             nargs='+',
                             type=str,
@@ -419,6 +428,8 @@ class SubCliServe:
                 speculative_config=speculative_config,
                 allowed_media_domains=args.allowed_media_domains,
                 generation_config=args.generation_config,
+                max_output_tokens=args.max_output_tokens,
+                default_max_output_tokens=args.default_max_output_tokens,
                 task=args.task,
                 decision_temperature=args.decision_temperature,
             )
@@ -456,6 +467,8 @@ class SubCliServe:
                 speculative_config=speculative_config,
                 allowed_media_domains=args.allowed_media_domains,
                 generation_config=args.generation_config,
+                max_output_tokens=args.max_output_tokens,
+                default_max_output_tokens=args.default_max_output_tokens,
                 task=args.task,
                 decision_temperature=args.decision_temperature,
             )
