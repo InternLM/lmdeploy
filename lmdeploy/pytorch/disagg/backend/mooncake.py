@@ -103,8 +103,9 @@ class MooncakeTransferResources:
         protocol = 'rdma'
         if not ibv_devices:
             raise RuntimeError('No RDMA devices available')
-        device_name = ibv_devices[rank % len(ibv_devices)]
-        result = self.engine.initialize(self.hostname, metadata_server, protocol, device_name)
+        # Let Mooncake select NICs by registered memory's GPU/NUMA location.
+        # MC_TE_FILTERS limits discovery to the deployment's RDMA fabric.
+        result = self.engine.initialize(self.hostname, metadata_server, protocol, '')
         if result != 0:
             raise RuntimeError(f'Failed to initialize Mooncake engine: {result}')
 
@@ -118,7 +119,8 @@ class MooncakeTransferResources:
         self.has_unknown_completion = False
 
         logger.info(f'Mooncake engine initialized for rank {rank} '
-                    f'with hostname {self.hostname}, RPC port: {self.port}, PD transfer threads: {num_threads}')
+                    f'with hostname {self.hostname}, RPC port: {self.port}, PD transfer threads: {num_threads}, '
+                    f'NIC selection: topology, MC_TE_FILTERS={os.getenv("MC_TE_FILTERS") or "<all available>"}')
 
     def register_memory_region(self, register_mr_request: DistServeRegisterMRMessage):
         """Register a local allocation once for all peer connections."""

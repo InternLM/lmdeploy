@@ -136,6 +136,8 @@ with set_envs():
 
     # PD transfer - passed to Ray workers
     os.getenv('LMDEPLOY_PD_TRANSFER_THREADS', None)
+    # Mooncake's fabric whitelist applies to both PD and Store engines.
+    os.getenv('MC_TE_FILTERS', None)
 
     # torch profiler
     torch_profile_cpu = env_to_bool('LMDEPLOY_PROFILE_CPU', False)

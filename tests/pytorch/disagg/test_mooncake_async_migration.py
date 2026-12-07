@@ -76,7 +76,7 @@ def assignment():
 def test_peers_share_one_engine_registration_and_local_endpoint(backend, transfer_engine):
     transfer_engine.assert_called_once_with()
     engine = transfer_engine.return_value
-    engine.initialize.assert_called_once_with('127.0.0.1', 'P2PHANDSHAKE', 'rdma', 'rdma1')
+    engine.initialize.assert_called_once_with('127.0.0.1', 'P2PHANDSHAKE', 'rdma', '')
     engine.register_memory.assert_called_once_with(1000, 100)
     mooncake.get_local_ip_by_remote.assert_called_once_with()
     mooncake.get_rdma_nics.assert_called_once_with()
@@ -85,6 +85,18 @@ def test_peers_share_one_engine_registration_and_local_endpoint(backend, transfe
     endpoint = dict(session_id='127.0.0.1:1234', mr_info={'0': dict(addr=1000, length=100, offset=0)})
     for peer in backend.links:
         assert backend.endpoint_info(peer, MigrationProtocol.RDMA) == endpoint
+
+
+@pytest.mark.parametrize('rank', [0, 1, 7])
+def test_remapped_gpu_does_not_restrict_discovery_by_rank(transfer_engine, init_request, monkeypatch, rank):
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '4,5,6,7')
+    monkeypatch.setenv('MC_TE_FILTERS', 'rdma0,rdma1')
+    backend = MooncakeBackend()
+    try:
+        backend.p2p_initialize(init_request.model_copy(update=dict(rank=rank)))
+        transfer_engine.return_value.initialize.assert_called_once_with('127.0.0.1', 'P2PHANDSHAKE', 'rdma', '')
+    finally:
+        backend.close()
 
 
 @pytest.mark.parametrize('change', [dict(addr=4000), dict(length=200), dict(offset=10)])

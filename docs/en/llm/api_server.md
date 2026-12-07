@@ -46,6 +46,27 @@ sed 's/{{HUGGING_FACE_HUB_TOKEN}}/<your token>/' k8s/deployment.yaml | kubectl c
 
 In the example above the model data is placed on the local disk of the node (hostPath). Consider replacing it with high-availability shared storage if multiple replicas are desired, and the storage can be mounted into container using [PersistentVolume](https://kubernetes.io/docs/concepts/storage/persistent-volumes/).
 
+### Mooncake PD RDMA affinity
+
+The PyTorch Mooncake PD backend lets Mooncake choose RDMA NICs from the registered
+buffer's GPU/NUMA topology instead of assigning a NIC by worker rank. Restrict
+discovery to the deployment's data fabric before starting the server:
+
+```shell
+export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+```
+
+LMDeploy forwards this variable to Ray workers. Both Prefill and Decode can use
+the same allowlist; Mooncake handles CUDA device remapping and selects nearby
+NICs within it. Without a non-empty filter, all discoverable NICs are candidates,
+including management interfaces and VFs. Topological proximity does not establish
+network reachability or bandwidth isolation.
+
+`MC_TE_FILTERS` also constrains classic Mooncake Store engines in the same worker.
+With an explicit Store `device_name` list, discovery uses the intersection of the
+two lists. Keep both lists consistent; restarting workers is required to apply
+changes. Store and PD may still share NIC bandwidth.
+
 ## RESTful API
 
 LMDeploy's RESTful API is compatible with the following three OpenAI interfaces:

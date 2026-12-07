@@ -66,6 +66,18 @@ sed 's/{{HUGGING_FACE_HUB_TOKEN}}/<your token>/' k8s/deployment.yaml | kubectl c
 
 示例中模型数据来源于node上的本地磁盘（hostPath），多副本部署时考虑替换为高可用共享存储，通过[PersistentVolume](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)方式挂载到容器中。
 
+### Mooncake PD RDMA 亲和性
+
+PyTorch Mooncake PD 后端根据已注册 buffer 的 GPU/NUMA 拓扑选择网卡，不再按 worker rank 分配单张网卡。启动服务前，应限定业务网络允许使用的设备：
+
+```shell
+export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+```
+
+LMDeploy 会将该变量传入 Ray worker。Prefill 和 Decode 可以使用相同的白名单，Mooncake 在集合内根据实际 GPU 位置选择就近网卡，并处理 CUDA 设备编号重映射。未设置非空白名单时，所有可发现的网卡都可能参与选路，包括管理网卡和 VF；拓扑距离不能保证网络互通或带宽隔离。
+
+`MC_TE_FILTERS` 也会约束同一 worker 中的 classic Mooncake Store 引擎。Store 显式设置 `device_name` 时，设备发现使用两者的交集。应保持配置一致，并重启 worker 使变更生效。Store 与 PD 仍可能共享网卡带宽。
+
 ## RESTful API
 
 LMDeploy 的 RESTful API 兼容了 OpenAI 以下 3 个接口：
