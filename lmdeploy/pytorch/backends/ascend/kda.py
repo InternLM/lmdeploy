@@ -1,9 +1,40 @@
+import os
 from typing import Any
 
 import torch
 
 from lmdeploy.pytorch.backends.kda import KdaImpl
-from lmdeploy.pytorch.kernels.ascend.kda_state import copy_state_rows
+from lmdeploy.pytorch.kernels.ascend.kda_state import (
+    copy_state_rows, gather_state_rows, scatter_state_rows)
+
+
+def _row_kernels_enabled() -> bool:
+    return os.environ.get('LMD_KDA_STATE_ROWS', '1') == '1'
+
+
+def _state_check() -> bool:
+    return os.environ.get('LMD_STATE_CHECK', '0') == '1'
+
+
+def _flat_state(recurrent_state: torch.Tensor):
+    """2-D flat row view of a ring pool, or ``(None, 0)`` when unsupported.
+
+    A layer is a strided view of the state cache, so its slot rows are not a
+    linear run.  as_strided keeps the layer's storage offset and lays the rows
+    out linearly, which is exactly the row namespace of the op's 2-D state
+    table and of the row kernels above.
+    """
+    if recurrent_state.dim() != 5:
+        return None, 0
+    tail = recurrent_state.shape[2:]
+    row = tail.numel()
+    if recurrent_state.stride(1) == row and recurrent_state.stride(0) % row == 0:
+        span = (recurrent_state.size(0) - 1) * (
+            recurrent_state.stride(0) // row) + recurrent_state.size(1)
+        flat = recurrent_state.as_strided(
+            (span, *tail), (row, *recurrent_state.stride()[2:]))
+        return flat, recurrent_state.stride(0) // row
+    return None, 0
 
 
 def _load_ops():
@@ -48,6 +79,22 @@ class AscendKdaImpl(KdaImpl):
                 read_slots = history.to(torch.int64).remainder(ring)
             else:
                 read_slots = torch.zeros_like(state_ids)
+            if _row_kernels_enabled():
+                flat, state_rows = _flat_state(recurrent_state)
+                if flat is not None:
+                    initial = torch.empty(
+                        (state_ids.numel(), *recurrent_state.shape[2:]),
+                        dtype=recurrent_state.dtype,
+                        device=recurrent_state.device)
+                    rows = state_ids * state_rows + read_slots
+                    if gather_state_rows(flat, rows, initial):
+                        if _state_check():
+                            assert torch.equal(
+                                initial,
+                                recurrent_state[state_ids,
+                                                read_slots].contiguous()
+                            ), 'KDA state gather mismatch'
+                        return initial, ring, read_slots
             initial = recurrent_state[state_ids, read_slots].contiguous()
             return initial, ring, read_slots
         return recurrent_state.index_select(0, state_ids).contiguous(), None, None
@@ -69,9 +116,21 @@ class AscendKdaImpl(KdaImpl):
             write_slots = history.to(torch.int64) + (0 if prefill else 1)
         else:
             write_slots = read_slots if read_slots is not None else torch.zeros_like(state_ids)
+        w = write_slots.remainder(ring)
+        if _row_kernels_enabled():
+            flat, state_rows = _flat_state(recurrent_state)
+            if flat is not None:
+                if not final_state.is_contiguous():
+                    final_state = final_state.contiguous()
+                rows = state_ids * state_rows + w
+                if scatter_state_rows(flat, final_state, rows):
+                    if _state_check() and len(set(rows.tolist())) == len(rows):
+                        assert torch.equal(flat[rows], final_state), (
+                            'KDA state scatter mismatch')
+                    return
         # setitem, not .copy_() on the advanced-index result: that result is a
         # copy, so the state was silently never stored.
-        recurrent_state[state_ids, write_slots.remainder(ring)] = final_state
+        recurrent_state[state_ids, w] = final_state
 
 
     def forward(self, mixed_qkv, raw_gate, raw_beta, conv_weight, conv_bias,
@@ -124,20 +183,7 @@ class AscendKdaImpl(KdaImpl):
             reqs = ids.numel()
             steps = orig[1] // reqs
             ring = recurrent_state.size(1)
-            tail = recurrent_state.shape[2:]
-            row = tail.numel()
-            flat, state_rows = None, 0
-            # A layer is a strided view of the state cache, so its slot rows
-            # are not a linear run. as_strided keeps the layer's storage
-            # offset and lays the rows out linearly, which is exactly the row
-            # namespace of the op's 2-D state table.
-            if (recurrent_state.stride(1) == row
-                    and recurrent_state.stride(0) % row == 0):
-                span = (recurrent_state.size(0) - 1) * (
-                    recurrent_state.stride(0) // row) + ring
-                flat = recurrent_state.as_strided(
-                    (span, *tail), (row, *recurrent_state.stride()[2:]))
-                state_rows = recurrent_state.stride(0) // row
+            flat, state_rows = _flat_state(recurrent_state)
             if flat is not None:
                 # The slot vectors are step-wide, not per-layer.
                 spec = getattr(metadata, 'kda_spec_slots', None)
