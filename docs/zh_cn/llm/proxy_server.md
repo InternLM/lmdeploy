@@ -1,103 +1,77 @@
 # 请求分发服务器
 
-请求分发服务可以将多个 api_server 服务，进行并联。用户可以只需要访问代理 URL，就可以间接访问不同的 api_server 服务。代理服务内部会自动分发请求，做到负载均衡。
+LMDeploy 内置的 proxy 服务及 `lmdeploy serve proxy` 命令已移除。推荐使用 [LMDeploy Router](https://github.com/DeepLink-org/router)，将请求分发到多个 LMDeploy API server 实例。
+
+## 安装
+
+从 [LMDeploy Router releases](https://github.com/DeepLink-org/router/releases) 下载适合当前平台的 wheel 包，然后执行 `python -m pip install /path/to/lmdeploy_router-<version>-<tags>.whl`，将路径替换为实际下载的文件。
+
+例如，可以直接安装适用于 Linux x86_64 的 v0.1.0 wheel 包：
+
+```shell
+python -m pip install https://github.com/DeepLink-org/router/releases/download/v0.1.0/lmdeploy_router-0.1.0-py3-none-linux_x86_64.whl
+lmdeploy-router --help
+```
 
 ## 启动
 
-启动代理服务：
+先启动 Router。API server 支持动态注册，因此启动时无需指定后端地址：
 
 ```shell
-lmdeploy serve proxy --server-name {server_name} --server-port {server_port} --routing-strategy "min_expected_latency" --serving-strategy Hybrid
+lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin
 ```
 
-启动成功后，代理服务的 URL 也会被脚本打印。浏览器访问这个 URL，可以打开 Swagger UI。
-随后，用户可以在启动 api_server 服务的时候，通过 `--proxy-url` 命令将其直接添加到代理服务中。例如：`lmdeploy serve api_server InternLM/internlm2-chat-1_8b --proxy-url http://0.0.0.0:8000`。
-这样，用户可以通过代理节点访问 api_server 的服务，代理节点的使用方式和 api_server 一模一样，都是兼容 OpenAI 的形式。
+在另一个终端中启动 API server，通过 `--proxy-url` 指定 Router 地址：
 
-- /v1/models
-- /v1/chat/completions
-- /v1/completions
+```shell
+lmdeploy serve api_server InternLM/internlm2-chat-1_8b \
+    --server-port 23333 \
+    --proxy-url http://127.0.0.1:8000
+```
+
+可以在其他 GPU 或机器上启动更多实例，并注册到同一个 Router。多机部署时，将 `127.0.0.1` 替换为各节点可访问的 Router IP 或主机名，同时确保 Router 能访问各 API server。`0.0.0.0` 仅用于监听，不应作为请求的目标地址。
+
+客户端通过 Router 地址访问兼容 OpenAI 的接口，包括 `/v1/models`、`/v1/chat/completions` 和 `/v1/completions`。例如：
+
+```shell
+curl http://127.0.0.1:8000/v1/models
+```
 
 ## 节点管理
 
-通过 Swagger UI，我们可以看到多个 API。其中，和 api_server 节点管理相关的有：
-
-- /nodes/status
-- /nodes/add
-- /nodes/remove
-
-他们分别表示，查看所有的 api_server 服务节点，增加某个节点，删除某个节点。他们的使用方式，最直接的可以在浏览器里面直接操作。也可以通过命令行或者 python 操作。
-
-### 通过 command 增删查
+API server 通过 `--proxy-url` 自动注册。使用以下命令查询 Router 管理的所有 worker：
 
 ```shell
-curl -X 'GET' \
-  'http://localhost:8000/nodes/status' \
-  -H 'accept: application/json'
+curl http://127.0.0.1:8000/list_workers
+curl http://127.0.0.1:8000/workers
 ```
+
+`/list_workers` 在 `urls` 字段中返回 worker 地址；`/workers` 在 `workers` 字段中返回详细信息，包括 `url`、`is_healthy` 和 `worker_type`。两者都包含静态配置和动态注册的 worker。在 worker 尚未就绪时，可以通过 `/liveness` 检查 Router 是否存活。
+
+`/nodes/status` 只返回通过 `/nodes/add` 注册的元数据，包括 LMDeploy 使用 `--proxy-url` 上报的信息。即使 Router 已通过其他方式添加 worker，该接口也可能返回 `{}`。模型名称应单独通过 `/v1/models` 查询；worker 元数据中的 `model_id` 可能是 `unknown`。
+
+删除节点时，通过 JSON 请求体传递节点 URL：
 
 ```shell
-curl -X 'POST' \
-  'http://localhost:8000/nodes/add' \
-  -H 'accept: application/json' \
-  -H 'Content-Type: application/json' \
-  -d '{
-  "url": "http://0.0.0.0:23333"
-}'
+curl -X POST http://127.0.0.1:8000/nodes/remove \
+    -H 'Content-Type: application/json' \
+    -d '{"url": "http://127.0.0.1:23333"}'
 ```
+
+LMDeploy Router 也支持 `/nodes/add` 和 `/nodes/remove`。请求格式和部署细节请参考其 [LMDeploy 支持指南](https://github.com/DeepLink-org/router/blob/main/docs/lmdeploy_support_guide.md)。旧 proxy 的 Swagger UI 和 `proxy_config.json` 不再提供。
+
+## Prefill/Decode 分离部署
+
+PD 分离部署时，使用 LMDeploy 专用模式启动 Router：
 
 ```shell
-curl -X 'POST' \
-  'http://localhost:8000/nodes/remove?node_url=http://0.0.0.0:23333' \
-  -H 'accept: application/json' \
-  -d ''
+lmdeploy-router --host 0.0.0.0 --port 8000 \
+    --lmdeploy-pd-disaggregation \
+    --policy round_robin
 ```
 
-### 通过 python 脚本增删查
-
-```python
-# 查询所有节点
-import requests
-url = 'http://localhost:8000/nodes/status'
-headers = {'accept': 'application/json'}
-response = requests.get(url, headers=headers)
-print(response.text)
-```
-
-```python
-# 添加新节点
-import requests
-url = 'http://localhost:8000/nodes/add'
-headers = {
-    'accept': 'application/json',
-    'Content-Type': 'application/json'
-}
-data = {"url": "http://0.0.0.0:23333"}
-response = requests.post(url, headers=headers, json=data)
-print(response.text)
-```
-
-```python
-# 删除某个节点
-import requests
-url = 'http://localhost:8000/nodes/remove'
-headers = {'accept': 'application/json',}
-params = {'node_url': 'http://0.0.0.0:23333',}
-response = requests.post(url, headers=headers, data='', params=params)
-print(response.text)
-```
-
-## 服务策略
-
-LMDeploy 当前支持混合部署服务（Hybrid），以及 PD 分离部署服务（DistServe）
-
-- Hybrid: 不区分 Prefill 和 Decoding 实例，即传统的推理部署模式。
-- DistServe: 将 Prefill 和 Decoding 实例分离，部署在不同的服务节点上以实现更灵活高效的资源调度和扩展。
+随后启动 PyTorch API server，分别指定 `--role Prefill` 或 `--role Decode`，并使用同一个 `--proxy-url`。完整示例请参考 [DistServe 部署指南](../../../lmdeploy/pytorch/disagg/README.md)。
 
 ## 分发策略
 
-代理服务目前的分发策略如下：
-
-- random： 根据用户提供的各个 api_server 节点的处理请求的能力，进行有权重的随机。处理请求的吞吐量越大，就越有可能被分配。部分节点没有提供吞吐量，将按照其他节点的平均吞吐量对待。
-- min_expected_latency： 根据每个节点现有的待处理完的请求，和各个节点吞吐能力，计算预期完成响应所需时间，时间最短的将被分配。未提供吞吐量的节点，同上。
-- min_observed_latency： 根据每个节点过去一定数量的请求，处理完成所需的平均用时，用时最短的将被分配。
+通过 `--policy` 选择策略，例如 `round_robin`、`random`、`power_of_two` 或 `consistent_hash`。旧 proxy 的 `--routing-strategy` 和 `--serving-strategy` 参数不适用于 LMDeploy Router。支持的策略和配置项请参考 [Router 文档](https://github.com/DeepLink-org/router)及 `lmdeploy-router --help`。

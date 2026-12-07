@@ -6,6 +6,7 @@ import time
 import urllib.request
 
 import fire
+import requests
 import yaml
 
 SPEC_COUNTER_NAMES = {
@@ -347,13 +348,23 @@ def benchmark(model_path: str, backend: str, server_config: dict, data_config: d
         # Clean up server process
         if proc and proc.poll() is None:
             if server_config.get('proxy_url') and server_config.get('dp'):
-                # Sending termination request to proxy_server. The request will be broadcasted to
-                # api_server on each dp_rank by proxy server
-                # Note that api_server is supposed to be launched with --allow-terminate-by-client
-                print('Sending termination request to proxy server')
-                subprocess.run(['curl', '-X', 'POST', f'{server_config["proxy_url"]}/nodes/terminate_all'],
-                               check=True,
-                               timeout=10)
+                # Terminate registered DP API servers directly; Router does not provide terminate_all.
+                # API servers are launched with --allow-terminate-by-client.
+                router_url = server_config['proxy_url']
+                print('Sending termination requests to API servers registered with the router')
+                try:
+                    response = requests.get(f'{router_url}/list_workers', timeout=10)
+                    response.raise_for_status()
+                    for node_url in response.json()['urls']:
+                        try:
+                            requests.get(f'{node_url}/terminate', timeout=10)
+                        except requests.RequestException:
+                            pass  # The server may close the connection while terminating.
+                        response = requests.post(f'{router_url}/nodes/remove',
+                                                 json={'url': node_url}, timeout=10)
+                        response.raise_for_status()
+                except requests.RequestException as exc:
+                    print(f'Failed to clean up router nodes: {exc}')
             proc.terminate()
             try:
                 proc.wait(timeout=30)

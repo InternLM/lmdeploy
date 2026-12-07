@@ -136,9 +136,11 @@ docker compose up
 
 以模型 `Qwen/Qwen2.5-7B-Instruct` 为例，使用 `DP=2，TP=2` 启动服务：
 
+请先按照[安装说明](../llm/proxy_server.md#安装)安装 LMDeploy Router。
+
 ```bash
-# Proxy server
-lmdeploy serve proxy --server-port 8000 --routing-strategy 'min_expected_latency' --serving-strategy Hybrid --log-level INFO
+# LMDeploy Router
+lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin
 
 # API server
 LMDEPLOY_DP_MASTER_ADDR=127.0.0.1 \
@@ -148,12 +150,12 @@ lmdeploy serve api_server \
     --backend pytorch \
     --tp 2 \
     --dp 2 \
-    --proxy-url http://0.0.0.0:8000 \
+    --proxy-url http://127.0.0.1:8000 \
     --nnodes 1 \
     --node-rank 0
 ```
 
-您应该能在代理服务器列表中看到多个 API 服务实例。详细信息可以在 `lmdeploy/serve/proxy/proxy_config.json` 中找到。
+访问 `http://127.0.0.1:8000/list_workers` 可以查询 Router 管理的所有 API 服务实例地址。
 
 例如，您可能会看到如下 API 服务地址：
 
