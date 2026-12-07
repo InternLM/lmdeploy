@@ -1067,7 +1067,8 @@ def test_partial_tool_declaration_keeps_split_text_tags(vocabulary, monkeypatch,
     v = vocabulary
     Parser.set_parsers('default', 'test-partial', v.hf)
     parser = Parser(ChatCompletionRequest(model='test', messages=[], tools=TOOLS))
-    assert set(parser._scanner.profile.controls.values()) == {terminal}
+    # Default reasoning opts in alongside the partially declared tool tags.
+    assert set(parser._scanner.profile.controls.values()) == set(CONTROL_TAGS[:2]) | {terminal}
     assert parser._reasoning_end_token_id == v.ctl('</think>')[0]
     value = 'A ' + terminal + ' B'
     ids = v.enc('reason') + v.ctl('</think>')

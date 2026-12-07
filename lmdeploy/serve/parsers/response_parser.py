@@ -82,26 +82,25 @@ def _resolve_token_id_terminals(
     reasoning_parser_cls: type[ReasoningParser] | None,
     tool_parser_cls: type[ToolParser] | None,
 ) -> tuple[str, ...]:
-    """Merge declarations and preserve the existing GLM/Qwen/default entry
-    points."""
+    """Merge declared boundaries with default reasoning's implicit boundaries.
+
+    Tool declarations also opt the shared default reasoning parser into ID matching. Custom reasoning parsers must
+    declare their own boundaries.
+    """
     from .reasoning_parser import ReasoningParser
-    from .tool_parser.glm47_tool_parser import Glm47ToolParser
-    from .tool_parser.qwen3coder_tool_parser import Qwen3CoderToolParser
 
     if tokenizer is None:
         return ()
+    tool_terminals = getattr(tool_parser_cls, 'token_id_terminals', ())
     reasoning_terminals = getattr(reasoning_parser_cls, 'token_id_terminals', ())
     # Preserve legacy mixed configurations unless reasoning explicitly opts in.
-    if (tool_parser_cls in (Glm47ToolParser, Qwen3CoderToolParser)
-            and reasoning_parser_cls not in (None, ReasoningParser)
-            and not reasoning_terminals):
+    if tool_terminals and reasoning_parser_cls not in (None, ReasoningParser) and not reasoning_terminals:
         return ()
-    terminals = reasoning_terminals + getattr(tool_parser_cls, 'token_id_terminals', ())
-    if reasoning_parser_cls is ReasoningParser and tool_parser_cls in (None, Glm47ToolParser, Qwen3CoderToolParser):
+    terminals = reasoning_terminals + tool_terminals
+    if reasoning_parser_cls is ReasoningParser and (tool_parser_cls is None or tool_terminals):
         reasoning_tags = (reasoning_parser_cls.get_reasoning_open_tag(),
                           reasoning_parser_cls.get_reasoning_close_tag())
-        enable_reasoning_ids = (_is_glm_protocol(tokenizer, tool_parser_cls)
-                                or tool_parser_cls is Qwen3CoderToolParser)
+        enable_reasoning_ids = bool(tool_terminals) or _is_glm_protocol(tokenizer, tool_parser_cls)
         if not enable_reasoning_ids and getattr(tokenizer, 'is_fast', False):
             get_added_vocab = getattr(tokenizer, 'get_added_vocab', None)
             added = get_added_vocab() if get_added_vocab is not None else {}

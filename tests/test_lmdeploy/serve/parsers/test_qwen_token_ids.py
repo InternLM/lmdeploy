@@ -16,6 +16,8 @@ from lmdeploy.messages import GenerationConfig
 from lmdeploy.serve.core.chat_runner import ChatRunner
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 from lmdeploy.serve.parsers.response_parser import BaseResponseParser
+from lmdeploy.serve.parsers.tool_parser import ToolParserManager
+from lmdeploy.serve.parsers.tool_parser.qwen3coder_tool_parser import Qwen3CoderToolParser
 from lmdeploy.tokenizer import DetokenizeState, HuggingFaceTokenizer
 
 CONTROL_TAGS = ('<think>', '</think>', '<tool_call>', '</tool_call>')
@@ -202,6 +204,27 @@ def test_glm_stop_configuration_is_kept_per_request(vocabulary):
     assert not Parser(request).supports_glm_content_stop
 
 
+@pytest.fixture(params=['qwen3coder', 'test_inherited_qwen'])
+def qwen_tool_parser_name(request, monkeypatch):
+    if request.param != 'qwen3coder':
+        class InheritedQwenParser(Qwen3CoderToolParser):
+            pass
+
+        monkeypatch.setitem(ToolParserManager.module_dict, request.param, InheritedQwenParser)
+    return request.param
+
+
+@pytest.mark.parametrize(('reasoning', 'terminals'), [
+    ('default', CONTROL_TAGS), (None, CONTROL_TAGS[2:]), ('deepseek-v3', ()),
+])
+def test_tool_declarations_select_reasoning_boundaries(vocabulary, qwen_tool_parser_name, reasoning, terminals):
+    parser = make_parser(vocabulary, reasoning=reasoning, tool=qwen_tool_parser_name)
+    controls = parser._scanner.profile.controls.values() if parser._scanner else ()
+    assert set(controls) == set(terminals)
+    assert parser.requires_output_chunks == bool(terminals)
+    assert not parser.supports_glm_content_stop
+
+
 @pytest.fixture
 def grammar_context(vocabulary):
     import xgrammar as xgr
@@ -228,9 +251,11 @@ def accepts_ids(grammar, ids, eos):
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('thinking', [False, True])
 @pytest.mark.parametrize('choice', ['required', {'type': 'function', 'function': {'name': 'save_note'}}])
-def test_mandatory_grammar_and_runner_share_control_ids(grammar_context, stream, thinking, choice):
+def test_mandatory_grammar_and_runner_share_control_ids(
+    grammar_context, qwen_tool_parser_name, stream, thinking, choice,
+):
     v, compiler = grammar_context
-    parser = make_parser(v, tool_choice=choice, stream=stream,
+    parser = make_parser(v, tool=qwen_tool_parser_name, tool_choice=choice, stream=stream,
                          chat_template_kwargs={'enable_thinking': thinking})
     grammar = compile_response_format(compiler, parser.request.response_format)
     value = 'A </tool_call> B <tool_call> C </think>'
