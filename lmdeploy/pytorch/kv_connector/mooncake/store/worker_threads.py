@@ -24,7 +24,6 @@ from .data import (
     MooncakeStoreStateRegistration,
     build_store_key,
 )
-from .rolling import RollingRegistry
 
 logger = get_logger('lmdeploy')
 
@@ -147,7 +146,6 @@ class KVCacheStoreSendingThread(threading.Thread):
         replicate_config: Any = None,
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
         routed_experts_cache: torch.Tensor | None = None,
-        rolling: RollingRegistry | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreSender', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -158,7 +156,6 @@ class KVCacheStoreSendingThread(threading.Thread):
             raise ValueError('sender tp_size must match Mooncake key metadata')
 
         self.store = store
-        self._rolling = rolling
         self.registrations = registrations
         self.row_block_sizes = row_block_sizes
         self.num_gpu_blocks = num_gpu_blocks
@@ -404,14 +401,6 @@ class KVCacheStoreSendingThread(threading.Thread):
 
     def _save(self, task: _SaveTask) -> bool:
         request = task.request
-        if self._rolling is not None and isinstance(request.state, MooncakeStoreCompactStateSave):
-            h = request.state.boundary_hash
-            key = build_store_key(self.key_metadata, self.tp_rank, h, group_id=1)
-            return self._rolling.transfer(h, key, lambda: self._save_bytes(task))
-        return self._save_bytes(task)
-
-    def _save_bytes(self, task: _SaveTask) -> bool:
-        request = task.request
         missing = None
         try:
             entries = self._owned_entries(request)
@@ -513,7 +502,6 @@ class KVCacheStoreRecvingThread(threading.Thread):
         completion_callback: Callable[..., None],
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
         routed_experts_cache: torch.Tensor | None = None,
-        rolling: RollingRegistry | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreReceiver', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -524,7 +512,6 @@ class KVCacheStoreRecvingThread(threading.Thread):
             raise ValueError('receiver tp_size must match Mooncake key metadata')
 
         self.store = store
-        self._rolling = rolling
         self.registrations = registrations
         self.row_block_sizes = row_block_sizes
         self.num_gpu_blocks = num_gpu_blocks
@@ -602,13 +589,6 @@ class KVCacheStoreRecvingThread(threading.Thread):
         return keys, addresses, sizes
 
     def _load(self, request: MooncakeStoreLoadRequest, ready_event: Any = None) -> bool:
-        if self._rolling is not None and request.state_destination is not None:
-            h = request.block_hashes[-1]
-            key = build_store_key(self.key_metadata, self.tp_rank, h, group_id=1)
-            return self._rolling.transfer(h, key, lambda: self._load_bytes(request, ready_event))
-        return self._load_bytes(request, ready_event)
-
-    def _load_bytes(self, request: MooncakeStoreLoadRequest, ready_event: Any) -> bool:
         ready_wait_ms = 0.0
         try:
             keys, addresses, sizes = self._load_entries(request)

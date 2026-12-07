@@ -17,7 +17,7 @@ from lmdeploy.pytorch.kv_connector.base import (
     KVLoadResult,
     RequestId,
 )
-from lmdeploy.pytorch.long_context import get_last_prefill_save_step, rolling_prefill_positions, store_grid_points
+from lmdeploy.pytorch.long_context import get_last_prefill_save_step, store_grid_points
 from lmdeploy.pytorch.paging.state_manager import StateAllocator
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
@@ -31,7 +31,6 @@ from .data import (
     build_prefix_block_hashes,
 )
 from .lookup import LookupKeyClient
-from .rolling import RollingRegistry
 
 logger = get_logger('lmdeploy')
 
@@ -76,7 +75,6 @@ class _SaveOperation:
     input_end_pos: int
     failed: bool = False
     lease: StateAccess | None = None
-    rolling_turn: int | None = None
 
 
 class MooncakeStoreScheduler:
@@ -130,9 +128,6 @@ class MooncakeStoreScheduler:
         # chunk. Failure rewinds it; decode also covers unfinished earlier saves.
         self._next_save_block: dict[RequestId, int] = {}
         self._inflight_saves: dict[int, _SaveOperation] = {}
-        path = kv_transfer_config._rolling_store_db
-        self._rolling = RollingRegistry(path) if path and cache_config.store_checkpoint_interval else None
-        self._rolling_turns: dict[int, int] = {}
         # Bound pinned blocks while Store is slower than inference. A skipped
         # wave leaves the frontier retryable by the next accepted checkpoint.
         self._max_pending_saves = 2 * cache_config.max_batches
@@ -152,6 +147,17 @@ class MooncakeStoreScheduler:
                 or self._inflight_loads or self._inflight_saves):
             raise ValueError('Compact Store owner must be bound exactly once before admission.')
         self._compact_owner = owner
+
+    def _lookup_options(self, request: SchedulerSequence, recompute_blocks: int) -> dict[str, int]:
+        """Ask for a coverage predecessor when the prompt has internal
+        candidates."""
+        interval = self._cache_config.store_checkpoint_interval
+        options = dict(recompute_blocks=recompute_blocks)
+        if interval and _envs.store_checkpoint_keep:
+            limit = (get_last_prefill_save_step(request) or 0) - interval
+            if limit > 0:
+                options['coverage_limit'] = limit
+        return options
 
     def prefetch_lookups(self, requests: Sequence[SchedulerSequence]) -> None:
         """Query a bounded waiting window without touching paging ownership.
@@ -180,7 +186,7 @@ class MooncakeStoreScheduler:
                     tracker.trace_lookup_pending = True
                     tracker.trace_events = request.engine_events
             try:
-                client.submit(req_id, token_len, hashes, recompute_blocks=recompute_blocks)
+                client.submit(req_id, token_len, hashes, **self._lookup_options(request, recompute_blocks))
             except Exception:
                 self._cancel_trace_lookup(req_id)
                 raise
@@ -232,6 +238,7 @@ class MooncakeStoreScheduler:
         token_len, recompute_blocks = self._lookup_range(request, num_computed_tokens)
         req_id = int(request.seq_id)
         if token_len == 0:
+            request.prefix_cache.store_prefill_predecessor = 0
             # A local match may supersede a speculative query before it finishes.
             self.cancel_lookup(req_id)
             return 0, False
@@ -266,7 +273,7 @@ class MooncakeStoreScheduler:
                 token_len,
                 block_hashes,
                 non_block=True,
-                recompute_blocks=recompute_blocks,
+                **self._lookup_options(request, recompute_blocks),
             )
         except Exception:
             self._cancel_trace_lookup(req_id)
@@ -275,6 +282,11 @@ class MooncakeStoreScheduler:
         # completed lookup with no remotely reusable suffix.
         if remote_token_len is None:
             return None, False
+
+        request.prefix_cache.store_prefill_predecessor = 0
+        predecessor = 0
+        if isinstance(remote_token_len, tuple):
+            remote_token_len, predecessor = remote_token_len
 
         if self._is_hybrid:
             # Save excludes boundaries inside multimodal spans, whose full
@@ -289,6 +301,9 @@ class MooncakeStoreScheduler:
                     tracker.trace_lookup_pending = False
                     tracker.trace_events = None
                 return 0, False
+            if (predecessor and predecessor % lookup_alignment == 0
+                    and request.is_prefix_cache_boundary_safe(predecessor)):
+                request.prefix_cache.store_prefill_predecessor = predecessor
         else:
             # FA can reuse a shorter prefix if the hit ends inside a media span.
             remote_token_len = request.clamp_prefix_cache_match_step(remote_token_len)
@@ -307,8 +322,6 @@ class MooncakeStoreScheduler:
             return 0, False
         # Retain the boundary and hashes together until paging binds this lookup
         # result to concrete destination block IDs.
-        if self._rolling is not None and req_id in self._rolling_turns:
-            self._rolling.bind_read(self._rolling_turns[req_id], block_hashes[int(remote_token_len) // block_size - 1])
         self._lookup_plans[req_id] = _LookupPlan(
             remote_token_len=int(remote_token_len),
             block_hashes=block_hashes,
@@ -549,7 +562,8 @@ class MooncakeStoreScheduler:
         interval = _envs.store_checkpoint_interval
         if interval <= 0 or boundary <= 0 or not self._cache_config.prefill_save_last_only:
             return False
-        return boundary in store_grid_points(get_last_prefill_save_step(seq), interval, _envs.store_checkpoint_keep)
+        return boundary in store_grid_points(get_last_prefill_save_step(seq), interval, _envs.store_checkpoint_keep,
+                                             seq.prefix_cache.store_prefill_predecessor)
 
     def plan_compact_save_steps(self, running, token_lens, checkpoint_steps, *, skipped=None):
         """Select Store intent from the SAME c/e plan before reserving
@@ -652,8 +666,6 @@ class MooncakeStoreScheduler:
             is_decode_save = step_input.is_decode_checkpoint or (
                 not self._cache_config.store_checkpoint_interval and self._cache_config.prefix_cache_decode_save_first
                 and boundary == seq.input_end_pos)
-            if self._rolling is not None and request_id not in self._rolling_turns:
-                continue
             interval = self._cache_config.store_checkpoint_interval
             if is_decode_save and interval and (_envs.store_checkpoint_keep == 0 or boundary % interval):
                 continue
@@ -694,18 +706,13 @@ class MooncakeStoreScheduler:
                 except Exception:
                     owner.release_reference(retained)
                     raise
-            if self._rolling is not None and requests:
-                self._rolling.stage_saves([(self._rolling_turns[save.request_id], save.save_id,
-                                            save.state.boundary_tokens, save.state.boundary_hash, producer is not None)
-                                           for save, producer in zip(requests, producers)])
         except Exception:
             for lease in leases:
                 owner.cancel_unsubmitted_save(lease)
             raise
         for request, lease, seq in zip(requests, leases, producers):
             self._inflight_saves[request.save_id] = _SaveOperation(
-                request, seq, seq.input_end_pos if seq is not None else 0, lease=lease,
-                rolling_turn=self._rolling_turns.get(request.request_id))
+                request, seq, seq.input_end_pos if seq is not None else 0, lease=lease)
             if request.block_ids:
                 self._next_save_block[request.request_id] = request.start_block + len(request.block_ids)
             if seq is not None:
@@ -721,7 +728,6 @@ class MooncakeStoreScheduler:
         for request in reversed(metadata.save_requests):
             operation = self._inflight_saves.pop(request.save_id)
             self._compact_owner.cancel_unsubmitted_save(operation.lease)
-            self._finish_rolling_save(operation, success=False)
             if operation.decode_request is not None:
                 operation.decode_request.prefix_cache.decode_store_save_pending = False
             if request.block_ids:
@@ -750,40 +756,12 @@ class MooncakeStoreScheduler:
 
     def on_new_request(self, request: SchedulerSequence) -> None:
         """Reset request-local lookup and save planning state."""
+        request.prefix_cache.store_prefill_predecessor = 0
         req_id = int(request.seq_id)
         self._request_hash_trackers.pop(req_id, None)
         self._lookup_plans.pop(req_id, None)
         self._failed_load_requests.discard(req_id)
         self._next_save_block.pop(req_id, None)
-        self.on_turn_started(request)
-
-    def on_turn_started(self, request: SchedulerSequence) -> None:
-        if self._rolling is None:
-            return
-        req_id = int(request.seq_id)
-        self._finish_turn(req_id, success=False)
-        # A native engine session can reuse its sequence ID with a new prompt.
-        self._request_hash_trackers.pop(req_id, None)
-        points = rolling_prefill_positions(get_last_prefill_save_step(request),
-                                           _envs.store_checkpoint_interval,
-                                           _envs.store_checkpoint_keep)
-        digests = {}
-        if not request.history_embeddings:
-            safe = [step for step in points if request.is_prefix_cache_boundary_safe(step)]
-            if safe:
-                block_size = self._cache_config.block_size
-                hashes = self._get_request_block_hashes(request, req_id, safe[-1], block_size)
-                digests = {step: hashes[step // block_size - 1] for step in safe}
-        self._rolling_turns[req_id] = self._rolling.begin(request.sampling_param.rolling_conversation, digests,
-                                                          points[-1] if points else None)
-
-    def _finish_turn(self, req_id: int, *, success: bool) -> None:
-        turn = self._rolling_turns.pop(req_id, None)
-        if turn is not None:
-            self._rolling.finish(turn, success)
-
-    def on_turn_finished(self, request: SchedulerSequence) -> None:
-        self._finish_turn(int(request.seq_id), success=True)
 
     def is_lookup_pending(self, request_id: int) -> bool:
         """Whether this request's admission is waiting for its lookup."""
@@ -872,7 +850,6 @@ class MooncakeStoreScheduler:
     ) -> None:
         """Discard request-local lookup and save-boundary state."""
         req_id = int(request.seq_id)
-        self._finish_turn(req_id, success=False)
 
         self.cancel_lookup(req_id)
         self._request_hash_trackers.pop(req_id, None)
@@ -904,11 +881,6 @@ class MooncakeStoreScheduler:
         self._ready_decode_saves.clear()
         self._finish_saves(tuple(self._inflight_saves), confirmed=False)
 
-    def _finish_rolling_save(self, operation: _SaveOperation, *, success: bool) -> None:
-        if operation.rolling_turn is not None:
-            self._rolling.finish_save(operation.rolling_turn, operation.save.save_id, success,
-                                      self._cache_config.store_checkpoint_interval, _envs.store_checkpoint_keep)
-
     def _finish_saves(self, save_ids: Iterable[int], *, confirmed: bool) -> None:
         """Release terminal saves; only confirmed success advances a turn."""
         for save_id in save_ids:
@@ -920,7 +892,6 @@ class MooncakeStoreScheduler:
                 self._compact_owner.release_reference(operation.lease._store_reference)
             elif save.state is not None:
                 self._state_slots.free(save.state.snapshot_slot)
-            self._finish_rolling_save(operation, success=confirmed and not operation.failed)
             del self._inflight_saves[save_id]
             request = operation.decode_request
             current_turn = request is not None and request.input_end_pos == operation.input_end_pos

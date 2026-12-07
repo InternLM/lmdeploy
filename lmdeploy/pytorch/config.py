@@ -254,12 +254,15 @@ class CacheConfig:
                 or not self.prefill_save_last_only or self.compact_state_capacity is None
                 or self.compact_state_capacity.runtime_is_auxiliary):
             return 0
+        if envs.store_checkpoint_keep < -1:
+            raise ValueError('LMDEPLOY_STORE_CHECKPOINT_KEEP must be -1 or a nonnegative grid point count')
         interval = envs.store_checkpoint_interval
         if interval <= 0:
             return 0
         if interval % 64 or interval % self.prefill_save_alignment:
             if envs.store_checkpoint_keep > 0:
-                raise ValueError('Rolling Store interval must align to both the compact stride (64) and prefill saves')
+                raise ValueError('Store checkpoint interval must align to both the compact stride (64) '
+                                 'and prefill saves')
             return 0
         return interval
 

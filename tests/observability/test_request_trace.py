@@ -747,8 +747,8 @@ class ReviewedScopeTests(RecordTestCase):
         path = SOURCE / 'lmdeploy/pytorch/kv_connector/mooncake/store/scheduler.py'
         tree = ast.parse(path.read_text())
         parent = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MooncakeStoreScheduler')
-        methods = ('get_num_new_matched_tokens', '_lookup_range', '_get_request_block_hashes',
-                   'prefetch_lookups', 'cancel_lookup', '_cancel_trace_lookup', '_finish_turn', 'request_finished')
+        methods = ('get_num_new_matched_tokens', '_lookup_range', '_lookup_options', '_get_request_block_hashes',
+                   'prefetch_lookups', 'cancel_lookup', '_cancel_trace_lookup', 'request_finished')
         parent.body = [n for n in parent.body if getattr(n, 'name', '') in methods]
         helpers = [n for n in tree.body if isinstance(n, ast.ClassDef)
                    and n.name in ('_RequestHashTracker', '_LookupPlan')]
@@ -763,12 +763,10 @@ class ReviewedScopeTests(RecordTestCase):
         for remote_tokens, prefetched in ((0, False), (8, False), (0, True), (8, True), (6, True)):
             c = names['MooncakeStoreScheduler']()
             c._cache_config = NS(block_size=4, prefix_cache_token_lookahead=0,
-                                 state_lookup_alignment=4, max_batches=8)
+                                 state_lookup_alignment=4, max_batches=8, store_checkpoint_interval=0)
             c._is_hybrid = remote_tokens == 6
             c._compact_capacity = None
             c._compact_loads = {}
-            c._rolling = None
-            c._rolling_turns = {}
             c._kv_transfer_config = NS(is_kv_consumer=True, is_kv_producer=True)
             c._request_hash_trackers = {}
             c._lookup_plans = {}

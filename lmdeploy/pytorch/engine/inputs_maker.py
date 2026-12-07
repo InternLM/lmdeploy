@@ -22,7 +22,6 @@ from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.long_context import (
     get_long_context_chunk_capacity,
     get_long_context_chunk_limit,
-    get_store_interval_checkpoint,
     has_long_context_multimodal,
     limit_long_context_checkpoint,
     plan_long_context_chunk,
@@ -1269,11 +1268,7 @@ class InputsMakerAsync:
                     plan = plan_long_context_chunk(seq, end - seq.num_history_ids, include_multimodals=False)
                     if plan.chunk_end != end:
                         raise ValueError('Compact checkpoint planning disagrees with the scheduled forward end.')
-                    step = plan.checkpoint_step
-                    interval = _envs.store_checkpoint_interval
-                    if not step and interval:
-                        step = get_store_interval_checkpoint(seq, seq.num_history_ids, end, interval)
-                    planned_steps.append(step)
+                    planned_steps.append(plan.checkpoint_step)
                 else:
                     planned_steps.append(end)
             steps = tuple(planned_steps)

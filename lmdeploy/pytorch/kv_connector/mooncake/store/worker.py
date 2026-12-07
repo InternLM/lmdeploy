@@ -28,7 +28,6 @@ from .data import (
     build_store_key,
 )
 from .lookup import LookupKeyServer
-from .rolling import RollingRegistry
 from .transfer_backend import TransferBackend, build_transfer_backend
 from .worker_threads import KVCacheStoreRecvingThread, KVCacheStoreSendingThread
 
@@ -139,14 +138,11 @@ class MooncakeStoreWorker:
         self._completed_saves: dict[int, bool] = {}
 
         extra_config = kv_transfer_config.kv_connector_extra_config
-        path = kv_transfer_config._rolling_store_db
-        self._rolling = RollingRegistry(path) if path and cache_config.store_checkpoint_interval else None
         self._store_routes = extra_config.get('store_routed_experts', False)
         cache_prefix = extra_config.get('cache_prefix', '')
         if extra_config.get('rl_weight_versioning', False):
             cache_prefix = build_rl_store_cache_prefix(cache_prefix, extra_config.get('weight_version'))
         self.key_metadata = MooncakeStoreKeyMetadata(
-            rolling_namespace=self._rolling.namespace if self._rolling else '',
             model_name=extra_config.get('model_name', 'unnamed-model'),
             cache_prefix=cache_prefix,
             tp_size=tp_size,
@@ -254,7 +250,6 @@ class MooncakeStoreWorker:
             completion_callback=self._mark_load_finished,
             state_registrations=self._registered_state_regions,
             routed_experts_cache=self._routed_experts_cache,
-            rolling=self._rolling,
         )
         receiver.start()
         self.kv_recv_thread = receiver
@@ -283,7 +278,6 @@ class MooncakeStoreWorker:
             replicate_config=self._replicate_config,
             state_registrations=self._registered_state_regions,
             routed_experts_cache=self._routed_experts_cache,
-            rolling=self._rolling,
         )
         sender.start()
         self.kv_send_thread = sender
@@ -563,11 +557,6 @@ class MooncakeStoreWorker:
         if registrations:
             self._start_receiver()
             self._start_sender()
-        if self._rolling is not None and self.global_rank == 0:
-            self._roll_stop = threading.Event()
-            self._roll_gc = threading.Thread(
-                target=self._rolling.collect, args=(self.store, self._roll_stop), daemon=True)
-            self._roll_gc.start()
         self._start_lookup_server()
         logger.info(
             'Mooncake KV cache registration complete: global_rank=%d tp_rank=%d tp_size=%d '
@@ -657,12 +646,16 @@ class MooncakeStoreWorker:
             routed_experts=routed_experts,
         )
 
-    def lookup(self, token_len: int, block_hashes: Sequence[bytes], *, recompute_blocks: int = 0) -> int:
-        """Find a complete FA prefix and, for hybrid, its latest stored
-        state."""
+    def lookup(self, token_len: int, block_hashes: Sequence[bytes], *, recompute_blocks: int = 0,
+               coverage_limit: int = 0) -> int | tuple[int, int]:
+        """Find the deepest recoverable prefix.
+
+        With a coverage limit, also return the deepest recoverable state at or below that limit. Both results use the
+        same Store existence query.
+        """
         store = self.store
         if store is None:
-            return 0
+            return (0, 0) if coverage_limit else 0
 
         key_metadata = self.key_metadata
         if self._cache_config.compact_state_capacity is not None and key_metadata.state_schema is None:
@@ -676,7 +669,7 @@ class MooncakeStoreWorker:
             full_blocks = (max(0, full_blocks - recompute_blocks) // state_interval_blocks * state_interval_blocks
                            + recompute_blocks)
         if full_blocks <= recompute_blocks:
-            return 0
+            return (0, 0) if coverage_limit else 0
 
         unique_kv_ranks = key_metadata.num_kv_head_shards
         keys = [
@@ -725,7 +718,7 @@ class MooncakeStoreWorker:
                 e,
                 exc_info=True,
             )
-            return 0
+            return (0, 0) if coverage_limit else 0
 
         matched_blocks = 0
         for block_index in range(full_blocks):
@@ -745,6 +738,7 @@ class MooncakeStoreWorker:
                     matched_blocks = block_index
                     break
         matched_tokens = matched_blocks * block_size
+        predecessor = 0
         if is_hybrid:
             matched_tokens = 0
             state_offset = full_blocks * unique_kv_ranks
@@ -753,11 +747,14 @@ class MooncakeStoreWorker:
             for state_index in range(matched_blocks // state_interval_blocks - 1, -1, -1):
                 offset = state_offset + state_index * self.tp_size
                 if all(exists_states[offset + rank] == 1 for rank in range(self.tp_size)):
-                    if (self._rolling is not None
-                            and not self._rolling.reserve_lookup(keys[offset:offset + self.tp_size])):
-                        continue
-                    matched_tokens = (state_index + 1) * state_interval_blocks * block_size
-                    break
+                    step = (state_index + 1) * state_interval_blocks * block_size
+                    if not matched_tokens:
+                        matched_tokens = step
+                    if not coverage_limit:
+                        break
+                    if step <= coverage_limit:
+                        predecessor = step
+                        break
         logger.info(
             'Mooncake Store interaction after: operation=lookup_batch_is_exist '
             'global_rank=%d tp_rank=%d tp_size=%d token_len=%d blocks=%d candidate_keys=%d '
@@ -770,7 +767,7 @@ class MooncakeStoreWorker:
             matched_tokens,
             (time.perf_counter() - start) * 1000,
         )
-        return matched_tokens
+        return (matched_tokens, predecessor) if coverage_limit else matched_tokens
 
     def shutdown(self) -> None:
         """Release Mooncake resources exactly once.
@@ -794,10 +791,6 @@ class MooncakeStoreWorker:
 
         store = self.store
         self.store = None
-        if hasattr(self, '_roll_gc'):
-            self._roll_stop.set()
-            self._roll_gc.join()
-            del self._roll_gc
         if store is not None:
             logger.info('Mooncake Store interaction before: operation=close global_rank=%d tp_rank=%d tp_size=%d',
                         *self._rank_fields())

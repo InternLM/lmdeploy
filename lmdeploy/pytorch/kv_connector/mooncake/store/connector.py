@@ -117,12 +117,6 @@ class MooncakeStoreConnector(KVConnectorBase):
     def rollback_compact_metadata(self, metadata):
         self._require_scheduler().rollback_compact_metadata(metadata)
 
-    def on_turn_started(self, request: SchedulerSequence) -> None:
-        self._require_scheduler().on_turn_started(request)
-
-    def on_turn_finished(self, request: SchedulerSequence) -> None:
-        self._require_scheduler().on_turn_finished(request)
-
     def on_new_request(self, request: SchedulerSequence) -> None:
         return self._require_scheduler().on_new_request(request)
 

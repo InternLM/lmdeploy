@@ -126,41 +126,39 @@ def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
     return step or None
 
 
-def store_grid_points(end: int | None, interval: int, keep: int) -> range:
-    """Eligible internal grid positions.
+def store_grid_points(end: int | None, interval: int, keep: int, predecessor: int = 0) -> range:
+    """Return selected internal positions in forward order, excluding the first
+    covered target.
 
-    A range supports constant-time membership even without a cap.
+    The consecutive coverage bands (T-D, T] are disjoint and touch. The deepest recoverable S at or before E-D therefore
+    identifies the first covered T in descending order.
     """
     if not end or interval <= 0 or keep == 0:
         return range(0)
-    last = (end - 1) // interval
-    first = 1 if keep == -1 else max(1, last - keep + 1)
-    return range(first * interval, (last + 1) * interval, interval)
-
-
-def rolling_prefill_positions(end: int | None, interval: int, keep: int) -> tuple[int, ...]:
-    """Positions claimed by a rolling turn, including its ordinary
-    checkpoint."""
-    if not end or interval <= 0:
-        return ()
-    return (*store_grid_points(end, interval, keep), end)
+    count = (end - 1) // interval
+    if 0 < predecessor <= end - interval:
+        count = (end - predecessor) // interval - 1
+    if keep > 0:
+        count = min(count, keep)
+    return range(end - count * interval, end, interval)
 
 
 def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int, interval: int) -> int:
-    """Pick the deepest interval boundary in this scheduled prefill."""
+    """Find the first selected, safe internal boundary in this forward."""
     meta = seq._seq_meta
     stride = meta.compact_prefill_checkpoint_stride
     if (interval <= 0 or not stride or not meta.enable_mooncake_store or not meta.prefill_save_last_only
-            or interval % meta.prefill_save_alignment or interval % stride or seq.history_embeddings):
+            or interval % meta.prefill_save_alignment or interval % stride or seq.history_embeddings
+            or seq.logprob_start_pos >= 0):
         return 0
-    # Keep each selected boundary discoverable by later requests, regardless
-    # of which prefix its producer originally restored.
-    step = end // interval * interval
-    last = get_last_prefill_save_step(seq)
-    if step in store_grid_points(last, interval, envs.store_checkpoint_keep) and start < step <= end:
-        if step != end and (step - start) % stride:
-            return 0
-        return step if seq.is_prefix_cache_boundary_safe(step) else 0
+    points = store_grid_points(get_last_prefill_save_step(seq), interval, envs.store_checkpoint_keep,
+                               seq.prefix_cache.store_prefill_predecessor)
+    first = max(0, (start - points.start) // interval + 1)
+    for step in points[first:]:
+        if step > end:
+            break
+        if seq.is_prefix_cache_boundary_safe(step):
+            return step
     return 0
 
 
@@ -284,6 +282,16 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
             end = save_end
             if stride:
                 checkpoint_step = end
+    # A compact forward exports one snapshot per row. If two selected states (or an
+    # internal state and the ordinary endpoint) fall in one chunk, split at the first.
+    interval = seq._seq_meta.store_checkpoint_interval
+    if interval and stride:
+        internal = get_store_interval_checkpoint(seq, start, end, interval)
+        if internal:
+            if (checkpoint_step or (internal - start) % stride
+                    or get_store_interval_checkpoint(seq, internal, end, interval)):
+                end = internal
+            checkpoint_step = internal
     if (stride and not checkpoint_step and end > start and not seq._seq_meta.prefill_save_last_only
             and (not save_alignment or end % save_alignment == 0)):
         checkpoint_step = end

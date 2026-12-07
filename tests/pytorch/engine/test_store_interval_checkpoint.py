@@ -5,7 +5,7 @@ import torch
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput, KVConnectorOutputAggregator
-from lmdeploy.pytorch.long_context import get_store_interval_checkpoint
+from lmdeploy.pytorch.long_context import get_store_interval_checkpoint, store_grid_points
 from lmdeploy.pytorch.messages import InputEmbeddings
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from tests.pytorch.compact_state_reference import checkpoint_ready
@@ -16,6 +16,7 @@ def _interval_maker(**kwargs):
     maker = _maker(block_size=64, store_role='kv_producer', **kwargs)
     paging = maker.scheduler
     paging.cache_config.prefill_save_last_only = paging.seq_meta.prefill_save_last_only = True
+    paging.seq_meta.store_checkpoint_interval = paging.cache_config.store_checkpoint_interval
     return maker, paging.kv_connector.connector_scheduler
 
 
@@ -36,9 +37,9 @@ def _advance(maker, seq):
 
 
 @pytest.mark.parametrize(('budget', 'interval', 'credits', 'max_batches', 'extra_steps'), [
-    (128, 256, 3, 2, (256, 512)),
-    (128, 256, 3, 1, (256,)),  # Two pending slots, one reserved for the ordinary checkpoint.
-    (192, 256, 3, 2, (256, 512)),
+    (128, 256, 3, 2, (192, 448)),
+    (128, 256, 3, 1, (192,)),  # Two pending slots, one reserved for the ordinary checkpoint.
+    (192, 256, 3, 2, (192, 448)),
     (128, 0, 3, 1, ()),
     (128, 256, 1, 1, ()),
 ])
@@ -82,7 +83,7 @@ def test_interval_leaves_last_optional_unit_for_ordinary_save(monkeypatch):
     try:
         assert _advance(maker, seq) == ()
         assert owner.get_num_free_store_saves() == 2 and owner.get_num_free_optional() == 1
-        assert skips == [(seq.seq_id, 128, 'interval_unit')]
+        assert skips == [(seq.seq_id, 64, 'interval_unit')]
         regular, = _advance(maker, seq)
         assert regular.state.boundary_tokens == 192 and len(regular.block_ids) == 3
     finally:
@@ -134,7 +135,7 @@ def test_delayed_interval_completion_survives_cancel(monkeypatch, regular_fails)
         _finish_store_maker(maker)  # Draining retires the remaining I/O leases.
 
 
-def test_interval_checks_only_the_deepest_grid_point(monkeypatch):
+def test_interval_skips_unsafe_media_boundaries(monkeypatch):
     monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     maker, _ = _interval_maker(width=1, budget=640, requests=2, store_credits=3)
     paging = maker.scheduler
@@ -142,7 +143,7 @@ def test_interval_checks_only_the_deepest_grid_point(monkeypatch):
         media = MultiModalData(torch.tensor([1]), start=496, end=560)
         seq = paging.add_session(0).add_sequence(list(range(1025)), multimodals={'image': [media]})
         assert get_store_interval_checkpoint(seq, 0, 256, 256) == 256
-        assert get_store_interval_checkpoint(seq, 0, 640, 256) == 0
+        assert get_store_interval_checkpoint(seq, 256, 640, 256) == 0
         embedded = paging.add_session(1).add_sequence(list(range(1025)),
                                                       input_embeddings=[InputEmbeddings(torch.ones(1, 2), 0, 1)])
         assert get_store_interval_checkpoint(embedded, 0, 256, 256) == 0
@@ -154,7 +155,7 @@ def test_interval_checks_only_the_deepest_grid_point(monkeypatch):
     (-1, [256, 512, 768, 1024]), (0, [1024]), (1, [768, 1024]),
     (2, [512, 768, 1024]), (3, [256, 512, 768, 1024]),
 ])
-def test_rolling_interval_producers(monkeypatch, keep, expected):
+def test_request_local_interval_producers(monkeypatch, keep, expected):
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
     monkeypatch.setattr(envs, 'store_checkpoint_keep', keep)
     maker, _ = _interval_maker(width=1, budget=128, requests=2, store_credits=4)
@@ -170,7 +171,7 @@ def test_rolling_interval_producers(monkeypatch, keep, expected):
         _finish_store_maker(maker)
 
 
-@pytest.mark.parametrize(('budget', 'expected_grid'), [(4096, [4096]), (8192, [])])
+@pytest.mark.parametrize(('budget', 'expected_grid'), [(4096, [896]), (8192, [896])])
 def test_5000_token_prompt_has_at_most_one_4k_grid_save(monkeypatch, budget, expected_grid):
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 4096)
     monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
@@ -178,11 +179,74 @@ def test_5000_token_prompt_has_at_most_one_4k_grid_save(monkeypatch, budget, exp
     seq = maker.scheduler.add_session(0).add_sequence([7] * 5000)
     try:
         grid_saves = []
-        for _ in range((5000 + budget - 1) // budget):
+        saw_endpoint = False
+        for _ in range(4):
             for save in _advance(maker, seq):
                 if not save.block_ids:
                     grid_saves.append(save.state.boundary_tokens)
+                saw_endpoint |= save.state.boundary_tokens == 4992
                 maker.scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
-        assert grid_saves == expected_grid
+            if saw_endpoint:
+                break
+        assert saw_endpoint and grid_saves == expected_grid
+    finally:
+        _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize(('end', 'keep', 'expected'), [
+    (4992, 2, (896,)),
+    (4032, 2, ()),
+    (103040, 0, ()),
+    (20480, -1, (4096, 8192, 12288, 16384)),
+    (103040, 2, (94848, 98944)),
+    (16384, 2, (8192, 12288)),
+    (8192, 1, (4096,)),
+    (None, 2, ()),
+])
+def test_prefill_grid_candidates(end, keep, expected):
+    assert tuple(store_grid_points(end, 4096, keep)) == expected
+
+@pytest.mark.parametrize(('predecessor', 'expected'), [
+    (0, (8128, 12224)), (12032, ()), (12224, ()), (8128, (12224,)), (4032, (8128, 12224)),
+])
+def test_tail_coverage_strict_distance_and_stop(predecessor, expected):
+    assert tuple(store_grid_points(16320, 4096, 2, predecessor)) == expected
+
+
+@pytest.mark.parametrize(('predecessor', 'expected'), [(0, [192, 448, 704]), (320, [704]), (192, [448, 704])])
+def test_remote_coverage_reaches_the_prefill_binder(monkeypatch, predecessor, expected):
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
+    maker = _maker(width=1, budget=1024, requests=1, block_size=64, store_role='kv_both', store_credits=4)
+    paging = maker.scheduler
+    store = paging.kv_connector.connector_scheduler
+    paging.cache_config.prefill_save_last_only = paging.seq_meta.prefill_save_last_only = True
+    paging.seq_meta.store_checkpoint_interval = paging.cache_config.store_checkpoint_interval
+    seq = paging.add_session(0).add_sequence(list(range(705)))
+
+    def lookup(req_id, token_len, hashes, *, non_block, recompute_blocks, coverage_limit):
+        assert coverage_limit == 448
+        return predecessor, predecessor
+
+    monkeypatch.setattr(store.client, 'lookup', lookup)
+    monkeypatch.setattr(store.client, 'submit', lambda *a, **k: None)
+    try:
+        # A local prefix can cover the same tokens without a remote GET. The
+        # verified remote S must still affect the state-only publication plan.
+        assert store.get_num_new_matched_tokens(seq, predecessor) == (0, False)
+        assert seq.prefix_cache.store_prefill_predecessor == predecessor
+        seq.set_step(predecessor)
+        monkeypatch.setattr(store, 'get_num_new_matched_tokens', lambda *args: (0, False))
+        depths = []
+        for _ in range(4):
+            for save in _advance(maker, seq):
+                depths.append(save.state.boundary_tokens)
+                assert bool(save.block_ids) == (save.state.boundary_tokens == 704)
+                paging.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+            if depths and depths[-1] == 704:
+                break
+        assert depths == expected
+        store.on_new_request(seq)
+        assert seq.prefix_cache.store_prefill_predecessor == 0
     finally:
         _finish_store_maker(maker)

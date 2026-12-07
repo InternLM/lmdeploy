@@ -627,6 +627,11 @@ def test_hybrid_lookup_finds_joint_boundary(tmp_path, state_boundaries, missing_
         build_store_key(worker.key_metadata, rank, hashes[index], group_id=1)
         for index in (1, 3) for rank in range(8)
     ]]
+    predecessor = 128 if expected and 128 in state_boundaries else 0
+    assert worker.lookup(320, hashes, coverage_limit=192) == (expected, predecessor)
+    if predecessor:
+        store.existing_keys.remove(build_store_key(worker.key_metadata, 6, hashes[1], group_id=1))
+        assert worker.lookup(320, hashes, coverage_limit=192) == (expected if expected > 128 else 0, 0)
     worker.shutdown()
 
 
@@ -1632,7 +1637,6 @@ def test_r3_lookup_requires_contiguous_routes_and_exact_state(missing_group, mis
     worker.global_rank = worker.tp_rank = 0
     worker.tp_size = 1
     worker._store_routes = True
-    worker._rolling = None
     worker._cache_config = CacheConfig(max_batches=1, block_size=4, num_cpu_blocks=0, num_gpu_blocks=8,
                                        states_shapes=[((2,), torch.float32)], prefill_save_alignment=8)
     worker.key_metadata = MooncakeStoreKeyMetadata('model', 'v1', 1, 4, routed_experts_shape=(2, 3))
@@ -1646,13 +1650,9 @@ def test_r3_lookup_requires_contiguous_routes_and_exact_state(missing_group, mis
     assert len(worker.store.lookup_calls) == 1
     assert worker.store.get_calls == []
 
-    if missing_group is None:
-        # The route blocks still exist when a deeper state is being reclaimed.
-        # The lookup must reserve group 1 at the shallower complete boundary.
-        shallower = build_store_key(worker.key_metadata, 0, hashes[1], group_id=1)
-        worker._rolling = Mock()
-        worker._rolling.reserve_lookup.side_effect = lambda keys: keys == [shallower]
-        assert worker.lookup(16, hashes) == 8
+    # The coverage predecessor must also have a complete route/KV prefix and exact state.
+    prior = 8 if expected >= 8 and missing_group != 1 else 0
+    assert worker.lookup(16, hashes, coverage_limit=8) == (expected, prior)
 
 
 def test_r3_shares_save_and_load_with_kv_without_replica_striping():

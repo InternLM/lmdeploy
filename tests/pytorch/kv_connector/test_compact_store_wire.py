@@ -442,6 +442,7 @@ def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch):
             paging = maker.scheduler
             paging.cache_config.prefix_cache_token_lookahead = paging.seq_meta.prefix_cache_token_lookahead = 1
             paging.cache_config.prefill_save_last_only = paging.seq_meta.prefill_save_last_only = True
+            paging.seq_meta.store_checkpoint_interval = paging.cache_config.store_checkpoint_interval
             worker, _, plan, units, _, kv, pool = _worker(
                 tmp_path, monkeypatch, store=shared, rank=rank, capacity=maker.compact_state_manager.capacity,
                 num_blocks=paging.cache_config.num_gpu_blocks)
@@ -481,14 +482,14 @@ def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch):
             producer.compact_state_manager.acknowledge(ticket)
             producer.state_checkpoints.complete_forward(ticket)
             producer.scheduler.update_connector_output(sender.get_finished())
-        assert depths == [256, 512, 704]
+        assert depths == [192, 448, 704]
 
         for session_id, (variant, expected) in enumerate([
-                ('match', 512), ('successor', 256), ('media_content', 256), ('media_span', 256),
+                ('match', 448), ('successor', 192), ('media_content', 192), ('media_span', 192),
                 ('adapter', 0), ('embeddings', 0)]):
             tokens = list(range(545))
             if variant == 'successor':
-                tokens[512] += 1
+                tokens[448] += 1
             image = media(value=2 if variant == 'media_content' else 1, start=301 if variant == 'media_span' else 300)
             embeddings = [InputEmbeddings(torch.zeros(1, 2), 0, 1)] if variant == 'embeddings' else None
             req = consumer.scheduler.add_session(session_id).add_sequence(

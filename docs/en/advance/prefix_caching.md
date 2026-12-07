@@ -47,44 +47,38 @@ Supported MTP methods use token lookahead instead of block rewind for both
 local and Store matches, so they do not require extra KV blocks beyond the
 saved state boundary for remote reuse.
 
-### Mooncake Store checkpoint spacing and retention
+### Mooncake Store checkpoint selection
 
-A compact-state Mooncake producer using `--prefill-save-last-only` can export recurrent and convolution states
-on one absolute token grid. The grid spans the prompt and the accepted continuation.
+A compact-state producer using `--prefill-save-last-only` can publish extra KDA and convolution states for
+requests that branch before the end of a prompt. The existing aligned prefill checkpoint is saved independently.
 
 ```bash
 export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
 export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 ```
 
-| Environment variable                 | Default | Meaning                                                                                                                                      |
-| ------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` | `0`     | Spacing in tokens, counted from the start of the sequence. `0` disables the grid.                                                            |
-| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     | `2`     | Maximum grid points per conversation across prefill and accepted decode. `-1` = unlimited, `0` = none, `1` = at most one, `2` = at most two. |
+| Variable                             | Default | Meaning                                                                                                                                                                          |
+| ------------------------------------ | ------: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` |     `0` | Distance D in tokens between prefill candidates and the coverage distance for early stopping. It also sets the absolute Store decode grid. Zero disables extra grid saves.       |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     |     `2` | Maximum number of internal prefill positions to consider per prompt. Positive N tries at most N, -1 removes the count limit, and 0 disables extra prefill and decode grid saves. |
 
-Choose a positive interval divisible by both the compact export stride (64 tokens) and the prefill save alignment.
-At interval 4,096, a 5,000-token sequence has one candidate at 4,096 even with KEEP=2.
-For a 13,000-token sequence the two newest grid positions are 8,192 and 12,288.
-A position becomes reusable after a safe state and its matching attention KV have been published.
+For the ordinary aligned prefill boundary E, try positive positions E−D, E−2D, …, deepest first.
+Stop at the first candidate T with a recoverable state S on the same prefix satisfying **0 ≤ T−S \< D**.
+Keep candidates selected before stopping. A gap of exactly D still permits saving T.
+With E=16,320, D=4,096 and KEEP=2 the cold candidates are 12,224 and 8,128. A state at 12,032 covers
+the first candidate and stops both saves. A state at 8,128 leaves 12,224 selected.
+With E=4,992 only 896 is positive. A producer-only role has no remote lookup and uses cold candidates.
 
-Each prefill chunk can export at most one intermediate state. The scheduler reserves write capacity for ordinary
-checkpoints. During prefill the intermediate PUT carries only state. During decode the connector also publishes
-the attention KV needed through the boundary. Publication requires an accepted state, the required token lookahead
-and available transfer capacity. Failed writes preserve the previous claims. Raw embeddings and unsafe multimodal
-boundaries are ineligible.
+Choose D divisible by both the compact export stride (64 tokens) and the prefill save alignment.
+The prefix lookup verifies contiguous attention KV and the exact state shards under the prompt's content keys.
+Safe selected positions are exported in forward order, at most one snapshot per row per forward; a chunk can
+split to serve two positions. An internal prefill PUT carries state only. Available transfer credits,
+multimodal boundaries and token lookahead affect publication. Raw input embeddings skip these extra saves.
 
-The local HBM options `--prefix-cache-decode-save-first` and `--prefix-cache-decode-state-interval` control local
-decode snapshots independently. You can omit both and still publish accepted decode states on the Store grid.
-When sizing the Store, measure both peak occupied bytes and cumulative PUT bytes. An old state can be reclaimed
-after a newer one is written, so a smaller peak can coexist with more total writes.
-
-Rolling ownership is supported in a single-node `kv_both` service. Use a stable `X-Correlation-ID` across chat turns,
-or set `GenerationConfig.rolling_conversation` in Python. Each successful turn replaces that conversation's old
-claims. The collector preserves other conversations' claims, in-flight I/O and active readers. Without an ID, the
-window still advances within the request and its final states follow normal Store eviction. Pending operations can
-temporarily hold additional states. The service automatically creates a SQLite registry in its shared local temporary
-directory. Each launch owns its rolling state namespace; ordinary attention KV uses the existing namespace.
-Use a different Store `cache_prefix` for incompatible weights.
+During decode, the Store can publish accepted state and the required KV at absolute multiples of D.
+The local HBM options `--prefix-cache-decode-save-first` and `--prefix-cache-decode-state-interval` remain
+independent. KEEP limits prefill candidates; a long generation can publish additional decode states.
+Branches and turns share content-addressed objects. Mooncake manages their lifetime through native eviction.
 
 ## GLM-5.3-Flash
 

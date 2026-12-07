@@ -54,11 +54,6 @@ def prepare_kv_connector_config(
                 raise ValueError('cannot derive model_name from model_path')
             extra_config['model_name'] = default_model_name
 
-        # State shapes are populated after this configuration is first copied to workers.
-        if cache_config.prefill_save_last_only:
-            from .mooncake.store.rolling import prepare_registry
-            prepare_registry(transfer_config)
-
         if transfer_config.is_kv_consumer:
             from .mooncake.store.lookup import prepare_lookup_rpc_path
 

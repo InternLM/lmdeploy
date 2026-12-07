@@ -41,14 +41,6 @@ class SequenceLifecycle:
         if self._connector is not None:
             self._connector.on_new_request(seq)
 
-    def start_turn(self, seq: SchedulerSequence) -> None:
-        if self._connector is not None:
-            self._connector.on_turn_started(seq)
-
-    def finish_turn(self, seq: SchedulerSequence) -> None:
-        if self._connector is not None:
-            self._connector.on_turn_finished(seq)
-
     def remove_sequence(self, seq: SchedulerSequence) -> None:
         """Release local ownership without a terminal connector event."""
         assert seq.seq_id in seq.session.sequences
@@ -201,7 +193,6 @@ class StoppedState(StateBase):
     def activate(self):
         """From STOPPED to WAITING."""
         assert self.seq.num_token_ids > 0
-        self.lifecycle.start_turn(self.seq)
         self.to_state(WaitingState)
 
     def evict(self):
@@ -216,7 +207,6 @@ class RunningState(StateBase):
         self.to_state(ReadyState)
 
     def finish(self):
-        self.lifecycle.finish_turn(self.seq)
         if self.seq.preserve_cache:
             self.to_state(ToBeMigratedState)
         else:
