@@ -65,7 +65,7 @@ def _start(paging):
 
 
 @pytest.mark.parametrize('apc', [False, True])
-@pytest.mark.parametrize('width', [1, 4, 6])
+@pytest.mark.parametrize('width', [1, 4, 6, 9])
 def test_all_rank_ready_binds_existing_private_unit_not_runtime_slot(setup_load, apc, width):
     paging, store = setup_load(apc=apc, width=width, requests=2, checkpoint_budget=2)
     owner = paging.state_manager
