@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+from unittest.mock import patch
+
 import pytest
 
 from lmdeploy.messages import EngineOutput, RequestMetrics, ResponseType, ScheduleMetrics
@@ -64,7 +66,8 @@ def test_scheduler_timestamp_advances_only_on_updates(monkeypatch):
     assert _get_sample_value(name, labels) == 120
 
 
-def test_pd_waiting_is_visible_without_tokens_and_logs_once_on_drain(capsys):
+@patch('lmdeploy.metrics.loggers.logger.info')
+def test_pd_waiting_is_visible_without_tokens_and_logs_once_on_drain(info):
     logger = LoggingStatLogger(dp_rank=1)
     prometheus = PrometheusStatLogger('test-model', max_model_len=16, dp_rank=1)
     stats = SchedulerStats(num_total_reqs=46, num_api_routed_reqs=46)
@@ -73,8 +76,10 @@ def test_pd_waiting_is_visible_without_tokens_and_logs_once_on_drain(capsys):
     logger.record_schedule(stats)
     prometheus.record_schedule(stats)
     for _ in range(2):
+        info.reset_mock()
         logger.log()
-        output = capsys.readouterr().out
+        info.assert_called_once()
+        output = info.call_args.args[0]
         assert 'Engine (running/waiting): 16 / 30' in output
         assert 'PD (queued/receiving/ready): 27 / 2 / 1' in output
     labels = {'model_name': 'test-model', 'engine': '1'}
@@ -87,15 +92,18 @@ def test_pd_waiting_is_visible_without_tokens_and_logs_once_on_drain(capsys):
     stats.num_api_routed_reqs = 0
     stats.update_from_schedule_metrics(ScheduleMetrics())
     prometheus.record_schedule(stats)
+    info.reset_mock()
     logger.log()
-    assert 'Engine (running/waiting): 0 / 0' in capsys.readouterr().out
+    info.assert_called_once()
+    assert 'Engine (running/waiting): 0 / 0' in info.call_args.args[0]
+    info.reset_mock()
     logger.log()
-    assert not capsys.readouterr().out
+    info.assert_not_called()
     assert _get_sample_value('lmdeploy:num_pd_requests_queued', labels) == 0
 
 
 @pytest.mark.parametrize('external_hit_rate', [None, 0.0, 12 / 17])
-def test_logging_stat_logger_separates_local_and_enabled_external_cache(capsys, external_hit_rate):
+def test_logging_stat_logger_separates_local_and_enabled_external_cache(external_hit_rate):
     logger = LoggingStatLogger(dp_rank=2)
     stats = SchedulerStats()
     stats.update_from_schedule_metrics(ScheduleMetrics(
@@ -104,9 +112,9 @@ def test_logging_stat_logger_separates_local_and_enabled_external_cache(capsys, 
         external_prefix_cache_save_failures=2))
     logger.record_schedule(stats)
     logger.total_generation_tokens = 1
-    logger.log()
-
-    output = capsys.readouterr().out
+    with patch('lmdeploy.metrics.loggers.logger.info') as info:
+        logger.log()
+    output = info.call_args.args[0]
     assert 'DP2' in output
     assert 'Prefix cache hit rate: 19.0%' in output
     if external_hit_rate is None:

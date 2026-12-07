@@ -12,7 +12,9 @@ from lmdeploy.lite.apis.calibrate import LAYER_TYPE_MAP, calibrate, load_model_a
 from lmdeploy.lite.model import MODELS
 from lmdeploy.lite.quantization.awq import FC_FCS_MAP, NORM_FCS_MAP, awq_layers, quant_weights, smooth_layers
 from lmdeploy.lite.utils import collect_target_modules
-from lmdeploy.utils import try_import_deeplink
+from lmdeploy.utils import get_logger, try_import_deeplink
+
+logger = get_logger('lmdeploy')
 
 
 def save_vl_model(vl_model, model_path, dst_path):
@@ -83,8 +85,7 @@ def auto_awq(model: str,
     if device == 'ascend':
         device = 'npu'
     if not osp.exists(model):
-        print(f'can\'t find model from local_path {model}, '
-              'try to download from remote')
+        logger.info('Cannot find model at local path %s; trying to download from remote.', model)
         from lmdeploy.utils import get_model
         model = get_model(model, revision=revision, download_dir=download_dir)
     model_path = model
