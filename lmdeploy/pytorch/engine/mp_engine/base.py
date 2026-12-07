@@ -64,6 +64,7 @@ class MPEngine(EngineBase):
         return self._collective_rpc('end_session', session_id)
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Ask the engine workers whether the Store version can be reused."""
         return await self._collective_rpc_async('can_reuse_weight_version', weight_version)
 
     async def sleep(self, level: int, weight_version: str | None = None):

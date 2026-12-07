@@ -2016,6 +2016,7 @@ class BaseModelAgent:
             target.load_weights(iter(renamed))
 
     def _finalize_updated_modules(self):
+        """Finalize refreshed target and draft weights before graph reuse."""
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         for target in filter(None, [model, spec_model]):
@@ -2023,6 +2024,7 @@ class BaseModelAgent:
             torch.cuda.synchronize()
 
     def _refresh_updated_graphs(self):
+        """Reset stale graphs and warm active prefill plans when needed."""
         # FusedMoE finalization may replace Parameter objects, so captured
         # graphs must not retain pointers to the previous weights.
         self.reset_graph_runner()
@@ -2347,6 +2349,7 @@ class BaseModelAgent:
             return False, msg
 
     def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check for a matching Store version with no pending commit."""
         if not self._rl_store_versioning_enabled() or getattr(self, '_rl_store_needs_shared_commit', False):
             return False
         extra = self.cache_config.kv_transfer_config.kv_connector_extra_config

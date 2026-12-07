@@ -129,6 +129,7 @@ class UniExecutor(ExecutorBase):
         return await self.model_agent.get_output_async()
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check the requested Store version on the local model agent."""
         return self.model_agent.can_reuse_weight_version(weight_version)
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):

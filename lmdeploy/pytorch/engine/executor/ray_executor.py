@@ -458,6 +458,7 @@ class RayExecutor(ExecutorBase):
         self.collective_rpc('warmup')
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Allow reuse only if every worker confirms the requested version."""
         votes = await self.collective_rpc_async('can_reuse_weight_version', (weight_version, ))
         return bool(votes) and all(votes)
 

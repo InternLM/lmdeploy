@@ -153,6 +153,7 @@ class WorkerWrapperBase:
         self.model_agent.warmup()
 
     def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check the committed Store version on this worker."""
         return self.model_agent.can_reuse_weight_version(weight_version)
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):

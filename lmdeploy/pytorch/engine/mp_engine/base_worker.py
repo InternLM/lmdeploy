@@ -198,6 +198,7 @@ class EngineWorkerBase:
         return self.engine.p2p_drop_connect(drop_conn_request)
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check whether this engine can reuse the requested Store version."""
         return await self.engine.can_reuse_weight_version(weight_version)
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):

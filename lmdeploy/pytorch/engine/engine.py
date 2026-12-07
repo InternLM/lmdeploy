@@ -642,6 +642,7 @@ class Engine(EngineBase):
                     num_cancelled, len(session_ids))
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check whether the executor can reuse the requested Store version."""
         return await self.executor.can_reuse_weight_version(weight_version)
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):
