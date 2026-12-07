@@ -1,0 +1,17 @@
+请在 A100 CI 环境上完成 LMDeploy CUDA 13 / H200 镜像试点验证。试点代码在我的 GitHub Fork：
+
+git clone --branch codex/cuda13-image-pilot https://github.com/silencelamb/lmdeploy.git lmdeploy-cuda13-pilot
+
+交接提交是 584ac61b。拉取后确认 HEAD，先读 docker/cuda13-pilot-handoff.md，再按手册执行。A100 负责构建、缓存和候选镜像推送，H200 通过内部镜像平台拉取同一个候选 digest，负责 GPU 运行验收。请使用 A100 现有的 Buildx builder、Registry 登录和候选镜像上传流程。分支里的 GitHub Actions 配置是试点模板，其中的 GitHub 托管 runner 和 GHCR 需要按实际环境调整。
+
+请跑完以下用例，并用实际 build 日志、镜像 digest 和容器内检查来确认结果：
+
+1. 用真实 CUDA 13 工具链构建底座和 TurboMind wheel，再组装双后端候选镜像。确认编译目标包含 H200 所需的 Hopper SM90a。
+2. 只改普通 Python 文件，验证底座安装和 TurboMind 编译命中缓存，并确认新代码确实进入候选镜像。上一轮在第二次构建时观察到底座安装重新开始，这项请优先复测。若再次发生，定位具体失效步骤。
+3. 改 requirements/serve.txt，验证试点流程自动刷新底座，候选镜像确实包含新依赖，并检查 ABI 相同时 TurboMind 能否继续复用。
+4. 改 TurboMind C++ 源码，验证底座复用、TurboMind 重编。另测手动强制重编和手动禁用。禁用时确认构建图跳过 TurboMind，产物可作为 PyTorch-only 镜像运行。
+5. 按手册验证 FlashInfer、两种 FlashKDA wheel、标准 DeepGEMM 和 Run:ai Streamer，并验证可选的 SM90 DeepGEMM MegaMoE 路径。有 H200 验收入口时，按候选 digest 跑依赖检查和最小推理。需要人工交接时，交付候选 digest 和可直接运行的验收命令，将 H200 项标为待验。
+
+如果发现试点代码的问题，可以在独立验证分支修复并重跑相关用例。最后汇报每个用例的结果、关键日志、构建和推送耗时、底座与候选 digest，以及修复提交。区分 A100 已验证、H200 已验证和待验证的项目。
+
+本轮只做试点验证。正式发布继续走现有流程，推送只使用内部候选镜像命名空间，正式 workflow 的切换和正式 tag 的更新等我确认。

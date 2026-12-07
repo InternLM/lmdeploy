@@ -2,6 +2,8 @@
 
 试点基于 LMDeploy `6e792e49`。A100 CI 负责构建、缓存和候选镜像发布。H200 通过可访问的内部镜像平台拉取候选，负责验证 SM90 运行时。正式发布切换以这两端的验证结果为准。
 
+在 A100 上启动 Codex 时，可直接粘贴同目录的[启动提示词](cuda13-pilot-a100-prompt.txt)。
+
 ## 已有结果
 
 - H200 主机使用内网 Python 镜像和已有第三方 wheel 跑通了 `pilot-base` 和 PyTorch-only `pilot-release` 的 Docker 构建。依赖检查确认了 CUDA 13.0 的 Torch、FlashInfer 0.7.4 和 Run:ai Streamer 0.17.0。在同类预置环境里另行通过了 H200 GPU 运算和依赖 smoke。
