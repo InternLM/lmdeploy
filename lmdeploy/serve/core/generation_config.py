@@ -19,9 +19,18 @@ logger = get_logger('lmdeploy')
 _GENERATION_CONFIG_FIELDS = {field.name for field in dataclasses.fields(GenerationConfig)}
 
 
+_GLM5_FLASH_ARCH = 'Glm5NextForConditionalGeneration'
+_GLM5_FLASH_EFFORT_ALIASES = {'medium': 'high', 'xhigh': 'max', 'ultra': 'max'}
 _SUPPORTED_REASONING_EFFORTS_BY_ARCH: dict[str, tuple[str, ...]] = {
-    'Glm5NextForConditionalGeneration': ('low', 'high', 'max'),
+    _GLM5_FLASH_ARCH: ('low', 'high', 'max'),
 }
+
+
+def resolve_reasoning_effort_alias(engine, effort: str | None) -> str | None:
+    """Resolve API effort aliases for GLM-5.3-Flash."""
+    if effort is not None and getattr(engine, 'arch', None) == _GLM5_FLASH_ARCH:
+        return _GLM5_FLASH_EFFORT_ALIASES.get(effort, effort)
+    return effort
 
 
 def validate_reasoning_effort(
