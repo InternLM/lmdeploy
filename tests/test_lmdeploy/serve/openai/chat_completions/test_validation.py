@@ -411,3 +411,44 @@ def test_other_models_still_accept_medium_effort(preprocessing_client, arch):
     assert response.status_code == 200, response.text
     assert engine.call_count == 1
     assert engine.session_mgr.sessions == {}
+
+
+@pytest.mark.parametrize('api', ['chat/completions', 'responses'])
+@pytest.mark.parametrize('stream', [False, True])
+def test_gpt_oss_rejects_max_effort_before_preprocessing(preprocessing_client, api, stream):
+    client, engine = preprocessing_client
+    engine.arch = 'GptOssForCausalLM'
+    messages = [dict(role='user', content='hi')]
+    payload = dict(model='fake-model', stream=stream)
+    if api == 'responses':
+        payload.update(input=messages, reasoning={'effort': 'max'}, max_output_tokens=16)
+    else:
+        payload.update(messages=messages, reasoning_effort='max', max_completion_tokens=16)
+    response = client.post('/v1/' + api, json=payload)
+
+    assert response.status_code == 400, response.text
+    error = response.json()
+    if api == 'responses':
+        error = error['error']
+    assert error['type'] == 'invalid_request_error'
+    assert error['message'] == ("Unsupported reasoning_effort 'max'. "
+                                'Supported efforts are low, medium and high.')
+    assert engine.call_count == 0
+    assert engine.session_mgr.sessions == {}
+
+
+@pytest.mark.parametrize('options, expected_status', [
+    ({'reasoning_effort': 'low'}, 200),
+    ({'reasoning_effort': 'medium'}, 200),
+    ({'reasoning_effort': 'high'}, 200),
+    ({'chat_template_kwargs': {'reasoning_effort': 'max'}}, 400),
+])
+def test_gpt_oss_effort_validation_honors_supported_levels(preprocessing_client, options, expected_status):
+    client, engine = preprocessing_client
+    engine.arch = 'GptOssForCausalLM'
+    response = client.post('/v1/chat/completions', json=dict(
+        model='fake-model', messages=[dict(role='user', content='hi')], max_completion_tokens=16, **options))
+
+    assert response.status_code == expected_status, response.text
+    assert engine.call_count == (1 if expected_status == 200 else 0)
+    assert engine.session_mgr.sessions == {}

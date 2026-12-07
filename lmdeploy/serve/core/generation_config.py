@@ -13,8 +13,30 @@ from pydantic import BaseModel
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.utils import get_logger
 
+from .exceptions import ErrorCode, RequestError
+
 logger = get_logger('lmdeploy')
 _GENERATION_CONFIG_FIELDS = {field.name for field in dataclasses.fields(GenerationConfig)}
+
+
+_SUPPORTED_REASONING_EFFORTS_BY_ARCH: dict[str, tuple[str, ...]] = {
+    'Glm5NextForConditionalGeneration': ('low', 'high', 'max'),
+    'GptOssForCausalLM': ('low', 'medium', 'high'),
+}
+
+
+def validate_reasoning_effort(engine, effort: str | None) -> None:
+    """Reject unsupported architecture-specific reasoning effort levels."""
+    if effort is None:
+        return
+    supported = _SUPPORTED_REASONING_EFFORTS_BY_ARCH.get(engine.arch)
+    if supported is None or effort in supported:
+        return
+    model_label = f' for {engine.model_name}' if engine._has_configured_model_name else ''
+    expected = ', '.join(supported[:-1]) + f' and {supported[-1]}'
+    raise RequestError(
+        ErrorCode.INVALID_REQUEST,
+        f'Unsupported reasoning_effort {effort!r}{model_label}. Supported efforts are {expected}.')
 
 
 def _filter_gen_config(config: dict[str, Any]) -> dict[str, Any]:
