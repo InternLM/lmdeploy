@@ -112,6 +112,34 @@ def test_attention_partition_merge_ignores_empty_nan_outputs():
     torch.testing.assert_close(merged_lse, lse)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('head_dim_k', [50, 96, 100])
+@pytest.mark.parametrize('causal', [False, True])
+def test_flash_attention_non_power_of_two_head_dim_k_boundary_check(head_dim_k, causal):
+    """Regression test for axis-0 boundary check on transposed k_ptrs (#5265)."""
+    from lmdeploy.pytorch.kernels.cuda.flashattention import flash_attn_varlen_func
+
+    device = 'cuda'
+    torch.manual_seed(0)
+    num_heads, seqlen, head_dim_v = 2, 128, 64
+    q = torch.randn((seqlen, num_heads, head_dim_k), device=device, dtype=torch.float16)
+    k = torch.randn((seqlen, num_heads, head_dim_k), device=device, dtype=torch.float16)
+    v = torch.randn((seqlen, num_heads, head_dim_v), device=device, dtype=torch.float16)
+    # Poison head 1 with NaN; head 0 is finite and must not read OOB into head 1.
+    k[:, 1, 0] = float('nan')
+    cu = torch.tensor([0, seqlen], device=device, dtype=torch.int32)
+
+    out = flash_attn_varlen_func(q, k, v, cu, cu, seqlen, seqlen, causal=causal, kv_layout='shd')
+    assert not torch.isnan(out[:, 0, :]).any()
+
+    q0 = q[:, 0:1, :].transpose(0, 1).float()
+    k0 = k[:, 0:1, :].transpose(0, 1).float()
+    v0 = v[:, 0:1, :].transpose(0, 1).float()
+    ref0 = torch.nn.functional.scaled_dot_product_attention(
+        q0, k0, v0, is_causal=causal, scale=1.0 / math.sqrt(head_dim_k))[0]
+    torch.testing.assert_close(out[:, 0, :].float(), ref0, atol=2e-3, rtol=2e-3)
+
+
 def _conti_input(data, q_seqlens):
     data = [x[:l] for x, l in zip(data, q_seqlens)]
     data = torch.cat(data, dim=0)
