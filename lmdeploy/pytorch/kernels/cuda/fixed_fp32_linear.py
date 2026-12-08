@@ -89,6 +89,7 @@ def _fixed_splitk4_projection(x: torch.Tensor, weight: torch.Tensor):
 
 
 def fixed_fp32_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
+    """Project the final dimension using a fixed FP32 reduction geometry."""
     if (x.ndim < 1 or weight.ndim != 2 or x.shape[-1] != weight.shape[1]
             or x.dtype != torch.float32 or weight.dtype != torch.float32
             or not x.is_cuda or weight.device != x.device):

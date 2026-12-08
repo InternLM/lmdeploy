@@ -20,9 +20,12 @@ from lmdeploy.utils import get_logger, get_max_batch_size, get_model
 
 
 class ConfigBuilder:
-
+    """Translate the public engine options into backend, scheduler and model
+    configuration."""
     @staticmethod
     def prepare_cuda_mode(config, *, claim=True):
+        """Set the process-wide CUDA mode before initialization, optionally
+        without claiming it."""
         if config.device_type == 'cuda':
             from lmdeploy.pytorch.backends.cuda.batch_invariant import prepare_cuda_engine_mode
             prepare_cuda_engine_mode(config.enable_batch_invariant, claim=claim)
