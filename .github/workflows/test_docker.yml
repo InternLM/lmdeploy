@@ -2,6 +2,7 @@ name: test-docker
 
 on:
   push:
+    branches-ignore: [codex/cuda13-a100-ci-20261208]
     paths:
       - 'docker/**'
       - '.github/workflows/*docker.yml'

@@ -37,9 +37,9 @@ on:
         default: false
       repo_ref:
         required: false
-        description: 'Set branch or tag or commit id. Default is ""'
+        description: Target commit in the A100 validation branch
         type: string
-        default: 'main'
+        default: codex/cuda13-a100-ci-20261208
       image_tag:
         required: true
         description: 'Set docker image tag. Default is "latest"'
@@ -48,7 +48,7 @@ on:
 
 jobs:
   publish_docker_image:
-    if: github.event_name != 'workflow_dispatch' || inputs.build_mode != 'patch'
+    if: github.ref_name != 'codex/cuda13-a100-ci-20261208' && (github.event_name != 'workflow_dispatch' || inputs.build_mode != 'patch')
     runs-on: ubuntu-latest
     environment: 'prod'
     strategy:
@@ -124,7 +124,7 @@ jobs:
           docker push $RELEASE_TAG
 
   publish_ascend_docker_image:
-    if: github.event_name != 'workflow_dispatch' || inputs.build_mode != 'patch'
+    if: github.ref_name != 'codex/cuda13-a100-ci-20261208' && (github.event_name != 'workflow_dispatch' || inputs.build_mode != 'patch')
     runs-on: ubuntu-latest
     environment: 'prod'
     env:
@@ -174,16 +174,17 @@ jobs:
           docker push $TAG
 
   publish_cuda13_patch:
-    if: github.event_name == 'workflow_dispatch' && inputs.build_mode == 'patch'
+    if: github.ref_name == 'codex/cuda13-a100-ci-20261208' && github.event_name == 'workflow_dispatch' && inputs.build_mode == 'patch'
     permissions:
       contents: read
     uses: ./.github/workflows/docker_cuda13_pilot.yml
     with:
       operation: patch
-      repo_ref: ${{ inputs.repo_ref || 'main' }}
+      repo_ref: ${{ inputs.repo_ref || github.ref_name }}
       image_tag: ${{ inputs.image_tag }}
       turbomind: ${{ inputs.turbomind }}
       deepgemm_megamoe: ${{ inputs.deepgemm_megamoe }}
     secrets:
+      INNER_DOCKER_REGISTRY: ${{ secrets.INNER_DOCKER_REGISTRY }}
       CLUSTER_DOCKERHUB_USERNAME: ${{ secrets.CLUSTER_DOCKERHUB_USERNAME }}
       CLUSTER_DOCKERHUB_TOKEN: ${{ secrets.CLUSTER_DOCKERHUB_TOKEN }}

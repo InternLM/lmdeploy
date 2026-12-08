@@ -4,7 +4,8 @@ ARG CUDA_VERSION=cu128
 ARG PILOT_BASE=pilot-base
 ARG PILOT_WHEEL=pilot-wheel-turbomind
 ARG DEEPGEMM_BUILDER_STAGE=lmdeploy-wheel
-ARG PILOT_121_INPUTS=registry.h.pjlab.org.cn/ailab-puyu-puyu_gpu/lmdeploy-dev@sha256:e515fe31dd269224aea017381a565db351da38e09d9c781580692ca15077631d
+ARG PILOT_121_ENVIRONMENT=runtime-deps-pip
+ARG PILOT_121_INPUTS=scratch
 
 FROM nvidia/cuda:13.0.3-devel-ubuntu24.04 AS cu130
 ENV FLA_FLASH_KDA=0
@@ -146,7 +147,7 @@ RUN --mount=type=bind,from=deepgemm-mega-wheel,source=/mega-wheels,target=/mega-
     python /tmp/check_deepgemm_mega.py deep_gemm_mega deep_gemm
 
 # This validation branch uses a pinned A100 image for the Ubuntu and CUDA setup.
-FROM registry.h.pjlab.org.cn/ailab-puyu-puyu_gpu/lmdeploy-dev@sha256:88ca097f84474761bd05bcf8ff873ce995871d110f938e967442a7a6355769b7 AS pilot-121-environment
+FROM ${PILOT_121_ENVIRONMENT} AS pilot-121-environment
 FROM ${PILOT_121_INPUTS} AS pilot-121-inputs
 
 FROM pilot-121-environment AS pilot-base

@@ -11,6 +11,14 @@ if [[ ! "$PILOT_REPO" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ]]; then
     echo "Invalid pilot repository: $PILOT_REPO" >&2
     exit 2
 fi
+: "${PILOT_121_ENVIRONMENT:?Set the pinned A100 toolchain image}"
+: "${PILOT_121_INPUTS:?Set the pinned A100 input image}"
+for image in "$PILOT_121_ENVIRONMENT" "$PILOT_121_INPUTS"; do
+    if [[ "$image" != "$PILOT_REPO"@* || ! "${image##*@}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        echo 'Both A100 inputs must be pinned by digest in the pilot repository.' >&2
+        exit 2
+    fi
+done
 
 case "${MEGAMOE:-false}" in
     false) base_target=pilot-base ;;
@@ -43,11 +51,14 @@ esac
 sha=$(git rev-parse HEAD)
 platform=linux/amd64
 cuda=cu130
+build_args=(--build-arg "CUDA_VERSION=$cuda"
+            --build-arg "PILOT_121_ENVIRONMENT=$PILOT_121_ENVIRONMENT"
+            --build-arg "PILOT_121_INPUTS=$PILOT_121_INPUTS")
 base_build_args=(--build-arg DEEPGEMM_BUILDER_STAGE=thirdparty-wheels --build-arg DG_FORCE_BUILD=1)
 # Hash tracked inputs from the release commit, never the checkout's local edits.
 base_key=$(
     {
-        printf '%s\n' "$platform" "$cuda" "$base_target" "${base_build_args[@]}"
+        printf '%s\n' "$platform" "$base_target" "${build_args[@]}" "${base_build_args[@]}"
         git ls-tree -r "$sha" -- .dockerignore requirements requirements_cuda.txt \
             docker/Dockerfile docker/install.sh docker/prepare_3rdparty_wheel.sh docker/flashkda \
             docker/build_deepgemm_mega.sh docker/check_deepgemm_mega.py docker/cuda13_pilot_abi.py
@@ -90,7 +101,7 @@ if [[ "$operation" == patch || -z "$base_digest" ]]; then
     mkdir "$tmp/source"
     git archive "$sha" | tar -x -C "$tmp/source"
     build=(docker buildx build --progress=plain --platform "$platform"
-           --file "$tmp/source/docker/Dockerfile" --build-arg "CUDA_VERSION=$cuda"
+           --file "$tmp/source/docker/Dockerfile" "${build_args[@]}"
            "${base_cache_from[@]}"
            --provenance=false --push --metadata-file "$tmp/image.json")
 fi
@@ -131,4 +142,13 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
                 "$candidate_image" "$turbomind_mode" "${MEGAMOE:-false}"
         fi
     } >> "$GITHUB_STEP_SUMMARY"
+fi
+
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    {
+        printf 'source=%s\nbase_digest=%s\n' "$sha" "$base_digest"
+        if [[ "$operation" == patch ]]; then
+            printf 'candidate_digest=%s\n' "$candidate_digest"
+        fi
+    } >> "$GITHUB_OUTPUT"
 fi

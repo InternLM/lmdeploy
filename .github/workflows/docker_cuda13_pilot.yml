@@ -2,7 +2,7 @@ name: CUDA 13 H200 pilot base
 
 on:
   push:
-    branches: [main]
+    branches: [codex/cuda13-a100-ci-20261208]
     paths:
       - 'requirements/**'
       - 'requirements_cuda.txt'
@@ -19,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       repo_ref:
-        description: Target commit from main to prepare a base for
+        description: Target commit from the A100 validation branch
         type: string
-        default: main
+        default: codex/cuda13-a100-ci-20261208
       deepgemm_megamoe:
         description: Include the optional SM90 DeepGEMM MegaMoE provider
         type: boolean
@@ -43,6 +43,8 @@ on:
         type: boolean
         default: false
     secrets:
+      INNER_DOCKER_REGISTRY:
+        required: true
       CLUSTER_DOCKERHUB_USERNAME:
         required: true
       CLUSTER_DOCKERHUB_TOKEN:
@@ -52,15 +54,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: cuda13-h200-pilot-${{ inputs.operation || 'base' }}-${{ inputs.deepgemm_megamoe || false }}
+  group: cuda13-h200-pilot-validation-${{ inputs.operation || 'base' }}-${{ inputs.deepgemm_megamoe || false }}
   cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: [self-hosted, "${{ vars.LMDEPLOY_A100_RUNNER_LABEL || 'linux-a100' }}"]
+    if: github.repository == 'InternLM/lmdeploy' && github.ref == 'refs/heads/codex/cuda13-a100-ci-20261208'
+    runs-on: [self-hosted, linux-a100-pr]
     env:
-      PILOT_REPO: ${{ vars.LMDEPLOY_CUDA13_PILOT_REPOSITORY }}
-      PILOT_CACHE_MODE: ${{ vars.LMDEPLOY_CUDA13_PILOT_CACHE_MODE || 'registry' }}
+      PILOT_CACHE_MODE: builder
       PILOT_OPERATION: ${{ inputs.operation || 'base' }}
       IMAGE_TAG: ${{ inputs.image_tag || 'trial' }}
       TURBOMIND_MODE: ${{ inputs.turbomind || 'auto' }}
@@ -73,26 +75,82 @@ jobs:
           persist-credentials: false
       - name: Check target commit and registry
         id: registry
+        env:
+          REGISTRY: ${{ secrets.INNER_DOCKER_REGISTRY }}
+        shell: bash
         run: |
-          git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
-            echo "::error::The target commit must be in this repository's main history."
+          git merge-base --is-ancestor HEAD refs/remotes/origin/codex/cuda13-a100-ci-20261208 || {
+            echo "::error::The target commit must be in the A100 validation branch history."
             exit 1
           }
           if [[ ! -f docker/publish_cuda13_pilot.sh ]]; then
             echo "::error::The target commit predates the CUDA 13 pilot build recipe."
             exit 1
           fi
-          : "${PILOT_REPO:?Set LMDEPLOY_CUDA13_PILOT_REPOSITORY to the internal trial repository}"
-          registry=${PILOT_REPO%%/*}
-          echo "host=$registry" >> "$GITHUB_OUTPUT"
+          : "${REGISTRY:?The existing internal registry secret is required}"
+          if [[ "$REGISTRY" != registry.h.pjlab.org.cn ]]; then
+            echo '::error::The existing registry secret must select the approved internal registry.'
+            exit 1
+          fi
+          repo="$REGISTRY/ailab-puyu-puyu_gpu/lmdeploy-dev"
+          {
+            echo "PILOT_REPO=$repo"
+            echo "PILOT_121_ENVIRONMENT=$repo@sha256:88ca097f84474761bd05bcf8ff873ce995871d110f938e967442a7a6355769b7"
+            echo "PILOT_121_INPUTS=$repo@sha256:e515fe31dd269224aea017381a565db351da38e09d9c781580692ca15077631d"
+            echo "DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/cuda13-pilot-docker-XXXXXX")"
+          } >> "$GITHUB_ENV"
+          echo "host=$REGISTRY" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v3
         with:
           registry: ${{ steps.registry.outputs.host }}
           username: ${{ secrets.CLUSTER_DOCKERHUB_USERNAME }}
           password: ${{ secrets.CLUSTER_DOCKERHUB_TOKEN }}
-      - uses: docker/setup-buildx-action@v3
-        if: env.PILOT_CACHE_MODE == 'registry'
       - name: Check the selected Buildx builder
         run: docker buildx inspect --bootstrap
       - name: Build base or publish candidate
-        run: bash docker/publish_cuda13_pilot.sh "$PILOT_OPERATION"
+        id: publish
+        shell: bash
+        run: |
+          TIMEFORMAT='Pilot elapsed=%3Rs'
+          time bash docker/publish_cuda13_pilot.sh "$PILOT_OPERATION"
+      - name: Verify the published manifest and candidate
+        env:
+          SOURCE_COMMIT: ${{ steps.publish.outputs.source }}
+          BASE_DIGEST: ${{ steps.publish.outputs.base_digest }}
+          CANDIDATE_DIGEST: ${{ steps.publish.outputs.candidate_digest }}
+        shell: bash
+        run: |
+          manifest=$(docker buildx imagetools inspect "$PILOT_REPO@$BASE_DIGEST" --raw | sha256sum | cut -d ' ' -f 1)
+          test "sha256:$manifest" = "$BASE_DIGEST"
+          echo "Base manifest $BASE_DIGEST verified in the registry"
+          if [[ "$PILOT_OPERATION" == patch ]]; then
+            image="$PILOT_REPO@$CANDIDATE_DIGEST"
+            docker pull "$image"
+            test "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_COMMIT"
+            test "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.base.digest" }}')" = "$BASE_DIGEST"
+            expect_dependency=false
+            if grep -Fxq 'rfc3986==2.0.0' requirements/serve.txt; then
+              expect_dependency=true
+            fi
+            docker run --rm -i --network none --entrypoint /opt/py3/bin/python "$image" - "$expect_dependency" "$TURBOMIND_MODE" <<'PY'
+          import json
+          import sys
+          import sysconfig
+          from importlib.metadata import PackageNotFoundError, version
+          from pathlib import Path
+
+          abi = json.loads(Path('/etc/lmdeploy-build-abi.json').read_text())
+          assert abi['torch'] == version('torch') and abi['torch'].endswith('+cu130'), abi
+          assert abi['nccl'] == version('nvidia-nccl-cu13'), abi
+          try:
+              dependency = version('rfc3986')
+          except PackageNotFoundError:
+              dependency = None
+          expected = '2.0.0' if sys.argv[1] == 'true' else None
+          assert dependency == expected, (dependency, expected)
+          package = Path(sysconfig.get_path('purelib')) / 'lmdeploy' / 'turbomind'
+          native = tuple(package.glob('_turbomind*.so'))
+          assert bool(native) == (sys.argv[2] != 'disabled'), native
+          print(f'Candidate ABI {abi}; rfc3986={dependency}; TurboMind binaries={len(native)}')
+          PY
+          fi
