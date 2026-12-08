@@ -1,0 +1,119 @@
+name: CUDA 13 H200 patch base
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'requirements/**'
+      - 'requirements_cuda.txt'
+      - '.dockerignore'
+      - 'docker/Dockerfile'
+      - 'docker/install.sh'
+      - 'docker/prepare_3rdparty_wheel.sh'
+      - 'docker/flashkda/**'
+      - 'docker/build_deepgemm_mega.sh'
+      - 'docker/check_deepgemm_mega.py'
+      - 'docker/cuda13_patch_abi.py'
+      - 'docker/publish_cuda13_patch.sh'
+      - '.github/workflows/docker_cuda13_patch.yml'
+  workflow_dispatch:
+    inputs:
+      repo_ref:
+        description: Target commit from main to prepare a base for
+        type: string
+        default: main
+      deepgemm_megamoe:
+        description: Include the optional SM90 DeepGEMM MegaMoE provider
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      operation:
+        type: string
+        required: true
+      repo_ref:
+        type: string
+        required: true
+      turbomind:
+        type: string
+        default: auto
+      deepgemm_megamoe:
+        type: boolean
+        default: false
+    secrets:
+      INNER_DOCKER_REGISTRY:
+        required: true
+      CLUSTER_DOCKERHUB_USERNAME:
+        required: true
+      CLUSTER_DOCKERHUB_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuda13-h200-patch-${{ inputs.operation || 'base' }}-${{ inputs.deepgemm_megamoe || false }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name != 'push' || vars.LMDEPLOY_CUDA13_PATCH_REPOSITORY != ''
+    runs-on: [self-hosted, "${{ vars.LMDEPLOY_A100_RUNNER_LABEL || 'linux-a100-s2' }}"]
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: ${{ github.workspace }}
+      PATCH_REPO: ${{ vars.LMDEPLOY_CUDA13_PATCH_REPOSITORY }}
+      PATCH_CACHE_MODE: ${{ vars.LMDEPLOY_CUDA13_PATCH_CACHE_MODE || 'builder' }}
+      PATCH_OPERATION: ${{ inputs.operation || 'base' }}
+      TURBOMIND_MODE: ${{ inputs.turbomind || 'auto' }}
+      MEGAMOE: ${{ inputs.deepgemm_megamoe || false }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.repo_ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check target commit and registry
+        id: registry
+        env:
+          INTERNAL_REGISTRY: ${{ secrets.INNER_DOCKER_REGISTRY }}
+          PATCH_NO_PROXY: ${{ vars.LMDEPLOY_CUDA13_PATCH_NO_PROXY }}
+        shell: bash
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+            echo "::error::The target commit must be in this repository's main history."
+            exit 1
+          }
+          if [[ ! -f docker/publish_cuda13_patch.sh ]]; then
+            echo "::error::The target commit predates the CUDA 13 patch build recipe."
+            exit 1
+          fi
+          : "${PATCH_REPO:?Set LMDEPLOY_CUDA13_PATCH_REPOSITORY to the internal patch repository}"
+          : "${INTERNAL_REGISTRY:?Set INNER_DOCKER_REGISTRY to the internal registry host}"
+          registry=${PATCH_REPO%%/*}
+          if [[ "$registry" != "$INTERNAL_REGISTRY" || "$PATCH_REPO" == "$registry" ]]; then
+            echo '::error::The patch repository must be inside INNER_DOCKER_REGISTRY.'
+            exit 1
+          fi
+          direct_hosts="$registry${PATCH_NO_PROXY:+,$PATCH_NO_PROXY}"
+          {
+            echo "DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/cuda13-patch-docker-XXXXXX")"
+            echo "NO_PROXY=${NO_PROXY:+$NO_PROXY,}$direct_hosts"
+            echo "no_proxy=${no_proxy:+$no_proxy,}$direct_hosts"
+          } >> "$GITHUB_ENV"
+          echo "host=$registry" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.registry.outputs.host }}
+          username: ${{ secrets.CLUSTER_DOCKERHUB_USERNAME }}
+          password: ${{ secrets.CLUSTER_DOCKERHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+        if: env.PATCH_CACHE_MODE == 'registry'
+      - name: Check the selected Buildx builder
+        run: docker buildx inspect --bootstrap
+      - name: Build base or publish candidate
+        shell: bash
+        run: |
+          TIMEFORMAT='Patch elapsed=%3Rs'
+          time bash docker/publish_cuda13_patch.sh "$PATCH_OPERATION"

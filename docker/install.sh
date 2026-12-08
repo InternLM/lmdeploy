@@ -111,8 +111,10 @@ fi
 python - <<'PY'
 import deep_ep
 import deep_gemm
-import lmdeploy.pytorch.third_party.flash_attn_interface
 PY
+if [[ "${1:-}" != "--dependencies-only" ]]; then
+    python -c 'import lmdeploy.pytorch.third_party.flash_attn_interface'
+fi
 pip install dlslime==0.0.2.post1
 
 pip install ninja einops packaging

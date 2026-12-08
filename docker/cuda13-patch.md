@@ -1,0 +1,33 @@
+# CUDA 13 H200 patch images
+
+The `publish-docker` workflow defaults to `full`. Its manual `patch` mode packages a selected `main` commit on top of a prebuilt CUDA 13 H200 dependency image and publishes the candidate to an internal Registry.
+
+## Configure the A100 runner
+
+- Set `LMDEPLOY_CUDA13_PATCH_REPOSITORY` to the internal image repository, including the Registry host and omitting the tag. Setting it enables automatic dependency builds on `main`.
+- The workflow uses `INNER_DOCKER_REGISTRY`, `CLUSTER_DOCKERHUB_USERNAME`, and `CLUSTER_DOCKERHUB_TOKEN` for login. The repository host must match `INNER_DOCKER_REGISTRY`. Set `LMDEPLOY_CUDA13_PATCH_NO_PROXY` to a comma-separated list of any additional internal Registry authentication hosts that require a direct connection.
+- The default runner label is `linux-a100-s2`. Override it with `LMDEPLOY_A100_RUNNER_LABEL` if needed. The default cache lives on the selected builder. Set `LMDEPLOY_CUDA13_PATCH_CACHE_MODE` to `registry` to use a Buildx builder with Registry cache export.
+- For an uncached build, the runner and BuildKit need access to the CUDA base images, package repositories, and pinned third-party downloads used by `docker/Dockerfile`.
+
+## Publish a patch
+
+The `CUDA 13 H200 patch base` workflow builds the standard dependency image when tracked dependency inputs change on `main`. Its manual entry accepts a commit from `main` and can also build a base with the optional SM90 DeepGEMM MegaMoE provider.
+
+In `publish-docker`, select `build_mode=patch` and set `repo_ref` to the desired `main` commit. The publisher derives the base tag from the commit's build inputs and uses the corresponding Registry digest to assemble the patch. For a missing base, run `CUDA 13 H200 patch base` for the same commit and MegaMoE setting before retrying.
+
+`turbomind=auto` reuses the SM90a build when the native inputs and runtime ABI match. Choose `rebuild` to rerun native compilation or `disabled` for a PyTorch-only image. Set `deepgemm_megamoe` to select the matching MegaMoE base.
+
+The standard tag is `lmdeploy-main-<short-sha>-cu13.0-router<version>-YYYYMMDD`. Git uses at least eight hexadecimal digits for the unique abbreviated commit. The date uses Asia/Shanghai time. PyTorch-only and MegaMoE images include `-pytorch` and `-megamoe` before the date. Rebuilding the same commit and variant on the same day updates its tag. The job summary reports the immutable candidate digest, and the image labels identify the full source SHA and base digest.
+
+## Verify on H200
+
+Set `CANDIDATE_IMAGE` to the candidate's full `repository@sha256:…` reference. Pull it from the internal Registry and run the dependency check with the network disabled.
+
+```bash
+docker pull "$CANDIDATE_IMAGE"
+docker run --rm --gpus all --network none --entrypoint python \
+  -v "$PWD/docker/check_cuda13_patch.py:/check_cuda13_patch.py:ro" \
+  "$CANDIDATE_IMAGE" /check_cuda13_patch.py --turbomind enabled
+```
+
+Use `--turbomind disabled` for a PyTorch-only candidate and `--megamoe` for a MegaMoE candidate. Run a minimal generation with a local model for each backend being validated.

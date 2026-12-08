@@ -31,7 +31,12 @@ fi
 pip wheel -v --no-build-isolation --no-deps -w /wheels "git+https://github.com/deepseek-ai/DeepEP.git@${DEEP_EP_VERSION}"
 
 # DeepGEMM
-pip wheel -v --no-build-isolation --no-deps -w /wheels "git+https://github.com/deepseek-ai/DeepGEMM.git@${DEEP_GEMM_VERSION}"
+deepgemm_cache_args=()
+if [[ "${DG_FORCE_BUILD:-0}" == 1 ]]; then
+    deepgemm_cache_args+=(--no-cache-dir)
+fi
+pip wheel -v "${deepgemm_cache_args[@]}" --no-build-isolation --no-deps -w /wheels \
+    "git+https://github.com/deepseek-ai/DeepGEMM.git@${DEEP_GEMM_VERSION}"
 
 # Optional SM90 indexed KDA provider for the CUDA 13 runtime and dev images.
 if [[ "${CUDA_VERSION_SHORT}" == "cu130" ]]; then
