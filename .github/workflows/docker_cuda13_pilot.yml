@@ -62,6 +62,9 @@ jobs:
     if: github.repository == 'InternLM/lmdeploy' && github.ref == 'refs/heads/codex/cuda13-a100-ci-20261208'
     runs-on: [self-hosted, linux-a100-s2]
     env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: ${{ github.workspace }}
       PILOT_CACHE_MODE: builder
       PILOT_OPERATION: ${{ inputs.operation || 'base' }}
       IMAGE_TAG: ${{ inputs.image_tag || 'trial' }}
