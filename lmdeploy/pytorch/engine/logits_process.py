@@ -194,6 +194,8 @@ SeqList = list[SchedulerSequence]
 
 @dataclass
 class SamplingInputsDelta:
+    """Per-step sampling history and counters advanced between model
+    forwards."""
     num_ignore_eos: torch.Tensor = None
     random_offsets: torch.Tensor = None
     # Only the last emitted window crosses the async host/worker boundary.
@@ -203,6 +205,8 @@ class SamplingInputsDelta:
 
 @dataclass
 class SamplingInputs:
+    """Batch-aligned sampling parameters and request histories consumed by the
+    logits processor."""
     temperature: torch.Tensor = None
     bad_words: torch.LongTensor = None
     bad_mask: torch.BoolTensor = None
@@ -454,6 +458,8 @@ class FusedLogitsProcessor:
             self.guided_decoding_manager.accept_token(processor, int(token))
 
     async def accept_guided_tokens(self, next_token_ids: torch.Tensor):
+        """Advance active guided-decoding processors with the tokens actually
+        selected."""
         if self.guided_decoding_manager and self.guided_processors:
             ready_event = None
             if next_token_ids.is_cuda:
@@ -629,6 +635,7 @@ class FusedLogitsProcessor:
         return logprobs, indices.to(torch.int32)
 
     def cleanup_sessions(self, session_ids: list[int]):
+        """Discard guided-decoding state for sessions that have finished."""
         if self.guided_decoding_manager:
             for session_id in session_ids:
                 self.guided_decoding_manager.remove_processor(session_id)

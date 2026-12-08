@@ -34,7 +34,7 @@ logger = get_logger('lmdeploy')
 
 
 class FusedMoENormal:
-
+    """Dispatch block-FP8 expert work through the normal DeepEP path."""
     def __init__(
         self,
         ep_size: int,
@@ -146,6 +146,8 @@ class FusedMoENormal:
                                   x: torch.Tensor,
                                   dtype: torch.dtype | None = None,
                                   scale_fmt: str | None = None):
+        """Produce grouped FP8 activations and scales, matching the decode
+        recipe in BI mode."""
         dtype = dtype if dtype is not None else self.fp8_dtype
         scale_fmt = scale_fmt if scale_fmt is not None else self.scale_fmt
         return per_token_group_quant_fp8(x, self.block_size, dtype=dtype, scale_fmt=scale_fmt,
@@ -153,7 +155,7 @@ class FusedMoENormal:
 
 
 class FusedMoELowLatency:
-
+    """Run block-FP8 experts on low-latency DeepEP dispatch buffers."""
     def __init__(
         self,
         ep_size: int,
@@ -442,7 +444,8 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
 
 
 class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
-
+    """Select and configure the expert-parallel block-FP8 MoE
+    implementation."""
     output_scale = 1.0
 
     def __init__(self,
@@ -623,6 +626,8 @@ class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
         return _renormalize(topk_weights, self.renormalize)
 
     def fusedmoe_build(self, low_latency_mode: bool = False):
+        """Build the normal or low-latency runner with the layer's FP8 format
+        and routing topology."""
         deepep_moe = _build_deepep_moe(low_latency_mode,
                                        self.ep_size,
                                        self.ep_group,

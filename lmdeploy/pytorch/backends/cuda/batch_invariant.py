@@ -41,6 +41,8 @@ def is_batch_invariant_policy_enabled() -> bool:
 
 
 def allow_dense_dsa_prefill() -> bool:
+    """Allow the dense prefill shortcut only when the sparse arithmetic path is
+    not required."""
     from lmdeploy.pytorch import envs
     return not is_batch_invariant_policy_enabled() and not envs.mla_disable_dense_prefill
 

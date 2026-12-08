@@ -27,13 +27,16 @@ class _OrderedReduceWork(dist.Work):
             self.event.record()
 
     def wait(self, timeout=None):
+        """Wait on the future associated with the enqueued reduction."""
         self.future.wait()
         return True
 
     def is_completed(self):
+        """Query the recorded CUDA event without synchronizing the device."""
         return self.event is None or self.event.query()
 
     def get_future(self):
+        """Return the future carrying the in-place reduction result."""
         return self.future
 
 
@@ -73,6 +76,8 @@ class _RankOrderedPeerWorkspace:
 
 
     def all_reduce_(self, input):
+        """Reduce through peer memory, returning False if the tensor cannot use
+        this workspace."""
         if (not input.is_cuda or not input.is_contiguous() or input.dtype not in self.peers
                 or input.nbytes > self.input_capacity_bytes):
             return False
@@ -176,9 +181,13 @@ class BatchInvariantCudaCommunicator(DeviceCommunicator):
         self._peer_workspace = _build_rank_ordered_peer_workspace(cpu_group, device_group)
 
     def close(self):
+        """Drop the group-owned peer workspace when the communicator shuts
+        down."""
         self._peer_workspace = None
 
     def all_reduce_(self, input: torch.Tensor):
+        """Sum in rank order, using all-gather when the peer workspace cannot
+        serve the input."""
         if self.world_size == 1 or input.numel() == 0:
             return
         if self._peer_workspace is not None and self._peer_workspace.all_reduce_(input):
@@ -253,6 +262,8 @@ class CudaCommunicator(DeviceCommunicator):
             logger.info('Symmetric-memory all-reduce unavailable; using process-group fallback')
 
     def all_reduce_(self, input: torch.Tensor):
+        """Reduce in place using the first eligible provider or the process
+        group fallback."""
         if self._flashinfer is not None and self._flashinfer.all_reduce_(input):
             return
         if self._all_reduce_provider is not None and self._all_reduce_provider.all_reduce_(input):
@@ -261,6 +272,8 @@ class CudaCommunicator(DeviceCommunicator):
 
     def create_all_gather_workspace(self, gathered_width: int, device: torch.device, dtype: torch.dtype,
                                     *, dim: int = -1, reuse_sync: bool = True, capacity_bytes: int = 64 * 1024 * 1024):
+        """Prepare the optional symmetric-memory workspace for repeated
+        gathers."""
         from .symm_mem_allgather import SymmetricMemoryAllGather
 
         if not self._enable_all_gather:
@@ -273,6 +286,8 @@ class CudaCommunicator(DeviceCommunicator):
 
     def all_gather(self, input: torch.Tensor, *, dim: int = -1,
                    workspace=None, copy_output: bool = True) -> torch.Tensor:
+        """Gather along the requested dimension, reusing the supplied workspace
+        if possible."""
         if workspace is not None:
             output = workspace.all_gather(input, dim=dim, copy_output=copy_output)
             if output is not None:
@@ -280,6 +295,7 @@ class CudaCommunicator(DeviceCommunicator):
         return super().all_gather(input, dim=dim)
 
     def close(self):
+        """Release resources held by the optimized collective providers."""
         if self._flashinfer is not None:
             self._flashinfer.close()
             self._flashinfer = None

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.backends.cuda import batch_invariant
-from lmdeploy.pytorch.nn.gated_delta import build_rmsnorm_gated
+from lmdeploy.pytorch.nn.norm import RMSNormGated
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 
@@ -14,7 +14,7 @@ def norm(monkeypatch, width, dtype, activation='sigmoid', **kwargs):
     for kernel in (layer_norm_gated_fwd_kernel, layer_norm_gated_fwd_kernel1):
         monkeypatch.setattr(kernel.fn, 'configs', kernel.fn.configs)
     monkeypatch.setattr(batch_invariant, '_BATCH_INVARIANT_POLICY_ENABLED', True)
-    return build_rmsnorm_gated(width, eps=1e-5, activation=activation, device='cuda', dtype=dtype, **kwargs)
+    return RMSNormGated(width, eps=1e-5, activation=activation, device='cuda', dtype=dtype, **kwargs)
 
 
 @pytest.mark.parametrize('width', [64, 128, 256, 512, 1024, 4096])

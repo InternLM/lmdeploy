@@ -89,6 +89,7 @@ class PeerExpertReturn:
 
     @classmethod
     def create(cls, group, hidden, topk):
+        """Create a shared expert-return arena for the ranks in the group."""
         rank, world = dist.get_rank(group), group.size()
         device = torch.cuda.current_device()
         uuid = getattr(torch.cuda.get_device_properties(device), 'uuid', None)
@@ -153,6 +154,8 @@ class PeerExpertReturn:
         return owner
 
     def combine(self, experts, indices, recv_ids, ingress_handle, ids, weights, scale, dtype):
+        """Return expert terms to their owner rank and reduce them in slot
+        order."""
         from .ep_invariant import reduce_expert_slots
         assert ids.size(0) <= PEER_RETURN_CAPACITY
         # Use the existing system-scope release/acquire CAS epoch protocol.
@@ -168,6 +171,8 @@ class PeerExpertReturn:
         return reduce_expert_slots(self.storage[:ids.size(0)], ids, weights, scale, dtype)
 
     def close(self):
+        """Synchronize outstanding arena accesses before releasing CUDA IPC
+        storage."""
         torch.cuda.synchronize(self.arena.device)
         dist.barrier(group=self.group)
         self.peers = self.signals = self.mapped = None

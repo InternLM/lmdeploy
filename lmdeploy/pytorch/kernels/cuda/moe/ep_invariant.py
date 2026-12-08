@@ -98,6 +98,8 @@ def _pack_expert_slots_kernel(Experts, Indices, Ids, Out,
 
 
 def pack_expert_slots(experts, indices, ids):
+    """Pack expert contributions in per-token top-k slots before transporting
+    them."""
     num_tokens, top_k = ids.shape
     hidden = experts.size(1)
     out = experts.new_empty((num_tokens, top_k * hidden))
@@ -136,6 +138,8 @@ def _reduce_expert_slots_kernel(
 
 
 def reduce_expert_slots(packed, ids, weights, scale, dtype):
+    """Apply routing weights and accumulate the packed slots in a fixed
+    order."""
     num_tokens, top_k = ids.shape
     hidden = packed.size(1) // top_k
     out = torch.empty((num_tokens, hidden), dtype=dtype, device=packed.device)

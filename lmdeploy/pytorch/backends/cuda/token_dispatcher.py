@@ -126,6 +126,8 @@ class DeepEPBuffer:
 
     @classmethod
     def destroy(cls):
+        """Release owned peer-return arenas and explicitly managed DeepEP
+        buffers."""
         if not cls._explicitly_destroy:
             return False
         for owner in cls._peer_returns.values():
@@ -146,6 +148,8 @@ class DeepEPBuffer:
 
     @classmethod
     def get_peer_return(cls, group, hidden, topk):
+        """Reuse a peer-return arena keyed by group, shape and device, or
+        decline the fast path."""
         if group.size() not in (4, 8) or hidden * topk > 32768:
             return None
         key = (group, hidden, topk, torch.cuda.current_device())
@@ -204,6 +208,8 @@ class DeepEPBuffer:
         num_experts: int,
         hidden_bytes: int,
     ):
+        """Size the shared communication buffer for normal and low-latency
+        dispatch."""
         if cls._buffer_common is not None:
             # Match dlblas/DeepEP's process-wide common buffer lifetime.
             return cls._buffer_common
@@ -242,6 +248,8 @@ class DeepEPBuffer:
 
     @classmethod
     def get_buffer_normal(cls, group: dist.ProcessGroup, hidden_bytes: int, config=None):
+        """Reserve enough NVLink and RDMA space for both normal dispatch and
+        combine."""
         num_nvl_bytes, num_rdma_bytes = 0, 0
         configs = (config,) if config is not None else (
             Buffer.get_dispatch_config(group.size()), Buffer.get_combine_config(group.size()))
@@ -610,6 +618,7 @@ class DeepEPTokenDispatcherNormal(TokenDispatcherImpl):
                     group, hidden_size * self.params_bytes, config=config)
 
     def get_buffer(self):
+        """Return the normal-mode buffer for this dispatcher."""
         return self.buffer_normal
 
     def dispatch(
@@ -722,6 +731,7 @@ class DeepEPTokenDispatcherNormal(TokenDispatcherImpl):
         return combined_x, event
 
     def release(self):
+        """Forget the handle for the preceding normal dispatch."""
         self.handle = None
         self.topk_idx = None
         self.topk_weights = None
@@ -758,6 +768,7 @@ class DeepEPTokenDispatcherLowLatency(TokenDispatcherImpl):
         self.return_recv_hook = return_recv_hook
 
     def get_buffer(self):
+        """Return the low-latency buffer used for masked expert batches."""
         return self.buffer_low_latency
 
     def dispatch(
