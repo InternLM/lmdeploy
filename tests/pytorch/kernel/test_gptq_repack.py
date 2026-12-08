@@ -777,6 +777,7 @@ def test_loader_flushes_leftover_through_rename_pipeline():
     loader._shard_paths = ['shard_b', 'shard_a']
     loader._weight_type = 'safetensors'
     loader._prefix = None
+    loader._runai_uri = None
     loader._get_weights_iterator = lambda path: iter(shards[path])
 
     loader.load_model_weights(model, normalize_quant=True)
