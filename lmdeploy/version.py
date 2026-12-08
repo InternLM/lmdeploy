@@ -2,6 +2,7 @@
 
 __version__ = '0.18.0'
 short_version = __version__
+_cuda13_pilot_validation = 'a100-python-20261208'
 
 
 def parse_version_info(version_str: str) -> tuple:
