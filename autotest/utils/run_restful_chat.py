@@ -1224,18 +1224,28 @@ def start_proxy_server(log_path, port, case_name: str = 'default'):
 
     proxy_url = f'http://{DEFAULT_SERVER}:{port}'  # noqa: E231, E261
     try:
-        response = requests.get(f'{proxy_url}/list_workers', timeout=5)
-        if response.status_code == 200:
-            print(f'Terminating existing nodes on proxy {proxy_url}')
-            for node_url in response.json()['urls']:
-                try:
-                    requests.get(f'{node_url}/terminate', timeout=10)
-                except requests.exceptions.RequestException:
-                    pass
-                requests.post(f'{proxy_url}/nodes/remove', json={'url': node_url}, timeout=10)
-            time.sleep(5)
-    except requests.exceptions.RequestException:
-        pass
+        workers_response = requests.get(f'{proxy_url}/list_workers', timeout=5)
+        workers_response.raise_for_status()
+        payload = workers_response.json()
+        node_urls = payload.get('urls') if isinstance(payload, dict) else None
+        if not isinstance(node_urls, list) or any(not isinstance(url, str) or not url for url in node_urls):
+            raise ValueError('Invalid /list_workers response: expected "urls" to be a list of non-empty strings')
+        print(f'Terminating existing nodes on proxy {proxy_url}')
+        for node_url in node_urls:
+            try:
+                requests.get(f'{node_url}/terminate', timeout=10)
+            except requests.exceptions.RequestException:
+                pass
+            try:
+                remove_response = requests.post(f'{proxy_url}/nodes/remove', json={'url': node_url}, timeout=10)
+                remove_response.raise_for_status()
+            except requests.exceptions.RequestException as exc:
+                print(f'Failed to remove router worker {node_url}: {exc}')
+        time.sleep(5)
+    except requests.exceptions.ConnectionError:
+        pass  # No router needs cleaning up on the first launch.
+    except (requests.exceptions.RequestException, ValueError) as exc:
+        print(f'Failed to clean up existing router workers: {exc}')
 
     cmd = f'lmdeploy-router --host {DEFAULT_SERVER} --port {port} --policy round_robin'
 

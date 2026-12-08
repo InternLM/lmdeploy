@@ -60,6 +60,8 @@ curl -X POST http://127.0.0.1:8000/nodes/remove \
 
 LMDeploy Router 也支持 `/nodes/add` 和 `/nodes/remove`。请求格式和部署细节请参考其 [LMDeploy 支持指南](https://github.com/DeepLink-org/router/blob/main/docs/lmdeploy_support_guide.md)。旧 proxy 的 Swagger UI 和 `proxy_config.json` 不再提供。
 
+旧的 `/nodes/terminate_all` 接口不再提供。如需停止 API server，请终止自己管理的进程；如果启动时启用了 `--allow-terminate-by-client`，也可以直接向各 API server 发送 `GET /terminate`。随后通过 `POST /nodes/remove` 从 Router 注销对应的 URL；注销 worker 不会终止其进程。
+
 ## Prefill/Decode 分离部署
 
 PD 分离部署时，使用 LMDeploy 专用模式启动 Router：

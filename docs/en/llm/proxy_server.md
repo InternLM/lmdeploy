@@ -60,6 +60,8 @@ curl -X POST http://127.0.0.1:8000/nodes/remove \
 
 LMDeploy Router also supports `/nodes/add` and `/nodes/remove`. See its [LMDeploy support guide](https://github.com/DeepLink-org/router/blob/main/docs/lmdeploy_support_guide.md) for request formats and deployment details. The old proxy's Swagger UI and `proxy_config.json` are no longer provided.
 
+The old `/nodes/terminate_all` endpoint is no longer available. To stop API servers, terminate the processes you own or, if they were started with `--allow-terminate-by-client`, send `GET /terminate` directly to each API server. Use `POST /nodes/remove` to unregister their URLs from the router; unregistering a worker does not terminate its process.
+
 ## Prefill/Decode Disaggregation
 
 For PD disaggregation, start the router with the LMDeploy-specific mode:
