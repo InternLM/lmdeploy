@@ -34,6 +34,12 @@ if [[ "$operation" == patch ]]; then
     fi
 fi
 
+cache_mode=${PILOT_CACHE_MODE:-registry}
+case "$cache_mode" in
+    registry|builder) ;;
+    *) echo "Unsupported pilot cache mode: $cache_mode" >&2; exit 2 ;;
+esac
+
 sha=$(git rev-parse HEAD)
 platform=linux/amd64
 cuda=cu130
@@ -47,7 +53,17 @@ base_key=$(
     } | sha256sum | cut -d ' ' -f 1
 )
 base_tag="$PILOT_REPO:base-h200-$base_key"
-base_cache="$PILOT_REPO:cache-$base_target"
+base_cache_from=()
+base_cache_to=()
+wheel_cache_args=()
+if [[ "$cache_mode" == registry ]]; then
+    base_cache="$PILOT_REPO:cache-$base_target"
+    wheel_cache="$PILOT_REPO:cache-$wheel_target"
+    base_cache_from+=(--cache-from "type=registry,ref=$base_cache")
+    base_cache_to+=(--cache-to "type=registry,ref=$base_cache,mode=max")
+    wheel_cache_args+=(--cache-from "type=registry,ref=$wheel_cache"
+                       --cache-to "type=registry,ref=$wheel_cache,mode=max")
+fi
 printf 'Source commit %s\nBase tag %s\n' "$sha" "$base_tag"
 
 tmp=$(mktemp -d)
@@ -74,14 +90,14 @@ if [[ "$operation" == patch || -z "$base_digest" ]]; then
     git archive "$sha" | tar -x -C "$tmp/source"
     build=(docker buildx build --progress=plain --platform "$platform"
            --file "$tmp/source/docker/Dockerfile" --build-arg "CUDA_VERSION=$cuda"
-           --cache-from "type=registry,ref=$base_cache"
+           "${base_cache_from[@]}"
            --provenance=false --push --metadata-file "$tmp/image.json")
 fi
 
 if [[ "$operation" == base && -z "$base_digest" ]]; then
     "${build[@]}" --target "$base_target" \
         --build-arg DEEPGEMM_BUILDER_STAGE=thirdparty-wheels \
-        --cache-to "type=registry,ref=$base_cache,mode=max" \
+        "${base_cache_to[@]}" \
         --label "org.opencontainers.image.revision=$sha" \
         --tag "$base_tag" "$tmp/source"
     base_digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$tmp/image.json")
@@ -90,7 +106,6 @@ fi
 base_image="$PILOT_REPO@$base_digest"
 printf 'Base image %s\n' "$base_image"
 if [[ "$operation" == patch ]]; then
-    wheel_cache="$PILOT_REPO:cache-$wheel_target"
     run_id=${GITHUB_RUN_ID:-$(date -u +%Y%m%d%H%M%S)}
     attempt=${GITHUB_RUN_ATTEMPT:-1}
     candidate_tag="$PILOT_REPO:candidate-$image_tag-${sha:0:12}-$run_id-$attempt"
@@ -98,8 +113,7 @@ if [[ "$operation" == patch ]]; then
         --build-arg "PILOT_BASE=$base_image" \
         --build-arg "PILOT_WHEEL=$wheel_target" \
         "${native_cache[@]}" \
-        --cache-from "type=registry,ref=$wheel_cache" \
-        --cache-to "type=registry,ref=$wheel_cache,mode=max" \
+        "${wheel_cache_args[@]}" \
         --label "org.opencontainers.image.revision=$sha" \
         --label "org.opencontainers.image.base.digest=$base_digest" \
         --tag "$candidate_tag" "$tmp/source"
