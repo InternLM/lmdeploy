@@ -60,7 +60,7 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'InternLM/lmdeploy' && github.ref == 'refs/heads/codex/cuda13-a100-ci-20261208'
-    runs-on: [self-hosted, linux-a100-pr]
+    runs-on: [self-hosted, linux-a100-s2]
     env:
       GIT_CONFIG_COUNT: '1'
       GIT_CONFIG_KEY_0: safe.directory
