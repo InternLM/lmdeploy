@@ -124,3 +124,54 @@ def test_bounded_top_p_graph_and_mixed_batch(monkeypatch):
     topp.fill_(.7)
     graph.replay()
     assert torch.equal(output, _filter_topp_sorted_(scores.clone(), topp))
+
+
+@pytest.mark.parametrize('tile', [0, 127, 128])
+def test_probability_scan_does_not_lose_small_tile(tile):
+    from lmdeploy.pytorch.kernels.cuda.fixed_cumsum import fixed_probability_cumsum
+
+    x = torch.zeros(1, (tile + 2) * 128, device='cuda')
+    x[0, (tile + 1) * 128 - 1] = 2**-30
+    x[0, -1] = 1
+    assert torch.equal(fixed_probability_cumsum(x), x.double().cumsum(1).float())
+
+
+def test_top_p_keeps_a_contiguous_prefix(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import batch_invariant
+    from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
+
+    monkeypatch.setattr(batch_invariant, '_BATCH_INVARIANT_POLICY_ENABLED', True)
+    logits = 4 * torch.randn(1, 154880, device='cuda', generator=torch.Generator(device='cuda').manual_seed(77))
+    threshold = 0.9995788335800171
+    reference = None
+    for batch in (1, 4):
+        rows = logits.new_zeros(batch, logits.size(1))
+        rows[-1] = logits
+        processor = FusedLogitsProcessor(SamplingInputs(batch_size=batch, max_top_k=0,
+                                                        top_p=logits.new_full((batch,), threshold)))
+        probs, indices = (t[-1] for t in processor.get_probs(rows))
+        keep = probs > 0
+        assert not ((~keep[:-1]) & keep[1:]).any()
+        sorted_logits = logits[0, indices].double()
+        masses = sorted_logits.softmax(0).cumsum(0)
+        assert keep[0] and torch.equal(keep[1:], masses[:-1] <= threshold)
+        if reference is not None:
+            assert all(torch.equal(a, b) for a, b in zip(reference, (probs, indices)))
+        reference = probs, indices
+
+
+def test_top_p_strides_and_exact_threshold(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import batch_invariant
+    from lmdeploy.pytorch.engine.logits_process import _filter_topp_sorted_
+
+    monkeypatch.setattr(batch_invariant, '_BATCH_INVARIANT_POLICY_ENABLED', True)
+    # Four equal logits make each prefix a multiple of exactly 1/4.
+    storage = torch.full((8, 9), 17., device='cuda')
+    scores = storage[::2, 1::2]
+    scores.zero_()
+    top_p = scores.new_tensor([0., -1., .25, -1., .5, -1., 1., -1.])[::2]
+    expected = storage.clone()
+    for row, count in enumerate((1, 2, 3, 4)):
+        expected[2 * row, 1 + 2 * count::2] = -float('inf')
+    assert _filter_topp_sorted_(scores, top_p) is scores
+    assert torch.equal(storage, expected)

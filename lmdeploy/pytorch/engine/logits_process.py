@@ -89,23 +89,18 @@ def _filter_topp_sorted_(scores: torch.Tensor, topp: torch.Tensor, filter_value:
     """Filter topp on sorted scores."""
     from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
     invariant = is_batch_invariant_policy_enabled()
-    softmax_scores = scores.softmax(-1, dtype=torch.float32) if invariant else scores.softmax(-1)
-    filtered_scores = scores
     if invariant and scores.is_cuda:
-        from lmdeploy.pytorch.kernels.cuda.fixed_cumsum import fixed_probability_cumsum
-        if 0 < max_top_k < scores.size(1):
-            # Top-k already masked the tail; retain full-width softmax rounding, but skip zero CDF tiles.
-            filtered_scores = scores[:, :max_top_k]
-            softmax_scores = softmax_scores[:, :max_top_k].contiguous()
-        cumulative = fixed_probability_cumsum(softmax_scores)
-    else:
-        cumulative = softmax_scores.cumsum(1)
-    cum_scores = cumulative - softmax_scores
-    mask = cum_scores > topp[:, None]
+        from lmdeploy.pytorch.kernels.cuda.fixed_cumsum import filter_top_p_sorted_
+        # Top-k has already masked the tail; its unnormalized mass is zero.
+        active = scores[:, :max_top_k] if 0 < max_top_k < scores.size(1) else scores
+        filter_top_p_sorted_(active, topp, filter_value)
+        return scores
+    softmax_scores = scores.softmax(-1, dtype=torch.float32) if invariant else scores.softmax(-1)
+    mask = (softmax_scores.cumsum(1) - softmax_scores) > topp[:, None]
     if invariant:
         mask &= topp[:, None] < 1.0
     mask[:, 0] = False  # keep at least one
-    filtered_scores.masked_fill_(mask, filter_value)
+    scores.masked_fill_(mask, filter_value)
     return scores
 
 
