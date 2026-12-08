@@ -101,6 +101,8 @@ jobs:
             echo "PILOT_121_ENVIRONMENT=$repo@sha256:88ca097f84474761bd05bcf8ff873ce995871d110f938e967442a7a6355769b7"
             echo "PILOT_121_INPUTS=$repo@sha256:e515fe31dd269224aea017381a565db351da38e09d9c781580692ca15077631d"
             echo "DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/cuda13-pilot-docker-XXXXXX")"
+            echo "NO_PROXY=${NO_PROXY:+$NO_PROXY,}$REGISTRY,h.pjlab.org.cn"
+            echo "no_proxy=${no_proxy:+$no_proxy,}$REGISTRY,h.pjlab.org.cn"
           } >> "$GITHUB_ENV"
           echo "host=$REGISTRY" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v3
@@ -109,20 +111,9 @@ jobs:
           username: ${{ secrets.CLUSTER_DOCKERHUB_USERNAME }}
           password: ${{ secrets.CLUSTER_DOCKERHUB_TOKEN }}
       - name: Check the selected Buildx builder
-        run: docker buildx inspect --bootstrap
-      - name: Probe registry access from this runner
-        shell: bash
         run: |
           docker buildx version
-          for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; do
-            if [[ -n "${!name-}" ]]; then printf '%s is set\n' "$name"; fi
-          done
-          if docker buildx imagetools inspect "$PILOT_121_INPUTS" --raw >/dev/null; then
-            echo 'Buildx fetched the pinned input manifest'
-          else
-            echo 'Buildx failed to fetch the pinned input manifest'
-            docker pull "$PILOT_121_INPUTS"
-          fi
+          docker buildx inspect --bootstrap
       - name: Build base or publish candidate
         id: publish
         shell: bash
