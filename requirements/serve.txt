@@ -19,8 +19,7 @@ opentelemetry-semantic-conventions==0.66b2
 prometheus_client
 protobuf>=6.33.5,<8
 requests>=2.25,<3
+rfc3986==2.0.0
 timm!=1.0.23
 typing-extensions>=4.12,<5
 urllib3>=1.26,<3
-
-rfc3986==2.0.0
