@@ -60,7 +60,7 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'InternLM/lmdeploy' && github.ref == 'refs/heads/codex/cuda13-a100-ci-20261208'
-    runs-on: [self-hosted, linux-a100-s2]
+    runs-on: [self-hosted, linux-a100-pr]
     env:
       GIT_CONFIG_COUNT: '1'
       GIT_CONFIG_KEY_0: safe.directory
@@ -161,3 +161,36 @@ jobs:
           print(f'Candidate ABI {abi}; rfc3986={dependency}; TurboMind binaries={len(native)}')
           PY
           fi
+      - name: Check out the Python-only follow-up
+        if: inputs.operation == 'patch' && inputs.image_tag == 'ci-historical' && steps.publish.outputs.source == '79eabcf0e058a0a68af221ab235d025891499090'
+        uses: actions/checkout@v4
+        with:
+          ref: 19ee03231d3812f87052886bc61f677e2993f4cf
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify a Python-only patch on the same builder
+        if: inputs.operation == 'patch' && inputs.image_tag == 'ci-historical' && steps.publish.outputs.source == '79eabcf0e058a0a68af221ab235d025891499090'
+        shell: bash
+        run: |
+          source=$(git rev-parse HEAD)
+          test "$source" = 19ee03231d3812f87052886bc61f677e2993f4cf
+          git merge-base --is-ancestor "$source" refs/remotes/origin/codex/cuda13-a100-ci-20261208
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = lmdeploy/version.py
+          report=$(mktemp "$RUNNER_TEMP/cuda13-pilot-python-XXXXXX")
+          TIMEFORMAT='Pilot Python elapsed=%3Rs'
+          { time IMAGE_TAG=ci-python bash docker/publish_cuda13_pilot.sh patch; } 2>&1 | tee "$report"
+          base=sha256:ceaf5b16abc32354aa96cb1cb02439b5360b007d919118208450eb2b56f507d9
+          grep -Fx "Base image $PILOT_REPO@$base" "$report"
+          step=$(sed -n -E 's/^#([0-9]+) \[pilot-turbomind [^]]+\] RUN .*build_turbomind_h200.sh.*/\1/p' "$report")
+          test -n "$step"
+          grep -Fx "#$step CACHED" "$report"
+          image=$(sed -n 's/^Candidate image //p' "$report")
+          docker pull "$image"
+          test "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$source"
+          test "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.base.digest" }}')" = "$base"
+          docker run --rm -i --network none --entrypoint /opt/py3/bin/python "$image" - <<'PY'
+          from lmdeploy.version import _cuda13_pilot_validation
+
+          assert _cuda13_pilot_validation == 'a100-python-20261208'
+          print('Python-only candidate contains the new source marker')
+          PY
