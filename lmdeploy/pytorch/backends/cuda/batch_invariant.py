@@ -151,8 +151,19 @@ def apply_batch_invariant_policy(config: BackendConfig,
     _BATCH_INVARIANT_POLICY_ENABLED = True
 
 
-def validate_batch_invariant_quantization(model_config, *, ep_size: int = 1):
-    """Limit quantized support to the validated GLM blocked-FP8 recipe."""
+def _is_qwen35_online_moe_fp8(model_config, tp_size, dp_size, ep_size):
+    hf = model_config.hf_config
+    if getattr(hf, 'model_type', None) != 'qwen3_5_moe' or (tp_size, dp_size, ep_size) != (4, 1, 1):
+        return False
+    # Identify the validated 35B-A3B architecture, not the checkpoint directory name.
+    text = hf.text_config
+    return ((text.num_hidden_layers, text.hidden_size, text.num_experts, text.num_experts_per_tok) == (40, 2048, 256, 8)
+            and model_config.fp32_lm_head and model_config.quant_config.fp8_quant_scope == 'moe_only'
+            and (getattr(hf, 'quantization_config', None) or {}).get('lmdeploy_patched') is True)
+
+
+def validate_batch_invariant_quantization(model_config, *, ep_size: int = 1, tp_size: int = 1, dp_size: int = 1):
+    """Limit quantized BI to validated model, topology and FP8 recipes."""
     quant = model_config.quant_config
     if quant.quant_method is None:
         if ep_size > 1 and not (getattr(getattr(model_config, 'hf_config', None), 'model_type', None) == 'glm5_next'
@@ -160,7 +171,8 @@ def validate_batch_invariant_quantization(model_config, *, ep_size: int = 1):
             raise ValueError('enable_batch_invariant BF16 EP requires GLM-5.3 BF16 and EP4/EP8.')
         return
     supported = (
-        getattr(model_config.hf_config, 'model_type', None) == 'glm5_next'
+        (getattr(model_config.hf_config, 'model_type', None) == 'glm5_next'
+         or _is_qwen35_online_moe_fp8(model_config, tp_size, dp_size, ep_size))
         and model_config.dtype == torch.bfloat16
         and quant.quant_method == 'fp8'
         and quant.quant_dtype == torch.float8_e4m3fn
@@ -170,4 +182,5 @@ def validate_batch_invariant_quantization(model_config, *, ep_size: int = 1):
     )
     if not supported:
         raise ValueError('enable_batch_invariant supports quantized model weights only for GLM-5.3 '
+                         'or Qwen3.5-35B-A3B online MoE-only FP8 (TP4/DP1/EP1, FP32 head); both require '
                          'dynamic E4M3 FP8, 128x128 blocks, float scales and BF16 activations.')

@@ -797,8 +797,7 @@ class ArgumentHelper:
                                    'DP4/EP4 or DP8/EP8 with TP1; '
                                    'microbatch and non-EP DP+TP are unsupported. Prefix/eviction guarantees are '
                                    'model-specific; GLM53 has dedicated invariant recompute support. Sampling '
-                                   'determinism also depends on request seeding. Can also be enabled with '
-                                   'LMDEPLOY_ENABLE_BATCH_INVARIANT=1.')
+                                   'determinism also depends on request seeding. Default: off.')
 
     @staticmethod
     def communicator(parser):
