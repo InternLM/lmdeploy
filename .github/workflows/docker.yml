@@ -21,6 +21,20 @@ on:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
+      build_mode:
+        description: Select the Docker release build mode
+        type: choice
+        options: [full, patch]
+        default: full
+      turbomind:
+        description: TurboMind build mode for the CUDA 13 H200 patch
+        type: choice
+        options: [auto, rebuild, disabled]
+        default: auto
+      deepgemm_megamoe:
+        description: Include the optional SM90 DeepGEMM MegaMoE provider in the patch
+        type: boolean
+        default: false
       repo_ref:
         required: false
         description: 'Set branch or tag or commit id. Default is ""'
@@ -34,6 +48,7 @@ on:
 
 jobs:
   publish_docker_image:
+    if: github.event_name != 'workflow_dispatch' || inputs.build_mode != 'patch'
     runs-on: ubuntu-latest
     environment: 'prod'
     strategy:
@@ -109,6 +124,7 @@ jobs:
           docker push $RELEASE_TAG
 
   publish_ascend_docker_image:
+    if: github.event_name != 'workflow_dispatch' || inputs.build_mode != 'patch'
     runs-on: ubuntu-latest
     environment: 'prod'
     env:
@@ -156,3 +172,18 @@ jobs:
           echo $TAG
           docker build . -t ${TAG} -f docker/Dockerfile_ascend_a3 --platform linux/arm64
           docker push $TAG
+
+  publish_cuda13_patch:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_mode == 'patch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker_cuda13_pilot.yml
+    with:
+      operation: patch
+      repo_ref: ${{ inputs.repo_ref || 'main' }}
+      image_tag: ${{ inputs.image_tag }}
+      turbomind: ${{ inputs.turbomind }}
+      deepgemm_megamoe: ${{ inputs.deepgemm_megamoe }}
+    secrets:
+      CLUSTER_DOCKERHUB_USERNAME: ${{ secrets.CLUSTER_DOCKERHUB_USERNAME }}
+      CLUSTER_DOCKERHUB_TOKEN: ${{ secrets.CLUSTER_DOCKERHUB_TOKEN }}
