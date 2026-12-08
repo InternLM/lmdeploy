@@ -215,6 +215,8 @@ def finish_engine(t, status):
              'gen_ai.usage.cached_tokens': t.cached_tokens, 'lmdeploy.backend': t.backend,
              'gen_ai.usage.cache_read.input_tokens': t.cached_tokens,
              'lmdeploy.finish_reason': t.finish_reason,
+             'lmdeploy.requested_max_output_tokens': t.requested_max_output_tokens,
+             'lmdeploy.max_output_tokens': t.max_output_tokens,
              'lmdeploy.token_counts_complete': t.token_counts_complete,
              'gen_ai.latency.e2e': t.elapsed_seconds,
              'gen_ai.latency.time_to_first_token':

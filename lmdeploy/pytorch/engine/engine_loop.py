@@ -442,19 +442,21 @@ class EngineLoop:
                 msg.resp.first_token_timestamp = new_token_timestamp
             # Prefetch can preempt a completed prefill before its output is
             # consumed. Only rows admitted by is_run may freeze the summary.
-            if (TRACE_ENABLED and model_inputs is not None and not model_inputs.is_decoding
-                    and msg.prefill_trace is not None):
-                msg.prefill_trace.accept()
-            # Only the terminal output needs this frozen summary. Repeating it
-            # on every decode token adds IPC cost and provides no new data.
-            prefill_trace = msg.prefill_trace if TRACE_ENABLED and finish else None
+            # The service may complete a content stop before native FINISH.
+            # Retain the summary on the response until its first API read, so
+            # coalesced SUCCESS outputs cannot discard it.
+            prefill_trace = msg.prefill_trace if TRACE_ENABLED else None
+            if prefill_trace is not None:
+                if model_inputs is not None and not model_inputs.is_decoding:
+                    prefill_trace.accept()
+                if prefill_trace.summary is not None and not prefill_trace.published:
+                    msg.resp.prefill_summary = prefill_trace.summary
+                    prefill_trace.published = True
             req_metrics = RequestMetrics(new_token_timestamp,
                                          msg.engine_events,
                                          spec_info=spec_info,
                                          cached_tokens=msg.cached_tokens,
                                          first_token_timestamp=msg.resp.first_token_timestamp)
-            if prefill_trace is not None and prefill_trace.summary is not None:
-                req_metrics.prefill = prefill_trace.summary
             out = InferOutput(session_id=session_id,
                               resp=msg.resp,
                               finish=finish,

@@ -25,6 +25,7 @@ class PrefillTrace:
     """One accumulator per input turn, frozen after accepted prefill output."""
 
     summary: PrefillMetrics | None = None
+    published: bool = False
     invalid: bool = False
     chunks: int = 0
     tokens: int = 0

@@ -7,6 +7,7 @@ No model inputs or generated text are recorded.
 import asyncio
 import contextvars
 import functools
+import inspect
 import json
 import math
 import time
@@ -90,6 +91,9 @@ class RequestTrace:
         self.prefill_metrics = None
         self.generated_tokens = 0  # Native count, including stop tokens; used for timing.
         self.output_tokens = None  # API count from GenOut, after stop-token filtering.
+        self.requested_max_output_tokens = None
+        self.max_output_tokens = None
+        self.reasoning_tokens = None
         self.finish_reason = None
         self.finished = False
         self.engine_status = None
@@ -121,6 +125,19 @@ class RequestTrace:
     def token_counts_complete(self):
         return (self.terminal and self.engine_status == 'success'
                 and all(value is not None for value in (self.prompt_tokens, self.output_tokens, self.cached_tokens)))
+
+    @otel_trace.fail_open
+    def record_reasoning(self, parser):
+        self.reasoning_tokens = getattr(parser, 'reasoning_tokens', None)
+
+    @otel_trace.fail_open
+    def record_output_budget(self, source, requested=False):
+        config = source if requested else getattr(source, 'gen_config', None)
+        value = getattr(config, 'max_new_tokens', None)
+        if requested:
+            self.requested_max_output_tokens = value
+        else:
+            self.max_output_tokens = value
 
     def observe(self, output):
         if self._native_failed:
@@ -257,11 +274,15 @@ def _finish_prompt(trace, status, http_status):
     if not trace.finished:
         trace.finish('error' if status == 'error' else 'cancelled')
     observed = trace.output_observation
+    otel_trace.attributes(trace.otel_span, {'lmdeploy.reasoning_tokens': trace.reasoning_tokens})
     otel_trace.finish(trace.otel_span, trace.engine_status, end_ns=trace.end_ns,
                       http_status=http_status, output=observed.summary() if observed is not None else None)
 
 
 def trace_preprocess(func):
+    parameters = tuple(inspect.signature(func).parameters)
+    config_position = parameters.index('gen_config') if 'gen_config' in parameters else None
+
     @functools.wraps(func)
     async def wrapped(*args, **kwargs):
         prompt_index = kwargs.pop('trace_prompt_index', None)
@@ -275,6 +296,10 @@ def trace_preprocess(func):
         trace = _create_trace(engine, prompt_index, choice_index, model or kwargs.get('adapter_name'))
         if trace is None:
             return await func(*args, **kwargs)
+        config = kwargs.get('gen_config')
+        if config_position is not None and len(args) > config_position:
+            config = args[config_position]
+        trace.record_output_budget(config, requested=True)
         try:
             request = await func(*args, **kwargs)
         except BaseException as exc:
@@ -284,6 +309,7 @@ def trace_preprocess(func):
         if model is None:
             trace.model = otel_trace.metadata_string(getattr(request, 'adapter_name', None) or trace.model)
         trace.prompt_tokens = request.input_token_len
+        trace.record_output_budget(request)
         request.trace = trace
         return request
     return wrapped

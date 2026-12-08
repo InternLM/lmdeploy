@@ -186,6 +186,70 @@ class TimingTests(RecordTestCase):
         self.assertEqual([p.trace.prompt_index for pair in pairs for p in pair], [0, 1, 0, 1])
         self.assertIsNone(obs.request_outcome_context.get())
 
+    def test_output_budget_and_reasoning_are_prompt_scoped(self):
+        @obs.trace_preprocess
+        async def prepare(*, gen_config):
+            effective = 8 if gen_config.max_new_tokens is None else min(gen_config.max_new_tokens, 16)
+            return NS(input_token_len=2, gen_config=NS(max_new_tokens=effective))
+
+        async def run():
+            outcome = {'traces': [], 'request_id': 'req-1', 'otel_span': otel._tracer.start_span('llm_request')}
+            token = obs.request_outcome_context.set(outcome)
+            try:
+                first = await prepare(gen_config=NS(max_new_tokens=32))
+                second = await prepare(gen_config=NS(max_new_tokens=None))
+                first.trace.output_tokens, first.trace.finish_reason = 16, 'length'
+                second.trace.output_tokens, second.trace.finish_reason = 8, 'stop'
+                first.trace.finish('success')
+                second.trace.finish('success')
+                first.trace.record_reasoning(NS(reasoning_tokens=0))
+                second.trace.record_reasoning(NS(reasoning_tokens=5))
+                for trace in outcome['traces']:
+                    obs._finish_prompt(trace, 'success', 200)
+            finally:
+                obs.request_outcome_context.reset(token)
+            return first.trace, second.trace
+
+        first, second = asyncio.run(run())
+        spans = {span.attributes['lmdeploy.prompt_index']: span for span in self.prompt_spans}
+        self.assertEqual(set(spans), {0, 1})
+        self.assertEqual(spans[0].attributes['lmdeploy.requested_max_output_tokens'], 32)
+        self.assertEqual(spans[0].attributes['lmdeploy.max_output_tokens'], 16)
+        self.assertEqual(spans[0].attributes['lmdeploy.reasoning_tokens'], 0)
+        self.assertEqual(spans[0].attributes['gen_ai.usage.input_tokens'], 2)
+        self.assertEqual(spans[0].attributes['gen_ai.usage.output_tokens'], 16)
+        self.assertEqual(spans[0].attributes['lmdeploy.finish_reason'], 'length')
+        self.assertNotIn('lmdeploy.requested_max_output_tokens', spans[1].attributes)
+        self.assertEqual(spans[1].attributes['lmdeploy.max_output_tokens'], 8)
+        self.assertEqual(spans[1].attributes['lmdeploy.reasoning_tokens'], 5)
+        self.assertEqual(spans[1].attributes['gen_ai.usage.output_tokens'], 8)
+        self.assertEqual(spans[1].attributes['lmdeploy.finish_reason'], 'stop')
+        self.assertIsNot(first, second)
+
+    def test_output_budget_observation_failure_does_not_fail_preprocessing(self):
+        class BrokenConfig:
+            @property
+            def max_new_tokens(self):
+                raise RuntimeError('trace-only read failed')
+
+        @obs.trace_preprocess
+        async def prepare(*, gen_config):
+            return NS(input_token_len=2, gen_config=BrokenConfig())
+
+        request = asyncio.run(prepare(gen_config=BrokenConfig()))
+        self.assertIsNotNone(request.trace)
+        self.assertIsNone(request.trace.requested_max_output_tokens)
+        self.assertIsNone(request.trace.max_output_tokens)
+
+    def test_positional_generation_config_keeps_requested_budget(self):
+        @obs.trace_preprocess
+        async def prepare(engine, messages, session, gen_config=None):
+            return NS(input_token_len=2, gen_config=NS(max_new_tokens=16))
+
+        request = asyncio.run(prepare(NS(), 'prompt', NS(), NS(max_new_tokens=32)))
+        self.assertEqual(request.trace.requested_max_output_tokens, 32)
+        self.assertEqual(request.trace.max_output_tokens, 16)
+
     def test_resolved_adapter_and_protocol_model_are_metadata_only(self):
         class Engine:
             model_name = 'base-model'

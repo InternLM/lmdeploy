@@ -906,8 +906,8 @@ class RequestMetrics:
     spec_info: dict[str, Any] | None = None
     cached_tokens: int = 0
     first_token_timestamp: float = 0.0
-    # Keep absent summaries out of per-token pickle payloads. The terminal
-    # PyTorch output sets the instance field only when a summary is available.
+    # Keep absent summaries out of per-token pickle payloads. The first API
+    # read after an accepted prefill attaches the summary only once.
     prefill: PrefillMetrics | None = field(default=None, init=False)
 
 

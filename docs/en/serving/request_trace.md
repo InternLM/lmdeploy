@@ -190,6 +190,9 @@ lmdeploy.choice_index
 lmdeploy.base_model
 lmdeploy.backend
 lmdeploy.finish_reason
+lmdeploy.requested_max_output_tokens
+lmdeploy.max_output_tokens
+lmdeploy.reasoning_tokens
 lmdeploy.queue_seconds
 lmdeploy.store_lookup_seconds
 lmdeploy.store_matched_tokens
@@ -220,12 +223,21 @@ the platform contract, not additional standard GenAI attributes. Token counts de
 they do not calculate monetary cost or GPU work. The Prefill summary below distinguishes cache
 sources, computation and recomputation where the PyTorch engine exposes them.
 
+Each `model.inference` span records its own output budget: `requested_max_output_tokens` is the
+caller-supplied limit before engine preprocessing, and `max_output_tokens` is the limit prepared
+for engine submission after defaults and context checks. Engine admission can further restrict
+the latter. `reasoning_tokens` is the response parser's count, written after parsing and before
+the prompt span closes. Missing limits or unavailable parser counts are omitted; zero is retained.
+For interrupted streams, a reported reasoning count may be partial. Compare these fields with
+`gen_ai.usage.output_tokens`, `lmdeploy.finish_reason` and `lmdeploy.outcome` when investigating
+length truncation. They are per prompt or choice; one HTTP request can contain several prompt spans.
+
 ### Request-level TTFT diagnostics
 
 With tracing enabled, PyTorch AR and ARSpec (including MTP) export this fixed-size summary on
 the corresponding `model.prefill` span. There is one collection mode, with no additional switch or
 per-chunk spans, events, arrays or token text. The summary is frozen when the engine accepts
-the final prefill output, then travels only with the terminal engine output, including
+the final prefill output and attached to the first output read by the API, including
 nonstreaming and coalesced output. It is not copied on each decode token. It does not change
 sampling, chunking, cache policy or output behavior.
 If complete Prefill timing boundaries are unavailable, no `model.prefill` span or diagnostic

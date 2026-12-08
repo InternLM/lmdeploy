@@ -181,11 +181,11 @@ def test_prefetched_decode_preemption_keeps_accounting_until_output_accepted(mon
 
 @pytest.mark.parametrize('enabled', [False, True])
 @pytest.mark.parametrize('terminal', [False, True])
-def test_native_output_carries_summary_only_at_request_end(monkeypatch, enabled, terminal):
+def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, terminal):
     monkeypatch.setattr('lmdeploy.pytorch.engine.engine_loop.TRACE_ENABLED', enabled)
     seq = NS(status=MessageStatus.RUNNING, num_token_ids=1, generated_ids=[1], session_id=7,
              input_start_pos=0, input_end_pos=96, cached_tokens=16,
-             resp=NS(_input_logprobs=None, data=None, first_token_timestamp=0),
+             resp=NS(_input_logprobs=None, data=None, first_token_timestamp=0, prefill_summary=None),
              resp_cache=False, sampling_param=NS(num_logprobs=0), engine_events=[],
              routed_experts=None, return_ce_loss=False, return_logits=False,
              prefill_trace=PrefillTrace() if enabled else None)
@@ -206,9 +206,10 @@ def test_native_output_carries_summary_only_at_request_end(monkeypatch, enabled,
                                    new_token_timestamp=10)
     output = loop._make_infer_outputs(native_output, [seq], None, None)[7]
     metrics = pickle.loads(pickle.dumps(output.req_metrics))
-    if enabled and terminal:
-        assert metrics.prefill == seq.prefill_trace.summary
-        assert metrics.prefill.computed_input_tokens == 80
+    assert metrics.prefill is None
+    assert 'prefill' not in vars(metrics)
+    if enabled:
+        assert seq.resp.prefill_summary == seq.prefill_trace.summary
+        assert seq.resp.prefill_summary.computed_input_tokens == 80
     else:
-        assert metrics.prefill is None
-        assert 'prefill' not in vars(metrics)
+        assert seq.resp.prefill_summary is None
