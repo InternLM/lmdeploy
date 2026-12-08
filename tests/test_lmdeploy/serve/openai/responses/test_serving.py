@@ -7,8 +7,11 @@ import json
 
 import pytest
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
+from openai.types.shared import Reasoning
 
+from lmdeploy.serve.openai.api_server import validation_exception_handler
 from lmdeploy.serve.openai.responses import ResponsesRequest, create_responses_router
 
 
@@ -440,9 +443,20 @@ def test_responses_engine_error_is_not_returned_as_bad_request(
 
 
 @pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('effort', [None, 'none', 'low', 'medium', 'high'])
-def test_responses_forwards_reasoning_effort(responses_endpoint, fake_raw_request, stream, effort):
+@pytest.mark.parametrize('arch, effort, resolved_effort', [
+    (None, None, None),
+    ('Glm5NextForConditionalGeneration', 'none', None),
+    (None, 'low', 'low'),
+    (None, 'medium', 'medium'),
+    (None, 'high', 'high'),
+    ('Glm5NextForConditionalGeneration', 'medium', 'high'),
+    ('Glm5NextForConditionalGeneration', 'xhigh', 'max'),
+    ('Glm5NextForConditionalGeneration', 'ultra', 'max'),
+])
+def test_responses_forwards_reasoning_effort(
+        responses_endpoint, fake_raw_request, sse_payloads, stream, arch, effort, resolved_effort):
     endpoint, context = responses_endpoint
+    context.async_engine.arch = arch
     options = {} if effort is None else {'reasoning': {'effort': effort}}
 
     async def run():
@@ -452,10 +466,13 @@ def test_responses_forwards_reasoning_effort(responses_endpoint, fake_raw_reques
             return [event async for event in response.body_iterator]
         return response
 
-    asyncio.run(run())
+    result = asyncio.run(run())
     kwargs = context.async_engine.preprocess_kwargs
-    assert kwargs['reasoning_effort'] == (None if effort == 'none' else effort)
+    assert kwargs['reasoning_effort'] == resolved_effort
     assert kwargs['chat_template_kwargs'] == (None if effort is None else {'enable_thinking': effort != 'none'})
+    if stream:
+        result = next(event['response'] for event in sse_payloads(result) if event['type'] == 'response.completed')
+    assert (result.get('reasoning') or {}).get('effort') == effort
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -487,7 +504,7 @@ def test_responses_preserves_cached_tokens(responses_endpoint, fake_raw_request,
     assert result['usage']['total_tokens'] == 2581
 
 
-@pytest.mark.parametrize('effort', ['minimal', 'xhigh'])
+@pytest.mark.parametrize('effort', ['minimal', 'xhigh', 'ultra'])
 def test_responses_rejects_unsupported_reasoning_effort(responses_endpoint, fake_raw_request, effort):
     endpoint, context = responses_endpoint
     response = asyncio.run(endpoint(
@@ -495,3 +512,27 @@ def test_responses_rejects_unsupported_reasoning_effort(responses_endpoint, fake
     assert response.status_code == 400
     assert json.loads(response.body)['error']['param'] == 'reasoning.effort'
     assert context.async_engine.preprocess_kwargs is None
+
+
+@pytest.mark.parametrize('effort', ['bogus', 7])
+def test_http_invalid_reasoning_effort_reports_request_field(responses_endpoint, effort):
+    _, context = responses_endpoint
+    app = FastAPI()
+    app.include_router(create_responses_router(context))
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+
+    with TestClient(app) as client:
+        response = client.post('/v1/responses', json=dict(model='fake-model', input='Hi', reasoning={'effort': effort}))
+
+    assert response.status_code == 400
+    error = response.json()['error']
+    assert error['type'] == 'invalid_request_error'
+    assert error['message'].startswith('reasoning.effort:')
+    assert context.async_engine.preprocess_kwargs is None
+
+
+def test_responses_accepts_sdk_reasoning_instance():
+    reasoning = Reasoning(effort='medium', summary='auto', provider_hint='custom')
+    request = ResponsesRequest(model='fake-model', input='Hi', reasoning=reasoning)
+
+    assert request.reasoning.model_dump(exclude_unset=True) == reasoning.model_dump(exclude_unset=True)

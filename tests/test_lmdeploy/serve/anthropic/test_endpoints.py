@@ -1469,6 +1469,8 @@ def test_messages_forwards_thinking_to_template_and_parser(stream, thinking_type
     pytest.param({'output_config': None}, None, '<think>', id='null-config'),
     pytest.param({'output_config': {'effort': None}}, None, '<think>', id='null-effort'),
     pytest.param({'output_config': {'effort': 'low'}}, 'low', '<think>', id='low'),
+    pytest.param({'output_config': {'effort': 'medium'}}, 'high', '<think>', id='medium-to-high'),
+    pytest.param({'output_config': {'effort': 'xhigh'}}, 'max', '<think>', id='xhigh-to-max'),
     pytest.param({
         'output_config': {'effort': 'high'},
         'thinking': {'type': 'adaptive'},
@@ -1478,9 +1480,9 @@ def test_messages_forwards_thinking_to_template_and_parser(stream, thinking_type
         'thinking': {'type': 'enabled'},
     }, 'max', '<think>', id='enabled-max'),
     pytest.param({
-        'output_config': {'effort': 'low'},
+        'output_config': {'effort': 'xhigh'},
         'thinking': {'type': 'disabled'},
-    }, None, '<think></think>', id='disabled-wins'),
+    }, None, '<think></think>', id='disabled-wins-over-alias'),
 ])
 def test_messages_glm_effort_renders_the_same_prompt_for_counting_and_generation(
         hf_media_template, stream, options, effort, suffix):
@@ -1516,19 +1518,15 @@ def test_messages_glm_effort_renders_the_same_prompt_for_counting_and_generation
 
 
 @pytest.mark.parametrize('post', [_post_messages, _post_count_tokens])
-@pytest.mark.parametrize('effort, error_fragment', [
-    ('medium', "Unsupported reasoning_effort 'medium'"),
-    ('xhigh', "Unsupported reasoning_effort 'xhigh'"),
-    ('invalid', 'output_config.effort:'),
-])
-def test_messages_glm_rejects_unsupported_effort_even_with_thinking_disabled(post, effort, error_fragment):
+@pytest.mark.parametrize('effort', ['ultra', 'invalid'])
+def test_messages_glm_rejects_unsupported_effort_even_with_thinking_disabled(post, effort):
     client, context = _make_client(return_context=True)
     context.async_engine.arch = 'Glm5NextForConditionalGeneration'
     response = post(client, output_config={'effort': effort}, thinking={'type': 'disabled'})
 
     assert response.status_code == 400
     assert response.json()['error']['type'] == 'invalid_request_error'
-    assert error_fragment in response.json()['error']['message']
+    assert 'output_config.effort:' in response.json()['error']['message']
     assert context.async_engine.preprocess_calls == []
     assert context.async_engine.generate_calls == []
 
