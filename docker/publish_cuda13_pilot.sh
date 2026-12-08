@@ -43,10 +43,11 @@ esac
 sha=$(git rev-parse HEAD)
 platform=linux/amd64
 cuda=cu130
+base_build_args=(--build-arg DEEPGEMM_BUILDER_STAGE=thirdparty-wheels --build-arg DG_FORCE_BUILD=1)
 # Hash tracked inputs from the release commit, never the checkout's local edits.
 base_key=$(
     {
-        printf '%s\n' "$platform" "$cuda" "$base_target"
+        printf '%s\n' "$platform" "$cuda" "$base_target" "${base_build_args[@]}"
         git ls-tree -r "$sha" -- .dockerignore requirements requirements_cuda.txt \
             docker/Dockerfile docker/install.sh docker/prepare_3rdparty_wheel.sh docker/flashkda \
             docker/build_deepgemm_mega.sh docker/check_deepgemm_mega.py docker/cuda13_pilot_abi.py
@@ -96,7 +97,7 @@ fi
 
 if [[ "$operation" == base && -z "$base_digest" ]]; then
     "${build[@]}" --target "$base_target" \
-        --build-arg DEEPGEMM_BUILDER_STAGE=thirdparty-wheels \
+        "${base_build_args[@]}" \
         "${base_cache_to[@]}" \
         --label "org.opencontainers.image.revision=$sha" \
         --tag "$base_tag" "$tmp/source"

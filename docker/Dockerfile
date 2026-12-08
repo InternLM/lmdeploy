@@ -64,6 +64,7 @@ RUN mkdir -p /wheels
 # Does not use lmdeploy sources; base on runtime-deps-pip so it is not invalidated by app code changes.
 FROM runtime-deps-pip AS thirdparty-wheels
 ARG MAX_JOBS
+ARG DG_FORCE_BUILD=0
 
 COPY docker/prepare_3rdparty_wheel.sh /tmp/prepare_3rdparty_wheel.sh
 COPY docker/flashkda /tmp/flashkda
