@@ -34,12 +34,14 @@ jobs:
     env:
       REPORT_DIR: /nvme/qa_test_models/test-reports/${{ github.head_ref }}_${{ github.run_id }}
       SERVER_LOG: /nvme/qa_test_models/server_log/${{ github.head_ref }}_${{ github.run_id }}
+      RUN_ID: ${{ github.run_id }}_${{ github.run_attempt }}
     container:
       image: openmmlab/lmdeploy:dev-cu12.8
       options: --gpus all --ipc=host --user root -e PIP_CACHE_DIR=/root/.cache/pip --pull never
       volumes:
         - /nvme/share_data/github-actions/pip-cache:/root/.cache/pip
         - /nvme/share_data/github-actions/packages:/root/packages
+        - /nvme/share_data/github-actions/fixtures/qwen3-0.6b-awq-v1:/opt/lmdeploy-ci/pr-awq:ro
         - /nvme/qa_test_models:/nvme/qa_test_models
         - /mnt/121:/mnt/121
         - /mnt/bigdisk:/mnt/bigdisk
@@ -47,6 +49,8 @@ jobs:
     steps:
       - name: Clone repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
       - name: Install lmdeploy
         run: |
           python3 -m pip install --upgrade -r requirements/runtime_cuda.txt
@@ -61,9 +65,30 @@ jobs:
           mkdir ${{env.SERVER_LOG}} -p
           echo "starttime=$(date +%s)" > ${{env.REPORT_DIR}}/status.txt
       - name: Test lmdeploy - func
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
         run: |
-          pytest autotest -m 'pr_test and tp2' -x --alluredir=${{env.REPORT_DIR}} --clean-alluredir
-          pytest autotest -m 'pr_test and tp1' -n 2 -x --alluredir=${{env.REPORT_DIR}}
+          awq_fixture=/opt/lmdeploy-ci/pr-awq
+          allure_args=(--alluredir="$REPORT_DIR" --clean-alluredir)
+          if [[ -n "$PR_BASE_SHA" && -s "$awq_fixture/config.json" && -s "$awq_fixture/model.safetensors" ]] &&
+             git -c safe.directory="$GITHUB_WORKSPACE" diff --quiet "$PR_BASE_SHA" HEAD -- \
+               lmdeploy/lite/ lmdeploy/cli/lite.py lmdeploy/cli/utils.py lmdeploy/utils.py \
+               requirements/ requirements_cuda.txt setup.py \
+               autotest/tools/quantization/ autotest/utils/quantization_utils.py autotest/utils/config_utils.py \
+               autotest/configs/Qwen/Qwen3-0.6B.yml .github/workflows/pr_ete_test.yml; then
+            export LMDEPLOY_PR_AWQ_MODEL_PATH="$awq_fixture"
+            echo "Using the read-only PR AWQ fixture"
+          else
+            LMDEPLOY_PR_AWQ_OUTPUT_DIR=$(mktemp -d "${RUNNER_TEMP:?}/lmdeploy-pr-awq.XXXXXX")
+            export LMDEPLOY_PR_AWQ_OUTPUT_DIR
+            export LMDEPLOY_PR_AWQ_MODEL_PATH="$LMDEPLOY_PR_AWQ_OUTPUT_DIR/Qwen/Qwen3-0.6B-inner-4bits"
+            echo "Generating PR AWQ weights for this run"
+            pytest autotest/tools/quantization/test_quantization_awq.py::test_quantization_awq_pr -x "${allure_args[@]}"
+            allure_args=(--alluredir="$REPORT_DIR")
+          fi
+          pytest autotest --ignore=autotest/tools/quantization/test_quantization_awq.py -m 'pr_test and tp2' -x "${allure_args[@]}"
+          pytest autotest -m 'pr_test and tp1' -n 2 -x --alluredir="$REPORT_DIR"
       - name: Test restful server - pytorch Qwen3.5-35B-A3B
         run: |
           CUDA_VISIBLE_DEVICES=6,7 lmdeploy serve api_server /nvme/qa_test_models/Qwen/Qwen3.5-35B-A3B --tp 2 --backend pytorch --logprobs-mode raw_logprobs --enable-return-routed-experts --reasoning-parser qwen-qwq --tool-call-parser qwen3coder --speculative-algorithm qwen3_5_mtp --speculative-num-draft-tokens 4 --max-batch-size 256 --allow-terminate-by-client > ${{env.SERVER_LOG}}/pytorch_Qwen3.5-35B-A3B_start_restful.log 2>&1 &

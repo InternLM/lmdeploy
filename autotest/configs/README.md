@@ -233,6 +233,22 @@ For pre-quantized checkpoints (`AWQ`, `GPTQ`, `Int4` in model id):
 - Do not include runtime weight flags (`awq`, `gptq`, `w8a8`, `fp8`) in `quantization`.
 - KV flags can still exist.
 
+## PR AWQ fixture
+
+The A100 PR workflow mounts the versioned Qwen3-0.6B AWQ fixture from
+`/nvme/share_data/github-actions/fixtures/qwen3-0.6b-awq-v1` as read-only. PRs
+outside the quantization and dependency paths reuse this weight set for their
+functional tests.
+
+Quantization changes, manual workflow runs, and runners without a fixture
+generate fresh weights in the current job. The generation step must pass
+before the functional tests load those weights. The CI job sets
+`LMDEPLOY_PR_AWQ_MODEL_PATH` to route the `Qwen/Qwen3-0.6B-inner-4bits` test
+case to the selected model directory.
+
+To refresh the fixture, place a validated AWQ checkpoint in a new versioned
+directory and update the workflow's mount.
+
 ## Context parallel (`cp`)
 
 When `engine_config` includes `cp`, use **TurboMind only** — do not list `pytorch` under `backends` or `quantization`. Export/normalize tooling strips pytorch automatically if present.

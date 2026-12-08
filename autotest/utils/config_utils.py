@@ -100,6 +100,10 @@ CLI_SKIP_EXTRA_KEYS = frozenset()
 
 def get_model_path_from_config(config: dict[str, Any], model_id: str) -> str:
     """Resolve ``model_id`` for lmdeploy / transformers."""
+    if model_id == 'Qwen/Qwen3-0.6B' + SUFFIX_INNER_AWQ:
+        pr_awq_path = os.environ.get('LMDEPLOY_PR_AWQ_MODEL_PATH')
+        if pr_awq_path:
+            return pr_awq_path
     if config['model_path_layout'] == 'hf_hub':
         return model_id
     return os.path.join(config['model_path'], model_id)
