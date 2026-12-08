@@ -13,20 +13,26 @@
 
 ## 支持模型与边界
 
-**普通 BI 支持 Qwen3.5 和 GLM-5.3 Flash**；当前版本已整模验证的权重分别是 **Qwen3.5-35B-A3B 原生 BF16** 和 **GLM-5.3 Flash 官方 blocked FP8**。平台为 PyTorch 引擎、CUDA Hopper（计算能力主版本 9）。下表区分实测范围与仅有代码支持的配置：
+下表为普通 BI 的交付范围。**已验证**指有相应模型和拓扑的实模输出对照；**未验证**表示代码允许，但没有以该配置签收；**不支持**表示准入拒绝。MTP 后的数字是草稿深度。
 
-| 模型 / 权重                     | 普通 BI                                            | 验证边界                                                                                                         |
-| ------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| GLM-5.3 Flash，官方 blocked FP8 | 已整模验证                                         | 普通 BI：当前修订在 H200、Ray TP4、AR、prefix cache OFF 下通过独跑、混批及换位的全词表对照；另验过跨轮驱逐重算。 |
-| GLM-5.3 Flash，原生 BF16        | 代码支持                                           | 本轮未重跑原生 BF16 整模，不能沿用 FP8 的位级结果。                                                              |
-| Qwen3.5-35B-A3B，原生 BF16 MoE  | 已整模验证                                         | H200、Ray TP4、AR、prefix cache OFF；独跑、混批及换位的全词表对照通过。不外推到其他 Qwen 权重或拓扑。            |
-| 其他模型 / 权重                 | 未量化模型部分配置可进入通用路径，不代表整模已验证 | 例如通用 DSA 有短 prefill 分派回归，不等于 DeepSeek-V3.2 整模签收。                                              |
+| 模型与权重                                                       | TP4（DP1/EP1）                     | DP4/EP4（TP1）   | DP8/EP8（TP1） |
+| ---------------------------------------------------------------- | ---------------------------------- | ---------------- | -------------- |
+| Qwen3.5-35B-A3B，原生 BF16                                       | 已验证：AR、MTP3（原生 BF16 head） | 不支持           | 不支持         |
+| Qwen3.5-35B-A3B，原生 BF16 在线 MoE-only FP8，FP32 head          | 已验证：AR、MTP3                   | 不支持           | 不支持         |
+| GLM-5.3 Flash，45 层，官方 blocked FP8                           | 已验证：AR、MTP1/2/3/5             | 已验证：AR、MTP5 | 未验证         |
+| GLM-5.3 Flash，45 层，原生 BF16                                  | 未验证                             | 未验证           | 未验证         |
+| GLM-5.3 Flash，45 层，BF16 在线 MoE-only FP8                     | 未验证                             | 未验证           | 未验证         |
+| GLM-5.3-Flash-25B，5 主层裁剪，BF16 在线 MoE-only FP8，FP32 head | 已验证：AR、MTP5                   | 未验证           | 未验证         |
+
+公共前提：PyTorch/CUDA Hopper；EP 两列的 attention/dense TP 均为 1，不启用 microbatch 或 EPLB。表格不是 prefix 开关、吞吐或跨阶段算术的全组合证明。Qwen 在线组和 GLM 25B 在线组的独跑/混批/乱序对照使用 prefix OFF；不能用 5 层裁剪模型替代 45 层整模。Qwen 在线组可用[四卡实模回归](../../../tests/pytorch/models/test_qwen35_online_fp8_bi.py)复验；准入及负例见[配置测试](../../../tests/pytorch/test_batch_invariant.py)。GLM 官方 FP8 的独立质量对照使用 MTP5、每组 1319 题；在普通 BI 提交 `e8556cd76` 的 TP4 和 DP4/EP4 上，普通 BI ON 分别为 1285、1282 题答对。GSM8K 分数不是 logits 位级证据。表中 GLM DP4/EP4 的 AR 与 MTP5 批次换序位级对照来自 rebase 前的普通 BI 快照；并非当前提交的逐位复验。
 
 **本次普通 BI 怎么验的：** 同一个 5-token 请求 A 单独运行，再和 64-token 的 B 分别以 `[A,B]`、`[B,A]` 同批 prefill；另比较 A 单独与同批实际生成时的 5 行（末个 prompt 位置 + 4 步 decode）。三组比较中，Qwen 每组 1,241,600 个、GLM 每组 774,400 个 FP32 logits 均逐位相同。两模型关闭 BI 后，同一用例的 greedy token 仍相同，但原始 logits 都出现位差；只比文本会漏掉这个区别。本例不覆盖 MTP、DP/EP 或 prefix cache ON。
 
-量化**模型权重**的准入仅限 GLM-5.3 Flash 的动态 E4M3 FP8、128×128 权重块、浮点 scale、BF16 激活；这不包含量化 **KV cache**。BI 不支持量化 KV、microbatch、EPLB 或 DCP > 1。EP 只允许匹配的 DP4/EP4 或 DP8/EP8，attention/dense TP 为 1；未量化 EP 另要求 GLM-5.3 BF16。普通 TP4 的验证不能代替这些拓扑的验收。
+量化**模型权重**要求动态 E4M3 FP8、128×128 权重块、浮点 scale 和 BF16 激活；仅放行 GLM-5.3 Flash 或表中 Qwen 在线 MoE-only 配置；这不包含量化 **KV cache**。BI 不支持量化 KV、microbatch、EPLB 或 DCP > 1。EP 只允许匹配的 DP4/EP4 或 DP8/EP8，attention/dense TP 为 1；未量化 EP 另要求 GLM-5.3 BF16。普通 TP4 的验证不能代替这些拓扑的验收。
 
 ## 使用说明
+
+要使用 Qwen 的 **在线 MoE-only FP8**，从原生 BF16 checkpoint 启动，在启动进程前设置 `LMDEPLOY_FP8_MOE_ONLY=1`，给下方 TP4 的 Python 配置增加 `model_format='fp8'`（CLI：`--model-format fp8`），保留 `fp32_lm_head=True`。只有 routed experts 转为 FP8；attention 与 shared expert 保留 BF16。不设置该环境变量的全量在线 FP8 不在本模式内。
 
 以下 Python 和 CLI 为同一套**普通 BI** 配置：选择 Qwen3.5-35B-A3B 原生 BF16，或 GLM-5.3 Flash 官方 FP8，使用 4 张 Hopper 卡。`fp32_lm_head` 用于与示例的 FP32 输出头配置一致，不是 BI 的开关。
 
@@ -51,7 +57,7 @@ lmdeploy serve api_server "$MODEL" \
   --enable-batch-invariant --hf-overrides '{"fp32_lm_head": true}'
 ```
 
-- **切换模式：** 普通 BI 也可在启动进程前用 `LMDEPLOY_ENABLE_BATCH_INVARIANT=1` 开启。做 OFF 基线时，另起进程，取消该环境变量并移除BI 开关；不要在同一 Python 进程内轮流创建 ON/OFF CUDA 引擎。
+- **切换模式：** 默认 OFF，仅由 Python 配置项或对应 CLI 参数开启。不传 CLI 参数或在 Python 显式设为 False 即为 OFF；旧的 BI 环境变量不再读取。请另起进程做 OFF 对照；不要在同一 Python 进程内轮流创建 ON/OFF CUDA 引擎。
 - **启动时机：** 在干净进程中直接创建引擎即可，多模态入口会在视觉编码器前准备环境。如果应用会提前初始化 CUDA，必须在进程启动前设置 `CUBLAS_WORKSPACE_CONFIG=:16:8` 和 `CUBLASLT_WORKSPACE_SIZE=1`。上述多卡 GLM 示例使用 Ray；旧 MP executor 不支持其 compact state。
 - **独立服务与缓存：** 普通 BI 不改变默认的 `preserve_cache=False`，decode 保持预取重叠。独立服务（Hybrid）的 BI 请求若显式设置 `preserve_cache=True`，引擎会在创建会话前拒绝，不会静默关闭该选项。此限制针对请求私有状态，不禁用本地 prefix cache，也不更改 PD 的缓存交接接口。
 - **OpenAI 错误回包：** 上述不支持的保留请求，非流式返回 HTTP 400；流式已发送 HTTP 200 响应头，首个 SSE 数据帧为 `error.code=400`，随后是 `[DONE]`，没有成功 token。客户端须检查流内错误，不能只看 HTTP 状态。单个/多个 prompt 的 completions 和 chat/completions 遵循同一规则。

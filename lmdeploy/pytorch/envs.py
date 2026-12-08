@@ -138,8 +138,6 @@ with set_envs():
     os.getenv('LMDEPLOY_PD_TRANSFER_THREADS', None)
     # Mooncake's fabric whitelist applies to both PD and Store engines.
     os.getenv('MC_TE_FILTERS', None)
-    # backend policy
-    enable_batch_invariant = env_to_bool('LMDEPLOY_ENABLE_BATCH_INVARIANT', False)
 
     # torch profiler
     torch_profile_cpu = env_to_bool('LMDEPLOY_PROFILE_CPU', False)

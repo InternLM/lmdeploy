@@ -554,8 +554,7 @@ class PytorchEngineConfig:
         eager_mode: Enable "eager" mode or not
         enable_batch_invariant: Enable batch-invariant inference on
             supported CUDA backends. The initial implementation is Hopper-only.
-            It can also be enabled process-wide with
-            `LMDEPLOY_ENABLE_BATCH_INVARIANT=1`. GLM-5.3 BF16 and blocked FP8 support EP; blocked FP8 requires
+            The default is False. GLM-5.3 BF16 and blocked FP8 support EP; blocked FP8 requires
             BF16 activations; its EP scope is DP4/EP4 or DP8/EP8 with attention/dense TP1,
             without microbatch or EPLB. Invariant EP prefill preserves expert
             terms with additional Normal-mode communication; decode retains

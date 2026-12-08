@@ -8,15 +8,41 @@ from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.config import BackendConfig
 
 
+def test_removed_env_cannot_enable_cli_default_or_python_off(monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    # The old setting was read during import. A fresh interpreter is essential.
+    monkeypatch.setenv('LMDEPLOY_ENABLE_BATCH_INVARIANT', '1')
+    monkeypatch.delenv('CUBLAS_WORKSPACE_CONFIG', raising=False)
+    subprocess.run([sys.executable, '-c', """
+import argparse, os
+from lmdeploy.cli.utils import ArgumentHelper
+from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
+from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
+parser = argparse.ArgumentParser()
+ArgumentHelper.enable_batch_invariant(parser)
+assert parser.parse_args(['--enable-batch-invariant']).enable_batch_invariant
+for value in (parser.parse_args([]).enable_batch_invariant, False):
+    cfg = PytorchEngineConfig(max_batch_size=4, enable_batch_invariant=value)
+    ConfigBuilder.prepare_cuda_mode(cfg)
+    effective = ConfigBuilder.update_engine_config(cfg)
+    assert not effective.enable_batch_invariant
+    assert not ConfigBuilder.build_backend_config(effective).enable_batch_invariant
+assert policy._cuda_engine_mode is False and 'CUBLAS_WORKSPACE_CONFIG' not in os.environ
+"""], check=True, env=os.environ.copy())
+
+
 def test_config_flag_and_backend_propagation(monkeypatch):
     from lmdeploy.pytorch.engine import config_builder as mod
     calls = []
     monkeypatch.setattr(mod, 'apply_backend_policy', lambda device, cfg: calls.append((device, cfg)))
-    monkeypatch.setattr(mod._envs, 'enable_batch_invariant', True)
-    original = PytorchEngineConfig(max_batch_size=4)
+    original = PytorchEngineConfig(max_batch_size=4, enable_batch_invariant=True)
     updated = mod.ConfigBuilder.update_engine_config(original)
     assert updated.enable_batch_invariant
-    assert not original.enable_batch_invariant
+    assert original is not updated
     assert calls[0][0] == 'cuda'
     assert calls[0][1].enable_batch_invariant
 
@@ -124,9 +150,10 @@ def test_fa3_graph_metadata_uses_same_split_on_capture_and_replay(monkeypatch):
 
 
 def test_quantized_model_rejected_before_weight_loading():
+    from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
     agent = SimpleNamespace(backend_config=BackendConfig(enable_batch_invariant=True),
-                            dist_config=SimpleNamespace(ep=1),
+                            dist_config=DistConfig(),
                             model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type='other'),
                                                         quant_config=SimpleNamespace(quant_method='fp8')))
     with pytest.raises(ValueError, match='quantized model weights'):
@@ -193,6 +220,36 @@ def test_glm_fp8_quantization_scope(change):
             validate_batch_invariant_quantization(model)
     else:
         validate_batch_invariant_quantization(model)
+
+
+@pytest.mark.parametrize('field,value', [
+    (None, None), ('tp_size', 1), ('dp_size', 4), ('ep_size', 4), ('fp32_lm_head', False),
+    ('num_hidden_layers', 48), ('model_type', 'qwen3_5'), ('fp8_quant_scope', None),
+    ('lmdeploy_patched', False), ('activation_scheme', 'static'), ('quant_dtype', torch.float8_e5m2),
+    ('weight_block_size', (64, 128)), ('dtype', torch.float16),
+])
+def test_qwen35_online_moe_only_bi_scope(field, value):
+    from lmdeploy.pytorch.backends.cuda.batch_invariant import validate_batch_invariant_quantization
+    from lmdeploy.pytorch.config import QuantizationConfig
+
+    topology = dict(tp_size=4, dp_size=1, ep_size=1)
+    text = SimpleNamespace(num_hidden_layers=40, hidden_size=2048, num_experts=256, num_experts_per_tok=8)
+    hf = SimpleNamespace(model_type='qwen3_5_moe', text_config=text, quantization_config={'lmdeploy_patched': True})
+    quant = QuantizationConfig(quant_method='fp8', activation_scheme='dynamic', quant_dtype=torch.float8_e4m3fn,
+                               fp8_quant_scope='moe_only', weight_block_size=[128, 128])
+    model = SimpleNamespace(hf_config=hf, quant_config=quant, dtype=torch.bfloat16, fp32_lm_head=True)
+    if field is None:
+        validate_batch_invariant_quantization(model, **topology)
+        return
+    if field in topology:
+        topology[field] = value
+    elif field in hf.quantization_config:
+        hf.quantization_config[field] = value
+    else:
+        obj = next(obj for obj in (model, hf, text, quant) if hasattr(obj, field))
+        setattr(obj, field, value)
+    with pytest.raises(ValueError, match='quantized model weights'):
+        validate_batch_invariant_quantization(model, **topology)
 
 
 @pytest.mark.parametrize('provider,available', [('triton', True), ('gluon', True), ('auto', False)])
@@ -263,16 +320,13 @@ def test_process_mode_rejects_mixed_engines(monkeypatch, first):
     assert policy._cuda_engine_mode == first
 
 
-@pytest.mark.parametrize('env_opt_in', [False, True])
-def test_vl_sets_cublas_before_images(monkeypatch, env_opt_in):
+def test_vl_sets_cublas_before_images(monkeypatch):
     import os
 
     from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
-    from lmdeploy.pytorch.engine import config_builder as cb
     from lmdeploy.serve.core.vl_async_engine import VLAsyncEngine
     from lmdeploy.vl import engine
 
-    monkeypatch.setattr(cb._envs, 'enable_batch_invariant', env_opt_in)
     monkeypatch.setattr(policy, '_cuda_engine_mode', None)
     monkeypatch.setattr(policy, '_cuda_initialized', lambda: False)
     for name in ('CUBLAS_WORKSPACE_CONFIG', 'CUBLASLT_WORKSPACE_SIZE'):
@@ -289,7 +343,7 @@ def test_vl_sets_cublas_before_images(monkeypatch, env_opt_in):
     monkeypatch.setattr(engine, 'ImageEncoder', check)
     with pytest.raises(AtVisionBoundary):
         VLAsyncEngine('unused', backend='pytorch',
-                      backend_config=PytorchEngineConfig(enable_batch_invariant=not env_opt_in))
+                      backend_config=PytorchEngineConfig(enable_batch_invariant=True))
 
 
 @pytest.mark.parametrize('bi', [False, True])
@@ -354,13 +408,12 @@ def test_kpool_target_rejected_only_for_bi(tmp_path, bi):
 
 
 @pytest.mark.parametrize('role', ['kv_consumer', 'kv_producer', 'kv_both'])
-@pytest.mark.parametrize('mode', ['off', 'flag', 'env'])
+@pytest.mark.parametrize('mode', ['off', 'flag'])
 def test_mooncake_store_requires_bi_off_before_io(monkeypatch, mode, role):
     from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
     from lmdeploy.pytorch.engine import config_builder as mod
 
     monkeypatch.setattr(policy, '_cuda_engine_mode', None)  # independent engine mode per case
-    monkeypatch.setattr(mod._envs, 'enable_batch_invariant', mode == 'env')
     cfg = PytorchEngineConfig(max_batch_size=4, enable_batch_invariant=mode == 'flag',
                               kv_transfer_config={'kv_connector': 'MooncakeStoreConnector', 'kv_role': role})
     if mode == 'off':

@@ -1628,7 +1628,8 @@ class BaseModelAgent:
         if self.backend_config.enable_batch_invariant:
             from lmdeploy.pytorch.backends.cuda.batch_invariant import validate_batch_invariant_quantization
             validate_batch_invariant_quantization(
-                self.model_config, ep_size=self.dist_config.ep)
+                self.model_config, ep_size=self.dist_config.ep, tp_size=self.dist_config.tp,
+                dp_size=self.dist_config.dp)
         model_path = self.model_path
         adapters = self.adapters
         device = self.device
