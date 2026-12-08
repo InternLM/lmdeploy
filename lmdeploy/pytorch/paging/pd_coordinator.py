@@ -347,7 +347,11 @@ class PDCoordinator:
                              request.receiver_engine_id, request.receiver_epoch,
                              idle_before_renewal)
             return None
-        if request.action == 'revoke':
+        if request.action in ('revoke', 'revoke_unclaimed'):
+            # A rejected receive owns no grant. Check on P, atomically with claim,
+            # so its cleanup cannot cancel a reader on another Decode instance.
+            if request.action == 'revoke_unclaimed' and export.receiver_epoch:
+                return None
             if request.receiver_epoch and export.receiver_epoch and not same_reader:
                 raise ValueError('Only the granted receiver can revoke its PD read.')
             if not export.revoked:

@@ -1314,6 +1314,7 @@ def test_engine_sleep_keeps_compact_holds_until_successful_worker_drain(failure)
     access = owner._accesses[ticket]
     engine = Engine.__new__(Engine)
     engine.req_manager, engine.scheduler = RequestManager(), scheduler
+    engine._sleeping_tags = set()
     engine.end_session = scheduler.end_session
     events = []
 
@@ -1363,6 +1364,7 @@ def test_compact_sleep_reset_waits_for_both_real_device_events(slow_rank):
             events.append(torch.cuda.Event())
     engine = Engine.__new__(Engine)
     engine.req_manager, engine.scheduler = RequestManager(), scheduler
+    engine._sleeping_tags = set()
     engine.end_session = scheduler.end_session
 
     async def schedule_paused():

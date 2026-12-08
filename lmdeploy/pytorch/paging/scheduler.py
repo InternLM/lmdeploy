@@ -16,6 +16,7 @@ from lmdeploy.messages import ScheduleMetrics
 from lmdeploy.pytorch import envs as _envs
 
 from ..config import CacheConfig, SchedulerConfig, SSMStateCapacity
+from ..disagg.config import EngineRole
 from ..kv_connector import KVConnectorStepInput
 from ..messages import MessageStatus, SchedulerSequence, SchedulerSession, SequenceManager, SequenceMeta
 from .block_manager import build_block_manager
@@ -78,6 +79,9 @@ class Scheduler:
         seq_meta: SequenceMeta | None = None,
         kv_connector: 'KVConnectorBase | None' = None,
     ) -> None:
+        if cache_config.role != EngineRole.Hybrid and cache_config.window_size > 0:
+            raise ValueError('PD disaggregation does not support sliding-window KV eviction: '
+                             'handoffs require the complete prompt block table.')
         compact_capacity = cache_config.compact_state_capacity
         if compact_capacity is not None:
             if cache_config.use_mooncake_store or kv_connector is not None:
@@ -690,7 +694,14 @@ class Scheduler:
 
     def schedule_pd_decode(self):
         """Admit complete remote prefills directly to their first decode."""
-        running = [seq for seq in self.migration_done if seq.pd_decode_pending]
+        available = self.scheduler_config.max_batches - self.num_ready() - self.num_running()
+        if available <= 0:
+            return []
+        # Local prefills may have occupied the slots while RDMA was in flight.
+        # Completed imports retain their allocations in MIGRATION_DONE until admitted.
+        pending = sorted((seq for seq in self.migration_done if seq.pd_decode_pending),
+                         key=lambda seq: seq.arrive_time)
+        running = pending[:available]
         for seq in running:
             seq.state.activate()
             seq.state.activate()

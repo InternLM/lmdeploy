@@ -839,7 +839,7 @@ class EngineLoop:
             migration = seq.migration_request
             handoff = migration.handoff
             self.engine_conn.queue_control(migration.remote_engine_id, PDControlRequest(
-                action='revoke', transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch,
+                action='revoke_unclaimed', transfer_id=handoff.transfer_id, engine_epoch=handoff.engine_epoch,
                 reason='Decode could not enqueue the PD receive.'))
             raise
         task = asyncio.create_task(self._receive_handoff(seq))

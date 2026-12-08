@@ -744,16 +744,27 @@ class Engine(EngineBase):
     async def sleep(self, level: int = 1):
         """Sleep."""
         logger.info('PyTorch engine sleep requested: level=%s.', level)
+        previous_tags = self._sleeping_tags.copy()
+        newly_blocked = {kind for kind in _INPUT_REQUEST_TYPES if not self.req_manager.is_request_blocked(kind)}
         # log sleep tags so we can resume at the right condition in wakeup.
         self._sleeping_tags = _SLEEPING_TAGS.copy()
         # block ADD_MESSAGE and ADD_SESSION
         self._block_new_inputs()
-        if self._engine_loop is not None:
-            await self._engine_loop.drain_for_sleep()
-            logger.info('PyTorch engine loop drained for sleep.')
-        # cancel all remain sessions
-        self._cancel_and_end_all_sessions()
-        self.scheduler.pd_coordinator.require_drained()
+        try:
+            if self._engine_loop is not None:
+                await self._engine_loop.drain_for_sleep()
+                logger.info('PyTorch engine loop drained for sleep.')
+            # cancel all remain sessions
+            self._cancel_and_end_all_sessions()
+            self.scheduler.pd_coordinator.require_drained()
+        except BaseException:
+            # Workers are still awake. A rejected drain must not leave an awake
+            # engine permanently paused; existing PD holds remain authoritative.
+            self._sleeping_tags = previous_tags
+            self.req_manager.unblock_request_types(newly_blocked)
+            if self._engine_loop is not None and not previous_tags:
+                self._engine_loop.resume_from_sleep()
+            raise
         await self.executor.sleep(level)
         self.scheduler.reset_cache_after_worker_drain()
         self.engine_conn.reset()
@@ -952,7 +963,8 @@ class Engine(EngineBase):
 
         return dict(alive=True,
                     message='PyTorch engine is healthy.',
-                    schedule_metrics=self.get_schedule_metrics(), pd=pd)
+                    schedule_metrics=self.get_schedule_metrics(), pd=pd,
+                    sleeping_tags=sorted(self._sleeping_tags))
 
     async def get_health_status(self) -> dict:
         """Get backend health status."""

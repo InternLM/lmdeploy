@@ -12,13 +12,14 @@ from ..base.sampling import SamplingStrategy
 SeqList = list[SchedulerSequence]
 
 
-def _gather_all_ids(pad_id: int, seqs: SeqList, sampling_inputs: SamplingInputs):
+def _gather_all_ids(seqs: SeqList, sampling_inputs: SamplingInputs):
     """Gather history."""
     if not any(sampling_inputs.logits_processors):
         return None
     batch = len(seqs)
     max_len = max(seq.num_valid_ids for seq in seqs)
-    output = torch.full((batch, max_len), pad_id, dtype=torch.int64)
+    # Negative history entries are padding, never real token IDs (including 0).
+    output = torch.full((batch, max_len), -1, dtype=torch.int64)
     for idx, seq in enumerate(seqs):
         h_len = seq.num_valid_ids
         if h_len == 0:
@@ -233,7 +234,7 @@ class ARSamplingStrategy(SamplingStrategy):
         )
 
         pad_token_id = self.pad_token_id
-        sampling_input.all_ids = _gather_all_ids(pad_token_id, seqs, sampling_input)
+        sampling_input.all_ids = _gather_all_ids(seqs, sampling_input)
         sampling_input.generated_ids_cpu = _gather_generated_ids(pad_token_id, seqs, sampling_input)
         sampling_input.num_ignore_eos = _get_num_ignore_eos(seqs)
         return sampling_input

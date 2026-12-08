@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol, MigrationRequest, PDControlRequest, PDHandoff
 from lmdeploy.pytorch.disagg.messages import PDTransferResult
 from lmdeploy.pytorch.messages import SequenceMeta, UpdateTokenMode
@@ -30,6 +31,47 @@ def make_export(cached_tokens=0):
     seq.update_token_ids(np.array([8]), mode=UpdateTokenMode.PREFILL)
     handoff = scheduler.pd_coordinator.publish(seq, 'schema', [])
     return scheduler, seq, handoff
+
+
+@pytest.mark.parametrize('role', [EngineRole.Prefill, EngineRole.Decode, EngineRole.Hybrid])
+def test_sliding_window_pd_is_rejected_before_request_admission(role):
+    cache = CacheConfig(max_batches=2, block_size=64, num_gpu_blocks=32, num_cpu_blocks=0,
+                        window_size=128, role=role)
+    config = SchedulerConfig(max_batches=2, max_session_len=2048)
+    if role != EngineRole.Hybrid:
+        with pytest.raises(ValueError, match='PD disaggregation.*sliding-window'):
+            Scheduler(config, cache, SequenceMeta(64, strategy=ARSequenceStrategy()))
+    else:
+        scheduler = Scheduler(config, cache, SequenceMeta(64, strategy=ARSequenceStrategy()))
+        seq = scheduler.add_session(1).add_sequence(np.arange(1024))
+        for start in range(0, 1024, 128):
+            seq.set_step(start)
+            seq.kv_token_limit = start + 128
+            scheduler.block_manager.allocate(seq)
+        assert seq.num_blocks == 4
+        assert seq.num_ignored_history == 768
+
+
+@pytest.mark.parametrize('claim_first', [False, True])
+def test_conditional_revoke_serializes_with_claim(claim_first):
+    scheduler, seq, handoff = make_export()
+    owner = scheduler.pd_coordinator
+    claim = PDControlRequest(action='claim', transfer_id=handoff.transfer_id, engine_epoch=owner.epoch,
+                             receiver_epoch='decode-A', receiver_seq_id=0)
+    cleanup = PDControlRequest(action='revoke_unclaimed', transfer_id=handoff.transfer_id, engine_epoch=owner.epoch)
+    if claim_first:
+        owner.control(claim)
+        assert owner.control(cleanup) is None
+        assert not owner.exports[handoff.transfer_id].revoked
+        assert not owner.notifications
+        assert owner.control(claim.model_copy(update=dict(action='release'))) is seq
+    else:
+        assert owner.control(cleanup) is seq
+        with pytest.raises(ValueError, match='no longer available'):
+            owner.control(claim)
+    assert owner.control(cleanup) is None
+    scheduler.end_session(seq.session_id)
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
 
 
 @pytest.mark.parametrize('prefix_cache', [False, True])
@@ -415,6 +457,8 @@ def test_export_removal_logs_identify_the_transfer_and_reason(reason, monkeypatc
     if reason.startswith('receiver_'):
         owner.control(PDControlRequest(action='claim', **control))
     if reason.endswith(('timeout', 'expired')):
+        # Use an exact timestamp so subtraction at the deadline cannot round below the timeout.
+        owner.exports[handoff.transfer_id].renewed_at = 100.0
         assert owner.expire_exports(owner.exports[handoff.transfer_id].renewed_at + owner.release_timeout) == [seq]
     else:
         action = 'release' if reason == 'receiver_release' else 'revoke'

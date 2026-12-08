@@ -145,9 +145,7 @@ class ARSpecStepInputs(StepInputs):
         # advance sampling state
         stopping_criteria = stopping_criteria.clone()
         output_ids = extra_inputs.output_token_ids if imported_decode else next_token_ids
-        if output_ids is not None:
-            output_ids = output_ids.masked_fill(output_ids < 0, self._pad_token_id)
-        else:
+        if output_ids is None:
             output_ids = next_token_ids
         sampling_delta = step_sampling_delta(sampling_delta, output_ids, random_offset_step=num_new_tokens)
 
@@ -160,8 +158,7 @@ class ARSpecStepInputs(StepInputs):
             self.model_inputs = merge_model_inputs(self.model_inputs, inputs)
             self.extra_inputs = self.extra_inputs.merge(extra_inputs)
             self.stopping_criteria = self.stopping_criteria.merge(stopping_criteria)
-            self.sampling_delta = merge_sampling_delta(
-                self.sampling_delta, sampling_delta, self._pad_token_id)
+            self.sampling_delta = merge_sampling_delta(self.sampling_delta, sampling_delta)
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""
@@ -205,6 +202,4 @@ class ARSpecStepInputs(StepInputs):
         output_ids = extra_inputs.output_token_ids
         if output_ids is None:
             output_ids = next_token_ids
-        else:
-            output_ids = output_ids.masked_fill(output_ids < 0, self._pad_token_id)
         self.sampling_delta = step_sampling_delta(sampling_delta, output_ids, random_offset_step=step_seqlens)

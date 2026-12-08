@@ -42,7 +42,6 @@ def step_sampling_delta(sampling_delta: SamplingInputsDelta,
 def merge_sampling_delta(
     sampling_delta: SamplingInputsDelta,
     other: SamplingInputsDelta,
-    pad_token_id: int,
 ) -> SamplingInputsDelta:
     """Merge two sampling deltas by concatenation."""
     num_ignore_eos = torch.cat([sampling_delta.num_ignore_eos, other.num_ignore_eos], 0)
@@ -58,7 +57,7 @@ def merge_sampling_delta(
         max_len1 = 0 if all_ids1 is None else all_ids1.size(1)
         max_len = max(max_len0, max_len1)
         all_ids = torch.full((batch_size, max_len),
-                             pad_token_id,
+                             -1,
                              dtype=torch.int64,
                              device=num_ignore_eos.device)
         if all_ids0 is not None:
@@ -149,8 +148,7 @@ class ARStepInputs(StepInputs):
             self.model_inputs = merge_model_inputs(self.model_inputs, inputs)
             self.extra_inputs = self.extra_inputs.merge(extra_inputs)
             self.stopping_criteria = self.stopping_criteria.merge(stopping_criteria)
-            self.sampling_delta = merge_sampling_delta(
-                self.sampling_delta, sampling_delta, self._pad_token_id)
+            self.sampling_delta = merge_sampling_delta(self.sampling_delta, sampling_delta)
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""

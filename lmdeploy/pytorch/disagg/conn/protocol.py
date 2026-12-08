@@ -172,7 +172,7 @@ class PDControlRequest(BaseModel):
     """Bind source grants and receiver aborts to a transfer and its
     incarnations."""
 
-    action: Literal['claim', 'renew', 'revoke', 'release', 'abort']
+    action: Literal['claim', 'renew', 'revoke', 'revoke_unclaimed', 'release', 'abort']
     transfer_id: str
     engine_epoch: str
     receiver_epoch: str = ''

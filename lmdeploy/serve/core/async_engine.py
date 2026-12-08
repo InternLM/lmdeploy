@@ -407,8 +407,20 @@ class AsyncEngine:
         """
         self.is_sleeping = True
         self.sleeping_tags = {'weights', 'kv_cache'}
-        await self.stop_all_session()
-        await self.engine.sleep(level)
+        try:
+            await self.stop_all_session()
+            await self.engine.sleep(level)
+        except BaseException:
+            # RPC errors do not preserve the backend exception type. Only its
+            # authoritative state can distinguish a rejected drain from partial sleep.
+            try:
+                state = await asyncio.wait_for(self.engine.get_health_status(), timeout=5)
+                if state['alive'] and 'sleeping_tags' in state:
+                    self.sleeping_tags = set(state['sleeping_tags'])
+                    self.is_sleeping = bool(self.sleeping_tags)
+            except Exception:
+                logger.warning('Could not recover backend state after failed sleep.', exc_info=True)
+            raise
 
     def wakeup(self, tags: list[str] | None = None):
         """Wake up the model.

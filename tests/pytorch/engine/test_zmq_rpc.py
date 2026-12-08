@@ -37,6 +37,7 @@ def test_engine_worker_health_status_is_synchronous():
     from lmdeploy.pytorch.paging.pd_coordinator import PDCoordinator
     worker.engine = Engine.__new__(Engine)
     worker.engine.engine_config = SimpleNamespace(role=EngineRole.Decode)
+    worker.engine._sleeping_tags = set()
     owner = PDCoordinator(None, None)
     worker.engine.scheduler = SimpleNamespace(pd_coordinator=owner)
     worker.engine.req_manager = SimpleNamespace(is_loop_alive=lambda: True)
@@ -68,6 +69,7 @@ def test_engine_health_forward_timeout_only_applies_to_pd(monkeypatch, role, ela
     monkeypatch.setattr('lmdeploy.pytorch.engine.engine.time.monotonic', lambda: 1000)
     engine = Engine.__new__(Engine)
     engine.engine_config = SimpleNamespace(role=role)
+    engine._sleeping_tags = set()
     owner = PDCoordinator(None, None)
     owner.transfer_timeout = 180
     metrics = object()
@@ -80,6 +82,8 @@ def test_engine_health_forward_timeout_only_applies_to_pd(monkeypatch, role, ela
     expected_alive = role == EngineRole.Hybrid or elapsed is None or elapsed < 180
     assert status['alive'] is expected_alive
     assert status['schedule_metrics'] is (metrics if expected_alive else None)
+    if expected_alive:
+        assert status['sleeping_tags'] == []
 
     # Skipping the PD deadline must not hide a stopped inference loop.
     engine._engine_loop.forward_started_at = None

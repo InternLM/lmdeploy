@@ -138,7 +138,7 @@ def test_cancelled_receive_survives_300s_on_both_peers_until_drain(terminal, mon
             await asyncio.wait_for(wait_for_renewal(), 2)
             assert controls[-1] == 'renew'
             assert source.expire_exports(clock[0]) == []
-        assert owner.snapshot()['oldest_quarantine_seconds'] == 341
+        assert owner.snapshot()['oldest_quarantine_seconds'] == pytest.approx(341)
         assert owner.snapshot()['pinned_blocks'] == 3 and source.snapshot()['pinned_blocks'] == 2
         assert not task.done() and responses == [ResponseType.INTERNAL_ENGINE_ERROR]
         complete.set()
@@ -753,5 +753,81 @@ def test_receive_limit_rejects_and_revokes_without_allocating_destinations():
         assert seq.seq_id not in owner.receives
         assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == 8
         assert not loop._pd_receive_tasks
+
+    asyncio.run(run())
+
+
+def test_completed_import_waits_for_decode_capacity_while_local_requests_run():
+    async def run():
+        entered, complete = asyncio.Event(), asyncio.Event()
+
+        async def migrate(batch):
+            entered.set()
+            await complete.wait()
+            return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status='completed')]
+
+        loop, prefill, seq, responses = make_transfer(migrate)
+        task = asyncio.create_task(loop._receive_handoff(seq))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        scheduler = loop.scheduler
+        blocks = scheduler.block_manager.get_block_table(seq).copy()
+        for session_id in (3, 4):
+            scheduler.add_session(session_id).add_sequence(np.array([session_id]))
+        local = scheduler.schedule(is_prefill=True).running
+        assert len(local) == 2
+        scheduler.activate_seqs(local)
+        complete.set()
+        await asyncio.wait_for(task, timeout=2)
+        await loop.engine_conn.flush_controls()
+        assert not prefill.pd_coordinator.has_pending()
+        assert scheduler.schedule_pd_decode() == []
+        assert seq.pd_decode_pending and seq in scheduler.migration_done
+        np.testing.assert_array_equal(scheduler.block_manager.get_block_table(seq), blocks)
+        assert scheduler.num_ready() + scheduler.num_running() == 2
+        scheduler.end_session(3)
+        assert scheduler.schedule_pd_decode() == [seq]
+        assert scheduler.num_ready() + scheduler.num_running() == 2
+        assert not responses
+        for session_id in (2, 4):
+            scheduler.end_session(session_id)
+        assert scheduler.block_manager.get_num_free_gpu_blocks() == 8
+
+    asyncio.run(run())
+
+
+def test_rejected_duplicate_on_another_decode_preserves_original_reader():
+    async def run():
+        entered, complete = asyncio.Event(), asyncio.Event()
+
+        async def migrate(batch):
+            entered.set()
+            await complete.wait()
+            return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status='completed')]
+
+        reader_a, prefill, target_a, responses = make_transfer(migrate)
+        handoff = target_a.migration_request.handoff
+        task = asyncio.create_task(reader_a._receive_handoff(target_a))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        reader_b, _, target_b, _ = make_transfer(None, admit=False)
+        target_b.migration_request.handoff = handoff
+        reader_b.engine_conn.control = reader_a.engine_conn.control
+        owner_b = reader_b.scheduler.pd_coordinator
+        assert owner_b.epoch != reader_a.scheduler.pd_coordinator.epoch
+        owner_b.max_pending_receives = 1
+        occupied = owner_b.receives.pop(target_b.seq_id)
+        owner_b.receives[-1] = occupied
+        with pytest.raises(ValueError, match='limit'):
+            reader_b.start_pd_receive(target_b)
+        await reader_b.engine_conn.flush_controls()
+        export = prefill.pd_coordinator.exports[handoff.transfer_id]
+        assert not export.revoked and not prefill.pd_coordinator.notifications
+        assert export.receiver_epoch == reader_a.scheduler.pd_coordinator.epoch
+        assert reader_b.scheduler.block_manager.get_num_free_gpu_blocks() == 8
+        complete.set()
+        await asyncio.wait_for(task, timeout=2)
+        await reader_a.engine_conn.flush_controls()
+        assert not responses and target_a.pd_decode_pending
+        assert not prefill.pd_coordinator.has_pending()
+        assert not reader_a.scheduler.pd_coordinator.has_pending()
 
     asyncio.run(run())
