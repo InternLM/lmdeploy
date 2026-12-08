@@ -138,6 +138,8 @@ with set_envs():
     os.getenv('LMDEPLOY_PD_TRANSFER_THREADS', None)
     # Mooncake's fabric whitelist applies to both PD and Store engines.
     os.getenv('MC_TE_FILTERS', None)
+    # backend policy
+    enable_batch_invariant = env_to_bool('LMDEPLOY_ENABLE_BATCH_INVARIANT', False)
 
     # torch profiler
     torch_profile_cpu = env_to_bool('LMDEPLOY_PROFILE_CPU', False)
@@ -267,6 +269,8 @@ with set_envs():
         flash_kda_lib = env_to_bool('LMDEPLOY_FLASH_KDA_LIB')
     else:
         flash_kda_lib = env_to_bool('LMDEPLOY_GLM53_FLASHKDA', bool(flash_kda_lib_path))
+    glm53_kda_fixed_projection = env_to_bool('LMDEPLOY_GLM53_KDA_FIXED_PROJECTION', False)
+    glm53_kda_fixed_o_proj = env_to_bool('LMDEPLOY_GLM53_KDA_FIXED_O_PROJ', False)
 
     # cudagraph
     # fake capture flag for debug cudagraph padding behavior

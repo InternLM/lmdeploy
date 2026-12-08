@@ -1887,3 +1887,17 @@ def test_count_tokens_keeps_assistant_tool_calls_structured():
     assert tool_call['function']['name'] == 'get_weather'
     assert json.loads(tool_call['function']['arguments']) == {'city': 'Beijing'}
     assert lm_messages[-1]['content'] == 'checking'
+
+
+@pytest.mark.parametrize('seed', [None, 0, 42, 2**63 + 1])
+@pytest.mark.parametrize('stream', [False, True])
+def test_messages_tito_forwards_seed(seed, stream):
+    client, context = _make_client(return_context=True)
+    response = client.post('/v1/messages', headers=ANTHROPIC_HEADERS,
+                           json=dict(model='fake-model', messages=[], input_ids=[1, 2],
+                                     max_tokens=8, seed=seed, stream=stream, return_token_ids=True))
+    assert response.status_code == 200, response.json()
+    _, kwargs = context.async_engine.preprocess_calls[-1]
+    assert kwargs['input_ids'] == [1, 2]
+    assert kwargs['do_preprocess'] is False
+    assert kwargs['gen_config'].random_seed == seed

@@ -46,3 +46,50 @@ def test_evict_prunes_stale_non_leaf_entry(block_trie, scheduler, num_gpu_blocks
     assert block_trie.evict(2) == 2
     assert len(block_trie.leaves) == 0
     assert block_mgr.get_num_free_gpu_blocks() == num_gpu_blocks
+
+
+def test_referenced_tail_does_not_strand_unused_prefix(block_trie, scheduler):
+    """Recompute may own a cached tail but use fresh blocks for its prefix."""
+    import numpy as np
+    bm = scheduler.block_manager
+    seq = scheduler.add_session(71).add_sequence([1] * (4 * block_trie.block_size))
+    bm.allocate(seq)
+    block_trie.allocate(seq)
+    tail = seq.logical_blocks.get_real_blocks()[2:].copy()
+    # Replace the producer with an owner of just the tail: earlier blocks
+    # have private recompute copies and need no reference to the cached prefix.
+    block_trie.allocator.add_ref_count(tail, 1)
+    bm.free(seq)
+    before = bm.get_num_free_gpu_blocks()
+    assert block_trie.evict(2) == 2
+    assert bm.get_num_free_gpu_blocks() == before + 2
+    # Dropping trie references must not release the active request's tail.
+    assert np.all(block_trie.allocator.get_ref_count(tail) == 1)
+
+
+def test_shared_leaf_is_not_counted_as_freed_memory(block_trie, scheduler):
+    seq = scheduler.add_session(72).add_sequence([1] * (2 * block_trie.block_size))
+    scheduler.block_manager.allocate(seq)
+    block_trie.allocate(seq)
+    before = scheduler.block_manager.get_num_free_gpu_blocks()
+    blocks = seq.logical_blocks.get_real_blocks().copy()
+    assert block_trie.evict(1) == 0
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == before
+    assert (block_trie.allocator.get_ref_count(blocks) == 1).all()
+    # A request's cursor may now be detached; normal allocation must recover.
+    block_trie.allocate(seq)
+    assert seq.prefix_cache.trie_cursor.is_attached()
+    assert (seq.logical_blocks.get_real_blocks() == blocks).all()
+
+
+def test_referenced_leaf_pruning_preserves_checkpoint_pin(block_trie, scheduler):
+    from lmdeploy.pytorch.paging.block_trie.node import NodeStateCheckpoint
+    seq = scheduler.add_session(73).add_sequence([1] * (2 * block_trie.block_size))
+    scheduler.block_manager.allocate(seq)
+    block_trie.allocate(seq)
+    leaf = seq.prefix_cache.trie_cursor
+    leaf.state_checkpoint = NodeStateCheckpoint(slot=-1, step=leaf.prefix_len, pin_count=1)
+    before = scheduler.block_manager.get_num_free_gpu_blocks()
+    assert block_trie.evict(1) == 0
+    assert leaf.is_attached() and leaf.state_checkpoint.pin_count == 1
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == before

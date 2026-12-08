@@ -698,7 +698,8 @@ def fused_moe_blocked_fp8(input: torch.Tensor,
                           act_func: Callable = None,
                           *,
                           output_scale: float = 1.0,
-                          fp32_acc: bool = False) -> torch.Tensor:
+                          fp32_acc: bool = False,
+                          batch_invariant: bool = False) -> torch.Tensor:
     """Fused moe."""
     device = input.device
     M = input.size(0)
@@ -710,12 +711,20 @@ def fused_moe_blocked_fp8(input: torch.Tensor,
 
     topk_weights = _renormalize(topk_weights, renormalize)
     gate_moe_cfg, down_moe_cfg = _origin_blocked_fp8_moe_configs(M, topk_ids.numel(), num_experts, E)
-    supports_compact = _supports_compact_blocked_fp8_moe(input, input_scale, w1, w1_scale, w2, w2_scale, topk_ids,
-                                                         num_experts, expert_offset)
+    if batch_invariant:
+        # Fix MMA orientation and tile reduction across routed-token counts.
+        gate_moe_cfg = down_moe_cfg = dict(block_m=64, block_n=128, num_warps=4, num_stages=3)
+    # Compact only the schedule for this validated geometry; keep the BI MMA contract.
+    supports_compact = (not batch_invariant or (full_exp and E == 288
+                        and w1.shape[1:] == (1024, 4096) and M > 128)) and _supports_compact_blocked_fp8_moe(
+        input, input_scale, w1, w1_scale, w2, w2_scale, topk_ids, num_experts, expert_offset)
     compact_moe_cfg = None
     if supports_compact:
-        compact_moe_cfg = _select_compact_blocked_fp8_moe_both_config(M, topk_ids.numel(), num_experts, E,
-                                                                      w1.size(1), w1.size(2))
+        if batch_invariant:
+            compact_moe_cfg = gate_moe_cfg
+        else:
+            compact_moe_cfg = _select_compact_blocked_fp8_moe_both_config(M, topk_ids.numel(), num_experts, E,
+                                                                          w1.size(1), w1.size(2))
     use_compact_both = compact_moe_cfg is not None
     use_compact_down = (not use_compact_both and supports_compact
                         and _should_use_compact_blocked_fp8_moe_down_by_shape(M, topk_ids.numel(), num_experts, E,

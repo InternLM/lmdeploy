@@ -59,7 +59,14 @@ jobs:
           lmdeploy check_env
       - name: Test lmdeploy python UT
         run: |
-          coverage run --branch --source lmdeploy -m pytest -rsE tests
+          # These tests apply sticky CUDA policy in the pytest process itself.
+          set -- tests/pytorch/kernel/test_fp32_head_k2048_wide.py
+          ignore=""
+          for suite do ignore="$ignore --ignore=$suite"; done
+          coverage run --parallel-mode --branch --source lmdeploy -m pytest -rsE tests $ignore
+          CUBLAS_WORKSPACE_CONFIG=:16:8 CUBLASLT_WORKSPACE_SIZE=1 \
+            coverage run --parallel-mode --branch --source lmdeploy -m pytest -rsE "$@"
+          coverage combine
           coverage xml
           coverage report -m
       - name: Clear workfile

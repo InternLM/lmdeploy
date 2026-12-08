@@ -136,6 +136,7 @@ class ParallelLMHead(ParallelEmbedding):
         # DeepSeek/GLM and MTP construct this class without the mixin builder.
         if get_build_model_context().fp32_lm_head:
             dtype = torch.float32
+        self.enable_batch_invariant = getattr(get_build_model_context(), 'enable_batch_invariant', False)
         super().__init__(vocab_size=vocab_size,
                          hidden_size=hidden_size,
                          padding_idx=None,
@@ -189,6 +190,9 @@ class ParallelLMHead(ParallelEmbedding):
         """Compute logits for the vocabulary shard owned by this rank."""
         if hidden_states.dtype != self.weight.dtype:
             hidden_states = hidden_states.to(self.weight.dtype)
+        if self.enable_batch_invariant and self.weight.dtype == torch.float32 and hidden_states.is_cuda:
+            from lmdeploy.pytorch.kernels.cuda.fixed_fp32_linear import fixed_fp32_linear
+            return fixed_fp32_linear(hidden_states, self.weight, self.bias)
         return self.impl.forward(hidden_states, self.weight, self.bias)
 
     def all_gather_logits(self, local_logits: torch.Tensor) -> torch.Tensor:

@@ -19,6 +19,7 @@ from lmdeploy.pytorch.kernels.cuda.kpool import (
     kpool_prefill_metadata,
     partition_kpool,
     prepare_kpool_decode_metadata,
+    project_kpool_head_gate,
     rotate_kpool_query,
     update_kpool,
     update_raw_kpool,
@@ -36,12 +37,14 @@ from lmdeploy.pytorch.nn.kpool import (
     kpool_pooled_block_offsets,
     kpool_quantize_fp8,
 )
+from lmdeploy.pytorch.prefix_cache_state import recurrent_spans
 
 from .nsa import _get_max_score_rows
 
 # Fuse the existing integer index expansion instead of materializing its
 # [tokens, topk] masks and int64 temporaries separately during prefill or decode.
 kpool_expand_groups_cuda = torch.compile(kpool_expand_selected_groups, dynamic=True, fullgraph=True)
+kpool_project_head_gate_cuda = project_kpool_head_gate
 kpool_rotate_query_cuda = rotate_kpool_query
 kpool_gather_token_tail_cuda = gather_kpool_token_tail
 kpool_write_token_cache_cuda = write_kpool_token_cache
@@ -146,15 +149,36 @@ def kpool_raw_decode_update_cuda(keys, scores, raw_keys, raw_scores, state_ids, 
 
 def kpool_prefill_update_cuda(keys, scores, tail_keys, tail_scores, state_ids,
                               q_seqlens, kv_seqlens, packed_cache, block_offsets,
-                              ape, pool_size, round_scale):
+                              ape, pool_size, round_scale, *, recompute_lengths=None):
     """Batch ragged pool assembly without a host read or cache-arena copy."""
     cache_keys, cache_scales = kpool_packed_cache_views(packed_cache, keys.size(-1))
     closed_keys, closed_scores, group_ids, requests, valid = partition_kpool(
         keys, scores, tail_keys, tail_scores, state_ids, q_seqlens, kv_seqlens, pool_size)
     if closed_keys.size(0):
+        decode_mask = None
+        if recompute_lengths is not None:
+            if len(recompute_lengths) != q_seqlens.numel() or sum(q for q, _ in recompute_lengths) != keys.size(0):
+                raise ValueError('KPool recompute boundaries must cover every packed row.')
+            # The closing token determines the arithmetic of a pooled group.
+            req = requests.clamp(0, len(recompute_lengths) - 1)
+            close = (group_ids + 1) * pool_size - 1
+            hist = kv_seqlens - q_seqlens
+            if all(isinstance(phase, int) for _, phase in recompute_lengths):
+                prompt = hist + torch.tensor([p for _, p in recompute_lengths], device=keys.device,
+                                             dtype=kv_seqlens.dtype)
+                decode_mask = valid & (close >= prompt[req])
+            else:
+                flags = [False] * keys.size(0)
+                start = 0
+                for size, phase in recompute_lengths:
+                    for a, b in recurrent_spans(size, phase):
+                        flags[start + a:start + b] = [True] * (b - a)
+                    start += size
+                row = (q_seqlens.cumsum(0) - q_seqlens)[req] + close - hist[req]
+                decode_mask = valid & torch.tensor(flags, device=keys.device)[row.clamp(0, len(flags) - 1).long()]
         values, scales = kpool_compress_quantize_cuda(
             closed_keys, closed_scores, ape, mode='extend', round_scale=round_scale,
-            valid=valid, out_dtype=cache_keys.dtype)
+            valid=valid, out_dtype=cache_keys.dtype, decode_mask=decode_mask)
         fill_indexed_key_cache(values, scales, group_ids, valid, block_offsets,
                                cache_keys, cache_scales, page_step=cache_keys.size(1) * pool_size // KPOOL_PAGE_SIZE,
                                request_ids=requests)
@@ -216,13 +240,25 @@ def kpool_compress_quantize_cuda(
     round_scale: bool,
     valid: Tensor | None = None,
     out_dtype: torch.dtype = torch.float8_e4m3fn,
+    decode_mask: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Compress prefill/decode pools to the destination cache precision."""
     if out_dtype not in (torch.float8_e4m3fn, torch.bfloat16):
         raise ValueError(f'Unsupported KPool value dtype: {out_dtype}')
     if slot_k.is_cuda and torch.cuda.get_device_capability(slot_k.device)[0] >= 9:
         return compress_kpool(slot_k, slot_score, ape, mode=mode, round_scale=round_scale,
-                              valid=valid, out_dtype=out_dtype)
+                              valid=valid, out_dtype=out_dtype, decode_mask=decode_mask)
+    if decode_mask is not None:
+        if (decode_mask.shape != slot_k.shape[:1] or decode_mask.dtype != torch.bool
+                or decode_mask.device != slot_k.device):
+            raise ValueError('Decode mask must cover every KPool group.')
+        extended, extended_scale = kpool_compress_quantize_cuda(
+            slot_k, slot_score, ape, mode=mode, round_scale=round_scale, valid=valid, out_dtype=out_dtype)
+        decoded, decoded_scale = kpool_compress_quantize_cuda(
+            slot_k, slot_score, ape, mode='decode', round_scale=round_scale, valid=valid, out_dtype=out_dtype)
+        # Byte selection also works where torch.where does not support FP8.
+        values = torch.where(decode_mask[:, None], decoded.view(torch.uint8), extended.view(torch.uint8))
+        return values.view(extended.dtype), torch.where(decode_mask[:, None], decoded_scale, extended_scale)
     if valid is not None:
         slot_k = torch.where(valid[:, None, None], slot_k, 0)
         slot_score = torch.where(valid[:, None, None], slot_score, 0)
@@ -238,7 +274,7 @@ def kpool_compress_quantize_cuda(
 
 def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
                               q_seqlens, kv_seqlens, block_offsets, kv_flatten_size,
-                              pool_size, topk, *, return_groups=False, metadata=None):
+                              pool_size, topk, *, return_groups=False, metadata=None, recompute_lengths=None):
     """Score and select all ragged prefill requests without host length
     reads."""
     _validate_query(query_fp8, query_weight, allow_bf16=True)
@@ -270,6 +306,35 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
     seq, lengths = metadata.seq_lens, metadata.group_lengths
     query_starts, query_ends = metadata.query_starts, metadata.query_ends
     blocks = metadata.block_table
+    replay_rows, replay_selected = None, None
+    if recompute_lengths is not None:
+        if len(recompute_lengths) != q_seqlens.numel() or sum(q for q, _ in recompute_lengths) != rows:
+            raise ValueError('KPool recompute selection boundaries must cover the packed queries.')
+        positions, requests = [], []
+        offset = 0
+        for request, (length, prefix) in enumerate(recompute_lengths):
+            for a, b in recurrent_spans(length, prefix):
+                positions.extend(range(offset + a, offset + b))
+                requests.extend([request] * (b - a))
+            offset += length
+        replay_rows = torch.tensor(positions, dtype=torch.int64, device=query_fp8.device)
+        replay_requests = torch.tensor(requests, dtype=torch.int64, device=query_fp8.device)
+        replay_selected = torch.empty((len(positions), topk // pool_size), dtype=torch.int32, device=query_fp8.device)
+        limit = _get_max_score_rows(blocks.size(1) * keys.size(1),
+                                   _envs.dsa_indexer_max_logits_mb * (1 << 20), num_heads=query_fp8.size(1))
+        for start in range(0, len(positions), limit):
+            take = replay_rows[start:start + limit]
+            table = blocks.index_select(0, replay_requests[start:start + limit])
+            replay_lengths = lengths.index_select(0, take)
+            logits = kpool_score_paged_cuda(
+                query_fp8.index_select(0, take), query_weight.index_select(0, take),
+                packed_cache, replay_lengths, table, page_size=keys.size(1))
+            replay_selected[start:start + limit] = kpool_select_groups_cuda(
+                logits, replay_lengths, group_topk=topk // pool_size)
+        if len(positions) == rows:
+            if return_groups:
+                return replay_selected
+            return kpool_expand_groups_cuda(replay_selected, lengths, pool_size, topk, seq_lens=seq)
     # Reuse the same-dtype flatten operator by copying both fields as bytes.
     flat_keys, flat_scales = flatten_kv_cache(
         keys.view(torch.uint8).unsqueeze(2), scales.view(torch.uint8).unsqueeze(2),
@@ -300,6 +365,8 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
             selected[row_slice].copy_(chunk)
         # Release before allocating the next score chunk, including its padding.
         del logits, chunk
+    if replay_rows is not None:
+        selected.index_copy_(0, replay_rows, replay_selected)
     if return_groups:
         return selected
     return kpool_expand_groups_cuda(selected, lengths, pool_size, topk, seq_lens=seq)

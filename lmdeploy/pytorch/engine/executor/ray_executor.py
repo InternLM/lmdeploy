@@ -13,7 +13,7 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from lmdeploy.pytorch import envs as _envs
-from lmdeploy.pytorch.backends.selector import init_backend
+from lmdeploy.pytorch.backends.selector import apply_backend_policy, init_backend
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
@@ -123,6 +123,30 @@ def _update_runtime_env_nsys(runtime_env: dict):
     return runtime_env
 
 
+def _needs_symm_mem_device_setup(dist_config: DistConfig, batch_invariant: bool = False,
+                                 model_config: ModelConfig | None = None, moe_backend: str = 'default') -> bool:
+    """Whether Ray workers must preserve peer CUDA-device visibility.
+
+    Ray normally narrows every actor to one visible GPU, which remaps that device to local ordinal zero. CUDA symmetric-
+    memory rendezvous identifies allocations by the process-local device ordinal, so TP actors on one host must instead
+    inherit the full visibility and select their assigned GPU.
+    """
+    from lmdeploy.pytorch.backends.cuda.comm.communicator import supports_rank_ordered_peer_rms
+    from lmdeploy.pytorch.backends.cuda.comm.policy import requires_cuda_peer_visibility
+
+    hf_config = getattr(model_config, 'hf_config', None)
+    text_config = getattr(hf_config, 'text_config', hf_config)
+    supported_hc = (getattr(hf_config, 'model_type', None) == 'glm5_next'
+                    and getattr(text_config, 'hidden_size', None) == 4096
+                    and getattr(text_config, 'hc_mult', None) == 4)
+    invariant_peer = (batch_invariant and supported_hc and supports_rank_ordered_peer_rms()
+                      and dist_config.dp == 1 and dist_config.ep == 1
+                      and dist_config.attn_tp in (4, 8) and not dist_config.enable_microbatch)
+    if invariant_peer:
+        return True
+    return requires_cuda_peer_visibility(dist_config, moe_backend)
+
+
 class RemoteLogger:
     """Remote logger."""
 
@@ -166,6 +190,8 @@ class RayWorkerWrapper(WorkerWrapperBase):
         runai_model_uri: str = None,
         runai_draft_uri: str = None,
     ):
+        if device_type == 'cuda' or backend_config.enable_batch_invariant:
+            apply_backend_policy(device_type, backend_config, validate_device=True)
         init_backend(device_type)
         try_import_deeplink(device_type)
 
@@ -314,10 +340,8 @@ class RayExecutor(ExecutorBase):
             self._needs_symm_mem_device_setup = False
             self._cuda_peer_devices = None
             if device_type == 'cuda':
-                from lmdeploy.pytorch.backends.cuda.comm.policy import requires_cuda_peer_visibility
-
-                self._needs_symm_mem_device_setup = requires_cuda_peer_visibility(
-                    dist_config, backend_config.moe_backend)
+                self._needs_symm_mem_device_setup = _needs_symm_mem_device_setup(
+                    dist_config, backend_config.enable_batch_invariant, model_config, backend_config.moe_backend)
                 if self._needs_symm_mem_device_setup:
                     self._cuda_peer_devices = os.environ.get(_envs.CUDA_PEER_DEVICES_ENV)
             logger.info('Init ray cluster.')
@@ -418,7 +442,11 @@ class RayExecutor(ExecutorBase):
 
     def build_model(self):
         """Build model."""
-        self.collective_rpc('build_model')
+        try:
+            self.collective_rpc('build_model')
+        except Exception:
+            logger.exception('Model construction failed before executor cleanup.')
+            raise
 
     def gather_free_mem(self):
         """Gather available memory."""

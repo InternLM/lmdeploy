@@ -552,6 +552,16 @@ class PytorchEngineConfig:
             16, and 32. Default 16.
         device_type: The inference device type, options ['cuda']
         eager_mode: Enable "eager" mode or not
+        enable_batch_invariant: Enable batch-invariant inference on
+            supported CUDA backends. The initial implementation is Hopper-only.
+            It can also be enabled process-wide with
+            `LMDEPLOY_ENABLE_BATCH_INVARIANT=1`. GLM-5.3 BF16 and blocked FP8 support EP; blocked FP8 requires
+            BF16 activations; its EP scope is DP4/EP4 or DP8/EP8 with attention/dense TP1,
+            without microbatch or EPLB. Invariant EP prefill preserves expert
+            terms with additional Normal-mode communication; decode retains
+            native DeepEP low latency. Prefix/eviction guarantees are model-specific;
+            GLM-5.3 has dedicated invariant recompute support. Sampling determinism
+            also depends on request seeding.
         custom_module_map: nn module map customized by users. Once
             provided, the original nn modules of the model will be
             substituted by the mapping ones
@@ -631,6 +641,7 @@ class PytorchEngineConfig:
     replayssm_buffer_len: int = 16
     device_type: str = 'cuda'
     eager_mode: bool = False
+    enable_batch_invariant: bool = False
     custom_module_map: dict[str, str] = None
     download_dir: str = None
     model_loader_extra_config: dict[str, Any] | None = field(default=None, kw_only=True)
@@ -702,6 +713,8 @@ class PytorchEngineConfig:
         except ValueError as e:
             raise ValueError(f'invalid quant_policy: {self.quant_policy}') from e
         assert self.device_type in ['cuda', 'ascend', 'maca', 'camb'], (f'invalid device_type: {self.device_type}')
+        if self.enable_batch_invariant and self.device_type != 'cuda':
+            raise ValueError('enable_batch_invariant is currently supported only for CUDA backend.')
         assert self.kernel_block_size >= 16 and \
                (self.kernel_block_size & (self.kernel_block_size - 1)) == 0, \
                f'kernel_block_size must be >= 16 and a power of 2, but got {self.kernel_block_size}'

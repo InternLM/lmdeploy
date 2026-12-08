@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, TypeAlias
 import numpy as np
 
 from lmdeploy.pytorch.messages import SchedulerSequence
-from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity
+from lmdeploy.pytorch.prefix_cache_state import ArithmeticPhase, PrefixCacheExtraIdentity, arithmetic_phase
 
 if TYPE_CHECKING:
     from .node import Node
@@ -49,6 +49,8 @@ class StateCheckpointMatchData:
     extra_identity: PrefixCacheExtraIdentity
     block_ids: np.ndarray
     tail_hash: int
+    # Exact prompt/recurrent origin of this checkpoint prefix.
+    arithmetic_origin: ArithmeticPhase | None = None
 
 
 @dataclass
@@ -73,14 +75,16 @@ def checkpoint_tail_start(step: int, block_size: int):
 def freeze_state_checkpoint_match_data(token_ids: np.ndarray,
                                        extra_identity: PrefixCacheExtraIdentity,
                                        block_ids: np.ndarray,
-                                       tail_hash: int):
+                                       tail_hash: int,
+                                       *, arithmetic_origin: ArithmeticPhase | None = None):
     """Make already-owned checkpoint identity arrays read-only."""
     token_ids.flags.writeable = False
     block_ids.flags.writeable = False
     return StateCheckpointMatchData(token_ids=token_ids,
                                     extra_identity=extra_identity,
                                     block_ids=block_ids,
-                                    tail_hash=tail_hash)
+                                    tail_hash=tail_hash,
+                                    arithmetic_origin=arithmetic_origin)
 
 
 def make_request_multimodal_identity(seq: SchedulerSequence, step: int):
@@ -240,6 +244,11 @@ class StateCheckpointIndex:
         if is_partial and seq.return_routed_experts:
             return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.REQUEST_MISMATCH,
                                                reason='partial checkpoint has no routed-expert tail history')
+        if seq._seq_meta.enable_batch_invariant:
+            expected_origin = arithmetic_phase(seq, 0, step)
+            if match_data.arithmetic_origin != expected_origin:
+                return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.REQUEST_MISMATCH,
+                                                   reason='checkpoint prompt/recurrent arithmetic origin differs')
         if not np.array_equal(seq.history_cache[:step], match_data.token_ids):
             return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.REQUEST_MISMATCH,
                                                reason='checkpoint token identity differs from this request')

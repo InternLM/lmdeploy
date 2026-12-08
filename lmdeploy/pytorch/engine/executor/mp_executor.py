@@ -16,7 +16,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from lmdeploy.pytorch.backends.selector import init_backend
+from lmdeploy.pytorch.backends.selector import apply_backend_policy, init_backend
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.utils import get_logger, try_import_deeplink
 
@@ -585,8 +585,11 @@ class ExecutorProc:
         trust_remote_code: bool = False,
     ):
         """Main loop."""
+        # ConfigBuilder sets cuBLAS environment before spawning these workers.
         init_backend(device_type)
         torch.cuda.set_device(proc_id)
+        if device_type == 'cuda' or backend_config.enable_batch_invariant:
+            apply_backend_policy(device_type, backend_config, validate_device=True)
 
         # catch signal
         def handle_sigterm(signum, frame):

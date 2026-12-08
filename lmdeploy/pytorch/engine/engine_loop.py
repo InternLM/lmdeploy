@@ -676,8 +676,15 @@ class EngineLoop:
             )
         if has_compact_checkpoints:
             self.state_checkpoints.publish_forward(ssm_state_access_id)
+        # Only PD can retain a BI row for handoff. Keep its existing barrier:
+        # an unconfirmed decode may otherwise overwrite the retained state.
+        # Standalone scheduling never inspects per-request retention flags.
+        wait_for_handoff = (has_model_work and self.config.role != EngineRole.Hybrid
+                            and any(seq.preserve_cache and seq._seq_meta.enable_batch_invariant for seq in running))
+        forward_inputs, next_running = None, None
         try:
-            forward_inputs, next_running = await self._prefetch_next_inputs()
+            if not wait_for_handoff:
+                forward_inputs, next_running = await self._prefetch_next_inputs()
             out = await self.executor.get_output_async()
         except BaseException as exc:
             discard_prefill(trace_batch, 'output', type(exc).__name__)
@@ -745,6 +752,11 @@ class EngineLoop:
         del out
         self.forward_started_at = None
 
+        # The outer runnable gate waits on ready/waiting, not running.
+        # Schedule live rows here after confirmation; never submit a stale
+        # follow-up just to wake the loop when all retained rows finished.
+        if wait_for_handoff and self.scheduler.num_running():
+            forward_inputs, next_running = await self._prefetch_next_inputs()
         return forward_inputs, next_running
 
     async def main_loop(self):

@@ -121,6 +121,7 @@ class MessagesRequest(BaseModel):
     stop_sequences: list[str] | None = None
     stream: bool = False
     temperature: float | None = None
+    seed: int | None = Field(default=None, description='LMDeploy extension: sampling random seed.')
     top_p: float | None = None
     top_k: int | None = None
     thinking: ThinkingConfig | None = None

@@ -64,9 +64,6 @@ class ARSpecStrategyFactory(StrategyFactoryBase):
     def build_step_inputs(self) -> 'StepInputs':
         """Build step inputs for the decoding loop."""
         from .step_inputs import ARSpecStepInputs
-        pad_token_id = self.model_config.bos_token_id
-        pad_token_id = 0 if pad_token_id is None else pad_token_id
         return ARSpecStepInputs(
-            _pad_token_id=pad_token_id,
             _num_spec_tokens=self.specdecode_config.num_speculative_tokens,
         )

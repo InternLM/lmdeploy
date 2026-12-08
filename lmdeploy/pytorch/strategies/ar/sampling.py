@@ -29,13 +29,14 @@ def _gather_all_ids(seqs: SeqList, sampling_inputs: SamplingInputs):
     return output
 
 
-def _gather_generated_ids(pad_id: int, seqs: SeqList, sampling_inputs: SamplingInputs) -> np.ndarray | None:
+def _gather_generated_ids(seqs: SeqList, sampling_inputs: SamplingInputs) -> np.ndarray | None:
     """Gather history."""
     if sampling_inputs.repetition_penalty is None and sampling_inputs.max_repetition_ngram_size == 0:
         return None
     batch = len(seqs)
     max_len = max(seq.num_new_tokens for seq in seqs)
-    output = np.full((batch, max_len), pad_id, dtype=np.int64)
+    # -1 is not a vocabulary ID; a generated tokenizer pad ID is still real history.
+    output = np.full((batch, max_len), -1, dtype=np.int64)
     for idx, seq in enumerate(seqs):
         h_len = seq.num_new_tokens
         if h_len == 0:
@@ -235,7 +236,11 @@ class ARSamplingStrategy(SamplingStrategy):
 
         pad_token_id = self.pad_token_id
         sampling_input.all_ids = _gather_all_ids(seqs, sampling_input)
-        sampling_input.generated_ids_cpu = _gather_generated_ids(pad_token_id, seqs, sampling_input)
+        sampling_input.generated_ids_cpu = _gather_generated_ids(seqs, sampling_input)
+        if sampling_input.all_ids is not None:
+            sampling_input.all_lengths = torch.tensor([s.num_valid_ids for s in seqs])
+        if sampling_input.generated_ids_cpu is not None or sampling_input.all_ids is not None:
+            sampling_input.history_lengths = torch.tensor([s.num_new_tokens for s in seqs])
         sampling_input.num_ignore_eos = _get_num_ignore_eos(seqs)
         return sampling_input
 

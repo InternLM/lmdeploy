@@ -16,6 +16,7 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.config import CacheConfig, DLLMConfig, ModelConfig, QuantizationConfig
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
+from lmdeploy.pytorch.prefix_cache_state import RecomputePlan
 from lmdeploy.pytorch.utils import CtxMgrBase, singleton
 
 if TYPE_CHECKING:
@@ -35,6 +36,7 @@ class DPMeta:
     block_plan: Any = None
     max_kv_seqlen: int | None = None
     dp_token_counts: tuple[int, ...] | None = None
+    max_num_tokens: int | None = None
 
     @staticmethod
     def _gather_tp_sizes(tp: int, seqlen: int, num_tokens: list[int], dist_ctx: dist.DistContext, layer_type: str):
@@ -65,9 +67,12 @@ class DPMeta:
         else:
             moe_tp_sizes = cls._gather_tp_sizes(moe_tp, seqlen, num_tokens, dist_ctx, layer_type='moe')
 
-        return DPMeta(tp_sizes=tp_sizes, moe_tp_sizes=moe_tp_sizes, dp_token_counts=tuple(num_tokens))
+        return DPMeta(tp_sizes=tp_sizes, moe_tp_sizes=moe_tp_sizes,
+                      dp_token_counts=tuple(num_tokens), max_num_tokens=max(num_tokens, default=0))
 
     def sync_tp_size(self, tp_size: int):
+        if self.max_num_tokens is not None:
+            self.max_num_tokens = max(self.max_num_tokens, tp_size)
         self.tp_sizes = [tp_size] * len(self.tp_sizes)
         self.moe_tp_sizes = [tp_size] * len(self.moe_tp_sizes)
 
@@ -263,8 +268,13 @@ class ModelInputs:
     ssm_state_meta: SSMStateMetadata | None = None
     # One-forward prefill layout and source override; never retained for decode.
     ssm_prefill_meta: SSMPrefillMetadata | None = None
+    # Host (query length, original prompt prefix) pairs for generated-history recompute.
+    ssm_recompute_lengths: RecomputePlan | None = None
     # -1 keeps the cursor, 0 resets to zero state, >0 reads a checkpoint.
     ssm_source_state_ids: torch.Tensor | None = None
+
+    # Host row indices kept for subsequent decoding (None = all).
+    prefill_decode_rows: tuple[int, ...] | None = None
 
     def __post_init__(self):
         ids = self.ssm_source_state_ids
@@ -304,6 +314,7 @@ class ModelInputs:
             mrope_pos_ids=mrope_pos_ids,
             ssm_state_meta=ssm_state_meta,
             ssm_prefill_meta=None,
+            ssm_recompute_lengths=None,
             ssm_source_state_ids=None,
         )
 
@@ -412,6 +423,8 @@ class StepContext:
 
     ssm_state_meta: SSMStateMetadata | None = None
     ssm_prefill_meta: SSMPrefillMetadata | None = None
+    # Host (query length, original prompt prefix) pairs for generated-history recompute.
+    ssm_recompute_lengths: RecomputePlan | None = None
 
     # Full-graph device scalar: zero for dummy DP steps, otherwise the
     # unpadded token count. Its address stays fixed while replay values change.
@@ -483,6 +496,7 @@ class StepContext:
             state_offsets=inputs.state_offsets,
             ssm_state_meta=inputs.ssm_state_meta,
             ssm_prefill_meta=inputs.ssm_prefill_meta,
+            ssm_recompute_lengths=inputs.ssm_recompute_lengths,
             target_hidden_states=inputs.target_hidden_states,
             target_inputs_embeds=inputs.target_inputs_embeds,
             mrope_position_ids=inputs.mrope_pos_ids,
@@ -572,6 +586,7 @@ class SpecModelBuildContext:
 
     target_aux_hidden_state_layers: tuple[int, ...] = ()
     speculative_mask_token_id: int | None = None
+    target_logits_collective: bool = True
 
 
 @dataclass
@@ -583,6 +598,7 @@ class BuildModelContext:
     dllm_config: DLLMConfig = None
     strategy_factory: 'StrategyFactoryBase' = None
     enable_return_routed_experts: bool = False
+    enable_batch_invariant: bool = False
     quant_config: QuantizationConfig = field(default_factory=QuantizationConfig)
     fp32_lm_head: bool = False
     tie_word_embeddings: bool = False

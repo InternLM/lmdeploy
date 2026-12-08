@@ -9,6 +9,8 @@ from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre
 class TritonHCPrePostImpl(HCPrePostImpl):
 
     def __init__(self, hc_mult: int, sinkhorn_iters: int, eps: float):
+        from .batch_invariant import is_batch_invariant_policy_enabled
+        self.batch_invariant = is_batch_invariant_policy_enabled()
         self.hc_mult = hc_mult
         self.sinkhorn_iters = sinkhorn_iters
         self.eps = eps
@@ -39,10 +41,14 @@ class TritonHCPrePostImpl(HCPrePostImpl):
         return None
 
     def try_project_mixes(self, x_fp32: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+        # Do not switch the projection reduction tree at 33 rows in invariant mode.
+        input_dtype_supported = (x_fp32.dtype == torch.float32 or
+                                 (self.batch_invariant and self._gluon and x_fp32.dtype == torch.bfloat16))
         if (self.hc_mult == 4 and x_fp32.is_cuda and x_fp32.ndim == 3
-                and x_fp32.shape[0] == 1 and 0 < x_fp32.shape[1] <= 32
+                and x_fp32.shape[0] == 1 and x_fp32.shape[1] > 0
+                and (self.batch_invariant or x_fp32.shape[1] <= 32)
                 and x_fp32.shape[2] == 16384 and weight.shape == (16384, 24)
-                and x_fp32.dtype == weight.dtype == torch.float32
+                and input_dtype_supported and weight.dtype == torch.float32
                 and x_fp32.is_contiguous() and weight.is_contiguous()
                 and x_fp32.device == weight.device
                 and not torch.backends.cuda.matmul.allow_tf32):
@@ -52,10 +58,13 @@ class TritonHCPrePostImpl(HCPrePostImpl):
         return None
 
     def try_scale_mixes(self, mixes: torch.Tensor, x_fp32: torch.Tensor, eps: float) -> torch.Tensor | None:
+        input_dtype_supported = (x_fp32.dtype == torch.float32 or
+                                 (self.batch_invariant and x_fp32.dtype == torch.bfloat16))
         if (self._gluon and x_fp32.is_cuda and x_fp32.ndim == 3 and x_fp32.shape[0] == 1
-                and 0 < x_fp32.shape[1] <= 64 and x_fp32.shape[2] == 16384
+                and x_fp32.shape[1] > 0 and (self.batch_invariant or x_fp32.shape[1] <= 64)
+                and x_fp32.shape[2] == 16384
                 and mixes.shape == (*x_fp32.shape[:-1], 24)
-                and mixes.dtype == x_fp32.dtype == torch.float32
+                and mixes.dtype == torch.float32 and input_dtype_supported
                 and mixes.is_contiguous() and x_fp32.is_contiguous()):
             from lmdeploy.pytorch.kernels.cuda.dsv4.hc_pre_fused import hc_scale_mixes
 

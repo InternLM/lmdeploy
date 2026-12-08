@@ -610,6 +610,7 @@ def test_real_engine_loop_holds_exact_checkpoint_pin_through_delayed_cuda_comple
     with pytest.raises(RuntimeError, match='actual owner completion'):
         lifecycle.complete_forward(ticket)
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.compact_state_manager = owner
     loop.state_checkpoints = lifecycle
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
@@ -681,6 +682,7 @@ def test_checkpoint_engine_failure_retains_transferred_pins_and_access(response)
     lifecycle, owner = maker.state_checkpoints, maker.compact_state_manager
     ticket = packet['cache_inputs'].ssm_state_access_id
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.compact_state_manager, loop.state_checkpoints = owner, lifecycle
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
 
@@ -1030,6 +1032,7 @@ def test_engine_loop_final_checkpoint_prefetch_has_no_future_writer(cancel):
     consumed = torch.ones(1, device='cuda', dtype=torch.int64)
     second = []
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.compact_state_manager, loop.state_checkpoints = owner, lifecycle
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop._finish_forward_output = lambda *_: None

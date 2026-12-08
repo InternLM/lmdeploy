@@ -86,7 +86,8 @@ def test_oversized_multimodal_span_falls_back_for_the_entire_group(monkeypatch):
     from lmdeploy.pytorch.models.glm5_next import Glm5NextMoE
 
     budget = 4096
-    seq = SimpleNamespace(prefill_input_shift=1, get_chunk_limit_multimodals=lambda: {
+    seq = SimpleNamespace(_seq_meta=SimpleNamespace(enable_batch_invariant=False),
+                          prefill_input_shift=1, get_chunk_limit_multimodals=lambda: {
         'image': [SimpleNamespace(start=0, end=8193)]})
     span = get_long_context_chunk_capacity(seq, budget)
     assert span == 8193

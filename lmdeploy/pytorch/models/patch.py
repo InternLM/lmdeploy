@@ -300,6 +300,8 @@ def add_adapters(model: torch.nn.Module,
         colwise = True
         for _, mod in found_mods:
             assert hasattr(mod, 'lora_adapters')
+            if reason := getattr(mod, 'lora_unsupported_reason', None):
+                raise ValueError(reason)
             in_features = mod.in_features
             colwise = mod.colwise
             if pack_idx is None:

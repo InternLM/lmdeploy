@@ -473,11 +473,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.gated_delta = GatedDelta()
         # Select fusion automatically for eligible layers: fused and unfused BF16 layer outputs
         # matched bit for bit in both eager and piecewise CUDA Graph tests on H200.
+        # Ordinary BI keeps its qualified prefill/recompute path; the fused
+        # mixer has not been qualified across batch shapes and cache replay.
+        build_ctx = get_build_model_context()
         self.allow_fused_prefill = bool(
             dtype == torch.bfloat16
             and device is not None and torch.device(device).type == 'cuda'
             and torch.cuda.get_device_capability(device)[0] >= 8 and quantization_config is None
-            and not get_build_model_context().enable_deterministic and self.conv1d.tp == 1
+            and not build_ctx.enable_deterministic and not build_ctx.enable_batch_invariant and self.conv1d.tp == 1
             and getattr(self.gated_delta.impl, 'indexed_state', False)
             and self.gated_delta.use_qk_l2norm_in_kernel and self.conv_kernel_size == 4
             and self.head_k_dim == self.head_v_dim

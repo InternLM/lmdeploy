@@ -52,6 +52,7 @@ class CudaOpsBackend(DefaultOpsBackend):
             FusedMoEV4FP4BuildSpec,
             FusedMoEW4A16BuildSpec,
             FusedMoEW8A8BuildSpec,
+            SoftmaxTopKBuildSpec,
         )
         from ..moe_router import RouterGemmBuildSpec, RouterNoauxTCBuildSpec
         from ..multinomial_sampling import MultinomialSamplingBuildSpec
@@ -184,6 +185,9 @@ class CudaOpsBackend(DefaultOpsBackend):
         if isinstance(spec, LoRABuildSpec):
             from .lora import TritonLoRAImpl
             return cast(ImplT, TritonLoRAImpl())
+        if isinstance(spec, SoftmaxTopKBuildSpec):
+            from .moe.topk import CudaSoftmaxTopKImpl
+            return cast(ImplT, CudaSoftmaxTopKImpl(spec.top_k, spec.dim, spec.n_groups))
         if isinstance(spec, FusedMoEBuildSpec):
             from .moe.default import _build_fused_moe
             return cast(ImplT, _build_fused_moe(spec))
@@ -417,3 +421,9 @@ class CudaOpsBackend(DefaultOpsBackend):
     def support_ray():
         """Support ray."""
         return True
+
+    @staticmethod
+    def apply_backend_policy(backend_config: BackendConfig, validate_device: bool = False):
+        """Apply the CUDA policy before constructing operators."""
+        from .batch_invariant import apply_batch_invariant_policy
+        apply_batch_invariant_policy(backend_config, validate_device=validate_device)

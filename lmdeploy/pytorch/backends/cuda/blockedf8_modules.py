@@ -262,6 +262,11 @@ def _supports_gluon(in_features: int, out_features: int, block_size: int, dtype:
 def _build_linear_blocked_f8(spec: LinearBlockedF8BuildSpec) -> LinearBlockedF8Impl:
     """Build the requested provider or the best compatible provider."""
     provider = blocked_fp8_gemm_backend
+    from .batch_invariant import is_batch_invariant_policy_enabled
+    if is_batch_invariant_policy_enabled():
+        if provider != 'auto' or not _supports_deep_gemm(spec.block_size, spec.output_dtype, spec.fp8_dtype):
+            raise RuntimeError('Batch-invariant blocked FP8 requires the validated auto provider with DeepGEMM; '
+                               'explicit provider overrides and fallback providers are not supported.')
 
     if provider == 'auto':
         if _supports_deep_gemm(spec.block_size, spec.output_dtype, spec.fp8_dtype):

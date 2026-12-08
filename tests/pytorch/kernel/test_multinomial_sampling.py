@@ -73,3 +73,24 @@ class TestMultinomialSampling:
         expected = multinomial_sampling(scores, seeds.contiguous(), offsets.contiguous())
         actual = multinomial_sampling(scores, seeds, offsets)
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize('batch', [2, 8, 32, 64])
+@pytest.mark.parametrize('strided_seed', [False, True])
+@pytest.mark.parametrize('strided_offset', [False, True])
+def test_strided_request_rng(batch, strided_seed, strided_offset):
+    """MTP bonus rows are step-six views, not packed request counters."""
+    from lmdeploy.pytorch.kernels.cuda import multinomial_sampling
+    scores = torch.full((batch, 257), 1 / 257, device='cuda')
+    seeds = torch.arange(batch * 6, device='cuda').view(batch, 6)[:, 5]
+    offsets = torch.arange(batch * 6, device='cuda').view(batch, 6)[:, 5]
+    if not strided_seed:
+        seeds = seeds.contiguous()
+    if not strided_offset:
+        offsets = offsets.contiguous()
+    expected = multinomial_sampling(scores, seeds.contiguous(), offsets.contiguous())
+    actual = multinomial_sampling(scores, seeds, offsets)
+    assert torch.equal(actual, expected)
+    for row in range(batch):
+        alone = multinomial_sampling(scores[row:row + 1], seeds[row:row + 1], offsets[row:row + 1])
+        assert torch.equal(actual[row:row + 1], alone)

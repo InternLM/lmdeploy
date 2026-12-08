@@ -250,3 +250,72 @@ def test_filter_ngram():
     stop_words = torch.randint(0, vocab_size, (batch_size, 3), dtype=torch.int64)
     _filter_repetition_ngram_(scores, stop_words, generated_ids, n, threshold, max_n, max_window_size)
     assert scores[0].isinf().sum().item() == vocab_size - 1
+
+
+def test_repetition_penalty_uses_only_generated_ids():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputs, _process_repetition_penalty_
+    from lmdeploy.pytorch.strategies.ar.sampling import _gather_generated_ids
+
+    rows = [[17], [0, 17], [0, 0, 17], [], [17]]
+    seqs = [SimpleNamespace(num_new_tokens=len(r), generated_ids=np.array(r, dtype=np.int64)) for r in rows]
+    penalties = torch.tensor([2., 2., 2., 2., 1.])
+    inputs = SamplingInputs(repetition_penalty=penalties)
+    packed = torch.from_numpy(_gather_generated_ids(seqs, inputs))
+    scores = torch.full((len(rows), 32), -20.)
+    scores[:, 0], scores[:, 17], scores[:, 31] = 10., -2., 9.
+    expected = scores.clone()
+    expected[1:3, 0] = 5.
+    expected[:3, 17] = -4.
+    result = _process_repetition_penalty_(scores, packed, penalties)
+    assert torch.equal(result, expected)
+    assert result.argmax(1).tolist() == [0, 31, 31, 0, 0]
+    assert torch.equal(_process_repetition_penalty_(scores.clone(), packed[:, :0], penalties), expected)
+
+
+def test_repetition_ngram_ignores_padding_not_real_token_zero():
+    from lmdeploy.pytorch.engine.logits_process import ngram
+
+    # Row 0 cannot match padding; row 1 has two real zeroes. Row 2's n
+    # exceeds its valid history; row 3's large n must not suppress row 1.
+    ids = torch.tensor([[-1, -1, -1, 0], [-1, -1, 0, 0], [-1, -1, -1, 0], [3, 4, 3, 4]])
+    sizes = torch.tensor([1, 1, 2, 4])
+    threshold = torch.tensor([2, 2, 1, 1])
+    for window, expected in [(4, [False, True, False, True]), (2, [False, True, False, False])]:
+        _, found = ngram(ids, sizes, threshold, 4, window)
+        assert found.tolist() == expected
+
+
+def test_bi_top_logprobs_ties_are_prefix_stable(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
+    from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
+
+    monkeypatch.setattr(policy, '_BATCH_INVARIANT_POLICY_ENABLED', True)
+    row = torch.tensor([[7., 8., 9., 8., 9., -1.]])
+    order = [2, 4, 1, 3, 0, 5]
+    for k in [1, 2, 4, 6]:
+        scores = row if k == 1 else row.repeat(2, 1)
+        proc = FusedLogitsProcessor(SamplingInputs(max_num_logprobs=k))
+        vals, ids = proc.compute_logprobs(scores, torch.zeros(len(scores), dtype=torch.long))
+        assert ids[0].tolist() == [0] + order[:k]
+        assert torch.equal(vals, scores.gather(-1, ids.long()))
+    monkeypatch.setattr(policy, '_BATCH_INVARIANT_POLICY_ENABLED', False)
+    vals, ids = proc.compute_logprobs(scores, torch.zeros(len(scores), dtype=torch.long))
+    native = torch.topk(scores, k)
+    assert torch.equal(vals[:, 1:], native.values) and torch.equal(ids[:, 1:], native.indices)
+
+
+def test_bi_top_logprobs_large_input_scores(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
+    from lmdeploy.pytorch.engine.logits_process import _top_logprobs
+
+    monkeypatch.setattr(policy, '_BATCH_INVARIANT_POLICY_ENABLED', True)
+    scores = torch.zeros(17, 65536)
+    scores[::2, -1] = 1.
+    vals, ids = _top_logprobs(scores, 3)
+    assert ids[::2].tolist() == [[65535, 0, 1]] * 9
+    assert ids[1::2].tolist() == [[0, 1, 2]] * 8
+    assert torch.equal(vals, scores.gather(-1, ids))

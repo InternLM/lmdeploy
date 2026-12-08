@@ -97,7 +97,6 @@ def _reindex_model_inputs_arspec(
 @dataclass
 class ARSpecStepInputs(StepInputs):
     """AR Spec paradigm step inputs."""
-    _pad_token_id: int = field(repr=False, default=0)
     _num_spec_tokens: int = field(repr=False, default=0)
 
     @record_function('StepInputs.merge_prefill')
@@ -158,7 +157,8 @@ class ARSpecStepInputs(StepInputs):
             self.model_inputs = merge_model_inputs(self.model_inputs, inputs)
             self.extra_inputs = self.extra_inputs.merge(extra_inputs)
             self.stopping_criteria = self.stopping_criteria.merge(stopping_criteria)
-            self.sampling_delta = merge_sampling_delta(self.sampling_delta, sampling_delta)
+            self.sampling_delta = merge_sampling_delta(
+                self.sampling_delta, sampling_delta)
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""
@@ -199,7 +199,6 @@ class ARSpecStepInputs(StepInputs):
 
         # advance sampling state
         self.stopping_criteria = stopping_criteria.clone()
-        output_ids = extra_inputs.output_token_ids
-        if output_ids is None:
-            output_ids = next_token_ids
-        self.sampling_delta = step_sampling_delta(sampling_delta, output_ids, random_offset_step=step_seqlens)
+        emitted = extra_inputs.output_token_ids if sampling_delta.history_start is not None else None
+        self.sampling_delta = step_sampling_delta(sampling_delta, next_token_ids, random_offset_step=step_seqlens,
+                                                  emitted=emitted)
