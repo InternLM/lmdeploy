@@ -72,15 +72,13 @@ reasoning is part of the input prompt and increases its token count.
 
 GLM-5.3-Flash supports `low`, `high`, and `max` reasoning efforts, as
 documented in the [Z.ai API reference](https://docs.z.ai/api-reference/llm/chat-completion).
-For Chat Completions, set `reasoning_effort`; for Responses, set
-`reasoning.effort`.
+Set `output_config.effort` for Messages and `count_tokens`, or
+`reasoning.effort` for Responses. These endpoints map `medium` to `high`
+and `xhigh` to `max`. Responses also maps `ultra` to `max`.
 
-**Compatibility note:** GLM-5.3-Flash requests with `medium` now return
-HTTP 400 (`invalid_request_error`) before media loading or generation.
-Previously, the model's default template silently treated `medium` as
-`max`. Update clients that send `medium` to explicitly select `low`,
-`high`, or `max`, or omit the effort to use the model default of `max`.
-LMDeploy does not automatically map `medium` to `high`.
+For Chat Completions, set `reasoning_effort` to a native level. Requests
+with `medium` return HTTP 400 (`invalid_request_error`) before media
+loading or generation. Omit the effort to use the model default of `max`.
 
 For Chat Completions, a non-null top-level `reasoning_effort` takes priority
 over `chat_template_kwargs.reasoning_effort`. When the top-level value is

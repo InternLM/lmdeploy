@@ -8,7 +8,7 @@ from typing import Any, Literal, TypeVar
 
 import shortuuid
 
-from lmdeploy.serve.core.generation_config import validate_reasoning_effort
+from lmdeploy.serve.core.generation_config import resolve_reasoning_effort_alias, validate_reasoning_effort
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, Tool, ToolChoice, ToolChoiceFuncName
 from lmdeploy.serve.parsers.tool_parser.tool_parser import dump_tools
 
@@ -450,6 +450,7 @@ def resolve_thinking(
 ) -> tuple[_InternalReasoningEffort | None, dict[str, bool] | None]:
     """Use the same thinking settings for generation and token counting."""
     effort = request.output_config.effort if request.output_config is not None else None
+    effort = resolve_reasoning_effort_alias(async_engine, effort)
     validate_reasoning_effort(async_engine, effort, supported_by_arch=_ANTHROPIC_REASONING_EFFORTS_BY_ARCH)
     resolved_effort: _InternalReasoningEffort | None = (
         effort if effort in _INTERNAL_REASONING_EFFORTS else None
