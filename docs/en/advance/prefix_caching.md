@@ -69,11 +69,13 @@ With E=16,320, D=4,096 and KEEP=2 the cold candidates are 12,224 and 8,128. A st
 the first candidate and stops both saves. A state at 8,128 leaves 12,224 selected.
 With E=4,992 only 896 is positive. A producer-only role has no remote lookup and uses cold candidates.
 
-Choose D divisible by both the compact export stride (64 tokens) and the prefill save alignment.
+For every enabled KEEP setting, including -1, D must be divisible by both the compact export stride (64 tokens)
+and the prefill save alignment. An incompatible D raises a configuration error.
 The prefix lookup verifies contiguous attention KV and the exact state shards under the prompt's content keys.
-Safe selected positions are exported in forward order, at most one snapshot per row per forward; a chunk can
-split to serve two positions. An internal prefill PUT carries state only. Available transfer credits,
-multimodal boundaries and token lookahead affect publication. Raw input embeddings skip these extra saves.
+Safe selected positions are exported in forward order, at most one snapshot per row per forward.
+Before splitting a chunk for an optional checkpoint, the scheduler checks Store write credits and free checkpoint units.
+If capacity is insufficient, prefill proceeds to its ordinary chunk boundary. An internal prefill PUT carries state only.
+Available transfer credits, multimodal boundaries and token lookahead affect publication. Raw input embeddings skip these extra saves.
 
 These two variables select extra prefill checkpoints for Mooncake Store only. The forward uses a temporary
 GPU state buffer for the transfer. Local HBM prefix caching retains its existing prefill policy.

@@ -55,7 +55,7 @@ export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 
 例如 E=16,320、D=4,096、KEEP=2 时，冷请求的候选是 12,224 和 8,128。已有 12,032 会在第一个候选处停止；已有 8,128 则仍可选 12,224。E=4,992 时只有 896 一个正候选。仅写角色没有远端查询，按冷请求选点。
 
-D 应同时对齐 compact 导出步长（64 tokens）和 prefill 保存粒度。查询基于 prompt 内容键核对连续的 attention KV 和精确状态分片。按前向顺序导出安全的已选点，每次 forward 每行最多导出一个快照；需要导出两个位置时可切分 chunk。内部 prefill PUT 只写 state。传输额度、多模态边界及后继 token 会影响实际发布。原始输入 embeddings 跳过额外保存。
+启用额外保存时，D 必须同时对齐 compact 导出步长（64 tokens）和 prefill 保存粒度，KEEP=-1 也遵循此校验。间隔不对齐会报配置错误。查询基于 prompt 内容键核对连续的 attention KV 和精确状态分片。按前向顺序导出安全的已选点，每次 forward 每行最多导出一个快照；需要导出两个位置时可切分 chunk。为了内部点额外切分前，调度器检查 Store 写入额度和空闲状态缓冲区，容量不足时按常规 chunk 边界继续 prefill。内部 prefill PUT 只写 state。传输额度、多模态边界及后继 token 会影响实际发布。原始输入 embeddings 跳过额外保存。
 
 这两个环境变量只控制 Mooncake Store 的额外 prefill 保存点。前向计算临时使用 GPU 状态缓冲区完成导出；本地 HBM prefix cache 沿用已有的 prefill 保留策略。
 

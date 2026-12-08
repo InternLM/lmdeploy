@@ -20,11 +20,13 @@ def _interval_maker(**kwargs):
     return maker, paging.kv_connector.connector_scheduler
 
 
-def _advance(maker, seq):
+def _advance(maker, seq, *, chunk_lengths=None):
     """Complete one model forward, leaving its Store I/O outstanding."""
     packet = maker._make_forward_inputs(True)
     inputs = packet['inputs']
     assert inputs.history_lengths.tolist() == [seq.num_history_ids]
+    if chunk_lengths is not None:
+        chunk_lengths.extend(inputs.seq_length.tolist())
     metadata = packet['kv_connector_metadata']
     saves = metadata.save_requests if metadata else ()
     maker.scheduler.activate_seqs([seq])
@@ -34,6 +36,97 @@ def _advance(maker, seq):
     maker.compact_state_manager.acknowledge(ticket)
     maker.state_checkpoints.complete_forward(ticket)
     return saves
+
+
+@pytest.mark.parametrize('release_before_prefill', [False, True])
+def test_split_prefill_only_when_interval_save_has_credit(monkeypatch, release_before_prefill):
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 4096)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
+    maker, _ = _interval_maker(width=6, budget=8192, requests=8, store_credits=8)
+    paging = maker.scheduler
+    try:
+        # Two real state-only PUTs remain in flight after their requests end.
+        for session_id in (0, 1):
+            donor = paging.add_session(session_id).add_sequence([session_id] * 4161)
+            save, = _advance(maker, donor)
+            assert not save.block_ids and save.state.boundary_tokens == 64
+            paging.end_session(session_id)
+        if release_before_prefill:
+            paging.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+
+        seq = paging.add_session(2).add_sequence([2] * 7169)
+        chunks = []
+        expected = [3072, 4097] if release_before_prefill else [7169]
+        saved = []
+        for _ in expected:
+            ops = _advance(maker, seq, chunk_lengths=chunks)
+            saved.extend(op.state.boundary_tokens for op in ops)
+        assert chunks == expected
+        assert saved == ([3072, 7168] if release_before_prefill else [7168])
+    finally:
+        _finish_store_maker(maker)
+
+
+def test_interval_split_rechecks_capacity_on_continuation(monkeypatch):
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
+    maker, _ = _interval_maker(width=1, budget=768, requests=3, store_credits=8)
+    paging = maker.scheduler
+    try:
+        donor = paging.add_session(0).add_sequence([0] * 321)
+        first, = _advance(maker, donor)
+        assert first.state.boundary_tokens == 64
+        paging.end_session(0)
+
+        seq = paging.add_session(1).add_sequence([1] * 705)
+        chunks = []
+        internal, = _advance(maker, seq, chunk_lengths=chunks)
+        assert internal.state.boundary_tokens == 192
+        # Both writes are now in flight. Bypass 448 on the next chunk.
+        endpoint, = _advance(maker, seq, chunk_lengths=chunks)
+        assert endpoint.state.boundary_tokens == 704
+        assert chunks == [192, 513]
+    finally:
+        _finish_store_maker(maker)
+
+
+def test_interval_split_leaves_room_for_new_bank_and_ordinary_save(monkeypatch):
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 128)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
+    maker, _ = _interval_maker(width=4, budget=256, requests=2, store_credits=3)
+    paging, owner = maker.scheduler, maker.compact_state_manager
+    donor = owner.allocate_bank(prefill=True)
+    held = [checkpoint_ready(owner, donor, depth) for depth in (64, 128)]
+    try:
+        assert owner.get_num_free_optional() == owner.capacity.bank_width + 1
+        seq = paging.add_session(0).add_sequence([0] * 193)
+        chunks = []
+        endpoint, = _advance(maker, seq, chunk_lengths=chunks)
+        assert chunks == [193]
+        assert endpoint.state.boundary_tokens == 192
+    finally:
+        for ref in held:
+            owner.release_reference(ref)
+        owner.release_bank(donor)
+        _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('keep', [-1, 2, 0])
+@pytest.mark.parametrize(('alignment', 'interval'), [(128, 192), (32, 96)])
+def test_store_interval_alignment_with_count_limit(monkeypatch, keep, alignment, interval):
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', keep)
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', interval)
+    maker = _maker(block_size=32, save_alignment=alignment, store_role='kv_producer')
+    try:
+        config = maker.scheduler.cache_config
+        config.prefill_save_last_only = True
+        if keep == 0:
+            assert config.store_checkpoint_interval == 0
+        else:
+            with pytest.raises(ValueError, match='align'):
+                _ = config.store_checkpoint_interval
+    finally:
+        _finish_store_maker(maker)
 
 
 @pytest.mark.parametrize(('budget', 'interval', 'credits', 'max_batches', 'extra_steps'), [

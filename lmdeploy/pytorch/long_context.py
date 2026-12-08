@@ -218,6 +218,14 @@ def get_long_context_chunk_limit(seq: 'SchedulerSequence', max_prefill_token_num
     return limit_long_context_checkpoint(seq, get_long_context_chunk_capacity(seq, max_prefill_token_num))
 
 
+def refresh_store_checkpoint_split(seq: 'SchedulerSequence', connector) -> None:
+    """Sample Store capacity for one admission or continuation before
+    committing its KV range."""
+    interval = seq._seq_meta.store_checkpoint_interval
+    if interval and seq.input_end_pos > interval:
+        seq.prefix_cache.allow_store_checkpoint_split = connector.can_split_for_interval_save(seq)
+
+
 def plan_long_context_chunk(seq: 'SchedulerSequence',
                             chunk_limit: int,
                             multimodals: 'MultiModalInputs|None' = None,
@@ -277,10 +285,12 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
     if interval and stride:
         internal = get_store_interval_checkpoint(seq, start, end, interval)
         if internal:
-            if (checkpoint_step or (internal - start) % stride
-                    or get_store_interval_checkpoint(seq, internal, end, interval)):
-                end = internal
-            checkpoint_step = internal
+            needs_cut = (checkpoint_step or (internal - start) % stride
+                         or get_store_interval_checkpoint(seq, internal, end, interval))
+            if internal == end or not needs_cut:
+                checkpoint_step = internal
+            elif seq.prefix_cache.allow_store_checkpoint_split:
+                end = checkpoint_step = internal
     if (stride and not checkpoint_step and end > start and not seq._seq_meta.prefill_save_last_only
             and (not save_alignment or end % save_alignment == 0)):
         checkpoint_step = end

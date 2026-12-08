@@ -198,6 +198,8 @@ class PrefixCacheState:
     last_decode_save_step: int = -1
     # Deepest verified remote state at or before the first internal prefill candidate.
     store_prefill_predecessor: int = 0
+    # Sampled before KV allocation and reused when building the same forward.
+    allow_store_checkpoint_split: bool = True
     # A Store snapshot is awaiting completion; it has not advanced the position above.
     decode_store_save_pending: bool = False
 

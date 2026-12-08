@@ -259,10 +259,8 @@ class CacheConfig:
         if interval <= 0 or envs.store_checkpoint_keep == 0:
             return 0
         if interval % 64 or interval % self.prefill_save_alignment:
-            if envs.store_checkpoint_keep > 0:
-                raise ValueError('Store checkpoint interval must align to both the compact stride (64) '
-                                 'and prefill saves')
-            return 0
+            raise ValueError('Store checkpoint interval must align to both the compact stride (64) '
+                             'and prefill saves')
         return interval
 
     @property

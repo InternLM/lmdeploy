@@ -565,6 +565,24 @@ class MooncakeStoreScheduler:
         return boundary in store_grid_points(get_last_prefill_save_step(seq), interval, _envs.store_checkpoint_keep,
                                              seq.prefix_cache.store_prefill_predecessor)
 
+    def _free_save_credits(self) -> int:
+        return min(self._compact_owner.get_num_free_store_saves(), self._max_pending_saves - len(self._inflight_saves))
+
+    def _free_interval_credits(self) -> int:
+        inflight = sum(not op.save.block_ids for op in self._inflight_saves.values())
+        return max(0, _MAX_INFLIGHT_INTERVAL_SAVES - inflight)
+
+    def can_split_for_interval_save(self, seq: SchedulerSequence) -> bool:
+        """Check optional capacity before shortening a prefill for a Store-only
+        save."""
+        owner = self._compact_owner
+        if self._free_save_credits() <= 1 or not self._free_interval_credits():
+            return False
+        # Waiting requests still need a runtime bank. Its entire decode expansion
+        # is protected as soon as prefill is admitted. Leave a unit for the ordinary save.
+        runtime_units = 0 if owner.is_allocated(seq) else owner.capacity.bank_width
+        return owner.get_num_free_optional() - runtime_units > 1
+
     def plan_compact_save_steps(self, running, token_lens, checkpoint_steps, *, skipped=None):
         """Select Store intent from the SAME c/e plan before reserving
         producers.
@@ -579,14 +597,13 @@ class MooncakeStoreScheduler:
             raise RuntimeError('Compact Store saves require the paging state owner.')
         if not (len(running) == len(token_lens) == len(checkpoint_steps)):
             raise ValueError('Compact Store save plans must match model rows.')
-        credits = min(owner.get_num_free_store_saves(), self._max_pending_saves - len(self._inflight_saves))
+        credits = self._free_save_credits()
         interval_credits = 0
         free_units = 0
         if self._cache_config.store_checkpoint_interval:
             # Optional saves hold a checkpoint plus an asynchronous I/O lease.
             # Reserve most of each rank's Store credits for ordinary publication.
-            inflight = sum(not op.save.block_ids for op in self._inflight_saves.values())
-            interval_credits = max(0, _MAX_INFLIGHT_INTERVAL_SAVES - inflight)
+            interval_credits = self._free_interval_credits()
             free_units = owner.get_num_free_optional()
         steps = []
         block_size = self._cache_config.block_size
