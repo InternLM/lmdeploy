@@ -154,8 +154,9 @@ def test_cancelled_receive_survives_300s_on_both_peers_until_drain(terminal, mon
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('recover', [False, True])
-def test_renewal_loss_keeps_destination_until_drain(recover, monkeypatch):
+@pytest.mark.parametrize('recover', [False, True, 'complete_before_retry'])
+@pytest.mark.parametrize('failure', [asyncio.TimeoutError, ConnectionError])
+def test_renewal_loss_retries_within_lease_and_keeps_destination_until_drain(recover, failure, monkeypatch):
     import time
 
     from lmdeploy.pytorch.engine import engine_loop
@@ -182,7 +183,7 @@ def test_renewal_loss_keeps_destination_until_drain(recover, monkeypatch):
                 renewals.append(request)
                 attempted.set()
                 if len(renewals) == 1:
-                    raise ConnectionError('control channel interrupted')
+                    raise failure('control channel interrupted')
             await control(peer, request)
 
         loop.engine_conn.control = unreliable
@@ -191,23 +192,159 @@ def test_renewal_loss_keeps_destination_until_drain(recover, monkeypatch):
         clock[0] += 31
         await asyncio.wait_for(attempted.wait(), 2)
         await loop.engine_conn.flush_controls()
-        if recover:
+        assert responses == [] and not owner.receives[seq.seq_id].quarantined
+        if recover is True:
             clock[0] += 6
             attempted.clear()
             await asyncio.wait_for(attempted.wait(), 2)
             assert source.expire_exports(clock[0]) == []
-        else:
+        elif recover is False:
             clock[0] += 300
             expired, = source.expire_exports(clock[0])
             prefill.end_session(expired.session_id)
         assert owner.snapshot()['pinned_blocks'] == 3
-        assert responses == [ResponseType.INTERNAL_ENGINE_ERROR] and not task.done()
+        assert not task.done()
         complete.set()
         await asyncio.wait_for(task, 2)
         await loop.engine_conn.flush_controls()
         assert not owner.has_pending() and not source.has_pending()
-        assert source.forced_releases == int(not recover) and owner.forced_releases == 0
-        assert loop.resp_queue.empty()
+        assert source.forced_releases == int(recover is False) and owner.forced_releases == 0
+        if recover:
+            assert responses == []
+            assert loop.resp_queue.get_nowait()[seq.session_id].token_ids.tolist() == [8]
+        else:
+            assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
+            assert loop.resp_queue.empty()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', [ValueError, TypeError, RuntimeError, KeyError])
+def test_nonretryable_renewal_error_fails_request_but_waits_for_native_drain(failure, monkeypatch):
+    import time
+
+    from lmdeploy.pytorch.engine import engine_loop
+
+    async def run():
+        started, complete = asyncio.Event(), asyncio.Event()
+
+        async def migrate(batch):
+            started.set()
+            await complete.wait()
+            return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status='completed')]
+
+        loop, prefill, seq, responses = make_transfer(migrate)
+        clock = [monotonic()]
+        monkeypatch.setattr(engine_loop, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+        control = loop.engine_conn.control
+        renewals = []
+
+        async def reject(peer, request):
+            if request.action == 'renew':
+                renewals.append(request)
+                raise failure('renewal cannot proceed')
+            await control(peer, request)
+
+        loop.engine_conn.control = reject
+        task = asyncio.create_task(loop._receive_handoff(seq))
+        await asyncio.wait_for(started.wait(), 2)
+        clock[0] += 31
+
+        async def wait_for_error():
+            while not responses:
+                await asyncio.sleep(.01)
+
+        await asyncio.wait_for(wait_for_error(), 2)
+        assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]
+        assert not task.done() and loop.scheduler.pd_coordinator.snapshot()['pinned_blocks'] == 3
+        clock[0] += 31
+        complete.set()
+        await asyncio.wait_for(task, 2)
+        await loop.engine_conn.flush_controls()
+        assert len(renewals) == 1 and loop.resp_queue.empty()
+        assert not loop.scheduler.pd_coordinator.has_pending() and not prefill.pd_coordinator.has_pending()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('boundary', ['lease', 'queue', 'progress'])
+def test_pending_control_is_cancelled_at_receive_deadline(boundary):
+    import time
+
+    async def run():
+        async def migrate(batch):
+            pytest.fail('No native I/O is permitted after an unconfirmed control deadline')
+
+        loop, prefill, seq, responses = make_transfer(migrate, admit=boundary == 'progress')
+        owner = loop.scheduler.pd_coordinator
+        if boundary == 'lease':
+            owner.release_timeout = .05
+        elif boundary == 'queue':
+            owner.queue_timeout = .05
+        else:
+            owner.receives[seq.seq_id].request.deadline = time.time() + .05
+        cancelled = asyncio.Event()
+        control = loop.engine_conn.control
+
+        async def lose_ack(peer, request):
+            await control(peer, request)
+            if request.action == 'claim':
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+        loop.engine_conn.control = lose_ack
+        await asyncio.wait_for(loop._receive_handoff(seq), 2)
+        await loop.engine_conn.flush_controls()
+        assert cancelled.is_set() and responses == [ResponseType.INTERNAL_ENGINE_ERROR]
+        assert not owner.has_pending() and not prefill.pd_coordinator.has_pending()
+        assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == 8
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['claim', 'renew'])
+def test_ack_received_after_lease_deadline_cannot_revive_request(phase, monkeypatch):
+    import time
+
+    from lmdeploy.pytorch.engine import engine_loop
+    from lmdeploy.pytorch.paging import pd_coordinator
+
+    async def run():
+        started, complete = asyncio.Event(), asyncio.Event()
+
+        async def migrate(batch):
+            assert phase == 'renew'
+            started.set()
+            await complete.wait()
+            return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status='completed')]
+
+        loop, prefill, seq, responses = make_transfer(migrate, admit=phase == 'renew')
+        owner = loop.scheduler.pd_coordinator
+        owner.queue_timeout = 600
+        receive = owner.receives[seq.seq_id]
+        clock = [monotonic()]
+        monkeypatch.setattr(engine_loop, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+        monkeypatch.setattr(pd_coordinator, 'monotonic', lambda: clock[0])
+        control = loop.engine_conn.control
+
+        async def late_ack(peer, request):
+            await control(peer, request)
+            if request.action == phase:
+                # P accepted before expiry, but D resumed after its last confirmed lease expired.
+                clock[0] = (receive.lease_deadline or receive.queued_at + owner.release_timeout) + 1
+                complete.set()
+
+        loop.engine_conn.control = late_ack
+        task = asyncio.create_task(loop._receive_handoff(seq))
+        if phase == 'renew':
+            await asyncio.wait_for(started.wait(), 2)
+            clock[0] += 31
+        await asyncio.wait_for(task, 2)
+        await loop.engine_conn.flush_controls()
+        assert responses == [ResponseType.INTERNAL_ENGINE_ERROR] and loop.resp_queue.empty()
+        assert not owner.has_pending() and not prefill.pd_coordinator.has_pending()
 
     asyncio.run(run())
 
@@ -275,20 +412,30 @@ def test_unconfirmed_or_cancelled_claim_never_submits(race):
         async def migrate(batch):
             pytest.fail('Native I/O requires a confirmed claim and a live receive')
 
-        loop, prefill, seq, responses = make_transfer(migrate)
+        loop, prefill, seq, responses = make_transfer(migrate, admit=False)
         control = loop.engine_conn.control
         actions = []
+        claimed = asyncio.Event()
 
         async def grant(peer, request):
             actions.append(request.action)
             await control(peer, request)
             if request.action == 'claim':
+                claimed.set()
                 if race == 'lost_ack':
                     raise asyncio.TimeoutError('ACK lost after P committed the claim')
                 loop.scheduler.end_session(seq.session_id)
 
         loop.engine_conn.control = grant
-        await asyncio.wait_for(loop._receive_handoff(seq), 2)
+        receive = loop.scheduler.pd_coordinator.receives[seq.seq_id]
+        task = asyncio.create_task(loop._receive_handoff(seq))
+        await asyncio.wait_for(claimed.wait(), 2)
+        assert receive.logical_blocks is None
+        if race == 'lost_ack':
+            # The unconfirmed claim is retried while queued. Cancellation must
+            # release any grant P accepted without ever admitting native I/O.
+            loop.scheduler.end_session(seq.session_id)
+        await asyncio.wait_for(task, 2)
         await loop.engine_conn.flush_controls()
         assert actions == ['claim', 'release']
         assert responses == [ResponseType.INTERNAL_ENGINE_ERROR]

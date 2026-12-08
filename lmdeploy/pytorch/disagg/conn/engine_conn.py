@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import errno
 import os
 from dataclasses import dataclass, field
 from time import monotonic
@@ -30,6 +31,11 @@ if TYPE_CHECKING:
     from lmdeploy.pytorch.engine.engine import Engine
 
 logger = get_logger('lmdeploy')
+
+_RETRYABLE_ZMQ_ERRORS = {
+    errno.EAGAIN, errno.EINTR, errno.ECONNRESET, errno.ECONNREFUSED,
+    errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ETIMEDOUT,
+}
 
 
 @dataclass
@@ -153,7 +159,13 @@ class EngineP2PConnection:
         it."""
         future = asyncio.get_running_loop().create_future()
         self._enqueue_control(remote_engine_id, _PendingControl(request, future, retry_until=0))
-        return await future
+        try:
+            return await future
+        finally:
+            # A lease deadline can cancel this wait before the channel's ACK timeout.
+            channel = self._control_channels.get(remote_engine_id)
+            if future.cancelled() and channel is not None:
+                channel.changed.set()
 
     def queue_control(self, peer: str, request: PDControlRequest):
         """Deliver a terminal notification with bounded retries, without a per-
@@ -175,7 +187,8 @@ class EngineP2PConnection:
 
     def _control_failed(self, channel, request_id, error):
         pending = channel.pending[request_id]
-        if pending.future is None and not isinstance(error, ValueError) and monotonic() < pending.retry_until:
+        if (pending.future is None and isinstance(error, (asyncio.TimeoutError, ConnectionError))
+                and monotonic() < pending.retry_until):
             pending.ack_deadline = None
             pending.ready_at = monotonic() + 5
             logger.warning('PD %s %s acknowledgment failed: %s',
@@ -214,11 +227,18 @@ class EngineP2PConnection:
                 payload = (dict(kind='pd_controls', controls=controls) if channel.batched
                            else dict(kind='pd_control', **controls[0]))
                 try:
-                    await asyncio.wait_for(self.p2p_sender[peer].send_json(payload), timeout=5)
-                except (asyncio.TimeoutError, KeyError, zmq.ZMQError) as error:
+                    sender = self.p2p_sender.get(peer)
+                    if sender is None:
+                        raise ConnectionError(f'PD control peer is not connected: {peer}')
+                    await asyncio.wait_for(sender.send_json(payload), timeout=5)
+                except Exception as error:
+                    # Retry transport interruptions, not invalid sockets, context teardown,
+                    # serialization errors or programming errors. Do not strand other items.
+                    if isinstance(error, zmq.ZMQError) and error.errno in _RETRYABLE_ZMQ_ERRORS:
+                        error = ConnectionError(f'PD control to {peer} failed: {error}')
                     for key, _ in batch:
                         if key in channel.pending:
-                            self._control_failed(channel, key, ConnectionError(f'PD control to {peer} failed: {error}'))
+                            self._control_failed(channel, key, error)
                 else:
                     for key, pending in batch:
                         if key in channel.pending:
@@ -274,11 +294,19 @@ class EngineP2PConnection:
                         except ValueError as exc:
                             error = str(exc)
                         acks.append(dict(request_id=item['request_id'], error=error))
-                    await self.p2p_sender[remote_engine_id].send_json(
+                    await asyncio.wait_for(self.p2p_sender[remote_engine_id].send_json(
                         dict(kind='pd_acks', acks=acks) if raw['kind'] == 'pd_controls'
-                        else dict(kind='pd_ack', **acks[0]))
+                        else dict(kind='pd_ack', **acks[0])), timeout=5)
                     continue
                 req = DistServeCacheFreeRequest.model_validate(raw)
+            except (asyncio.TimeoutError, ConnectionError, zmq.ZMQError) as error:
+                if isinstance(error, zmq.ZMQError) and error.errno not in _RETRYABLE_ZMQ_ERRORS:
+                    raise
+                # The sender retries an unconfirmed control. Keep receiving after a
+                # transient read/ACK-send error so that retry can reach its owner.
+                logger.warning('PD control channel interrupted: peer=%s error=%s', remote_engine_id, error)
+                await asyncio.sleep(.1)
+                continue
             except (ValueError, ValidationError) as e:
                 logger.error(f'invalid zmq request from {remote_engine_id}: {e}')
                 continue

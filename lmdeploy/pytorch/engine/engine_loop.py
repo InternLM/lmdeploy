@@ -865,6 +865,8 @@ class EngineLoop:
             waiting = receive.logical_blocks is None
             if waiting and now >= receive.queued_at + owner.queue_timeout:
                 owner.quarantine_receive(seq, 'PD receive exceeded its queue deadline.')
+            if not waiting and time.time() >= request.deadline:
+                owner.quarantine_receive(seq, 'PD transfer exceeded its progress deadline.')
             if receive.lease_deadline and now >= receive.lease_deadline:
                 owner.quarantine_receive(seq, 'Prefill lease expired before renewal was acknowledged.')
             # Native tickets keep running after logical cancellation. Keep their
@@ -876,9 +878,19 @@ class EngineLoop:
                 claim_attempted = True
                 try:
                     # Start the local deadline before sending: an ACK may be delayed.
-                    await self.engine_conn.control(request.remote_engine_id,
-                                                   PDControlRequest(action=action, **control))
+                    deadline = receive.lease_deadline or receive.queued_at + owner.release_timeout
+                    timeout = owner.release_timeout
+                    if not receive.quarantined:
+                        deadline = min(deadline, receive.queued_at + owner.queue_timeout if waiting
+                                       else now + max(0, request.deadline - time.time()))
+                        timeout = max(0, deadline - now)
+                    await asyncio.wait_for(self.engine_conn.control(
+                        request.remote_engine_id, PDControlRequest(action=action, **control)), timeout=timeout)
+                    acknowledged_at = time.monotonic()
+                    if not receive.quarantined and acknowledged_at >= deadline:
+                        owner.quarantine_receive(seq, 'PD lease acknowledgment arrived after its deadline.')
                     receive.lease_deadline = now + owner.release_timeout
+                    renew_at = acknowledged_at + PD_RENEW_INTERVAL
                     self.migration_event.set()
                     logger.debug('PD receive lease acknowledged: transfer_id=%s session_id=%s phase=%s',
                                  handoff.transfer_id, seq.session_id,
@@ -886,21 +898,28 @@ class EngineLoop:
                 except ValueError as error:
                     renew_at = float('inf')
                     owner.quarantine_receive(seq, f'Prefill {action} rejected: {error}')
-                except (asyncio.TimeoutError, KeyError, ConnectionError) as error:
+                except (asyncio.TimeoutError, ConnectionError) as error:
                     # A lost ACK can mean P granted the claim. Retry with the same
                     # identity. Native drain continues while a renewal is retried.
                     deadline = receive.lease_deadline or receive.queued_at + owner.release_timeout
-                    if receive.logical_blocks is not None or time.monotonic() >= deadline:
+                    if time.monotonic() >= deadline:
                         owner.quarantine_receive(seq, f'Prefill lease renewal failed: {error}')
                     renew_at = time.monotonic() + 5
                     logger.warning('PD lease retry: transfer_id=%s session_id=%s action=%s error=%s',
                                    handoff.transfer_id, seq.session_id, action, error)
+                except Exception as error:
+                    renew_at = float('inf')
+                    owner.quarantine_receive(seq, f'PD {action} failed with a non-retryable error: {error}')
+                    logger.exception('PD control failed: transfer_id=%s session_id=%s action=%s',
+                                     handoff.transfer_id, seq.session_id, action)
                 # Admission/cancellation may have happened during the RPC.
                 continue
 
             if receive.logical_blocks is None and not receive.quarantined:
                 receive.changed.clear()
                 timeout = min(renew_at, receive.queued_at + owner.queue_timeout) - time.monotonic()
+                if receive.lease_deadline:
+                    timeout = min(timeout, receive.lease_deadline - time.monotonic())
                 try:
                     await asyncio.wait_for(receive.changed.wait(), timeout=max(0, timeout))
                 except asyncio.TimeoutError:
@@ -909,8 +928,6 @@ class EngineLoop:
 
             if result is None:
                 result = PDTransferResult(transfer_id=handoff.transfer_id, status='failed_drained')
-                if time.time() >= request.deadline:
-                    owner.quarantine_receive(seq, 'PD transfer exceeded its progress deadline.')
                 if not receive.quarantined:
                     try:
                         seq.state.activate()
@@ -943,8 +960,6 @@ class EngineLoop:
                 action = owner.finish_receive(seq, result)
                 if action != 'quarantined':
                     break
-            if not receive.quarantined and time.time() >= request.deadline:
-                owner.quarantine_receive(seq, 'PD transfer exceeded its progress deadline.')
             if receive.quarantined:
                 if not reported:
                     response_reqs(self.req_manager, seq.resp, ResponseType.INTERNAL_ENGINE_ERROR,

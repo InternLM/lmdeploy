@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import errno
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -165,5 +166,128 @@ def test_failed_initialization_can_drop_sockets_before_recording_identity():
             left.p2p_drop_connect(DistServeDropConnectionRequest(
                 engine_id='left', remote_engine_id='right', engine_epoch='epoch', remote_engine_epoch='remote'))
             assert not left.p2p_conn_ctx and not left._control_channels
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(('failure', 'retryable'), [
+    (zmq.ZMQError(errno.EAGAIN), True),
+    (zmq.ZMQError(errno.EINTR), True),
+    (zmq.ZMQError(errno.ECONNRESET), True),
+    (zmq.ZMQError(errno.EHOSTUNREACH), True),
+    (zmq.ZMQError(zmq.ETERM), False),
+    (zmq.ZMQError(errno.ENOTSOCK), False),
+    (zmq.ZMQError(errno.EINVAL), False),
+    (TypeError('cannot serialize control'), False),
+    (KeyError('invalid payload'), False),
+])
+def test_control_send_errors_are_classified_without_stranding_channel(failure, retryable, monkeypatch):
+    async def run():
+        async with peers() as (left, _, applied):
+            wire = left.p2p_sender['right']
+            send = wire.send_json
+
+            async def fail_once(message):
+                monkeypatch.setattr(wire, 'send_json', send)
+                raise failure
+
+            monkeypatch.setattr(wire, 'send_json', fail_once)
+            expected = ConnectionError if retryable else type(failure)
+            with pytest.raises(expected):
+                await asyncio.wait_for(left.control('right', request('retry')), 1)
+            assert not left._control_channels['right'].pending
+            await asyncio.wait_for(left.control('right', request('retry')), 1)
+            assert applied == [('retry', 'claim')]
+
+    asyncio.run(run())
+
+
+def test_disconnected_peer_is_retryable_but_arbitrary_key_errors_are_not():
+    async def run():
+        async with peers() as (left, _, applied):
+            wire = left.p2p_sender.pop('right')
+            try:
+                with pytest.raises(ConnectionError, match='not connected'):
+                    await asyncio.wait_for(left.control('right', request('reconnect')), 1)
+            finally:
+                left.p2p_sender['right'] = wire
+            await asyncio.wait_for(left.control('right', request('reconnect')), 1)
+            assert applied == [('reconnect', 'claim')]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('retryable', [False, True])
+def test_terminal_controls_retry_only_transient_errors(retryable, monkeypatch):
+    async def run():
+        async with peers() as (left, _, applied):
+            clock = [engine_conn.monotonic()]
+            monkeypatch.setattr(engine_conn, 'monotonic', lambda: clock[0])
+            wire = left.p2p_sender['right']
+            send = wire.send_json
+            failed = asyncio.Event()
+
+            async def fail_once(message):
+                monkeypatch.setattr(wire, 'send_json', send)
+                failed.set()
+                raise zmq.ZMQError(errno.EAGAIN if retryable else errno.EINVAL)
+
+            monkeypatch.setattr(wire, 'send_json', fail_once)
+            left.queue_control('right', request('released', 'release'))
+            channel = left._control_channels['right']
+            await asyncio.wait_for(failed.wait(), 1)
+            await asyncio.sleep(.01)
+            if retryable:
+                assert len(channel.pending) == 1
+                clock[0] += 6
+                channel.changed.set()
+            await asyncio.wait_for(channel.task, 1)
+            assert not channel.pending
+            assert applied == ([('released', 'release')] if retryable else [])
+
+    asyncio.run(run())
+
+
+def test_transient_ack_send_error_keeps_receive_loop_alive(monkeypatch):
+    async def run():
+        async with peers() as (left, right, applied):
+            clock = [engine_conn.monotonic()]
+            monkeypatch.setattr(engine_conn, 'monotonic', lambda: clock[0])
+            wire = right.p2p_sender['left']
+            send = wire.send_json
+            failed = asyncio.Event()
+
+            async def fail_once(message):
+                monkeypatch.setattr(wire, 'send_json', send)
+                failed.set()
+                raise zmq.Again()
+
+            monkeypatch.setattr(wire, 'send_json', fail_once)
+            pending = asyncio.create_task(left.control('right', request('grant')))
+            await asyncio.wait_for(failed.wait(), 1)
+            clock[0] += 31
+            left._control_channels['right'].changed.set()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(pending, 1)
+            assert not right._receiver_tasks['left'].done()
+            await asyncio.wait_for(left.control('right', request('grant')), 1)
+            assert applied == [('grant', 'claim'), ('grant', 'claim')]
+
+    asyncio.run(run())
+
+
+def test_cancelled_control_drops_pending_item_and_ignores_late_ack():
+    async def run():
+        async with peers() as (left, right, _):
+            right.p2p_sender['left'].drop = True
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(left.control('right', request('expired')), .1)
+            channel = left._control_channels['right']
+            await asyncio.wait_for(channel.task, 1)
+            assert not channel.pending
+            old_ack, = right.p2p_sender['left'].messages
+            right.p2p_sender['left'].drop = False
+            await right.p2p_sender['left'].send_json(old_ack)
+            await asyncio.wait_for(left.control('right', request('current')), 1)
 
     asyncio.run(run())
