@@ -70,12 +70,12 @@ printf 'Source commit %s\nBase tag %s\n' "$sha" "$base_tag"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 base_digest=
-if digest=$(docker buildx imagetools inspect "$base_tag" --format '{{.Manifest.Digest}}' 2>"$tmp/inspect-error"); then
-    base_digest=$digest
-    if [[ ! "$base_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-        echo "Invalid digest returned for $base_tag: $base_digest" >&2
+if docker buildx imagetools inspect "$base_tag" --raw >"$tmp/base-manifest.json" 2>"$tmp/inspect-error"; then
+    if [[ ! -s "$tmp/base-manifest.json" ]]; then
+        echo "Registry returned an empty image manifest for $base_tag" >&2
         exit 1
     fi
+    base_digest="sha256:$(sha256sum "$tmp/base-manifest.json" | cut -d ' ' -f 1)"
 elif ! grep -Eiq 'manifest unknown|not found' "$tmp/inspect-error"; then
     cat "$tmp/inspect-error" >&2
     exit 1
