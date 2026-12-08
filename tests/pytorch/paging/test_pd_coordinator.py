@@ -163,6 +163,12 @@ def test_external_cache_metrics_count_only_received_nonlocal_tokens(prompt_token
     scheduler.pd_coordinator.receives[seq.seq_id].lease_deadline = monotonic() + 300
     assert scheduler.schedule_migration() == [seq]
     queries = prompt_tokens - local_tokens
+    assert seq.num_history_ids == local_tokens
+    pairs = scheduler.pd_coordinator.receives[seq.seq_id].request.block_pairs
+    if stored_tokens >= prompt_tokens:
+        # Even a cached complete prompt keeps its last block private and imports it from P.
+        assert len(pairs) == 1
+        assert pairs[0][0] == migration.handoff.block_ids[-1]
     metrics = scheduler.schedule_metrics
     assert metrics.external_prefix_cache_queries == queries
     assert metrics.external_prefix_cache_hits == 0

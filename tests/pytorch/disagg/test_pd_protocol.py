@@ -43,7 +43,8 @@ def test_handoff_requires_full_prompt_and_first_token_progress():
         PDHandoff(**(fields | dict(valid_token_count=65)))
     with pytest.raises(ValueError, match='exactly'):
         PDHandoff(**(fields | dict(block_ids=[3])))
-    assert PDHandoff(**(fields | dict(block_ids=[]))).state_ids == [7, 11]
+    with pytest.raises(ValueError, match='exactly'):
+        PDHandoff(**(fields | dict(block_ids=[])))
     for span in [(-1, 4, 'image', 'hash'), (4, 4, 'image', 'hash'), (4, 67, 'image', 'hash'),
                  (0, 4, 'image', '')]:
         with pytest.raises(ValueError, match='multimodal spans'):
@@ -52,6 +53,18 @@ def test_handoff_requires_full_prompt_and_first_token_progress():
         PDHandoff(**(fields | dict(mrope_position_delta=-66)))
     with pytest.raises(ValueError):
         PDHandoff(**(fields | dict(version=3)))
+
+
+@pytest.mark.parametrize(('prompt_tokens', 'block_ids'), [(1, [3]), (64, [3]), (65, [3, 8])])
+def test_handoff_requires_complete_block_table_at_prompt_boundaries(prompt_tokens, block_ids):
+    fields = dict(transfer_id='operation', engine_epoch='source', cache_schema='model', prompt_digest='tokens',
+                  prompt_token_count=prompt_tokens, valid_token_count=prompt_tokens, first_token_id=10,
+                  random_seed=42, random_offset=prompt_tokens + 1, block_size=64, block_ids=block_ids)
+    handoff = PDHandoff(**fields)
+    assert PDHandoff.model_validate_json(handoff.model_dump_json()) == handoff
+    for invalid in ([], block_ids[:-1], block_ids + [13]):
+        with pytest.raises(ValueError, match='block table must describe exactly the exported prefix'):
+            PDHandoff(**(fields | dict(block_ids=invalid)))
 
 
 def test_engine_info_uses_runtime_attention_tp():

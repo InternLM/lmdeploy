@@ -155,8 +155,12 @@ def test_pd_reuses_prompt_ids_and_preserves_parser_messages(chat_endpoint, migra
     assert payloads[0]['prompt_token_ids'] == (ids if migrating else [101, 102, 103, 104])
 
 
-@pytest.mark.parametrize('invalid', ['missing_prompt_ids', 'old_handoff'])
-def test_invalid_multimodal_handoff_is_rejected_before_preprocessing(chat_endpoint, invalid):
+@pytest.mark.parametrize(('invalid', 'error'), [
+    ('missing_prompt_ids', 'requires the expanded prompt_token_ids'),
+    ('old_handoff', 'version'),
+    ('empty_block_table', 'block table must describe exactly the exported prefix'),
+])
+def test_invalid_multimodal_handoff_is_rejected_before_preprocessing(chat_endpoint, invalid, error):
     _, context = chat_endpoint
 
     async def preprocess(*args, **kwargs):
@@ -168,16 +172,19 @@ def test_invalid_multimodal_handoff_is_rejected_before_preprocessing(chat_endpoi
                                   prompt_digest='digest', prompt_token_count=4, valid_token_count=4,
                                   multimodal_spans=[(1, 3, 'image', 'hash')], first_token_id=95,
                                   random_seed=42, random_offset=5, block_size=64, block_ids=[1]))
-    if invalid == 'old_handoff':
+    if invalid != 'missing_prompt_ids':
         migration['prompt_token_ids'] = [91, 92, 93, 94]
+    if invalid == 'old_handoff':
         migration['handoff']['version'] = 3
+    elif invalid == 'empty_block_table':
+        migration['handoff']['block_ids'] = []
     app = FastAPI()
     register(app, context)
     with TestClient(app) as client:
         response = client.post('/v1/chat/completions', json=dict(
             model='fake-model', messages=[], migration_request=migration))
     assert response.status_code == 400
-    assert ('version' if invalid == 'old_handoff' else 'requires the expanded prompt_token_ids') in response.text
+    assert error in response.text
 
 
 @pytest.mark.parametrize('stream', [False, True])

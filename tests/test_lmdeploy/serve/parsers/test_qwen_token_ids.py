@@ -280,7 +280,7 @@ def test_mandatory_grammar_and_runner_share_control_ids(
         for text, part, final in native_chunks(v, ids, 3):
             yield SimpleNamespace(response=text, token_ids=part, finish_reason='stop' if final else None,
                                   input_token_len=1, generate_token_len=len(ids), cached_tokens=0,
-                                  logprobs=None, routed_experts=None, cache_block_ids=None)
+                                  logprobs=None, routed_experts=None, cache_block_ids=None, pd_handoff=None)
 
     async def run():
         runner = ChatRunner(parser.request, parser, config, object(), generate(),

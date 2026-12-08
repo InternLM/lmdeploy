@@ -157,8 +157,9 @@ class PDHandoff(BaseModel):
             raise ValueError('PD draft token IDs must be nonnegative.')
         if self.prefill_cached_tokens > self.valid_token_count:
             raise ValueError('PD cache hits cannot exceed the exported prefix.')
+        # Local prefix reuse reduces D's copy plan, not P's complete source block table.
         expected = (self.valid_token_count + self.block_size - 1) // self.block_size
-        if self.block_ids and len(self.block_ids) != expected:
+        if len(self.block_ids) != expected:
             raise ValueError('PD block table must describe exactly the exported prefix.')
         ids = self.block_ids + self.state_ids
         ids.extend(i for i in (self.auxiliary_id, self.legacy_state_id) if i is not None)
