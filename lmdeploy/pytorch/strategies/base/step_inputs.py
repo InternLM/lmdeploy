@@ -3,6 +3,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from .model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
@@ -34,6 +35,24 @@ class StepInputs(ABC):
     stopping_criteria: StoppingCriteria = None
     sampling_delta: 'SamplingInputsDelta' = None
     ssm_state_cursor: 'SSMStateCursor | None' = None
+
+    def retain_prefill_rows(self, num_new: int, rows: tuple[int, ...]):
+        """Match the host's decode batch after merging a scoring prefill.
+
+        Merge first so state cursors still advance for every computed row. Preserve pre-existing decode rows and prune
+        all row-indexed fields through the strategy's regular reindex operation.
+        """
+        from lmdeploy.pytorch.model_inputs import ModelInputsDelta
+        inputs = self.model_inputs
+        prior = inputs.seq_length.numel() - num_new
+        if not prior and not rows:
+            self.model_inputs = self.extra_inputs = self.stopping_criteria = self.sampling_delta = None
+            return
+        indices = np.array([*range(prior), *(prior + i for i in rows)], dtype=np.int64)
+        self.reindex(ModelInputsDelta(indices=torch.as_tensor(indices, device=inputs.input_ids.device),
+                                      indice_cpu=indices, block_offsets=None,
+                                      max_q_seqlen=inputs.max_q_seqlen, max_kv_seqlen=inputs.max_kv_seqlen,
+                                      sum_kv_seqlen=inputs.sum_kv_seqlen))
 
     def apply_delta(self, delta: 'ModelInputsDelta'):
         """Reindex retained state, then bind this forward's write

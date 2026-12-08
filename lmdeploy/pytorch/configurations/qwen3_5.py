@@ -78,7 +78,9 @@ class Qwen3_5ModelConfigBuilder(AutoModelConfigBuilder):
             dtype = torch.bfloat16
         else:
             dtype = torch.float16
-        ssm_dtype = dtype if not _envs.fp32_mamba_ssm_dtype else torch.float32
+        # Prefix resume must not quantize a checkpoint that cold prefill keeps in FP32 registers.
+        fp32_ssm = _envs.fp32_mamba_ssm_dtype or kwargs.get('enable_batch_invariant', False)
+        ssm_dtype = torch.float32 if fp32_ssm else dtype
         cfg.state_cache_is_indexed = (device_type in ('cuda', 'auto')
                                       and hf_config.model_type in ('qwen3_5', 'qwen3_5_moe'))
         if cfg.state_cache_is_indexed:

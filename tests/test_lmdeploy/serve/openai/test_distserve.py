@@ -123,3 +123,37 @@ def test_prefill_cache_handle_is_not_the_public_response_id(prefill, chat, user_
                 assert not context.session_manager.sessions
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('route,prompt', [('/v1/completions', {'prompt': 'hi'}),
+                                          ('/v1/completions', {'prompt': ['hi', 'hello']}),
+                                          ('/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'hi'}]})])
+@pytest.mark.parametrize('stream', [False, True])
+def test_preserve_cache_rejection_http_contract(prefill, monkeypatch, route, prompt, stream):
+    from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
+
+    context, _, app = prefill
+
+    async def rejected(prepared, **kwargs):
+        assert prepared.gen_config.preserve_cache
+        raise RequestError(ErrorCode.UNSUPPORTED_FEATURE)
+        yield  # generate() reports errors during iteration, after streaming headers
+
+    monkeypatch.setattr(context.async_engine, 'generate', rejected)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.post(route, json=dict(model='fake-model', stream=stream, preserve_cache=True,
+                                                         **prompt))
+        if stream:
+            assert response.status_code == 200
+            frames = [line[6:] for line in response.text.splitlines() if line.startswith('data: ')]
+            error, done = frames
+            assert done == '[DONE]' and 'choices' not in json.loads(error)
+            error = json.loads(error)['error']
+        else:
+            assert response.status_code == 400
+            error = response.json()
+        assert error['code'] == 400 and error['type'] == 'invalid_request_error'
+
+    asyncio.run(run())

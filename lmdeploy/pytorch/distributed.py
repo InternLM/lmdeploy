@@ -504,6 +504,15 @@ def all_reduce(tensor, op=ReduceOp.SUM, group='tp', async_op=False):
     """All reduce."""
     if isinstance(group, str):
         group = get_group(group, 'gpu')
+    # Raw process-group callers (MoE, linear and LoRA) share the TP policy.
+    if tensor.is_floating_point() and op == ReduceOp.SUM and group is not None:
+        ctx = get_dist_manager().current_context()
+        for tp_group in (ctx.attn_tp_group, ctx.mlp_tp_group, ctx.moe_tp_group):
+            if tp_group is not None and tp_group.gpu_group is group:
+                comm = tp_group.communicator
+                if comm is not None and getattr(comm, 'batch_invariant', False):
+                    comm.all_reduce_(tensor)
+                    return comm.completed_work(tensor) if async_op else None
 
     if _try_optimized_all_reduce(tensor, op, group, async_op):
         return None

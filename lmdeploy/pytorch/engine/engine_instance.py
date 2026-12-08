@@ -10,6 +10,7 @@ from lmdeploy.messages import EngineOutput, GenerationConfig
 from lmdeploy.utils import get_logger
 
 from .. import envs
+from ..disagg.config import EngineRole
 from ..messages import SamplingParam
 from .base import EngineInstanceBase
 from .engine import Engine
@@ -350,6 +351,13 @@ class EngineInstance(EngineInstanceBase):
             yield EngineOutput(ResponseType.INPUT_LENGTH_ERROR, [])
             return
         gen_config = gen_config or GenerationConfig()
+        # Reject before ADD_SESSION: a failed request must not create or end
+        # a session (including an existing one with the same ID).
+        if (gen_config.preserve_cache and self.engine.engine_config.enable_batch_invariant
+                and self.engine.engine_config.role == EngineRole.Hybrid):
+            logger.warning('preserve_cache=True is not supported with batch invariance on a standalone engine.')
+            yield EngineOutput(ResponseType.NOT_SUPPORTED, [])
+            return
         if gen_config.logprob_extra_token_ids:
             vocab_size = self.engine.vocab_size
             if any(not 0 <= token_id < vocab_size for token_id in gen_config.logprob_extra_token_ids):

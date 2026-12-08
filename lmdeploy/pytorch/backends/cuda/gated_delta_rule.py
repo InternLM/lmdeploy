@@ -11,6 +11,7 @@ import triton.language as tl
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
+from lmdeploy.pytorch.prefix_cache_state import RecomputePlan
 from lmdeploy.utils import get_logger
 
 from ..gated_delta_rule import (
@@ -81,10 +82,12 @@ class CudaCompactGatedDeltaMeta(GatedDeltaMeta):
         is_decoding: bool,
         ssm_state_meta: SSMStateMetadata,
         ssm_prefill_meta: SSMPrefillMetadata | None,
+        ssm_recompute_lengths: RecomputePlan | None = None,
     ) -> None:
         self.is_decoding = is_decoding
         self.ssm_state_meta = ssm_state_meta
         self.ssm_prefill_meta = ssm_prefill_meta
+        self.ssm_recompute_lengths = ssm_recompute_lengths
         self.is_init_token = None
         batch, width = ssm_state_meta.output_state_ids.shape
         if is_decoding:
@@ -134,7 +137,8 @@ class CudaGatedDeltaMetaImpl(GatedDeltaMetaImpl):
         if context.ssm_state_meta.runtime_is_auxiliary:
             return CudaReplayGatedDeltaMeta(num_tokens, conv_kernel_size, state_ids, attn_metadata, context)
         return CudaCompactGatedDeltaMeta(num_tokens, attn_metadata.is_decoding,
-                                         context.ssm_state_meta, context.ssm_prefill_meta)
+                                         context.ssm_state_meta, context.ssm_prefill_meta,
+                                         context.ssm_recompute_lengths)
 
     def forward(
         self,

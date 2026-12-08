@@ -149,7 +149,14 @@ def init_ray_cluster(world_size: int, ray_address: str = None, dp: int = 1, devi
 
         # By default, Ray packs resources as much as possible.
         current_placement_group = ray.util.placement_group(placement_group_specs, strategy='PACK')
-        _wait_until_pg_ready(current_placement_group)
+        try:
+            _wait_until_pg_ready(current_placement_group)
+        except BaseException:
+            try:
+                ray.util.remove_placement_group(current_placement_group)
+            except Exception:
+                logger.exception('Error removing placement group after initialization failure.')
+            raise
         owned_pg = True
 
     assert current_placement_group is not None
@@ -163,10 +170,17 @@ class RayContext:
 
     def __init__(self, world_size: int, ray_address: str = None, dp: int = 1, device_type: str = 'cuda'):
         """Initialize Ray context."""
-        placement_group, owned_pg = init_ray_cluster(world_size=world_size,
-                                                     ray_address=ray_address,
-                                                     dp=dp,
-                                                     device_type=device_type)
+        self.owns_ray_runtime = not ray.is_initialized()
+        self._closed = False
+        try:
+            placement_group, owned_pg = init_ray_cluster(world_size=world_size,
+                                                        ray_address=ray_address,
+                                                        dp=dp,
+                                                        device_type=device_type)
+        except BaseException:
+            self._closed = True
+            self._shutdown_owned_runtime()
+            raise
 
         self.placement_group = placement_group
         self.owned_pg = owned_pg
@@ -177,11 +191,18 @@ class RayContext:
 
     def shutdown(self):
         """Shutdown Ray."""
-        if self.owned_pg:
-            ray.util.remove_placement_group(self.placement_group)
-            logger.debug('RayContext placement group removed.')
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.owned_pg:
+                ray.util.remove_placement_group(self.placement_group)
+                logger.debug('RayContext placement group removed.')
+        finally:
+            self._shutdown_owned_runtime()
 
-        if ray.is_initialized():
+    def _shutdown_owned_runtime(self):
+        if self.owns_ray_runtime and ray.is_initialized():
             try:
                 ray.shutdown()
                 logger.debug('Ray shutdown.')

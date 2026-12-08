@@ -14,7 +14,7 @@ from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.utils import get_logger
 
 from ..step_metadata import register_piecewise_graph_impl
-from .ep_utils import gather_outputs_by_attn_tp, mask_invalid_tokens, split_inputs_by_attn_tp
+from .ep_utils import align_deepep_ll_capacity, gather_outputs_by_attn_tp, mask_invalid_tokens, split_inputs_by_attn_tp
 
 logger = get_logger('lmdeploy')
 
@@ -94,8 +94,11 @@ class FusedMoENormal:
         num_max_dispatch_tokens_per_rank: int = 128,
         fp32_acc: bool = False,
         output_scale: float = 1.0,
+        batch_invariant: bool = False,
     ):
         from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPTokenDispatcherNormal
+        num_max_dispatch_tokens_per_rank = align_deepep_ll_capacity(num_max_dispatch_tokens_per_rank, ep_size)
+        self.batch_invariant = batch_invariant
         self.layer_index = layer_index
         self.top_k = top_k
         self.num_experts = num_experts
@@ -110,6 +113,8 @@ class FusedMoENormal:
             hidden_size=hidden_dim,
             params_dtype=out_dtype,
             num_max_dispatch_tokens_per_rank=num_max_dispatch_tokens_per_rank,
+            batch_invariant=batch_invariant,
+            top_k=top_k,
         )
 
     def forward(
@@ -130,9 +135,15 @@ class FusedMoENormal:
             topk_weights,
             expert_list,
         )
-        topk_ids, topk_weights = None, None
+        if not self.batch_invariant:
+            topk_ids, topk_weights = None, None
         out_states = fused_moe_v3(x, recv_topk_ids, recv_topk_weights, up_weights, down_weights, recv_tokens_per_expert,
-                                  act_func=act_func, fp32_acc=self.fp32_acc, output_scale=self.output_scale)
+                                  act_func=act_func, fp32_acc=self.fp32_acc, output_scale=self.output_scale,
+                                  **(dict(return_expert_outputs=True) if self.batch_invariant else {}))
+        if self.batch_invariant:
+            from lmdeploy.pytorch.kernels.cuda.moe.ep_invariant import combine_expert_terms
+            return combine_expert_terms(self.token_dispatcher, *out_states, recv_topk_ids,
+                                        hidden_states, topk_ids, topk_weights, self.output_scale, self.out_dtype)
         out_states = self.token_dispatcher.combine(out_states)
         return out_states
 
@@ -262,6 +273,7 @@ class FusedMoELowLatency:
         output_scale: float = 1.0,
     ):
         from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPTokenDispatcherLowLatency
+        num_max_dispatch_tokens_per_rank = align_deepep_ll_capacity(num_max_dispatch_tokens_per_rank, ep_size)
         self.num_experts = num_experts
         self.layer_index = layer_index
         self.out_dtype = out_dtype
@@ -380,6 +392,7 @@ def _build_deepep_moe(
     fp32_acc: bool = False,
     output_scale: float = 1.0,
 ):
+    from ..batch_invariant import is_batch_invariant_policy_enabled
     if low_latency_mode:
         return FusedMoELowLatency(ep_size=ep_size,
                                   ep_group=ep_group,
@@ -390,7 +403,7 @@ def _build_deepep_moe(
                                   num_max_dispatch_tokens_per_rank=num_max_dispatch_tokens_per_rank,
                                   output_scale=output_scale)
     else:
-        return FusedMoENormal(ep_size=ep_size,
+        return FusedMoENormal(batch_invariant=is_batch_invariant_policy_enabled(), ep_size=ep_size,
                               ep_group=ep_group,
                               num_experts=num_experts,
                               hidden_dim=hidden_dim,
@@ -441,6 +454,11 @@ class FusedMoEEPImpl(TritonFusedMoEImpl):
         get_deepep_state().enable()
         if hasattr(DeepEPBuffer, 'set_explicitly_destroy'):
             DeepEPBuffer.set_explicitly_destroy()
+
+        # Reserve independent top-k terms without changing the LL hidden dimension.
+        from ..batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled():
+            DeepEPBuffer.reserve_normal_buffer(hidden_dim * out_dtype.itemsize * top_k)
 
         # pre-allocate buffer
         self.fusedmoe_build(True)

@@ -20,6 +20,35 @@ from .gated_delta_rule import GatedDeltaStepMetaUpdater, _state_scatter, _state_
 from .step_metadata import register_step_metadata_impl
 
 
+def _configure_invariant_kda_kernels():
+    """Fix FLA's numerical geometry before either prefill implementation
+    runs."""
+    import triton
+    from fla.modules.l2norm import l2norm_fwd_kernel
+    from fla.ops.gla.chunk import chunk_gla_fwd_kernel_o
+    from fla.ops.kda.chunk_intra import (
+        chunk_kda_fwd_kernel_inter_solve_fused,
+        chunk_kda_fwd_kernel_intra_sub_chunk,
+    )
+    from fla.ops.kda.gate import kda_gate_chunk_cumsum_vector_kernel
+    from fla.ops.kda.wy_fast import recompute_w_u_fwd_kda_kernel
+    from triton.runtime.autotuner import Autotuner
+
+    schedules = (
+        (l2norm_fwd_kernel, {'BT': 8}, 4, 3),
+        (kda_gate_chunk_cumsum_vector_kernel, {'BS': 32}, 2, 3),
+        (chunk_kda_fwd_kernel_intra_sub_chunk, {}, 1, 2),
+        (chunk_kda_fwd_kernel_inter_solve_fused, {'BK': 32}, 1, 3),
+        (recompute_w_u_fwd_kda_kernel, {}, 4, 2),
+        (chunk_gla_fwd_kernel_o, {'BK': 64, 'BV': 128}, 8, 2),
+    )
+    for kernel, parameters, warps, stages in schedules:
+        while not isinstance(kernel, Autotuner):
+            kernel = kernel.fn
+        # A singleton bypasses both benchmark trials and cached winner selection.
+        kernel.configs = [triton.Config(parameters, num_warps=warps, num_stages=stages)]
+
+
 def _select_state(state: torch.Tensor, metadata: Any) -> torch.Tensor:
     valid = metadata.valid_state
     if metadata.is_init is not None:
@@ -40,10 +69,14 @@ class CudaKdaImpl(KdaImpl):
     """FLA prefill and shared channelwise gated-delta decode."""
 
     def __init__(self, indexed_state: bool = False):
+        from .batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled():
+            _configure_invariant_kda_kernels()
         self.indexed_state = indexed_state
         self.flashkda_prefill = None
         self.flashkda_supports_checkpoints = False
-        if indexed_state and (envs.flash_kda_lib or envs.fla_flash_kda):
+        if (indexed_state and not is_batch_invariant_policy_enabled()
+                and (envs.flash_kda_lib or envs.fla_flash_kda)):
             capability = torch.cuda.get_device_capability()
             if envs.flash_kda_lib and capability == (9, 0):
                 from .flashkda import load_flashkda_prefill
@@ -66,6 +99,9 @@ class CudaKdaImpl(KdaImpl):
         self.causal_conv1d_fwd = causal_conv1d_fwd
         self.causal_conv1d_update = causal_conv1d_update
         self.chunk_kda = chunk_kda
+        from lmdeploy.pytorch.kernels.cuda.kda_gate_prefix import FIXED_PREFIX, fixed_chunk_kda
+        if FIXED_PREFIX:
+            self.chunk_kda = fixed_chunk_kda
         from lmdeploy.pytorch.kernels.cuda.causal_conv1d import causal_conv1d_update as shared_conv_update
         from lmdeploy.pytorch.kernels.cuda.gated_delta_rule import fused_recurrent_gated_delta_rule
         self.shared_conv_update = shared_conv_update
@@ -489,7 +525,16 @@ class CudaKdaImpl(KdaImpl):
                 initial_state=recurrent_state, output_final_state=True,
                 state_indices=ids.input_state_ids, output_state_indices=ids.output_state_ids)
             return output.flatten(0, 1).unsqueeze(0)
+        from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_kda, indexed_kda_recompute
         prefill = metadata.ssm_prefill_meta
+        recompute = metadata.ssm_recompute_lengths
+        if recompute is not None:
+            query_lengths, prefix_lengths = zip(*recompute, strict=True)
+            return indexed_kda_recompute(
+                q, k, v, gate, beta, recurrent_state, ids.input_state_ids, ids.output_state_ids[:, 0],
+                query_lengths=query_lengths, prefix_lengths=prefix_lengths,
+                A_log=a_log, dt_bias=dt_bias, lower_bound=lower_bound,
+                checkpoint_ids=prefill.checkpoint_ids, checkpoint_offsets=prefill.checkpoint_offsets)
         if (self.flashkda_prefill is not None and head_dim == 128 and q.dtype == torch.bfloat16
                 and recurrent_state.dtype in (torch.float32, torch.bfloat16) and lower_bound is not None
                 and recurrent_state[0].is_contiguous()
@@ -497,7 +542,6 @@ class CudaKdaImpl(KdaImpl):
             return self.flashkda_prefill(q, k, v, gate, beta, recurrent_state, ids.input_state_ids,
                                          ids.output_state_ids[:, 0], prefill, a_log, dt_bias, lower_bound)
         # indexed_chunk_kda normalizes projection views for FLA's chunk math.
-        from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_kda
         return indexed_chunk_kda(
             q, k, v, gate, beta, recurrent_state, ids.input_state_ids, ids.output_state_ids[:, 0],
             A_log=a_log, dt_bias=dt_bias, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,

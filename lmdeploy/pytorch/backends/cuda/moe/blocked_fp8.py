@@ -25,9 +25,12 @@ from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.utils import get_logger
 
 from ..step_metadata import register_piecewise_graph_impl
+from .ep_utils import align_deepep_ll_capacity as _align_fp8_ll_capacity
 from .ep_utils import gather_outputs_by_attn_tp, split_inputs_by_attn_tp
 
 logger = get_logger('lmdeploy')
+
+
 
 
 class FusedMoENormal:
@@ -49,7 +52,9 @@ class FusedMoENormal:
         expert_alignment: int = 128,
         fp32_acc: bool = False,
         output_scale: float = 1.0,
+        batch_invariant: bool = False,
     ):
+        num_max_dispatch_tokens_per_rank = _align_fp8_ll_capacity(num_max_dispatch_tokens_per_rank, ep_size)
         self.layer_index = layer_index
         self.top_k = top_k
         self.num_experts = num_experts
@@ -61,6 +66,7 @@ class FusedMoENormal:
         self.scale_fmt = scale_fmt
         self.fp32_acc = fp32_acc
         self.gate_up_projection: Callable | None = None
+        self.batch_invariant = batch_invariant
         self.token_dispatcher = DeepEPTokenDispatcherNormal(
             group=ep_group,
             num_experts=num_experts,
@@ -69,6 +75,8 @@ class FusedMoENormal:
             params_dtype=out_dtype,
             num_max_dispatch_tokens_per_rank=num_max_dispatch_tokens_per_rank,
             expert_alignment=expert_alignment,
+            batch_invariant=batch_invariant,
+            top_k=top_k,
         )
 
     def forward(
@@ -83,10 +91,7 @@ class FusedMoENormal:
         expert_list: list[int] = None,
         act_func: Callable = None,
     ):
-        hs_quant, hs_scale = per_token_group_quant_fp8(hidden_states,
-                                                       self.block_size,
-                                                       dtype=up_weights.dtype,
-                                                       scale_fmt=self.scale_fmt)
+        hs_quant, hs_scale = self.per_token_group_quant_fp8(hidden_states, dtype=up_weights.dtype)
         x, recv_topk_ids, recv_topk_weights, recv_tokens_per_expert = self.token_dispatcher.dispatch(
             (hs_quant, hs_scale),
             topk_ids,
@@ -97,7 +102,12 @@ class FusedMoENormal:
                                       (down_weights, down_scale), recv_tokens_per_expert,
                                       act_func=act_func, scale_fmt=self.scale_fmt,
                                       fp32_acc=self.fp32_acc, output_scale=self.output_scale,
-                                      gate_up_projection=self.gate_up_projection)
+                                      gate_up_projection=self.gate_up_projection,
+                                      return_expert_outputs=self.batch_invariant)
+        if self.batch_invariant:
+            from lmdeploy.pytorch.kernels.cuda.moe.ep_invariant import combine_expert_terms
+            return combine_expert_terms(self.token_dispatcher, *out_states, recv_topk_ids,
+                                        hidden_states, topk_ids, topk_weights, self.output_scale, self.out_dtype)
         return self.token_dispatcher.combine(out_states)
 
     def capture(self):
@@ -138,7 +148,8 @@ class FusedMoENormal:
                                   scale_fmt: str | None = None):
         dtype = dtype if dtype is not None else self.fp8_dtype
         scale_fmt = scale_fmt if scale_fmt is not None else self.scale_fmt
-        return per_token_group_quant_fp8(x, self.block_size, dtype=dtype, scale_fmt=scale_fmt)
+        return per_token_group_quant_fp8(x, self.block_size, dtype=dtype, scale_fmt=scale_fmt,
+                                        match_deepep_ll=self.batch_invariant)
 
 
 class FusedMoELowLatency:
@@ -156,6 +167,7 @@ class FusedMoELowLatency:
         scale_fmt: str | None = None,
         output_scale: float = 1.0,
     ):
+        num_max_dispatch_tokens_per_rank = _align_fp8_ll_capacity(num_max_dispatch_tokens_per_rank, ep_size)
         self.num_experts = num_experts
         self.layer_index = layer_index
         self.block_size = block_size
@@ -321,6 +333,7 @@ def _build_deepep_moe(
     expert_alignment: int = 128,
     fp32_acc: bool = False,
     output_scale: float = 1.0,
+    batch_invariant: bool = False,
 ):
     if low_latency_mode:
         return FusedMoELowLatency(ep_size=ep_size,
@@ -347,7 +360,8 @@ def _build_deepep_moe(
                           chunk_size=chunk_size,
                           expert_alignment=expert_alignment,
                           fp32_acc=fp32_acc,
-                          output_scale=output_scale)
+                          output_scale=output_scale,
+                          batch_invariant=batch_invariant)
 
 
 class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
@@ -369,6 +383,8 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         self.out_dtype = out_dtype
         self.output_scale = output_scale
         self.fp32_acc = fp32_acc
+        from ..batch_invariant import is_batch_invariant_policy_enabled
+        self.batch_invariant = is_batch_invariant_policy_enabled()
 
     def ep_expert_list(self, world_size: int, rank: int):
         """Experts list of current rank."""
@@ -419,7 +435,8 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
                                        renormalize=self.renormalize,
                                        act_func=act_func,
                                        output_scale=self.output_scale,
-                                       fp32_acc=self.fp32_acc)
+                                       fp32_acc=self.fp32_acc,
+                                       batch_invariant=self.batch_invariant)
         output = output.unflatten(0, input_size[:-1])
         return output
 
@@ -466,6 +483,11 @@ class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
         get_deepep_state().enable()
         if hasattr(DeepEPBuffer, 'set_explicitly_destroy'):
             DeepEPBuffer.set_explicitly_destroy()
+
+        # Reserve independent top-k terms without changing the LL hidden dimension.
+        from ..batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled():
+            DeepEPBuffer.reserve_normal_buffer(hidden_dim * out_dtype.itemsize * top_k)
 
         # pre-allocate buffer
         self.fusedmoe_build(True)
@@ -615,6 +637,7 @@ class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
                                        num_max_dispatch_tokens_per_rank=self.num_max_dispatch_tokens_per_rank,
                                        chunk_size=16 * 1024,
                                        output_scale=self.output_scale,
+                                       batch_invariant=self.batch_invariant,
                                        **({'fp32_acc': self.fp32_acc} if hasattr(self, 'fp32_acc') else {}))
         if not low_latency_mode:
             deepep_moe.gate_up_projection = self.prefill_gate_up_projection

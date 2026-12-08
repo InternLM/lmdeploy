@@ -7,6 +7,7 @@ import torch
 from torch import Tensor
 
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.backends.cuda.batch_invariant import allow_dense_dsa_prefill
 from lmdeploy.pytorch.backends.cuda.step_metadata import (
     CudaAttentionMetaBuilder,
     CudaSequenceMetadata,
@@ -404,7 +405,7 @@ class TritonNSAIndexFP8Impl(NSAIndexFP8Impl):
 
     def _should_skip_scoring(self, meta: NSAIndexMeta) -> bool:
         """Whether dense prefill makes index scoring unnecessary."""
-        return (self._allow_short_prefill_scoring_skip and not meta.is_decoding
+        return (self._allow_short_prefill_scoring_skip and allow_dense_dsa_prefill() and not meta.is_decoding
                 and meta.global_max_kv_seqlen <= self.topk)
 
     def _maybe_score_and_select(self, q: Tensor, q_s: Tensor,

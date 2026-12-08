@@ -397,13 +397,15 @@ def test_fp8_ep_prefill_quant_uses_configured_dtype_and_scale_fmt(monkeypatch):
 
     calls = []
 
-    def fake_quant(x, block_size, dtype=None, scale_fmt=None):
+    def fake_quant(x, block_size, dtype=None, scale_fmt=None, match_deepep_ll=False):
+        assert not match_deepep_ll
         calls.append((x, block_size, dtype, scale_fmt))
         return 'quant', 'scale'
 
     monkeypatch.setattr(blocked_fp8, 'per_token_group_quant_fp8', fake_quant)
 
     fusedmoe = blocked_fp8.FusedMoENormal.__new__(blocked_fp8.FusedMoENormal)
+    fusedmoe.batch_invariant = False
     fusedmoe.block_size = 64
     fusedmoe.fp8_dtype = torch.float8_e5m2
     fusedmoe.scale_fmt = 'ue8m0'
@@ -444,6 +446,7 @@ def test_fp8_ep_builder_passes_activation_dtype_and_scale_fmt(monkeypatch, fp32_
     impl.layer_idx = 3
     impl.fp32_acc = fp32_acc
     impl.prefill_gate_up_projection = None
+    impl.batch_invariant = False
 
     assert impl.fusedmoe_build(low_latency_mode=low_latency_mode) is moe
     if not low_latency_mode:
@@ -863,3 +866,26 @@ def test_bf16_nn_async_gemm_uses_unquantized_weights(decode):
                  handle=None, topk_idx=None, topk_weights=None)
     assert FusedMoE.gemm(moe, state)['hidden_states'] is x
     assert calls == [True]
+
+
+@pytest.mark.parametrize('ep_size', [1, 2, 4, 8, 16])
+@pytest.mark.parametrize('capacity', [1, 8, 16, 32, 48, 64, 129, 256])
+def test_fp8_ll_capacity_has_expert_tile_padding(ep_size, capacity):
+    from lmdeploy.pytorch.backends.cuda.moe.blocked_fp8 import _align_fp8_ll_capacity
+    aligned = _align_fp8_ll_capacity(capacity, ep_size)
+    assert aligned >= capacity
+    assert (aligned * ep_size) % 128 == 0
+    assert _align_fp8_ll_capacity(aligned, ep_size) == aligned
+
+
+@pytest.mark.parametrize('capacity,expected', [(8, 32), (32, 32), (48, 64)])
+def test_fp8_normal_and_ll_share_padded_capacity(monkeypatch, capacity, expected):
+    from lmdeploy.pytorch.backends.cuda.moe import blocked_fp8
+    seen = []
+    monkeypatch.setattr(blocked_fp8, 'DeepEPTokenDispatcherNormal', lambda **kw: seen.append(kw))
+    monkeypatch.setattr(blocked_fp8, 'DeepEPTokenDispatcherLowLatency', lambda **kw: seen.append(kw))
+    args = dict(ep_size=4, ep_group=None, num_experts=288, hidden_dim=4096,
+                layer_index=0, num_max_dispatch_tokens_per_rank=capacity)
+    blocked_fp8.FusedMoENormal(**args)
+    blocked_fp8.FusedMoELowLatency(**args)
+    assert [kw['num_max_dispatch_tokens_per_rank'] for kw in seen] == [expected, expected]

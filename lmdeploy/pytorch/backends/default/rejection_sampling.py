@@ -79,7 +79,13 @@ class DefaultRejectionSamplingImpl(RejectionSamplingImpl):
         random_seeds: torch.Tensor,
         random_offsets: torch.Tensor,
         draft_probs: torch.Tensor | None = None,
+        target_probs: torch.Tensor | None = None,
     ):
+        if target_probs is not None:
+            return self._forward_batch_invariant(
+                target_logits, draft_token_ids, bonus_token_ids, is_greedy=is_greedy,
+                draft_probs=draft_probs, target_probs=target_probs,
+                random_seeds=random_seeds, random_offsets=random_offsets)
         target_token_ids = None
         greedy_accepted = None
         if is_greedy is not None:
@@ -115,6 +121,88 @@ class DefaultRejectionSamplingImpl(RejectionSamplingImpl):
                                     torch.arange(vocab_size, device=target_logits.device), 2, dtype=torch.float32)
         recovered_scores = recovered_probs * (-torch.log1p(-uniform)).reciprocal()
         recovered_token_ids = recovered_scores.argmax(dim=-1, keepdim=True)
+        random_token_ids = torch.where(
+            random_accepted,
+            draft_token_ids,
+            recovered_token_ids,
+        )
+        if is_greedy is None:
+            selected_token_ids = random_token_ids
+            accepted = random_accepted
+        else:
+            greedy_rows = is_greedy[:, None]
+            selected_token_ids = torch.where(
+                greedy_rows,
+                target_token_ids,
+                random_token_ids,
+            )
+            accepted = torch.where(
+                greedy_rows,
+                greedy_accepted,
+                random_accepted,
+            )
+
+        return _format_rejection_outputs(
+            selected_token_ids,
+            accepted,
+            bonus_token_ids,
+        )
+
+    def _forward_batch_invariant(
+        self,
+        target_logits: torch.Tensor,
+        draft_token_ids: torch.LongTensor,
+        bonus_token_ids: torch.LongTensor,
+        *,
+        is_greedy: torch.Tensor | None,
+        draft_probs: torch.Tensor | None = None,
+        target_probs: torch.Tensor | None = None,
+        random_seeds: torch.Tensor | None = None,
+        random_offsets: torch.Tensor | None = None,
+    ):
+        target_token_ids = None
+        greedy_accepted = None
+        if is_greedy is not None:
+            target_token_ids = target_logits.argmax(dim=-1)
+            greedy_accepted = draft_token_ids == target_token_ids
+
+        batch_size, num_spec_tokens = draft_token_ids.shape
+        vocab_size = target_logits.shape[-1]
+        if target_probs is None:
+            target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
+        batch_size, num_spec_tokens = draft_token_ids.shape
+        vocab_size = target_logits.shape[-1]
+        if random_seeds is not None:
+            assert random_offsets is not None
+            if target_logits.is_cuda:
+                from lmdeploy.pytorch.kernels.cuda.sampling_rng import rejection_noise
+            else:
+                from ..rejection_sampling import reference_rejection_noise as rejection_noise
+            uniform_probs, inv_q = rejection_noise(random_seeds, random_offsets, num_spec_tokens, vocab_size)
+        else:
+            uniform_probs = torch.rand((batch_size, num_spec_tokens), dtype=torch.float64,
+                                       device=target_logits.device)
+            q = torch.empty((batch_size, vocab_size), dtype=torch.float32, device=target_logits.device)
+            q.exponential_()
+            inv_q = q.reciprocal()
+        draft_indices = draft_token_ids.unsqueeze(-1)
+        target_draft_probs = target_probs.gather(-1, draft_indices).squeeze(-1)
+        if draft_probs is None:
+            random_accepted = target_draft_probs >= uniform_probs
+            recovered_scores = target_probs * inv_q[:, None, :]
+            recovered_scores.scatter_(-1, draft_indices, 0.0)
+        else:
+            draft_token_probs = draft_probs.gather(-1, draft_indices).squeeze(-1)
+            random_accepted = (
+                (draft_token_probs > 0)
+                & (target_draft_probs / draft_token_probs >= uniform_probs)
+            )
+            recovered_scores = (
+                (target_probs - draft_probs).clamp_min_(0)
+                * inv_q[:, None, :]
+            )
+
+        recovered_token_ids = recovered_scores.argmax(dim=-1)
         random_token_ids = torch.where(
             random_accepted,
             draft_token_ids,

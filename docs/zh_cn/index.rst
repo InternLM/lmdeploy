@@ -115,6 +115,7 @@ LMDeploy 工具箱提供以下核心功能：
    advance/prefix_caching.md
    advance/mooncake_store.md
    advance/pd_disaggregation.md
+   advance/batch_invariant.md
    advance/replayssm.md
    advance/spec_decoding.md
    advance/update_weights.md
