@@ -4,6 +4,7 @@ ARG CUDA_VERSION=cu128
 ARG PILOT_BASE=pilot-base
 ARG PILOT_WHEEL=pilot-wheel-turbomind
 ARG DEEPGEMM_BUILDER_STAGE=lmdeploy-wheel
+ARG PILOT_121_INPUTS=registry.h.pjlab.org.cn/ailab-puyu-puyu_gpu/lmdeploy-dev@sha256:e515fe31dd269224aea017381a565db351da38e09d9c781580692ca15077631d
 
 FROM nvidia/cuda:13.0.3-devel-ubuntu24.04 AS cu130
 ENV FLA_FLASH_KDA=0
@@ -144,17 +145,30 @@ RUN --mount=type=bind,from=deepgemm-mega-wheel,source=/mega-wheels,target=/mega-
     python /tmp/check_deepgemm_mega.py deep_gemm deep_gemm_mega && \
     python /tmp/check_deepgemm_mega.py deep_gemm_mega deep_gemm
 
-# H200 pilot targets. The dependency image contains no LMDeploy distribution.
-FROM runtime-base AS pilot-base
+# This validation branch uses a pinned A100 image for the Ubuntu and CUDA setup.
+FROM registry.h.pjlab.org.cn/ailab-puyu-puyu_gpu/lmdeploy-dev@sha256:88ca097f84474761bd05bcf8ff873ce995871d110f938e967442a7a6355769b7 AS pilot-121-environment
+FROM ${PILOT_121_INPUTS} AS pilot-121-inputs
+
+FROM pilot-121-environment AS pilot-base
+WORKDIR /
+ENV PATH=/opt/py3/bin:$PATH
+ENV TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
+COPY requirements/common.txt requirements/runtime_cuda.txt requirements/serve.txt requirements/flashinfer_mla.txt /tmp/requirements/
+COPY requirements/runai_streamer.txt /tmp/requirements/
 RUN --mount=type=cache,target=/root/.cache \
-    --mount=type=secret,id=pip_config,target=/etc/pip.conf \
-    --mount=type=bind,target=/wheels,from=thirdparty-wheels,source=/wheels \
+    --mount=type=bind,target=/wheels,from=pilot-121-inputs,source=/wheels \
     --mount=type=bind,source=docker/cuda13_pilot_abi.py,target=/tmp/pilot-abi.py \
-    test "$CUDA_VERSION_SHORT" = cu130 && /tmp/install.sh --dependencies-only && \
+    python -m pip uninstall -y lmdeploy && \
+    python -c 'from importlib.util import find_spec; assert find_spec("lmdeploy") is None' && \
+    python -m pip install -r /tmp/requirements/runtime_cuda.txt -r /tmp/requirements/serve.txt \
+        -r /tmp/requirements/flashinfer_mla.txt -r /tmp/requirements/runai_streamer.txt \
+        'nvidia-nvshmem-cu13==3.4.5' 'mooncake-transfer-engine-cuda13==0.3.12.post1' && \
+    python -m pip install --no-index --no-deps --force-reinstall /wheels/*.whl && \
+    python -m pip install 'tile-kernels==1.0.0' 'nvidia-nccl-cu13>=2.30.4' && \
     python /tmp/pilot-abi.py > /etc/lmdeploy-build-abi.json
 
 FROM pilot-base AS pilot-base-megamoe
-RUN --mount=type=bind,from=deepgemm-mega-wheel,source=/mega-wheels,target=/mega-wheels \
+RUN --mount=type=bind,from=pilot-121-inputs,source=/mega-wheels,target=/mega-wheels \
     --mount=type=bind,source=docker/check_deepgemm_mega.py,target=/tmp/check_deepgemm_mega.py \
     python -m pip install --no-deps --no-index /mega-wheels/deep_gemm_mega-*.whl && \
     python /tmp/check_deepgemm_mega.py deep_gemm deep_gemm_mega && \
@@ -162,8 +176,8 @@ RUN --mount=type=bind,from=deepgemm-mega-wheel,source=/mega-wheels,target=/mega-
 
 FROM ${PILOT_BASE} AS pilot-selected-base
 
-FROM runtime-deps-pip AS pilot-turbomind
-ARG CMAKE_BUILD_PARALLEL_LEVEL=2
+FROM pilot-121-environment AS pilot-turbomind
+ARG CMAKE_BUILD_PARALLEL_LEVEL=8
 WORKDIR /opt/turbomind-src
 COPY requirements/build.txt /tmp/build-requirements.txt
 COPY --from=pilot-selected-base /etc/lmdeploy-build-abi.json /tmp/runtime-abi.json
@@ -176,15 +190,33 @@ RUN --mount=type=cache,target=/root/.cache \
 COPY CMakeLists.txt ./
 COPY cmake ./cmake
 COPY src ./src
-RUN --mount=type=bind,source=docker/build_turbomind_h200.sh,target=/tmp/build_turbomind_h200.sh \
-    bash /tmp/build_turbomind_h200.sh
+RUN --mount=type=bind,from=pilot-121-inputs,source=/cmake-sources,target=/tmp/cmake-sources \
+    --mount=type=bind,source=docker/build_turbomind_h200.sh,target=/tmp/build_turbomind_h200.sh \
+    cuda_wheel="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/cu13")')" && \
+    for header in "$cuda_wheel"/include/*.h "$cuda_wheel"/include/nvtx3; do \
+        dest="/usr/local/cuda/include/${header##*/}"; \
+        if [ ! -e "$dest" ]; then ln -s "$header" "$dest" || exit; fi; \
+    done && \
+    for library in "$cuda_wheel"/lib/*.so.*; do \
+        name="${library##*/}"; dest="/usr/local/cuda/lib64/${name%%.so.*}.so"; \
+        if [ ! -e "$dest" ]; then ln -s "$library" "$dest" || exit; fi; \
+    done && \
+    cp -R /tmp/cmake-sources /tmp/cmake-dependencies && \
+    bash /tmp/build_turbomind_h200.sh \
+        -DFETCHCONTENT_SOURCE_DIR_FMT=/tmp/cmake-dependencies/fmt \
+        -DFETCHCONTENT_SOURCE_DIR_REPO-CUTLASS=/tmp/cmake-dependencies/cutlass \
+        -DFETCHCONTENT_SOURCE_DIR_YAML-CPP=/tmp/cmake-dependencies/yaml-cpp \
+        -DFETCHCONTENT_SOURCE_DIR_XGRAMMAR=/tmp/cmake-dependencies/xgrammar \
+        -DFETCHCONTENT_SOURCE_DIR_GLOO=/tmp/cmake-dependencies/gloo \
+        -DFETCHCONTENT_SOURCE_DIR_CONCURRENTQUEUE=/tmp/cmake-dependencies/concurrentqueue \
+        -DFETCHCONTENT_SOURCE_DIR_DEEPEP=/tmp/cmake-dependencies/deepep
 
-FROM dev AS pilot-wheel-builder
+FROM pilot-121-environment AS pilot-wheel-builder
 WORKDIR /opt/lmdeploy
 COPY requirements/build.txt /tmp/build-requirements.txt
 RUN --mount=type=cache,target=/root/.cache \
     --mount=type=secret,id=pip_config,target=/etc/pip.conf \
-    python -m pip install -r /tmp/build-requirements.txt wheel
+    python -m pip install -r /tmp/build-requirements.txt build wheel
 COPY . .
 
 FROM pilot-wheel-builder AS pilot-wheel-pytorch

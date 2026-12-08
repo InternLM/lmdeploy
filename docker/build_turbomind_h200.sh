@@ -11,6 +11,6 @@ cmake -S . -B /tmp/turbomind-build -G Ninja \
     -DBUILD_SHARED_LIBS=OFF \
     -DBUILD_PY_FFI=ON \
     -DBUILD_MULTI_GPU=ON \
-    -DUSE_NVTX=OFF
+    -DUSE_NVTX=OFF "$@"
 cmake --build /tmp/turbomind-build --target _turbomind turbomind_nccl_stub
 cmake --install /tmp/turbomind-build --prefix /turbomind
