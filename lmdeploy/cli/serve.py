@@ -8,7 +8,6 @@ from .cli import CLI
 from .utils import (
     ArgumentHelper,
     DefaultsAndTypesHelpFormatter,
-    convert_args,
     get_chat_template,
     get_lora_adapters,
     get_speculative_config,
@@ -85,7 +84,8 @@ class SubCliServe:
                             type=str,
                             default=['*'],
                             help='A list of allowed http headers for cors')
-        parser.add_argument('--proxy-url', type=str, default=None, help='The proxy url for api server.')
+        parser.add_argument('--proxy-url', type=str, default=None,
+                            help='The LMDeploy Router URL for API server registration.')
         parser.add_argument('--max-concurrent-requests',
                             type=int,
                             default=None,
@@ -234,46 +234,6 @@ class SubCliServe:
 
         # kv transfer
         ArgumentHelper.kv_transfer_config(pt_group)
-
-    @staticmethod
-    def add_parser_proxy():
-        """Add parser for proxy server command."""
-        parser = SubCliServe.subparsers.add_parser('proxy',
-                                                   formatter_class=DefaultsAndTypesHelpFormatter,
-                                                   description=SubCliServe.proxy.__doc__,
-                                                   help=SubCliServe.proxy.__doc__)
-        parser.set_defaults(run=SubCliServe.proxy)
-        parser.add_argument('--server-name', type=str, default='0.0.0.0', help='Host ip for proxy serving')
-        parser.add_argument('--server-port', type=int, default=8000, help='Server port of the proxy')
-        parser.add_argument('--serving-strategy',
-                            type=str,
-                            choices=['Hybrid', 'DistServe'],
-                            default='Hybrid',
-                            help='the strategy to serve, Hybrid for colocating Prefill and Decode'
-                            'workloads into same engine, DistServe for Prefill-Decode Disaggregation')
-        parser.add_argument('--dummy-prefill', action='store_true', help='dummy prefill for performance profiler')
-        parser.add_argument('--routing-strategy',
-                            type=str,
-                            choices=['random', 'min_expected_latency', 'min_observed_latency'],
-                            default='min_expected_latency',
-                            help='the strategy to dispatch requests to nodes')
-        parser.add_argument('--disable-cache-status',
-                            action='store_true',
-                            help='Whether to disable cache status of the '
-                            'proxy. If set, the proxy will forget the status '
-                            'of the previous time')
-
-        # For Disaggregation
-        parser.add_argument('--migration-protocol',
-                            type=str,
-                            choices=['RDMA', 'NVLINK'],
-                            default='RDMA',
-                            help='transport protocol of KV migration')
-        parser.add_argument('--link-type', type=str, choices=['RoCE', 'IB'], default='RoCE', help='RDMA Link Type')
-        parser.add_argument('--disable-gdr', action='store_true', help='with GPU Direct Memory Access')
-        ArgumentHelper.api_keys(parser)
-        ArgumentHelper.ssl(parser)
-        ArgumentHelper.log_level(parser)
 
     @staticmethod
     def api_server(args):
@@ -461,13 +421,5 @@ class SubCliServe:
             )
 
     @staticmethod
-    def proxy(args):
-        """Proxy server that manages distributed api_server nodes."""
-        from lmdeploy.serve.proxy.proxy import proxy
-        kwargs = convert_args(args)
-        proxy(**kwargs)
-
-    @staticmethod
     def add_parsers():
         SubCliServe.add_parser_api_server()
-        SubCliServe.add_parser_proxy()
