@@ -161,11 +161,14 @@ RUN --mount=type=cache,target=/root/.cache \
     python -m pip uninstall -y lmdeploy && \
     rm -rf /opt/py3/lib/python3.12/site-packages/lmdeploy && \
     python -c 'from importlib.util import find_spec; assert find_spec("lmdeploy") is None' && \
-    python -m pip install -r /tmp/requirements/runtime_cuda.txt -r /tmp/requirements/serve.txt \
+    python -c 'from importlib.metadata import version; print("torch==" + version("torch")); print("torchvision==" + version("torchvision"))' > /tmp/pilot-torch.txt && \
+    python -m pip install -c /tmp/pilot-torch.txt -r /tmp/requirements/runtime_cuda.txt -r /tmp/requirements/serve.txt \
         -r /tmp/requirements/flashinfer_mla.txt -r /tmp/requirements/runai_streamer.txt \
         'nvidia-nvshmem-cu13==3.4.5' 'mooncake-transfer-engine-cuda13==0.3.12.post1' && \
     python -m pip install --no-index --no-deps --force-reinstall /wheels/*.whl && \
-    python -m pip install 'tile-kernels==1.0.0' 'nvidia-nccl-cu13>=2.30.4' && \
+    python -m pip install -c /tmp/pilot-torch.txt 'tile-kernels==1.0.0' && \
+    python -m pip install --no-deps 'nvidia-nccl-cu13>=2.30.4' && \
+    python -c 'import torch; assert torch.version.cuda == "13.0", (torch.__version__, torch.version.cuda)' && \
     python /tmp/pilot-abi.py > /etc/lmdeploy-build-abi.json
 
 FROM pilot-base AS pilot-base-megamoe
