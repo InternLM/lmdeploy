@@ -110,6 +110,19 @@ jobs:
           password: ${{ secrets.CLUSTER_DOCKERHUB_TOKEN }}
       - name: Check the selected Buildx builder
         run: docker buildx inspect --bootstrap
+      - name: Probe registry access from this runner
+        shell: bash
+        run: |
+          docker buildx version
+          for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; do
+            if [[ -n "${!name-}" ]]; then printf '%s is set\n' "$name"; fi
+          done
+          if docker buildx imagetools inspect "$PILOT_121_INPUTS" --raw >/dev/null; then
+            echo 'Buildx fetched the pinned input manifest'
+          else
+            echo 'Buildx failed to fetch the pinned input manifest'
+            docker pull "$PILOT_121_INPUTS"
+          fi
       - name: Build base or publish candidate
         id: publish
         shell: bash
