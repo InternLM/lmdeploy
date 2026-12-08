@@ -15,6 +15,8 @@ lmdeploy-router --help
 
 ## 启动
 
+本文介绍的部署方式中，**每个 `lmdeploy-router` 进程仅支持一个 model name**。注册到同一 Router 的所有 API server 实例必须提供相同的模型，并使用相同的模型名称；如果设置了 `--model-name`，所有实例必须使用相同的值。不同 model name 应使用独立的 Router 进程和端口。下文的普通路由模式不会根据请求中的 `model` 筛选 worker，因此注册不同的 model name 可能导致请求被分发到不支持目标模型的 worker。
+
 先启动 Router。API server 支持动态注册，因此启动时无需指定后端地址：
 
 ```shell
@@ -29,7 +31,7 @@ lmdeploy serve api_server InternLM/internlm2-chat-1_8b \
     --proxy-url http://127.0.0.1:8000
 ```
 
-可以在其他 GPU 或机器上启动更多实例，并注册到同一个 Router。多机部署时，将 `127.0.0.1` 替换为各节点可访问的 Router IP 或主机名，同时确保 Router 能访问各 API server。`0.0.0.0` 仅用于监听，不应作为请求的目标地址。
+可以在其他 GPU 或机器上启动同一模型的更多实例，并注册到同一个 Router。多机部署时，将 `127.0.0.1` 替换为各节点可访问的 Router IP 或主机名，同时确保 Router 能访问各 API server。`0.0.0.0` 仅用于监听，不应作为请求的目标地址。
 
 客户端通过 Router 地址访问兼容 OpenAI 的接口，包括 `/v1/models`、`/v1/chat/completions` 和 `/v1/completions`。例如：
 
@@ -72,7 +74,7 @@ lmdeploy-router --host 0.0.0.0 --port 8000 \
     --policy round_robin
 ```
 
-随后启动 PyTorch API server，分别指定 `--role Prefill` 或 `--role Decode`，并使用同一个 `--proxy-url`。完整示例请参考 [DistServe 部署指南](../../../lmdeploy/pytorch/disagg/README.md)。
+随后启动 PyTorch API server，分别指定 `--role Prefill` 或 `--role Decode`，并使用同一个 `--proxy-url`。注册到同一 Router 的所有 Prefill 和 Decode 实例必须提供相同的模型，并使用相同的模型名称。完整示例请参考 [DistServe 部署指南](../../../lmdeploy/pytorch/disagg/README.md)。
 
 ## 分发策略
 

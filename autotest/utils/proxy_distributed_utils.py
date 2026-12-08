@@ -41,31 +41,35 @@ def check_router_status(host: str, proxy_port: int, model_name: str, expected_in
                         current_time: float, last_progress_print: float, progress_print_interval: int) -> bool:
     should_print = current_time - last_progress_print >= progress_print_interval
     router_url = f'http://{host}:{proxy_port}'
+    query_url = f'{router_url}/list_workers'
     try:
-        response = requests.get(f'{router_url}/list_workers', timeout=10)
+        response = requests.get(query_url, timeout=10)
         response.raise_for_status()
-        worker_count = len(response.json()['urls'])
+        worker_urls = response.json()['urls']
+        worker_count = len(worker_urls)
         if worker_count != expected_instances:
             if should_print:
                 print(f'⏳ Check {check_count}: Waiting for {expected_instances} workers; '
                       f'router currently lists {worker_count}')
             return False
 
-        response = requests.get(f'{router_url}/v1/models', timeout=10)
-        response.raise_for_status()
-        model_names = [model['id'] for model in response.json()['data']]
-        if model_name not in model_names:
-            if should_print:
-                print(f'⏳ Check {check_count}: Waiting for model {model_name}; '
-                      f'router currently advertises {model_names}')
-            return False
+        for worker_url in worker_urls:
+            query_url = f'{worker_url.rstrip("/")}/v1/models'
+            response = requests.get(query_url, timeout=10)
+            response.raise_for_status()
+            model_names = [model['id'] for model in response.json()['data']]
+            if model_name not in model_names:
+                if should_print:
+                    print(f'⏳ Check {check_count}: Waiting for model {model_name}; '
+                          f'worker {worker_url} currently advertises {model_names}')
+                return False
 
         if should_print:
-            print(f'🎯 Router lists {worker_count} workers and advertises model {model_name}')
+            print(f'🎯 All {worker_count} registered workers respond and advertise model {model_name}')
         return True
     except Exception as exc:
         if should_print:
-            print(f'🔧 Check {check_count}: Failed to query router workers/models - {exc}')
+            print(f'🔧 Check {check_count}: Failed to query {query_url} - {exc}')
         return False
 
 

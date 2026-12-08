@@ -15,6 +15,8 @@ lmdeploy-router --help
 
 ## Startup
 
+The deployment modes described in this guide support **one model name per `lmdeploy-router` process**. All API server instances registered with that process must serve the same model and expose the same model name; if `--model-name` is set, use the same value for every instance. Deploy different model names behind separate router processes and ports. The regular routing mode shown below does not filter workers by the request's `model`, so registering different model names can send requests to workers that do not support the requested model.
+
 Start the router first. API servers can register dynamically, so no worker URLs are required at startup:
 
 ```shell
@@ -29,7 +31,7 @@ lmdeploy serve api_server InternLM/internlm2-chat-1_8b \
     --proxy-url http://127.0.0.1:8000
 ```
 
-Start additional instances on other GPUs or machines with the same router URL. For multi-machine deployments, replace `127.0.0.1` with the router's reachable IP address or hostname, and ensure the router can reach each API server. `0.0.0.0` is a bind address, not a destination URL.
+Start additional instances of the same model on other GPUs or machines with the same router URL. For multi-machine deployments, replace `127.0.0.1` with the router's reachable IP address or hostname, and ensure the router can reach each API server. `0.0.0.0` is a bind address, not a destination URL.
 
 Clients can use the router URL to access the OpenAI-compatible endpoints, including `/v1/models`, `/v1/chat/completions`, and `/v1/completions`. For example:
 
@@ -72,7 +74,7 @@ lmdeploy-router --host 0.0.0.0 --port 8000 \
     --policy round_robin
 ```
 
-Then start PyTorch API servers with `--role Prefill` or `--role Decode` and the same `--proxy-url`. See the [DistServe deployment guide](../../../lmdeploy/pytorch/disagg/README.md) for an example.
+Then start PyTorch API servers with `--role Prefill` or `--role Decode` and the same `--proxy-url`. All Prefill and Decode instances registered with that router must serve the same model and expose the same model name. See the [DistServe deployment guide](../../../lmdeploy/pytorch/disagg/README.md) for an example.
 
 ## Routing Policies
 
