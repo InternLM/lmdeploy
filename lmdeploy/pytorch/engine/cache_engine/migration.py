@@ -67,9 +67,15 @@ def build_cache_pool_assignments(
         local_pools: Sequence[DistServeCachePoolInfo], remote_pools: Sequence[DistServeCachePoolInfo],
         block_pairs: Sequence[tuple[int, int]], *,
         group_pairs: Mapping[str, Sequence[tuple[int, int]]] | None = None) -> list[AssignmentInstruct]:
-    """Map source and target block entries into contiguous byte assignments."""
+    """Map source and target block entries into contiguous byte assignments.
+
+    Without explicit group_pairs, both endpoints must contain only target cache pools.
+    """
     if len(local_pools) != len(remote_pools):
         raise RuntimeError('PD endpoints must expose the same number of cache pools.')
+    if group_pairs is None and any(
+            pool.group != 'target' for pools in (local_pools, remote_pools) for pool in pools):
+        raise RuntimeError('PD non-target cache pools require explicit group_pairs.')
 
     pairs_by_group = group_pairs if group_pairs is not None else dict(target=block_pairs)
     runs_by_group = {group: _paired_runs(pairs) for group, pairs in pairs_by_group.items()}
