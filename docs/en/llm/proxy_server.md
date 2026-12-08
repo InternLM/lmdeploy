@@ -23,17 +23,27 @@ Start the router first. API servers can register dynamically, so no worker URLs 
 lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin
 ```
 
-In another terminal, start an API server with `--proxy-url` pointing to the router:
+In another terminal on the same machine, start an API server with `--proxy-url` pointing to the router:
 
 ```shell
 lmdeploy serve api_server InternLM/internlm2-chat-1_8b \
+    --server-name 127.0.0.1 \
     --server-port 23333 \
     --proxy-url http://127.0.0.1:8000
 ```
 
-Start additional instances of the same model on other GPUs or machines with the same router URL. For multi-machine deployments, replace `127.0.0.1` with the router's reachable IP address or hostname, and ensure the router can reach each API server. `0.0.0.0` is a bind address, not a destination URL.
+Start additional instances of the same model on other GPUs or machines with the same router URL. For multi-machine deployments, set `--proxy-url` to the router's reachable address and `--server-name` to a local IP address of each API server's machine that the router can reach. `--server-name` is used both for listening and for the worker URL registered with the router, so leaving it at the default `0.0.0.0` does not advertise a reachable remote worker address. The router itself can still listen on `--host 0.0.0.0`.
 
-Clients can use the router URL to access the OpenAI-compatible endpoints, including `/v1/models`, `/v1/chat/completions`, and `/v1/completions`. For example:
+For example, if the router runs on `10.0.0.10` and the API server runs on `10.0.0.20`, run the following command on `10.0.0.20`:
+
+```shell
+lmdeploy serve api_server InternLM/internlm2-chat-1_8b \
+    --server-name 10.0.0.20 \
+    --server-port 23333 \
+    --proxy-url http://10.0.0.10:8000
+```
+
+Clients can use the router URL to access the OpenAI-compatible endpoints, including `/v1/models`, `/v1/chat/completions`, and `/v1/completions`. For the same-machine example above:
 
 ```shell
 curl http://127.0.0.1:8000/v1/models

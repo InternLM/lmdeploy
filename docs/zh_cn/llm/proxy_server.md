@@ -23,17 +23,27 @@ lmdeploy-router --help
 lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin
 ```
 
-在另一个终端中启动 API server，通过 `--proxy-url` 指定 Router 地址：
+在同一台机器的另一个终端中启动 API server，通过 `--proxy-url` 指定 Router 地址：
 
 ```shell
 lmdeploy serve api_server InternLM/internlm2-chat-1_8b \
+    --server-name 127.0.0.1 \
     --server-port 23333 \
     --proxy-url http://127.0.0.1:8000
 ```
 
-可以在其他 GPU 或机器上启动同一模型的更多实例，并注册到同一个 Router。多机部署时，将 `127.0.0.1` 替换为各节点可访问的 Router IP 或主机名，同时确保 Router 能访问各 API server。`0.0.0.0` 仅用于监听，不应作为请求的目标地址。
+可以在其他 GPU 或机器上启动同一模型的更多实例，并注册到同一个 Router。多机部署时，将 `--proxy-url` 设置为可访问的 Router 地址，并将每个 API server 的 `--server-name` 设置为其所在机器上、Router 能够访问的本机 IP。`--server-name` 同时用于监听和生成向 Router 注册的 worker URL，因此保留默认值 `0.0.0.0` 无法向 Router 提供可访问的远端 worker 地址。Router 自身仍可使用 `--host 0.0.0.0` 监听。
 
-客户端通过 Router 地址访问兼容 OpenAI 的接口，包括 `/v1/models`、`/v1/chat/completions` 和 `/v1/completions`。例如：
+例如，Router 位于 `10.0.0.10`，API server 位于 `10.0.0.20`，则在 `10.0.0.20` 上执行：
+
+```shell
+lmdeploy serve api_server InternLM/internlm2-chat-1_8b \
+    --server-name 10.0.0.20 \
+    --server-port 23333 \
+    --proxy-url http://10.0.0.10:8000
+```
+
+客户端通过 Router 地址访问兼容 OpenAI 的接口，包括 `/v1/models`、`/v1/chat/completions` 和 `/v1/completions`。例如，上述同机部署可使用：
 
 ```shell
 curl http://127.0.0.1:8000/v1/models
