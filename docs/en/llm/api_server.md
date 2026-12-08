@@ -345,7 +345,7 @@ the OpenAI/Anthropic/Responses schemas.
 
 Following are two steps to launch multiple api servers through torchrun. Just create a python script with the following codes.
 
-1. Launch the proxy server through `lmdeploy serve proxy`. Get the correct proxy server url.
+1. Install [LMDeploy Router](proxy_server.md#installation), then start it with `lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin`. Use its reachable address as the proxy URL.
 2. Launch the script through `torchrun --nproc_per_node 2 script.py InternLM/internlm2-chat-1_8b --proxy_url http://{proxy_node_name}:{proxy_node_port}`.**Note**: Please do not use `0.0.0.0:8000` here, instead, we input the real ip name, `11.25.34.55:8000` for example.
 
 ```python
@@ -368,7 +368,7 @@ def get_host_ip():
 
 def main(model_path: str,
          tp: int = 1,
-         proxy_url: str = 'http://0.0.0.0:8000',
+         proxy_url: str = 'http://127.0.0.1:8000',
          port: int = 23333,
          backend: Literal['turbomind', 'pytorch'] = 'turbomind'):
     local_rank = int(os.environ.get('LOCAL_RANK', -1))

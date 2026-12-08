@@ -339,7 +339,7 @@ curl http://{server_ip}:{server_port}/v1/completions \
 
 两步直接启动多机多卡服务。先用下面的代码创建一个启动脚本。然后：
 
-1. 启动代理服务 `lmdeploy serve proxy`。
+1. 按照[安装说明](proxy_server.md#安装)安装 LMDeploy Router，然后执行 `lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin` 启动请求分发服务。
 2. torchrun 启动脚本 `torchrun --nproc_per_node 2 script.py InternLM/internlm2-chat-1_8b --proxy_url http://{proxy_node_name}:{proxy_node_port}`. **注意**： 多机多卡不要用默认 url `0.0.0.0:8000`，我们需要输入真实ip对应的地址，如：`11.25.34.55:8000`。多机情况下，因为不需要子节点间的通信，所以并不需要用户指定 torchrun 的 `--nnodes` 等参数，只要能保证每个节点执行一次单节点的 torchrun 就行。
 
 ```python
@@ -362,7 +362,7 @@ def get_host_ip():
 
 def main(model_path: str,
          tp: int = 1,
-         proxy_url: str = 'http://0.0.0.0:8000',
+         proxy_url: str = 'http://127.0.0.1:8000',
          port: int = 23333,
          backend: Literal['turbomind', 'pytorch'] = 'turbomind'):
     local_rank = int(os.environ.get('LOCAL_RANK', -1))
@@ -399,13 +399,13 @@ export HOME=/path/to/your/home
 MASTER_IP=${MLP_WORKER_0_HOST}
 # 检查是否为主节点
 if [ "${MLP_ROLE_INDEX}" -eq 0 ]; then
-    # 启动 lmdeploy serve proxy 并放入后台
-    echo "Starting lmdeploy serve proxy on master node..."
+    # 启动 lmdeploy-router 并放入后台
+    echo "Starting lmdeploy-router on master node..."
     PROXY_PORT=8000
-    lmdeploy serve proxy --server-name ${MASTER_IP} --server-port ${PROXY_PORT} &
+    lmdeploy-router --host ${MASTER_IP} --port ${PROXY_PORT} --policy round_robin &
 else
     # 这里我们默认调度平台同时启动了所有机器，否则要sleep一会，等待 proxy 启动成功
-    echo "Not starting lmdeploy serve proxy on worker node ${MLP_ROLE_INDEX}."
+    echo "Not starting lmdeploy-router on worker node ${MLP_ROLE_INDEX}."
 fi
 # 启动 torchrun 并放入后台
 # 再次强调多机环境下并不需要传--nnodes 或者 --master-addr 等参数，相当于每个机器上执行一次单节点的 torchrun 即可。
