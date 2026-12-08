@@ -60,6 +60,7 @@ jobs:
     runs-on: [self-hosted, "${{ vars.LMDEPLOY_A100_RUNNER_LABEL || 'linux-a100' }}"]
     env:
       PILOT_REPO: ${{ vars.LMDEPLOY_CUDA13_PILOT_REPOSITORY }}
+      PILOT_CACHE_MODE: ${{ vars.LMDEPLOY_CUDA13_PILOT_CACHE_MODE || 'registry' }}
       PILOT_OPERATION: ${{ inputs.operation || 'base' }}
       IMAGE_TAG: ${{ inputs.image_tag || 'trial' }}
       TURBOMIND_MODE: ${{ inputs.turbomind || 'auto' }}
@@ -90,5 +91,8 @@ jobs:
           username: ${{ secrets.CLUSTER_DOCKERHUB_USERNAME }}
           password: ${{ secrets.CLUSTER_DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
+        if: env.PILOT_CACHE_MODE == 'registry'
+      - name: Check the selected Buildx builder
+        run: docker buildx inspect --bootstrap
       - name: Build base or publish candidate
         run: bash docker/publish_cuda13_pilot.sh "$PILOT_OPERATION"
