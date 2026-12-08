@@ -1,5 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Public optimized wrapper versus the original IEEE K32 launch schedule."""
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 import triton
@@ -23,11 +27,26 @@ def bits_equal(a, b):
     assert torch.equal(a.view(torch.int32), b.view(torch.int32))
 
 
+def run_isolated(*args):
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA required')
+    # Set cuBLAS policy before the child imports torch, never in the pytest parent.
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path),
+               CUBLAS_WORKSPACE_CONFIG=':16:8', CUBLASLT_WORKSPACE_SIZE='1')
+    proc = subprocess.run([sys.executable, __file__, *map(str, args)], env=env, timeout=180)
+    if proc.returncode == 77:
+        pytest.skip('BI requires a Hopper GPU')
+    proc.check_returncode()
+
+
 @pytest.mark.parametrize('n,m', [(24575, 4), (24576, 16), (24577, 129),
                                 (62080, 4), (62080, 32), (62080, 129)])
-@torch.inference_mode()
 def test_public_k2048_wrapper_preserves_ieee_bits(n, m):
-    apply_batch_invariant_policy(BackendConfig(enable_batch_invariant=True))
+    run_isolated(n, m)
+
+
+@torch.inference_mode()
+def check_projection(n, m):
     torch.manual_seed(20261202)
     # Genuine FP32 weights also cover live updates, not only BF16-promoted checkpoint values.
     weight = torch.randn(n, 2048, dtype=torch.float32, device='cuda') / 32
@@ -39,9 +58,12 @@ def test_public_k2048_wrapper_preserves_ieee_bits(n, m):
         bits_equal(fixed_fp32_linear(x[-1:], weight)[0], fixed_fp32_linear(x, weight)[-1])
 
 
-@torch.inference_mode()
 def test_k2048_graph_layout_bias_and_live_update():
-    apply_batch_invariant_policy(BackendConfig(enable_batch_invariant=True))
+    run_isolated('graph')
+
+
+@torch.inference_mode()
+def check_graph():
     torch.manual_seed(20261202)
     weight = torch.randn(24577, 2048, dtype=torch.float32, device='cuda') / 32
     bias = torch.randn(24577, device='cuda')
@@ -61,3 +83,13 @@ def test_k2048_graph_layout_bias_and_live_update():
     bias.add_(0.00001)
     graph.replay()
     bits_equal(old_projection(x, weight, bias), result)
+
+
+if __name__ == '__main__':
+    if torch.cuda.get_device_capability()[0] != 9:
+        sys.exit(77)
+    apply_batch_invariant_policy(BackendConfig(enable_batch_invariant=True), validate_device=True)
+    if sys.argv[1:] == ['graph']:
+        check_graph()
+    else:
+        check_projection(*map(int, sys.argv[1:]))
