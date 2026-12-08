@@ -159,6 +159,7 @@ RUN --mount=type=cache,target=/root/.cache \
     --mount=type=bind,target=/wheels,from=pilot-121-inputs,source=/wheels \
     --mount=type=bind,source=docker/cuda13_pilot_abi.py,target=/tmp/pilot-abi.py \
     python -m pip uninstall -y lmdeploy && \
+    rm -rf /opt/py3/lib/python3.12/site-packages/lmdeploy && \
     python -c 'from importlib.util import find_spec; assert find_spec("lmdeploy") is None' && \
     python -m pip install -r /tmp/requirements/runtime_cuda.txt -r /tmp/requirements/serve.txt \
         -r /tmp/requirements/flashinfer_mla.txt -r /tmp/requirements/runai_streamer.txt \
