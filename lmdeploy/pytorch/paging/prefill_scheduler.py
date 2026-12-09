@@ -20,6 +20,7 @@ from lmdeploy.pytorch.long_context import (
     get_last_prefill_save_step,
     get_long_context_chunk_limit,
     plan_long_context_chunk,
+    refresh_store_checkpoint_split,
 )
 from lmdeploy.utils import get_logger
 
@@ -134,7 +135,7 @@ class _PrefillReorderer:
 
         prefill = self.prefill_scheduler
         chunk_limit = prefill._long_context_chunk_limit(seq)
-        kv_token_limit = prefill._prefill_kv_token_limit(seq)
+        kv_token_limit = prefill._waiting_kv_token_limit(seq)
         if kv_token_limit is None:
             info = _PrefillReorderInfo(prefill_token_count=seq.num_token_ids,
                                        is_nonfinal_long_prefill=False,
@@ -498,6 +499,7 @@ class _PrefillAdmissionAttempt:
                 return _PrefillAdmissionResult.skip()
             self._prefix_match.begin()
 
+        refresh_store_checkpoint_split(self.seq, self.load_coordinator.connector)
         gate_result = self._apply_prefill_admission_gates()
         if gate_result is not None:
             return gate_result
@@ -877,10 +879,14 @@ class _PrefillScheduler:
         seq.kv_token_limit = kv_token_limit
         return 0
 
+    def _waiting_kv_token_limit(self, seq: SchedulerSequence):
+        refresh_store_checkpoint_split(seq, self.load_coordinator.connector)
+        return self._prefill_kv_token_limit(seq)
+
     def has_waiting_long_prefill(self, waiting: SeqList):
         """Whether a waiting request needs a non-final prefill chunk."""
         return any(
-            self._prefill_kv_token_limit(seq) is not None
+            self._waiting_kv_token_limit(seq) is not None
             for seq in waiting
         )
 

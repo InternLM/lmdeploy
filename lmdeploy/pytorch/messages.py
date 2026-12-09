@@ -225,6 +225,7 @@ class SequenceMeta:
     # Zero uses checkpoint-cut scheduling; positive enables direct internal
     # exports at this relative chunk stride (final boundaries always work).
     compact_prefill_checkpoint_stride: int = 0
+    store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
 

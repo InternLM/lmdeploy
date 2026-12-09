@@ -25,6 +25,7 @@ from lmdeploy.pytorch.long_context import (
     has_long_context_multimodal,
     limit_long_context_checkpoint,
     plan_long_context_chunk,
+    refresh_store_checkpoint_split,
     sort_long_context_multimodals,
 )
 from lmdeploy.pytorch.messages import MessageStatus
@@ -377,6 +378,9 @@ class _ForwardInputsTask:
         # scheduler prefill. Without an active chunk, honor do_prefill().
         maker.long_context_chunker.check_enable()
         if maker.long_context_chunker.enabled():
+            seq = maker.long_context_chunker.seq
+            if seq._seq_meta.store_checkpoint_interval:
+                refresh_store_checkpoint_split(seq, self.scheduler.kv_connector)
             self._select_active_chunk_work()
         elif state.prefill:
             self._select_prefill_work()
