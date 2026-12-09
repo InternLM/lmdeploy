@@ -255,22 +255,39 @@ class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
     def _use_swapab_bn(self, m: int) -> int:
         if 0 < m <= 8:
             return 8
-        if 8 < m <= 16 and self.out_features <= 16384 and self.in_features <= 8192:
+        # Split-K SwapAB also beats DeepGEMM on narrow-N, long-K layers (e.g., down_proj 5120x17408).
+        if 8 < m <= 16 and self.out_features <= 16384 and (self.in_features <= 8192 or self.out_features <= 8192):
             return 16
         return 0
+
+    def _quant_pdl_max_m(self, device_index: int | None = None) -> int:
+        """Return the largest M that fits one quantization wave."""
+        if not self.pdl_enabled:
+            return 0
+        from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
+
+        # quant_fp8 launches ceil(K / 512) CTAs per row (2 warps * 2 groups/warp).
+        num_sms = get_device_props(device_index)['multi_processor_count']
+        ctas_per_row = max(1, (self.in_features + 511) // 512)
+        return (num_sms // 2) // ctas_per_row
+
+    def _allow_quant_pdl(self, m: int, device_index: int | None = None) -> bool:
+        """Chain quantization and SwapAB for single-wave quantization."""
+        return 0 < m <= self._quant_pdl_max_m(device_index)
 
     def _gemm(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor):
         m = x.size(0)
         block_n = self._use_swapab_bn(m) if self.scale_fmt is None and self._use_swapab_for_call() else 0
         if not block_n:
             return super()._gemm(x, weight, scale)
+        use_pdl = self._allow_quant_pdl(m, x.device.index)
         input_quant, input_scale = quant_fp8(
             x.contiguous(),
             self.block_size,
             dtype=weight.dtype,
             trans_scale=True,
             scale_fmt=self.scale_fmt,
-            launch_pdl=False,
+            launch_pdl=use_pdl,
         )
         out = input_quant.new_empty((m, weight.size(0)), dtype=self.out_dtype)
         self._fp8_gemm_nt_swapab(
@@ -278,7 +295,9 @@ class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
             (weight, scale),
             out,
             block_n=block_n,
-            num_buffers=8,
+            launch_pdl=use_pdl,
+            signal_pdl=False,
+            preload_weights_before_pdl=use_pdl,
         )
         return out
 
@@ -297,9 +316,12 @@ class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
         weight = torch.empty(n, k, dtype=self.fp8_dtype, device=device)
         scale = torch.empty(((n + bs - 1) // bs, (k + bs - 1) // bs), dtype=torch.float32, device=device)
 
-        # Cover the 4-row scale pitch increments (stride_ask) and Triton's M specializations:
-        # M == 1, M % 16 == 0, and general M.
-        small_ms = (1, 4, 8, 12, 15, 16)
+        # Cover the 4-row scale pitch increments (stride_ask), Triton's M specializations
+        # (M == 1, M % 16 == 0, general M), and any SwapAB quant_fp8 PDL cutoff inside a bucket.
+        small_ms = [1, 4, 8, 12, 15, 16]
+        max_pdl_m = self._quant_pdl_max_m()
+        if 1 <= max_pdl_m < 16:
+            small_ms.extend((max_pdl_m, max_pdl_m + 1))
         self._warmup_swapab = True
         try:
             for m in sorted({min(m, max_num_tokens) for m in small_ms}):

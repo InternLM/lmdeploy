@@ -296,3 +296,257 @@ def test_fp8_gemm_nt_swapab_empty_m_and_invalid_block_n():
     valid_out = torch.empty((4, 128), device='cuda', dtype=torch.bfloat16)
     with pytest.raises(ValueError, match='block_n must be 8 or 16'):
         fp8_gemm_nt_swapab(a, b, valid_out, block_n=32)
+
+
+@pytest.mark.parametrize(
+    ('m', 'n', 'k', 'block_n', 'expected'),
+    [
+        (4, 5120, 17408, 8, (64, 6, 3)),
+        (16, 5120, 17408, 16, (64, 6, 3)),
+        (8, 5120, 6144, 8, (64, 6, 3)),
+        (4, 4096, 5120, 8, (64, 6, 4)),
+        (4, 2560, 17408, 8, (64, 6, 6)),
+        (4, 2048, 8192, 8, (64, 6, 6)),
+        (4, 1024, 8192, 8, (64, 6, 8)),
+        (4, 14336, 5120, 8, (64, 6, 1)),
+        (16, 16384, 5120, 16, (64, 8, 1)),
+        (8, 34816, 5120, 8, (64, 8, 1)),
+        (1, 200, 256, 8, (64, 6, 1)),
+    ],
+)
+def test_swapab_schedule_policy(m, n, k, block_n, expected):
+    """Verify adaptive SwapAB Split-K and stage-depth selection on Hopper."""
+    from lmdeploy.pytorch.kernels.cuda.blocked_fp8_gemm_gluon import _select_swapab_schedule
+
+    assert _select_swapab_schedule(m, n, k, block_n, num_sms=132) == expected
+    # Explicit block_m=128 halves N tiles (96 < 132) and triggers Split-K.
+    assert _select_swapab_schedule(8, 12288, 8192, 8, num_sms=132, block_m=128) == (128, 6, 2)
+
+
+@pytest.mark.parametrize(
+    ('m', 'n', 'k', 'block_n', 'split_k'),
+    [
+        (1, 200, 512, 8, 2),
+        (4, 14336, 5120, 8, 1),
+        (4, 5120, 17408, 8, 3),
+        (16, 5120, 17408, 16, 3),
+        (8, 5120, 6144, 8, 3),
+        (4, 2048, 8192, 8, 6),
+    ],
+)
+@torch.inference_mode()
+def test_fp8_gemm_nt_swapab_splitk_and_pdl_deterministic(m, n, k, block_n, split_k):
+    """Verify Split-K and Hopper PDL SwapAB match reference deterministically in CUDA Graph."""
+    from lmdeploy.pytorch.kernels.cuda.blocked_fp8_gemm_gluon import fp8_gemm_nt_swapab
+    from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
+
+    a, b = _make_inputs(m, n, k)
+    expected = _dequantized_reference(a, b)
+    out = torch.full((m, n), torch.nan, device='cuda', dtype=torch.bfloat16)
+    fp8_gemm_nt_swapab(
+        a, b, out, block_n=block_n, split_k=split_k, launch_pdl=True, preload_weights_before_pdl=True)
+    first = out.clone()
+    for _ in range(3):
+        out.fill_(torch.nan)
+        fp8_gemm_nt_swapab(
+            a, b, out, block_n=block_n, split_k=split_k, launch_pdl=True, preload_weights_before_pdl=True)
+        assert torch.equal(out, first)
+    assert torch.isfinite(out).all()
+    assert _calc_diff(out, expected) < 1e-3
+
+    # Producer quant_fp8 + SwapAB PDL chain (with production weight preloading before gdc_wait)
+    # under CUDA Graph with changing activations so stale-read races cannot hide behind identical inputs.
+    xs = [torch.randn((m, k), device='cuda', dtype=torch.bfloat16) * (i + 1) for i in range(3)]
+    ref_outs = []
+    for xi in xs:
+        q_ref, s_ref = quant_fp8(xi, 128, dtype=FP8_DTYPE, trans_scale=True, launch_pdl=False)
+        ref_out = torch.empty((m, n), device='cuda', dtype=torch.bfloat16)
+        fp8_gemm_nt_swapab((q_ref, s_ref), b, ref_out, block_n=block_n, split_k=split_k, launch_pdl=False)
+        ref_outs.append(ref_out)
+    assert not torch.equal(ref_outs[0], ref_outs[1])
+
+    sx = xs[0].clone()
+    go = torch.empty((m, n), device='cuda', dtype=torch.bfloat16)
+    gq, gs = quant_fp8(sx, 128, dtype=FP8_DTYPE, trans_scale=True, launch_pdl=True)
+    fp8_gemm_nt_swapab(
+        (gq, gs), b, go, block_n=block_n, split_k=split_k, launch_pdl=True, preload_weights_before_pdl=True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gq, gs = quant_fp8(sx, 128, dtype=FP8_DTYPE, trans_scale=True, launch_pdl=True)
+        fp8_gemm_nt_swapab(
+            (gq, gs), b, go, block_n=block_n, split_k=split_k, launch_pdl=True, preload_weights_before_pdl=True)
+    for xi, ref_out in zip(xs, ref_outs):
+        sx.copy_(xi)
+        go.fill_(torch.nan)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(go, ref_out)
+
+
+@torch.inference_mode()
+def test_fp8_gemm_nt_swapab_splitk_rejects_invalid_output_contract():
+    """Ensure Split-K preserves BF16, contiguous-column, and non-overlapping row validation."""
+    from lmdeploy.pytorch.kernels.cuda.blocked_fp8_gemm_gluon import fp8_gemm_nt_swapab
+
+    a, b = _make_inputs(m=4, n=256, k=512)
+    backing = torch.full((4, 512), 7.0, device='cuda', dtype=torch.bfloat16)
+    strided_out = backing[:, ::2]
+    with pytest.raises(AssertionError, match='unit column stride'):
+        fp8_gemm_nt_swapab(a, b, strided_out, block_n=8, split_k=2)
+    assert torch.equal(backing[:, 1::2], torch.full((4, 256), 7.0, device='cuda', dtype=torch.bfloat16))
+
+    fp16_out = torch.empty((4, 256), device='cuda', dtype=torch.float16)
+    with pytest.raises(AssertionError, match='output must use BF16'):
+        fp8_gemm_nt_swapab(a, b, fp16_out, block_n=8, split_k=2)
+
+    overlapping_out = torch.empty((4, 256), device='cuda', dtype=torch.bfloat16).as_strided((4, 256), (128, 1))
+    with pytest.raises(AssertionError, match='output rows must not overlap'):
+        fp8_gemm_nt_swapab(a, b, overlapping_out, block_n=8, split_k=2)
+
+
+@torch.inference_mode()
+def test_fp8_gemm_nt_swapab_splitk_without_wait_pdl_after_signaling_producer():
+    """Verify Split-K with launch_pdl=False does not start early after a signaling producer."""
+    from lmdeploy.pytorch.kernels.cuda.blocked_fp8_gemm_gluon import fp8_gemm_nt_swapab
+    from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
+
+    m, n, k = 4, 5120, 6144
+    _, b = _make_inputs(m, n, k)
+    xs = [torch.randn((m, k), device='cuda', dtype=torch.bfloat16) * (i + 1) for i in range(3)]
+    ref_outs = []
+    for xi in xs:
+        q_ref, s_ref = quant_fp8(xi, 128, dtype=FP8_DTYPE, trans_scale=True, launch_pdl=False)
+        ref_out = torch.empty((m, n), device='cuda', dtype=torch.bfloat16)
+        fp8_gemm_nt_swapab((q_ref, s_ref), b, ref_out, block_n=8, split_k=3, launch_pdl=False)
+        ref_outs.append(ref_out)
+    assert not torch.equal(ref_outs[0], ref_outs[1])
+
+    sx = xs[0].clone()
+    go = torch.empty((m, n), device='cuda', dtype=torch.bfloat16)
+    gq, gs = quant_fp8(sx, 128, dtype=FP8_DTYPE, trans_scale=True, launch_pdl=True)
+    fp8_gemm_nt_swapab((gq, gs), b, go, block_n=8, split_k=3, launch_pdl=False)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gq, gs = quant_fp8(sx, 128, dtype=FP8_DTYPE, trans_scale=True, launch_pdl=True)
+        fp8_gemm_nt_swapab((gq, gs), b, go, block_n=8, split_k=3, launch_pdl=False)
+    for xi, ref_out in zip(xs, ref_outs):
+        sx.copy_(xi)
+        go.fill_(torch.nan)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(go, ref_out)
+
+
+def test_pdl_launch_kwargs_separate_wait_from_signal_and_omit_when_disabled(monkeypatch):
+    """Verify launch_pdl kwarg is gated strictly on incoming wait and omitted when PDL is off."""
+    import importlib
+
+    blocked_fp8_gemm_gluon = importlib.import_module('lmdeploy.pytorch.kernels.cuda.blocked_fp8_gemm_gluon')
+
+    calls: list[tuple[str, dict]] = []
+
+    def make_spy(name: str):
+        class _Spy:
+            def __getitem__(self, grid):
+                def _call(*args, **kwargs):
+                    calls.append((name, dict(kwargs)))
+                return _call
+        return _Spy()
+
+    monkeypatch.setattr(
+        blocked_fp8_gemm_gluon,
+        '_make_transposed_small_descriptors',
+        lambda *a, **kw: (None, None, None),
+    )
+    monkeypatch.setattr(blocked_fp8_gemm_gluon, '_fp8_gemm_nt_single_partition_kernel', make_spy('single'))
+    monkeypatch.setattr(blocked_fp8_gemm_gluon, '_fp8_gemm_nt_swapab_splitk_kernel', make_spy('splitk_main'))
+    monkeypatch.setattr(blocked_fp8_gemm_gluon, '_splitk_reduce_bf16_kernel', make_spy('splitk_reduce'))
+
+    aq = torch.empty((4, 512), device='cuda', dtype=FP8_DTYPE)
+    as_ = torch.empty_strided((4, 4), (1, 4), device='cuda', dtype=torch.float32)
+    bq = torch.empty((256, 512), device='cuda', dtype=FP8_DTYPE)
+    bs = torch.empty((2, 4), device='cuda', dtype=torch.float32)
+    out = torch.empty((4, 256), device='cuda', dtype=torch.bfloat16)
+
+    # Case 1: Hopper PDL hardware available, signal-only must NOT opt into early launch.
+    monkeypatch.setattr(blocked_fp8_gemm_gluon, 'supports_pdl', lambda: True)
+    calls.clear()
+    blocked_fp8_gemm_gluon._launch_single_partition_kernel(
+        aq, as_, bq, bs, out, transpose_output=True, block_m=64, block_n=8, num_buffers=8,
+        launch_pdl=False, signal_pdl=True)
+    assert calls[-1][0] == 'single'
+    assert calls[-1][1]['use_pdl'] is False
+    assert calls[-1][1]['signal_pdl'] is True
+    assert 'launch_pdl' not in calls[-1][1]
+
+    calls.clear()
+    blocked_fp8_gemm_gluon._launch_swapab_splitk(
+        aq, as_, bq, bs, out, block_m=64, block_n=8, split_k=2, num_buffers=6,
+        launch_pdl=False, signal_pdl=False, internal_pdl=True)
+    assert [c[0] for c in calls] == ['splitk_main', 'splitk_reduce']
+    assert calls[0][1]['wait_pdl'] is False and calls[0][1]['signal_pdl'] is True
+    assert 'launch_pdl' not in calls[0][1]
+    assert calls[1][1]['WAIT_PDL'] is True and calls[1][1]['SIGNAL_PDL'] is False
+    assert calls[1][1].get('launch_pdl') is True
+
+    calls.clear()
+    blocked_fp8_gemm_gluon._launch_swapab_splitk(
+        aq, as_, bq, bs, out, block_m=64, block_n=8, split_k=2, num_buffers=6,
+        launch_pdl=False, signal_pdl=True, internal_pdl=False)
+    assert 'launch_pdl' not in calls[0][1]
+    assert 'launch_pdl' not in calls[1][1]
+
+    # Case 2: Public wrapper defaults preload_weights_before_pdl to False on launch_pdl=True.
+    calls.clear()
+    blocked_fp8_gemm_gluon.fp8_gemm_nt_swapab((aq, as_), (bq, bs), out, block_n=8, split_k=2, launch_pdl=True)
+    assert calls[0][0] == 'splitk_main'
+    assert calls[0][1]['wait_pdl'] is True
+    assert calls[0][1]['preload_weights_before_pdl'] is False
+    assert calls[0][1].get('launch_pdl') is True
+
+    calls.clear()
+    blocked_fp8_gemm_gluon.fp8_gemm_nt_swapab(
+        (aq, as_), (bq, bs), out, block_n=8, split_k=2, launch_pdl=True, preload_weights_before_pdl=True)
+    assert calls[0][1]['preload_weights_before_pdl'] is True
+
+    # Case 3: Non-PDL backend (e.g., ROCm/pre-SM90) must omit launch_pdl completely.
+    monkeypatch.setattr(blocked_fp8_gemm_gluon, 'supports_pdl', lambda: False)
+    calls.clear()
+    blocked_fp8_gemm_gluon._launch_single_partition_kernel(
+        aq, as_, bq, bs, out, transpose_output=True, block_m=64, block_n=8, num_buffers=8, launch_pdl=True)
+    blocked_fp8_gemm_gluon._launch_swapab_splitk(
+        aq, as_, bq, bs, out, block_m=64, block_n=8, split_k=2, num_buffers=6, launch_pdl=True)
+    assert len(calls) == 3
+    assert all('launch_pdl' not in kw for _, kw in calls)
+
+
+@torch.inference_mode()
+def test_fp8_gemm_nt_swapab_ragged_n_splitk_and_two_buffer_fallback():
+    """Preserve padded ragged-N outputs under Split-K and explicit num_buffers=2 launches."""
+    from lmdeploy.pytorch.kernels.cuda.blocked_fp8_gemm_gluon import fp8_gemm_nt_swapab
+
+    # Ragged N=129 with 16-byte-aligned padded BF16 row pitch (136 elems = 272 bytes) under Split-K.
+    a_rag, b_rag = _make_inputs(m=4, n=129, k=4096)
+    expected_rag = _dequantized_reference(a_rag, b_rag)
+    backing = torch.full((4, 136), 3.25, device='cuda', dtype=torch.bfloat16)
+    out_rag = backing[:, :129]
+    fp8_gemm_nt_swapab(a_rag, b_rag, out_rag, block_n=8)
+    assert torch.isfinite(out_rag).all()
+    assert _calc_diff(out_rag, expected_rag) < 1e-3
+    assert torch.equal(backing[:, 129:], torch.full((4, 7), 3.25, device='cuda', dtype=torch.bfloat16))
+
+    # Explicit num_buffers=2 with automatic split_k falls back to single-partition; explicit split_k>1 raises.
+    a2, b2 = _make_inputs(m=4, n=4096, k=5120)
+    expected2 = _dequantized_reference(a2, b2)
+    out2 = torch.full((4, 4096), torch.nan, device='cuda', dtype=torch.bfloat16)
+    fp8_gemm_nt_swapab(a2, b2, out2, block_n=8, num_buffers=2)
+    assert torch.isfinite(out2).all()
+    assert _calc_diff(out2, expected2) < 1e-3
+
+    with pytest.raises(ValueError, match='num_buffers >= 3'):
+        fp8_gemm_nt_swapab(a2, b2, out2, block_n=8, num_buffers=2, split_k=2)
+
+    with pytest.raises(ValueError, match='split_k must be between 1 and'):
+        fp8_gemm_nt_swapab(a_rag, b_rag, out_rag, block_n=8, split_k=4096 // 128 + 1)

@@ -3,7 +3,9 @@
 
 import functools
 
+import torch
 import triton
+import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.hopper import (
@@ -16,7 +18,7 @@ from triton.experimental.gluon.language.nvidia.hopper import (
 )
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
-from .utils import get_device_props
+from .utils import get_device_props, supports_pdl
 
 try:
     from gluon import aggregate
@@ -82,6 +84,32 @@ def pick_wgmma_layout(dtype, block_m, block_n, num_warps):
 
 
 @gluon.jit
+def _gdc_wait():
+    """Wait for the prior PDL producer grid's memory writes to become visible."""
+    gl.inline_asm_elementwise(
+        'griddepcontrol.wait; // dummy $0',
+        '=r',
+        [],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _gdc_launch_dependents():
+    """Hint Hopper's launcher that dependent PDL grids may start."""
+    gl.inline_asm_elementwise(
+        'griddepcontrol.launch_dependents; // dummy $0',
+        '=r',
+        [],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
 def _load_block_scales(
     a_scale_ptrs,
     b_scale_ptrs,
@@ -114,6 +142,9 @@ def _fp8_gemm_nt_single_partition_tile(
     num_buffers: gl.constexpr,
     num_warps: gl.constexpr,
     off_m, off_n, a_row_base, b_row_base, d_row_base,
+    use_pdl: gl.constexpr = False,
+    signal_pdl: gl.constexpr = False,
+    preload_weights_before_pdl: gl.constexpr = False,
 ):
     # These are compile-time contract checks: they improve compiler failures
     # without adding instructions or latency to the generated kernel.
@@ -181,35 +212,65 @@ def _fp8_gemm_nt_single_partition_tile(
     else:
         a_scale = gl.zeros((block_m, ), dtype=gl.float32, layout=scale_layout) + 1.0
     b_scale = 1.0
-    # Queue raw scale values one block beyond the scale paired with raw_acc.
-    # Do not multiply here: that would immediately serialize on these LDGs.
-    next_a_scale, next_b_scale, a_scale_ptrs, b_scale_ptrs = _load_block_scales(
-        a_scale_ptrs,
-        b_scale_ptrs,
-        scale_mask,
-        True,
-        stride_ask,
-        stride_bsk,
-    )
-
     num_k_blocks: gl.constexpr = K // block_k
     num_preloads: gl.constexpr = min(num_buffers - 2, num_k_blocks)
-    for k_block_idx in gl.static_range(0, num_preloads):
-        stage_idx = k_block_idx % num_buffers
-        ready_barrier = ready_bars.index(stage_idx)
-        mbarrier.expect(ready_barrier, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
-        tma.async_copy_global_to_shared(
-            a_desc,
-            [off_m + a_row_base, k_block_idx * block_k],
-            ready_barrier,
-            a_smem.index(stage_idx),
+    if use_pdl and transpose_output and preload_weights_before_pdl:
+        # In transposed SwapAB, a_desc and b_scale_ptr hold static weights.
+        # Issue their TMA loads before waiting on the upstream activation
+        # producer so weight prefetch overlaps quantization tail latency.
+        next_b_scale = gl.load(b_scale_ptrs)
+        b_scale_ptrs += stride_bsk
+        for k_block_idx in gl.static_range(0, num_preloads):
+            stage_idx = k_block_idx % num_buffers
+            ready_barrier = ready_bars.index(stage_idx)
+            mbarrier.expect(ready_barrier, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
+            tma.async_copy_global_to_shared(
+                a_desc,
+                [off_m + a_row_base, k_block_idx * block_k],
+                ready_barrier,
+                a_smem.index(stage_idx),
+            )
+        _gdc_wait()
+        next_a_scale = gl.load(a_scale_ptrs, mask=scale_mask, other=1.0)
+        a_scale_ptrs += stride_ask
+        for k_block_idx in gl.static_range(0, num_preloads):
+            stage_idx = k_block_idx % num_buffers
+            ready_barrier = ready_bars.index(stage_idx)
+            tma.async_copy_global_to_shared(
+                b_desc,
+                [off_n + b_row_base, k_block_idx * block_k],
+                ready_barrier,
+                b_smem.index(stage_idx),
+            )
+    else:
+        if use_pdl:
+            _gdc_wait()
+        # Queue raw scale values one block beyond the scale paired with raw_acc.
+        # Do not multiply here: that would immediately serialize on these LDGs.
+        next_a_scale, next_b_scale, a_scale_ptrs, b_scale_ptrs = _load_block_scales(
+            a_scale_ptrs,
+            b_scale_ptrs,
+            scale_mask,
+            True,
+            stride_ask,
+            stride_bsk,
         )
-        tma.async_copy_global_to_shared(
-            b_desc,
-            [off_n + b_row_base, k_block_idx * block_k],
-            ready_barrier,
-            b_smem.index(stage_idx),
-        )
+        for k_block_idx in gl.static_range(0, num_preloads):
+            stage_idx = k_block_idx % num_buffers
+            ready_barrier = ready_bars.index(stage_idx)
+            mbarrier.expect(ready_barrier, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
+            tma.async_copy_global_to_shared(
+                a_desc,
+                [off_m + a_row_base, k_block_idx * block_k],
+                ready_barrier,
+                a_smem.index(stage_idx),
+            )
+            tma.async_copy_global_to_shared(
+                b_desc,
+                [off_n + b_row_base, k_block_idx * block_k],
+                ready_barrier,
+                b_smem.index(stage_idx),
+            )
 
     preferred_unroll: gl.constexpr = 8 if transpose_output or block_n == 32 else 4
     num_steady: gl.constexpr = num_k_blocks - num_preloads
@@ -339,6 +400,8 @@ def _fp8_gemm_nt_single_partition_tile(
     else:
         final_acc += raw_acc * (a_scale * b_scale)[:, None]
 
+    if signal_pdl:
+        _gdc_launch_dependents()
     for stage_idx in gl.static_range(0, num_buffers):
         mbarrier.invalidate(ready_bars.index(stage_idx))
     d_smem = gl.allocate_shared_memory(d_desc.dtype, d_desc.block_type.shape, d_desc.layout)
@@ -371,6 +434,9 @@ def _fp8_gemm_nt_single_partition_kernel(
     scale_block_n: gl.constexpr,
     num_buffers: gl.constexpr,
     num_warps: gl.constexpr,
+    use_pdl: gl.constexpr = False,
+    signal_pdl: gl.constexpr = False,
+    preload_weights_before_pdl: gl.constexpr = False,
 ):
     # Keep errors at this public kernel boundary, preserving their exception
     # type when the arithmetic body is inlined from the shared tile helper.
@@ -394,7 +460,316 @@ def _fp8_gemm_nt_single_partition_kernel(
     _fp8_gemm_nt_single_partition_tile(
         a_desc, a_scale_ptr, b_desc, b_scale_ptr, d_desc, M, K,
         stride_asm, stride_ask, stride_bsn, stride_bsk, transpose_output,
-        scale_block_n, num_buffers, num_warps, off_m, off_n, 0, 0, 0)
+        scale_block_n, num_buffers, num_warps, off_m, off_n, 0, 0, 0,
+        use_pdl=use_pdl, signal_pdl=signal_pdl, preload_weights_before_pdl=preload_weights_before_pdl)
+
+
+@gluon.jit
+def _fp8_gemm_nt_swapab_splitk_kernel(
+    a_desc,
+    a_scale_ptr,
+    b_desc,
+    b_scale_ptr,
+    partial_desc,
+    M,
+    padded_m,
+    K: gl.constexpr,
+    stride_asm: gl.constexpr,
+    stride_ask: gl.constexpr,
+    stride_bsn: gl.constexpr,
+    stride_bsk: gl.constexpr,
+    scale_block_n: gl.constexpr,
+    split_k: gl.constexpr,
+    num_buffers: gl.constexpr,
+    num_warps: gl.constexpr,
+    wait_pdl: gl.constexpr = False,
+    signal_pdl: gl.constexpr = False,
+    preload_weights_before_pdl: gl.constexpr = False,
+):
+    """Split-K transposed single-partition FP8 GEMM writing FP32 partials."""
+    gl.static_assert(a_desc.dtype == gl.float8e4nv, 'A must use FP8 E4M3')
+    gl.static_assert(b_desc.dtype == gl.float8e4nv, 'B must use FP8 E4M3')
+    gl.static_assert(partial_desc.dtype == gl.float32, 'Split-K partials must use FP32')
+    gl.static_assert(a_scale_ptr.dtype.element_ty == gl.float32, 'A scales must use FP32')
+    gl.static_assert(b_scale_ptr.dtype.element_ty == gl.float32, 'B scales must use FP32')
+    gl.static_assert(stride_asm == 1, 'A scales must be column-major')
+    gl.static_assert(split_k >= 2, 'split_k must be at least 2')
+    gl.static_assert(num_buffers >= 3, 'num_buffers must be at least 3')
+
+    block_m: gl.constexpr = a_desc.block_type.shape[0]
+    block_n: gl.constexpr = b_desc.block_type.shape[0]
+    block_k: gl.constexpr = a_desc.block_type.shape[1]
+    gl.static_assert(b_desc.block_type.shape[1] == block_k, 'A and B tile K must match')
+    gl.static_assert(K % block_k == 0, 'K must contain whole scale blocks')
+
+    num_k_blocks: gl.constexpr = K // block_k
+    base_k: gl.constexpr = num_k_blocks // split_k
+    rem_k: gl.constexpr = num_k_blocks % split_k
+    gl.static_assert(base_k >= 1, 'split_k must not exceed number of K blocks')
+
+    off_m = gl.program_id(axis=1) * block_m
+    off_n = gl.program_id(axis=0) * block_n
+    split_id = gl.program_id(axis=2)
+    if rem_k > 0:
+        k_start = split_id * base_k + gl.minimum(split_id, rem_k)
+        has_extra = split_id < rem_k
+    else:
+        k_start = split_id * base_k
+        has_extra = False
+
+    a_smem = gl.allocate_shared_memory(a_desc.dtype, [num_buffers] + a_desc.block_type.shape, a_desc.layout)
+    b_smem = gl.allocate_shared_memory(b_desc.dtype, [num_buffers] + b_desc.block_type.shape, b_desc.layout)
+
+    acc_layout: gl.constexpr = pick_wgmma_layout(a_desc.dtype, block_m, block_n, num_warps)
+    scale_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
+    scale_offsets = off_n + gl.arange(0, block_n, layout=scale_layout)
+    scale_mask = scale_offsets < M
+    a_scale_ptrs = a_scale_ptr + scale_offsets * stride_asm + k_start * stride_ask
+    b_scale_ptrs = b_scale_ptr + (off_m // scale_block_n) * stride_bsn + k_start * stride_bsk
+
+    ready_bars = gl.allocate_shared_memory(gl.int64, [num_buffers, 1], mbarrier.MBarrierLayout())
+    for stage_idx in gl.static_range(0, num_buffers):
+        mbarrier.init(ready_bars.index(stage_idx), count=1)
+
+    final_acc = gl.zeros((block_m, block_n), dtype=gl.float32, layout=acc_layout)
+    raw_acc = warpgroup_mma_init(gl.zeros_like(final_acc))
+    a_scale = gl.zeros((block_n, ), dtype=gl.float32, layout=scale_layout) + 1.0
+    b_scale = 1.0
+
+    num_preloads: gl.constexpr = min(num_buffers - 2, base_k)
+    if wait_pdl and preload_weights_before_pdl:
+        next_b_scale = gl.load(b_scale_ptrs)
+        b_scale_ptrs += stride_bsk
+        for local_idx in gl.static_range(0, num_preloads):
+            stage_idx = local_idx % num_buffers
+            ready_barrier = ready_bars.index(stage_idx)
+            mbarrier.expect(ready_barrier, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
+            tma.async_copy_global_to_shared(
+                a_desc,
+                [off_m, (k_start + local_idx) * block_k],
+                ready_barrier,
+                a_smem.index(stage_idx),
+            )
+        _gdc_wait()
+        next_a_scale = gl.load(a_scale_ptrs, mask=scale_mask, other=1.0)
+        a_scale_ptrs += stride_ask
+        for local_idx in gl.static_range(0, num_preloads):
+            stage_idx = local_idx % num_buffers
+            ready_barrier = ready_bars.index(stage_idx)
+            tma.async_copy_global_to_shared(
+                b_desc,
+                [off_n, (k_start + local_idx) * block_k],
+                ready_barrier,
+                b_smem.index(stage_idx),
+            )
+    else:
+        if wait_pdl:
+            _gdc_wait()
+        next_a_scale, next_b_scale, a_scale_ptrs, b_scale_ptrs = _load_block_scales(
+            a_scale_ptrs, b_scale_ptrs, scale_mask, True, stride_ask, stride_bsk)
+        for local_idx in gl.static_range(0, num_preloads):
+            stage_idx = local_idx % num_buffers
+            ready_barrier = ready_bars.index(stage_idx)
+            mbarrier.expect(ready_barrier, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
+            tma.async_copy_global_to_shared(
+                a_desc,
+                [off_m, (k_start + local_idx) * block_k],
+                ready_barrier,
+                a_smem.index(stage_idx),
+            )
+            tma.async_copy_global_to_shared(
+                b_desc,
+                [off_n, (k_start + local_idx) * block_k],
+                ready_barrier,
+                b_smem.index(stage_idx),
+            )
+
+    preferred_unroll: gl.constexpr = 8
+    num_steady: gl.constexpr = base_k - num_preloads
+    num_prefix: gl.constexpr = num_steady % preferred_unroll
+
+    for producer_idx in gl.static_range(num_preloads, num_preloads + num_prefix):
+        producer_stage = producer_idx % num_buffers
+        producer_barrier = ready_bars.index(producer_stage)
+        mbarrier.expect(producer_barrier, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
+        tma.async_copy_global_to_shared(
+            a_desc, [off_m, (k_start + producer_idx) * block_k], producer_barrier, a_smem.index(producer_stage))
+        tma.async_copy_global_to_shared(
+            b_desc, [off_n, (k_start + producer_idx) * block_k], producer_barrier, b_smem.index(producer_stage))
+
+        consumer_idx = producer_idx - num_preloads
+        consumer_stage = consumer_idx % num_buffers
+        consumer_phase = (consumer_idx // num_buffers) & 1
+        a_tile = a_smem.index(consumer_stage)
+        b_tile = b_smem.index(consumer_stage).permute((1, 0))
+        mbarrier.wait(ready_bars.index(consumer_stage), phase=consumer_phase)
+
+        raw_acc = warpgroup_mma_wait(num_outstanding=0, deps=(raw_acc, ))
+        final_acc += raw_acc * (a_scale * b_scale)[None, :]
+        raw_acc = gl.zeros_like(final_acc)
+        raw_acc = warpgroup_mma(a_tile, b_tile, raw_acc, is_async=True, use_acc=False)
+        a_scale = next_a_scale
+        b_scale = next_b_scale
+        next_a_scale, next_b_scale, a_scale_ptrs, b_scale_ptrs = _load_block_scales(
+            a_scale_ptrs, b_scale_ptrs, scale_mask, True, stride_ask, stride_bsk)
+
+    for producer_group in range(num_preloads + num_prefix, base_k, preferred_unroll):
+        for producer_offset in gl.static_range(0, preferred_unroll):
+            group_producer_idx = producer_group + producer_offset
+            group_producer_stage = group_producer_idx % num_buffers
+            group_producer_barrier = ready_bars.index(group_producer_stage)
+            mbarrier.expect(group_producer_barrier, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
+            tma.async_copy_global_to_shared(
+                a_desc, [off_m, (k_start + group_producer_idx) * block_k],
+                group_producer_barrier, a_smem.index(group_producer_stage))
+            tma.async_copy_global_to_shared(
+                b_desc, [off_n, (k_start + group_producer_idx) * block_k],
+                group_producer_barrier, b_smem.index(group_producer_stage))
+
+            group_consumer_idx = group_producer_idx - num_preloads
+            group_consumer_stage = group_consumer_idx % num_buffers
+            group_consumer_phase = (group_consumer_idx // num_buffers) & 1
+            group_a_tile = a_smem.index(group_consumer_stage)
+            group_b_tile = b_smem.index(group_consumer_stage).permute((1, 0))
+            mbarrier.wait(ready_bars.index(group_consumer_stage), phase=group_consumer_phase)
+
+            raw_acc = warpgroup_mma_wait(num_outstanding=0, deps=(raw_acc, ))
+            final_acc += raw_acc * (a_scale * b_scale)[None, :]
+            raw_acc = gl.zeros_like(final_acc)
+            raw_acc = warpgroup_mma(group_a_tile, group_b_tile, raw_acc, is_async=True, use_acc=False)
+            a_scale = next_a_scale
+            b_scale = next_b_scale
+            next_a_scale, next_b_scale, a_scale_ptrs, b_scale_ptrs = _load_block_scales(
+                a_scale_ptrs, b_scale_ptrs, scale_mask, True, stride_ask, stride_bsk)
+
+    if rem_k > 0:
+        if has_extra:
+            extra_prod_stage = base_k % num_buffers
+            extra_prod_bar = ready_bars.index(extra_prod_stage)
+            mbarrier.expect(extra_prod_bar, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
+            tma.async_copy_global_to_shared(
+                a_desc, [off_m, (k_start + base_k) * block_k], extra_prod_bar, a_smem.index(extra_prod_stage))
+            tma.async_copy_global_to_shared(
+                b_desc, [off_n, (k_start + base_k) * block_k], extra_prod_bar, b_smem.index(extra_prod_stage))
+
+            extra_cons_idx = base_k - num_preloads
+            extra_cons_stage = extra_cons_idx % num_buffers
+            extra_cons_phase = (extra_cons_idx // num_buffers) & 1
+            mbarrier.wait(ready_bars.index(extra_cons_stage), phase=extra_cons_phase)
+            raw_acc = warpgroup_mma_wait(num_outstanding=0, deps=(raw_acc, ))
+            final_acc += raw_acc * (a_scale * b_scale)[None, :]
+            raw_acc = gl.zeros_like(final_acc)
+            raw_acc = warpgroup_mma(
+                a_smem.index(extra_cons_stage),
+                b_smem.index(extra_cons_stage).permute((1, 0)),
+                raw_acc, is_async=True, use_acc=False)
+            a_scale = next_a_scale
+            b_scale = next_b_scale
+            next_a_scale, next_b_scale, a_scale_ptrs, b_scale_ptrs = _load_block_scales(
+                a_scale_ptrs, b_scale_ptrs, scale_mask, True, stride_ask, stride_bsk)
+
+            for drain_offset in gl.static_range(0, num_preloads):
+                c_idx = num_steady + 1 + drain_offset
+                c_stage = c_idx % num_buffers
+                c_phase = (c_idx // num_buffers) & 1
+                mbarrier.wait(ready_bars.index(c_stage), phase=c_phase)
+                raw_acc = warpgroup_mma_wait(num_outstanding=0, deps=(raw_acc, ))
+                final_acc += raw_acc * (a_scale * b_scale)[None, :]
+                raw_acc = gl.zeros_like(final_acc)
+                raw_acc = warpgroup_mma(
+                    a_smem.index(c_stage), b_smem.index(c_stage).permute((1, 0)),
+                    raw_acc, is_async=True, use_acc=False)
+                a_scale = next_a_scale
+                b_scale = next_b_scale
+                has_next = drain_offset + 1 < num_preloads
+                next_a_scale, next_b_scale, a_scale_ptrs, b_scale_ptrs = _load_block_scales(
+                    a_scale_ptrs, b_scale_ptrs, scale_mask, has_next, stride_ask, stride_bsk)
+        else:
+            for drain_offset in gl.static_range(0, num_preloads):
+                c_idx = num_steady + drain_offset
+                c_stage = c_idx % num_buffers
+                c_phase = (c_idx // num_buffers) & 1
+                mbarrier.wait(ready_bars.index(c_stage), phase=c_phase)
+                raw_acc = warpgroup_mma_wait(num_outstanding=0, deps=(raw_acc, ))
+                final_acc += raw_acc * (a_scale * b_scale)[None, :]
+                raw_acc = gl.zeros_like(final_acc)
+                raw_acc = warpgroup_mma(
+                    a_smem.index(c_stage), b_smem.index(c_stage).permute((1, 0)),
+                    raw_acc, is_async=True, use_acc=False)
+                a_scale = next_a_scale
+                b_scale = next_b_scale
+                has_next = drain_offset + 1 < num_preloads
+                next_a_scale, next_b_scale, a_scale_ptrs, b_scale_ptrs = _load_block_scales(
+                    a_scale_ptrs, b_scale_ptrs, scale_mask, has_next, stride_ask, stride_bsk)
+    else:
+        for drain_offset in gl.static_range(0, num_preloads):
+            c_idx = num_steady + drain_offset
+            c_stage = c_idx % num_buffers
+            c_phase = (c_idx // num_buffers) & 1
+            mbarrier.wait(ready_bars.index(c_stage), phase=c_phase)
+            raw_acc = warpgroup_mma_wait(num_outstanding=0, deps=(raw_acc, ))
+            final_acc += raw_acc * (a_scale * b_scale)[None, :]
+            raw_acc = gl.zeros_like(final_acc)
+            raw_acc = warpgroup_mma(
+                a_smem.index(c_stage), b_smem.index(c_stage).permute((1, 0)),
+                raw_acc, is_async=True, use_acc=False)
+            a_scale = next_a_scale
+            b_scale = next_b_scale
+            has_next = drain_offset + 1 < num_preloads
+            next_a_scale, next_b_scale, a_scale_ptrs, b_scale_ptrs = _load_block_scales(
+                a_scale_ptrs, b_scale_ptrs, scale_mask, has_next, stride_ask, stride_bsk)
+
+    raw_acc = warpgroup_mma_wait(num_outstanding=0, deps=(raw_acc, ))
+    final_acc += raw_acc * (a_scale * b_scale)[None, :]
+
+    if signal_pdl:
+        _gdc_launch_dependents()
+    for stage_idx in gl.static_range(0, num_buffers):
+        mbarrier.invalidate(ready_bars.index(stage_idx))
+    partial_smem = gl.allocate_shared_memory(
+        partial_desc.dtype, partial_desc.block_type.shape, partial_desc.layout)
+    partial_smem.store(final_acc.permute(1, 0))
+    fence_async_shared()
+    tma.async_copy_shared_to_global(partial_desc, [off_n + split_id * padded_m, off_m], partial_smem)
+    tma.store_wait(pendings=0)
+
+
+@triton.jit
+def _splitk_reduce_bf16_kernel(
+    partial_ptr,
+    out_ptr,
+    M,
+    padded_m,
+    N: tl.constexpr,
+    stride_pm: tl.constexpr,
+    stride_om: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    WAIT_PDL: tl.constexpr,
+    SIGNAL_PDL: tl.constexpr,
+):
+    """Deterministic FP32->BF16 reduction for Split-K SwapAB partials."""
+    pid_n = tl.program_id(axis=0)
+    row = tl.program_id(axis=1).to(tl.int64)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if WAIT_PDL:
+        tl.extra.cuda.gdc_wait()
+    acc = tl.zeros((BLOCK_N, ), dtype=tl.float32)
+    base_ptr = partial_ptr + row * stride_pm + offs_n
+    split_stride = padded_m.to(tl.int64) * stride_pm
+    if N % BLOCK_N != 0:
+        mask = offs_n < N
+        for s in tl.static_range(0, SPLIT_K):
+            acc += tl.load(base_ptr + s * split_stride, mask=mask, other=0.0)
+        if SIGNAL_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
+        tl.store(out_ptr + row * stride_om + offs_n, acc.to(tl.bfloat16), mask=mask)
+    else:
+        for s in tl.static_range(0, SPLIT_K):
+            acc += tl.load(base_ptr + s * split_stride)
+        if SIGNAL_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
+        tl.store(out_ptr + row * stride_om + offs_n, acc.to(tl.bfloat16))
 
 
 @gluon.jit
@@ -1094,14 +1469,14 @@ def _make_matrix_descriptors(a_quant, b_quant, output, block_m, block_n):
     return a_desc, b_desc, d_desc
 
 
-def _make_transposed_small_descriptors(a_quant, b_quant, output, block_m, block_n):
+def _make_transposed_small_descriptors(a_quant, b_quant, output, block_m, block_n, out_gl_dtype=gl.bfloat16):
     """Build descriptors for C^T = B @ A^T while storing C in-place."""
     lhs_block_shape = [block_m, SCALE_BLOCK_K]
     rhs_block_shape = [block_n, SCALE_BLOCK_K]
     d_block_shape = [block_n, block_m]
     lhs_layout = gl.NVMMASharedLayout.get_default_for(lhs_block_shape, gl.float8e4nv)
     rhs_layout = gl.NVMMASharedLayout.get_default_for(rhs_block_shape, gl.float8e4nv)
-    d_layout = gl.NVMMASharedLayout.get_default_for(d_block_shape, gl.bfloat16)
+    d_layout = gl.NVMMASharedLayout.get_default_for(d_block_shape, out_gl_dtype)
 
     lhs_desc = TensorDescriptor.from_tensor(b_quant, lhs_block_shape, lhs_layout)
     rhs_desc = TensorDescriptor.from_tensor(a_quant, rhs_block_shape, rhs_layout)
@@ -1132,6 +1507,9 @@ def _launch_single_partition_kernel(
     block_n: int,
     num_buffers: int,
     num_warps: int = 4,
+    launch_pdl: bool = False,
+    signal_pdl: bool | None = None,
+    preload_weights_before_pdl: bool = False,
 ):
     m, n = output.shape
     k = a_quant.size(-1)
@@ -1147,6 +1525,10 @@ def _launch_single_partition_kernel(
     else:
         a_desc, b_desc, d_desc = _make_matrix_descriptors(a_quant, b_quant, output, block_m, block_n)
         grid = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))
+    pdl_hw = supports_pdl()
+    use_pdl = launch_pdl and pdl_hw
+    emit_signal = (launch_pdl if signal_pdl is None else signal_pdl) and pdl_hw
+    pdl_launch = {'launch_pdl': True} if use_pdl else {}
     _fp8_gemm_nt_single_partition_kernel[grid](
         a_desc,
         a_scale,
@@ -1161,7 +1543,128 @@ def _launch_single_partition_kernel(
         scale_block_n=SCALE_BLOCK_N,
         num_buffers=num_buffers,
         num_warps=num_warps,
+        use_pdl=use_pdl,
+        signal_pdl=emit_signal,
+        preload_weights_before_pdl=use_pdl and preload_weights_before_pdl,
+        **pdl_launch,
     )
+
+
+def _validate_swapab_output(output):
+    """Validate BF16 contiguous-column output contract before SwapAB dispatch."""
+    if output.ndim != 2:
+        raise AssertionError(f'output must be 2D, got shape {tuple(output.shape)}')
+    if output.dtype != torch.bfloat16:
+        raise AssertionError(f'output must use BF16, got {output.dtype}')
+    if output.stride(-1) != 1:
+        raise AssertionError(f'output must have unit column stride, got strides {output.stride()}')
+    if output.size(0) > 1 and output.stride(0) < output.size(1):
+        raise AssertionError(f'output rows must not overlap, got shape {tuple(output.shape)} strides {output.stride()}')
+
+
+def _launch_swapab_splitk(
+    a_quant,
+    a_scale,
+    b_quant,
+    b_scale,
+    output,
+    *,
+    block_m: int,
+    block_n: int,
+    split_k: int,
+    num_buffers: int,
+    num_warps: int = 4,
+    launch_pdl: bool = False,
+    signal_pdl: bool | None = None,
+    internal_pdl: bool = True,
+    preload_weights_before_pdl: bool = False,
+):
+    _validate_swapab_output(output)
+    m, n = output.shape
+    k = a_quant.size(-1)
+    padded_m = triton.cdiv(m, block_n) * block_n
+    # TMA descriptors require a 16-byte-aligned row pitch (4 FP32 elements).
+    partial_stride = triton.cdiv(n, 4) * 4
+    partial = torch.empty((split_k * padded_m, partial_stride), dtype=torch.float32, device=output.device)[:, :n]
+    a_desc, b_desc, partial_desc = _make_transposed_small_descriptors(
+        a_quant, b_quant, partial, block_m, block_n, out_gl_dtype=gl.float32)
+    pdl_hw = supports_pdl()
+    wait_pdl = launch_pdl and pdl_hw
+    chain_pdl = (internal_pdl or launch_pdl) and pdl_hw
+    emit_signal = (launch_pdl if signal_pdl is None else signal_pdl) and pdl_hw
+    main_pdl_launch = {'launch_pdl': True} if wait_pdl else {}
+    reduce_pdl_launch = {'launch_pdl': True} if chain_pdl else {}
+    grid = (triton.cdiv(m, block_n), triton.cdiv(n, block_m), split_k)
+    _fp8_gemm_nt_swapab_splitk_kernel[grid](
+        a_desc,
+        a_scale,
+        b_desc,
+        b_scale,
+        partial_desc,
+        m,
+        padded_m,
+        k,
+        *a_scale.stride(),
+        *b_scale.stride(),
+        scale_block_n=SCALE_BLOCK_N,
+        split_k=split_k,
+        num_buffers=num_buffers,
+        num_warps=num_warps,
+        wait_pdl=wait_pdl,
+        signal_pdl=chain_pdl,
+        preload_weights_before_pdl=wait_pdl and preload_weights_before_pdl,
+        **main_pdl_launch,
+    )
+    reduce_block_n = 128 if n >= 1024 else 64
+    reduce_grid = (triton.cdiv(n, reduce_block_n), m)
+    _splitk_reduce_bf16_kernel[reduce_grid](
+        partial,
+        output,
+        m,
+        padded_m,
+        n,
+        partial.stride(0),
+        output.stride(0),
+        SPLIT_K=split_k,
+        BLOCK_N=reduce_block_n,
+        WAIT_PDL=chain_pdl,
+        SIGNAL_PDL=emit_signal,
+        num_warps=2 if reduce_block_n == 64 else 4,
+        **reduce_pdl_launch,
+    )
+
+
+def _select_swapab_schedule(
+    m: int,
+    n: int,
+    k: int,
+    block_n: int,
+    num_sms: int,
+    block_m: int = 64,
+) -> tuple[int, int, int]:
+    """Select (block_m, num_buffers, split_k) for Hopper small-M SwapAB GEMM."""
+    num_k_blocks = k // SCALE_BLOCK_K
+    base_ctas = triton.cdiv(m, block_n) * triton.cdiv(n, block_m)
+
+    # Split along K when N tiles underfill the SM grid, targeting ~2 CTAs/SM
+    # while keeping at least 8 quantization blocks per split.
+    split_k = 1
+    if base_ctas < num_sms and num_k_blocks >= 16:
+        target_split = (2 * num_sms) // base_ctas
+        max_k_split = num_k_blocks // 8
+        max_split = 8 if n <= 1024 else 6
+        split_k = min(target_split, max_k_split, max_split)
+        if split_k < 2:
+            split_k = 1
+
+    if block_m == 128 or split_k > 1:
+        # 6 stages (~56 KB SMEM at BM=64) keeps 4 CTAs/SM resident for Split-K.
+        num_buffers = 6
+    elif block_n == 8 and n <= 16384:
+        num_buffers = 6
+    else:
+        num_buffers = 8
+    return block_m, num_buffers, split_k
 
 
 def _launch_single_partition(a_quant, a_scale, b_quant, b_scale, output):
@@ -1348,14 +1851,62 @@ def fp8_gemm_nt(a, b, d, c, *, num_sms=None):
         _launch_persistent(a_quant, a_scale, b_quant, b_scale, d, num_sms)
 
 
-def fp8_gemm_nt_swapab(a, b, d, *, block_n: int, num_buffers: int = 8):
+def fp8_gemm_nt_swapab(
+    a,
+    b,
+    d,
+    *,
+    block_n: int,
+    block_m: int | None = None,
+    num_buffers: int | None = None,
+    split_k: int | None = None,
+    launch_pdl: bool = False,
+    signal_pdl: bool | None = None,
+    preload_weights_before_pdl: bool = False,
+):
     """Launch Hopper transposed single-partition FP8 GEMM for small M."""
     if block_n not in (8, 16):
         raise ValueError(f'block_n must be 8 or 16, got {block_n}')
+    _validate_swapab_output(d)
     if d.size(0) == 0:
         return
     a_quant, a_scale = a
     b_quant, b_scale = b
+    m, n = d.shape
+    k = a_quant.size(-1)
+    block_m = 64 if block_m is None else block_m
+    if block_m not in (64, 128):
+        raise ValueError(f'block_m must be 64 or 128, got {block_m}')
+    num_sms = get_device_props(d.device.index)['multi_processor_count']
+    block_m, auto_bufs, auto_sk = _select_swapab_schedule(m, n, k, block_n, num_sms, block_m=block_m)
+    num_buffers = auto_bufs if num_buffers is None else num_buffers
+    if split_k is None:
+        split_k = 1 if num_buffers < 3 else auto_sk
+    if num_buffers < 2:
+        raise ValueError(f'num_buffers must be >= 2, got {num_buffers}')
+    max_split_k = max(1, k // SCALE_BLOCK_K)
+    if split_k < 1 or split_k > max_split_k:
+        raise ValueError(f'split_k must be between 1 and {max_split_k}, got {split_k}')
+    if split_k > 1 and num_buffers < 3:
+        raise ValueError(f'split_k > 1 requires num_buffers >= 3, got split_k={split_k}, num_buffers={num_buffers}')
+    if split_k > 1:
+        _launch_swapab_splitk(
+            a_quant,
+            a_scale,
+            b_quant,
+            b_scale,
+            d,
+            block_m=block_m,
+            block_n=block_n,
+            split_k=split_k,
+            num_buffers=num_buffers,
+            num_warps=4,
+            launch_pdl=launch_pdl,
+            signal_pdl=signal_pdl,
+            internal_pdl=True,
+            preload_weights_before_pdl=preload_weights_before_pdl,
+        )
+        return
     _launch_single_partition_kernel(
         a_quant,
         a_scale,
@@ -1363,10 +1914,13 @@ def fp8_gemm_nt_swapab(a, b, d, *, block_n: int, num_buffers: int = 8):
         b_scale,
         d,
         transpose_output=True,
-        block_m=64,
+        block_m=block_m,
         block_n=block_n,
         num_buffers=num_buffers,
         num_warps=4,
+        launch_pdl=launch_pdl,
+        signal_pdl=signal_pdl,
+        preload_weights_before_pdl=preload_weights_before_pdl,
     )
 
 
