@@ -79,10 +79,10 @@ fi
 
 if [[ "${CUDA_VERSION_SHORT}" == cu13* ]]; then
     pip install nvidia-nvshmem-cu13==3.4.5
-    pip install mooncake-transfer-engine-cuda13==0.3.12.post1
+    pip install -r /tmp/requirements/docker/mooncake-cu13.txt
 else
     pip install nvidia-nvshmem-cu12==3.4.5
-    pip install mooncake-transfer-engine==0.3.12.post1
+    pip install -r /tmp/requirements/docker/mooncake-cu12.txt
 fi
 
 required_wheels=(deep_ep deep_gemm flash_attn_3 lmdeploy_router)
@@ -111,8 +111,10 @@ fi
 python - <<'PY'
 import deep_ep
 import deep_gemm
-import lmdeploy.pytorch.third_party.flash_attn_interface
 PY
+if [[ "${1:-}" != "--dependencies-only" ]]; then
+    python -c 'import lmdeploy.pytorch.third_party.flash_attn_interface'
+fi
 pip install dlslime==0.0.2.post1
 
 pip install ninja einops packaging

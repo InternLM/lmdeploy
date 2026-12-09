@@ -3,8 +3,10 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from shutil import copy2, copytree
 
-from setuptools import find_packages, setup
+from setuptools import Extension, find_packages, setup
+from setuptools.command.build_ext import build_ext
 
 pwd = os.path.dirname(__file__)
 version_file = 'lmdeploy/version.py'
@@ -136,7 +138,28 @@ def parse_requirements(fname='requirements.txt', with_version=True):
     return packages
 
 
-if get_target_device() == 'cuda' and os.getenv('DISABLE_TURBOMIND', '').lower() not in ('yes', 'true', 'on', 't', '1'):
+prebuilt_turbomind = os.getenv('LMDEPLOY_TURBOMIND_PREBUILT')
+disable_turbomind = os.getenv('DISABLE_TURBOMIND', '').lower() in ('yes', 'true', 'on', 't', '1')
+
+if prebuilt_turbomind:
+    if get_target_device() != 'cuda' or sys.platform != 'linux' or disable_turbomind:
+        raise ValueError('The prebuilt TurboMind wheel requires Linux CUDA with TurboMind enabled')
+
+    class PrebuiltTurboMind(build_ext):
+
+        def build_extension(self, ext):
+            target = Path(self.get_ext_fullpath(ext.name))
+            source = Path(prebuilt_turbomind)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            copy2(source / target.name, target)
+            if (source / 'lib').is_dir():
+                copytree(source / 'lib', target.parent / 'lib', dirs_exist_ok=True)
+
+    ext_modules = [Extension('lmdeploy.turbomind._turbomind', sources=[])]
+    cmdclass = dict(build_ext=PrebuiltTurboMind)
+    extra_deps = get_turbomind_deps(13)
+    extra_setup_deps = []
+elif get_target_device() == 'cuda' and not disable_turbomind:
     import cmake_build_extension
 
     ext_modules = [

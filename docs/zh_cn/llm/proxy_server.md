@@ -9,7 +9,7 @@ LMDeploy 内置的 proxy 服务及 `lmdeploy serve proxy` 命令已移除。推�
 例如，可以直接安装适用于 Linux x86_64 的 v0.1.0 wheel 包：
 
 ```shell
-python -m pip install https://github.com/DeepLink-org/router/releases/download/v0.1.0/lmdeploy_router-0.1.0-py3-none-linux_x86_64.whl
+python -m pip install https://github.com/DeepLink-org/router/releases/download/v0.1.1/lmdeploy_router-0.1.1-py3-none-linux_x86_64.whl
 lmdeploy-router --help
 ```
 
