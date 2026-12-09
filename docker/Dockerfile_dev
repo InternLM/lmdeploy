@@ -61,6 +61,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install -r requirements_cuda.txt && \
     uv pip install -e .
 
+COPY requirements/docker /tmp/requirements/docker
 RUN --mount=type=cache,target=/root/.cache/uv \
     bash docker/prepare_3rdparty_wheel.sh
 
