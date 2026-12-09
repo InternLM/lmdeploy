@@ -62,11 +62,11 @@ pip download --no-deps --only-binary=:all: -d /wheels \
     --index-url "https://download.pytorch.org/whl/${FA3_CUDA_VERSION}"
 
 # Pin the stable router wheel so builds can download it without a release API lookup.
-ROUTER_VERSION=0.1.0
+ROUTER_VERSION=0.1.1
 ROUTER_WHEEL="lmdeploy_router-${ROUTER_VERSION}-py3-none-linux_x86_64.whl"
 curl -fsSL --retry 3 -o "/wheels/${ROUTER_WHEEL}" \
     "https://github.com/DeepLink-org/router/releases/download/v${ROUTER_VERSION}/${ROUTER_WHEEL}" || exit 1
-echo "cff102cdfb5714d4a892db2048a01d293ba0b7e4d9cd69a85cd846c3f892f707  /wheels/${ROUTER_WHEEL}" \
+echo "b504e6c31f99ea828c0b94e40602d63afeb0834564eddbd8266b28e76b793055  /wheels/${ROUTER_WHEEL}" \
     | sha256sum --check - || exit 1
 
 # GDRCopy debs
