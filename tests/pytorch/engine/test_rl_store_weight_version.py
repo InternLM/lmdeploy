@@ -94,14 +94,14 @@ class TestCrossEngineStoreEpoch:
         with pytest.raises(RuntimeError, match='successful full weight commit'):
             a.wakeup(tags=['kv_cache'])
         a._advance_rl_store_weight_version(version='b' * 32)
-        assert a._rl_store_needs_shared_commit is False
+        assert a._rl_store_needs_commit is False
 
     def test_missing_version_uses_internal_version(self):
         a = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True, 'weight_version': 'private'})
-        a._rl_store_needs_shared_commit = True
+        a._rl_store_needs_commit = True
         a._advance_rl_store_weight_version()
         assert a.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] != 'private'
-        assert a._rl_store_needs_shared_commit is False
+        assert a._rl_store_needs_commit is False
 
     def test_engine_disagreement_does_not_publish(self, monkeypatch):
         a = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
@@ -129,7 +129,7 @@ class TestCrossEngineStoreEpoch:
 def test_mixed_epoch_rejection_collective_order(values, rank, shared, monkeypatch):
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': shared,
                         'weight_version': 'private'}, world_size=2, rank=rank)
-    agent._rl_store_needs_shared_commit = True
+    agent._rl_store_needs_commit = True
     def gather(output, value, group):
         assert value == (values[rank], None) and group is agent.dist_ctx.cpu_group
         output[:] = [(v, None) for v in values]
@@ -140,14 +140,14 @@ def test_mixed_epoch_rejection_collective_order(values, rank, shared, monkeypatc
         agent._advance_rl_store_weight_version(version=values[rank])
     exchange.assert_called_once()
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'private'
-    assert agent._rl_store_needs_shared_commit is True
+    assert agent._rl_store_needs_commit is True
 
 
 @pytest.mark.parametrize('rank', [0, 1])
 def test_uniform_epoch_collective_commit(rank, monkeypatch):
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
                         'weight_version': 'private'}, world_size=2, rank=rank)
-    agent._rl_store_needs_shared_commit = True
+    agent._rl_store_needs_commit = True
     def gather(output, value, group):
         assert value == ('a' * 32, None) and group is agent.dist_ctx.cpu_group
         output[:] = [value, value]
@@ -156,7 +156,7 @@ def test_uniform_epoch_collective_commit(rank, monkeypatch):
     agent._advance_rl_store_weight_version(version='a' * 32)
     exchange.assert_called_once()
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'a' * 32
-    assert agent._rl_store_needs_shared_commit is False
+    assert agent._rl_store_needs_commit is False
 
 
 @pytest.mark.parametrize('shared', [False, True])
@@ -164,7 +164,7 @@ def test_uniform_epoch_collective_commit(rank, monkeypatch):
 def test_all_none_generates_engine_internal_version(shared, rank, monkeypatch):
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': shared,
                         'weight_version': 'private'}, world_size=2, rank=rank)
-    agent._rl_store_needs_shared_commit = True
+    agent._rl_store_needs_commit = True
     gathered = Mock()
     def broadcast(output, src, group):
         assert src == 0 and group is agent.dist_ctx.cpu_group
@@ -174,7 +174,7 @@ def test_all_none_generates_engine_internal_version(shared, rank, monkeypatch):
     agent._advance_rl_store_weight_version()
     gathered.assert_called_once()
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'internally-generated'
-    assert agent._rl_store_needs_shared_commit is False
+    assert agent._rl_store_needs_commit is False
 
 
 def test_external_version_works_without_cross_engine_opt_in():
@@ -185,15 +185,16 @@ def test_external_version_works_without_cross_engine_opt_in():
 
 @pytest.mark.parametrize('finished', [False, True])
 @pytest.mark.parametrize('version', [None, 'step-17'])
-def test_update_params_commits_request_version_only_after_finalization(finished, version, monkeypatch):
+@pytest.mark.parametrize('shared', [False, True])
+def test_update_params_commits_request_version_only_after_finalization(finished, version, shared, monkeypatch):
     import base64
     import pickle
     from contextlib import nullcontext
 
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 
-    agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True, 'weight_version': 'private'})
-    agent._rl_store_needs_shared_commit = True
+    agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': shared, 'weight_version': 'private'})
+    assert agent.can_reuse_weight_version('private')
     model = object()
     agent.patched_model = SimpleNamespace(get_model=lambda: model)
     agent.spec_agent = SimpleNamespace(get_model=lambda: None)
@@ -219,11 +220,11 @@ def test_update_params_commits_request_version_only_after_finalization(finished,
             assert actual == version
         else:
             assert actual != 'private'
-        assert agent._rl_store_needs_shared_commit is False
+        assert agent._rl_store_needs_commit is False
         assert agent._update_params_ipc_tensor is None and agent._update_params_ipc_event is None
     else:
         assert not finalized and actual == 'private'
-        assert agent._rl_store_needs_shared_commit is True
+        assert agent._rl_store_needs_commit is True
 
 
 def test_update_params_failed_finalizer_does_not_commit_version(monkeypatch):
@@ -234,7 +235,7 @@ def test_update_params_failed_finalizer_does_not_commit_version(monkeypatch):
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True, 'weight_version': 'private'})
-    agent._rl_store_needs_shared_commit = True
+    agent._rl_store_needs_commit = True
     agent.patched_model = SimpleNamespace(get_model=lambda: object())
     agent.spec_agent = SimpleNamespace(get_model=lambda: None)
     agent._split_updated_weights = lambda weights: (weights, [])
@@ -245,7 +246,7 @@ def test_update_params_failed_finalizer_does_not_commit_version(monkeypatch):
     with pytest.raises(RuntimeError, match='finalize failed'):
         agent.update_params(request)
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'private'
-    assert agent._rl_store_needs_shared_commit is True
+    assert agent._rl_store_needs_commit is True
 
 
 def _exercise_failed_tp_commit(rank, rendezvous):
@@ -266,7 +267,7 @@ def _exercise_failed_tp_commit(rank, rendezvous):
         a = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
                         'weight_version': 'private'}, world_size=2, rank=rank)
         a.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
-        a._rl_store_needs_shared_commit = True
+        a._rl_store_needs_commit = True
         a._update_params_ipc_event = None
         model = torch.nn.Linear(1, 1, bias=False)
         model.load_weights = lambda weights: model.load_state_dict(dict(weights))
@@ -288,7 +289,7 @@ def _exercise_failed_tp_commit(rank, rendezvous):
             for failure in ('deserialize', 'finalize'):
                 # Complete a full refresh before each attempt, without waking KV.
                 update(5., version='previous')
-                assert not a._rl_store_needs_shared_commit
+                assert not a._rl_store_needs_commit
                 if failure == 'finalize':
                     update(3.)
                     with pytest.raises(RuntimeError, match='successful full weight commit'):
@@ -301,12 +302,12 @@ def _exercise_failed_tp_commit(rank, rendezvous):
                 with patch.object(module, 'process_weights_after_loading', finalize):
                     with pytest.raises(RuntimeError, match='weight update failed on rank 1'):
                         update(3., version='rejected', invalid_peer=failure == 'deserialize')
-                assert cfg['weight_version'] == 'previous' and a._rl_store_needs_shared_commit
+                assert cfg['weight_version'] == 'previous' and a._rl_store_needs_commit
                 with pytest.raises(RuntimeError, match='successful full weight commit'):
                     a.wakeup(tags=['kv_cache'])
 
             update(7., version='fresh')
-            assert cfg['weight_version'] == 'fresh' and not a._rl_store_needs_shared_commit
+            assert cfg['weight_version'] == 'fresh' and not a._rl_store_needs_commit
             assert model.weight.item() == 7.
     finally:
         dist.destroy_process_group()

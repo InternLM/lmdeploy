@@ -242,3 +242,62 @@ def test_close_aborts_active_and_queued_senders(monkeypatch):
         asyncio.run(run())
     finally:
         writer.close()
+
+
+def test_version_check_while_output_rpc_is_pending(monkeypatch):
+    """A rejected version check must neither consume nor produce inference
+    output."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mod, 'SHARED_BLOCK_SIZE', 1024)
+    monkeypatch.setattr(mod, 'SHARED_BLOCK_REAL_SIZE', 1024 + mod.HEAD_SIZE)
+    ctx = mp.get_context('spawn')
+    with ExitStack() as stack:
+        def channel():
+            notifier = mod.Notifier(1, ctx)
+            writer = mod.SharedBuffer(-1, notifier)
+            reader = mod.SharedBuffer(0, copy.copy(notifier), writer.name())
+            stack.callback(reader.close)
+            stack.callback(writer.close)
+            return writer, reader
+
+        executor = mod.MPExecutor.__new__(mod.MPExecutor)
+        executor.comm_buf, commands = channel()
+        replies, reader = channel()
+        executor.ret_bufs = [reader]
+        vote_reader, votes = ctx.Pipe(duplex=False)
+        stack.callback(vote_reader.close)
+        stack.callback(votes.close)
+        executor._version_readers = [vote_reader]
+        executor._version_checks = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+
+        async def run():
+            pending, output = asyncio.Event(), asyncio.Queue()
+            executor.remote_outs = asyncio.Queue()
+
+            async def get_outputs():
+                pending.set()
+                return await output.get()
+
+            worker = SimpleNamespace(get_outputs=get_outputs, can_reuse_weight_version=lambda version: version == 'v1')
+            proc = mod.ExecutorProc(0, ctx)
+            loop = asyncio.create_task(proc._main_loop_impl(0, commands, replies, worker, votes))
+            prefetch = asyncio.create_task(executor._prefetch_outputs())
+            try:
+                await asyncio.wait_for(pending.wait(), 3)
+                assert not await asyncio.wait_for(executor.can_reuse_weight_version('stale'), 3)
+                assert executor.remote_outs.empty() and not prefetch.done()
+                await output.put('generated-token')
+                assert await asyncio.wait_for(executor.get_output_async(), 3) == 'generated-token'
+                assert await asyncio.wait_for(executor.can_reuse_weight_version('v1'), 3)
+            finally:
+                prefetch.cancel()
+                loop.cancel()
+                await asyncio.gather(prefetch, loop, return_exceptions=True)
+                # Release the executor threads waiting on the next ring event.
+                commands.notifier.close()
+                reader.notifier.close()
+
+        asyncio.run(run())
