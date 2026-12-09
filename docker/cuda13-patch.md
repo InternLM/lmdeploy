@@ -11,6 +11,8 @@ The `publish-docker` workflow defaults to `full`. Its manual `patch` mode packag
 
 ## Publish a patch
 
+The CUDA full, dev, and patch image builds share the Mooncake and Router pins in `requirements/docker/`. Those files are part of the patch dependency base inputs.
+
 The `CUDA 13 H200 patch base` workflow builds the dependency image with the SM90 DeepGEMM MegaMoE provider when tracked dependency inputs change on `main`. Its manual entry accepts a commit from `main` and can build either dependency variant.
 
 In `publish-docker`, select `build_mode=patch` and set `repo_ref` to the desired `main` commit. The publisher derives a `base-h200-<input-hash>` tag from the commit's build inputs and uses its Registry digest to assemble the patch. The base workflow reuses an existing digest and builds only when that input hash has no published image. For a missing base, run `CUDA 13 H200 patch base` for the same commit and MegaMoE setting before retrying.
