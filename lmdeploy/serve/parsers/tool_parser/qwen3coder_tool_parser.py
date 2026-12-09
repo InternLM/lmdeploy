@@ -1,7 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
-from typing import Literal
+from collections.abc import Mapping
+from typing import Any, ClassVar, Literal
 
 from .tool_parser import ToolParserManager
 from .xml_tool_parser import XmlToolParser
@@ -14,8 +15,13 @@ class Qwen3CoderToolParser(XmlToolParser):
     ``<function=...>`` resolves ``function``; ``<parameter=...>`` and
     ``</function>`` are handled by ``arg_start``; the remainder of the
     parameter opener resolves ``arg_name``.
+
+    Outer tool-call boundaries are identified by token ID, so ordinary tokens
+    spelling the same tags remain literal text. Function and parameter tags
+    retain the XML parsing rules.
     """
 
+    token_id_terminals: ClassVar[tuple[str, ...]] = ('<tool_call>', '</tool_call>')
     structural_tag_model = 'qwen_3_coder'
     reasoning_structural_tag_model = 'qwen_3_5'
     strip_value_newlines = True
@@ -28,6 +34,15 @@ class Qwen3CoderToolParser(XmlToolParser):
     _param_close_start = '</'
     _param_close_without_end = '</parameter'
     arg_value_close_prefixes = (_param_close_without_end, _param_close_start)
+
+    @classmethod
+    def constrain_token_id_boundaries(cls, response_format: dict[str, Any],
+                                      controls: Mapping[int, str]) -> dict[str, Any]:
+        if not cls.token_id_terminals:
+            return response_format
+        from .qwen3coder_tool_constraints import constrain_token_id_boundaries
+
+        return constrain_token_id_boundaries(response_format, controls)
 
     @classmethod
     def get_tool_open_tag(cls) -> str | None:

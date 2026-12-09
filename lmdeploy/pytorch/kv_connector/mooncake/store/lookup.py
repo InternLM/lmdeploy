@@ -19,7 +19,7 @@ from lmdeploy.pytorch.kv_connector.base import RequestId
 from lmdeploy.utils import get_logger
 
 from .data import BlobBlockHashes
-from .protocol import LOOKUP_MSG, RESP_ERR
+from .protocol import LOOKUP_COVERAGE_MSG, LOOKUP_MSG, RESP_ERR
 
 if TYPE_CHECKING:
     from lmdeploy.messages import KVTransferConfig
@@ -154,8 +154,9 @@ class LookupKeyServer:
             os.close(lock_fd)
 
     def _handle_lookup(self, frames: list[zmq.Frame]) -> bytes:
-        if len(frames) != 5:
-            raise ValueError(f'lookup request must have 5 frames, got {len(frames)}')
+        coverage = bytes(frames[0]) == LOOKUP_COVERAGE_MSG
+        if len(frames) != 5 + int(coverage):
+            raise ValueError(f'lookup request has unexpected frame count {len(frames)}')
         token_frame = bytes(frames[1])
         hash_len_frame = bytes(frames[2])
         recompute_frame = bytes(frames[4])
@@ -166,6 +167,15 @@ class LookupKeyServer:
         hash_len = int.from_bytes(hash_len_frame, byteorder='big')
         block_hashes = BlobBlockHashes(frames[3].buffer, hash_len)
         recompute_blocks = int.from_bytes(recompute_frame, byteorder='big')
+        if coverage:
+            frame = bytes(frames[5])
+            if len(frame) != 4 or not (limit := int.from_bytes(frame, 'big')):
+                raise ValueError('invalid lookup coverage limit')
+            hit, predecessor = self.store_worker.lookup(token_len, block_hashes, recompute_blocks=recompute_blocks,
+                                                       coverage_limit=limit)
+            if not 0 <= predecessor <= min(hit, limit) or hit > token_len:
+                raise ValueError('invalid lookup coverage reply')
+            return hit.to_bytes(4, 'big') + predecessor.to_bytes(4, 'big')
         result = self.store_worker.lookup(token_len, block_hashes, recompute_blocks=recompute_blocks)
         if (isinstance(result, bool) or not isinstance(result, int) or result < 0 or result > token_len
                 or result >= 2**32):
@@ -177,12 +187,12 @@ class LookupKeyServer:
             logger.warning('LookupKeyServer received an empty request.')
             return RESP_ERR
         msg_type = bytes(frames[0])
-        if msg_type == LOOKUP_MSG:
+        if msg_type in (LOOKUP_MSG, LOOKUP_COVERAGE_MSG):
             try:
                 return self._handle_lookup(frames)
             except Exception as e:
                 logger.error('Mooncake lookup request failed: %s', e, exc_info=True)
-                return (0).to_bytes(4, byteorder='big')
+                return bytes(8 if msg_type == LOOKUP_COVERAGE_MSG else 4)
         logger.warning('LookupKeyServer received unknown msg_type: %r', msg_type)
         return RESP_ERR
 
@@ -236,7 +246,7 @@ class LookupKeyServer:
 class _LookupQuery:
     """One RPC retained until admission consumes or cancels its result."""
 
-    future: Future[int]
+    future: Future[int | tuple[int, int]]
     admission_started: bool = False
 
 
@@ -311,8 +321,11 @@ class LookupKeyClient:
             recompute_blocks.to_bytes(4, byteorder='big'),
         )
 
-    def _lookup(self, token_len: int, block_hashes: Sequence[bytes], recompute_blocks: int):
+    def _lookup(self, token_len: int, block_hashes: Sequence[bytes], recompute_blocks: int,
+                coverage_limit: int = 0) -> int | tuple[int, int]:
         frames = self._encode_lookup(token_len, block_hashes, recompute_blocks)
+        if coverage_limit:
+            frames = (LOOKUP_COVERAGE_MSG, *frames[1:], coverage_limit.to_bytes(4, 'big'))
         rpc_socket = self._ensure_socket()
         try:
             rpc_socket.send_multipart(frames, copy=False)
@@ -320,6 +333,13 @@ class LookupKeyClient:
         except zmq.ZMQError:
             self._reconnect_socket()
             raise
+        if coverage_limit:
+            if len(response) != 8:
+                raise RuntimeError('invalid lookup coverage response length')
+            hit, predecessor = int.from_bytes(response[:4], 'big'), int.from_bytes(response[4:], 'big')
+            if hit > token_len or predecessor > min(hit, coverage_limit):
+                raise RuntimeError('invalid lookup coverage response boundaries')
+            return hit, predecessor
         if len(response) != 4:
             raise RuntimeError(f'lookup response must have 4 bytes, got {len(response)}')
         result = int.from_bytes(response, byteorder='big')
@@ -334,14 +354,16 @@ class LookupKeyClient:
         block_hashes: Sequence[bytes],
         *,
         recompute_blocks: int = 0,
+        coverage_limit: int = 0,
     ) -> None:
         """Start a query once, retaining even a completed result for
         admission."""
         if self._closed:
             raise RuntimeError('LookupKeyClient is closed')
         if req_id not in self.queries:
-            self.queries[req_id] = _LookupQuery(self.executor.submit(
-                self._lookup, token_len, tuple(block_hashes), recompute_blocks))
+            future = self.executor.submit(self._lookup, token_len, tuple(block_hashes), recompute_blocks,
+                                          coverage_limit)
+            self.queries[req_id] = _LookupQuery(future)
 
     def lookup(
         self,
@@ -351,9 +373,10 @@ class LookupKeyClient:
         non_block: bool = True,
         *,
         recompute_blocks: int = 0,
-    ) -> int | None:
+        coverage_limit: int = 0,
+    ) -> int | tuple[int, int] | None:
         """Submit once per request and poll without blocking by default."""
-        self.submit(req_id, token_len, block_hashes, recompute_blocks=recompute_blocks)
+        self.submit(req_id, token_len, block_hashes, recompute_blocks=recompute_blocks, coverage_limit=coverage_limit)
         query = self.queries[req_id]
         query.admission_started = True
         future = query.future

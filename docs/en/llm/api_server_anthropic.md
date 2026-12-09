@@ -41,6 +41,22 @@ curl http://{server_ip}:{server_port}/v1/messages \
   }'
 ```
 
+## Set the reasoning effort for GLM-5.3-Flash
+
+Set `output_config.effort` in the `/v1/messages` request body to `low`, `high`, or `max`. For GLM-5.3-Flash, Messages and `count_tokens` also map `medium` to `high` and `xhigh` to `max`. To use the deployed chat template's default, omit the field or set it to `null`.
+
+```json
+{
+  "model": "GLM-5.3-Flash",
+  "max_tokens": 128,
+  "messages": [{"role": "user", "content": "Compare these two approaches"}],
+  "thinking": {"type": "adaptive"},
+  "output_config": {"effort": "low"}
+}
+```
+
+The chat template renders the effort into the prompt. The `max_tokens` field still limits the total output length. Setting `thinking.type` to `disabled` takes precedence over a valid effort. GLM-5.3-Flash has native levels `low`, `high`, and `max`. GPT-OSS supports `low`, `medium`, and `high`. Models with architecture-specific effort limits return HTTP 400 for unsupported levels. Other models use the deployed template's default when they receive `xhigh`. Combining a non-null effort with raw `input_ids` returns HTTP 400. The `/v1/messages/count_tokens` endpoint applies the same effort rules to estimate input tokens.
+
 ## Example: `/v1/messages` with tools
 
 ```bash

@@ -2,6 +2,7 @@
 """Compact wire spans and mode isolation; BytesStore is not a real Mooncake
 server."""
 import pickle
+from contextlib import ExitStack
 from dataclasses import replace
 
 import pytest
@@ -33,12 +34,12 @@ from lmdeploy.pytorch.kv_connector.mooncake.store.data import (
 from lmdeploy.pytorch.kv_connector.mooncake.store.worker import MooncakeStoreWorker
 
 
-def _plan(units_budget=2, dtype=torch.float32, layers=(1, 3), shape=(3,)):
+def _plan(units_budget=2, dtype=torch.float32, layers=(1, 3), shape=(3,), capacity=None):
     return SSMStatePlan([
         StateCacheSpec('recurrent', shape, dtype, layer_ids=list(layers)),
         StateCacheSpec('conv_history', (2, 3), torch.bfloat16, layer_ids=list(layers)),
         StateCacheSpec('kpool_tail', (8,), torch.float32, prefix_checkpoint=False, store_cacheable=False),
-    ], SSMStateCapacity(3, 1, units_budget, 2))
+    ], capacity or SSMStateCapacity(3, 1, units_budget, 2))
 
 
 def _schema(plan, **kwargs):
@@ -111,17 +112,17 @@ class _CompactBytesStore(BytesStore):
         return [sum(parts) for parts in sizes] if self.get_results is None else results
 
 
-def _worker(tmp_path, monkeypatch, *, device='cpu'):
-    plan = _plan()
+def _worker(tmp_path, monkeypatch, *, device='cpu', store=None, rank=0, capacity=None, num_blocks=4):
+    plan = _plan(capacity=capacity)
     units, auxiliary = plan.allocate(device)
-    config = replace(make_cache_config(write_store_config(tmp_path), num_gpu_blocks=4),
+    config = replace(make_cache_config(write_store_config(tmp_path), num_gpu_blocks=num_blocks),
                      compact_state_capacity=plan.capacity, states_shapes=[((3,), torch.float32)],
                      prefill_save_alignment=64)
     monkeypatch.setattr(MooncakeStoreWorker, '_start_lookup_server', lambda self: None)
-    store = _CompactBytesStore()
+    store = store or _CompactBytesStore()
     store.existing_keys = store.values
-    worker = MooncakeStoreWorker(config, store_factory=lambda: store, replicate_config=object())
-    kv = torch.arange(256, dtype=torch.uint8, device=device).reshape(4, 64)
+    worker = MooncakeStoreWorker(config, store_factory=lambda: store, replicate_config=object(), global_rank=rank)
+    kv = torch.arange(num_blocks * 64, device=device).to(torch.uint8).reshape(num_blocks, 64)
     pool = units.pools[0]
     wrap = (lambda x: x.as_subclass(_HostTensor)) if device == 'cpu' else (lambda x: x)
     state_pool = KVCachePool(wrap(pool.tensor), pool.entry_axis, pool.transfer_ranges)
@@ -417,3 +418,100 @@ def test_adjacent_meaningful_fields_coalesce_without_changing_payload_order():
                              StateCacheSpec('conv', (128,), torch.float16)], SSMStateCapacity(2, 1, 1, 1))
     units, _ = plan.allocate('meta')
     assert units.pools[0].transfer_ranges == ((0, 512),)
+
+
+def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch):
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.messages import InputEmbeddings
+    from lmdeploy.pytorch.multimodal.data_type import MultiModalData
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _maker
+
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
+    monkeypatch.setattr(worker_module.torch.cuda, 'Event', FakeCudaEvent)
+    shared = _CompactBytesStore()
+
+    def media(value=1, start=300):
+        return {'image': [MultiModalData(torch.tensor([value]), start=start, end=316)]}
+
+    with ExitStack() as stack:
+        def endpoint(role, rank):
+            maker = _maker(width=4, budget=192, requests=1, prefix=False, block_size=64,
+                           store_role=role, store_credits=3)
+            stack.callback(_finish_store_maker, maker)
+            paging = maker.scheduler
+            paging.cache_config.prefix_cache_token_lookahead = paging.seq_meta.prefix_cache_token_lookahead = 1
+            paging.cache_config.prefill_save_last_only = paging.seq_meta.prefill_save_last_only = True
+            paging.seq_meta.store_checkpoint_interval = paging.cache_config.store_checkpoint_interval
+            worker, _, plan, units, _, kv, pool = _worker(
+                tmp_path, monkeypatch, store=shared, rank=rank, capacity=maker.compact_state_manager.capacity,
+                num_blocks=paging.cache_config.num_gpu_blocks)
+            worker.register_kv_caches({'kv': kv}, state_cache_pools=(pool,), state_cache_schema=_schema(plan))
+            stack.callback(worker.shutdown)
+            return maker, worker, units.pools[0].tensor, kv
+
+        producer, sender, src, source_kv = endpoint('kv_producer', 0)
+        consumer, receiver, dst, target_kv = endpoint('kv_consumer', 1)
+        store = consumer.scheduler.kv_connector.connector_scheduler
+        monkeypatch.setattr(store.client, 'lookup', lambda req_id, length, hashes, non_block, recompute_blocks:
+                            receiver.lookup(length, hashes, recompute_blocks=recompute_blocks))
+
+        seq = producer.scheduler.add_session(0).add_sequence(list(range(705)), multimodals=media())
+        history = 0
+        depths = []
+        published_kv = ()
+        while history < 705:
+            packet = producer._make_forward_inputs(True)
+            inputs, metadata = packet['inputs'], packet['kv_connector_metadata']
+            history += inputs.seq_length.item()
+            if metadata is not None:
+                for save in metadata.save_requests:
+                    depth = save.state.boundary_tokens
+                    depths.append(depth)
+                    src[save.state.unit_id, :24].fill_(depth // 64)
+                    src[save.state.unit_id, 256:280].fill_(depth // 64 + 1)
+                    assert bool(save.block_ids) == (depth == 704)
+                    if save.block_ids:
+                        published_kv = save.block_ids
+                sender.start_save_kv(metadata)
+                sender.kv_send_thread.request_queue.join()
+            producer.scheduler.activate_seqs([seq])
+            producer.update_running_seqs([seq], inputs)
+            ticket = packet['cache_inputs'].ssm_state_access_id
+            producer.state_checkpoints.publish_forward(ticket)
+            producer.compact_state_manager.acknowledge(ticket)
+            producer.state_checkpoints.complete_forward(ticket)
+            producer.scheduler.update_connector_output(sender.get_finished())
+        assert depths == [192, 448, 704]
+
+        for session_id, (variant, expected) in enumerate([
+                ('match', 448), ('successor', 192), ('media_content', 192), ('media_span', 192),
+                ('adapter', 0), ('embeddings', 0)]):
+            tokens = list(range(545))
+            if variant == 'successor':
+                tokens[448] += 1
+            image = media(value=2 if variant == 'media_content' else 1, start=301 if variant == 'media_span' else 300)
+            embeddings = [InputEmbeddings(torch.zeros(1, 2), 0, 1)] if variant == 'embeddings' else None
+            req = consumer.scheduler.add_session(session_id).add_sequence(
+                tokens, multimodals=image, input_embeddings=embeddings,
+                adapter_name='other' if variant == 'adapter' else None)
+            assert store.get_num_new_matched_tokens(req, 0) == (expected, expected > 0)
+            if expected:
+                assert consumer.scheduler.schedule(is_prefill=True).running == []
+                metadata = consumer.scheduler.build_connector_meta([])
+                load, = metadata.load_requests
+                dst.fill_(0)
+                target_kv.fill_(0)
+                receiver.start_load_kv(metadata)
+                receiver.kv_recv_thread.request_queue.join()
+                consumer.scheduler.update_connector_output(receiver.get_finished())
+                assert (dst[load.state_unit_id, :24] == expected // 64).all()
+                assert (dst[load.state_unit_id, 256:280] == expected // 64 + 1).all()
+                assert torch.equal(target_kv[list(load.block_ids)], source_kv[list(published_kv[:expected // 64])])
+                packet = consumer._make_forward_inputs(True)
+                assert packet['inputs'].history_lengths.tolist() == [expected]
+                assert packet['inputs'].ssm_source_state_ids.tolist() == [load.state_unit_id]
+                ticket = packet['cache_inputs'].ssm_state_access_id
+                consumer.compact_state_manager.acknowledge(ticket)
+                consumer.state_checkpoints.complete_forward(ticket)
+            consumer.scheduler.end_session(session_id)

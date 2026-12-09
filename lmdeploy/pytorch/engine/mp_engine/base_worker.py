@@ -278,6 +278,10 @@ class EngineOutputGather:
             return
         output = self.get(stream_id)
         output.token_ids.extend(result.token_ids or [])
+        metrics = result.req_metrics
+        if (metrics is not None and getattr(metrics, 'prefill', None) is not None
+                and (output.req_metrics is None or getattr(output.req_metrics, 'prefill', None) is None)):
+            output.req_metrics = metrics
         if result.logprobs is not None:
             if output.logprobs is None:
                 output.logprobs = []
@@ -291,6 +295,11 @@ class EngineOutputGather:
             return result
         result.token_ids = output.token_ids or []
         result.logprobs = output.logprobs
+        if output.req_metrics is not None:
+            if result.req_metrics is None:
+                result.req_metrics = output.req_metrics
+            else:
+                result.req_metrics.prefill = output.req_metrics.prefill
         return result
 
     def discard(self, stream_id):
