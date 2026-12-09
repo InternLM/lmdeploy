@@ -41,7 +41,7 @@ def test_concurrent_choices_keep_output_usage_and_adapter_identity(monkeypatch, 
         backend = 'pytorch'
 
         @request_trace.trace_preprocess
-        async def preprocess(self, *, adapter_name, choice_index):
+        async def preprocess(self, *, adapter_name):
             return SimpleNamespace(input_token_len=10, adapter_name=adapter_name)
 
         @request_trace.trace_generate
@@ -58,7 +58,7 @@ def test_concurrent_choices_keep_output_usage_and_adapter_identity(monkeypatch, 
         if index == 0:
             await asyncio.sleep(.01)
         prepared = await engine.preprocess(adapter_name=request.model,
-                                           choice_index=raw_request._choice_index)
+                                           trace_choice_index=raw_request._trace_choice_index)
         prepared.trace.prompt_tokens = 10
         prepared.trace.cached_tokens = 4 if index == 0 else 0
         prepared.trace.generated_tokens = prepared.trace.output_tokens = index + 2

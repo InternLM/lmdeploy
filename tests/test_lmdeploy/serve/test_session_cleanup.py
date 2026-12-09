@@ -201,7 +201,7 @@ async def _run_max_new_tokens_zero_cleans_up_session():
         engine.session_mgr = SessionManager()
         engine.session_mgr.build_request_handle_pool(_FakeEngine(), 1)
         engine.session_len = 4096
-        engine._determine_gen_config = lambda input_ids, gen_config=None, **kw: gen_config
+        engine._determine_gen_config = lambda input_ids, gen_config=None: gen_config
         engine.backend_config = type('_BackendConfig', (), {'enable_prefix_caching': False})()
         engine.request_logger = type('_RequestLogger', (), {'log_inputs': lambda *args, **kwargs: None})()
 
@@ -257,7 +257,7 @@ async def _run_input_logprob_outputs(engine_outputs,
     engine.session_mgr.build_request_handle_pool(
         SimpleNamespace(create_instance=lambda: handle), 1)
     engine.session_len = 4096
-    engine._determine_gen_config = lambda input_ids, gen_config=None, **kw: gen_config
+    engine._determine_gen_config = lambda input_ids, gen_config=None: gen_config
     engine._if_session_stale = lambda session, input_len: None
     engine.backend = 'pytorch'
     engine.backend_config = SimpleNamespace(

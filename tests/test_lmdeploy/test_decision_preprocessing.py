@@ -107,7 +107,7 @@ def test_user_image_marker_returns_400_with_real_preprocessing(checkpoint, prepr
     engine.arch = 'Qwen3ForCausalLM'
     engine.session_len = 8192
     engine.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None, log_inputs=lambda *a, **kw: None)
-    engine._determine_gen_config = lambda ids, gen_config=None, **kw: gen_config
+    engine._determine_gen_config = lambda ids, gen_config=None: gen_config
     engine.preprocess = MethodType(AsyncEngine.preprocess, engine)
     context = ServerContext()
     context.async_engine = engine

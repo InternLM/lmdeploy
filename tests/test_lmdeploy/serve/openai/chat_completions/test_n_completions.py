@@ -594,7 +594,7 @@ def test_handler_forwards_choice_identity_to_preprocess(count, chat_endpoint,
     indices = []
 
     async def preprocess(*args, **kwargs):
-        indices.append(kwargs.get('choice_index'))
+        indices.append(kwargs.get('trace_choice_index'))
         assert kwargs['trace_model'] == 'fake-model'
         return await original(*args, **kwargs)
 
@@ -616,50 +616,3 @@ def test_chat_tito_forwards_seed(chat_endpoint, fake_raw_request, seed, stream):
     else:
         assert response['choices'][0]['message']['content']
     assert context.async_engine.gen_configs[-1].random_seed == seed
-
-
-@pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('seed,expected', [(None, [2**32 - 1, 0, 1]), (0, [0, 1, 2]), (73, [73, 74, 75])])
-def test_fanout_choice_seeds(stream, seed, expected, chat_endpoint, fake_raw_request, monkeypatch):
-    from unittest.mock import Mock
-
-    from lmdeploy.serve.core import async_engine
-    from lmdeploy.serve.managers import SessionManager
-
-    # Exercise actual endpoint fan-out and decorated preprocessing; only the model is fake.
-    endpoint, context = chat_endpoint
-    real = object.__new__(async_engine.AsyncEngine)
-    real._auto_seed = True
-    real.session_len = 2048
-    real.session_mgr = SessionManager()
-    real.tokenizer = SimpleNamespace(eos_token_id=2)
-    real.stop_words = []
-    real.hf_gen_cfg = {}
-    real.backend_config = SimpleNamespace(enable_prefix_caching=False)
-    real.request_logger = Mock()
-    # Exercise uint32 wraparound without having to search for a special prompt.
-    derive = Mock(return_value=2**32 - 1)
-    monkeypatch.setattr(async_engine, '_derive_request_seed', derive)
-    engine = context.async_engine
-    fake_generate = engine.generate
-
-    async def preprocess(prompt, session, **kwargs):
-        return await real.preprocess(prompt, session.session_id, **kwargs)
-
-    async def generate(prepared, **kwargs):
-        async for out in fake_generate(prepared, **kwargs):
-            out.response = str(prepared.gen_config.random_seed)
-            yield out
-
-    monkeypatch.setattr(engine, 'preprocess', preprocess)
-    monkeypatch.setattr(engine, 'generate', generate)
-    request = ChatCompletionRequest(model='fake-model', messages=[], input_ids=[1, 2], n=3, seed=seed, stream=stream)
-    for _ in range(2):
-        response = asyncio.run(endpoint(request, fake_raw_request))
-        if stream:
-            choices = [c for frame in _sse_payloads(asyncio.run(_collect_stream(response))) for c in frame['choices']]
-            by_index = {c['index']: int(c['delta']['content']) for c in choices if c['delta'].get('content')}
-        else:
-            by_index = {c['index']: int(c['message']['content']) for c in response['choices']}
-        assert by_index == dict(enumerate(expected))
-    assert derive.call_count == (6 if seed is None else 0)

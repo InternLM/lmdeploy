@@ -38,7 +38,7 @@ class ErrorEngine(FakeEngine):
             self.backend_config = SimpleNamespace(enable_prefix_caching=False)
             self.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
                                                   log_inputs=lambda *a, **kw: None)
-            self._determine_gen_config = lambda ids, gen_config=None, **kw: gen_config
+            self._determine_gen_config = lambda ids, gen_config=None: gen_config
 
             async def get_prompt_input(**kwargs):
                 if mode == 'tokenizer_error':
