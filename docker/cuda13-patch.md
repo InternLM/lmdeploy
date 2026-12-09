@@ -19,6 +19,14 @@ In `publish-docker`, select `build_mode=patch` and set `repo_ref` to the desired
 
 The standard tag is `v<version>-main-<short-sha>-cu13.0-router<router-version>-YYYYMMDD`. The publisher reads both versions from the selected commit. Git uses at least eight hexadecimal digits for the unique abbreviated commit. The date uses Asia/Shanghai time. The `-pytorch` and `-no-megamoe` qualifiers identify the respective alternative variants. Rebuilding the same commit and variant on the same day updates its tag. The job summary reports the immutable candidate digest, and the image labels identify the LMDeploy version, full source SHA, and base digest.
 
+## Inspect installed dependencies
+
+Pass a base or patch image tag or digest to read its installed package versions, Python version, and CUDA build ABI. The inspection runs with container networking disabled and produces JSON. A package with a `null` value is absent from the image.
+
+```bash
+docker/inspect_image_dependencies.sh "$BASE_IMAGE" > dependencies.json
+```
+
 ## Verify on H200
 
 Set `CANDIDATE_IMAGE` to the candidate's full `repository@sha256:…` reference. Pull it from the internal Registry and run the dependency check with the network disabled.
