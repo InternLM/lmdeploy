@@ -46,7 +46,7 @@ from lmdeploy.vl.media.base import MediaInputError
 
 from .content_stop import BufferedEngineStream, ChatContentStop
 from .exceptions import ErrorCode, RequestError, SafeRunException
-from .generation_config import validate_reasoning_effort
+from .generation_config import OutputTokenLimits, validate_reasoning_effort
 
 logger = get_logger('lmdeploy')
 
@@ -513,6 +513,8 @@ class AsyncEngine:
             chat_template_kwargs: dict | None = None,
             media_io_kwargs: dict[str, Any] | None = None,
             mm_processor_kwargs: dict[str, Any] | None = None,
+            *,
+            output_token_limits: OutputTokenLimits | None = None,
             **kwargs) -> PreprocessedRequest:
         """Validate and prepare one request before generation starts.
 
@@ -591,7 +593,10 @@ class AsyncEngine:
                     ErrorCode.CONTEXT_LENGTH_EXCEEDED,
                     f'Input length ({input_len}) must be smaller than the model context length ({self.session_len}).')
 
+            requested_limit = gen_config.max_new_tokens if gen_config is not None else None
             gen_config = self._determine_gen_config(input_ids, gen_config=gen_config)
+            if output_token_limits is not None:
+                gen_config.max_new_tokens = output_token_limits.resolve(requested_limit, self.session_len - input_len)
             if gen_config.routed_experts_start_len > input_len:
                 raise RequestError(
                     ErrorCode.INVALID_REQUEST,

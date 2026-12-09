@@ -32,9 +32,7 @@ from lmdeploy.model import ChatTemplateConfig
 from lmdeploy.serve.anthropic import create_anthropic_router
 from lmdeploy.serve.core import AsyncEngine, EngineHealthMonitor
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
-from lmdeploy.serve.core.generation_config import (
-    resolve_default_gen_config,
-)
+from lmdeploy.serve.core.generation_config import OutputTokenLimits, resolve_default_gen_config
 from lmdeploy.serve.monitoring import monitoring_server, mount_metrics
 from lmdeploy.serve.openai.endpoints import create_openai_router
 from lmdeploy.serve.openai.responses import create_responses_router
@@ -78,6 +76,7 @@ class ServerContext:
         self.enable_abort_handling = False
         self.response_parser_cls: type[ResponseParser] | None = None
         self.default_gen_config: dict = {}
+        self.output_token_limits: OutputTokenLimits | None = None
         # A successfully initialized context enables decision scoring; otherwise the endpoint returns 503.
         self.decision_context = None
 
@@ -307,6 +306,8 @@ def serve(model_path: str,
           task: str | None = None,
           decision_temperature: float | None = None,
           monitoring_port: int | None = None,
+          max_output_tokens: int | None = None,
+          default_max_output_tokens: int | None = None,
           **kwargs):
     """An example to perform model inference through the command line
     interface.
@@ -337,6 +338,10 @@ def serve(model_path: str,
         server_port (int): server port
         monitoring_port (int | None): Optional port for a monitoring thread serving
             /health and /metrics independently of the inference API event loop.
+        max_output_tokens (int | None): Server output token cap for Messages,
+            Responses and Chat Completions.
+        default_max_output_tokens (int | None): Default output token limit for
+            Responses and Chat Completions requests that omit a limit.
         tp (int): tensor parallel
         allow_origins (list[str]): a list of allowed origins for CORS
         allow_credentials (bool): whether to allow credentials for CORS
@@ -408,6 +413,9 @@ def serve(model_path: str,
             model_path, temperature=decision_temperature, original_model_path=original_model_path)
 
     server_context = ServerContext()
+    if max_output_tokens is not None or default_max_output_tokens is not None:
+        server_context.output_token_limits = OutputTokenLimits(
+            max_output_tokens=max_output_tokens, default_max_output_tokens=default_max_output_tokens)
     server_context.allow_terminate_by_client = allow_terminate_by_client
     server_context.enable_abort_handling = enable_abort_handling
     from lmdeploy.serve.parsers import validate_parser_names

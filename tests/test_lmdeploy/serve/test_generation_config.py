@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.serve.core import generation_config as generation_config_module
 from lmdeploy.serve.core.generation_config import (
+    OutputTokenLimits,
     build_generation_config,
     extract_request_gen_config,
     merge_gen_config,
@@ -24,6 +25,19 @@ from lmdeploy.serve.openai.protocol import ChatCompletionRequest, CompletionRequ
 from lmdeploy.serve.openai.responses import ResponsesRequest
 
 _DEFAULTS = GenerationConfig()
+
+@pytest.mark.parametrize('field', ['max_output_tokens', 'default_max_output_tokens'])
+@pytest.mark.parametrize('value', [0, -1, True, 1.5])
+def test_output_token_limits_rejects_invalid_configuration(field, value):
+    with pytest.raises(ValueError, match=field):
+        OutputTokenLimits(**{field: value})
+
+
+def test_output_token_limits_with_only_one_setting():
+    assert OutputTokenLimits(max_output_tokens=8).resolve(None, 24) == 8
+    limits = OutputTokenLimits(default_max_output_tokens=5)
+    assert limits.resolve(None, 24) == 5
+    assert limits.resolve(12, 24) == 12
 
 
 class _FakeEngineConfig:

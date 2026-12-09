@@ -53,6 +53,24 @@ def validate_reasoning_effort(
         f'Unsupported reasoning_effort {effort!r}{model_label}. Supported efforts are {expected}.')
 
 
+@dataclasses.dataclass(frozen=True)
+class OutputTokenLimits:
+    """Server limits for chat-like generation requests."""
+
+    max_output_tokens: int | None = None
+    default_max_output_tokens: int | None = None
+
+    def __post_init__(self):
+        for name in ('max_output_tokens', 'default_max_output_tokens'):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value <= 0):
+                raise ValueError(f'{name} must be a positive integer.')
+
+    def resolve(self, requested: int | None, remaining_context: int) -> int:
+        request_limit = requested if requested is not None else self.default_max_output_tokens
+        return min(limit for limit in (request_limit, self.max_output_tokens, remaining_context) if limit is not None)
+
+
 def _filter_gen_config(config: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in config.items() if key in _GENERATION_CONFIG_FIELDS and value is not None}
 

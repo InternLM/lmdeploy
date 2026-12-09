@@ -172,6 +172,9 @@ lmdeploy.choice_index
 lmdeploy.base_model
 lmdeploy.backend
 lmdeploy.finish_reason
+lmdeploy.requested_max_output_tokens
+lmdeploy.max_output_tokens
+lmdeploy.reasoning_tokens
 lmdeploy.queue_seconds
 lmdeploy.store_lookup_seconds
 lmdeploy.store_matched_tokens
@@ -196,6 +199,12 @@ lmdeploy.preprocess_seconds
 `gen_ai.usage.cached_tokens` carries the same value for platform compatibility; do not add them.
 The platform accepts scalar attributes only, so finish reasons remain `lmdeploy.finish_reason`
 rather than introducing the array-valued `gen_ai.response.finish_reasons`.
+
+The `inference` span records the supplied limit as `lmdeploy.requested_max_output_tokens`
+and the prepared generation limit as `lmdeploy.max_output_tokens`. Only supplied
+limits appear as requested values. `lmdeploy.reasoning_tokens` records the
+parser's count when available. The HTTP span sums the counts when each prompt
+has one. A cancelled stream can carry a partial count.
 
 Span events:
 
@@ -304,7 +313,9 @@ All tracing enable flags are process-start snapshots; environment changes requir
 | `request_id`, `prompt_index`, `choice_index`, `event`, `component`, `path`                                   | Associate an engine execution's records and locate its batch prompt and chat choice                                                       |
 | `model`, `base_model`                                                                                        | Identify the resolved API model/LoRA and the underlying model                                                                             |
 | `status`, `http_status`, `disconnected`, `finish_reason`                                                     | Distinguish success, errors, cancellation and length limits; HTTP 200 alone is insufficient                                               |
-| `input_tokens`, `output_tokens`, `cached_tokens`, `max_output_tokens`                                        | Distinguish long prompts, long generation, cache reuse and configured output limits                                                       |
+| `input_tokens`, `output_tokens`, `cached_tokens`                                                             | Distinguish long prompts, long generation, and cache reuse                                                                                |
+| `requested_max_output_tokens`, `max_output_tokens`                                                           | Record the supplied and prepared output limits in `engine_request_finished`                                                               |
+| `reasoning_tokens`                                                                                           | Record the parser's count in `request_finished` when available                                                                            |
 | `engine_events_trusted`                                                                                      | False if native event history shrinks, resets or contains overlapping loads; affected event metrics become null instead of being replayed |
 | `token_counts_complete`                                                                                      | True only with API counters and successful terminal engine output; failed/cancelled counts are partial                                    |
 | `preprocess_seconds`                                                                                         | Preprocess entry through rendering, tokenization, multimodal processing and validation                                                    |

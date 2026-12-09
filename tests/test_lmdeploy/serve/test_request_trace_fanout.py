@@ -64,6 +64,7 @@ def test_concurrent_choices_keep_output_usage_and_adapter_identity(monkeypatch, 
         prepared.trace.prompt_tokens = 10
         prepared.trace.cached_tokens = 4 if index == 0 else 0
         prepared.trace.generated_tokens = prepared.trace.output_tokens = index + 2
+        prepared.trace.reasoning_tokens = index + 1
         prepared.trace.terminal = True
         usage = dict(prompt_tokens=10, completion_tokens=index + 2,
                      prompt_tokens_details=dict(cached_tokens=prepared.trace.cached_tokens))
@@ -108,11 +109,13 @@ def test_concurrent_choices_keep_output_usage_and_adapter_identity(monkeypatch, 
         assert root.attributes['gen_ai.usage.cached_tokens'] == 4
         assert root.attributes['gen_ai.usage.cache_read.input_tokens'] == 4
         assert root.attributes['gen_ai.usage.output_tokens'] == sum(range(2, count + 2))
+        assert root.attributes['lmdeploy.reasoning_tokens'] == sum(range(1, count + 1))
         assert root.attributes['lmdeploy.token_counts_complete']
         for span in [root, *prompts.values()]:
             assert span.attributes['gen_ai.request.model'] == 'finance-lora'
             assert span.attributes['gen_ai.response.model'] == 'finance-lora'
         for index, span in prompts.items():
+            assert span.attributes['lmdeploy.reasoning_tokens'] == index + 1
             assert span.attributes['lmdeploy.prompt_index'] == 0
             assert span.attributes['lmdeploy.base_model'] == 'base-model'
             assert span.parent.span_id == root.context.span_id
