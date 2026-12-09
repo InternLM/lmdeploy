@@ -36,7 +36,8 @@ def _as_dict(value: Any) -> dict:
 def _reject_v4(config: Any) -> None:
     architectures = _get(config, 'architectures', None) or ()
     if (_get(config, 'model_type', None) == 'deepseek_v4'
-            or any(arch.startswith('DeepseekV4') for arch in architectures)):
+            or any(arch.startswith('DeepseekV4') and not arch.startswith('DeepseekV41')
+                   for arch in architectures)):
         raise ValueError('DSpark does not support DeepSeek-V4 or bundled drafts.')
 
 
@@ -48,6 +49,32 @@ def prepare_dspark_hf_config(config: Any) -> Any:
     config, so copy that transformer metadata onto the outer config while
     retaining DSpark-specific fields.
     """
+    if _get(config, 'model_type') == 'deepseek_v41':
+        from lmdeploy.pytorch.models.deepseek_v41.config import DeepseekV41Topology
+
+        topology = DeepseekV41Topology.from_config(config)
+        if not topology.num_draft_layers:
+            raise ValueError('DeepSeek-V4.1 checkpoint has no bundled DSpark layers.')
+        text = _as_dict(_get(config, 'text_config'))
+        for name, value in text.items():
+            if not name.startswith('_'):
+                _set(config, name, value)
+        _set(config, 'model_type', 'deepseek_v41_draft')
+        _set(config, 'architectures', ['DeepseekV41DSparkModel'])
+        _set(config, 'num_hidden_layers', topology.num_draft_layers)
+        _set(config, 'block_size', topology.draft_block_size)
+        _set(config, 'mask_token_id', text['dspark_noise_token_id'])
+        _set(config, 'target_layer_ids', list(topology.draft_target_layer_ids))
+        _set(config, 'markov_rank', text['dspark_markov_rank'])
+        _set(config, 'markov_head_type', 'vanilla')
+        _set(config, 'sample_from_anchor', True)
+        _set(config, 'enable_confidence_head', True)
+        _set(config, 'confidence_head_with_markov', True)
+        _set(config, 'dflash_config', {'causal': False,
+                                       'mask_token_id': text['dspark_noise_token_id'],
+                                       'target_layer_ids': list(topology.draft_target_layer_ids)})
+        return config
+
     _reject_v4(config)
     architectures = list(_get(config, 'architectures', None) or [])
     speculators_type = _get(config, 'speculators_model_type', None)

@@ -27,6 +27,7 @@ class BlockedF8Linear(LinearBase):
         device: torch.device | None = None,
         fp8_dtype: torch.dtype = torch.float8_e4m3fn,
         scale_fmt: str | None = None,
+        block_size: int = 128,
         colwise: bool = True,
         is_tp: bool = False,
         all_reduce: bool = True,
@@ -40,7 +41,9 @@ class BlockedF8Linear(LinearBase):
                          all_reduce=all_reduce,
                          dp_gather=dp_gather,
                          layer_type=layer_type)
-        self.block_size = 128
+        if block_size not in (32, 64, 128):
+            raise ValueError(f'Unsupported blocked FP8 block size: {block_size}.')
+        self.block_size = block_size
         self.fp8_dtype = fp8_dtype
         self.scale_fmt = scale_fmt
         if self.is_tp:
@@ -196,6 +199,7 @@ class MergedBlockedF8Linear(BlockedF8Linear):
                  bias: bool,
                  fp8_dtype: torch.dtype = torch.float8_e4m3fn,
                  scale_fmt: str | None = None,
+                 block_size: int = 128,
                  replicate: list[bool] | None = None,
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
@@ -206,7 +210,7 @@ class MergedBlockedF8Linear(BlockedF8Linear):
         self.init_tp_args(is_tp, all_reduce=False, colwise=True, layer_type=layer_type)
         if replicate is None:
             replicate = tuple(False for _ in all_out_features)
-        self.block_size = 128
+        self.block_size = block_size
         self.split_section = all_out_features
         self.scale_split_section = [div_up(section, self.block_size) for section in self.split_section]
         all_out_features = self._update_all_out_features(all_out_features, replicate)
@@ -224,6 +228,7 @@ class MergedBlockedF8Linear(BlockedF8Linear):
                          device,
                          fp8_dtype=fp8_dtype,
                          scale_fmt=scale_fmt,
+                         block_size=block_size,
                          colwise=True,
                          is_tp=is_tp,
                          dp_gather=dp_gather,
@@ -307,12 +312,13 @@ class QKVBlockedF8Linear(MergedBlockedF8Linear, QKVMixin):
                  bias: bool = False,
                  fp8_dtype: torch.dtype = torch.float8_e4m3fn,
                  scale_fmt: str | None = None,
+                 block_size: int = 128,
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
                  is_tp: bool = True,
                  dp_gather: bool = False,
                  num_replicate_kv_heads: int = 1):
-        self.block_size = 128
+        self.block_size = block_size
         self.init_tp_args(is_tp, all_reduce=False, colwise=True, layer_type='attn')
         QKVMixin.__init__(self,
                           num_q_heads=num_q_heads,
@@ -331,6 +337,7 @@ class QKVBlockedF8Linear(MergedBlockedF8Linear, QKVMixin):
                          dtype=dtype,
                          fp8_dtype=fp8_dtype,
                          scale_fmt=scale_fmt,
+                         block_size=block_size,
                          bias=bias,
                          device=device,
                          is_tp=is_tp,

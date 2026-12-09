@@ -670,6 +670,48 @@ class DeepseekV4ChatTemplate(BaseChatTemplate):
         return None
 
 
+@MODELS.register_module(name=['deepseek-v4.1', 'deepseek-v41'])
+class DeepseekV41ChatTemplate(DeepseekV4ChatTemplate):
+    """Official DeepSeek-V4.1 prompt format for the 1017 checkpoint."""
+
+    def messages2prompt(self, messages, sequence_start=True, **kwargs):
+        from lmdeploy.deepseek_v41_encoding import encode_messages
+
+        if isinstance(messages, str):
+            messages = [{'role': 'user', 'content': messages}]
+        tools = self._normalize_tools(kwargs.pop('tools', None))
+        messages = self._with_tools(messages, tools) if tools else [dict(message) for message in messages]
+        continue_final = kwargs.pop('continue_final_message', False)
+        if continue_final:
+            if not messages or messages[-1].get('role') != 'assistant':
+                raise ValueError('continue_final_message requires a final assistant message.')
+            messages[-1]['wo_eos'] = True
+
+        thinking = kwargs.pop('thinking', False) or kwargs.pop('enable_thinking', False)
+        return encode_messages(messages,
+                               thinking_mode='thinking' if thinking else 'chat',
+                               drop_thinking=kwargs.pop('drop_thinking', True),
+                               add_default_bos_token=sequence_start,
+                               reasoning_effort=kwargs.pop('reasoning_effort', None))
+
+    @classmethod
+    def match(cls, model_path: str, trust_remote_code: bool = False, **kwargs) -> str | None:
+        try:
+            arch, cfg = get_model_arch(model_path, trust_remote_code=trust_remote_code)
+            model_type = cfg.model_type
+        except Exception:
+            config_path = os.path.join(model_path, 'config.json')
+            if not os.path.exists(config_path):
+                return None
+            with open(config_path, encoding='utf-8') as f:
+                config = json.load(f)
+            arch = (config.get('architectures') or [None])[0]
+            model_type = config.get('model_type')
+        if arch == 'DeepseekV41ForCausalLM' or model_type == 'deepseek_v41':
+            return 'deepseek-v41'
+        return None
+
+
 @MODELS.register_module(name=['deepseek-v32', 'deepseek-v3.2'])
 class DeepseekV32ChatTemplate(BaseChatTemplate):
     """Chat template of DeepSeek-V3.2 models."""

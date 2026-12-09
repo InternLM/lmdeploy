@@ -1,0 +1,78 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Exercise DSpark context materialization and block proposal end to end."""
+
+from types import SimpleNamespace
+
+import torch
+from torch import nn
+
+from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
+from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheGeometry, BlockCacheRequestContext
+from lmdeploy.pytorch.model_inputs import ModelInputs
+from lmdeploy.pytorch.models.deepseek_v41 import draft as draft_module
+from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
+
+
+class _ZeroFFN(nn.Module):
+
+    def __init__(self, config, **kwargs):
+        super().__init__()
+
+    def forward(self, x):
+        return torch.zeros_like(x)
+
+
+@torch.no_grad()
+def test_dspark_forward_after_context_materialization(monkeypatch):
+    monkeypatch.setattr(draft_module, 'V41MoE', _ZeroFFN)
+    config = SimpleNamespace(
+        num_hidden_layers=2, target_layer_ids=[0], hidden_size=4,
+        vocab_size=16, num_attention_heads=2, head_dim=4,
+        qk_rope_head_dim=2, q_lora_rank=4, o_groups=2,
+        o_lora_rank=2, sliding_window=2, rms_norm_eps=1e-6,
+        hc_mult=2, hc_sinkhorn_iters=2, hc_eps=1e-6,
+        dspark_n_routed_experts=2, dspark_num_experts_per_tok=1,
+        dspark_draft_query_len=2, dspark_num_speculative_tokens=2,
+        dspark_markov_rank=4, rope_theta=10000,
+        quantization_config=None)
+    holder = SimpleNamespace(context=None)
+    manager = SimpleNamespace(current_context=lambda: holder.context)
+    model = draft_module.DeepseekV41DSparkModel(config, manager,
+                                                dtype=torch.float32, device='cpu')
+    model.set_input_embeddings(nn.Embedding(config.vocab_size, config.hidden_size))
+    model.set_output_head(nn.Linear(config.hidden_size, config.vocab_size, bias=False))
+    for param in model.parameters():
+        param.fill_(0.01)
+    requests = collect_block_cache_requests(model,
+                                            BlockCacheRequestContext(BlockCacheGeometry(4, 4)))
+    counts = {}
+    for request in requests:
+        counts[request.name] = counts.get(request.name, 0) + 1
+    caches = {request.name: torch.zeros(counts[request.name], 2, *request.shape)
+              for request in requests}
+    holder.context = SimpleNamespace(
+        q_seqlens=torch.tensor([3]), block_caches=caches,
+        block_offsets=torch.tensor([[0, 1]]),
+        cache_config=SimpleNamespace(block_size=4))
+    model.precompute_and_store_context_kv(torch.ones(3, 4), torch.arange(3),
+                                           None, None, 3)
+    result = model(torch.tensor([[1, 2]]), torch.tensor([[3, 4]]))
+    assert result['hidden_states'].shape == (1, 2, 4)
+    assert result['draft_token_ids'].shape == (1, 2)
+    assert torch.isfinite(result['hidden_states']).all()
+
+
+def test_bundled_dspark_uses_five_query_rows_for_five_proposals():
+    config = SimpleNamespace(mask_token_id=15, target_layer_ids=(0,),
+                             num_speculative_tokens=5, model_config=None,
+                             dspark=SimpleNamespace(draft_query_len=5))
+    proposer = DFlash(config, device='cpu')
+    inputs = ModelInputs(input_ids=torch.tensor([[1]]), seq_length=torch.tensor([1]),
+                         history_lengths=torch.tensor([4]),
+                         block_offsets=torch.zeros((1, 2), dtype=torch.int32),
+                         num_ignored_history=torch.zeros(1, dtype=torch.long),
+                         is_decoding=False, max_q_seqlen=1, max_kv_seqlen=5,
+                         sum_kv_seqlen=5)
+    query = proposer._build_query_inputs(inputs, torch.tensor([1]), torch.tensor([2]))
+    assert query.input_ids.tolist() == [[2, 15, 15, 15, 15]]
+    assert query.target_position_ids.tolist() == [[5, 6, 7, 8, 9]]

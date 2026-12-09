@@ -66,6 +66,16 @@ def _tensorlize_block_offsets(block_offsets, dtype=torch.int32):
     return torch.as_tensor(out, dtype=dtype)
 
 
+def _build_engram_history_ids(messages, lookback: int = 3) -> torch.LongTensor:
+    """Right-align each request's preceding raw token IDs for Engram."""
+    histories = torch.full((len(messages), lookback), -1, dtype=torch.long)
+    for row, msg in enumerate(messages):
+        history = msg.history_ids[-lookback:]
+        if len(history):
+            histories[row, -len(history):] = torch.as_tensor(history, dtype=torch.long)
+    return histories
+
+
 def _make_state_checkpoint_copy_plan(
         pairs: Sequence[tuple[int, int]]) -> StateCacheCopyPlan | None:
     """Transpose logical owner pairs into the compact engine carrier."""
@@ -142,6 +152,7 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     enable_replayssm: bool = False
+    use_deepseek_v41: bool = False
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -170,6 +181,7 @@ class InputsMakerConfig:
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
+            use_deepseek_v41=getattr(model_config.hf_config, 'model_type', None) == 'deepseek_v41',
             **kwargs,
         )
 
@@ -1360,6 +1372,13 @@ class InputsMakerAsync:
         # model_metas
         model_metas = [msg.model_meta for msg in messages]
 
+        # Engram's n-gram lookback belongs to each request. Pass raw IDs from
+        # scheduler history so batch-row reuse and prefix-cache hits cannot
+        # accidentally read another request's tokens.
+        engram_history_ids = None
+        if self.config.use_deepseek_v41:
+            engram_history_ids = _build_engram_history_ids(messages)
+
         # create model inputs for all required fields
         model_inputs = ModelInputs(
             input_ids=input_ids,
@@ -1372,6 +1391,7 @@ class InputsMakerAsync:
             max_kv_seqlen=max_kv_seqlen,
             sum_kv_seqlen=sum_kv_seqlen,
             model_metas=model_metas,
+            engram_history_ids=engram_history_ids,
         )
         if is_prefill:
             model_inputs = fill_logits_indices(model_inputs, messages, [len(ids) for ids in token_ids])

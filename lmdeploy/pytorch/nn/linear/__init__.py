@@ -33,6 +33,15 @@ def _is_static_per_tensor_fp8(quant_config):
         and quant_config.weight_block_size is None
     )
 
+
+def _blocked_fp8_block_size(quant_config):
+    shape = quant_config.weight_block_size
+    if shape is None:
+        return 128
+    if len(shape) != 2 or shape[0] != shape[1] or shape[0] not in (32, 64, 128):
+        raise ValueError(f'Blocked FP8 requires supported square blocks, got {shape!r}.')
+    return shape[0]
+
 def build_linear(
     in_features: int,
     out_features: int,
@@ -131,6 +140,7 @@ def build_linear(
             bias=bias,
             fp8_dtype=quant_config.quant_dtype,
             scale_fmt=quant_config.scale_fmt,
+            block_size=_blocked_fp8_block_size(quant_config),
             dtype=dtype,
             device=device,
             colwise=colwise,
@@ -300,6 +310,7 @@ def build_merged_colwise_linear(
             bias=bias,
             fp8_dtype=quant_config.quant_dtype,
             scale_fmt=quant_config.scale_fmt,
+            block_size=_blocked_fp8_block_size(quant_config),
             dtype=dtype,
             device=device,
             is_tp=is_tp,
@@ -393,6 +404,7 @@ def build_qkv_proj(in_features: int,
                                   bias=bias,
                                   fp8_dtype=quant_config.quant_dtype,
                                   scale_fmt=quant_config.scale_fmt,
+                                  block_size=_blocked_fp8_block_size(quant_config),
                                   dtype=dtype,
                                   device=device,
                                   is_tp=is_tp,

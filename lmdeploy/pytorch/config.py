@@ -312,6 +312,8 @@ class DistConfig:
         assert self.dp_rank < self.dp
         assert self.dp >= 1
         assert self.dcp >= 1
+        if self.dcp > 1:
+            assert self.dp == 1 and self.ep == 1, 'DCP currently requires dp=1 and ep=1'
 
         dp = self.dp
         tp = self.tp
@@ -340,14 +342,8 @@ class DistConfig:
         # attn tp
         self.attn_tp = self.attn_tp or self.world_size // dp
         self.tp = self.attn_tp
-        if self.dcp > 1:
-            if self.attn_tp * dp != world_size:
-                raise ValueError(f'DCP requires attn_tp ({self.attn_tp}) times dp ({dp}) '
-                                 f'to equal world_size ({world_size})')
-            assert self.attn_tp % self.dcp == 0, (
-                f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
-            if ep > 1 and self.moe_tp != 1:
-                raise ValueError('DCP with expert parallelism requires moe_tp_size=1')
+        assert self.attn_tp % self.dcp == 0, (
+            f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
         if self.mlp_tp > 1:
             assert (self.mlp_tp >= self.attn_tp
                     and self.mlp_tp % self.attn_tp == 0), (f'mlp_tp {self.mlp_tp}, attn_tp {self.attn_tp}')
@@ -811,7 +807,6 @@ class ModelConfig:
             hf_config,
             model_path,
             tp=tp,
-            dcp=dist_config.dcp,
             is_draft_model=is_draft_model,
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
@@ -840,7 +835,7 @@ class ModelConfig:
                 replicas = model_config.num_replicate_key_value_heads
                 assert replicas % dist_config.dcp == 0, (
                     'GQA DCP groups must share replicated KV heads: '
-                    f'KV replication factor {replicas} at attn_tp {tp} must be divisible by dcp {dist_config.dcp}')
+                    f'KV replication factor {replicas} must be divisible by dcp {dist_config.dcp}')
             assert model_config.sliding_window < 0, 'DCP does not support sliding-window attention'
             if model_config.mla_index_topk is not None:
                 from lmdeploy.pytorch import envs
@@ -1006,9 +1001,24 @@ class SpecDecodeConfig:
         dist_config: DistConfig = None,
     ):
         if method == 'dspark' and not model:
-            raise ValueError('DSpark requires an explicit external draft model; bundled drafts are not supported.')
+            from lmdeploy.pytorch.transformers import config_from_pretrained
+
+            if target_cache_cfg is None:
+                raise ValueError('DSpark requires an explicit external draft model except for bundled '
+                                 'DeepSeek-V4.1.')
+            try:
+                target_hf_config = (config_from_pretrained(target_model, trust_remote_code=trust_remote_code)
+                                    if target_model is not None else None)
+            except (OSError, ValueError) as error:
+                raise ValueError('DSpark requires an explicit external draft model except for bundled '
+                                 'DeepSeek-V4.1.') from error
+            if target_hf_config is None or target_hf_config.model_type != 'deepseek_v41':
+                raise ValueError('DSpark requires an explicit external draft model except for bundled '
+                                 'DeepSeek-V4.1.')
+            model = target_model
         block_draft_archs = {'dflash': (['DFlashDraftModel'],),
-                             'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'])}.get(method)
+                             'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'],
+                                        ['DeepseekV41DSparkModel'])}.get(method)
         if block_draft_archs is not None:
             if target_cache_cfg.device_type != 'cuda':
                 raise ValueError(f'{method} requires CUDA for draft context KV materialization; '
