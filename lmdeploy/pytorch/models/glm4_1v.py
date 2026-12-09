@@ -19,13 +19,18 @@ from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_pr
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .glm4 import Glm4DecoderLayer
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixin, vlm_model
 
 
 class Glm4vTextModel(nn.Module):
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
@@ -37,7 +42,11 @@ class Glm4vTextModel(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            Glm4DecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            Glm4DecoderLayer(config,
+                             layer_idx,
+                             dtype=dtype,
+                             device=device,
+                             prefix=add_prefix(f'layers.{layer_idx}', prefix))
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -97,7 +106,8 @@ class Glm4VisionMLP(nn.Module):
                  config: PretrainedConfig,
                  bias: bool = False,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -109,6 +119,8 @@ class Glm4VisionMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -121,7 +133,8 @@ class Glm4VisionMLP(nn.Module):
                                               quant_config=quantization_config,
                                               dtype=dtype,
                                               device=device,
-                                              is_tp=True)
+                                              is_tp=True,
+                                              prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -179,7 +192,8 @@ class Glm4vVisionPatchMerger(nn.Module):
                  hidden_act: str,
                  bias: bool = False,
                  dtype: torch.dtype = None,
-                 device: torch.device = None) -> None:
+                 device: torch.device = None,
+                 prefix: str = '') -> None:
         super().__init__()
 
         self.proj = nn.Linear(dim, dim, bias=bias, dtype=dtype, device=device)
@@ -193,6 +207,8 @@ class Glm4vVisionPatchMerger(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # down
@@ -201,7 +217,8 @@ class Glm4vVisionPatchMerger(nn.Module):
                                               bias=bias,
                                               dtype=dtype,
                                               device=device,
-                                              is_tp=True)
+                                              is_tp=True,
+                                              prefix=add_prefix('down_proj', prefix))
 
         # gelu
         self.act1 = nn.GELU()
@@ -303,7 +320,11 @@ class Glm4vVisionEmbeddings(nn.Module):
 class Glm4vVisionAttention(nn.Module):
     """Vision attention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         dim = config.hidden_size
@@ -321,6 +342,7 @@ class Glm4vVisionAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv', prefix),
         )
 
         # rotary embedding
@@ -340,7 +362,8 @@ class Glm4vVisionAttention(nn.Module):
                                          quant_config=quantization_config,
                                          dtype=dtype,
                                          device=device,
-                                         is_tp=True)
+                                         is_tp=True,
+                                         prefix=add_prefix('proj', prefix))
 
     def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor,
                 rotary_pos_emb: tuple[torch.FloatTensor, torch.FloatTensor]) -> torch.Tensor:
@@ -371,12 +394,23 @@ class Glm4vVisionAttention(nn.Module):
 
 class Glm4vVisionBlock(nn.Module):
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None) -> None:
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = '') -> None:
         super().__init__()
         self.norm1 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
         self.norm2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
-        self.attn = Glm4vVisionAttention(config, dtype=dtype, device=device)
-        self.mlp = Glm4VisionMLP(config, bias=False, dtype=dtype, device=device)
+        self.attn = Glm4vVisionAttention(config,
+                                         dtype=dtype,
+                                         device=device,
+                                         prefix=add_prefix('attn', prefix))
+        self.mlp = Glm4VisionMLP(config,
+                                 bias=False,
+                                 dtype=dtype,
+                                 device=device,
+                                 prefix=add_prefix('mlp', prefix))
 
     def forward(self,
                 hidden_states,
@@ -399,7 +433,11 @@ class Glm4vVisionBlock(nn.Module):
 class Glm4vVisionModel(nn.Module):
     """Vision transformer."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
@@ -411,12 +449,16 @@ class Glm4vVisionModel(nn.Module):
         head_dim = config.hidden_size // config.num_heads
         self.rotary_pos_emb = Glm4vVisionRotaryEmbedding(head_dim // 2, device=device)
 
-        self.blocks = nn.ModuleList([Glm4vVisionBlock(config, dtype=dtype, device=device) for _ in range(config.depth)])
+        self.blocks = nn.ModuleList([
+            Glm4vVisionBlock(config, dtype=dtype, device=device, prefix=add_prefix(f'blocks.{i}', prefix))
+            for i in range(config.depth)
+        ])
         self.merger = Glm4vVisionPatchMerger(dim=config.out_hidden_size,
                                              context_dim=config.intermediate_size,
                                              hidden_act=config.hidden_act,
                                              dtype=dtype,
-                                             device=device)
+                                             device=device,
+                                             prefix=add_prefix('merger', prefix))
 
         self.post_conv_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
         self.downsample = nn.Conv2d(
@@ -517,17 +559,24 @@ class Glm4vForConditionalGeneration(nn.Module, DeployModelMixin, CudaGraphMixin)
         self.input_processor = Glm4vInputProcessor(self.config)
 
         # build vision model
-        self.visual = Glm4vVisionModel(config.vision_config, dtype=dtype, device=device)
+        self.visual = Glm4vVisionModel(config.vision_config,
+                                       dtype=dtype,
+                                       device=device,
+                                       prefix='model.visual')
 
         # build language model
-        self.language_model = Glm4vTextModel(config, dtype=dtype, device=device)
+        self.language_model = Glm4vTextModel(config,
+                                             dtype=dtype,
+                                             device=device,
+                                             prefix='model.language_model')
 
         # build lm_head
         self.lm_head = build_rowwise_linear(config.hidden_size,
                                             config.vocab_size,
                                             bias=False,
                                             dtype=dtype,
-                                            device=device)
+                                            device=device,
+                                            prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,

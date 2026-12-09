@@ -11,7 +11,12 @@ from pathlib import Path
 import pytest
 import torch
 
-from lmdeploy.pytorch.nn.linear.tm_quant import MergedTmQuantLinear, QKVTmQuantLinear, TmQuantLinear
+from lmdeploy import turbomind
+
+if not turbomind.is_available():
+    pytest.skip('TurboMind is not built', allow_module_level=True)
+
+from lmdeploy.pytorch.nn.linear.tm_quant import MergedTmQuantLinear, QKVTmQuantLinear, TmQuantLinear  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parents[2] / 'turbomind'))
 from nvfp4_reference import _dequant_nvfp4_core, _quantize_nvfp4_core  # noqa: E402
@@ -270,4 +275,53 @@ class TestCpuResidency:
     def test_fp8_lane_params_stay_cpu(self):
         module = TmQuantLinear(256, 64, lane='ct_fp8', bias=False, device=torch.device('cuda')).cuda()
         assert module.weight.device.type == 'cpu'
+        assert module.weight_scale.device.type == 'cpu'
+
+
+class TestCpuResidentFloatLane:
+    """MLA absorption builds its kv_b projection with cpu_resident=False:
+
+    the float-lane params stay device-resident, the packed forward stays correct, and get_unquantized_weight returns
+    exactly [N, K].
+    """
+
+    def test_device_resident_params_and_accessor_shape(self):
+        torch.manual_seed(0)
+        K, N = 512, 256
+        module = TmQuantLinear(K, N, lane='nvfp4', bias=False, device=torch.device('cuda'),
+                               cpu_resident=False)
+        bits, scale, gs = _quantize_nvfp4(torch.randn(N, K) * 0.05)
+        module.weight_packed.data.copy_(bits.cuda())
+        module.weight_scale.data.copy_(scale.cuda())
+        module.weight_global_scale.data[0] = gs.cuda()
+        module.update_weights()
+        assert module.weight_packed.device.type == 'cuda'
+        w = module.get_unquantized_weight(torch.float16)
+        assert w.shape == (N, K)
+        assert w.device.type == 'cuda'
+        w_ref = _dequant_nvfp4(bits.cuda(), scale.cuda(), gs.cuda())
+        err = (w.float() - w_ref.float()).abs().max().item()
+        assert err < 1e-2 * w_ref.abs().max().item() + 0.05, err
+
+    def test_forward_parity_device_resident(self):
+        torch.manual_seed(0)
+        K, N = 512, 256
+        module = TmQuantLinear(K, N, lane='nvfp4', bias=False, device=torch.device('cuda'),
+                               cpu_resident=False)
+        bits, scale, gs = _quantize_nvfp4(torch.randn(N, K) * 0.05)
+        module.weight_packed.data.copy_(bits.cuda())
+        module.weight_scale.data.copy_(scale.cuda())
+        module.weight_global_scale.data[0] = gs.cuda()
+        module.update_weights()
+
+        x = torch.randn(8, K, dtype=torch.bfloat16, device='cuda')
+        out = module(x)
+        w_ref = _dequant_nvfp4(bits.cuda(), scale.cuda(), gs.cuda())
+        ref = x.float() @ w_ref.T
+        err = (out.float() - ref).abs().max().item()
+        assert err < 1e-2 * ref.abs().max().item() + 0.05, err
+
+    def test_default_stays_cpu_direct(self):
+        module = TmQuantLinear(256, 64, lane='nvfp4', bias=False, device=torch.device('cuda'))
+        assert module.weight_packed.device.type == 'cpu'
         assert module.weight_scale.device.type == 'cpu'

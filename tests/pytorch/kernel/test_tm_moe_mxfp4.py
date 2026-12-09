@@ -18,6 +18,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from lmdeploy import turbomind
+
+if not turbomind.is_available():
+    pytest.skip('TurboMind is not built', allow_module_level=True)
+
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 
 NUM_EXPERTS = 8

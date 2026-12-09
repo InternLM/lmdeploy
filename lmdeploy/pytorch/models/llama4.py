@@ -21,6 +21,7 @@ from lmdeploy.pytorch.nn.moe import build_fused_moe
 from lmdeploy.pytorch.nn.rotary_embedding import get_rope_theta
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
 
@@ -30,8 +31,10 @@ class Llama4TextAttention(nn.Module):
     def __init__(self,
                  config: Llama4TextConfig,
                  layer_idx: int,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 quant_config: dict = None):
         super().__init__()
 
         self.config = config
@@ -57,6 +60,8 @@ class Llama4TextAttention(nn.Module):
             bias=self.attn_bias,
             dtype=dtype,
             device=device,
+            quant_config=quant_config,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
@@ -74,7 +79,9 @@ class Llama4TextAttention(nn.Module):
                                            bias=self.attn_bias,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           quant_config=quant_config,
+                                           prefix=add_prefix('o_proj', prefix))
 
         if self.config.use_qk_norm and self.use_rope:
             self.qk_norm = RMSNorm(self.head_dim, eps=1e-6, dtype=dtype, device=device)
@@ -134,10 +141,12 @@ class Llama4TextMLP(nn.Module):
     def __init__(self,
                  config: Llama4TextConfig,
                  intermediate_size: int = None,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
                  device: torch.device = None,
                  is_tp: bool = True,
-                 all_reduce: bool = True):
+                 all_reduce: bool = True,
+                 quant_config: dict = None):
         super().__init__()
 
         if intermediate_size is None:
@@ -151,12 +160,15 @@ class Llama4TextMLP(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=is_tp,
+            quant_config=quant_config,
         )
         # gate up
         self.gate_up_proj = build_merged_colwise_linear(
             config.hidden_size,
             [intermediate_size, intermediate_size],
             **mlp_args,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -168,6 +180,7 @@ class Llama4TextMLP(nn.Module):
             config.hidden_size,
             all_reduce=all_reduce,
             **mlp_args,
+            prefix=add_prefix('down_proj', prefix),
         )
 
     def forward(self, x):
@@ -180,7 +193,11 @@ class Llama4TextMLP(nn.Module):
 class Llama4TextMoe(nn.Module):
     """attention."""
 
-    def __init__(self, config: Llama4TextConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: Llama4TextConfig,
+                 prefix: str = '',
+                 dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         self.config = config
@@ -197,7 +214,14 @@ class Llama4TextMoe(nn.Module):
             device=device,
             is_tp=False,
             quant_config=None,
+            prefix=add_prefix('router', prefix),
         )
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('gate_proj', 'up_proj', 'down_proj')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -208,8 +232,14 @@ class Llama4TextMoe(nn.Module):
             device=device,
             all_reduce=False,
             quant_config=quantization_config,
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
-        self.shared_expert = Llama4TextMLP(config, dtype=dtype, device=device, is_tp=True, all_reduce=False)
+        self.shared_expert = Llama4TextMLP(config, prefix=add_prefix('shared_expert', prefix),
+                                           dtype=dtype,
+                                           device=device,
+                                           is_tp=True,
+                                           all_reduce=False)
 
         dist_config = dist.get_dist_manager().current_config()
         self.tp = dist_config.tp
@@ -253,22 +283,33 @@ class Llama4TextDecoderLayer(nn.Module):
     def __init__(self,
                  config: Llama4TextConfig,
                  layer_idx: int,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 quant_config: dict = None):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
-        self.self_attn = Llama4TextAttention(config, layer_idx, dtype=dtype, device=device)
+        self.self_attn = Llama4TextAttention(config,
+                                             layer_idx,
+                                             prefix=add_prefix('self_attn', prefix),
+                                             dtype=dtype,
+                                             device=device,
+                                             quant_config=quant_config)
         self.use_chunked_attention = int((layer_idx + 1) % 4 != 0)  # <=> use rope
         self.is_moe_layer = layer_idx in config.moe_layers
         if self.is_moe_layer:  # the 128E model interleaves dense / sparse
-            self.feed_forward = Llama4TextMoe(config, dtype=dtype, device=device)
+            self.feed_forward = Llama4TextMoe(config, prefix=add_prefix('feed_forward', prefix),
+                                              dtype=dtype,
+                                              device=device)
         else:
             self.feed_forward = Llama4TextMLP(config,
                                               intermediate_size=config.intermediate_size_mlp,
+                                              prefix=add_prefix('feed_forward', prefix),
                                               dtype=dtype,
-                                              device=device)
+                                              device=device,
+                                              quant_config=quant_config)
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
@@ -308,7 +349,12 @@ class Llama4TextDecoderLayer(nn.Module):
 class Llama4TextModel(nn.Module):
     """Llama4 text model."""
 
-    def __init__(self, config: Llama4TextConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: Llama4TextConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = '',
+                 quant_config: dict = None):
         super().__init__()
 
         self.padding_idx = config.pad_token_id
@@ -319,9 +365,15 @@ class Llama4TextModel(nn.Module):
                                          self.padding_idx,
                                          dtype=dtype,
                                          device=device)
+        if quant_config is None:
+            quant_config = getattr(config, 'quantization_config', None)
         self.layers = nn.ModuleList([
-            Llama4TextDecoderLayer(config, layer_idx, dtype=dtype, device=device)
-            for layer_idx in range(config.num_hidden_layers)
+            Llama4TextDecoderLayer(config,
+                                   layer_idx,
+                                   prefix=add_prefix(f'model.layers.{layer_idx}', prefix),
+                                   dtype=dtype,
+                                   device=device,
+                                   quant_config=quant_config) for layer_idx in range(config.num_hidden_layers)
         ])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
 
@@ -375,13 +427,21 @@ class Llama4ForCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.ctx_mgr = ctx_mgr
-        self.model = Llama4TextModel(config, dtype=dtype, device=device)
+        # The VLM checkpoint roots the text tower at `language_model.` (the
+        # inner model already contributes `model.layers.N`); the bare-text
+        # spelling stays the default for any standalone use.
+        self.model = Llama4TextModel(config,
+                                     dtype=dtype,
+                                     device=device,
+                                     prefix='language_model',
+                                     quant_config=getattr(config, 'quantization_config', None))
         self.vocab_size = config.vocab_size
         self.lm_head = build_rowwise_linear(config.hidden_size,
                                             config.vocab_size,
                                             bias=False,
                                             device=device,
-                                            dtype=dtype)
+                                            dtype=dtype,
+                                            prefix=add_prefix('lm_head', 'language_model'))
 
     def forward(
         self,
@@ -500,7 +560,8 @@ def vision_apply_rotary_emb(
 class Llama4VisionAttention(nn.Module):
     """Vision attn."""
 
-    def __init__(self, config: Llama4VisionConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Llama4VisionConfig, prefix: str = '', dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         self.config = config
         self.embed_dim = config.hidden_size
@@ -517,6 +578,7 @@ class Llama4VisionAttention(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=True,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         # o_proj
@@ -525,7 +587,8 @@ class Llama4VisionAttention(nn.Module):
                                            bias=True,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('o_proj', prefix))
 
     def forward(
         self,
@@ -570,7 +633,8 @@ class Llama4VisionAttention(nn.Module):
 class Llama4VisionMLP(nn.Module):
     """Vision mlp."""
 
-    def __init__(self, config: Llama4VisionConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Llama4VisionConfig, prefix: str = '', dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         self.config = config
         self.activation_fn = nn.GELU()
@@ -579,13 +643,15 @@ class Llama4VisionMLP(nn.Module):
                                         bias=True,
                                         dtype=dtype,
                                         device=device,
-                                        is_tp=True)
+                                        is_tp=True,
+                                        prefix=add_prefix('fc1', prefix))
         self.fc2 = build_rowwise_linear(config.intermediate_size,
                                         config.hidden_size,
                                         bias=True,
                                         dtype=dtype,
                                         device=device,
-                                        is_tp=True)
+                                        is_tp=True,
+                                        prefix=add_prefix('fc2', prefix))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """forward."""
@@ -598,12 +664,15 @@ class Llama4VisionMLP(nn.Module):
 class Llama4VisionEncoderLayer(nn.Module):
     """Vision encoder layer."""
 
-    def __init__(self, config: Llama4VisionConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Llama4VisionConfig, prefix: str = '', dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         self.config = config
 
-        self.self_attn = Llama4VisionAttention(config, dtype=dtype, device=device)
-        self.mlp = Llama4VisionMLP(config, dtype=dtype, device=device)
+        self.self_attn = Llama4VisionAttention(config, prefix=add_prefix('self_attn', prefix),
+                                               dtype=dtype,
+                                               device=device)
+        self.mlp = Llama4VisionMLP(config, prefix=add_prefix('mlp', prefix), dtype=dtype, device=device)
 
         self.input_layernorm = nn.LayerNorm(config.hidden_size, dtype=dtype, device=device)
         self.post_attention_layernorm = nn.LayerNorm(config.hidden_size, dtype=dtype, device=device)
@@ -637,11 +706,14 @@ class Llama4VisionEncoderLayer(nn.Module):
 class Llama4VisionEncoder(nn.Module):
     """Vision encoder."""
 
-    def __init__(self, config: Llama4VisionConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Llama4VisionConfig, prefix: str = '', dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         self.config = config
-        self.layers = nn.ModuleList(
-            [Llama4VisionEncoderLayer(config, dtype=dtype, device=device) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([
+            Llama4VisionEncoderLayer(config, prefix=add_prefix(f'layers.{idx}', prefix), dtype=dtype, device=device)
+            for idx in range(config.num_hidden_layers)
+        ])
 
     def forward(
         self,
@@ -679,7 +751,8 @@ def pixel_shuffle(input_tensor: torch.Tensor, shuffle_ratio: int):
 
 class Llama4VisionMLP2(torch.nn.Module):
 
-    def __init__(self, config: Llama4VisionConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Llama4VisionConfig, prefix: str = '', dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
@@ -688,13 +761,15 @@ class Llama4VisionMLP2(torch.nn.Module):
                                         bias=False,
                                         dtype=dtype,
                                         device=device,
-                                        is_tp=True)
+                                        is_tp=True,
+                                        prefix=add_prefix('fc1', prefix))
         self.fc2 = build_rowwise_linear(config.projector_output_dim,
                                         config.projector_output_dim,
                                         bias=False,
                                         dtype=dtype,
                                         device=device,
-                                        is_tp=True)
+                                        is_tp=True,
+                                        prefix=add_prefix('fc2', prefix))
         self.activation_fn = nn.GELU()  # ACT2FN[config.hidden_act]
 
     def forward(self, hidden_states):
@@ -706,12 +781,13 @@ class Llama4VisionMLP2(torch.nn.Module):
 
 class Llama4VisionPixelShuffleMLP(nn.Module):
 
-    def __init__(self, config: Llama4VisionConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Llama4VisionConfig, prefix: str = '', dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         self.pixel_shuffle_ratio = config.pixel_shuffle_ratio
         self.inner_dim = int(config.projector_input_dim // (self.pixel_shuffle_ratio**2))
         self.output_dim = config.projector_output_dim
-        self.mlp = Llama4VisionMLP2(config, dtype=dtype, device=device)
+        self.mlp = Llama4VisionMLP2(config, prefix=add_prefix('mlp', prefix), dtype=dtype, device=device)
 
     def forward(self, encoded_patches: torch.Tensor) -> torch.Tensor:
         encoded_patches = pixel_shuffle(encoded_patches, self.pixel_shuffle_ratio)
@@ -721,7 +797,11 @@ class Llama4VisionPixelShuffleMLP(nn.Module):
 class Llama4VisionModel(nn.Module):
     """Llama4 vision model."""
 
-    def __init__(self, config: Llama4VisionConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: Llama4VisionConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         self.image_size = config.image_size
@@ -744,8 +824,11 @@ class Llama4VisionModel(nn.Module):
         self.layernorm_post = nn.LayerNorm(self.hidden_size, dtype=dtype, device=device)
 
         # encoders
-        self.model = Llama4VisionEncoder(config, dtype=dtype, device=device)
-        self.vision_adapter = Llama4VisionPixelShuffleMLP(config, dtype=dtype, device=device)
+        self.model = Llama4VisionEncoder(config, prefix=add_prefix('model', prefix), dtype=dtype, device=device)
+        self.vision_adapter = Llama4VisionPixelShuffleMLP(config,
+                                                          prefix=add_prefix('vision_adapter', prefix),
+                                                          dtype=dtype,
+                                                          device=device)
 
     def get_input_embeddings(self):
         """This function is used to fetch the first embedding layer to activate
@@ -809,7 +892,7 @@ class Llama4ForConditionalGeneration(nn.Module, CudaGraphMixin):
         self.config = config
         self.ctx_mgr = ctx_mgr
 
-        self.vision_model = Llama4VisionModel(config.vision_config, dtype=dtype, device=device)
+        self.vision_model = Llama4VisionModel(config.vision_config, dtype=dtype, device=device, prefix='vision_model')
 
         self.multi_modal_projector = Llama4MultiModalProjector(config, dtype=dtype, device=device)
 
@@ -825,6 +908,13 @@ class Llama4ForConditionalGeneration(nn.Module, CudaGraphMixin):
         quant_config = getattr(config, 'quantization_config', None)
 
         if quant_config is None:
+            return config
+        if quant_config.get('quant_method') not in (None, 'smooth_quant'):
+            # A real quantized checkpoint (ct/gptq/...): the text tower keeps
+            # it -- both the ignore rules and the quant dispatch read this
+            # config. Only the smooth-quant publisher path is rewritten.
+            text_config = config.text_config
+            setattr(text_config, 'quantization_config', quant_config)
             return config
 
         quantization_config = dict(

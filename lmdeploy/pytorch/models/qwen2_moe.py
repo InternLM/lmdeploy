@@ -16,6 +16,7 @@ from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_pr
 from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
 
@@ -23,7 +24,11 @@ from .utils.model import DeployModelMixinV1, build_embedding
 class Qwen2MoeAttention(nn.Module):
     """Rewrite module of Qwen2MoeAttention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -41,6 +46,7 @@ class Qwen2MoeAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         # rotary embedding
@@ -62,7 +68,8 @@ class Qwen2MoeAttention(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('o_proj', prefix))
 
     def forward(
         self,
@@ -116,7 +123,8 @@ class Qwen2MoeMLP(nn.Module):
                  dtype: torch.dtype = None,
                  device: torch.device = None,
                  is_tp: bool = True,
-                 all_reduce: bool = True):
+                 all_reduce: bool = True,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         if intermediate_size is None:
@@ -130,6 +138,8 @@ class Qwen2MoeMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=is_tp,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -143,7 +153,8 @@ class Qwen2MoeMLP(nn.Module):
                                               dtype=dtype,
                                               device=device,
                                               is_tp=is_tp,
-                                              all_reduce=all_reduce)
+                                              all_reduce=all_reduce,
+                                              prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -159,7 +170,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         self.layer_idx = layer_idx
@@ -177,6 +189,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=False,
+            prefix=add_prefix('gate', prefix),
         )
 
         self.softmax_topk = SoftmaxTopK(
@@ -184,6 +197,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             n_groups=getattr(config, 'router_n_groups', -1),
         )
 
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('gate_proj', 'up_proj', 'down_proj')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -194,6 +213,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             device=device,
             quant_config=quantization_config,
             all_reduce=ep_routed_reduce_required(),
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
 
         intermediate_size = config.shared_expert_intermediate_size
@@ -204,13 +225,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             device=device,
             is_tp=True,
             all_reduce=False,
+            prefix=add_prefix('shared_expert', prefix),
         )
         self.shared_expert_gate = build_rowwise_linear(config.hidden_size,
                                                        1,
                                                        bias=False,
                                                        dtype=dtype,
                                                        device=device,
-                                                       all_reduce=False)
+                                                       all_reduce=False,
+                                                       prefix=add_prefix('shared_expert_gate', prefix))
         world_size, _ = get_tp_world_rank()
         # Plain EP (dp == 1, moe_tp == 1): the route hands back a complete
         # routed result and only the attn-TP-sharded shared expert needs a
@@ -270,20 +293,32 @@ class Qwen2MoeDecoderLayer(nn.Module):
                  config: PretrainedConfig,
                  layer_idx: int,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = Qwen2MoeAttention(config, dtype=dtype, device=device)
+        self.self_attn = Qwen2MoeAttention(config,
+                                           dtype=dtype,
+                                           device=device,
+                                           prefix=f'model.layers.{layer_idx}.self_attn')
 
         # build MLP
         if (layer_idx not in config.mlp_only_layers) and (config.num_experts
                                                           > 0) and ((layer_idx + 1) % config.decoder_sparse_step == 0):
-            self.mlp = Qwen2MoeSparseMoeBlock(config, layer_idx=layer_idx, dtype=dtype, device=device)
+            self.mlp = Qwen2MoeSparseMoeBlock(config,
+                                              layer_idx=layer_idx,
+                                              dtype=dtype,
+                                              device=device,
+                                              prefix=f'model.layers.{layer_idx}.mlp')
         else:
-            self.mlp = Qwen2MoeMLP(config, intermediate_size=config.intermediate_size, dtype=dtype, device=device)
+            self.mlp = Qwen2MoeMLP(config,
+                                   intermediate_size=config.intermediate_size,
+                                   dtype=dtype,
+                                   device=device,
+                                   prefix=f'model.layers.{layer_idx}.mlp')
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -344,7 +379,7 @@ class Qwen2MoeModel(nn.Module):
 
         # build all decode layers
         self.layers = nn.ModuleList([
-            Qwen2MoeDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            Qwen2MoeDecoderLayer(config, layer_idx, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}')
             for layer_idx in range(config.num_hidden_layers)
         ])
 
@@ -423,7 +458,12 @@ class Qwen2MoeForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         # build model
         self.model = Qwen2MoeModel(config, dtype=dtype, device=device)
         # build lm_head
-        self.lm_head = self.build_lm_head(config.hidden_size, config.vocab_size, bias=False, dtype=dtype, device=device)
+        self.lm_head = self.build_lm_head(config.hidden_size,
+                                          config.vocab_size,
+                                          bias=False,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,
