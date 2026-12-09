@@ -114,7 +114,13 @@ if [[ "$operation" == patch ]]; then
         echo "Could not identify the LMDeploy version in $sha" >&2
         exit 1
     fi
-    router_version=$(git show "$sha:docker/prepare_3rdparty_wheel.sh" | sed -n 's/^ROUTER_VERSION=//p')
+    router_requirements=requirements/docker/router.txt
+    if git cat-file -e "$sha:$router_requirements" 2>/dev/null; then
+        router_version=$(git show "$sha:$router_requirements" |
+            sed -nE 's|^lmdeploy-router[[:space:]]+@[[:space:]]+[^[:space:]]*/lmdeploy_router-([^/-]+)-[^[:space:]]+\.whl.*|\1|p')
+    else
+        router_version=$(git show "$sha:docker/prepare_3rdparty_wheel.sh" | sed -n 's/^ROUTER_VERSION=//p')
+    fi
     if [[ ! "$router_version" =~ ^[0-9][a-zA-Z0-9._+-]*$ ]]; then
         echo "Could not identify a pinned Router wheel version in $sha" >&2
         exit 1
