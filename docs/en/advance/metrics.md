@@ -146,11 +146,13 @@ The LMDeploy dashboard is pre-configured and should be available automatically.
 
 1. **Start your LMDeploy server with metrics enabled**
 
+First install [LMDeploy Router](../llm/proxy_server.md#installation).
+
 As an example, we use the model `Qwen/Qwen2.5-7B-Instruct` with `DP=2, TP=2`. Start the service as follows:
 
 ```bash
-# Proxy server
-lmdeploy serve proxy --server-port 8000 --routing-strategy 'min_expected_latency' --serving-strategy Hybrid --log-level INFO
+# LMDeploy Router
+lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin
 
 # API server
 LMDEPLOY_DP_MASTER_ADDR=127.0.0.1 \
@@ -160,12 +162,12 @@ lmdeploy serve api_server \
     --backend pytorch \
     --tp 2 \
     --dp 2 \
-    --proxy-url http://0.0.0.0:8000 \
+    --proxy-url http://127.0.0.1:8000 \
     --nnodes 1 \
     --node-rank 0
 ```
 
-You should be able to see multiple API servers added to the proxy server list. Details can be found in `lmdeploy/serve/proxy/proxy_config.json`.
+Query `http://127.0.0.1:8000/list_workers` to find all API server addresses managed by the router.
 
 For example, you may have the following API servers:
 

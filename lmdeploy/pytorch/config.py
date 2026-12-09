@@ -9,6 +9,7 @@ from typing import Any, Literal
 import torch
 
 from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 from lmdeploy.utils import get_logger, is_bf16_supported
@@ -152,6 +153,7 @@ class BackendConfig:
     piecewise_cudagraph_max_tokens: int | None = None
     enable_deterministic: bool = False
     moe_backend: str = 'default'
+    model_loader_extra_config: dict[str, Any] | None = None
 
 
 @dataclass
@@ -245,6 +247,23 @@ class CacheConfig:
     def needs_prefix_cache_identity(self) -> bool:
         """Local APC and Mooncake Store need stable multimodal identities."""
         return self.enable_prefix_caching or self.use_mooncake_store
+
+    @property
+    def store_checkpoint_interval(self) -> int:
+        """Spacing for optional tail-relative Mooncake prefill checkpoints."""
+        if (not self.use_mooncake_store or not self.kv_transfer_config.is_kv_producer
+                or not self.prefill_save_last_only or self.compact_state_capacity is None
+                or self.compact_state_capacity.runtime_is_auxiliary):
+            return 0
+        if envs.store_checkpoint_keep < -1:
+            raise ValueError('LMDEPLOY_STORE_CHECKPOINT_KEEP must be -1 or a nonnegative grid point count')
+        interval = envs.store_checkpoint_interval
+        if interval <= 0 or envs.store_checkpoint_keep == 0:
+            return 0
+        if interval % 64 or interval % self.prefill_save_alignment:
+            raise ValueError('Store checkpoint interval must align to both the compact stride (64) '
+                             'and prefill saves')
+        return interval
 
     @property
     def enable_decode_checkpoints(self) -> bool:

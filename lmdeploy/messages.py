@@ -12,6 +12,7 @@ from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 
 from .tokenizer import Tokenizer
+from .trace import PrefillMetrics
 from .utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -555,6 +556,8 @@ class PytorchEngineConfig:
             substituted by the mapping ones
         download_dir: Directory to download and load the weights,
             default to the default cache directory of huggingface.
+        model_loader_extra_config: Run:ai S3 loader options (distributed,
+            concurrency, memory_limit). distributed=true shares reads across GPU ranks.
         revision: The specific model version to use.
             It can be a branch name, a tag name, or a commit id.
             If unspecified, will use the default version.
@@ -629,6 +632,7 @@ class PytorchEngineConfig:
     eager_mode: bool = False
     custom_module_map: dict[str, str] = None
     download_dir: str = None
+    model_loader_extra_config: dict[str, Any] | None = field(default=None, kw_only=True)
     revision: str = None
     quant_policy: QuantPolicy = QuantPolicy.NONE
     distributed_executor_backend: str = None
@@ -911,6 +915,9 @@ class RequestMetrics:
     spec_info: dict[str, Any] | None = None
     cached_tokens: int = 0
     first_token_timestamp: float = 0.0
+    # Keep absent summaries out of per-token pickle payloads. The first API
+    # read after an accepted prefill attaches the summary only once.
+    prefill: PrefillMetrics | None = field(default=None, init=False)
 
 
 @dataclass

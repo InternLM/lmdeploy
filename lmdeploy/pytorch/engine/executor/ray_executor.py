@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import contextlib
+import copy
 import os
 from collections import deque
 from typing import Any
@@ -20,7 +21,7 @@ from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
 from lmdeploy.pytorch.ray import WORKER_CUDA_PEERS, RayContext, get_device_str
 from lmdeploy.pytorch.utils import wait_for_async_tasks
-from lmdeploy.utils import get_logger, try_import_deeplink
+from lmdeploy.utils import get_logger, get_model, get_runai_model_uri, try_import_deeplink
 
 from .base import ExecutorBase, _WorkerCachePlanSizes
 from .base_worker import WorkerWrapperBase
@@ -73,14 +74,39 @@ def _update_env_cuda_alloc_conf(env_vars: dict):
     env_vars['PYTORCH_CUDA_ALLOC_CONF'] = cuda_alloc_conf
 
 
-def _update_runtime_envs(runtime_env: dict):
+def _update_runtime_envs(runtime_env: dict, include_runai: bool = False):
     """Update runtime envs."""
-    new_envs = _envs.get_all_envs()
+    new_envs = dict(_envs.get_all_envs())
+    if include_runai:
+        # Ray actors need S3 settings, but credentials must stay out of Ray's job spec.
+        s3_keys = {
+            'AWS_ENDPOINT_URL', 'AWS_ENDPOINT_URL_S3', 'AWS_DEFAULT_REGION', 'AWS_REGION', 'AWS_PROFILE',
+            'AWS_EC2_METADATA_DISABLED', 'AWS_S3_ADDRESSING_STYLE', 'AWS_CA_BUNDLE',
+            'AWS_CONFIG_FILE', 'AWS_SHARED_CREDENTIALS_FILE',
+            'RUNAI_STREAMER_S3_ENDPOINT', 'RUNAI_STREAMER_S3_UNSIGNED',
+            'RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING', 'RUNAI_STREAMER_CONCURRENCY',
+            'RUNAI_STREAMER_MEMORY_LIMIT', 'RUNAI_STREAMER_NO_BOTO3_SESSION',
+            'LMDEPLOY_RUNAI_CACHE_DIR', 'NO_PROXY', 'no_proxy',
+        }
+        new_envs.update({key: value for key, value in os.environ.items()
+                         if key in s3_keys})
     env_vars: dict = runtime_env.get('env_vars', {})
     env_vars.update(new_envs)
     _update_env_cuda_alloc_conf(env_vars)
     runtime_env['env_vars'] = env_vars
     return runtime_env
+
+
+def _prepare_runai_worker_paths(model_path, specdecode_config, runai_model_uri, runai_draft_uri):
+    """Resolve S3 metadata in each Ray worker's own filesystem."""
+    if runai_model_uri is not None:
+        cache_dir = os.path.dirname(model_path)
+        model_path = get_model(runai_model_uri, download_dir=cache_dir)
+    if runai_draft_uri is not None:
+        specdecode_config = copy.copy(specdecode_config)
+        cache_dir = os.path.dirname(specdecode_config.model)
+        specdecode_config.model = get_model(runai_draft_uri, download_dir=cache_dir)
+    return model_path, specdecode_config
 
 
 def _update_runtime_env_nsys(runtime_env: dict):
@@ -136,10 +162,15 @@ class RayWorkerWrapper(WorkerWrapperBase):
         dtype: str = 'auto',
         log_level: int = 30,
         specdecode_config: SpecDecodeConfig = None,
-        trust_remote_code: bool = False
+        trust_remote_code: bool = False,
+        runai_model_uri: str = None,
+        runai_draft_uri: str = None,
     ):
         init_backend(device_type)
         try_import_deeplink(device_type)
+
+        model_path, specdecode_config = _prepare_runai_worker_paths(model_path, specdecode_config,
+                                                                    runai_model_uri, runai_draft_uri)
 
         super().__init__(
             model_path=model_path,
@@ -307,6 +338,9 @@ class RayExecutor(ExecutorBase):
             # create workerwrapper actors
             worker_kwargs = dict(
                 model_path=model_path,
+                runai_model_uri=get_runai_model_uri(model_path),
+                runai_draft_uri=(get_runai_model_uri(specdecode_config.model)
+                                 if specdecode_config is not None and specdecode_config.model else None),
                 cache_config=cache_config,
                 model_config=model_config,
                 backend_config=backend_config,
@@ -735,6 +769,7 @@ class RayExecutor(ExecutorBase):
 
     def _init_workers_ray(self, placement_group: PlacementGroup, worker_kwargs: dict):
         """Init worker ray."""
+        include_runai = bool(worker_kwargs.get('runai_model_uri') or worker_kwargs.get('runai_draft_uri'))
         device_str = get_device_str()
         bundle_indices = []
         if not _envs.ray_external_pg_bundles:
@@ -772,7 +807,7 @@ class RayExecutor(ExecutorBase):
 
             if device_str == 'GPU':
                 runtime_env = dict()
-                runtime_env = _update_runtime_envs(runtime_env)
+                runtime_env = _update_runtime_envs(runtime_env, include_runai=include_runai)
                 if self._needs_symm_mem_device_setup:
                     # Symmetric-memory IPC needs peer GPUs to stay visible.
                     # Keep the inherited visibility and bind each actor below.
@@ -789,7 +824,7 @@ class RayExecutor(ExecutorBase):
                 )(RayWorkerWrapper).remote(**worker_kwargs)
             else:
                 runtime_env = dict()
-                runtime_env = _update_runtime_envs(runtime_env)
+                runtime_env = _update_runtime_envs(runtime_env, include_runai=include_runai)
                 worker = ray.remote(
                     num_cpus=0,
                     num_gpus=0,

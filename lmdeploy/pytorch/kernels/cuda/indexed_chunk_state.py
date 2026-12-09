@@ -504,14 +504,14 @@ def indexed_chunk_state_fwd(
     # never clone/restore the pool to make benchmarking appear side-effect free.
     kernel = _indexed_chunk_state_kernel
     launch = dict(BV=32, num_warps=2, num_stages=2)
-    # Offline H200 validation: long, single-request GLM KDA prefill is register-heavy
+    # Offline H200 validation: long GLM KDA and Qwen3.5 GDN prefills are register-heavy
     # at two warps. Four warps preserve the value tile and chunk arithmetic while
     # reducing register pressure. Keep every unvalidated geometry conservative.
-    if (IS_NVIDIA_HOPPER and count == 1 and length >= 512
-            and _is_h200(k.device)
-            and heads == value_heads and heads in (8, 64) and dim == value_dim == 128
-            and state_v_first and gk is not None and g is None
-            and k.dtype == torch.bfloat16 and pool.dtype == torch.float32):
+    if (IS_NVIDIA_HOPPER and length >= 512 and _is_h200(k.device)
+            and dim == value_dim == 128 and state_v_first
+            and k.dtype == torch.bfloat16 and pool.dtype == torch.float32
+            and ((count == 1 and heads == value_heads and heads in (8, 64) and gk is not None and g is None)
+                 or (value_heads == 32 and heads in (16, 32) and g is not None and gk is None))):
         launch['num_warps'] = 4
     kernel[grid](
         k, u, w, v_new, g, gk, h, pool, input_ids, final_ids, checkpoint_ids, checkpoint_offsets,

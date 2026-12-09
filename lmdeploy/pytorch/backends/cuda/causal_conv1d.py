@@ -10,6 +10,32 @@ from .step_metadata import register_piecewise_graph_impl
 from .utils import has_tilelang
 
 
+def update_prefill_conv_state(x, conv_state, gated_delta_meta):
+    """Write each row's final window and return its chronological input
+    history."""
+    state_ids = gated_delta_meta.state_ids
+    final_state = x[0, gated_delta_meta.conv_idx].transpose(-2, -1)
+    if gated_delta_meta.spec_conv_offsets is not None:
+        read_offsets, write_offsets = gated_delta_meta.spec_conv_offsets
+        channels = torch.arange(conv_state.size(1), device=conv_state.device)[None, :, None]
+        all_inits = conv_state[state_ids[:, None, None], channels, read_offsets[:, None, :]]
+    else:
+        all_inits = conv_state[state_ids, :, 1:]
+
+    all_inits.masked_fill_(gated_delta_meta.is_init[:, None, None], 0.0)
+    # A short prefill keeps its own history, including when that history
+    # was restored into a speculative ring buffer.
+    history = all_inits.gather(2, gated_delta_meta.conv_history_idx[:, None, :].expand(
+        -1, all_inits.size(1), -1))
+    final_state = torch.where(gated_delta_meta.conv_history_mask[:, None, :], history, final_state)
+    if gated_delta_meta.spec_conv_offsets is not None:
+        conv_state[state_ids[:, None, None], channels, write_offsets[:, None, :]] = final_state
+    else:
+        conv_state.index_copy_(0, state_ids, final_state)
+
+    return all_inits
+
+
 class CausalConv1dTilelangImpl(CausalConv1dImpl):
     """CausalConv1d update implementation."""
 
@@ -30,32 +56,12 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
         gated_delta_meta: GatedDeltaMeta,
         activation: str,
     ) -> torch.Tensor:
-        state_ids = gated_delta_meta.state_ids
-
         assert x.dim() == 3
         if weight.dim() == 3:
             assert weight.size(1) == 1
             weight = weight[:, 0]
 
-        final_state = x[0, gated_delta_meta.conv_idx].transpose(-2, -1)
-        if gated_delta_meta.spec_conv_offsets is not None:
-            read_offsets, write_offsets = gated_delta_meta.spec_conv_offsets
-            channels = torch.arange(conv_state.size(1), device=conv_state.device)[None, :, None]
-            all_inits = conv_state[state_ids[:, None, None], channels, read_offsets[:, None, :]]
-        else:
-            all_inits = conv_state[state_ids, :, 1:]
-
-        all_inits.masked_fill_(gated_delta_meta.is_init[:, None, None], 0.0)
-        # A short prefill keeps its own history, including when that history
-        # was restored into a speculative ring buffer.
-        history = all_inits.gather(2, gated_delta_meta.conv_history_idx[:, None, :].expand(
-            -1, all_inits.size(1), -1))
-        final_state = torch.where(gated_delta_meta.conv_history_mask[:, None, :], history, final_state)
-        if gated_delta_meta.spec_conv_offsets is not None:
-            conv_state[state_ids[:, None, None], channels, write_offsets[:, None, :]] = final_state
-        else:
-            conv_state.index_copy_(0, state_ids, final_state)
-
+        all_inits = update_prefill_conv_state(x, conv_state, gated_delta_meta)
         output = self.conv1d_fn(
             x.transpose(-2, -1),
             weight,
