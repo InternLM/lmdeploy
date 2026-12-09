@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
+from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.openai.errors import create_error_response
 from lmdeploy.serve.openai.protocol import (
     AbortRequest,
@@ -211,7 +212,10 @@ def register(router: APIRouter, server_context) -> None:
                 HTTPStatus.BAD_REQUEST,
                 'The "level" query parameter must be 1 or 2.')
         async_engine = server_context.async_engine
-        await async_engine.sleep(level)
+        try:
+            await async_engine.sleep(level)
+        except RequestError as exc:
+            return create_error_response(exc.status_code, exc.message)
         return Response(status_code=200)
 
     @router.post('/wakeup', dependencies=[Depends(validate_json_request)])

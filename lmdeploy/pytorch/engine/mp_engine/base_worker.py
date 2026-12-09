@@ -197,6 +197,10 @@ class EngineWorkerBase:
         """
         return self.engine.p2p_drop_connect(drop_conn_request)
 
+    async def get_sleep_error(self, level: int = 1) -> str | None:
+        """Forward the side-effect-free sleep capability query."""
+        return await self.engine.get_sleep_error(level)
+
     async def sleep(self, level: int = 1):
         """sleep."""
         return await self.engine.sleep(level)

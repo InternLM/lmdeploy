@@ -56,3 +56,26 @@ def test_flash_distributed_rejects_unqualified_pair(object_name, field, value):
 def test_flash_distributed_rejects_cross_replica_dense_collectives(dist, message):
     with pytest.raises(ValueError, match=message):
         validate_dflash2_dist_config(*pair(), dist)
+
+
+@pytest.mark.parametrize('architecture', ['DFlashDraftModel', 'DFlash2DraftModel'])
+@pytest.mark.parametrize('empty_init', [False, True])
+def test_empty_init_dflash2_rejected_before_worker_allocation(monkeypatch, tmp_path, architecture, empty_init):
+    from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+    from lmdeploy.pytorch.backends.cuda import attention
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.spec_decode import config as module
+
+    draft = SimpleNamespace(model_config=SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=[architecture], head_dim=128)))
+    monkeypatch.setattr(module.SpecDecodeConfig, 'from_config', lambda **kwargs: draft)
+    monkeypatch.setattr(attention, '_enable_fa3', lambda *args: True)
+    kwargs = dict(target_model='target',
+                  speculative_config=SpeculativeConfig(method='dflash', model=str(tmp_path), num_speculative_tokens=2),
+                  engine_config=PytorchEngineConfig(empty_init=empty_init, distributed_executor_backend='ray'),
+                  cache_config=CacheConfig(1, 64, 0, 8), dist_config=DistConfig())
+    if empty_init and architecture == 'DFlash2DraftModel':
+        with pytest.raises(ValueError, match='DFlash2.*empty_init'):
+            module.build_specdecode_config(**kwargs)
+    else:
+        assert module.build_specdecode_config(**kwargs) is draft

@@ -323,3 +323,66 @@ def test_request_generation_reuse_is_rejected_even_with_same_tokens_and_position
         q.validate(torch.tensor([[0]]), torch.tensor([[1]]), torch.tensor([7]), torch.tensor([101]))
     moved = q.clone().merge(q).select(torch.tensor([1, 0]))
     assert moved.sequence_ids.tolist() == [100, 100]
+
+
+@pytest.mark.parametrize('field', [
+    'conv_kernel_size', 'conv_group_size', 'selector_rank', 'selector_top_k', 'block_size', 'mask_token_id',
+])
+def test_top_level_config_is_normalized_for_consumers(field):
+    cfg = config()
+    expected = cfg.dflash_config.copy()
+    setattr(cfg, field, cfg.dflash_config.pop(field))
+    assert parse_dflash_config(cfg, 7, 4) == ((0, 2), 4)
+    assert cfg.dflash_config == expected
+    # These consumers index the normalized dictionary rather than HF attributes.
+    selector = CandidateSelector(cfg, dtype=torch.float32)
+    conv = DFlashGroupedConv(cfg.hidden_size, cfg.dflash_config['conv_kernel_size'],
+                            cfg.dflash_config['conv_group_size'])
+    assert selector.top_k == 3
+    assert conv.group_size == 2
+
+
+@pytest.mark.parametrize('field', [
+    'conv_kernel_size', 'conv_group_size', 'selector_rank', 'selector_top_k', 'block_size', 'mask_token_id',
+])
+def test_nested_config_retains_precedence_over_top_level(field):
+    cfg = config()
+    setattr(cfg, field, -1)
+    assert parse_dflash_config(cfg, 7, 4) == ((0, 2), 4)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('conv_kernel_size', 0), ('conv_group_size', 3), ('selector_rank', True),
+    ('selector_top_k', 6), ('block_size', 2), ('mask_token_id', 5), ('mask_token_id', True),
+])
+def test_invalid_top_level_config_is_rejected(field, value):
+    cfg = config()
+    cfg.dflash_config.pop(field)
+    setattr(cfg, field, value)
+    with pytest.raises(ValueError):
+        parse_dflash_config(cfg, 7, 4)
+
+
+@pytest.mark.parametrize('response_format', [None, {}, {'type': 'text'}, {'type': 'json_object'}])
+def test_python_response_format_admission(response_format):
+    from unittest.mock import Mock
+
+    from lmdeploy.messages import GenerationConfig, ResponseType
+    from lmdeploy.pytorch.engine.engine import Engine
+    from lmdeploy.pytorch.messages import SamplingParam
+
+    engine = Engine.__new__(Engine)
+    engine.specdecode_config = SimpleNamespace(method='dflash', model_config=SimpleNamespace(hf_config=config()))
+    engine.scheduler = None
+    engine._response = Mock()
+    engine._add_message = Mock()
+    param = SamplingParam.from_gen_config(GenerationConfig(response_format=response_format))
+    req = SimpleNamespace(data={'sampling_param': param, 'session_id': 1}, resp=object())
+    engine._on_add_message([req])
+    if response_format and response_format['type'] != 'text':
+        engine._response.assert_called_once()
+        assert engine._response.call_args.args[1] == ResponseType.NOT_SUPPORTED
+        engine._add_message.assert_not_called()
+    else:
+        engine._response.assert_not_called()
+        engine._add_message.assert_called_once()

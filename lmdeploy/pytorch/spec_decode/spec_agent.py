@@ -385,8 +385,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                 extra_inputs.proposal.validate(extra_inputs.output_draft_token_ids,
                                               model_inputs.input_ids.reshape(batch_size, -1),
                                               model_inputs.history_lengths, sampling_inputs.sequence_ids)
-                sampler_kwargs['draft_probs'] = extra_inputs.proposal.dense(
-                    processed_logits.size(-1), getattr(self, '_draft_probs_scratch', None))
+                if expanded_sampling_inputs.max_top_k != 1:
+                    sampler_kwargs['draft_probs'] = extra_inputs.proposal.dense(
+                        processed_logits.size(-1), getattr(self, '_draft_probs_scratch', None))
             else:
                 from .dflash_utils import is_dflash2
                 if is_dflash2(getattr(getattr(self.specdecode_config, 'model_config', None), 'hf_config', None)):

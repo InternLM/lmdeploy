@@ -116,17 +116,20 @@ def parse_dflash_config(draft_hf_config: Any, num_speculative_tokens: int,
     dflash_config = draft_hf_config.dflash_config
     _validate_dflash_v1_supported(draft_hf_config, dflash_config)
     if is_dflash2(draft_hf_config):
+        dflash_config = dflash_config.copy()
         for name in ('conv_kernel_size', 'conv_group_size', 'selector_rank', 'selector_top_k', 'block_size'):
             value = dflash_config.get(name, getattr(draft_hf_config, name, None))
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f'DFlash2 {name} must be a positive integer.')
+            dflash_config[name] = value
         if draft_hf_config.hidden_size % dflash_config['conv_group_size']:
             raise ValueError('DFlash2 hidden_size must be divisible by conv_group_size.')
         if dflash_config['selector_top_k'] > draft_hf_config.vocab_size:
             raise ValueError('DFlash2 selector_top_k must not exceed vocab_size.')
-        mask = dflash_config.get('mask_token_id')
+        mask = dflash_config.get('mask_token_id', getattr(draft_hf_config, 'mask_token_id', None))
         if isinstance(mask, bool) or not isinstance(mask, int) or not 0 <= mask < draft_hf_config.vocab_size:
             raise ValueError('DFlash2 mask_token_id must be a valid vocabulary ID.')
+        dflash_config['mask_token_id'] = mask
         if (isinstance(num_speculative_tokens, bool) or not isinstance(num_speculative_tokens, int)
                 or num_speculative_tokens < 1):
             raise ValueError('DFlash2 runtime block must be at least 2.')
@@ -170,6 +173,9 @@ def parse_dflash_config(draft_hf_config: Any, num_speculative_tokens: int,
             raise ValueError('DFlash target_layer_ids contains an out-of-range value: '
                              f'target_layer_ids[{pos}]={layer_id}, num_target_layers={num_target_layers}.')
 
+    if is_dflash2(draft_hf_config):
+        # Model consumers index this dictionary, so retain validated fallbacks.
+        draft_hf_config.dflash_config = dflash_config
     return target_layer_ids, mask_token_id
 
 
@@ -285,7 +291,8 @@ def resolve_dflash_causal(config: Any) -> bool | None:
 def validate_dflash2_sampling(param):
     """Reject policies whose hypothetical-prefix semantics are not
     validated."""
-    if getattr(param, 'response_format', None):
+    fmt = getattr(param, 'response_format', None)
+    if fmt and (not isinstance(fmt, dict) or fmt.get('type', 'text') != 'text'):
         raise ValueError('DFlash2 grammar decoding is not supported.')
     if getattr(param, 'repetition_penalty', 1.0) != 1.0:
         raise ValueError('DFlash2 repetition_penalty is not supported.')

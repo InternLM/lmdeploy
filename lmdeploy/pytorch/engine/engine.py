@@ -610,7 +610,12 @@ class Engine(EngineBase):
 
     async def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness from all local model workers."""
-        return await asyncio.to_thread(self.executor.get_checkpoint_engine_status)
+        statuses = await asyncio.to_thread(self.executor.get_checkpoint_engine_status)
+        try:
+            self._check_dflash2_weight_update()
+        except ValueError as exc:
+            statuses = [dict(status, ready=False, message=str(exc)) for status in statuses]
+        return statuses
 
     async def update_weights_from_ipc(self, request: Any, reject_reason: str | None = None):
         """Receive weights through checkpoint-engine CUDA IPC."""
@@ -663,10 +668,16 @@ class Engine(EngineBase):
         logger.info('PyTorch engine sleep cleanup cancelled %s active responses and ended %s sessions.',
                     num_cancelled, len(session_ids))
 
+    async def get_sleep_error(self, level: int = 1) -> str | None:
+        """Return an unsupported sleep reason without changing engine state."""
+        if level != 1 and self._is_dflash2():
+            return 'DFlash2 supports only level-1 sleep; level-2 storage replacement is not supported.'
+        return None
+
     async def sleep(self, level: int = 1):
         """Sleep."""
-        if level != 1 and self._is_dflash2():
-            raise ValueError('DFlash2 supports only level-1 sleep; level-2 storage replacement is not supported.')
+        if error := await self.get_sleep_error(level):
+            raise ValueError(error)
         logger.info('PyTorch engine sleep requested: level=%s.', level)
         # log sleep tags so we can resume at the right condition in wakeup.
         self._sleeping_tags = _SLEEPING_TAGS.copy()

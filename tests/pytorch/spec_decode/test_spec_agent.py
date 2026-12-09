@@ -3,6 +3,7 @@ import inspect
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -44,8 +45,9 @@ def test_get_proposal_method_without_rank_local_dependency(monkeypatch, method, 
     assert agent.get_proposal_method() == expected
 
 
+@pytest.mark.parametrize('policy', ['greedy', 'sampled', 'mixed'])
 @pytest.mark.parametrize('proposal_mode', ['legacy', 'valid', 'missing', 'stale'])
-def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode):
+def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode, policy):
     """The agent delegates routing and bonus sampling to RejectionSampler."""
     batch_size = 2
     num_spec_tokens = 2
@@ -95,8 +97,8 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode
 
         def __call__(self, actual_target_logits, actual_draft_token_ids,
                      actual_sampling_inputs, draft_probs=None):
-            if proposal_mode == 'valid':
-                torch.testing.assert_close(draft_probs, extra_inputs.proposal.dense(vocab_size))
+            if proposal_mode == 'valid' and policy != 'greedy':
+                torch.testing.assert_close(draft_probs, expected_draft_probs)
             else:
                 assert draft_probs is None
             self.target_logits = actual_target_logits
@@ -135,7 +137,10 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode
         target_logits=target_logits,
         output_draft_token_ids=draft_token_ids,
     )
-    sampling_inputs = SamplingInputs(max_top_k=1, batch_size=batch_size)
+    sampling_inputs = SamplingInputs(max_top_k=1 if policy == 'greedy' else 4, batch_size=batch_size,
+                                     top_k=torch.tensor([1 if policy != 'sampled' else 4,
+                                                         1 if policy == 'greedy' else 4]),
+                                     has_greedy=policy != 'sampled')
     if proposal_mode != 'legacy':
         from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
         agent.specdecode_config.model_config = SimpleNamespace(hf_config=SimpleNamespace(
@@ -145,6 +150,8 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode
                 draft_token_ids[:, :, None], torch.ones(batch_size, num_spec_tokens, 1),
                 draft_token_ids, torch.zeros(batch_size, dtype=torch.long),
                 torch.full((batch_size,), int(proposal_mode == 'stale')), torch.ones(batch_size, dtype=torch.bool))
+            expected_draft_probs = extra_inputs.proposal.dense(vocab_size)
+            extra_inputs.proposal.dense = Mock(wraps=extra_inputs.proposal.dense)
         if proposal_mode in ('missing', 'stale'):
             with pytest.raises(RuntimeError, match='missing|stale'):
                 asyncio.run(agent._rejection_sampling(model_inputs, extra_inputs, sampling_inputs))
@@ -157,6 +164,11 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode
         rejection_sampler.target_logits,
         target_logits.view(batch_size, num_positions, vocab_size),
     )
+    if proposal_mode == 'valid':
+        if policy == 'greedy':
+            extra_inputs.proposal.dense.assert_not_called()
+        else:
+            extra_inputs.proposal.dense.assert_called_once()
     assert output.proposal is None
     assert torch.equal(output.output_token_ids, expected_target_ids)
     assert torch.equal(output.next_token_ids, expected_target_ids[:, -1])

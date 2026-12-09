@@ -87,6 +87,8 @@ def build_specdecode_config(target_model,
     if specdecode_config is not None and speculative_config.method == 'dflash':
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
         if is_dflash2(specdecode_config.model_config.hf_config):
+            if engine_config.empty_init:
+                raise ValueError('DFlash2 does not support empty_init: live weight loading is not supported.')
             from lmdeploy.pytorch.backends.cuda.attention import _enable_fa3
             head_dim = specdecode_config.model_config.hf_config.head_dim
             if not _enable_fa3(False, False, 1, head_dim):
