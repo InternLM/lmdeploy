@@ -257,6 +257,8 @@ class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
         m = x.size(0)
         block_n = self._use_swapab_bn(m) if self.scale_fmt is None else 0
         use_pdl = self.pdl_enabled and block_n == 0
+        # quant_fp8 preserves input strides, and both GEMM paths require unit K stride.
+        x = x.contiguous()
         input_quant, input_scale = quant_fp8(
             x,
             self.block_size,
@@ -294,7 +296,9 @@ class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
         weight = torch.empty(n, k, dtype=self.fp8_dtype, device=device)
         scale = torch.empty(((n + bs - 1) // bs, (k + bs - 1) // bs), dtype=torch.float32, device=device)
 
-        for m in sorted({min(m, max_num_tokens) for m in (1, 8, 16, 20, 24, 32)}):
+        # Cover the 4-row scale pitch increments (stride_ask) and Triton's M specializations:
+        # M == 1, M % 16 == 0, and general M.
+        for m in sorted({min(m, max_num_tokens) for m in (1, 4, 8, 12, 15, 16, 20, 24, 32)}):
             inputs = torch.empty(m, k, dtype=self.out_dtype, device=device)
             self._gemm(inputs, weight, scale)
 
