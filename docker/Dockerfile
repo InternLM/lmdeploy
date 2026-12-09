@@ -68,6 +68,7 @@ ARG DG_FORCE_BUILD=0
 
 COPY docker/prepare_3rdparty_wheel.sh /tmp/prepare_3rdparty_wheel.sh
 COPY docker/flashkda /tmp/flashkda
+COPY requirements/docker /tmp/requirements/docker
 
 RUN --mount=type=cache,target=/root/.cache \
     bash /tmp/prepare_3rdparty_wheel.sh
@@ -115,6 +116,7 @@ ENV PYTHON_VERSION=${PYTHON_VERSION}
 # the matching PyTorch CUDA index before local wheels resolve dependencies.
 # Some dependencies such as timm (required by InternVL models) are listed in requirements/serve.txt.
 COPY requirements/common.txt requirements/runtime_cuda.txt requirements/serve.txt requirements/flashinfer_mla.txt /tmp/requirements/
+COPY requirements/docker /tmp/requirements/docker
 COPY requirements/runai_streamer.txt /tmp/requirements/
 COPY docker/install.sh /tmp/install.sh
 

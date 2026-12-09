@@ -9,7 +9,7 @@ Download a wheel matching your platform from [LMDeploy Router releases](https://
 For example, install the v0.1.0 wheel for Linux x86_64 directly:
 
 ```shell
-python -m pip install https://github.com/DeepLink-org/router/releases/download/v0.1.0/lmdeploy_router-0.1.0-py3-none-linux_x86_64.whl
+python -m pip install https://github.com/DeepLink-org/router/releases/download/v0.1.1/lmdeploy_router-0.1.1-py3-none-linux_x86_64.whl
 lmdeploy-router --help
 ```
 
