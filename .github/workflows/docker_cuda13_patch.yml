@@ -23,9 +23,9 @@ on:
         type: string
         default: main
       deepgemm_megamoe:
-        description: Include the optional SM90 DeepGEMM MegaMoE provider
+        description: Include the SM90 DeepGEMM MegaMoE provider
         type: boolean
-        default: false
+        default: true
   workflow_call:
     inputs:
       operation:
@@ -39,7 +39,7 @@ on:
         default: auto
       deepgemm_megamoe:
         type: boolean
-        default: false
+        default: true
     secrets:
       INNER_DOCKER_REGISTRY:
         required: true
@@ -52,7 +52,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: cuda13-h200-patch-${{ inputs.operation || 'base' }}-${{ inputs.deepgemm_megamoe || false }}
+  group: cuda13-h200-patch-${{ inputs.operation || 'base' }}-${{ github.event_name == 'push' || inputs.deepgemm_megamoe }}
   cancel-in-progress: false
 
 jobs:
@@ -67,7 +67,7 @@ jobs:
       PATCH_CACHE_MODE: ${{ vars.LMDEPLOY_CUDA13_PATCH_CACHE_MODE || 'builder' }}
       PATCH_OPERATION: ${{ inputs.operation || 'base' }}
       TURBOMIND_MODE: ${{ inputs.turbomind || 'auto' }}
-      MEGAMOE: ${{ inputs.deepgemm_megamoe || false }}
+      MEGAMOE: ${{ github.event_name == 'push' || inputs.deepgemm_megamoe }}
     steps:
       - uses: actions/checkout@v4
         with:

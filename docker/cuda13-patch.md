@@ -11,13 +11,13 @@ The `publish-docker` workflow defaults to `full`. Its manual `patch` mode packag
 
 ## Publish a patch
 
-The `CUDA 13 H200 patch base` workflow builds the standard dependency image when tracked dependency inputs change on `main`. Its manual entry accepts a commit from `main` and can also build a base with the optional SM90 DeepGEMM MegaMoE provider.
+The `CUDA 13 H200 patch base` workflow builds the dependency image with the SM90 DeepGEMM MegaMoE provider when tracked dependency inputs change on `main`. Its manual entry accepts a commit from `main` and can build either dependency variant.
 
 In `publish-docker`, select `build_mode=patch` and set `repo_ref` to the desired `main` commit. The publisher derives a `base-h200-<input-hash>` tag from the commit's build inputs and uses its Registry digest to assemble the patch. The base workflow reuses an existing digest and builds only when that input hash has no published image. For a missing base, run `CUDA 13 H200 patch base` for the same commit and MegaMoE setting before retrying.
 
-`turbomind=auto` reuses the SM90a build when the native inputs and runtime ABI match. Choose `rebuild` to rerun native compilation or `disabled` for a PyTorch-only image. Set `deepgemm_megamoe` to select the matching MegaMoE base.
+`turbomind=auto` reuses the SM90a build when the native inputs and runtime ABI match. Choose `rebuild` to rerun native compilation or `disabled` for a PyTorch-only image. Patch releases use the MegaMoE base by default. Use `deepgemm_megamoe=false` for a candidate with the standard DeepGEMM provider only.
 
-The standard tag is `v<version>-main-<short-sha>-cu13.0-router<router-version>-YYYYMMDD`. The publisher reads both versions from the selected commit. Git uses at least eight hexadecimal digits for the unique abbreviated commit. The date uses Asia/Shanghai time. PyTorch-only and MegaMoE images include `-pytorch` and `-megamoe` before the date. Rebuilding the same commit and variant on the same day updates its tag. The job summary reports the immutable candidate digest, and the image labels identify the LMDeploy version, full source SHA, and base digest.
+The standard tag is `v<version>-main-<short-sha>-cu13.0-router-<router-version>-YYYYMMDD`. The publisher reads both versions from the selected commit. Git uses at least eight hexadecimal digits for the unique abbreviated commit. The date uses Asia/Shanghai time. The `-pytorch` and `-no-megamoe` qualifiers identify the respective alternative variants. Rebuilding the same commit and variant on the same day updates its tag. The job summary reports the immutable candidate digest, and the image labels identify the LMDeploy version, full source SHA, and base digest.
 
 ## Verify on H200
 
@@ -27,7 +27,7 @@ Set `CANDIDATE_IMAGE` to the candidate's full `repository@sha256:…` reference.
 docker pull "$CANDIDATE_IMAGE"
 docker run --rm --gpus all --network none --entrypoint python \
   -v "$PWD/docker/check_cuda13_patch.py:/check_cuda13_patch.py:ro" \
-  "$CANDIDATE_IMAGE" /check_cuda13_patch.py --turbomind enabled
+  "$CANDIDATE_IMAGE" /check_cuda13_patch.py --turbomind enabled --megamoe
 ```
 
-Use `--turbomind disabled` for a PyTorch-only candidate and `--megamoe` for a MegaMoE candidate. Run a minimal generation with a local model for each backend being validated.
+Use `--turbomind disabled` for a PyTorch-only candidate. For a `-no-megamoe` candidate, omit `--megamoe`. Run a minimal generation with a local model for each backend being validated.

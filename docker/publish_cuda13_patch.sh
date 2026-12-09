@@ -15,9 +15,10 @@ if [[ ! "$PATCH_REPO" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ||
 fi
 
 megamoe_suffix=
-case "${MEGAMOE:-false}" in
-    false) base_target=patch-base ;;
-    true)  base_target=patch-base-megamoe; megamoe_suffix=-megamoe ;;
+megamoe="${MEGAMOE:-true}"
+case "$megamoe" in
+    true)  base_target=patch-base-megamoe ;;
+    false) base_target=patch-base; megamoe_suffix=-no-megamoe ;;
     *) echo "MEGAMOE must be true or false" >&2; exit 2 ;;
 esac
 wheel_target=patch-wheel-turbomind
@@ -120,7 +121,7 @@ if [[ "$operation" == patch ]]; then
     fi
     build_date=$(TZ=Asia/Shanghai date +%Y%m%d)
     candidate_tag="$PATCH_REPO:v${lmdeploy_version//+/_}-main-$short_sha-cu13.0"
-    candidate_tag+="-router${router_version//+/_}$backend_suffix$megamoe_suffix-$build_date"
+    candidate_tag+="-router-${router_version//+/_}$backend_suffix$megamoe_suffix-$build_date"
     "${build[@]}" --target patch-release \
         --build-arg "PATCH_BASE=$base_image" \
         --build-arg "PATCH_WHEEL=$wheel_target" \
@@ -130,6 +131,7 @@ if [[ "$operation" == patch ]]; then
         --label "org.opencontainers.image.version=$lmdeploy_version" \
         --label "org.opencontainers.image.base.digest=$base_digest" \
         --label "org.lmdeploy.router.version=$router_version" \
+        --label "org.lmdeploy.deepgemm-mega.enabled=$megamoe" \
         --tag "$candidate_tag" "$tmp/source"
     candidate_digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$tmp/image.json")
     candidate_image="$PATCH_REPO@$candidate_digest"
@@ -141,7 +143,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         printf 'Source commit `%s`\n\nBase image `%s`\n' "$sha" "$base_image"
         if [[ "$operation" == patch ]]; then
             printf '\nCandidate tag `%s`\n\nCandidate for manual H200 validation `%s`\n\nTurboMind mode `%s`, MegaMoE `%s`\n' \
-                "$candidate_tag" "$candidate_image" "$turbomind_mode" "${MEGAMOE:-false}"
+                "$candidate_tag" "$candidate_image" "$turbomind_mode" "$megamoe"
         fi
     } >> "$GITHUB_STEP_SUMMARY"
 fi
