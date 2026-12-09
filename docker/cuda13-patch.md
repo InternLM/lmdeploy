@@ -13,11 +13,11 @@ The `publish-docker` workflow defaults to `full`. Its manual `patch` mode packag
 
 The `CUDA 13 H200 patch base` workflow builds the standard dependency image when tracked dependency inputs change on `main`. Its manual entry accepts a commit from `main` and can also build a base with the optional SM90 DeepGEMM MegaMoE provider.
 
-In `publish-docker`, select `build_mode=patch` and set `repo_ref` to the desired `main` commit. The publisher derives the base tag from the commit's build inputs and uses the corresponding Registry digest to assemble the patch. For a missing base, run `CUDA 13 H200 patch base` for the same commit and MegaMoE setting before retrying.
+In `publish-docker`, select `build_mode=patch` and set `repo_ref` to the desired `main` commit. The publisher derives a `base-h200-<input-hash>` tag from the commit's build inputs and uses its Registry digest to assemble the patch. The base workflow reuses an existing digest and builds only when that input hash has no published image. For a missing base, run `CUDA 13 H200 patch base` for the same commit and MegaMoE setting before retrying.
 
 `turbomind=auto` reuses the SM90a build when the native inputs and runtime ABI match. Choose `rebuild` to rerun native compilation or `disabled` for a PyTorch-only image. Set `deepgemm_megamoe` to select the matching MegaMoE base.
 
-The standard tag is `lmdeploy-<version>-main-<short-sha>-cu13.0-router<router-version>-YYYYMMDD`. The publisher reads both versions from the selected commit. Git uses at least eight hexadecimal digits for the unique abbreviated commit. The date uses Asia/Shanghai time. PyTorch-only and MegaMoE images include `-pytorch` and `-megamoe` before the date. Rebuilding the same commit and variant on the same day updates its tag. The job summary reports the immutable candidate digest, and the image labels identify the LMDeploy version, full source SHA, and base digest.
+The standard tag is `v<version>-main-<short-sha>-cu13.0-router-<router-version>-YYYYMMDD`. The publisher reads both versions from the selected commit. Git uses at least eight hexadecimal digits for the unique abbreviated commit. The date uses Asia/Shanghai time. PyTorch-only and MegaMoE images include `-pytorch` and `-megamoe` before the date. Rebuilding the same commit and variant on the same day updates its tag. The job summary reports the immutable candidate digest, and the image labels identify the LMDeploy version, full source SHA, and base digest.
 
 ## Verify on H200
 

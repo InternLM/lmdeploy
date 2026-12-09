@@ -119,8 +119,8 @@ if [[ "$operation" == patch ]]; then
         exit 1
     fi
     build_date=$(TZ=Asia/Shanghai date +%Y%m%d)
-    candidate_tag="$PATCH_REPO:lmdeploy-${lmdeploy_version//+/_}-main-$short_sha-cu13.0"
-    candidate_tag+="-router${router_version//+/_}$backend_suffix$megamoe_suffix-$build_date"
+    candidate_tag="$PATCH_REPO:v${lmdeploy_version//+/_}-main-$short_sha-cu13.0"
+    candidate_tag+="-router-${router_version//+/_}$backend_suffix$megamoe_suffix-$build_date"
     "${build[@]}" --target patch-release \
         --build-arg "PATCH_BASE=$base_image" \
         --build-arg "PATCH_WHEEL=$wheel_target" \
