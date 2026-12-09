@@ -1006,9 +1006,24 @@ class SpecDecodeConfig:
         dist_config: DistConfig = None,
     ):
         if method == 'dspark' and not model:
-            raise ValueError('DSpark requires an explicit external draft model; bundled drafts are not supported.')
+            from lmdeploy.pytorch.transformers import config_from_pretrained
+
+            if target_cache_cfg is None:
+                raise ValueError('DSpark requires an explicit external draft model except for bundled '
+                                 'DeepSeek-V4.1.')
+            try:
+                target_hf_config = (config_from_pretrained(target_model, trust_remote_code=trust_remote_code)
+                                    if target_model is not None else None)
+            except (OSError, ValueError) as error:
+                raise ValueError('DSpark requires an explicit external draft model except for bundled '
+                                 'DeepSeek-V4.1.') from error
+            if target_hf_config is None or target_hf_config.model_type != 'deepseek_v41':
+                raise ValueError('DSpark requires an explicit external draft model except for bundled '
+                                 'DeepSeek-V4.1.')
+            model = target_model
         block_draft_archs = {'dflash': (['DFlashDraftModel'],),
-                             'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'])}.get(method)
+                             'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'],
+                                        ['DeepseekV41DSparkModel'])}.get(method)
         if block_draft_archs is not None:
             if target_cache_cfg.device_type != 'cuda':
                 raise ValueError(f'{method} requires CUDA for draft context KV materialization; '

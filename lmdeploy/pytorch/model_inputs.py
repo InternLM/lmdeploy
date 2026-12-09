@@ -238,6 +238,7 @@ class ModelInputs:
     local_adapter_ids: torch.Tensor | None = None
     vision_inputs: VisionModelInputs | None = None
     model_metas: list[dict[str, Any]] | None = None
+    engram_history_ids: torch.LongTensor | None = None
     dp_meta: DPMeta | None = None
     enable_microbatch: bool = False
     is_dummy: bool = False
@@ -294,6 +295,27 @@ class ModelInputs:
             if ssm_state_cursor is None:
                 raise ValueError('Compact state advancement requires the worker cursor.')
             ssm_state_meta = ssm_state_cursor.advance(ssm_state_meta, self.state_offsets, step_seqlens)
+        engram_history_ids = self.engram_history_ids
+        if engram_history_ids is not None:
+            # Only accepted tokens enter the next n-gram context. A rejected
+            # speculative tail remains in self.input_ids but is excluded by
+            # step_seqlens. The history width is max_ngram_size - 1 (three
+            # for the released V4.1 checkpoint).
+            batch = self.seq_length.numel()
+            if engram_history_ids.size(0) != batch:
+                raise ValueError('Engram history must have one row per request.')
+            old_ids = self.input_ids.reshape(-1)
+            lengths = self.seq_length.tolist()
+            accepted = step_seqlens.tolist()
+            if len(old_ids) != sum(lengths) or any(n < 0 or n > width for n, width in zip(accepted, lengths)):
+                raise ValueError('Invalid accepted token lengths for Engram history advancement.')
+            rows = []
+            offset = 0
+            keep = engram_history_ids.size(1)
+            for row, width, n_accept in zip(engram_history_ids, lengths, accepted):
+                rows.append(torch.cat((row, old_ids[offset:offset + n_accept]))[-keep:])
+                offset += width
+            engram_history_ids = torch.stack(rows)
         return self.clone(
             input_ids=input_ids,
             history_lengths=self.history_lengths + step_seqlens,
@@ -302,6 +324,7 @@ class ModelInputs:
             logits_indices=None,
             seq_logit_length=None,
             mrope_pos_ids=mrope_pos_ids,
+            engram_history_ids=engram_history_ids,
             ssm_state_meta=ssm_state_meta,
             ssm_prefill_meta=None,
             ssm_source_state_ids=None,
@@ -383,6 +406,7 @@ class StepContext:
     attn_metadata: Any = None
     kv_quant_policy: QuantPolicy = QuantPolicy.NONE
     model_metas: list[dict[str, Any]] | None = None
+    engram_history_ids: torch.LongTensor | None = None
     dp_meta: DPMeta | None = None
     enable_microbatch: bool = False
     # for draft model
@@ -477,6 +501,7 @@ class StepContext:
             vision_inputs=inputs.vision_inputs,
             kv_quant_policy=kv_quant_policy,
             model_metas=inputs.model_metas,
+            engram_history_ids=inputs.engram_history_ids,
             dp_meta=inputs.dp_meta,
             enable_microbatch=inputs.enable_microbatch,
             state_caches=state_caches,

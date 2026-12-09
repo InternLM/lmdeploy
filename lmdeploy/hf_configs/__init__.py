@@ -11,7 +11,10 @@ logger = get_logger('lmdeploy')
 @lru_cache
 def register_config(model_type: str):
     """Register an LMDeploy-owned Transformers config when available."""
-    if model_type == 'glm5_next':
+    if model_type == 'deepseek_v41':
+        from .configuration_deepseek_v41 import DeepseekV41Config
+        AutoConfig.register(DeepseekV41Config.model_type, DeepseekV41Config)
+    elif model_type == 'glm5_next':
         from .configuration_glm5_next import Glm5NextConfig
         AutoConfig.register(Glm5NextConfig.model_type, Glm5NextConfig)
     elif model_type == 'kimi_k2':

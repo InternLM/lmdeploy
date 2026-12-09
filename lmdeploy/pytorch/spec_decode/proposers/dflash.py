@@ -205,6 +205,7 @@ class DFlash(BaseSpecProposer):
                 cache_config=cache_engine.cache_config,
                 kv_caches=kv_caches,
             )
+            context.block_caches = cache_engine.block_caches
             with ctx_mgr.context(context):
                 self._draft_model().precompute_and_store_context_kv(
                     target_hidden=target_hidden,
