@@ -11,6 +11,16 @@
 - **采样。** BI 的候选排序在分数相同时按词表顺序打破平局。验收先比较采样前的 logits；要比较生成序列，建议先用 greedy。随机采样还需固定每个请求的 seed 和采样参数，不应把不同草稿策略的随机轨迹当作 BI 的判据。
 - **多轮与缓存。** 在 GLM-5.3 Flash 上，普通 BI 保留历史 token 原先由 prompt 还是 decode 算出。相邻两轮都是 prefill 时，也保留上一轮的分块结束位置：前 32 行与后 16 行分开扫描，不等价于一次扫描 48 行。状态被驱逐后，按原区间和轮界重算。若冷历史超过一次 forward 的容量，中间切点也要落在原 prompt 的 64-token 网格上：例如某轮从位置 32 开始，容量为 512 时，从零重放的第一段可在 480（32 + 7×64）处结束，而不是在 512 截断。[前缀缓存](prefix_caching.md)不能仅凭 token 相同就复用算术来源不符的状态。这正是普通 BI 不必把所有 prompt 都改成逐 token 递推的原因。
 
+## API 服务未传 seed 时如何重放随机采样
+
+启动时设置 `LMDEPLOY_AUTO_SEED=1`，API 服务会对未显式传 `seed` 的非 greedy 请求，从模板处理后、本次输入的完整 token ID 派生一个固定 seed。默认关闭；显式 seed（包括 0）始终优先，独立 Python pipeline 不读取该变量。
+
+```bash
+LMDEPLOY_AUTO_SEED=1 lmdeploy serve api_server "$MODEL" --backend pytorch --enable-batch-invariant
+```
+
+去掉 `--enable-batch-invariant` 仍能得到相同 seed，但不保证换批后输出相同；只开 BI 不会固定未传的 seed。要重放输出，还应保持模型、模板、采样参数和执行配置相同。对同一 prompt 做多个不同 rollout，请显式传不同 seed。派生值只有 32 位，不能用来去重或标识媒体内容。
+
 ## 支持模型与边界
 
 下表为普通 BI 的交付范围。**已验证**指有相应模型和拓扑的实模输出对照；**未验证**表示代码允许，但没有以该配置签收；**不支持**表示准入拒绝。MTP 后的数字是草稿深度。
