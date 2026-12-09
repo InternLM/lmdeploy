@@ -107,19 +107,27 @@ base_image="$PATCH_REPO@$base_digest"
 printf 'Base image %s\n' "$base_image"
 if [[ "$operation" == patch ]]; then
     short_sha=$(git rev-parse --short=8 "$sha")
+    lmdeploy_version=$(git show "$sha:lmdeploy/version.py" |
+        sed -nE "s/^[[:space:]]*__version__[[:space:]]*=[[:space:]]*'([^']+)'.*/\1/p")
+    if [[ ! "$lmdeploy_version" =~ ^[0-9][a-zA-Z0-9._+-]*$ ]]; then
+        echo "Could not identify the LMDeploy version in $sha" >&2
+        exit 1
+    fi
     router_version=$(git show "$sha:docker/prepare_3rdparty_wheel.sh" | sed -n 's/^ROUTER_VERSION=//p')
     if [[ ! "$router_version" =~ ^[0-9][a-zA-Z0-9._+-]*$ ]]; then
         echo "Could not identify a pinned Router wheel version in $sha" >&2
         exit 1
     fi
     build_date=$(TZ=Asia/Shanghai date +%Y%m%d)
-    candidate_tag="$PATCH_REPO:lmdeploy-main-$short_sha-cu13.0-router${router_version//+/_}$backend_suffix$megamoe_suffix-$build_date"
+    candidate_tag="$PATCH_REPO:lmdeploy-${lmdeploy_version//+/_}-main-$short_sha-cu13.0"
+    candidate_tag+="-router${router_version//+/_}$backend_suffix$megamoe_suffix-$build_date"
     "${build[@]}" --target patch-release \
         --build-arg "PATCH_BASE=$base_image" \
         --build-arg "PATCH_WHEEL=$wheel_target" \
         "${native_cache[@]}" \
         "${wheel_cache_args[@]}" \
         --label "org.opencontainers.image.revision=$sha" \
+        --label "org.opencontainers.image.version=$lmdeploy_version" \
         --label "org.opencontainers.image.base.digest=$base_digest" \
         --label "org.lmdeploy.router.version=$router_version" \
         --tag "$candidate_tag" "$tmp/source"

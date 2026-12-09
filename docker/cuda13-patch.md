@@ -17,7 +17,7 @@ In `publish-docker`, select `build_mode=patch` and set `repo_ref` to the desired
 
 `turbomind=auto` reuses the SM90a build when the native inputs and runtime ABI match. Choose `rebuild` to rerun native compilation or `disabled` for a PyTorch-only image. Set `deepgemm_megamoe` to select the matching MegaMoE base.
 
-The standard tag is `lmdeploy-main-<short-sha>-cu13.0-router<version>-YYYYMMDD`. Git uses at least eight hexadecimal digits for the unique abbreviated commit. The date uses Asia/Shanghai time. PyTorch-only and MegaMoE images include `-pytorch` and `-megamoe` before the date. Rebuilding the same commit and variant on the same day updates its tag. The job summary reports the immutable candidate digest, and the image labels identify the full source SHA and base digest.
+The standard tag is `lmdeploy-<version>-main-<short-sha>-cu13.0-router<router-version>-YYYYMMDD`. The publisher reads both versions from the selected commit. Git uses at least eight hexadecimal digits for the unique abbreviated commit. The date uses Asia/Shanghai time. PyTorch-only and MegaMoE images include `-pytorch` and `-megamoe` before the date. Rebuilding the same commit and variant on the same day updates its tag. The job summary reports the immutable candidate digest, and the image labels identify the LMDeploy version, full source SHA, and base digest.
 
 ## Verify on H200
 
