@@ -9,11 +9,11 @@ from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 
 import lmdeploy.pytorch.distributed as dist
-from lmdeploy.pytorch.distributed import get_tp_world_rank
+from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_proj, build_rowwise_linear
-from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
+from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .utils.cudagraph import CudaGraphMixin
@@ -161,6 +161,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                  dtype: torch.dtype = None,
                  device: torch.device = None):
         super().__init__()
+        quantization_config = getattr(config, 'quantization_config', None)
         self.layer_idx = layer_idx
         self.hidden_dim = config.hidden_size
         self.ffn_dim = config.moe_intermediate_size
@@ -191,7 +192,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             renormalize=self.renormalize,
             dtype=dtype,
             device=device,
-            all_reduce=False,
+            quant_config=quantization_config,
+            all_reduce=ep_routed_reduce_required(),
         )
 
         intermediate_size = config.shared_expert_intermediate_size
@@ -210,6 +212,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                                                        device=device,
                                                        all_reduce=False)
         world_size, _ = get_tp_world_rank()
+        # Plain EP (dp == 1, moe_tp == 1): the route hands back a complete
+        # routed result and only the attn-TP-sharded shared expert needs a
+        # reduction in forward.
+        dist_ctx = get_dist_manager().current_context()
+        self._plain_ep_reduce_shared = (dist_ctx.dist_config.dp == 1
+                                        and dist_ctx.dist_config.ep > 1)
         if world_size > 1:
             self._all_reduce = True
         else:
@@ -231,7 +239,22 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         shared_states = self.shared_expert(hidden_states)
         shared_states = F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_states
-        out_states += shared_states
+        # The quantized W4A16 linears return [1, m, n] for 2D input (both the
+        # AWQ and TurboMind GEMM impls promote, per their "always 3D"
+        # contract) while the fused experts stay [m, n]; normalize the add so
+        # the shape no longer depends on which backend impl the selector
+        # picked.
+        if self._plain_ep_reduce_shared:
+            # Plain EP: routed is complete on every rank (DeepEP producers
+            # combine inside the dispatcher; the grouped TurboMind route
+            # self-reduced via its all_reduce flag). Reduce only the sharded
+            # shared expert -- all-reducing the sum would multiply the routed
+            # output by EP.
+            dist.all_reduce(shared_states)
+            out_states += shared_states.reshape(out_states.shape)
+            return out_states.reshape(batch_size, sequence_length, -1)
+
+        out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch_size, sequence_length, -1)
 
         if self._all_reduce:
@@ -497,6 +520,17 @@ class Qwen2MoeForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 continue
             if self.config.tie_word_embeddings and 'lm_head.weight' in name:
                 continue
+            if (('.experts.' in name or 'shared_expert' in name)
+                    and name.endswith('.bias')):
+                # GPTQ checkpoints emit bias tensors even for the bias-free
+                # expert linears (e.g. Qwen1.5-MoE-A2.7B-GPTQ-Int4); dropping
+                # a verified-zero bias is numerically exact, a non-zero one
+                # has no destination parameter and must fail loudly.
+                if loaded_weight.abs().max() != 0:
+                    raise ValueError(
+                        f'non-zero expert bias has no destination parameter: '
+                        f'{name}')
+                continue
 
             if '.experts' in name:
                 self._load_weight_experts(name, loaded_weight, params_dict, expert_params_mapping=expert_params_mapping)
@@ -509,5 +543,12 @@ class Qwen2MoeForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     load_weight(param, loaded_weight, shard_id=shard_id)
                     break
                 else:
-                    param = params_dict[name]
+                    param = params_dict.get(name)
+                    if param is None:
+                        if name.endswith('.bias') and loaded_weight.abs().max() == 0:
+                            # Verified-zero bias with no destination parameter
+                            # (GPTQ artifact, e.g. self_attn.o_proj.bias);
+                            # dropping it is numerically exact.
+                            continue
+                        raise KeyError(name)
                     load_weight(param, loaded_weight)
