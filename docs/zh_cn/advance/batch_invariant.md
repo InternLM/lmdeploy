@@ -19,7 +19,7 @@
 LMDEPLOY_AUTO_SEED=1 lmdeploy serve api_server "$MODEL" --backend pytorch --enable-batch-invariant
 ```
 
-去掉 `--enable-batch-invariant` 仍能得到相同 seed，但不保证换批后输出相同；只开 BI 不会固定未传的 seed。要重放输出，还应保持模型、模板、采样参数和执行配置相同。对同一 prompt 做多个不同 rollout，请显式传不同 seed。派生值只有 32 位，不能用来去重或标识媒体内容。
+去掉 `--enable-batch-invariant` 仍能得到相同 seed，但不保证换批后输出相同；只开 BI 不会固定未传的 seed。要重放输出，还应保持模型、模板、采样参数和执行配置相同。Chat 请求指定 `n>1` 时，自动模式为第 `i` 个候选分配 `(prompt 基准 seed + i) mod 2³²`（从 0 开始），第一个与 `n=1` 相同。不同 seed 不保证文本一定不同。重复提交同一 prompt 的 `n=1` 请求不会自动换 seed；要做多个不同 rollout，请显式传不同 seed。单题重放请保存请求和有效 seed，不要把进程的随机种子当成请求 seed。派生值只有 32 位，不能用来去重或标识媒体内容。
 
 ## 支持模型与边界
 

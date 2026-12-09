@@ -466,7 +466,8 @@ class AsyncEngine:
         self.sleeping_tags.discard('weights')
         self.is_sleeping = bool(self.sleeping_tags)
 
-    def _determine_gen_config(self, input_ids, gen_config: GenerationConfig | None = None) -> GenerationConfig:
+    def _determine_gen_config(self, input_ids, gen_config: GenerationConfig | None = None,
+                              *, choice_index: int | None = None) -> GenerationConfig:
         """Determine the generation configuration."""
         gen_config = deepcopy(gen_config) or GenerationConfig()
         gen_config.convert_stop_bad_words_to_ids(self.tokenizer)
@@ -482,7 +483,7 @@ class AsyncEngine:
             if not self._auto_seed:
                 gen_config.random_seed = random.getrandbits(64)
             elif gen_config.top_k != 1 and gen_config.temperature != 0:
-                gen_config.random_seed = _derive_request_seed(input_ids)
+                gen_config.random_seed = (_derive_request_seed(input_ids) + (choice_index or 0)) % (1 << 32)
         if gen_config.n > 1:
             logger.warning(f'n({gen_config.n}) > 1 hasn\'t been supported yet. Fallback to 1')
             gen_config.n = 1
@@ -564,6 +565,7 @@ class AsyncEngine:
             chat_template_kwargs: dict | None = None,
             media_io_kwargs: dict[str, Any] | None = None,
             mm_processor_kwargs: dict[str, Any] | None = None,
+            choice_index: int | None = None,
             **kwargs) -> PreprocessedRequest:
         """Validate and prepare one request before generation starts.
 
@@ -657,7 +659,7 @@ class AsyncEngine:
                     ErrorCode.CONTEXT_LENGTH_EXCEEDED,
                     f'Input length ({input_len}) must be smaller than the model context length ({self.session_len}).')
 
-            gen_config = self._determine_gen_config(input_ids, gen_config=gen_config)
+            gen_config = self._determine_gen_config(input_ids, gen_config=gen_config, choice_index=choice_index)
             if gen_config.routed_experts_start_len > input_len:
                 raise RequestError(
                     ErrorCode.INVALID_REQUEST,

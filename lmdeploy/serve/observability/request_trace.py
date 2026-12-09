@@ -286,7 +286,7 @@ def trace_preprocess(func):
     @functools.wraps(func)
     async def wrapped(*args, **kwargs):
         prompt_index = kwargs.pop('trace_prompt_index', None)
-        choice_index = kwargs.pop('trace_choice_index', None)
+        choice_index = kwargs.get('choice_index')
         model = kwargs.pop('trace_model', None)
         outcome = request_outcome_context.get()
         if (not enabled() or (args and not getattr(args[0], 'request_trace_enabled', True))
