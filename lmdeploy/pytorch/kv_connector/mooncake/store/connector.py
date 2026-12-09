@@ -108,6 +108,9 @@ class MooncakeStoreConnector(KVConnectorBase):
     ) -> MooncakeStoreConnectorMetadata | None:
         return self._require_scheduler().build_connector_meta(step_input)
 
+    def can_split_for_interval_save(self, seq: SchedulerSequence) -> bool:
+        return self._require_scheduler().can_split_for_interval_save(seq)
+
     def plan_compact_save_steps(self, running, token_lens, checkpoint_steps, *, skipped=None):
         return self._require_scheduler().plan_compact_save_steps(running, token_lens, checkpoint_steps, skipped=skipped)
 

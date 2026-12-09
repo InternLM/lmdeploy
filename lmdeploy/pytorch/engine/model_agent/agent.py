@@ -588,6 +588,8 @@ class BaseModelAgent:
             with prefill_preparation_scope():
                 for num_tokens in tqdm(token_sizes, desc='Warming up prefill', disable=self.rank != 0):
                     inputs = self._make_prefill_warmup_inputs(1, num_tokens)
+                    if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+                        inputs.build_dp_meta([inputs.input_ids.numel()] * self.dist_config.world_size)
                     start = time.perf_counter()
                     logger.debug('Warmup prefill num_tokens=%d start.', num_tokens)
                     self._forward_impl(inputs)
@@ -595,7 +597,10 @@ class BaseModelAgent:
                     logger.debug('Warmup prefill num_tokens=%d done in %.2f seconds.', num_tokens,
                                  time.perf_counter() - start)
         else:
-            inputs = self._make_prefill_warmup_inputs(self.cache_config.max_batches)
+            batch_size = self.cache_config.max_batches
+            if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+                batch_size = min(batch_size, self.cache_config.max_prefill_token_num)
+            inputs = self._make_prefill_warmup_inputs(batch_size)
             if self.dist_config.dp > 1:
                 num_tokens = inputs.input_ids.numel()
                 inputs.build_dp_meta([num_tokens] * self.dist_config.world_size)
@@ -1617,6 +1622,10 @@ class BaseModelAgent:
 
         spec_model_ctx = self.spec_agent.build_model_context()
 
+        moe_backend = self.backend_config.moe_backend
+        if moe_backend != 'default' and self.model_config.hf_config.model_type != 'glm5_next':
+            raise ValueError('SM90 MegaMoE is supported for GLM-5.3-Flash block-FP8 weights.')
+
         build_model_ctx = BuildModelContext(language_model_only=self.misc_config.language_model_only,
                                             state_cache_is_indexed=self.model_config.state_cache_is_indexed,
                                             enable_deterministic=self.backend_config.enable_deterministic,
@@ -1628,12 +1637,15 @@ class BaseModelAgent:
                                             tie_word_embeddings=self.model_config.tie_word_embeddings,
                                             num_spec_tokens=self.spec_agent.num_spec_tokens,
                                             max_batch_size=self.cache_config.max_batches,
+                                            moe_backend=moe_backend,
+                                            max_prefill_token_num=self.cache_config.max_prefill_token_num,
                                             spec_model_ctx=spec_model_ctx,
                                             replayssm_buffer_len=self.model_config.replayssm_buffer_len)
         patched_model = build_patched_model(self.model_config, device=device, build_model_ctx=build_model_ctx)
         logger.debug(msg_with_rank(rank, 'loading weights.'))
         if not self.misc_config.empty_init:
-            load_model_weights(patched_model, model_path, device=device)
+            load_model_weights(patched_model, model_path, device=device,
+                               runai_config=self.backend_config.model_loader_extra_config)
         if adapters is not None:
             logger.debug(msg_with_rank(rank, 'loading adapters.'))
             add_adapters(patched_model, adapters, dtype=self.model_config.dtype, device=device)
@@ -1810,11 +1822,19 @@ class BaseModelAgent:
 
         spec = self.spec_agent.specdecode_config
         plans = [self.block_cache_plan]
-        contract = dict(target_config=self.model_config.hf_config.to_dict(),
+        def config_identity(config):
+            fields = config.to_dict()
+            # Only opt into mount-independent keys with a caller-owned weight
+            # namespace. Keep nested configs, revisions and all execution fields.
+            if cache.kv_transfer_config.kv_connector_extra_config.get('cache_prefix'):
+                fields = {k: v for k, v in fields.items() if k != '_name_or_path'}
+            return fields
+
+        contract = dict(target_config=config_identity(self.model_config.hf_config),
                         target_dtype=str(self.model_config.dtype), method='ar')
         if spec is not None:
             contract.update(method=spec.method, width=spec.num_speculative_tokens,
-                            draft_config=spec.model_config.hf_config.to_dict(),
+                            draft_config=config_identity(spec.model_config.hf_config),
                             draft_dtype=str(spec.model_config.dtype))
             plans.append(self.spec_agent.cache_engine.block_cache_plan)
         spec_identity = json.dumps(contract, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
@@ -2305,7 +2325,8 @@ class BaseModelAgent:
         self.cache_engine = None
         self.state_cache_engine = None
         self.reset_graph_runner()
-        self.patched_model.get_model().to(device=device, non_blocking=True)
+        model = self.patched_model.get_model()
+        model.to(device=device, non_blocking=True)
 
         spec_model = self.spec_agent.get_model()
         if spec_model is not None:
@@ -2313,6 +2334,9 @@ class BaseModelAgent:
             spec_model.to(device=device, non_blocking=True)
 
         torch.cuda.synchronize()
+        mega_moe = getattr(model, 'mega_moe', None)
+        if mega_moe is not None:
+            mega_moe.release_workspaces()
         self.reset_runtime_state()
         # force clean _update_params_ipc tensor and event after all gpu jobs done
         self._update_params_ipc_tensor = None
@@ -2365,6 +2389,9 @@ class BaseModelAgent:
                 self._rebuild_models_after_level2_sleep()
 
         if 'kv_cache' in tags:
+            mega_moe = getattr(self.patched_model.get_model(), 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.restore_workspaces()
             self.build_cache_engine()
             self.warmup()
             self.state.is_sleeping = False

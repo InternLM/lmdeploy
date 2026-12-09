@@ -17,7 +17,7 @@ from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .utils.cudagraph import CudaGraphMixin
-from .utils.model import DeployModelMixinV1, build_embedding
+from .utils.model import DeployModelMixinV1, build_embedding, validate_dcp_joint_expert_reduction
 
 
 class Qwen2MoeAttention(nn.Module):
@@ -161,6 +161,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                  dtype: torch.dtype = None,
                  device: torch.device = None):
         super().__init__()
+        validate_dcp_joint_expert_reduction(type(self).__name__)
         self.layer_idx = layer_idx
         self.hidden_dim = config.hidden_size
         self.ffn_dim = config.moe_intermediate_size

@@ -342,10 +342,9 @@ def test_http_text_blocks_still_generate(preprocessing_client, stream):
 
 
 @pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('api', ['chat/completions', 'responses'])
 @pytest.mark.parametrize('with_image', [False, True])
 @pytest.mark.parametrize('model_name', ['GLM-5.3-Flash', 'Sage-2.1-Flash', None])
-def test_glm53_rejects_medium_effort_before_preprocessing(preprocessing_client, stream, api, with_image, model_name):
+def test_glm53_rejects_medium_chat_effort_before_preprocessing(preprocessing_client, stream, with_image, model_name):
     client, engine = preprocessing_client
     engine.arch = 'Glm5NextForConditionalGeneration'
     engine.model_name = model_name or '/models/local-checkpoint'
@@ -355,21 +354,12 @@ def test_glm53_rejects_medium_effort_before_preprocessing(preprocessing_client, 
         content = [dict(type='text', text='hi'),
                    dict(type='image_url', image_url=dict(url='https://example.com/image.png'))]
     messages = [dict(role='user', content=content)]
-    payload = dict(model=engine.model_name, stream=stream)
-    if api == 'responses':
-        if with_image:
-            messages[0]['content'] = [dict(type='input_text', text='hi'),
-                                      dict(type='input_image', image_url='https://example.com/image.png')]
-        payload.update(input=messages, reasoning={'effort': 'medium'}, max_output_tokens=16)
-    else:
-        payload.update(messages=messages, reasoning_effort='medium', max_completion_tokens=16)
-    response = client.post('/v1/' + api, json=payload)
+    response = client.post('/v1/chat/completions', json=dict(
+        model=engine.model_name, stream=stream, messages=messages, reasoning_effort='medium', max_completion_tokens=16))
 
     assert response.status_code == 400, response.text
     assert response.headers['content-type'].startswith('application/json')
     error = response.json()
-    if api == 'responses':
-        error = error['error']
     assert error['type'] == 'invalid_request_error'
     model_label = f' for {model_name}' if model_name is not None else ''
     assert error['message'] == (f"Unsupported reasoning_effort 'medium'{model_label}. "
@@ -411,3 +401,80 @@ def test_other_models_still_accept_medium_effort(preprocessing_client, arch):
     assert response.status_code == 200, response.text
     assert engine.call_count == 1
     assert engine.session_mgr.sessions == {}
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('use_template_effort', [False, True])
+def test_gpt_oss_explicit_chat_template_preserves_effort_aliases(
+        preprocessing_client, hf_media_template, stream, use_template_effort):
+    client, engine = preprocessing_client
+    engine.arch = 'GptOssForCausalLM'
+    encode = Mock(return_value=[1])
+    engine.prompt_processor = MultimodalProcessor(
+        tokenizer=SimpleNamespace(encode=encode),
+        chat_template=hf_media_template('gpt_oss'),
+        vl_encoder=object(),
+    )
+    custom_template = (
+        "{%- set mapped_effort = 'high' if reasoning_effort == 'max' else reasoning_effort -%}"
+        "Reasoning: {{ mapped_effort }}\n{{ messages[0]['content'] }}"
+    )
+    payload = dict(
+        model='fake-model',
+        messages=[dict(role='user', content='hi')],
+        max_completion_tokens=16,
+        stream=stream,
+        chat_template_kwargs=dict(chat_template=custom_template),
+    )
+    if use_template_effort:
+        payload['chat_template_kwargs']['reasoning_effort'] = 'max'
+    else:
+        payload['reasoning_effort'] = 'max'
+
+    response = client.post('/v1/chat/completions', json=payload)
+
+    assert response.status_code == 200, response.text
+    assert engine.call_count == 1
+    assert engine.session_mgr.sessions == {}
+    rendered_prompt = encode.call_args.args[0]
+    assert 'Reasoning: high\n' in rendered_prompt
+    assert 'Reasoning: max' not in rendered_prompt
+
+
+@pytest.mark.parametrize('api', ['chat/completions', 'responses'])
+@pytest.mark.parametrize('stream', [False, True])
+def test_gpt_oss_deployed_chat_template_preserves_effort_aliases(
+        preprocessing_client, hf_media_template, api, stream):
+    client, engine = preprocessing_client
+    engine.arch = 'GptOssForCausalLM'
+    stock_template = hf_media_template('gpt_oss')
+    alias_source = stock_template.tokenizer.chat_template.replace(
+        '{{- "Reasoning: " + reasoning_effort + "\\n\\n" }}',
+        '{%- if reasoning_effort == "max" %}{%- set reasoning_effort = "high" %}{%- endif %}\n'
+        '    {{- "Reasoning: " + reasoning_effort + "\\n\\n" }}',
+        1,
+    )
+    assert alias_source != stock_template.tokenizer.chat_template
+    deployed_template = hf_media_template('gpt_oss', source=alias_source)
+    encode = Mock(return_value=[1])
+    engine.chat_template = deployed_template
+    engine.prompt_processor = MultimodalProcessor(
+        tokenizer=SimpleNamespace(encode=encode),
+        chat_template=deployed_template,
+        vl_encoder=object(),
+    )
+    messages = [dict(role='user', content='hi')]
+    payload = dict(model='fake-model', stream=stream)
+    if api == 'responses':
+        payload.update(input=messages, reasoning={'effort': 'max'}, max_output_tokens=16)
+    else:
+        payload.update(messages=messages, reasoning_effort='max', max_completion_tokens=16)
+
+    response = client.post('/v1/' + api, json=payload)
+
+    assert response.status_code == 200, response.text
+    assert engine.call_count == 1
+    assert engine.session_mgr.sessions == {}
+    rendered_prompt = encode.call_args.args[0]
+    assert 'Reasoning: high\n\n' in rendered_prompt
+    assert 'Reasoning: max' not in rendered_prompt

@@ -112,6 +112,7 @@ class Scheduler:
         seq_meta.compact_prefill_checkpoint_stride = (
             64 if compact_capacity is not None and (cache_config.enable_prefix_caching
                                                    or cache_config.num_store_state_caches) else 0)
+        seq_meta.store_checkpoint_interval = cache_config.store_checkpoint_interval
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)
 
@@ -631,6 +632,8 @@ class Scheduler:
     def preempt_seqs(self, seqs: Iterable[SchedulerSequence]) -> None:
         """Return invalid decode sequences to their evictable queue states."""
         for seq in seqs:
+            if seq.prefill_trace is not None:
+                seq.prefill_trace.preempt()
             if seq.status == MessageStatus.RUNNING:
                 seq.state.deactivate()
             # A prefill retry can roll back retained blocks before another

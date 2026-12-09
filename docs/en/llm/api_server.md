@@ -46,6 +46,30 @@ sed 's/{{HUGGING_FACE_HUB_TOKEN}}/<your token>/' k8s/deployment.yaml | kubectl c
 
 In the example above the model data is placed on the local disk of the node (hostPath). Consider replacing it with high-availability shared storage if multiple replicas are desired, and the storage can be mounted into container using [PersistentVolume](https://kubernetes.io/docs/concepts/storage/persistent-volumes/).
 
+### Logging
+
+LMDeploy's Python logs, periodic throughput logs, and Uvicorn access/error logs
+use background writers. Each output has a queue of at most 8192 records. A full
+queue drops new records, including errors; formatting and output failures also
+drop records without writing a fallback message to stderr. Shutdown does not
+wait for log output, so queued records may be lost on exit. File creation for
+`LMDEPLOY_LOG_FILE` also runs in the writer thread, starting when the logger is
+initialized. An initial file-open failure is reported once through the asynchronous
+console handler; later records retry opening the file without repeating the diagnostic.
+Logger initialization does not wait for the file to open or the diagnostic to be printed.
+
+Records are formatted in the calling thread, so the queue holds immutable text
+instead of references to mutable arguments, extra fields, or exception objects.
+Writers consume queued lines immediately in FIFO order, without a periodic flush
+or batching delay. Their 0.1-second idle timeout only checks for shutdown; a new
+line wakes the writer immediately. Producers briefly serialize enqueue/startup,
+but never hold that lock during formatting or output I/O.
+
+`--log-level` controls LMDeploy logs, including throughput statistics.
+`UVICORN_LOG_LEVEL` controls Uvicorn logs. API and dedicated monitoring ports
+share the Uvicorn handlers. These guarantees apply to these Python handlers;
+third-party and native backend logging have their own output policies.
+
 ## RESTful API
 
 LMDeploy's RESTful API is compatible with the following three OpenAI interfaces:
@@ -300,7 +324,7 @@ the OpenAI/Anthropic/Responses schemas.
 
 Following are two steps to launch multiple api servers through torchrun. Just create a python script with the following codes.
 
-1. Launch the proxy server through `lmdeploy serve proxy`. Get the correct proxy server url.
+1. Install [LMDeploy Router](proxy_server.md#installation), then start it with `lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin`. Use its reachable address as the proxy URL.
 2. Launch the script through `torchrun --nproc_per_node 2 script.py InternLM/internlm2-chat-1_8b --proxy_url http://{proxy_node_name}:{proxy_node_port}`.**Note**: Please do not use `0.0.0.0:8000` here, instead, we input the real ip name, `11.25.34.55:8000` for example.
 
 ```python
@@ -323,7 +347,7 @@ def get_host_ip():
 
 def main(model_path: str,
          tp: int = 1,
-         proxy_url: str = 'http://0.0.0.0:8000',
+         proxy_url: str = 'http://127.0.0.1:8000',
          port: int = 23333,
          backend: Literal['turbomind', 'pytorch'] = 'turbomind'):
     local_rank = int(os.environ.get('LOCAL_RANK', -1))

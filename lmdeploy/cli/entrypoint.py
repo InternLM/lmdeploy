@@ -4,7 +4,7 @@ import sys
 
 from .cli import CLI
 from .lite import SubCliLite
-from .serve import SubCliServe
+from .serve import SubCliServe, validate_runai_cli_model
 
 
 def run():
@@ -23,6 +23,8 @@ def run():
             args.model_path
 
     if 'run' in dir(args):
+        if hasattr(args, 'load_format'):
+            validate_runai_cli_model(args)
         from lmdeploy.utils import get_model
         model_path = getattr(args, 'model_path', None)
         revision = getattr(args, 'revision', None)

@@ -12,6 +12,7 @@ from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 
 from .tokenizer import Tokenizer
+from .trace import PrefillMetrics
 from .utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -555,6 +556,8 @@ class PytorchEngineConfig:
             substituted by the mapping ones
         download_dir: Directory to download and load the weights,
             default to the default cache directory of huggingface.
+        model_loader_extra_config: Run:ai S3 loader options (distributed,
+            concurrency, memory_limit). distributed=true shares reads across GPU ranks.
         revision: The specific model version to use.
             It can be a branch name, a tag name, or a commit id.
             If unspecified, will use the default version.
@@ -567,6 +570,7 @@ class PytorchEngineConfig:
             it to True if you want to update weights after create the pipeline
         enable_microbatch: enable microbatch for specified model
         enable_eplb: enable eplb for specified model
+        moe_backend: Routed MoE backend for GLM-5.3-Flash on SM90.
         enable_metrics: enable metrics system
         role: role of engin, options: ['Hybrid', 'Prefill',
             'Decode']. Default to `EngineRole.Hybrid`.
@@ -628,6 +632,7 @@ class PytorchEngineConfig:
     eager_mode: bool = False
     custom_module_map: dict[str, str] = None
     download_dir: str = None
+    model_loader_extra_config: dict[str, Any] | None = field(default=None, kw_only=True)
     revision: str = None
     quant_policy: QuantPolicy = QuantPolicy.NONE
     distributed_executor_backend: str = None
@@ -656,15 +661,20 @@ class PytorchEngineConfig:
     kv_transfer_config: KVTransferConfig | dict[str, Any] | None = None
     piecewise_cudagraph_max_tokens: int | None = None
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
+    moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
 
     def __post_init__(self):
         """Check input validation."""
+        if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
+            raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
+        if self.moe_backend != 'default' and (self.dp, self.ep, self.tp, self.device_type) != (8, 8, 1, 'cuda'):
+            raise ValueError('SM90 MegaMoE requires CUDA and DP8 + EP8 + TP1.')
         if self.kernel_block_size == -1:
             self.kernel_block_size = self.block_size
         assert self.dtype in ['auto', 'float16', 'bfloat16']
         assert self.tp >= 1, 'invalid tp'
         assert self.dcp >= 1, 'invalid dcp'
-        assert self.tp % self.dcp == 0, 'tp must be divisible by dcp'
+        # DistConfig checks DCP divisibility once the attention TP size is known.
         if self.dcp > 1:
             assert self.device_type == 'cuda', 'DCP requires CUDA'
             assert self.kv_transfer_config is None, 'DCP does not support KV-cache connectors'
@@ -905,6 +915,9 @@ class RequestMetrics:
     spec_info: dict[str, Any] | None = None
     cached_tokens: int = 0
     first_token_timestamp: float = 0.0
+    # Keep absent summaries out of per-token pickle payloads. The first API
+    # read after an accepted prefill attaches the summary only once.
+    prefill: PrefillMetrics | None = field(default=None, init=False)
 
 
 @dataclass

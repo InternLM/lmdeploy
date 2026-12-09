@@ -41,6 +41,22 @@ curl http://{server_ip}:{server_port}/v1/messages \
   }'
 ```
 
+## 设置 GLM-5.3-Flash 的思考强度
+
+在 `/v1/messages` 的请求体中设置 `output_config.effort`，可选档位为 `low`、`high` 和 `max`。对于 GLM-5.3-Flash，Messages 和 `count_tokens` 还会将 `medium` 映射为 `high`，将 `xhigh` 映射为 `max`。省略该字段或传 `null` 时，使用部署模板的默认值。
+
+```json
+{
+  "model": "GLM-5.3-Flash",
+  "max_tokens": 128,
+  "messages": [{"role": "user", "content": "比较这两种方案"}],
+  "thinking": {"type": "adaptive"},
+  "output_config": {"effort": "low"}
+}
+```
+
+档位由聊天模板写入 prompt，`max_tokens` 仍限制总输出长度。`thinking.type=disabled` 优先于合法档位。GLM-5.3-Flash 的原生档位是 `low`、`high` 和 `max`，GPT-OSS 支持 `low`、`medium` 和 `high`。有架构专属档位限制的模型收到不支持的档位时返回 HTTP 400。其他模型收到 `xhigh` 时使用部署模板的默认档位。同时提供原始 `input_ids` 和非空档位会返回 HTTP 400。`/v1/messages/count_tokens` 使用相同的档位规则估算输入 token 数。
+
 ## 示例：带 tools 的 `/v1/messages`
 
 ```bash

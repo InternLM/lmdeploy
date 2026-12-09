@@ -6,6 +6,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 from lmdeploy.pytorch.ray import RayContext, get_device_str, get_resource_kwargs
 from lmdeploy.utils import get_logger
 
@@ -155,11 +156,8 @@ class RayMPEngine(MPEngine):
         if engine_config is None:
             engine_config = PytorchEngineConfig()
 
-        device_type = engine_config.device_type if engine_config else 'cuda'
-        dp = engine_config.dp if engine_config else 1
-        world_size = engine_config.tp if dp <= 1 else 1
-
-        ray_ctx = RayContext(world_size, dp=dp, device_type=device_type)
+        dist_config = ConfigBuilder.build_dist_config(engine_config)
+        ray_ctx = RayContext(dist_config.attn_tp, dp=dist_config.dp, device_type=engine_config.device_type)
         return ray_ctx
 
     def _create_worker(self, model_path: str, engine_config: PytorchEngineConfig = None, **kwargs):

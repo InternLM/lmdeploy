@@ -9,6 +9,9 @@ import torch
 from torch import nn
 
 from lmdeploy.lite.defaults import KV_CACHE_SIGNATURE, OFFLOAD_MOD
+from lmdeploy.utils import get_logger
+
+logger = get_logger('lmdeploy')
 
 
 def extract_return_values(module: nn.Module) -> list[str]:
@@ -60,7 +63,7 @@ def find_modules_by_return_value(model: nn.Module, value: str) -> list[nn.Module
     for name, module in model.named_modules():
         returns = extract_return_values(module)
         if value in returns:
-            print(f'Found {name} returning {value}')
+            logger.info('Found %s returning %s', name, value)
             modules.append(module)
 
     if not modules:

@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -95,6 +95,50 @@ class GatedDelta:
             gated_delta_meta,
             kv_ratio,
             self.use_qk_l2norm_in_kernel,
+        )
+
+    def forward_mixer(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_fn: Callable[[torch.Tensor, torch.Tensor | GatedDeltaReplayState, GatedDeltaMeta], torch.Tensor],
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        conv_activation: str,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        a_log_exp: torch.Tensor,
+        conv_state: torch.Tensor | GatedDeltaReplayState,
+        recurrent_state: torch.Tensor | GatedDeltaReplayState,
+        gated_delta_meta: GatedDeltaMeta,
+        key_dim: int,
+        value_dim: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        kv_ratio: int = 1,
+        allow_fused_prefill: bool = False,
+    ) -> torch.Tensor:
+        """Run the combined convolution + gated-delta mixer."""
+        return self.impl.forward_mixer(
+            mixed_qkv,
+            conv_fn,
+            conv_weight,
+            conv_bias,
+            conv_activation,
+            b,
+            a,
+            dt_bias,
+            a_log_exp,
+            conv_state,
+            recurrent_state,
+            gated_delta_meta,
+            key_dim,
+            value_dim,
+            head_k_dim,
+            head_v_dim,
+            kv_ratio,
+            self.use_qk_l2norm_in_kernel,
+            allow_fused_prefill,
         )
 
 

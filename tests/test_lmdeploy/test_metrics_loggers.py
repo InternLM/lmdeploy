@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+from unittest.mock import patch
+
 import pytest
 
 from lmdeploy.messages import EngineOutput, RequestMetrics, ResponseType, ScheduleMetrics
@@ -65,7 +67,7 @@ def test_scheduler_timestamp_advances_only_on_updates(monkeypatch):
 
 
 @pytest.mark.parametrize('external_hit_rate', [None, 0.0, 12 / 17])
-def test_logging_stat_logger_separates_local_and_enabled_external_cache(capsys, external_hit_rate):
+def test_logging_stat_logger_separates_local_and_enabled_external_cache(external_hit_rate):
     logger = LoggingStatLogger(dp_rank=2)
     stats = SchedulerStats()
     stats.update_from_schedule_metrics(ScheduleMetrics(
@@ -74,9 +76,9 @@ def test_logging_stat_logger_separates_local_and_enabled_external_cache(capsys, 
         external_prefix_cache_save_failures=2))
     logger.record_schedule(stats)
     logger.total_generation_tokens = 1
-    logger.log()
-
-    output = capsys.readouterr().out
+    with patch('lmdeploy.metrics.loggers.logger.info') as info:
+        logger.log()
+    output = info.call_args.args[0]
     assert 'DP2' in output
     assert 'Prefix cache hit rate: 19.0%' in output
     if external_hit_rate is None:

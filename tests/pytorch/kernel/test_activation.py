@@ -30,6 +30,25 @@ class TestSiluAndMul:
         out = silu_and_mul(x)
         torch.testing.assert_close(out, gt)
 
+    @pytest.mark.parametrize('width', [520, 2048])  # partial final tile and GLM-5.3 expert width
+    @pytest.mark.parametrize('swiglu_limit', [None, 10.0])
+    def test_interleaved_bf16_precise_mul(self, width, swiglu_limit):
+        from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul
+
+        # Distinct gate/up patterns cross both clamp bounds and vary between groups of eight.
+        index = torch.arange(3 * width, device='cuda').reshape(3, width)
+        gate = ((index % 113 - 56) / 4).bfloat16()
+        up = ((index % 97 - 48) / 4).bfloat16()
+        packed = torch.stack((gate.unflatten(1, (-1, 8)), up.unflatten(1, (-1, 8))), dim=2).flatten(1)
+
+        actual = silu_and_mul(packed, gate_up_interleave=8, precise_mul=True, swiglu_limit=swiglu_limit)
+        gate, up = gate.float(), up.float()
+        if swiglu_limit is not None:
+            gate = gate.clamp(max=swiglu_limit)
+            up = up.clamp(-swiglu_limit, swiglu_limit)
+        expected = (torch.nn.functional.silu(gate) * up).bfloat16()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
 
 class TestSiluAndMulMoEEP:
 

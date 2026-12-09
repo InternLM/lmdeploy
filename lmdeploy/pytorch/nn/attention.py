@@ -38,6 +38,7 @@ class Attention(nn.Module):
         mla_index_topk: int | None = None,
         learnable_sink: bool = False,
         block_sparse_size: int = 1,
+        block_anchor_window: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -68,6 +69,8 @@ class Attention(nn.Module):
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
 
+        if block_anchor_window:
+            self.impl.set_block_anchor_window(sliding_window)
         if alibi:
             self.alibi_ready = False
         else:

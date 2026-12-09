@@ -9,14 +9,65 @@ import pytest
 import torch
 
 
+def _check_deepseek_expert_reduction(rank, rendezvous):
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from torch.nn.functional import silu
+
+    from lmdeploy.pytorch.backends.default.activation import DefaultSiluAndMulImpl
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
+    from lmdeploy.pytorch.models import deepseek_v2
+
+    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=4)
+    try:
+        for tp, dp, ep, dcp, shared in [(4, 1, 4, 2, True), (4, 1, 4, 2, False), (1, 1, 4, 2, True),
+                                         (4, 1, 4, 1, True), (4, 1, 1, 2, True), (4, 2, 4, 2, True)]:
+            cfg = DistConfig(tp=tp, dp=dp, dp_rank=rank // (4 // dp), ep=ep, dcp=dcp)
+            ctx = DistContext.build(rank, cfg, ccl_backend='gloo')
+            model = SimpleNamespace(hidden_size=1, moe_intermediate_size=4, n_routed_experts=4,
+                                    n_shared_experts=1 if shared else None, num_experts_per_tok=1, norm_topk_prob=False,
+                                    routed_scaling_factor=1., topk_method='greedy', n_group=1, topk_group=1)
+            # EP returns a complete routed row. Plain TP returns a partial on each rank.
+            routed_scale = 4 if ep > 1 else 1
+            with (get_dist_manager().context(ctx), torch.inference_mode(),
+                  patch.object(deepseek_v2, 'MoEGate', return_value=lambda *a, **kw: (None, None)),
+                  patch.object(deepseek_v2, 'build_fused_moe', return_value=lambda x, *args: x * routed_scale)):
+                layer = deepseek_v2.DeepseekV2MoE(model, 0, dtype=torch.float32, device='cpu')
+                if shared:
+                    mlp = layer.shared_experts
+                    mlp.act_fn.impl = DefaultSiluAndMulImpl(inplace=False)
+                    mlp.gate_up_proj.weight.fill_(1)
+                    mlp.down_proj.weight_loader(mlp.down_proj.weight, torch.arange(1., 5.).view(1, 4))
+                for dtype in (torch.float32, torch.bfloat16):
+                    layer.to(dtype)
+                    for rows in (1, 3, 5):
+                        x = torch.arange(1, rows + 1, dtype=torch.float32).view(1, rows, 1) + cfg.dp_rank
+                        expected = 4 * x
+                        if shared:
+                            expected += 10 * silu(x) * x  # unsharded down weights sum to 1 + 2 + 3 + 4
+                        torch.testing.assert_close(layer(x.to(dtype)), expected.to(dtype))
+            ctx.close()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_deepseek_expert_reduction(tmp_path):
+    from tests.pytorch.distributed_test_utils import spawn_with_timeout
+
+    spawn_with_timeout(_check_deepseek_expert_reduction, (f'file://{tmp_path}/moe',), nprocs=4)
+
+
 def test_dist_checker_requires_deepep_and_deepgemm(monkeypatch):
     from lmdeploy.pytorch.check_env import dist as dist_check
+    from lmdeploy.pytorch.config import DistConfig
 
     failures = []
     monkeypatch.setattr(dist_check, 'is_deep_ep_installed', lambda: False)
     monkeypatch.setattr(dist_check, 'is_deep_gemm_installed', lambda: True)
 
-    checker = dist_check.DistChecker(tp=1, dp=1, ep=2, distributed_executor_backend='ray', device_type='cuda')
+    checker = dist_check.DistChecker(DistConfig(ep=2), distributed_executor_backend='ray', device_type='cuda')
     monkeypatch.setattr(checker, 'log_and_exit', lambda **kwargs: failures.append(kwargs))
 
     checker.check()
@@ -372,10 +423,11 @@ def test_fp8_ep_builder_passes_activation_dtype_and_scale_fmt(monkeypatch, fp32_
     from lmdeploy.pytorch.backends.cuda.moe import blocked_fp8
 
     calls = []
+    moe = SimpleNamespace()
 
     def fake_build_deepep_moe(*args, **kwargs):
         calls.append((args, kwargs))
-        return 'moe'
+        return moe
 
     monkeypatch.setattr(blocked_fp8, '_build_deepep_moe', fake_build_deepep_moe)
     impl = blocked_fp8.FusedDeepEpMoEBlockedF8Impl.__new__(blocked_fp8.FusedDeepEpMoEBlockedF8Impl)
@@ -391,8 +443,11 @@ def test_fp8_ep_builder_passes_activation_dtype_and_scale_fmt(monkeypatch, fp32_
     impl.num_max_dispatch_tokens_per_rank = 256
     impl.layer_idx = 3
     impl.fp32_acc = fp32_acc
+    impl.prefill_gate_up_projection = None
 
-    assert impl.fusedmoe_build(low_latency_mode=low_latency_mode) == 'moe'
+    assert impl.fusedmoe_build(low_latency_mode=low_latency_mode) is moe
+    if not low_latency_mode:
+        assert moe.gate_up_projection is None
 
     assert calls[0][0][0] is low_latency_mode
     assert calls[0][1]['fp32_acc'] is fp32_acc

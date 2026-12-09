@@ -2,6 +2,9 @@
 import contextlib
 import os
 
+# Ordered node-local devices passed from the DP launcher to its child frontend.
+CUDA_PEER_DEVICES_ENV = 'LMDEPLOY_EP_CUDA_VISIBLE_DEVICES'
+
 
 def env_to_bool(
     env_var: str,
@@ -241,7 +244,7 @@ with set_envs():
 
     # sparse MLA attention
     sparse_mla_backend = env_to_choice('LMDEPLOY_SPARSE_MLA_BACKEND', 'flashmla',
-                                       {'flashmla', 'tilelang'})
+                                       {'flashmla', 'tilelang', 'flashinfer'})
 
     # Disable dense prefill for sparse MLA; set before startup.
     mla_disable_dense_prefill = env_to_bool('LMDEPLOY_MLA_DISABLE_DENSE_PREFILL', False)
@@ -267,6 +270,9 @@ with set_envs():
     # NCCL remains the default; launch and small-token policies are internal.
     enable_symm_mem_lmhead = env_to_bool('LMDEPLOY_ENABLE_SYMM_MEM_LMHEAD', False)
     symm_mem_lmhead_max_mb = max(1, env_to_int('LMDEPLOY_SYMM_MEM_LMHEAD_MAX_MB', 64))
+
+    store_checkpoint_interval = env_to_int('LMDEPLOY_STORE_CHECKPOINT_INTERVAL', 0)
+    store_checkpoint_keep = env_to_int('LMDEPLOY_STORE_CHECKPOINT_KEEP', 2)
 
     # opt-ttft
     opt_ttft_policy = env_to_choice('LMDEPLOY_PT_TTFT_POLICY', 'size', {'fifo', 'size'})

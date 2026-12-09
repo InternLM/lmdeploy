@@ -875,7 +875,7 @@ def _make_minimal_build_agent(target_layer_ids, mask_token_id=99):
     )
     agent.need_output = False
     agent.strategy_factory = None
-    agent.cache_config = SimpleNamespace(max_batches=4, kv_transfer_config=None)
+    agent.cache_config = SimpleNamespace(max_batches=4, kv_transfer_config=None, max_prefill_token_num=8192)
     agent.spec_agent = spec_agent
     return agent
 
@@ -2413,6 +2413,7 @@ class TestModelAgentWakeup:
         model_agent.state.is_sleeping = True
         model_agent.dist_config = SimpleNamespace(dp=2)
         model_agent.memdecode_agent = None
+        model_agent.patched_model = SimpleNamespace(get_model=lambda: object())
         model_agent.build_cache_engine = lambda: events.append('build_cache_engine')
 
         def _warmup():

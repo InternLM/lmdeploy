@@ -7,6 +7,8 @@ from itertools import chain
 from math import gcd
 from typing import TYPE_CHECKING
 
+from lmdeploy.pytorch import envs
+
 if TYPE_CHECKING:
     from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs
@@ -124,6 +126,42 @@ def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
     return step or None
 
 
+def store_grid_points(end: int | None, interval: int, keep: int, predecessor: int = 0) -> range:
+    """Return selected internal positions in forward order, excluding the first
+    covered target.
+
+    The consecutive coverage bands (T-D, T] are disjoint and touch. The deepest recoverable S at or before E-D therefore
+    identifies the first covered T in descending order.
+    """
+    if not end or interval <= 0 or keep == 0:
+        return range(0)
+    count = (end - 1) // interval
+    if 0 < predecessor <= end - interval:
+        count = (end - predecessor) // interval - 1
+    if keep > 0:
+        count = min(count, keep)
+    return range(end - count * interval, end, interval)
+
+
+def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int, interval: int) -> int:
+    """Find the first selected, safe internal boundary in this forward."""
+    meta = seq._seq_meta
+    stride = meta.compact_prefill_checkpoint_stride
+    if (interval <= 0 or not stride or not meta.enable_mooncake_store or not meta.prefill_save_last_only
+            or interval % meta.prefill_save_alignment or interval % stride or seq.history_embeddings
+            or seq.logprob_start_pos >= 0):
+        return 0
+    points = store_grid_points(get_last_prefill_save_step(seq), interval, envs.store_checkpoint_keep,
+                               seq.prefix_cache.store_prefill_predecessor)
+    first = max(0, (start - points.start) // interval + 1)
+    for step in points[first:]:
+        if step > end:
+            break
+        if seq.is_prefix_cache_boundary_safe(step):
+            return step
+    return 0
+
+
 def get_decode_save_step(seq: 'SchedulerSequence', min_step: int, max_step: int) -> int | None:
     """Choose a checkpoint within the state history retained by one forward.
 
@@ -180,6 +218,14 @@ def get_long_context_chunk_limit(seq: 'SchedulerSequence', max_prefill_token_num
     return limit_long_context_checkpoint(seq, get_long_context_chunk_capacity(seq, max_prefill_token_num))
 
 
+def refresh_store_checkpoint_split(seq: 'SchedulerSequence', connector) -> None:
+    """Sample Store capacity for one admission or continuation before
+    committing its KV range."""
+    interval = seq._seq_meta.store_checkpoint_interval
+    if interval and seq.input_end_pos > interval:
+        seq.prefix_cache.allow_store_checkpoint_split = connector.can_split_for_interval_save(seq)
+
+
 def plan_long_context_chunk(seq: 'SchedulerSequence',
                             chunk_limit: int,
                             multimodals: 'MultiModalInputs|None' = None,
@@ -233,6 +279,18 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
             end = save_end
             if stride:
                 checkpoint_step = end
+    # A compact forward exports one snapshot per row. If two selected states (or an
+    # internal state and the ordinary endpoint) fall in one chunk, split at the first.
+    interval = seq._seq_meta.store_checkpoint_interval
+    if interval and stride:
+        internal = get_store_interval_checkpoint(seq, start, end, interval)
+        if internal:
+            needs_cut = (checkpoint_step or (internal - start) % stride
+                         or get_store_interval_checkpoint(seq, internal, end, interval))
+            if internal == end or not needs_cut:
+                checkpoint_step = internal
+            elif seq.prefix_cache.allow_store_checkpoint_split:
+                end = checkpoint_step = internal
     if (stride and not checkpoint_step and end > start and not seq._seq_meta.prefill_save_last_only
             and (not save_alignment or end % save_alignment == 0)):
         checkpoint_step = end

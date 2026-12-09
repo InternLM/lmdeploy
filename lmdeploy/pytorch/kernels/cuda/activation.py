@@ -23,13 +23,13 @@ def _silu_and_mul_kernel(
     BLOCK_SIZE_N: tl.constexpr,
     SWIGLU_LIMIT: tl.constexpr,
     PRECISE_MUL: tl.constexpr,
+    GATE_UP_INTERLEAVE: tl.constexpr,
 ):
     """Silu and mul kernel."""
     n_block_id = tl.program_id(0)
     m_id_start = tl.program_id(1)
     m_id_stride = tl.num_programs(1)
 
-    up_ptr = gateup_ptr + N * stride_gun
     offs_n = n_block_id * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
 
     if N % BLOCK_SIZE_N == 0:
@@ -37,8 +37,14 @@ def _silu_and_mul_kernel(
     else:
         mask = offs_n < N
 
-    gate_ptrs = gateup_ptr + m_id_start * stride_gum + offs_n * stride_gun
-    up_ptrs = up_ptr + m_id_start * stride_gum + offs_n * stride_gun
+    if GATE_UP_INTERLEAVE:
+        weight_col = offs_n // GATE_UP_INTERLEAVE * (2 * GATE_UP_INTERLEAVE) + offs_n % GATE_UP_INTERLEAVE
+        up_offset = GATE_UP_INTERLEAVE
+    else:
+        weight_col = offs_n
+        up_offset = N
+    gate_ptrs = gateup_ptr + m_id_start * stride_gum + weight_col * stride_gun
+    up_ptrs = gate_ptrs + up_offset * stride_gun
     out_ptrs = out_ptr + m_id_start * stride_om + offs_n * stride_on
 
     for _ in tl.range(m_id_start, M, m_id_stride):
@@ -69,15 +75,15 @@ def _silu_and_mul_kernel(
 def silu_and_mul(gate_up: torch.Tensor,
                  out: torch.Tensor = None,
                  swiglu_limit: float | None = None,
-                 precise_mul: bool = False):
+                 precise_mul: bool = False,
+                 gate_up_interleave: int = 0):
     """Silu and mul."""
     assert gate_up.dim() == 2
 
     M = gate_up.size(0)
     N = gate_up.size(-1) // 2
     if out is None:
-        out_shape = (M, N)
-        out = gate_up.new_empty(out_shape)
+        out = gate_up.new_empty((M, N))
 
     BLOCK_SIZE_N = triton.next_power_of_2(N)
     BLOCK_SIZE_N = min(BLOCK_SIZE_N, 512)
@@ -102,6 +108,7 @@ def silu_and_mul(gate_up: torch.Tensor,
                                BLOCK_SIZE_N=BLOCK_SIZE_N,
                                SWIGLU_LIMIT=swiglu_limit,
                                PRECISE_MUL=precise_mul,
+                               GATE_UP_INTERLEAVE=gate_up_interleave,
                                num_warps=num_warps,
                                num_stages=num_stages)
 

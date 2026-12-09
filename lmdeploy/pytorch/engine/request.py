@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lmdeploy.messages import RequestMetrics, ResponseType
+from lmdeploy.trace import PrefillMetrics
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -35,6 +36,7 @@ class Response:
     is_done: bool = False
     req_metrics: RequestMetrics = None
     first_token_timestamp: float = 0.0
+    prefill_summary: PrefillMetrics | None = None
     # Raw rows in InferOutput.logprobs format, accumulated across scoring
     # prefill chunks until the terminal response.
     _input_logprobs: list[tuple[list[float], list[int]]] | None = None

@@ -6,6 +6,7 @@ import time
 import urllib.request
 
 import fire
+import requests
 import yaml
 
 SPEC_COUNTER_NAMES = {
@@ -295,6 +296,31 @@ def get_client_cmd(backend: str, server_ip: str, server_port: int, client_config
     return cmd
 
 
+def _cleanup_router_workers(router_url: str) -> None:
+    """Terminate and unregister workers without aborting benchmark cleanup."""
+    try:
+        workers_response = requests.get(f'{router_url}/list_workers', timeout=10)
+        workers_response.raise_for_status()
+        payload = workers_response.json()
+        node_urls = payload.get('urls') if isinstance(payload, dict) else None
+        if not isinstance(node_urls, list) or any(not isinstance(url, str) or not url for url in node_urls):
+            raise ValueError('Invalid /list_workers response: expected "urls" to be a list of non-empty strings')
+    except (requests.RequestException, ValueError) as exc:
+        print(f'Failed to list router workers: {exc}')
+        return
+
+    for node_url in node_urls:
+        try:
+            requests.get(f'{node_url}/terminate', timeout=10)
+        except requests.RequestException:
+            pass  # The server may close the connection while terminating.
+        try:
+            remove_response = requests.post(f'{router_url}/nodes/remove', json={'url': node_url}, timeout=10)
+            remove_response.raise_for_status()
+        except requests.RequestException as exc:
+            print(f'Failed to remove router worker {node_url}: {exc}')
+
+
 def benchmark(model_path: str, backend: str, server_config: dict, data_config: dict | list[dict]):
     """Benchmark the server with the given configuration.
 
@@ -309,6 +335,9 @@ def benchmark(model_path: str, backend: str, server_config: dict, data_config: d
     if not (isinstance(data_config, list) and all(isinstance(d, dict) for d in data_config)):
         raise ValueError('data_config must be a dict or list of dicts')
 
+    server_config = server_config.copy()
+    if server_config.get('proxy_url'):
+        server_config['proxy_url'] = server_config['proxy_url'].rstrip('/')
     server_cmd = get_launching_server_cmd(model_path, backend, server_config)
     server_ip, server_port = get_server_ip_port(backend, server_config)
     proc = None
@@ -346,20 +375,19 @@ def benchmark(model_path: str, backend: str, server_config: dict, data_config: d
     finally:
         # Clean up server process
         if proc and proc.poll() is None:
-            if server_config.get('proxy_url') and server_config.get('dp'):
-                # Sending termination request to proxy_server. The request will be broadcasted to
-                # api_server on each dp_rank by proxy server
-                # Note that api_server is supposed to be launched with --allow-terminate-by-client
-                print('Sending termination request to proxy server')
-                subprocess.run(['curl', '-X', 'POST', f'{server_config["proxy_url"]}/nodes/terminate_all'],
-                               check=True,
-                               timeout=10)
-            proc.terminate()
             try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                print('Server did not terminate gracefully - killing')
-                proc.kill()
+                if server_config.get('proxy_url') and server_config.get('dp'):
+                    # API servers are launched with --allow-terminate-by-client.
+                    print('Sending termination requests to API servers registered with the router')
+                    _cleanup_router_workers(server_config['proxy_url'])
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    print('Server did not terminate gracefully - killing')
+                    proc.kill()
+                    proc.wait()
 
 
 def validate_config(config: dict) -> None:

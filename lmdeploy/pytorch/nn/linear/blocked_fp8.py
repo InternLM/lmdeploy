@@ -123,9 +123,13 @@ class BlockedF8Linear(LinearBase):
         else:
             return self._weight_loader_tp_rowwise(param, loaded_weight, rank, world_size)
 
+    def generates_weight_scale(self, loaded_weight: torch.Tensor) -> bool:
+        """Whether loading this weight also writes its block scales."""
+        return loaded_weight.dtype != self.weight.dtype
+
     def weight_loader_with_quant(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor):
         """Weight loader with weight quant."""
-        if loaded_weight.dtype != param.dtype:
+        if self.generates_weight_scale(loaded_weight):
             # quant loaded weight
             quanted_weight, scaling = quant_blocked_fp8(loaded_weight.to(param.device),
                                                         param.dtype,

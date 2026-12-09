@@ -131,7 +131,7 @@ class LoggingStatLogger(StatLoggerBase):
         if spec_msg is not None:
             log_msg += spec_msg
 
-        print(log_msg, flush=True)
+        logger.info(log_msg)
         self._reset(now)
 
 

@@ -62,3 +62,11 @@ ModelAgent consists of two components:
 ### Fused mHC decode on Hopper
 
 Set `LMDEPLOY_FUSED_MHC_DECODE=1` before starting the PyTorch engine to fuse adjacent mHC Post and Pre operations. GLM-5.3-Flash and DeepSeek-V4 (Flash and Pro) use this opt-in path for BF16 decode batches of 1–32 tokens per rank on SM90. The kernel supports four residual streams and hidden sizes of 4096 or 7168. It keeps BF16 rounding at the residual and RMSNorm boundaries. FP32 reductions may differ from the default implementation. Prefill and deterministic mode use the existing path.
+
+### Sparse MLA decode on Hopper
+
+Set `LMDEPLOY_SPARSE_MLA_BACKEND=flashinfer` before starting the engine to select FlashInfer FA3 for SM90 sparse decode with a BF16 latent KV cache (512 latent dimensions and 0 or 64 RoPE dimensions). The standard CUDA Docker image includes `flashinfer-python==0.7.4`. For a Linux CUDA pip installation, use `pip install 'lmdeploy[flashinfer-mla]'`. The default is `flashmla`. Prefill, FP8 cache, and context-parallel attention continue through the existing implementation. The FA3 plan uses fixed addresses for CUDA Graph replay and bounds each row by its current number of selected tokens.
+
+**GPU memory.** Each graph-owned FA3 plan allocates 128 MiB of floating workspace plus planner and index buffers. On one H200, retaining all 12 default decode capture sizes for `max_batch_size=1024` used **1,655.8 MiB** for one BF16 NoPE configuration (64 heads, 2,051 index columns). Additional graph variants or a draft model can own additional plans. The eager cache retains up to two stream-specific plans per implementation that creates them. On a miss the new plan is allocated before eviction.
+
+The engine sizes the KV cache before graph warmup. When sizing a deployment, leave room for these plans by reducing `cache_max_entry_count` for automatic KV sizing or by configuring fewer `cudagraph_capture_batch_sizes`.

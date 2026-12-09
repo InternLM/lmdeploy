@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
@@ -14,7 +14,7 @@ from torch import distributed as dist
 from torch import nn
 
 from lmdeploy.pytorch import envs
-from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import FlashMLASparseImpl
+from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import build_sparse_decode_impl
 from lmdeploy.pytorch.backends.cuda.kpool import (
     CudaKPoolAttention,
     kpool_decode_metadata_cuda,
@@ -97,6 +97,9 @@ from .glm_moe_dsa_mtp import GlmMoeDsaMTPModel, GlmMoeDsaMultiTokenPredictor
 from .qwen3_vl import Qwen3VLInputProcessor
 from .utils.cudagraph import PiecewiseCudaGraphMixin
 from .utils.model import build_embedding, vlm_model
+
+if TYPE_CHECKING:
+    from lmdeploy.pytorch.backends.cuda.moe.mega_moe import Sm90MegaMoE
 
 Glm5NextVisionRMSNorm = RMSNorm
 
@@ -543,7 +546,7 @@ class Glm5NextMoE(DeepseekV2MoE):
     fused_moe_fp32_acc = True
     shared_expert_cls = Glm5NextMLP
 
-    def __init__(self, config: Any, layer_idx: int, *args, **kwargs):
+    def __init__(self, config: Any, layer_idx: int, *args, mega_moe: Sm90MegaMoE | None = None, **kwargs):
         kwargs.setdefault('prefix', f'model.layers.{layer_idx}.mlp')
         super().__init__(config, layer_idx, *args, **kwargs)
         dist_config = get_dist_manager().current_config()
@@ -565,6 +568,99 @@ class Glm5NextMoE(DeepseekV2MoE):
                 'The GLM-5.3 router does not permit fake '
                 'routing or EPLB expert remapping.')
         self.gate.noaux_tc_router = Glm5NextNoauxTCRouter(config)
+        self.mega_moe = mega_moe
+        self._piecewise_mega_forward = None
+        if mega_moe is not None:
+            from lmdeploy.pytorch.backends.cuda.step_metadata import register_piecewise_graph_impl
+
+            mega_moe.configure_experts(self.experts)
+            register_piecewise_graph_impl(self)
+            for name in ('_mega_gate_up_scale', '_mega_down_scale', '_mega_shared_gate_up',
+                         '_mega_shared_gate_up_scale', '_mega_shared_down', '_mega_shared_down_scale'):
+                self.register_buffer(name, None, persistent=False)
+
+    @property
+    def mega_moe_weights(self):
+        """Return routed weights and packed scales for the fused runner."""
+        if self.mega_moe is None or self._mega_gate_up_scale is None:
+            return None
+        gate_up = self.experts.gate_up.weight
+        down = self.experts.down
+        down_scale = down.weight_scale_inv if self._mega_down_scale is None else self._mega_down_scale
+        return (gate_up, self._mega_gate_up_scale), (down.weight, down_scale)
+
+    @property
+    def mega_moe_shared_weights(self):
+        """Return shared-expert weights with any checkpoint aliases
+        resolved."""
+        if self.mega_moe is None or self._mega_shared_gate_up is None:
+            return None
+        down = self.shared_experts.down_proj
+        weight = down.weight if self._mega_shared_down is None else self._mega_shared_down
+        scale = down.weight_scale_inv if self._mega_shared_down_scale is None else self._mega_shared_down_scale
+        return (self._mega_shared_gate_up, self._mega_shared_gate_up_scale), (weight, scale)
+
+    def process_weights_after_loading(self):
+        """Prepare the SM90 decode weights and scales after checkpoint
+        loading."""
+        if self.mega_moe is not None:
+            (_, gate_scale), (_, down_scale) = self.mega_moe.prepare_weights(self.experts, self.mega_moe_weights)
+            # Derived buffers follow the model on sleep/wakeup. Resolve
+            # aliased checkpoint parameters on each call to avoid a copy.
+            self._mega_gate_up_scale = gate_scale
+            self._mega_down_scale = None if down_scale.is_set_to(self.experts.down.weight_scale_inv) else down_scale
+            (gate, gate_scale), (down, down_scale) = self.mega_moe.prepare_shared_weights(
+                self.shared_experts, self.mega_moe_shared_weights)
+            self._mega_shared_gate_up, self._mega_shared_gate_up_scale = gate, gate_scale
+            down_proj = self.shared_experts.down_proj
+            self._mega_shared_down = None if down.is_set_to(down_proj.weight) else down
+            self._mega_shared_down_scale = (None if down_scale.is_set_to(down_proj.weight_scale_inv)
+                                            else down_scale)
+
+    def supports_piecewise_cuda_graph(self) -> bool:
+        """Choose the EP collective using live DP metadata."""
+        return True
+
+    def enable_piecewise_cuda_graph(self) -> None:
+        """Keep MegaMoE workspace selection and the collective eager."""
+        if self._piecewise_mega_forward is not None:
+            return
+
+        from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import (
+            ViewTolerantPaddedAdapter,
+            eager_boundary,
+            get_piecewise_graph_execution,
+        )
+
+        @eager_boundary(adapter_factory=ViewTolerantPaddedAdapter, reuse_bridge_after_next_step=True)
+        def run_eager(hidden_states, topk_weights, topk_ids):
+            execution = get_piecewise_graph_execution()
+            assert execution is not None
+            rows = execution.raw_tokens
+            return self._forward_experts_impl(hidden_states[:rows], topk_weights[:rows], topk_ids[:rows])
+
+        def piecewise_forward(hidden_states, topk_weights, topk_ids):
+            if get_piecewise_graph_execution() is None:
+                return self._forward_experts_impl(hidden_states, topk_weights, topk_ids)
+            return run_eager(hidden_states, topk_weights, topk_ids)
+
+        self._piecewise_mega_forward = piecewise_forward
+
+    def _forward_experts(self, hidden_states, topk_weights, topk_ids):
+        if self._piecewise_mega_forward is not None:
+            return self._piecewise_mega_forward(hidden_states, topk_weights, topk_ids)
+        return self._forward_experts_impl(hidden_states, topk_weights, topk_ids)
+
+    def _forward_experts_impl(self, hidden_states, topk_weights, topk_ids):
+        runner = None
+        if self.mega_moe is not None:
+            runner = self.mega_moe.for_step(get_step_ctx_manager().current_context())
+        if runner is None:
+            return super()._forward_experts(hidden_states, topk_weights, topk_ids)
+        weights = self.mega_moe_weights
+        if weights is None:
+            raise RuntimeError('MegaMoE weights have not been initialized.')
+        return runner(hidden_states, topk_weights, topk_ids, weights, self.mega_moe_shared_weights)
 
     def forward(
         self,
@@ -864,7 +960,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         )
         self.kpool_attention = CudaKPoolAttention(self._forward_attention)
         dense_mla_impl = self.attn_fwd.impl
-        self.decode_attn_fwd = FlashMLASparseImpl(
+        self.decode_attn_fwd = build_sparse_decode_impl(
             mla_index_topk=self.index_topk,
             mla_index_tail=self.index_kpool - 1,
             num_heads=dense_mla_impl.num_heads,
@@ -1381,7 +1477,8 @@ class Glm5NextDecoderLayer(nn.Module):
                  config: Any,
                  layer_idx: int,
                  dtype: torch.dtype | None = None,
-                 device: torch.device | None = None):
+                 device: torch.device | None = None,
+                 mega_moe: Sm90MegaMoE | None = None):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
@@ -1404,7 +1501,7 @@ class Glm5NextDecoderLayer(nn.Module):
             is_sparse = (config.n_routed_experts is not None
                          and layer_idx >= config.first_k_dense_replace
                          and layer_idx % config.moe_layer_freq == 0)
-        self.mlp = (Glm5NextMoE(config, layer_idx, dtype=dtype, device=device)
+        self.mlp = (Glm5NextMoE(config, layer_idx, dtype=dtype, device=device, mega_moe=mega_moe)
                     if is_sparse else Glm5NextMLP(
                         config, dtype=dtype, device=device,
                         prefix=f'model.layers.{layer_idx}.mlp'))
@@ -1477,7 +1574,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_state: HcState = None,
                 prepare_hc_fp32: bool = False,
                 all_routed_experts: torch.Tensor | None = None,
-                fuse_mhc: bool = False) -> tuple[torch.Tensor, HcState]:
+                fuse_mhc: bool = False,
+                materialize_ffn_post: bool = False) -> tuple[torch.Tensor, HcState]:
         residual, hidden_states, post, comb = self.hc_prepost.pre_with_norm(
             hidden_states,
             self.hc_attn_fn,
@@ -1513,8 +1611,8 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states = self.mlp(hidden_states, all_routed_experts=all_routed_experts)
         else:
             hidden_states = self.mlp(hidden_states)
-        # The last FFN has no following Pre. Materialize its residual for the model head.
-        defer_post = fuse_mhc and self.layer_idx + 1 < self.config.num_hidden_layers
+        # Both the target head and DSpark feature taps consume the completed residual streams.
+        defer_post = fuse_mhc and not materialize_ffn_post and self.layer_idx + 1 < self.config.num_hidden_layers
         return self.hc_prepost.post(hidden_states, residual, post, comb, prepare_hc_fp32, defer_post)
 
 
@@ -1527,6 +1625,8 @@ class Glm5NextModel(nn.Module):
                  device: torch.device | None = None):
         super().__init__()
         self.config = config
+        spec_ctx = get_build_model_context().spec_model_ctx
+        self.aux_hidden_state_layers = frozenset(spec_ctx.target_aux_hidden_state_layers)
         self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
         self.embed_tokens = build_embedding(config.vocab_size,
                                             config.hidden_size,
@@ -1534,8 +1634,14 @@ class Glm5NextModel(nn.Module):
                                             dtype=dtype,
                                             device=device,
                                             is_tp=True)
+        build_ctx = get_build_model_context()
+        self.mega_moe = None
+        if build_ctx.moe_backend != 'default':
+            from lmdeploy.pytorch.backends.cuda.moe.mega_moe import build_sm90_mega_moe
+
+            self.mega_moe = build_sm90_mega_moe(config, dtype, device, build_ctx)
         self.layers = nn.ModuleList([
-            Glm5NextDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            Glm5NextDecoderLayer(config, layer_idx, dtype=dtype, device=device, mega_moe=self.mega_moe)
             for layer_idx in range(config.num_hidden_layers)
         ])
         self.norm = RMSNorm(config.hidden_size,
@@ -1554,7 +1660,7 @@ class Glm5NextModel(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         all_routed_experts: torch.Tensor | None = None,
         kpool_all_fit: bool = False,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         del position_ids  # GLM-5.3 text attention has qk_rope_head_dim == 0.
         if state_ids is None:
             raise RuntimeError('GLM-5.3 KDA requires stable state cache ids.')
@@ -1592,7 +1698,9 @@ class Glm5NextModel(nn.Module):
         fuse_mhc = (small_cuda_batch and self.layers[0].hc_prepost.can_fuse_decode(
             hidden_states, self.norm.weight, attn_metadata.is_decoding))
         prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
-        for layer, past_key_value in zip(self.layers, past_key_values):
+        aux_hidden_states = []
+        for idx, (layer, past_key_value) in enumerate(zip(self.layers, past_key_values)):
+            capture_aux = idx in self.aux_hidden_state_layers
             kpool_tail_state = None
             if not layer.is_linear_attention:
                 past_key_value, kpool_tail_state = past_key_value[:-2], past_key_value[-2:]
@@ -1600,9 +1708,14 @@ class Glm5NextModel(nn.Module):
                 hidden_states, past_key_value=past_key_value, attn_metadata=attn_metadata,
                 kda_metadata=kda_metadata, kpool_tail_state=kpool_tail_state, state_ids=state_ids,
                 kpool_metadata=kpool_metadata, hc_state=hc_state, fuse_mhc=fuse_mhc,
-                prepare_hc_fp32=prepare_hc_fp32, all_routed_experts=all_routed_experts)
-        hidden_states = hidden_states.mean(dim=2)
-        return self.norm(hidden_states)
+                prepare_hc_fp32=prepare_hc_fp32, all_routed_experts=all_routed_experts,
+                materialize_ffn_post=capture_aux)
+            if capture_aux:
+                aux_hidden_states.append(hidden_states.mean(dim=2))
+        hidden_states = self.norm(hidden_states.mean(dim=2))
+        if aux_hidden_states:
+            return dict(hidden_states=hidden_states, aux_hidden_states=torch.cat(aux_hidden_states, dim=-1))
+        return hidden_states
 
     def get_input_embeddings(self):
         return self.embed_tokens
@@ -1648,6 +1761,10 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
             self.lm_head.tie_weights(self.model.get_input_embeddings())
         self._load_buffers = {}
 
+    @property
+    def mega_moe(self):
+        return self.model.mega_moe
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1664,7 +1781,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return_input_embeds: bool = False,
         kpool_all_fit: bool = False,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         if inputs_embeds is None and (vision_groups or
                                       pixel_values is not None):
             inputs_embeds = self.get_input_embeddings()(input_ids)
@@ -1720,7 +1837,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                           kpool_all_fit=kpool_all_fit)
         if all_routed_experts is None and not return_input_embeds:
             return hidden_states
-        outputs = dict(hidden_states=hidden_states)
+        outputs = hidden_states if isinstance(hidden_states, dict) else dict(hidden_states=hidden_states)
         if all_routed_experts is not None:
             outputs['all_routed_experts'] = all_routed_experts
         if return_input_embeds:
@@ -1731,10 +1848,12 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return self.model.get_input_embeddings()
 
     def get_outputs_cudagraph(self, output_buffers, input_ids, **kwargs):
-        """Retain prefill embeddings needed by the first MTP draft pass."""
+        """Return only live embeddings and block-draft features from the graph
+        bucket."""
         outputs = super().get_outputs_cudagraph(output_buffers, input_ids, **kwargs)
-        if 'target_inputs_embeds' in output_buffers:
-            outputs['target_inputs_embeds'] = output_buffers['target_inputs_embeds'][:, :input_ids.size(-1)]
+        for name in ('target_inputs_embeds', 'aux_hidden_states'):
+            if name in output_buffers:
+                outputs[name] = output_buffers[name][:, :input_ids.size(-1)]
         return outputs
 
     def get_input_processor(self):
@@ -1969,6 +2088,21 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
     def _layer_idx(name: str) -> int | None:
         match = re.search(r'\.layers\.(\d+)\.', name)
         return None if match is None else int(match.group(1))
+
+    def load_lora_weights(self, weights: Iterable[tuple[str, torch.Tensor]], adapter_id: int):
+        """Load adapters after checking compatibility with shared-expert
+        fusion."""
+        from lmdeploy.pytorch.adapter.adapter import load_lora_weights
+
+        if self.mega_moe is not None:
+            # Validate the checkpoint before copying any tensors. Every EP rank
+            # sees the same keys, including split gate/up names before packing.
+            weights = list(weights)
+            for name, _ in weights:
+                if '.mlp.shared_experts.' in name:
+                    raise ValueError(f'SM90 MegaMoE cannot fuse shared-expert LoRA weight {name!r}. '
+                                     'Use --moe-backend default for this adapter.')
+        load_lora_weights(self, weights, adapter_id)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]], *,
                      is_mtp: bool = False):

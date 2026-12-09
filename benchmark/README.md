@@ -21,6 +21,17 @@ python profile_throughput.py \
 
 ## profile restful api
 
+Before running `profile_restful_api.py` or `benchmark_serving.py`, install the serving dependencies:
+
+```bash
+python -m pip install 'lmdeploy[serve]'
+```
+
+The `serve` extra includes `requests`, which is used by the benchmark client and Router cleanup.
+If LMDeploy is already installed from a local build, install the dependencies with
+`python -m pip install -r requirements/serve.txt` from the repository root instead.
+For benchmarks using `proxy_url`, also install and start [LMDeploy Router](../docs/en/llm/proxy_server.md).
+
 `profile_restful_api.py` is used to do benchmark on api server.
 
 ```bash

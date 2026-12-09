@@ -47,7 +47,7 @@ def test_fp32_lm_head_hf_override_survives_mtp_draft_config(monkeypatch):
         return PretrainedConfig(model_type='fake', torch_dtype='float16', tie_word_embeddings=False)
 
     # Registered builders may implement the existing keyword interface without **kwargs.
-    def fake_build(cls, hf_config, model_path=None, *, tp, is_draft_model, spec_method, num_spec_tokens,
+    def fake_build(cls, hf_config, model_path=None, *, tp, dcp, is_draft_model, spec_method, num_spec_tokens,
                    enable_replayssm, replayssm_buffer_len, device_type):
         return ModelConfig(hidden_size=16,
                            num_layers=1,

@@ -16,3 +16,14 @@ def get_cuda_communication_policy(dist_config, group_name: Literal['tp', 'dcp'] 
     return (is_tp and envs.enable_flashinfer_allreduce,
             is_tp and envs.enable_symm_mem_allreduce,
             dist_config.communication_backend == 'auto' or (is_tp and envs.enable_symm_mem_lmhead))
+
+
+def requires_cuda_peer_visibility(dist_config, moe_backend: str) -> bool:
+    """Whether workers need to see peer GPUs for node-local communication."""
+    if moe_backend == 'deepgemm_mega_moe':
+        return True
+    for group_name, size in (('tp', dist_config.attn_tp), ('dcp', dist_config.dcp)):
+        policy = get_cuda_communication_policy(dist_config, group_name)
+        if size > 1 and policy is not None and any(policy):
+            return True
+    return False

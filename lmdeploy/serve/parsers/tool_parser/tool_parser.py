@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -152,6 +153,16 @@ class ToolParser:
             tool_choice=tool_choice,
             reasoning=reasoning,
         ).model_dump(mode='json')
+
+    @classmethod
+    def constrain_token_id_boundaries(cls, response_format: dict[str, Any],
+                                      controls: Mapping[int, str]) -> dict[str, Any]:
+        """Optionally align mandatory tool grammar with active parser IDs.
+
+        Called only for a validated token-ID profile. Parsers that opt in must preserve parameter schemas and ordinary-
+        token literals.
+        """
+        return response_format
 
     @staticmethod
     def _get_allowed_tool_names(request: ChatCompletionRequest) -> set[str]:
