@@ -74,6 +74,8 @@ async def _check_uneven_dp_requests(context, device, expected_dcp):
     strategy = ARModelInputsStrategy()
     runner = GraphRunner(SimpleNamespace(ctx_mgr=None), None, None, None, device)
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = context.rank
+    agent._dp_schedule_round = 0
     agent.dist_ctx = context
     agent.dist_config = context.dist_config
     agent.device = device
