@@ -176,7 +176,7 @@ def test_scheduler_recomputes_prefill_budget_after_prefix_hit():
 
 
 def _make_prefix_cache_scheduler(max_batches: int = 2, max_prefill_token_num: int = 16,
-                                 num_gpu_blocks: int = 8):
+                                 num_gpu_blocks: int = 8, enable_prefix_caching: bool = True):
     from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
     block_size = 16
     seq_meta = SequenceMeta(block_size, strategy=ARSequenceStrategy())
@@ -185,7 +185,7 @@ def _make_prefix_cache_scheduler(max_batches: int = 2, max_prefill_token_num: in
                                num_cpu_blocks=0,
                                num_gpu_blocks=num_gpu_blocks,
                                max_prefill_token_num=max_prefill_token_num,
-                               enable_prefix_caching=True)
+                               enable_prefix_caching=enable_prefix_caching)
     scheduler_config = SchedulerConfig(max_batches=max_batches,
                                        max_session_len=num_gpu_blocks * block_size,
                                        max_request_output_len=64,
@@ -1084,6 +1084,86 @@ def _submit_round(maker):
         maker.scheduler.activate_seqs(rows)
         maker.update_running_seqs(rows, payload['inputs'])
     return payload, rows
+
+
+def test_scoring_prefill_skips_generation_and_admits_the_next_scorer():
+    from lmdeploy.pytorch.messages import SamplingParam
+
+    scheduler, _ = _make_prefix_cache_scheduler(max_batches=4)
+    scoring = SamplingParam(max_new_tokens=0, num_logprobs=0, logprob_start_len=0)
+    first = scheduler.add_session(0).add_sequence([1, 2], scoring)
+    generate = scheduler.add_session(1).add_sequence([3, 4], SamplingParam(num_logprobs=2))
+    second = scheduler.add_session(2).add_sequence([5, 6], scoring)
+
+    assert scheduler.schedule(is_prefill=True).running == [first, second]
+    assert generate.status == MessageStatus.WAITING and generate.num_blocks == 0
+    assert scheduler.schedule(is_prefill=True).running == [generate]
+    scheduler.shutdown()
+
+
+@pytest.mark.parametrize('busy_budget', [0, 32])
+def test_generation_and_input_scoring_use_separate_prefill_batches(busy_budget):
+    from lmdeploy.pytorch.distributed import get_dist_manager
+    from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.messages import SamplingParam
+    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
+
+    scheduler, _ = _make_prefix_cache_scheduler(max_batches=8, max_prefill_token_num=128,
+                                                num_gpu_blocks=32, enable_prefix_caching=False)
+    maker = _make_hybrid_inputs_maker(scheduler, busy_budget)
+    scheduler.add_session(0).add_sequence([9])
+    _submit_round(maker)  # Keep one decode row active.
+    generate = scheduler.add_session(1).add_sequence(range(8), SamplingParam(max_new_tokens=4))
+    longer = scheduler.add_session(2).add_sequence(range(116))
+    score = scheduler.add_session(3).add_sequence(range(8), SamplingParam(
+        max_new_tokens=0, num_logprobs=0, logprob_start_len=0))
+    score.resp = SimpleNamespace(_input_logprobs=None)
+
+    # Use a fixed CPU model output; keep the worker's scoring/sampling dispatch
+    # and the engine's response and sequence updates.
+    async def forward(inputs, cache_inputs=None):
+        logits = torch.zeros(1, inputs.input_ids.numel(), 8)
+        logits[..., 7] = 1
+        return {'hidden_states': logits}
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.dist_ctx = get_dist_manager().current_context()
+    agent.rank = agent.dist_ctx.rank
+    agent.cache_config = scheduler.cache_config
+    agent.model_config = SimpleNamespace(enable_replayssm=False)
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logprobs')
+    agent.kv_connector = agent.cache_engine = agent.memdecode_agent = agent.ssm_state_cursor = None
+    agent.guided_decoding_manager = None
+    agent.need_output = True
+    agent.step_inputs = Mock()
+    agent.agent_strategy = maker.model_agent_strategy
+    agent.spec_agent = BaseSpecModelAgent(None, None, None, agent.agent_strategy, agent.misc_config, agent.dist_ctx)
+    agent.async_forward = forward
+    agent.get_logits = lambda hidden: hidden
+    outputs = []
+    agent._push_output = outputs.append
+
+    for turn in range(2):
+        maker.observe_dp_round(4 * turn + 3)
+        payload, rows = _submit_round(maker)
+        inputs = payload['inputs']
+        asyncio.run(agent._async_step(**payload))
+        output = outputs.pop()
+        EngineLoop._append_input_logprobs(output, rows, inputs)
+        scheduler.seq_meta.strategy.update_running(rows, output, inputs, payload['delta'])
+        assert generate.generated_ids.tolist() == [7] and generate.status == MessageStatus.RUNNING
+        if turn == 0:
+            assert rows == ([generate] if busy_budget else [generate, longer])
+            assert score.status == MessageStatus.WAITING and score.num_blocks == 0
+        else:
+            assert rows == [score]
+    assert score.status == MessageStatus.STOPPED
+    values, indices = zip(*score.resp._input_logprobs)
+    assert list(indices) == [[i] for i in range(1, 8)]
+    expected = torch.tensor([0.] * 7 + [1.]).log_softmax(0)[1:]
+    torch.testing.assert_close(torch.tensor(values).flatten(), expected)
+    scheduler.shutdown()
 
 
 @pytest.mark.parametrize('busy_budget,chunk_lengths', [(0, [64]), (32, [32, 32])])

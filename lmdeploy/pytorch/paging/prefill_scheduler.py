@@ -954,6 +954,10 @@ class _PrefillScheduler:
         skipped_waiting: SeqList = []
         while waiting and len(running) < max_batches:
             seq = waiting.pop(0)
+            # The worker selects one output path for the entire forward.
+            if running and (seq.logprob_start_pos >= 0) != (running[0].logprob_start_pos >= 0):
+                skipped_waiting.append(seq)
+                continue
             evictable_waiting = skipped_waiting + waiting
             admission = _PrefillAdmissionAttempt(
                 self,
