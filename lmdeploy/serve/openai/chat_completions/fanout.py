@@ -34,7 +34,7 @@ class _FanoutRequest:
     def __init__(self, request: Request, payload: dict, choice_index: int):
         self._request = request
         self._payload = payload
-        self._choice_index = choice_index
+        self._trace_choice_index = choice_index
 
     def __getattr__(self, name):
         """Delegate request attributes not overridden by this wrapper."""

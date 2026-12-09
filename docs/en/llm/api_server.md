@@ -129,17 +129,16 @@ To reuse a sampling seed when retrying the same input, set `LMDEPLOY_AUTO_SEED=1
 LMDEPLOY_AUTO_SEED=1 lmdeploy serve api_server "$MODEL" --backend pytorch --model-name replay-demo
 ```
 
-In another terminal, request four choices without supplying a `seed`:
+In another terminal, send a single sampling request without specifying `n` or `seed`:
 
 ```bash
 curl http://localhost:23333/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"replay-demo","messages":[{"role":"user","content":"Name an imaginary pet."}],"temperature":0.8,"n":4}'
+  -d '{"model":"replay-demo","messages":[{"role":"user","content":"Name an imaginary pet."}],"temperature":0.8}'
 ```
 
-- For a non-greedy request, the server derives a 32-bit base seed from the complete input token IDs after template rendering and tokenization. An explicit `seed`, including `0`, takes precedence. Greedy requests do not derive a seed.
-- Chat choice `i` (zero-based) uses `(base seed + i) mod 2³²` in automatic mode. Choice 0 uses the same seed as an `n=1` request. When streaming, match choices by `choices[].index`, not arrival order. Different seeds do not guarantee different text.
-- Repeating an `n=1` request with identical input tokens reuses the same automatic seed. For independent rollouts, pass and record a different explicit seed per request. For example, `n=4, seed=73` uses 73, 74, 75, and 76.
+- AUTO_SEED supports one output per request: omit `n` or set `n=1`. For a non-greedy request without an explicit `seed`, the server derives a 32-bit seed from the complete input token IDs after template rendering and tokenization. An explicit `seed`, including `0`, takes precedence. Greedy requests do not derive a seed.
+- To replay a sample, save the request and keep the input tokens and sampling parameters unchanged. For independent samples of the same prompt, send separate requests and specify and record a different `seed` for each one.
 - **The same seed does not guarantee the same output across batches.** For cross-batch replay, also enable batch-invariant inference (`--enable-batch-invariant`) on a supported configuration and keep the model, template, sampling parameters, and execution configuration fixed. BI alone does not fix a missing request seed.
 
 ### Inspect the rendered chat prompt

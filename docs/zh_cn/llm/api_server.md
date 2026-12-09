@@ -133,17 +133,16 @@ LMDeploy 使用 `temperature=1.0`。要保留之前的兜底行为，请显式�
 LMDEPLOY_AUTO_SEED=1 lmdeploy serve api_server "$MODEL" --backend pytorch --model-name replay-demo
 ```
 
-在另一个终端请求四个候选，不传 `seed`：
+在另一个终端发送单个采样请求，不传 `n` 或 `seed`：
 
 ```bash
 curl http://localhost:23333/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"replay-demo","messages":[{"role":"user","content":"Name an imaginary pet."}],"temperature":0.8,"n":4}'
+  -d '{"model":"replay-demo","messages":[{"role":"user","content":"Name an imaginary pet."}],"temperature":0.8}'
 ```
 
-- 对非 greedy 请求，服务从模板渲染、分词后的完整输入 token ID 派生 32 位基准 seed。显式传入的 `seed`（包括 `0`）优先；greedy 不派生 seed。
-- Chat 的第 `i` 个候选（从 0 开始）使用 `(基准 seed + i) mod 2³²`。第 0 项与单独请求 `n=1` 使用相同的 seed。流式返回时按 `choices[].index` 对应候选，不按到达顺序。不同 seed 不保证文本不同。
-- 重复提交相同 token 的 `n=1` 请求会得到同一个自动 seed；要得到独立的 rollout，请给每个请求传入不同的显式 seed 并保存它。例如，`n=4, seed=73` 对应 73、74、75、76。
+- AUTO_SEED 仅支持单请求、单输出：省略 `n` 或显式设置 `n=1`。未指定 `seed` 时，非 greedy 请求直接用渲染、分词后完整输入 token ID 派生的 32 位 seed。显式 `seed`（包括 `0`）优先；greedy 不派生 seed。
+- 要重放一次采样，请保存请求并保持输入 token 和采样参数不变。要为同一个 prompt 采样多次，请分别发送单请求，并为每次请求指定、记录不同的 `seed`。
 - **同一 seed 不等于跨批输出相同。** 需要换批重放时，在支持的配置上另外启用 [BI](../advance/batch_invariant.md)（`--enable-batch-invariant`），并保持模型、模板、采样参数与执行配置不变。仅开 BI 不会固定缺省 seed。
 
 ### 查看渲染后的 chat prompt
