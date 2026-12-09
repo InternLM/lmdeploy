@@ -700,7 +700,7 @@ class PytorchEngineConfig:
             self.quant_policy = QuantPolicy(self.quant_policy)
         except ValueError as e:
             raise ValueError(f'invalid quant_policy: {self.quant_policy}') from e
-        assert self.device_type in ['cuda', 'ascend', 'maca', 'camb'], (f'invalid device_type: {self.device_type}')
+        assert self.device_type in ['cuda', 'ascend', 'maca', 'camb', 'xpu'], f'invalid device_type: {self.device_type}'
         assert self.kernel_block_size >= 16 and \
                (self.kernel_block_size & (self.kernel_block_size - 1)) == 0, \
                f'kernel_block_size must be >= 16 and a power of 2, but got {self.kernel_block_size}'

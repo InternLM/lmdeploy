@@ -7,6 +7,7 @@ from types import MappingProxyType
 import torch
 
 from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.devices import get_device_module, get_torch_device_type
 from lmdeploy.pytorch.disagg.backend.backend import MIGRATION_BACKENDS
 from lmdeploy.pytorch.disagg.backend.base import MigrationBackendImpl
 from lmdeploy.pytorch.disagg.conn.protocol import (
@@ -88,12 +89,13 @@ class CacheEngine:
         self._remote_pd_cache_pool_infos: dict[str, tuple[DistServeCachePoolInfo, ...]] = {}
 
         # Initialize the stream for caching operations.
-        # Non-CUDA device integrations currently provide CUDA-compatible torch
-        # APIs in their backend layer, so the cache engine keeps this path.
-        self.cache_stream = cache_stream or torch.cuda.Stream()
-        assert self.cache_stream != torch.cuda.current_stream()
+        # Ascend, MACA and CAMB provide CUDA-compatible torch APIs in their
+        # backend layer; XPU uses torch.xpu.
+        device_module = get_device_module()
+        self.cache_stream = cache_stream or device_module.Stream()
+        assert self.cache_stream != device_module.current_stream()
         # Initialize the events for stream synchronization.
-        self.swap_event = torch.cuda.Event()
+        self.swap_event = device_module.Event()
 
         logger.debug(f'Initialize cache engine with {cache_config.num_gpu_blocks}'
                      f' gpu blocks and {cache_config.num_cpu_blocks} cpu blocks.')
@@ -115,11 +117,11 @@ class CacheEngine:
 
     def allocate_gpu_cache(self):
         """Allocate caches on GPU."""
-        # Non-CUDA device integrations patch the canonical "cuda" device path
-        # before reaching this layer, so keep using it here.
+        # Ascend, MACA and CAMB patch the canonical "cuda" device path before
+        # reaching this layer; XPU allocates on its own device.
         self.gpu_allocation = self.block_cache_plan.allocate(
             num_logical_blocks=self.cache_config.num_gpu_blocks,
-            device='cuda',
+            device=get_torch_device_type(),
         )
         caches = self.gpu_allocation.tensor_views
         self._block_caches = self._build_block_cache_view(caches)
@@ -269,7 +271,7 @@ class CacheEngine:
 
         entries_per_copy = LOGICAL_BLOCKS_PER_COPY * pages_per_block
         num_entries = src_idx.numel()
-        with torch.cuda.stream(self.cache_stream):
+        with get_device_module().stream(self.cache_stream):
             for scache, dcache, entry_axis in cache_pairs:
                 for idx in range(0, num_entries, entries_per_copy):
                     sidx = src_idx[idx:idx + entries_per_copy]

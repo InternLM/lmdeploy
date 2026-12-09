@@ -24,7 +24,7 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
-from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
+from lmdeploy.pytorch.devices import DeviceContext, get_device_manager, get_device_module, get_torch_device_type
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
@@ -252,8 +252,9 @@ def model_forward(
     if compact is not None and cache_inputs is not None and (
             cache_inputs.state_restore_plan is not None or cache_inputs.state_save_plan is not None):
         raise ValueError('Compact execution cannot use legacy state-copy plans.')
-    stream = stream or torch.cuda.current_stream()
-    with torch.cuda.stream(stream), step_ctx_manager(model.ctx_mgr):
+    device_module = get_device_module()
+    stream = stream or device_module.current_stream()
+    with device_module.stream(stream), step_ctx_manager(model.ctx_mgr):
         # forward
         ctx_mgr = model.ctx_mgr
         context = ctx_mgr.build_context(
@@ -344,15 +345,15 @@ def model_forward(
             return output
 
 
-def _try_to_cuda(val, non_blocking: bool = False):
+def _try_to_cuda(val, non_blocking: bool = False, device: str = 'cuda'):
     if val is None:
         return val
     elif isinstance(val, torch.Tensor):
-        return val.cuda(non_blocking=non_blocking)
+        return val.to(device, non_blocking=non_blocking)
     elif hasattr(val, 'to_device'):
-        return val.to_device('cuda', non_blocking=non_blocking)
+        return val.to_device(device, non_blocking=non_blocking)
     else:
-        raise RuntimeError(f'Can not cast {type(val)} to cuda.')
+        raise RuntimeError(f'Can not cast {type(val)} to {device}.')
 
 
 def _record_forward_input_stream(forward_inputs: Mapping[str, Any], stream: torch.cuda.Stream) -> None:
@@ -362,7 +363,7 @@ def _record_forward_input_stream(forward_inputs: Mapping[str, Any], stream: torc
         if value is None:
             continue
         if isinstance(value, torch.Tensor):
-            if value.is_cuda:
+            if value.is_cuda or value.is_xpu:
                 value.record_stream(stream)
             continue
 
@@ -386,6 +387,10 @@ class BaseModelAgent:
         cache_config (CacheConfig): The config of the cache info.
         trust_remote_code (bool): Trust remote code
     """
+
+    # Torch device API and device type; ``__init__`` sets both from the device context.
+    device_module = torch.cuda
+    device = 'cuda'
 
     def __init__(
         self,
@@ -421,15 +426,16 @@ class BaseModelAgent:
         self._pending_h2d_transfers = deque()
         self.tasks = set()
 
-        # cuda stream
-        self.stream = torch.cuda.Stream()
-        self.out_stream = torch.cuda.Stream()
-        self.cache_stream = torch.cuda.Stream()
+        # device streams
+        self.device_module = get_device_module(device_ctx.device_type)
+        self.stream = self.device_module.Stream()
+        self.out_stream = self.device_module.Stream()
+        self.cache_stream = self.device_module.Stream()
 
         self.dist_ctx = dist_ctx
         self.device_ctx = device_ctx
 
-        device = 'cuda'
+        device = get_torch_device_type(device_ctx.device_type)
         self.backend_config = backend_config
         self.misc_config = misc_config
         self.dist_config = dist_ctx.dist_config
@@ -562,7 +568,7 @@ class BaseModelAgent:
     def get_free_mem(self):
         """Gather available memory."""
         with self.all_context():
-            torch.cuda.empty_cache()
+            self.device_module.empty_cache()
             gpu_mem_physical_free, _ = get_gpu_memory()
             return gpu_mem_physical_free
 
@@ -571,7 +577,7 @@ class BaseModelAgent:
     ) -> ModelInputs:
         """Prepare uniform dummy inputs and their one-forward prefill
         layout."""
-        inputs = self.inputs_strategy.make_dummy(batch_size, is_decoding=False, device='cuda',
+        inputs = self.inputs_strategy.make_dummy(batch_size, is_decoding=False, device=self.device,
                                                  vocab_size=self.model_config.vocab_size,
                                                  max_q_seqlen=max_q_seqlen, meta=self.make_dummy_meta)
         if inputs.ssm_state_meta is not None:
@@ -593,7 +599,7 @@ class BaseModelAgent:
                     start = time.perf_counter()
                     logger.debug('Warmup prefill num_tokens=%d start.', num_tokens)
                     self._forward_impl(inputs)
-                    torch.cuda.synchronize()
+                    self.device_module.synchronize()
                     logger.debug('Warmup prefill num_tokens=%d done in %.2f seconds.', num_tokens,
                                  time.perf_counter() - start)
         else:
@@ -607,7 +613,7 @@ class BaseModelAgent:
                 inputs.dp_meta.dp_is_decoding = False
             logger.debug('Warmup prefill start.')
             self._forward_impl(inputs)
-            torch.cuda.synchronize()
+            self.device_module.synchronize()
             logger.debug('Warmup prefill done.')
 
     def warmup(self):
@@ -621,7 +627,7 @@ class BaseModelAgent:
         if self.rank == 0:
             logger.info('Starting engine warmup. This may take a while...')
 
-        with self.all_context(), torch.cuda.stream(self.stream):
+        with self.all_context(), self.device_module.stream(self.stream):
             max_batches = self.cache_config.max_batches
             world_size = self.dist_config.world_size
             dp = self.dist_config.dp
@@ -642,7 +648,7 @@ class BaseModelAgent:
             for num_tokens in tqdm(capture_batch_sizes, desc='Warming up decoding', disable=self.rank != 0):
                 inputs = self.inputs_strategy.make_dummy(num_tokens,
                                                          is_decoding=True,
-                                                         device='cuda',
+                                                         device=self.device,
                                                          vocab_size=self.model_config.vocab_size,
                                                          meta=self.make_dummy_meta)
                 if dp > 1:
@@ -652,7 +658,7 @@ class BaseModelAgent:
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
                 for overrides in self.patched_model.get_decode_warmup_variants():
                     self._forward_impl(inputs, decode_warmup_kwargs=overrides)
-                torch.cuda.synchronize()
+                self.device_module.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
             # warmup draft model
@@ -824,7 +830,7 @@ class BaseModelAgent:
 
     def _push_output(self, output: BatchedOutputs):
         """Push output."""
-        event = torch.cuda.Event()
+        event = self.device_module.Event()
         event.record()
         self._out_que.put_nowait((output, event))
 
@@ -1419,7 +1425,7 @@ class BaseModelAgent:
 
     async def _async_loop_background(self, forward_event: asyncio.Event = None):
         """Async loop background."""
-        with self.all_context(), torch.cuda.stream(self.stream), torch.inference_mode():
+        with self.all_context(), self.device_module.stream(self.stream), torch.inference_mode():
 
             # for dp
             input_maker = build_inputs_maker(self)
@@ -1472,12 +1478,14 @@ class BaseModelAgent:
                 for key in _H2D_INPUT_KEYS if forward_inputs_cuda.get(key) is not None
             }
             logger.debug('preprocessing forward inputs.')
-            with torch.cuda.stream(self.out_stream), torch.inference_mode(), record_function('inputs_H2D'):
+            with self.device_module.stream(self.out_stream), torch.inference_mode(), record_function('inputs_H2D'):
                 for key in _H2D_INPUT_KEYS:
                     if key not in forward_inputs_cuda:
                         continue
-                    forward_inputs_cuda[key] = _try_to_cuda(forward_inputs_cuda[key], non_blocking=non_blocking)
-                h2d_event = torch.cuda.Event()
+                    forward_inputs_cuda[key] = _try_to_cuda(forward_inputs_cuda[key],
+                                                            non_blocking=non_blocking,
+                                                            device=self.device)
+                h2d_event = self.device_module.Event()
                 h2d_event.record()
                 forward_inputs_cuda[_H2D_TRANSFER_KEY] = _H2DTransfer(h2d_event, h2d_refs)
             logger.debug('preprocessing forward inputs done.')
@@ -1593,7 +1601,7 @@ class BaseModelAgent:
         if not event.query():
             # Avoid timer-based polling while keeping the event loop responsive.
             await asyncio.to_thread(event.synchronize)
-        with torch.cuda.stream(self.out_stream), torch.inference_mode(), record_function('outputs_D2H'):
+        with self.device_module.stream(self.out_stream), torch.inference_mode(), record_function('outputs_D2H'):
             event.wait()
             out = out.to_cpu()
             out.new_token_timestamp = time.time()
@@ -1740,7 +1748,7 @@ class BaseModelAgent:
     def shutdown_kv_connector(self):
         """Drain and close the local connector without releasing the model."""
         self._drain_queues()
-        torch.cuda.synchronize()
+        self.device_module.synchronize()
         self._release_completed_h2d_transfers()
         self._shutdown_kv_connector()
 
