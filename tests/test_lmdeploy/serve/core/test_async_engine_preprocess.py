@@ -28,7 +28,8 @@ def _engine(prompt_processor=None, *, session_len=32):
     engine.backend_config = SimpleNamespace(enable_prefix_caching=False)
     engine.request_logger = _RequestLogger()
     engine.prompt_processor = prompt_processor
-    engine._determine_gen_config = lambda input_ids, gen_config=None: gen_config or GenerationConfig(max_new_tokens=8)
+    engine._determine_gen_config = lambda input_ids, gen_config=None, **kw: (gen_config or
+                                                                            GenerationConfig(max_new_tokens=8))
     return engine
 
 

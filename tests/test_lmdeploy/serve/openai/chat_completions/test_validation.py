@@ -275,7 +275,7 @@ def preprocessing_client(chat_endpoint, monkeypatch):
     engine.session_len = 128
     engine.backend_config.enable_prefix_caching = False
     engine.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None, log_inputs=lambda *a, **kw: None)
-    engine._determine_gen_config = lambda input_ids, gen_config: gen_config
+    engine._determine_gen_config = lambda input_ids, gen_config, **kw: gen_config
     engine.prompt_processor = MultimodalProcessor(
         tokenizer=SimpleNamespace(encode=lambda *a, **kw: [1]),
         chat_template=SimpleNamespace(messages2prompt=lambda messages, **kw: str(messages)),
