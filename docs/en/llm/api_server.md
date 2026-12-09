@@ -121,6 +121,27 @@ the inference backend. Values below `-1` are rejected. This applies to Chat
 Completions, Completions, Responses, Anthropic Messages, `/generate`, and Python
 `GenerationConfig`. With the OpenAI Python client, pass `extra_body={"top_k": -1}`.
 
+### LMDEPLOY_AUTO_SEED
+
+To reuse a sampling seed when retrying the same input, set `LMDEPLOY_AUTO_SEED=1` before starting the API server. This is a server environment variable, not an HTTP field. It is off by default and does not affect standalone Python pipelines. Set `MODEL` to your model path, then start the server:
+
+```bash
+LMDEPLOY_AUTO_SEED=1 lmdeploy serve api_server "$MODEL" --backend pytorch --model-name replay-demo
+```
+
+In another terminal, request four choices without supplying a `seed`:
+
+```bash
+curl http://localhost:23333/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"replay-demo","messages":[{"role":"user","content":"Name an imaginary pet."}],"temperature":0.8,"n":4}'
+```
+
+- For a non-greedy request, the server derives a 32-bit base seed from the complete input token IDs after template rendering and tokenization. An explicit `seed`, including `0`, takes precedence. Greedy requests do not derive a seed.
+- Chat choice `i` (zero-based) uses `(base seed + i) mod 2³²` in automatic mode. Choice 0 uses the same seed as an `n=1` request. When streaming, match choices by `choices[].index`, not arrival order. Different seeds do not guarantee different text.
+- Repeating an `n=1` request with identical input tokens reuses the same automatic seed. For independent rollouts, pass and record a different explicit seed per request. For example, `n=4, seed=73` uses 73, 74, 75, and 76.
+- **The same seed does not guarantee the same output across batches.** For cross-batch replay, also enable batch-invariant inference (`--enable-batch-invariant`) on a supported configuration and keep the model, template, sampling parameters, and execution configuration fixed. BI alone does not fix a missing request seed.
+
 ### Inspect the rendered chat prompt
 
 Set `return_prompt_text=true` on `/v1/chat/completions` to include the rendered `prompt_text` in the response. With the Python OpenAI client, pass `extra_body={"return_prompt_text": True}`; raw JSON may use either the top-level field or the same nested object, with the top-level value taking precedence. Streaming includes the prompt in the first chunk of each choice. The value is the actual template output, so reasoning-effort markers depend on the model's template. Raw `input_ids` requests have no rendered prompt and return `null`. The field is omitted unless requested.

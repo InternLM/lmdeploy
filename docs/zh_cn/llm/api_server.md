@@ -125,6 +125,27 @@ LMDeploy 使用 `temperature=1.0`。要保留之前的兜底行为，请显式�
 `/generate` 和 Python `GenerationConfig`。使用 OpenAI Python 客户端时，传入
 `extra_body={"top_k": -1}`。
 
+### LMDEPLOY_AUTO_SEED
+
+要让同一输入在重试时使用相同的随机种子，请在启动 API 服务前设置 `LMDEPLOY_AUTO_SEED=1`。这是服务端环境变量，不是 HTTP 字段。默认关闭；独立 Python pipeline 不读取它。将 `MODEL` 设为模型路径后启动服务：
+
+```bash
+LMDEPLOY_AUTO_SEED=1 lmdeploy serve api_server "$MODEL" --backend pytorch --model-name replay-demo
+```
+
+在另一个终端请求四个候选，不传 `seed`：
+
+```bash
+curl http://localhost:23333/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"replay-demo","messages":[{"role":"user","content":"Name an imaginary pet."}],"temperature":0.8,"n":4}'
+```
+
+- 对非 greedy 请求，服务从模板渲染、分词后的完整输入 token ID 派生 32 位基准 seed。显式传入的 `seed`（包括 `0`）优先；greedy 不派生 seed。
+- Chat 的第 `i` 个候选（从 0 开始）使用 `(基准 seed + i) mod 2³²`。第 0 项与单独请求 `n=1` 使用相同的 seed。流式返回时按 `choices[].index` 对应候选，不按到达顺序。不同 seed 不保证文本不同。
+- 重复提交相同 token 的 `n=1` 请求会得到同一个自动 seed；要得到独立的 rollout，请给每个请求传入不同的显式 seed 并保存它。例如，`n=4, seed=73` 对应 73、74、75、76。
+- **同一 seed 不等于跨批输出相同。** 需要换批重放时，在支持的配置上另外启用 [BI](../advance/batch_invariant.md)（`--enable-batch-invariant`），并保持模型、模板、采样参数与执行配置不变。仅开 BI 不会固定缺省 seed。
+
 ### 查看渲染后的 chat prompt
 
 向 `/v1/chat/completions` 传入 `return_prompt_text=true`，响应会包含实际渲染的 `prompt_text`。使用 Python OpenAI 客户端时传入 `extra_body={"return_prompt_text": True}`；原始 JSON 同时支持顶层字段和该嵌套对象，顶层值优先。流式响应在每个 choice 的首个 chunk 中返回 prompt。该值来自实际模板输出，推理强度标记取决于模型模板；原始 `input_ids` 请求没有渲染 prompt，返回 `null`。未请求时不返回此字段。
