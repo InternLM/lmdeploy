@@ -8,6 +8,11 @@ import torch
 from lmdeploy.pytorch.models.deepseek_v41 import engram
 
 
+def test_small_prime_selection_skips_used_buckets_without_sympy():
+    assert engram.find_next_prime(0, set()) == 2
+    assert engram.find_next_prime(17, {19}) == 23
+
+
 def _state(monkeypatch):
     args = SimpleNamespace(
         engram_layer_ids=(1, 14),

@@ -112,12 +112,13 @@ def _get_weight_path(model_path: str, weight_type: str):
     return weight_path, weight_name
 
 
-def _get_safetensors_weights_iterator(file: str, prefix: str, is_unused=None):
+def _get_safetensors_weights_iterator(file: str, prefix: str, is_unused=None,
+                                      use_bounded_reader: bool = False):
     """Get safeternsors weights iterator."""
     # A V4.1 Engram table can make one shard larger than the process virtual
     # address budget. Once a model streams the table rows, read its remaining
     # small tensors by pread instead of safe_open's whole-shard mmap.
-    if os.path.getsize(file) >= 64 << 30:
+    if use_bounded_reader and os.path.getsize(file) >= 64 << 30:
         header, _ = read_header(file)
         for name in header:
             if name == '__metadata__' or (is_unused is not None and is_unused(name)):
@@ -183,10 +184,12 @@ class ModelWeightLoader:
             path, _ = _get_weight_path(model_path, weight_type)
             return (path, )
 
-    def _get_weights_iterator(self, path: str, is_unused=None):
+    def _get_weights_iterator(self, path: str, is_unused=None,
+                              use_bounded_reader: bool = False):
         """Get weights iterator."""
         if self._weight_type == 'safetensors':
-            weights_iterator = _get_safetensors_weights_iterator(path, self._prefix, is_unused)
+            weights_iterator = _get_safetensors_weights_iterator(
+                path, self._prefix, is_unused, use_bounded_reader)
         else:
             weights_iterator = _get_pt_weights_iterator(path, self._prefix, is_unused)
         return weights_iterator
@@ -223,6 +226,7 @@ class ModelWeightLoader:
         paths = self._shard_paths
         is_unused = getattr(model, 'is_unused_checkpoint_weight', None)
         streamed_names = set()
+        streamed_shards = set()
         weight_map = None
         if self._is_sharded and self._weight_type == 'safetensors':
             weight_map = _get_weight_map(self.model_path, self._weight_type)
@@ -233,6 +237,7 @@ class ModelWeightLoader:
                     raise ValueError('Streamed checkpoint hook returned unknown tensor names.')
                 if is_unused is not None and any(is_unused(name) for name in streamed_names):
                     raise ValueError('Streamed checkpoint hook loaded a filtered tensor.')
+                streamed_shards = {weight_map[name] for name in streamed_names}
                 logger.info('Streamed %d large checkpoint tensors directly into parameters.', len(streamed_names))
         def should_skip(name):
             return name in streamed_names or (is_unused is not None and is_unused(name))
@@ -259,7 +264,8 @@ class ModelWeightLoader:
         if _envs.random_load_weight:
             np.random.shuffle(paths)
         for path in tqdm(paths, desc='Loading weights from safetensors', disable=disable_tqdm):
-            weights_iterator = self._get_weights_iterator(path, should_skip)
+            weights_iterator = self._get_weights_iterator(
+                path, should_skip, os.path.basename(path) in streamed_shards)
             weights_iterator = self._rename_weights_iterator(weights_iterator, model)
             if len(dummy_prefix) > 0:
                 weights_iterator = self._skip_dummy_iterator(weights_iterator, dummy_prefix)

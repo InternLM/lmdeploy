@@ -3,17 +3,29 @@
 """Engram hash layout and request-local n-gram hashing."""
 
 from dataclasses import dataclass
+from math import isqrt
 
 import numpy as np
 import torch
-from sympy import isprime
 from torch import nn
+
+
+def _is_prime(value: int) -> bool:
+    """Test the small Engram bucket candidates with exact trial division."""
+    if value < 2:
+        return False
+    if value % 2 == 0:
+        return value == 2
+    for divisor in range(3, isqrt(value) + 1, 2):
+        if value % divisor == 0:
+            return False
+    return True
 
 
 def find_next_prime(start: int, seen_primes: set[int]) -> int:
     """The smallest prime above `start` that has not been handed out yet."""
     candidate = start + 1
-    while not isprime(candidate) or candidate in seen_primes:
+    while not _is_prime(candidate) or candidate in seen_primes:
         candidate += 1
     return candidate
 

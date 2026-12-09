@@ -74,6 +74,7 @@ class V41Block(nn.Module):
                               self.hc_mult, self.hc_iters, self.hc_eps)
 
     def forward(self, h, pre_mix, image_mask, hash_ids, attn_kwargs):
+        """Apply Engram, compressed attention, and the expert stage."""
         if self.engram is not None:
             h = self.engram(h, hash_ids, ~image_mask)
         main_hidden = h.mean(dim=-2)
@@ -137,23 +138,29 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._load_buffers = {}
 
     def get_input_processor(self):
+        """Return the image-span processor used by the serving frontend."""
         return self.input_processor
 
     def support_cuda_graph(self, *args, **kwargs):
+        """Use eager execution for dynamic image, history, and gather paths."""
         # Hash history, image grids and reference paged gathers currently have
         # dynamic shapes. Eager execution keeps those request boundaries exact.
         return False
 
     def get_input_embeddings(self):
+        """Return the target token embedding shared with bundled DSpark."""
         return self.embed
 
     def get_logits(self, hidden_states):
+        """Normalize hidden states before the language-model projection."""
         return self.head(self.norm(hidden_states))
 
     def is_unused_checkpoint_weight(self, name):
+        """Exclude bundled draft tensors from target weight loading."""
         return name.startswith('mtp.')
 
     def load_streamed_checkpoint_weights(self, model_path, weight_map):
+        """Stream huge Engram tables before ordinary shard loading."""
         return stream_engram_tables(self, model_path, weight_map)
 
     def _merge_images(self, h, input_ids, positions, seq_ids, context):
@@ -203,6 +210,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor,
                 past_key_values=None, attn_metadata=None, inputs_embeds=None,
                 state_ids=None, **kwargs):
+        """Execute all target layers with request-local caches and image
+        spans."""
         del past_key_values, attn_metadata, kwargs
         context = self.ctx_mgr.current_context()
         if state_ids is None or context.block_caches is None:
@@ -266,11 +275,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None,
                                       context: StepContext = None):
+        """Map the LMDeploy step context onto target forward arguments."""
         return dict(input_ids=context.input_ids, position_ids=context.position_ids,
                     past_key_values=past_key_values, attn_metadata=context.attn_metadata,
                     inputs_embeds=inputs_embeds, state_ids=context.state_offsets)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        """Load target, vision, expert, and grouped projection tensors."""
         params = dict(self.named_parameters())
         for name, weight in weights:
             if self.is_unused_checkpoint_weight(name):
@@ -298,5 +309,6 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             load_weight(params[name], weight)
 
     def update_weights(self):
+        """Reject incomplete grouped output projection weight pairs."""
         if self._load_buffers:
             raise RuntimeError('Incomplete V4.1 wo_a weight/scale pairs in checkpoint.')

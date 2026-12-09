@@ -82,3 +82,28 @@ def test_unsharded_checkpoint_filters_before_loading_tensor(tmp_path, monkeypatc
     ModelWeightLoader(str(tmp_path)).load_model_weights(draft)
     assert opened == ['mtp.layers.0.weight']
     assert set(draft.loaded) == {'mtp.layers.0.weight'}
+
+
+def test_pt_iterator_preserves_prefix_and_optional_filter(tmp_path):
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import _get_pt_weights_iterator
+
+    path = tmp_path / 'weights.pt'
+    torch.save({'model.weight': torch.zeros(2), 'mtp.weight': torch.ones(2)}, path)
+    full = dict(_get_pt_weights_iterator(str(path), 'prefix.'))
+    selected = dict(_get_pt_weights_iterator(
+        str(path), 'prefix.', lambda name: not name.startswith('mtp.')))
+    assert set(full) == {'prefix.model.weight', 'prefix.mtp.weight'}
+    assert set(selected) == {'prefix.mtp.weight'}
+    torch.testing.assert_close(selected['prefix.mtp.weight'], torch.ones(2))
+
+
+def test_non_streamed_large_shard_keeps_standard_reader(tmp_path, monkeypatch):
+    from lmdeploy.pytorch.weight_loader import model_weight_loader
+
+    path = tmp_path / 'model.safetensors'
+    save_file({'small': torch.ones(2)}, path)
+    monkeypatch.setattr(model_weight_loader.os.path, 'getsize', lambda _: 64 << 30)
+    monkeypatch.setattr(model_weight_loader, 'read_header',
+                        lambda _: pytest.fail('Non-streamed models must keep safe_open.'))
+    weights = dict(model_weight_loader._get_safetensors_weights_iterator(str(path), None))
+    torch.testing.assert_close(weights['small'], torch.ones(2))

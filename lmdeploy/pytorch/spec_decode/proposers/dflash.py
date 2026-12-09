@@ -38,8 +38,6 @@ class DFlash(BaseSpecProposer):
         self.model.set_input_embeddings(target_model.get_input_embeddings())
         if self.model.get_input_embeddings() is None:
             raise RuntimeError('DFlash target input embeddings are not available.')
-        if hasattr(self.model, 'set_output_head'):
-            self.model.set_output_head(target_model.get_logits)
 
     def get_target_hidden_size(self, model_config):
         """Get concatenated DFlash target hidden size."""
@@ -58,9 +56,7 @@ class DFlash(BaseSpecProposer):
         prefill_token_budget = max(1, int(cache_config.max_prefill_token_num))
         prefill_q_len = min(cache_block_size, prefill_token_budget)
         prefill_batch_size = min(max_batches, max(1, prefill_token_budget // prefill_q_len))
-        dspark = getattr(self.specdecode_config, 'dspark', None)
-        decode_q_len = (dspark.draft_query_len if dspark is not None
-                        else self.num_speculative_tokens + 1)
+        decode_q_len = self.num_speculative_tokens + 1
         cases = [
             ProposalWarmupCase(prefill_batch_size,
                                is_decoding=False,
@@ -164,9 +160,7 @@ class DFlash(BaseSpecProposer):
                             query_start_positions: torch.Tensor | None = None):
         """Build one DFlash query block per request: [next, mask, ...]."""
         batch_size = model_inputs.seq_length.numel()
-        dspark = getattr(self.specdecode_config, 'dspark', None)
-        query_len = (dspark.draft_query_len if dspark is not None
-                     else self.num_speculative_tokens + 1)
+        query_len = self.num_speculative_tokens + 1
         query_ids = model_inputs.input_ids.new_full((batch_size, query_len), int(self.specdecode_config.mask_token_id))
         query_ids[:, 0] = next_token_ids
         query_history = model_inputs.history_lengths + context_lengths
@@ -291,8 +285,6 @@ class DFlash(BaseSpecProposer):
         local_batch = model_inputs.seq_length.numel()
         query_inputs = prepare_query(self, query_inputs, cache_engine)
         outputs = self._forward(query_inputs, cache_engine=cache_engine)
-        if 'draft_token_ids' in outputs:
-            return outputs['draft_token_ids'][:local_batch]
         hidden_states = outputs['hidden_states']
         if hidden_states.dim() == 3:
             hidden_states = hidden_states[0]
