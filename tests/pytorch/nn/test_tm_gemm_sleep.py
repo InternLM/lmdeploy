@@ -12,7 +12,7 @@ from lmdeploy.pytorch.nn.linear.tm_gemm import TmGemmLinear
 def _host_resident_linear():
     module = TmGemmLinear.__new__(TmGemmLinear)
     nn.Module.__init__(module)
-    module.release_torch_weights = True
+    module.cpu_resident_requested = True
     module.impl = TurbomindGemmW4A16Impl(128, 64, 128)
     module.register_parameter('qweight', nn.Parameter(torch.empty(128, 8, dtype=torch.int32), requires_grad=False))
     module.register_parameter('scales', nn.Parameter(torch.empty(1, 64), requires_grad=False))
