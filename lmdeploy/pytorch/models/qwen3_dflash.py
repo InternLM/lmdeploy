@@ -514,7 +514,7 @@ class DFlashDraftModel(nn.Module, CudaGraphMixin):
             if name in ('embed_tokens.weight', 'lm_head.weight'):
                 continue
             if name == 'mask_embedding.weight':
-                self.mask_embedding.data.copy_(loaded_weight.reshape_as(self.mask_embedding))
+                load_weight(self.mask_embedding, loaded_weight.reshape_as(self.mask_embedding))
                 self.has_separate_mask_embedding = True
                 continue
             for param_name, weight_name, shard_id in stacked_params_mapping:

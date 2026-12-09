@@ -27,7 +27,7 @@ from lmdeploy.pytorch.nn.linear import (
 )
 from lmdeploy.pytorch.nn.nsa import IndexerTopKFP8
 from lmdeploy.pytorch.nn.rotary_embedding import get_rope_parameters, get_rope_theta
-from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
+from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight, record_loaded_weight
 
 from .deepseek_v2 import (
     DeepseekV2Attention,
@@ -77,11 +77,13 @@ def _load_fused_indexer_weight(name: str, loaded_weight: torch.Tensor, params_di
             return False
         gate = loaded_weight.to(device=fused_param.device, dtype=fused_param.dtype)
         fused_param.data[-gate.size(0):].copy_(gate)
+        record_loaded_weight(fused_param, shard_id='weights_proj')
         return True
 
     if name.endswith('.weight') and loaded_weight.dtype != torch.float8_e4m3fn:
         wk = loaded_weight.to(device=fused_param.device, dtype=fused_param.dtype)
         fused_param.data[:wk.size(0)].copy_(wk)
+        record_loaded_weight(fused_param, shard_id='wk')
         return True
 
     is_weight = name.endswith('.weight')
@@ -94,6 +96,7 @@ def _load_fused_indexer_weight(name: str, loaded_weight: torch.Tensor, params_di
     if 'weight' in buffer and 'scale' in buffer:
         wk = _dequantize_blocked_fp8(buffer['weight'], buffer['scale'], fused_param.dtype)
         fused_param.data[:wk.size(0)].copy_(wk)
+        record_loaded_weight(fused_param, shard_id='wk')
         load_buffers.pop(f'{indexer_prefix}.wk')
     return True
 
@@ -173,6 +176,7 @@ class Indexer(nn.Module):
                                                         dtype=torch.bfloat16,
                                                         device=device,
                                                         is_tp=False)
+            self.wk_weights_proj.weight._expected_shards = ('wk', 'weights_proj')
         else:
             self.wk = build_colwise_linear(self.dim,
                                            self.head_dim,
