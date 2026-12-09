@@ -98,7 +98,6 @@ def test_oversized_multimodal_span_falls_back_for_the_entire_group(monkeypatch):
     moe.mega_moe = runner
     moe.experts = lambda hidden, weights, ids: hidden + 10
     moe.shared_experts = lambda hidden: hidden + 1
-    moe._all_reduce_shared_experts = False
     counts = (4,) * 6 + (0, span)
     context = SimpleNamespace(global_is_decoding=lambda: False, dp_meta=DPMeta(dp_token_counts=counts),
                               cache_config=SimpleNamespace(max_prefill_token_num=budget))
@@ -146,30 +145,20 @@ def test_mixed_step_can_use_small_exact_piecewise_shapes():
     assert runtime.get_piecewise_graph_descriptor(context, {'input_ids': torch.empty(1, 9)}) is None
 
 
-@pytest.mark.parametrize('reduce_shared', [False, True])
-def test_fallback_moe_reduces_only_the_shared_contribution(monkeypatch, reduce_shared):
-    from lmdeploy.pytorch.models import deepseek_v2
+def test_fallback_forward_adds_the_shared_projection_once():
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextMoE
 
-    moe = deepseek_v2.DeepseekV2MoE.__new__(deepseek_v2.DeepseekV2MoE)
+    moe = Glm5NextMoE.__new__(Glm5NextMoE)
     torch.nn.Module.__init__(moe)
     moe.gate = lambda hidden, routed_experts: (None, None)
     moe.experts = lambda hidden, weights, ids: hidden + 10
     moe.shared_experts = lambda hidden: hidden + 1
+    moe.mega_moe = None
+    moe._piecewise_mega_forward = None
     moe._all_reduce = False
-    moe._all_reduce_shared_experts = reduce_shared
-    moe._shared_expert_tp_group = object()
-    groups = []
-
-    def all_reduce(shared, group):
-        groups.append(group)
-        shared.mul_(2)
-
-    monkeypatch.setattr(deepseek_v2.dist, 'all_reduce', all_reduce)
+    moe._fp32_tp_reduce = False
     hidden = torch.tensor([[[2.], [4.]]])
-    actual = moe(hidden)
-    expected = hidden + 10 + (hidden + 1) * (2 if reduce_shared else 1)
-    torch.testing.assert_close(actual, expected)
-    assert groups == ([moe._shared_expert_tp_group] if reduce_shared else [])
+    torch.testing.assert_close(moe(hidden), torch.tensor([[[15.], [19.]]]))
 
 
 def test_megamoe_dummy_and_live_graph_padding_routes(monkeypatch):
