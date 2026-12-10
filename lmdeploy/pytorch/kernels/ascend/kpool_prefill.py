@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Ascend prefill selection for GLM's signed BF16 KPool indexer."""
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -39,6 +40,25 @@ class KPoolPrefill:
             visible,
         )
 
+    @classmethod
+    def build_decode(cls, kv_lengths, block_table, width, pool_size):
+        """Keep MTP visibility live during graph replay, including padding."""
+        lengths = kv_lengths.to(torch.int64)
+        safe_lengths = lengths.clamp_min(pool_size)
+        requests = lengths.numel()
+        offsets = torch.arange(1, width + 1, device=lengths.device, dtype=torch.int64)
+        visible = (lengths[:, None] - width + offsets).clamp_min(0).to(torch.int32).flatten()
+        # CANN needs a valid pool even for padded graph rows. The final pack
+        # uses the actual causal positions, so empty rows still yield all -1.
+        safe_table = block_table.masked_fill(lengths[:, None] < pool_size, 0).to(torch.int32)
+        return cls(
+            torch.arange(width, width * (requests + 1), width, device=lengths.device, dtype=torch.int64),
+            safe_lengths // pool_size,
+            safe_lengths % pool_size,
+            safe_table,
+            visible,
+        )
+
 
 @triton.jit
 def _pack_causal_tail(indices, visible, output, TOPK: tl.constexpr, POOL: tl.constexpr, TILE: tl.constexpr):
@@ -58,6 +78,54 @@ def _pack_causal_tail(indices, visible, output, TOPK: tl.constexpr, POOL: tl.con
     tl.store(output + offset, value, cols < width)
 
 
+@triton.jit
+def _encode_signed_query(query, gates, output, weights, tokens,
+                         heads: tl.constexpr, dim: tl.constexpr, scale: tl.constexpr,
+                         rows_per_tile: tl.constexpr, dim_per_tile: tl.constexpr):
+    feature_tile = tl.program_id(1)
+    rows = tl.program_id(0) * rows_per_tile + tl.arange(0, rows_per_tile)
+    h = tl.arange(0, heads)
+    d = feature_tile * dim_per_tile + tl.arange(0, dim_per_tile)
+    source = (rows[:, None, None] * heads + h[None, :, None]) * dim + d[None, None, :]
+    values = tl.load(query + source, rows[:, None, None] < tokens, 0).to(tl.float32)
+    gate = tl.load(gates + rows[:, None] * heads + h[None, :], rows[:, None] < tokens, 0).to(tl.float32)
+    reduced = tl.sum(values * (gate * scale)[:, :, None], axis=1)
+    high = reduced.to(tl.bfloat16)
+    low = (reduced - high.to(tl.float32)).to(tl.bfloat16)
+    dest = output + rows[:, None] * (4 * dim) + d[None, :]
+    active = rows[:, None] < tokens
+    tl.store(dest, high, active)
+    tl.store(dest + dim, -high, active)
+    tl.store(dest + 2 * dim, low, active)
+    tl.store(dest + 3 * dim, -low, active)
+    if feature_tile == 0:
+        weight = weights + rows * 4
+        tl.store(weight, 1, rows < tokens)
+        tl.store(weight + 1, -1, rows < tokens)
+        tl.store(weight + 2, 1, rows < tokens)
+        tl.store(weight + 3, -1, rows < tokens)
+
+
+def encode_signed_query(query, head_gate, softmax_scale):
+    tokens, heads, dim = query.shape
+    if (os.getenv('LMD_GLM53_KPOOL_FUSED_QUERY') == '1' and heads == 32 and dim == 128
+            and query.is_contiguous() and head_gate.is_contiguous()):
+        signed = query.new_empty((tokens, 4, dim))
+        weights = query.new_empty((tokens, 4))
+        rows_per_tile, dim_per_tile = 4, 32
+        _encode_signed_query[(triton.cdiv(tokens, rows_per_tile), dim // dim_per_tile)](
+            query, head_gate, signed, weights, tokens, heads, dim, softmax_scale, rows_per_tile, dim_per_tile)
+        return signed, weights
+
+    head_weight = head_gate.float() * softmax_scale
+    reduced = torch.bmm(head_weight.unsqueeze(1), query.float()).squeeze(1)
+    hi = reduced.to(torch.bfloat16)
+    lo = (reduced - hi.float()).to(torch.bfloat16)
+    signed_query = torch.stack((hi, -hi, lo, -lo), dim=1)
+    signed_weights = query.new_tensor((1, -1, 1, -1)).expand(tokens, 4).contiguous()
+    return signed_query, signed_weights
+
+
 def select_signed_bf16(query, head_gate, cache, metadata, topk, pool_size, softmax_scale):
     """Select from rank-local replicated pools without inter-rank broadcast."""
     import cann_ops_transformer  # noqa: F401
@@ -65,12 +133,7 @@ def select_signed_bf16(query, head_gate, cache, metadata, topk, pool_size, softm
     # PoolKeyIndexer applies ReLU to each dot product. Encode the signed
     # LMDeploy score using ReLU(s)-ReLU(-s). Two BF16 parts retain more of
     # the precision of the head-reduced FP32 query near the TopK cutoff.
-    head_weight = head_gate.float() * softmax_scale
-    reduced = torch.bmm(head_weight.unsqueeze(1), query.float()).squeeze(1)
-    hi = reduced.to(torch.bfloat16)
-    lo = (reduced - hi.float()).to(torch.bfloat16)
-    signed_query = torch.stack((hi, -hi, lo, -lo), dim=1)
-    signed_weights = query.new_tensor((1, -1, 1, -1)).expand(query.size(0), 4).contiguous()
+    signed_query, signed_weights = encode_signed_query(query, head_gate, softmax_scale)
 
     indices, _ = torch.ops.cann_ops_transformer.pool_key_indexer(
         signed_query,

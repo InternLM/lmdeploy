@@ -566,7 +566,7 @@ class Glm5NextInputProcessor(Qwen3VLInputProcessor):
 
 
 @dataclass(frozen=True)
-class _AscendKPoolPrefill:
+class _AscendKPoolStep:
     selection: Any
     update: Any
     dense_attention: Any
@@ -2500,8 +2500,16 @@ class Glm5NextModel(nn.Module):
                 f'GLM-5.3 expects {len(self.layers)} layer caches, got {len(past_key_values)}.'
             )
         kpool_metadata = None
-        if (hidden_states.device.type == 'npu' and not attn_metadata.is_decoding
-                and not getattr(attn_metadata, 'is_multi_token_decoding', False)):
+        is_decode = attn_metadata.is_decoding or getattr(attn_metadata, 'is_multi_token_decoding', False)
+        if (hidden_states.device.type == 'npu' and is_decode
+                and os.getenv('LMD_GLM53_DECODE_KPOOL') == 'cann'
+                and token_count == 4 * attn_metadata.q_seqlens.numel()):
+            from lmdeploy.pytorch.kernels.ascend.kpool_prefill import KPoolPrefill
+
+            selection = KPoolPrefill.build_decode(
+                attn_metadata.kv_seqlens, attn_metadata.block_offsets, 4, self.config.index_kpool)
+            kpool_metadata = _AscendKPoolStep(selection, None, None)
+        elif hidden_states.device.type == 'npu' and not is_decode:
             selection = update = dense_attention = None
             max_kv = int(attn_metadata.max_kv_seq_len)
             if os.getenv('LMD_GLM53_PREFILL_KPOOL') == 'cann' and max_kv > self.config.index_topk:
@@ -2522,7 +2530,7 @@ class Glm5NextModel(nn.Module):
 
                 dense_attention = DensePrefill.build(attn_metadata, token_count)
             if selection is not None or update is not None or dense_attention is not None:
-                kpool_metadata = _AscendKPoolPrefill(selection, update, dense_attention)
+                kpool_metadata = _AscendKPoolStep(selection, update, dense_attention)
         # CUDA step-metadata helpers only.
         # dlinfer metadata (is_cuda lies on NPU under transfer_to_npu).
         if hidden_states.device.type == 'cuda' and (
