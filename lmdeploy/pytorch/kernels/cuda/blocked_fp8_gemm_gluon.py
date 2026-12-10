@@ -85,7 +85,7 @@ def pick_wgmma_layout(dtype, block_m, block_n, num_warps):
 
 @gluon.jit
 def _gdc_wait():
-    """Wait for the prior PDL producer grid's memory writes to become visible."""
+    """Wait for the preceding PDL producer's writes."""
     gl.inline_asm_elementwise(
         'griddepcontrol.wait; // dummy $0',
         '=r',
@@ -186,14 +186,14 @@ def _fp8_gemm_nt_single_partition_tile(
         scale_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
         scale_offsets = off_n + gl.arange(0, block_n, layout=scale_layout)
         scale_mask = scale_offsets < M
-        a_scale_ptrs = a_scale_ptr + scale_offsets * stride_asm
-        b_scale_ptrs = b_scale_ptr + (off_m // scale_block_n) * stride_bsn
+        a_scale_ptrs = a_scale_ptr + scale_offsets.to(gl.int64) * stride_asm
+        b_scale_ptrs = b_scale_ptr + (off_m // scale_block_n).to(gl.int64) * stride_bsn
     else:
         scale_layout: gl.constexpr = gl.SliceLayout(1, acc_layout)
         scale_offsets = off_m + gl.arange(0, block_m, layout=scale_layout)
         scale_mask = scale_offsets < M
-        a_scale_ptrs = a_scale_ptr + scale_offsets * stride_asm
-        b_scale_ptrs = b_scale_ptr + (off_n // scale_block_n) * stride_bsn
+        a_scale_ptrs = a_scale_ptr + scale_offsets.to(gl.int64) * stride_asm
+        b_scale_ptrs = b_scale_ptr + (off_n // scale_block_n).to(gl.int64) * stride_bsn
 
     # This schedule has no producer worker: the same warpgroup issues TMA and
     # WGMMA in a fixed order. A stage is not wrapped until an intervening
@@ -486,7 +486,7 @@ def _fp8_gemm_nt_swapab_splitk_kernel(
     signal_pdl: gl.constexpr = False,
     preload_weights_before_pdl: gl.constexpr = False,
 ):
-    """Split-K transposed single-partition FP8 GEMM writing FP32 partials."""
+    """Write one FP32 partial per SwapAB K partition."""
     gl.static_assert(a_desc.dtype == gl.float8e4nv, 'A must use FP8 E4M3')
     gl.static_assert(b_desc.dtype == gl.float8e4nv, 'B must use FP8 E4M3')
     gl.static_assert(partial_desc.dtype == gl.float32, 'Split-K partials must use FP32')
@@ -524,8 +524,9 @@ def _fp8_gemm_nt_swapab_splitk_kernel(
     scale_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
     scale_offsets = off_n + gl.arange(0, block_n, layout=scale_layout)
     scale_mask = scale_offsets < M
-    a_scale_ptrs = a_scale_ptr + scale_offsets * stride_asm + k_start * stride_ask
-    b_scale_ptrs = b_scale_ptr + (off_m // scale_block_n) * stride_bsn + k_start * stride_bsk
+    scale_k = k_start.to(gl.int64)
+    a_scale_ptrs = a_scale_ptr + scale_offsets.to(gl.int64) * stride_asm + scale_k * stride_ask
+    b_scale_ptrs = b_scale_ptr + (off_m // scale_block_n).to(gl.int64) * stride_bsn + scale_k * stride_bsk
 
     ready_bars = gl.allocate_shared_memory(gl.int64, [num_buffers, 1], mbarrier.MBarrierLayout())
     for stage_idx in gl.static_range(0, num_buffers):
@@ -1551,7 +1552,7 @@ def _launch_single_partition_kernel(
 
 
 def _validate_swapab_output(output):
-    """Validate BF16 contiguous-column output contract before SwapAB dispatch."""
+    """Check the output dtype and strides before SwapAB dispatch."""
     if output.ndim != 2:
         raise AssertionError(f'output must be 2D, got shape {tuple(output.shape)}')
     if output.dtype != torch.bfloat16:
@@ -1641,21 +1642,23 @@ def _select_swapab_schedule(
     block_n: int,
     num_sms: int,
     block_m: int = 64,
+    split_k: int | None = None,
 ) -> tuple[int, int, int]:
-    """Select (block_m, num_buffers, split_k) for Hopper small-M SwapAB GEMM."""
+    """Select the tile size, pipeline depth, and partition count."""
     num_k_blocks = k // SCALE_BLOCK_K
     base_ctas = triton.cdiv(m, block_n) * triton.cdiv(n, block_m)
 
     # Split along K when N tiles underfill the SM grid, targeting ~2 CTAs/SM
     # while keeping at least 8 quantization blocks per split.
-    split_k = 1
-    if base_ctas < num_sms and num_k_blocks >= 16:
-        target_split = (2 * num_sms) // base_ctas
-        max_k_split = num_k_blocks // 8
-        max_split = 8 if n <= 1024 else 6
-        split_k = min(target_split, max_k_split, max_split)
-        if split_k < 2:
-            split_k = 1
+    if split_k is None:
+        split_k = 1
+        if base_ctas < num_sms and num_k_blocks >= 16:
+            target_split = (2 * num_sms) // base_ctas
+            max_k_split = num_k_blocks // 8
+            max_split = 8 if n <= 1024 else 6
+            split_k = min(target_split, max_k_split, max_split)
+            if split_k < 2:
+                split_k = 1
 
     if block_m == 128 or split_k > 1:
         # 6 stages (~56 KB SMEM at BM=64) keeps 4 CTAs/SM resident for Split-K.
@@ -1864,31 +1867,67 @@ def fp8_gemm_nt_swapab(
     signal_pdl: bool | None = None,
     preload_weights_before_pdl: bool = False,
 ):
-    """Launch Hopper transposed single-partition FP8 GEMM for small M."""
+    """Compute small-M FP8 GEMM on Hopper with SwapAB.
+
+    A single partition writes BF16 output through TMA, which requires a 16-byte-aligned base address and row pitch.
+    Split-K writes FP32 partials and reduces them in a deterministic second kernel. Its BF16 output may have ragged rows
+    or an unaligned base address. Both paths require unit column stride and non-overlapping rows.
+
+    By default the schedule chooses the partition count and pipeline depth. Explicit split_k selects the partition
+    count. Split-K defaults to six buffers and requires at least three. Setting num_buffers=2 forces a single partition
+    when split_k is omitted.
+
+    launch_pdl enables waiting on the preceding producer. By default signal_pdl follows launch_pdl for signaling the
+    next kernel. Split-K can also use PDL between its two kernels. With preload_weights_before_pdl=True, the FP8 weights
+    and their scales must already be ready before the preceding kernel starts. The caller must explicitly synchronize
+    cross-stream writes to these tensors.
+    """
+    block_m = 64 if block_m is None else block_m
+    for name, value in (('block_n', block_n), ('block_m', block_m), ('num_buffers', num_buffers), ('split_k', split_k)):
+        if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
+            raise TypeError(f'{name} must be an integer, got {type(value).__name__}')
     if block_n not in (8, 16):
         raise ValueError(f'block_n must be 8 or 16, got {block_n}')
-    _validate_swapab_output(d)
-    if d.size(0) == 0:
-        return
-    a_quant, a_scale = a
-    b_quant, b_scale = b
-    m, n = d.shape
-    k = a_quant.size(-1)
-    block_m = 64 if block_m is None else block_m
     if block_m not in (64, 128):
         raise ValueError(f'block_m must be 64 or 128, got {block_m}')
-    num_sms = get_device_props(d.device.index)['multi_processor_count']
-    block_m, auto_bufs, auto_sk = _select_swapab_schedule(m, n, k, block_n, num_sms, block_m=block_m)
-    num_buffers = auto_bufs if num_buffers is None else num_buffers
-    if split_k is None:
-        split_k = 1 if num_buffers < 3 else auto_sk
-    if num_buffers < 2:
+    if num_buffers is not None and num_buffers < 2:
         raise ValueError(f'num_buffers must be >= 2, got {num_buffers}')
-    max_split_k = max(1, k // SCALE_BLOCK_K)
-    if split_k < 1 or split_k > max_split_k:
-        raise ValueError(f'split_k must be between 1 and {max_split_k}, got {split_k}')
-    if split_k > 1 and num_buffers < 3:
-        raise ValueError(f'split_k > 1 requires num_buffers >= 3, got split_k={split_k}, num_buffers={num_buffers}')
+
+    a_quant, a_scale = a
+    b_quant, b_scale = b
+    _validate_swapab_output(d)
+    if not d.is_cuda or any(t.device != d.device for t in (a_quant, a_scale, b_quant, b_scale)):
+        raise ValueError('SwapAB operands, scales, and output must be on the same CUDA device')
+    if a_quant.dtype != torch.float8_e4m3fn or b_quant.dtype != torch.float8_e4m3fn:
+        raise ValueError('A and B must use FP8 E4M3')
+    if a_scale.dtype != torch.float32 or b_scale.dtype != torch.float32:
+        raise ValueError('A and B scales must use FP32')
+    if a_quant.ndim != 2 or b_quant.ndim != 2:
+        raise ValueError('A and B must be 2D')
+    m, k = a_quant.shape
+    n = b_quant.size(0)
+    if b_quant.size(1) != k or d.shape != (m, n):
+        raise ValueError('expected A[M, K], B[N, K], and output[M, N] with matching dimensions')
+    if k <= 0 or k % SCALE_BLOCK_K:
+        raise ValueError(f'K must be a positive multiple of {SCALE_BLOCK_K}, got {k}')
+    k_blocks = k // SCALE_BLOCK_K
+    for name, scale, rows in (('a_scale', a_scale, m), ('b_scale', b_scale, triton.cdiv(n, SCALE_BLOCK_N))):
+        if scale.ndim != 2 or scale.size(0) < rows or scale.size(1) < k_blocks:
+            raise ValueError(f'{name} must cover [{rows}, {k_blocks}], got {tuple(scale.shape)}')
+
+    if split_k is not None and not 1 <= split_k <= k_blocks:
+        raise ValueError(f'split_k must be between 1 and {k_blocks}, got {split_k}')
+    if num_buffers == 2:
+        if split_k is not None and split_k > 1:
+            raise ValueError('split_k > 1 requires num_buffers >= 3')
+        split_k = 1
+    if m == 0 or n == 0:
+        return d
+
+    num_sms = get_device_props(d.device.index)['multi_processor_count']
+    block_m, auto_buffers, split_k = _select_swapab_schedule(m, n, k, block_n, num_sms, block_m, split_k)
+    if num_buffers is None:
+        num_buffers = auto_buffers
     if split_k > 1:
         _launch_swapab_splitk(
             a_quant,
@@ -1906,7 +1945,9 @@ def fp8_gemm_nt_swapab(
             internal_pdl=True,
             preload_weights_before_pdl=preload_weights_before_pdl,
         )
-        return
+        return d
+    if d.data_ptr() % 16 or (d.stride(0) * d.element_size()) % 16:
+        raise ValueError('single-partition TMA output requires a 16-byte-aligned base address and row pitch')
     _launch_single_partition_kernel(
         a_quant,
         a_scale,
@@ -1922,6 +1963,7 @@ def fp8_gemm_nt_swapab(
         signal_pdl=signal_pdl,
         preload_weights_before_pdl=preload_weights_before_pdl,
     )
+    return d
 
 
 def grouped_fp8_gemm_nt_masked(a, b, output, masked_m):
