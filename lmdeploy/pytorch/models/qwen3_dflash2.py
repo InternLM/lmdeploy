@@ -88,6 +88,9 @@ class CandidateSelector(nn.Module):
         # Sorted top-K gives a repeatable candidate-order tie rule. IDs are from
         # the global target logits API, not rank-local vocabulary shards.
         unary, candidates = logits.topk(self.top_k, dim=-1, sorted=True)
+        if self.top_k == 1:
+            # Conditional scores and RNG cannot change a singleton choice.
+            return candidates.squeeze(-1), candidates, torch.ones_like(unary, dtype=torch.float32)
         projected = self.hidden_projection(hidden)
         predecessor = anchor_ids
         path, probabilities = [], []

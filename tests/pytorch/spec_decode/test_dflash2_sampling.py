@@ -168,29 +168,69 @@ def test_filtering_at_each_rejection_position(sampler_backend, explicit_q):
 
 @pytest.mark.parametrize('explicit_q', [False, True])
 @pytest.mark.parametrize('max_top_k', [0, 32])
+@pytest.mark.parametrize('vocab', [257, 154880])
 @torch.inference_mode()
-def test_mixed_greedy_verification_preserves_argmax_ties(sampler_backend, explicit_q, max_top_k):
+def test_mixed_greedy_verification_preserves_argmax_ties(sampler_backend, explicit_q, max_top_k, vocab):
     from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
 
     device, sampler = sampler_backend
-    vocab, steps = 154880, 7
+    steps = 7
+    low, high = (120, 128) if vocab == 257 else (0, 1)
     target = torch.zeros(3, steps + 1, vocab, device=device, dtype=torch.bfloat16)
-    target[:, :, 0] = 1
-    target[:, 0, 1] = 1  # argmax must select token 0, not an arbitrary tied maximum.
-    target[:, -1] = -10
-    target[:, -1, -1] = 10  # Unique bonus maximum isolates verification tie semantics.
-    draft = torch.zeros(3, steps, device=device, dtype=torch.long)
-    draft[2, 0] = 1  # Two greedy rows: tied proposal 0 accepts; tied proposal 1 rejects.
+    target[:, :, low] = 1
+    target[:, 0, high] = target[:, -1, high] = 1
+    draft = torch.full((3, steps), low, device=device, dtype=torch.long)
+    draft[2, 0] = high  # The other tied maximum must reject, not change the tie rule.
     policy = SamplingInputs(batch_size=3, max_top_k=max_top_k, has_greedy=True,
                             top_k=torch.tensor([1, max_top_k, 1], device=device),
                             random_seeds=torch.arange(3, device=device),
                             random_offsets=torch.zeros(3, device=device, dtype=torch.long))
     q = nn.functional.one_hot(draft, vocab).float() if explicit_q else None
-    mixed = sampler(target, draft, _expand_sampling_inputs(policy, steps + 1), draft_probs=q)
-    for row, expected in [(0, [0] * steps + [vocab - 1]), (2, [0] + [-1] * steps)]:
+    expanded = _expand_sampling_inputs(policy, steps + 1)
+    mixed = sampler(target, draft, expanded, draft_probs=q)
+    # Compare both verification and bonus positions with ordinary AR sampling.
+    serial = FusedLogitsProcessor(expanded).sampling(target.flatten(0, 1)).view(3, steps + 1)
+    for row, expected in [(0, [low] * (steps + 1)), (2, [low] + [-1] * steps)]:
         alone = sampler(target[row:row + 1], draft[row:row + 1],
                         SamplingInputs(batch_size=steps + 1, max_top_k=1),
                         draft_probs=q[row:row + 1] if q is not None else None)
+        assert serial[row].tolist() == [low] * (steps + 1)
         assert mixed[0][row].tolist() == expected
         for actual, reference in zip(mixed, alone):
             torch.testing.assert_close(actual[row:row + 1], reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('seeded', [False, True])
+@torch.inference_mode()
+def test_selector_single_candidate(sampler_backend, monkeypatch, seeded):
+    device, _ = sampler_backend
+    import lmdeploy.pytorch.nn.multinomial_sampling as multinomial_module
+
+    calls = []
+    original = multinomial_module.multinomial_sampling
+
+    def sample(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(multinomial_module, 'multinomial_sampling', sample)
+    config = SimpleNamespace(hidden_size=8, vocab_size=11,
+                             dflash_config={'selector_rank': 3, 'selector_top_k': 1})
+    selector = CandidateSelector(config, dtype=torch.bfloat16, device=device)
+    for param in selector.parameters():
+        param.normal_()
+    hidden = torch.randn(2, 3, 8, device=device, dtype=torch.bfloat16)
+    logits = torch.arange(66, device=device, dtype=torch.bfloat16).reshape(2, 3, 11)
+    logits[1] = -logits[1]
+    seeds = torch.tensor([17, 31], device=device) if seeded else None
+    offsets = torch.tensor([7, 13], device=device) if seeded else None
+    path, candidates, q = selector.select(hidden, logits, torch.tensor([2, 5], device=device),
+                                          torch.tensor([.1, 2.], device=device),
+                                          torch.tensor([False, True], device=device), seeds, offsets)
+    assert path.shape == (2, 3)
+    assert candidates.shape == q.shape == (2, 3, 1)
+    assert q.dtype == torch.float32
+    torch.testing.assert_close(path, logits.argmax(-1), rtol=0, atol=0)
+    torch.testing.assert_close(candidates.squeeze(-1), path, rtol=0, atol=0)
+    torch.testing.assert_close(q, torch.ones_like(q), rtol=0, atol=0)
+    assert not calls, 'Single-candidate selection must not call multinomial sampling.'

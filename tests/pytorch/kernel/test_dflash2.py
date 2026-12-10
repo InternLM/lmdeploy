@@ -49,9 +49,10 @@ def test_noncausal_paged_fa3_matches_mask_oracle(length, window):
     torch.testing.assert_close(actual.reshape_as(expected).float(), expected, rtol=0.02, atol=0.015)
 
 
+@pytest.mark.parametrize('top_k', [1, 4])
 @torch.inference_mode()
-def test_convolution_selector_graph_replay_changes_inputs():
-    cfg = SimpleNamespace(hidden_size=32, vocab_size=11, dflash_config={'selector_rank': 8, 'selector_top_k': 4})
+def test_convolution_selector_graph_replay_changes_inputs(top_k):
+    cfg = SimpleNamespace(hidden_size=32, vocab_size=11, dflash_config={'selector_rank': 8, 'selector_top_k': top_k})
     conv = DFlashGroupedConv(32, 2, 4, dtype=torch.bfloat16, device='cuda')
     selector = CandidateSelector(cfg, dtype=torch.bfloat16, device='cuda')
     for p in (*conv.parameters(), *selector.parameters()):
@@ -88,6 +89,7 @@ def test_convolution_selector_graph_replay_changes_inputs():
     selector_graph.capture()
     retained = None
     for batch in (3, 1, 2, 3):
+        logits.normal_()
         actual = selector_graph.replay(x[:batch, 1:], logits[:batch], anchors[:batch],
                                        temperatures[:batch], greedy[:batch])
         reference = selector.select(x[:batch, 1:], logits[:batch], anchors[:batch],
@@ -99,7 +101,12 @@ def test_convolution_selector_graph_replay_changes_inputs():
         retained = actual[0], actual[0].clone()
         anchors.add_(2).remainder_(11)
     greedy[1:] = False
-    sampled = selector_graph.replay(x[:, 1:], logits, anchors, temperatures, greedy)
+    seeds = torch.tensor([17, 31, 47], device='cuda')
+    offsets = torch.tensor([7, 13, 19], device='cuda')
+    sampled = selector_graph.replay(x[:, 1:], logits, anchors, temperatures, greedy, seeds, offsets)
+    reference = selector.select(x[:, 1:], logits, anchors, temperatures, greedy, seeds, offsets)
+    for actual, expected in zip(sampled, reference):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(sampled[2].sum(-1), torch.ones(3, 7, device='cuda'))
     assert (sampled[2] * (sampled[1] == sampled[0][:, :, None])).sum(-1).min() > 0
 

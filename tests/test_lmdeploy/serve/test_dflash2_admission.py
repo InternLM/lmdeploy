@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from lmdeploy.pytorch.engine.engine import Engine
 from lmdeploy.pytorch.engine.mp_engine.base import MPEngine
 from lmdeploy.pytorch.engine.mp_engine.base_worker import EngineWorkerBase
+from lmdeploy.pytorch.engine.request import RequestManager
 from lmdeploy.serve.core.async_engine import AsyncEngine
 from lmdeploy.serve.managers import SessionManager
 from lmdeploy.serve.openai.endpoints.management import register
@@ -39,10 +40,13 @@ def _frontend(architecture='DFlash2DraftModel', through_mp=False):
         model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture])))
     coordinator._sleeping_tags = set()
     coordinator._engine_loop = None
+    coordinator.req_manager = RequestManager()
+    coordinator.engine_conn = SimpleNamespace(reset=Mock())
     coordinator._block_new_inputs = Mock()
     coordinator._unblock_new_inputs = Mock()
     coordinator._cancel_and_end_all_sessions = Mock()
-    coordinator.scheduler = SimpleNamespace(reset_cache_after_worker_drain=Mock())
+    coordinator.scheduler = SimpleNamespace(
+        reset_cache_after_worker_drain=Mock(), pd_coordinator=SimpleNamespace(require_drained=Mock()))
     coordinator.executor = SimpleNamespace(
         sleep=AsyncMock(), wakeup=Mock(), update_weights_from_ipc=Mock(),
         get_checkpoint_engine_status=Mock(return_value=[
@@ -110,6 +114,8 @@ def test_rejected_sleep_preserves_active_stream_and_new_request(through_mp):
                 coordinator._block_new_inputs.assert_not_called()
                 coordinator._cancel_and_end_all_sessions.assert_not_called()
                 coordinator.executor.sleep.assert_not_awaited()
+                coordinator.scheduler.pd_coordinator.require_drained.assert_not_called()
+                coordinator.engine_conn.reset.assert_not_called()
                 assert rejected.status_code == 400
                 assert 'DFlash2' in rejected.text
                 assert not active.done()
@@ -136,6 +142,8 @@ def test_ipc_readiness_after_level1_sleep_and_weights_wakeup(through_mp, archite
         assert coordinator._sleeping_tags == {'kv_cache'}
         frontend.session_mgr.async_abort_all.assert_awaited_once()
         coordinator.executor.sleep.assert_awaited_once_with(1)
+        coordinator.scheduler.pd_coordinator.require_drained.assert_called_once_with()
+        coordinator.engine_conn.reset.assert_called_once_with()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url='http://test') as client:
             response = await client.get('/update_weights_from_ipc')
@@ -161,6 +169,8 @@ def test_non_dflash2_level2_sleep_keeps_existing_behavior(through_mp):
         await frontend.sleep(2)
         frontend.session_mgr.async_abort_all.assert_awaited_once()
         coordinator.executor.sleep.assert_awaited_once_with(2)
+        coordinator.scheduler.pd_coordinator.require_drained.assert_called_once_with()
+        coordinator.engine_conn.reset.assert_called_once_with()
         assert frontend.is_sleeping
         assert frontend.sleeping_tags == {'weights', 'kv_cache'}
     asyncio.run(run())
@@ -204,4 +214,7 @@ def test_execution_failure_is_not_misreported_as_admission_rejection():
         assert frontend.is_sleeping
         # Once work has begun, do not blindly roll back the frontend flags.
         frontend.session_mgr.async_abort_all.assert_awaited_once()
+        coordinator.executor.sleep.assert_awaited_once_with(1)
+        coordinator.scheduler.reset_cache_after_worker_drain.assert_not_called()
+        coordinator.engine_conn.reset.assert_not_called()
     asyncio.run(run())

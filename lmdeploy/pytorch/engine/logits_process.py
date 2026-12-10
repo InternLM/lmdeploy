@@ -542,8 +542,13 @@ class FusedLogitsProcessor:
         if sampling_inputs.max_top_k == 1:
             return logits.argmax(-1)
         scores, indices = self._filter_sorted_logits(logits)
-        return _multinomial_sampling(scores.softmax(1), sampling_inputs.random_seeds,
-                                     sampling_inputs.random_offsets, indices)
+        output = _multinomial_sampling(scores.softmax(1), sampling_inputs.random_seeds,
+                                       sampling_inputs.random_offsets, indices)
+        if sampling_inputs.has_greedy:
+            # Match all-greedy AR and speculative verification on tied maxima;
+            # topk/sort need not retain the lowest vocabulary ID first.
+            output = torch.where(sampling_inputs.top_k == 1, logits.argmax(-1), output)
+        return output
 
     @torch.inference_mode()
     def compute_logprobs(self, raw_logprobs: torch.Tensor, token_ids: torch.LongTensor):
