@@ -365,3 +365,66 @@ def test_distributed_graph_reset_failure_blocks_reuse_on_all_ranks(tmp_path):
     if not dist.is_gloo_available():
         pytest.skip('requires Gloo')
     mp.spawn(_exercise_distributed_graph_reset_failure, args=((tmp_path / 'gloo').as_uri(),), nprocs=2)
+
+
+@pytest.mark.parametrize('empty_init', [False, True])
+def test_first_store_commit_required_only_for_empty_init(monkeypatch, empty_init):
+    """A configured namespace is not a commit for an uninitialized worker."""
+    import asyncio
+
+    cache = make_agent({'rl_weight_versioning': True, 'weight_version': 'v1'}).cache_config
+    ctx = SimpleNamespace(rank=0, dist_config=SimpleNamespace(world_size=1, tp=1, attn_tp=1, enable_microbatch=False))
+    for name in ('Tokenizer', 'GuidedDecodingManager', 'build_strategy_factory', 'build_spec_agent'):
+        monkeypatch.setattr(module, name, Mock())
+    monkeypatch.setattr(module, 'build_memdecode_agent', lambda *args, **kwargs: None)
+    monkeypatch.setattr(module.torch.cuda, 'Stream', Mock())
+    agent = module.BaseModelAgent('model', Mock(), cache, Mock(), SimpleNamespace(memdecode_config=None,
+                                                                                  empty_init=empty_init), ctx, Mock())
+    assert agent.can_reuse_weight_version('v1') == (not empty_init)
+    if empty_init:
+        with pytest.raises(RuntimeError, match='successful Store weight commit'):
+            asyncio.run(agent.sleep(1, 'v1'))
+        with pytest.raises(RuntimeError, match='successful full weight commit'):
+            agent.wakeup(['kv_cache'])
+        agent._advance_rl_store_weight_version(version='v2')
+        assert agent.can_reuse_weight_version('v2')
+
+
+def _exercise_partial_ce_map(rank, rendezvous):
+    """Mix a missing handle with a peer that enters the transport."""
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=15))
+    try:
+        agent = make_agent({'rl_weight_versioning': True, 'weight_version': 'v1'}, world_size=2, rank=rank)
+        agent.all_context = nullcontext
+        agent.dist_ctx.cpu_group = dist.group.WORLD
+        agent._checkpoint_engine_zmq_ctx = object()
+        request = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'bad-endpoint'}, weight_version='v2')
+        agent._finalize_updated_modules = Mock()
+        agent._refresh_updated_graphs = Mock()
+        for peer_error in (None, RuntimeError('invalid endpoint')):
+            worker = Mock()
+            worker.update_weights_from_ipc.side_effect = peer_error
+            with (patch.object(module.importlib, 'import_module', return_value=worker),
+                  patch.object(module.torch.cuda, 'current_device', return_value=rank),
+                  patch.object(module.torch.cuda, 'get_device_properties', return_value=SimpleNamespace(uuid=rank))):
+                ok, message = agent.update_weights_from_ipc(request)
+            assert not ok and ('invalid endpoint' if peer_error else 'No checkpoint-engine ZMQ handle') in message
+            assert worker.update_weights_from_ipc.call_count == int(rank == 0)
+            assert not agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ce_partial_handle_map_votes_on_all_ranks(tmp_path):
+    """Both ranks return an error instead of waiting for a missing vote."""
+    if not module.dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    module.torch.multiprocessing.spawn(_exercise_partial_ce_map, args=((tmp_path / 'ce-gloo').as_uri(),), nprocs=2)

@@ -499,7 +499,7 @@ class BaseModelAgent:
         # update_params_ipc_buffer
         self._update_params_ipc_tensor: torch.Tensor | None = None
         self._update_params_ipc_event: torch.cuda.Event | None = None
-        self._rl_store_needs_commit = False
+        self._rl_store_needs_commit = misc_config.empty_init and self._rl_store_versioning_enabled()
         self._checkpoint_engine_zmq_ctx: Any = None
 
         # disaggregated weight-update process groups, keyed by group_name
@@ -2156,6 +2156,58 @@ class BaseModelAgent:
                 'rank': self.rank,
             }
 
+    def _receive_checkpoint_weights(self, request: UpdateWeightsFromIPCRequest, local_error: str | None,
+                                    versioned: bool):
+        """Complete this worker's CE handshake and finalization before the rank
+        vote."""
+        if versioned and local_error is None:
+            try:
+                self._begin_rl_store_weight_update()
+            except RuntimeError as exc:
+                local_error = str(exc)  # Reject the write, but finish the handshake.
+
+        worker = importlib.import_module('checkpoint_engine.worker')
+        if self._checkpoint_engine_zmq_ctx is None:
+            self._checkpoint_engine_zmq_ctx = zmq.Context()
+
+        device_id = torch.cuda.current_device()
+        device_uuid = f'GPU-{torch.cuda.get_device_properties(device_id).uuid!s}'
+        try:
+            zmq_handle = request.zmq_handles[device_uuid]
+        except KeyError as e:
+            raise ValueError(
+                f'No checkpoint-engine ZMQ handle for local device {device_uuid}. '
+                f'Available devices: {sorted(request.zmq_handles)}') from e
+
+        ctx = self._checkpoint_engine_zmq_ctx
+        if versioned:
+            ctx = _CheckpointReplyMonitor(ctx)
+
+        def _load_weights(weights):
+            nonlocal local_error
+            if local_error is not None:
+                raise RuntimeError(local_error)
+            try:
+                self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
+            except Exception as exc:
+                local_error = f'{type(exc).__name__}: {exc}'
+                raise
+
+        worker.update_weights_from_ipc(
+            ctx,
+            zmq_handle,
+            device_id=device_id,
+            run=_load_weights,
+            post_hook=None if versioned else self._finalize_updated_weights,
+        )
+        if versioned:
+            local_error = local_error or ctx.error
+        if local_error is not None:
+            raise RuntimeError(local_error)
+        if versioned:
+            self._finalize_updated_modules()
+            self._refresh_updated_graphs()
+
     @torch.inference_mode()
     def update_weights_from_ipc(self,
                                 request: UpdateWeightsFromIPCRequest,
@@ -2163,58 +2215,14 @@ class BaseModelAgent:
         """Receive weight buckets through checkpoint-engine CUDA IPC."""
         with self.all_context():
             try:
-                worker = importlib.import_module('checkpoint_engine.worker')
-                if self._checkpoint_engine_zmq_ctx is None:
-                    self._checkpoint_engine_zmq_ctx = zmq.Context()
-
-                device_id = torch.cuda.current_device()
-                device_uuid = f'GPU-{torch.cuda.get_device_properties(device_id).uuid!s}'
-                try:
-                    zmq_handle = request.zmq_handles[device_uuid]
-                except KeyError as e:
-                    raise ValueError(
-                        f'No checkpoint-engine ZMQ handle for local device {device_uuid}. '
-                        f'Available devices: {sorted(request.zmq_handles)}') from e
-
-                local_error = reject_reason
-
-                def _load_weights(weights: list[tuple[str, torch.Tensor]]):
-                    nonlocal local_error
-                    if local_error is not None:
-                        raise RuntimeError(local_error)
-                    try:
-                        self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
-                    except Exception as exc:
-                        # CE may consume a bucket error while finishing its ZMQ handshake.
-                        local_error = f'{type(exc).__name__}: {exc}'
-                        raise
-
                 versioned = self._rl_store_versioning_enabled()
-                ctx = self._checkpoint_engine_zmq_ctx
-                if versioned:
-                    ctx = _CheckpointReplyMonitor(ctx)
-                    if local_error is None:
-                        try:
-                            self._begin_rl_store_weight_update()
-                        except RuntimeError as exc:
-                            local_error = str(exc)  # Reject the write, but finish the handshake.
+                local_error = None
                 try:
-                    worker.update_weights_from_ipc(
-                        ctx,
-                        zmq_handle,
-                        device_id=device_id,
-                        run=_load_weights,
-                        post_hook=None if versioned else self._finalize_updated_weights,
-                    )
-                    if versioned:
-                        local_error = local_error or ctx.error
-                    if versioned and local_error is None:
-                        self._finalize_updated_modules()
-                        self._refresh_updated_graphs()
+                    self._receive_checkpoint_weights(request, reject_reason, versioned)
                 except Exception as exc:
                     if not versioned:
                         raise
-                    local_error = local_error or f'{type(exc).__name__}: {exc}'
+                    local_error = f'{type(exc).__name__}: {exc}'
 
                 if versioned:
                     # Vote after the IPC handshake: a rank whose transfer failed may

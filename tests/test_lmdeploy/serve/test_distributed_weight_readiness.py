@@ -88,3 +88,46 @@ def test_rejected_versioned_sleep_preserves_serving_state(level, version, status
         engine.engine.can_reuse_weight_version.assert_awaited_once_with(version)
     else:
         engine.engine.can_reuse_weight_version.assert_not_awaited()
+
+
+def test_queued_versioned_sleep_does_not_abort_sessions_after_refresh_and_wakeup():
+    """A stale sleep queued behind refresh and wakeup must see the new
+    epoch."""
+    from starlette.datastructures import QueryParams
+
+    async def exercise():
+        frontend, _ = make_endpoint()
+        frontend.stop_all_session = AsyncMock()
+        frontend.engine.sleep = AsyncMock()
+        entered, release = asyncio.Event(), asyncio.Event()
+        version = 'v1'
+
+        async def refresh(_request):
+            nonlocal version
+            entered.set()
+            await release.wait()
+            version = 'v2'
+            return True, 'updated'
+
+        frontend.engine.update_weights_from_distributed = refresh
+        frontend.engine.can_reuse_weight_version = AsyncMock(side_effect=lambda v: v == version)
+        router = APIRouter()
+        register(router, SimpleNamespace(async_engine=frontend))
+        routes = {route.path: route.endpoint for route in router.routes}
+        req = UpdateWeightsFromDistributedRequest(names=[], dtypes=[], shapes=[], group_name='g', finished=True,
+                                                  weight_version='v2')
+        update = asyncio.create_task(routes['/update_weights_from_distributed'](req))
+        await entered.wait()
+        wake = asyncio.create_task(routes['/wakeup'](SimpleNamespace(query_params=QueryParams('tags=kv_cache'))))
+        sleep = asyncio.create_task(routes['/sleep'](SimpleNamespace(query_params=QueryParams('weight_version=v1'))))
+        await asyncio.sleep(0)
+        frontend.engine.wakeup.assert_not_called()
+        frontend.engine.can_reuse_weight_version.assert_not_awaited()
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(update, wake, sleep), 3)
+        assert [item.status_code for item in results] == [200, 200, 409]
+        frontend.stop_all_session.assert_not_awaited()
+        frontend.engine.sleep.assert_not_awaited()
+        assert not frontend.is_sleeping and not frontend.sleeping_tags
+
+    asyncio.run(exercise())
