@@ -351,9 +351,13 @@ class SamplingInputs:
 def _apply_custom_logits_processors(batched_logits_processors, all_ids, logits):
     """Apply custom logits processors."""
     for seq_id, processors in enumerate(batched_logits_processors):
-        if processors is not None:
+        if processors:
+            # History tensors retain padding for batching and rejected MTP drafts.
+            # Materialize the committed row only at the custom-processor boundary.
+            history = all_ids[seq_id]
+            history = history[history >= 0]
             for processor in processors:
-                logits[seq_id] = processor(all_ids[seq_id], logits[seq_id])
+                logits[seq_id] = processor(history, logits[seq_id])
     return logits
 
 

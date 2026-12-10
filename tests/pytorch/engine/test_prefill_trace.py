@@ -20,9 +20,9 @@ from lmdeploy.pytorch.trace import PrefillTrace, begin_prefill
 def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch, enabled):
     monkeypatch.setattr('lmdeploy.pytorch.engine.inputs_maker.TRACE_ENABLED', enabled)
     state = PrefillTrace() if enabled else None
-    seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=16, prefill_trace=state)
+    seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=16, prefill_trace=state, pd_prompt_tokens=None)
     inputs = NS(seq_length=torch.tensor([80]), history_lengths=torch.tensor([16]),
-                is_decoding=False, is_chunk=False, is_last_chunk=False, ssm_prefill_meta=None)
+                is_decoding=False, is_chunk=False, is_last_chunk=False, is_dummy=False, ssm_prefill_meta=None)
     sent = []
 
     async def forward(payload):
@@ -64,9 +64,9 @@ def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch
 def test_failed_dispatch_does_not_claim_completed_prefill(monkeypatch, error):
     monkeypatch.setattr('lmdeploy.pytorch.engine.inputs_maker.TRACE_ENABLED', True)
     state = PrefillTrace()
-    seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=0, prefill_trace=state)
+    seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=0, prefill_trace=state, pd_prompt_tokens=None)
     inputs = NS(seq_length=torch.tensor([96]), history_lengths=torch.tensor([0]),
-                is_decoding=False, is_chunk=False, is_last_chunk=False)
+                is_decoding=False, is_chunk=False, is_last_chunk=False, is_dummy=False)
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
     maker.config = NS(enable_decode_checkpoints=False)
     maker.scheduler = NS(resume_completed_migrations=lambda: None, tick=lambda: None)
@@ -126,6 +126,7 @@ def test_prefetched_decode_preemption_keeps_accounting_until_output_accepted(mon
     state = PrefillTrace()
     seq = NS(status=MessageStatus.RUNNING, num_token_ids=96, generated_ids=[1], session_id=7,
              input_start_pos=0, input_end_pos=96, cached_tokens=0, prefill_trace=state,
+             remote_prefill_cached_tokens=None,
              resp=NS(_input_logprobs=None, data=None, first_token_timestamp=0),
              resp_cache=False, sampling_param=NS(num_logprobs=0), engine_events=[],
              routed_experts=None, return_ce_loss=False, return_logits=False)
@@ -184,7 +185,7 @@ def test_prefetched_decode_preemption_keeps_accounting_until_output_accepted(mon
 def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, terminal):
     monkeypatch.setattr('lmdeploy.pytorch.engine.engine_loop.TRACE_ENABLED', enabled)
     seq = NS(status=MessageStatus.RUNNING, num_token_ids=1, generated_ids=[1], session_id=7,
-             input_start_pos=0, input_end_pos=96, cached_tokens=16,
+             input_start_pos=0, input_end_pos=96, cached_tokens=16, remote_prefill_cached_tokens=None,
              resp=NS(_input_logprobs=None, data=None, first_token_timestamp=0, prefill_summary=None),
              resp_cache=False, sampling_param=NS(num_logprobs=0), engine_events=[],
              routed_experts=None, return_ce_loss=False, return_logits=False,

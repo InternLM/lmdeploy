@@ -496,6 +496,11 @@ class MPExecutor(ExecutorBase):
         for ret_buf in self.ret_bufs:
             ret_buf.close()
 
+    def terminate(self):
+        """MP release terminates and joins workers before freeing IPC
+        buffers."""
+        self.release()
+
 
 class MPWorkerWrapper(WorkerWrapperBase):
     """Mp worker wrapper."""

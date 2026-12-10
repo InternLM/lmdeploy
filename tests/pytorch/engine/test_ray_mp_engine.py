@@ -83,6 +83,20 @@ def test_trimming_a_legacy_store_does_not_lease_an_engine_instance(monkeypatch):
     put.assert_awaited_once_with([10, 20])
 
 
+def test_multimodal_resume_does_not_wait_for_a_free_streaming_instance():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from lmdeploy.pytorch.engine.mp_engine.base_worker import EngineWorkerBase
+
+    resume = AsyncMock()
+    worker = EngineWorkerBase.__new__(EngineWorkerBase)
+    worker.engine = SimpleNamespace(create_instance=lambda: SimpleNamespace(async_resume_multimodal=resume))
+    inputs = dict(input_ids=[1], multimodal=['pixels'])
+    asyncio.run(worker.instance_resume_multimodal(7, 13, inputs))
+    resume.assert_awaited_once_with(7, 13, inputs)
+
+
 def _make_worker(stream=None):
     worker = RayEngineWorker.__new__(RayEngineWorker)
     worker._stream_id = 0
@@ -244,6 +258,7 @@ async def _async_test_ray_stream_error_before_first_output():
             'instance_async_stream_infer', asyncio.Event())
     ]
     assert [output.status for output in outputs] == [ResponseType.INTERNAL_ENGINE_ERROR]
+    assert outputs[0].error_msg == 'builtins.RuntimeError: injected stream failure'
 
 
 def test_ray_stream_error_before_first_output():
@@ -257,3 +272,35 @@ def test_engine_output_gather_preserves_logprob_carrier_states():
         gather.add(1, final)
         assert gather.pop(1, final).logprobs == carrier
         assert 1 not in gather._output
+
+
+def test_pd_stream_bypasses_exhausted_mp_instances_and_releases_its_slot(monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdeploy.messages import GenerationConfig
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.engine.mp_engine.base_worker import EngineInstancePool
+
+    monkeypatch.setattr(envs, 'pd_max_pending_receives', 1)
+
+    class Instance:
+        async def async_stream_infer(self, session_id, input_ids, gen_config):
+            yield EngineOutput(ResponseType.SUCCESS, [1])
+            yield EngineOutput(ResponseType.FINISH, [2])
+
+    async def run():
+        pool = EngineInstancePool(SimpleNamespace(engine_config=SimpleNamespace(max_batch_size=1),
+                                                  create_instance=Instance))
+        config = GenerationConfig()
+        config.migration_request = SimpleNamespace(handoff=object())
+        async with pool.instance(), pool.instance():
+            stream = pool.async_stream_infer(1, [0], gen_config=config)
+            assert (await asyncio.wait_for(anext(stream), 1)).status == ResponseType.SUCCESS
+            with pytest.raises(RuntimeError, match='PD engine instance limit'):
+                await anext(pool.async_stream_infer(2, [0], gen_config=config))
+            await stream.aclose()
+            assert not pool.pd_instances
+            assert pool.pool.empty()
+        assert pool.pool.qsize() == 2
+
+    asyncio.run(run())

@@ -36,6 +36,7 @@ class _FakeScheduler:
         self.sessions = {1: session}
         self.ended_sessions = []
         self.events = events
+        self.pd_coordinator = SimpleNamespace(require_drained=lambda: None)
 
     def end_session(self, session_id):
         self.ended_sessions.append(session_id)
@@ -116,6 +117,7 @@ def event_loop():
 
 def _build_sleeping_test_engine(event_loop):
     engine = Engine.__new__(Engine)
+    engine.engine_conn = SimpleNamespace(reset=lambda: None)
     engine.req_manager = RequestManager()
     resp = Response(type=ResponseType.INTERNAL_ENGINE_ERROR, sender_id=0, event=asyncio.Event())
     seq = _FakeSequence(resp)
@@ -142,6 +144,64 @@ def test_engine_sleep_blocks_inputs_cancels_sessions_then_sleeps(event_loop):
     assert engine.scheduler.ended_sessions == [1]
     assert engine.executor.sleep_calls == [1]
     assert engine.events == ['drain', 'sleep', 'reset_cache', 'reset_engine_loop']
+
+
+@pytest.mark.parametrize('previously_blocked', [False, True])
+def test_failed_pd_drain_restores_admission_and_allows_sleep_retry(event_loop, previously_blocked):
+    engine, _ = _build_sleeping_test_engine(event_loop)
+    if previously_blocked:
+        engine.req_manager.block_request_types({RequestType.ADD_SESSION})
+
+    def require_drained():
+        raise RuntimeError('PD cache is still owned by exports or receives')
+
+    engine.scheduler.pd_coordinator.require_drained = require_drained
+    with pytest.raises(RuntimeError, match='PD cache is still owned'):
+        event_loop.run_until_complete(engine.sleep())
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+    assert engine.req_manager.is_request_blocked(RequestType.ADD_SESSION) == previously_blocked
+    assert engine._sleeping_tags == set()
+    assert engine._engine_loop.resumed
+    assert engine.executor.sleep_calls == []
+    engine.scheduler.pd_coordinator.require_drained = lambda: None
+    event_loop.run_until_complete(engine.sleep())
+    assert engine.executor.sleep_calls == [1]
+
+
+@pytest.mark.parametrize('failure', ['pd_drain', 'worker_sleep', 'unreachable'])
+def test_frontend_sleep_failure_uses_authoritative_backend_state(event_loop, failure):
+    from lmdeploy.serve.core.async_engine import AsyncEngine
+
+    backend, _ = _build_sleeping_test_engine(event_loop)
+    frontend = AsyncEngine.__new__(AsyncEngine)
+    frontend.engine = backend
+    frontend.is_sleeping, frontend.sleeping_tags = False, set()
+
+    async def stop_sessions():
+        pass
+
+    async def health():
+        if failure == 'unreachable':
+            raise ConnectionError('backend unavailable')
+        return dict(alive=True, sleeping_tags=sorted(backend._sleeping_tags))
+
+    def reject_drain():
+        raise RuntimeError('PD cache is still owned')
+
+    async def reject_worker_sleep(level):
+        raise RuntimeError('worker sleep failed')
+
+    frontend.stop_all_session = stop_sessions
+    backend.get_health_status = health
+    if failure == 'pd_drain':
+        backend.scheduler.pd_coordinator.require_drained = reject_drain
+    else:
+        backend.executor.sleep = reject_worker_sleep
+    with pytest.raises(RuntimeError):
+        event_loop.run_until_complete(frontend.sleep())
+    assert frontend.is_sleeping == (failure != 'pd_drain')
+    assert frontend.sleeping_tags == (set() if failure == 'pd_drain' else {'weights', 'kv_cache'})
+    assert backend.req_manager.is_request_blocked(RequestType.ADD_MESSAGE) == (failure != 'pd_drain')
 
 
 def test_engine_wakeup_reenables_inputs_only_after_all_tags(event_loop):

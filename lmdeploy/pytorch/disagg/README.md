@@ -17,6 +17,13 @@ pip install dlslime>=0.0.2
 
 ## Quick Start
 
+PD disaggregation requires a complete prompt block table. Configurations that use
+sliding-window KV eviction are rejected at scheduler startup. A failed Decode
+admission uses `revoke_unclaimed` to reclaim an unclaimed export without cancelling
+another reader. Older Prefill workers reject this action; their normal request
+cleanup or lease timeout still reclaims the export. Upgrade both P and D workers
+to enable conditional cleanup.
+
 A PD disaggregated deployment of internlm2_5-7b-chat is shown below:
 
 ### 1. Launch Router Service

@@ -7,6 +7,7 @@ import fcntl
 import os
 import socket
 import threading
+import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -111,6 +112,7 @@ class LookupKeyServer:
     def __init__(self, store_worker: MooncakeStoreWorker, cache_config: CacheConfig) -> None:
         self.store_worker = store_worker
         self.socket_path = prepare_lookup_rpc_path(cache_config)
+        self.timeout_ms = _get_lookup_rpc_timeout_ms(cache_config)
         self._ipc_path = self.socket_path.removeprefix('ipc://')
         self._lock_path = f'{self._ipc_path}.lock'
         self._lock_fd: int | None = None
@@ -176,7 +178,14 @@ class LookupKeyServer:
             if not 0 <= predecessor <= min(hit, limit) or hit > token_len:
                 raise ValueError('invalid lookup coverage reply')
             return hit.to_bytes(4, 'big') + predecessor.to_bytes(4, 'big')
+        lookup_started = time.monotonic()
         result = self.store_worker.lookup(token_len, block_hashes, recompute_blocks=recompute_blocks)
+        elapsed_ms = (time.monotonic() - lookup_started) * 1000
+        if elapsed_ms >= self.timeout_ms:
+            logger.warning('Slow Mooncake lookup server call: token_len=%s block_hashes=%s recompute_blocks=%s '
+                           'hit_tokens=%s elapsed_ms=%.1f client_timeout_ms=%s',
+                           token_len, len(frames[3]) // hash_len if hash_len else 0, recompute_blocks,
+                           result, elapsed_ms, self.timeout_ms)
         if (isinstance(result, bool) or not isinstance(result, int) or result < 0 or result > token_len
                 or result >= 2**32):
             raise ValueError(f'lookup result must be a u32 integer, got {result!r}')
@@ -247,6 +256,7 @@ class _LookupQuery:
     """One RPC retained until admission consumes or cancels its result."""
 
     future: Future[int | tuple[int, int]]
+    submitted_at: float
     admission_started: bool = False
 
 
@@ -363,7 +373,7 @@ class LookupKeyClient:
         if req_id not in self.queries:
             future = self.executor.submit(self._lookup, token_len, tuple(block_hashes), recompute_blocks,
                                           coverage_limit)
-            self.queries[req_id] = _LookupQuery(future)
+            self.queries[req_id] = _LookupQuery(future, submitted_at=time.monotonic())
 
     def lookup(
         self,
@@ -385,7 +395,11 @@ class LookupKeyClient:
         try:
             return future.result()
         except Exception as e:
-            logger.error('Asynchronous Mooncake lookup failed for %s: %s', req_id, e, exc_info=True)
+            elapsed_ms = (time.monotonic() - query.submitted_at) * 1000
+            logger.error('Asynchronous Mooncake lookup failed: request_id=%s token_len=%s block_hashes=%s '
+                         'recompute_blocks=%s elapsed_ms=%.1f rpc_timeout_ms=%s error=%s',
+                         req_id, token_len, len(block_hashes), recompute_blocks, elapsed_ms, self.timeout_ms, e,
+                         exc_info=True)
             return 0
         finally:
             self.queries.pop(req_id, None)
