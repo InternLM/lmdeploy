@@ -719,6 +719,8 @@ async def _parsed_stream(result_generator, response_parser):
 
 
 def _collect_stream_response_payloads(result_generator, response_parser, **kwargs):
+    prompt_token_ids = kwargs.pop('prompt_token_ids', None)
+
     async def _collect_events():
         return [
             event async for event in stream_messages_response(
@@ -729,6 +731,7 @@ def _collect_stream_response_payloads(result_generator, response_parser, **kwarg
                     messages=[],
                     **kwargs,
                 ),
+                prompt_token_ids=prompt_token_ids,
             )
         ]
 
@@ -950,6 +953,43 @@ def test_messages_streaming_usage_matches_anthropic_event_spec():
     }
     assert message_delta['usage'] == {'output_tokens': 2, 'output_tokens_details': {'thinking_tokens': 0}}
     assert len(context.session_mgr.removed) == 1
+
+
+@pytest.mark.parametrize('return_token_ids', [False, True])
+def test_messages_streaming_prompt_token_ids_emitted_once_on_message_start(return_token_ids):
+    client = _make_client()
+    status_code, body = _stream_messages_body(client, return_token_ids=return_token_ids)
+    payloads = _sse_payloads(body)
+
+    assert status_code == 200
+    message_start = next(item for item in payloads if item['type'] == 'message_start')
+    if return_token_ids:
+        assert message_start['prompt_token_ids'] == list(range(8))
+        # The prompt IDs are a large array; they must ride exactly one event.
+        assert sum('prompt_token_ids' in item for item in payloads) == 1
+    else:
+        assert 'prompt_token_ids' not in body
+
+
+def test_stream_messages_response_gates_prompt_token_ids_on_request_flag():
+
+    async def _result_generator():
+        yield SimpleNamespace(
+            response='Hello',
+            token_ids=[1],
+            input_token_len=2,
+            generate_token_len=1,
+            finish_reason='stop',
+        )
+
+    payloads = _collect_stream_response_payloads(
+        _result_generator(),
+        _BasicParser(None),
+        prompt_token_ids=[7, 8],
+    )
+    message_start = next(item for item in payloads if item['type'] == 'message_start')
+
+    assert 'prompt_token_ids' not in message_start
 
 
 def test_messages_unconsumed_streaming_response_cleans_up_session():

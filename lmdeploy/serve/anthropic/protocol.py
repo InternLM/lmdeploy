@@ -290,6 +290,9 @@ class MessageStartEvent(BaseModel):
 
     type: Literal['message_start'] = 'message_start'
     message: MessageStartMessage
+    # LMDeploy extension: full prompt token IDs, emitted once on this event
+    # when the request asks for ``return_token_ids``.
+    prompt_token_ids: list[int] | None = None
 
 
 class ContentBlockStartEvent(BaseModel):
