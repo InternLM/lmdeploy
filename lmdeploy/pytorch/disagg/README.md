@@ -57,8 +57,16 @@ JSON and streaming responses. PD generation requires one prompt and one choice.
 Messages requests must include `anthropic-version`.
 
 `POST /v1/messages/count_tokens`, `POST /v1/encode`, and `GET /anthropic/v1/models`
-are forwarded to one available worker without cache migration. `/generate` and
-stateful Responses operations remain unsupported in PD mode.
+are forwarded to one available worker without cache migration. `/generate`
+remains unsupported by the PD router.
+
+Responses requests must include all required context in `input`. Multi-turn
+conversations are supported when the client sends the relevant message history
+with each request. The current LMDeploy backend does not implement server-managed
+Responses state: `previous_response_id`, `conversation`, response storage and
+later retrieval/deletion, or background generation (`background=true`) and its
+cancellation by response ID. These backend limitations apply to both PD and
+non-PD deployments.
 
 Upgrade the router and both P/D servers together. The router sends `pd_prefill`
 requests with the original sampling settings. Prefill returns an internal v4
