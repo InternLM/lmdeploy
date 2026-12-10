@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import os
 import threading
 
 from torch import Tensor
@@ -64,7 +65,10 @@ def sparse_attention_fwd(
         # still demands 64-wide rope tensors, so supply zero stand-ins
         # instead of the None that vLLM-Ascend passes to its own extension.
         q_nope = query.contiguous()
-        q_rope, key_rope = _nope_rope_placeholders(query, key_cache)
+        if os.getenv('LMD_GLM53_NOPE_SFA') == '1':
+            q_rope, key_rope = None, None
+        else:
+            q_rope, key_rope = _nope_rope_placeholders(query, key_cache)
     else:
         q_nope = query[..., :value_head_size].contiguous()
         q_rope = query[..., value_head_size:].contiguous()

@@ -573,13 +573,15 @@ class _AscendKPoolPrefill:
 
 
 @dataclass(frozen=True)
-class _PrefillSequenceParallel:
+class _GlmSequenceParallel:
     """Token-axis layout in a single DP replica of the Ascend GLM model."""
 
     tokens: int
     size: int
     rank: int
     group: dist.ProcessGroup
+    route_mask: torch.Tensor | None = None
+    route_rows: torch.Tensor | None = None
 
     @property
     def rows(self):
@@ -828,8 +830,11 @@ class Glm5NextMoE(DeepseekV2MoE):
 
     def forward_sequence_parallel(self, hidden_states, sp):
         flat = hidden_states.squeeze(0)
+        if sp.route_rows is not None:
+            flat = flat.index_select(0, sp.route_rows)
         weights, ids = self.gate(flat)
-        out = self.experts.forward_sequence_parallel(flat, weights, ids, sp.valid_rows).unsqueeze(0)
+        out = self.experts.forward_sequence_parallel(
+            flat, weights, ids, sp.valid_rows, active_mask=sp.route_mask).unsqueeze(0)
         if self.prefill_shared_experts is not None:
             out = out + self.prefill_shared_experts(hidden_states)
         elif self.shared_experts is not None:
@@ -2353,7 +2358,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_input_fp32: torch.Tensor | None = None,
                 prepare_hc_fp32: bool = False,
                 all_routed_experts: torch.Tensor | None = None,
-                sequence_parallel: _PrefillSequenceParallel | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
+                sequence_parallel: _GlmSequenceParallel | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
         residual = hidden_states
         hidden_states, post, comb = self._hc_pre(
             hidden_states,
@@ -2430,8 +2435,9 @@ class Glm5NextModel(nn.Module):
                             device=device)
 
     def _sequence_parallel(self, inputs, metadata, all_routed_experts):
-        if (os.getenv('LMD_GLM53_PREFILL_SP') != '1' or inputs.device.type != 'npu'
-                or metadata.is_decoding or getattr(metadata, 'is_multi_token_decoding', False)
+        decoding = metadata.is_decoding or getattr(metadata, 'is_multi_token_decoding', False)
+        flag = 'LMD_GLM53_DECODE_SP' if decoding else 'LMD_GLM53_PREFILL_SP'
+        if (os.getenv(flag) != '1' or inputs.device.type != 'npu'
                 or all_routed_experts is not None or inputs.size(0) != 1):
             return None
         from lmdeploy.pytorch.backends.ascend.moe import AscendFusedMoEW8A8Impl
@@ -2448,7 +2454,22 @@ class Glm5NextModel(nn.Module):
         if not all(isinstance(layer.mlp.experts.impl, AscendFusedMoEW8A8Impl)
                    for layer in self.layers if isinstance(layer.mlp, Glm5NextMoE)):
             return None
-        return _PrefillSequenceParallel(inputs.size(1), tp, ctx.attn_tp_group.rank, ctx.attn_tp_group.gpu_group)
+        tokens = inputs.size(1)
+        rank = ctx.attn_tp_group.rank
+        group = ctx.attn_tp_group.gpu_group
+        layout = _GlmSequenceParallel(tokens, tp, rank, group)
+        if decoding:
+            active = moe_metadata.x_active_mask
+            if active is None or active.numel() < tokens:
+                return None
+            mask = layout.shard(active[None, :tokens]).squeeze(0)
+            # Graph replay updates active in place. Keep the singleton
+            # workaround on device and apply it before routing.
+            rows = torch.arange(layout.rows, device=inputs.device)
+            duplicate = (rows == 1) & mask[0] & ~mask[1]
+            layout = _GlmSequenceParallel(tokens, tp, rank, group, mask | duplicate,
+                                          rows.masked_fill(duplicate, 0))
+        return layout
 
     def forward(
         self,

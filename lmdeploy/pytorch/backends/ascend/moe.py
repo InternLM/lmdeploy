@@ -219,6 +219,7 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         expert_list: list[int] = None,
         *,
         sp_valid_tokens: int | None = None,
+        sp_active_mask: torch.Tensor | None = None,
     ):
         """Forward through LMDeploy's public-op W8A8 fallback."""
         step_context = get_step_ctx_manager().current_context()
@@ -229,8 +230,8 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
             # The EP kernel still exchanges tokens with every expert rank.
             # Only the redundant TP split and output gather are disabled.
             mc2_like = moe_metadata.moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA)
-            active_mask = None
-            if mc2_like:
+            active_mask = sp_active_mask
+            if mc2_like and active_mask is None:
                 if sp_valid_tokens == 1:
                     # Match moe_prepare's singleton workaround. The duplicate
                     # occupies a padding row which the model drops.
