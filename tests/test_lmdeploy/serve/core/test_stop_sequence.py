@@ -2,16 +2,19 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
 
-from lmdeploy.messages import EngineOutput, GenerationConfig, ResponseType
+from lmdeploy.messages import EngineOutput, GenerationConfig, RequestMetrics, ResponseType
 from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
 from lmdeploy.serve.core.chat_runner import ChatRunner
 from lmdeploy.serve.core.content_stop import ChatContentStop
 from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.observability.request_trace import RequestTrace
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage
+from lmdeploy.trace import PrefillMetrics
 
 
 class Tokenizer:
@@ -135,13 +138,17 @@ def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_
     @asynccontextmanager
     async def safe_run(*args, **kwargs):
         async def generate():
-            for ids in batches:
+            for index, ids in enumerate(batches):
                 status = ResponseType.FINISH if ids[-1] == 8 else ResponseType.SUCCESS
-                yield EngineOutput(status, ids, logprobs=[{i: -0.1} for i in ids])
+                metrics = RequestMetrics(token_timestamp=1.0)
+                if index == 0:
+                    metrics.prefill = prefill
+                yield EngineOutput(status, ids, logprobs=[{i: -0.1} for i in ids], req_metrics=metrics)
             pytest.fail('the engine read past the completed stop string')
         yield generate()
 
     cancelled = []
+    prefill = PrefillMetrics(1, 96, 96, 0, 96, 96, 0, 0, 0.0, 0.0, 0.0, 0, 0)
     session = SimpleNamespace(session_id=1, epoch=None, request_handle=request_handle)
     engine = AsyncEngine.__new__(AsyncEngine)
     engine.session_mgr = SimpleNamespace(remove=lambda session: None)
@@ -156,7 +163,7 @@ def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_
 
     stop = ChatContentStop(['STOP_HERE'], include_stop, preview)
     prep = PreprocessedRequest(session=session, inputs={'input_ids': [0]}, input_token_len=1,
-                               gen_config=config, adapter_name=None)
+                               gen_config=config, adapter_name=None, trace=RequestTrace())
     request = ChatCompletionRequest(model='test', messages=[], stop='STOP_HERE', return_token_ids=True)
     runner = ChatRunner(request, TestParser(), config, session, engine.generate(prep, content_stop=stop),
                         engine.session_mgr, content_stop=stop)
@@ -178,6 +185,7 @@ def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_
     assert logprobs == [{i: -0.1} for i in ids]
     assert last.generate_token_len == len(ids)
     assert (last.finish_reason, last.stop_sequence) == ('stop', 'STOP_HERE')
+    assert prep.trace.prefill_metrics == asdict(prefill)
     assert cancelled == ([] if batches[-1][-1] == 8 else [1])
     if [6, 2] in batches:
         assert [6, 2] in decoded_batches

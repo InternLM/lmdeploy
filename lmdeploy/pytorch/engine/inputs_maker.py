@@ -25,10 +25,13 @@ from lmdeploy.pytorch.long_context import (
     has_long_context_multimodal,
     limit_long_context_checkpoint,
     plan_long_context_chunk,
+    refresh_store_checkpoint_split,
     sort_long_context_multimodals,
 )
 from lmdeploy.pytorch.messages import MessageStatus
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, VisionModelInputs
+from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
+from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
 
 from .cache_inputs import CacheCheckpointInputs, StateCacheCopyPlan
@@ -139,6 +142,8 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     enable_replayssm: bool = False
+    interleaved_prefill_tokens: int = 0
+    dp_prefill_period: int = 0
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -165,6 +170,8 @@ class InputsMakerConfig:
             enable_decode_checkpoints=cache_config.enable_decode_checkpoints,
             dp=engine.dist_config.dp,
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
+            interleaved_prefill_tokens=max(0, _envs.interleaved_prefill_tokens),
+            dp_prefill_period=max(0, _envs.dp_prefill_period),
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
             **kwargs,
@@ -192,15 +199,16 @@ class LongContextChunker:
         """Is enabled."""
         return self.seq is not None
 
-    def is_long_context(self, seq: 'SchedulerSequence'):
+    def is_long_context(self, seq: 'SchedulerSequence', token_budget: int | None = None):
         """Is long context."""
-        limit = get_long_context_chunk_limit(seq, self.max_prefill_token_num)
+        capacity = self.max_prefill_token_num if token_budget is None else token_budget
+        limit = get_long_context_chunk_limit(seq, capacity)
         if seq._seq_meta.prefill_save_alignment:
             plan = plan_long_context_chunk(seq, limit, include_multimodals=False)
             return not plan.is_last_chunk
-        return seq.num_token_ids > min(self.max_prefill_token_num, limit)
+        return seq.num_token_ids > min(capacity, limit)
 
-    def set_seq(self, seq: 'SchedulerSequence'):
+    def set_seq(self, seq: 'SchedulerSequence', token_budget: int | None = None):
         """Set the sequence currently being chunked."""
         self.seq = seq
         self.next_step = seq.num_history_ids
@@ -210,7 +218,8 @@ class LongContextChunker:
         self.multimodals = sort_long_context_multimodals(input_mm)
         # Input/restore happens before set_seq; each new turn or re-admission
         # rebuilds this capacity. Only history/checkpoint cuts vary while active.
-        self.max_prefill_num = get_long_context_chunk_capacity(seq, self.max_prefill_token_num)
+        capacity = self.max_prefill_token_num if token_budget is None else token_budget
+        self.max_prefill_num = get_long_context_chunk_capacity(seq, capacity)
         self.has_multimodal = has_long_context_multimodal(self.multimodals)
 
     def next_chunk_size(self):
@@ -349,11 +358,14 @@ class _ForwardInputsTask:
     def __init__(self,
                  maker: 'InputsMakerAsync',
                  prefill: bool,
-                 enable_empty: bool = False):
+                 enable_empty: bool = False,
+                 token_budget: int | None = None):
         self.maker = maker
         self.scheduler = maker.scheduler
         self.state = _ForwardInputsState(prefill=prefill, enable_empty=enable_empty)
         self.result = _ForwardInputsResult()
+        self.token_budget = token_budget
+        self.budget_args = {} if token_budget is None else dict(token_budget=token_budget)
 
     def run(self):
         """Select one executor forward while preserving scheduling order.
@@ -386,6 +398,9 @@ class _ForwardInputsTask:
             for seq in imported:
                 seq.pd_decode_pending = False
         elif maker.long_context_chunker.enabled():
+            seq = maker.long_context_chunker.seq
+            if seq._seq_meta.store_checkpoint_interval:
+                refresh_store_checkpoint_split(seq, self.scheduler.kv_connector)
             self._select_active_chunk_work()
         elif state.prefill:
             self._select_prefill_work()
@@ -491,7 +506,7 @@ class _ForwardInputsTask:
             if len(maker.running_seqs) == 0:
                 return False
             return not self.state.prefill
-        return getattr(maker, '_last_forward_kind', None) == 'long_context_chunk'
+        return maker.protect_decode_turn() or getattr(maker, '_last_forward_kind', None) == 'long_context_chunk'
 
     def _should_try_short_prefill_first(self):
         """Allow short/normal prefill quota before an active non-final
@@ -505,7 +520,7 @@ class _ForwardInputsTask:
 
     def _select_prefill_work(self):
         maker = self.maker
-        has_waiting_long_prefill = self.scheduler.has_waiting_long_prefill()
+        has_waiting_long_prefill = self.scheduler.has_waiting_long_prefill(**self.budget_args)
         if has_waiting_long_prefill and not maker._is_long_context_chunk_turn_due():
             self._try_short_prefill()
             if self.result.is_empty():
@@ -607,31 +622,25 @@ class _ForwardInputsTask:
         scheduler_output = self.scheduler.schedule(is_prefill=True,
                                                    prealloc_size=prealloc_size,
                                                    allow_long_prefill=allow_long_prefill,
-                                                   prefer_long_prefill=prefer_long_prefill)
+                                                   prefer_long_prefill=prefer_long_prefill,
+                                                   **self.budget_args)
         running = scheduler_output.running
         result = _ForwardInputsResult(running=running,
                                       swap_in_map=scheduler_output.swap_in_map,
                                       swap_out_map=scheduler_output.swap_out_map)
 
-        if len(running) == 1 and maker.long_context_chunker.is_long_context(running[0]):
-            maker.long_context_chunker.set_seq(running[0])
-            if maker.long_context_chunker.is_last_chunk():
-                # A prefix-cache restore can skip past a large multimodal
-                # span, leaving a tail that fits the multimodal-expanded chunk
-                # limit.  Treat it as normal prefill so the model sees the same
-                # single tail chunk as the no-cache path.
-                maker.long_context_chunker.clear()
-                (result.inputs, result.delta, result.extra_inputs,
-                 result.cache_inputs) = self._build_prefill_inputs(running)
-            else:
-                chunk_size, multimodals = maker.long_context_chunker.next_chunk_size()
-                (result.inputs, result.extra_inputs,
-                 result.cache_inputs) = self._build_chunk_inputs(running, chunk_size, multimodals)
-                # Drop the previous turn's decode row before this chunk reactivates it.
-                result.delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
-                result.inputs.is_first_chunk = True
-                result.inputs.is_chunk_multimodal = maker.long_context_chunker.has_multimodal
-                maker._short_prefill_turns_since_long_chunk = 0
+        # Only a non-final KV reservation starts a chunk chain. A final
+        # prefix-hit tail must leave the active request in the chunker.
+        if len(running) == 1 and running[0].kv_token_limit is not None:
+            maker.long_context_chunker.set_seq(running[0], self.token_budget)
+            chunk_size, multimodals = maker.long_context_chunker.next_chunk_size()
+            (result.inputs, result.extra_inputs,
+             result.cache_inputs) = self._build_chunk_inputs(running, chunk_size, multimodals)
+            # Drop the previous turn's decode row before this chunk reactivates it.
+            result.delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
+            result.inputs.is_first_chunk = True
+            result.inputs.is_chunk_multimodal = maker.long_context_chunker.has_multimodal
+            maker._short_prefill_turns_since_long_chunk = 0
         elif len(running) > 0:
             (result.inputs, result.delta, result.extra_inputs,
              result.cache_inputs) = self._build_prefill_inputs(running)
@@ -822,6 +831,9 @@ class InputsMakerAsync:
     def _init_runtime_state(self):
         """Initialize request-local scheduling state."""
         self._decode_count = 0
+        self._decode_turn_pending = False
+        self._next_dp_round = None
+        self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
         self._last_compact_decode_banks = None
         self._short_prefill_turns_since_long_chunk = 0
@@ -835,6 +847,9 @@ class InputsMakerAsync:
         """Discard request-local scheduling state after sleep cancels
         sessions."""
         self._decode_count = 0
+        self._decode_turn_pending = False
+        self._next_dp_round = None
+        self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
         self._last_compact_decode_banks = None
         self._short_prefill_turns_since_long_chunk = 0
@@ -1602,7 +1617,42 @@ class InputsMakerAsync:
     @record_function('make_forward_inputs')
     def _make_forward_inputs(self, prefill: bool, enable_empty: bool = False):
         """Make forward inputs for ModelAgent._async_step_background()"""
-        return _ForwardInputsTask(self, prefill, enable_empty).run()
+        return _ForwardInputsTask(self, prefill, enable_empty, self.busy_prefill_budget()).run()
+
+    def _interleaved_prefill_enabled(self):
+        return getattr(self.config, 'interleaved_prefill_tokens', 0) > 0 and self.config.role == EngineRole.Hybrid
+
+    def busy_prefill_budget(self) -> int | None:
+        """Limit admission and first-chunk allocation only while real decode
+        rows exist."""
+        if not self._interleaved_prefill_enabled():
+            return None
+        if not any(seq.status == MessageStatus.RUNNING for seq in self.running_seqs):
+            return None
+        return min(self.config.interleaved_prefill_tokens, self.config.max_prefill_token_num)
+
+    def observe_dp_round(self, round_id: int | None, prefetched_running: 'SeqList | None' = None):
+        """Estimate the next round from the last nonempty collective on the
+        worker."""
+        # None means no prefetch. An empty list means a queued connector
+        # poll: only the workers know whether another rank supplied real work.
+        if round_id is None or prefetched_running == []:
+            self._next_dp_round = None
+        else:
+            self._next_dp_round = round_id + 1 + int(prefetched_running is not None)
+
+    def protect_decode_turn(self) -> bool:
+        """Keep a submitted prompt or prefix chunk from repeatedly displacing
+        decode."""
+        period = getattr(self.config, 'dp_prefill_period', 0)
+        upcoming = getattr(self, '_next_dp_round', None)
+        if period > 1 and upcoming is not None:
+            # Delay only when the rank can do useful decode work. A local
+            # bound still admits a waiter if asynchronous input delivery
+            # repeatedly misses the shared phase.
+            return (upcoming % period != 0 and self._deferred_prefill_rounds < period
+                    and self.busy_prefill_budget() is not None)
+        return getattr(self, '_decode_turn_pending', False) and self.busy_prefill_budget() is not None
 
     def do_prefill_pnode(self):
         return True
@@ -1615,6 +1665,8 @@ class InputsMakerAsync:
         # do decoding if not waiting
         if not scheduler.has_waiting() and not pending_last_chunk:
             self._decode_count = 0
+            return False
+        if self.protect_decode_turn():
             return False
         if pending_last_chunk:
             return True
@@ -1638,8 +1690,9 @@ class InputsMakerAsync:
         if num_ready + num_running < max_batches * 0.5:
             return True
 
-        # decoding
-        self._decode_count += 1
+        # Interleaving counts decode after the executor accepts the submission.
+        if not self._interleaved_prefill_enabled():
+            self._decode_count += 1
         return False
 
     def do_prefill_chunked(self):
@@ -1647,8 +1700,7 @@ class InputsMakerAsync:
 
         both dp=1 and dp>1 are supported.
         """
-        scheduler = self.scheduler
-        return not scheduler.has_ready()
+        return not self.scheduler.has_ready() and not self.protect_decode_turn()
 
     async def _send_next_inputs_impl(self, enable_empty: bool = False):
         self.scheduler.resume_completed_migrations()
@@ -1673,20 +1725,56 @@ class InputsMakerAsync:
             if snapshot is not None:
                 batch_id, plan = snapshot
                 forward_inputs['cache_inputs'] = replace(carrier, decode_save_plan=plan, decode_save_id=batch_id)
+        trace_batch = begin_prefill(next_running, inputs) if TRACE_ENABLED else None
         try:
             await self.executor.forward_async(forward_inputs)
-        except BaseException:
+        except BaseException as exc:
             # Failed/cancelled dispatch cannot establish a retained table.
             # Its physical holds still require the existing worker drain.
             self._last_compact_decode_banks = None
+            discard_prefill(trace_batch, 'submit', type(exc).__name__)
             raise
         self._last_forward_kind = self._forward_kind(inputs, forward_inputs['delta'])
+        if self._interleaved_prefill_enabled():
+            self._record_interleaved_dispatch(inputs)
         self.scheduler.tick()
         self.forward_inputs = forward_inputs
+        if trace_batch is not None:
+            # Do not mutate the payload retained by the executor or send
+            # observer state to model workers.
+            forward_inputs = dict(forward_inputs, prefill_trace=trace_batch)
         return forward_inputs, next_running
 
+    def _record_interleaved_dispatch(self, inputs: ModelInputs | None):
+        """Charge real work only after the executor accepts the forward."""
+        if self._last_forward_kind is None or (inputs is not None and inputs.is_dummy):
+            self._next_dp_round = None
+            return
+        if self._next_dp_round is not None:
+            self._next_dp_round += 1
+        if self._last_forward_kind == 'decode':
+            self._decode_turn_pending = False
+            waiting = self.scheduler.has_waiting()
+            if waiting:
+                self._decode_count += 1
+            if self.config.dp_prefill_period > 1 and (waiting or self.long_context_chunker.enabled()):
+                self._deferred_prefill_rounds += 1
+            else:
+                self._deferred_prefill_rounds = 0
+        else:
+            self._decode_turn_pending = True
+            self._deferred_prefill_rounds = 0
+
     async def send_next_inputs(self):
-        return await self._send_next_inputs_impl()
+        result = await self._send_next_inputs_impl()
+        if (result[1] is None and self._interleaved_prefill_enabled()
+                and self.to_evict_seqs and self.scheduler.has_waiting()):
+            # No earlier forward is in flight on this entry point. Finish the
+            # rejected decode rows before admitting any of them again. During
+            # prefetch the engine must wait for the current output to do this.
+            self.preempt_invalid_decode_seqs()
+            result = await self._send_next_inputs_impl()
+        return result
 
     async def prefetch_next_inputs(self):
         # send next forward

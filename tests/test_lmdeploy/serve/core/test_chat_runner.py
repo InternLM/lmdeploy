@@ -515,6 +515,76 @@ def test_legacy_parser_does_not_receive_new_keywords():
 
 
 @pytest.mark.parametrize('stream', [False, True])
+def test_runner_records_parser_reasoning_for_its_preprocessed_prompt(stream):
+    class ReasoningParser(_Parser):
+        reasoning_tokens = 0
+
+        def stream_chunk(self, delta_text, delta_token_ids, **kwargs):
+            self.reasoning_tokens = 2
+            return super().stream_chunk(delta_text, delta_token_ids, **kwargs)
+
+        def parse_complete(self, text, token_ids=None, **kwargs):
+            self.reasoning_tokens = 2
+            return super().parse_complete(text, token_ids, **kwargs)
+
+    context = _FakeServerContext(ReasoningParser)
+    recorded = []
+    preprocess = context.async_engine.preprocess
+
+    async def traced_preprocess(*args, **kwargs):
+        prepared = await preprocess(*args, **kwargs)
+        prepared.trace = SimpleNamespace(record_reasoning=lambda parser: recorded.append(parser.reasoning_tokens))
+        return prepared
+
+    context.async_engine.preprocess = traced_preprocess
+
+    async def run():
+        runner = await ChatRunner.prepare(context, _request())
+        if stream:
+            _ = [chunk async for chunk in runner.stream()]
+        else:
+            await runner.collect()
+
+    asyncio.run(run())
+    assert recorded == [2]
+
+
+def test_runner_records_partial_reasoning_on_explicit_stream_close():
+    class CountingParser(_Parser):
+        def __init__(self, request):
+            super().__init__(request)
+            self.reasoning_tokens = 0
+
+        def stream_chunk(self, delta_text, delta_token_ids, **kwargs):
+            self.reasoning_tokens += len(delta_token_ids)
+            return super().stream_chunk(delta_text, delta_token_ids, **kwargs)
+
+    context = _FakeServerContext(CountingParser)
+    final = context.async_engine.outputs[0]
+    context.async_engine.outputs = [SimpleNamespace(**{**vars(final), 'finish_reason': None}), final]
+    recorded = []
+    preprocess = context.async_engine.preprocess
+
+    async def traced_preprocess(*args, **kwargs):
+        prepared = await preprocess(*args, **kwargs)
+        prepared.trace = SimpleNamespace(record_reasoning=lambda parser: recorded.append(parser.reasoning_tokens))
+        return prepared
+
+    context.async_engine.preprocess = traced_preprocess
+
+    async def run():
+        runner = await ChatRunner.prepare(context, _request())
+        stream = runner.stream()
+        await anext(stream)
+        await runner.close()
+        assert recorded == [1]
+        await stream.aclose()
+
+    asyncio.run(run())
+    assert recorded == [1]
+
+
+@pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('stop_sequence', [None, 'END'])
 def test_runner_preserves_stop_sequence_with_token_id_parser(stream, stop_sequence):
     call = DeltaToolCall(index=0, id='call_search', function={'name': 'search', 'arguments': '{}'})

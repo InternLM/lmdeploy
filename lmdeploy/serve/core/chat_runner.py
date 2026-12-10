@@ -84,6 +84,7 @@ class ChatRunner:
     prompt_text: str | None = None
     prompt_token_ids: list[int] | None = None
     content_stop: ChatContentStop | None = None
+    trace: Any = None
     _closed: bool = False
 
     @classmethod
@@ -190,13 +191,16 @@ class ChatRunner:
             content_stop=content_stop,
             prompt_text=preprocessed.inputs.get('prompt') if parsed_request.return_prompt_text else None,
             prompt_token_ids=prompt_token_ids,
+            trace=getattr(preprocessed, 'trace', None),
         )
 
-    async def close(self) -> None:
+    async def close(self, *, record_reasoning: bool = True) -> None:
         """Close the engine generator and remove the API session."""
         if self._closed:
             return
         self._closed = True
+        if record_reasoning and self.trace is not None:
+            self.trace.record_reasoning(self.response_parser)
         cleanup_task = asyncio.create_task(
             cleanup_result_generators(
                 [self.result_generator],
@@ -362,6 +366,7 @@ class ChatRunner:
         remote_token_ids: list[Any] = []
         output_chunks: list[tuple[str, list[int], bool]] | None = (
             [] if getattr(self.response_parser, 'requires_output_chunks', False) else None)
+        completed = False
         try:
             async for res in self.result_generator:
                 if raw_request is not None and await raw_request.is_disconnected():
@@ -379,26 +384,32 @@ class ChatRunner:
                     final_logprobs.extend(res.logprobs)
                 cache_block_ids.append(res.cache_block_ids)
                 remote_token_ids.append(res.token_ids)
+            completed = final_res is not None
         finally:
-            await self.close()
+            await self.close(record_reasoning=not completed)
 
         if final_res is None:
             raise RequestError(ErrorCode.INTERNAL_ERROR, 'No generation output from engine.')
 
         try:
-            parser_kwargs = {'output_chunks': output_chunks} if output_chunks is not None else {}
-            text, tool_calls, reasoning_content = self.response_parser.parse_complete(
-                text, final_token_ids, **parser_kwargs)
-            if (isinstance(tool_calls, list) and len(tool_calls) and final_res.finish_reason == 'stop'
-                    and getattr(final_res, 'stop_sequence', None) is None):
-                final_res.finish_reason = 'tool_calls'
-        except Exception as err:
-            raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
+            try:
+                parser_kwargs = {'output_chunks': output_chunks} if output_chunks is not None else {}
+                text, tool_calls, reasoning_content = self.response_parser.parse_complete(
+                    text, final_token_ids, **parser_kwargs)
+                if (isinstance(tool_calls, list) and len(tool_calls) and final_res.finish_reason == 'stop'
+                        and getattr(final_res, 'stop_sequence', None) is None):
+                    final_res.finish_reason = 'tool_calls'
+            except Exception as err:
+                raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
 
-        if isinstance(self.request.tool_choice, ToolChoice):
-            names = [call['function']['name'] if isinstance(call, dict) else call.function.name
-                     for call in tool_calls or []]
-            self._validate_named_tool_output(names, final_res.finish_reason, getattr(final_res, 'stop_sequence', None))
+            if isinstance(self.request.tool_choice, ToolChoice):
+                names = [call['function']['name'] if isinstance(call, dict) else call.function.name
+                         for call in tool_calls or []]
+                self._validate_named_tool_output(names, final_res.finish_reason,
+                                                 getattr(final_res, 'stop_sequence', None))
+        finally:
+            if self.trace is not None:
+                self.trace.record_reasoning(self.response_parser)
 
         return ChatResult(
             text=text,

@@ -285,9 +285,11 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         return getattr(hf_config, 'model_type', None) == 'glm5_next'
 
     @classmethod
-    def build(cls, hf_config, model_path: str | None = None, **kwargs):
+    def build(cls, hf_config, model_path: str | None = None, *, dcp: int = 1, **kwargs):
         if not hasattr(hf_config, 'text_config'):
             raise ValueError('GLM-5.3 config must define `text_config`.')
+        if dcp > 1:
+            raise ValueError('GLM-5.3 KPool attention requires an unsharded KV cache. Use dcp=1.')
 
         text_config = hf_config.text_config
         if text_config.index_kpool != 4:

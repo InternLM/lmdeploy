@@ -9,6 +9,7 @@ from typing import Any, Literal
 import torch
 
 from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 from lmdeploy.utils import get_logger, is_bf16_supported
@@ -254,6 +255,23 @@ class CacheConfig:
         return self.enable_prefix_caching or self.use_mooncake_store
 
     @property
+    def store_checkpoint_interval(self) -> int:
+        """Spacing for optional tail-relative Mooncake prefill checkpoints."""
+        if (not self.use_mooncake_store or not self.kv_transfer_config.is_kv_producer
+                or not self.prefill_save_last_only or self.compact_state_capacity is None
+                or self.compact_state_capacity.runtime_is_auxiliary):
+            return 0
+        if envs.store_checkpoint_keep < -1:
+            raise ValueError('LMDEPLOY_STORE_CHECKPOINT_KEEP must be -1 or a nonnegative grid point count')
+        interval = envs.store_checkpoint_interval
+        if interval <= 0 or envs.store_checkpoint_keep == 0:
+            return 0
+        if interval % 64 or interval % self.prefill_save_alignment:
+            raise ValueError('Store checkpoint interval must align to both the compact stride (64) '
+                             'and prefill saves')
+        return interval
+
+    @property
     def enable_decode_checkpoints(self) -> bool:
         """Whether an SSM cache owner can save accepted decode states."""
         return bool(self.states_shapes and (self.enable_prefix_caching or self.num_store_state_caches)
@@ -300,8 +318,6 @@ class DistConfig:
         assert self.dp_rank < self.dp
         assert self.dp >= 1
         assert self.dcp >= 1
-        if self.dcp > 1:
-            assert self.dp == 1 and self.ep == 1, 'DCP currently requires dp=1 and ep=1'
 
         dp = self.dp
         tp = self.tp
@@ -330,8 +346,14 @@ class DistConfig:
         # attn tp
         self.attn_tp = self.attn_tp or self.world_size // dp
         self.tp = self.attn_tp
-        assert self.attn_tp % self.dcp == 0, (
-            f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
+        if self.dcp > 1:
+            if self.attn_tp * dp != world_size:
+                raise ValueError(f'DCP requires attn_tp ({self.attn_tp}) times dp ({dp}) '
+                                 f'to equal world_size ({world_size})')
+            assert self.attn_tp % self.dcp == 0, (
+                f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
+            if ep > 1 and self.moe_tp != 1:
+                raise ValueError('DCP with expert parallelism requires moe_tp_size=1')
         if self.mlp_tp > 1:
             assert (self.mlp_tp >= self.attn_tp
                     and self.mlp_tp % self.attn_tp == 0), (f'mlp_tp {self.mlp_tp}, attn_tp {self.attn_tp}')
@@ -799,6 +821,7 @@ class ModelConfig:
             hf_config,
             model_path,
             tp=tp,
+            dcp=dist_config.dcp,
             is_draft_model=is_draft_model,
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
@@ -827,7 +850,7 @@ class ModelConfig:
                 replicas = model_config.num_replicate_key_value_heads
                 assert replicas % dist_config.dcp == 0, (
                     'GQA DCP groups must share replicated KV heads: '
-                    f'KV replication factor {replicas} must be divisible by dcp {dist_config.dcp}')
+                    f'KV replication factor {replicas} at attn_tp {tp} must be divisible by dcp {dist_config.dcp}')
             assert model_config.sliding_window < 0, 'DCP does not support sliding-window attention'
             if model_config.mla_index_topk is not None:
                 from lmdeploy.pytorch import envs

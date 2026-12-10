@@ -24,6 +24,7 @@ from lmdeploy.pytorch.prefix_cache_state import (  # noqa: F401
     StateCheckpointSaveReservation,
     TokenLookahead,
 )
+from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from lmdeploy.pytorch.paging.seq_states.states import SequenceLifecycle, StateBase
     from lmdeploy.pytorch.strategies.base.sampling import SamplingStrategy
     from lmdeploy.pytorch.strategies.base.sequence import SequenceStrategy
+    from lmdeploy.pytorch.trace import PrefillTrace
 
 logger = get_logger('lmdeploy')
 
@@ -226,6 +228,7 @@ class SequenceMeta:
     # Zero uses checkpoint-cut scheduling; positive enables direct internal
     # exports at this relative chunk stride (final boundaries always work).
     compact_prefill_checkpoint_stride: int = 0
+    store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
 
@@ -706,6 +709,15 @@ class SchedulerSequence:
     cached_tokens: int = 0
     # API usage follows P's cache reuse; D's local paging statistics stay separate.
     remote_prefill_cached_tokens: int | None = None
+    prefill_trace: 'PrefillTrace | None' = None
+
+    def reset_prefill_trace(self):
+        """Start an independent summary for each input turn."""
+        if TRACE_ENABLED:
+            from lmdeploy.pytorch.trace import PrefillTrace
+            self.prefill_trace = PrefillTrace()
+        else:
+            self.prefill_trace = None
 
     def __post_init__(self):
         """Post init."""
@@ -957,7 +969,7 @@ class SchedulerSequence:
         extras = [extra for extra in set(extras) if extra.start < end and start < extra.end]
         return tuple(sorted(extras))
 
-    def clamp_prefix_cache_match_step(self, step: int):
+    def clamp_prefix_cache_match_step(self, step: int, *, block_size: int | None = None):
         """Clamp a prefix-cache match so forward never starts inside a span.
 
         Multimodal processors expect an image/video span to be consumed as a whole.  If a candidate cache hit would stop
@@ -970,11 +982,12 @@ class SchedulerSequence:
         if step <= 0:
             return step
 
+        block_size = self.block_size if block_size is None else block_size
         lookahead = self._seq_meta.prefix_cache_token_lookahead
         spans = [(max(0, span.start - lookahead), span.end) for span in self.prefix_cache.multimodal_spans]
         spans.extend((max(0, emb.start - lookahead), emb.end) for emb in self.history_embeddings.embeddings)
         if len(spans) == 0:
-            return (step // self.block_size) * self.block_size
+            return (step // block_size) * block_size
 
         clamped = step
         while clamped > 0:
@@ -982,7 +995,7 @@ class SchedulerSequence:
             for start, end in spans:
                 if start < next_step < end:
                     next_step = min(next_step, start)
-            next_step = (next_step // self.block_size) * self.block_size
+            next_step = (next_step // block_size) * block_size
             if next_step == clamped:
                 break
             clamped = next_step
@@ -1004,14 +1017,14 @@ class SchedulerSequence:
         return not any(max(0, emb.start - lookahead) < step < emb.end
                        for emb in self.history_embeddings.embeddings)
 
-    def get_prefix_cache_max_match_step(self):
-        """Get the deepest effective prefix step allowed for a cache hit."""
-        block_size = self.block_size
-        max_step = self.clamp_prefix_cache_match_step(self.get_prefix_cache_max_candidate_step())
+    def get_prefix_cache_max_match_step(self, *, block_size: int | None = None):
+        """Clamp reuse and rewind whole cache pages."""
+        block_size = self.block_size if block_size is None else block_size
+        max_step = self.clamp_prefix_cache_match_step(self.get_prefix_cache_max_candidate_step(), block_size=block_size)
         recompute_blocks = max(0, self.prefix_cache.recompute_overlap.recompute_blocks)
         if recompute_blocks > 0:
             max_step = max(0, max_step - recompute_blocks * block_size)
-        return self.clamp_prefix_cache_match_step(max_step)
+        return self.clamp_prefix_cache_match_step(max_step, block_size=block_size)
 
     def record_event(
         self,

@@ -261,6 +261,9 @@ class EngineInstance(EngineInstanceBase):
                 cache_block_ids = resp.data.get('cache_block_ids', None) if resp.data else None
                 pd_handoff = resp.data.get('pd_handoff') if resp.data else None
                 req_metrics = resp.data.get('req_metrics', None) if resp.data else None
+                if resp.prefill_summary is not None and req_metrics is not None:
+                    req_metrics.prefill = resp.prefill_summary
+                    resp.prefill_summary = None
                 logprobs = resp.data.pop('logprobs', None) if resp.data else None
 
                 if resp.type == ResponseType.SUCCESS:

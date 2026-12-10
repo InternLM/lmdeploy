@@ -517,8 +517,11 @@ class BlockTrie:
         candidate_step = node.prefix_len
         if missing_routed_experts:
             candidate_step = self._find_deepest_block_match_step(seq, initial_cursor)
-        max_match_step = (seq.get_prefix_cache_max_match_step() if kv_only_limit is None else kv_only_limit)
-        clamped_step = seq.clamp_prefix_cache_match_step(min(candidate_step, max_match_step))
+        # Match, rewind and recheck span boundaries in the same logical pages.
+        # Under DCP a trie page spans multiple rank-local physical blocks' worth of tokens.
+        max_match_step = (seq.get_prefix_cache_max_match_step(block_size=block_size)
+                          if kv_only_limit is None else kv_only_limit)
+        clamped_step = seq.clamp_prefix_cache_match_step(min(candidate_step, max_match_step), block_size=block_size)
         accepted_step = max(initial_step, clamped_step)
         num_accepted_blocks = (accepted_step - initial_step) // block_size
         if num_accepted_blocks < len(matched_nodes):

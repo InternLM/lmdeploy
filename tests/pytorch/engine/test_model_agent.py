@@ -510,7 +510,8 @@ def test_ordinary_non_final_chunk_keeps_upstream_generated_logprob_row(monkeypat
         def __init__(self, *args, **kwargs):
             pass
 
-        async def __call__(self, logits):
+        async def __call__(self, logits, *, apply_custom_processors):
+            assert not apply_custom_processors
             return logits, logits
 
         def sampling(self, logits):

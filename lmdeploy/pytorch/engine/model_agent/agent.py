@@ -2,6 +2,7 @@
 import asyncio
 import importlib
 import json
+import logging
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ import torch.distributed as dist
 from torch.profiler import record_function
 from tqdm.auto import tqdm
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
@@ -132,6 +134,7 @@ class BatchedOutputs:
     decode_checkpoint_mask: torch.Tensor | None = None
     ssm_state_access_id: int | None = None
     pd_state_ids: torch.Tensor | None = None
+    dp_schedule_round: int | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -428,6 +431,7 @@ class BaseModelAgent:
         self.cache_stream = torch.cuda.Stream()
 
         self.dist_ctx = dist_ctx
+        self._dp_schedule_round = 0
         self.device_ctx = device_ctx
 
         device = 'cuda'
@@ -800,13 +804,13 @@ class BaseModelAgent:
                 logprobs_mode=self.misc_config.logprobs_mode,
                 guided_decoding_manager=self.guided_decoding_manager,
             )
-            origin_logits = logits
-            logits, raw_logprobs = await logits_processor(origin_logits)
+            emits_token = not inputs.is_chunk or inputs.is_last_chunk
+            logits, raw_logprobs = await logits_processor(logits, apply_custom_processors=emits_token)
             next_token_ids = logits_processor.sampling(logits)
             # A non-final prefill chunk generates nothing: committing its sampled
             # token would advance the guided-decoding grammar and constrain the
             # real last chunk. Compact-state paths never sample a mid chunk.
-            if not (inputs.is_chunk and not inputs.is_last_chunk):
+            if emits_token:
                 await logits_processor.accept_guided_tokens(next_token_ids)
             logprobs = logits_processor.compute_logprobs(raw_logprobs, next_token_ids)
             if logprobs is not None:
@@ -821,6 +825,10 @@ class BaseModelAgent:
 
     def _push_output(self, output: BatchedOutputs):
         """Push output."""
+        if _envs.dp_prefill_period > 1 and self.dist_config.dp > 1:
+            # Last nonempty collective, including when this reply only
+            # reports connector progress. All-dummy polls leave it unchanged.
+            output.dp_schedule_round = self._dp_schedule_round
         event = torch.cuda.Event()
         event.record()
         self._out_que.put_nowait((output, event))
@@ -908,6 +916,15 @@ class BaseModelAgent:
 
         # pad batch size for decoding
         all_num_tokens = gathered_meta.all_num_tokens
+        trace_admission = self.rank == 0 and logger.isEnabledFor(logging.DEBUG)
+        if _envs.dp_prefill_period > 1 or trace_admission:
+            # Alignment counts the same collective on every rank, including
+            # locally dummy ranks. Rank zero can also trace a baseline run.
+            self._dp_schedule_round += 1
+            if trace_admission and not global_is_decoding:
+                prefill = (~gathered_meta.is_dummy.bool() & ~gathered_meta.is_decoding.bool()).tolist()
+                logger.debug('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
+                             self._dp_schedule_round, time.time(), sum(prefill), all_num_tokens)
         if global_is_decoding:
             padding_batch_size = max(all_num_tokens)
             padding_batch_size = self.spec_agent.get_padding_batch_size(padding_batch_size)
