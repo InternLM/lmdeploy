@@ -1,6 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Ascend implementations for LMDeploy's causal-convolution BuildSpec."""
 
+import os
+
 import torch
 
 from ..causal_conv1d import CausalConv1dImpl
@@ -104,6 +106,7 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         gated_delta_meta: GatedDeltaMeta,
         activation: str,
     ) -> torch.Tensor:
+        source_weight = weight
         weight = self._weight_2d(weight)
         x = x.squeeze(0)
 
@@ -137,6 +140,24 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         write_conv_offsets = None
         if gated_delta_meta.spec_conv_offsets is not None:
             read_conv_offsets, write_conv_offsets = gated_delta_meta.spec_conv_offsets
+
+        if (os.getenv('LMD_GLM53_PACKED_PREFILL_CONV') == '1' and x.size(0) > 0
+                and gated_delta_meta.has_initial_state is not None and gated_delta_meta.cu_seqlens.numel() > 1
+                and weight.size(1) == 4 and weight.dtype == torch.float32
+                and bias is None and activation in ('silu', 'swish')
+                and conv_state.dim() == 3 and conv_state.size(-1) == x.size(-1)
+                and conv_state.stride(-1) == x.stride(-1) == 1):
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_prefill_conv import causal_conv1d_prefill
+
+            version = None if source_weight.is_inference() else source_weight._version
+            cached = getattr(self, '_packed_prefill_weights', None)
+            if cached is None or cached[0] is not source_weight or cached[1] != version:
+                cached = (source_weight, version, weight.t().contiguous())
+                self._packed_prefill_weights = cached
+            return causal_conv1d_prefill(
+                x, cached[2], conv_state, gated_delta_meta.cu_seqlens,
+                gated_delta_meta.conv_state_indices, gated_delta_meta.has_initial_state,
+                read_conv_offsets, write_conv_offsets).unsqueeze(0)
 
         out = self.causal_conv1d_fn(
             x.t(),

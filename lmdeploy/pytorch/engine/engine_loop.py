@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -552,8 +553,25 @@ class EngineLoop:
             )
         if has_compact_checkpoints:
             self.state_checkpoints.publish_forward(ssm_state_access_id)
-        forward_inputs, next_running = await self._prefetch_next_inputs()
-        out = await self.executor.get_output_async()
+        request_prefill_output_first = (
+            os.getenv('LMD_ASCEND_PREFILL_REPLY_OVERLAP') == '1'
+            and model_inputs is not None
+            and not model_inputs.is_decoding and not model_inputs.is_dummy
+            and (not model_inputs.is_chunk or model_inputs.is_last_chunk)
+            and ssm_state_access_id is None
+            and forward_inputs.get('kv_connector_metadata') is None
+        )
+        if request_prefill_output_first:
+            # Submit the current result request before queuing another model
+            # forward on the same workers. Scheduling remains concurrent.
+            async with asyncio.TaskGroup() as tasks:
+                pending_result = tasks.create_task(self.executor.get_output_async())
+                await asyncio.sleep(0)
+                forward_inputs, next_running = await self._prefetch_next_inputs()
+            out = pending_result.result()
+        else:
+            forward_inputs, next_running = await self._prefetch_next_inputs()
+            out = await self.executor.get_output_async()
         completed_access_id = out.ssm_state_access_id if out is not None else None
         if completed_access_id != ssm_state_access_id:
             raise RuntimeError('Compact completion does not match the submitted forward access.')

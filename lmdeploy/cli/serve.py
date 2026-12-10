@@ -154,6 +154,8 @@ class SubCliServe:
         cache_block_seq_len_act = ArgumentHelper.cache_block_seq_len(pt_group)
         prefix_caching_act = ArgumentHelper.enable_prefix_caching(pt_group)
         max_prefill_token_num_act = ArgumentHelper.max_prefill_token_num(pt_group)
+        pt_group.add_argument('--prefill-interval', type=int, default=None,
+                              help='Maximum consecutive decode steps before serving waiting prefill.')
         quant_policy = ArgumentHelper.quant_policy(pt_group)
         model_format = ArgumentHelper.model_format(pt_group)
         hf_overrides = ArgumentHelper.hf_overrides(pt_group)
@@ -301,6 +303,7 @@ class SubCliServe:
                 eager_mode=args.eager_mode,
                 empty_init=args.empty_init,
                 max_prefill_token_num=args.max_prefill_token_num,
+                prefill_interval=args.prefill_interval,
                 piecewise_cudagraph_max_tokens=args.piecewise_cudagraph_max_tokens,
                 cudagraph_capture_batch_sizes=args.cudagraph_capture_batch_sizes,
                 enable_microbatch=args.enable_microbatch,
