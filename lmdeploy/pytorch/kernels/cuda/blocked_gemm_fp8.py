@@ -288,11 +288,18 @@ def _gemm_fp8_tma_kernel(
 
     offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
 
-    offs_bsn = pid_n * BLOCK_N // group_bn
+    if group_bn < BLOCK_N:
+        # A tile can span multiple checkpoint scale blocks (e.g. 32 columns).
+        offs_bsn = ((pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N) // group_bn
+    else:
+        offs_bsn = pid_n * BLOCK_N // group_bn
     as_ptrs = a_scale_ptr + offs_am * stride_asm
     bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
 
-    acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
+    if group_bn < BLOCK_N:
+        acc_scale = tl.load(as_ptrs)[:, None] * tl.load(bs_ptrs)[None, :]
+    else:
+        acc_scale = (tl.load(as_ptrs) * tl.load(bs_ptrs))[:, None]
     acc_ratio = 1 / acc_scale
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     off_m = pid_m * BLOCK_M
@@ -311,15 +318,18 @@ def _gemm_fp8_tma_kernel(
         b = desc_b.load([off_n, off_k]).T
 
         # mma
-        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
+        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio)
 
         # update scales and ratio
-        new_acc_scale = a_scale * b_scale
+        if group_bn < BLOCK_N:
+            new_acc_scale = a_scale[:, None] * b_scale[None, :]
+        else:
+            new_acc_scale = (a_scale * b_scale)[:, None]
         acc_ratio = acc_scale / new_acc_scale
         acc_scale = new_acc_scale
 
         off_k += BLOCK_K
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
+    c = accumulator * (acc_ratio * acc_scale)
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -384,11 +394,18 @@ def _gemm_fp8_kernel(
     a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
     b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    offs_bsn = pid_n * BLOCK_N // group_bn
+    if group_bn < BLOCK_N:
+        # A tile can span multiple checkpoint scale blocks (e.g. 32 columns).
+        offs_bsn = ((pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N) // group_bn
+    else:
+        offs_bsn = pid_n * BLOCK_N // group_bn
     as_ptrs = a_scale_ptr + offs_am * stride_asm
     bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
 
-    acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
+    if group_bn < BLOCK_N:
+        acc_scale = tl.load(as_ptrs)[:, None] * tl.load(bs_ptrs)[None, :]
+    else:
+        acc_scale = (tl.load(as_ptrs) * tl.load(bs_ptrs))[:, None]
     acc_ratio = 1 / acc_scale
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_K)):
@@ -404,16 +421,19 @@ def _gemm_fp8_kernel(
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_K, other=0.0)
 
         # mma
-        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
+        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio)
 
         # update scales and ratio
-        new_acc_scale = a_scale * b_scale
+        if group_bn < BLOCK_N:
+            new_acc_scale = a_scale[:, None] * b_scale[None, :]
+        else:
+            new_acc_scale = (a_scale * b_scale)[:, None]
         acc_ratio = acc_scale / new_acc_scale
         acc_scale = new_acc_scale
 
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
+    c = accumulator * (acc_ratio * acc_scale)
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -446,7 +466,8 @@ def blocked_gemm_fp8(A: Tensor,
 
     C = A.new_empty(M, N, dtype=out_dtype)
 
-    BLOCK_K = max(group_ak, group_bk)
+    # Neither operand's scale may change within a dot-product tile.
+    BLOCK_K = min(group_ak, group_bk)
 
     from .utils import supports_tma
 

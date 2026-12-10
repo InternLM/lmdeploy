@@ -12,7 +12,6 @@ import torch
 
 _DTYPES = {
     'F8_E4M3': torch.float8_e4m3fn,
-    'F8_E8M0': torch.float8_e8m0fnu,
     'BF16': torch.bfloat16,
     'F16': torch.float16,
     'F32': torch.float32,
@@ -21,6 +20,10 @@ _DTYPES = {
     'I32': torch.int32,
     'I64': torch.int64,
 }
+# E8M0 was added after the PyTorch versions supported by some backends.
+# Importing the common loader must still work for ordinary checkpoints.
+if hasattr(torch, 'float8_e8m0fnu'):
+    _DTYPES['F8_E8M0'] = torch.float8_e8m0fnu
 
 
 def read_header(file: str, max_header_bytes: int = 128 << 20) -> tuple[dict, int]:

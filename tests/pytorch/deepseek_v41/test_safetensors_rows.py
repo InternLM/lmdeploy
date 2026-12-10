@@ -8,6 +8,40 @@ from safetensors.torch import save_file
 from lmdeploy.pytorch.weight_loader.safetensors_rows import iter_tensor_rows, read_header, read_tensor
 
 
+def test_import_without_e8m0_keeps_ordinary_weight_loading(tmp_path, monkeypatch):
+    import json
+    import runpy
+    import struct
+
+    from lmdeploy.pytorch.weight_loader import safetensors_rows
+
+    path = tmp_path / 'ordinary.safetensors'
+    weight = torch.arange(12).reshape(3, 4).float()
+    save_file({'weight': weight}, str(path))
+    monkeypatch.delattr(torch, 'float8_e8m0fnu', raising=False)
+    module = runpy.run_path(safetensors_rows.__file__)
+    torch.testing.assert_close(module['read_tensor'](str(path), 'weight'), weight)
+    rows = list(module['iter_tensor_rows'](str(path), 'weight', 1, 3))
+    torch.testing.assert_close(rows[0][1], weight[1:])
+    header = json.dumps({'scale': {'dtype': 'F8_E8M0', 'shape': [1, 1], 'data_offsets': [0, 1]}}).encode()
+    path.write_bytes(struct.pack('<Q', len(header)) + header + b'\x7f')
+    with pytest.raises(ValueError, match='dtype'):
+        module['read_tensor'](str(path), 'scale')
+    with pytest.raises(ValueError, match='dtype'):
+        list(module['iter_tensor_rows'](str(path), 'scale', 0, 1))
+
+
+def test_common_weight_loader_import_without_e8m0():
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, '-c',
+                             "import torch; torch.__dict__.pop('float8_e8m0fnu', None); "
+                             'import lmdeploy.pytorch.weight_loader.model_weight_loader'],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16, torch.float8_e4m3fn])
 def test_reads_only_requested_rows_in_bounded_chunks(tmp_path, dtype):
     path = tmp_path / 'model.safetensors'

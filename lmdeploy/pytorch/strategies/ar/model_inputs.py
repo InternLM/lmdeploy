@@ -45,6 +45,7 @@ def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor,
         sum_kv_seqlen=inputs.sum_kv_seqlen + inputs.seq_length.numel() * inputs.max_q_seqlen,
         local_adapter_ids=inputs.local_adapter_ids,
         model_metas=model_metas,
+        engram_history_ids=inputs.advance_engram_history(),
         state_offsets=state_offsets,
         mrope_pos_ids=mrope_pos_ids,
         ssm_state_meta=ssm_state_meta,
@@ -103,6 +104,11 @@ def merge_model_inputs(inputs: ModelInputs, other: ModelInputs) -> ModelInputs:
     ssm_state_meta = (inputs.ssm_state_meta.merge(other.ssm_state_meta)
                      if inputs.ssm_state_meta is not None else None)
 
+    if (inputs.engram_history_ids is None) != (other.engram_history_ids is None):
+        raise ValueError('Cannot merge batches with and without Engram history.')
+    engram_history_ids = (torch.cat((inputs.engram_history_ids, other.engram_history_ids), dim=0)
+                          if inputs.engram_history_ids is not None else None)
+
     return ModelInputs(
         input_ids=input_ids,
         seq_length=seq_length,
@@ -115,6 +121,7 @@ def merge_model_inputs(inputs: ModelInputs, other: ModelInputs) -> ModelInputs:
         sum_kv_seqlen=inputs.sum_kv_seqlen + other.sum_kv_seqlen,
         local_adapter_ids=local_adapter_ids,
         model_metas=model_metas,
+        engram_history_ids=engram_history_ids,
         state_offsets=state_offsets,
         ssm_state_meta=ssm_state_meta,
         mrope_pos_ids=mrope_pos_ids,
@@ -210,6 +217,7 @@ def index_select_model_inputs(inputs: ModelInputs,
         sum_kv_seqlen=sum_kv_seqlen,
         local_adapter_ids=local_adapter_ids,
         model_metas=model_metas,
+        engram_history_ids=(inputs.engram_history_ids[indices] if inputs.engram_history_ids is not None else None),
         state_offsets=state_offsets,
         ssm_state_meta=(inputs.ssm_state_meta.index_select(indices) if inputs.ssm_state_meta is not None else None),
         target_hidden_states=target_hidden_states,

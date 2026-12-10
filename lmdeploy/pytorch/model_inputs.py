@@ -272,6 +272,33 @@ class ModelInputs:
         if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
             raise ValueError('Compact source binding requires contiguous per-request int64 IDs.')
 
+    def advance_engram_history(self, consumed: torch.Tensor | None = None):
+        """Append consumed tokens, excluding any rejected speculative
+        suffix."""
+        history = self.engram_history_ids
+        if history is None:
+            return None
+        if consumed is None:
+            consumed = self.seq_length
+        if history.ndim != 2 or history.size(0) != self.seq_length.numel():
+            raise ValueError('Engram history must have one row per request.')
+        if consumed.shape != self.seq_length.shape:
+            raise ValueError('Engram consumed lengths must have one entry per request.')
+        old_ids = self.input_ids.reshape(-1)
+        lengths = self.seq_length.tolist()
+        accepted = consumed.tolist()
+        if old_ids.numel() != sum(lengths) or any(n < 0 or n > width for n, width in zip(accepted, lengths)):
+            raise ValueError('Invalid accepted token lengths for Engram history advancement.')
+        keep = history.size(1)
+        if not keep or not history.size(0):
+            return history.clone()
+        rows = []
+        offset = 0
+        for row, width, n_accept in zip(history, lengths, accepted):
+            rows.append(torch.cat((row, old_ids[offset:offset + n_accept]))[-keep:])
+            offset += width
+        return torch.stack(rows)
+
     def step(self,
              input_ids: torch.Tensor,
              step_seqlens: torch.Tensor = None,
@@ -295,27 +322,6 @@ class ModelInputs:
             if ssm_state_cursor is None:
                 raise ValueError('Compact state advancement requires the worker cursor.')
             ssm_state_meta = ssm_state_cursor.advance(ssm_state_meta, self.state_offsets, step_seqlens)
-        engram_history_ids = self.engram_history_ids
-        if engram_history_ids is not None:
-            # Only accepted tokens enter the next n-gram context. A rejected
-            # speculative tail remains in self.input_ids but is excluded by
-            # step_seqlens. The history width is max_ngram_size - 1 (three
-            # for the released V4.1 checkpoint).
-            batch = self.seq_length.numel()
-            if engram_history_ids.size(0) != batch:
-                raise ValueError('Engram history must have one row per request.')
-            old_ids = self.input_ids.reshape(-1)
-            lengths = self.seq_length.tolist()
-            accepted = step_seqlens.tolist()
-            if len(old_ids) != sum(lengths) or any(n < 0 or n > width for n, width in zip(accepted, lengths)):
-                raise ValueError('Invalid accepted token lengths for Engram history advancement.')
-            rows = []
-            offset = 0
-            keep = engram_history_ids.size(1)
-            for row, width, n_accept in zip(engram_history_ids, lengths, accepted):
-                rows.append(torch.cat((row, old_ids[offset:offset + n_accept]))[-keep:])
-                offset += width
-            engram_history_ids = torch.stack(rows)
         return self.clone(
             input_ids=input_ids,
             history_lengths=self.history_lengths + step_seqlens,
@@ -324,7 +330,7 @@ class ModelInputs:
             logits_indices=None,
             seq_logit_length=None,
             mrope_pos_ids=mrope_pos_ids,
-            engram_history_ids=engram_history_ids,
+            engram_history_ids=self.advance_engram_history(step_seqlens),
             ssm_state_meta=ssm_state_meta,
             ssm_prefill_meta=None,
             ssm_source_state_ids=None,

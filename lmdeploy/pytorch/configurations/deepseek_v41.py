@@ -25,8 +25,10 @@ class DeepseekV41ModelConfigBuilder(AutoModelConfigBuilder):
         return getattr(hf_config, 'model_type', None) in ('deepseek_v41', 'deepseek_v41_draft')
 
     @classmethod
-    def build(cls, hf_config, model_path: str | None = None, tp: int = 1, **kwargs):
+    def build(cls, hf_config, model_path: str | None = None, tp: int = 1, num_spec_tokens: int = 0, **kwargs):
         del model_path, tp, kwargs
+        if num_spec_tokens < 0:
+            raise ValueError('V4.1 speculative token count must be nonnegative.')
         is_draft = hf_config.model_type == 'deepseek_v41_draft'
         if is_draft:
             config = hf_config
@@ -52,8 +54,11 @@ class DeepseekV41ModelConfigBuilder(AutoModelConfigBuilder):
                              use_standard_kv_cache=False)
         result.state_cache_specs = []
         if ratio_two_sources:
+            # Retain all verification tokens and the preceding partial pair.
+            # Round the ring to whole pairs; store KV and gate scores separately.
+            num_groups = (num_spec_tokens + 3) // 2
             result.state_cache_specs.append(StateCacheSpec('v41_compress_partial',
-                                                            (4, config.head_dim), torch.float32,
+                                                            (4 * num_groups, config.head_dim), torch.float32,
                                                             layer_ids=ratio_two_sources))
         result.states_shapes = [(tuple(spec.shape), spec.dtype) for spec in result.state_cache_specs]
         result.update_cache_config_func = update_cache_config

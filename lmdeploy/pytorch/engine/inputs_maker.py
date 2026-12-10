@@ -181,7 +181,7 @@ class InputsMakerConfig:
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
-            use_deepseek_v41=getattr(model_config.hf_config, 'model_type', None) == 'deepseek_v41',
+            use_deepseek_v41=getattr(getattr(model_config, 'hf_config', None), 'model_type', None) == 'deepseek_v41',
             **kwargs,
         )
 
@@ -1454,6 +1454,8 @@ class InputsMakerAsync:
             sum_kv_seqlen=sum_kv_seqlen,
             model_metas=model_metas,
             is_chunk=True,
+            engram_history_ids=(_build_engram_history_ids([seq])
+                                if getattr(self.config, 'use_deepseek_v41', False) else None),
             prefill_next_token_ids=(torch.as_tensor(seq.token_ids[chunk_size:chunk_size + 1])
                                     if seq.prefill_input_shift else None),
         )

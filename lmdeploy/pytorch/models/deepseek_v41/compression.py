@@ -20,7 +20,11 @@ class RMSNorm(nn.Module):
 
 
 class CompressedGroupState:
-    """Mutable partial groups keyed by stable LMDeploy state slot IDs."""
+    """Position-indexed ring of groups keyed by stable request slots.
+
+    Retaining a verification window plus its preceding partial group allows rejection to rewind by absolute position
+    without reading rejected tokens.
+    """
 
     def __init__(self, num_slots: int, ratio: int, head_dim: int, device=None):
         if num_slots < 1 or ratio < 2 or head_dim < 1:
@@ -33,11 +37,12 @@ class CompressedGroupState:
     @classmethod
     def from_cache_tensor(cls, cache: torch.Tensor, ratio: int):
         """View LMDeploy's persistent state cache without allocating a copy."""
-        if cache.ndim != 3 or cache.size(1) != 2 * ratio:
+        if cache.ndim != 3 or cache.size(1) < 2 * ratio or cache.size(1) % (2 * ratio):
             raise ValueError('Invalid V4.1 compressor state-cache shape.')
+        capacity = cache.size(1) // 2
         state = cls.__new__(cls)
-        state.kv = cache[:, :ratio]
-        state.score = cache[:, ratio:]
+        state.kv = cache[:, :capacity]
+        state.score = cache[:, capacity:]
         # Scheduler-owned slots are reused; position-zero writes reset them.
         # A nonzero chunk start requires its preceding state to be retained.
         state.filled = None
@@ -83,19 +88,30 @@ class V41Compressor(nn.Module):
         for token_index in range(x.size(0)):
             position = int(positions[token_index])
             slot = int(state_ids[token_index])
-            if slot < 0 or slot >= state.kv.size(0) or position < 0:
+            if slot < -1 or slot >= state.kv.size(0) or position < 0:
                 raise ValueError('Invalid compressor slot or position.')
             member = position % ratio
+            if slot == -1:
+                # Warm-up and idle DP rows have no request state. Keep group
+                # output/RoPE alignment, but never read or write a live slot.
+                if member == ratio - 1:
+                    output.append(x.new_zeros(self.head_dim))
+                    indices.append(token_index)
+                continue
+            ring_index = position % state.kv.size(1)
+            group_start = ring_index - member
+            group = slice(group_start, group_start + ratio)
             if member == 0 and state.filled is not None:
-                state.filled[slot].zero_()
-            elif member > 0 and state.filled is not None and not bool(state.filled[slot, :member].all()):
+                state.filled[slot, group].zero_()
+            elif member > 0 and state.filled is not None and not bool(
+                    state.filled[slot, group_start:ring_index].all()):
                 raise ValueError('Missing earlier token of a compressed group; restore or replay its state.')
-            state.kv[slot, member].copy_(kv[token_index])
-            state.score[slot, member].copy_(score[token_index])
+            state.kv[slot, ring_index].copy_(kv[token_index])
+            state.score[slot, ring_index].copy_(score[token_index])
             if state.filled is not None:
-                state.filled[slot, member] = True
+                state.filled[slot, ring_index] = True
             if member == ratio - 1:
-                pooled = (state.kv[slot] * state.score[slot].softmax(dim=0)).sum(dim=0)
+                pooled = (state.kv[slot, group] * state.score[slot, group].softmax(dim=0)).sum(dim=0)
                 output.append(pooled.to(x.dtype))
                 indices.append(token_index)
         if not output:

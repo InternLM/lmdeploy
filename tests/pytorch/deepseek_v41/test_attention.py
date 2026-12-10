@@ -35,7 +35,7 @@ def _make(ratio):
     return attention, caches
 
 
-def _forward(attention, cache, values, positions, state=None):
+def _forward(attention, cache, values, positions, state=None, state_ids=None):
     n = len(positions)
     pos = torch.tensor(positions, dtype=torch.long)
     group_cos = group_sin = None
@@ -44,11 +44,25 @@ def _forward(attention, cache, values, positions, state=None):
         if emitted:
             group_cos = torch.ones(len(emitted), 1)
             group_sin = torch.zeros(len(emitted), 1)
+    if state_ids is None:
+        state_ids = torch.zeros(n, dtype=torch.long)
     return attention(values, pos, torch.zeros(n, dtype=torch.long),
-                     torch.zeros(n, dtype=torch.long), cache,
+                     state_ids, cache,
                      torch.tensor([[0, 1]]), 4, V41AttentionRuntime(),
                      torch.ones(n, 1), torch.zeros(n, 1),
                      group_cos, group_sin, state)
+
+
+@torch.no_grad()
+def test_ratio_two_dummy_warmup_keeps_live_state():
+    attention, cache = _make(2)
+    partial_cache = torch.randn(1, 4, 4)
+    before = partial_cache.clone()
+    state = CompressedGroupState.from_cache_tensor(partial_cache, 2)
+    output = _forward(attention, cache, torch.randn(3, 4), [0, 1, 2], state,
+                      state_ids=torch.full((3,), -1, dtype=torch.long))
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(partial_cache, before)
 
 
 def test_sliding_attention_is_causal_across_prefill_chunking():

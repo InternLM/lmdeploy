@@ -88,6 +88,7 @@ def _reindex_model_inputs_arspec(
         sum_kv_seqlen=sum_kv_seqlen,
         local_adapter_ids=local_adapter_ids,
         model_metas=model_metas,
+        engram_history_ids=(inputs.engram_history_ids[indices] if inputs.engram_history_ids is not None else None),
         state_offsets=state_offsets,
         ssm_state_meta=(inputs.ssm_state_meta.index_select(indices) if inputs.ssm_state_meta is not None else None),
         mrope_pos_ids=mrope_pos_ids,

@@ -20,6 +20,7 @@ class MakeDummyMeta:
     use_mrope: bool = False
     compact_bank_width: int = 0
     compact_auxiliary_runtime: bool = False
+    engram_history_size: int = 0
 
 
 @record_function('make_dummy_input')
@@ -75,6 +76,8 @@ def make_dummy_inputs(batch_size: int,
         sum_kv_seqlen=num_tokens,
         local_adapter_ids=local_adapter_ids,
         is_dummy=True,
+        engram_history_ids=(torch.full((batch_size, meta.engram_history_size), -1, dtype=torch.long, device=device)
+                            if meta.engram_history_size else None),
         state_offsets=state_offsets,
         ssm_state_meta=compact,
         mrope_pos_ids=mrope_pos_ids,
@@ -85,9 +88,11 @@ class ModelInputsStrategy(ABC):
 
     def create_make_dummy_meta(self, model_config: ModelConfig):
         """Create make dummy meta."""
+        hf_config = getattr(model_config, 'hf_config', None)
         return MakeDummyMeta(
             use_ssm=len(model_config.states_shapes) > 0,
             use_mrope=model_config.use_mrope,
+            engram_history_size=(3 if getattr(hf_config, 'model_type', None) == 'deepseek_v41' else 0),
         )
 
     @abstractmethod
