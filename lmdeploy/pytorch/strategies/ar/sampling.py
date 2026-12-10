@@ -234,7 +234,6 @@ class ARSamplingStrategy(SamplingStrategy):
             max_repetition_ngram_size=max_repetition_ngram_size,
         )
 
-        pad_token_id = self.pad_token_id
         sampling_input.all_ids = _gather_all_ids(seqs, sampling_input)
         sampling_input.generated_ids_cpu = _gather_generated_ids(seqs, sampling_input)
         if sampling_input.all_ids is not None:
