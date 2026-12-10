@@ -86,9 +86,11 @@ class BatchedLogProbs:
     vals: torch.Tensor
     indices: torch.Tensor
 
-    def to_cpu(self):
+    def to_cpu(self, non_blocking: bool = False):
         """To cpu."""
-        return BatchedLogProbs(vals=self.vals.cpu().detach(), indices=self.indices.cpu().detach())
+        return BatchedLogProbs(
+            vals=self.vals.to('cpu', non_blocking=non_blocking).detach(),
+            indices=self.indices.to('cpu', non_blocking=non_blocking).detach())
 
     def to_numpy(self):
         """To numpy."""
@@ -139,14 +141,18 @@ class BatchedOutputs:
             kv_connector_output=output,
         )
 
-    def to_cpu(self):
+    def to_cpu(self, non_blocking: bool = False):
         """To cpu."""
         out = dict()
         for f in fields(self):
             k = f.name
             v = getattr(self, k)
             if isinstance(v, torch.Tensor):
-                v = v.cpu().detach()
+                v = v.to('cpu', non_blocking=non_blocking).detach()
+            elif non_blocking and isinstance(v, BatchedLogProbs):
+                v = v.to_cpu(non_blocking=True)
+            elif non_blocking and isinstance(v, ExtraOutputs):
+                v = v.to_device('cpu', non_blocking=True)
             elif hasattr(v, 'to_cpu'):
                 v = v.to_cpu()
             out[k] = v
@@ -408,6 +414,9 @@ class BaseModelAgent:
         self.stream = torch.cuda.Stream()
         self.out_stream = torch.cuda.Stream()
         self.cache_stream = torch.cuda.Stream()
+        self._async_output_stream = None
+        if getenv('LMD_ASCEND_ASYNC_OUTPUT_COPY') == '1' and device_ctx.device_type == 'ascend':
+            self._async_output_stream = torch.cuda.Stream()
 
         self.dist_ctx = dist_ctx
         self.device_ctx = device_ctx
@@ -1363,6 +1372,13 @@ class BaseModelAgent:
             # may recycle this auxiliary slot for another request.
             self._push_output(batched_output)
 
+        if (self._async_output_stream is not None and not inputs.is_decoding
+                and batched_output is not None and batched_output.next_token_ids is not None
+                and ssm_state_access_id is None and connector_output is None):
+            # Give the waiting result consumer a chance to submit its copy
+            # before this worker begins to enqueue the next Prefill.
+            await asyncio.sleep(0)
+
     async def _async_loop_background(self, forward_event: asyncio.Event = None):
         """Async loop background."""
         with self.all_context(), torch.cuda.stream(self.stream), torch.inference_mode():
@@ -1536,6 +1552,23 @@ class BaseModelAgent:
             return dict()
 
         out, event = out
+        if (self._async_output_stream is not None and out.next_token_ids is not None
+                and out.ssm_state_access_id is None and out.kv_connector_output is None):
+            # Keep out alive until the cross-stream copy reaches its event.
+            with torch.cuda.stream(self._async_output_stream), torch.inference_mode(), record_function('outputs_D2H'):
+                event.wait()
+                cpu_out = out.to_cpu(non_blocking=True)
+                complete = torch.cuda.Event()
+                complete.record()
+            try:
+                await asyncio.to_thread(complete.synchronize)
+            except asyncio.CancelledError:
+                complete.synchronize()
+                raise
+            cpu_out.new_token_timestamp = time.time()
+            self._release_completed_h2d_transfers()
+            return cpu_out
+
         if not event.query():
             # Avoid timer-based polling while keeping the event loop responsive.
             await asyncio.to_thread(event.synchronize)

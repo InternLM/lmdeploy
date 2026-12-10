@@ -1,5 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import os
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from functools import partial
 from typing import Any, Literal
 
 import PIL
@@ -59,6 +63,15 @@ class MultimodalProcessor:
         self.backend = backend
         self.allowed_media_domains = allowed_media_domains
         self.defer_image_decode = defer_image_decode
+        self._raw_text_encoder = None
+        self._raw_text_executor = None
+        hf_tokenizer = getattr(getattr(tokenizer, 'model', None), 'model', None)
+        if (backend == 'pytorch' and os.getenv('LMD_ASYNC_RAW_TEXT_TOKENIZER') == '1'
+                and getattr(hf_tokenizer, 'is_fast', False)):
+            # Use a private tokenizer on a single worker. Request templates,
+            # detokenization and tokenizer settings stay on the main instance.
+            self._raw_text_encoder = partial(deepcopy(tokenizer).encode, add_bos=True)
+            self._raw_text_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='raw_text_tokenizer')
 
     @staticmethod
     def merge_message_content(msg: dict, preserve_content_parts: bool = False) -> dict:
@@ -440,7 +453,11 @@ class MultimodalProcessor:
             raise ValueError(
                 f'You are using base template to handle chat task. Please specify a `--chat-template` name chosen from `lmdeploy list` if you want to use OpenAI messages input.'  # noqa
             )
-        input_ids = self.tokenizer.encode(prompt, add_bos=True)
+        if self._raw_text_executor is not None and not do_preprocess:
+            loop = asyncio.get_running_loop()
+            input_ids = await loop.run_in_executor(self._raw_text_executor, self._raw_text_encoder, prompt)
+        else:
+            input_ids = self.tokenizer.encode(prompt, add_bos=True)
         return {'prompt': prompt, 'input_ids': input_ids}
 
     async def _get_multimodal_prompt_input(self,
