@@ -73,3 +73,49 @@ def test_petrel_client_is_required(monkeypatch):
     monkeypatch.setitem(sys.modules, 'petrel_client.client', None)
     with pytest.raises(RuntimeError, match='petrel_client'):
         connection.load_from_url('s3://bucket/key.jpg', Mock())
+
+
+@pytest.mark.parametrize('petrel_enabled', [False, True])
+def test_http_url_containing_s3_substring_uses_http_loader(petrel_enabled, monkeypatch, request):
+    if petrel_enabled:
+        created = request.getfixturevalue('petrel_client')
+    else:
+        _clear_petrel_cache()
+        monkeypatch.delenv('PETREL_CONF_PATH', raising=False)
+        created = []
+
+    http_loader = Mock(return_value='http-result')
+    monkeypatch.setattr(connection, '_load_http_url', http_loader)
+    media_io = Mock()
+    url = 'https://example.com/image?source=h_cluster:s3://bucket/key.jpg'
+
+    assert connection.load_from_url(url, media_io) == 'http-result'
+    http_loader.assert_called_once()
+    assert http_loader.call_args.args[0].geturl() == url
+    assert created == []
+
+
+@pytest.mark.parametrize('petrel_enabled', [False, True])
+def test_file_url_containing_s3_substring_uses_file_loader(petrel_enabled, monkeypatch, request):
+    if petrel_enabled:
+        created = request.getfixturevalue('petrel_client')
+    else:
+        _clear_petrel_cache()
+        monkeypatch.delenv('PETREL_CONF_PATH', raising=False)
+        created = []
+
+    file_loader = Mock(return_value='file-result')
+    monkeypatch.setattr(connection, '_load_file_url', file_loader)
+    media_io = Mock()
+    url = 'file:///tmp/h_cluster:s3://bucket/key.jpg'
+
+    assert connection.load_from_url(url, media_io) == 'file-result'
+    file_loader.assert_called_once()
+    assert file_loader.call_args.args[0].geturl() == url
+    assert created == []
+
+
+def test_empty_cluster_prefix_is_not_treated_as_petrel(petrel_client):
+    with pytest.raises(ValueError, match='HTTP, data or file URL'):
+        connection.load_from_url(':s3://bucket/key.jpg', Mock())
+    assert petrel_client == []

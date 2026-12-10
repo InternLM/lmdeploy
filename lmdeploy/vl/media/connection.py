@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import ipaddress
 import os
+import re
 import socket
 from pathlib import Path
 from typing import TypeVar
@@ -15,6 +16,7 @@ from .image import ImageMediaIO
 from .video import VideoMediaIO
 
 _M = TypeVar('_M')
+_PETREL_URL_RE = re.compile(r'^(?:[A-Za-z0-9._-]+:)?s3://')
 
 headers = {
     'User-Agent':
@@ -181,7 +183,7 @@ def load_from_url(url: str, media_io: MediaIO[_M], allowed_media_domains: list[s
     An optional HTTP byte budget stops oversized downloads before decoding and requires identity Content-Encoding. Other
     callers retain unlimited downloads. Data, file, and Petrel URLs remain subject to the media IO's own limits.
     """
-    if url.startswith('s3://') or ':s3://' in url:
+    if _PETREL_URL_RE.match(url):
         conf_path = os.environ.get('PETREL_CONF_PATH')
         if not conf_path:
             raise ValueError('PETREL_CONF_PATH is required for Petrel s3 URLs')
