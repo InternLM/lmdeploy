@@ -143,10 +143,10 @@ class ARSpecStepInputs(StepInputs):
 
         # advance sampling state
         stopping_criteria = stopping_criteria.clone()
-        output_ids = extra_inputs.output_token_ids if imported_decode else next_token_ids
-        if output_ids is None:
-            output_ids = next_token_ids
-        sampling_delta = step_sampling_delta(sampling_delta, output_ids, random_offset_step=num_new_tokens)
+        emitted = (extra_inputs.output_token_ids
+                   if imported_decode and sampling_delta.history_start is not None else None)
+        sampling_delta = step_sampling_delta(sampling_delta, next_token_ids, random_offset_step=num_new_tokens,
+                                             emitted=emitted)
 
         if self.model_inputs is None:
             self.model_inputs = inputs

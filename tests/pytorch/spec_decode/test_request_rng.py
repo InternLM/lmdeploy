@@ -96,6 +96,7 @@ def test_spec_history_contains_only_committed_tokens_after_merge_and_reindex(dev
     seqs = [SimpleNamespace(num_valid_ids=len(ids), valid_ids=np.array(ids)) for ids in histories]
     sampling = SamplingInputs(logits_processors=[[processor]] * 3,
                               num_ignore_eos=torch.full((3,), 5), random_offsets=torch.full((3,), 10))
+    sampling.history_lengths = torch.zeros(3, dtype=torch.long)
     sampling.all_ids = _gather_all_ids(seqs, sampling)
     sampling = sampling.to_device(device)
     inputs = ModelInputs(input_ids=torch.zeros((1, 9), dtype=torch.long, device=device),
@@ -121,7 +122,7 @@ def test_spec_history_contains_only_committed_tokens_after_merge_and_reindex(dev
 
     other = SamplingInputsDelta(num_ignore_eos=torch.tensor([0], device=device),
                                 random_offsets=torch.tensor([0], device=device),
-                                all_ids=torch.tensor([[0, 6]], device=device))
+                                history_start=torch.zeros(1, dtype=torch.long, device=device))
     merged = merge_sampling_delta(steps.sampling_delta, other)
     indices = torch.tensor([3, 2, 0], device=device)
     delta = ModelInputsDelta(indices=indices, indice_cpu=np.array([3, 2, 0]),
@@ -129,7 +130,11 @@ def test_spec_history_contains_only_committed_tokens_after_merge_and_reindex(dev
                              max_kv_seqlen=6, sum_kv_seqlen=15)
     reordered = reindex_sampling_delta(merged, delta)
     seen.clear()
-    scores = _apply_custom_logits_processors([[processor]] * 3, reordered.all_ids,
+    # The worker delta carries only missing outputs; full history comes from the scheduler snapshot.
+    fresh = SamplingInputs(all_ids=torch.tensor([[-1, 0, 6], [4, 0, 5], [-1, 1, 2]], device=device),
+                           history_lengths=torch.zeros(3, dtype=torch.long, device=device))
+    fresh.update_delta(reordered)
+    scores = _apply_custom_logits_processors([[processor]] * 3, fresh.all_ids,
                                              torch.zeros((3, 16), device=device))
     assert seen == [[0, 6], expected[2], expected[0]]
     assert scores.argmax(-1).tolist() == [2, 6, 3]
