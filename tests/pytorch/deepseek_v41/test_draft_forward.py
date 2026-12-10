@@ -3,13 +3,15 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch import nn
 
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheGeometry, BlockCacheRequestContext
-from lmdeploy.pytorch.model_inputs import ModelInputs
+from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs
 from lmdeploy.pytorch.models.deepseek_v41 import draft as draft_module
+from lmdeploy.pytorch.models.patch import build_model_context
 from lmdeploy.pytorch.spec_decode.proposers.base import BaseSpecProposer
 from lmdeploy.pytorch.spec_decode.proposers.dspark import DSpark
 
@@ -23,8 +25,9 @@ class _ZeroFFN(nn.Module):
         return torch.zeros_like(x)
 
 
+@pytest.mark.parametrize('dtype,fp32_lm_head', [(torch.float32, False), (torch.bfloat16, True)])
 @torch.no_grad()
-def test_dspark_forward_after_context_materialization(monkeypatch):
+def test_dspark_forward_after_context_materialization(monkeypatch, dtype, fp32_lm_head):
     monkeypatch.setattr(draft_module, 'V41MoE', _ZeroFFN)
     config = SimpleNamespace(
         num_hidden_layers=2, target_layer_ids=[0], hidden_size=4,
@@ -38,10 +41,11 @@ def test_dspark_forward_after_context_materialization(monkeypatch):
         quantization_config=None)
     holder = SimpleNamespace(context=None)
     manager = SimpleNamespace(current_context=lambda: holder.context)
-    model = draft_module.DeepseekV41DSparkModel(config, manager,
-                                                dtype=torch.float32, device='cpu')
-    model.set_input_embeddings(nn.Embedding(config.vocab_size, config.hidden_size))
-    model.set_output_head(nn.Linear(config.hidden_size, config.vocab_size, bias=False))
+    with build_model_context(BuildModelContext(fp32_lm_head=fp32_lm_head)):
+        model = draft_module.DeepseekV41DSparkModel(config, manager, dtype=dtype, device='cpu')
+        shared_head = model.build_lm_head(config.hidden_size, config.vocab_size, dtype=dtype, device='cpu')
+    model.set_input_embeddings(nn.Embedding(config.vocab_size, config.hidden_size, dtype=dtype))
+    model.set_output_head(shared_head)
     for param in model.parameters():
         param.fill_(0.01)
     requests = collect_block_cache_requests(model,
@@ -55,7 +59,7 @@ def test_dspark_forward_after_context_materialization(monkeypatch):
         q_seqlens=torch.tensor([3]), block_caches=caches,
         block_offsets=torch.tensor([[0, 1]]),
         cache_config=SimpleNamespace(block_size=4))
-    model.precompute_and_store_context_kv(torch.ones(3, 4), torch.arange(3),
+    model.precompute_and_store_context_kv(torch.ones(3, 4, dtype=dtype), torch.arange(3),
                                            None, None, 3)
     result = model(torch.tensor([[1, 2]]), torch.tensor([[3, 4]]))
     assert result['hidden_states'].shape == (1, 2, 4)

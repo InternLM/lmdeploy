@@ -153,7 +153,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
     def get_logits(self, hidden_states):
         """Normalize hidden states before the language-model projection."""
-        return self.head(self.norm(hidden_states))
+        hidden_states = self.norm(hidden_states)
+        return self.head(hidden_states.to(dtype=self.head.weight.dtype))
 
     def is_unused_checkpoint_weight(self, name):
         """Exclude bundled draft tensors from target weight loading."""
@@ -302,7 +303,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             if '.ffn.experts.' in name or '.ffn.shared_experts.' in name:
                 DeepseekV4ForCausalLM._load_expert(self, name, weight, params)
                 continue
-            if name.endswith('.scale'):
+            # Engram tables register their own E8M0 scale parameter and row
+            # loader. Only linear projections use the weight_scale_inv name.
+            if name.endswith('.scale') and not name.endswith('.engram.embed.scale'):
                 name = name[:-6] + '.weight_scale_inv'
             if name not in params:
                 raise KeyError(f'Unknown V4.1 checkpoint tensor: {name}')

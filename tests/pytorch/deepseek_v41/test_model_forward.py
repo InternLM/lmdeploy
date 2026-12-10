@@ -3,12 +3,16 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch import nn
 
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheGeometry, BlockCacheRequestContext
+from lmdeploy.pytorch.model_inputs import BuildModelContext
 from lmdeploy.pytorch.models.deepseek_v41 import model as model_module
+from lmdeploy.pytorch.models.deepseek_v41.draft import DeepseekV41DSparkModel
+from lmdeploy.pytorch.models.patch import build_model_context
 
 
 class _ZeroFFN(nn.Module):
@@ -39,6 +43,39 @@ def _config():
     outer.update(model_type='deepseek_v41', image_token_id=15,
                  quantization_config=None, text_config=text)
     return SimpleNamespace(**outer)
+
+
+@pytest.mark.parametrize('fp32_lm_head', [False, True])
+@pytest.mark.parametrize('path', ['target', 'draft_logits', 'draft_base'])
+@torch.no_grad()
+def test_bf16_hidden_states_use_configured_head_dtype(monkeypatch, fp32_lm_head, path):
+    monkeypatch.setattr(model_module, 'V41MoE', _ZeroFFN)
+    monkeypatch.setattr(model_module, 'ViT', lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(model_module, 'Aligner', lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(model_module, 'build_vision_args', lambda config: None)
+    config = _config()
+    with build_model_context(BuildModelContext(fp32_lm_head=fp32_lm_head)):
+        model = model_module.DeepseekV41ForCausalLM(config, None, dtype=torch.bfloat16, device='cpu')
+    dtype = torch.float32 if fp32_lm_head else torch.bfloat16
+    assert model.head.weight.dtype == dtype
+    model.head.weight.copy_(torch.randn_like(model.head.weight))
+    hidden = torch.randn(2, 3, config.text_config['hidden_size']).bfloat16()
+    if path == 'target':
+        projected = hidden.float() * torch.rsqrt(
+            hidden.float().square().mean(-1, keepdim=True) + config.text_config['rms_norm_eps'])
+        projected = projected.bfloat16()
+        actual = model.get_logits(hidden)
+    else:
+        draft = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
+        nn.Module.__init__(draft)
+        draft.set_output_head(model.head)
+        projected = hidden
+        project = draft.get_logits if path == 'draft_logits' else draft.compute_base_logits
+        actual = project(hidden)
+    expected = torch.nn.functional.linear(projected.to(dtype), model.head.weight)
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert hidden.dtype == torch.bfloat16
 
 
 @torch.no_grad()

@@ -207,11 +207,11 @@ class DeepseekV41DSparkModel(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
     def get_logits(self, hidden_states):
         """Project draft hidden states with the shared target head."""
-        return self.head(hidden_states)
+        return self.compute_base_logits(hidden_states)
 
     def compute_base_logits(self, hidden_states):
         """Return target-head logits before applying the Markov bias."""
-        return self.head(hidden_states)
+        return self.head(hidden_states.to(dtype=self.head.weight.dtype))
 
     def _markov_proposals(self, hidden, input_ids, raw_hidden):
         """Build deterministic draft IDs and expose optional confidence scores.
