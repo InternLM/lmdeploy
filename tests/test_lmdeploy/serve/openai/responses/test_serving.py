@@ -255,6 +255,9 @@ def test_responses_non_streaming_disconnect_cleans_up_session(
         responses_endpoint):
     class _DisconnectedRawRequest:
 
+        async def json(self):
+            return {}
+
         async def is_disconnected(self):
             return True
 

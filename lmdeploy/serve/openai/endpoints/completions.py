@@ -11,8 +11,8 @@ from http import HTTPStatus
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
-from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
+from lmdeploy.serve.core.pd import parse_pd_request, prefill_response
 from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.endpoints.common import build_serving_generation_config, validate_request
 from lmdeploy.serve.openai.errors import (
@@ -242,17 +242,21 @@ def register(router: APIRouter, server_context) -> None:
         if error_check_ret is not None:
             return error_check_ret
         json_request = await raw_request.json()
-        migration_request = json_request.pop('migration_request', None)
-        with_cache = json_request.pop('with_cache', False)
-        preserve_cache = json_request.pop('preserve_cache', False)
-        pd_prefill = json_request.pop('pd_prefill', False)
+        try:
+            pd_options = parse_pd_request(json_request)
+        except RequestError as error:
+            return create_request_error_response(error)
+        migration_request = pd_options['migration_request']
+        with_cache = pd_options['with_cache']
+        pd_prefill = pd_options['pd_prefill']
         if (pd_prefill or migration_request) and (request.n != 1 or
                 isinstance(request.prompt, list) and len(request.prompt) != 1):
             return create_error_response(HTTPStatus.BAD_REQUEST,
                                          'PD requests require one prompt and n=1.')
-        if migration_request:
-            migration_request = MigrationRequest.model_validate(
-                migration_request)
+        input_ids = None
+        if migration_request is not None and migration_request.handoff is not None:
+            input_ids = migration_request.prompt_token_ids
+            migration_request.prompt_token_ids = None
 
         model_name = request.model
         adapter_name = None
@@ -275,14 +279,12 @@ def register(router: APIRouter, server_context) -> None:
             server_context,
             stop_words=request.stop,
             random_seed=request.seed,
-            migration_request=migration_request,
-            with_cache=with_cache,
-            preserve_cache=preserve_cache,
-            pd_prefill=pd_prefill,
+            **pd_options,
         )
         prepared_requests = await asyncio.gather(*[
-            server_context.async_engine.preprocess(prompt,
+            server_context.async_engine.preprocess(prompt if input_ids is None else None,
                                                    session,
+                                                   input_ids=input_ids,
                                                    gen_config=gen_config,
                                                    do_preprocess=False,
                                                    adapter_name=adapter_name,
@@ -306,6 +308,23 @@ def register(router: APIRouter, server_context) -> None:
             server_context.async_engine.generate(prepared_request, stream_response=True)
             for prepared_request in prepared_requests
         ]
+
+        if pd_prefill:
+            prepared = prepared_requests[0]
+            prompt_ids = list(prepared.inputs['input_ids'])
+            handoff = None
+            try:
+                async with aclosing(with_request_cleanup(
+                        generators[0], generators, sessions, server_context.session_manager)) as generator:
+                    async for result in generator:
+                        if await raw_request.is_disconnected():
+                            await sessions[0].async_abort()
+                            raise RequestError(ErrorCode.REQUEST_CANCELLED, 'Client disconnected')
+                        if result.pd_handoff is not None:
+                            handoff = result.pd_handoff
+                return prefill_response(handoff, prompt_ids)
+            except RequestError as error:
+                return create_request_error_response(error)
 
         include_usage = bool(request.stream_options
                              and request.stream_options.include_usage)

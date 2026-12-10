@@ -51,6 +51,21 @@ By now, only **Pytorch backend** supports PD Disaggregation.
 
 ## API Usage
 
+The PD router supports `POST /v1/chat/completions`, `POST /v1/completions`,
+`POST /v1/responses`, and `POST /v1/messages`, including each endpoint's native
+JSON and streaming responses. PD generation requires one prompt and one choice.
+Messages requests must include `anthropic-version`.
+
+`POST /v1/messages/count_tokens`, `POST /v1/encode`, and `GET /anthropic/v1/models`
+are forwarded to one available worker without cache migration. `/generate` and
+stateful Responses operations remain unsupported in PD mode.
+
+Upgrade the router and both P/D servers together. The router sends `pd_prefill`
+requests with the original sampling settings. Prefill returns an internal v4
+`pd_handoff` and expanded `prompt_token_ids`; Decode reuses those IDs while
+retaining the original input for output parsing and deferred media recomputation.
+Only Decode's native response is sent to the client.
+
 ```shell
 # API Invoke
 curl -X POST "http://localhost:8000/v1/completions" \

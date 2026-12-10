@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Request
 
 from lmdeploy.serve.core.chat_runner import ChatRunner, ChatRunnerOptions
 from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.core.pd import parse_pd_request
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 from lmdeploy.serve.utils.server_utils import validate_json_request
 from lmdeploy.serve.utils.streaming_response import ManagedStreamingResponse
@@ -88,14 +89,18 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             chat_template_kwargs=template_kwargs,
         )
         try:
+            pd_options = parse_pd_request(await raw_request.json())
             chat_runner = await ChatRunner.prepare(
                 server_context,
                 openai_request,
                 ChatRunnerOptions(
                     input_ids=resolved_input_ids,
                     do_preprocess=resolved_input_ids is None,
+                    gen_config_kwargs=pd_options,
                 ),
             )
+            if pd_options['pd_prefill']:
+                return await chat_runner.collect_prefill(raw_request)
         except RequestError as error:
             return create_request_error_response(error)
 
