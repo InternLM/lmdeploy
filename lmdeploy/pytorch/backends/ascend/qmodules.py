@@ -15,11 +15,6 @@ from lmdeploy.pytorch.models.q_modules import QTensor
 from ..qmodules import LinearW8A8Impl, RMSNormW8A8Impl
 
 
-def _weight_storage_key(weight: torch.Tensor) -> tuple[int, int | None]:
-    version = None if torch.is_inference(weight) else weight._version
-    return weight.data_ptr(), version
-
-
 class AscendLinearW8A8Impl(LinearW8A8Impl):
     """Ascend linear w8a8 implementation."""
 
@@ -34,23 +29,12 @@ class AscendLinearW8A8Impl(LinearW8A8Impl):
         self.out_features = out_features
         self.out_dtype = out_dtype
         self.quant_dtype = quant_dtype
-        self._prefill_nz_weight = None
-        self._prefill_source_key = None
 
     def update_weights(self, weight: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None = None):
         """Update weights."""
-        self._prefill_nz_weight = None
-        self._prefill_source_key = None
-        if (os.getenv('LMD_ASCEND_PREFILL_W8A8_NZ') == '1' and self.quant_dtype == torch.int8
-                and bias is None and self.out_dtype == torch.bfloat16):
-            from lmdeploy.pytorch.kernels.ascend.prefill_nz import pack_nz_weight
-
-            self._prefill_nz_weight = pack_nz_weight(weight)
         if os.getenv('DLINFER_LINEAR_USE_NN_LAYOUT', '0') == '1':
             weight = weight.data.t().contiguous()
             scale = scale.data.t().contiguous()
-        if self._prefill_nz_weight is not None:
-            self._prefill_source_key = _weight_storage_key(weight)
         return weight, scale, bias
 
     def forward(
@@ -69,20 +53,7 @@ class AscendLinearW8A8Impl(LinearW8A8Impl):
             assert isinstance(x, QTensor)
             input_quant, input_scale = x.tensor, x.scale
 
-        out = None
-        if self._prefill_nz_weight is not None:
-            from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
-
-            context = get_step_ctx_manager().current_context()
-            meta = getattr(context, 'attn_metadata', None)
-            if (meta is not None and not meta.is_decoding and not getattr(meta, 'is_multi_token_decoding', False)
-                    and _weight_storage_key(weight) == self._prefill_source_key and input_quant.ndim >= 2
-                    and input_quant.numel() // input_quant.shape[-1] >= 4096):
-                from lmdeploy.pytorch.kernels.ascend.prefill_nz import quant_matmul_nz
-
-                out = quant_matmul_nz(input_quant, self._prefill_nz_weight, input_scale, scale, self.out_dtype, bias)
-        if out is None:
-            out = linear_w8a8(input_quant, weight, input_scale, scale, self.out_dtype, self.quant_dtype, bias)
+        out = linear_w8a8(input_quant, weight, input_scale, scale, self.out_dtype, self.quant_dtype, bias)
         if all_reduce:
             dist.all_reduce(out, group=group)
         return out
