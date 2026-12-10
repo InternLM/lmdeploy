@@ -582,6 +582,7 @@ class _GlmSequenceParallel:
     group: dist.ProcessGroup
     route_mask: torch.Tensor | None = None
     route_rows: torch.Tensor | None = None
+    is_decoding: bool = False
 
     @property
     def rows(self):
@@ -836,7 +837,16 @@ class Glm5NextMoE(DeepseekV2MoE):
         out = self.experts.forward_sequence_parallel(
             flat, weights, ids, sp.valid_rows, active_mask=sp.route_mask).unsqueeze(0)
         if self.prefill_shared_experts is not None:
-            out = out + self.prefill_shared_experts(hidden_states)
+            shared = self.prefill_shared_experts
+            shared_out = None
+            if not sp.is_decoding and os.getenv('LMD_GLM53_PREFILL_SHARED_SWIGLU_QUANT') == '1':
+                from lmdeploy.pytorch.kernels.ascend.prefill_shared_expert import try_shared_expert_w8a8
+
+                shared_out = try_shared_expert_w8a8(hidden_states, shared.gate_up_proj,
+                                                  shared.down_proj, shared.swiglu_limit)
+            if shared_out is None:
+                shared_out = shared(hidden_states)
+            out = out + shared_out
         elif self.shared_experts is not None:
             out = out + self.shared_experts.forward_sequence_parallel(hidden_states, sp)
         return out
@@ -1029,9 +1039,16 @@ class Glm5NextLinearAttention(nn.Module):
         norm_gate = norm_gate.unflatten(-1,
                                         (self.local_num_heads, self.head_dim))
         output_shape = core_output.shape
-        core_output = self.o_norm(core_output.reshape(-1, self.head_dim),
-                                  norm_gate.reshape(-1, self.head_dim))
-        core_output = core_output.view(output_shape).flatten(-2, -1)
+        normalized = None
+        if (os.getenv('LMD_GLM53_PREFILL_VLLM_GATED_NORM') == '1'
+                and not kda_metadata.is_decoding and not kda_metadata.is_multi_token_decoding):
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_gated_prefill import gated_rms_norm_prefill
+
+            normalized = gated_rms_norm_prefill(core_output, norm_gate, self.o_norm.weight, self.o_norm.eps)
+        if normalized is None:
+            normalized = self.o_norm(core_output.reshape(-1, self.head_dim),
+                                     norm_gate.reshape(-1, self.head_dim))
+        core_output = normalized.view(output_shape).flatten(-2, -1)
         if local_output:
             return self.o_proj.forward_local(core_output)
         return self.o_proj(core_output)
@@ -1974,8 +1991,13 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             indices = topk_indices_buffer.write(indices)
         return indices if return_indices else None
 
-    def _absorbed_query(self, query: torch.Tensor,
-                        num_heads: int) -> torch.Tensor:
+    def _absorbed_query(self, query: torch.Tensor, num_heads: int, *, fused_bmm: bool = False) -> torch.Tensor:
+        if fused_bmm and self.qk_rope_head_dim == 0:
+            from lmdeploy.pytorch.kernels.ascend.prefill_projection import transpose_bmm
+
+            result = transpose_bmm(query[..., :self.qk_nope_head_dim], self.kc.weight)
+            if result is not None:
+                return result
         query_states = query.new_empty(
             query.size(0), num_heads,
             self.kv_lora_rank + self.qk_rope_head_dim)
@@ -2091,8 +2113,10 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 # Absorb W_KC once; the NoPE op consumes the latent query
                 # [tokens, heads, kv_lora_rank] against the latent paged
                 # cache, mirroring vLLM-Ascend's sparse_mla dispatch.
-                query_states = self._absorbed_query(
-                    unabsorbed_query, num_heads)
+                fused_bmm = (os.getenv('LMD_GLM53_PREFILL_TRANSPOSE_BMM') == '1'
+                             and not attn_metadata.is_decoding
+                             and not getattr(attn_metadata, 'is_multi_token_decoding', False))
+                query_states = self._absorbed_query(unabsorbed_query, num_heads, fused_bmm=fused_bmm)
                 attn_output = self.decode_attn_fwd(
                     query_states,
                     key_states,
@@ -2106,8 +2130,13 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                                     past_key_value[3]),
                     nsa_indices=logical_indices,
                 )
-                attn_bmm_out = attn_output.new_empty(
-                    q_len, num_heads, self.v_head_dim)
+                if fused_bmm:
+                    from lmdeploy.pytorch.kernels.ascend.prefill_projection import transpose_bmm
+
+                    result = transpose_bmm(attn_output, self.vc.weight)
+                    if result is not None:
+                        return result
+                attn_bmm_out = attn_output.new_empty(q_len, num_heads, self.v_head_dim)
                 self.vc(attn_output, attn_bmm_out)
                 return attn_bmm_out
             # Short prefill.  Populate the ordinary latent cache, then gather
@@ -2468,7 +2497,7 @@ class Glm5NextModel(nn.Module):
             rows = torch.arange(layout.rows, device=inputs.device)
             duplicate = (rows == 1) & mask[0] & ~mask[1]
             layout = _GlmSequenceParallel(tokens, tp, rank, group, mask | duplicate,
-                                          rows.masked_fill(duplicate, 0))
+                                          rows.masked_fill(duplicate, 0), is_decoding=True)
         return layout
 
     def forward(
