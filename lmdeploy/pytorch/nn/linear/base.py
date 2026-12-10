@@ -202,13 +202,17 @@ class LinearBase(nn.Module):
         """Default forward implement."""
         raise NotImplementedError('This method should be implemented in subclasses.')
 
-    def _forward_lora(self, x, tp_sizes: list[int] = None):
+    def forward_local(self, x):
+        """Run this rank's projection and adapters without a TP collective."""
+        return self._forward_lora(x, reduce=False)
+
+    def _forward_lora(self, x, tp_sizes: list[int] = None, *, reduce: bool = True):
         """Local projection and optional LoRA, followed by TP reduction."""
         out = self._forward_default(x, False, tp_sizes)
 
         for lora_adapter in self.lora_adapters.values():
             out = lora_adapter(x, out)
-        if self.all_reduce:
+        if reduce and self.all_reduce:
             if self.tp_mode == TPMode.DP_TP:
                 out = reduce_scatter_by_tp_sizes(out, self.tp_rank, tp_sizes, group=self.tp_group)
             else:

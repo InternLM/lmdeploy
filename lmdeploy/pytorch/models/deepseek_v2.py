@@ -841,7 +841,9 @@ class DeepseekV2MLP(nn.Module):
                  device: torch.device = None,
                  is_shared_expert: bool = False,
                  all_reduce: bool = True,
-                 prefix: str = ''):
+                 prefix: str = '',
+                 *,
+                 tp_override: bool | None = None):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         if is_shared_expert:
@@ -858,6 +860,10 @@ class DeepseekV2MLP(nn.Module):
                 all_reduce = False
         else:
             is_tp = True
+
+        if tp_override is not None:
+            is_tp = tp_override
+            all_reduce = all_reduce and is_tp
 
         # gate up
         if intermediate_size is None:

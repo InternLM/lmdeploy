@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections.abc import Callable
+from dataclasses import replace
 
 import torch
 
@@ -216,12 +217,32 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         down_weights: torch.Tensor,
         down_scale: torch.Tensor,
         expert_list: list[int] = None,
+        *,
+        sp_valid_tokens: int | None = None,
     ):
         """Forward through LMDeploy's public-op W8A8 fallback."""
         step_context = get_step_ctx_manager().current_context()
         moe_metadata = getattr(step_context, 'moe_metadata', None)
         if moe_metadata is None:
             raise RuntimeError('Ascend W8A8 MoE requires moe_metadata in the current step context.')
+        if sp_valid_tokens is not None:
+            # The EP kernel still exchanges tokens with every expert rank.
+            # Only the redundant TP split and output gather are disabled.
+            mc2_like = moe_metadata.moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA)
+            active_mask = None
+            if mc2_like:
+                if sp_valid_tokens == 1:
+                    # Match moe_prepare's singleton workaround. The duplicate
+                    # occupies a padding row which the model drops.
+                    hidden_states = hidden_states.clone()
+                    topk_ids = topk_ids.clone()
+                    topk_weights = topk_weights.clone()
+                    hidden_states[1] = hidden_states[0]
+                    topk_ids[1] = topk_ids[0]
+                    topk_weights[1] = topk_weights[0]
+                    sp_valid_tokens = 2
+                active_mask = torch.arange(hidden_states.size(0), device=hidden_states.device) < sp_valid_tokens
+            moe_metadata = replace(moe_metadata, tp_size=1, tp_rank=0, pad_size=0, x_active_mask=active_mask)
         moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
         if self.use_fused_op and moe_metadata.moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA):
             gate_up_scale, down_scale = self._fused_scales

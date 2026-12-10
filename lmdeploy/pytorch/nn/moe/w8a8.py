@@ -173,7 +173,16 @@ class FusedMoEW8A8(FusedMoEBase):
             raise NotImplementedError(f'Not supported moe type: {moe_type}')
         return recv_state
 
-    def gemm(self, state: dict):
+    def forward_sequence_parallel(self, hidden_states, topk_weights, topk_ids, valid_tokens):
+        """Run experts on an already-sharded token batch and retain its layout."""
+        return self.gemm({
+            'hidden_states': hidden_states,
+            'topk_weights': topk_weights,
+            'topk_idx': topk_ids,
+            'moe_type': MoeType.Default,
+        }, sp_valid_tokens=valid_tokens)['hidden_states']
+
+    def gemm(self, state: dict, *, sp_valid_tokens: int | None = None):
         """gemm."""
         hidden_states = state['hidden_states']
         topk_weights = state['topk_weights']
@@ -184,8 +193,9 @@ class FusedMoEW8A8(FusedMoEBase):
         # W8A8 MoE errors.
         topk_weights = topk_weights.to(self.dtype)
 
+        kwargs = {} if sp_valid_tokens is None else {'sp_valid_tokens': sp_valid_tokens}
         ret = self.impl.forward(hidden_states, topk_weights, topk_ids, self.gate_up.weight, self.gate_up.scale,
-                                self.down.weight, self.down.scale, self.expert_list)
+                                self.down.weight, self.down.scale, self.expert_list, **kwargs)
         # dlinfer's W8A8 MoE kernel returns the routed reduction directly.
         # Preserve GLM-5.3's model-level routed scaling at the boundary.
         if self.output_scale != 1.0:

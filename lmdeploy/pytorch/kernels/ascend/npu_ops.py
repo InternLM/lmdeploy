@@ -893,7 +893,8 @@ def fused_moe_w8a8(
                 # max(m, topk) is exactly the mean with zero headroom — any
                 # routing imbalance truncates tokens (vLLM defaults this to
                 # 65536 with an explicit truncation warning).
-                max_output_size=max(512, min(65536, moe_metadata.tp_size * hidden_states.shape[0] * topk_ids.shape[1])),
+                max_output_size=max(512, min(65536, max(moe_metadata.ep_size, moe_metadata.tp_size)
+                                             * hidden_states.shape[0] * topk_ids.shape[1])),
                 swiglu_limit=swiglu_limit,
             )
         else:
