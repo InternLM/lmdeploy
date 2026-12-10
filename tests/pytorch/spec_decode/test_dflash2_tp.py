@@ -168,6 +168,8 @@ def _dp_worker(rank, rendezvous, tp, width):
             proposer._materialize_context = materialize
             agent = BaseModelAgent.__new__(BaseModelAgent)
             agent.dist_config, agent.dist_ctx = cfg, ctx
+            agent.rank = rank
+            agent._dp_schedule_round = 0
             agent.enable_microbatch = False
             agent.state = SimpleNamespace(is_sleeping=False)
             agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
