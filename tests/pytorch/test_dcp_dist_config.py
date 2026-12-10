@@ -1,0 +1,116 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Check DCP group sizes and GQA KV-head replication under DP/EP."""
+from types import SimpleNamespace
+
+import pytest
+
+from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.pytorch.config import DistConfig, ModelConfig
+from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
+
+
+@pytest.mark.parametrize('draft', [False, True], ids=['target', 'mtp'])
+@pytest.mark.parametrize('dcp', [1, 2])
+def test_glm5_kpool_dcp_config(monkeypatch, draft, dcp):
+    from lmdeploy.hf_configs.configuration_glm5_next import Glm5NextConfig
+
+    monkeypatch.setattr('lmdeploy.pytorch.configurations.deepseek_v2.flash_mla_available', lambda: True)
+    hf = Glm5NextConfig(architectures=['Glm5NextForConditionalGeneration'])
+    kwargs = dict(dist_config=DistConfig(tp=4, dcp=dcp), is_draft_model=draft,
+                  spec_method='deepseek_mtp' if draft else None)
+    if dcp == 1:
+        cfg = ModelConfig.from_hf_config(hf, **kwargs)
+        assert cfg.use_flash_mla
+    else:
+        with pytest.raises(ValueError, match='KPool.*dcp=1'):
+            ModelConfig.from_hf_config(hf, **kwargs)
+
+
+@pytest.mark.parametrize('dcp', [1, 2])
+@pytest.mark.parametrize('params,expected', [
+    (dict(tp=8, dp=2, ep=8), (8, 4, 8, 1)),
+    (dict(dp=2, ep=8), (8, 4, 1, 1)),
+    (dict(tp=8, dp=2, mlp_tp_size=4), (4, 2, 4, 4)),
+    (dict(tp=4, dp=4, ep=8), (8, 2, 4, 1)),
+])
+def test_dcp_uses_resolved_attention_layout(params, expected, dcp):
+    config = PytorchEngineConfig(**params, dcp=dcp, max_batch_size=8)
+    cfg = ConfigBuilder.build_dist_config(ConfigBuilder.update_engine_config(config))
+    assert (cfg.world_size, cfg.attn_tp, cfg.mlp_tp, cfg.moe_tp) == expected
+    assert cfg.tp == cfg.attn_tp
+
+
+def test_dcp_requires_one_attention_group_per_replica():
+    with pytest.raises(ValueError, match='attn_tp .* times dp'):
+        DistConfig(tp=8, dp=2, ep=8, attn_tp=2, dcp=2)
+
+
+def test_dcp_ep_requires_whole_experts():
+    with pytest.raises(ValueError, match='moe_tp_size=1'):
+        DistConfig(tp=8, dp=2, ep=8, moe_tp=4, dcp=2)
+
+
+@pytest.mark.parametrize('tp,dcp', [(8, 8), (12, 4)], ids=['dcp-exceeds-attn-tp', 'uneven-groups'])
+def test_dcp_rejects_bad_attn_tp_divisibility(tp, dcp):
+    with pytest.raises(AssertionError, match='attn_tp .*must be divisible by dcp'):
+        DistConfig(tp=tp, dp=2, dcp=dcp)
+
+
+def _gqa_hf_config(num_kv_heads=4, num_heads=64):
+    """Use Qwen3-235B head geometry with a device-independent test dtype."""
+    return SimpleNamespace(
+        model_type='qwen3_moe',
+        architectures=['Qwen3MoeForCausalLM'],
+        torch_dtype='float16',
+        hidden_size=4096,
+        head_dim=128,
+        num_hidden_layers=2,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        bos_token_id=0,
+        eos_token_id=1,
+        vocab_size=152064,
+        use_sliding_window=False,
+    )
+
+
+def test_gqa_rejects_uneven_kv_head_replication():
+    hf = _gqa_hf_config(num_kv_heads=3, num_heads=24)
+    with pytest.raises(AssertionError):
+        ModelConfig.from_hf_config(hf, dist_config=DistConfig(tp=8, dcp=2))
+
+
+def test_gqa_rejects_uneven_kv_head_sharding():
+    hf = _gqa_hf_config(num_kv_heads=12, num_heads=24)
+    with pytest.raises(AssertionError):
+        ModelConfig.from_hf_config(hf, dist_config=DistConfig(tp=8))
+
+
+@pytest.mark.parametrize('tp,dp,dcp,replicas', [
+    (8, 1, 2, 2),  # attn_tp=8 replicates each of the 4 KV heads twice: DCP2 legal
+    (8, 2, 1, 1),  # attn_tp=4 owns each KV head once: dcp>1 impossible
+])
+def test_gqa_kv_replication_is_dp_aware(tp, dp, dcp, replicas):
+    cfg = ModelConfig.from_hf_config(_gqa_hf_config(),
+                                     dist_config=DistConfig(tp=tp, dp=dp, ep=1, dcp=dcp))
+    assert cfg.num_replicate_key_value_heads == replicas
+
+
+@pytest.mark.parametrize('ep', [1, 8])
+def test_gqa_dcp_rejected_when_dp_removes_kv_replication(ep):
+    """Qwen3-235B has no KV replicas under TP8/DP2."""
+    dist_config = DistConfig(tp=8, dp=2, ep=ep, dcp=2)
+    with pytest.raises(AssertionError, match='replicated KV heads'):
+        ModelConfig.from_hf_config(_gqa_hf_config(), dist_config=dist_config)
+
+
+@pytest.mark.parametrize('dcp', [2, 4])
+def test_gqa_replication_within_dp_ep_replica(dcp):
+    dist_config = DistConfig(tp=8, dp=2, ep=8, dcp=dcp)
+    hf_config = _gqa_hf_config(num_kv_heads=2)
+    if dcp == 4:
+        with pytest.raises(AssertionError, match='KV replication factor 2 at attn_tp 4'):
+            ModelConfig.from_hf_config(hf_config, dist_config=dist_config)
+    else:
+        model = ModelConfig.from_hf_config(hf_config, dist_config=dist_config)
+        assert model.num_replicate_key_value_heads == 2

@@ -318,6 +318,7 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
 
 class GlmMoeDsaModel(DeepseekV32Model):
     decoder_layer_cls = GlmMoeDsaDecoderLayer
+    splits_moe_microbatches = False  # forward_microbatch runs one full forward with shared top-k indices.
 
     def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
         super().__init__(config, dtype=dtype, device=device)
