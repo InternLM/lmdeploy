@@ -1,8 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import builtins
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -86,6 +88,7 @@ def _bare_model_agent():
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.pd_runtime = None
     agent.all_context = nullcontext
     agent.compact_state_plan = None
     agent.cache_config = _enabled_config()
@@ -750,6 +753,59 @@ def test_model_agent_restores_both_caches_and_saves_after_speculative_forward(mo
 
     assert events == [('bind', metadata), 'load', 'mtp_restore', 'target'] + (
         [] if scoring else ['mtp', 'decode_snapshot', 'mtp_save']) + ['save', 'poll', 'clear']
+
+
+@pytest.mark.parametrize('period', [0, 4])
+@pytest.mark.parametrize('log_level', [logging.INFO, logging.DEBUG])
+def test_scoring_and_connector_replies_report_last_nonempty_dp_round(monkeypatch, caplog, period, log_level):
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+
+    agent = agent_module.BaseModelAgent.__new__(agent_module.BaseModelAgent)
+    agent.dist_config = SimpleNamespace(attn_tp=1, dp=2, world_size=2)
+    agent.dist_ctx = SimpleNamespace(cpu_group=None)
+    agent.rank = 0
+    agent._dp_schedule_round = 0
+    agent._out_que = asyncio.Queue()
+    agent.state = SimpleNamespace(is_sleeping=False)
+    agent.enable_microbatch = False
+    agent.spec_agent = SimpleNamespace(is_enabled=lambda: False, get_proposal_method=lambda: None)
+    agent.kv_connector = Mock(get_finished=Mock(return_value=KVConnectorOutput()))
+    agent.need_output = True
+    agent.memdecode_agent = agent.cache_engine = agent.ssm_state_cursor = None
+    agent.patched_model = SimpleNamespace(update_inputs=lambda inputs: inputs)
+    agent._prepare_inputs_prefill = lambda inputs, delta: inputs
+    agent._async_model_forward = AsyncMock(return_value={})
+    agent._get_outputs_with_logprobs = lambda *args, **kwargs: agent_module.BatchedOutputs(None, None)
+    monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: agent))
+    monkeypatch.setattr(agent_module._envs, 'dp_prefill_period', period)
+    monkeypatch.setattr(agent_module, 'logger', logging.getLogger(__name__))
+    caplog.set_level(log_level, logger=agent_module.logger.name)
+    monkeypatch.setattr(torch.cuda, 'Event', Mock)
+
+    # The local rank scores, polls twice, then scores again. Only the
+    # second poll shares a model forward with the other rank.
+    for local_dummy, peer_dummy, expected in [(False, True, 1), (True, True, 1),
+                                              (True, False, 2), (False, False, 3)]:
+        def gather(local, size, device, group):
+            peer = agent_module.DPForwardMeta(is_decoding=False, is_dummy=peer_dummy, num_tokens=1,
+                                              is_sleeping=False, batch_size=1, max_kv_seqlen=1)
+            values = [local, peer.values(is_spec_enabled=False, is_microbatch_enabled=False)]
+            return SimpleNamespace(async_wait=AsyncMock(return_value=torch.tensor(values)))
+
+        monkeypatch.setattr(agent_module, 'DistGatherScalar', gather)
+        one = torch.ones(1, dtype=torch.long)
+        inputs = SimpleNamespace(is_dummy=local_dummy, is_decoding=local_dummy, is_chunk=False,
+                                 is_first_chunk=False, is_last_chunk=False, input_ids=one, seq_length=one,
+                                 max_kv_seqlen=1, build_dp_meta=Mock(), dp_meta=SimpleNamespace(), ssm_state_meta=None,
+                                 logits_indices=one, seq_logit_length=one)
+        sampling = SimpleNamespace(max_num_logprobs=1, logprob_extra_token_ids=None)
+        asyncio.run(agent._async_step(inputs, sampling_inputs=sampling, kv_connector_metadata=KVConnectorMetadata()))
+        reply, _ = agent._out_que.get_nowait()
+        assert reply.dp_schedule_round == (expected if period else None)
+        assert agent._dp_schedule_round == (expected if period or log_level == logging.DEBUG else 0)
+
+    traced = [(r.args[0], r.args[2]) for r in caplog.records if r.msg.startswith('DP admission round=')]
+    assert traced == ([(1, 1), (2, 1), (3, 2)] if log_level == logging.DEBUG else [])
 
 
 def test_release_shuts_down_connector_before_dropping_cache(monkeypatch):

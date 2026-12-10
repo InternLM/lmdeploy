@@ -100,10 +100,12 @@ def iter_stream_poll_outputs(poll_result: StreamPollResult, method: str):
     if poll_result.has_output:
         yield poll_result.output
     if poll_result.error is not None:
+        error = poll_result.error
+        error_msg = f'{error.type_name}: {error.message}'
         if method == 'instance_async_stream_infer':
-            yield EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
+            yield EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [], error_msg=error_msg)
         else:
-            raise MPStreamError(poll_result.error)
+            raise MPStreamError(error)
 
 
 class EngineInstancePool:
@@ -115,6 +117,7 @@ class EngineInstancePool:
         # enlarge `num_instance`, otherwise an sequence cannot be stopped in time
         self.num_instance = self.engine.engine_config.max_batch_size * 2
         self.pool = None
+        self.pd_instances = {}
 
     def create_instance_pool(self, num_instance: int):
         """Create instance pool."""
@@ -125,8 +128,20 @@ class EngineInstancePool:
         return pool
 
     @asynccontextmanager
-    async def instance(self):
+    async def instance(self, *, pd_receive=False):
         """Get an instance from the pool."""
+        if pd_receive:
+            from lmdeploy.pytorch.envs import pd_max_pending_receives
+
+            if len(self.pd_instances) >= pd_max_pending_receives:
+                raise RuntimeError('PD engine instance limit exceeded.')
+            instance = self.engine.create_instance()
+            self.pd_instances[id(instance)] = instance
+            try:
+                yield instance
+            finally:
+                del self.pd_instances[id(instance)]
+            return
         # lazy create pool
         if self.pool is None:
             self.pool = self.create_instance_pool(self.num_instance)
@@ -146,10 +161,11 @@ class EngineInstancePool:
         async with self.instance() as instance:
             return await instance.async_cancel(session_id)
 
-    async def async_stream_infer(self, *args, **kwargs):
+    async def async_stream_infer(self, session_id, input_ids, gen_config=None, **kwargs):
         """Send stream inference request."""
-        async with self.instance() as instance:
-            async for result in instance.async_stream_infer(*args, **kwargs):
+        migration = gen_config.migration_request if gen_config is not None else None
+        async with self.instance(pd_receive=migration is not None and migration.handoff is not None) as instance:
+            async for result in instance.async_stream_infer(session_id, input_ids, gen_config=gen_config, **kwargs):
                 yield result
 
 
@@ -184,6 +200,12 @@ class EngineWorkerBase:
     def p2p_initialize(self, conn_request: DistServeInitRequest):
         """Init rdma link."""
         return self.engine.p2p_initialize(conn_request)
+
+    def get_pd_engine_info(self):
+        return self.engine.get_pd_engine_info()
+
+    def pd_control(self, request):
+        return self.engine.pd_control(request)
 
     def p2p_connect(self, conn_request: DistServeConnectionRequest):
         """rdma_connect."""
@@ -251,6 +273,12 @@ class EngineWorkerBase:
     async def instance_async_end(self, session_id: int):
         """End the given session."""
         return await self.instance_pool.async_end(session_id)
+
+    async def instance_resume_multimodal(self, session_id: int, seq_id: int, inputs: dict):
+        # Streaming requests may occupy every pooled instance while waiting for media.
+        # A short-lived control sender must not wait for one of those requests to finish.
+        instance = self.engine.create_instance()
+        return await instance.async_resume_multimodal(session_id, seq_id, inputs)
 
     async def instance_async_cancel(self, session_id: int):
         """Stop current streaming inference."""

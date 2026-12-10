@@ -22,6 +22,7 @@ class TestCommittedStoreReuse:
             )
         )
         a.kv_connector = None
+        a.pd_runtime = None
         a.memdecode_agent = None
         a._rl_store_needs_commit = False
         a.dist_config = SimpleNamespace(world_size=1, dp=1)
@@ -41,7 +42,10 @@ class TestCommittedStoreReuse:
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
         before = {k: v.clone() for k, v in a.patched_model.get_model().state_dict().items()}
+        runtime = a.pd_runtime = Mock()
         asyncio.run(a.sleep(1, weight_version='committed-v1'))
+        runtime.close.assert_called_once_with()
+        assert a.pd_runtime is None
         assert extra['weight_version'] == 'committed-v1' and not a._rl_store_needs_commit
         assert all(torch.equal(v, a.patched_model.get_model().state_dict()[k]) for k, v in before.items())
         a._advance_rl_store_weight_version(version='refresh-v2')

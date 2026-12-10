@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -193,6 +194,9 @@ class _FakeScheduler:
     def resume_completed_migrations(self):
         pass
 
+    def schedule_pd_decode(self):
+        return []
+
     def schedule(self,
                  is_prefill: bool,
                  prealloc_size: int,
@@ -203,6 +207,7 @@ class _FakeScheduler:
         return SimpleNamespace(running=self.running, swap_in_map={}, swap_out_map={})
 
     def reserve_long_context_chunk(self, seq, chunk_size: int, prealloc_size: int = 0, is_last_chunk: bool = False):
+        seq.kv_token_limit = None if is_last_chunk else seq.num_history_ids + chunk_size
         return True
 
     def has_waiting(self):
@@ -545,6 +550,7 @@ def test_engine_loop_treats_pending_long_context_chunk_as_runnable():
     loop = EngineLoop.__new__(EngineLoop)
     loop.scheduler = _Scheduler()
     loop.inputs_maker = _InputsMaker()
+    loop.config = EngineLoopConfig(role=EngineRole.Hybrid)
     loop.has_runable_event = RunableEventAsync(loop.scheduler, loop.inputs_maker.has_pending_long_context_chunk)
     loop._sleep_requested = False
 
@@ -603,6 +609,38 @@ def test_inputs_maker_resumes_completed_migrations_before_selecting_work(method_
         'forward_async',
         'tick',
     ]
+
+
+@pytest.mark.parametrize('second', ['pd', 'ordinary', 'logits', 'logprobs'])
+def test_pd_prefill_marks_final_forward_for_export(second):
+    from unittest.mock import AsyncMock, Mock
+
+    from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
+    from lmdeploy.pytorch.paging.scheduler import Scheduler
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+    cache = CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0)
+    scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=32), cache,
+                          SequenceMeta(4, strategy=ARSequenceStrategy()))
+    seqs = [scheduler.add_session(i).add_sequence(np.arange(8)) for i in range(2)]
+    for seq in seqs:
+        seq.pd_prompt_tokens = np.arange(8)
+    if second == 'ordinary':
+        seqs[1].pd_prompt_tokens = None
+    elif second == 'logits':
+        seqs[1].sampling_param.out_logits = True
+    elif second == 'logprobs':
+        seqs[1].sampling_param.num_logprobs = 1
+    inputs = SimpleNamespace(is_dummy=False, is_decoding=False, is_chunk=False)
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.config = SimpleNamespace(enable_decode_checkpoints=False)
+    maker.scheduler = scheduler
+    maker.executor = SimpleNamespace(forward_async=AsyncMock())
+    maker.do_prefill = lambda: True
+    maker._make_forward_inputs = Mock(return_value=dict(
+        running=seqs, inputs=inputs, delta=None, cache_inputs=None))
+    asyncio.run(maker.send_next_inputs())
+    assert maker.forward_inputs['cache_inputs'].pd_export
 
 
 def test_inputs_maker_attaches_decode_snapshot_to_normal_forward():
@@ -675,6 +713,11 @@ def test_engine_loop_uses_short_yield_only_for_pending_lookup(monkeypatch):
         def __init__(self):
             self.reads = 0
             self.last_schedule_had_pending_lookup = True
+            self.migration_waiting = []
+            self.num_waiting = lambda: 2
+            self.num_ready = lambda: 0
+            self.num_remote_loading = lambda: 1
+            self.num_running = lambda: 0
 
         @property
         def schedule_metrics(self):
@@ -684,10 +727,19 @@ def test_engine_loop_uses_short_yield_only_for_pending_lookup(monkeypatch):
     async def record_sleep(delay):
         sleeps.append(delay)
 
+    async def record_wait(awaitable, *, timeout):
+        awaitable.close()
+        sleeps.append(timeout)
+
     scheduler = _Scheduler()
     loop = EngineLoop.__new__(EngineLoop)
     loop.scheduler = scheduler
+    loop.has_runable_event = SimpleNamespace(has_unfinished=lambda: True)
+    loop._prefill_stall = None
+    scheduler.pd_coordinator = SimpleNamespace(exports_released=asyncio.Event())
     monkeypatch.setattr(engine_loop_module.asyncio, 'sleep', record_sleep)
+    monkeypatch.setattr(engine_loop_module.asyncio, 'wait_for', record_wait)
+    monkeypatch.setattr(engine_loop_module.logger, 'isEnabledFor', lambda level: False)
 
     asyncio.run(loop._wait_for_schedulable_prefill())
     assert sleeps == [0.001]
@@ -696,7 +748,10 @@ def test_engine_loop_uses_short_yield_only_for_pending_lookup(monkeypatch):
     scheduler.last_schedule_had_pending_lookup = False
     asyncio.run(loop._wait_for_schedulable_prefill())
     assert sleeps == [0.001, 0.1]
-    assert scheduler.reads == 1
+    assert scheduler.reads == 0  # No expensive diagnostics during transient pressure.
+    loop.has_runable_event = SimpleNamespace(has_unfinished=lambda: False)
+    asyncio.run(loop._wait_for_schedulable_prefill())
+    assert sleeps == [0.001, 0.1]
 
 
 def test_engine_loop_reset_runtime_state_delegates_to_inputs_maker():
@@ -789,6 +844,9 @@ def test_inputs_maker_reset_runtime_state_discards_request_local_state():
     seq = _DummySeq(history_ids=0, token_ids=1024, all_multimodals={}, input_multimodals={})
     maker.long_context_chunker.set_seq(seq)
     maker._decode_count = 7
+    maker._decode_turn_pending = True
+    maker._deferred_prefill_rounds = 3
+    maker._next_dp_round = 42
     maker._last_forward_kind = 'long_context_chunk'
     maker._short_prefill_turns_since_long_chunk = 2
     maker.next_is_prefill = False
@@ -799,6 +857,11 @@ def test_inputs_maker_reset_runtime_state_discards_request_local_state():
     maker.reset_runtime_state()
 
     assert maker._decode_count == 0
+    assert not maker._decode_turn_pending
+    assert maker._deferred_prefill_rounds == 0
+    assert maker._next_dp_round is None
+    maker.observe_dp_round(51)
+    assert maker._next_dp_round == 52
     assert maker._last_forward_kind is None
     assert maker._short_prefill_turns_since_long_chunk == 0
     assert maker.next_is_prefill is True
@@ -1054,6 +1117,7 @@ def test_spec_decoding_text_turn_ignores_previous_multimodal_chunk_limit():
         all_multimodals={'image': [previous_image]},
         input_multimodals={},
     )
+    seq.kv_token_limit = seq.num_history_ids + 512
     model_inputs = SimpleNamespace(is_decoding=False,
                                    is_chunk=False,
                                    is_first_chunk=False,
@@ -1088,6 +1152,7 @@ def test_prefix_resumed_long_context_suffix_starts_new_chunk_chain():
         input_multimodals={},
         match_start_step=0,
     )
+    seq.kv_token_limit = seq.num_history_ids + 512
     model_inputs = SimpleNamespace(is_decoding=False,
                                    is_chunk=False,
                                    is_first_chunk=False,
@@ -1572,6 +1637,7 @@ def test_waiting_long_context_first_chunk_gets_round_robin_turn_after_short_pref
                      prefer_long_prefill: bool = False):
             calls.append((allow_long_prefill, prefer_long_prefill))
             if prefer_long_prefill:
+                long_seq.kv_token_limit = 512
                 return SimpleNamespace(running=[long_seq], swap_in_map={}, swap_out_map={})
             running = [short_seqs[len(calls) - 1]]
             return SimpleNamespace(running=running, swap_in_map={}, swap_out_map={})
@@ -1717,6 +1783,17 @@ def test_normal_prefill_can_update_running_while_long_chunker_is_active():
     assert maker.running_seqs == [short_seq]
     assert maker.long_context_chunker.enabled()
     assert maker.long_context_chunker.next_step == 0
+
+
+def test_pd_prefill_advances_long_chunks_without_entering_decode():
+    seq = _DummySeq(history_ids=0, token_ids=1024, all_multimodals={}, input_multimodals={})
+    maker = _make_policy_maker(seq)
+    maker.config.role = EngineRole.Prefill
+    maker.update_running_seqs([seq], SimpleNamespace(is_chunk=True, max_q_seqlen=512))
+    assert seq.num_history_ids == 512
+    assert maker.running_seqs == []
+    maker.update_running_seqs([seq], _fake_model_inputs())
+    assert maker.running_seqs == []
 
 
 def test_scoring_prefill_never_enters_decode_running_set():
@@ -2033,6 +2110,7 @@ def test_resumed_chunked_prefill_reindexes_old_decode_row_before_reactivation(wi
 
     seq = _DummySeq(0, 900, {}, {})
     seq.status = MessageStatus.READY  # Admission has not reactivated the new turn yet.
+    seq.kv_token_limit = 512
     peer = SimpleNamespace(status=MessageStatus.RUNNING, num_all_ids=40)
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
     maker.config = _make_inputs_maker_config()
@@ -2079,3 +2157,103 @@ def test_compact_checkpoint_export_keeps_multimodal_and_shifted_dependencies_who
     assert not span[0] - shift < plan.chunk_end < span[1]
     assert not span[0] - shift < plan.checkpoint_step < span[1]
     assert all(data.end <= plan.chunk_end for spans in (plan.multimodals or {}).values() for data in spans)
+
+
+def test_interleaved_turn_preserves_decode_and_releases_idle_budget():
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.config = SimpleNamespace(role=EngineRole.Hybrid, interleaved_prefill_tokens=256,
+                                   max_prefill_token_num=512, prefill_interval=16, max_batches=32)
+    seq = SimpleNamespace(status=MessageStatus.RUNNING)
+    maker.running_seqs = [seq]
+    maker.scheduler = SimpleNamespace(has_waiting=lambda: True, waiting=[SimpleNamespace(num_token_ids=512)])
+    maker.long_context_chunker = LongContextChunker(512)
+    maker._decode_count = 0
+    maker._decode_turn_pending = True
+    assert maker.busy_prefill_budget() == 256
+    assert not maker.do_prefill_default()
+    maker._decode_turn_pending = False
+    assert maker.do_prefill_default()
+    seq.status = MessageStatus.STOPPED
+    maker._decode_turn_pending = True
+    assert maker.busy_prefill_budget() is None
+    assert maker.do_prefill_default()
+
+
+def test_busy_dp_admission_uses_shared_phase_and_bounds_local_deferral():
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.config = SimpleNamespace(role=EngineRole.Hybrid, interleaved_prefill_tokens=256,
+                                   max_prefill_token_num=512, dp_prefill_period=4)
+    seq = SimpleNamespace(status=MessageStatus.RUNNING)
+    maker.running_seqs = [seq]
+    maker._deferred_prefill_rounds = 1
+    maker._decode_turn_pending = True  # An aligned DP turn overrides local protection.
+    for step, expected_protection in [(7, True), (8, False), (9, True)]:
+        maker._next_dp_round = step
+        assert maker.protect_decode_turn() == expected_protection
+    maker._deferred_prefill_rounds = 4
+    assert not maker.protect_decode_turn()
+    maker._deferred_prefill_rounds = 0
+    seq.status = MessageStatus.STOPPED
+    assert not maker.protect_decode_turn()
+
+
+def test_interleaved_accounting_tracks_submitted_work_and_worker_feedback():
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.config = SimpleNamespace(dp_prefill_period=2)
+    maker.scheduler = SimpleNamespace(has_waiting=lambda: True)
+    maker._decode_count = 0
+    maker._decode_turn_pending = False
+    maker._deferred_prefill_rounds = 0
+    maker.observe_dp_round(41, [object()])
+    assert maker._next_dp_round == 43
+    maker._last_forward_kind = 'long_context_chunk'
+    maker._record_interleaved_dispatch(SimpleNamespace(is_dummy=False))
+    assert (maker._decode_turn_pending, maker._next_dp_round) == (True, 44)
+    maker._last_forward_kind = 'decode'
+    maker._record_interleaved_dispatch(SimpleNamespace(is_dummy=True))
+    assert (maker._decode_turn_pending, maker._next_dp_round) == (True, None)
+    maker._last_forward_kind = None
+    maker._record_interleaved_dispatch(None)  # connector-only poll
+    assert (maker._decode_turn_pending, maker._next_dp_round) == (True, None)
+    assert maker._decode_count == 0
+    maker.observe_dp_round(43)
+    maker._last_forward_kind = 'decode'
+    maker._record_interleaved_dispatch(None)  # real decode delta
+    assert (maker._decode_turn_pending, maker._deferred_prefill_rounds, maker._next_dp_round) == (False, 1, 45)
+    assert maker._decode_count == 1
+    maker.observe_dp_round(48)
+    assert maker._next_dp_round == 49
+
+
+@pytest.mark.parametrize('peer_did_work', [False, True])
+def test_dp_feedback_across_prefetched_poll_and_idle_peer(peer_did_work):
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.update_running_seqs = Mock()
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
+    loop.inputs_maker = maker
+    loop.scheduler = Mock()
+    loop.state_checkpoints = Mock()
+    loop.executor = Mock()
+    row = SimpleNamespace(ssm_checkpoint_state_ids=None)
+    real = dict(inputs=None, delta=row, cache_inputs=None)
+    poll = dict(inputs=None, delta=None, cache_inputs=None)
+    poll_round = 40 + int(peer_did_work)
+    loop._prefetch_next_inputs = AsyncMock(side_effect=[(poll, []), (real, [row]), (None, None)])
+    loop.executor.get_output_async = AsyncMock(side_effect=[
+        BatchedOutputs(None, None, dp_schedule_round=r) for r in (40, poll_round, 46)
+    ])
+    current = asyncio.run(loop._main_loop_get_outputs([row], real))
+    assert maker._next_dp_round is None
+    current = asyncio.run(loop._main_loop_get_outputs(current[1], current[0]))
+    assert maker._next_dp_round == poll_round + 2
+    asyncio.run(loop._main_loop_get_outputs(current[1], current[0]))
+    assert maker._next_dp_round == 47
+
+    loop.has_runable_event = SimpleNamespace(has_unfinished=lambda: False, wait=AsyncMock())
+    loop._prefill_stall = (1.0, 5.0)
+    loop._sleep_requested = False
+    maker.send_next_inputs = AsyncMock(return_value=(None, None))
+    asyncio.run(loop._main_loop_try_send_next_inputs())
+    assert maker._next_dp_round is None
+    assert loop._prefill_stall is None

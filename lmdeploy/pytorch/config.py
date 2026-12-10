@@ -213,6 +213,12 @@ class CacheConfig:
     def __post_init__(self):
         """Post init."""
         assert self.dcp >= 1, 'invalid dcp'
+        if self.migration_backend == MigrationBackend.Mooncake:
+            if self.dcp != 1 or self.num_cpu_blocks:
+                raise ValueError('Mooncake PD requires DCP=1 and GPU-only cache allocation.')
+            if (self.role == EngineRole.Decode and self.use_mooncake_store
+                    and self.kv_transfer_config.kv_role != 'kv_producer'):
+                raise ValueError('Mooncake PD decode Store must use kv_producer.')
         assert self.prefix_cache_state_budget >= 0, 'invalid prefix_cache_state_budget'
         assert self.prefix_cache_decode_state_interval >= 0, 'invalid prefix_cache_decode_state_interval'
         assert self.prefill_save_alignment > 0, 'invalid prefill_save_alignment'
@@ -312,8 +318,6 @@ class DistConfig:
         assert self.dp_rank < self.dp
         assert self.dp >= 1
         assert self.dcp >= 1
-        if self.dcp > 1:
-            assert self.dp == 1 and self.ep == 1, 'DCP currently requires dp=1 and ep=1'
 
         dp = self.dp
         tp = self.tp
@@ -342,8 +346,14 @@ class DistConfig:
         # attn tp
         self.attn_tp = self.attn_tp or self.world_size // dp
         self.tp = self.attn_tp
-        assert self.attn_tp % self.dcp == 0, (
-            f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
+        if self.dcp > 1:
+            if self.attn_tp * dp != world_size:
+                raise ValueError(f'DCP requires attn_tp ({self.attn_tp}) times dp ({dp}) '
+                                 f'to equal world_size ({world_size})')
+            assert self.attn_tp % self.dcp == 0, (
+                f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
+            if ep > 1 and self.moe_tp != 1:
+                raise ValueError('DCP with expert parallelism requires moe_tp_size=1')
         if self.mlp_tp > 1:
             assert (self.mlp_tp >= self.attn_tp
                     and self.mlp_tp % self.attn_tp == 0), (f'mlp_tp {self.mlp_tp}, attn_tp {self.attn_tp}')
@@ -538,6 +548,10 @@ class SSMStateCapacity:
                           runtime_is_auxiliary: bool = False) -> 'SSMStateCapacity':
         """Normalize default state slots and derive capacity for a stateful
         target."""
+        # Prefill publishes one final state per chunk and never verifies draft
+        # tokens. Its MTP model still runs the prefix, but needs no candidate bank.
+        if cache.role == EngineRole.Prefill:
+            max_update_tokens = 1
         # CacheConfig.states_shapes is populated later than executor selection.
         store_budget = (cache.mooncake_state_save_slots
                         if cache.use_mooncake_store and cache.kv_transfer_config.is_kv_producer else 0)
@@ -807,6 +821,7 @@ class ModelConfig:
             hf_config,
             model_path,
             tp=tp,
+            dcp=dist_config.dcp,
             is_draft_model=is_draft_model,
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
@@ -835,7 +850,7 @@ class ModelConfig:
                 replicas = model_config.num_replicate_key_value_heads
                 assert replicas % dist_config.dcp == 0, (
                     'GQA DCP groups must share replicated KV heads: '
-                    f'KV replication factor {replicas} must be divisible by dcp {dist_config.dcp}')
+                    f'KV replication factor {replicas} at attn_tp {tp} must be divisible by dcp {dist_config.dcp}')
             assert model_config.sliding_window < 0, 'DCP does not support sliding-window attention'
             if model_config.mla_index_topk is not None:
                 from lmdeploy.pytorch import envs

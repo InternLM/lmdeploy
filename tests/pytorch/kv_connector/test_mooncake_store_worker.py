@@ -1908,6 +1908,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     agent.dist_config = SimpleNamespace(world_size=2, dp=1)
     agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object())
     agent.memdecode_agent = None
+    agent.pd_runtime = None
     model = torch.nn.Linear(1, 1)
     model.load_weights = lambda weights: model.load_state_dict(dict(weights), strict=False)
     agent.patched_model = SimpleNamespace(get_model=lambda: model)
