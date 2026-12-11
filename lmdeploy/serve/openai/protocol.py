@@ -571,6 +571,7 @@ class UpdateParamsRequest(BaseModel):
 class UpdateWeightsFromIPCRequest(BaseModel):
     """Receive checkpoint-engine CUDA IPC handles keyed by device UUID."""
     zmq_handles: dict[str, str]
+    weight_version: str | None = Field(default=None, min_length=1)
 
 
 class UpdateWeightsFromIPCStatus(BaseModel):
@@ -606,6 +607,8 @@ class UpdateWeightsFromDistributedRequest(BaseModel):
     group_name: str
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False  # trigger mod.update_weights() finalization when True
+
+    weight_version: str | None = None
 
 
 class DestroyWeightsUpdateGroupRequest(BaseModel):

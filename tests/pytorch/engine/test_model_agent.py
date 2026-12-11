@@ -2278,16 +2278,16 @@ class TestModelAgentWakeup:
     @pytest.mark.parametrize('tags', [None, ['weights', 'kv_cache'], ['kv_cache', 'weights']])
     def test_pending_shared_commit_rejects_level2_wakeup_before_rebuilding(self, tags):
         agent, events, _, _ = self._make_level2_agent((256, 128))
-        agent._rl_store_needs_shared_commit = True
+        agent._rl_store_needs_commit = True
 
-        with pytest.raises(RuntimeError, match='successful full IPC'):
+        with pytest.raises(RuntimeError, match='successful full weight commit'):
             agent.wakeup(tags)
 
         assert not events
         assert next(agent.patched_model.get_model().parameters()).is_meta
         agent.wakeup(['weights'])
         assert events.count('build_model') == 1
-        assert agent._rl_store_needs_shared_commit
+        assert agent._rl_store_needs_commit
 
     def test_level2_wakeup_rejects_changed_cache_block_sizes(self):
         agent, events, _, _ = self._make_level2_agent((512, 128))
@@ -2480,25 +2480,47 @@ class TestCheckpointEngineWeightUpdate:
         agent.reset_graph_runner = lambda: events.append('reset_graph_runner')
         return agent
 
-    def test_update_receives_buckets_and_finalizes_once(self, monkeypatch):
+    @pytest.mark.parametrize('store,version,fail', [
+        (False, None, None), (True, None, None), (True, 'step-42', None),
+        (True, 'step-42', 'transfer'), (True, 'step-42', 'last-bucket'), (True, 'step-42', 'graph'),
+    ])
+    @pytest.mark.parametrize('shared', [False, True])
+    def test_update_receives_buckets_and_finalizes_once(self, monkeypatch, store, version, fail, shared):
         from lmdeploy.pytorch.engine.model_agent import agent as agent_module
         from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
 
         events = []
         agent = self._make_agent(events)
 
-        class _Context:
-            pass
-
-        context = _Context()
+        extra = {'rl_weight_versioning': True, 'rl_share_across_engines': shared, 'weight_version': 'previous'}
+        if store:
+            agent.cache_config.kv_transfer_config = SimpleNamespace(kv_connector='MooncakeStoreConnector',
+                                                                    kv_connector_extra_config=extra)
+            agent.kv_connector = None
+            agent.dist_config = SimpleNamespace(world_size=1)
+            agent.dist_ctx = SimpleNamespace(rank=0)
+        context = object()
+        agent._checkpoint_engine_zmq_ctx = context
 
         def _update_weights_from_ipc(zmq_ctx, zmq_handle, device_id, *, run, post_hook):
-            events.append(('receiver', zmq_ctx, zmq_handle, device_id))
-            run([('model.weight', torch.ones(1))])
-            post_hook()
+            events.append(('receiver', zmq_ctx.context if store else zmq_ctx, zmq_handle, device_id))
+            if fail == 'last-bucket':
+                # CE 0.4.2 may consume a final bucket error while closing its socket.
+                agent.patched_model.model.load_weights = Mock(side_effect=RuntimeError('injected last-bucket failure'))
+                with pytest.raises(RuntimeError, match='injected'):
+                    run([('model.weight', torch.ones(1))])
+            else:
+                run([('model.weight', torch.ones(1))])
+            if store:
+                assert not agent.can_reuse_weight_version('previous')
+            if fail == 'transfer':
+                raise RuntimeError('injected transfer failure after a bucket')
+            if fail == 'graph':
+                agent.reset_graph_runner = Mock(side_effect=RuntimeError('injected graph failure'))
+            if post_hook is not None:
+                post_hook()
 
         modules = {
-            'zmq': SimpleNamespace(Context=lambda: context),
             'checkpoint_engine.worker': SimpleNamespace(update_weights_from_ipc=_update_weights_from_ipc),
         }
         monkeypatch.setattr(agent_module.importlib, 'import_module', lambda name: modules[name])
@@ -2510,9 +2532,18 @@ class TestCheckpointEngineWeightUpdate:
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('synchronize'))
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('empty_cache'))
         request = UpdateWeightsFromIPCRequest(
-            zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'})
+            zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'}, weight_version=version)
 
         success, message = agent.update_weights_from_ipc(request)
+        if fail:
+            assert not success and f'injected {fail} failure' in message
+            assert extra['weight_version'] == 'previous' and not agent.can_reuse_weight_version('previous')
+            assert ('module_update_weights' in events) == (fail == 'graph')
+            return
+        if store:
+            committed = extra['weight_version']
+            assert committed == version if version is not None else committed not in (None, '', 'previous')
+            assert agent.can_reuse_weight_version(committed)
 
         assert success is True
         assert message == 'Succeeded to update weights from checkpoint-engine IPC.'
@@ -2532,12 +2563,12 @@ class TestCheckpointEngineWeightUpdate:
 
         events = []
         agent = self._make_agent(events)
+        agent._checkpoint_engine_zmq_ctx = object()
 
         def _update_weights_from_ipc(_ctx, _handle, device_id, *, run, post_hook):
             run([('model.weight', torch.ones(1))])
 
         modules = {
-            'zmq': SimpleNamespace(Context=lambda: object()),
             'checkpoint_engine.worker': SimpleNamespace(update_weights_from_ipc=_update_weights_from_ipc),
         }
         monkeypatch.setattr(agent_module.importlib, 'import_module', lambda name: modules[name])
@@ -2855,3 +2886,52 @@ def test_replayssm_validates_bound_worker_device_before_model_build(monkeypatch)
     with pytest.raises(ValueError, match='every worker.*SM80'):
         BaseModelAgent._build_model(agent)
     assert checked == [torch.device('cuda:3')]
+
+
+@pytest.mark.parametrize('good_first', [False, True])
+def test_checkpoint_engine_final_extraction_failure_never_commits(monkeypatch, good_first):
+    """CE 0.4.2 may finish normally after sending a final bucket error."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import zmq
+
+    from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
+
+    worker = pytest.importorskip('checkpoint_engine.worker')
+    events = []
+    agent = TestCheckpointEngineWeightUpdate._make_agent(events)
+    extra = {'rl_weight_versioning': True, 'rl_share_across_engines': False, 'weight_version': 'v1'}
+    agent.cache_config.kv_transfer_config = SimpleNamespace(kv_connector='MooncakeStoreConnector',
+                                                            kv_connector_extra_config=extra)
+    agent.dist_config = SimpleNamespace(world_size=1)
+    agent.kv_connector = None
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: SimpleNamespace(uuid='test'))
+    monkeypatch.setattr(worker, '_rebuild_ipc', lambda *_: torch.zeros(4, dtype=torch.uint8))
+    monkeypatch.setattr(worker, 'DeviceManager', lambda: SimpleNamespace(device_module=Mock()))
+    endpoint = 'inproc://ce-final-extraction-error'
+    with zmq.Context() as ctx, ctx.socket(zmq.REQ) as ps, ThreadPoolExecutor(max_workers=1) as pool:
+        # Bound both sides so a broken handshake fails rather than hanging CI.
+        ctx.setsockopt(zmq.RCVTIMEO, 5000)
+        ps.setsockopt(zmq.RCVTIMEO, 5000)
+        ps.bind(endpoint)
+        agent._checkpoint_engine_zmq_ctx = ctx
+        request = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-test': endpoint}, weight_version='v2')
+        result = pool.submit(agent.update_weights_from_ipc, request)
+        ps.send_pyobj(())
+        assert ps.recv() == b''
+        desc = dict(name='weight', dtype=torch.float32, offset=0, shape=[1])
+        if good_first:
+            ps.send_pyobj([desc])
+            assert ps.recv() == b''
+        ps.send_pyobj([dict(desc, shape=[2])])  # 8 bytes requested from a 4-byte IPC buffer.
+        assert b'RuntimeError' in ps.recv()
+        for _ in range(2):  # 0.4.2 PS ignores that last error, releases, then finalizes.
+            ps.send_pyobj(None)
+            assert ps.recv() == b''
+        ok, message = result.result(timeout=5)
+    assert not ok and 'shape' in message
+    assert events.count(('load_weights', ['weight'])) == int(good_first)
+    assert 'module_update_weights' not in events
+    assert extra['weight_version'] == 'v1'
+    assert not agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')

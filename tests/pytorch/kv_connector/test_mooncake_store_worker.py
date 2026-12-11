@@ -1975,7 +1975,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     assert model.weight.item() == 7
     with pytest.raises(ValueError, match='disagree'):
         update([], finished=True, version='rejected')
-    with pytest.raises(RuntimeError, match='successful full IPC'):
+    with pytest.raises(RuntimeError, match='successful full weight commit'):
         agent.wakeup(['kv_cache'])
     assert agent.state.is_sleeping and agent.kv_connector is None
     assert extra['weight_version'] == private_version != 'old'

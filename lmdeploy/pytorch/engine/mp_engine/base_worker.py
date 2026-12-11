@@ -219,9 +219,16 @@ class EngineWorkerBase:
         """
         return self.engine.p2p_drop_connect(drop_conn_request)
 
-    async def sleep(self, level: int = 1):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check whether this engine can reuse the requested Store version."""
+        return await self.engine.can_reuse_weight_version(weight_version)
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """sleep."""
-        return await self.engine.sleep(level)
+        if weight_version is None:
+            await self.engine.sleep(level)
+        else:
+            await self.engine.sleep(level, weight_version=weight_version)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""

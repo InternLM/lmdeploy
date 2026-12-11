@@ -741,12 +741,21 @@ class Engine(EngineBase):
         logger.info('PyTorch engine sleep cleanup cancelled %s active responses and ended %s sessions.',
                     num_cancelled, len(session_ids))
 
-    async def sleep(self, level: int = 1):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check whether the executor can reuse the requested Store version."""
+        return await self.executor.can_reuse_weight_version(weight_version)
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         logger.info('PyTorch engine sleep requested: level=%s.', level)
         previous_tags = self._sleeping_tags.copy()
         newly_blocked = {kind for kind in _INPUT_REQUEST_TYPES if not self.req_manager.is_request_blocked(kind)}
         # log sleep tags so we can resume at the right condition in wakeup.
+        if weight_version is not None:
+            if level != 1 or not weight_version:
+                raise ValueError('Committed-weight reuse requires level 1 and a non-empty weight_version')
+            if not await self.can_reuse_weight_version(weight_version):
+                raise ValueError('Expected weight version is not committed on every worker')
         self._sleeping_tags = _SLEEPING_TAGS.copy()
         # block ADD_MESSAGE and ADD_SESSION
         self._block_new_inputs()
@@ -765,7 +774,10 @@ class Engine(EngineBase):
             if self._engine_loop is not None and not previous_tags:
                 self._engine_loop.resume_from_sleep()
             raise
-        await self.executor.sleep(level)
+        if weight_version is None:
+            await self.executor.sleep(level)
+        else:
+            await self.executor.sleep(level, weight_version=weight_version)
         self.scheduler.reset_cache_after_worker_drain()
         self.engine_conn.reset()
         if self._engine_loop is not None:

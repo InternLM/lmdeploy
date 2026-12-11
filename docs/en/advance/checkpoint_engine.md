@@ -142,6 +142,13 @@ def request_lmdeploy(socket_paths):
     response.raise_for_status()
 ```
 
+With RL Mooncake Store versioning enabled, the callback can also send
+`json={'zmq_handles': handles, 'weight_version': version}` for either Broadcast
+or P2P. Generate one non-empty version per full refresh and pass the same value
+to every target endpoint. Wait for all HTTP callbacks to succeed before using
+that version for shared cache reuse. Omitting the field keeps the existing
+engine-private version behavior. It is not the ParameterServer checkpoint name.
+
 Register and gather the checkpoint using checkpoint-engine before calling
 `update` as documented by its `ParameterServer` API. Split checkpoint files or
 tensor names deterministically across ParameterServer ranks.

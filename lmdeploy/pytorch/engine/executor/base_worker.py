@@ -152,9 +152,16 @@ class WorkerWrapperBase:
         """warmup."""
         self.model_agent.warmup()
 
-    async def sleep(self, level: int = 1):
+    def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check the committed Store version on this worker."""
+        return self.model_agent.can_reuse_weight_version(weight_version)
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
-        await self.model_agent.sleep(level)
+        if weight_version is None:
+            await self.model_agent.sleep(level)
+        else:
+            await self.model_agent.sleep(level, weight_version=weight_version)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""

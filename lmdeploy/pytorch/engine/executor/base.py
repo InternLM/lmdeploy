@@ -201,7 +201,12 @@ class ExecutorBase:
         """warmup."""
         raise NotImplementedError('Not Implemented.')
 
-    async def sleep(self, level: int = 1):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check the expected Store version without changing sleep or session
+        state."""
+        raise NotImplementedError
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         raise NotImplementedError('Not Implemented.')
 

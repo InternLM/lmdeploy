@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 from collections import deque
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -220,3 +220,13 @@ def test_ray_executor_sleep_clears_dropped_output_steps(ray_components):
         KVConnectorOutput(finished_receiving={11}),
     ])
     assert output.finished_receiving is None
+
+
+@pytest.mark.parametrize('votes,expected', [([True, True], True), ([True, False], False), ([], False)])
+def test_versioned_sleep_requires_every_worker(ray_components, votes, expected):
+    _, _, cls = ray_components
+    executor = cls.__new__(cls)
+    executor.collective_rpc_async = AsyncMock(return_value=votes)
+
+    assert asyncio.run(executor.can_reuse_weight_version('v1')) is expected
+    executor.collective_rpc_async.assert_awaited_once_with('can_reuse_weight_version', ('v1', ))

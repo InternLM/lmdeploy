@@ -18,6 +18,7 @@ import numpy as np
 import pybase64
 import torch
 import torch.distributed as dist
+import zmq
 from torch.profiler import record_function
 from tqdm.auto import tqdm
 
@@ -70,6 +71,33 @@ logger = get_logger('lmdeploy')
 _H2D_TRANSFER_KEY = '_h2d_transfer'
 _H2D_INPUT_KEYS = ('inputs', 'delta', 'cache_inputs', 'sampling_inputs', 'stopping_criteria', 'extra_inputs')
 _MTP_CACHE_PREFIX = 'mtp.'
+
+
+class _CheckpointReplyMonitor:
+    """Observe CE bucket acknowledgments without changing its ZMQ handshake."""
+
+    def __init__(self, context):
+        """Scope errors to this one update, not the reusable worker context."""
+        self.context = context
+        self.error = None
+
+    def socket(self, socket_type):
+        """Keep the first error even if the parameter server ignores the last
+        reply."""
+        monitor = self
+
+        class ReplySocket(zmq.Socket):
+            """CE acknowledges success with empty bytes and failure with a
+            traceback."""
+
+            def send(self, data, *args, **kwargs):
+                """Forward the reply, including failures before the load
+                callback."""
+                if data and monitor.error is None:
+                    monitor.error = bytes(data).decode(errors='replace')
+                return super().send(data, *args, **kwargs)
+
+        return self.context.socket(socket_type, socket_class=ReplySocket)
 
 
 @dataclass
@@ -471,6 +499,7 @@ class BaseModelAgent:
         # update_params_ipc_buffer
         self._update_params_ipc_tensor: torch.Tensor | None = None
         self._update_params_ipc_event: torch.cuda.Event | None = None
+        self._rl_store_needs_commit = misc_config.empty_init and self._rl_store_versioning_enabled()
         self._checkpoint_engine_zmq_ctx: Any = None
 
         # disaggregated weight-update process groups, keyed by group_name
@@ -2025,13 +2054,24 @@ class BaseModelAgent:
                 dist.broadcast_object_list(values, src=0, group=self.dist_ctx.cpu_group)
             version = values[0]
         transfer.kv_connector_extra_config['weight_version'] = version
-        self._rl_store_needs_shared_commit = bool(shared and reason == 'sleep')
+        # Rotating the namespace on sleep does not finish a partial update.
+        if reason == 'weights':
+            self._rl_store_needs_commit = False
+        elif shared:
+            self._rl_store_needs_commit = True
         logger.info('RL Mooncake Store namespace invalidated: reason=%s version=%s', reason, version)
+
+    def _begin_rl_store_weight_update(self):
+        """Block KV reuse until the next commit, even for engine-private
+        namespaces."""
+        self._check_rl_store_weights_update()
+        if self._rl_store_versioning_enabled():
+            self._rl_store_needs_commit = True
 
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str):
         """Load one externally supplied bucket into the target and draft
         models."""
-        self._check_rl_store_weights_update()
+        self._begin_rl_store_weight_update()
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         main_weights, draft_weights = self._split_updated_weights(weights)
@@ -2043,14 +2083,16 @@ class BaseModelAgent:
             logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
             target.load_weights(iter(renamed))
 
-    def _finalize_updated_weights(self):
-        """Finalize module-specific weights and invalidate captured graphs."""
+    def _finalize_updated_modules(self):
+        """Finalize refreshed target and draft weights before graph reuse."""
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         for target in filter(None, [model, spec_model]):
             process_weights_after_loading(target)
             torch.cuda.synchronize()
-        self._advance_rl_store_weight_version()
+
+    def _refresh_updated_graphs(self):
+        """Reset stale graphs and warm active prefill plans when needed."""
         # FusedMoE finalization may replace Parameter objects, so captured
         # graphs must not retain pointers to the previous weights.
         self.reset_graph_runner()
@@ -2059,6 +2101,18 @@ class BaseModelAgent:
         # warmed by KV-cache wakeup instead.
         if not self.state.is_sleeping and self.patched_model.get_prefill_warmup_token_sizes():
             self.warmup()
+
+    def _finalize_updated_weights(self, weight_version: str | None = None):
+        """Finalize module-specific weights and invalidate captured graphs."""
+        local_error = None
+        try:
+            self._finalize_updated_modules()
+            self._refresh_updated_graphs()
+        except Exception as exc:
+            if not self._rl_store_versioning_enabled():
+                raise
+            local_error = f'{type(exc).__name__}: {exc}'
+        self._advance_rl_store_weight_version(version=weight_version, local_error=local_error)
 
     def get_checkpoint_engine_status(self) -> dict[str, Any]:
         """Return local readiness for checkpoint-engine CUDA IPC updates."""
@@ -2102,6 +2156,58 @@ class BaseModelAgent:
                 'rank': self.rank,
             }
 
+    def _receive_checkpoint_weights(self, request: UpdateWeightsFromIPCRequest, local_error: str | None,
+                                    versioned: bool):
+        """Complete this worker's CE handshake and finalization before the rank
+        vote."""
+        if versioned and local_error is None:
+            try:
+                self._begin_rl_store_weight_update()
+            except RuntimeError as exc:
+                local_error = str(exc)  # Reject the write, but finish the handshake.
+
+        worker = importlib.import_module('checkpoint_engine.worker')
+        if self._checkpoint_engine_zmq_ctx is None:
+            self._checkpoint_engine_zmq_ctx = zmq.Context()
+
+        device_id = torch.cuda.current_device()
+        device_uuid = f'GPU-{torch.cuda.get_device_properties(device_id).uuid!s}'
+        try:
+            zmq_handle = request.zmq_handles[device_uuid]
+        except KeyError as e:
+            raise ValueError(
+                f'No checkpoint-engine ZMQ handle for local device {device_uuid}. '
+                f'Available devices: {sorted(request.zmq_handles)}') from e
+
+        ctx = self._checkpoint_engine_zmq_ctx
+        if versioned:
+            ctx = _CheckpointReplyMonitor(ctx)
+
+        def _load_weights(weights):
+            nonlocal local_error
+            if local_error is not None:
+                raise RuntimeError(local_error)
+            try:
+                self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
+            except Exception as exc:
+                local_error = f'{type(exc).__name__}: {exc}'
+                raise
+
+        worker.update_weights_from_ipc(
+            ctx,
+            zmq_handle,
+            device_id=device_id,
+            run=_load_weights,
+            post_hook=None if versioned else self._finalize_updated_weights,
+        )
+        if versioned:
+            local_error = local_error or ctx.error
+        if local_error is not None:
+            raise RuntimeError(local_error)
+        if versioned:
+            self._finalize_updated_modules()
+            self._refresh_updated_graphs()
+
     @torch.inference_mode()
     def update_weights_from_ipc(self,
                                 request: UpdateWeightsFromIPCRequest,
@@ -2109,35 +2215,19 @@ class BaseModelAgent:
         """Receive weight buckets through checkpoint-engine CUDA IPC."""
         with self.all_context():
             try:
-                zmq = importlib.import_module('zmq')
-                worker = importlib.import_module('checkpoint_engine.worker')
-                if self._checkpoint_engine_zmq_ctx is None:
-                    self._checkpoint_engine_zmq_ctx = zmq.Context()
-
-                device_id = torch.cuda.current_device()
-                device_uuid = f'GPU-{torch.cuda.get_device_properties(device_id).uuid!s}'
+                versioned = self._rl_store_versioning_enabled()
+                local_error = None
                 try:
-                    zmq_handle = request.zmq_handles[device_uuid]
-                except KeyError as e:
-                    raise ValueError(
-                        f'No checkpoint-engine ZMQ handle for local device {device_uuid}. '
-                        f'Available devices: {sorted(request.zmq_handles)}') from e
+                    self._receive_checkpoint_weights(request, reject_reason, versioned)
+                except Exception as exc:
+                    if not versioned:
+                        raise
+                    local_error = f'{type(exc).__name__}: {exc}'
 
-                def _load_weights(weights: list[tuple[str, torch.Tensor]]):
-                    if reject_reason is not None:
-                        raise RuntimeError(reject_reason)
-                    self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
-
-                def _post_hook():
-                    self._finalize_updated_weights()
-
-                worker.update_weights_from_ipc(
-                    self._checkpoint_engine_zmq_ctx,
-                    zmq_handle,
-                    device_id=device_id,
-                    run=_load_weights,
-                    post_hook=_post_hook,
-                )
+                if versioned:
+                    # Vote after the IPC handshake: a rank whose transfer failed may
+                    # never enter CE's post_hook. The HTTP callback still waits for commit.
+                    self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update weights from checkpoint-engine IPC.'
             except Exception as e:  # noqa: BLE001
@@ -2189,11 +2279,7 @@ class BaseModelAgent:
             return [(k, _construct(v)) for k, v in weights]
 
         def _apply_bucket():
-            self._check_rl_store_weights_update()
-            # A second update can start after a successful commit but before KV wakeup.
-            if (self._rl_store_versioning_enabled()
-                    and self.cache_config.kv_transfer_config.kv_connector_extra_config.get('rl_share_across_engines')):
-                self._rl_store_needs_shared_commit = True
+            self._begin_rl_store_weight_update()
             # After deserialization, weights is a dict with following keys:
             # - metadata: List[FlattenedTensorMetadata]
             # - flattened_tensor: the flattened tensor for weights, optional
@@ -2290,6 +2376,8 @@ class BaseModelAgent:
 
             device = torch.cuda.current_device()
             try:
+                # The trainer may already be broadcasting. Drain its bucket before
+                # checking Store admission, but never write rejected tensors.
                 if request.names:
                     named_tensors = []
                     for name, dtype_str, shape in zip(request.names, request.dtypes, request.shapes):
@@ -2311,10 +2399,17 @@ class BaseModelAgent:
                 else:
                     weights = []
 
-                self._load_updated_weight_bucket(weights, 'update_weights_from_distributed')
+                try:
+                    self._load_updated_weight_bucket(weights, 'update_weights_from_distributed')
+                except Exception as exc:
+                    if request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1:
+                        # Peers that loaded successfully will vote after finalization.
+                        self._advance_rl_store_weight_version(version=request.weight_version,
+                                                              local_error=f'{type(exc).__name__}: {exc}')
+                    raise
 
                 if request.finished:
-                    self._finalize_updated_weights()
+                    self._finalize_updated_weights(weight_version=request.weight_version)
 
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update parameter online.'
@@ -2339,11 +2434,23 @@ class BaseModelAgent:
             logger.exception(msg)
             return False, msg
 
+    def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check for a matching Store version with no pending commit."""
+        if not self._rl_store_versioning_enabled() or getattr(self, '_rl_store_needs_commit', False):
+            return False
+        extra = self.cache_config.kv_transfer_config.kv_connector_extra_config
+        return bool(weight_version) and extra.get('weight_version') == weight_version
+
     @torch.inference_mode()
-    async def sleep(self, level: int = 1):
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         if self.memdecode_agent is not None:
             raise NotImplementedError('MemDecode sleep/wakeup is not supported yet.')
+        if weight_version is not None:
+            if level != 1 or not isinstance(weight_version, str) or not weight_version:
+                raise ValueError('Committed-weight reuse requires level 1 and a non-empty weight_version')
+            if not self.can_reuse_weight_version(weight_version):
+                raise RuntimeError('Committed-weight reuse requires a successful Store weight commit')
         self.state.is_sleeping = True
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()
@@ -2352,7 +2459,8 @@ class BaseModelAgent:
         # connector threads that still reference registered cache addresses.
         self.shutdown_kv_connector()
         self._close_pd_runtime()
-        self._advance_rl_store_weight_version(reason='sleep')
+        if weight_version is None:
+            self._advance_rl_store_weight_version(reason='sleep')
         self.cache_engine = None
         self.pd_runtime = None
         self.state_cache_engine = None
@@ -2404,8 +2512,8 @@ class BaseModelAgent:
         if tags is None:
             tags = ['weights', 'kv_cache']
 
-        if 'kv_cache' in tags and getattr(self, '_rl_store_needs_shared_commit', False):
-            raise RuntimeError('Shared RL Store KV wakeup requires a successful full IPC weight commit')
+        if 'kv_cache' in tags and getattr(self, '_rl_store_needs_commit', False):
+            raise RuntimeError('RL Store KV wakeup requires a successful full weight commit')
 
         if 'weights' in tags:
             device = next(self.patched_model.get_model().parameters()).device
