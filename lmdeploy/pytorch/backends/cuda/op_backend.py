@@ -170,7 +170,7 @@ class CudaOpsBackend(DefaultOpsBackend):
             )
         if isinstance(spec, LinearBlockedF8BuildSpec):
             from .blockedf8_modules import _build_linear_blocked_f8
-            return cast(ImplT, _build_linear_blocked_f8(spec))
+            return cast(ImplT, _build_linear_blocked_f8(spec, enable_deterministic=enable_deterministic))
         if isinstance(spec, LinearStaticF8BuildSpec):
             from .static_fp8_modules import TritonLinearStaticF8Impl
             return cast(
