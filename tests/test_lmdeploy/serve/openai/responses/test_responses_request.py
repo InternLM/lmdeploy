@@ -245,6 +245,65 @@ def test_responses_attaches_function_call_to_preceding_assistant_message():
     ]
 
 
+def test_responses_merges_function_call_with_following_assistant_message():
+    request = ResponsesRequest(
+        model='fake-model',
+        input=[
+            {
+                'type': 'message',
+                'role': 'user',
+                'content': 'Search for lmdeploy.',
+            },
+            {
+                'type': 'function_call',
+                'call_id': 'call_123',
+                'name': 'search',
+                'arguments': '{"query":"lmdeploy"}',
+            },
+            {
+                'type': 'message',
+                'role': 'assistant',
+                'content': [{
+                    'type': 'output_text',
+                    'text': 'Let me look it up. ',
+                    'annotations': [],
+                }],
+            },
+            {
+                'type': 'function_call_output',
+                'call_id': 'call_123',
+                'output': '{"result":"ok"}',
+            },
+        ],
+    )
+
+    # A Responses history may list a function call before the assistant text
+    # from the same turn. It still belongs in one chat assistant message.
+    assert messages_from_input(request) == [
+        {
+            'role': 'user',
+            'content': 'Search for lmdeploy.',
+        },
+        {
+            'role': 'assistant',
+            'content': 'Let me look it up. ',
+            'tool_calls': [{
+                'id': 'call_123',
+                'type': 'function',
+                'function': {
+                    'name': 'search',
+                    'arguments': '{"query":"lmdeploy"}',
+                },
+            }],
+        },
+        {
+            'role': 'tool',
+            'tool_call_id': 'call_123',
+            'content': '{"result":"ok"}',
+        },
+    ]
+
+
 def test_responses_groups_parallel_function_calls_into_one_message():
     request = ResponsesRequest(
         model='fake-model',
