@@ -8,14 +8,13 @@ from http import HTTPStatus
 
 import shortuuid
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
 
-from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 from lmdeploy.serve.core.chat_runner import (
     ChatRunner,
     ChatRunnerOptions,
 )
 from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.core.pd import parse_pd_request
 from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.endpoints.common import validate_request
 from lmdeploy.serve.openai.errors import (
@@ -135,16 +134,12 @@ def register(router: APIRouter, server_context) -> None:
         - **frequency_penalty** (replaced with repetition_penalty)
         """
         json_request = await raw_request.json()
-        migration_request = json_request.get('migration_request')
+        try:
+            pd_options = parse_pd_request(json_request, server_context.engine_config, allow_legacy=True)
+        except RequestError as error:
+            return create_request_error_response(error)
+        migration_request = pd_options['migration_request']
         if migration_request:
-            try:
-                migration_request = MigrationRequest.model_validate(migration_request)
-            except ValueError as error:
-                return create_error_response(HTTPStatus.BAD_REQUEST, str(error))
-            if (migration_request.handoff is not None and migration_request.handoff.multimodal_spans
-                    and migration_request.prompt_token_ids is None):
-                return create_error_response(HTTPStatus.BAD_REQUEST,
-                                             'Multimodal PD requires the expanded prompt_token_ids from Prefill.')
             if (migration_request.handoff is not None and migration_request.prompt_token_ids is not None
                     and not request.messages and request.image_data is None):
                 # Validate processed raw-ID requests without requiring their original media payload.
@@ -193,18 +188,7 @@ def register(router: APIRouter, server_context) -> None:
                     })
                 resolved_input_ids = None  # image_data conversion takes over
 
-        json_request.pop('migration_request', None)
-        with_cache = json_request.pop('with_cache', False)
-        preserve_cache = json_request.pop('preserve_cache', False)
-        pd_prefill = json_request.pop('pd_prefill', False)
-        if migration_request:
-            if migration_request.handoff is not None and migration_request.prompt_token_ids is not None:
-                # Keep messages/tools for response parsing, but reuse P's exact
-                # tokenization. The engine verifies the handoff prompt digest.
-                resolved_input_ids = migration_request.prompt_token_ids
-                # IDs now belong to the input; do not copy them again with the
-                # generation config or send a duplicate through engine RPC.
-                migration_request.prompt_token_ids = None
+        with_cache = pd_options['with_cache']
 
         model_name = request.model
         adapter_name = None
@@ -236,13 +220,12 @@ def register(router: APIRouter, server_context) -> None:
                     gen_config_kwargs=dict(
                         logits_processors=logits_processors,
                         random_seed=request.seed,
-                        migration_request=migration_request,
-                        with_cache=with_cache,
-                        preserve_cache=preserve_cache,
-                        pd_prefill=pd_prefill,
+                        **pd_options,
                     ),
                 ),
             )
+            if pd_options['pd_prefill']:
+                return await chat_runner.collect_prefill(raw_request)
         except RequestError as error:
             return create_request_error_response(error)
         # request is normalized and may be adjusted by the parser
@@ -429,8 +412,4 @@ def register(router: APIRouter, server_context) -> None:
             response['remote_token_ids'] = remote_token_ids
             response['pd_handoff'] = res.pd_handoff
 
-        if pd_prefill:
-            # model_dump already produced JSON-compatible values. Avoid
-            # FastAPI walking every prompt token again in jsonable_encoder.
-            return JSONResponse(response)
         return response
