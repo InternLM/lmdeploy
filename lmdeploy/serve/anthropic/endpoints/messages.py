@@ -89,7 +89,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             chat_template_kwargs=template_kwargs,
         )
         try:
-            pd_options = parse_pd_request(await raw_request.json())
+            pd_options = parse_pd_request(await raw_request.json(), server_context.engine_config)
             chat_runner = await ChatRunner.prepare(
                 server_context,
                 openai_request,

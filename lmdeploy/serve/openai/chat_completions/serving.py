@@ -135,7 +135,7 @@ def register(router: APIRouter, server_context) -> None:
         """
         json_request = await raw_request.json()
         try:
-            pd_options = parse_pd_request(json_request)
+            pd_options = parse_pd_request(json_request, server_context.engine_config, allow_legacy=True)
         except RequestError as error:
             return create_request_error_response(error)
         migration_request = pd_options['migration_request']

@@ -36,7 +36,7 @@ class OpenAIServingResponses:
         warn_ignored_request_fields(request)
 
         try:
-            pd_options = parse_pd_request(await raw_request.json())
+            pd_options = parse_pd_request(await raw_request.json(), self.server_context.engine_config)
             chat_runner = await ChatRunner.prepare(
                 self.server_context,
                 request_context.chat_request,

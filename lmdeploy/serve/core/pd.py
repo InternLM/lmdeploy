@@ -4,6 +4,8 @@
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictBool, ValidationError
 
+from lmdeploy.messages import PytorchEngineConfig, TurbomindEngineConfig
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
 
@@ -15,9 +17,12 @@ class PDRequest(BaseModel):
     migration_request: MigrationRequest | None = None
 
 
-def parse_pd_request(body: dict) -> dict:
-    """Validate control fields and retain the typed migration for
-    GenerationConfig."""
+def parse_pd_request(body: dict, engine_config: PytorchEngineConfig | TurbomindEngineConfig,
+                     *, allow_legacy: bool = False) -> dict:
+    """Validate PD admission before creating a session.
+
+    Only Chat and Completions expose the legacy cache ownership contract.
+    """
     try:
         request = PDRequest.model_validate(body)
     except ValidationError as error:
@@ -27,7 +32,20 @@ def parse_pd_request(body: dict) -> dict:
                                or migration is not None or body.get('stream')):
         raise RequestError(ErrorCode.INVALID_REQUEST,
                            'pd_prefill requires with_cache=true, preserve_cache=true, stream=false and no migration.')
+    if not allow_legacy:
+        if request.preserve_cache and not request.pd_prefill:
+            raise RequestError(ErrorCode.INVALID_REQUEST, 'preserve_cache requires pd_prefill on this endpoint.')
+        if migration is not None and migration.handoff is None and not migration.is_dummy_prefill:
+            raise RequestError(ErrorCode.INVALID_REQUEST, 'Migration requires a v4 PD handoff on this endpoint.')
+    if request.pd_prefill or migration is not None:
+        role = EngineRole.Prefill if request.pd_prefill else EngineRole.Decode
+        if not isinstance(engine_config, PytorchEngineConfig) or engine_config.role != role:
+            raise RequestError(ErrorCode.INVALID_REQUEST, f'This PD request requires a PyTorch {role.name} worker.')
     if migration is not None and migration.handoff is not None:
+        if (migration.prompt_token_ids is not None
+                and len(migration.prompt_token_ids) != migration.handoff.prompt_token_count):
+            raise RequestError(ErrorCode.INVALID_REQUEST,
+                               'prompt_token_ids must match the handoff prompt_token_count.')
         if migration.handoff.multimodal_spans and migration.prompt_token_ids is None:
             raise RequestError(ErrorCode.INVALID_REQUEST,
                                'Multimodal PD requires the expanded prompt_token_ids from Prefill.')

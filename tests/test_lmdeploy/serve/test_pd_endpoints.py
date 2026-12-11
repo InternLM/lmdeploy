@@ -7,6 +7,8 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
+from lmdeploy.messages import PytorchEngineConfig, TurbomindEngineConfig
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.serve.anthropic import create_anthropic_router
 from lmdeploy.serve.managers import SessionManager
 from lmdeploy.serve.openai.api_server import ServerContext
@@ -47,10 +49,10 @@ def api():
         model_name = 'model'
         epoch = 0
         chat_template = None
-        backend_config = SimpleNamespace(adapters=[], logprobs_mode=None)
         tokenizer = SimpleNamespace(model=SimpleNamespace(model=None))
 
         def __init__(self):
+            self.backend_config = PytorchEngineConfig(role=EngineRole.Decode)
             self.session_mgr = SessionManager()
             self.calls = []
 
@@ -81,12 +83,14 @@ def api():
 def test_prefill_and_decode_keep_native_protocol(api, path, payload):
     client, engine = api
     payload = dict(model='model', **payload)
+    engine.backend_config.role = EngineRole.Prefill
     prefill = client.post(path, json=dict(payload, pd_prefill=True, with_cache=True, preserve_cache=True))
     assert prefill.status_code == 200, prefill.text
     assert prefill.json() == dict(pd_handoff=HANDOFF, prompt_token_ids=[1, 2, 3])
     assert engine.calls[-1]['gen_config'].max_new_tokens == 8
     migration = dict(protocol=2, remote_engine_id='prefill', remote_session_id=1,
                      handoff=HANDOFF, prompt_token_ids=[1, 2, 3])
+    engine.backend_config.role = EngineRole.Decode
     for stream in (False, True):
         response = client.post(path, json=dict(payload, stream=stream, migration_request=migration))
         assert response.status_code == 200, response.text
@@ -106,9 +110,66 @@ def test_prefill_and_decode_keep_native_protocol(api, path, payload):
 @pytest.mark.parametrize('path,payload', CASES)
 def test_invalid_pd_control_never_starts_generation(api, path, payload):
     client, engine = api
-    for control in (dict(pd_prefill=True), dict(migration_request={'protocol': 2}), dict(preserve_cache='yes')):
+    migration = dict(protocol=2, remote_engine_id='prefill', remote_session_id=1, handoff=HANDOFF)
+    controls = [dict(pd_prefill=True), dict(migration_request={'protocol': 2}), dict(preserve_cache='yes')]
+    controls.extend(dict(migration_request=dict(migration, prompt_token_ids=ids)) for ids in ([], [1, 2], [1, 2, 3, 4]))
+    for control in controls:
         response = client.post(path, json=dict(model='model', **payload, **control))
         assert response.status_code == 400, response.text
         error = response.json()['error'] if path in ('/v1/messages', '/v1/responses') else response.json()
         assert error['type'] == 'invalid_request_error'
     assert not engine.calls and not engine.session_mgr.sessions
+
+
+@pytest.mark.parametrize('path,payload', CASES[2:])
+def test_native_pd_rejects_unowned_cache_and_legacy_migration(api, path, payload):
+    client, engine = api
+    migration = dict(protocol=2, remote_engine_id='prefill', remote_session_id=1)
+    for control in (dict(preserve_cache=True), dict(migration_request=migration)):
+        response = client.post(path, json=dict(model='model', **payload, **control))
+        assert response.status_code == 400, response.text
+        assert response.json()['error']['type'] == 'invalid_request_error'
+    assert not engine.calls and not engine.session_mgr.sessions
+
+
+@pytest.mark.parametrize('path,payload', CASES)
+def test_pd_rejects_wrong_worker_before_creating_session(api, path, payload, monkeypatch):
+    client, engine = api
+    monkeypatch.setattr(engine.session_mgr, 'get', lambda *args, **kwargs: pytest.fail('Created a PD session'))
+    prefill = dict(pd_prefill=True, with_cache=True, preserve_cache=True)
+    migration = dict(migration_request=dict(protocol=2, remote_engine_id='prefill', remote_session_id=1,
+                                             is_dummy_prefill=True))
+    for config, control in ((PytorchEngineConfig(role=EngineRole.Hybrid), migration),
+                            (PytorchEngineConfig(role=EngineRole.Prefill), migration),
+                            (PytorchEngineConfig(role=EngineRole.Decode), prefill),
+                            (TurbomindEngineConfig(), prefill)):
+        engine.backend_config = config
+        response = client.post(path, json=dict(model='model', **payload, **control))
+        assert response.status_code == 400, response.text
+        assert 'requires a PyTorch' in response.text
+    assert not engine.calls and not engine.session_mgr.sessions
+
+
+@pytest.mark.parametrize('path,payload', CASES[2:])
+def test_native_pd_accepts_text_fallback_and_dummy_decode(api, path, payload):
+    client, engine = api
+    migration = dict(protocol=2, remote_engine_id='prefill', remote_session_id=1)
+    for extra in (dict(handoff=HANDOFF), dict(is_dummy_prefill=True)):
+        response = client.post(path, json=dict(model='model', **payload, migration_request=dict(migration, **extra)))
+        assert response.status_code == 200, response.text
+        assert engine.calls[-1]['messages'] and engine.calls[-1]['input_ids'] is None
+        assert not engine.session_mgr.sessions
+    engine.backend_config.role = EngineRole.Hybrid
+    assert client.post(path, json=dict(model='model', **payload)).status_code == 200
+
+
+@pytest.mark.parametrize('path,payload', CASES[:2])
+def test_legacy_cache_ownership_and_migration_remain_supported(api, path, payload):
+    client, engine = api
+    response = client.post(path, json=dict(model='model', **payload, with_cache=True, preserve_cache=True))
+    assert response.status_code == 200, response.text
+    assert isinstance(response.json()['cache_session_id'], int)
+    migration = dict(protocol=2, remote_engine_id='prefill', remote_session_id=1, remote_block_ids=[0])
+    response = client.post(path, json=dict(model='model', **payload, migration_request=migration))
+    assert response.status_code == 200, response.text
+    assert not engine.session_mgr.sessions
