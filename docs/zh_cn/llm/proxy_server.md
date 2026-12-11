@@ -84,7 +84,7 @@ lmdeploy-router --host 0.0.0.0 --port 8000 \
     --policy round_robin
 ```
 
-随后启动 PyTorch API server，分别指定 `--role Prefill` 或 `--role Decode`，并使用同一个 `--proxy-url`。注册到同一 Router 的所有 Prefill 和 Decode 实例必须提供相同的模型，并使用相同的模型名称。完整示例请参考 [DistServe 部署指南](../../../lmdeploy/pytorch/disagg/README.md)。
+随后启动 PyTorch API server，分别指定 `--role Prefill` 或 `--role Decode`，并使用同一个 `--proxy-url`。注册到同一 Router 的所有 Prefill 和 Decode 实例必须提供相同的模型，并使用相同的模型名称。完整部署方式和支持范围见 [PD 分离指南](../advance/pd_disaggregation.md)。
 
 PyTorch Mooncake PD 后端默认每个 worker 使用 4 个传输线程，所有 peer 共享线程池和相同数量的提交 slot。
 启动 API server 前可通过环境变量 `LMDEPLOY_PD_TRANSFER_THREADS` 设置线程数，取值必须为正整数；该配置也会透传给 Ray workers。例如：

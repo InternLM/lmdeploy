@@ -120,6 +120,8 @@ Documentation
    advance/metrics.md
    advance/context_parallel.md
    advance/prefix_caching.md
+   advance/mooncake_store.md
+   advance/pd_disaggregation.md
    advance/replayssm.md
    advance/spec_decoding.md
    advance/update_weights.md
