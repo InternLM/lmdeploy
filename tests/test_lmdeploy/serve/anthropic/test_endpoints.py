@@ -146,7 +146,9 @@ class _FakeEngine:
 
     async def preprocess(self, *args, **kwargs):
         self.preprocess_calls.append((args, kwargs))
-        return SimpleNamespace(args=args, kwargs=kwargs, inputs={'input_ids': list(range(8))})
+        input_ids = kwargs.get('input_ids')
+        resolved_ids = list(input_ids) if input_ids is not None else list(range(8))
+        return SimpleNamespace(args=args, kwargs=kwargs, inputs={'input_ids': resolved_ids})
 
     def generate(self, request, **kwargs):
         self.generate_calls.append((request, kwargs))
@@ -969,6 +971,25 @@ def test_messages_streaming_prompt_token_ids_emitted_once_on_message_start(retur
         assert sum('prompt_token_ids' in item for item in payloads) == 1
     else:
         assert 'prompt_token_ids' not in body
+
+
+def test_messages_streaming_raw_input_ids_emits_prompt_token_ids_once():
+    context = _FakeServerContext()
+    client = _make_client(server_context=context)
+    raw_ids = [101, 202, 303]
+    status_code, body = _stream_messages_body(
+        client,
+        messages=[],
+        input_ids=raw_ids,
+        return_token_ids=True,
+    )
+    payloads = _sse_payloads(body)
+
+    assert status_code == 200
+    assert context.async_engine.preprocess_calls[-1][1]['do_preprocess'] is False
+    message_start = next(item for item in payloads if item['type'] == 'message_start')
+    assert message_start['prompt_token_ids'] == raw_ids
+    assert sum('prompt_token_ids' in item for item in payloads) == 1
 
 
 def test_stream_messages_response_gates_prompt_token_ids_on_request_flag():
