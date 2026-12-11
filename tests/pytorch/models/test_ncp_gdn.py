@@ -839,3 +839,112 @@ def test_zero_centered_rms_norm_te_parity():
         actual = zero_centered_rms_norm(x, w, 1e-6)
         ref = tex.rmsnorm_fwd(x.view(-1, 128), w, 1e-6, None, None, TE_DType[torch.bfloat16], 0, True)[0].view_as(x)
         assert torch.equal(actual, ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA FP32 recurrent state integration')
+@torch.inference_mode()
+def test_fp32_recurrent_state_prefill_append_decode_and_cold_graph(monkeypatch):
+    from lmdeploy.pytorch import envs as _envs
+    from lmdeploy.pytorch.backends.cuda.graph_runner.gated_delta import ColdGatedDeltaGraphs
+    from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import piecewise_graph_execution
+    from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
+    from lmdeploy.pytorch.kernels.cuda import gated_delta_rule
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_append import recurrent_append
+
+    monkeypatch.setattr(_envs, 'fp32_mamba_ssm_dtype', True)
+    model, cfg, cache, full_state = make_gdn_model(requests=4)
+    incremental = StateCacheEngine(cache, cfg)
+    layer = model.model.encoder.layers[0].attention
+    workspace = model.model.gdn_workspace
+
+    assert full_state.named_state_caches['gdn_recurrent'].dtype == torch.float32
+    assert full_state.named_state_caches['gdn_conv'].dtype == torch.bfloat16
+
+    x = torch.randn(131, 16, generator=torch.Generator().manual_seed(193)).to(device='cuda', dtype=torch.bfloat16)
+    full = layer(x, x * 2, x * 0.5, GatedDeltaChunkMetadata.build([0], [0, 131], [1], 'cuda'),
+                 full_state.named_state_caches, workspace)
+
+    # Verify single-step decode sees FP32 [V,K] state and matches reference.
+    seen_dtypes = []
+    recurrent = gated_delta_rule.fused_recurrent_gated_delta_rule
+
+    def track_decode(q, k, v, g, beta, **kwargs):
+        seen_dtypes.append((kwargs['initial_state'].dtype, kwargs['transpose_state_layout']))
+        return recurrent(q, k, v, g, beta, **kwargs)
+
+    monkeypatch.setattr(gated_delta_rule, 'fused_recurrent_gated_delta_rule', track_decode)
+
+    # Exercise cold prefill (63), single-step decode (1, 1), short warm append (3),
+    # chunked warm append with internal checkpoint (61), and trailing decode (1, 1).
+    outputs, start = [], 0
+    for count in [63, 1, 1, 3, 61, 1, 1]:
+        part = x[start:start + count]
+        checkpoints = {1: (32, 2)} if count == 61 else None
+        meta = GatedDeltaChunkMetadata.build([start], [0, count], [1], 'cuda', checkpoints)
+        outputs.append(layer(part, part * 2, part * 0.5, meta, incremental.named_state_caches, workspace))
+        start += count
+
+    assert seen_dtypes == [(torch.float32, True)] * 4
+    torch.testing.assert_close(torch.cat(outputs), full, rtol=0.01, atol=0.002)
+    a = layer.get_state_caches(full_state.named_state_caches)
+    b = layer.get_state_caches(incremental.named_state_caches)
+    assert a['gdn_recurrent'].dtype == b['gdn_recurrent'].dtype == torch.float32
+    torch.testing.assert_close(a['gdn_conv'][1], b['gdn_conv'][1], rtol=0, atol=0)
+    torch.testing.assert_close(a['gdn_recurrent'][1], b['gdn_recurrent'][1], rtol=1e-3, atol=1e-4)
+    # Confirm FP32 state retains precision beyond BF16 rounding.
+    assert not torch.equal(b['gdn_recurrent'][1], b['gdn_recurrent'][1].bfloat16().float())
+
+    # Verify internal checkpoint matches independent prefix run in FP32.
+    prefix_state = StateCacheEngine(cache, cfg)
+    layer(x[:100], x[:100] * 2, x[:100] * 0.5, GatedDeltaChunkMetadata.build([0], [0, 100], [1], 'cuda'),
+          prefix_state.named_state_caches, workspace)
+    prefix_cache = layer.get_state_caches(prefix_state.named_state_caches)
+    torch.testing.assert_close(b['gdn_recurrent'][2], prefix_cache['gdn_recurrent'][1], rtol=1e-3, atol=1e-4)
+
+    # Verify direct recurrent_append kernel with FP32 state and checkpoint export.
+    spec = layer.gdn.spec
+    gen = torch.Generator(device='cuda').manual_seed(211)
+    opts = dict(device='cuda', dtype=torch.bfloat16, generator=gen)
+    raw = torch.randn(10, 2 * spec.num_key_heads * spec.key_head_dim + spec.num_value_heads * spec.value_head_dim,
+                      **opts)
+    alpha, beta = torch.randn(2, 10, spec.num_value_heads, **opts).unbind()
+    a_log = torch.full((spec.num_value_heads,), -1.5, device='cuda')
+    bias = torch.full((spec.num_value_heads,), -2.0, device='cuda')
+    fp32_pool = torch.randn(4, spec.num_value_heads, spec.value_head_dim, spec.key_head_dim,
+                            device='cuda', dtype=torch.float32, generator=gen)
+    plan = GatedDeltaChunkMetadata.build([16], [0, 10], [1], 'cuda', {1: (6, 2)})
+    isolated = fp32_pool.clone()
+    recurrent_append(raw, alpha, beta, a_log, bias, fp32_pool, plan, spec)
+    recurrent_append(raw[:6], alpha[:6], beta[:6], a_log, bias, isolated,
+                     GatedDeltaChunkMetadata.build([16], [0, 6], [1], 'cuda'), spec)
+    assert torch.equal(fp32_pool[2], isolated[1])
+    assert not torch.equal(fp32_pool[1], fp32_pool[1].bfloat16().float())
+
+    # On Hopper, verify packed cold prefill CUDA graph + store_packed_cold_states with FP32 state.
+    if torch.cuda.get_device_capability() == (9, 0):
+        graph_state = StateCacheEngine(cache, cfg)
+        ref_state = StateCacheEngine(cache, cfg)
+        graphs = ColdGatedDeltaGraphs(128, torch.cuda.graph_pool_handle(), max_packed_rows=128)
+        layer.cold_prefill_graphs = graphs
+        try:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                data = torch.randn(3, 128, 16, dtype=torch.bfloat16, device='cuda', generator=gen)
+                streams = data.unbind()
+                warm = GatedDeltaChunkMetadata.build([0, 0], (0, 51, 128), [1, 2], 'cuda')
+                with piecewise_graph_execution(128, 128), prefill_preparation_scope():
+                    graphs.bind(warm, streams[0], 128)
+                    layer(*streams, warm, graph_state.named_state_caches, workspace)
+                plan_packed = GatedDeltaChunkMetadata.build([0, 0], (0, 40, 115), [2, 1], 'cuda', {2: (40, 3)})
+                with piecewise_graph_execution(115, 128):
+                    graphs.bind(plan_packed, streams[0][:115], 128)
+                    actual = layer(*streams, plan_packed, graph_state.named_state_caches, workspace)
+                expected = layer(*(t[:115] for t in streams), plan_packed, ref_state.named_state_caches, workspace)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                for name in GDN_STATE_NAMES:
+                    torch.testing.assert_close(graph_state.named_state_caches[name][:, 1:4],
+                                               ref_state.named_state_caches[name][:, 1:4], atol=0, rtol=0)
+            stream.synchronize()
+        finally:
+            layer.cold_prefill_graphs = None

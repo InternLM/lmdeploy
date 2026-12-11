@@ -333,6 +333,29 @@ def test_recurrent_state_axes_with_unequal_key_and_value_dimensions():
     assert {name for name in specs if name.startswith('gdn_')} == {'gdn_conv', 'gdn_recurrent'}
 
 
+def test_recurrent_state_dtype_follows_fp32_mamba_ssm_env(monkeypatch):
+    from lmdeploy.pytorch import envs as _envs
+
+    hf_config = make_config(linear_key_head_dim=16, linear_value_head_dim=32)
+    monkeypatch.setattr(_envs, 'fp32_mamba_ssm_dtype', False)
+    bf16_cfg = AutoModelConfigBuilder.build(hf_config)
+    bf16_specs = {spec.name: spec for spec in bf16_cfg.state_cache_specs}
+    bf16_bytes = StateCacheEngine.get_state_slot_nbytes(bf16_cfg.states_shapes, bf16_cfg.state_cache_specs)
+
+    monkeypatch.setattr(_envs, 'fp32_mamba_ssm_dtype', True)
+    fp32_cfg = AutoModelConfigBuilder.build(hf_config)
+    fp32_specs = {spec.name: spec for spec in fp32_cfg.state_cache_specs}
+    fp32_bytes = StateCacheEngine.get_state_slot_nbytes(fp32_cfg.states_shapes, fp32_cfg.state_cache_specs)
+
+    assert bf16_specs['gdn_recurrent'].dtype == torch.bfloat16
+    assert fp32_specs['gdn_recurrent'].dtype == torch.float32
+    assert fp32_specs['gdn_conv'].dtype == torch.bfloat16
+    assert all(spec.dtype == torch.bfloat16 for name, spec in fp32_specs.items() if name != 'gdn_recurrent')
+    assert [dtype for _, dtype in fp32_cfg.states_shapes] == [spec.dtype for spec in fp32_cfg.state_cache_specs]
+    recurrent_elems = len(fp32_specs['gdn_recurrent'].layer_ids) * 4 * 32 * 16
+    assert fp32_bytes - bf16_bytes == recurrent_elems * 2
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA cache ownership test')
 def test_cuda_inactive_predictor_reorder_dummy_and_error_cleanup():
     config, cache, scheduler = make_scheduler()

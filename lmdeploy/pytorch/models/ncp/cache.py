@@ -3,6 +3,7 @@
 import torch
 
 from lmdeploy.messages import QuantPolicy
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.config import StateCacheSpec
 from lmdeploy.pytorch.disagg.config import EngineRole
 
@@ -41,9 +42,10 @@ def build_state_specs(config):
     c = config
     heads, key, value = c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim
     channels = 2 * c.linear_num_key_heads * key + heads * value
+    ssm_dtype = torch.float32 if _envs.fp32_mamba_ssm_dtype else torch.bfloat16
     specs = [
         StateCacheSpec('gdn_conv', (channels, c.linear_conv_kernel_dim - 1), torch.bfloat16, layer_ids=layers),
-        StateCacheSpec('gdn_recurrent', (heads, value, key), torch.bfloat16, layer_ids=layers),
+        StateCacheSpec('gdn_recurrent', (heads, value, key), ssm_dtype, layer_ids=layers),
     ]
     specs.extend([
         StateCacheSpec('encoder_pool', (c.chunk_size - 1, c.hidden_size), torch.bfloat16),

@@ -49,7 +49,7 @@ def _gated_delta_append_kernel(
 
 
 def recurrent_append(x, alpha, beta, a_log, dt_bias, state, plan, spec):
-    """Advance packed sequences from BF16 [slot, head, V, K] state.
+    """Advance packed sequences from BF16 or FP32 [slot, head, V, K] state.
 
     The loop keeps S in FP32. A checkpoint writes a copy of S without changing the accumulator used for the remaining
     tokens.
