@@ -39,7 +39,8 @@ worker 和实例共享。因此，一个前缀只需计算一次，在本地缓�
 | 模型     | Full-attention 模型；带状态缓存的 hybrid 模型（已验证 Qwen3.5、GLM-5.3-Flash）；MTP；多模态 |
 | 块大小   | 默认 64 token；命中和保存都以完整块为单位                                                   |
 
-Ascend A3 上需要在启动 worker 前设置 `ASCEND_ENABLE_USE_FABRIC_MEM=1`。共享 Store
+Ascend A3 上需要在启动 worker 前设置 `ASCEND_ENABLE_USE_FABRIC_MEM=1`，并在 Store
+JSON 中将 `"protocol"` 设为 `"ascend"`，而不是 CUDA 示例中的 `"rdma"`。共享 Store
 的传输会跨进程 segment，HIXL fabric memory 是当前 CANN 栈上受支持的跨段传输路径。
 
 以下场景不支持 Mooncake Store：

@@ -200,7 +200,8 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
 ### 5. 启动 router
 
 ```bash
-export PD_WORKER_HOST=127.0.0.1
+# Replace YOUR_DP_SERVER_IP with the IP printed in the DP server startup URLs.
+export PD_WORKER_HOST=YOUR_DP_SERVER_IP
 
 lmdeploy-router \
   --host 0.0.0.0 \
