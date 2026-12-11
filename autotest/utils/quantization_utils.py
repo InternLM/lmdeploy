@@ -1,4 +1,5 @@
 import os
+import shlex
 import subprocess
 from subprocess import PIPE
 
@@ -9,8 +10,9 @@ def quantization(config,
                  quantization_model_name,
                  origin_model_name,
                  quantization_type: str = 'awq',
-                 cuda_prefix: str = 'CUDA_VISIBLE_DEVICES=0'):
-    model_path = get_model_work_path(config)
+                 cuda_prefix: str = 'CUDA_VISIBLE_DEVICES=0',
+                 output_dir: str | None = None):
+    model_path = output_dir or get_model_work_path(config)
     log_path = config.get('log_path')
     origin_model_path = get_model_path_from_config(config, origin_model_name)
     quantization_model_path = os.path.join(model_path, quantization_model_name)
@@ -18,15 +20,17 @@ def quantization(config,
         log_path, '_'.join(['quantization', quantization_type,
                             quantization_model_name.split('/')[1]]) + '.log')
 
+    origin_arg = shlex.quote(origin_model_path)
+    output_arg = shlex.quote(quantization_model_path)
     if quantization_type == 'awq':
         quantization_cmd = ' '.join(
-            ['lmdeploy lite auto_awq', origin_model_path, '--work-dir', quantization_model_path])
+            ['lmdeploy lite auto_awq', origin_arg, '--work-dir', output_arg])
     elif quantization_type == 'gptq':
         quantization_cmd = ' '.join(
-            ['lmdeploy lite auto_gptq', origin_model_path, '--work-dir', quantization_model_path])
+            ['lmdeploy lite auto_gptq', origin_arg, '--work-dir', output_arg])
     elif quantization_type == 'w8a8':
         quantization_cmd = ' '.join(
-            ['lmdeploy lite smooth_quant', origin_model_path, '--work-dir', quantization_model_path])
+            ['lmdeploy lite smooth_quant', origin_arg, '--work-dir', output_arg])
     else:
         return False, 'quantization type should in [awq, gptq, w8a8], \
             now the type is ' + quantization_type
@@ -51,10 +55,10 @@ def quantization(config,
 
     with open(quantization_log, 'w') as f:
         # remove existing folder
-        subprocess.run([' '.join(['rm -rf', quantization_model_path])],
+        subprocess.run(['rm', '-rf', '--', quantization_model_path],
                        stdout=f,
                        stderr=f,
-                       shell=True,
+                       check=True,
                        text=True,
                        encoding='utf-8')
 

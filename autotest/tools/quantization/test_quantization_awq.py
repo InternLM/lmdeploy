@@ -52,11 +52,22 @@ def test_quantization(config, model, quantization_type, quantization_model_name,
 @pytest.mark.parametrize('model', ['Qwen/Qwen3-0.6B'])
 def test_quantization_awq_pr(config, model):
     quantization_type = 'awq'
-    quantization_all(config, model + SUFFIX_INNER_AWQ, model, quantization_type, cuda_prefix='CUDA_VISIBLE_DEVICES=6')
+    quantization_all(config,
+                     model + SUFFIX_INNER_AWQ,
+                     model,
+                     quantization_type,
+                     cuda_prefix='CUDA_VISIBLE_DEVICES=6',
+                     output_dir=os.environ.get('LMDEPLOY_PR_AWQ_OUTPUT_DIR'))
 
 
-def quantization_all(config, quantization_model_name, origin_model_name, quantization_type, cuda_prefix: str = ''):
-    result, msg = quantization(config, quantization_model_name, origin_model_name, quantization_type, cuda_prefix)
+def quantization_all(config,
+                     quantization_model_name,
+                     origin_model_name,
+                     quantization_type,
+                     cuda_prefix: str = '',
+                     output_dir: str | None = None):
+    result, msg = quantization(config, quantization_model_name, origin_model_name, quantization_type, cuda_prefix,
+                               output_dir=output_dir)
     log_path = config.get('log_path')
     quantization_log = os.path.join(
         log_path, '_'.join(['quantization', quantization_type,
