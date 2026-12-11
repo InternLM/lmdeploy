@@ -85,8 +85,10 @@ pip install mooncake-transfer-engine==0.3.14
 pip install mooncake-transfer-engine-cuda13==0.3.14
 ```
 
-Install a [LMDeploy Router](https://github.com/DeepLink-org/router/releases)
-build that includes PD support. Check RDMA devices before starting the workers:
+Install [LMDeploy Router](https://github.com/DeepLink-org/router/releases) v0.1.2
+or later. Earlier releases, including v0.1.1, reject
+`--policy sticky_least_loaded` in PD mode and do not return `cache_block_ids`, so
+they cannot run this walkthrough. Check RDMA devices before starting the workers:
 
 ```shell
 ibv_devices
@@ -133,7 +135,6 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --dp 4 \
   --ep 4 \
   --backend pytorch \
-  --server-name 0.0.0.0 \
   --model-name GLM-5.3-Flash \
   --server-port 20500 \
   --enable-prefix-caching \
@@ -169,7 +170,6 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --dp 4 \
   --ep 4 \
   --backend pytorch \
-  --server-name 0.0.0.0 \
   --model-name GLM-5.3-Flash \
   --server-port 20700 \
   --enable-prefix-caching \
@@ -205,8 +205,11 @@ Differences between the two roles:
 | Decode checkpoint options   | Not needed              | `--prefix-cache-decode-save-first`, `--prefix-cache-decode-state-interval` |
 
 With `--dp 4`, the API server binds the given port for the first DP rank and
-selects the following ports automatically. Register each DP process through its
-actual endpoint.
+selects the following ports automatically. In DP mode it also binds
+`get_host_ip()` and ignores `--server-name`; use the URL printed in the startup
+log. A router endpoint of `127.0.0.1` cannot reach the workers even when they run
+on the same machine. Set `PD_WORKER_HOST` below to that printed IP, and register
+each DP process through its actual endpoint.
 
 ### 5. Start the router
 

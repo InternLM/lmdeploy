@@ -13,12 +13,17 @@ worker 和实例共享。因此，一个前缀只需计算一次，在本地缓�
 
 - **内容寻址。** 对完整的缓存块按 token ID 做链式 SHA-256。摘要同时包含块大小、
   adapter 标识和多模态内容标识，因此图片或 LoRA 不同的前缀不会互相命中。
+  adapter 标识取 adapter 名称而不是权重：共享命名空间的副本必须保证同名 adapter
+  对应完全相同的权重；权重变化后应改用新的 adapter 名称或新的 `cache_prefix`。
   MTP 匹配还会包含 draft cache 消费的已接受后继 token。prompt 末尾不完整的块
   不会写入 Store。
 - **prefill 前查询。** 调度器对 prompt 前缀计算哈希并异步查询 Store。命中后，
   匹配的块通过 RDMA 直接装入 GPU 块，无需 host 中转；prefill 只计算未命中的后缀。
-- **异步写入。** prefill 和 decode 产生的块在后台发送到 Store，不阻塞推理。
-  当 Store 或传输额度落后于引擎时，本次保存会被跳过，稍后的 checkpoint 可以重试。
+- **异步写入。** prefill 完成后在后台发布已完成的块。decode 只在配置的 decode
+  checkpoint（`prefix_cache_decode_save_first` 和
+  `prefix_cache_decode_state_interval`，仅 hybrid 模型）发布；两者取默认值时，
+  生成的 token 不会写入 Store。保存不阻塞推理；当 Store 或传输额度落后于引擎时，
+  本次保存会被跳过，稍后的 checkpoint 可以重试。
 - **Hybrid attention。** 含线性注意力层的模型除了 full-attention KV 块，还需要
   恢复对应的 recurrent/convolution 状态。连接器在 checkpoint 边界把 KV 块与状态
   一起保存和加载，保证恢复出的前缀自洽。对齐与保留策略见
@@ -111,8 +116,8 @@ RDMA 设备名。
 `--enable-prefix-caching`：
 
 ```bash
-export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
-
+# JSON 文件必须存在于每个 Ray worker；加入已有集群时，worker 可能不会继承
+# 启动 shell 的环境变量。
 lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --backend pytorch \
   --tp 8 \
@@ -122,8 +127,13 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --prefix-cache-state-budget 32 \
   --speculative-algorithm deepseek_mtp \
   --speculative-num-draft-tokens 3 \
-  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"GLM-5.3-Flash","cache_prefix":"run-42"}}'
+  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"GLM-5.3-Flash","cache_prefix":"run-42","mooncake_config_path":"/path/to/mooncake_config.json"}}'
 ```
+
+显式设置 `mooncake_config_path`，是因为 Ray worker 在加入已有集群时可能不会继承
+启动 shell 的 `MOONCAKE_CONFIG_PATH`。如果所有 worker 都能继承启动环境（例如
+API server 自行启动的本地 Ray 集群，或在同一容器内启动的 raylet），该环境变量
+同样可用。
 
 Full-attention 模型可去掉 `--prefill-save-alignment`、
 `--prefix-cache-state-budget` 和投机解码参数。MTP 配置与 Store 相互独立，
@@ -150,8 +160,10 @@ Full-attention 模型可去掉 `--prefill-save-alignment`、
 | `store_routed_experts`    | 在支持返回 routed expert 的模型上，将专家 ID 与 KV 一起缓存 |
 
 只有 `model_name`、权重、TP 大小和缓存布局都兼容的实例才能共享缓存池。
-独立的训练或推理任务应使用不同的 `cache_prefix`。修改 TP 或缓存布局会改变
-key 命名空间，旧条目不会被复用。
+独立的训练或推理任务应使用不同的 `cache_prefix`。key 不一定完整编码并行布局：
+full-attention 模型的 key 只包含 KV-head rank，因此 TP 变化后 rank 0 仍可能使用
+相同的 key。修改 TP 大小、量化方式、block size 或不兼容的缓存布局时，应分配新的
+`cache_prefix`，而不是依赖 key 自动隔离旧条目。
 
 ### 5. 多实例共享缓存池
 
@@ -179,7 +191,10 @@ export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
 export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 ```
 
-这两个变量为在一轮输入中途分叉的 prompt 增加额外恢复点，不影响本地 HBM 缓存。
+这两个变量只有在 API server 同时设置 `--prefill-save-last-only`、作为 Store
+producer（`kv_producer` 或 `kv_both`）、并使用默认的非 auxiliary compact state
+runtime（未启用 ReplaySSM）时才会生效。没有 `--prefill-save-last-only` 时，
+checkpoint 间隔保持为零，不会创建额外恢复点。它们不影响本地 HBM 缓存。
 Full-attention 模型会忽略 hybrid checkpoint 选项。具体选点规则见
 [Mooncake Store checkpoint 选点策略](./prefix_caching.md#mooncake-store-checkpoint-选点策略)。
 

@@ -75,8 +75,10 @@ pip install mooncake-transfer-engine==0.3.14
 pip install mooncake-transfer-engine-cuda13==0.3.14
 ```
 
-安装包含 PD 支持的 [LMDeploy Router](https://github.com/DeepLink-org/router/releases)
-版本。启动前检查 RDMA 设备：
+请安装 [LMDeploy Router](https://github.com/DeepLink-org/router/releases) v0.1.2
+或更高版本。包括 v0.1.1 在内的更早版本在 PD 模式下会拒绝
+`--policy sticky_least_loaded`，且不会返回 `cache_block_ids`，无法运行本文示例。
+启动前检查 RDMA 设备：
 
 ```shell
 ibv_devices
@@ -123,7 +125,6 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --dp 4 \
   --ep 4 \
   --backend pytorch \
-  --server-name 0.0.0.0 \
   --model-name GLM-5.3-Flash \
   --server-port 20500 \
   --enable-prefix-caching \
@@ -159,7 +160,6 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --dp 4 \
   --ep 4 \
   --backend pytorch \
-  --server-name 0.0.0.0 \
   --model-name GLM-5.3-Flash \
   --server-port 20700 \
   --enable-prefix-caching \
@@ -195,12 +195,14 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
 | decode checkpoint 选项      | 不需要                  | `--prefix-cache-decode-save-first`、`--prefix-cache-decode-state-interval` |
 
 使用 `--dp 4` 时，API server 为第一个 DP rank 绑定指定端口，并自动选择后续端口。
-请按各 DP 进程实际监听的地址注册到 router。
+DP 模式下它还会绑定 `get_host_ip()` 并忽略 `--server-name`；应使用启动日志中打印的
+URL。即使在同一台机器上，router 使用 `127.0.0.1` 也无法访问 worker。请将下面的
+`PD_WORKER_HOST` 设为该 IP，并按各 DP 进程实际监听的地址注册。
 
 ### 5. 启动 router
 
 ```bash
-# Replace YOUR_DP_SERVER_IP with the IP printed in the DP server startup URLs.
+# 将 YOUR_DP_SERVER_IP 替换为 DP server 启动日志中打印的 IP。
 export PD_WORKER_HOST=YOUR_DP_SERVER_IP
 
 lmdeploy-router \

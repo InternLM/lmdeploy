@@ -15,17 +15,22 @@ This feature is independent of prefill/decode disaggregation. See
 - **Content-addressed blocks.** Complete cache blocks are hashed with a chained
   SHA-256 over their token IDs. The digest also includes the block size, adapter
   identity, and multimodal content identities, so a prefix with a different image
-  or LoRA adapter does not alias another entry. MTP matches additionally include
+  or LoRA adapter does not alias another entry. Adapter identity is the adapter
+  *name*, not its weights: replicas sharing a namespace must map the same name to
+  identical adapter weights, and changing those weights requires a new adapter
+  name or a new `cache_prefix`. MTP matches additionally include
   the accepted successor tokens consumed by the draft cache. The last partial
   block of a prompt is never published.
 - **Lookup before prefill.** The scheduler hashes the prompt prefix and queries
   the store asynchronously. On a hit, the matched blocks are loaded directly into
   GPU blocks over RDMA without a host copy, and prefill computes only the
   unmatched suffix.
-- **Asynchronous publication.** Blocks produced by prefill and decode are sent to
-  the store in the background. Saves do not block inference; when the store or
-  its transfer credits are slower than the engine, the save is skipped and can be
-  retried by a later checkpoint.
+- **Asynchronous publication.** Prefill publishes completed blocks in the
+  background. Decode publishes only at configured decode checkpoints
+  (`prefix_cache_decode_save_first` and `prefix_cache_decode_state_interval`,
+  hybrid models only); with their defaults, generated tokens are not published.
+  Saves do not block inference; when the store or its transfer credits are slower
+  than the engine, the save is skipped and can be retried by a later checkpoint.
 - **Hybrid attention.** Models with linear-attention layers need more than
   full-attention KV blocks to resume a prefix. The connector stores the attention
   KV blocks together with the corresponding recurrent and convolution states at a
@@ -125,8 +130,8 @@ Pass the connector through `--kv-transfer-config` and keep the local prefix cach
 enabled if you want both levels:
 
 ```bash
-export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
-
+# The JSON file must exist on every Ray worker; workers may not inherit the
+# launch shell's environment when they join an existing cluster.
 lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --backend pytorch \
   --tp 8 \
@@ -136,8 +141,14 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --prefix-cache-state-budget 32 \
   --speculative-algorithm deepseek_mtp \
   --speculative-num-draft-tokens 3 \
-  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"GLM-5.3-Flash","cache_prefix":"run-42"}}'
+  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"GLM-5.3-Flash","cache_prefix":"run-42","mooncake_config_path":"/path/to/mooncake_config.json"}}'
 ```
+
+`mooncake_config_path` is set explicitly because Ray workers can fail to inherit
+`MOONCAKE_CONFIG_PATH` from the launch shell when they join an existing cluster.
+The environment variable also works when every worker inherits the launch
+environment, such as a local Ray cluster started by the API server or raylets
+started in the same container.
 
 For a full-attention model, omit `--prefill-save-alignment`,
 `--prefix-cache-state-budget`, and the speculative options. The MTP settings are
@@ -165,8 +176,11 @@ independent of the store and may be omitted when MTP is not used.
 
 Instances share a pool only when they use the same `model_name`, the same
 weights, the same TP size, and a compatible cache layout. Give independent runs
-different `cache_prefix` values. Changing TP or the cache layout changes the key
-namespace, so old entries are not reused.
+different `cache_prefix` values. The key does not always encode the full parallel
+layout: for full-attention models it includes the KV-head rank, so rank 0 can
+retain the same key after a TP change. When changing TP size, quantization,
+block size, or any incompatible cache layout, assign a new `cache_prefix` rather
+than relying on the key to isolate the old entries.
 
 ### 5. Share the pool across instances
 
@@ -195,9 +209,12 @@ export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
 export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 ```
 
-These variables add intermediate recovery points for prompts that branch before
-the end of a turn. They do not affect the local HBM cache. Full-attention models
-ignore the hybrid checkpoint options. See
+These variables take effect only when the API server also sets
+`--prefill-save-last-only`, acts as a Store producer (`kv_producer` or
+`kv_both`), and uses the default non-auxiliary compact state runtime (ReplaySSM
+disabled). Without `--prefill-save-last-only`, the checkpoint interval stays zero
+and no extra recovery points are created. They do not affect the local HBM cache.
+Full-attention models ignore the hybrid checkpoint options. See
 [Mooncake Store checkpoint selection](./prefix_caching.md#mooncake-store-checkpoint-selection)
 for the exact selection rules.
 
