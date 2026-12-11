@@ -324,11 +324,14 @@ def test_capacity_denial_does_not_allocate_partial_request_state():
 
 
 def test_recurrent_state_axes_with_unequal_key_and_value_dimensions():
+    from lmdeploy.pytorch import envs as _envs
+
     config = AutoModelConfigBuilder.build(make_config(linear_key_head_dim=3, linear_value_head_dim=5))
     specs = {spec.name: spec for spec in config.state_cache_specs}
     assert specs['gdn_recurrent'].shape == (4, 5, 3)
     assert specs['gdn_conv'].shape == (32, 3)
-    assert specs['gdn_recurrent'].dtype == torch.bfloat16
+    expected_dtype = torch.float32 if _envs.fp32_mamba_ssm_dtype else torch.bfloat16
+    assert specs['gdn_recurrent'].dtype == expected_dtype
     assert specs['gdn_recurrent'].layer_ids == specs['gdn_conv'].layer_ids
     assert {name for name in specs if name.startswith('gdn_')} == {'gdn_conv', 'gdn_recurrent'}
 

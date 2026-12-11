@@ -199,10 +199,14 @@ def test_full_prefill_matches_chunked_prefill_and_decode(monkeypatch):
     recurrent = gated_delta_rule.fused_recurrent_gated_delta_rule
     checked_steps = []
 
+    from lmdeploy.pytorch import envs as _envs
+    expected_state_dtype = torch.float32 if _envs.fp32_mamba_ssm_dtype else torch.bfloat16
+
     def check_step(q, k, v, g, beta, **kwargs):
         slots = kwargs['state_indices']
         state = kwargs['initial_state']
-        assert state.dtype == torch.bfloat16 and kwargs['transpose_state_layout'] and kwargs['use_qk_l2norm_in_kernel']
+        assert (state.dtype == expected_state_dtype
+                and kwargs['transpose_state_layout'] and kwargs['use_qk_l2norm_in_kernel'])
         prior = state.index_select(0, slots).transpose(-1, -2).float() * g[:, 0, :, None, None].float().exp()
         key = k[:, 0].float()
         query = q[:, 0].float()
@@ -844,15 +848,21 @@ def test_zero_centered_rms_norm_te_parity():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA FP32 recurrent state integration')
 @torch.inference_mode()
 def test_fp32_recurrent_state_prefill_append_decode_and_cold_graph(monkeypatch):
+    from itertools import accumulate
+
     from lmdeploy.pytorch import envs as _envs
     from lmdeploy.pytorch.backends.cuda.graph_runner.gated_delta import ColdGatedDeltaGraphs
     from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import piecewise_graph_execution
     from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
-    from lmdeploy.pytorch.kernels.cuda import gated_delta_rule
-    from lmdeploy.pytorch.kernels.cuda.gated_delta_append import recurrent_append
+    from lmdeploy.pytorch.kernels.cuda import (
+        gated_delta_append,
+        gated_delta_chunk,
+        gated_delta_rule,
+        indexed_chunk_state,
+    )
 
     monkeypatch.setattr(_envs, 'fp32_mamba_ssm_dtype', True)
-    model, cfg, cache, full_state = make_gdn_model(requests=4)
+    model, cfg, cache, full_state = make_gdn_model(rows=384, requests=8)
     incremental = StateCacheEngine(cache, cfg)
     layer = model.model.encoder.layers[0].attention
     workspace = model.model.gdn_workspace
@@ -860,31 +870,51 @@ def test_fp32_recurrent_state_prefill_append_decode_and_cold_graph(monkeypatch):
     assert full_state.named_state_caches['gdn_recurrent'].dtype == torch.float32
     assert full_state.named_state_caches['gdn_conv'].dtype == torch.bfloat16
 
-    x = torch.randn(131, 16, generator=torch.Generator().manual_seed(193)).to(device='cuda', dtype=torch.bfloat16)
-    full = layer(x, x * 2, x * 0.5, GatedDeltaChunkMetadata.build([0], [0, 131], [1], 'cuda'),
+    x = torch.randn(331, 16, generator=torch.Generator().manual_seed(193)).to(device='cuda', dtype=torch.bfloat16)
+    full = layer(x, x * 2, x * 0.5, GatedDeltaChunkMetadata.build([0], [0, 331], [1], 'cuda'),
                  full_state.named_state_caches, workspace)
 
-    # Verify single-step decode sees FP32 [V,K] state and matches reference.
-    seen_dtypes = []
-    recurrent = gated_delta_rule.fused_recurrent_gated_delta_rule
+    # Track every GDN kernel route so none can silently bypass its FP32 path.
+    seen_decode = []
+    seen_append = []
+    seen_indexed = []
+    orig_decode = gated_delta_rule.fused_recurrent_gated_delta_rule
+    orig_append = gated_delta_append.recurrent_append
+    orig_indexed = indexed_chunk_state.indexed_chunk_state_fwd
 
     def track_decode(q, k, v, g, beta, **kwargs):
-        seen_dtypes.append((kwargs['initial_state'].dtype, kwargs['transpose_state_layout']))
-        return recurrent(q, k, v, g, beta, **kwargs)
+        seen_decode.append((kwargs['initial_state'].dtype, kwargs['transpose_state_layout']))
+        return orig_decode(q, k, v, g, beta, **kwargs)
+
+    def track_append(raw, alpha, beta, a_log, dt_bias, state, plan, spec):
+        seen_append.append((state.dtype, plan.num_tokens))
+        return orig_append(raw, alpha, beta, a_log, dt_bias, state, plan, spec)
+
+    def track_indexed(k, w, u, pool, input_ids, final_ids, **kwargs):
+        seen_indexed.append((pool.dtype, k.shape[1], bool(kwargs.get('partial_checkpoint')),
+                             kwargs.get('checkpoint_ids') is not None))
+        return orig_indexed(k, w, u, pool, input_ids, final_ids, **kwargs)
 
     monkeypatch.setattr(gated_delta_rule, 'fused_recurrent_gated_delta_rule', track_decode)
+    monkeypatch.setattr(gated_delta_append, 'recurrent_append', track_append)
+    monkeypatch.setattr(indexed_chunk_state, 'indexed_chunk_state_fwd', track_indexed)
 
     # Exercise cold prefill (63), single-step decode (1, 1), short warm append (3),
-    # chunked warm append with internal checkpoint (61), and trailing decode (1, 1).
+    # chunked warm append exceeding GDN_RECURRENT_APPEND_MAX_WARM=256 with partial
+    # checkpoint (261), and trailing decode (1, 1).
     outputs, start = [], 0
-    for count in [63, 1, 1, 3, 61, 1, 1]:
+    for count in [63, 1, 1, 3, 261, 1, 1]:
         part = x[start:start + count]
-        checkpoints = {1: (32, 2)} if count == 61 else None
+        checkpoints = {1: (130, 2)} if count == 261 else None
         meta = GatedDeltaChunkMetadata.build([start], [0, count], [1], 'cuda', checkpoints)
         outputs.append(layer(part, part * 2, part * 0.5, meta, incremental.named_state_caches, workspace))
         start += count
 
-    assert seen_dtypes == [(torch.float32, True)] * 4
+    assert seen_decode == [(torch.float32, True)] * 4
+    if torch.cuda.get_device_capability() == (9, 0):
+        assert seen_append == [(torch.float32, 3)]
+    assert (torch.float32, 261, True, True) in seen_indexed
+
     torch.testing.assert_close(torch.cat(outputs), full, rtol=0.01, atol=0.002)
     a = layer.get_state_caches(full_state.named_state_caches)
     b = layer.get_state_caches(incremental.named_state_caches)
@@ -894,14 +924,15 @@ def test_fp32_recurrent_state_prefill_append_decode_and_cold_graph(monkeypatch):
     # Confirm FP32 state retains precision beyond BF16 rounding.
     assert not torch.equal(b['gdn_recurrent'][1], b['gdn_recurrent'][1].bfloat16().float())
 
-    # Verify internal checkpoint matches independent prefix run in FP32.
+    # Verify internal partial-chunk checkpoint (68 + 130 = 198) matches independent prefix run in FP32.
     prefix_state = StateCacheEngine(cache, cfg)
-    layer(x[:100], x[:100] * 2, x[:100] * 0.5, GatedDeltaChunkMetadata.build([0], [0, 100], [1], 'cuda'),
+    layer(x[:198], x[:198] * 2, x[:198] * 0.5, GatedDeltaChunkMetadata.build([0], [0, 198], [1], 'cuda'),
           prefix_state.named_state_caches, workspace)
     prefix_cache = layer.get_state_caches(prefix_state.named_state_caches)
     torch.testing.assert_close(b['gdn_recurrent'][2], prefix_cache['gdn_recurrent'][1], rtol=1e-3, atol=1e-4)
+    assert not torch.equal(b['gdn_recurrent'][2], b['gdn_recurrent'][2].bfloat16().float())
 
-    # Verify direct recurrent_append kernel with FP32 state and checkpoint export.
+    # Verify direct recurrent_append kernel with FP32 state and checkpoint export on any CUDA arch.
     spec = layer.gdn.spec
     gen = torch.Generator(device='cuda').manual_seed(211)
     opts = dict(device='cuda', dtype=torch.bfloat16, generator=gen)
@@ -914,14 +945,23 @@ def test_fp32_recurrent_state_prefill_append_decode_and_cold_graph(monkeypatch):
                             device='cuda', dtype=torch.float32, generator=gen)
     plan = GatedDeltaChunkMetadata.build([16], [0, 10], [1], 'cuda', {1: (6, 2)})
     isolated = fp32_pool.clone()
-    recurrent_append(raw, alpha, beta, a_log, bias, fp32_pool, plan, spec)
-    recurrent_append(raw[:6], alpha[:6], beta[:6], a_log, bias, isolated,
-                     GatedDeltaChunkMetadata.build([16], [0, 6], [1], 'cuda'), spec)
+    orig_append(raw, alpha, beta, a_log, bias, fp32_pool, plan, spec)
+    orig_append(raw[:6], alpha[:6], beta[:6], a_log, bias, isolated,
+                GatedDeltaChunkMetadata.build([16], [0, 6], [1], 'cuda'), spec)
     assert torch.equal(fp32_pool[2], isolated[1])
     assert not torch.equal(fp32_pool[1], fp32_pool[1].bfloat16().float())
 
-    # On Hopper, verify packed cold prefill CUDA graph + store_packed_cold_states with FP32 state.
+    # On Hopper, verify packed cold prefill CUDA graph (requests > 4) + store_packed_cold_states with FP32 state.
     if torch.cuda.get_device_capability() == (9, 0):
+        seen_packed = []
+        orig_packed = gated_delta_chunk.store_packed_cold_states
+
+        def track_packed(raw_in, final, cu, slots, conv, state):
+            seen_packed.append((state.dtype, len(slots)))
+            return orig_packed(raw_in, final, cu, slots, conv, state)
+
+        monkeypatch.setattr(gated_delta_chunk, 'store_packed_cold_states', track_packed)
+
         graph_state = StateCacheEngine(cache, cfg)
         ref_state = StateCacheEngine(cache, cfg)
         graphs = ColdGatedDeltaGraphs(128, torch.cuda.graph_pool_handle(), max_packed_rows=128)
@@ -932,19 +972,39 @@ def test_fp32_recurrent_state_prefill_append_decode_and_cold_graph(monkeypatch):
             with torch.cuda.stream(stream):
                 data = torch.randn(3, 128, 16, dtype=torch.bfloat16, device='cuda', generator=gen)
                 streams = data.unbind()
-                warm = GatedDeltaChunkMetadata.build([0, 0], (0, 51, 128), [1, 2], 'cuda')
+                warm_slots = list(range(1, 9))
+                warm = GatedDeltaChunkMetadata.build(
+                    [0] * 8, tuple(accumulate((16,) * 8, initial=0)), warm_slots, 'cuda')
                 with piecewise_graph_execution(128, 128), prefill_preparation_scope():
                     graphs.bind(warm, streams[0], 128)
+                    assert graphs.active is not None and graphs.active[1].packed is True
                     layer(*streams, warm, graph_state.named_state_caches, workspace)
-                plan_packed = GatedDeltaChunkMetadata.build([0, 0], (0, 40, 115), [2, 1], 'cuda', {2: (40, 3)})
-                with piecewise_graph_execution(115, 128):
-                    graphs.bind(plan_packed, streams[0][:115], 128)
+                assert len(graphs.graphs) == 1
+                assert seen_packed and all(dtype == torch.float32 for dtype, _ in seen_packed)
+
+                lengths = (19, 9, 15, 20, 27)
+                n = sum(lengths)
+                active_slots = [8, 7, 6, 5, 4]
+                data.normal_(generator=gen)
+                data[:, n:].fill_(float('nan'))
+                for store in (graph_state, ref_state):
+                    for name in GDN_STATE_NAMES:
+                        store.named_state_caches[name].fill_(0.125)
+                plan_packed = GatedDeltaChunkMetadata.build(
+                    [0] * len(lengths), tuple(accumulate(lengths, initial=0)), active_slots, 'cuda',
+                    {active_slots[0]: (lengths[0], 9)})
+                with piecewise_graph_execution(n, 128):
+                    graphs.bind(plan_packed, streams[0][:n], 128)
+                    assert graphs.active is not None and graphs.active[1].packed is True
                     actual = layer(*streams, plan_packed, graph_state.named_state_caches, workspace)
-                expected = layer(*(t[:115] for t in streams), plan_packed, ref_state.named_state_caches, workspace)
+                    assert actual.data_ptr() == graphs.active[1].output.data_ptr()
+                expected = layer(*(t[:n] for t in streams), plan_packed, ref_state.named_state_caches, workspace)
                 torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                 for name in GDN_STATE_NAMES:
-                    torch.testing.assert_close(graph_state.named_state_caches[name][:, 1:4],
-                                               ref_state.named_state_caches[name][:, 1:4], atol=0, rtol=0)
+                    torch.testing.assert_close(graph_state.named_state_caches[name],
+                                               ref_state.named_state_caches[name], atol=0, rtol=0)
+                live_fp32 = graph_state.named_state_caches['gdn_recurrent'][0, active_slots[0]]
+                assert not torch.equal(live_fp32, live_fp32.bfloat16().float())
             stream.synchronize()
         finally:
             layer.cold_prefill_graphs = None
