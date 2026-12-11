@@ -1,5 +1,6 @@
 # Copyright (c) 2024, DeepLink. All rights reserved.
 import math
+import os
 
 import torch
 import torch_npu
@@ -874,7 +875,13 @@ def fused_moe_w8a8(
         topk_weights,
     )
 
-    if moe_metadata.moe_comm_type == MoECommType.MC2:
+    # Prefill already uses the same padding, active-mask, and weight layout as MC2.
+    # Select DFC only when its receive buffer can hold every possible route.
+    route_slots = max(moe_metadata.ep_size, moe_metadata.tp_size) * hidden_states.shape[0] * topk_ids.shape[1]
+    prefill_dfc = (moe_metadata.moe_comm_type == MoECommType.MEGA
+                   and os.environ.get("LMD_ASCEND_PREFILL_DFC") == "1"
+                   and use_fused_op and x_active_mask is not None and route_slots <= 65536)
+    if moe_metadata.moe_comm_type == MoECommType.MC2 or prefill_dfc:
         if use_fused_op:
             moe_output = moe.fused_moe_mc2_w8a8(
                 hidden_states,
@@ -893,10 +900,12 @@ def fused_moe_w8a8(
                 # max(m, topk) is exactly the mean with zero headroom — any
                 # routing imbalance truncates tokens (vLLM defaults this to
                 # 65536 with an explicit truncation warning).
-                max_output_size=max(512, min(65536, max(moe_metadata.ep_size, moe_metadata.tp_size)
-                                             * hidden_states.shape[0] * topk_ids.shape[1])),
+                max_output_size=max(512, min(65536, route_slots)),
                 swiglu_limit=swiglu_limit,
             )
+            if prefill_dfc:
+                # DFC only guarantees values for active rows.
+                moe_output.masked_fill_(~x_active_mask[:, None], 0)
         else:
             moe_output = moe.fused_moe_mc2(
                 hidden_states,

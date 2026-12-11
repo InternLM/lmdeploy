@@ -1310,6 +1310,9 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         ring = tail_k_state.size(1) if tail_k_state.ndim == 4 else 0
         history_lengths = attn_metadata.kv_seqlens - attn_metadata.q_seqlens
         indexer_k_cache = self.indexer.get_block_cache()
+        if update_plan is not None and update_plan.write_fresh_cann(
+                indexer_k_cache, hidden_states[0], self.indexer, tail_k_state, tail_score_state):
+            return indexer_k_cache
         key = self.indexer.project_key(hidden_states)[0]
         score = self.indexer.project_compress_score(hidden_states)[0]
         if update_plan is not None:
@@ -2319,6 +2322,21 @@ class Glm5NextDecoderLayer(nn.Module):
                         prefill_clipped_swiglu=os.getenv('LMD_GLM53_PREFILL_CLIPPED_SWIGLU') == '1',
                         prefix=f'model.layers.{layer_idx}.mlp'))
 
+        self.prefill_dense_mlp = None
+        if not is_sparse and os.getenv('LMD_GLM53_PREFILL_SP_DENSE') == '1':
+            from lmdeploy.pytorch.devices.device_manager import get_device_manager
+
+            dist_config = get_dist_manager().current_config()
+            if (get_device_manager().current_context().device_type == 'ascend'
+                    and os.getenv('LMD_GLM53_PREFILL_SP') == '1'
+                    and dist_config.dp == 1
+                    and dist_config.attn_tp == dist_config.ep == dist_config.mlp_tp == dist_config.world_size
+                    and self.mlp.down_proj.tp > 1):
+                self.prefill_dense_mlp = Glm5NextMLP(
+                    config, dtype=dtype, device=device, tp_override=False,
+                    prefill_clipped_swiglu=self.mlp.prefill_clipped_swiglu,
+                    prefix=f'model.layers.{layer_idx}.mlp')
+
         self.input_layernorm = RMSNorm(config.hidden_size,
                                        config.rms_norm_eps,
                                        quant_config=None,
@@ -2443,7 +2461,10 @@ class Glm5NextDecoderLayer(nn.Module):
             projection_weight=self.hc_ffn_projection,
         )
         if sequence_parallel is not None:
-            hidden_states = self.mlp.forward_sequence_parallel(hidden_states, sequence_parallel)
+            mlp = self.mlp
+            if self.prefill_dense_mlp is not None and not sequence_parallel.is_decoding:
+                mlp = self.prefill_dense_mlp
+            hidden_states = mlp.forward_sequence_parallel(hidden_states, sequence_parallel)
         elif isinstance(self.mlp, Glm5NextMoE):
             hidden_states = self.mlp(hidden_states, all_routed_experts=all_routed_experts)
         else:
@@ -3018,6 +3039,10 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
             load_weight(params_dict[name], tensor, **kwargs)
             if '.shared_experts.' in name:
                 replica = params_dict.get(name.replace('.shared_experts.', '.prefill_shared_experts.'))
+                if replica is not None:
+                    load_weight(replica, tensor, **kwargs)
+            elif '.mlp.' in name:
+                replica = params_dict.get(name.replace('.mlp.', '.prefill_dense_mlp.', 1))
                 if replica is not None:
                     load_weight(replica, tensor, **kwargs)
 
