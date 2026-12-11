@@ -219,3 +219,39 @@ lmdeploy lite smooth_quant $HF_MODEL --work-dir $WORK_DIR --device npu
 
 1. 只支持dtype=float16。
 2. 只支持图模式，请不要加上--eager-mode。
+
+## GLM-5.3-Flash W8A8 的 Prefill 优化
+
+以下配置在 Ascend 910C 的 TP8、EP8、DP1 和 MTP=3 场景验证。部署时将下列环境变量传给服务进程。各开关可以单独设为 `0` 排查差异。
+
+| 开关 | 默认值 | 启用后的路径 |
+| --- | --- | --- |
+| `LMD_GLM53_PREFILL_SP_DENSE=1` | 关闭 | Dense FFN 使用复制权重在各 SP rank 本地计算，省去每个 Dense 层的 AllGather 和 ReduceScatter。先开启 `LMD_GLM53_PREFILL_SP=1`。 |
+| `LMD_GLM53_PREFILL_CLIPPED_SWIGLU=1` | 关闭 | 在 Dense FFN Prefill 使用 CANN `ClippedSwiglu`。可以随 Dense SP 一起启用，也可以沿用 TP 权重单独启用。两条路由共用同一个激活入口。 |
+| `LMD_ASCEND_PREFILL_DFC=1` | 关闭 | 满足接收容量上限时，路由专家使用 `DispatchFFNCombine`。先开启 `DLINFER_ASCEND_PREFILL_MEGA=1`，并完成 NZ 专家权重的预处理。 |
+| `LMD_GLM53_PREFILL_KEY_POOL=1` | 关闭 | 符合形状要求的无历史 Prefill 使用 CANN `KeyPool`。先开启 `LMD_GLM53_PREFILL_KPOOL_UPDATE=1`。 |
+| `LMD_GLM53_PREFILL_TRANSPOSE_BMM=1` | 关闭 | DSA 的 Q 投影与 SFA 后的 V 投影使用 vLLM-Ascend 同款 `TransposeBatchMatMul`。 |
+| `LMD_GLM53_PREFILL_VLLM_GATED_NORM=1` | 关闭 | KDA Prefill 使用来自 vLLM-Ascend 的 gated RMSNorm 实现。 |
+| `LMD_GLM53_PREFILL_SHARED_SWIGLU_QUANT=1` | 关闭 | SP 的 W8A8 共享专家使用 `DequantSwigluQuant`。先开启 `LMD_GLM53_SP_SHARED=1`。 |
+
+以下环境变量覆盖此次测试使用的七个优化开关和相关基线配置。
+
+```bash
+export LMD_GLM53_PREFILL_SP=1 LMD_GLM53_SP_SHARED=1
+export LMD_GLM53_PREFILL_KPOOL_UPDATE=1 DLINFER_ASCEND_PREFILL_MEGA=1
+export LMD_GLM53_PREFILL_KPOOL=cann LMD_GLM53_DECODE_KPOOL=cann
+export LMD_GLM53_DENSE_PREFILL=1 LMD_GLM53_DECODE_SP=1
+export LMD_GLM53_NOPE_SFA=1 LMD_GLM53_PACKED_PREFILL_CONV=1 LMD_GLM53_KPOOL_FUSED_QUERY=1
+export LMD_MEGA_KDA=ascendc_conv LMD_MEGA_KDA_TILE=128 LMD_MEGA_MOE=ascendc
+export LMD_ASCEND_PREFILL_REPLY_OVERLAP=1 LMD_ASYNC_RAW_TEXT_TOKENIZER=1 LMD_ASCEND_ASYNC_OUTPUT_COPY=1
+
+export LMD_GLM53_PREFILL_SP_DENSE=1
+export LMD_GLM53_PREFILL_CLIPPED_SWIGLU=1
+export LMD_ASCEND_PREFILL_DFC=1
+export LMD_GLM53_PREFILL_KEY_POOL=1
+export LMD_GLM53_PREFILL_TRANSPOSE_BMM=1
+export LMD_GLM53_PREFILL_VLLM_GATED_NORM=1
+export LMD_GLM53_PREFILL_SHARED_SWIGLU_QUANT=1
+```
+
+复现服务配置时，CLI 使用 `--tp 8 --ep 8 --dp 1 --max-batch-size 16 --max-prefill-token-num 8192 --prefill-interval 1 --speculative-algorithm deepseek_mtp --speculative-num-draft-tokens 3`。本次对照关闭了 prefix caching 和 Mooncake，使用 BF16 KV cache。Dense SP 的额外权重副本会占用显存，组合测试的 KV cache 容量减少约 2.92%。这组开关在 8K→2K 的三轮平均输出吞吐提高 3.64%，在 2K→8K 的三轮平均输出吞吐下降 2.51%。
