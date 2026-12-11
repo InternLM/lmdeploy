@@ -50,8 +50,9 @@ This feature is independent of prefill/decode disaggregation. See
 | Block size       | Default 64 tokens; a hit or save always covers whole blocks                                                        |
 
 On Ascend A3, enable `ASCEND_ENABLE_USE_FABRIC_MEM=1` before starting the
-workers. Shared-store transfers cross process segments, and HIXL fabric memory is
-the supported path for those transfers on the current CANN stack.
+workers and set `"protocol": "ascend"` in the Store JSON instead of the CUDA
+example's `"protocol": "rdma"`. Shared-store transfers cross process segments,
+and HIXL fabric memory is the supported path on the current CANN stack.
 
 Mooncake Store is not supported with:
 
