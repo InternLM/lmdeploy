@@ -1,0 +1,249 @@
+# Multi-level KV cache with Mooncake Store
+
+The PyTorch engine can use [Mooncake Store](https://github.com/kvcache-ai/Mooncake)
+as a shared KV-cache pool behind the local prefix cache in GPU memory. The local
+cache remains the first level (L1) and is private to one engine instance; Mooncake
+Store is the second level (L2) and is shared by every worker and instance that
+points at the same store. A prefix computed once can therefore be reused after
+local eviction, across replicas, and by newly started instances.
+
+This feature is independent of prefill/decode disaggregation. See
+[PD disaggregation](./pd_disaggregation.md) for using both together.
+
+## How it works
+
+- **Content-addressed blocks.** Complete cache blocks are hashed with a chained
+  SHA-256 over their token IDs. The digest also includes the block size, adapter
+  identity, and multimodal content identities, so a prefix with a different image
+  or LoRA adapter does not alias another entry. MTP matches additionally include
+  the accepted successor tokens consumed by the draft cache. The last partial
+  block of a prompt is never published.
+- **Lookup before prefill.** The scheduler hashes the prompt prefix and queries
+  the store asynchronously. On a hit, the matched blocks are loaded directly into
+  GPU blocks over RDMA without a host copy, and prefill computes only the
+  unmatched suffix.
+- **Asynchronous publication.** Blocks produced by prefill and decode are sent to
+  the store in the background. Saves do not block inference; when the store or
+  its transfer credits are slower than the engine, the save is skipped and can be
+  retried by a later checkpoint.
+- **Hybrid attention.** Models with linear-attention layers need more than
+  full-attention KV blocks to resume a prefix. The connector stores the attention
+  KV blocks together with the corresponding recurrent and convolution states at a
+  checkpoint boundary, so the restored prefix is self-consistent. See
+  [prefix caching](./prefix_caching.md#prefill-checkpoints-for-hybrid-attention-models)
+  for checkpoint alignment and retention.
+- **MTP.** The target and draft caches are saved and matched at the same boundary.
+  See [speculative decoding](./spec_decoding.md#deepseek-mtp).
+- **Multimodal.** Image and video identities are part of the cache key. A hit
+  restores the prompt cache for the same media content.
+
+## Supported scope
+
+| Item             | Support                                                                                                            |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Backend          | PyTorch only; TurboMind is not supported                                                                           |
+| Device           | NVIDIA GPU with GPUDirect RDMA; Ascend NPU with `device_backend` set to `auto` or `ascend`                         |
+| Executor         | `ray`; `distributed_executor_backend="mp"` is rejected                                                             |
+| Cache allocation | GPU only; `num_cpu_blocks` must be `0`                                                                             |
+| Parallelism      | TP, DP, EP and attention replication are supported                                                                 |
+| Models           | Full-attention models; hybrid models with state caches (validated with Qwen3.5 and GLM-5.3-Flash); MTP; multimodal |
+| Block size       | Default 64 tokens; a hit or save always covers whole blocks                                                        |
+
+On Ascend A3, enable `ASCEND_ENABLE_USE_FABRIC_MEM=1` before starting the
+workers. Shared-store transfers cross process segments, and HIXL fabric memory is
+the supported path for those transfers on the current CANN stack.
+
+Mooncake Store is not supported with:
+
+- sliding-window KV eviction (`window_size > 1`);
+- SSD offload (`enable_ssd_offload` is rejected);
+- standalone-store mode (`mode` must be `embedded`);
+- CPU KV paging.
+
+For MLA and other models whose KV heads are replicated across TP ranks, the
+connector deduplicates storage by keying on the model's replicated KV-head
+layout. No extra option is needed.
+
+## Deployment
+
+### 1. Install Mooncake
+
+Install the transfer engine matching the CUDA version used by the container. The
+provided images use:
+
+```shell
+# CUDA 12
+pip install mooncake-transfer-engine==0.3.14
+
+# CUDA 13
+pip install mooncake-transfer-engine-cuda13==0.3.14
+```
+
+### 2. Start the Mooncake master
+
+The master coordinates store metadata and must be reachable from every LMDeploy
+worker:
+
+```bash
+mooncake_master \
+  -rpc_port=50051 \
+  -rpc_thread_num=4 \
+  -default_kv_lease_ttl=30000 \
+  -eviction_high_watermark_ratio=0.95 \
+  -eviction_ratio=0.1 \
+  -logtostderr
+```
+
+### 3. Prepare the store config
+
+Each worker reads a JSON file whose path is given by `MOONCAKE_CONFIG_PATH` or by
+`kv_connector_extra_config.mooncake_config_path`:
+
+```json
+{
+  "mode": "embedded",
+  "metadata_server": "P2PHANDSHAKE",
+  "master_server_address": "store-master:50051",
+  "global_segment_size": "160GB",
+  "local_buffer_size": "4GB",
+  "protocol": "rdma",
+  "device_name": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7",
+  "enable_offload": false
+}
+```
+
+`global_segment_size` and `local_buffer_size` apply **per Store worker**. With
+eight workers per node, the values above contribute 8 × 160 GB to the shared
+cache and reserve 8 × 4 GB for local transfer buffers. Use a reachable master
+address, not `127.0.0.1`. With RDMA auto-discovery, `device_name` may be omitted;
+when it is set, use the local RDMA device names.
+
+### 4. Start the API server
+
+Pass the connector through `--kv-transfer-config` and keep the local prefix cache
+enabled if you want both levels:
+
+```bash
+export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
+
+lmdeploy serve api_server /path/to/GLM-5.3-Flash \
+  --backend pytorch \
+  --tp 8 \
+  --enable-prefix-caching \
+  --distributed-executor-backend ray \
+  --prefill-save-alignment 1024 \
+  --prefix-cache-state-budget 32 \
+  --speculative-algorithm deepseek_mtp \
+  --speculative-num-draft-tokens 3 \
+  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"GLM-5.3-Flash","cache_prefix":"run-42"}}'
+```
+
+For a full-attention model, omit `--prefill-save-alignment`,
+`--prefix-cache-state-budget`, and the speculative options. The MTP settings are
+independent of the store and may be omitted when MTP is not used.
+
+`kv_role` selects the direction of transfer:
+
+| `kv_role`     | Behavior                                     |
+| ------------- | -------------------------------------------- |
+| `kv_producer` | Publish newly computed blocks; do not load   |
+| `kv_consumer` | Load matched blocks; do not publish          |
+| `kv_both`     | Publish and load; use this for a shared pool |
+
+`kv_connector_extra_config` accepts:
+
+| Key                       | Meaning                                                                    |
+| ------------------------- | -------------------------------------------------------------------------- |
+| `model_name`              | Namespace component; defaults to the model directory name                  |
+| `cache_prefix`            | Extra namespace separator for independent runs                             |
+| `mooncake_config_path`    | Store config path; overrides `MOONCAKE_CONFIG_PATH`                        |
+| `device_backend`          | `auto` (default), `cuda`, or `ascend`; must match the engine device        |
+| `rl_weight_versioning`    | Enable weight-versioned keys for RL; requires a non-empty `weight_version` |
+| `rl_share_across_engines` | Share the same version across replicas during RL weight updates            |
+| `store_routed_experts`    | Cache routed-expert IDs with KV on models that return them                 |
+
+Instances share a pool only when they use the same `model_name`, the same
+weights, the same TP size, and a compatible cache layout. Give independent runs
+different `cache_prefix` values. Changing TP or the cache layout changes the key
+namespace, so old entries are not reused.
+
+### 5. Share the pool across instances
+
+Start each replica with the same master address and the same connector settings:
+
+```shell
+--kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"my-model","cache_prefix":"run-42"}}'
+```
+
+A new instance immediately benefits from blocks already published by the others,
+which removes cold-start prefill for common system prompts and few-shot prefixes.
+
+## Hybrid attention checkpoint policy
+
+For linear-attention models, checkpoints are saved at `prefill_save_alignment`
+(default 1024, a positive multiple of the block size). `prefill_save_last_only`
+saves only the last safe boundary of each input turn, reducing copies and store
+submissions for append-only conversations. Decode checkpoints are controlled by
+`prefix_cache_decode_save_first` and `prefix_cache_decode_state_interval`, and
+are shared by the local cache and the store.
+
+The store-only tail-relative checkpoint grid is configured with:
+
+```bash
+export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
+export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
+```
+
+These variables add intermediate recovery points for prompts that branch before
+the end of a turn. They do not affect the local HBM cache. Full-attention models
+ignore the hybrid checkpoint options. See
+[Mooncake Store checkpoint selection](./prefix_caching.md#mooncake-store-checkpoint-selection)
+for the exact selection rules.
+
+## Verify and monitor
+
+- `Response.cached_tokens` reports the tokens actually reused for a request.
+- The engine log prints `External prefix cache hit rate` even when it is zero.
+- Prometheus exposes cumulative external query, hit, loaded-token, and failure
+  counters. See [production metrics](./metrics.md).
+
+Lookup statistics are counted at request admission; a later transfer failure or
+cancellation does not undo a recorded hit. Local and external hit rates are
+separate and must not be added together.
+
+## RL weight updates
+
+For colocated reinforcement learning, add these options to
+`kv_connector_extra_config`:
+
+- Set `rl_weight_versioning=True` and give the initial weights a non-empty
+  `weight_version`. Never reuse a version for different weights.
+- For cross-replica reuse, set `rl_share_across_engines=True` and use the same
+  version on all replicas. Commit the weight update before waking the KV cache.
+- To cache routed-expert IDs alongside KV, set `store_routed_experts=True` on a
+  model that returns them. This uses extra GPU memory on the output rank.
+
+Give independent runs distinct `cache_prefix` values and keep each prefix fixed
+across [weight updates](./update_weights.md). With explicit versions,
+`rl_share_across_engines=False` does not add an engine ID to Store keys, so two
+runs using the same prefix and version can hit each other’s cache. Pass the new
+`weight_version` only in the final `/update_weights` request (`finished=True`),
+and use the same version on every rank and replica that shares the cache. If all
+ranks of an engine omit it, the engine generates a fresh private version.
+
+Sleep drains local I/O before releasing a worker's cache. Changing versions does
+not clear the shared store; old objects on live segments remain until eviction.
+To keep capacity online while workers sleep, let a separate long-lived process
+own the segment and set `global_segment_size` to `0` on inference workers only;
+keep `local_buffer_size` positive.
+
+## Limitations
+
+The store is not a capacity guarantee. Mooncake evicts entries according to its
+own watermark and lease policy, and LMDeploy does not pin them. A miss simply
+falls back to prefill. Because keys include token content, model namespace, TP
+rank, and layout, changing weights or parallel topology requires a new namespace
+rather than reusing stale entries.
+
+Mooncake Store and PD disaggregation may share RDMA NIC bandwidth. Use
+`MC_TE_FILTERS` to restrict device discovery in deployments that also run PD.

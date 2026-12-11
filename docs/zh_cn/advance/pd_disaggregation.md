@@ -1,0 +1,287 @@
+# 基于 Mooncake 的 Prefill/Decode 分离
+
+PD（Prefill/Decode）分离把 prompt 处理与 token 生成拆到不同 worker 上。Prefill
+worker 完整执行一次 prompt，Decode worker 导入生成的缓存后继续解码。PyTorch 引擎
+使用 [Mooncake](https://github.com/kvcache-ai/Mooncake) 的 transfer engine（TE）
+完成完整 prompt 状态的零拷贝 RDMA 交接。
+
+## 原理
+
+1. Router 把请求发送到某个 Prefill worker。
+2. Prefill 处理完整 prompt，并导出：
+   - target 与 draft 的 attention KV 块；
+   - hybrid attention 模型所需的 recurrent 和 auxiliary 状态；
+   - 完整的 prompt block table 与位置信息；
+   - 首个输出 token、其 logprobs 和采样状态；
+   - 展开后的 token ID 与多模态内容标识。
+3. Decode 把传输结果导入自己的缓存池并继续解码，不重新计算 prompt。首个 token
+   直接来自交接的采样状态。
+4. 导出的块在 Prefill 侧以 claim 和 lease 的形式保留，直到所有目标 rank 报告完成，
+   或 lease 过期。无法确认原生传输完成时，缓冲区会被保留并隔离，而不会立即复用。
+
+Mooncake TE 对每个 worker 的 GPU 缓存池只注册一次，校验双方执行 schema 兼容后，
+只传输选定的块区间。Prefill 和 Decode 的缓存容量、DP/EP 布局可以不同，但模型执行
+契约必须一致。
+
+PD 可以与 [Mooncake Store 多级缓存](./mooncake_store.md)同时使用。此时 Prefill 使用
+`kv_both`，既恢复已缓存前缀又发布新块；Decode 使用 `kv_producer`，把 decode
+checkpoint 保存下来供后续轮次复用。PD 模式下 Decode 不能使用 `kv_consumer` 或
+`kv_both`，启动时会直接拒绝。
+
+多模态请求由 Prefill 完成媒体加载和预处理，并交接媒体标识与续写位置。正常情况下
+Decode 不下载、不预处理媒体。若发生抢占需要本地重算，Decode 会异步重新加载媒体，
+并与 Prefill 交接的内容和位置校验后再继续。图片 URL 或路径必须在首次重算之前保持
+可访问且内容不变；base64 图片随请求保留。
+
+## 支持范围
+
+| 项目     | 支持情况                                                                             |
+| -------- | ------------------------------------------------------------------------------------ |
+| 后端     | 仅 PyTorch                                                                           |
+| 传输     | Mooncake TE over RDMA；后端要求至少一张 RDMA 网卡                                    |
+| 设备     | 支持 GPUDirect RDMA 的 NVIDIA GPU                                                    |
+| DCP      | `--dcp 1`；不支持 attention context parallel                                         |
+| 缓存分配 | 仅 GPU；`num_cpu_blocks` 必须为 `0`                                                  |
+| 块大小   | `block_size` 必须等于 `kernel_block_size`                                            |
+| KV 淘汰  | 需要完整 prompt block table；滑动窗口淘汰会被拒绝                                    |
+| 模型     | 缓存 schema 兼容的 PyTorch 模型；已验证 GLM-5.3-Flash（hybrid attention、MTP）等模型 |
+
+Prefill 和 Decode 必须满足：
+
+- 模型 revision 和权重相同；
+- dtype 和量化方式相同；
+- block size 和缓存布局相同；
+- attention TP 配置相同；
+- 启用 MTP 时，MTP 方法和 draft token 数相同。
+
+两者的 DP/EP 大小和缓存容量可以不同。注册到同一 router 的所有 worker 必须暴露
+相同的 model name。
+
+当前交接协议为 version 4。升级时请同时更新 Prefill、Decode 和 router；混部会被
+拒绝或导致请求处理异常。
+
+## 部署
+
+下面的示例对应已验证的 GLM-5.3-Flash 配置：8 张 H200，4 张用于 Prefill、4 张用于
+Decode，每个池 DP4/EP4，Ray 执行器，本地前缀缓存，MTP 使用 5 个 draft token。
+
+### 1. 安装依赖
+
+```shell
+# CUDA 12
+pip install mooncake-transfer-engine==0.3.14
+
+# CUDA 13
+pip install mooncake-transfer-engine-cuda13==0.3.14
+```
+
+安装包含 PD 支持的 [LMDeploy Router](https://github.com/DeepLink-org/router/releases)
+版本。启动前检查 RDMA 设备：
+
+```shell
+ibv_devices
+```
+
+### 2. 启动 Mooncake master 和配置
+
+```bash
+mooncake_master \
+  -rpc_port=50051 \
+  -rpc_thread_num=4 \
+  -default_kv_lease_ttl=30000 \
+  -eviction_high_watermark_ratio=0.95 \
+  -eviction_ratio=0.1 \
+  -logtostderr
+```
+
+```json
+{
+  "mode": "embedded",
+  "metadata_server": "P2PHANDSHAKE",
+  "master_server_address": "127.0.0.1:50051",
+  "global_segment_size": "128GB",
+  "local_buffer_size": "4GB",
+  "protocol": "rdma",
+  "device_name": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7",
+  "enable_offload": false
+}
+```
+
+PD 本身不强制依赖 Store；但该部署同时启用了多级缓存，因此每个 worker 的
+`MOONCAKE_CONFIG_PATH` 都要指向上面的文件。
+
+### 3. 启动 Prefill worker
+
+```bash
+export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
+export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+export LMDEPLOY_DP_MASTER_ADDR=127.0.0.1
+export LMDEPLOY_DP_MASTER_PORT=10500
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+
+lmdeploy serve api_server /path/to/GLM-5.3-Flash \
+  --dp 4 \
+  --ep 4 \
+  --backend pytorch \
+  --server-name 0.0.0.0 \
+  --model-name GLM-5.3-Flash \
+  --server-port 20500 \
+  --enable-prefix-caching \
+  --max-batch-size 16 \
+  --cache-max-entry-count 0.7 \
+  --reasoning-parser default \
+  --tool-call-parser glm47 \
+  --max-prefill-token-num 8192 \
+  --session-len 1048576 \
+  --log-level INFO \
+  --distributed-executor-backend ray \
+  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}' \
+  --prefill-save-alignment 64 \
+  --prefix-cache-state-budget 16 \
+  --speculative-algorithm deepseek_mtp \
+  --speculative-num-draft-tokens 5 \
+  --prefill-save-last-only \
+  --enable-abort-handling \
+  --role Prefill \
+  --migration-backend Mooncake
+```
+
+### 4. 启动 Decode worker
+
+```bash
+export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
+export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+export LMDEPLOY_DP_MASTER_ADDR=127.0.0.1
+export LMDEPLOY_DP_MASTER_PORT=10700
+export CUDA_VISIBLE_DEVICES=4,5,6,7
+
+lmdeploy serve api_server /path/to/GLM-5.3-Flash \
+  --dp 4 \
+  --ep 4 \
+  --backend pytorch \
+  --server-name 0.0.0.0 \
+  --model-name GLM-5.3-Flash \
+  --server-port 20700 \
+  --enable-prefix-caching \
+  --max-batch-size 16 \
+  --cache-max-entry-count 0.7 \
+  --reasoning-parser default \
+  --tool-call-parser glm47 \
+  --max-prefill-token-num 512 \
+  --session-len 1048576 \
+  --log-level INFO \
+  --distributed-executor-backend ray \
+  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_producer"}' \
+  --prefill-save-alignment 64 \
+  --prefix-cache-state-budget 16 \
+  --speculative-algorithm deepseek_mtp \
+  --speculative-num-draft-tokens 5 \
+  --prefill-save-last-only \
+  --prefix-cache-decode-save-first \
+  --prefix-cache-decode-state-interval 1024 \
+  --enable-abort-handling \
+  --role Decode \
+  --migration-backend Mooncake
+```
+
+两种角色的差异：
+
+| 配置                        | Prefill                 | Decode                                                                     |
+| --------------------------- | ----------------------- | -------------------------------------------------------------------------- |
+| `--role`                    | `Prefill`               | `Decode`                                                                   |
+| `--migration-backend`       | `Mooncake`              | `Mooncake`                                                                 |
+| `--kv-transfer-config` 角色 | `kv_both`               | `kv_producer`                                                              |
+| `--max-prefill-token-num`   | 按 prompt 设置，如 8192 | 较小值，如 512                                                             |
+| decode checkpoint 选项      | 不需要                  | `--prefix-cache-decode-save-first`、`--prefix-cache-decode-state-interval` |
+
+使用 `--dp 4` 时，API server 为第一个 DP rank 绑定指定端口，并自动选择后续端口。
+请按各 DP 进程实际监听的地址注册到 router。
+
+### 5. 启动 router
+
+```bash
+export PD_WORKER_HOST=127.0.0.1
+
+lmdeploy-router \
+  --host 0.0.0.0 \
+  --port 9990 \
+  --prometheus-host 0.0.0.0 \
+  --prometheus-port 6100 \
+  --policy sticky_least_loaded \
+  --intra-node-data-parallel-size 1 \
+  --request-timeout-secs 14400 \
+  --lmdeploy-pd-disaggregation \
+  --lmdeploy-migration-protocol rdma \
+  --lmdeploy-rdma-link-type ib \
+  --prefill "http://${PD_WORKER_HOST}:20500" \
+  --prefill "http://${PD_WORKER_HOST}:20501" \
+  --prefill "http://${PD_WORKER_HOST}:20502" \
+  --prefill "http://${PD_WORKER_HOST}:20503" \
+  --decode "http://${PD_WORKER_HOST}:20700" \
+  --decode "http://${PD_WORKER_HOST}:20701" \
+  --decode "http://${PD_WORKER_HOST}:20702" \
+  --decode "http://${PD_WORKER_HOST}:20703"
+```
+
+`--policy sticky_least_loaded` 同时作用于两个池；也可以用 `--prefill-policy` 和
+`--decode-policy` 分别配置。每个池独立维护会话分配，后续轮次可以被路由到已经持有
+匹配前缀的 worker。
+
+客户端访问 router 地址：
+
+```shell
+curl http://127.0.0.1:9990/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"GLM-5.3-Flash","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
+```
+
+同一 router 注册的所有 worker 必须提供相同的 model name。不要把 Prefill 和
+Decode worker 注册到不同 router。
+
+### RDMA 亲和性与传输线程
+
+PyTorch Mooncake PD 后端根据已注册 buffer 的 GPU/NUMA 拓扑选择网卡，不再按 worker
+rank 分配单张网卡。启动 worker 前限定业务网络允许使用的设备：
+
+```shell
+export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+```
+
+该变量会转发给 Ray worker。Prefill 和 Decode 可以使用相同的白名单，Mooncake 在
+集合内根据实际 GPU 位置选择就近网卡，并处理 CUDA 设备编号重映射。未设置非空
+白名单时，所有可发现的网卡都可能参与选路，包括管理网卡和 VF；拓扑距离不能保证
+网络互通或带宽隔离。
+
+`MC_TE_FILTERS` 也会约束同一 worker 中的 Mooncake Store 引擎。Store 显式设置
+`device_name` 时，设备发现使用两者的交集。应保持配置一致，并重启 worker 使变更
+生效。Store 与 PD 仍可能共享网卡带宽。
+
+每个 worker 默认使用 4 个传输线程，可在启动 API server 前调整：
+
+```shell
+export LMDEPLOY_PD_TRANSFER_THREADS=8
+```
+
+## 运维与限制
+
+- 单次传输超时为 180 秒；源端 lease 每 30 秒续约，300 秒未续约后过期；关闭时最多
+  等待 30 秒完成未结束的原生 I/O。无法确认完成的传输会保留缓冲区并隔离，不会
+  立即归还缓存池。
+- Prefill 导出完整 prompt，不支持部分前缀的 PD 交接。会淘汰部分 prompt block
+  table 的配置（如滑动窗口 KV 缓存）会被拒绝。
+- PD 不支持 DCP、CPU KV 分页，也不支持 `block_size != kernel_block_size`。
+- 使用 Store 连接器时，Decode 必须为 `kv_producer`；Prefill 可使用 `kv_both`，
+  既恢复已有前缀又发布新块。
+- Store 与 PD 共享 RDMA 带宽，容量规划需要同时考虑两者。
+
+## 故障排查
+
+- **找不到 RDMA 设备**：Mooncake 初始化报 `No RDMA devices available`。检查
+  `ibv_devices`、RDMA 驱动以及容器内的设备映射。
+- **选错网卡**：设置 `MC_TE_FILTERS` 并重启所有 worker。
+- **启动时对端校验失败**：核对模型 revision、dtype、block size、attention TP 和
+  MTP 配置；错误信息会指出不匹配的缓存布局。
+- **传输超时**：检查网络可达性和 `LMDEPLOY_PD_TRANSFER_THREADS`；超时的导出会一直
+  隔离到 lease 过期。
+- **经 router 请求失败**：确认所有端点使用相同 model name 注册，且 Prefill 与
+  Decode 使用相同版本的 PD router 协议。
