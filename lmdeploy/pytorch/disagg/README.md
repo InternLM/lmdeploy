@@ -13,7 +13,8 @@ package.
 
 - `config.py`, `messages.py`, `schema.py`: engine roles, transfer messages, and
   the execution-schema validation used to reject incompatible peers.
-- `conn/`: proxy and engine-side ZMQ protocol handlers.
+- `conn/`: engine-side ZMQ protocol handlers (`engine_conn.py`, `protocol.py`)
+  and the proxy-side HTTP client (`proxy_conn.py`).
 - `runtime.py`: `PDWorkerRuntime` registers each worker's cache pools, validates
   the peer layout, and executes native transfers.
 - `backend/`: migration backends. `DLSlime` is the CLI default and can use RDMA

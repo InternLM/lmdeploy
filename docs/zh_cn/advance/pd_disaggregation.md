@@ -100,7 +100,7 @@ mooncake_master \
 {
   "mode": "embedded",
   "metadata_server": "P2PHANDSHAKE",
-  "master_server_address": "127.0.0.1:50051",
+  "master_server_address": "store-master:50051",
   "global_segment_size": "128GB",
   "local_buffer_size": "4GB",
   "protocol": "rdma",

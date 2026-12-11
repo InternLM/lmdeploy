@@ -202,6 +202,11 @@ submissions for append-only conversations. Decode checkpoints are controlled by
 `prefix_cache_decode_save_first` and `prefix_cache_decode_state_interval`, and
 are shared by the local cache and the store.
 
+`--mooncake-state-save-slots` (default 8) reserves temporary state snapshots for
+asynchronous hybrid Store saves and increases state-cache memory. When all slots
+are busy, the save is skipped without blocking inference; raise it if you need
+more concurrent checkpoint writes.
+
 The store-only tail-relative checkpoint grid is configured with:
 
 ```bash

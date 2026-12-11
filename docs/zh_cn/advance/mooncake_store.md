@@ -184,6 +184,10 @@ full-attention 模型的 key 只包含 KV-head rank，因此 TP 变化后 rank 0
 `prefix_cache_decode_save_first` 和 `prefix_cache_decode_state_interval` 控制，
 本地缓存和 Store 共用这些选项。
 
+`--mooncake-state-save-slots`（默认 8）为 hybrid 模型的异步 Store 保存预留临时
+状态快照，并增加状态缓存显存占用。槽位全部占用时，本次保存会被跳过，不会阻塞
+推理；需要更多并发 checkpoint 写入时可适当调大。
+
 仅作用于 Store 的尾部相对 checkpoint 网格通过环境变量配置：
 
 ```bash
