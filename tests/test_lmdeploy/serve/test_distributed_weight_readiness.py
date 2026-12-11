@@ -131,3 +131,67 @@ def test_queued_versioned_sleep_does_not_abort_sessions_after_refresh_and_wakeup
         assert not frontend.is_sleeping and not frontend.sleeping_tags
 
     asyncio.run(exercise())
+
+
+def test_cancelled_http_waiter_does_not_abandon_inflight_weight_update():
+    """Request cancellation must not release admission or skip completion."""
+    import threading
+
+    import anyio
+    import httpx
+    from fastapi import FastAPI
+
+    async def exercise():
+        frontend, _ = make_endpoint()
+        backend = frontend.engine
+        backend_tags = set(frontend.sleeping_tags)
+        backend.complete_weights_update.side_effect = lambda: backend_tags.remove('weights')
+        backend.wakeup.side_effect = backend_tags.difference_update
+        release = threading.Event()
+        entered = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        version = 'v1'
+
+        def worker():
+            nonlocal version
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            version = 'v2'
+            return True, 'updated'
+
+        backend.update_weights_from_distributed = lambda _: asyncio.to_thread(worker)
+
+        async def check_version(expected):
+            # This check must happen after both the RPC and bookkeeping.
+            backend.complete_weights_update.assert_called_once_with()
+            assert version == 'v2' and frontend.sleeping_tags == backend_tags == {'kv_cache'}
+            return expected == version
+
+        backend.can_reuse_weight_version = check_version
+        app = FastAPI()
+        router = APIRouter()
+        register(router, SimpleNamespace(async_engine=frontend))
+        app.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            async def refresh():
+                with anyio.CancelScope() as scope:
+                    scope_ready.set_result(scope)
+                    await client.post('/update_weights_from_distributed', json=dict(
+                        names=[], dtypes=[], shapes=[], group_name='g', finished=True, weight_version='v2'))
+
+            scope_ready = loop.create_future()
+            update = asyncio.create_task(refresh())
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                sleep = asyncio.create_task(client.post('/sleep?weight_version=v1', json={}))
+                (await scope_ready).cancel()
+                await asyncio.wait_for(update, 3)
+                backend.complete_weights_update.assert_not_called()
+                assert not sleep.done()
+            finally:
+                release.set()
+            assert (await asyncio.wait_for(sleep, 3)).status_code == 409
+            assert (await client.post('/wakeup?tags=kv_cache', json={})).status_code == 200
+            assert not frontend.is_sleeping and frontend.sleeping_tags == backend_tags == set()
+
+    asyncio.run(exercise())

@@ -28,21 +28,40 @@ from lmdeploy.serve.utils.server_utils import validate_json_request
 def register(router: APIRouter, server_context) -> None:
 
     lifecycle_lock = asyncio.Lock()
+    inflight = set()  # Keep admitted operations alive even if their HTTP waiter leaves.
+
+    def finished(task):
+        """Release admission when the operation itself is done."""
+        inflight.remove(task)
+        lifecycle_lock.release()
+
+    def report_detached_error(task):
+        """Report failures with no HTTP waiter left to observe them."""
+        if not task.cancelled() and (error := task.exception()) is not None:
+            task.get_loop().call_exception_handler({
+                'message': 'Lifecycle operation failed after HTTP cancellation', 'exception': error, 'task': task,
+            })
 
     def serialize_lifecycle(handler):
         """Keep version admission, session shutdown and weight/KV transitions
         ordered."""
         @wraps(handler)
         async def serialized(*args, **kwargs):
-            async with lifecycle_lock:
-                # Cancelling an HTTP waiter does not cancel a worker RPC or a
-                # threadpool weight copy. Keep ownership until it finishes.
+            # Queued requests remain cancellable. Once admitted, the operation
+            # owns the lock until the RPC and completion bookkeeping finish.
+            await lifecycle_lock.acquire()
+            try:
                 task = asyncio.create_task(handler(*args, **kwargs))
-                try:
-                    return await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    await task
-                    raise
+            except BaseException:
+                lifecycle_lock.release()
+                raise
+            inflight.add(task)
+            task.add_done_callback(finished)
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                task.add_done_callback(report_detached_error)
+                raise
 
         return serialized
 
