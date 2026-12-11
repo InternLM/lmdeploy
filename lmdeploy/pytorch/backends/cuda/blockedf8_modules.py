@@ -174,7 +174,7 @@ class DeepGemmLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
         device = 'cuda'
         max_num_tokens = warmup_meta.max_num_tokens
         alignment = get_m_alignment_for_contiguous_layout()
-        range_end = max_num_tokens + alignment - 1
+        range_end = max_num_tokens + alignment
         k, n = self.in_features, self.out_features
         block_size = self.block_size
         weight = torch.empty(n, k, dtype=self.fp8_dtype, device=device)
@@ -231,12 +231,14 @@ class HopperSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
 
 
 class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
-    """Hopper hybrid small-M dispatch: Gluon SwapAB + unpadded DeepGEMM."""
+    """Use SwapAB in small CUDA graphs and padded DeepGEMM for eager and larger
+    inputs."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         from lmdeploy.pytorch.kernels.cuda.blocked_fp8_gemm_gluon import fp8_gemm_nt_swapab
 
+        self._warmup_swapab = False
         self._fp8_gemm_nt_swapab = fp8_gemm_nt_swapab
 
     def _register_warmup(self):
@@ -245,6 +247,10 @@ class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
                f'{self.block_size}_{self.out_dtype}_{self.fp8_dtype}')
         if key not in manager:
             manager[key] = self.warmup
+
+    def _use_swapab_for_call(self) -> bool:
+        """Graph replay amortizes the host cost of launching SwapAB."""
+        return self._warmup_swapab or torch.cuda.is_current_stream_capturing()
 
     def _use_swapab_bn(self, m: int) -> int:
         if 0 < m <= 8:
@@ -255,40 +261,35 @@ class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
 
     def _gemm(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor):
         m = x.size(0)
-        block_n = self._use_swapab_bn(m) if self.scale_fmt is None else 0
-        use_pdl = self.pdl_enabled and block_n == 0
-        # quant_fp8 preserves input strides, and both GEMM paths require unit K stride.
-        x = x.contiguous()
+        block_n = self._use_swapab_bn(m) if self.scale_fmt is None and self._use_swapab_for_call() else 0
+        if not block_n:
+            return super()._gemm(x, weight, scale)
         input_quant, input_scale = quant_fp8(
-            x,
+            x.contiguous(),
             self.block_size,
             dtype=weight.dtype,
             trans_scale=True,
             scale_fmt=self.scale_fmt,
-            launch_pdl=use_pdl,
+            launch_pdl=False,
         )
-        if block_n:
-            out = input_quant.new_empty((m, weight.size(0)), dtype=self.out_dtype)
-            self._fp8_gemm_nt_swapab(
-                (input_quant, input_scale),
-                (weight, scale),
-                out,
-                block_n=block_n,
-                num_buffers=8,
-            )
-            return out
-        out = deep_gemm_fp8(input_quant, input_scale, weight, scale, out_dtype=self.out_dtype)
-        return out[:m]
+        out = input_quant.new_empty((m, weight.size(0)), dtype=self.out_dtype)
+        self._fp8_gemm_nt_swapab(
+            (input_quant, input_scale),
+            (weight, scale),
+            out,
+            block_n=block_n,
+            num_buffers=8,
+        )
+        return out
 
     def warmup(self, warmup_meta: WarmupMeta):
         """Warm up small-M SwapAB and larger DeepGEMM token buckets."""
-        import random
-
-        from lmdeploy.pytorch.third_party.deep_gemm import get_m_alignment_for_contiguous_layout
-
         max_num_tokens = warmup_meta.max_num_tokens
         if max_num_tokens <= 0:
             return
+
+        if self.scale_fmt is not None:
+            return super().warmup(warmup_meta)
 
         device = 'cuda'
         k, n = self.in_features, self.out_features
@@ -298,16 +299,18 @@ class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
 
         # Cover the 4-row scale pitch increments (stride_ask) and Triton's M specializations:
         # M == 1, M % 16 == 0, and general M.
-        for m in sorted({min(m, max_num_tokens) for m in (1, 4, 8, 12, 15, 16, 20, 24, 32)}):
-            inputs = torch.empty(m, k, dtype=self.out_dtype, device=device)
-            self._gemm(inputs, weight, scale)
+        small_ms = (1, 4, 8, 12, 15, 16)
+        self._warmup_swapab = True
+        try:
+            for m in sorted({min(m, max_num_tokens) for m in small_ms}):
+                if self._use_swapab_bn(m):
+                    inputs = torch.empty(m, k, dtype=self.out_dtype, device=device)
+                    self._gemm(inputs, weight, scale)
+        finally:
+            self._warmup_swapab = False
 
-        alignment = get_m_alignment_for_contiguous_layout()
-        ranges = list(range(alignment, max_num_tokens + alignment - 1, alignment))
-        random.shuffle(ranges)
-        for m in ranges:
-            inputs = torch.empty(m, k, dtype=self.out_dtype, device=device)
-            self._gemm(inputs, weight, scale)
+        del weight, scale
+        super().warmup(warmup_meta)
 
 
 @functools.lru_cache
@@ -320,13 +323,11 @@ def _has_deep_gemm() -> bool:
 
 
 @functools.lru_cache
-def _supports_deep_gemm_unpadded_m() -> bool:
-    """Whether installed DeepGEMM supports arbitrary unpadded M."""
-    if not _has_deep_gemm():
-        return False
+def _uses_legacy_deep_gemm() -> bool:
+    """Preserve the legacy dense-MLP Gluon schedule on DeepGEMM v1."""
     import deep_gemm
 
-    return getattr(deep_gemm, 'fp8_gemm_nt', None) is not None
+    return getattr(deep_gemm, 'fp8_gemm_nt', None) is None
 
 
 @functools.lru_cache
@@ -369,9 +370,8 @@ def _build_linear_blocked_f8(
             gluon_ok = _supports_gluon(spec.in_features, spec.out_features, spec.block_size,
                                        spec.output_dtype, spec.fp8_dtype)
             if not enable_deterministic and spec.scale_fmt is None and gluon_ok:
-                if _supports_deep_gemm_unpadded_m():
-                    impl_cls = HopperHybridSmallMLinearBlockedF8Impl
-                elif spec.in_features == 4096 and spec.out_features == 24576:
+                impl_cls = HopperHybridSmallMLinearBlockedF8Impl
+                if spec.in_features == 4096 and spec.out_features == 24576 and _uses_legacy_deep_gemm():
                     impl_cls = HopperSmallMLinearBlockedF8Impl
         elif _supports_gluon(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype):
             impl_cls = GluonLinearBlockedF8Impl

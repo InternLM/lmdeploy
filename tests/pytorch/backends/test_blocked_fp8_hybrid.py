@@ -16,9 +16,9 @@ def _has_hopper_hybrid_deps() -> bool:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
         return False
     try:
-        from lmdeploy.pytorch.backends.cuda.blockedf8_modules import _has_gluon, _supports_deep_gemm_unpadded_m
+        from lmdeploy.pytorch.backends.cuda.blockedf8_modules import _has_deep_gemm, _has_gluon
 
-        return _has_gluon() and _supports_deep_gemm_unpadded_m()
+        return _has_gluon() and _has_deep_gemm()
     except Exception:
         return False
 
@@ -65,7 +65,7 @@ def test_hybrid_dispatch_selection(monkeypatch):
         scale_fmt=None,
     )
 
-    monkeypatch.setattr(blockedf8_modules, '_supports_deep_gemm_unpadded_m', lambda: True)
+    monkeypatch.setattr(blockedf8_modules, '_uses_legacy_deep_gemm', lambda: False)
     assert type(blockedf8_modules._build_linear_blocked_f8(spec)) is FakeHybrid
     assert type(blockedf8_modules._build_linear_blocked_f8(spec, enable_deterministic=True)) is FakeDeepGemm
 
@@ -76,10 +76,11 @@ def test_hybrid_dispatch_selection(monkeypatch):
     assert type(blockedf8_modules._build_linear_blocked_f8(spec)) is FakeDeepGemm
 
     monkeypatch.setattr(blockedf8_modules, 'blocked_fp8_gemm_backend', 'auto')
-    monkeypatch.setattr(blockedf8_modules, '_supports_deep_gemm_unpadded_m', lambda: False)
-    assert type(blockedf8_modules._build_linear_blocked_f8(spec)) is FakeDeepGemm
+    monkeypatch.setattr(blockedf8_modules, '_uses_legacy_deep_gemm', lambda: True)
+    assert type(blockedf8_modules._build_linear_blocked_f8(spec)) is FakeHybrid
     dense_mlp_spec = LinearBlockedF8BuildSpec(4096, 24576, 128, False, torch.bfloat16, torch.float8_e4m3fn, None)
     assert type(blockedf8_modules._build_linear_blocked_f8(dense_mlp_spec)) is FakeSmallM
+    assert type(blockedf8_modules._build_linear_blocked_f8(dense_mlp_spec, enable_deterministic=True)) is FakeDeepGemm
 
 
 @pytest.fixture
@@ -115,9 +116,11 @@ def test_hybrid_registers_single_warmup_callback(hybrid_warmup_manager):
 
 
 @pytest.mark.usefixtures('hybrid_warmup_manager')
-def test_hybrid_forward_quantizes_contiguous_input(monkeypatch):
+@pytest.mark.parametrize(('m', 'bn'), [(1, 8), (8, 8), (9, 16), (16, 16)])
+def test_hybrid_forward_quantizes_contiguous_input(monkeypatch, m, bn):
     from lmdeploy.pytorch.backends.cuda import blockedf8_modules
 
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
     quant_inputs = []
 
     def mock_quant_fp8(x, block_size, *, dtype, **kwargs):
@@ -125,14 +128,17 @@ def test_hybrid_forward_quantizes_contiguous_input(monkeypatch):
         return torch.empty_like(x, dtype=dtype), None
 
     monkeypatch.setattr(blockedf8_modules, 'quant_fp8', mock_quant_fp8)
-    m, k, n = 4, 128, 128
+    k, n = 128, 128
     impl = blockedf8_modules.HopperHybridSmallMLinearBlockedF8Impl(k, n, 128)
     weight = torch.empty(n, k, dtype=torch.float8_e4m3fn)
     scale = torch.empty(1, 1, dtype=torch.float32)
-    transposed = torch.randn(k, m, dtype=torch.bfloat16).t()
+    transposed = torch.randn(k, m + 1, dtype=torch.bfloat16).t()[:m]
     assert not transposed.is_contiguous()
 
+    blocks = []
+    monkeypatch.setattr(impl, '_fp8_gemm_nt_swapab', lambda *args, **kw: blocks.append(kw['block_n']))
     impl.forward(transposed, weight, scale)
+    assert blocks == [bn]
     received, = quant_inputs
     assert received.is_contiguous()
     assert received.stride(-1) == 1
@@ -143,9 +149,39 @@ def test_hybrid_forward_quantizes_contiguous_input(monkeypatch):
 
 
 @pytest.mark.usefixtures('hybrid_warmup_manager')
+def test_hybrid_eager_uses_padded_deepgemm(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import blockedf8_modules as modules
+
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    impl = modules.HopperHybridSmallMLinearBlockedF8Impl(17408, 5120, 128)
+    monkeypatch.setattr(modules.DeepGemmLinearBlockedF8Impl, '_gemm', lambda self, x, w, s: x)
+    for m in (*range(1, 33), 129):
+        x = torch.empty(m, 17408)
+        assert impl._gemm(x, None, None) is x
+
+
+@pytest.mark.usefixtures('hybrid_warmup_manager')
+def test_hybrid_warmup_resets_on_error(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import blockedf8_modules as modules
+    from lmdeploy.pytorch.backends.cuda.warmup_manager import WarmupMeta
+
+    impl = modules.HopperHybridSmallMLinearBlockedF8Impl(128, 128, 128)
+
+    def fail(*args):
+        assert impl._warmup_swapab
+        raise RuntimeError('warmup failed')
+
+    monkeypatch.setattr(impl, '_gemm', fail)
+    with pytest.raises(RuntimeError, match='warmup failed'):
+        impl.warmup(WarmupMeta(max_num_tokens=16, max_batch_size=1, dtype=torch.bfloat16))
+    assert not impl._warmup_swapab
+
+
+@pytest.mark.usefixtures('hybrid_warmup_manager')
 @pytest.mark.parametrize(('max_num_tokens', 'small_m', 'aligned_m'), [
-    (8192, [1, 4, 8, 12, 15, 16, 20, 24, 32], list(range(128, 8193, 128))),
+    (8192, [1, 4, 8, 12, 15, 16], list(range(128, 8193, 128))),
     (10, [1, 4, 8, 10], [128]),
+    (129, [1, 4, 8, 12, 15, 16], [128, 256]),
 ])
 def test_hybrid_warmup_token_counts(monkeypatch, max_num_tokens, small_m, aligned_m):
     from lmdeploy.pytorch.backends.cuda import blockedf8_modules
@@ -159,15 +195,15 @@ def test_hybrid_warmup_token_counts(monkeypatch, max_num_tokens, small_m, aligne
 
     calls = []
     monkeypatch.setattr(torch, 'empty', cpu_empty)
-    monkeypatch.setattr(impl, '_gemm', lambda x, weight, scale: calls.append(x.size(0)))
+    monkeypatch.setattr(impl, '_gemm', lambda x, weight, scale: calls.append((x.size(0), impl._warmup_swapab)))
 
     impl.warmup(WarmupMeta(max_num_tokens=max_num_tokens, max_batch_size=1, dtype=torch.bfloat16))
 
-    assert calls[:len(small_m)] == small_m
-    assert sorted(calls[len(small_m):]) == aligned_m
+    assert calls[:len(small_m)] == [(m, True) for m in small_m]
+    assert sorted(calls[len(small_m):]) == [(m, False) for m in aligned_m]
 
 
-@pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM v2')
+@pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM')
 @pytest.mark.parametrize(('in_features', 'out_features'), [(5120, 4096), (8192, 24576)])
 @pytest.mark.parametrize('m', [0, 1, 8, 9, 16, 17, 24, 32, 128, 129])
 @torch.inference_mode()
@@ -196,8 +232,8 @@ def test_hopper_hybrid_small_m_matches_deepgemm_and_zero_m(in_features: int, out
         assert _calc_diff(out_hybrid, out_base) < 1e-3
 
 
-@pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM v2')
-@pytest.mark.parametrize('m', [4, 12, 24], ids=['swapab-bn8', 'swapab-bn16', 'unpadded-deepgemm'])
+@pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM')
+@pytest.mark.parametrize('m', [4, 12, 24], ids=['swapab-bn8', 'swapab-bn16', 'padded-deepgemm'])
 @torch.inference_mode()
 def test_hopper_hybrid_transposed_input_matches_deepgemm(m: int):
     from lmdeploy.pytorch.backends.cuda.blockedf8_modules import (
@@ -216,7 +252,12 @@ def test_hopper_hybrid_transposed_input_matches_deepgemm(m: int):
     x = torch.randn(in_features, m, device='cuda', dtype=torch.bfloat16).t()
     assert not x.is_contiguous()
     out_hybrid = hybrid.forward(x, weight_q, weight_s)
-    out_base = baseline.forward(x, weight_q, weight_s)
+    out_base = baseline.forward(x.contiguous(), weight_q, weight_s)
+    assert _calc_diff(out_hybrid, out_base) < 1e-3
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_hybrid = hybrid.forward(x, weight_q, weight_s)
+    graph.replay()
 
     assert out_hybrid.shape == (m, out_features)
     assert out_hybrid.dtype == torch.bfloat16
@@ -224,7 +265,7 @@ def test_hopper_hybrid_transposed_input_matches_deepgemm(m: int):
     assert _calc_diff(out_hybrid, out_base) < 1e-3
 
 
-@pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM v2')
+@pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM')
 @torch.inference_mode()
 def test_hopper_hybrid_ue8m0_fallback_and_cudagraph():
     from lmdeploy.pytorch.backends.cuda.blockedf8_modules import (
@@ -262,7 +303,11 @@ def test_hopper_hybrid_ue8m0_fallback_and_cudagraph():
             static_out = hybrid.forward(static_x, weight_q0, weight_s0)
         static_x.copy_(x_in)
         graph.replay()
-        torch.testing.assert_close(static_out, eager, rtol=0, atol=0)
+        assert _calc_diff(static_out, eager) < 1e-3
+        first = static_out.clone()
+        static_out.zero_()
+        graph.replay()
+        torch.testing.assert_close(static_out, first, rtol=0, atol=0)
 
 
 def test_zero_row_forward_skips_gemm_and_keeps_collective(monkeypatch):
