@@ -314,13 +314,15 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             raise ValueError('GLM-5.3 MTP requires one checkpoint predictor layer.')
         if enable_replayssm and kwargs.get('spec_method') not in (None, 'deepseek_mtp'):
             raise ValueError('GLM-5.3 ReplaySSM supports deepseek_mtp only.')
-        # The V3.2 helper builds the target MLA layout. DSpark has a separate
-        # Qwen3 checkpoint, not a DeepSeek predictor in this checkpoint.
+        # External block drafts have separate checkpoints, not a native predictor.
         spec_method = kwargs.get('spec_method')
-        layout_method = None if spec_method == 'dspark' else spec_method
+        external_draft = spec_method in ('dflash', 'dspark') and not is_draft_model
+        layout_method = None if external_draft else spec_method
         config = DeepseekV32ModelConfigBuilder.build(
             text_config, model_path=model_path,
             **dict(kwargs, is_draft_model=False, spec_method=layout_method))
+        if external_draft:
+            config.model_paradigm = 'ar_spec'
 
         tp = kwargs.get('tp', 1)
         num_linear_layers = len(linear_layer_ids)

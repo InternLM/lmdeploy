@@ -366,3 +366,46 @@ def test_remote_coverage_reaches_the_prefill_binder(monkeypatch, predecessor, ex
         assert seq.prefix_cache.store_prefill_predecessor == 0
     finally:
         _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('reset', ['recompute', 'new_turn', 'finish', 'reject_load'])
+def test_interval_publication_tracks_producer_lifetime(monkeypatch, reset):
+    """Recycled slots and request IDs cannot authenticate a new computation."""
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
+    maker, store = _interval_maker(width=4, requests=1)
+    paging = maker.scheduler
+    owner = maker.compact_state_manager
+    try:
+        seq = paging.add_session(0).add_sequence(list(range(705)))
+        owner.allocate(seq)
+        bank = owner.bank_for(seq)
+        first = store._compact_publication_id(seq)
+        assert store._compact_publication_id(seq) == first
+        if reset == 'recompute':
+            owner.free(seq)
+            owner.allocate(seq)
+            assert owner.bank_for(seq) is not bank
+            assert owner.bank_for(seq).auxiliary_id == bank.auxiliary_id
+        elif reset == 'new_turn':
+            store.on_new_request(seq)
+        elif reset == 'finish':
+            store.request_finished(seq)
+        else:
+            store.reject_load_result(seq.seq_id)
+        second = store._compact_publication_id(seq)
+        assert second != first
+        assert store._compact_publication_id(seq) == second
+    finally:
+        _finish_store_maker(maker)
+
+
+def test_noninterval_saves_keep_independent_publications(monkeypatch):
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 0)
+    maker, store = _interval_maker(width=4, requests=1)
+    try:
+        seq = maker.scheduler.add_session(0).add_sequence(list(range(705)))
+        maker.compact_state_manager.allocate(seq)
+        assert store._compact_publication_id(seq) != store._compact_publication_id(seq)
+        assert not store._compact_publications
+    finally:
+        _finish_store_maker(maker)

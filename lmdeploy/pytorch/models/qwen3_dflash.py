@@ -15,6 +15,7 @@ from lmdeploy.pytorch.nn.linear import (
     build_o_proj,
     build_qkv_proj,
 )
+from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, resolve_dflash_causal
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .patch import add_prefix, get_build_model_context
@@ -43,8 +44,11 @@ def _resolve_dflash_layer_attention(config: PretrainedConfig, layer_idx: int) ->
     layer_type = config.layer_types[layer_idx]
     sliding_window = config.sliding_window if layer_type == _SLIDING_ATTENTION else None
     default_causal = layer_type == _SLIDING_ATTENTION
-    causal_override = config.dflash_config.get('causal', getattr(config, 'causal', None))
+    causal_override = resolve_dflash_causal(config)
     causal = default_causal if causal_override is None else bool(causal_override)
+    if is_dflash2(config) and sliding_window is not None:
+        # Reference visibility is abs(k - q) < W; FA3 bounds are inclusive.
+        sliding_window = (sliding_window - 1, sliding_window - 1)
     return sliding_window, causal
 
 
@@ -92,6 +96,10 @@ class DFlashQwen3Attention(nn.Module):
             block_anchor_window=sliding_window is not None and config.dflash_config.get('block_anchor_window', False),
             causal=causal,
         )
+        if is_dflash2(config):
+            from lmdeploy.pytorch.backends.cuda.attention.fa3 import FA3Impl
+            if not isinstance(self.attn_fwd.impl, FA3Impl):
+                raise ValueError('DFlash2 requires draft FA3 for non-causal sliding attention.')
         self.o_proj = build_o_proj(
             num_heads * head_dim,
             hidden_size,
@@ -258,6 +266,8 @@ class DFlashDraftModel(nn.Module, CudaGraphMixin):
     are shared from the target model by the proposer.
     """
 
+    decoder_layer_cls = DFlashQwen3DecoderLayer
+
     packed_modules_mapping = {
         'qkv_proj': [
             'q_proj',
@@ -303,7 +313,7 @@ class DFlashDraftModel(nn.Module, CudaGraphMixin):
         self.has_separate_mask_embedding = False
 
         self.layers = nn.ModuleList([
-            DFlashQwen3DecoderLayer(config,
+            self.decoder_layer_cls(config,
                                     layer_idx,
                                     dtype=dtype,
                                     device=device,

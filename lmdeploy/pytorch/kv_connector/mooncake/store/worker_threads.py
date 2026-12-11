@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import queue
 import threading
 import time
@@ -16,6 +17,7 @@ import torch
 from lmdeploy.utils import get_logger
 
 from .data import (
+    PUBLICATION_ID_BYTES,
     MooncakeStoreCompactStateSave,
     MooncakeStoreKeyMetadata,
     MooncakeStoreLoadRequest,
@@ -146,6 +148,7 @@ class KVCacheStoreSendingThread(threading.Thread):
         replicate_config: Any = None,
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
         routed_experts_cache: torch.Tensor | None = None,
+        publication_buffer: np.ndarray | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreSender', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -155,6 +158,11 @@ class KVCacheStoreSendingThread(threading.Thread):
         if key_metadata.tp_size != tp_size:
             raise ValueError('sender tp_size must match Mooncake key metadata')
 
+        if key_metadata.tagged_shards and (publication_buffer is None or publication_buffer.dtype != np.uint8
+                                          or not publication_buffer.flags.c_contiguous
+                                          or publication_buffer.shape[-1] != PUBLICATION_ID_BYTES):
+            raise ValueError('Tagged Store shards require registered publication scratch buffers.')
+        self.publication_buffer = publication_buffer
         self.store = store
         self.registrations = registrations
         self.row_block_sizes = row_block_sizes
@@ -313,6 +321,10 @@ class KVCacheStoreSendingThread(threading.Thread):
         entries: list[_SaveEntry],
         missing: list[int],
     ) -> bool:
+        if self.key_metadata.tagged_shards:
+            if len(request.publication_id) != PUBLICATION_ID_BYTES:
+                raise ValueError('Invalid Store publication ID length.')
+            self.publication_buffer[:] = np.frombuffer(request.publication_id, dtype=np.uint8)
         missing_entries = [entries[index] for index in missing]
         missing_keys = [entry.key for entry in missing_entries]
         addresses = []
@@ -327,6 +339,9 @@ class KVCacheStoreSendingThread(threading.Thread):
             else:
                 block_addresses, block_sizes = _scatter_state(
                     self.state_rows, self.num_state_slots, entry.source_index)
+            if self.key_metadata.tagged_shards:
+                block_addresses.append(self.publication_buffer.ctypes.data)
+                block_sizes.append(PUBLICATION_ID_BYTES)
             addresses.append(block_addresses)
             sizes.append(block_sizes)
 
@@ -502,6 +517,7 @@ class KVCacheStoreRecvingThread(threading.Thread):
         completion_callback: Callable[..., None],
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
         routed_experts_cache: torch.Tensor | None = None,
+        publication_buffer: np.ndarray | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreReceiver', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -511,6 +527,11 @@ class KVCacheStoreRecvingThread(threading.Thread):
         if key_metadata.tp_size != tp_size:
             raise ValueError('receiver tp_size must match Mooncake key metadata')
 
+        if key_metadata.tagged_shards and (publication_buffer is None or publication_buffer.dtype != np.uint8
+                                          or not publication_buffer.flags.c_contiguous
+                                          or publication_buffer.shape[-1] != PUBLICATION_ID_BYTES):
+            raise ValueError('Tagged Store shards require registered publication scratch buffers.')
+        self.publication_buffer = publication_buffer
         self.store = store
         self.registrations = registrations
         self.row_block_sizes = row_block_sizes
@@ -586,9 +607,17 @@ class KVCacheStoreRecvingThread(threading.Thread):
             addresses.append(state_addresses)
             sizes.append(state_sizes)
 
+        if self.key_metadata.tagged_shards:
+            if len(keys) > len(self.publication_buffer):
+                raise ValueError('Store load exceeds registered publication scratch capacity.')
+            for index, (parts, lengths) in enumerate(zip(addresses, sizes, strict=True)):
+                parts.append(self.publication_buffer[index].ctypes.data)
+                lengths.append(PUBLICATION_ID_BYTES)
+
         return keys, addresses, sizes
 
     def _load(self, request: MooncakeStoreLoadRequest, ready_event: Any = None) -> bool:
+        self.publication_digest = None
         ready_wait_ms = 0.0
         try:
             keys, addresses, sizes = self._load_entries(request)
@@ -660,7 +689,27 @@ class KVCacheStoreRecvingThread(threading.Thread):
             (time.perf_counter() - start) * 1000,
             ready_wait_ms,
         )
-        return num_failed == 0
+        if num_failed:
+            return False
+        if self.key_metadata.tagged_shards:
+            tags = self.publication_buffer[:len(keys)]
+            num_blocks = len(request.block_ids)
+            kv_tags = tags[:num_blocks]
+            # R3 objects exist only on the output rank, not in the common TP digest.
+            if self.routed_experts_cache is not None and not np.array_equal(
+                    kv_tags, tags[num_blocks:2 * num_blocks]):
+                logger.warning('Rejecting mixed Store KV/R3 publications: request_id=%s', request.request_id)
+                return False
+            # Group-1 is state-only; compare with KV, not the optional last R3 object.
+            if request.state_destination is not None and (not num_blocks or not np.array_equal(tags[-1], kv_tags[-1])):
+                logger.warning('Rejecting mixed Store KV/state publications: request_id=%s tp_rank=%d',
+                               request.request_id, self.tp_rank)
+                return False
+            common_tags = kv_tags.tobytes()
+            if request.state_destination is not None:
+                common_tags += tags[-1].tobytes()
+            self.publication_digest = hashlib.sha256(common_tags).digest()
+        return True
 
     def _copy_routes(self, request: MooncakeStoreLoadRequest) -> np.ndarray:
         """Finish the API history copy before releasing the load's blocks.
@@ -717,8 +766,14 @@ class KVCacheStoreRecvingThread(threading.Thread):
                         self.tp_rank,
                         request.request_id,
                     )
-                if success and routes is not None:
-                    self.completion_callback(request.request_id, success, routes)
+                if success:
+                    args = [request.request_id, success]
+                    kwargs = {}
+                    if routes is not None:
+                        args.append(routes)
+                    if self.publication_digest is not None:
+                        kwargs['publication_digest'] = self.publication_digest
+                    self.completion_callback(*args, **kwargs)
                 else:
                     self.completion_callback(request.request_id, success)
                 logger.info(

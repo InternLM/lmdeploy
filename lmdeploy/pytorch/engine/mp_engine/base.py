@@ -63,6 +63,11 @@ class MPEngine(EngineBase):
         """End session."""
         return self._collective_rpc('end_session', session_id)
 
+    async def get_sleep_error(self, level: int = 1) -> str | None:
+        """Query coordinator sleep capability before frontend session
+        cleanup."""
+        return await self._collective_rpc_async('get_sleep_error', level)
+
     async def sleep(self, level: int):
         """sleep."""
         return await self._collective_rpc_async('sleep', level)

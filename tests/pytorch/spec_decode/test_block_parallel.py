@@ -436,7 +436,8 @@ def test_distributed_block_capability_guards(
     from lmdeploy.pytorch.disagg.config import EngineRole
     from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 
-    resolved = SimpleNamespace()
+    resolved = SimpleNamespace(model_config=SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=['DFlashDraftModel'])))
     monkeypatch.setattr(SpecDecodeConfig, 'from_config',
                         lambda **kwargs: resolved)
     transfer = {'kv_connector': 'MooncakeStoreConnector', 'kv_role': 'kv_both'}

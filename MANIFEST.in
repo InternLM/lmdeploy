@@ -6,3 +6,5 @@ recursive-include lmdeploy/pytorch/kernels/ascend *.md
 recursive-include lmdeploy/pytorch/kernels/ascend LICENSE
 recursive-include tests/pytorch/ascend *.py
 recursive-include tools/ascend *.py
+
+include lmdeploy/pytorch/models/dflash2_LICENSE
