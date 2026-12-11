@@ -2482,6 +2482,7 @@ class TestCheckpointEngineWeightUpdate:
 
     @pytest.mark.parametrize('store,version,fail', [
         (False, None, None), (True, None, None), (True, 'step-42', None),
+        (True, 'step-42', 'no-callback'), (True, 'step-42', 'empty-bucket'),
         (True, 'step-42', 'transfer'), (True, 'step-42', 'last-bucket'), (True, 'step-42', 'graph'),
     ])
     @pytest.mark.parametrize('shared', [False, True])
@@ -2504,6 +2505,11 @@ class TestCheckpointEngineWeightUpdate:
 
         def _update_weights_from_ipc(zmq_ctx, zmq_handle, device_id, *, run, post_hook):
             events.append(('receiver', zmq_ctx.context if store else zmq_ctx, zmq_handle, device_id))
+            if fail == 'no-callback':
+                return
+            if fail == 'empty-bucket':
+                run([])
+                return
             if fail == 'last-bucket':
                 # CE 0.4.2 may consume a final bucket error while closing its socket.
                 agent.patched_model.model.load_weights = Mock(side_effect=RuntimeError('injected last-bucket failure'))
@@ -2536,7 +2542,9 @@ class TestCheckpointEngineWeightUpdate:
 
         success, message = agent.update_weights_from_ipc(request)
         if fail:
-            assert not success and f'injected {fail} failure' in message
+            reason = 'received no tensors' if fail in ('no-callback', 'empty-bucket') else f'injected {fail} failure'
+            assert not success and reason in message
+            assert not agent.can_reuse_weight_version(version)
             assert extra['weight_version'] == 'previous' and not agent.can_reuse_weight_version('previous')
             assert ('module_update_weights' in events) == (fail == 'graph')
             return

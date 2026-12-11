@@ -301,3 +301,28 @@ def test_version_check_while_output_rpc_is_pending(monkeypatch):
                 reader.notifier.close()
 
         asyncio.run(run())
+
+
+def test_version_vote_timeout_ignores_late_reply(monkeypatch):
+    """A delayed yes from the first check must not admit the next one."""
+    from unittest.mock import Mock
+
+    executor = mod.MPExecutor.__new__(mod.MPExecutor)
+    executor.comm_buf = Mock()
+    reader, writer = mp.Pipe(duplex=False)
+    executor._version_readers = [reader]
+    try:
+        monkeypatch.setattr(mod, '_VERSION_VOTE_TIMEOUT', .05)
+        with pytest.raises(TimeoutError, match='worker 0'):
+            executor._check_version('old')
+        old = executor.comm_buf.send.call_args.args[0]['version_vote_id']
+        writer.send((old, True))
+        executor.comm_buf.send.side_effect = lambda cmd, *a, **kw: writer.send((cmd['version_vote_id'], False))
+        assert not executor._check_version('new')
+        with pytest.raises(ValueError, match='dedicated'):
+            executor.collective_rpc('can_reuse_weight_version')
+        with pytest.raises(ValueError, match='dedicated'):
+            asyncio.run(executor.collective_rpc_async('can_reuse_weight_version'))
+    finally:
+        writer.close()
+        reader.close()

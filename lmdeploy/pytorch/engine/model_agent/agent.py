@@ -2183,12 +2183,15 @@ class BaseModelAgent:
         if versioned:
             ctx = _CheckpointReplyMonitor(ctx)
 
+        received_tensors = 0
+
         def _load_weights(weights):
-            nonlocal local_error
+            nonlocal local_error, received_tensors
             if local_error is not None:
                 raise RuntimeError(local_error)
             try:
                 self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
+                received_tensors += len(weights)
             except Exception as exc:
                 local_error = f'{type(exc).__name__}: {exc}'
                 raise
@@ -2205,6 +2208,8 @@ class BaseModelAgent:
         if local_error is not None:
             raise RuntimeError(local_error)
         if versioned:
+            if not received_tensors:
+                raise RuntimeError('Checkpoint-engine refresh received no tensors')
             self._finalize_updated_modules()
             self._refresh_updated_graphs()
 

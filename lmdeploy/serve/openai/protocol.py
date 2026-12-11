@@ -565,7 +565,7 @@ class UpdateParamsRequest(BaseModel):
     serialized_named_tensors: str | list[str] | dict
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False
-    weight_version: str | None = None
+    weight_version: str | None = Field(default=None, min_length=1)
 
 
 class UpdateWeightsFromIPCRequest(BaseModel):
@@ -608,7 +608,7 @@ class UpdateWeightsFromDistributedRequest(BaseModel):
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False  # trigger mod.update_weights() finalization when True
 
-    weight_version: str | None = None
+    weight_version: str | None = Field(default=None, min_length=1)
 
 
 class DestroyWeightsUpdateGroupRequest(BaseModel):

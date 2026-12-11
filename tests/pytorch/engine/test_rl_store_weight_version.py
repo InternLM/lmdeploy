@@ -113,12 +113,22 @@ class TestCrossEngineStoreEpoch:
             a._advance_rl_store_weight_version(version='a' * 32)
         assert a.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'private'
 
-    @pytest.mark.parametrize('body', [{}, {'weight_version': None}, {'weight_version': 'step-17'}])
-    def test_optional_wire_weight_version(self, body):
-        from lmdeploy.serve.openai.protocol import UpdateParamsRequest
-        request = UpdateParamsRequest(serialized_named_tensors='empty', finished=True, **body)
-        assert request.weight_version == body.get('weight_version')
+    @pytest.mark.parametrize('name,payload', [
+        ('UpdateParamsRequest', {'serialized_named_tensors': 'payload'}),
+        ('UpdateWeightsFromDistributedRequest', {'names': [], 'shapes': [], 'dtypes': [], 'group_name': 'g'}),
+        ('UpdateWeightsFromIPCRequest', {'zmq_handles': {}}),
+    ])
+    def test_optional_wire_weight_version(self, name, payload):
+        from pydantic import ValidationError
 
+        from lmdeploy.serve.openai import protocol
+
+        model = getattr(protocol, name)
+        assert model(**payload).weight_version is None
+        for version in (None, 'step-17'):
+            assert model(**payload, weight_version=version).weight_version == version
+        with pytest.raises(ValidationError, match='weight_version'):
+            model(**payload, weight_version='')
 
 
 @pytest.mark.parametrize('values', [
@@ -407,11 +417,13 @@ def _exercise_partial_ce_map(rank, rendezvous):
         agent.dist_ctx.cpu_group = dist.group.WORLD
         agent._checkpoint_engine_zmq_ctx = object()
         request = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'bad-endpoint'}, weight_version='v2')
+        agent._load_updated_weight_bucket = Mock()
         agent._finalize_updated_modules = Mock()
         agent._refresh_updated_graphs = Mock()
         for peer_error in (None, RuntimeError('invalid endpoint')):
             worker = Mock()
-            worker.update_weights_from_ipc.side_effect = peer_error
+            worker.update_weights_from_ipc.side_effect = peer_error or (
+                lambda *args, run, **kwargs: run([('weight', module.torch.ones(1))]))
             with (patch.object(module.importlib, 'import_module', return_value=worker),
                   patch.object(module.torch.cuda, 'current_device', return_value=rank),
                   patch.object(module.torch.cuda, 'get_device_properties', return_value=SimpleNamespace(uuid=rank))):

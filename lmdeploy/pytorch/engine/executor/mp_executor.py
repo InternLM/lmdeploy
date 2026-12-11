@@ -10,7 +10,9 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from multiprocessing.context import SpawnContext
+from time import monotonic
 from typing import Any
+from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -25,6 +27,8 @@ from .base_worker import WorkerWrapperBase
 from .dist_utils import find_available_port, setup_master_addr
 
 logger = get_logger('lmdeploy')
+
+_VERSION_VOTE_TIMEOUT = 30.0
 
 # 1m shared memory
 SHARED_BLOCK_SIZE = 1 << 20
@@ -160,9 +164,9 @@ class SharedBuffer:
                 raise RuntimeError('SharedBuffer is closed')
             return self._writer.submit(self._send_serialized, dumped_data, receiver_mask)
 
-    def send(self, data, receiver_mask: int = 0xff):
+    def send(self, data, receiver_mask: int = 0xff, *, timeout: float | None = None):
         """Blocking send for setup and external synchronous callers."""
-        self._submit_send(data, receiver_mask).result()
+        self._submit_send(data, receiver_mask).result(timeout=timeout)
 
     async def send_async(self, data, receiver_mask: int = 0xff):
         """Submit an atomic message without blocking the event loop.
@@ -336,6 +340,8 @@ class MPExecutor(ExecutorBase):
                        receiver_mask: int = 0xff,
                        return_mask: int = 0xff):
         """Collective rpc."""
+        if method == 'can_reuse_weight_version':
+            raise ValueError('Use can_reuse_weight_version() for dedicated worker votes')
         if args is None:
             args = list()
         if kwargs is None:
@@ -365,6 +371,8 @@ class MPExecutor(ExecutorBase):
                                    receiver_mask: int = 0xff,
                                    return_mask: int = 0xff):
         """Collective rpc."""
+        if method == 'can_reuse_weight_version':
+            raise ValueError('Use can_reuse_weight_version() for dedicated worker votes')
         if args is None:
             args = list()
         if kwargs is None:
@@ -452,10 +460,23 @@ class MPExecutor(ExecutorBase):
 
     def _check_version(self, weight_version: str) -> bool:
         """Read one vote per worker on pipes reserved for version checks."""
+        vote_id = uuid4().hex
+        deadline = monotonic() + _VERSION_VOTE_TIMEOUT
         mask = (1 << len(self._version_readers)) - 1
-        self.comm_buf.send(dict(method='can_reuse_weight_version', args=(weight_version,), return_mask=0), mask)
-        votes = [reader.recv() for reader in self._version_readers]
-        return bool(votes) and all(votes)
+        command = dict(method='can_reuse_weight_version', args=(weight_version,), return_mask=0,
+                       version_vote_id=vote_id)
+        self.comm_buf.send(command, mask, timeout=_VERSION_VOTE_TIMEOUT)
+        unanimous = bool(self._version_readers)
+        for rank, reader in enumerate(self._version_readers):
+            while (remaining := deadline - monotonic()) > 0 and reader.poll(remaining):
+                reply_id, vote = reader.recv()
+                if reply_id == vote_id:
+                    unanimous &= vote
+                    break
+                # Late reply from a timed-out check. Never use it for this request.
+            else:
+                raise TimeoutError(f'MP worker {rank} timed out checking the Store weight version')
+        return unanimous
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
@@ -689,11 +710,12 @@ class ExecutorProc:
             call_async = asyncio.iscoroutinefunction(func)
 
             logger.debug(f'proc[{proc_id}] call method: <{method}>.')
-            if call_async:
+            if 'version_vote_id' in command:
+                assert method == 'can_reuse_weight_version' and return_mask == 0 and not call_async
+                version_writer.send((command['version_vote_id'], func(*args, **kwargs)))
+            elif call_async:
                 event_loop.create_task(self._task_wrapper(func, args, kwargs, need_return, ret_buf))
             else:
                 ret = func(*args, **kwargs)
-                if method == 'can_reuse_weight_version':
-                    version_writer.send(ret)
-                elif need_return:
+                if need_return:
                     await ret_buf.send_async(ret)
