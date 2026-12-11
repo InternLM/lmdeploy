@@ -120,6 +120,7 @@ class BaseSpecModelAgent:
         return SpecModelBuildContext(
             target_aux_hidden_state_layers=tuple(target_layer_ids),
             speculative_mask_token_id=mask_token_id,
+            target_logits_collective=(self.draft_dist_ctx.dist_config.attn_tp == self.dist_ctx.dist_config.attn_tp),
         )
 
     def set_cache_config(self, cache_config: CacheConfig):

@@ -3,7 +3,9 @@
 import asyncio
 import concurrent.futures
 import dataclasses
+import hashlib
 import random
+import struct
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -49,6 +51,14 @@ from .exceptions import ErrorCode, RequestError, SafeRunException
 from .generation_config import validate_reasoning_effort
 
 logger = get_logger('lmdeploy')
+
+
+def _derive_request_seed(input_ids: list[int]) -> int:
+    """Hash the unchunked token IDs using the versioned, little-endian wire
+    format."""
+    digest = hashlib.sha256(b'lmdeploy.auto_seed.v1\0')
+    digest.update(struct.pack(f'<{len(input_ids)}I', *input_ids))
+    return int.from_bytes(digest.digest()[:4], 'little')
 
 
 @dataclasses.dataclass
@@ -153,6 +163,9 @@ class AsyncEngine:
         enable_request_trace (bool): Explicit instance opt-in for library callers.
             Requires process-level tracing to be enabled; the API server sets this automatically.
     """
+
+    # Only api_server.serve opts its own engine into prompt-derived seeds.
+    _auto_seed = False
 
     def __init__(self,
                  model_path: str,
@@ -466,7 +479,10 @@ class AsyncEngine:
             gen_config.temperature = 1.0
             gen_config.repetition_penalty = 1.0
         elif gen_config.random_seed is None:
-            gen_config.random_seed = random.getrandbits(64)
+            if not self._auto_seed:
+                gen_config.random_seed = random.getrandbits(64)
+            elif gen_config.top_k != 1 and gen_config.temperature != 0:
+                gen_config.random_seed = _derive_request_seed(input_ids)
         if gen_config.n > 1:
             logger.warning(f'n({gen_config.n}) > 1 hasn\'t been supported yet. Fallback to 1')
             gen_config.n = 1

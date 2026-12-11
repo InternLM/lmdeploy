@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 from collections.abc import Iterable
+from math import lcm
 
 import torch
 import torch.nn.functional as F
@@ -9,9 +10,10 @@ from transformers.configuration_utils import PretrainedConfig
 
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.model_inputs import StepContextManager
-from lmdeploy.pytorch.nn import RMSNorm, build_rotary_embedding_from_config
+from lmdeploy.pytorch.nn import ParallelLMHead, RMSNorm, build_rotary_embedding_from_config
+from lmdeploy.pytorch.nn.embedding import DEFAULT_VOCAB_PADDING_SIZE
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMetaBuilder
-from lmdeploy.pytorch.nn.moe import build_fused_moe
+from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .interns1_pro_time_series import InternS1ProTimeSeriesModel
@@ -34,6 +36,7 @@ class Qwen3_5MoeTopKRouter(nn.Module):
     def __init__(self, config, dtype: torch.dtype | None = None, device: torch.device | None = None):
         super().__init__()
         self.top_k = config.num_experts_per_tok
+        self.softmax_topk = SoftmaxTopK(self.top_k)
         self.num_experts = config.num_experts
         self.hidden_dim = config.hidden_size
         self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=dtype, device=device))
@@ -41,12 +44,42 @@ class Qwen3_5MoeTopKRouter(nn.Module):
     def forward(self, hidden_states):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
         router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
-        router_logits = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
-        router_top_value, router_indices = torch.topk(router_logits, self.top_k, dim=-1)  # (seq_len, top_k)
+        router_top_value, router_indices = self.softmax_topk(router_logits)
         router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
-        router_top_value = router_top_value.to(router_logits.dtype)
         router_scores = router_top_value
         return router_logits, router_scores, router_indices
+
+
+class Qwen3_5MoeSharedExpertGate(nn.Module):
+    """Shared expert gate with a padded batch-invariant CUDA path."""
+
+    def __init__(self,
+                 hidden_size: int,
+                 dtype: torch.dtype | None = None,
+                 device: torch.device | None = None):
+        super().__init__()
+        self.enable_batch_invariant = get_build_model_context().enable_batch_invariant
+        out_features = 1
+        if self.enable_batch_invariant:
+            out_features = 8
+        self.weight = nn.Parameter(torch.empty(out_features, hidden_size, dtype=dtype, device=device))
+        if self.enable_batch_invariant:
+            self.weight.weight_loader = self.weight_loader
+
+    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        """Load the scalar checkpoint gate into row 0 of the padded gate."""
+        assert loaded_weight.size(0) == 1
+        assert loaded_weight.size(1) == param.size(1)
+        assert param.size(0) >= loaded_weight.size(0)
+        param.data.zero_()
+        param.data[:loaded_weight.size(0)].copy_(loaded_weight)
+
+    def forward(self, hidden_states: torch.Tensor):
+        """Forward."""
+        gate = F.linear(hidden_states, self.weight)
+        if self.enable_batch_invariant:
+            gate = gate[..., :1]
+        return gate.sigmoid()
 
 
 class Qwen3_5MoeSparseMoeBlock(nn.Module):
@@ -94,7 +127,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             all_reduce=False,
             prefix=add_prefix('shared_expert', prefix),
         )
-        self.shared_expert_gate = torch.nn.Linear(config.hidden_size, 1, bias=False, device=device, dtype=dtype)
+        self.shared_expert_gate = Qwen3_5MoeSharedExpertGate(config.hidden_size, device=device, dtype=dtype)
 
         # get all reduce
         dist_ctx = get_dist_manager().current_context()
@@ -119,7 +152,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         )
 
         shared_states = self.shared_expert(hidden_states)
-        shared_states = self.shared_expert_gate(hidden_states).sigmoid() * shared_states
+        shared_states = self.shared_expert_gate(hidden_states) * shared_states
 
         out_states += shared_states
         out_states = out_states.reshape(batch_size, sequence_length, -1)
@@ -274,14 +307,25 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
 
         # build model
         self.model = Qwen3_5MoeModel(config, dtype=dtype, device=device, prefix=add_prefix('model', prefix))
-        # build lm_head
-        self.lm_head = self.build_lm_head(config.text_config.hidden_size,
-                                          config.text_config.vocab_size,
-                                          bias=False,
-                                          dtype=dtype,
-                                          device=device)
-        # for router replay
+        # Keep the fixed K32 arithmetic while sharding only the vocabulary axis.
         bm_ctx = get_build_model_context()
+        dist_config = get_dist_manager().current_config()
+        tp = dist_config.attn_tp
+        padding = lcm(DEFAULT_VOCAB_PADDING_SIZE, tp)
+        vocab_size = config.text_config.vocab_size
+        shard_width = ((vocab_size + padding - 1) // padding * padding) // tp
+        shard_head = (bm_ctx.enable_batch_invariant and bm_ctx.fp32_lm_head
+                      and bm_ctx.spec_model_ctx.target_logits_collective
+                      and not bm_ctx.tie_word_embeddings and config.text_config.hidden_size == 2048
+                      and dist_config.dp == dist_config.ep == 1 and not dist_config.enable_microbatch
+                      and tp > 1 and shard_width >= 24576)
+        if shard_head:
+            self.lm_head = ParallelLMHead(vocab_size, config.text_config.hidden_size,
+                                          dtype=torch.float32, device=device, padding_size=padding)
+        else:
+            self.lm_head = self.build_lm_head(config.text_config.hidden_size,
+                                              vocab_size, bias=False, dtype=dtype, device=device)
+        # for router replay
         self.routed_experts_shape = (config.text_config.num_hidden_layers, config.text_config.num_experts_per_tok)
         self.enable_return_routed_experts = bm_ctx.enable_return_routed_experts
         self.is_spec_decoding = bm_ctx.num_spec_tokens > 0

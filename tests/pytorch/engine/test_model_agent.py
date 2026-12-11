@@ -850,6 +850,8 @@ def _make_minimal_build_agent(target_layer_ids, mask_token_id=99):
         is_enabled=lambda: True,
         method='dflash',
         specdecode_config=SimpleNamespace(target_layer_ids=target_layer_ids, mask_token_id=mask_token_id),
+        dist_ctx=SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1)),
+        draft_dist_ctx=SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1)),
         num_spec_tokens=15,
     )
     spec_agent.build_model_context = lambda: BaseSpecModelAgent.build_model_context(spec_agent)
@@ -914,6 +916,8 @@ def test_spec_agent_build_model_context_is_capability_based():
     agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
     agent.method = 'qwen3_5_mtp'
     agent.specdecode_config = SimpleNamespace(target_layer_ids=None, mask_token_id=None)
+    agent.dist_ctx = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1))
+    agent.draft_dist_ctx = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1))
 
     assert agent.build_model_context() == SpecModelBuildContext()
 
@@ -2851,6 +2855,7 @@ def test_replayssm_validates_bound_worker_device_before_model_build(monkeypatch)
     checked = []
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: checked.append(device) or (8, 0))
     agent = SimpleNamespace(model_path='unused', adapters=None, device=torch.device('cuda:3'),
+                            backend_config=SimpleNamespace(enable_batch_invariant=False),
                             model_config=SimpleNamespace(enable_replayssm=True))
     with pytest.raises(ValueError, match='every worker.*SM80'):
         BaseModelAgent._build_model(agent)

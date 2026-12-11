@@ -367,3 +367,27 @@ def test_generate_nonempty_input_logprobs_stream():
     assert body.count('"routed_experts":[[[0,1]],[[2,3]]]') == 1
     assert body.count('\ndata: ') == 1
     assert body.endswith('data: [DONE]\n\n')
+
+
+@pytest.mark.parametrize('seed', [None, 0, 42, 2**63 + 1])
+@pytest.mark.parametrize('stream', [False, True])
+def test_generate_tito_forwards_seed(seed, stream):
+    class Engine(_DecodeEngine):
+        async def preprocess(self, **kwargs):
+            self.received = kwargs
+            return await super().preprocess(**kwargs)
+    engine = Engine()
+    context = _ServerContext(engine.backend_config, async_engine=engine)
+    request = GenerateReqInput(input_ids=[1, 2], max_tokens=2, seed=seed,
+                               stream=stream, return_logprob=True, return_routed_experts=True)
+    async def run():
+        result = await _make_generate(context)(request, raw_request=_RawRequest())
+        if stream:
+            return ''.join([chunk async for chunk in result.body_iterator])
+        return result
+    result = asyncio.run(run())
+    assert engine.received['input_ids'] == [1, 2]
+    assert engine.received['do_preprocess'] is False
+    assert engine.received['gen_config'].random_seed == seed
+    if not stream:
+        assert result.output_ids == [7]

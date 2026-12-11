@@ -151,6 +151,7 @@ class BackendConfig:
     eager_mode: bool = True
     device_type: str = 'cuda'
     piecewise_cudagraph_max_tokens: int | None = None
+    enable_batch_invariant: bool = False
     enable_deterministic: bool = False
     moe_backend: str = 'default'
     model_loader_extra_config: dict[str, Any] | None = None
@@ -472,6 +473,7 @@ def _patch_quantization_config(hf_config: Any, model_format: str = None):
         logger.debug('Patch quantization config for fp8.')
         from lmdeploy.pytorch.envs import scale_fmt
         quantization_config = dict(quant_method='fp8',
+                                   activation_scheme='dynamic',
                                    fmt='e4m3',
                                    weight_block_size=[128, 128],
                                    scale_fmt=scale_fmt,
@@ -724,6 +726,7 @@ class ModelConfig:
         model_format: str = None,
         device_type: str = 'auto',
         block_size: int = 64,
+        enable_batch_invariant: bool = False,
     ):
         """Instantiate one of the configuration classes of the library from a
         pretrained model configuration.
@@ -767,6 +770,7 @@ class ModelConfig:
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
             enable_replayssm=enable_replayssm,
+            enable_batch_invariant=enable_batch_invariant,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
         )
@@ -810,6 +814,7 @@ class ModelConfig:
         num_spec_tokens: int = 0,
         enable_replayssm: bool = False,
         replayssm_buffer_len: int = 16,
+        enable_batch_invariant: bool = False,
     ):
         """From huggingface config."""
         from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
@@ -826,6 +831,7 @@ class ModelConfig:
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
             enable_replayssm=enable_replayssm,
+            enable_batch_invariant=enable_batch_invariant,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
         )

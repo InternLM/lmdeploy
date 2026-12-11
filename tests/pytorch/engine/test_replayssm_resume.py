@@ -66,11 +66,11 @@ def test_mtp_resume_recomputes_replay_state(model_paradigm, enable_replayssm, st
     assert seq.num_new_tokens == 0
     recompute = enable_replayssm and model_paradigm == 'ar_spec'
     assert seq.num_history_ids == old_history and seq.logical_state == slot
-    assert seq.replayssm_recompute_pending == recompute
+    assert seq.resume_recompute_pending == recompute
     scheduler.schedule(is_prefill=True)
     assert seq.logical_state >= 0
     assert seq.num_history_ids == (0 if recompute else old_history)
-    assert not seq.replayssm_recompute_pending
+    assert not seq.resume_recompute_pending
     assert len(seq.mrope_pos_ids) == seq.num_token_ids
     fresh = scheduler.add_session(1).add_sequence(
         torch.from_numpy(seq.valid_ids.copy()), multimodals=deepcopy(seq.history_multimodals.multimodals))
@@ -79,7 +79,7 @@ def test_mtp_resume_recomputes_replay_state(model_paradigm, enable_replayssm, st
     np.testing.assert_array_equal(seq.mrope_pos_ids, fresh.mrope_pos_ids[seq.num_history_ids:])
     # Exercise the actual chunked-prefill consumer, including the MTP lookahead.
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
-    maker.config = SimpleNamespace(is_ssm=True, use_mrope=True)
+    maker.config = SimpleNamespace(is_ssm=True, use_mrope=True, enable_batch_invariant=False)
     maker.scheduler = scheduler
     maker.executor = SimpleNamespace(device_type='cuda')
     maker.adapter_manager = SimpleNamespace(num_adapters=lambda: 1)

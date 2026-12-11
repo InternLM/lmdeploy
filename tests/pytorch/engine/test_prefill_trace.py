@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.engine_loop import EngineLoop
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.engine.model_agent import BatchedOutputs
@@ -17,10 +18,12 @@ from lmdeploy.pytorch.trace import PrefillTrace, begin_prefill
 
 
 @pytest.mark.parametrize('enabled', [False, True])
-def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch, enabled):
+@pytest.mark.parametrize('role', [EngineRole.Hybrid, EngineRole.Prefill])
+def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch, enabled, role):
     monkeypatch.setattr('lmdeploy.pytorch.engine.inputs_maker.TRACE_ENABLED', enabled)
     state = PrefillTrace() if enabled else None
-    seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=16, prefill_trace=state, pd_prompt_tokens=None)
+    seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=16, prefill_trace=state,
+             pd_prompt_tokens=None, preserve_cache=True, _seq_meta=NS(enable_batch_invariant=True))
     inputs = NS(seq_length=torch.tensor([80]), history_lengths=torch.tensor([16]),
                 is_decoding=False, is_chunk=False, is_last_chunk=False, is_dummy=False, ssm_prefill_meta=None)
     sent = []
@@ -41,6 +44,8 @@ def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch
     assert ('prefill_trace' in payload) == enabled
 
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = NS(role=role)
+    loop.scheduler = NS(num_running=lambda: 1)
     loop.inputs_maker = NS(update_running_seqs=lambda *args: None)
     loop.state_checkpoints = Mock()
     loop._prefetch_next_inputs = AsyncMock(return_value=(None, None))
@@ -48,6 +53,7 @@ def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch
         return_value=NS(ssm_state_access_id=None, next_token_ids=torch.tensor([1]))))
 
     def make_output(*args):
+        assert loop._prefetch_next_inputs.await_count == int(role == EngineRole.Hybrid)
         if enabled:
             assert state.summary is None  # Completion alone cannot freeze it.
             assert state.input_tokens == 80
@@ -57,6 +63,7 @@ def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch
 
     loop._finish_forward_output = make_output
     asyncio.run(loop._main_loop_get_outputs(running, payload))
+    loop._prefetch_next_inputs.assert_awaited_once()
     assert 'prefill_trace' not in sent[0]  # Executor can retain its original dict.
 
 
@@ -91,6 +98,7 @@ def test_prefill_accounting_settles_without_generated_tokens(monkeypatch, mode):
     payload = dict(inputs=inputs, delta=None, cache_inputs=None,
                    prefill_trace=begin_prefill([seq], inputs))
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = NS(role=EngineRole.Hybrid)
     loop.inputs_maker = NS(update_running_seqs=lambda *args: None)
     loop.state_checkpoints = Mock()
     loop.scheduler = NS(update_connector_output=lambda output: None)
@@ -136,7 +144,7 @@ def test_prefetched_decode_preemption_keeps_accounting_until_output_accepted(mon
     native = BatchedOutputs(next_token_ids=torch.tensor([1]), stopped=torch.tensor([False]),
                             new_token_timestamp=10)
     loop = EngineLoop.__new__(EngineLoop)
-    loop.config = NS(num_speculative_tokens=3, enable_metrics=False)
+    loop.config = NS(role=EngineRole.Hybrid, num_speculative_tokens=3, enable_metrics=False)
     loop.seq_strategy = NS(update_running=lambda **kwargs: None)
     loop.scheduler = NS(update_connector_output=lambda output: None,
                         cache_routed_experts=lambda seqs: None,

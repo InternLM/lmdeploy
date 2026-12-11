@@ -494,11 +494,11 @@ class _PrefillAdmissionAttempt:
 
     def run(self):
         """Apply policy, acquire resources, and commit one admission."""
-        if self.seq.replayssm_recompute_pending:
-            # Accepted MTP inputs may extend beyond the retained stopped history,
-            # including a folded checkpoint. Drop the entire private cache tuple.
+        if self.seq.resume_recompute_pending:
+            # A cancelled BI row or ReplaySSM MTP lookahead may have advanced
+            # device state past confirmed history. Drop the private cache tuple.
             self.seq.state.release_paging_resources()
-            self.seq.replayssm_recompute_pending = False
+            self.seq.resume_recompute_pending = False
         if self.load_coordinator.lookup_enabled and not self._load_ready and not self.seq.pd_metadata_only:
             if self.load_coordinator.is_lookup_pending(self.seq):
                 self.prefill_scheduler.last_schedule_had_pending_lookup = True

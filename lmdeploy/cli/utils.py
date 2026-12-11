@@ -786,6 +786,20 @@ class ArgumentHelper:
             'Use checkpoint-engine IPC to load weights, then wake kv_cache explicitly.')
 
     @staticmethod
+    def enable_batch_invariant(parser):
+        """Add argument enable_batch_invariant to parser."""
+
+        return parser.add_argument('--enable-batch-invariant',
+                                   action='store_true',
+                                   default=False,
+                                   help='Enable batch-invariant inference for supported PyTorch CUDA Hopper '
+                                   'runtime shapes. EP supports GLM53 BF16/dynamic block-FP8 '
+                                   'DP4/EP4 or DP8/EP8 with TP1; '
+                                   'microbatch and non-EP DP+TP are unsupported. Prefix/eviction guarantees are '
+                                   'model-specific; GLM53 has dedicated invariant recompute support. Sampling '
+                                   'determinism also depends on request seeding. Default: off.')
+
+    @staticmethod
     def communicator(parser):
         return parser.add_argument('--communicator',
                                    type=str,

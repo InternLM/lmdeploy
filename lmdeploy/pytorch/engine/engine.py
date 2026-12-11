@@ -70,13 +70,15 @@ class InferOutput:
     input_multimodals_request: int | None = None
 
 
-def _build_seq_meta(model_config: ModelConfig, cache_config: CacheConfig, seq_strategy: Any, sampling_strategy: Any):
+def _build_seq_meta(model_config: ModelConfig, cache_config: CacheConfig, seq_strategy: Any, sampling_strategy: Any,
+                    *, enable_batch_invariant: bool = False):
     from lmdeploy.pytorch.messages import SequenceMeta
 
     seq_meta = SequenceMeta(cache_config.block_size,
                             strategy=seq_strategy,
                             sampling_strategy=sampling_strategy,
-                            use_mrope=model_config.use_mrope)
+                            use_mrope=model_config.use_mrope,
+                            enable_batch_invariant=enable_batch_invariant and bool(cache_config.states_shapes))
     return seq_meta
 
 
@@ -121,6 +123,7 @@ class Engine(EngineBase):
         speculative_config: SpeculativeConfig = None,
     ) -> None:
         engine_config = ConfigBuilder.update_engine_config(engine_config)
+        ConfigBuilder.prepare_cuda_mode(engine_config)
         dist_config = ConfigBuilder.build_dist_config(engine_config)
 
         # frequently gc would cause latency spike
@@ -227,7 +230,8 @@ class Engine(EngineBase):
         self.seq_meta = _build_seq_meta(model_config=self.model_config,
                                         cache_config=cache_config,
                                         seq_strategy=self.seq_strategy,
-                                        sampling_strategy=self.sampling_strategy)
+                                        sampling_strategy=self.sampling_strategy,
+                                        enable_batch_invariant=backend_config.enable_batch_invariant)
         scheduler_connector = build_kv_connector(
             KVConnectorRole.SCHEDULER,
             cache_config,
@@ -398,6 +402,11 @@ class Engine(EngineBase):
                 stopped_resp_ids = set()
                 for seq in session.sequences.values():
                     if seq.status not in (MessageStatus.STOPPED, MessageStatus.TO_BE_MIGRATED):
+                        if getattr(seq, 'preserve_cache', False) and seq._seq_meta.enable_batch_invariant:
+                            # A submitted row may already have written recurrent/conv
+                            # state past the last host-confirmed token. Reclaim it
+                            # on resume admission, not here while ranks may use it.
+                            seq.resume_recompute_pending = True
                         continue
                     _resp: Response = getattr(seq, 'resp', None)
                     if _resp is not None:
@@ -452,7 +461,7 @@ class Engine(EngineBase):
             if session is not None:
                 msgs = list(session.sequences.values())
                 if len(msgs) > 0 and msgs[0].preserve_cache:
-                    if not self.scheduler.pd_coordinator.holds(msgs[0]):
+                    if msgs[0].status != MessageStatus.STOPPED and not self.scheduler.pd_coordinator.holds(msgs[0]):
                         msgs[0].finish()
                 else:
                     self.end_session(session_id)
@@ -609,7 +618,7 @@ class Engine(EngineBase):
                 if self.model_config.enable_replayssm and self.model_config.model_paradigm == 'ar_spec':
                     # Admission owns reclamation: prefetched work may still
                     # reference the stopped row until the next scheduling turn.
-                    msg.replayssm_recompute_pending = True
+                    msg.resume_recompute_pending = True
                 msg.sampling_param = sampling_param
                 msg.activate()
 

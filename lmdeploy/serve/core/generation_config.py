@@ -114,11 +114,16 @@ def extract_request_gen_config(request: BaseModel) -> dict[str, Any]:
     # exclude_unset keeps client-supplied fields plus parser-updated fields,
     # while leaving plain Pydantic defaults available for server defaults.
     allowed_fields = set(type(request).model_fields)
-    return {
+    request_values = request.model_dump(exclude_unset=True)
+    values = {
         key: value
-        for key, value in request.model_dump(exclude_unset=True).items()
+        for key, value in request_values.items()
         if key in allowed_fields and key in _GENERATION_CONFIG_FIELDS and value is not None
     }
+    # HTTP protocols call GenerationConfig.random_seed "seed".
+    if 'seed' in allowed_fields and request_values.get('seed') is not None:
+        values['random_seed'] = request_values['seed']
+    return values
 
 
 def build_generation_config(

@@ -231,12 +231,13 @@ def fused_moe_v3(
     act_func: Callable = None,
     fp32_acc: bool = False,
     output_scale: float = 1.0,
+    return_expert_outputs: bool = False,
 ):
     if num_recv_tokens_per_expert is None:
-        return hidden_states
+        return (hidden_states, torch.full_like(topk_idx, -1)) if return_expert_outputs else hidden_states
     all_tokens = sum(num_recv_tokens_per_expert)
     if all_tokens <= 0:
-        return hidden_states
+        return (hidden_states, torch.full_like(topk_idx, -1)) if return_expert_outputs else hidden_states
     M, K = hidden_states.size()
     N = w13_weight.size(1)
     gather_out = torch.empty_like(hidden_states)
@@ -274,6 +275,8 @@ def fused_moe_v3(
         down_output,
         m_indices,
     )
+    if return_expert_outputs:
+        return down_output, output_index
     ep_gather(down_output, topk_idx, topk_weights, output_index, gather_out,
               fp32_acc=fp32_acc, output_scale=output_scale)
     return gather_out

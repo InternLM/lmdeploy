@@ -28,6 +28,25 @@ SeqList = list[SchedulerSequence]
 @dataclass
 class SchedulerSequenceDefault(SchedulerSequence):
 
+    # Turn history survives eviction/set_step; independent of cached KV ownership.
+    past_recurrent_spans: tuple[tuple[int, int], ...] = ()
+
+    # A prompt with zero/one sampled output may be immediately followed by
+    # another prompt: no recurrent span exists to preserve the original seam.
+    past_prefill_ends: tuple[int, ...] = ()
+
+    def _finish_arithmetic_turn(self):
+        if not self._seq_meta.enable_batch_invariant:
+            return
+        if self.num_new_tokens <= 1:
+            end = self.num_valid_ids - self.num_new_tokens
+            if end > 0 and (not self.past_prefill_ends or self.past_prefill_ends[-1] < end):
+                self.past_prefill_ends += (end,)
+        if self.num_new_tokens > 1:
+            # All accepted outputs except the final sampled (not forwarded)
+            # token went through decode. Tentative drafts never enter valid_ids.
+            self.past_recurrent_spans += ((self.num_valid_ids - self.num_new_tokens, self.num_valid_ids - 1),)
+
     def update_token_ids(self,
                          token_ids: Tensor,
                          multimodals: MultiModalInputs = None,
@@ -51,6 +70,7 @@ class SchedulerSequenceDefault(SchedulerSequence):
 
         if mode == UpdateTokenMode.INPUTS:
             self.reset_prefill_trace()
+            self._finish_arithmetic_turn()
             self.cached_tokens = 0
             self.remote_prefill_cached_tokens = None
             self.prefix_cache.suppress_match_stats = False

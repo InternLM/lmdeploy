@@ -627,6 +627,7 @@ class GenerateReqInput(BaseModel):
     stop_token_ids: list[int] | None = None
     stream: bool | None = False
     temperature: float | None = None
+    seed: int | None = None
     repetition_penalty: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     ignore_eos: bool | None = False
     top_p: float | None = None

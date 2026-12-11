@@ -281,7 +281,14 @@ def test_guided_serial_bitmask_updates_inference_tensor():
     assert manager.seen_inference_mode == [True, True, True]
     assert manager.accepted == [10, 20, 11, 21]
 
-def test_prepare_inputs_from_main_dp_chunk_uses_lookahead_without_changing_lengths():
+class _NoForkGuidedHelper:
+
+    def get_processors(self, session_ctx, response_formats):
+        return {0: object()}
+
+
+@pytest.mark.parametrize('recompute_lengths', [None, ((4, 3),)])
+def test_prepare_inputs_from_main_dp_chunk_uses_lookahead_without_changing_lengths(recompute_lengths):
     """Target and MTP finish the same prefix on every DP rank."""
     from lmdeploy.pytorch.model_inputs import DPMeta, ModelInputs
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
@@ -305,6 +312,7 @@ def test_prepare_inputs_from_main_dp_chunk_uses_lookahead_without_changing_lengt
         is_first_chunk=True,
         is_last_chunk=False,
         prefill_next_token_ids=torch.tensor([14]),
+        ssm_recompute_lengths=recompute_lengths,
     )
     target_hidden_states = torch.arange(4 * 2, dtype=torch.float32).view(1, 4, 2)
     extra_inputs = ARSpecExtraInputs(
@@ -317,6 +325,7 @@ def test_prepare_inputs_from_main_dp_chunk_uses_lookahead_without_changing_lengt
 
     torch.testing.assert_close(draft_inputs.input_ids, torch.tensor([[11, 12, 13, 14]], dtype=torch.long))
     torch.testing.assert_close(draft_inputs.seq_length, torch.tensor([4], dtype=torch.long))
+    assert draft_inputs.ssm_recompute_lengths is recompute_lengths
     assert draft_inputs.max_q_seqlen == 4
     assert draft_inputs.max_kv_seqlen == 4
     assert draft_inputs.sum_kv_seqlen == 4
@@ -1078,6 +1087,7 @@ class _CausalPrefillReference(torch.nn.Module):
         return torch.nn.functional.scaled_dot_product_attention(inputs_embeds, self.kv, self.kv, attn_mask=mask)
 
 
+@pytest.mark.parametrize('enable_batch_invariant', [False, True])
 @pytest.mark.parametrize('store_enabled', [False, True])
 @pytest.mark.parametrize(('spans', 'history'), [
     ([(4, 8)], 0),
@@ -1086,7 +1096,7 @@ class _CausalPrefillReference(torch.nn.Module):
     ([(4, 6), (6, 8)], 0),
     ([(3, 5), (6, 8)], 0),
 ])
-def test_multimodal_mtp_chunks_match_full_prefill_kv_and_outputs(store_enabled, spans, history):
+def test_multimodal_mtp_chunks_match_full_prefill_kv_and_outputs(store_enabled, spans, history, enable_batch_invariant):
     from lmdeploy.messages import KVTransferConfig
     from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
     from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, LongContextChunker
@@ -1159,7 +1169,7 @@ def test_multimodal_mtp_chunks_match_full_prefill_kv_and_outputs(store_enabled, 
     chunker = LongContextChunker(5)
     chunker.set_seq(seq)
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
-    maker.config = SimpleNamespace(is_ssm=store_enabled, use_mrope=False)
+    maker.config = SimpleNamespace(is_ssm=store_enabled, use_mrope=False, enable_batch_invariant=enable_batch_invariant)
     maker.scheduler = scheduler
     maker.executor = SimpleNamespace(device_type='cuda')
     maker.adapter_manager = SimpleNamespace(num_adapters=lambda: 1)

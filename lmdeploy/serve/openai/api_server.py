@@ -453,6 +453,7 @@ def serve(model_path: str,
         allowed_media_domains=allowed_media_domains,
         enable_request_trace=trace_enabled,
         **kwargs)
+    server_context.async_engine._auto_seed = os.getenv('LMDEPLOY_AUTO_SEED') == '1'
     set_parsers(server_context, reasoning_parser, tool_call_parser)
     if task is not None:
         from lmdeploy.serve.parsers.decision_parser import create_decision_context

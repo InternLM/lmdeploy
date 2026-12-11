@@ -4,6 +4,7 @@ from typing import Any
 from lmdeploy.messages import EngineOutput, GenerationConfig
 from lmdeploy.utils import get_logger
 
+from ..disagg.config import EngineRole
 from ..messages import SamplingParam
 from .base import EngineInstanceBase
 from .engine import Engine
@@ -154,7 +155,8 @@ class EngineInstance(EngineInstanceBase):
         data = await _SHARED_STORE.get.remote(key)
         return await _SHARED_STORE.put.remote(data[:num_rows])
 
-    def _get_extra_outputs(self, resp: Response, num_all_ids: int, routed_experts_start_len: int = 0):
+    def _get_extra_outputs(self, resp: Response, num_all_ids: int, routed_experts_start_len: int = 0,
+                           *, exclude_stop_token: bool = False):
         """Get extra outputs."""
         outputs = dict(routed_experts=None)
         routed_experts = resp.data.get('routed_experts', None) if resp.data else None
@@ -168,6 +170,9 @@ class EngineInstance(EngineInstanceBase):
                                    f'but got {routed_experts.shape[0]}')
                     routed_experts = routed_experts[:num_expected_experts]
                 routed_experts = routed_experts[routed_experts_start_len:]
+                # AsyncEngine cannot slice a payload after publishing its reference.
+                if exclude_stop_token:
+                    routed_experts = routed_experts[:-1]
                 key = ray.get(_SHARED_STORE.put.remote(routed_experts))
                 outputs['routed_experts'] = key
             else:
@@ -222,6 +227,13 @@ class EngineInstance(EngineInstanceBase):
             yield EngineOutput(ResponseType.INPUT_LENGTH_ERROR, [])
             return
         gen_config = gen_config or GenerationConfig()
+        # Reject before ADD_SESSION: a failed request must not create or end
+        # a session (including an existing one with the same ID).
+        if (gen_config.preserve_cache and self.engine.engine_config.enable_batch_invariant
+                and self.engine.engine_config.role == EngineRole.Hybrid):
+            logger.warning('preserve_cache=True is not supported with batch invariance on a standalone engine.')
+            yield EngineOutput(ResponseType.NOT_SUPPORTED, [])
+            return
         if gen_config.logprob_extra_token_ids:
             vocab_size = self.engine.vocab_size
             if any(not 0 <= token_id < vocab_size for token_id in gen_config.logprob_extra_token_ids):
@@ -293,8 +305,12 @@ class EngineInstance(EngineInstanceBase):
 
                     num_ids = len(token_ids)
                     num_all_ids = prompt_ids_len + output_offset + num_ids
+                    exclude_stop_token = (resp.type == ResponseType.FINISH and not gen_config.ignore_eos
+                                          and not gen_config.include_stop_str_in_output and bool(token_ids)
+                                          and token_ids[-1] in (gen_config.stop_token_ids or []))
                     extra_outputs = self._get_extra_outputs(
-                        resp, num_all_ids, gen_config.routed_experts_start_len)
+                        resp, num_all_ids, gen_config.routed_experts_start_len,
+                        exclude_stop_token=exclude_stop_token)
                     routed_experts = extra_outputs.get('routed_experts', None)
 
                     logger.debug(f'session[{session_id}] finish: num_out_ids={num_ids}.')

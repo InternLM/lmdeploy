@@ -267,6 +267,8 @@ with set_envs():
         flash_kda_lib = env_to_bool('LMDEPLOY_FLASH_KDA_LIB')
     else:
         flash_kda_lib = env_to_bool('LMDEPLOY_GLM53_FLASHKDA', bool(flash_kda_lib_path))
+    glm53_kda_fixed_projection = env_to_bool('LMDEPLOY_GLM53_KDA_FIXED_PROJECTION', False)
+    glm53_kda_fixed_o_proj = env_to_bool('LMDEPLOY_GLM53_KDA_FIXED_O_PROJ', False)
 
     # cudagraph
     # fake capture flag for debug cudagraph padding behavior

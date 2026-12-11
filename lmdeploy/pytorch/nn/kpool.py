@@ -232,6 +232,10 @@ class KPoolIndexer(nn.Module):
 
     def project_head_gate(self, hidden_states: Tensor) -> Tensor:
         """Return FP32 head gates including SGLang's ``num_heads**-0.5``."""
+        from .glm53_alignment import ALIGN_FORWARD, aligned_linear
+
+        if ALIGN_FORWARD:
+            return aligned_linear(hidden_states.float(), self.weights_proj.weight.float()) * self.n_heads**-0.5
         return self.weights_proj(hidden_states.float()) * self.n_heads**-0.5
 
     def quantize_fp8(self, values: Tensor) -> tuple[Tensor, Tensor]:

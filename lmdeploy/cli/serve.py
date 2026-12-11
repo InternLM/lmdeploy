@@ -144,6 +144,7 @@ class SubCliServe:
 
         ArgumentHelper.adapters(pt_group)
         ArgumentHelper.device(pt_group)
+        ArgumentHelper.enable_batch_invariant(pt_group)
         ArgumentHelper.eager_mode(pt_group)
         ArgumentHelper.empty_init(pt_group)
         ArgumentHelper.logprobs_mode(pt_group)
@@ -289,6 +290,7 @@ class SubCliServe:
                 replayssm_buffer_len=args.replayssm_buffer_len,
                 device_type=args.device,
                 quant_policy=args.quant_policy,
+                enable_batch_invariant=args.enable_batch_invariant,
                 eager_mode=args.eager_mode,
                 empty_init=args.empty_init,
                 max_prefill_token_num=args.max_prefill_token_num,

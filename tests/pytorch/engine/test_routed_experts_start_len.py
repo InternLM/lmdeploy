@@ -92,3 +92,29 @@ def test_crop_after_valid_target_route_selection(speculative):
     out = EngineInstance._get_extra_outputs(SimpleNamespace(_enable_transfer_obj_ref=False), resp, 9, 5)
     np.testing.assert_array_equal(out['routed_experts'], routes[5:8])
     np.testing.assert_array_equal(history.get_real(), routes)
+
+
+@pytest.mark.parametrize('start', [0, 3, 8, 11])
+@pytest.mark.parametrize('exclude_stop', [False, True])
+@pytest.mark.parametrize('shared_store', [False, True])
+def test_response_crop_composes_with_hidden_stop_reference(start, exclude_stop, shared_store):
+    routes = np.arange(44, dtype=np.uint16).reshape(11, 2, 2)
+    original = routes.copy()
+    response = SimpleNamespace(type=ResponseType.FINISH, data={'routed_experts': routes})
+    instance = SimpleNamespace(_enable_transfer_obj_ref=shared_store)
+    store = MagicMock()
+    store.put.remote.return_value = 'object-ref'
+    with patch('lmdeploy.pytorch.engine.engine_instance._SHARED_STORE', store, create=True), \
+            patch('ray.get', return_value='key'):
+        output = EngineInstance._get_extra_outputs(
+            instance, response, 12, start, exclude_stop_token=exclude_stop)
+    expected = routes[start:]
+    if shared_store:
+        if exclude_stop:
+            expected = expected[:-1]
+        np.testing.assert_array_equal(store.put.remote.call_args.args[0], expected)
+        assert output['routed_experts'] == 'key'
+    else:
+        # Inline arrays are trimmed later by AsyncEngine; never double-trim here.
+        np.testing.assert_array_equal(output['routed_experts'], expected)
+    np.testing.assert_array_equal(response.data['routed_experts'], original)

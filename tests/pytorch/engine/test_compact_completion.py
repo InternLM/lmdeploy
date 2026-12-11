@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput, KVConnectorOutputAggregator
@@ -185,6 +186,7 @@ def test_real_two_gpu_events_prevent_owner_recycling_before_all_shards(ray_class
                             for r in range(2)]
         from lmdeploy.pytorch.engine.engine_loop import EngineLoop
         loop = EngineLoop.__new__(EngineLoop)
+        loop.config = SimpleNamespace(role=EngineRole.Hybrid)
         loop.compact_state_manager = owner
         loop.executor = executor
         loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
@@ -229,6 +231,7 @@ def test_engine_loop_matches_exact_access_and_preserves_prefetched_holds(result)
     first = owner.submit_decode((bank,))
     later = []
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop.state_checkpoints = object()  # Compact path must never call old hooks.
@@ -318,6 +321,7 @@ def test_engine_loop_retires_decode_input_from_completed_target_token_mask(token
     access = owner.submit_decode(banks)
     next_access = []
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop.state_checkpoints = object()  # This is a decode, not a prefill lifecycle hook.
@@ -372,6 +376,7 @@ def test_engine_loop_rejects_unproven_consumption_without_ack(case):
     elif case == 'rank3':
         tokens = tokens.unsqueeze(-1)
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
 
@@ -404,6 +409,7 @@ def test_decode_without_shared_input_skips_consumption_tensor_work(monkeypatch):
     assert not owner.needs_input_consumption(access.access_id)
     assert access.input_references == ()
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop._finish_forward_output = lambda *_: None
@@ -462,6 +468,7 @@ def test_decode_input_retirement_waits_for_pending_worker_event(monkeypatch, can
                                              ssm_state_access_id=access.access_id), event))
     monkeypatch.setattr(torch.cuda, 'stream', lambda _: nullcontext())
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop._finish_forward_output = lambda *_: None
@@ -528,6 +535,7 @@ def test_decode_input_retirement_waits_for_real_worker_event(cancel):
         agent._push_output(BatchedOutputs(tokens, None, ssm_state_access_id=access.access_id))
     done = agent._out_que._queue[0][1]
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop._finish_forward_output = lambda *_: None

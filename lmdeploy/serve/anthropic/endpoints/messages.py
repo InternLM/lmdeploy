@@ -71,6 +71,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             messages=parser_messages or [],
             max_tokens=request.max_tokens,
             temperature=request.temperature,
+            seed=request.seed,
             top_p=request.top_p,
             top_k=request.top_k,
             repetition_penalty=request.repetition_penalty,

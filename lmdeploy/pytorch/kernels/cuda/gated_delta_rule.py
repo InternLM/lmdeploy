@@ -16,6 +16,22 @@ def _shfl_sync(value, src_lane: int, mask: int = 0xFFFFFFFF):
     return T.shfl_sync(mask, value, src_lane)
 
 
+def _streamed_qk_stage(device, key_dim: int) -> int:
+    # Only kernel geometry varies: keep the lower-shared path on other GPUs.
+    props = torch.cuda.get_device_properties(device)
+    capacity = getattr(props, 'shared_memory_per_block_optin', props.shared_memory_per_block)
+    return 64 if props.major == 9 and capacity >= 64 * (3 * key_dim + 1) * 4 else 16
+
+
+def _streamed_kda_num_warps(value_heads: int, key_dim: int, value_dim: int,
+                            dtype: torch.dtype, qk_stage: int) -> int:
+    # Independent V tiles retain their warp-local arithmetic. For the SM90
+    # HV16 case, 128 smaller CTAs use more SMs than the previous 64 CTAs.
+    if value_heads == 16 and key_dim == value_dim == 128 and dtype == torch.bfloat16 and qk_stage == 64:
+        return 4
+    return 16 if value_heads >= 64 else 8
+
+
 @T.macro
 def load_state_tile_from_smem(h_smem: T.Buffer, h_local: T.Buffer, k_off, v_warp_off, K: int, k_per_thr: int,
                               v_per_warp: int, state_vw: int) -> None:
@@ -253,6 +269,24 @@ def compute_output_tile(q_local: T.Buffer, h_local: T.Buffer, o_local: T.Buffer,
         o_local[i] = o
 
 
+@T.macro
+def precompute_stream_qk(Query: T.Buffer, Key: T.Buffer, q_smem: T.Buffer, k_smem: T.Buffer,
+                         base, seqlen, b_id, h_id, warp_id, k_off, K: int, k_per_thr: int,
+                         stage: int, num_warps: int, scale, use_qk_l2norm_in_kernel: bool) -> None:
+    # Preserve the existing per-warp K reduction and FP32 normalization/scale.
+    # One warp owns each staged row; V warps consume the same FP32 result.
+    for tile_row in T.serial(T.ceildiv(stage, num_warps)):
+        row = tile_row * num_warps + warp_id
+        if row < stage and base + row < seqlen:
+            q_pre = T.alloc_local([k_per_thr], T.float32)
+            k_pre = T.alloc_local([k_per_thr], T.float32)
+            load_global_qk(Query, Key, q_pre, k_pre, b_id, base + row, h_id, k_off,
+                           K, k_per_thr, scale, use_qk_l2norm_in_kernel)
+            for i in T.Vectorized(k_per_thr):
+                q_smem[row, k_off + i] = q_pre[i]
+                k_smem[row, k_off + i] = k_pre[i]
+
+
 @tilelang.jit(pass_configs={
     tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
 }, )
@@ -283,7 +317,9 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
                                          fuse_kda_gate: bool = False,
                                          kda_lower_bound: float = -5.0,
                                          has_dt_bias: bool = False,
-                                         use_output_state_indices: bool = False):
+                                         use_output_state_indices: bool = False,
+                                         stream_kda_replay: bool = False,
+                                         stream_qk_stage: int = 0):
     """Build the layout-specific recurrent GDR TileLang kernel.
 
     Common compile-time metadata is computed once here. The only structural branch is the returned T.prim_func body,
@@ -311,6 +347,8 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
         desired = T.ceildiv(V, num_warps)
         v_per_warp = T.ceildiv(min(desired, max_v_per_warp), min_v_per_warp) * min_v_per_warp
         v_per_warp = max(v_per_warp, min_v_per_warp)
+        if stream_kda_replay:
+            v_per_warp = 4
         # Channelwise KDA has independent V tiles. Distribute them across
         # CTAs instead of serial state waves, especially for small batches.
         target_v_per_cta = v_per_warp * num_warps if channelwise_g and K == V == 128 else V
@@ -329,6 +367,9 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
     write_final_state = output_final_state and not is_circular_buffer
     roundtrip_state_between_tokens = state_dtype != torch.float32
 
+    gate_stage = (stream_qk_stage or 64) if stream_kda_replay else SEQLEN
+    if stream_kda_replay:
+        SEQLEN = T.dynamic('SEQLEN')
     B = T.dynamic('B')
     N = B if not use_state_indices else T.dynamic('N')
     g_shape = [B, SEQLEN, HV, K] if channelwise_g else [B, SEQLEN, HV]
@@ -481,6 +522,13 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
                 zero_output_tile(Out, b_id, hv_id, v_start, lane_id, warp_id, V, SEQLEN, num_waves, num_warps,
                                  v_per_warp, v_per_cta, data_vw)
 
+    seq_loop = T.unroll if stream_kda_replay else T.serial
+    seq_loop_annotations = (
+        {'pragma_unroll_explicit': False, 'pragma_unroll_factor': 8 if stream_qk_stage else 4}
+        if stream_kda_replay
+        else {}
+    )
+
     @T.prim_func
     def fused_recurrent_gated_delta_rule_transposed_main(
         Query: T.StridedTensor([B, SEQLEN, H, K], dtype=dtype, strides=q_stride),
@@ -529,17 +577,20 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
                 k_smem = T.alloc_shared([SEQLEN, K], T.float32)
                 g_exp_smem = T.alloc_shared([SEQLEN], T.float32)
             if use_shared_token_inputs or fuse_kda_gate:
-                beta_smem = T.alloc_shared([SEQLEN], T.float32)
+                beta_smem = T.alloc_shared([gate_stage], T.float32)
 
             if fuse_kda_gate:
-                kda_decay_smem = T.alloc_shared([SEQLEN, K], T.float32)
+                kda_decay_smem = T.alloc_shared([gate_stage, K], T.float32)
+            if stream_qk_stage:
+                stream_q_smem = T.alloc_shared([gate_stage, K], T.float32)
+                stream_k_smem = T.alloc_shared([gate_stage, K], T.float32)
 
             if state_id >= 0 and state_id < N:
                 if use_shared_token_inputs:
                     precompute_shared_token_inputs(Query, Key, G, Beta, q_smem, k_smem, g_exp_smem, beta_smem, b_id,
                                                    h_id, hv_id, warp_id, k_off, K, SEQLEN, k_per_thr, scale,
                                                    use_qk_l2norm_in_kernel, use_g, use_beta)
-                elif fuse_kda_gate:
+                elif fuse_kda_gate and not stream_kda_replay:
                     # Preserve PyTorch sigmoid rounding; reuse gates across state waves.
                     for s in T.Parallel(SEQLEN):
                         beta_smem[s] = T.ieee_frcp(1.0 + T.call_extern(
@@ -564,7 +615,31 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
                     load_transposed_state_tile(State, h_local, state_id, state_seq_id, hv_id, k_off, v_off, K, V,
                                                k_per_thr, v_per_warp)
 
-                    for seq_id in range(SEQLEN):
+                    for seq_id in seq_loop(SEQLEN, annotations=seq_loop_annotations):
+                        if stream_kda_replay:
+                            if seq_id % gate_stage == 0:
+                                # All warps finish the previous stage before it is reused.
+                                T.sync_threads()
+                                for s in T.Parallel(gate_stage):
+                                    if seq_id + s < SEQLEN:
+                                        beta_smem[s] = T.ieee_frcp(1.0 + T.call_extern(
+                                            'float32', '__nv_expf',
+                                            -T.cast(Beta[b_id, seq_id + s, hv_id], T.float32)))
+                                for s, c in T.Parallel(gate_stage, K):
+                                    if seq_id + s < SEQLEN:
+                                        gate_value = T.alloc_var(T.float32)
+                                        gate_value = T.cast(G[b_id, seq_id + s, hv_id, c], T.float32)
+                                        if has_dt_bias:
+                                            gate_value += DtBias[hv_id, c]
+                                        gate_value = kda_lower_bound / (1.0 + T.exp(
+                                            -T.exp(ALog[hv_id]) * gate_value))
+                                        kda_decay_smem[s, c] = T.exp(gate_value)
+                                if stream_qk_stage:
+                                    precompute_stream_qk(Query, Key, stream_q_smem, stream_k_smem, seq_id, SEQLEN,
+                                                         b_id, h_id, warp_id, k_off, K, k_per_thr, gate_stage,
+                                                         num_warps, scale, use_qk_l2norm_in_kernel)
+                                T.sync_threads()
+                        stage_id = seq_id % gate_stage if stream_kda_replay else seq_id
                         if use_output_state_indices:
                             write_state_id = T.cast(OutputStateIndices[b_id, seq_id], T.int64)
                             # Each CTA owns a disjoint state tile and has loaded
@@ -578,7 +653,11 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
                             write_valid = True
                         q_local = T.alloc_local([k_per_thr], T.float32)
                         k_local = T.alloc_local([k_per_thr], T.float32)
-                        if use_shared_token_inputs:
+                        if stream_qk_stage:
+                            load_shared_qk(
+                                stream_q_smem, stream_k_smem, q_local, k_local, stage_id, k_off, K, k_per_thr
+                            )
+                        elif use_shared_token_inputs:
                             load_shared_qk(q_smem, k_smem, q_local, k_local, seq_id, k_off, K, k_per_thr)
                         else:
                             load_global_qk(Query, Key, q_local, k_local, b_id, seq_id, h_id, k_off, K, k_per_thr,
@@ -588,10 +667,10 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
                         beta = T.alloc_var(T.float32)
                         if use_shared_token_inputs:
                             g_exp = g_exp_smem[seq_id]
-                            beta = beta_smem[seq_id]
+                            beta = beta_smem[stage_id]
                         elif fuse_kda_gate:
                             g_exp = 1.0
-                            beta = beta_smem[seq_id]
+                            beta = beta_smem[stage_id]
                         else:
                             if use_g and not channelwise_g:
                                 if lane_id == 0:
@@ -617,7 +696,7 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
                             g_local = T.alloc_local([k_per_thr], T.float32)
                             for j in T.Unroll(k_per_thr):
                                 if fuse_kda_gate:
-                                    g_local[j] = kda_decay_smem[seq_id, k_off + j]
+                                    g_local[j] = kda_decay_smem[stage_id, k_off + j]
                                 else:
                                     g_local[j] = T.exp(T.cast(G[b_id, seq_id, hv_id, k_off + j], T.float32))
                             update_recurrent_state(h_local, k_local, v_local, g_local, beta, k_per_thr,
@@ -671,6 +750,7 @@ def fused_recurrent_gated_delta_rule(
     dt_bias: torch.Tensor | None = None,
     lower_bound: float | None = None,
     output_state_indices: torch.Tensor | None = None,
+    stream_kda_replay: bool = False,
 
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused recurrent gated delta rule.
@@ -768,6 +848,13 @@ def fused_recurrent_gated_delta_rule(
             'cache_seqlens must be on the same device as q'
 
     assert initial_state is not None, 'initial_state is required'
+    if stream_kda_replay:
+        if not (fuse_kda_gate and transpose_state_layout and output_state_indices is not None
+                and q.shape[0] == 1 and initial_state.ndim == 4 and initial_state.dtype == torch.float32):
+            raise ValueError('Streamed KDA replay requires one indexed row and an FP32 transposed pool.')
+    if output_state_indices is not None and q.shape[0] == k.shape[0] == v.shape[0] == 1:
+        # B=1 never addresses this stride; parent packed lengths must not specialize the JIT key.
+        q, k, v = (x.as_strided(x.shape, (0, *x.stride()[1:])) for x in (q, k, v))
     if output_state_indices is not None:
         if state_indices is None or cache_seqlens is not None or not output_final_state or initial_state.ndim != 4:
             raise ValueError('Indexed outputs require input IDs, a rank-4 pool, '
@@ -806,8 +893,11 @@ def fused_recurrent_gated_delta_rule(
     circular_updates = cache_seqlens is not None or indexed_outputs
     spec_tiling = circular_updates and not (indexed_outputs and seqlen == 1)
     num_warps = 2 if transpose_state_layout and spec_tiling else 4
+    qk_stage = _streamed_qk_stage(q.device, K) if stream_kda_replay else 0
+    if stream_kda_replay:
+        num_warps = _streamed_kda_num_warps(HV, K, V, q.dtype, qk_stage)
     kernel = fused_recurrent_gated_delta_rule_fwd(
-        seqlen,
+        0 if stream_kda_replay else seqlen,
         H,
         K,
         HV,
@@ -829,6 +919,8 @@ def fused_recurrent_gated_delta_rule(
         use_state_indices=state_indices is not None,
         is_circular_buffer=circular_updates,
         use_output_state_indices=indexed_outputs,
+        stream_kda_replay=stream_kda_replay,
+        stream_qk_stage=qk_stage,
 
         transpose_state_layout=transpose_state_layout,
         num_warps=num_warps,
