@@ -618,7 +618,7 @@ class _GlmSequenceParallel:
 class Glm5NextMLP(DeepseekV2MLP):
     """DeepSeek MLP projections with GLM-5.3's activation clamp."""
 
-    def __init__(self, config: Any, *args, **kwargs):
+    def __init__(self, config: Any, *args, prefill_clipped_swiglu: bool = False, **kwargs):
         dist_config = get_dist_manager().current_config()
         if kwargs.get('is_shared_expert') and dist_config.ep > 1 and dist_config.dp == 1:
             # EP has already combined routed outputs. Reduce the TP-sharded
@@ -626,21 +626,34 @@ class Glm5NextMLP(DeepseekV2MLP):
             kwargs['is_shared_expert'] = False
         super().__init__(config, *args, **kwargs)
         self.swiglu_limit = config.swiglu_limit
+        self.prefill_clipped_swiglu = prefill_clipped_swiglu
         if (dist_config.dp == 1
                 and os.environ.get('LMD_TP_REDUCE_FP32', '1') == '1'):
             self.down_proj.tp_reduce_dtype = torch.float32
 
-    def forward(self, x: torch.Tensor, *, local_output: bool = False) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, local_output: bool = False,
+                clipped_swiglu: bool = False) -> torch.Tensor:
         gate_up = self.gate_up_proj(x)
-        activated = _glm_swiglu_impl(gate_up, self.swiglu_limit, precise_mul=True)
+        activated = None
+        if clipped_swiglu and gate_up.device.type == 'npu' and gate_up.dtype == torch.bfloat16:
+            import torch_npu
+
+            activation = getattr(torch_npu, 'npu_clipped_swiglu', None)
+            if activation is not None:
+                flat = activation(gate_up.flatten(0, -2), interleaved=False, alpha=1.0,
+                                  limit=self.swiglu_limit, bias=0.0)
+                activated = flat.reshape(*gate_up.shape[:-1], flat.shape[-1])
+        if activated is None:
+            activated = _glm_swiglu_impl(gate_up, self.swiglu_limit, precise_mul=True)
         if local_output:
             return self.down_proj.forward_local(activated)
         return self.down_proj(activated)
 
     def forward_sequence_parallel(self, x, sp):
+        clipped_swiglu = self.prefill_clipped_swiglu and not sp.is_decoding
         if self.down_proj.tp == 1:
-            return self(x)
-        partial = self(sp.gather(x), local_output=True)
+            return self(x, clipped_swiglu=clipped_swiglu)
+        partial = self(sp.gather(x), local_output=True, clipped_swiglu=clipped_swiglu)
         return sp.scatter_sum(partial, self.down_proj.tp_reduce_dtype)
 
 
@@ -2303,6 +2316,7 @@ class Glm5NextDecoderLayer(nn.Module):
         self.mlp = (Glm5NextMoE(config, layer_idx, dtype=dtype, device=device)
                     if is_sparse else Glm5NextMLP(
                         config, dtype=dtype, device=device,
+                        prefill_clipped_swiglu=os.getenv('LMD_GLM53_PREFILL_CLIPPED_SWIGLU') == '1',
                         prefix=f'model.layers.{layer_idx}.mlp'))
 
         self.input_layernorm = RMSNorm(config.hidden_size,
