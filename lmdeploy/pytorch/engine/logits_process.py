@@ -505,8 +505,9 @@ class FusedLogitsProcessor:
         sampling_inputs = self.sampling_inputs
         max_topk = sampling_inputs.max_top_k
         top_k = sampling_inputs.top_k
-        # Sorting is only needed when the full vocabulary can be sampled.
-        if max_topk <= 0:
+        # Sorting is only needed when the full vocabulary can be sampled. A top_k at or
+        # above the vocabulary size keeps every token, and torch.topk rejects k > vocab.
+        if max_topk <= 0 or max_topk >= logits.size(1):
             scores, indices = logits.sort(1, descending=True)
             if top_k is not None:
                 top_k = torch.masked_fill(top_k, top_k <= 0, scores.size(1))
