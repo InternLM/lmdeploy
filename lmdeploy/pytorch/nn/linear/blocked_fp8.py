@@ -7,7 +7,7 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.blockedf8_modules import LinearBlockedF8BuildSpec
 from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.models.patch import get_build_model_context
-from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
+from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, record_loaded_weight
 
 from ..quant_utils import quant_blocked_fp8
 from ..utils import div_up, get_distribute_size
@@ -282,6 +282,7 @@ class MergedBlockedF8Linear(BlockedF8Linear):
                                                         scale_fmt=self.scale_fmt)
             self.weight_loader(self.weight, quanted_weight, shard_id)
             self.weight_loader(self.weight_scale_inv, scaling, shard_id)
+            record_loaded_weight(self.weight_scale_inv, shard_id=shard_id)
         else:
             return self.weight_loader(param, loaded_weight, shard_id)
 
@@ -377,6 +378,7 @@ class QKVBlockedF8Linear(MergedBlockedF8Linear, QKVMixin):
                                                         scale_fmt=self.scale_fmt)
             self.weight_loader(self.weight, quanted_weight, shard_id)
             self.weight_loader(self.weight_scale_inv, scaling, shard_id)
+            record_loaded_weight(self.weight_scale_inv, shard_id=shard_id)
         else:
             return self.weight_loader(param, loaded_weight, shard_id)
 

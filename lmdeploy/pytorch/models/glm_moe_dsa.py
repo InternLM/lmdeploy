@@ -77,6 +77,7 @@ class GlmMoeDsaIndexer(nn.Module):
                                                         dtype=torch.bfloat16,
                                                         device=device,
                                                         is_tp=False)
+            self.wk_weights_proj.weight._expected_shards = ('wk', 'weights_proj')
         else:
             self.wk = build_colwise_linear(self.dim,
                                            self.head_dim,
