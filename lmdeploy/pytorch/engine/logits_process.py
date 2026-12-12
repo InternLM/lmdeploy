@@ -272,6 +272,8 @@ class SamplingInputs:
     batch_size: int = 0
     session_ctx: None | list[dict[str, Any]] = None
     session_to_cleanup: None | list[int] = None
+    # Optional prompt-inclusive membership; n-grams need ordered output IDs.
+    repetition_ids: torch.Tensor | None = None
     # for repetition_penalty and ngram
     generated_ids: torch.Tensor | None = None
     generated_ids_cpu: np.ndarray | None = None
@@ -284,11 +286,14 @@ class SamplingInputs:
 
     def bind_history(self, input_ids: torch.Tensor) -> None:
         """Complete prefetched rows with worker-owned decode tokens."""
-        if self.pending_history:
-            tail = self.generated_ids[:, -1]
-            # Decode rows precede fresh prefill rows, including in mixed steps.
-            tokens = input_ids.reshape(-1)[:tail.numel()]
-            torch.where(tail < 0, tokens, tail, out=tail)
+        if not self.pending_history:
+            return
+        # Decode rows precede fresh prefill rows, including in mixed steps.
+        for history in (self.generated_ids, self.repetition_ids):
+            if history is not None and history.size(1):
+                tail = history[:, -1]
+                tokens = input_ids.reshape(-1)[:tail.numel()]
+                torch.where(tail < 0, tokens, tail, out=tail)
 
     def select_sampling_rows(self, rows: slice) -> 'SamplingInputs':
         """Select the fields consumed by raw token sampling."""
@@ -401,6 +406,7 @@ class FusedLogitsProcessor:
         else:
             self.guided_processors = {}
 
+    _apply_repetition_penalty = staticmethod(_process_repetition_penalty_)
     _apply_temperature = staticmethod(_process_temperature_)
 
     async def _wait_stream_once(self):
@@ -482,8 +488,10 @@ class FusedLogitsProcessor:
 
         repetition_penalty = sampling_inputs.repetition_penalty
         if repetition_penalty is not None:
-            generated_ids = sampling_inputs.generated_ids
-            scores = _process_repetition_penalty_(scores, generated_ids, repetition_penalty)
+            ids = sampling_inputs.repetition_ids
+            if ids is None:
+                ids = sampling_inputs.generated_ids
+            scores = self._apply_repetition_penalty(scores, ids, repetition_penalty)
 
         if sampling_inputs.max_repetition_ngram_size > 0:
             generated_ids = sampling_inputs.generated_ids

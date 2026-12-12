@@ -22,12 +22,22 @@ class NCPLogitsProcessor(FusedLogitsProcessor):
     decoding."""
 
     seed_bits = 64
+    penalize_prompt = True
     raw_logprobs_dtype = torch.float32
 
     async def __call__(self, scores):
-        if self.sampling_inputs.max_top_k != 1:
+        if self.sampling_inputs.max_top_k != 1 or self.sampling_inputs.repetition_penalty is not None:
             scores = scores.float()
         return await super().__call__(scores)
+
+    @staticmethod
+    def _apply_repetition_penalty(scores, input_ids, penalty):
+        # Gather before writing so a token shared by the prompt and the
+        # continuation is penalized just once. Match V2's FP32 scale order.
+        values = scores.gather(1, input_ids)
+        scale = penalty.float()[:, None]
+        values *= torch.where(values > 0, scale.reciprocal(), scale)
+        return scores.scatter_(1, input_ids, values)
 
     @staticmethod
     def _apply_temperature(scores, temperature):

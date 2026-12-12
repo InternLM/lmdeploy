@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
 from types import SimpleNamespace
 
 import numpy as np
@@ -123,3 +124,83 @@ def test_min_new_tokens_at_prefetch_boundary():
     inputs = ARSamplingStrategy(pad_token_id=0).make_sampling_inputs(seqs)
     assert inputs.bad_mask.tolist() == [[False], [True]]
     assert inputs.bad_words[1].tolist() == [8]
+
+
+def _prompt_strategy():
+    from lmdeploy.pytorch.models.ncp.sampling import NCPLogitsProcessor
+    from lmdeploy.pytorch.strategies.ar import ARStrategyFactory
+
+    cfg = SimpleNamespace(logits_processor_cls=NCPLogitsProcessor, bos_token_id=0)
+    return ARStrategyFactory(cfg).build_sampling_strategy()
+
+
+def test_prompt_penalty_matches_unique_membership():
+    from lmdeploy.pytorch.models.ncp.sampling import NCPLogitsProcessor
+
+    # Token 91 occurs in both prompt and output. Token 0 is real for
+    # one request and would be padding for another.
+    seqs = [_sequence(0, 1.05, [0, 4, 91, 4]), _sequence(1, 0.8, []), _sequence(2, 1., [4])]
+    inputs = _prompt_strategy().make_sampling_inputs(seqs).to_device('cpu')
+    assert inputs.generated_ids is None
+    assert inputs.all_ids is None
+    assert set(inputs.repetition_ids[1].tolist()) == {91, 92}
+    logits = torch.arange(-64, 64, dtype=torch.bfloat16).repeat(3, 1)
+    expected = logits.float()
+    for row, seq in enumerate(seqs):
+        ids = torch.unique(torch.from_numpy(seq.valid_ids).long())
+        penalty = inputs.repetition_penalty[row]
+        values = expected[row, ids]
+        expected[row, ids] = values * torch.where(values > 0, 1. / penalty, penalty)
+    processor = NCPLogitsProcessor(inputs, logprobs_mode='raw_logits')
+    actual, _ = asyncio.run(processor(logits))
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert actual[1, 0] == -64
+
+    # The default AR strategy keeps its historical output-only contract.
+    regular = ARSamplingStrategy(pad_token_id=0).make_sampling_inputs(seqs).to_device('cpu')
+    assert regular.repetition_ids is None
+    assert regular.generated_ids[0].tolist() == [0, 4, 91, 4]
+
+
+@pytest.mark.parametrize('ngram', [0, 3])
+def test_prompt_penalty_pending_mixed_rows_and_resume(ngram):
+    strategy = _prompt_strategy()
+    first = _sequence(0, 1.2, [3, 3, 3, 4])
+    held = _sequence(1, 1.2, [1, 5])
+    fresh = _sequence(2, 1.05, [])
+    first.output_pending = True
+    first.sampling_param.repetition_ngram_size = ngram
+    inputs = strategy.make_sampling_inputs([held, first, fresh]).to_device('cpu')
+    inputs.bind_history(torch.tensor([[5, 6, 91, 92]]))
+    assert [set(row) for row in inputs.repetition_ids.tolist()] == [
+        {91, 92, 1, 5}, {91, 92, 3, 4, 6}, {91, 92}]
+    if ngram:
+        assert inputs.generated_ids[1].tolist() == [3, 3, 3, 4, 6]
+    else:
+        assert inputs.generated_ids is None
+
+    first.output_pending = False
+    first.update_token_ids([6], mode=UpdateTokenMode.DECODE)
+    first.cleanup()
+    first.update_token_ids([7, 7, 7])
+    resumed = strategy.make_sampling_inputs([first])
+    assert set(resumed.repetition_ids[0].tolist()) == {3, 4, 6, 7, 91, 92}
+
+
+def test_prompt_penalty_compacts_long_history():
+    seq = _sequence(0, 1.2, [])
+    seq.update_token_ids([4, 5] * 1024)
+    strategy = _prompt_strategy()
+    first = strategy.make_sampling_inputs([seq])
+    assert first.repetition_ids.shape == (1, 4)
+    seq.set_step(64)
+    seq.update_token_ids([7], mode=UpdateTokenMode.DECODE)
+    seq.update_token_ids([4], mode=UpdateTokenMode.DECODE)
+    assert strategy.make_sampling_inputs([seq]).repetition_ids.tolist() == [[91, 92, 4, 5, 7]]
+    seq.cleanup()
+    assert seq.repetition_history is None
+    # A session can resume with penalties disabled.
+    seq.sampling_param.repetition_penalty = 1.
+    seq.update_token_ids([8])
+    assert strategy.make_sampling_inputs([seq]).repetition_ids is None
+    assert seq.repetition_history is None

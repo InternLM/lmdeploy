@@ -32,8 +32,10 @@ class ARStrategyFactory(StrategyFactoryBase):
         from .sampling import ARSamplingStrategy
         pad_token_id = self.model_config.bos_token_id
         pad_token_id = 0 if pad_token_id is None else pad_token_id
-        seed_bits = getattr(self.model_config.logits_processor_cls, 'seed_bits', 32)
-        return ARSamplingStrategy(pad_token_id, seed_bits=seed_bits)
+        processor = self.model_config.logits_processor_cls
+        return ARSamplingStrategy(pad_token_id,
+                                  seed_bits=getattr(processor, 'seed_bits', 32),
+                                  penalize_prompt=getattr(processor, 'penalize_prompt', False))
 
     def build_model_inputs_strategy(self) -> 'ModelInputsStrategy':
         """Build model inputs strategy."""

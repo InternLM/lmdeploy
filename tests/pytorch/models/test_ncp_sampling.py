@@ -13,11 +13,10 @@ from lmdeploy.pytorch.models.ncp.sampling import NCPLogitsProcessor
                     reason='NCP sampling requires CUDA')
 @pytest.mark.parametrize(
     ('batch', 'kept', 'expected'),
-    [(1, [17, 66], [66]), (8, [3, 17], [17, 3, 17, 3, 17, 3, 17, 17])],
+    [(1, [17, 66], [66]), (8, [3, 17], [3, 3, 3, 17, 17, 3, 3, 3])],
 )
 def test_seeded_ncp_top_p_boundary(batch, kept, expected):
-    """Pinned outputs from vLLM-NCP df58d359 on H200, including a tie at the
-    cutoff."""
+    """Keep LMDeploy's top-p tie handling and use V2 draws on the kept IDs."""
     from lmdeploy.pytorch.kernels.cuda.ncp.sampling import filter_top_k_top_p
     device = 'cuda'
     scores = torch.full((batch, 256), -20, dtype=torch.bfloat16, device=device)
@@ -40,6 +39,28 @@ def test_seeded_ncp_top_p_boundary(batch, kept, expected):
     mask = filter_top_k_top_p(processed.clone(), None, inputs.top_p).isfinite()
     assert mask[0].nonzero().flatten().tolist() == kept
     assert proc.sampling(processed).tolist() == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='NCP sampling requires CUDA')
+def test_gumbel_uses_request_seed_position_and_token_id():
+    """Check V2 draws with high seed bits and a partial tile."""
+    from lmdeploy.pytorch.kernels.cuda.ncp.sampling import sample_gumbel
+
+    seeds = torch.tensor([0, 42, 42 + 2**32, 2**63 - 1, -1, -2**63, 42], device='cuda')
+    lengths = torch.tensor([1, 513, 513, 65536, 65536, 65537, 514], device='cuda')
+    expected = torch.tensor([887, 3712, 80, 797, 699, 1264, 2306], device='cuda')
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        logits = torch.zeros((len(seeds), 4099), device='cuda')
+        assert torch.equal(sample_gumbel(logits, seeds, lengths), expected)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            result = sample_gumbel(logits, seeds, lengths)
+        seeds.copy_(seeds.flip(0))
+        lengths.copy_(lengths.flip(0))
+        graph.replay()
+        assert torch.equal(result, expected.flip(0))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='NCP sampling requires CUDA')

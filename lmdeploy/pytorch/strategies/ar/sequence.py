@@ -27,12 +27,13 @@ SeqList = list[SchedulerSequence]
 
 
 class _RepetitionHistory:
-    """Incremental membership set for the current turn's repetition penalty."""
+    """Incremental membership set for the repetition penalty."""
 
     # For short outputs, a dense copy is cheaper than building a set.
     MIN_LENGTH = 1024
 
-    def __init__(self):
+    def __init__(self, *, includes_prompt: bool = False):
+        self.includes_prompt = includes_prompt
         self.seen: set[int] = set()
         self.ids = array('q')
 
@@ -49,6 +50,15 @@ class _RepetitionHistory:
 @dataclass
 class SchedulerSequenceDefault(SchedulerSequence):
     repetition_history: _RepetitionHistory | None = field(default=None, init=False, repr=False, compare=False)
+
+    def prompt_and_output_ids(self) -> np.ndarray:
+        """Return token membership including previous turns."""
+        if self.num_valid_ids < _RepetitionHistory.MIN_LENGTH:
+            return self.valid_ids
+        if self.repetition_history is None or not self.repetition_history.includes_prompt:
+            self.repetition_history = _RepetitionHistory(includes_prompt=True)
+            self.repetition_history.append(self.valid_ids)
+        return self.repetition_history.view()
 
     def update_token_ids(self,
                          token_ids: Tensor,

@@ -28,9 +28,28 @@ def _gather_all_ids(pad_id: int, seqs: SeqList, sampling_inputs: SamplingInputs)
     return output
 
 
+def _gather_repetition_ids(seqs: SeqList, sampling_inputs: SamplingInputs) -> torch.Tensor:
+    """Pack prompt and output IDs without adding a pad token."""
+    pending = [getattr(seq, 'output_pending', False) for seq in seqs]
+    sampling_inputs.pending_history = any(pending)
+    rows = [seq.prompt_and_output_ids() if seq.sampling_param.repetition_penalty != 1. else () for seq in seqs]
+    width = max(len(row) + wait for row, wait in zip(rows, pending))
+    output = np.empty((len(rows), width), dtype=np.int64)
+    for out, row, wait in zip(output, rows, pending):
+        # Membership ignores duplicates. Only repeat an actual token of this
+        # request. Empty rows have unit penalty and need no history.
+        if len(row) < width:
+            out[len(row):] = row[0] if len(row) else 0
+        out[:len(row)] = row
+        if wait:
+            out[-1] = -1
+    return torch.from_numpy(output)
+
+
 def _gather_generated_ids(pad_id: int, seqs: SeqList, sampling_inputs: SamplingInputs) -> np.ndarray | None:
     """Reserve the last column for pending decode tokens."""
-    if sampling_inputs.repetition_penalty is None and sampling_inputs.max_repetition_ngram_size == 0:
+    needs_output = sampling_inputs.repetition_penalty is not None and sampling_inputs.repetition_ids is None
+    if not needs_output and sampling_inputs.max_repetition_ngram_size == 0:
         return None
     pending = [getattr(seq, 'output_pending', False) for seq in seqs]
     sampling_inputs.pending_history = any(pending)
@@ -65,8 +84,9 @@ def _get_num_ignore_eos(seqs: SeqList):
 class ARSamplingStrategy(SamplingStrategy):
     """Sampling strategy for autoregressive models."""
 
-    def __init__(self, pad_token_id: int, *, seed_bits: int = 32) -> None:
+    def __init__(self, pad_token_id: int, *, seed_bits: int = 32, penalize_prompt: bool = False) -> None:
         self.seed_bits = seed_bits
+        self.penalize_prompt = penalize_prompt
         pad_token_id = 0 if pad_token_id is None else pad_token_id
         self.pad_token_id = pad_token_id
         self.session_to_cleanup = []
@@ -98,6 +118,8 @@ class ARSamplingStrategy(SamplingStrategy):
                 param = seq.sampling_param
                 temperature[idx] = param.temperature
                 repetition_penalty[idx] = param.repetition_penalty
+                if self.penalize_prompt and not seq.num_valid_ids:
+                    repetition_penalty[idx] = 1.0
                 top_k[idx] = max(0, param.top_k)
                 top_p[idx] = param.top_p
                 min_p[idx] = param.min_p
@@ -249,6 +271,8 @@ class ARSamplingStrategy(SamplingStrategy):
 
         pad_token_id = self.pad_token_id
         sampling_input.all_ids = _gather_all_ids(pad_token_id, seqs, sampling_input)
+        if self.penalize_prompt and repetition_penalty is not None:
+            sampling_input.repetition_ids = _gather_repetition_ids(seqs, sampling_input)
         sampling_input.generated_ids_cpu = _gather_generated_ids(pad_token_id, seqs, sampling_input)
         sampling_input.num_ignore_eos = _get_num_ignore_eos(seqs)
         return sampling_input
