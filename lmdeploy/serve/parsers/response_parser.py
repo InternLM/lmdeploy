@@ -471,6 +471,11 @@ class BaseResponseParser(ResponseParser):
             self._mode = self.MODE_REASONING
         else:
             self._mode = self.MODE_PLAIN
+        # A response may open with a tool call that omits the opening tag
+        # (see ToolParser.match_untagged_tool_call).
+        self._check_untagged_tool_call = bool(self._tool_open_tag and self.request.tools
+                                              and self.tool_parser.allows_untagged_tool_call
+                                              and self._mode == self.MODE_PLAIN)
         self._tool_return_mode: str = self._mode
         self._scanner = TokenIDScanner(cls.tokenizer, profile) if profile is not None else None
         self._glm_content_stop_enabled = profile is not None and cls._glm_protocol
@@ -670,6 +675,18 @@ class BaseResponseParser(ResponseParser):
             content produced in this step (or ``None``), and ``progressed``
             indicates whether parser state/input was consumed.
         """
+        if self._check_untagged_tool_call:
+            text = self._pending.text
+            payload = text.lstrip()
+            decision = self.tool_parser.match_untagged_tool_call(payload) if payload else None
+            if decision is None and not self._stream_final_received:
+                return None, False
+            self._check_untagged_tool_call = False
+            if decision:
+                self._pending.take(len(text) - len(payload))
+                self._enter_tool_mode()
+                return None, True
+
         tags = [t for t in (self._reasoning_open_tag, self._tool_open_tag) if t]
         if not tags:
             if not self._pending:
