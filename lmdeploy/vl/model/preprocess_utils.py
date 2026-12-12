@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from copy import deepcopy
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -12,6 +13,19 @@ if TYPE_CHECKING:
     from lmdeploy.vl.model.base import MultimodalSpecialTokens
 
 logger = get_logger('lmdeploy')
+
+# Reject request-controlled pixel budgets that could force multi-gigabyte
+# image allocations before the processor runs.
+MAX_PIXEL_BUDGET = 64 * 1024 * 1024
+
+
+def validate_pixel_budget(key: str, value: Any, modality: str = '') -> None:
+    """Reject oversized and non-finite request-controlled pixel budgets."""
+    tag = f'[{modality}] ' if modality else ''
+    if isinstance(value, float) and not isfinite(value):
+        raise ValueError(f'{tag}{key} must be finite.')
+    if isinstance(value, (int, float)) and value > MAX_PIXEL_BUDGET:
+        raise ValueError(f'{tag}{key} cannot exceed {MAX_PIXEL_BUDGET}.')
 
 
 def get_mm_items_offset(input_ids: torch.Tensor, mm_token_id: int) -> list[tuple[int, int]]:
@@ -35,17 +49,19 @@ def get_override_size(processor, mm_processor_kwargs: dict[str, Any] | None = No
     applicable."""
     if not mm_processor_kwargs:
         return None
+    tag = f'[{modality}] ' if modality else ''
     try:
         default_min = processor.size['shortest_edge']
         default_max = processor.size['longest_edge']
     except (AttributeError, KeyError, TypeError):
-        tag = f'[{modality}] ' if modality else ''
         logger.warning(f'{tag}processor does not expose size[shortest_edge/longest_edge], '
                        f'mm_processor_kwargs size override will be skipped.')
         return None
     override_min = mm_processor_kwargs.get('min_pixels', default_min)
     override_max = mm_processor_kwargs.get('max_pixels', default_max)
-    tag = f'[{modality}] ' if modality else ''
+    for key, value in (('min_pixels', override_min), ('max_pixels', override_max)):
+        if key in mm_processor_kwargs and value is not None:
+            validate_pixel_budget(key, value, modality)
     if override_min is None or override_max is None:
         raise ValueError(f'{tag}processor has no pixel-size defaults; use its native processor kwargs instead.')
     if override_min > override_max:
@@ -117,6 +133,12 @@ def get_processor_kwargs(processor, options: dict[str, Any] | None = None, modal
             kwargs.pop(key, None)
         if size is not None:
             kwargs['size'] = size
+    else:
+        size = kwargs.get('size')
+        if isinstance(size, dict):
+            for key in ('shortest_edge', 'longest_edge'):
+                if key in size:
+                    validate_pixel_budget(key, size[key], modality)
     return kwargs
 
 
