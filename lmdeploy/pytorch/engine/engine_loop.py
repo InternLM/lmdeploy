@@ -592,12 +592,26 @@ class EngineLoop:
         # A prefetched successor is already committed. For a large adaptive
         # chunk, sample new arrivals at its completion before selecting the next.
         large_chunk = False
-        if (ssm_state_access_id is None and getattr(model_inputs, 'is_chunk', False)
-                and not model_inputs.is_last_chunk):
+        intermediate_chunk = getattr(model_inputs, 'is_chunk', False) and not model_inputs.is_last_chunk
+        if ssm_state_access_id is None and intermediate_chunk:
             shared_limit = getattr(self.config, 'shared_prefill_chunk_size', None)
             large_chunk = shared_limit is not None and model_inputs.max_q_seqlen > shared_limit
         wait_for_output = wait_for_stop or model_checkpoint or large_chunk
-        forward_inputs, next_running = (None, None) if wait_for_output else await self._prefetch_next_inputs()
+        if wait_for_output:
+            forward_inputs, next_running = None, None
+        else:
+            # A prefetched AR batch can contain both advancing and held rows.
+            # Only advancing rows have a sampled token still on the worker.
+            track_history = (has_model_work and running and not intermediate_chunk and self.config.has_request_state
+                             and not self.config.num_speculative_tokens and ssm_state_access_id is None)
+            pending = running if track_history else ()
+            for seq in pending:
+                seq.output_pending = True
+            try:
+                forward_inputs, next_running = await self._prefetch_next_inputs()
+            finally:
+                for seq in pending:
+                    seq.output_pending = False
         out = await self.executor.get_output_async()
         completed_access_id = out.ssm_state_access_id if out is not None else None
         if completed_access_id != ssm_state_access_id:

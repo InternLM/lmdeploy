@@ -832,7 +832,14 @@ class BaseResponseParser(ResponseParser):
                         raise ValueError(f'Missing reasoning token: {tag!r}')
                     vocab[tag] = token_id
         else:
-            vocab = tokenizer.get_vocab()
+            # Fast tokenizers can resolve the two markers without exporting
+            # the entire vocabulary into Python for every chat request.
+            backend = getattr(tokenizer, 'backend_tokenizer', None)
+            lookup = getattr(backend, 'token_to_id', None)
+            tags = (self._reasoning_open_tag, self._reasoning_close_tag)
+            vocab = {tag: lookup(tag) for tag in tags if tag} if callable(lookup) else {}
+            if not vocab or None in vocab.values():
+                vocab = tokenizer.get_vocab()
         if self._reasoning_open_tag:
             self._reasoning_start_token_id = vocab[self._reasoning_open_tag]
         assert self._reasoning_close_tag is not None

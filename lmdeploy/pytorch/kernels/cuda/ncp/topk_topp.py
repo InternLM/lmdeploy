@@ -87,7 +87,125 @@ def _update_min_larger_stats(data, above_mask, min_larger, num_min_larger, senti
 
 
 @triton.jit
+def _outlier_threshold(LOGITS_ROW, k, PERCENTILE_TO_STD_TABLE, VOCAB_SIZE: tl.constexpr,
+                       BLOCK_SIZE: tl.constexpr):
+    # Zeroth pass: Compute avg and std from a sample block
+    offs = tl.arange(0, BLOCK_SIZE)
+    mask_n = offs < VOCAB_SIZE
+    logits_blk0 = tl.load(
+        LOGITS_ROW + offs, mask=mask_n, other=-float('inf')
+    )
+    # Exclude -inf values (e.g. from grammar bitmasks) from
+    # statistics to avoid NaN in pivot computation.
+    finite_mask = (logits_blk0 > -float('inf')) & mask_n
+    num_finite = tl.sum(finite_mask)
+    finite_logits = tl.where(finite_mask, logits_blk0, 0.0)
+    avg_logit = tl.where(
+        num_finite > 0, tl.sum(finite_logits) / num_finite, 0.0
+    )
+    sq_avg_logit = tl.where(
+        num_finite > 0,
+        tl.sum(finite_logits * finite_logits) / num_finite,
+        0.0,
+    )
+    std_logit = tl.sqrt(
+        tl.maximum(sq_avg_logit - avg_logit * avg_logit, 0.0)
+    )
+
+    # Calculate outlier pivot t for Gaussian sigma-truncation
+    percentile = tl.cast(k / VOCAB_SIZE * 200, tl.uint32)
+    percentile = tl.minimum(percentile, 199)
+    sigma = tl.load(PERCENTILE_TO_STD_TABLE + percentile)
+    sigma = sigma + tl.abs(sigma) * -0.15
+    outlier_pivot = avg_logit + std_logit * sigma
+    return outlier_pivot
+
+
+@triton.jit
+def _count_topk_tiles(LOGITS, STRIDE, K, TABLE, STATS, VOCAB: tl.constexpr, BLOCK: tl.constexpr):
+    """Count outliers per tile using the original threshold."""
+    tile = tl.program_id(0)
+    row = tl.program_id(1)
+    nt = tl.num_programs(0)
+    ptr = LOGITS + row.to(tl.int64) * STRIDE
+    out = STATS + row * 6 * nt
+    k = tl.load(K + row)
+    # Six planes hold outlier count, finite count, min, max, threshold
+    # and two counters for the bounded fallback search.
+    if tile == 0:
+        tl.store(out + 5 * nt, 0.)
+        tl.store(out + 5 * nt + 1, 0.)
+    if k < VOCAB:
+        cutoff = _outlier_threshold(ptr, k, TABLE, VOCAB, BLOCK)
+        ids = tile * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(ptr + ids, mask=ids < VOCAB, other=-float('inf'))
+        finite = x > -float('inf')
+        tl.store(out + tile, tl.sum(x > cutoff))
+        tl.store(out + nt + tile, tl.sum(finite))
+        tl.store(out + 2 * nt + tile, tl.min(tl.where(finite, x, float('inf'))))
+        tl.store(out + 3 * nt + tile, tl.max(x))
+        tl.store(out + 4 * nt + tile, cutoff)
+    else:
+        tl.store(out + tile, 0.)
+
+
+@triton.jit
+def _pack_topk_tiles(LOGITS, STRIDE, K, STATS, BUFFER, VOCAB: tl.constexpr,
+                     BLOCK: tl.constexpr, N: tl.constexpr):
+    """Pack candidates in token order for the top-p reduction."""
+    tile = tl.program_id(0)
+    row = tl.program_id(1)
+    nt = tl.num_programs(0)
+    stats = STATS + row * 6 * nt
+    cols = tl.arange(0, N)
+    counts = tl.load(stats + cols, cols < nt, 0.).to(tl.int32)
+    k = tl.load(K + row)
+    ids = tile * BLOCK + tl.arange(0, BLOCK)
+    if tl.sum(counts) > k:
+        if tl.load(stats + tile) > 0.:
+            offset = tl.sum(tl.where(cols < tile, counts, 0))
+            x = tl.load(LOGITS + row.to(tl.int64) * STRIDE + ids, ids < VOCAB, -float('inf'))
+            cutoff = tl.load(stats + 4 * nt + tile)
+            keep = x > cutoff
+            pos = offset + tl.cumsum(keep) - 1
+            tl.store(BUFFER + row * VOCAB + pos, x, keep)
+    elif k < VOCAB:
+        peaks = tl.load(stats + 3 * nt + cols, cols < nt, -float('inf'))
+        lower = tl.min(tl.where(peaks > -float('inf'), peaks, float('inf')))
+        # Outside [-2**-5, 2**-5] the FP32 spacing exceeds the 1e-9
+        # tie tolerance in _update_min_larger_stats. Otherwise use the
+        # original reduction order for this row.
+        separated = (lower >= 2.0**-5) | (tl.max(peaks) <= -(2.0**-5))
+        if separated and lower < float('inf'):
+            # Only used by top-k's integer counts and minima. Top-p still
+            # reduces the full row in its original order in this case.
+            x = tl.load(LOGITS + row.to(tl.int64) * STRIDE + ids, ids < VOCAB, -float('inf'))
+            keep = x >= lower
+            n = tl.sum(keep).to(tl.float32)
+            # At most VOCAB elements. These integer-valued sums are exact in FP32.
+            tl.atomic_add(stats + 5 * nt + 1, tl.sum(x > lower).to(tl.float32), sem='relaxed')
+            offset = tl.atomic_add(stats + 5 * nt, n, sem='relaxed').to(tl.int32)
+            pos = offset + tl.cumsum(keep) - 1
+            tl.store(BUFFER + row * VOCAB + pos, x, keep)
+
+
+@triton.jit
+def _mask_topk_tiles(LOGITS, STRIDE, THRESHOLDS, VOCAB: tl.constexpr,
+                     MASK_VALUE: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    pivot = tl.load(THRESHOLDS + row)
+    if pivot != -float('inf'):
+        ids = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        ptr = LOGITS + row.to(tl.int64) * STRIDE + ids
+        x = tl.load(ptr, ids < VOCAB, -float('inf'))
+        tl.store(ptr, tl.where(x > pivot, x, MASK_VALUE), ids < VOCAB)
+
+
+@triton.jit
 def _topk_topp_kernel(
+    STATS,
+    THRESHOLDS,
+    N: tl.constexpr,
     LOGITS,
     LOGITS_STRIDE_0,
     BUFFER,
@@ -122,61 +240,44 @@ def _topk_topp_kernel(
         if TOPK_ENABLED:
             k = tl.load(K + row_id)
             if k < VOCAB_SIZE:
-                # Zeroth pass: Compute avg and std from a sample block
-                offs = tl.arange(0, BLOCK_SIZE)
-                mask_n = offs < VOCAB_SIZE
-                logits_blk0 = tl.load(
-                    LOGITS_ROW + offs, mask=mask_n, other=-float('inf')
-                )
-                # Exclude -inf values (e.g. from grammar bitmasks) from
-                # statistics to avoid NaN in pivot computation.
-                finite_mask = (logits_blk0 > -float('inf')) & mask_n
-                num_finite = tl.sum(finite_mask)
-                finite_logits = tl.where(finite_mask, logits_blk0, 0.0)
-                avg_logit = tl.where(
-                    num_finite > 0, tl.sum(finite_logits) / num_finite, 0.0
-                )
-                sq_avg_logit = tl.where(
-                    num_finite > 0,
-                    tl.sum(finite_logits * finite_logits) / num_finite,
-                    0.0,
-                )
-                std_logit = tl.sqrt(
-                    tl.maximum(sq_avg_logit - avg_logit * avg_logit, 0.0)
-                )
+                if STATS is not None:
+                    stats = STATS + row_id * 6 * NUM_TILES
+                    cols = tl.arange(0, N)
+                    valid = cols < NUM_TILES
+                    num_outliers = tl.sum(tl.load(stats + cols, valid, 0.).to(tl.uint32))
+                    num_finite_total = tl.sum(tl.load(stats + NUM_TILES + cols, valid, 0.).to(tl.uint32))
+                    min_logit = tl.min(tl.load(stats + 2 * NUM_TILES + cols, valid, float('inf')))
+                    max_logit = tl.max(tl.load(stats + 3 * NUM_TILES + cols, valid, -float('inf')))
+                    outlier_pivot = tl.load(stats + 4 * NUM_TILES)
+                else:
+                    outlier_pivot = _outlier_threshold(LOGITS_ROW, k, PERCENTILE_TO_STD_TABLE,
+                                                       VOCAB_SIZE, BLOCK_SIZE)
+                    num_outliers = tl.zeros((), dtype=tl.uint32)
 
-                # Calculate outlier pivot t for Gaussian sigma-truncation
-                percentile = tl.cast(k / VOCAB_SIZE * 200, tl.uint32)
-                percentile = tl.minimum(percentile, 199)
-                sigma = tl.load(PERCENTILE_TO_STD_TABLE + percentile)
-                sigma = sigma + tl.abs(sigma) * -0.15
-                outlier_pivot = avg_logit + std_logit * sigma
-                num_outliers = tl.zeros((), dtype=tl.uint32)
+                    # First pass: compute max and min logits and gather outliers
+                    num_finite_total = tl.zeros((), dtype=tl.uint32)
+                    for i in range(0, NUM_TILES):
+                        offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                        mask_n = offs_n < VOCAB_SIZE
+                        logits_blk = tl.load(
+                            LOGITS_ROW + offs_n, mask=mask_n, other=-float('inf')
+                        )
 
-                # First pass: compute max and min logits and gather outliers
-                num_finite_total = tl.zeros((), dtype=tl.uint32)
-                for i in range(0, NUM_TILES):
-                    offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                    mask_n = offs_n < VOCAB_SIZE
-                    logits_blk = tl.load(
-                        LOGITS_ROW + offs_n, mask=mask_n, other=-float('inf')
-                    )
+                        max_logit = tl.maximum(max_logit, tl.max(logits_blk))
+                        # Exclude -inf from min to keep binary search bounds
+                        # finite (avoids NaN pivots).
+                        finite_blk_mask = logits_blk > -float('inf')
+                        finite_blk = tl.where(finite_blk_mask, logits_blk, float('inf'))
+                        min_logit = tl.minimum(min_logit, tl.min(finite_blk))
+                        num_finite_total += tl.sum(finite_blk_mask & mask_n)
 
-                    max_logit = tl.maximum(max_logit, tl.max(logits_blk))
-                    # Exclude -inf from min to keep binary search bounds
-                    # finite (avoids NaN pivots).
-                    finite_blk_mask = logits_blk > -float('inf')
-                    finite_blk = tl.where(finite_blk_mask, logits_blk, float('inf'))
-                    min_logit = tl.minimum(min_logit, tl.min(finite_blk))
-                    num_finite_total += tl.sum(finite_blk_mask & mask_n)
-
-                    outlier_mask = (logits_blk > outlier_pivot) & mask_n
-                    cumulative_pos = tl.cast(
-                        tl.cumsum(outlier_mask) - 1 + num_outliers, tl.int32
-                    )
-                    num_outliers += tl.sum(outlier_mask)
-                    write_pos = tl.where(outlier_mask, cumulative_pos, -1)
-                    tl.store(BUFFER_ROW + write_pos, logits_blk, mask=outlier_mask)
+                        outlier_mask = (logits_blk > outlier_pivot) & mask_n
+                        cumulative_pos = tl.cast(
+                            tl.cumsum(outlier_mask) - 1 + num_outliers, tl.int32
+                        )
+                        num_outliers += tl.sum(outlier_mask)
+                        write_pos = tl.where(outlier_mask, cumulative_pos, -1)
+                        tl.store(BUFFER_ROW + write_pos, logits_blk, mask=outlier_mask)
 
                 # If no finite logits exist (all -inf), clamp min to
                 # max so the search converges to -inf (no masking).
@@ -188,12 +289,20 @@ def _topk_topp_kernel(
                 k_pivots_num = tl.zeros((), dtype=tl.uint32)
                 min_larger = float('inf')
                 num_min_larger = tl.zeros((), dtype=tl.uint32)
-                if num_outliers > k:
+                fallback_count = tl.zeros((), dtype=tl.int32)
+                if STATS is not None:
+                    # Keep one real value at the cutoff, with at least k values
+                    # strictly above it. A lower pivot can never terminate the
+                    # search. All other pivots see the original counts and minima.
+                    above = tl.load(stats + 5 * NUM_TILES + 1)
+                    fallback_count = tl.where(above >= k, tl.load(stats + 5 * NUM_TILES), 0.).to(tl.int32)
+                compact_search = (num_outliers > k) | (fallback_count > k)
+                if compact_search:
                     max_range = max_logit
-                    min_range = outlier_pivot
-                    search_range = tl.cast(num_outliers, tl.int32)
+                    min_range = tl.where(num_outliers > k, outlier_pivot, min_logit)
+                    search_range = tl.maximum(num_outliers.to(tl.int32), fallback_count)
                     search_iters = tl.cast(
-                        (num_outliers + BLOCK_SIZE_TRUNC - 1) // BLOCK_SIZE_TRUNC,
+                        (search_range + BLOCK_SIZE_TRUNC - 1) // BLOCK_SIZE_TRUNC,
                         tl.int32,
                     )
                     found_pivot = 0
@@ -278,8 +387,16 @@ def _topk_topp_kernel(
                             min_larger = min_larger_0
                             num_min_larger = num_min_larger_0
                             found_pivot = 1
-                else:
-                    # If top-k outlier gathering failed, search whole logit space
+                            # The iteration limit can return approximate duplicate
+                            # counts. Replay the original fallback for these rows.
+                            compact_search = num_outliers > k
+                if not compact_search:
+                    num_iters = 0
+                    k_pivot = float('inf')
+                    k_pivots_num = tl.zeros((), dtype=tl.uint32)
+                    min_larger = float('inf')
+                    num_min_larger = tl.zeros((), dtype=tl.uint32)
+                    # Preserve the original full search for rows without a safe bound.
                     max_range = max_logit
                     min_range = min_logit
                     found_pivot = 0
@@ -446,47 +563,54 @@ def _topk_topp_kernel(
                             # If top-k outlier gathering failed,
                             # retry gathering using top-k pivot
                             for i in range(0, NUM_TILES):
-                                offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                                mask_n = offs_n < VOCAB_SIZE
+                                # A tile strictly below both cutoffs contributes
+                                # zero mass and cannot affect the tie counter.
+                                process = True
+                                if STATS is not None:
+                                    peak = tl.load(stats + 3 * NUM_TILES + i)
+                                    process = (peak > min_logit) | (peak >= duplicate_logit - 1.e-9)
+                                if process:
+                                    offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                                    mask_n = offs_n < VOCAB_SIZE
 
-                                probs_blk = tl.load(
-                                    LOGITS_ROW + offs_n,
-                                    mask=mask_n,
-                                    other=-float('inf'),
-                                )
+                                    probs_blk = tl.load(
+                                        LOGITS_ROW + offs_n,
+                                        mask=mask_n,
+                                        other=-float('inf'),
+                                    )
 
-                                outlier_mask = (probs_blk > min_logit) & mask_n
+                                    outlier_mask = (probs_blk > min_logit) & mask_n
 
-                                # Duplicate logit handling for Top-k
-                                duplicate_mask = (
-                                    tl.abs(probs_blk - duplicate_logit) < 1e-9
-                                )
-                                duplicate_count = tl.cumsum(duplicate_mask) + num_kept
-                                duplicate_keep_mask = (
-                                    duplicate_count <= num_keep
-                                ) & duplicate_mask
-                                duplicate_remove_mask = (
-                                    duplicate_mask & ~duplicate_keep_mask
-                                )
-                                outlier_mask = outlier_mask & (~duplicate_remove_mask)
-                                num_kept += tl.sum(duplicate_keep_mask)
+                                    # Duplicate logit handling for Top-k
+                                    duplicate_mask = (
+                                        tl.abs(probs_blk - duplicate_logit) < 1e-9
+                                    )
+                                    duplicate_count = tl.cumsum(duplicate_mask) + num_kept
+                                    duplicate_keep_mask = (
+                                        duplicate_count <= num_keep
+                                    ) & duplicate_mask
+                                    duplicate_remove_mask = (
+                                        duplicate_mask & ~duplicate_keep_mask
+                                    )
+                                    outlier_mask = outlier_mask & (~duplicate_remove_mask)
+                                    num_kept += tl.sum(duplicate_keep_mask)
 
-                                probs_blk = tl.where(
-                                    outlier_mask, probs_blk, -float('inf')
-                                )
-                                probs_blk = probs_blk - max_logit
-                                probs_blk = tl.exp(probs_blk)
-                                sum_exp_logits += tl.sum(probs_blk)
+                                    probs_blk = tl.where(
+                                        outlier_mask, probs_blk, -float('inf')
+                                    )
+                                    probs_blk = probs_blk - max_logit
+                                    probs_blk = tl.exp(probs_blk)
+                                    sum_exp_logits += tl.sum(probs_blk)
 
-                                cumulative_pos = tl.cast(
-                                    tl.cumsum(outlier_mask) - 1 + num_outliers_2,
-                                    tl.int32,
-                                )
-                                num_outliers_2 += tl.sum(outlier_mask)
-                                write_pos = tl.where(outlier_mask, cumulative_pos, -1)
-                                tl.store(
-                                    BUFFER_ROW + write_pos, probs_blk, mask=outlier_mask
-                                )
+                                    cumulative_pos = tl.cast(
+                                        tl.cumsum(outlier_mask) - 1 + num_outliers_2,
+                                        tl.int32,
+                                    )
+                                    num_outliers_2 += tl.sum(outlier_mask)
+                                    write_pos = tl.where(outlier_mask, cumulative_pos, -1)
+                                    tl.store(
+                                        BUFFER_ROW + write_pos, probs_blk, mask=outlier_mask
+                                    )
 
                             search_range = tl.cast(num_outliers_2, tl.int32)
                             search_iters = tl.cast(
@@ -825,7 +949,12 @@ def _topk_topp_kernel(
         # Using `not <` instead of `>=` so that NaN is also caught.
         if not (final_pivot < max_logit):
             final_pivot = -float('inf')
-        elif final_pivot != -float('inf'):
+        if THRESHOLDS is not None:
+            # Ties at the cutoff need token-order cumsums. Keep them on the original path.
+            sequential = num_keep < num_duplicate_logit
+            tl.store(THRESHOLDS + row_id, tl.where(sequential, -float('inf'), final_pivot))
+            final_pivot = tl.where(sequential, final_pivot, -float('inf'))
+        if final_pivot != -float('inf'):
             for i in range(0, NUM_TILES):
                 offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                 mask_n = offs_n < VOCAB_SIZE
@@ -916,7 +1045,23 @@ def apply_top_k_top_p_triton(
 
     # The allocator reuses eager storage and reserves captured storage in the graph's pool.
     buffer = logits.new_empty((NUM_PROGRAMS, vocab_size))
+    block_size = 8192
+    tiles = triton.cdiv(vocab_size, block_size)
+    n = triton.next_power_of_2(tiles)
+    stats = thresholds = None
+    # Split the row scan only for large FP32 vocabularies with a private
+    # scratch row per request. The caller retains sort for batches below 8.
+    if topk_enabled and batch_size <= num_sm and 8 <= tiles <= 128 and logits.dtype == torch.float32:
+        stats = logits.new_empty((batch_size, 6, tiles))
+        thresholds = logits.new_empty((batch_size,))
+        grid = (tiles, batch_size)
+        _count_topk_tiles[grid](logits, logits.stride(0), k_ptr, percentile_to_std_table,
+                                stats, vocab_size, block_size, num_warps=8)
+        _pack_topk_tiles[grid](logits, logits.stride(0), k_ptr, stats, buffer, vocab_size, block_size, n, num_warps=8)
     _topk_topp_kernel[(NUM_PROGRAMS,)](
+        stats,
+        thresholds,
+        n,
         logits,
         logits.stride(0),
         buffer,
@@ -927,11 +1072,14 @@ def apply_top_k_top_p_triton(
         BATCH_SIZE=batch_size,
         MASK_VALUE=mask_value,
         VOCAB_SIZE=vocab_size,
-        BLOCK_SIZE=8192,
+        BLOCK_SIZE=block_size,
         BLOCK_SIZE_TRUNC=4096,
         TOPK_ENABLED=topk_enabled,
         TOPP_ENABLED=topp_enabled,
         num_warps=8,
     )
 
+    if thresholds is not None:
+        _mask_topk_tiles[(triton.cdiv(vocab_size, 2048), batch_size)](
+            logits, logits.stride(0), thresholds, vocab_size, mask_value, 2048)
     return logits

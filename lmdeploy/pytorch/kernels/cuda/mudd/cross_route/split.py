@@ -21,7 +21,9 @@ def _gather_source_rms(banks, strides, inverse, row, source_row, source, rows, S
     tl.store(inverse + source * rows + row, libdevice.rsqrt(tl.sum(values * values, 0) / 4096. + 1.e-6))
 
 
-@triton.jit(do_not_specialize=['rows'])
+# The contiguous index slice may start at an odd offset. Each program
+# loads only a scalar index, so its pointer alignment does not affect the tile.
+@triton.jit(do_not_specialize=['rows'], do_not_specialize_on_alignment=['source_rows'])
 def _project_and_norm(current, reciprocal, gain, w1, banks, bank_strides, partials, inverse, source_rows, rows,
                       stride_row: tl.constexpr, stride_inv: tl.constexpr, SOURCES: tl.constexpr,
                       GROUPS: tl.constexpr, ZERO_CENTERED: tl.constexpr, ROW_TILE: tl.constexpr):
@@ -99,7 +101,7 @@ def _store_coefficients(partials, w2, bias, inverse, coefficients, rows, SOURCES
     tl.store(coefficients + (row * 4 + role[:, None]) * SOURCES + src[None, :], values, src[None, :] < SOURCES)
 
 
-@triton.jit(do_not_specialize=['rows'])
+@triton.jit(do_not_specialize=['rows'], do_not_specialize_on_alignment=['source_rows'])
 def _score_and_mix(partials, w2, bias, inverse, banks, bank_strides, streams, stream_strides,
                    source_gain, post_gain, gate, output, source_rows, rows, SOURCES: tl.constexpr, GROUPS: tl.constexpr,
                    ROLES: tl.constexpr, RAW_SOURCE_GAIN: tl.constexpr, RAW_POST_GAIN: tl.constexpr):
@@ -140,7 +142,7 @@ def _score_and_mix(partials, w2, bias, inverse, banks, bank_strides, streams, st
         tl.store(output + (role * rows + row) * 4096 + features, tl.fma(multiplier, mixed * rms * post, base))
 
 
-@triton.jit(do_not_specialize=['rows'])
+@triton.jit(do_not_specialize=['rows'], do_not_specialize_on_alignment=['source_rows'])
 def _mix_streams(coefficients, banks, bank_strides, streams, stream_strides, source_gain, post_gain, gate, output,
                  source_rows, rows, SOURCES: tl.constexpr, ROLES: tl.constexpr, RAW_SOURCE_GAIN: tl.constexpr,
                  RAW_POST_GAIN: tl.constexpr):

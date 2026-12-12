@@ -157,3 +157,91 @@ def test_ncp_logits_processor_dispatches_via_backend_on_cpu(monkeypatch):
         assert calls == ['temp', 'filter', 'gumbel']
     finally:
         ncp_sampling._sampler_for_backend.cache_clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='NCP sampling requires CUDA')
+def test_large_vocab_ncp_sampling_replay():
+    """Check both outlier paths and a cross-tile top-k tie."""
+    from lmdeploy.pytorch.kernels.cuda.ncp.sampling import filter_top_k_top_p, sample_gumbel
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        block = 8192
+        vocab = 8 * block + 3
+        scores = torch.full((8, vocab + 5), 0.25, device='cuda')[:, :vocab]
+        # The first tile has a large variance on even rows. Its initial
+        # cutoff is too high, but every tile still has a finite maximum.
+        scores[::2, :block:2] = -8.
+        scores[::2, 1:block:2] = 8.
+        cols = torch.tensor([block + 7, 2 * block + 17, 3 * block, 7 * block, vocab - 1], device='cuda')
+        scores[:, cols] = scores.new_tensor([10., 11., 12., 13., 14.])
+        # Top-k alone must break the tie in vocabulary order.
+        scores[0, cols[1:4]] = 12.
+        scores[1, cols[1:4]] = 12.
+        k = torch.tensor([3, 3, 4, 4, 3, 3, 5, 5], device='cuda')
+        p = scores.new_tensor([1., 1., .8, .8, .93, .93, .95, .95])
+        mask = torch.zeros_like(scores, dtype=torch.bool)
+        mask[:2, cols[[1, 2, 4]]] = True
+        mask[2:4, cols[-2:]] = True
+        mask[4:, cols[-3:]] = True
+
+        def run():
+            return filter_top_k_top_p(scores, k, p)
+
+        initial = scores.clone()
+        torch.testing.assert_close(run(), initial.masked_fill(~mask, -torch.inf), rtol=0, atol=0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            result = run()
+        # Swap broad and narrow distributions within each pair on replay.
+        for updated in (initial.view(4, 2, -1).flip(1).view_as(initial), initial):
+            scores.copy_(updated)
+            graph.replay()
+            torch.testing.assert_close(result, updated.masked_fill(~mask, -torch.inf), rtol=0, atol=0)
+        assert result.data_ptr() == scores.data_ptr()
+
+        # Every row has zero or one possible draw. Include the final partial tile.
+        scores.fill_(-torch.inf)
+        scores[1:, -1] = 2.
+        selected = sample_gumbel(scores, k, torch.ones_like(k))
+        assert selected.tolist() == [0] + [vocab - 1] * 7
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='NCP sampling requires CUDA')
+@pytest.mark.parametrize('batch,vocab', [(2, 8192), (7, 65539)])
+def test_small_batch_top_p_scan_replay(batch, vocab):
+    """Check PyTorch top-p cutoffs at ties and exact CDF boundaries."""
+    from lmdeploy.pytorch.kernels.cuda.ncp.sampling import filter_top_k_top_p
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        generator = torch.Generator(device='cuda').manual_seed(372)
+        scores = torch.randn((batch, vocab + 3), generator=generator, device='cuda')[:, :vocab]
+        k = torch.tensor([19, vocab, 1, 128, 2049, 200, 511], device='cuda')[:batch]
+        p = torch.empty((batch, 2), device='cuda')[:, 1].fill_(.95)
+
+        def run():
+            return filter_top_k_top_p(scores, k, p)
+
+        original = scores.clone()
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = run()
+        # Tie the top-k threshold across tiles and keep one unbounded row.
+        for x in (original, original.round(), original.bfloat16().float()):
+            ordered, ids = x.sort(dim=-1)
+            threshold = ordered.gather(1, vocab - k[:, None])
+            ordered.masked_fill_(ordered < threshold, -torch.inf)
+            cdf = ordered.softmax(-1).cumsum(-1)
+            boundary = (1. - cdf[:, -3]).clamp(0., 1.)
+            for cutoff in (boundary, torch.nextafter(boundary, torch.ones_like(boundary))):
+                p.copy_(cutoff)
+                mask = cdf <= (1. - p[:, None])
+                mask[:, -1] = False
+                expected = torch.empty_like(x).scatter_(1, ids, ordered.masked_fill(mask, -torch.inf))
+                scores.copy_(x)
+                torch.testing.assert_close(run(), expected, rtol=0, atol=0)
+                scores.copy_(x)
+                graph.replay()
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)

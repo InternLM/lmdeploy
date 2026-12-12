@@ -578,17 +578,17 @@
 +
 +
 +@triton.jit
-+def _kv_slot(table, lengths, row, table_stride: tl.constexpr, page_size: tl.constexpr):
++def _kv_slot(table, lengths, row, table_stride, page_size: tl.constexpr):
 +    length = tl.load(lengths + row)
 +    last = tl.maximum(length - 1, 0)
 +    page = tl.load(table + row * table_stride + last // page_size, length > 0, 0).to(tl.int64)
 +    return page * page_size + last % page_size, length > 0
 +
 +
-+@triton.jit
++@triton.jit(do_not_specialize=['table_stride'], do_not_specialize_on_alignment=['table_stride'])
 +def _normalize_down(
 +    q_raw, kv_raw, q_weight, kv_weight, k_pos_weight, positions, frequencies,
-+    q_low, latent, pages, table, lengths, table_stride: tl.constexpr, page_size: tl.constexpr,
++    q_low, latent, pages, table, lengths, table_stride, page_size: tl.constexpr,
 +    factor: tl.constexpr,
 +):
 +    row = tl.program_id(0)
@@ -615,10 +615,10 @@
 +            tl.store(position_dst + 32, odd)
 +
 +
-+@triton.jit
++@triton.jit(do_not_specialize=['table_stride'], do_not_specialize_on_alignment=['table_stride'])
 +def _prepare_query(
 +    q_up, k_up, q_content_weight, k_content_weight, q_pos_weight, positions, frequencies,
-+    q_content, query, scales, table, lengths, table_stride: tl.constexpr, page_size: tl.constexpr,
++    q_content, query, scales, table, lengths, table_stride, page_size: tl.constexpr,
 +    factor: tl.constexpr,
 +):
 +    row = tl.program_id(0)

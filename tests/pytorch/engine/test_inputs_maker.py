@@ -2171,3 +2171,23 @@ def test_all_owned_terminal_sequences_skip_prefetch(batch):
     asyncio.run(loop._main_loop_get_outputs(seqs, dict(inputs=inputs, delta=None, cache_inputs=None)))
     stopped = (MessageStatus.STOPPED,) * batch
     assert calls == [('commit', stopped)]
+
+
+def test_prefetch_marks_only_pending_outputs_and_clears_on_error():
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.config = EngineLoopConfig(role=EngineRole.Hybrid, has_request_state=True)
+    loop.compact_state_manager = None
+    seq = SimpleNamespace(ends_with_request=True, num_new_tokens=0, output_pending=False,
+                          sampling_param=SimpleNamespace(stop_words=[8], max_new_tokens=9))
+
+    async def prefetch():
+        assert seq.output_pending
+        raise RuntimeError('prefetch failed')
+
+    loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
+    loop.state_checkpoints = SimpleNamespace(finish_forward_dispatch=lambda *_, **kw: None)
+    loop._prefetch_next_inputs = prefetch
+    with pytest.raises(RuntimeError, match='prefetch failed'):
+        asyncio.run(loop._main_loop_get_outputs([seq], dict(inputs=None, delta=SimpleNamespace(
+            ssm_checkpoint_state_ids=None), cache_inputs=None)))
+    assert not seq.output_pending

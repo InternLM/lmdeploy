@@ -162,6 +162,44 @@ def test_ordered_self_four_sources_round_mix_after_rms_stats():
 
 
 @requires_hopper
+@pytest.mark.parametrize('family', ['full', 'two', 'three', 'tiled'])
+@torch.inference_mode()
+def test_cross_route_reuses_program_for_sliced_indices(family):
+    """Moving an index slice by one int64 keeps the same scalar loads."""
+    from lmdeploy.pytorch.kernels.cuda.mudd.cross_route import fused, split
+
+    g = torch.Generator(device='cuda').manual_seed(271)
+    route = NCPCrossRoute(make_config(hidden_size=4096), 5, torch.bfloat16, 'cuda', 'decoder')
+    for param in route.parameters():
+        param.uniform_(-.1, .1, generator=g)
+    route.prepare_router_weights()
+    weights = route._weights()
+    n = 29
+    x = _rows(n, g).contiguous()
+    sources = tuple(_rows(8, g).contiguous() for _ in range(5))
+    inv = _inverse(x)
+    table = fused.create_cross_gelu_table(x.device)
+    indices = torch.arange(n, device='cuda') // 4
+    shifted = indices.new_empty(n + 1)[1:].copy_(indices)
+
+    def run(ids):
+        if family == 'full':
+            return fused.cross_route_full(x, sources, (x,) * 4, inv, weights, table, source_rows=ids)
+        return split.cross_route_split(x, sources, (x,) * 4, inv, weights, source_rows=ids,
+                                       separate_coefficients=family == 'three', tiled_projection=family == 'tiled')
+
+    def variants():
+        kernels = ((fused._cross_route_full,) if family == 'full' else
+                   (split._project_and_norm, split._mix_streams if family == 'three' else split._score_and_mix))
+        return [len(kernel.device_caches[x.device.index][0]) for kernel in kernels]
+
+    reference = run(indices)
+    counts = variants()
+    torch.testing.assert_close(run(shifted), reference, rtol=0, atol=0)
+    assert variants() == counts
+
+
+@requires_hopper
 @pytest.mark.parametrize('family,layout', [(0, 'independent'), (1, 'feature-strided'), (2, 'feature-strided'),
                                           (2, 'shared'), (2, 'independent'), (3, 'feature-strided')])
 @pytest.mark.parametrize('n,s', [(17, 3), (23, 5)])

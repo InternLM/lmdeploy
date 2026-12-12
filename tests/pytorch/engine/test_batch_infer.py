@@ -313,3 +313,28 @@ def test_generation_config_positional_response_format():
     assert cfg.response_format == fmt
     assert cfg.output_logits == 'generation'
     assert cfg.return_token_ranks
+
+
+@pytest.mark.parametrize(('cache', 'preserve', 'owned'), [(False, False, True), (True, False, False),
+                                                       (False, True, False)])
+def test_stream_marks_disposable_session(cache, preserve, owned):
+    from unittest.mock import AsyncMock
+
+    obj, sender = instance()
+
+    def send(kind, data):
+        response = sender.batched_send_async([kind], [data])[0]
+        response.is_done = False
+        return response
+
+    sender.send_async = send
+    obj.async_end = AsyncMock()
+
+    async def collect():
+        cfg = GenerationConfig(max_new_tokens=2, with_cache=cache, preserve_cache=preserve)
+        return [out async for out in obj.async_stream_infer(13, [1, 2], cfg)]
+
+    outputs = asyncio.run(collect())
+    assert [t for output in outputs for t in output.token_ids] == [13, 13]
+    assert sender.batches[1][1][0]['ends_with_request'] is owned
+    obj.async_end.assert_awaited_once_with(13)

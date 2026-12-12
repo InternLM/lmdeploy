@@ -320,3 +320,33 @@ def test_deferred_decode_preserves_pending_sample_and_cache_position():
     assert step.sampling_delta.random_offsets.tolist() == [17, 52, 70]
     assert step.sampling_delta.num_ignore_eos.tolist() == [7, 1, 5]
     assert step.sampling_delta.all_ids.tolist() == [[43, 101], [41, 102], [0, 42]]
+
+
+@pytest.mark.parametrize(('options', 'speculative'), [
+    ({}, False),
+    ({'repetition_ngram_size': 3}, False),
+    ({'logits_processors': [object()]}, False),
+    ({'response_format': {'type': 'json_object'}}, False),
+    ({}, True),
+])
+def test_stream_ownership_does_not_cross_turns(options, speculative):
+    from lmdeploy.pytorch.disagg.config import EngineRole
+    from lmdeploy.pytorch.engine.engine import Engine
+
+    maker = make_maker(max_batches=1)
+    engine = object.__new__(Engine)
+    engine.scheduler = maker.scheduler
+    engine.max_session_len = 80
+    engine.specdecode_config = SimpleNamespace(method='mtp') if speculative else None
+    engine.executor = SimpleNamespace(model_config=SimpleNamespace(model_paradigm='ar', enable_replayssm=False))
+    engine.engine_config = SimpleNamespace(role=EngineRole.Hybrid)
+    session = maker.scheduler.add_session(13)
+    param = SamplingParam(max_new_tokens=12, stop_words=[42], **options)
+    req = SimpleNamespace(data=dict(session_id=13, token_ids=[1, 2], adapter_name=None, sampling_param=param,
+                                    ends_with_request=True), resp=object())
+    engine._on_add_message([req])
+    seq = next(iter(session.sequences.values()))
+    assert seq.ends_with_request == (not options and not speculative)
+    maker.scheduler.stop_session(13)
+    engine._on_add_message([req])
+    assert not seq.ends_with_request

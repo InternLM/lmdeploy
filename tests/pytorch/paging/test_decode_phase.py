@@ -18,12 +18,22 @@ def test_clock_alignment_enumeration():
     assert not choose_transition((0, 8, 0, 0), 16)
 
 
+def _request(i):
+    return SimpleNamespace(seq_id=i, num_new_tokens=0, return_logits=False, return_routed_experts=False,
+                           return_ce_loss=False, sampling_param=SimpleNamespace(max_new_tokens=64))
+
+
+def _decode(policy, rows):
+    held = policy.held_rows(rows)
+    active = [s for s in rows if s.seq_id not in held]
+    assert active
+    policy.after_dispatch(active, None)
+    return held
+
+
 def test_deferred_request_has_a_bounded_wait_across_churn():
     policy = DecodePhasePolicy()
-    def request(i):
-        return SimpleNamespace(seq_id=i, num_new_tokens=0, return_logits=False, return_routed_experts=False,
-                               return_ce_loss=False, sampling_param=SimpleNamespace(max_new_tokens=64))
-    rows = [request(i) for i in range(32)]
+    rows = [_request(i) for i in range(32)]
     policy.positions = {i: 510 + int(i >= 24) for i in range(32)}
     assert not policy.held_rows(rows, has_waiters=True)
     first = policy.held_rows(rows)
@@ -31,9 +41,98 @@ def test_deferred_request_has_a_bounded_wait_across_churn():
     policy.after_dispatch([s for s in rows if s.seq_id not in first], None)
     assert len({p % 4 for p in policy.positions.values()}) == 1
     assert not policy.held_rows(rows)
-    rows[0] = request(32)
+    rows[0] = _request(32)
     policy.positions[32] = 512
     assert not first.intersection(policy.held_rows(rows))
+
+
+def test_mixed_prefill_during_alignment_keeps_resident_clock():
+    policy = DecodePhasePolicy()
+    rows = [_request(i) for i in range(24)]
+    policy.positions = {0: 100, 1: 101, 2: 102}
+    assert _decode(policy, rows[:3]) == {1, 2}
+    # The residents advance during mixed prefill. Replanning from scratch
+    # would delay rows 1 and 2 again and used to veto the whole transition.
+    prompt_lens = [100] * 10 + [101] * 2 + [102] * 6 + [103] * 3
+    info = SimpleNamespace(history_lengths=[0] * 21, query_lengths=prompt_lens)
+    policy.after_dispatch(rows, SimpleNamespace(num_decode_requests=3, sequence_info=info))
+    assert list(policy.positions.values()) == [102, 102, 103] + prompt_lens
+    for _ in range(3):
+        assert not {0, 1}.intersection(_decode(policy, rows))
+    assert len({p % 4 for p in policy.positions.values()}) == 1
+    for _ in range(4):
+        assert not _decode(policy, rows)
+
+
+def test_admissions_and_departures_do_not_restart_wait_budget():
+    policy = DecodePhasePolicy()
+    rows = [_request(i) for i in range(4)]
+    policy.positions = {i: 100 + i for i in range(4)}
+    holds = [0] * 32
+    for i in range(4, len(holds)):
+        for seq_id in _decode(policy, rows):
+            holds[seq_id] += 1
+        # Drop the oldest resident and admit a new prompt every step,
+        # alternating pure prefill and mixed prefill.
+        rows = rows[1:]
+        policy.forget_finished({s.seq_id for s in rows})
+        mixed = bool(i % 2)
+        current = rows if mixed else []
+        info = SimpleNamespace(history_lengths=[64], query_lengths=[12 + i // 2 % 4])
+        fresh = _request(i)
+        policy.after_dispatch(current + [fresh],
+                              SimpleNamespace(num_decode_requests=len(current), sequence_info=info))
+        rows.append(fresh)
+    assert 0 < max(holds) <= 3
+    for _ in range(3):
+        for seq_id in _decode(policy, rows):
+            holds[seq_id] += 1
+    assert max(holds) <= 3
+    assert len({p % 4 for p in policy.positions.values()}) == 1
+    policy.forget_finished(set())
+    assert not policy.positions and policy.target_phase is None and not policy.plan
+
+
+def test_lookahead_includes_the_costliest_transition_after_admission():
+    """Anchor rows keep moving, including across the phase wrap."""
+    for anchor in range(4):
+        for budget in (8, 16, 64):
+            policy = DecodePhasePolicy()
+            rows = [_request(i) for i in range(3)]
+            # The residents have converged. A new row is one token behind,
+            # so it has to sit out three steps to meet their moving phase.
+            policy.target_phase = anchor
+            policy.positions = {0: 100 + anchor, 1: 100 + anchor, 2: 99 + anchor}
+            rows[2].sampling_param.max_new_tokens = budget
+            held = [_decode(policy, rows) for _ in range(3)]
+            if budget <= 16:
+                assert not any(held)
+            else:
+                assert held == [{2}, {2}, {2}]
+                assert len({p % 4 for p in policy.positions.values()}) == 1
+            assert not _decode(policy, rows)
+
+
+def test_prefetched_token_is_not_part_of_the_alignment_budget():
+    policy = DecodePhasePolicy()
+    rows = [_request(i) for i in range(2)]
+    policy.target_phase = 0
+    policy.positions = {0: 100, 1: 99}
+    # At this phase the fifth saved launch would require all 20 future
+    # steps. One of those tokens has already been sampled on the worker.
+    rows[0].sampling_param.max_new_tokens = 20
+    rows[0].output_pending = True
+    assert not _decode(policy, rows)
+
+
+def test_replanning_retains_short_request_cost_guard():
+    policy = DecodePhasePolicy()
+    rows = [_request(i) for i in range(3)]
+    policy.positions = {0: 100, 1: 101}
+    assert _decode(policy, rows[:2]) == {1}
+    policy.positions[2] = 100
+    rows[2].num_new_tokens = 60
+    assert not _decode(policy, rows)
 
 
 def test_prefill_order_only_changes_for_fewer_occupied_phases():

@@ -29,18 +29,30 @@ def _gather_all_ids(pad_id: int, seqs: SeqList, sampling_inputs: SamplingInputs)
 
 
 def _gather_generated_ids(pad_id: int, seqs: SeqList, sampling_inputs: SamplingInputs) -> np.ndarray | None:
-    """Gather history."""
+    """Reserve the last column for pending decode tokens."""
     if sampling_inputs.repetition_penalty is None and sampling_inputs.max_repetition_ngram_size == 0:
         return None
-    batch = len(seqs)
-    max_len = max(seq.num_new_tokens for seq in seqs)
-    output = np.full((batch, max_len), pad_id, dtype=np.int64)
-    for idx, seq in enumerate(seqs):
-        h_len = seq.num_new_tokens
-        if h_len == 0:
-            continue
-        h_ids = seq.generated_ids
-        output[idx, -h_len:] = h_ids
+    pending = [getattr(seq, 'output_pending', False) for seq in seqs]
+    sampling_inputs.pending_history = any(pending)
+    lengths = [seq.num_new_tokens + wait for seq, wait in zip(seqs, pending)]
+    max_len = max(lengths)
+    histories = [getattr(seq, 'repetition_history', None) for seq in seqs]
+    # N-grams need the original order and multiplicity. For RP alone, preserve
+    # exactly the set of IDs, including pad_id only for shorter histories.
+    compact = not sampling_inputs.max_repetition_ngram_size and any(h is not None for h in histories)
+    rows = [h.view() if compact and h is not None else seq.generated_ids for h, seq in zip(histories, seqs)]
+    width = max_len
+    if compact:
+        width = max(len(row) + wait + (n < max_len) for row, wait, n in zip(rows, pending, lengths))
+    output = np.empty((len(seqs), width), dtype=np.int64)
+    for out, row, wait, length in zip(output, rows, pending, lengths):
+        end = width - wait
+        start = end - len(row)
+        if start:
+            out[:start] = pad_id if length < max_len else row[0]
+        out[start:end] = row
+        if wait:
+            out[-1] = -1
     return output
 
 
@@ -99,7 +111,8 @@ class ARSamplingStrategy(SamplingStrategy):
 
                 bw = param.bad_words
                 sw = param.stop_words
-                if (not param.ignore_eos and seq.num_new_tokens < param.min_new_tokens):
+                generated = seq.num_new_tokens + getattr(seq, 'output_pending', False)
+                if not param.ignore_eos and generated < param.min_new_tokens:
                     bw = bw + sw
                 bad_words[idx] = bw
                 stop_words[idx] = sw

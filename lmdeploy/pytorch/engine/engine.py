@@ -519,7 +519,8 @@ class Engine(EngineBase):
             if history_len + len(req.data['token_ids']) > self.max_session_len:
                 self._response(req.resp, ResponseType.INPUT_LENGTH_ERROR)
                 continue
-            if msg is None:
+            new_sequence = msg is None
+            if new_sequence:
                 migration_request = req.data.get('migration_request')
                 assert len(req.data['token_ids']) > 0, ('Empty input is not allowed.')
                 msg = sess.add_sequence(req.data['token_ids'],
@@ -546,7 +547,13 @@ class Engine(EngineBase):
                 msg.sampling_param = sampling_param
                 msg.activate()
 
-            msg.ends_with_request = req.data.get('ends_with_request', False)
+            # An existing session can be resumed by its owner. Never prefetch
+            # past a possible stop when its recurrent state must be retained.
+            msg.ends_with_request = (new_sequence and req.data.get('ends_with_request', False)
+                                     and self.engine_config.role == EngineRole.Hybrid
+                                     and self.specdecode_config is None and self.model_config.model_paradigm == 'ar'
+                                     and not (sampling_param.logits_processors or sampling_param.response_format
+                                              or sampling_param.repetition_ngram_size))
             __update_max_new_tokens(msg)
             msg.resp = req.resp
 

@@ -275,11 +275,20 @@ class SamplingInputs:
     # for repetition_penalty and ngram
     generated_ids: torch.Tensor | None = None
     generated_ids_cpu: np.ndarray | None = None
+    pending_history: bool = False
 
     # n gram
     repetition_ngram_size: torch.Tensor | None = None
     repetition_ngram_threshold: torch.Tensor | None = None
     max_repetition_ngram_size: int = 0
+
+    def bind_history(self, input_ids: torch.Tensor) -> None:
+        """Complete prefetched rows with worker-owned decode tokens."""
+        if self.pending_history:
+            tail = self.generated_ids[:, -1]
+            # Decode rows precede fresh prefill rows, including in mixed steps.
+            tokens = input_ids.reshape(-1)[:tail.numel()]
+            torch.where(tail < 0, tokens, tail, out=tail)
 
     def select_sampling_rows(self, rows: slice) -> 'SamplingInputs':
         """Select the fields consumed by raw token sampling."""

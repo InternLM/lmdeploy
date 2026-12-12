@@ -228,6 +228,32 @@ def test_prefill_split_and_checkpoint_continuation(dtype, kind):
     torch.testing.assert_close(pool[3], checkpoint, rtol=0, atol=0)
 
 
+def test_indexed_chunk_state_reuses_kernel_for_sliced_metadata():
+    from lmdeploy.pytorch.kernels.cuda.indexed_chunk_state import _indexed_chunk_state_kernel
+
+    torch.manual_seed(130)
+    k, w, u = [torch.randn(1, 145, 2, 128, device='cuda', dtype=torch.bfloat16) / 32 for _ in range(3)]
+    state = torch.randn(7, 2, 128, 128, device='cuda')
+    indices = torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]], device='cuda', dtype=torch.int32)
+
+    def run(skip):
+        def ids(values):
+            return torch.tensor([0] * skip + values, device='cuda', dtype=torch.int32)[skip:]
+
+        pool = state.clone()
+        h, v = indexed_chunk_state_fwd(k, w, u, pool, ids([1, 2]), ids([3, 4]),
+                                       checkpoint_ids=ids([5, 6]), checkpoint_offsets=ids([64, 64]),
+                                       cu_seqlens=ids([0, 72, 145]), chunk_indices=indices,
+                                       chunk_offsets=ids([0, 2, 4]))
+        return h, v, pool
+
+    expected = run(0)
+    cache = _indexed_chunk_state_kernel.fn.device_caches[torch.cuda.current_device()][0]
+    before = len(cache)
+    torch.testing.assert_close(run(1), expected, rtol=0, atol=0)
+    assert len(cache) == before
+
+
 @pytest.mark.parametrize('id_dtype', [torch.int32, torch.int64])
 def test_indexed_prefill_masks_empty_rows_and_final_dedup(id_dtype):
     from lmdeploy.pytorch.kernels.cuda.causal_conv1d import indexed_causal_conv1d_fwd

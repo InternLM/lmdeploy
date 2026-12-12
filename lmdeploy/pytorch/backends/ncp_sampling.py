@@ -8,14 +8,20 @@ from torch import Tensor
 from .base import BuildSpec
 
 
-def filter_top_k_top_p_sort(scores: Tensor, k: Tensor | None, p: Tensor | None) -> Tensor:
-    """Filter logits with ascending PyTorch sort for per-row top-k/top-p."""
-    if k is None and p is None:
-        return scores
+def sort_and_mask_top_k(scores: Tensor, k: Tensor | None) -> tuple[Tensor, Tensor]:
+    """Sort logits and retain all ties at the k-th value."""
     ordered, ids = scores.sort(dim=-1)
     if k is not None:
         threshold = ordered.gather(1, (scores.size(1) - k.long()).unsqueeze(1))
         ordered.masked_fill_(ordered < threshold, -float('inf'))
+    return ordered, ids
+
+
+def filter_top_k_top_p_sort(scores: Tensor, k: Tensor | None, p: Tensor | None) -> Tensor:
+    """Filter logits with ascending PyTorch sort for per-row top-k/top-p."""
+    if k is None and p is None:
+        return scores
+    ordered, ids = sort_and_mask_top_k(scores, k)
     if p is not None:
         low_tail = ordered.softmax(-1).cumsum(-1) <= (1. - p[:, None])
         low_tail[:, -1] = False

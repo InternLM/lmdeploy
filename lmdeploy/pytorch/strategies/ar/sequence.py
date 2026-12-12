@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import time
-from dataclasses import dataclass
+from array import array
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -25,8 +26,29 @@ from ..base.sequence import SequenceStrategy
 SeqList = list[SchedulerSequence]
 
 
+class _RepetitionHistory:
+    """Incremental membership set for the current turn's repetition penalty."""
+
+    # For short outputs, a dense copy is cheaper than building a set.
+    MIN_LENGTH = 1024
+
+    def __init__(self):
+        self.seen: set[int] = set()
+        self.ids = array('q')
+
+    def append(self, ids: np.ndarray):
+        for token in ids.tolist():
+            if token not in self.seen:
+                self.seen.add(token)
+                self.ids.append(token)
+
+    def view(self) -> np.ndarray:
+        return np.frombuffer(self.ids, dtype=np.int64)
+
+
 @dataclass
 class SchedulerSequenceDefault(SchedulerSequence):
+    repetition_history: _RepetitionHistory | None = field(default=None, init=False, repr=False, compare=False)
 
     def update_token_ids(self,
                          token_ids: Tensor,
@@ -61,6 +83,7 @@ class SchedulerSequenceDefault(SchedulerSequence):
             self.output_start_pos = self.input_end_pos
             self._num_token_ids += num_valid
             self.num_new_tokens = 0
+            self.repetition_history = None
         else:
             self._num_history_ids += self._num_token_ids
             num_token_ids = num_valid
@@ -68,6 +91,12 @@ class SchedulerSequenceDefault(SchedulerSequence):
             self.num_new_tokens += num_token_ids
 
         self.history_cache.append(token_ids)
+        if self.repetition_history is not None:
+            self.repetition_history.append(token_ids)
+        elif (self.num_new_tokens >= _RepetitionHistory.MIN_LENGTH
+              and self.sampling_param.repetition_penalty != 1.0 and not self.sampling_param.repetition_ngram_size):
+            self.repetition_history = _RepetitionHistory()
+            self.repetition_history.append(self.generated_ids)
 
         if model_meta is not None:
             self.model_meta = model_meta
@@ -96,7 +125,7 @@ class SchedulerSequenceDefault(SchedulerSequence):
 
     def cleanup(self):
         """Setup history meta after sequence stopped or cancelled."""
-        pass
+        self.repetition_history = None
 
 
 class ARSequenceStrategy(SequenceStrategy):

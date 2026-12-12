@@ -335,17 +335,17 @@ class HuggingFaceTokenizer:
             if skip_special_tokens and new_tokens and new_tokens[0] in tokenizer.all_special_ids:
                 read_offset = read_offset + 1  # skip special token
 
-        output_tokens = prev_tokens + new_tokens
-        prev_tokens += new_tokens
+        # Keep one growing history. Copy only the suffix needed to decode this chunk.
+        prev_tokens.extend(new_tokens)
         prefix_text = self._convert_tokens_to_string_with_added_encoders(
             tokenizer,
-            output_tokens[prefix_offset:read_offset],
+            prev_tokens[prefix_offset:read_offset],
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens,
         )
         new_text = self._convert_tokens_to_string_with_added_encoders(
             tokenizer,
-            output_tokens[prefix_offset:],
+            prev_tokens[prefix_offset:],
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens,
         )
@@ -354,7 +354,7 @@ class HuggingFaceTokenizer:
         start = len(prefix_text) + (emitted or 0)
         withheld = int(new_text.endswith('\ufffd'))
         if withheld and emitted is not None:
-            withheld = _incomplete_utf8_chars(output_tokens)
+            withheld = _incomplete_utf8_chars(prev_tokens)
         if withheld and emitted is not None:
             # Release complete characters while leaving the undecided bytes for the next step.
             delta = new_text[start:-withheld]
@@ -362,7 +362,7 @@ class HuggingFaceTokenizer:
         elif not withheld and len(new_text) > len(prefix_text):
             delta = new_text[start:]
             prefix_offset = read_offset
-            read_offset = len(output_tokens)
+            read_offset = len(prev_tokens)
             if emitted is not None:
                 emitted = 0
         else:

@@ -38,6 +38,8 @@ def _is_h200(device: torch.device) -> bool:
     return torch.cuda.get_device_name(device).startswith('NVIDIA H200')
 
 
+# Batched metadata can be sliced at any request. Its scalar loads do not
+# benefit from a separate kernel for each combination of pointer alignments.
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'USE_GK': lambda args: args['gk'] is not None,
@@ -47,7 +49,9 @@ def _is_h200(device: torch.device) -> bool:
     'SAVE_NEW_VALUE': lambda args: args['v_new'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
-@triton.jit(do_not_specialize=['T', 'NUM_UNITS'])
+@triton.jit(do_not_specialize=['T', 'NUM_UNITS'],
+            do_not_specialize_on_alignment=['input_ids', 'final_ids', 'checkpoint_ids', 'checkpoint_offsets',
+                                            'cu_seqlens', 'chunk_offsets'])
 def _indexed_chunk_state_kernel(
     k,
     v,

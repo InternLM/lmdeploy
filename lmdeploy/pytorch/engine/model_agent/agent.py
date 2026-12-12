@@ -1282,6 +1282,8 @@ class BaseModelAgent:
         if getattr(inputs, 'num_decode_requests', 0):
             inputs, stopping_criteria = self.step_inputs.prepare_mixed(inputs, stopping_criteria, sampling_inputs)
 
+        if sampling_inputs is not None and sampling_inputs.pending_history:
+            sampling_inputs.bind_history(inputs.input_ids)
         if ssm_state_access_id is not None:
             if inputs.is_dummy or inputs.ssm_state_meta is None:
                 raise ValueError('Compact access identity requires real compact model inputs.')

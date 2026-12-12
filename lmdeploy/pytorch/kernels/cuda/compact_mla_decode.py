@@ -104,7 +104,7 @@ def restore_decode_value(latent, weight, lengths):
 
 
 @triton.jit
-def _paged_decode_split_params(length, tile_size: tl.constexpr, num_splits: tl.constexpr,
+def _paged_decode_split_params(length, tile_size: tl.constexpr, num_splits,
                                base_splits: tl.constexpr, max_tiles_per_split: tl.constexpr):
     tiles = (length + tile_size - 1) // tile_size
     # Spread each request across base_splits (batch * base_splits <= SM count) to avoid tail waves.
@@ -118,12 +118,15 @@ def _paged_decode_split_params(length, tile_size: tl.constexpr, num_splits: tl.c
     return split_size, active
 
 
-@triton.jit
+# Width and the number of allocated splits grow with the page table. They
+# affect scalar addressing, not the shape of the per-program tile.
+@triton.jit(do_not_specialize=['table_stride', 'num_splits'],
+            do_not_specialize_on_alignment=['table_stride', 'num_splits'])
 def _paged_decode_scan(
     q, kv, scales, table, tiled_lengths, partial, split_lse, content_desc, position_desc,
-    q_batch_stride: tl.constexpr, q_head_stride: tl.constexpr, table_stride: tl.constexpr,
+    q_batch_stride: tl.constexpr, q_head_stride: tl.constexpr, table_stride,
     page_size: tl.constexpr, tile_size: tl.constexpr, base_splits: tl.constexpr,
-    max_tiles_per_split: tl.constexpr, num_splits: tl.constexpr, log2_scale: tl.constexpr,
+    max_tiles_per_split: tl.constexpr, num_splits, log2_scale: tl.constexpr,
     use_tma: tl.constexpr, wide_offsets: tl.constexpr,
 ):
     split = tl.program_id(0)
@@ -240,12 +243,13 @@ def _paged_decode_scan(
     tl.store(split_lse + tl.num_programs(1) * num_splits * 24 + output_row, denominator, heads < 24)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['num_splits', 'batch_size'],
+            do_not_specialize_on_alignment=['num_splits', 'batch_size'])
 def _paged_decode_merge(
     partial, split_lse, tiled_lengths, out, lse,
-    batch_size: tl.constexpr, page_size: tl.constexpr, tile_size: tl.constexpr,
+    batch_size, page_size: tl.constexpr, tile_size: tl.constexpr,
     base_splits: tl.constexpr, max_tiles_per_split: tl.constexpr,
-    num_splits: tl.constexpr, chunk: tl.constexpr,
+    num_splits, chunk: tl.constexpr,
 ):
     batch_head = tl.program_id(0)
     batch = batch_head // 24

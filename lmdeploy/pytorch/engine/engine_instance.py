@@ -241,6 +241,10 @@ class EngineInstance(EngineInstanceBase):
                 migration_request=gen_config.migration_request,
                 with_cache=gen_config.with_cache,
                 preserve_cache=gen_config.preserve_cache,
+                # The stream closes its session in finally. Cache transfers
+                # and retained conversations still need the committed state.
+                ends_with_request=(session_added and not (gen_config.preserve_cache or gen_config.with_cache
+                                                          or gen_config.migration_request)),
             )
             logger.debug(f'session[{session_id}] add message: num_input_ids={len(input_ids)}.')
             resp = self.req_sender.send_async(RequestType.ADD_MESSAGE, msg)

@@ -683,6 +683,8 @@ class SchedulerSequence:
     resp_cache: bool = False
     preserve_cache: bool = False
     ends_with_request: bool = False
+    # The worker owns one sampled token not yet appended to host history.
+    output_pending: bool = field(default=False, init=False, repr=False, compare=False)
 
     # For logging
     engine_events: list[EngineEvent] = field(default_factory=list)

@@ -260,3 +260,33 @@ def test_paged_decode_hopper_preserves_every_tail_slot_contribution(batch, lengt
     rel_l2 = (out_r[0, 0].double() - ref_out).norm().item() / ref_out.norm().item()
     assert rel_l2 < 5e-3, f'rel_l2={rel_l2:.5f}'
     torch.testing.assert_close(lse_r[0, :, 0].double(), ref_lse, atol=1e-4, rtol=1e-4)
+
+
+@torch.inference_mode()
+def test_paged_decode_reuses_kernel_across_table_layouts():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('NCP compact MLA requires Hopper')
+    from lmdeploy.pytorch.kernels.cuda.compact_mla_decode import _paged_decode_scan, paged_decode_hopper
+
+    device = torch.cuda.current_device()
+    # Two distinct page lists. The second row catches stale first-row strides.
+    table = torch.tensor([[0, 1, 2, 3], [7, 6, 5, 4]], dtype=torch.int32, device=device)
+    lengths = torch.tensor([65, 194], dtype=torch.int32, device=device)
+    q = torch.zeros((2, 1, 24, 576), dtype=torch.bfloat16, device=device)
+    kv = torch.zeros((8, 64, 1, 576), dtype=q.dtype, device=device)
+    kv[4:, ..., :512] = 1
+    scales = torch.ones((8, 64, 24), device=device)
+
+    def run(stride, width=4):
+        padded = torch.nn.functional.pad(table, (0, stride - table.size(1)))[:, :width]
+        out, lse = paged_decode_hopper(q, kv, scales, padded, lengths, 1 / 16)
+        assert torch.equal(out[0], torch.zeros_like(out[0]))
+        assert torch.equal(out[1], torch.ones_like(out[1]))
+        return lse
+
+    reference = run(16)
+    count = len(_paged_decode_scan.device_caches[device][0])
+    torch.testing.assert_close(run(23), reference, atol=0, rtol=0)
+    # The extra logical column allocates another split, with no valid keys.
+    torch.testing.assert_close(run(23, 5), reference, atol=0, rtol=0)
+    assert len(_paged_decode_scan.device_caches[device][0]) == count
