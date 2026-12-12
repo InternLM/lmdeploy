@@ -2051,8 +2051,10 @@ class BaseModelAgent:
             process_weights_after_loading(target)
             torch.cuda.synchronize()
         self._advance_rl_store_weight_version()
-        # FusedMoE finalization may replace Parameter objects, so captured
-        # graphs must not retain pointers to the previous weights.
+        self._refresh_graphs_after_weight_update()
+
+    def _refresh_graphs_after_weight_update(self):
+        """Refresh graphs after post-load hooks can replace weight storage."""
         self.reset_graph_runner()
         # PCG serving never captures missing plans. An active PCG runner must
         # be refreshed here; a sleeping runner has no cache arena and is
@@ -2228,20 +2230,29 @@ class BaseModelAgent:
                     self._update_params_ipc_event = None
                     self._update_params_ipc_tensor = None
 
-            torch.cuda.empty_cache()
-
         with self.all_context():
+            versioning_enabled = request.finished and self._rl_store_versioning_enabled()
+            needs_vote = request.finished and self.dist_config.world_size > 1
             local_error = None
             try:
                 _apply_bucket()
             except Exception as e:
-                if not (request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1):
+                if not needs_vote:
                     raise
-                # Peers may already be waiting to commit. Vote even if this rank
-                # failed before loading a tensor (e.g. malformed per-rank IPC).
+                # Graph reset and warmup can call collectives. Vote even if
+                # this rank failed before loading or finalizing its weights.
                 local_error = f'{type(e).__name__}: {e}'
             if request.finished:
-                self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
+                if versioning_enabled:
+                    self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
+                elif needs_vote:
+                    errors = [None] * self.dist_config.world_size
+                    dist.all_gather_object(errors, local_error, group=self.dist_ctx.cpu_group)
+                    for rank, error in enumerate(errors):
+                        if error is not None:
+                            raise RuntimeError(f'Weight update failed on rank {rank}: {error}')
+                self._refresh_graphs_after_weight_update()
+            torch.cuda.empty_cache()
 
     def init_weights_update_group(self, request: InitWeightsUpdateGroupRequest):
         """Create a NCCL process group with an external trainer for the
