@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
+from openai.types.responses import Response as OpenAIResponse
 from openai.types.shared import Reasoning
 
 from lmdeploy.serve.openai.api_server import validation_exception_handler
@@ -533,3 +534,47 @@ def test_responses_accepts_sdk_reasoning_instance():
     request = ResponsesRequest(model='fake-model', input='Hi', reasoning=reasoning)
 
     assert request.reasoning.model_dump(exclude_unset=True) == reasoning.model_dump(exclude_unset=True)
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_http_json_schema_response_uses_schema_wire_key(responses_endpoint, sse_payloads, stream):
+    _, context = responses_endpoint
+    app = FastAPI()
+    app.include_router(create_responses_router(context))
+    json_schema = {
+        'type': 'object',
+        'properties': {'ok': {'type': 'boolean'}},
+        'required': ['ok'],
+        'additionalProperties': False,
+    }
+    request_payload = {
+        'model': 'fake-model',
+        'input': 'Hi',
+        'stream': stream,
+        'text': {
+            'format': {
+                'type': 'json_schema',
+                'name': 'answer',
+                'schema': json_schema,
+                'strict': True,
+            },
+        },
+    }
+
+    with TestClient(app) as client:
+        response = client.post('/v1/responses', json=request_payload)
+
+    assert response.status_code == 200
+    if not stream:
+        payloads = [response.json()]
+    else:
+        events = sse_payloads([response.text])
+        event_by_type = {event['type']: event['response'] for event in events if 'response' in event}
+        assert {'response.created', 'response.in_progress', 'response.completed'} <= set(event_by_type)
+        payloads = list(event_by_type.values())
+
+    for payload in payloads:
+        text_format = payload['text']['format']
+        assert text_format['schema'] == json_schema
+        assert 'schema_' not in text_format
+        OpenAIResponse.model_validate(payload)
