@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from http import HTTPStatus
 
+import shortuuid
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
@@ -258,7 +259,7 @@ def register(router: APIRouter, server_context) -> None:
         adapter_name = None
         if model_name != server_context.async_engine.model_name:
             adapter_name = model_name  # got a adapter name
-        request_id = str(request.session_id)
+        request_id = f'cmpl-{shortuuid.random()}'
         created_time = int(time.time())
         sessions = []
         if isinstance(request.prompt, str):
