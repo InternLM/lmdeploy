@@ -279,7 +279,8 @@ def fused_moe_mega_w8a8(
     per-out-channel scales). Output = this rank's own tokens' full combine,
     so moe_finalize consumes it exactly like the MC2 result. Contract
     verified in /afs-weights/wangqing/deepep_bench/mega_moe_acc.py."""
-    if os.environ.get("LMD_MEGA_MOE") == "ascendc":
+    # The tuned vendor package is built for eight expert ranks.
+    if ep_size == 8 and os.environ.get("LMD_MEGA_MOE") == "ascendc":
         from ascendc_megamoe import mega_moe
     else:
         from cann_ops_transformer.ops import mega_moe

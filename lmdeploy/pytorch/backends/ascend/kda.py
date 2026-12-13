@@ -147,7 +147,7 @@ class AscendKdaImpl(KdaImpl):
     def _ascendc_conv_mtp(self, mixed_qkv, raw_gate, raw_beta, conv_weight, conv_bias,
                           a_log, dt_bias, conv_state, recurrent_state, metadata,
                           num_heads, head_dim, lower_bound):
-        if (not metadata.is_multi_token_decoding or num_heads not in (8, 32) or head_dim != 128
+        if (not metadata.is_multi_token_decoding or num_heads not in (8, 16, 32) or head_dim != 128
                 or lower_bound != -5.0 or conv_bias is not None
                 or not isinstance(recurrent_state, torch.Tensor)
                 or recurrent_state.dtype != torch.float32
@@ -207,6 +207,14 @@ class AscendKdaImpl(KdaImpl):
                 or writes.dtype != torch.int64 or reads.dtype != torch.int64
                 or not writes.is_contiguous() or not reads.is_contiguous()):
             return None
+
+        if num_heads == 16:
+            try:
+                from ascendc_recurrent import FUSED_CONV_HEADS
+            except ImportError:
+                return None
+            if num_heads not in FUSED_CONV_HEADS:
+                return None
 
         from ascendc_recurrent import recurrent_decode
 
