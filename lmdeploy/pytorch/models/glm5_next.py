@@ -1160,6 +1160,13 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         # layout; CUDA FlashMLA must not be imported there.
         self.use_dense_dlinfer = type(dense_mla_impl).__module__.startswith(
             'lmdeploy.pytorch.backends.ascend')
+        self.use_prefill_sfa_pool_indices = (self.use_dense_dlinfer
+                                             and os.getenv('LMD_GLM53_PREFILL_SFA_POOL_INDICES') == '1'
+                                             and self.index_kpool == 4
+                                             and self.index_topk == 2048
+                                             and self.qk_rope_head_dim == 0)
+        self.use_decode_dsa_cube = (self.use_dense_dlinfer and self.qk_rope_head_dim == 0
+                                    and os.getenv('LMD_GLM53_DECODE_DSA_CUBE') == '1')
         if self.use_dense_dlinfer:
             # Ascend stores pooled keys as plain BF16 in a token-block-aligned
             # paged cache (vLLM-Ascend's GLM KPool layout) and scores them in
@@ -1481,6 +1488,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         indexer_k_cache: torch.Tensor,
         attn_metadata: Any,
         kpool_metadata: Any = None,
+        *,
+        pool_output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Score/select on rank 0; expand decode group ids on each TP rank."""
         if getattr(self.indexer, 'paged_bf16_cache', False):
@@ -1494,7 +1503,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 head_gate = self.indexer.project_head_gate(hidden_states)[0]
                 return select_signed_bf16(
                     query, head_gate, indexer_k_cache, selection, self.index_topk,
-                    self.index_kpool, self.indexer.softmax_scale)
+                    self.index_kpool, self.indexer.softmax_scale, pool_output=pool_output)
             return self._select_kpool_indices_bf16(
                 hidden_states, q_lora, indexer_k_cache, attn_metadata)
         if (hidden_states.is_cuda and not attn_metadata.is_decoding
@@ -1987,6 +1996,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         topk_indices_buffer: DSATopKIndicesBuffer | None = None,
         skip_topk: bool = False,
         kpool_metadata: Any = None,
+        *,
+        pool_output: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         if self.use_dense_dlinfer and kpool_metadata is not None and kpool_metadata.update is not None:
             indexer_k_cache = self._update_kpool_cache_npu(
@@ -2000,14 +2011,21 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         if not return_indices and topk_indices_buffer is None:
             return None
         indices = self._select_kpool_indices(
-            hidden_states, q_lora, indexer_k_cache, attn_metadata, kpool_metadata)
+            hidden_states, q_lora, indexer_k_cache, attn_metadata, kpool_metadata, pool_output=pool_output)
         if topk_indices_buffer is not None:
             # MTP needs seed indices even for dense short prefill: subsequent
             # draft steps reuse its last-token rows through the shared proposer.
             indices = topk_indices_buffer.write(indices)
         return indices if return_indices else None
 
-    def _absorbed_query(self, query: torch.Tensor, num_heads: int, *, fused_bmm: bool = False) -> torch.Tensor:
+    def _absorbed_query(self, query: torch.Tensor, num_heads: int, *, fused_bmm: bool = False,
+                        use_decode_bmm: bool = False) -> torch.Tensor:
+        if use_decode_bmm:
+            from lmdeploy.pytorch.kernels.ascend.dsa_projection import decode_projection
+
+            result = decode_projection(query, self.kc.weight)
+            if result is not None:
+                return result
         if fused_bmm and self.qk_rope_head_dim == 0:
             from lmdeploy.pytorch.kernels.ascend.prefill_projection import transpose_bmm
 
@@ -2110,10 +2128,19 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             # max ``max_kv_seq_len``.
             # Multi-token decode (speculative 1+N) is a decode too: the dense
             # branch below syncs to host and must not see it.
-            use_sparse = (attn_metadata.is_decoding or bool(
-                getattr(attn_metadata, 'is_multi_token_decoding', False))
-                          or int(attn_metadata.max_kv_seq_len)
-                          > self.index_topk)
+            is_decode = (attn_metadata.is_decoding
+                         or getattr(attn_metadata, 'is_multi_token_decoding', False))
+            use_sparse = is_decode or int(attn_metadata.max_kv_seq_len) > self.index_topk
+            # Short continuations do not amortize the index conversion.
+            use_pool_indices = (self.use_prefill_sfa_pool_indices and use_sparse and q_len >= 256
+                                and not is_decode and not skip_topk
+                                and kpool_metadata is not None and kpool_metadata.selection is not None
+                                and len(past_key_value) == 2 and past_key_value[0].dtype == torch.bfloat16
+                                and attn_metadata.block_size % self.index_kpool == 0)
+            pool_output = None
+            if use_pool_indices and os.getenv('LMD_GLM53_KPOOL_FUSE_SFA_PACK', '1') == '1':
+                pool_width = self.index_topk // self.index_kpool + 1
+                pool_output = unabsorbed_query.new_empty((q_len, pool_width), dtype=torch.int32)
             logical_indices = self._kpool_indices(
                 hidden_states,
                 q_lora,
@@ -2124,15 +2151,26 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 topk_indices_buffer=topk_indices_buffer,
                 skip_topk=skip_topk,
                 kpool_metadata=kpool_metadata,
+                pool_output=pool_output,
             )
             if use_sparse:
+                sparse_block_size = 1
+                if use_pool_indices and logical_indices is not None:
+                    # The shared index buffer retains token indices for MTP.
+                    if pool_output is None:
+                        from lmdeploy.pytorch.kernels.ascend.kpool_prefill import pack_sfa_pool_ids
+
+                        pool_output = pack_sfa_pool_ids(logical_indices, self.index_kpool)
+                    logical_indices = pool_output
+                    sparse_block_size = self.index_kpool
                 # Absorb W_KC once; the NoPE op consumes the latent query
                 # [tokens, heads, kv_lora_rank] against the latent paged
                 # cache, mirroring vLLM-Ascend's sparse_mla dispatch.
                 fused_bmm = (os.getenv('LMD_GLM53_PREFILL_TRANSPOSE_BMM') == '1'
-                             and not attn_metadata.is_decoding
-                             and not getattr(attn_metadata, 'is_multi_token_decoding', False))
-                query_states = self._absorbed_query(unabsorbed_query, num_heads, fused_bmm=fused_bmm)
+                             and not is_decode)
+                use_decode_bmm = is_decode and self.use_decode_dsa_cube
+                query_states = self._absorbed_query(
+                    unabsorbed_query, num_heads, fused_bmm=fused_bmm, use_decode_bmm=use_decode_bmm)
                 attn_output = self.decode_attn_fwd(
                     query_states,
                     key_states,
@@ -2145,7 +2183,14 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     v_scales_zeros=(None if len(past_key_value) == 2 else
                                     past_key_value[3]),
                     nsa_indices=logical_indices,
+                    nsa_sparse_block_size=sparse_block_size,
                 )
+                if use_decode_bmm:
+                    from lmdeploy.pytorch.kernels.ascend.dsa_projection import decode_projection
+
+                    result = decode_projection(attn_output, self.vc.weight)
+                    if result is not None:
+                        return result
                 if fused_bmm:
                     from lmdeploy.pytorch.kernels.ascend.prefill_projection import transpose_bmm
 

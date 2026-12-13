@@ -49,6 +49,8 @@ def sparse_attention_fwd(
     value_head_size: int,
     softmax_scale: float,
     attn_output: Tensor = None,
+    *,
+    sparse_block_size: int = 1,
 ) -> Tensor:
     """Run Ascend sparse MLA attention over split noPE and RoPE caches."""
     if query.size(-1) < value_head_size:
@@ -85,6 +87,7 @@ def sparse_attention_fwd(
         kv_seqlens=kv_seqlens,
         query_rope=q_rope,
         key_rope=key_rope,
+        sparse_block_size=sparse_block_size,
     )
     if attn_output is not None:
         attn_output.copy_(output)

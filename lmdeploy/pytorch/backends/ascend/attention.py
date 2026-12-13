@@ -93,6 +93,8 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         learnable_sink: Tensor = None,
         nsa_indices: Tensor = None,
         inplace: bool = True,
+        *,
+        nsa_sparse_block_size: int = 1,
     ) -> Tensor:
         """forward."""
 
@@ -159,6 +161,7 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 value_head_size=self.v_head_size,
                 softmax_scale=self.scale,
                 attn_output=attn_output,
+                sparse_block_size=nsa_sparse_block_size,
             )
 
         cu_seqlens_q_cpu, kv_seqlens_cpu = attn_metadata.resolve_cpu_seqlens()

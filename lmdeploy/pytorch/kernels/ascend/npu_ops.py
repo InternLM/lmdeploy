@@ -248,6 +248,8 @@ def sparse_flash_attention(
     kv_seqlens: Optional[Tensor],
     query_rope: Optional[Tensor],
     key_rope: Optional[Tensor],
+    *,
+    sparse_block_size: int = 1,
 ) -> Tensor:
     """BF16 sparse flash attention backed by the native torch-npu operator."""
     if query.dtype not in (torch.bfloat16, torch.float16):
@@ -264,7 +266,7 @@ def sparse_flash_attention(
         actual_seq_lengths_kv=kv_seqlens,
         query_rope=None if query_rope is None else query_rope.contiguous(),
         key_rope=key_rope,
-        sparse_block_size=1,
+        sparse_block_size=sparse_block_size,
         layout_query='TND',
         layout_kv='PA_BSND',
         sparse_mode=3,
