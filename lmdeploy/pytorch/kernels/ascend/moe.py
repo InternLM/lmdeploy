@@ -279,7 +279,10 @@ def fused_moe_mega_w8a8(
     per-out-channel scales). Output = this rank's own tokens' full combine,
     so moe_finalize consumes it exactly like the MC2 result. Contract
     verified in /afs-weights/wangqing/deepep_bench/mega_moe_acc.py."""
-    from cann_ops_transformer.ops import mega_moe
+    if os.environ.get("LMD_MEGA_MOE") == "ascendc":
+        from ascendc_megamoe import mega_moe
+    else:
+        from cann_ops_transformer.ops import mega_moe
     if hidden_states.dtype != torch.bfloat16:  # mega always outputs bf16
         raise ValueError(f"MEGA MoE requires bf16 hidden states, got {hidden_states.dtype}")
     num_experts = ep_size * gate_up_weights.shape[0]
