@@ -29,7 +29,11 @@ def step_sampling_delta(sampling_delta: SamplingInputsDelta,
                          next_token_ids: torch.Tensor,
                          random_offset_step: int | torch.Tensor = 1) -> SamplingInputsDelta:
     """Advance sampling delta for one decode step."""
-    sampling_delta.num_ignore_eos = sampling_delta.num_ignore_eos - 1
+    max_ignore_eos = sampling_delta.max_ignore_eos
+    if max_ignore_eos is None or max_ignore_eos > 0:
+        sampling_delta.num_ignore_eos = sampling_delta.num_ignore_eos - 1
+        if max_ignore_eos is not None:
+            sampling_delta.max_ignore_eos = max(0, max_ignore_eos - 1)
     if sampling_delta.random_offsets is not None:
         sampling_delta.random_offsets += random_offset_step
     all_ids = sampling_delta.all_ids
@@ -45,7 +49,20 @@ def merge_sampling_delta(
 ) -> SamplingInputsDelta:
     """Merge two sampling deltas by concatenation."""
     num_ignore_eos = torch.cat([sampling_delta.num_ignore_eos, other.num_ignore_eos], 0)
-    random_offsets = torch.cat([sampling_delta.random_offsets, other.random_offsets], 0)
+    ro0 = sampling_delta.random_offsets
+    ro1 = other.random_offsets
+    if ro0 is None and ro1 is None:
+        random_offsets = None
+    else:
+        if ro0 is None:
+            ro0 = torch.zeros(sampling_delta.num_ignore_eos.size(0),
+                              dtype=torch.int64,
+                              device=num_ignore_eos.device)
+        if ro1 is None:
+            ro1 = torch.zeros(other.num_ignore_eos.size(0),
+                              dtype=torch.int64,
+                              device=num_ignore_eos.device)
+        random_offsets = torch.cat([ro0, ro1], 0)
 
     batch_size = num_ignore_eos.size(0)
     all_ids0 = sampling_delta.all_ids
@@ -67,10 +84,13 @@ def merge_sampling_delta(
             bs1 = all_ids1.size(0)
             all_ids[-bs1:, :max_len1] = all_ids1
 
+    max_ignore_eos = (max(sampling_delta.max_ignore_eos, other.max_ignore_eos)
+                      if sampling_delta.max_ignore_eos is not None and other.max_ignore_eos is not None else None)
     return SamplingInputsDelta(
         num_ignore_eos=num_ignore_eos,
         random_offsets=random_offsets,
         all_ids=all_ids,
+        max_ignore_eos=max_ignore_eos,
     )
 
 
@@ -92,6 +112,7 @@ def reindex_sampling_delta(
         num_ignore_eos=num_ignore_eos,
         random_offsets=random_offsets,
         all_ids=all_ids,
+        max_ignore_eos=sampling_delta.max_ignore_eos,
     )
 
 
@@ -113,6 +134,7 @@ def _reindex_model_inputs(inputs: ModelInputs, delta: ModelInputsDelta) -> Model
 class ARStepInputs(StepInputs):
     """AR paradigm step inputs."""
     _pad_token_id: int = field(repr=False, default=0)
+    _cached_sampling_inputs: Any = field(repr=False, default=None)
 
     @record_function('StepInputs.merge_prefill')
     def merge_prefill(
@@ -126,6 +148,7 @@ class ARStepInputs(StepInputs):
         extra_outputs: ExtraOutputs,
     ):
         """Add prefill result into accumulated decode state."""
+        self._cached_sampling_inputs = None
         # convert prefill inputs → first decode step
         inputs = get_model_inputs_next_decoding(
             inputs, next_token_ids, max_q_seqlen=1, model_metas=model_metas, ssm_state_cursor=self.ssm_state_cursor)
@@ -148,6 +171,21 @@ class ARStepInputs(StepInputs):
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""
+        if delta.is_identity and delta.indices is None:
+            mi = self.model_inputs
+            if delta.block_offsets is not None:
+                mi.block_offsets = delta.block_offsets
+            if delta.max_q_seqlen:
+                mi.max_q_seqlen = delta.max_q_seqlen
+            if delta.max_kv_seqlen:
+                mi.max_kv_seqlen = delta.max_kv_seqlen
+            if delta.sum_kv_seqlen:
+                mi.sum_kv_seqlen = delta.sum_kv_seqlen
+            if delta.num_ignored_history is not None:
+                mi.num_ignored_history = delta.num_ignored_history
+            return
+        if self.model_inputs is None or len(delta.indice_cpu) != len(self.model_inputs.seq_length):
+            self._cached_sampling_inputs = None
         self.model_inputs = _reindex_model_inputs(self.model_inputs, delta)
         # AR has no extra_inputs to reindex
         self.stopping_criteria = self.stopping_criteria.update(delta)

@@ -2,10 +2,12 @@
 import asyncio
 import inspect
 import pickle
+from collections import deque
 from collections.abc import Callable
 from io import BytesIO
 from multiprocessing import resource_sharer
 from multiprocessing.reduction import ForkingPickler
+from typing import Any
 from uuid import uuid4
 
 import torch
@@ -80,7 +82,8 @@ class _RPCServerLiveness:
                  pending: dict,
                  server_alive_callback: Callable[[], bool] | None = None,
                  server_sentinel: int | None = None,
-                 server_dead_callback: Callable[[], None] | None = None):
+                 server_dead_callback: Callable[[], None] | None = None,
+                 push_streams: dict | None = None):
         # Pending async RPC futures owned by AsyncRPCClient. When the backend
         # dies, every waiter in this dict must be failed so callers do not hang.
         self.pending = pending
@@ -100,6 +103,7 @@ class _RPCServerLiveness:
         # called on the same loop where add_reader() succeeded. Non-None also
         # means the sentinel is currently registered.
         self.sentinel_loop = None
+        self.push_streams = push_streams
 
     def new_dead_error(self):
         """Create a backend-dead error."""
@@ -129,6 +133,10 @@ class _RPCServerLiveness:
             if not future.done():
                 future.set_exception(self.new_dead_error())
             self.pending.pop(request_id, None)
+        if self.push_streams:
+            dead_err = self.new_dead_error()
+            for state in list(self.push_streams.values()):
+                state.fail(dead_err)
 
     def check_alive(self):
         """Raise if the backend is already known to be dead."""
@@ -152,6 +160,12 @@ class _RPCServerLiveness:
             logger.debug('Failed to register ZMQ MP backend sentinel reader.', exc_info=True)
             return
         self.sentinel_loop = loop
+
+
+def _discard_future_exception(done: asyncio.Future) -> None:
+    """Retrieve exception on cancelled/abandoned RPC futures to avoid warnings."""
+    if not done.cancelled():
+        done.exception()
 
 
 def _task_callback(task: asyncio.Task) -> None:
@@ -185,6 +199,9 @@ class AsyncRPCServer:
         self.stream_tasks = dict()
         self._stream_idx = 0
         self._engine_output_gather = EngineOutputGather()
+        self._stream_push_meta: dict[int, tuple[bytes, Any]] = {}
+        self._pending_push_batches: dict[bytes, list[int]] = {}
+        self._push_batch_scheduled: set[bytes] = set()
 
         self.tasks = set()
 
@@ -206,10 +223,10 @@ class AsyncRPCServer:
             func_type = 'default'
         self.methods[name] = (func_type, func)
 
-    def send_multipart(self, client_id: bytes, data: bytes):
+    def send_multipart(self, client_id: bytes, data: Any):
         """Send multipart message to client."""
         try:
-            self.socket.send_multipart([client_id, pickle.dumps(data)])
+            self.socket.send_multipart([client_id, pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)])
         except zmq.ZMQError as e:
             logger.error(f'Failed to send message to client[{client_id}]: {e}')
 
@@ -235,11 +252,56 @@ class AsyncRPCServer:
             response = dict(success=False, request_id=request_id, error=str(e))
         self.send_multipart(client_id, response)
 
+    def _schedule_stream_push(self, stream_id: int):
+        meta = self._stream_push_meta.get(stream_id)
+        if meta is None:
+            return
+        client_id = meta[0]
+        batch = self._pending_push_batches.get(client_id)
+        if batch is None:
+            batch = []
+            self._pending_push_batches[client_id] = batch
+        batch.append(stream_id)
+        if client_id not in self._push_batch_scheduled:
+            self._push_batch_scheduled.add(client_id)
+            asyncio.get_running_loop().call_soon(self._flush_push_batch, client_id)
+
+    def _flush_push_batch(self, client_id: bytes):
+        self._push_batch_scheduled.discard(client_id)
+        stream_ids = self._pending_push_batches.pop(client_id, None)
+        if not stream_ids or not self.running:
+            return
+        seen = set()
+        items = []
+        for stream_id in stream_ids:
+            if stream_id in seen:
+                continue
+            seen.add(stream_id)
+            meta = self._stream_push_meta.get(stream_id)
+            stream_out = self.stream_output.get(stream_id)
+            if meta is None or stream_out is None or not (stream_out.pending or stream_out.done):
+                continue
+            poll_result = stream_out.drain()
+            if poll_result.has_output:
+                poll_result.output = self._engine_output_gather.pop(stream_id, poll_result.output)
+            elif poll_result.done:
+                self._engine_output_gather.discard(stream_id)
+            if poll_result.done:
+                self.stream_output.pop(stream_id, None)
+                self.stream_tasks.pop(stream_id, None)
+                self._stream_push_meta.pop(stream_id, None)
+            items.append((meta[1], poll_result))
+        if items:
+            self.send_multipart(client_id, {'_push_batch': items})
+
     async def _method_async_streaming_task(self, stream_id: int, request_id: int, client_id: int, method: Callable,
-                                           args: tuple, kwargs: dict, startup_notify_kwarg: str | None = None):
+                                           args: tuple, kwargs: dict, startup_notify_kwarg: str | None = None,
+                                           push_stream: bool = False):
         """Call method in a task for streaming."""
 
         response_sent = False
+        stream_out = StreamMailbox()
+        self.stream_output[stream_id] = stream_out
 
         def __send_resp():
             nonlocal response_sent
@@ -248,9 +310,11 @@ class AsyncRPCServer:
             response_sent = True
             response = dict(success=True, request_id=request_id, result=stream_id)
             self.send_multipart(client_id, response)
+            if push_stream and stream_id in self.stream_output:
+                self._stream_push_meta[stream_id] = (client_id, request_id)
+                if stream_out.pending or stream_out.done:
+                    self._schedule_stream_push(stream_id)
 
-        stream_out = StreamMailbox()
-        self.stream_output[stream_id] = stream_out
         kwargs = dict(kwargs)
         if startup_notify_kwarg is not None:
             origin_notify_func = kwargs.get(startup_notify_kwarg)
@@ -267,21 +331,49 @@ class AsyncRPCServer:
             __send_resp()
         try:
             generator = method(*args, **kwargs)
+            gather = self._engine_output_gather
             async for result in generator:
-                self._engine_output_gather.add(stream_id, result)
+                if stream_out.pending or stream_id in gather._output:
+                    if stream_id not in gather._output:
+                        gather.add(stream_id, stream_out.output)
+                    gather.add(stream_id, result)
                 stream_out.publish(result)
+                if push_stream and response_sent:
+                    self._schedule_stream_push(stream_id)
         except asyncio.CancelledError:
             stream_out.finish()
+            if push_stream and response_sent:
+                self._schedule_stream_push(stream_id)
             raise
         except Exception as error:
             logger.exception(f'ZMQ MP stream task failed: stream_id={stream_id}, request_id={request_id}, '
                              f'method={method.__name__}.')
             stream_out.fail(error)
+            if push_stream and response_sent:
+                self._schedule_stream_push(stream_id)
         else:
             stream_out.finish()
+            if push_stream and response_sent:
+                self._schedule_stream_push(stream_id)
         finally:
             if not response_sent:
                 __send_resp()
+
+    def _finish_stream_poll(self, client_id: bytes, request_id, stream_id: int):
+        """Drain and reply to a stream poll without spawning an asyncio Task."""
+        stream_out = self.stream_output.get(stream_id)
+        if stream_out is None:
+            poll_result = StreamPollResult(done=True)
+        else:
+            poll_result = stream_out.drain()
+            if poll_result.has_output:
+                poll_result.output = self._engine_output_gather.pop(stream_id, poll_result.output)
+            elif poll_result.done:
+                self._engine_output_gather.discard(stream_id)
+            if poll_result.done:
+                self.stream_output.pop(stream_id, None)
+                self.stream_tasks.pop(stream_id, None)
+        self.send_multipart(client_id, dict(success=True, request_id=request_id, result=poll_result))
 
     async def get_stream_output(self, stream_id: int):
         """Get streaming output."""
@@ -320,6 +412,7 @@ class AsyncRPCServer:
         if stream_out is not None:
             stream_out.finish()
         self.stream_output.pop(stream_id, None)
+        self._stream_push_meta.pop(stream_id, None)
         self._engine_output_gather.discard(stream_id)
 
     async def call_method_async(self, client_id, method: Callable, request: dict):
@@ -334,8 +427,10 @@ class AsyncRPCServer:
         if request.get('streaming', False):
             # if method is a streaming method, use a different task
             stream_id = self._get_next_stream_id()
+            push_stream = bool(request.get('push_stream', False))
             task = event_loop.create_task(self._method_async_streaming_task(stream_id, request_id, client_id, method,
-                                                                            args, kwargs, startup_notify_kwarg),
+                                                                            args, kwargs, startup_notify_kwarg,
+                                                                            push_stream=push_stream),
                                           name=name)
             self.tasks.add(task)
             self.stream_tasks[stream_id] = task
@@ -351,14 +446,25 @@ class AsyncRPCServer:
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 
-    async def call_and_response(self):
+    async def call_and_response(self, multipart=None):
         """Call method."""
         # receive message: [client_id, empty, request_data]
-        client_id, request_data = self.socket.recv_multipart()
+        client_id, request_data = multipart if multipart is not None else self.socket.recv_multipart()
         request = pickle.loads(request_data)
 
         method_name = request.get('method')
         logger.debug(f'call method: {method_name}')
+        if method_name == '_asyncrpcserver_get_stream_output':
+            request_id = request.get('request_id')
+            stream_id = request['args'][0]
+            stream_out = self.stream_output.get(stream_id)
+            if stream_out is None or stream_out.pending or stream_out.done:
+                self._finish_stream_poll(client_id, request_id, stream_id)
+                return
+            if stream_out._waiter is None:
+                stream_out._waiter = lambda cid=client_id, rid=request_id, sid=stream_id: self._finish_stream_poll(
+                    cid, rid, sid)
+                return
         if method_name not in self.methods:
             request_id = request.get('request_id')
             response = dict(success=False, request_id=request_id, error=f'Method {method_name} not found')
@@ -379,12 +485,17 @@ class AsyncRPCServer:
         self.register_method('_asyncrpcserver_get_stream_output', self.get_stream_output)
         self.register_method('_asyncrpcserver_drop_stream_output', self.drop_stream_output)
         try:
-            events = await poller.poll(timeout=10)
             while self.running:
-                while self.socket in dict(events):
-                    await self.call_and_response()
-                    events = await poller.poll(timeout=0)
                 events = await poller.poll(timeout=10)
+                if not self.running:
+                    break
+                if self.socket in dict(events):
+                    for _ in range(64):
+                        try:
+                            multipart = self.socket.recv_multipart(zmq.NOBLOCK)
+                        except zmq.Again:
+                            break
+                        await self.call_and_response(multipart)
 
         except zmq.ZMQError:
             logger.exception('ZMQRPCServer error')
@@ -400,6 +511,32 @@ class AsyncRPCServer:
         self.running = False
         for task in self.tasks:
             task.cancel()
+
+
+class _PushStreamState:
+    """Per-stream client push queue and single-waiter future."""
+
+    __slots__ = ('queue', 'waiter', 'error')
+
+    def __init__(self):
+        self.queue = deque()
+        self.waiter: asyncio.Future | None = None
+        self.error: BaseException | None = None
+
+    def push(self, poll_result: StreamPollResult):
+        self.queue.append(poll_result)
+        waiter = self.waiter
+        if waiter is not None and not waiter.done():
+            self.waiter = None
+            waiter.set_result(None)
+
+    def fail(self, exc: BaseException):
+        if self.error is None:
+            self.error = exc
+        waiter = self.waiter
+        if waiter is not None and not waiter.done():
+            self.waiter = None
+            waiter.set_exception(exc)
 
 
 class AsyncRPCClient:
@@ -427,14 +564,17 @@ class AsyncRPCClient:
         self.async_socket.connect(address)
 
         self.pending = {}
+        self._push_streams: dict[Any, _PushStreamState] = {}
         self._server_liveness = _RPCServerLiveness(
             self.pending,
             server_alive_callback=server_alive_callback,
             server_sentinel=server_sentinel,
             server_dead_callback=server_dead_callback,
+            push_streams=self._push_streams,
         )
         self._listen_task = None
         self.running = False
+        self._next_request_id = 0
 
     def _mark_server_dead(self, message: str | None = None, *, log: bool = True):
         """Mark backend dead and fail waiters."""
@@ -467,6 +607,15 @@ class AsyncRPCClient:
             logger.exception(f'ZMQ MP set reply future failed: request_id={request_id}, error={e}.')
 
     def _set_reply(self, reply: dict):
+        push_batch = reply.get('_push_batch')
+        if push_batch is not None:
+            push_streams = getattr(self, '_push_streams', None)
+            if push_streams:
+                for request_id, poll_result in push_batch:
+                    state = push_streams.get(request_id)
+                    if state is not None:
+                        state.push(poll_result)
+            return
         request_id = reply['request_id']
         self._set_reply_default(request_id, reply)
 
@@ -498,7 +647,7 @@ class AsyncRPCClient:
 
         reply = self._poll_recv()
         reply = pickle.loads(reply)
-        while reply['request_id'] != request_id:
+        while reply.get('request_id') != request_id:
             self._set_reply(reply)
             reply = self._poll_recv()
             reply = pickle.loads(reply)
@@ -510,10 +659,15 @@ class AsyncRPCClient:
             raise Exception(reply['error'])
 
     async def _async_call_impl(self, method, streaming, *args, _streaming_startup_notify_kwarg: str | None = None,
-                               **kwargs):
+                               _request_id: Any = None, _push_stream: bool = False, **kwargs):
         self._try_start_listen()
         self._check_server_alive()
-        request_id = str(uuid4())
+        if _request_id is None:
+            next_id = getattr(self, '_next_request_id', 0) + 1
+            self._next_request_id = next_id
+            request_id = next_id
+        else:
+            request_id = _request_id
         future = asyncio.Future()
         self.pending[request_id] = future
         shared_fds = []
@@ -533,21 +687,25 @@ class AsyncRPCClient:
                 if not future.done():
                     future.set_exception(error)
 
-        future.add_done_callback(finish_request)
-
         logger.debug(f'call method: {method}, request_id: {request_id}')
         try:
-            data = _RequestPickler.dumps(
-                dict(
-                    request_id=request_id,
-                    method=method,
-                    args=args,
-                    kwargs=kwargs,
-                    streaming=streaming,
-                    streaming_startup_notify_kwarg=_streaming_startup_notify_kwarg,
-                ), shared_fds)
-            # The socket payload has been built; do not also keep original tensor refs in kwargs.
-            kwargs.pop('multimodal', None)
+            payload = dict(
+                request_id=request_id,
+                method=method,
+                args=args,
+                kwargs=kwargs,
+                streaming=streaming,
+                streaming_startup_notify_kwarg=_streaming_startup_notify_kwarg,
+                push_stream=_push_stream,
+            )
+            if not streaming and not kwargs and len(args) == 1 and type(args[0]) is int:
+                future.add_done_callback(_discard_future_exception)
+                data = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+            else:
+                future.add_done_callback(finish_request)
+                data = _RequestPickler.dumps(payload, shared_fds)
+                # The socket payload has been built; do not also keep original tensor refs in kwargs.
+                kwargs.pop('multimodal', None)
             send = self.async_socket.send(data)
             send.add_done_callback(finish_send)
             # Cancellation must not invalidate handles queued for the server.
@@ -572,12 +730,23 @@ class AsyncRPCClient:
                                 streaming_startup_notify_kwarg: str | None = None,
                                 **kwargs):
         """Streaming call."""
+        next_id = getattr(self, '_next_request_id', 0) + 1
+        self._next_request_id = next_id
+        request_id = next_id
+        push_streams = getattr(self, '_push_streams', None)
+        if push_streams is None:
+            push_streams = {}
+            self._push_streams = push_streams
+        push_state = _PushStreamState()
+        push_streams[request_id] = push_state
         stream_task = asyncio.create_task(
             self._async_call_impl(
                 method,
                 True,
                 *args,
                 _streaming_startup_notify_kwarg=streaming_startup_notify_kwarg,
+                _request_id=request_id,
+                _push_stream=True,
                 **kwargs,
             ))
         # The startup task captured kwargs; avoid retaining tensors in this streaming wrapper.
@@ -621,17 +790,34 @@ class AsyncRPCClient:
         stream_task.add_done_callback(_mark_init_done)
         try:
             stream_id = await asyncio.shield(stream_task)
+            loop = asyncio.get_running_loop()
+            queue = push_state.queue
             while not stopped:
-                poll_result = await self.async_call('_asyncrpcserver_get_stream_output', stream_id)
-                stopped = poll_result.done
-                for output in iter_stream_poll_outputs(poll_result, method):
-                    yield output
+                while not queue:
+                    if push_state.error is not None:
+                        raise push_state.error
+                    self._check_server_alive()
+                    waiter = loop.create_future()
+                    push_state.waiter = waiter
+                    try:
+                        await waiter
+                    finally:
+                        if push_state.waiter is waiter:
+                            push_state.waiter = None
+                while queue:
+                    poll_result = queue.popleft()
+                    stopped = poll_result.done
+                    for output in iter_stream_poll_outputs(poll_result, method):
+                        yield output
+                    if stopped:
+                        break
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception(f'ZMQ MP stream call failed: method={method}, stream_id={stream_id}.')
             raise
         finally:
+            push_streams.pop(request_id, None)
             if not stopped:
                 _drop_abandoned_stream(stream_task)
 
@@ -641,10 +827,16 @@ class AsyncRPCClient:
         try:
             while self.running:
                 reply = await self.async_socket.recv()
-                reply = pickle.loads(reply)
-                self._set_reply(reply)
+                self._set_reply(pickle.loads(reply))
+                for _ in range(64):
+                    try:
+                        reply = await self.async_socket.recv(zmq.NOBLOCK)
+                    except zmq.Again:
+                        break
+                    self._set_reply(pickle.loads(reply))
         except zmq.ZMQError:
-            logger.exception('AsyncRPCClient listen error')
+            if self.running:
+                logger.exception('AsyncRPCClient listen error')
         finally:
             self.running = False
             self._mark_server_dead('ZMQ RPC connection closed.', log=False)

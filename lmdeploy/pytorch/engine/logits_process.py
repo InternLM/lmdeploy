@@ -25,7 +25,8 @@ def _process_temperature_(scores: torch.Tensor, temperature: torch.Tensor):
 def _process_bad_words_(scores: torch.Tensor,
                         bad_words: torch.Tensor,
                         mask: torch.Tensor,
-                        filter_value: float = -float('inf')):
+                        filter_value: float = -float('inf'),
+                        all_valid: bool = False):
     """Apply bad-word filtering to token scores.
 
     This function updates ``scores`` in place by setting the scores of
@@ -52,10 +53,13 @@ def _process_bad_words_(scores: torch.Tensor,
     if is_ascend():
         from lmdeploy.pytorch.backends.ascend.logits import _process_bad_words_ as ascend_bad_words
         return ascend_bad_words(scores, bad_words, mask, filter_value)
+    if all_valid:
+        scores.scatter_(1, bad_words, filter_value)
+        return scores
     # invalid badwords might be negative
     valid_bad_words = bad_words.where(mask, 0)
     filtered_scores = scores.gather(1, valid_bad_words)
-    filtered_scores[mask] = filter_value
+    filtered_scores.masked_fill_(mask, filter_value)
     scores.scatter_(1, valid_bad_words, filtered_scores)
     return scores
 
@@ -241,6 +245,7 @@ class SamplingInputsDelta:
     num_ignore_eos: torch.Tensor = None
     random_offsets: torch.Tensor = None
     all_ids: None | torch.Tensor = None
+    max_ignore_eos: int | None = None
 
 
 @dataclass
@@ -279,6 +284,78 @@ class SamplingInputs:
     repetition_ngram_size: torch.Tensor | None = None
     repetition_ngram_threshold: torch.Tensor | None = None
     max_repetition_ngram_size: int = 0
+    bad_words_all_valid: bool = False
+    has_ignore_eos: bool = True
+    max_ignore_eos: int | None = None
+    reuse_static: bool = False
+    static_cache_epoch: int = 0
+
+    def is_pure_greedy(self) -> bool:
+        """Return True when sampling reduces to unconstrained argmax."""
+        return (
+            self.max_top_k == 1
+            and (self.max_num_logprobs is None or self.max_num_logprobs < 0)
+            and not any(self.logits_processors or ())
+            and self.repetition_penalty is None
+            and self.max_repetition_ngram_size == 0
+            and self.bad_words is None
+            and (self.stop_words is None
+                 or (self.max_ignore_eos is not None and self.max_ignore_eos <= 0)
+                 or not self.has_ignore_eos)
+            and not any(self.response_formats or ())
+        )
+
+    def is_greedy_with_stop_words(self) -> bool:
+        """Return True when sampling reduces to argmax after stop-word suppression."""
+        return (
+            self.max_top_k == 1
+            and (self.max_num_logprobs is None or self.max_num_logprobs < 0)
+            and not any(self.logits_processors or ())
+            and self.repetition_penalty is None
+            and self.max_repetition_ngram_size == 0
+            and self.bad_words is None
+            and self.temperature is None
+            and not any(self.response_formats or ())
+            and self.stop_words is not None
+            and self.stop_mask is not None
+            and self.num_ignore_eos is not None
+            and self.stop_words.ndim == 2
+            and 0 < self.stop_words.size(1) <= 8
+        )
+
+    def is_greedy_with_token_filters(self) -> bool:
+        """Return True when sampling reduces to argmax after stop-word or bad-word suppression."""
+        need_stop = (
+            self.stop_words is not None
+            and self.has_ignore_eos
+            and (self.max_ignore_eos is None or self.max_ignore_eos > 0)
+        )
+        stop_ok = (
+            not need_stop
+            or (self.stop_mask is not None
+                and self.num_ignore_eos is not None
+                and self.stop_words.ndim == 2
+                and 0 < self.stop_words.size(1) <= 8)
+        )
+        need_bad = self.bad_words is not None
+        bad_ok = (
+            not need_bad
+            or (self.bad_mask is not None
+                and self.bad_words.ndim == 2
+                and 0 < self.bad_words.size(1) <= 8)
+        )
+        return (
+            self.max_top_k == 1
+            and (self.max_num_logprobs is None or self.max_num_logprobs < 0)
+            and not any(self.logits_processors or ())
+            and self.repetition_penalty is None
+            and self.max_repetition_ngram_size == 0
+            and self.temperature is None
+            and not any(self.response_formats or ())
+            and (need_stop or need_bad)
+            and stop_ok
+            and bad_ok
+        )
 
     def select_sampling_rows(self, rows: slice) -> 'SamplingInputs':
         """Select the fields consumed by raw token sampling."""
@@ -306,6 +383,7 @@ class SamplingInputs:
             max_top_k=self.max_top_k,
             has_greedy=self.has_greedy,
             batch_size=batch_size,
+            max_ignore_eos=self.max_ignore_eos,
         )
 
     def to_device(self, device: str, non_blocking: bool = False):
@@ -331,21 +409,23 @@ class SamplingInputs:
 
     def get_delta(self) -> SamplingInputsDelta:
         """Get delta."""
-        delta = SamplingInputsDelta()
-        for f in fields(self):
-            k = f.name
-            v = getattr(self, k)
-            if isinstance(v, torch.Tensor):
-                setattr(delta, k, v)
-        return delta
+        return SamplingInputsDelta(
+            num_ignore_eos=self.num_ignore_eos,
+            random_offsets=self.random_offsets,
+            all_ids=self.all_ids,
+            max_ignore_eos=self.max_ignore_eos,
+        )
 
     def update_delta(self, delta: SamplingInputsDelta):
         """Update from delta."""
-        for f in fields(delta):
-            k = f.name
-            v = getattr(delta, k)
-            if v is not None:
-                setattr(self, k, v)
+        if delta.num_ignore_eos is not None:
+            self.num_ignore_eos = delta.num_ignore_eos
+        if delta.random_offsets is not None:
+            self.random_offsets = delta.random_offsets
+        if delta.all_ids is not None:
+            self.all_ids = delta.all_ids
+        if delta.max_ignore_eos is not None:
+            self.max_ignore_eos = delta.max_ignore_eos
 
 
 def _apply_custom_logits_processors(batched_logits_processors, all_ids, logits):
@@ -493,10 +573,12 @@ class FusedLogitsProcessor:
         bad_words = sampling_inputs.bad_words
         if bad_words is not None:
             bad_mask = sampling_inputs.bad_mask
-            scores = _process_bad_words_(scores, bad_words, bad_mask)
+            scores = _process_bad_words_(scores, bad_words, bad_mask,
+                                         all_valid=sampling_inputs.bad_words_all_valid)
 
         stop_words = sampling_inputs.stop_words
-        if stop_words is not None:
+        if stop_words is not None and sampling_inputs.has_ignore_eos and (
+                sampling_inputs.max_ignore_eos is None or sampling_inputs.max_ignore_eos > 0):
             ignore_eos = sampling_inputs.num_ignore_eos > 0
             stop_mask = sampling_inputs.stop_mask
             stop_mask = torch.where(ignore_eos[:, None], stop_mask, False)

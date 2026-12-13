@@ -528,9 +528,10 @@ class EngineLoop:
         cache_inputs = forward_inputs['cache_inputs']
         ssm_state_access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
         has_compact_checkpoints = (
-            (delta is not None and delta.ssm_checkpoint_state_ids is not None) or
-            (model_inputs is not None and model_inputs.ssm_prefill_meta is not None
-             and model_inputs.ssm_prefill_meta.checkpoint_ids is not None))
+            (delta is not None and delta.ssm_checkpoint_state_ids is not None)
+            or (model_inputs is not None and model_inputs.ssm_prefill_meta is not None
+                and model_inputs.ssm_prefill_meta.checkpoint_ids is not None)
+            or (cache_inputs is not None and bool(cache_inputs.ssm_host_save_pairs)))
         # Connector-only work shares the executor queue to preserve ordering,
         # but owns neither model sequence state nor checkpoint pin transitions.
         has_model_work = model_inputs is not None or delta is not None
@@ -552,8 +553,15 @@ class EngineLoop:
             )
         if has_compact_checkpoints:
             self.state_checkpoints.publish_forward(ssm_state_access_id)
-        forward_inputs, next_running = await self._prefetch_next_inputs()
-        out = await self.executor.get_output_async()
+        scheduler = getattr(self, 'scheduler', None)
+        if (model_inputs is not None and not getattr(model_inputs, 'is_decoding', True)
+                and scheduler is not None and not scheduler.has_waiting()
+                and all(seq.sampling_param.max_new_tokens <= seq.num_new_tokens + 1 for seq in running)):
+            out = await self.executor.get_output_async()
+            forward_inputs, next_running = None, None
+        else:
+            forward_inputs, next_running = await self._prefetch_next_inputs()
+            out = await self.executor.get_output_async()
         completed_access_id = out.ssm_state_access_id if out is not None else None
         if completed_access_id != ssm_state_access_id:
             raise RuntimeError('Compact completion does not match the submitted forward access.')

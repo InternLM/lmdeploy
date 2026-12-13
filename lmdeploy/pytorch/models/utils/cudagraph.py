@@ -243,7 +243,8 @@ class CudaGraphMixin:
         # fill buffer
         # Random padding balances MoE routing; the fused deterministic fill
         # below overwrites only the real token prefix.
-        input_buffers['input_ids'].random_(0, graph_meta.vocab_size)
+        if num_tokens < input_buffers['input_ids'].numel():
+            input_buffers['input_ids'].random_(0, graph_meta.vocab_size)
         from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
             fill_graph_common_inputs,
         )
@@ -369,7 +370,8 @@ class CudaGraphMixin:
         # ssm
         if graph_meta.is_ssm:
             state_ids = kwargs['state_ids']
-            input_buffers['state_ids'].fill_(-1)
+            if state_ids.size(0) < graph_meta.max_batchs:
+                input_buffers['state_ids'].fill_(-1)
             input_buffers['state_ids'][:state_ids.size(0)].copy_(state_ids)
             new_inputs['state_ids'] = input_buffers['state_ids']
 

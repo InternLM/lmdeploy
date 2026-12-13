@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import itertools
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -140,16 +141,13 @@ class ARSequenceStrategy(SequenceStrategy):
             model_metas = [None] * len(running)
 
         next_token_ids = next_token_ids.numpy()
-        if model_inputs is None:
-            num_tokens = delta.seq_length.tolist()
-            is_decoding = delta.is_decoding
-        else:
-            num_tokens = model_inputs.seq_length.tolist()
-            is_decoding = model_inputs.is_decoding
-        all_routed_experts = [None] * len(num_tokens)
+        is_decoding = delta.is_decoding if model_inputs is None else model_inputs.is_decoding
         if batched_outputs.all_routed_experts is not None:
+            num_tokens = delta.seq_length.tolist() if model_inputs is None else model_inputs.seq_length.tolist()
             all_routed_experts = batched_outputs.all_routed_experts.split(num_tokens, dim=0)
             all_routed_experts = [experts.numpy() for experts in all_routed_experts]
+        else:
+            all_routed_experts = itertools.repeat(None)
         update_mode = UpdateTokenMode.DECODE if is_decoding else UpdateTokenMode.PREFILL
         for token, msg, stop, model_meta, routed_experts in zip(next_token_ids, running, stopped, model_metas,
                                                                 all_routed_experts):

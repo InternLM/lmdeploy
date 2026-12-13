@@ -1,5 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import itertools
+
 import numpy as np
+
+_BLOCK_UID_COUNTER = itertools.count(1)
 
 
 def _div_up(x, n):
@@ -24,6 +28,12 @@ class LogicalTokenBlocks:
             assert blocks.ndim == 1
             self._blocks = blocks
             self._num_real = len(blocks)
+        self._uid = next(_BLOCK_UID_COUNTER)
+        self.version = 0
+
+    def bump_version(self):
+        """Increment mutation version (e.g., on physical block remapping)."""
+        self.version += 1
 
     def reserve(self, size: int):
         """Reserve cache size."""
@@ -35,7 +45,9 @@ class LogicalTokenBlocks:
 
     def __setitem__(self, *args, **kwargs):
         """Set values."""
-        return self.get_real_blocks().__setitem__(*args, **kwargs)
+        ret = self.get_real_blocks().__setitem__(*args, **kwargs)
+        self.version += 1
+        return ret
 
     def __getitem__(self, *args, **kwargs):
         """Get values."""
@@ -53,6 +65,8 @@ class LogicalTokenBlocks:
         slice_end = slice_start + num_blocks
         self._num_real += num_blocks
         self._blocks[slice_start:slice_end] = blocks
+        if num_blocks > 0:
+            self.version += 1
 
     def __len__(self):
         """Get length."""
@@ -61,7 +75,9 @@ class LogicalTokenBlocks:
     def resize(self, num_blocks: int):
         """Resize logical blocks."""
         assert num_blocks <= len(self)
-        self._num_real = num_blocks
+        if num_blocks != self._num_real:
+            self._num_real = num_blocks
+            self.version += 1
 
     def reset(self):
         """reset."""
