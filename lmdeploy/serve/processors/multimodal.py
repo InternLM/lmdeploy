@@ -435,7 +435,12 @@ class MultimodalProcessor:
         if isinstance(chat_template, HFChatTemplate) and chat_template.uses_qwen4_encoder:
             ids = chat_template.encode_qwen4_messages(
                 prompt, tools=tools, reasoning_effort=template_reasoning_effort, **chat_template_kwargs)
-            return dict(prompt=chat_template.tokenizer.decode(ids), input_ids=ids)
+            need_prompt = kwargs.get('need_prompt_text', True)
+            if not need_prompt:
+                from lmdeploy.utils import REQUEST_LOG_LEVEL, get_logger
+                if get_logger('lmdeploy').isEnabledFor(REQUEST_LOG_LEVEL):
+                    need_prompt = True
+            return dict(prompt=chat_template.tokenizer.decode(ids) if need_prompt else None, input_ids=ids)
         prompt = chat_template.messages2prompt(prompt,
                                                tools=tools,
                                                reasoning_effort=template_reasoning_effort,

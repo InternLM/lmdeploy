@@ -451,6 +451,10 @@ class BaseResponseParser(ResponseParser):
                                  if tag and tag not in self._pending.token_id_terminals]
         self._reasoning_text_tags = [tag for tag in (self._reasoning_close_tag, self._tool_open_tag)
                                      if tag and tag not in self._pending.token_id_terminals]
+        self._plain_fast_chars = tuple(dict.fromkeys(tag[0] for tag in self._plain_text_tags))
+        self._reason_fast_chars = tuple(dict.fromkeys(
+            tag[0] for tag in (self._reasoning_open_tag, self._reasoning_close_tag, self._tool_open_tag)
+            if tag and tag not in self._pending.token_id_terminals))
         self._tool_uses_token_ids = bool(
             profile is not None and self._pending.token_id_terminals.intersection(
                 getattr(tcls, 'token_id_terminals', ())))
@@ -586,7 +590,24 @@ class BaseResponseParser(ResponseParser):
         if self.tool_parser is None and self.reasoning_parser is None:
             if not delta_text:
                 return []
-            return [(DeltaMessage(role='assistant', content=delta_text), False)]
+            return [(DeltaMessage.model_construct(role='assistant', content=delta_text,
+                                                  reasoning_content=None, tool_calls=None), False)]
+
+        if (delta_text and not located.spans and not self._pending._text
+                and not self._after_tool_block):
+            mode = self._mode
+            if mode == self.MODE_PLAIN and all(c not in delta_text for c in self._plain_fast_chars):
+                self._received_any_text = True
+                return [(DeltaMessage.model_construct(role='assistant', content=delta_text,
+                                                      reasoning_content=None, tool_calls=None), False)]
+            if (mode == self.MODE_REASONING and self._reasoning_close_tag
+                    and all(c not in delta_text for c in self._reason_fast_chars)):
+                self._received_any_text = True
+                if self.enable_thinking is False:
+                    return [(DeltaMessage.model_construct(role='assistant', content=delta_text,
+                                                          reasoning_content=None, tool_calls=None), False)]
+                return [(DeltaMessage.model_construct(role='assistant', content=None,
+                                                      reasoning_content=delta_text, tool_calls=None), False)]
 
         if delta_text:
             self._received_any_text = True

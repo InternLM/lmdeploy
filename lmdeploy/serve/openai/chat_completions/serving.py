@@ -237,6 +237,30 @@ def register(router: APIRouter, server_context) -> None:
                 output_token_logprobs: list[tuple[float, int]] | None = None,
                 routed_experts=None,
                 output_ids=None) -> dict:
+            if (logprobs is None and output_token_logprobs is None
+                    and routed_experts is None and delta_message.tool_calls is None):
+                delta_dict: dict = {}
+                if delta_message.role is not None:
+                    delta_dict['role'] = delta_message.role
+                if delta_message.content is not None:
+                    delta_dict['content'] = delta_message.content
+                if delta_message.reasoning_content is not None:
+                    delta_dict['reasoning_content'] = delta_message.reasoning_content
+                choice_dict: dict = {'index': index, 'delta': delta_dict}
+                if output_ids is not None:
+                    choice_dict['output_ids'] = output_ids
+                if finish_reason is not None:
+                    choice_dict['finish_reason'] = finish_reason
+                response_dict: dict = {
+                    'id': request_id,
+                    'object': 'chat.completion.chunk',
+                    'created': created_time,
+                    'model': model_name,
+                    'choices': [choice_dict],
+                }
+                if include_usage:
+                    response_dict['usage'] = None
+                return response_dict
             choice_data = ChatCompletionResponseStreamChoice(
                 index=index,
                 delta=delta_message,
@@ -259,6 +283,8 @@ def register(router: APIRouter, server_context) -> None:
                 response_dict['usage'] = None
             return response_dict
 
+        from lmdeploy.serve.observability.request_trace import enabled as _trace_enabled
+
         def create_stream_usage_response_json(usage: UsageInfo) -> str:
             response = ChatCompletionStreamResponse(
                 id=request_id,
@@ -269,11 +295,21 @@ def register(router: APIRouter, server_context) -> None:
             )
             return response.model_dump_json(exclude_none=True)
 
+        _sse_head = (
+            f'data: {{"id": {json.dumps(request_id)}, '
+            f'"object": "chat.completion.chunk", '
+            f'"created": {created_time}, '
+            f'"model": {json.dumps(model_name, ensure_ascii=False)}, '
+            f'"choices": [{{"index": 0, "delta": '
+        )
+        _sse_tail = '}], "usage": null}\n\n' if include_usage else '}]}\n\n'
+
         async def _completion_stream_generator() -> AsyncGenerator[str, None]:
             try:
                 final_usage = None
-                prompt_text_sent = False
-                prompt_token_ids_sent = False
+                prompt_text_sent = not request.return_prompt_text
+                prompt_token_ids_sent = not request.return_token_ids
+                trace_on = _trace_enabled()
                 async for chunk in chat_runner.stream():
                     logprobs = None
                     output_token_logprobs = None
@@ -299,18 +335,39 @@ def register(router: APIRouter, server_context) -> None:
                     # accumulated delta text and token ids for this step are aligned.
                     stream_output_ids = chunk.token_ids if (request.return_token_ids and chunk.is_last_delta) else None
 
+                    dm = chunk.delta_message
+                    if (not trace_on and logprobs is None and output_token_logprobs is None
+                            and chunk.routed_experts is None and dm.tool_calls is None
+                            and chunk.finish_reason is None and prompt_text_sent
+                            and prompt_token_ids_sent and chunk.cache_block_ids is None
+                            and dm.role == 'assistant'
+                            and ((dm.content is not None) != (dm.reasoning_content is not None))):
+                        if dm.content is not None:
+                            c_json = json.dumps(dm.content, ensure_ascii=False)
+                            delta_s = f'{{"role": "assistant", "content": {c_json}}}'
+                        else:
+                            rc_json = json.dumps(dm.reasoning_content, ensure_ascii=False)
+                            delta_s = f'{{"role": "assistant", "reasoning_content": {rc_json}}}'
+                        if stream_output_ids is None:
+                            yield f'{_sse_head}{delta_s}{_sse_tail}'
+                        elif len(stream_output_ids) == 1:
+                            yield f'{_sse_head}{delta_s}, "output_ids": [{stream_output_ids[0]}]{_sse_tail}'
+                        else:
+                            yield f'{_sse_head}{delta_s}, "output_ids": {json.dumps(stream_output_ids)}{_sse_tail}'
+                        continue
+
                     response_json = create_stream_response_json(
                         index=0,
-                        delta_message=chunk.delta_message,
+                        delta_message=dm,
                         finish_reason=chunk.finish_reason,
                         logprobs=logprobs,
                         output_token_logprobs=output_token_logprobs,
                         routed_experts=chunk.routed_experts,
                         output_ids=stream_output_ids)
-                    if request.return_prompt_text and not prompt_text_sent:
+                    if not prompt_text_sent:
                         response_json['prompt_text'] = chat_runner.prompt_text
                         prompt_text_sent = True
-                    if request.return_token_ids and not prompt_token_ids_sent:
+                    if not prompt_token_ids_sent:
                         response_json['prompt_token_ids'] = chat_runner.prompt_token_ids
                         prompt_token_ids_sent = True
                     if chunk.cache_block_ids is not None and chunk.is_last_delta:

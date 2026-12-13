@@ -788,11 +788,19 @@ class AsyncEngine:
                         observe_output(outputs)
                     req_metrics = outputs.req_metrics
                     cached_tokens = req_metrics.cached_tokens if req_metrics is not None else 0
-                    iteration_stats = IterationStats()  # per-iteration stats
-                    specdecode_stats = SpeculativeDecodingStats(
-                        self.num_spec_token) if self.num_spec_token > 0 else None
+                    iteration_stats = None
+                    specdecode_stats = None
                     if content_stop is None:
-                        metrics_processor.queue_update((outputs, req_stats, iteration_stats, specdecode_stats))
+                        if ((metrics_processor.enable_metrics and metrics_processor.metrics_queue is not None)
+                                or 'queue_update' in metrics_processor.__dict__):
+                            iteration_stats = IterationStats()
+                            specdecode_stats = (SpeculativeDecodingStats(self.num_spec_token)
+                                                if self.num_spec_token > 0 else None)
+                            metrics_processor.queue_update((outputs, req_stats, iteration_stats, specdecode_stats))
+                    else:
+                        iteration_stats = IterationStats()  # per-iteration stats
+                        specdecode_stats = SpeculativeDecodingStats(
+                            self.num_spec_token) if self.num_spec_token > 0 else None
                     metric_output = outputs
                     try:
                         if is_error(outputs.status):
