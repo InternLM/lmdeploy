@@ -10,7 +10,7 @@ import torch
 
 from .model_inputs import get_step_ctx_manager
 
-LONG_PREFILL_TOKENS = range(512, 4353)
+LONG_PREFILL_TOKENS = range(512, 16385)
 MULTIMODAL_PREFILL_TOKENS = range(49, LONG_PREFILL_TOKENS.stop)
 
 

@@ -38,6 +38,10 @@ class CacheCheckpointInputs:
     # Host owner's access identity, echoed only after actual GPU completion.
     # Fresh on each dispatch, including delta-only decode; never persistent IDs.
     ssm_state_access_id: int | None = None
+    # Host-pinned checkpoint copy pairs: ((host_slot, gpu_unit_id), ...) and
+    # ((gpu_unit_id, host_slot), ...).
+    ssm_host_restore_pairs: tuple[tuple[int, int], ...] | None = None
+    ssm_host_save_pairs: tuple[tuple[int, int], ...] | None = None
 
     def __post_init__(self):
         if self.ssm_checkpoint_steps is not None:
@@ -79,6 +83,8 @@ class CacheCheckpointInputs:
             decode_save_plan=decode_save_plan,
             decode_save_id=self.decode_save_id,
             ssm_state_access_id=self.ssm_state_access_id,
+            ssm_host_restore_pairs=self.ssm_host_restore_pairs,
+            ssm_host_save_pairs=self.ssm_host_save_pairs,
         )
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:

@@ -50,7 +50,7 @@ class StateCheckpointRestore:
     @property
     def is_selected(self) -> bool:
         """Whether prefix matching selected a checkpoint."""
-        return self.slot >= 0
+        return self.slot >= 0 or self.node is not None
 
     def select(self, slot: int, node: Any) -> None:
         """Remember the checkpoint selected by prefix matching."""

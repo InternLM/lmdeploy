@@ -36,7 +36,7 @@ class KVBlockLifecycle:
 
     def begin_path_extension(self, node: Node):
         """Remove a leaf that is about to gain a child."""
-        if node.parent is not None and len(node.children) == 0:
+        if node.parent is not None and not node.has_children():
             self.leaves.discard(node)
 
     def commit_path_extension(self,
@@ -50,7 +50,7 @@ class KVBlockLifecycle:
         deduplication selected an existing trie block. ``free_blocks`` are
         the fresh sequence blocks replaced by that deduplication.
         """
-        if node.parent is not None and len(node.children) == 0:
+        if node.parent is not None and not node.has_children():
             self.leaves.add(node)
         if len(ref_blocks) > 0:
             self.allocator.add_ref_count(np.array(ref_blocks), 1)
@@ -59,12 +59,12 @@ class KVBlockLifecycle:
 
     @classmethod
     def _is_attached_leaf(cls, node: Node):
-        return node.is_attached() and len(node.children) == 0
+        return node.is_attached() and not node.has_children()
 
     @classmethod
     def _is_leaf_eviction_candidate(cls, node: Node):
         """Allow stale detached leaves to be pruned from the candidate set."""
-        return (node.block_id >= 0 and len(node.children) == 0
+        return (node.block_id >= 0 and not node.has_children()
                 and (node.parent is None or node.is_attached()))
 
     def _try_evict_leaf(self,
@@ -112,6 +112,7 @@ class KVBlockLifecycle:
                 return 0
             nodes.append(node)
             pending.extend(node.children.values())
+            pending.extend(node.alt_children)
         for node in reversed(nodes):
             self.leaves.discard(node)
             node.detach_leaf()
@@ -152,7 +153,7 @@ class KVBlockLifecycle:
             if parent is None or parent.parent is None:
                 # Ignore the adapter root.
                 continue
-            if len(parent.children) == 0:
+            if not parent.has_children():
                 self._add_parent_leaf_candidate(candidate_heap, parent)
 
         if len(evicted_blocks) == 0:

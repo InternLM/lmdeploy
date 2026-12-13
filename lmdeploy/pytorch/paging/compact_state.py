@@ -295,6 +295,18 @@ class SSMStateManager:
         bank.pending_checkpoint = reference
         return reference
 
+    def retain_promoted_unit(self, boundary: int) -> StateReference:
+        """Allocate one immutable trie unit for host-to-GPU checkpoint
+        promotion."""
+        if boundary <= 0:
+            raise ValueError('Promoted checkpoint boundary must be positive.')
+        if self.get_num_free_optional() == 0:
+            raise RuntimeError('No free states outside reserved decode expansion capacity.')
+        unit = self._allocate_unit()
+        unit.boundary = boundary
+        unit.phase = 'ready'
+        return self._reference(unit, 'trie')
+
     def cancel_checkpoint(self, reference: StateReference) -> None:
         """Roll back an unsubmitted reservation; queued writes need
         completion."""

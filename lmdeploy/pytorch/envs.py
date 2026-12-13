@@ -276,6 +276,10 @@ with set_envs():
     opt_ttft_short_turns = max(1, env_to_int('LMDEPLOY_PT_TTFT_SHORT_TURNS', 3))
     opt_ttft_aging_sec = env_to_float('LMDEPLOY_PT_TTFT_AGING_SEC', 2.0)
 
+    # compact SSM prefix-cache host offload & TPOT decode pacing
+    host_state_cache_slots = max(0, env_to_int('LMDEPLOY_HOST_STATE_CACHE_SLOTS', 640))
+    tpot_decode_pacing = env_to_bool('LMDEPLOY_PT_TPOT_DECODE_PACING', True)
+
 
 def get_all_envs():
     """Get all environment variables."""

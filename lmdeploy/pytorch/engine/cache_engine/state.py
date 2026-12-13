@@ -9,12 +9,15 @@ from operator import index as as_index
 import torch
 
 from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.utils import get_logger
 
 from ...config import CacheConfig, ModelConfig, SSMStateCapacity, StateCacheSpec
 from ...kv_connector.base import KVCachePool
 from .layout import CacheAllocation, CachePool, PackedStateCacheLayout
 from .schema import CacheTensorSpec, build_state_cache_tensor_specs
 from .view import NamedCacheView
+
+logger = get_logger('lmdeploy')
 
 
 def _allocate_state_caches(tensor_specs: Sequence[CacheTensorSpec], num_caches: int,
@@ -135,6 +138,7 @@ class StateCacheEngine:
                  *, compact_plan: SSMStatePlan | None = None):
         self.cache_config = cache_config
         self.compact_plan = compact_plan
+        self._host_pool: _HostCheckpointPool | None = None
         tensor_specs = build_state_cache_tensor_specs(cache_config.states_shapes,
                                                       state_specs=model_config.state_cache_specs)
 
@@ -160,6 +164,14 @@ class StateCacheEngine:
             self.allocation = CacheAllocation(
                 pools=self.unit_allocation.pools + self.auxiliary_allocation.pools,
                 tensor_views=tuple(by_name[spec.name] for spec in tensor_specs))
+            if ((cache_config.host_checkpoint_budget or 0) > 0 and self.unit_allocation.pools
+                    and self.unit_allocation.pools[0].tensor.is_cuda):
+                if len(self.unit_allocation.pools) != 1:
+                    raise ValueError('Compact host checkpoint offload requires a single packed unit pool.')
+                self._host_pool = _HostCheckpointPool(
+                    self.unit_allocation.pools[0].tensor,
+                    cache_config.host_checkpoint_budget,
+                )
         self._cache_tensors = list(self.allocation.tensor_views)
         self._slot_tensors = tuple((pool.tensor, pool.entry_axis) for pool in self.allocation.pools)
         self._checkpoint_slot_tensors = tuple((pool.tensor, pool.entry_axis) for pool in checkpoint_pools)
@@ -295,3 +307,143 @@ class StateCacheEngine:
         """Freeze accepted state rings before the next forward can overwrite
         them."""
         get_backend().get_cache_backend().copy_decode_slots(self._checkpoint_slot_tensors, plan, copy_mask)
+
+    @property
+    def has_pending_unit_d2h(self) -> bool:
+        return self._host_pool is not None and self._host_pool.has_pending_unit_d2h
+
+    def wait_pending_unit_d2h(self, stream: torch.cuda.Stream) -> None:
+        if self._host_pool is not None:
+            self._host_pool.wait_pending_unit_d2h(stream)
+
+    def restore_host_checkpoints(self, pairs: tuple[tuple[int, int], ...], stream: torch.cuda.Stream) -> None:
+        if self._host_pool is not None and pairs:
+            self._host_pool.restore(pairs, stream)
+
+    def save_host_checkpoints(self, pairs: tuple[tuple[int, int], ...], stream: torch.cuda.Stream) -> None:
+        if self._host_pool is not None and pairs:
+            self._host_pool.save(pairs, stream)
+
+
+class _HostCheckpointPool:
+    """Pinned host RAM tier for spilled and intermediate compact state units."""
+
+    _SLAB_SLOTS = 16
+    _INITIAL_SLABS = 8
+
+    def __init__(self, gpu_pool: torch.Tensor, max_slots: int):
+        if gpu_pool.ndim != 2 or gpu_pool.dtype != torch.uint8:
+            raise ValueError(
+                f'_HostCheckpointPool requires a packed 2D uint8 GPU pool, got shape={tuple(gpu_pool.shape)} '
+                f'dtype={gpu_pool.dtype}.')
+        self._gpu_pool = gpu_pool
+        self._unit_nbytes = int(gpu_pool.shape[1])
+        self._max_slots = max(0, int(max_slots))
+        self._slab_size = min(self._SLAB_SLOTS, max(1, self._max_slots))
+        self._slabs: list[torch.Tensor] = []
+        self._disabled = self._max_slots <= 0
+        self._warned_unpinned = False
+        self._d2h_stream = torch.cuda.Stream(device=gpu_pool.device)
+        self._host_d2h_events: dict[int, torch.cuda.Event] = {}
+        self._host_h2d_events: dict[int, torch.cuda.Event] = {}
+        self._unit_d2h_events: dict[int, torch.cuda.Event] = {}
+        if self._max_slots > 0:
+            max_slabs = (self._max_slots + self._slab_size - 1) // self._slab_size
+            try:
+                for _ in range(min(self._INITIAL_SLABS, max_slabs)):
+                    self._allocate_slab(allow_unpinned=False)
+            except (RuntimeError, MemoryError) as exc:
+                logger.error('Failed to allocate initial compact host checkpoint slab: %s', exc)
+                self._slabs.clear()
+                raise
+
+    @property
+    def disabled(self) -> bool:
+        return self._disabled
+
+    def _allocate_slab(self, *, allow_unpinned: bool = True) -> None:
+        slots = min(self._slab_size, self._max_slots - len(self._slabs) * self._slab_size)
+        if slots <= 0:
+            raise RuntimeError('Host checkpoint pool capacity exhausted.')
+        try:
+            self._slabs.append(torch.empty((slots, self._unit_nbytes), dtype=torch.uint8, pin_memory=True))
+            return
+        except (RuntimeError, MemoryError) as exc:
+            if not allow_unpinned:
+                raise
+            if not self._warned_unpinned:
+                logger.warning(
+                    'Pinned host checkpoint slab allocation failed (%s); falling back to pageable host memory.', exc)
+                self._warned_unpinned = True
+            try:
+                self._slabs.append(torch.empty((slots, self._unit_nbytes), dtype=torch.uint8))
+            except (RuntimeError, MemoryError) as fallback_exc:
+                logger.error('Host checkpoint slab allocation failed (%s).', fallback_exc)
+                raise
+
+    def _host_row(self, host_slot: int) -> torch.Tensor:
+        if self._disabled:
+            raise RuntimeError('Host checkpoint pool is disabled.')
+        if host_slot < 0 or host_slot >= self._max_slots:
+            raise ValueError(f'Host checkpoint slot {host_slot} out of range [0, {self._max_slots}).')
+        slab_idx = host_slot // self._slab_size
+        row_idx = host_slot % self._slab_size
+        while slab_idx >= len(self._slabs):
+            self._allocate_slab(allow_unpinned=True)
+        return self._slabs[slab_idx][row_idx]
+
+    @property
+    def has_pending_unit_d2h(self) -> bool:
+        return bool(self._unit_d2h_events)
+
+    def wait_pending_unit_d2h(self, stream: torch.cuda.Stream) -> None:
+        for uid, ev in list(self._unit_d2h_events.items()):
+            if ev.query():
+                self._unit_d2h_events.pop(uid, None)
+            else:
+                stream.wait_event(ev)
+
+    def restore(self, pairs: tuple[tuple[int, int], ...], stream: torch.cuda.Stream) -> None:
+        if self._disabled:
+            return
+        for host_slot, gpu_unit_id in pairs:
+            host_row = self._host_row(host_slot)
+            ev = self._host_d2h_events.get(host_slot)
+            if ev is not None:
+                if ev.query():
+                    self._host_d2h_events.pop(host_slot, None)
+                else:
+                    stream.wait_event(ev)
+            uev = self._unit_d2h_events.get(gpu_unit_id)
+            if uev is not None:
+                if uev.query():
+                    self._unit_d2h_events.pop(gpu_unit_id, None)
+                else:
+                    stream.wait_event(uev)
+            with torch.cuda.stream(stream):
+                self._gpu_pool[gpu_unit_id].copy_(host_row, non_blocking=True)
+            h2d_ev = torch.cuda.Event()
+            h2d_ev.record(stream)
+            self._host_h2d_events[host_slot] = h2d_ev
+
+    def save(self, pairs: tuple[tuple[int, int], ...], stream: torch.cuda.Stream) -> None:
+        if self._disabled:
+            return
+        compute_ev = torch.cuda.Event()
+        compute_ev.record(stream)
+        self._d2h_stream.wait_event(compute_ev)
+        for gpu_unit_id, host_slot in pairs:
+            host_row = self._host_row(host_slot)
+            for ev_map in (self._host_d2h_events, self._host_h2d_events):
+                ev = ev_map.get(host_slot)
+                if ev is not None:
+                    if ev.query():
+                        ev_map.pop(host_slot, None)
+                    else:
+                        self._d2h_stream.wait_event(ev)
+            with torch.cuda.stream(self._d2h_stream):
+                host_row.copy_(self._gpu_pool[gpu_unit_id], non_blocking=True)
+            done_ev = torch.cuda.Event()
+            done_ev.record(self._d2h_stream)
+            self._host_d2h_events[host_slot] = done_ev
+            self._unit_d2h_events[gpu_unit_id] = done_ev

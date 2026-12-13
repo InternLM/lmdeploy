@@ -38,6 +38,10 @@ class NodeStateCheckpoint:
     state_reference: StateReference | None = None
     # Qwen4 can continue a short restore with the producer's indexed GDN.
     indexed_gdn: bool = False
+    # Pinned host slot backing spilled or intermediate checkpoints (-1 = none).
+    host_slot: int = -1
+    # True while a host-promoted GPU slot awaits H2D copy before model read.
+    pending_h2d: bool = False
 
 
 class Node:
@@ -77,11 +81,16 @@ class Node:
         self.routed_experts = routed_experts
         self.adapter_name = adapter_name
         self.children: dict[int, Node] = {}
+        self.alt_children: list[Node] = []
         self._parent: Node | None = None
 
     @property
     def parent(self):
         return self._parent
+
+    def has_children(self) -> bool:
+        """Return whether this node has any primary or alternate children."""
+        return bool(self.children or self.alt_children)
 
     def attach_to(self, parent: Node):
         """Attach a fresh node without replacing an existing trie edge."""
@@ -92,23 +101,40 @@ class Node:
         parent.children[self.block_hash] = self
         self._parent = parent
 
+    def attach_alt_to(self, parent: Node):
+        """Attach an alternate exact-KV branch edge under parent."""
+        if self._parent is not None:
+            raise RuntimeError('Cannot reattach a prefix-cache trie node.')
+        parent.alt_children.append(self)
+        self._parent = parent
+
     def detach_leaf(self):
         """Detach an evicted leaf while preserving monotonic ancestry."""
-        if len(self.children) > 0:
+        if self.has_children():
             raise RuntimeError('Cannot detach a non-leaf prefix-cache trie node.')
         parent = self._parent
         if parent is None:
             return False
-        if parent.children.get(self.block_hash) is not self:
-            raise RuntimeError('Cannot detach an inconsistent prefix-cache trie edge.')
-        parent.children.pop(self.block_hash)
+        if parent.children.get(self.block_hash) is self:
+            parent.children.pop(self.block_hash)
+        else:
+            for idx, alt in enumerate(parent.alt_children):
+                if alt is self:
+                    parent.alt_children.pop(idx)
+                    break
+            else:
+                raise RuntimeError('Cannot detach an inconsistent prefix-cache trie edge.')
         self._parent = None
         return True
 
     def is_attached(self):
         """Check whether this node is still linked from its parent."""
         parent = self.parent
-        return parent is not None and parent.children.get(self.block_hash) is self
+        if parent is None:
+            return False
+        if parent.children.get(self.block_hash) is self:
+            return True
+        return any(alt is self for alt in parent.alt_children)
 
     def is_attached_or_root(self):
         """Check whether this node is attached or is an adapter root."""

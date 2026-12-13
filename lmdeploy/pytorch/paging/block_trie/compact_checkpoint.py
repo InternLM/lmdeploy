@@ -2,6 +2,8 @@
 """Trie ownership of direct compact units; no state snapshot copy interface."""
 from __future__ import annotations
 
+import heapq
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -10,7 +12,7 @@ from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
 
 from ..compact_state import SSMStateManager, StateAccess, StateBank, StateReference
 from .checkpoint import checkpoint_anchor_step
-from .checkpoint_lifecycle import StateCheckpointLifecycle
+from .checkpoint_lifecycle import StateCheckpointLifecycle, logger
 from .node import Node, NodeStateCheckpoint
 
 
@@ -24,6 +26,7 @@ class _DecodeCheckpointReservation:
     old_node: Node | None
     old_checkpoint: NodeStateCheckpoint | None
     published_node: Node | None = None
+    host_slot: int = -1
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,7 @@ class _ForwardCheckpointHolds:
     saves: tuple[tuple[SchedulerSequence, Node, NodeStateCheckpoint], ...]
     inputs: tuple[tuple[StateBank, StateReference], ...]
     decode_saves: tuple[_DecodeCheckpointReservation, ...] = ()
+    host_saves: tuple[tuple[SchedulerSequence, Node, NodeStateCheckpoint], ...] = ()
 
 
 class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
@@ -48,15 +52,116 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
     access holds and deferred frozen-KV tails survive until real completion.
     """
 
-    def __init__(self, *, attach_decode_checkpoint=None, exact_kv=False, **kwargs):
+    def __init__(self, *, attach_decode_checkpoint=None, attach_exact_kv_branch=None, exact_kv=False,
+                 host_checkpoint_budget: int = 0, **kwargs):
         super().__init__(**kwargs)
         if not isinstance(self._state_manager, SSMStateManager):
             raise TypeError('Compact checkpoints require the unified state owner.')
         self._attach_decode_checkpoint = attach_decode_checkpoint
+        self._attach_exact_kv_branch = attach_exact_kv_branch
         self._exact_kv = exact_kv
+        self._host_budget = max(0, int(host_checkpoint_budget or 0))
+        self._free_host_slots: list[int] = list(range(self._host_budget - 1, -1, -1))
+        self._host_nodes: dict[int, Node] = {}
+        self._allocated_host_slots: set[int] = set()
+        self._pending_host_saves: set[int] = set()
         self._retired_tails: list[NodeStateCheckpoint] = []
         self._forwards: dict[int, _ForwardCheckpointHolds] = {}
         self._failed_nodes: dict[Node, NodeStateCheckpoint] = {}
+
+    @property
+    def host_offload_enabled(self) -> bool:
+        return self._host_budget > 0 and self._prefix_cache_enabled and self._state_checkpoints_enabled
+
+    def _free_host_slot(self, host_slot: int) -> None:
+        if host_slot >= 0 and host_slot in self._allocated_host_slots:
+            self._allocated_host_slots.remove(host_slot)
+            self._host_nodes.pop(host_slot, None)
+            self._pending_host_saves.discard(host_slot)
+            self._free_host_slots.append(host_slot)
+
+    def _take_free_host_slot(self) -> int:
+        host_slot = self._free_host_slots.pop()
+        self._allocated_host_slots.add(host_slot)
+        return host_slot
+
+    def _alloc_host_slot(self) -> int:
+        if not self.host_offload_enabled:
+            return -1
+        if self._free_host_slots:
+            return self._take_free_host_slot()
+        host_only_victim = None
+        gpu_victim = None
+        for host_slot, node in self._host_nodes.items():
+            checkpoint = node.state_checkpoint
+            if checkpoint is None or host_slot in self._pending_host_saves or self.is_pinned(node):
+                continue
+            key = (checkpoint.last_access_time, host_slot)
+            if checkpoint.slot < 0:
+                if host_only_victim is None or key < host_only_victim[0]:
+                    host_only_victim = (key, host_slot, node)
+            elif gpu_victim is None or key < gpu_victim[0]:
+                gpu_victim = (key, host_slot, node)
+        if host_only_victim is not None:
+            _, host_slot, victim_node = host_only_victim
+            self.release_checkpoint(victim_node)
+            return self._take_free_host_slot()
+        if gpu_victim is not None:
+            _, host_slot, victim_node = gpu_victim
+            self._free_host_slot(host_slot)
+            victim_node.state_checkpoint.host_slot = -1
+            return self._take_free_host_slot()
+        return -1
+
+    def _promote_from_host(self, node: Node) -> bool:
+        checkpoint = node.state_checkpoint
+        if checkpoint is None or checkpoint.slot >= 0 or checkpoint.host_slot < 0:
+            return False
+        while self._state_manager.get_num_free_optional() == 0:
+            if self.evict(1) == 0:
+                return False
+        reference = self._state_manager.retain_promoted_unit(checkpoint.step)
+        checkpoint.slot = reference.unit_id
+        checkpoint.state_reference = reference
+        checkpoint.pending_h2d = True
+        return True
+
+    def _demote_to_host(self, node: Node) -> None:
+        checkpoint = node.state_checkpoint
+        if checkpoint is None or checkpoint.slot < 0 or checkpoint.host_slot < 0:
+            return
+        if checkpoint.pin_count:
+            raise RuntimeError('Cannot demote a pinned SSM prefix-cache checkpoint.')
+        reference = checkpoint.state_reference
+        checkpoint.slot = -1
+        checkpoint.state_reference = None
+        checkpoint.pending_h2d = False
+        if reference is not None:
+            if reference.phase == 'reserved':
+                self._state_manager.cancel_checkpoint(reference)
+            else:
+                self._state_manager.release_reference(reference)
+
+    def pin_restore(self, seq):
+        """Pin a matched checkpoint, promoting host-resident entries onto GPU."""
+        restore = seq.prefix_cache.restore
+        if not restore.is_selected or restore.pinned:
+            return False
+        node = restore.node
+        checkpoint = None if node is None else node.state_checkpoint
+        if checkpoint is None or not checkpoint.published:
+            return False
+        if checkpoint.slot < 0 and checkpoint.host_slot >= 0:
+            if not self._promote_from_host(node):
+                return False
+        if restore.slot < 0 and checkpoint.slot >= 0:
+            restore.slot = checkpoint.slot
+        if not self._is_published(node, restore.slot):
+            return False
+        checkpoint.pin_count += 1
+        checkpoint.last_access_time = time.perf_counter()
+        restore.pinned = True
+        return True
 
     def bind_restore(self, seq):
         """Bind a selected unit without copying; keep its KV pin until
@@ -68,18 +173,32 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         restore = seq.prefix_cache.restore
         if not restore.is_selected:
             return -1
-        if not StateCheckpointLifecycle._is_published(restore.node, restore.slot):
+        acquired = not restore.pinned
+        if acquired and not self.pin_restore(seq):
+            checkpoint = None if restore.node is None else restore.node.state_checkpoint
+            reference = None if checkpoint is None else checkpoint.state_reference
+            if (checkpoint is not None and checkpoint.published and reference is not None
+                    and reference.active and reference.phase not in ('submitted', 'ready')):
+                raise RuntimeError('Compact restore checkpoint producer failed or is not submitted.')
+            raise RuntimeError('Compact restore checkpoint is no longer published.')
+        if not self._is_published(restore.node, restore.slot):
+            if acquired:
+                restore.node.state_checkpoint.pin_count -= 1
+                restore.pinned = False
             raise RuntimeError('Compact restore checkpoint is no longer published.')
         checkpoint = restore.node.state_checkpoint
         reference = checkpoint.state_reference
         if reference is None or reference.unit_id != restore.slot or not reference.active:
+            if acquired:
+                checkpoint.pin_count -= 1
+                restore.pinned = False
             raise RuntimeError('Compact restore lost its physical unit identity.')
         if reference.phase not in ('submitted', 'ready'):
+            if acquired:
+                checkpoint.pin_count -= 1
+                restore.pinned = False
             raise RuntimeError('Compact restore checkpoint producer failed or is not submitted.')
         bank = self._state_manager.bank_for(seq)
-        acquired = not restore.pinned
-        if acquired and not self.pin_restore(seq):
-            raise RuntimeError('Compact restore checkpoint is no longer published.')
         try:
             self._state_manager.bind_input(bank, reference)
         except Exception:
@@ -88,6 +207,8 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             if acquired:
                 checkpoint.pin_count -= 1
                 restore.pinned = False
+                if checkpoint.pin_count == 0 and checkpoint.pending_h2d and checkpoint.host_slot >= 0:
+                    self._demote_to_host(restore.node)
             raise
         return reference.unit_id
 
@@ -127,6 +248,65 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         for restore in selections:
             restore.clear()
 
+    def attach_host_transfers(self, access_id, *, chunk_saves=()):
+        """Attach async D2H host shadows and intermediate chunk host saves to an
+        attached forward."""
+        if not self.host_offload_enabled or access_id not in self._forwards:
+            return ()
+        hold = self._forwards[access_id]
+        host_save_pairs = []
+        host_saves = []
+        for _, node, checkpoint in hold.saves:
+            if checkpoint.host_slot < 0:
+                host_slot = self._alloc_host_slot()
+                if host_slot >= 0:
+                    checkpoint.host_slot = host_slot
+                    self._host_nodes[host_slot] = node
+                    self._pending_host_saves.add(host_slot)
+                    host_save_pairs.append((checkpoint.slot, host_slot))
+        for reservation in hold.decode_saves:
+            if reservation.host_slot < 0:
+                host_slot = self._alloc_host_slot()
+                if host_slot >= 0:
+                    reservation.host_slot = host_slot
+                    self._pending_host_saves.add(host_slot)
+                    host_save_pairs.append((reservation.reference.unit_id, host_slot))
+        for seq, step, unit_id in chunk_saves:
+            lookahead = seq._seq_meta.prefix_cache_token_lookahead
+            if (step <= 0 or step % self._block_size or step > seq.num_valid_ids
+                    or (lookahead and (step + lookahead > seq.input_end_pos or seq.logprob_start_pos >= 0))
+                    or not seq.is_prefix_cache_boundary_safe(step)):
+                continue
+            if self._exact_kv and self._attach_exact_kv_branch is not None:
+                cursor = seq.prefix_cache.trie_cursor
+                if cursor is None or cursor.prefix_len < step:
+                    self._attach_exact_kv_branch(seq, step)
+            node = self._find_checkpoint_node(seq, step)
+            if node is None or node.state_checkpoint is not None:
+                continue
+            host_slot = self._alloc_host_slot()
+            if host_slot < 0:
+                continue
+            checkpoint = NodeStateCheckpoint(
+                slot=-1,
+                step=step,
+                frozen_block_id=-1,
+                published=False,
+                host_slot=host_slot,
+                indexed_gdn=True,
+            )
+            node.state_checkpoint = checkpoint
+            self._host_nodes[host_slot] = node
+            self._pending_host_saves.add(host_slot)
+            host_saves.append((seq, node, checkpoint))
+            host_save_pairs.append((unit_id, host_slot))
+        if host_saves:
+            self._forwards[access_id] = _ForwardCheckpointHolds(
+                hold.access, hold.restores, hold.saves, hold.inputs, hold.decode_saves,
+                hold.host_saves + tuple(host_saves),
+            )
+        return tuple(host_save_pairs)
+
     def publish_forward(self, access_id):
         """Publish only this ordered dispatch's still-owned reservations."""
         hold = self._forwards[access_id]
@@ -136,6 +316,19 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
                 self.publish_save(seq)
         for reservation in hold.decode_saves:
             self._publish_decode(reservation)
+        for seq, node, checkpoint in hold.host_saves:
+            if node.state_checkpoint is checkpoint and not checkpoint.published and node.is_attached_or_root():
+                checkpoint.exact_match_data = self._snapshot_match_data(node, seq)
+                checkpoint.published = True
+                checkpoint.last_access_time = time.perf_counter()
+                try:
+                    self._index.add(node)
+                except Exception:
+                    self._unindex_checkpoint(node)
+                    checkpoint.published = False
+                    checkpoint.exact_match_data = None
+                    checkpoint.last_access_time = 0.0
+                    raise
 
     def complete_forward(self, access_id):
         """Release exact pins after the owner has observed all-rank
@@ -146,17 +339,35 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         if not hold.access.finished:
             raise RuntimeError('Compact checkpoint pins require actual owner completion.')
         del self._forwards[access_id]
+        for _, _, checkpoint in hold.saves:
+            if checkpoint.host_slot >= 0:
+                self._pending_host_saves.discard(checkpoint.host_slot)
+        for seq, node, checkpoint in hold.host_saves:
+            if checkpoint.host_slot >= 0:
+                self._pending_host_saves.discard(checkpoint.host_slot)
+            if self._exact_kv and seq.status == MessageStatus.STOPPED and node.state_checkpoint is checkpoint:
+                self.release_checkpoint(node)
         if self._exact_kv:
             for seq, node, checkpoint in hold.saves:
                 if seq.status == MessageStatus.STOPPED and node.state_checkpoint is checkpoint:
                     self.release_checkpoint(node)
             for reservation in hold.decode_saves:
+                if reservation.host_slot >= 0:
+                    self._pending_host_saves.discard(reservation.host_slot)
                 node = reservation.published_node
                 checkpoint = None if node is None else node.state_checkpoint
+                if checkpoint is not None and checkpoint.host_slot >= 0:
+                    self._pending_host_saves.discard(checkpoint.host_slot)
                 if (reservation.seq.status == MessageStatus.STOPPED and checkpoint is not None
                         and checkpoint.state_reference.shares_storage(reservation.reference)):
                     self.release_checkpoint(node)
         if hold.decode_saves:
+            for reservation in hold.decode_saves:
+                if reservation.host_slot >= 0:
+                    self._pending_host_saves.discard(reservation.host_slot)
+                node = reservation.published_node
+                if node is not None and node.state_checkpoint is not None and node.state_checkpoint.host_slot >= 0:
+                    self._pending_host_saves.discard(node.state_checkpoint.host_slot)
             # A failed/discarded dispatch may never have reached publication.
             # Actual completion now permits releasing its reservation/old pin.
             self.discard_decode(hold.decode_saves)
@@ -214,6 +425,12 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
                 # earlier producer holds still protect their own destinations.
                 if self._state_manager.bank_for(seq).pending_checkpoint is not None:
                     continue
+                if (self._exact_kv and self._attach_exact_kv_branch is not None and step > 0
+                        and self._can_attach_exact_kv_save(seq, step)):
+                    anchor_step = checkpoint_anchor_step(step, self._block_size)
+                    cursor = seq.prefix_cache.trie_cursor
+                    if cursor is None or cursor.prefix_len < anchor_step:
+                        self._attach_exact_kv_branch(seq, anchor_step)
                 if self.reserve_save(seq, step=step) < 0:
                     continue
                 checkpoint = seq.prefix_cache.pending_save.node.state_checkpoint
@@ -227,6 +444,25 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
                 self.discard_save(seq)
             raise
         return restores, saves
+
+    def _can_attach_exact_kv_save(self, seq: SchedulerSequence, step: int) -> bool:
+        """Check save eligibility before attaching an exact-KV branch path."""
+        if not self._prefix_cache_enabled or not self._state_checkpoints_enabled:
+            return False
+        save_alignment = seq._seq_meta.prefill_save_alignment
+        if save_alignment and step % save_alignment:
+            return False
+        if seq._seq_meta.prefill_save_last_only:
+            from lmdeploy.pytorch.long_context import get_last_prefill_save_step
+            if step != get_last_prefill_save_step(seq):
+                return False
+        lookahead = seq._seq_meta.prefix_cache_token_lookahead
+        if lookahead and (step + lookahead > seq.input_end_pos or seq.logprob_start_pos >= 0):
+            return False
+        required_block_alignment = seq._seq_meta.prefix_cache_checkpoint_block_size
+        if required_block_alignment and step % required_block_alignment:
+            return False
+        return 0 < step <= seq.num_valid_ids and seq.is_prefix_cache_boundary_safe(step)
 
     def prepare_decode(self, seqs, steps):
         """Reserve upcoming AR finals without guessing their not-yet-known
@@ -311,6 +547,10 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
     def discard_decode(self, reservations):
         """Drop tentative publication, never its submitted GPU/reader holds."""
         for reservation in reservations:
+            if reservation.host_slot >= 0:
+                self._pending_host_saves.discard(reservation.host_slot)
+                self._free_host_slot(reservation.host_slot)
+                reservation.host_slot = -1
             reference = reservation.reference
             if reference.active:
                 if reference.phase == 'reserved':
@@ -343,7 +583,11 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             if node is None or node.state_checkpoint is not None:
                 return  # Existing identical publication wins without being overwritten.
             checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=reference.boundary,
-                                             frozen_block_id=-1, state_reference=reference)
+                                             frozen_block_id=-1, state_reference=reference,
+                                             host_slot=reservation.host_slot)
+            if reservation.host_slot >= 0:
+                self._host_nodes[reservation.host_slot] = node
+                reservation.host_slot = -1
             node.state_checkpoint = checkpoint
             try:
                 self._publish_checkpoint(node, seq)
@@ -374,7 +618,16 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             for _, node, checkpoint in hold.saves:
                 if node.state_checkpoint is checkpoint:
                     self._withdraw_failed_checkpoint(node)
+            for _, node, checkpoint in hold.host_saves:
+                if checkpoint.host_slot >= 0:
+                    self._pending_host_saves.discard(checkpoint.host_slot)
+                if node.state_checkpoint is checkpoint:
+                    self._withdraw_failed_checkpoint(node)
             for reservation in hold.decode_saves:
+                if reservation.host_slot >= 0:
+                    self._pending_host_saves.discard(reservation.host_slot)
+                    self._free_host_slot(reservation.host_slot)
+                    reservation.host_slot = -1
                 node = reservation.published_node
                 checkpoint = None if node is None else node.state_checkpoint
                 if (checkpoint is not None
@@ -406,9 +659,53 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         return super().release_stale_checkpoint(node, reason)
 
     def unpin_restore(self, seq):
+        node = seq.prefix_cache.restore.node
         changed = super().unpin_restore(seq)
+        if changed and node is not None:
+            checkpoint = node.state_checkpoint
+            if (checkpoint is not None and checkpoint.pin_count == 0
+                    and checkpoint.pending_h2d and checkpoint.host_slot >= 0):
+                self._demote_to_host(node)
         self.collect_completed()
         return changed
+
+    def evict(self, max_num_checkpoints: int):
+        """Evict published GPU checkpoints, demoting host-backed entries."""
+        return self._evict_checkpoints(self._index.unique_nodes(), max_num_checkpoints, demote_to_host=True)
+
+    def evict_frozen_checkpoints(self, max_num_blocks: int):
+        """Evict checkpoints that each release one frozen KV block."""
+        nodes = (node for node in self._index.unique_nodes()
+                 if node.state_checkpoint is not None and node.state_checkpoint.frozen_block_id >= 0)
+        return self._evict_checkpoints(nodes, max_num_blocks, demote_to_host=False)
+
+    def _evict_checkpoints(self, nodes, limit: int, *, demote_to_host: bool = False):
+        if not self._state_checkpoints_enabled or limit <= 0:
+            return 0
+
+        candidates = [(node.state_checkpoint.last_access_time, id(node), node) for node in nodes
+                      if self._is_evictable_checkpoint(node)]
+        heapq.heapify(candidates)
+        evicted = 0
+        while candidates and evicted < limit:
+            _, _, node = heapq.heappop(candidates)
+            if not self._is_evictable_checkpoint(node):
+                continue
+            checkpoint = node.state_checkpoint
+            if demote_to_host and self._host_budget > 0 and checkpoint.host_slot >= 0:
+                logger.debug('Demote SSM prefix-cache checkpoint to host: adapter=%s step=%s state_idx=%s '
+                             'host_slot=%s', node.adapter_name, checkpoint.step, checkpoint.slot, checkpoint.host_slot)
+                self._demote_to_host(node)
+                evicted += 1
+                continue
+            logger.debug('Evict SSM prefix-cache checkpoint: adapter=%s step=%s state_idx=%s block_id=%s',
+                         node.adapter_name, checkpoint.step, checkpoint.slot, checkpoint.frozen_block_id)
+            has_frozen_tail = checkpoint.frozen_block_id >= 0
+            self.release_checkpoint(node)
+            if has_frozen_tail:
+                self.num_frozen_blocks_evicted += 1
+            evicted += 1
+        return evicted
 
     def collect_completed(self):
         """Release retired partial-KV tails only after owner-reported
@@ -535,9 +832,19 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             return
         if checkpoint.pin_count:
             raise RuntimeError('Cannot release a pinned SSM prefix-cache checkpoint.')
+        if checkpoint.host_slot >= 0:
+            self._pending_host_saves.discard(checkpoint.host_slot)
+            self._free_host_slot(checkpoint.host_slot)
+            checkpoint.host_slot = -1
+        checkpoint.pending_h2d = False
         reference = checkpoint.state_reference
         if reference is None:
-            raise RuntimeError('Compact trie checkpoint lost its physical reference.')
+            self._unindex_checkpoint(node)
+            self._failed_nodes.pop(node, None)
+            node.state_checkpoint = None
+            if checkpoint.frozen_block_id >= 0:
+                self._allocator.free(np.array([checkpoint.frozen_block_id], dtype=np.int64))
+            return
         self._unindex_checkpoint(node)
         self._failed_nodes.pop(node, None)
         node.state_checkpoint = None

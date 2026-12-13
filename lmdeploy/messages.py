@@ -521,6 +521,11 @@ class PytorchEngineConfig:
         prefix_cache_state_budget: Extra SSM state-cache slots budgeted for
             prefix-cache checkpoints. 0 adds no extra slots, but SSM
             checkpoints may still borrow idle runtime state slots.
+        host_checkpoint_budget: Maximum number of pinned host-RAM checkpoint
+            slots for compact SSM state offloading when prefix caching is
+            enabled. ``None`` (default) auto-sizes from
+            ``LMDEPLOY_HOST_STATE_CACHE_SLOTS`` capped to available host RAM;
+            ``0`` disables host offloading.
         prefix_cache_decode_state_interval: Token interval for SSM decode
             checkpoints. With prefix_cache_decode_save_first, count from the
             last successfully saved decode checkpoint; otherwise use absolute token positions.
@@ -620,6 +625,7 @@ class PytorchEngineConfig:
     thread_safe: bool = False
     enable_prefix_caching: bool = False
     prefix_cache_state_budget: int = 0
+    host_checkpoint_budget: int | None = None
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
     prefill_save_alignment: int = 1024
@@ -687,6 +693,8 @@ class PytorchEngineConfig:
                 or self.piecewise_cudagraph_max_tokens > 0), 'invalid piecewise_cudagraph_max_tokens'
         assert self.num_gpu_blocks >= 0, 'invalid num_gpu_blocks'
         assert self.prefix_cache_state_budget >= 0, 'invalid prefix_cache_state_budget'
+        assert self.host_checkpoint_budget is None or self.host_checkpoint_budget >= 0, (
+            'invalid host_checkpoint_budget')
         assert self.prefix_cache_decode_state_interval >= 0, 'invalid prefix_cache_decode_state_interval'
         assert self.prefill_save_alignment > 0, 'invalid prefill_save_alignment'
         assert self.mooncake_state_save_slots > 0, 'invalid mooncake_state_save_slots'

@@ -139,7 +139,8 @@ class Scheduler:
                                    block_size=scheduler_block_size,
                                    enabled=self.cache_config.enable_prefix_caching,
                                    checkpoint_state_manager=checkpoint_state_manager,
-                                   exact_kv=cache_config.prefix_cache_exact_kv)
+                                   exact_kv=cache_config.prefix_cache_exact_kv,
+                                   host_checkpoint_budget=cache_config.host_checkpoint_budget or 0)
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
             block_manager=self.block_manager,

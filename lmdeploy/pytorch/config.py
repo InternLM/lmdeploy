@@ -179,6 +179,7 @@ class CacheConfig:
     window_size: int = -1
     cache_max_entry_count: float = 0.8
     max_prefill_token_num: int = 8192
+    session_len: int | None = None
     cudagraph_capture_batch_sizes: list[int] | None = None
     enable_prefix_caching: bool = False
     quant_policy: QuantPolicy = QuantPolicy.NONE
@@ -187,6 +188,7 @@ class CacheConfig:
     # Internal geometry derived from the model/backend state layout at startup.
     compact_state_capacity: 'SSMStateCapacity | None' = None
     prefix_cache_state_budget: int = 0
+    host_checkpoint_budget: int | None = None
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
     prefill_save_alignment: int = 1024
@@ -216,6 +218,8 @@ class CacheConfig:
         """Post init."""
         assert self.dcp >= 1, 'invalid dcp'
         assert self.prefix_cache_state_budget >= 0, 'invalid prefix_cache_state_budget'
+        assert self.host_checkpoint_budget is None or self.host_checkpoint_budget >= 0, (
+            'invalid host_checkpoint_budget')
         assert self.prefix_cache_decode_state_interval >= 0, 'invalid prefix_cache_decode_state_interval'
         assert self.prefill_save_alignment > 0, 'invalid prefill_save_alignment'
         assert self.mooncake_state_save_slots > 0, 'invalid mooncake_state_save_slots'
