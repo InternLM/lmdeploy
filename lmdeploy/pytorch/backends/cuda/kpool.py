@@ -11,7 +11,7 @@ import torch
 from torch import Tensor
 
 from lmdeploy.pytorch import envs as _envs
-from lmdeploy.pytorch.distributed import get_dcp_world_rank
+from lmdeploy.pytorch.distributed import get_dcp_world_rank, get_dist_manager
 from lmdeploy.pytorch.kernels.cuda.fill_kv_cache import fill_indexed_key_cache
 from lmdeploy.pytorch.kernels.cuda.flatten_kv_cache import flatten_kv_cache
 from lmdeploy.pytorch.kernels.cuda.kpool import (
@@ -84,6 +84,15 @@ def kpool_prefill_metadata_cuda(q_seqlens, kv_seqlens, block_offsets, rows, pool
     if tail_pages > blocks.size(1):
         blocks = torch.nn.functional.pad(blocks, (0, tail_pages - blocks.size(1)))
     return KPoolPrefillMetadata(counts, starts, seq, lengths, query_starts, query_ends, blocks)
+
+
+def kpool_should_score() -> bool:
+    """Every DCP rank scores its shard.
+
+    Replicated pools only need attention TP rank zero.
+    """
+    ctx = get_dist_manager().current_context()
+    return ctx.dist_config.dcp > 1 or ctx.attn_tp_group.rank == 0
 
 
 def kpool_decode_metadata_cuda(attn_metadata, rows, pool_size, with_scores=True, *, page_size=64,

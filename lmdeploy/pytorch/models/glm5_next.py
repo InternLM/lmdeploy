@@ -31,6 +31,7 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_score_paged_cuda,
     kpool_select_groups_cuda,
     kpool_select_prefill_cuda,
+    kpool_should_score,
     kpool_write_token_cache_cuda,
     validate_kpool_group_topk,
 )
@@ -1122,7 +1123,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         dist_ctx = get_dist_manager().current_context()
         tp_group = dist_ctx.attn_tp_group
         dcp_manager = dist_ctx.dcp_manager if get_dcp_world_rank()[0] > 1 else None
-        score_local_pools = dcp_manager is not None or tp_group.rank == 0
+        score_local_pools = kpool_should_score()
         total_rows = hidden_states.size(1)
         output_width = self.index_topk + self.index_kpool - 1
         expand_pool_ids = attn_metadata.is_decoding or (hidden_states.is_cuda and dist_ctx.dist_config.attn_tp > 1)
@@ -1684,7 +1685,7 @@ class Glm5NextModel(nn.Module):
             if attn_metadata.is_decoding:
                 kpool_metadata = kpool_decode_metadata_cuda(
                     attn_metadata, hidden_states.size(1), self.config.index_kpool,
-                    not kpool_all_fit and (get_dcp_world_rank()[0] > 1 or get_tp_world_rank('attn')[1] == 0),
+                    with_scores=not kpool_all_fit and kpool_should_score(),
                     page_size=page_size,
                     dense_topk=self.config.index_topk if kpool_all_fit else None)
             else:

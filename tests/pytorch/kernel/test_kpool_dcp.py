@@ -17,20 +17,26 @@ def _check_selection(rank, token_topk=2048):
     from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
 
     device = torch.device('cuda', rank)
-    manager = get_dcp_manager()
     group_topk = token_topk // 4
-    manager.prepare_candidate_gather(group_topk)
     size, local_rank = get_dcp_world_rank()
+    if size > 1:
+        get_dcp_manager().prepare_candidate_gather(group_topk)
+    group_id = rank // size if size > 1 else 0
     query = torch.ones(1, 1, 32, 128, device=device, dtype=torch.bfloat16)
     weights = torch.ones(1, 1, 32, device=device)
-    indexer = SimpleNamespace(cache_dtype=torch.bfloat16, project_query=lambda _: query,
+
+    def project_query(_):
+        assert size > 1 or rank == 0, 'Only TP rank zero should score replicated pools'
+        return query
+
+    indexer = SimpleNamespace(cache_dtype=torch.bfloat16, project_query=project_query,
                               project_head_gate=lambda _: weights, softmax_scale=1.)
     attention = SimpleNamespace(indexer=indexer, index_kpool=4, index_topk=token_topk)
     for length in (7, 8, 9, 127, 128, 129, *range(token_topk, token_topk + 5), 4 * token_topk + 3):
         groups, tail = divmod(length, 4)
         global_ids = torch.arange(groups, device=device)
         # Equal scores at the cutoff exercise the DCP1 lower-id tie rule.
-        scores = (global_ids * 19 + 5 + rank // size * 11) % 37
+        scores = (global_ids * 19 + 5 + group_id * 11) % 37
         pages = max((groups + 15) // 16, 1)
         table = torch.arange(pages - 1, -1, -1, device=device, dtype=torch.int32)[None]
         packed = torch.zeros(pages, 16, 1, 260, device=device, dtype=torch.uint8)
@@ -47,6 +53,10 @@ def _check_selection(rank, token_topk=2048):
         tokens = torch.cat((tokens, torch.arange(groups * 4, groups * 4 + tail, device=device)))
         expected = torch.full_like(actual, -1)
         expected[0, :tokens.numel()] = tokens
+        if size == 1:
+            # The TP broadcast preserves the selector's unsorted pool order.
+            torch.testing.assert_close(actual.sort().values, expected.sort().values, rtol=0, atol=0)
+            continue
         torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f'rank={rank}, length={length}')
         # The unsharded selector must choose the same multiset; only the order differs.
         unsharded = torch.zeros_like(packed)
@@ -431,8 +441,8 @@ def test_kpool_dcp_against_unsharded_reference(tmp_path, case):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4 or any(torch.cuda.get_device_capability(i)[0] != 9 for i in range(4)),
                     reason='requires four Hopper CUDA devices')
-@pytest.mark.parametrize('dcp', [2, 4])
-def test_distributed_selection_stays_within_each_dcp_group(tmp_path, dcp):
+@pytest.mark.parametrize('dcp', [1, 2, 4])
+def test_distributed_kpool_selection(tmp_path, dcp):
     mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), 'topk', 4, dcp), nprocs=4)
 
 
