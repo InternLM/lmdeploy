@@ -465,10 +465,15 @@ class Engine(EngineBase):
         valid_reqs = []
         for req in reqs:
             req_data = req.data
+            sampling_param = req_data['sampling_param']
+            if self.specdecode_config is not None and getattr(sampling_param, 'logprob_start_len', -1) >= 0:
+                self._response(req.resp, ResponseType.NOT_SUPPORTED,
+                               err_msg='logprob_start_len is not supported with speculative decoding.')
+                continue
             if self._is_dflash2():
                 from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_sampling
                 try:
-                    validate_dflash2_sampling(req_data['sampling_param'])
+                    validate_dflash2_sampling(sampling_param)
                 except ValueError as exc:
                     self._response(req.resp, ResponseType.NOT_SUPPORTED, err_msg=str(exc))
                     continue
@@ -477,7 +482,7 @@ class Engine(EngineBase):
                 self._response(req.resp, ResponseType.SESSION_NOT_EXIST)
                 continue
             if self.specdecode_config is not None and self.specdecode_config.method in ('dflash', 'dspark'):
-                fmt = req_data['sampling_param'].response_format
+                fmt = sampling_param.response_format
                 if fmt and (not isinstance(fmt, dict) or fmt.get('type', 'text') != 'text'):
                     self._response(req.resp, ResponseType.NOT_SUPPORTED,
                                    err_msg=f'{self.specdecode_config.method} does not support guided decoding.')

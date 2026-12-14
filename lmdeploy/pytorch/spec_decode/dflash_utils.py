@@ -221,8 +221,8 @@ def uses_paired_dflash2_store(model_config, cache_config, specdecode_config) -> 
 def validate_dflash2_prefix_config(model_config, cache_config, dist_config, specdecode_config) -> bool:
     """Admit only prefill checkpoints of the compact Flash/DFlash2 pair.
 
-    Target and draft use the same logical page table. The normal model-agent completion follows draft context
-    materialization; scoring batches suppress reservations in InputsMaker instead of publishing target-only checkpoints.
+    Target and draft use the same logical page table. Model-agent completion follows draft context materialization;
+    request admission rejects input scoring before it can publish target-only pages.
     """
     spec = specdecode_config
     paired_store = uses_paired_dflash2_store(model_config, cache_config, spec)

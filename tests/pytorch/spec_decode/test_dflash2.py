@@ -386,3 +386,49 @@ def test_python_response_format_admission(response_format):
     else:
         engine._response.assert_not_called()
         engine._add_message.assert_called_once()
+
+
+@pytest.mark.parametrize('method,architecture', [
+    ('dflash', 'DFlash2DraftModel'),
+    ('dflash', 'DFlashDraftModel'),
+    ('dspark', 'DSparkDraftModel'),
+    ('qwen3_5_mtp', 'Qwen3_5MTP'),
+    (None, None),
+])
+@pytest.mark.parametrize('start,prompt_len', [(0, 4), (1024, 1100)])
+def test_python_input_scoring_admission(method, architecture, start, prompt_len):
+    from unittest.mock import Mock, call
+
+    from lmdeploy.messages import GenerationConfig, ResponseType
+    from lmdeploy.pytorch.engine.engine import Engine
+    from lmdeploy.pytorch.messages import SamplingParam
+
+    engine = Engine.__new__(Engine)
+    engine.specdecode_config = None if method is None else SimpleNamespace(
+        method=method, model_config=SimpleNamespace(hf_config=config(architectures=[architecture])))
+    engine.scheduler = Mock()
+    engine._response = Mock()
+    engine._add_message = Mock()
+
+    def request(session_id, gen_config):
+        return SimpleNamespace(data=dict(session_id=session_id,
+                                         token_ids=[1] * prompt_len,
+                                         sampling_param=SamplingParam.from_gen_config(gen_config)),
+                               resp=object())
+
+    scoring = request(1, GenerationConfig(max_new_tokens=0, logprobs=0, logprob_start_len=start))
+    generation = request(2, GenerationConfig(max_new_tokens=1, logprobs=1))
+    engine._on_add_message([scoring, generation])
+
+    if method is not None:
+        # Even the first chunk of the long scoring prompt must not reach the
+        # scheduler: those target-only pages could outlive cancellation.
+        engine._response.assert_called_once_with(
+            scoring.resp, ResponseType.NOT_SUPPORTED,
+            err_msg='logprob_start_len is not supported with speculative decoding.')
+        engine.scheduler.get_session.assert_called_once_with(2)
+        engine._add_message.assert_called_once_with([generation])
+    else:
+        engine._response.assert_not_called()
+        assert engine.scheduler.get_session.call_args_list == [call(1), call(2)]
+        engine._add_message.assert_called_once_with([scoring, generation])
