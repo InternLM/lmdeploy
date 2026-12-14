@@ -403,7 +403,7 @@ class DistConfig:
             # build; reject it here so every route fails loudly at config.
             raise ValueError(
                 f'moe_tp {self.moe_tp} is not supported with ep {ep}: expert '
-                'parallelism requires moe_tp=1.')
+                'parallelism requires moe_tp_size=1.')
 
         # world_size
         world_size = ep if ep > 1 else max(self.mlp_tp, self.moe_tp)
