@@ -46,11 +46,13 @@ class RejectionSampler(nn.Module):
         bonus_logits = target_logits[:, -1]
         bonus_token_ids = FusedLogitsProcessor(
             bonus_sampling_inputs).sampling(bonus_logits)
-        # Verification/recovery must use the AR sampling distribution too.
-        # Filter out of place so bonus sampling and returned logits are intact.
-        filtered_logits = FusedLogitsProcessor(
-            expanded_sampling_inputs).filter_logits(target_logits.flatten(0, 1))
-        target_draft_logits = filtered_logits.view_as(target_logits)[:, :-1].contiguous()
+        # Bonus sampling above consumes the original logits and applies its
+        # policy once. Verification must use that same filtered target p, not
+        # softmax over the unfiltered vocabulary. Filter expanded rows together
+        # to preserve their policy alignment; discard the filtered bonus row.
+        filtered_logits = FusedLogitsProcessor(expanded_sampling_inputs).filter_logits(
+            target_logits.flatten(0, 1)).view_as(target_logits)
+        target_draft_logits = filtered_logits[:, :-1]
 
         is_greedy = None
         if bonus_sampling_inputs.has_greedy:
@@ -60,9 +62,14 @@ class RejectionSampler(nn.Module):
         if is_greedy is not None:
             assert is_greedy.shape == (batch_size, ), (
                 'rejection sampling requires one greedy-policy value per request')
+            # topk/sort can order tied maxima differently from argmax. Preserve
+            # the original verification logits for greedy rows in mixed batches,
+            # just as the all-greedy fast path does; only random rows need filters.
+            target_draft_logits = target_logits[:, :-1].where(
+                is_greedy[:, None, None], target_draft_logits)
 
         return self._impl.forward(
-            target_draft_logits,
+            target_draft_logits.contiguous(),
             draft_token_ids,
             bonus_token_ids,
             is_greedy=is_greedy,
