@@ -318,6 +318,8 @@ def test_fp8_gemm_nt_swapab_operand_contract():
         (a, b, out[:, :-1], 'matching dimensions'),
         ((aq, sa[:3]), b, out, 'a_scale'),
         ((aq, sa[:, 0]), b, out, 'a_scale'),
+        ((aq, sa.contiguous()), b, out, 'A scales must be column-major'),
+        ((aq, sa[:, :1].expand(4, 2)), b, out, 'A scales must be column-major'),
         (a, (bq, sb[:1]), out, 'b_scale'),
         (a, (bq, sb[:, :1]), out, 'b_scale'),
         ((aq.cpu(), sa), b, out, 'same CUDA device'),

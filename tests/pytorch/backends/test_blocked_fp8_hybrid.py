@@ -306,7 +306,8 @@ def test_hopper_hybrid_small_m_matches_deepgemm_and_zero_m(in_features: int, out
     if m > 0:
         assert _calc_diff(out_hybrid, out_base) < 1e-3
 
-        expected_bn = 8 if m <= 8 else (16 if m <= 16 and out_features <= 16384 and in_features <= 8192 else 0)
+        expected_bn = 8 if m <= 8 else (
+            16 if m <= 16 and out_features <= 16384 and (in_features <= 8192 or out_features <= 8192) else 0)
         if expected_bn:
             hybrid._warmup_swapab = True
             try:

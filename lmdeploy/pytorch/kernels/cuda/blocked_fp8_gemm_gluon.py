@@ -1914,6 +1914,8 @@ def fp8_gemm_nt_swapab(
     for name, scale, rows in (('a_scale', a_scale, m), ('b_scale', b_scale, triton.cdiv(n, SCALE_BLOCK_N))):
         if scale.ndim != 2 or scale.size(0) < rows or scale.size(1) < k_blocks:
             raise ValueError(f'{name} must cover [{rows}, {k_blocks}], got {tuple(scale.shape)}')
+    if a_scale.stride(0) != 1 or a_scale.stride(1) <= 0:
+        raise ValueError(f'A scales must be column-major with positive strides, got {a_scale.stride()}')
 
     if split_k is not None and not 1 <= split_k <= k_blocks:
         raise ValueError(f'split_k must be between 1 and {k_blocks}, got {split_k}')
