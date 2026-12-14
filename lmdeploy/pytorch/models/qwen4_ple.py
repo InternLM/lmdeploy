@@ -5,6 +5,7 @@
 
 import math
 import re
+from functools import cache
 from itertools import accumulate
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,27 @@ PLE_CONV_STATE = 'qwen4_ple_conv'
 _TABLE_WEIGHT = 'ple_embedding.ngram_embedding.weight'
 _TABLE_SHARD = re.compile(r'ple_embedding\.ngram_embedding\.shard_([0-9]+)\.weight')
 _UNQUANTIZED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+@cache
+def _cached_arange(start: int, end: int, device: torch.device) -> torch.Tensor:
+    return torch.arange(start, end, device=device)
+
+
+@cache
+def _get_ple_side_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
+
+
+@cache
+def _get_ple_side_stream2(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
+
+
+def warm_ple_graph_streams(device: torch.device) -> None:
+    if device.type == 'cuda':
+        _get_ple_side_stream(device)
+        _get_ple_side_stream2(device)
 
 
 def ple_layer_indices(config) -> list[int]:
@@ -163,6 +185,24 @@ class _NGramEmbedding(nn.Module):
     def forward(self, input_ids: torch.Tensor, previous_ids: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         """Hash the current token and its history, then gather and scale the
         selected rows."""
+        if input_ids.is_cuda and torch.version.cuda is not None and not torch.is_grad_enabled():
+            from ..kernels.cuda.qwen4_ple import try_ple_ngram_embed
+
+            scale = getattr(self.ngram_embedding, 'weight_scale', None)
+            fused = try_ple_ngram_embed(
+                input_ids,
+                previous_ids,
+                self.layer_multipliers,
+                self.ngram_heads_offsets,
+                self.ngram_heads_vocab_sizes,
+                self.ngram_embedding.weight,
+                scale,
+                self.eos_token_id,
+                self.heads_per_ngram,
+                dtype,
+            )
+            if fused is not None:
+                return fused
         row_ids = self.hash_ids(input_ids, previous_ids).flatten()
         weight = self.ngram_embedding.weight
         if weight.dtype == torch.float8_e4m3fn:
@@ -233,7 +273,7 @@ class _PLEBatch:
         A prefill may also publish a window at its interior checkpoint offset. Valid writes use positive slot IDs.
         """
         width = cache.shape[1]
-        lags = torch.arange(-width, 0, device=source.device)
+        lags = _cached_arange(-width, 0, source.device)
 
         def write(destinations, boundaries):
             valid = (destinations > 0) & (boundaries > 0) & (self.input_states >= 0)
@@ -254,6 +294,19 @@ class _PLEBatch:
             offset = prefill.checkpoint_offsets
             valid = (ids != self.output_states) & (ids != self.input_states) & (offset <= self.lengths)
             write(ids.masked_fill(~valid, -1), offset.clamp_min(0).minimum(self.lengths))
+
+
+class _PLEFastRMSNorm(GroupedGemmaRMSNorm):
+    """Fused GroupedGemmaRMSNorm for Qwen4 PLE key and query projections."""
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda and torch.version.cuda is not None and not torch.is_grad_enabled():
+            from ..kernels.cuda.qwen4_ple import try_ple_grouped_gemma_rmsnorm
+
+            result = try_ple_grouped_gemma_rmsnorm(hidden_states, self.weight, self.hidden_size, self.eps)
+            if result is not None:
+                return result
+        return super().forward(hidden_states)
 
 
 class _PLEConvRMSNorm(GroupedGemmaRMSNorm):
@@ -297,8 +350,8 @@ class Qwen4PLE(nn.Module):
         self.key_proj = nn.Linear(config.ple_embed_dim, hyper_size, bias=False, dtype=dtype, device=device)
         self.value_proj = nn.Linear(config.ple_embed_dim, self.hidden_size, bias=False, dtype=dtype, device=device)
         norm_args = (self.hidden_size, self.hc_count, config.rms_norm_eps, dtype, device)
-        self.norm_key = GroupedGemmaRMSNorm(*norm_args)
-        self.norm_query = GroupedGemmaRMSNorm(*norm_args)
+        self.norm_key = _PLEFastRMSNorm(*norm_args)
+        self.norm_query = _PLEFastRMSNorm(*norm_args)
         self.norm_conv = _PLEConvRMSNorm(*norm_args)
         self.conv1d = nn.Conv1d(hyper_size, hyper_size, config.ple_conv_kernel_size, dilation=self.dilation,
                                 groups=hyper_size, bias=False, dtype=dtype, device=device)
@@ -357,15 +410,41 @@ class Qwen4PLE(nn.Module):
         self.validate_weights_loaded()
         self._loaded_weights.clear()
         self._loaded_shards.clear()
+        warm_ple_graph_streams(self.key_proj.weight.device)
 
-    def _gate(self, hidden_states: torch.Tensor, embeddings: torch.Tensor) -> torch.Tensor:
-        key = self.norm_key(self.key_proj(embeddings))
-        query = self.norm_query(hidden_states)
+    def _gate(self, hidden_states: torch.Tensor, embeddings: torch.Tensor, *,
+              query: torch.Tensor | None = None, side_stream: torch.cuda.Stream | None = None) -> torch.Tensor:
+        if side_stream is not None:
+            main_stream = torch.cuda.current_stream(hidden_states.device)
+            start_ev = torch.cuda.Event()
+            start_ev.record(main_stream)
+            side_stream.wait_event(start_ev)
+            embeddings.record_stream(side_stream)
+            with torch.cuda.stream(side_stream):
+                value = self.value_proj(embeddings)
+            value.record_stream(main_stream)
+            done_ev = torch.cuda.Event()
+            done_ev.record(side_stream)
+            key = self.norm_key(self.key_proj(embeddings))
+            if query is None:
+                query = self.norm_query(hidden_states)
+            main_stream.wait_event(done_ev)
+        else:
+            key = self.norm_key(self.key_proj(embeddings))
+            if query is None:
+                query = self.norm_query(hidden_states)
+            value = self.value_proj(embeddings)
+
+        if hidden_states.is_cuda and torch.version.cuda is not None and not torch.is_grad_enabled():
+            from ..kernels.cuda.qwen4_ple import try_ple_gate_dot_scale
+
+            fused = try_ple_gate_dot_scale(key, query, value, self.hidden_size, self.hc_count)
+            if fused is not None:
+                return fused
         products = (key * query).unflatten(-1, (self.hc_count, self.hidden_size))
         dot = products.sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
         gate = torch.sigmoid(dot.sign() * dot.abs().clamp_min(1e-6).sqrt())
-        value = self.value_proj(embeddings).unsqueeze(-2)
-        return (gate * value).flatten(-2)
+        return (gate * value.unsqueeze(-2)).flatten(-2)
 
     def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor, context: 'StepContext') -> torch.Tensor:
         """Add the PLE update to ``[..., hc_count * hidden_size]`` activations.
@@ -388,18 +467,77 @@ class Qwen4PLE(nn.Module):
             raise ValueError('Qwen4 PLE requires named request state caches.')
         token_cache = context.named_state_caches.layer(PLE_TOKEN_STATE, self.layer_idx)
         conv_cache = context.named_state_caches.layer(PLE_CONV_STATE, self.layer_idx)
-        batch = _PLEBatch(context, input_ids)
 
-        token_width = self.dilation - 1
-        token_source = batch.with_history(input_ids, token_cache, self.ple_embedding.eos_token_id)
-        lags = torch.arange(1, self.dilation, device=input_ids.device)
-        past_ids = token_source[batch.indices(batch.token_rows[:, None], batch.token_positions[:, None] - lags,
-                                              token_width)]
+        batch_cache = getattr(context, '_qwen4_ple_batch_cache', None)
+        if batch_cache is not None:
+            cache_key = (id(input_ids), input_ids.data_ptr(), input_ids.numel())
+            batch = batch_cache.get(cache_key)
+            if batch is None:
+                batch = _PLEBatch(context, input_ids)
+                batch_cache[cache_key] = batch
+        else:
+            batch = _PLEBatch(context, input_ids)
+
+        capturing = hidden.is_cuda and torch.cuda.is_current_stream_capturing()
+        side_stream = _get_ple_side_stream(hidden.device) if capturing else None
+        side_stream2 = _get_ple_side_stream2(hidden.device) if capturing else None
+        main_stream = torch.cuda.current_stream(hidden.device) if capturing else None
+        query = None
+        query_ev = None
+        if capturing:
+            start_ev = torch.cuda.Event()
+            start_ev.record(main_stream)
+            side_stream.wait_event(start_ev)
+            hidden.record_stream(side_stream)
+            with torch.cuda.stream(side_stream):
+                query = self.norm_query(hidden)
+            query.record_stream(main_stream)
+            query_ev = torch.cuda.Event()
+            query_ev.record(side_stream)
+
+        is_single_decode = (batch.prefill is None and input_ids.numel() == batch.lengths.numel()
+                            and self.dilation == 3 and hidden.is_cuda and torch.version.cuda is not None
+                            and not torch.is_grad_enabled())
+        past_ids = None
+        token_saved = False
+        token_save_ev = None
+        if is_single_decode:
+            from ..kernels.cuda.qwen4_ple import ple_decode_token_save, try_ple_decode_token_read
+
+            past_ids = try_ple_decode_token_read(
+                input_ids, token_cache, batch.input_states, batch.has_history, self.ple_embedding.eos_token_id)
+            if past_ids is not None:
+                if capturing:
+                    save_start_ev = torch.cuda.Event()
+                    save_start_ev.record(main_stream)
+                    side_stream2.wait_event(save_start_ev)
+                    input_ids.record_stream(side_stream2)
+                    past_ids.record_stream(side_stream2)
+                    with torch.cuda.stream(side_stream2):
+                        ple_decode_token_save(
+                            input_ids, past_ids, token_cache, batch.output_states, batch.lengths, batch.input_states)
+                    token_save_ev = torch.cuda.Event()
+                    token_save_ev.record(side_stream2)
+                else:
+                    ple_decode_token_save(
+                        input_ids, past_ids, token_cache, batch.output_states, batch.lengths, batch.input_states)
+                token_saved = True
+
+        if past_ids is None:
+            token_width = self.dilation - 1
+            token_source = batch.with_history(input_ids, token_cache, self.ple_embedding.eos_token_id)
+            lags = _cached_arange(1, self.dilation, input_ids.device)
+            past_ids = token_source[batch.indices(batch.token_rows[:, None], batch.token_positions[:, None] - lags,
+                                                  token_width)]
+
         embeddings = self.ple_embedding(input_ids, past_ids, hidden.dtype)
-        gated_value = self._gate(hidden, embeddings)
+        if query_ev is not None:
+            main_stream.wait_event(query_ev)
+        gated_value = self._gate(hidden, embeddings, query=query, side_stream=side_stream)
         conv_input = self.norm_conv(gated_value)
 
         output = None
+        conv_saved = False
         if (hidden.is_cuda and torch.version.cuda is not None and self.dilation == 3 and batch.prefill is not None
                 and batch.prefill.checkpoint_ids is None and batch.lengths.numel() == 1 and not context.is_dummy
                 and input_ids.numel() == context.max_q_seqlen and input_ids.numel() in qwen4_prefill_tokens(context)):
@@ -407,6 +545,17 @@ class Qwen4PLE(nn.Module):
 
             output = try_ple_prefill_conv_residual(conv_input, hidden, gated_value, self.conv1d.weight[:, 0],
                                                   conv_cache, batch.input_states, batch.has_history)
+        elif is_single_decode:
+            from ..kernels.cuda.qwen4_ple import ple_decode_conv_save, try_ple_decode_conv_residual
+
+            decode_conv = try_ple_decode_conv_residual(
+                conv_input, hidden, gated_value, self.conv1d.weight[:, 0], conv_cache,
+                batch.input_states, batch.has_history, batch.lengths)
+            if decode_conv is not None:
+                output, hist_stage = decode_conv
+                ple_decode_conv_save(
+                    conv_input, hist_stage, conv_cache, batch.output_states, batch.lengths, batch.input_states)
+                conv_saved = True
 
         if output is None:
             conv_source = batch.with_history(conv_input, conv_cache, 0)
@@ -420,10 +569,14 @@ class Qwen4PLE(nn.Module):
             conv.addcmul_(conv_input, weights[-1])
             output = hidden + (gated_value + F.silu(conv.to(hidden.dtype)))
             output = torch.where(batch.valid_tokens[:, None], output, hidden)
-        else:
+        elif not conv_saved:
             # A complete single packed row supplies all nine final history positions.
             conv_source = conv_input
 
-        batch.save(token_source, token_cache)
-        batch.save(conv_source, conv_cache)
+        if not token_saved:
+            batch.save(token_source, token_cache)
+        if not conv_saved:
+            batch.save(conv_source, conv_cache)
+        if token_save_ev is not None:
+            main_stream.wait_event(token_save_ev)
         return output.reshape_as(hidden_states)

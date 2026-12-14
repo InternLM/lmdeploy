@@ -39,7 +39,8 @@ def _warp_softmax_sum(values, SLOT_LAYOUT: gl.constexpr):
 
 
 @gluon.jit
-def _qwen4_topk_softmax(logits_ptr, scores_ptr, weights_ptr, ids_ptr, num_rows, row_stride):
+def _qwen4_topk_softmax(logits_ptr, scores_ptr, weights_ptr, ids_ptr, num_rows, row_stride,
+                        STORE_SCORES: gl.constexpr = True):
     # One warp per row, four rows per CTA, eight contiguous columns per lane.
     LAYOUT: gl.constexpr = gl.BlockedLayout([1, 8], [1, 32], [4, 1], [1, 0])
     SLOT_LAYOUT: gl.constexpr = gl.BlockedLayout([1, 1, 8], [1, 32, 1], [4, 1, 1], [2, 1, 0])
@@ -56,7 +57,8 @@ def _qwen4_topk_softmax(logits_ptr, scores_ptr, weights_ptr, ids_ptr, num_rows, 
     # Graph padding can supply nonfinite logits. A degenerate score row routes
     # to distinct low-ID experts with zero weights, as in topkGating.
     scores = gl.where((scores >= 0.0) & (scores <= 1.0), scores, 0.0)
-    gl.store(scores_ptr + rows[:, None] * 256 + experts[None, :], scores, active)
+    if STORE_SCORES:
+        gl.store(scores_ptr + rows[:, None] * 256 + experts[None, :], scores, active)
 
     ranks = gl.arange(0, 8, layout=gl.SliceLayout(0, LAYOUT))
     selected_ids = gl.full((4, 8), 0, gl.int32, LAYOUT)
@@ -83,5 +85,18 @@ def qwen4_topk_softmax(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     ids = logits.new_empty((rows, 8), dtype=torch.int64)
     if rows:
         _qwen4_topk_softmax[(triton.cdiv(rows, 4),)](
-            logits, scores, weights, ids, rows, logits.stride(0), num_warps=4, enable_reflect_ftz=False)
+            logits, scores, weights, ids, rows, logits.stride(0), STORE_SCORES=True, num_warps=4,
+            enable_reflect_ftz=False)
     return scores, weights, ids
+
+
+def qwen4_topk_softmax_ids32(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return FP32 normalized weights and int32 expert IDs without materializing scores."""
+    rows = logits.shape[0]
+    weights = logits.new_empty((rows, 8), dtype=torch.float32)
+    ids = logits.new_empty((rows, 8), dtype=torch.int32)
+    if rows:
+        _qwen4_topk_softmax[(triton.cdiv(rows, 4),)](
+            logits, weights, weights, ids, rows, logits.stride(0), STORE_SCORES=False, num_warps=4,
+            enable_reflect_ftz=False)
+    return weights, ids

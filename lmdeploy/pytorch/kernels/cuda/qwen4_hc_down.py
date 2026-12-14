@@ -12,7 +12,7 @@ from cutlass.cute.runtime import make_fake_tensor
 
 # Keep the reduction geometry of the Qwen4 release. Each tuple specifies the
 # split-K cluster size, pipeline stages and output tile width.
-MAX_TOKENS = 48
+MAX_TOKENS = 64
 _RANK = 256
 _STREAMS = 4
 _WIDTH = 8192
@@ -33,7 +33,7 @@ def _compile(device: torch.device, tokens: int):
         options = '--enable-tvm-ffi --ptxas-options -maxrregcount=64'
     else:
         rows, width = cute.sym_int(), cute.sym_int()
-        tile_n = 8 if tokens <= 16 else 16
+        tile_n = 16
         stages = 5 if tokens <= 32 else 4
         gemm = HcDownSiluMma(tile_n=tile_n, num_stages=stages, split_k=6, rank=_RANK, hc=_STREAMS)
         args = ()

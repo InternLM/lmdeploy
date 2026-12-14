@@ -30,10 +30,15 @@ and Q/K normalization keep FP32 intermediates, while decode rounds each
 convolution product and uses pairs for the FP32 recurrence dot products.
 """
 
+import os
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+from lmdeploy.utils import get_logger
 
 from .gated_delta_preprocess import gated_delta_beta_decay
 
@@ -104,6 +109,246 @@ def _prefill_qkv(X, W, State, Lengths, SeqIdx, Sources, Q, K, V, ROW_STRIDE: tl.
     tl.store(out + 3, y3)
 
 
+_PREFILL_QKV_CUDA_SRC = r"""
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <c10/cuda/CUDAStream.h>
+
+__device__ __forceinline__ float ptx_tanh_approx(float x) {
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+template<int BT>
+__global__ void prefill_qkv_cuda_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W,
+    const __nv_bfloat16* __restrict__ State,
+    const int64_t* __restrict__ Lengths,
+    const int32_t* __restrict__ SeqIdx,
+    const int64_t* __restrict__ Sources,
+    __nv_bfloat16* __restrict__ Q,
+    __nv_bfloat16* __restrict__ K,
+    __nv_bfloat16* __restrict__ V,
+    int32_t rows,
+    int64_t row_stride,
+    int64_t unit_stride,
+    int64_t channel_stride,
+    int64_t tap_stride,
+    int32_t units,
+    int32_t key_heads,
+    int32_t value_heads)
+{
+    const int tile_t = blockIdx.x;
+    const int head = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int t0 = tile_t * BT;
+    const int ch0 = head * 128;
+
+    __shared__ __nv_bfloat16 smem_x[BT + 3][128];
+    __shared__ __nv_bfloat16 smem_w[128][4];
+
+    if (tid < 64) {
+        *reinterpret_cast<uint4*>(&smem_w[tid * 2][0]) =
+            *reinterpret_cast<const uint4*>(W + (ch0 + tid * 2) * 4);
+    }
+
+    #pragma unroll
+    for (int row_base = 0; row_base < BT; row_base += 8) {
+        int r = row_base + (tid >> 4);
+        int c = (tid & 15) * 8;
+        int tok = t0 + r;
+        uint4 val = make_uint4(0, 0, 0, 0);
+        if (tok < rows) {
+            val = *reinterpret_cast<const uint4*>(X + int64_t(tok) * row_stride + ch0 + c);
+        }
+        *reinterpret_cast<uint4*>(&smem_x[r + 3][c]) = val;
+    }
+    if (tid < 48) {
+        int r = tid >> 4;
+        int c = (tid & 15) * 8;
+        int tok = t0 - 3 + r;
+        uint4 val = make_uint4(0, 0, 0, 0);
+        if (tok >= 0 && tok < rows) {
+            val = *reinterpret_cast<const uint4*>(X + int64_t(tok) * row_stride + ch0 + c);
+        }
+        *reinterpret_cast<uint4*>(&smem_x[r][c]) = val;
+    }
+    __syncthreads();
+
+    float w0[4], w1[4], w2[4], w3[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int c = lane * 4 + i;
+        w0[i] = __bfloat162float(smem_w[c][0]);
+        w1[i] = __bfloat162float(smem_w[c][1]);
+        w2[i] = __bfloat162float(smem_w[c][2]);
+        w3[i] = __bfloat162float(smem_w[c][3]);
+    }
+
+    #pragma unroll
+    for (int r = warp; r < BT; r += 4) {
+        int tok = t0 + r;
+        if (tok >= rows) continue;
+        int seq = SeqIdx[tok];
+        int32_t start = static_cast<int32_t>(Lengths[seq]);
+        int64_t slot = Sources[seq];
+        int32_t step = tok - start;
+        bool valid_slot = (slot > 0) && (slot < units);
+
+        uint2 u0 = *reinterpret_cast<const uint2*>(&smem_x[r + 0][lane * 4]);
+        uint2 u1 = *reinterpret_cast<const uint2*>(&smem_x[r + 1][lane * 4]);
+        uint2 u2 = *reinterpret_cast<const uint2*>(&smem_x[r + 2][lane * 4]);
+        uint2 u3 = *reinterpret_cast<const uint2*>(&smem_x[r + 3][lane * 4]);
+        const __nv_bfloat16* b0 = reinterpret_cast<const __nv_bfloat16*>(&u0);
+        const __nv_bfloat16* b1 = reinterpret_cast<const __nv_bfloat16*>(&u1);
+        const __nv_bfloat16* b2 = reinterpret_cast<const __nv_bfloat16*>(&u2);
+        const __nv_bfloat16* b3 = reinterpret_cast<const __nv_bfloat16*>(&u3);
+
+        float y[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float x0 = (step >= 3) ? __bfloat162float(b0[i]) : 0.0f;
+            float x1 = (step >= 2) ? __bfloat162float(b1[i]) : 0.0f;
+            float x2 = (step >= 1) ? __bfloat162float(b2[i]) : 0.0f;
+            float x3 = __bfloat162float(b3[i]);
+            if (valid_slot && step >= 0 && step < 3) {
+                const __nv_bfloat16* hp = State + slot * unit_stride
+                    + (ch0 + lane * 4 + i) * channel_stride + step * tap_stride;
+                x0 += __bfloat162float(hp[0]);
+                if (step < 2) x1 += __bfloat162float(hp[tap_stride]);
+                if (step < 1) x2 += __bfloat162float(hp[2 * tap_stride]);
+            }
+            float acc = __fmaf_rn(x2, w2[i], x3 * w3[i]);
+            acc = __fmaf_rn(x1, w1[i], acc);
+            acc = __fmaf_rn(x0, w0[i], acc);
+            float half = acc * 0.5f;
+            float th = ptx_tanh_approx(half);
+            y[i] = __fmaf_rn(half, th, half);
+        }
+
+        __nv_bfloat16* out_ptr;
+        if (head < 2 * key_heads) {
+            float local = __fmaf_rn(y[0], y[0], y[1] * y[1]);
+            local = __fmaf_rn(y[2], y[2], local);
+            local = __fmaf_rn(y[3], y[3], local);
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) {
+                local += __shfl_xor_sync(0xffffffffu, local, m);
+            }
+            float inv;
+            asm("rsqrt.approx.f32 %0, %1;" : "=f"(inv) : "f"(local + 1e-6f));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) y[i] *= inv;
+            if (head < key_heads) {
+                out_ptr = Q + (int64_t(tok) * key_heads + head) * 128 + lane * 4;
+            } else {
+                out_ptr = K + (int64_t(tok) * key_heads + (head - key_heads)) * 128 + lane * 4;
+            }
+        } else {
+            out_ptr = V + (int64_t(tok) * value_heads + (head - 2 * key_heads)) * 128 + lane * 4;
+        }
+        uint2 out_u2;
+        __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&out_u2);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) ob[i] = __float2bfloat16_rn(y[i]);
+        *reinterpret_cast<uint2*>(out_ptr) = out_u2;
+    }
+}
+
+void launch_prefill_qkv_cuda(
+    torch::Tensor X, torch::Tensor W, torch::Tensor State,
+    torch::Tensor Lengths, torch::Tensor SeqIdx, torch::Tensor Sources,
+    torch::Tensor Q, torch::Tensor K, torch::Tensor V,
+    int64_t key_heads, int64_t value_heads)
+{
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(X.device().index()).stream();
+    int32_t rows = X.size(0);
+    int32_t total_heads = 2 * key_heads + value_heads;
+    dim3 grid((rows + 31) / 32, total_heads);
+    prefill_qkv_cuda_kernel<32><<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(X.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(W.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(State.data_ptr()),
+        Lengths.data_ptr<int64_t>(), SeqIdx.data_ptr<int32_t>(), Sources.data_ptr<int64_t>(),
+        reinterpret_cast<__nv_bfloat16*>(Q.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(K.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(V.data_ptr()),
+        rows, X.stride(0), State.stride(0), State.stride(1), State.stride(2),
+        State.size(0), key_heads, value_heads);
+}
+"""
+
+
+@cache
+def _compile_prefill_qkv_cuda():
+    from torch.utils.cpp_extension import load_inline
+
+    build_root = os.environ.get('TORCH_EXTENSIONS_DIR')
+    if not build_root:
+        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or '/tmp'
+        build_root = os.path.join(base, 'torch_extensions')
+    os.makedirs(build_root, exist_ok=True)
+    return load_inline(
+        name='lmdeploy_qwen4_prefill_qkv_v1',
+        cpp_sources=(
+            'void launch_prefill_qkv_cuda('
+            'torch::Tensor X, torch::Tensor W, torch::Tensor State,'
+            'torch::Tensor Lengths, torch::Tensor SeqIdx, torch::Tensor Sources,'
+            'torch::Tensor Q, torch::Tensor K, torch::Tensor V,'
+            'int64_t key_heads, int64_t value_heads);'
+        ),
+        cuda_sources=_PREFILL_QKV_CUDA_SRC,
+        functions=['launch_prefill_qkv_cuda'],
+        extra_cuda_cflags=['-O3'],
+        build_directory=build_root,
+        verbose=False,
+    )
+
+
+@cache
+def _get_prefill_qkv_cuda():
+    try:
+        return _compile_prefill_qkv_cuda()
+    except Exception as exc:
+        get_logger('lmdeploy').warning(
+            'Failed to compile qwen4_prefill_qkv CUDA kernel, falling back to Triton: %s', exc)
+        return None
+
+
+def prefill_qkv_cuda_supported(x, weight, conv, cu_seqlens, seq_idx, source, key_heads, value_heads) -> bool:
+    """Return True when the CUDA prefill QKV kernel supports these inputs."""
+    rows = x.shape[0]
+    return (
+        rows >= 32
+        and x.is_cuda
+        and torch.version.cuda is not None
+        and not torch.is_grad_enabled()
+        and x.dtype == weight.dtype == conv.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.stride(1) == 1
+        and x.stride(0) % 8 == 0
+        and x.data_ptr() % 16 == 0
+        and weight.ndim == 2
+        and weight.shape == (x.shape[1], 4)
+        and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+        and conv.ndim == 3
+        and cu_seqlens.dtype == torch.int64
+        and cu_seqlens.is_contiguous()
+        and seq_idx.dtype == torch.int32
+        and seq_idx.is_contiguous()
+        and source.dtype == torch.int64
+        and source.is_contiguous()
+        and x.shape[1] == (2 * key_heads + value_heads) * 128
+        and _get_prefill_qkv_cuda() is not None
+    )
+
+
 def prefill_qkv(x, weight, conv, cu_seqlens, seq_idx, source, key_heads, value_heads):
     """Apply the width-four convolution and normalize Q/K before BF16
     storage."""
@@ -111,6 +356,10 @@ def prefill_qkv(x, weight, conv, cu_seqlens, seq_idx, source, key_heads, value_h
     q = x.new_empty((rows, key_heads, 128))
     k = torch.empty_like(q)
     v = x.new_empty((rows, value_heads, 128))
+    if prefill_qkv_cuda_supported(x, weight, conv, cu_seqlens, seq_idx, source, key_heads, value_heads):
+        _get_prefill_qkv_cuda().launch_prefill_qkv_cuda(
+            x, weight, conv, cu_seqlens, seq_idx, source, q, k, v, key_heads, value_heads)
+        return q, k, v
     _prefill_qkv[(rows, 2 * key_heads + value_heads)](
         x, weight, conv, cu_seqlens, seq_idx, source, q, k, v, x.stride(0), *conv.stride(), conv.shape[0],
         key_heads, value_heads, num_warps=1)
@@ -261,8 +510,8 @@ def decode_conv(x, weight, conv, source, dest):
     """
     channels = x.shape[-1]
     out = x.new_empty(x.shape)
-    _decode_conv[(x.shape[0], triton.cdiv(channels, 256))](
-        x, weight, conv, source, dest, out, channels, x.stride(0), *conv.stride(), conv.shape[0], 256)
+    _decode_conv[(x.shape[0], triton.cdiv(channels, 128))](
+        x, weight, conv, source, dest, out, channels, x.stride(0), *conv.stride(), conv.shape[0], 128)
     return out
 
 
@@ -327,7 +576,9 @@ def decode_recurrent(x, a, b, a_log, dt_bias, state, source, dest, key_heads, va
     ``[tokens, value_heads, 128]`` and write FP32 state to valid nonzero destination slots.
     """
     out = x.new_empty((x.shape[0], value_heads, 128))
-    _decode_recurrent[(32, x.shape[0] * value_heads)](
+    tokens = x.shape[0]
+    tile_v, num_warps = 4, 1
+    _decode_recurrent[(128 // tile_v, tokens * value_heads)](
         x, a, b, a_log, dt_bias, state, source, dest, out, x.stride(0), a.stride(0), b.stride(0), state.stride(0),
-        key_heads, value_heads, state.shape[0], 128**-0.5, 4, num_warps=1, num_stages=3)
+        key_heads, value_heads, state.shape[0], 128**-0.5, tile_v, num_warps=num_warps, num_stages=3)
     return out

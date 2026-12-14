@@ -204,3 +204,56 @@ def try_sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tens
     if prefill_layout is not None:
         return _launch_prefill_sigmoid_rms_norm(x, weight, gate, eps, *prefill_layout)
     return _launch_sigmoid_rms_norm(x, weight, gate, eps)
+
+
+@triton.jit
+def _hopper_reference_norm_strided_z(X, Z, W, Y, M, SX, SZ_TOK, HEADS: tl.constexpr, EPS: tl.constexpr,
+                                     ROWS: tl.constexpr):
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, 128)
+    mask = rows[:, None] < M
+    x = tl.load(X + rows[:, None] * SX + cols[None, :], mask, 0.).to(tl.float32)
+    tok = rows // HEADS
+    head = rows % HEADS
+    z = tl.load(Z + tok[:, None] * SZ_TOK + head[:, None] * 128 + cols[None, :], mask, 0.).to(tl.float32)
+    w = tl.load(W + cols).to(tl.float32)
+    if ROWS == 1:
+        left, right = tl.split(tl.reshape(x, (1, 32, 2, 2)))
+        lo, hi = tl.split(tl.fma(left, left, right * right))
+    else:
+        left, right = tl.split(tl.reshape(x, (ROWS, 16, 4, 2)))
+        pairs = tl.fma(left, left, right * right)
+        even, odd = tl.split(tl.reshape(pairs, (ROWS, 16, 2, 2)))
+        lo, hi = tl.split(even + odd)
+    inv = tl.rsqrt(tl.sum(lo + hi, axis=1) / 128.0 + EPS)
+    output = ((x * inv[:, None]) * w[None, :]) * tl.sigmoid(z)
+    tl.store(Y + rows[:, None] * 128 + cols[None, :], output, mask)
+
+
+def try_sigmoid_rms_norm_strided_z(x: torch.Tensor, weight: torch.Tensor, gate_3d: torch.Tensor, eps: float,
+                                   *, hopper_reference: bool = False) -> torch.Tensor | None:
+    """Zero-copy gated RMSNorm for `(tokens, heads, 128)` gate with token stride."""
+    if not hopper_reference:
+        return None
+    if (not isinstance(x, torch.Tensor) or not isinstance(gate_3d, torch.Tensor)
+            or not isinstance(weight, torch.Tensor)):
+        return None
+    if (x.ndim != 2 or x.size(1) != 128 or x.size(0) == 0 or gate_3d.ndim != 3
+            or gate_3d.size(2) != 128 or gate_3d.size(0) * gate_3d.size(1) != x.size(0)
+            or x.stride(1) != 1 or gate_3d.stride(1) != 128 or gate_3d.stride(2) != 1
+            or weight.shape != (128, ) or not weight.is_contiguous()
+            or not (x.dtype == gate_3d.dtype == weight.dtype == torch.bfloat16)
+            or torch.is_grad_enabled()
+            or not x.is_cuda or torch.version.cuda is None
+            or not (x.device == gate_3d.device == weight.device)
+            or x.device.index != torch.cuda.current_device()
+            or torch.cuda.get_device_capability(x.device) != (9, 0)):
+        return None
+    num_rows = x.shape[0]
+    sms = get_device_props(x.device.index)['multi_processor_count']
+    rows = min(4, triton.next_power_of_2(triton.cdiv(num_rows, 2 * sms)))
+    out = x.new_empty(x.shape)
+    _hopper_reference_norm_strided_z[(triton.cdiv(num_rows, rows), )](
+        x, gate_3d, weight, out, num_rows, x.stride(0), gate_3d.stride(0),
+        gate_3d.size(1), eps, rows, num_warps=1)
+    return out
