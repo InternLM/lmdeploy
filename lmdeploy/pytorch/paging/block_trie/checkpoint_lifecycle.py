@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step
-from lmdeploy.pytorch.messages import SchedulerSequence
+from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
 from lmdeploy.utils import get_logger
 
 from .checkpoint import StateCheckpointIndex, checkpoint_anchor_step
@@ -475,12 +475,24 @@ class StateCheckpointLifecycle:
         if not self._state_checkpoints_enabled or limit <= 0:
             return 0
 
-        candidates = [(node.state_checkpoint.last_access_time, id(node), node) for node in nodes
-                      if self._is_evictable_checkpoint(node)]
+        # Prefer evicting ordinary LRU entries before an active turn's
+        # latest unsaved state. This is a preference, never a hard pin that
+        # could prevent runtime admission or the next checkpoint reservation.
+        candidates = []
+        for node in nodes:
+            if not self._is_evictable_checkpoint(node):
+                continue
+            checkpoint = node.state_checkpoint
+            owner = checkpoint.deferred_store_owner
+            seq = owner() if owner is not None else None
+            pending = (seq is not None and seq.status in (MessageStatus.RUNNING, MessageStatus.READY)
+                       and seq.prefix_cache.last_decode_save_step == checkpoint.step
+                       and seq.prefix_cache.decode_checkpoint_node is node)
+            candidates.append((pending, checkpoint.last_access_time, id(node), node))
         heapq.heapify(candidates)
         evicted = 0
         while candidates and evicted < limit:
-            _, _, node = heapq.heappop(candidates)
+            _, _, _, node = heapq.heappop(candidates)
             if not self._is_evictable_checkpoint(node):
                 continue
             checkpoint = node.state_checkpoint

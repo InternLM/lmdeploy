@@ -19,10 +19,9 @@ worker 和实例共享。因此，一个前缀只需计算一次，在本地缓�
   不会写入 Store。
 - **prefill 前查询。** 调度器对 prompt 前缀计算哈希并异步查询 Store。命中后，
   匹配的块通过 RDMA 直接装入 GPU 块，无需 host 中转；prefill 只计算未命中的后缀。
-- **异步写入。** prefill 完成后在后台发布已完成的块。decode 只在配置的 decode
-  checkpoint（`prefix_cache_decode_save_first` 和
-  `prefix_cache_decode_state_interval`，仅 hybrid 模型）发布；两者取默认值时，
-  生成的 token 不会写入 Store。保存不阻塞推理；当 Store 或传输额度落后于引擎时，
+- **异步写入。** prefill 完成后在后台发布已完成的块。Hybrid 模型可选择在
+  decode checkpoint 处或本轮生成结束时发布。默认不发布生成的 token。
+  保存不阻塞推理；当 Store 或传输额度落后于引擎时，
   本次保存会被跳过，稍后的 checkpoint 可以重试。
 - **Hybrid attention。** 含线性注意力层的模型除了 full-attention KV 块，还需要
   恢复对应的 recurrent/convolution 状态。连接器在 checkpoint 边界把 KV 块与状态
@@ -147,6 +146,19 @@ Full-attention 模型可去掉 `--prefill-save-alignment`、
 | `kv_consumer` | 只加载命中的块，不写入           |
 | `kv_both`     | 既写入也加载；共享缓存池使用该值 |
 
+**按需续租 State**。在读取端设置 `LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1`
+即可启用，默认关闭。LMDeploy 会将此变量传给 Ray worker。Hybrid 模型要求
+Mooncake 客户端和 Master 支持 `batch_probe_key` 的 `LastHitOnly` 策略（例如 v0.3.14）。
+
+1. Worker 用一次 `batch_is_exist` 检查候选 FA 块和可选的专家路由，同时给已有
+   key 续租，包括 GPU 已命中的块，以及前缀缺口之后仍存在的块。
+2. Worker 根据连续 FA、MTP 回退和路由覆盖范围确定可恢复的边界。若存在候选
+   State，按边界升序、每组 TP 个分片调用一次 `batch_probe_key`。Master 从后向前
+   复查并给最深的完整分片组续租。更早的 State 仍可用于判断已有覆盖范围。
+
+默认查询在一次 `batch_is_exist` 中给全部已命中的候选 key 续租。开启后 hybrid
+查询最多调用两次 Store 接口。纯 FA 模型和写入前的去重查询保持原样。
+
 `kv_connector_extra_config` 支持以下键：
 
 | 键                        | 含义                                                        |
@@ -182,7 +194,22 @@ full-attention 模型的 key 只包含 KV-head rank，因此 TP 变化后 rank 0
 保存 checkpoint。`prefill_save_last_only` 只保存每轮输入最后一个安全边界，
 减少追加式对话的拷贝和 Store 提交次数。decode checkpoint 由
 `prefix_cache_decode_save_first` 和 `prefix_cache_decode_state_interval` 控制，
-本地缓存和 Store 共用这些选项。
+默认在每个成功的边界尝试写入 Store。
+
+若只想在本轮正常结束时写一次，在 Decode 端启用以下选项。Prefill 策略不变。
+
+```bash
+--enable-prefix-caching --prefix-cache-decode-save-first \
+  --prefix-cache-decode-state-interval 1024 --prefix-cache-decode-store-last-only
+```
+
+GPU 仍按首个安全位置和间隔更新 checkpoint。回收 GPU 状态空间时，引擎会
+优先保留运行中请求的最新待写快照。其他候选都用尽时，该快照也可能被淘汰。
+结束时异步提交本轮最新的可用 State 和尚需保存的完整 FA 块，包括该 State 之后的块。
+只写入已接受且完成计算的 token，末尾不足一块的部分不写入。例如块大小为 64，最新 State 位于 2240，
+已计算到 2495 时，FA 可写到 2432。下次命中仍受 State 边界限制，最多恢复到
+2240。若未启用本地缓存、尚未产生快照、快照已被淘汰或没有可用的 compact
+State 写入额度，则只尝试保存 FA。取消请求不会触发最终保存。
 
 `--mooncake-state-save-slots`（默认 8）为 hybrid 模型的异步 Store 保存预留临时
 状态快照，并增加状态缓存显存占用。槽位全部占用时，本次保存会被跳过，不会阻塞

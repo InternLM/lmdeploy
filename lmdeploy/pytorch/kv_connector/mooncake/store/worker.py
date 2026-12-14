@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.kv_connector.base import KVCachePool, KVCacheValue, KVConnectorOutput, RequestId
 from lmdeploy.utils import get_logger
 
@@ -166,6 +167,9 @@ class MooncakeStoreWorker:
         local_hostname = _get_local_hostname()
         factory = store_factory if store_factory is not None else _load_mooncake_store_factory()
         self.store: Any | None = self._create_store(factory)
+        if (_envs.mooncake_store_selective_lease and cache_config.states_shapes and kv_transfer_config.is_kv_consumer
+                and not callable(getattr(self.store, 'batch_probe_key', None))):
+            raise RuntimeError('Selective state leases require MooncakeDistributedStore.batch_probe_key')
         self._setup_store(self.store, local_hostname)
         # Put placement is left to the master (or a caller-supplied policy).
         # Cross-segment transfers are handled natively by fabric-mem mode
@@ -677,16 +681,20 @@ class MooncakeStoreWorker:
             for block_index in range(full_blocks)
             for rank in range(unique_kv_ranks)
         ]
-        if is_hybrid:
-            # FA remains block-granular: an interval's last key cannot prove
-            # its interior blocks exist. State is sparse and uses every TP rank,
-            # independent of FA's replicated KV-head namespaces.
-            keys.extend(
-                build_store_key(key_metadata, rank, block_hashes[block_index], group_id=1)
-                for block_index in range(
-                    state_interval_blocks - 1, full_blocks - recompute_blocks, state_interval_blocks)
+
+        def state_keys(blocks: int) -> list[str]:
+            # Each candidate has all TP ranks, even if FA KV heads are replicated.
+            return [
+                build_store_key(key_metadata, rank, block_hashes[index], group_id=1)
+                for index in range(state_interval_blocks - 1, blocks, state_interval_blocks)
                 for rank in range(self.tp_size)
-            )
+            ]
+
+        # Lease the entire FA prefix during existence lookup, including any
+        # GPU hits. Only recurrent checkpoints can be skipped during recovery.
+        selective = is_hybrid and _envs.mooncake_store_selective_lease
+        if is_hybrid and not selective:
+            keys.extend(state_keys(full_blocks - recompute_blocks))
         route_offset = len(keys)
         if self._store_routes:
             keys.extend(build_store_key(key_metadata, 0, digest, group_id=2)
@@ -701,7 +709,7 @@ class MooncakeStoreWorker:
         )
         start = time.perf_counter()
         try:
-            exists_states = self.store.batch_is_exist(keys)
+            exists_states = store.batch_is_exist(keys)
             if len(exists_states) != len(keys):
                 raise ValueError(
                     f'batch_is_exist returned {len(exists_states)} states for {len(keys)} keys')
@@ -739,9 +747,23 @@ class MooncakeStoreWorker:
                     break
         matched_tokens = matched_blocks * block_size
         predecessor = 0
+        probed_keys = 0
         if is_hybrid:
             matched_tokens = 0
             state_offset = full_blocks * unique_kv_ranks
+            if selective and matched_blocks >= state_interval_blocks:
+                # Probe only reachable boundaries. LastHitOnly rechecks and leases
+                # the deepest complete group, returning coverage for earlier ones.
+                candidates = state_keys(matched_blocks)
+                probed_keys = len(candidates)
+                state_offset = 0
+                try:
+                    exists_states = store.batch_probe_key(candidates, policy='LastHitOnly', candidate_size=self.tp_size)
+                    if len(exists_states) != len(candidates) or any(value not in (0, 1) for value in exists_states):
+                        raise ValueError('Invalid batch_probe_key result')
+                except Exception:
+                    logger.exception('Mooncake Store lookup_batch_probe_key failed for %d state keys', len(candidates))
+                    return (0, 0) if coverage_limit else 0
             # Only the state at the resume boundary is required. Earlier state
             # checkpoints may be absent even when the FA prefix is complete.
             for state_index in range(matched_blocks // state_interval_blocks - 1, -1, -1):
@@ -756,13 +778,14 @@ class MooncakeStoreWorker:
                         predecessor = step
                         break
         logger.info(
-            'Mooncake Store interaction after: operation=lookup_batch_is_exist '
+            'Mooncake Store interaction after: operation=%s '
             'global_rank=%d tp_rank=%d tp_size=%d token_len=%d blocks=%d candidate_keys=%d '
             'status=ok fa_matched_tokens=%d matched_tokens=%d elapsed_ms=%.3f',
+            'lookup_batch_is_exist+batch_probe_key' if probed_keys else 'lookup_batch_is_exist',
             *self._rank_fields(),
             token_len,
             full_blocks,
-            len(keys),
+            len(keys) + probed_keys,
             fa_matched_tokens,
             matched_tokens,
             (time.perf_counter() - start) * 1000,

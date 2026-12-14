@@ -236,18 +236,20 @@ class KVCacheStoreSendingThread(threading.Thread):
             compact = isinstance(state, MooncakeStoreCompactStateSave)
             if compact != (self.key_metadata.state_schema is not None):
                 raise ValueError('Store save state source does not match registered schema mode.')
+            block_size = self.key_metadata.block_size
+            boundary_index = state.boundary_tokens // block_size - 1 - request.start_block
             if compact:
-                block_size = self.key_metadata.block_size
                 if (state.boundary_tokens % block_size
                         or (request.start_block + len(request.block_ids)) * block_size > state.forward_end):
                     raise ValueError('Compact save needs an aligned checkpoint and completed KV blocks.')
-                boundary_index = state.boundary_tokens // block_size - 1 - request.start_block
                 if (0 <= boundary_index < len(request.block_hashes)
                         and state.boundary_hash != request.block_hashes[boundary_index]):
                     raise ValueError('Compact state identity differs from its checkpoint prefix.')
                 block_hash, source = state.boundary_hash, state.unit_id
             else:
-                block_hash, source = request.block_hashes[-1], state.snapshot_slot
+                if state.boundary_tokens % block_size or not 0 <= boundary_index < len(request.block_hashes):
+                    raise ValueError('State checkpoint must match an aligned KV block in the save.')
+                block_hash, source = request.block_hashes[boundary_index], state.snapshot_slot
             entries.append(_SaveEntry(
                 key=build_store_key(self.key_metadata, self.tp_rank, block_hash, group_id=1),
                 cache_kind='linear_attention',

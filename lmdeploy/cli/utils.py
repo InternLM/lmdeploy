@@ -646,6 +646,15 @@ class ArgumentHelper:
                                    'Disabled by default. Only used by the PyTorch engine.')
 
     @staticmethod
+    def prefix_cache_decode_store_last_only(parser):
+        """Defer decode publication to Mooncake Store until completion."""
+        return parser.add_argument('--prefix-cache-decode-store-last-only',
+                                   action='store_true',
+                                   help='Keep first and periodic decode checkpoints in the local prefix cache. '
+                                   'On normal completion, save only the latest available state and all completed '
+                                   'decode KV blocks to Mooncake Store. Only used by hybrid PyTorch models.')
+
+    @staticmethod
     def prefill_save_alignment(parser):
         """Add the shared prefill state-checkpoint alignment."""
         return parser.add_argument('--prefill-save-alignment',
