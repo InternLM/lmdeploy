@@ -264,7 +264,10 @@ def register(router: APIRouter, server_context) -> None:
             except RequestError as exc:
                 return create_request_error_response(exc, param='weight_version')
         else:
-            await async_engine.sleep(level)
+            try:
+                await async_engine.sleep(level)
+            except RequestError as exc:
+                return create_error_response(exc.status_code, exc.message)
         return Response(status_code=200)
 
     @router.post('/wakeup', dependencies=[Depends(validate_json_request)])

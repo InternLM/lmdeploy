@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -23,6 +24,7 @@ from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
 
 from .data import (
+    PUBLICATION_ID_BYTES,
     MooncakeStoreCompactStateSave,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreLoadRequest,
@@ -39,7 +41,7 @@ _MAX_INFLIGHT_INTERVAL_SAVES = 2
 if TYPE_CHECKING:
     from lmdeploy.pytorch.config import CacheConfig
     from lmdeploy.pytorch.messages import SchedulerSequence
-    from lmdeploy.pytorch.paging.compact_state import SSMStateManager, StateAccess
+    from lmdeploy.pytorch.paging.compact_state import SSMStateManager, StateAccess, StateBank
 
 
 @dataclass
@@ -124,6 +126,8 @@ class MooncakeStoreScheduler:
         # Saves do not block request progress. Chunked prefill may therefore
         # create several in-flight saves for one request, each with its own ID.
         self._next_save_id = 0
+        # Interval state and deferred KV share one uninterrupted producer bank.
+        self._compact_publications: dict[RequestId, tuple[StateBank, bytes]] = {}
         # Prefill advances this frontier on dispatch to avoid resending each
         # chunk. Failure rewinds it; decode also covers unfinished earlier saves.
         self._next_save_block: dict[RequestId, int] = {}
@@ -647,6 +651,23 @@ class MooncakeStoreScheduler:
             logger.info('Mooncake state save skipped: request_id=%s boundary=%d reason=%s skipped=%d',
                         request_id, boundary, reason, self._num_skipped_state_saves)
 
+    def _compact_publication_id(self, seq: SchedulerSequence) -> bytes:
+        """Bind interval states and their deferred KV to one producer lifetime.
+
+        Recompute releases the bank even when its numeric slot is reused. Keep the actual bank identity, not the
+        request/slot ID, so old state cannot authenticate newly computed KV. New turns also clear this binding. Ordinary
+        saves retain their independent publication IDs.
+        """
+        if not self._cache_config.store_checkpoint_interval:
+            return os.urandom(PUBLICATION_ID_BYTES)
+        request_id = int(seq.seq_id)
+        bank = self._compact_owner.bank_for(seq)
+        previous = self._compact_publications.get(request_id)
+        if previous is None or previous[0] is not bank:
+            previous = (bank, os.urandom(PUBLICATION_ID_BYTES))
+            self._compact_publications[request_id] = previous
+        return previous[1]
+
     def _build_compact_save_requests(self, step_input):
         """Atomically retain direct producer outputs and build c-keyed
         saves."""
@@ -703,7 +724,7 @@ class MooncakeStoreScheduler:
             requests.append(MooncakeStoreSaveRequest(
                 self._next_save_id + len(requests), request_id, first_block,
                 tuple(ids[first_block:save_end]), tuple(logical_ids[first_block:save_end]),
-                hashes[first_block:save_end], state))
+                hashes[first_block:save_end], state, publication_id=self._compact_publication_id(seq)))
             sources.append(reference)
             producers.append(seq if is_decode_save else None)
         leases = []
@@ -772,6 +793,7 @@ class MooncakeStoreScheduler:
         request.prefix_cache.store_prefill_predecessor = 0
         req_id = int(request.seq_id)
         self._request_hash_trackers.pop(req_id, None)
+        self._compact_publications.pop(req_id, None)
         self._lookup_plans.pop(req_id, None)
         self._failed_load_requests.discard(req_id)
         self._next_save_block.pop(req_id, None)
@@ -803,6 +825,7 @@ class MooncakeStoreScheduler:
         resave."""
         req_id = int(request_id)
         self._failed_load_requests.add(req_id)
+        self._compact_publications.pop(req_id, None)
         self._next_save_block.pop(req_id, None)
 
     def update_connector_output(
@@ -866,6 +889,7 @@ class MooncakeStoreScheduler:
 
         self.cancel_lookup(req_id)
         self._request_hash_trackers.pop(req_id, None)
+        self._compact_publications.pop(req_id, None)
         self._lookup_plans.pop(req_id, None)
         self._pending_loads.pop(req_id, None)
         if req_id in self._compact_loads:
@@ -929,6 +953,7 @@ class MooncakeStoreScheduler:
         if self.client is not None:
             self.client.close()
         self._request_hash_trackers.clear()
+        self._compact_publications.clear()
         self._lookup_plans.clear()
         self._pending_loads.clear()
         self._inflight_loads.clear()

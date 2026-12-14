@@ -412,6 +412,9 @@ class AsyncEngine:
             if self.backend != 'pytorch' or not await self.engine.can_reuse_weight_version(weight_version):
                 raise RequestError(ErrorCode.REQUEST_CONFLICT,
                                    'Expected weight version is not committed on every worker.')
+        if self.backend == 'pytorch':
+            if error := await self.engine.get_sleep_error(level):
+                raise RequestError(ErrorCode.UNSUPPORTED_FEATURE, error)
         self.is_sleeping = True
         self.sleeping_tags = {'weights', 'kv_cache'}
         try:
