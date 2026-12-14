@@ -6,6 +6,10 @@ import triton
 import triton.language as tl
 
 
+# Larger tiles amortize input loads with 16 independent heads.
+_TP4_TILES = {16: (16, 128, 256), 64: (64, 128, 256)}
+
+
 @triton.jit(do_not_specialize=['rows'])
 def _token_major_bmm(x, weight, out, rows, H: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
                      M_TILE: tl.constexpr, N_TILE: tl.constexpr, K_TILE: tl.constexpr):
@@ -24,13 +28,19 @@ def _token_major_bmm(x, weight, out, rows, H: tl.constexpr, K: tl.constexpr, N: 
 
 def decode_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
     """Use the direct-stride Cube BMM for validated BF16 Decode graph shapes."""
-    if (x.device.type != 'npu' or x.dtype != torch.bfloat16 or weight.dtype != x.dtype
+    if (x.device.type != 'npu' or weight.device != x.device or x.dtype != torch.bfloat16 or weight.dtype != x.dtype
             or x.ndim != 3 or weight.ndim != 3 or not x.is_contiguous() or not weight.is_contiguous()):
         return None
     rows, heads, inner = x.shape
     outer = weight.size(-1)
-    if (rows not in (16, 32, 64) or heads != 8 or weight.shape[:2] != (heads, inner)
-            or (inner, outer) not in ((256, 512), (512, 256))):
+    if weight.shape[:2] != (heads, inner) or (inner, outer) not in ((256, 512), (512, 256)):
+        return None
+    if heads == 8 and rows in (16, 32, 64):
+        tiles = (32, 128, 256)
+    elif heads == 16 and 1 <= rows <= 96:
+        # TP4 with a 24-request graph and a four-token verification window.
+        tiles = _TP4_TILES.get(rows, (32, 256, 256))
+    else:
         return None
     # The direct-stride path is faster under graph replay. Eager continues
     # to use the native BMM, which has lower host-side dispatch overhead.
@@ -39,7 +49,6 @@ def decode_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | N
         return None
 
     output = x.new_empty(rows, heads, outer)
-    tiles = (32, 128, 256)
     grid = (heads, triton.cdiv(rows, tiles[0]), triton.cdiv(outer, tiles[1]))
     _token_major_bmm[grid](x, weight, output, rows, heads, inner, outer, *tiles)
     return output
