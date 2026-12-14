@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .attention import use_sparse_mla_prefill
+
 
 def get_dcp_topk_workspace_size(num_rows: int, topk: int, dcp_size: int) -> int:
     """Per-rank candidate bytes for cache sizing, not a top-k chunk limit."""
@@ -169,33 +171,41 @@ def update_dcp_metadata(attn_metadata, step_context) -> None:
     attn_metadata.dcp_interleave = interleave
     attn_metadata.dcp_local_kv_seqlens = get_dcp_local_seq_lens(attn_metadata.kv_seqlens, dcp_world_rank, interleave)
     attn_metadata.dcp_prefix_chunks = ()
+    attn_metadata.dcp_full_kv_chunks = ()
     attn_metadata.dcp_prefill_request_ids = None
     if dcp_world_rank[0] == 1 or attn_metadata.is_decoding:
         return
 
     num_tokens = step_context.input_ids.numel()
     prefix_total = attn_metadata.kv_flatten_size - num_tokens
-    prefix_limit = min(prefix_total, max(0, attn_metadata.max_kv_seqlen - 1))
-    attn_metadata.dcp_prefix_chunks = build_dcp_prefix_chunks(
-        prefix_lens=attn_metadata.kv_seqlens - attn_metadata.q_seqlens,
-        prefix_limit=prefix_limit,
+    max_kv = attn_metadata.max_kv_seqlen
+    kpool_topk = getattr(step_context.model_config, 'kpool_topk', None)
+    topk = kpool_topk if kpool_topk is not None else step_context.model_config.mla_index_topk
+    sparse = topk is not None and use_sparse_mla_prefill(max_kv, topk)
+    dense_kpool = kpool_topk is not None and not sparse
+    if dense_kpool:
+        # Dense KPool projects the entire sequence. Cold BF16 prefill already has it on every rank.
+        if not prefix_total and not step_context.model_config.use_mla_fp8_cache:
+            return
+        lengths, limit = attn_metadata.kv_seqlens, max_kv
+    else:
+        if not prefix_total:
+            return
+        lengths = attn_metadata.kv_seqlens - attn_metadata.q_seqlens
+        limit = min(prefix_total, max(0, max_kv - 1))
+    chunks = build_dcp_prefix_chunks(
+        prefix_lens=lengths,
+        prefix_limit=limit,
         block_size=step_context.cache_config.block_size,
         kv_width=get_dcp_kv_width(step_context.model_config),
         dcp_world_rank=dcp_world_rank,
         interleave=interleave,
     )
-    kpool_topk = getattr(step_context.model_config, 'kpool_topk', None)
-    if (kpool_topk is not None and attn_metadata.max_kv_seqlen <= kpool_topk
-            and (prefix_total or step_context.model_config.use_mla_fp8_cache)):
-        # Short KPool prefill applies its KV projection to the complete chronological cache.
-        attn_metadata.dcp_full_kv_chunks = build_dcp_prefix_chunks(
-            prefix_lens=attn_metadata.kv_seqlens, prefix_limit=attn_metadata.max_kv_seqlen,
-            block_size=step_context.cache_config.block_size, kv_width=get_dcp_kv_width(step_context.model_config),
-            dcp_world_rank=dcp_world_rank, interleave=interleave)
-    topk = step_context.model_config.mla_index_topk
-    # Short-context sparse MLA uses dense attention and needs no index mapping.
-    if attn_metadata.dcp_prefix_chunks and (kpool_topk is not None or
-                                            (topk is not None and attn_metadata.max_kv_seqlen > topk)):
+    if dense_kpool:
+        attn_metadata.dcp_full_kv_chunks = chunks
+        return
+    attn_metadata.dcp_prefix_chunks = chunks
+    if chunks and sparse:
         # Map query rows to requests once, reused across chunks and layers.
         # E.g. q_seqlens=[2, 3] -> request_ids=[0, 0, 1, 1, 1].
         attn_metadata.dcp_prefill_request_ids = torch.repeat_interleave(
