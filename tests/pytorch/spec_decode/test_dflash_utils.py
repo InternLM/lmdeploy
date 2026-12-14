@@ -956,3 +956,26 @@ class TestDFlashDraftModelMixedDtype:
         out = model.project_target_hidden(torch.randn(3, 8, dtype=torch.float16))
 
         assert out.dtype == torch.bfloat16
+
+
+def test_turbomind_prefix_cache_cli_flags():
+    parser = argparse.ArgumentParser()
+    ArgumentHelper.enable_prefix_caching(parser)
+    ArgumentHelper.cache_prompt(parser)
+    ArgumentHelper.cache_generation(parser)
+    ArgumentHelper.cache_checkpoint_interval(parser)
+    ArgumentHelper.cache_prompt_boundary_skip(parser)
+    ArgumentHelper.max_context_token_num(parser)
+    args = parser.parse_args([
+        '--enable-prefix-caching', '--cache-prompt', 'all', '--cache-generation', 'auto',
+        '--cache-checkpoint-interval', '2048', '--cache-prompt-boundary-skip', '1',
+        '--max-context-token-num', '393216'
+    ])
+    assert args.enable_prefix_caching is True
+    assert args.cache_prompt == 'all'
+    assert args.cache_generation == 'auto'
+    assert args.cache_checkpoint_interval == 2048
+    assert args.cache_prompt_boundary_skip == 1
+    assert args.max_context_token_num == 393216
+    with pytest.raises(SystemExit):
+        parser.parse_args(['--cache-prompt', 'invalid'])

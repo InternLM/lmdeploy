@@ -631,10 +631,13 @@ void invokeDflash2GreedyChain(int* props, const float* edge, const int* cand, in
 
 __global__ void store_tokens_kernel(int* const* token_ids_ptrs, const int* props, const int* base, int n)
 {
-    int*      tok = token_ids_ptrs[0];
-    const int b   = base[0];
+    int* token_ids = token_ids_ptrs ? token_ids_ptrs[0] : nullptr;
+    if (!token_ids) {
+        return;
+    }
+    const int b = base[0];
     for (int i = 0; i < n; ++i) {
-        tok[b + i] = props[i];
+        token_ids[b + i] = props[i];
     }
 }
 

@@ -8,6 +8,8 @@
 #include "src/turbomind/core/check.h"
 #include "src/turbomind/core/context.h"
 #include "src/turbomind/core/copy.h"
+#include "src/turbomind/engine/cache_registry.h"
+#include "src/turbomind/engine/request.h"
 #include "src/turbomind/kernels/copy/copy.h"
 #include "src/turbomind/kernels/dflash2/dflash2_kernels.h"
 #include "src/turbomind/kernels/norm/rms_norm.h"
@@ -60,7 +62,7 @@ BlockDraftModel::BlockDraftModel(const SpeculativeModelArgs& args,
     ctx_{args.ctx},
     param_{args.param},
     target_{args.target},
-    draft_{args.registry, args.param, args.ctx, args.draft_weights, args.phases},
+    draft_{args.draft_weights},
     projection_{std::make_unique<TargetHiddenProjection>(args.param,
                                                          args.ctx,
                                                          args.phases,
@@ -76,7 +78,8 @@ BlockDraftModel::BlockDraftModel(const SpeculativeModelArgs& args,
     mask_token_id_{cfg.mask_token_id},
     window_{cfg.window},
     rope_base_{cfg.rope_base},
-    max_ctx_{args.param.session_len}
+    max_ctx_{args.param.session_len},
+    data_(args.phases)
 {
     const auto& dw = draft_.weights();
     hidden_        = dw.hidden_units;
@@ -96,7 +99,6 @@ BlockDraftModel::BlockDraftModel(const SpeculativeModelArgs& args,
         inter_local_ = f0->inter_size / (f0->tp_size ? f0->tp_size : 1);
     }
 
-    TM_CHECK_EQ(param_.max_batch_size, 1) << "block-draft is a single-request path; set --max-batch-size 1";
     TM_CHECK_EQ(param_.spec_num_draft_tokens, block_ - 1)
         << "block-draft requires num_speculative_tokens == block_size - 1";
     TM_CHECK_EQ(hd_, 128) << "block-draft requires head_dim 128";
@@ -110,38 +112,55 @@ BlockDraftModel::BlockDraftModel(const SpeculativeModelArgs& args,
         TM_LOG_WARN("block-draft int4 draft context KV requires head_dim 128; falling back to BF16");
         ctx_kv_int4_ = false;
     }
-    if (ctx_kv_int4_) {
-        ctx_k_data_.resize(dw.num_layer);
-        ctx_k_param_.resize(dw.num_layer);
-        ctx_v_data_.resize(dw.num_layer);
-        ctx_v_param_.resize(dw.num_layer);
-        const size_t data_bytes  = (size_t)context_slots_ * local_nkv_ * (hd_ / 2);
-        const size_t param_bytes = (size_t)context_slots_ * local_nkv_ * 2 * byte_size(dtype);
-        for (int l = 0; l < dw.num_layer; ++l) {
-            ctx_k_data_[l]  = Tensor{{context_slots_, local_nkv_, hd_ / 2}, kUint8, kDEVICE};
-            ctx_k_param_[l] = Tensor{{context_slots_, local_nkv_, 2}, dtype, kDEVICE};
-            ctx_v_data_[l]  = Tensor{{context_slots_, local_nkv_, hd_ / 2}, kUint8, kDEVICE};
-            ctx_v_param_[l] = Tensor{{context_slots_, local_nkv_, 2}, dtype, kDEVICE};
-            cudaMemsetAsync(ctx_k_data_[l].raw_data(), 0, data_bytes, 0);
-            cudaMemsetAsync(ctx_k_param_[l].raw_data(), 0, param_bytes, 0);
-            cudaMemsetAsync(ctx_v_data_[l].raw_data(), 0, data_bytes, 0);
-            cudaMemsetAsync(ctx_v_param_[l].raw_data(), 0, param_bytes, 0);
+
+    constexpr size_t kAlign = 256;
+    auto             align  = [&](size_t value) { return (value + kAlign - 1) / kAlign * kAlign; };
+    const size_t int4_data_bytes  = (size_t)context_slots_ * local_nkv_ * (hd_ / 2);
+    const size_t int4_param_bytes = (size_t)context_slots_ * local_nkv_ * 2 * byte_size(dtype);
+    const size_t full_bytes       = (size_t)context_slots_ * local_nkv_ * hd_ * byte_size(dtype);
+
+    ring_layout_.resize(dw.num_layer);
+    size_t offset = 256;
+    for (int l = 0; l < dw.num_layer; ++l) {
+        auto& rl = ring_layout_[l];
+        if (ctx_kv_int4_) {
+            offset   = align(offset);
+            rl.k_data = offset;
+            offset += int4_data_bytes;
+            offset   = align(offset);
+            rl.k_param = offset;
+            offset += int4_param_bytes;
+            offset   = align(offset);
+            rl.v_data = offset;
+            offset += int4_data_bytes;
+            offset   = align(offset);
+            rl.v_param = offset;
+            offset += int4_param_bytes;
+        }
+        else {
+            offset   = align(offset);
+            rl.k_data = offset;
+            offset += full_bytes;
+            offset   = align(offset);
+            rl.v_data = offset;
+            offset += full_bytes;
         }
     }
-    else {
-        ctx_k_.resize(dw.num_layer);
-        ctx_v_.resize(dw.num_layer);
-        const size_t bytes = (size_t)context_slots_ * local_nkv_ * hd_ * byte_size(dtype);
-        for (int l = 0; l < dw.num_layer; ++l) {
-            ctx_k_[l] = Tensor{{context_slots_, local_nkv_, hd_}, dtype, kDEVICE};
-            ctx_v_[l] = Tensor{{context_slots_, local_nkv_, hd_}, dtype, kDEVICE};
-            cudaMemsetAsync(ctx_k_[l].raw_data(), 0, bytes, 0);
-            cudaMemsetAsync(ctx_v_[l].raw_data(), 0, bytes, 0);
-        }
-    }
-    cudaDeviceSynchronize();
-    state_.committed = {param_.max_batch_size, kDEVICE};
-    cudaMemsetAsync(state_.committed.data(), 0, param_.max_batch_size * sizeof(int));
+    ring_bytes_  = align(offset);
+    cursor_offset_ = 0;
+    ring_offset_ = args.registry.checkpoint().Register(ring_bytes_, kAlign);
+
+    ctx_k_.resize(dw.num_layer);
+    ctx_v_.resize(dw.num_layer);
+    ctx_k_data_.resize(dw.num_layer);
+    ctx_k_param_.resize(dw.num_layer);
+    ctx_v_data_.resize(dw.num_layer);
+    ctx_v_param_.resize(dw.num_layer);
+    TM_LOG_INFO("[BlockDraft] ring slots={} ctx_kv_int4={} ring_bytes={} checkpoint_offset={}",
+                context_slots_,
+                ctx_kv_int4_,
+                ring_bytes_,
+                ring_offset_);
 }
 
 BlockDraftModel::~BlockDraftModel() = default;
@@ -151,9 +170,49 @@ const SpeculativePolicy& BlockDraftModel::policy() const
     return policy_;
 }
 
-void BlockDraftModel::Run(BatchOp op, int, TensorMap& env)
+void BlockDraftModel::Prepare(int phase)
 {
-    state_.epoch.Observe(op, env);
+    auto&      pd     = data_.at(phase);
+    const auto stream = core::Context::stream().handle();
+    for (size_t i = 0; i < pd.reset_ptrs.size(); ++i) {
+        TM_CUDA_CHECK(cudaMemsetAsync(pd.reset_ptrs[i], 0, pd.reset_bytes[i], stream));
+    }
+    pd.reset_ptrs.clear();
+    pd.reset_bytes.clear();
+}
+
+void BlockDraftModel::Setup(int phase, TensorMap& env)
+{
+    auto& pd = data_.at(phase);
+    Buffer_<Sequence*> requests = env.at("requests").buffer();
+    pd.batch_size = static_cast<int>(requests.size());
+    pd.ring_base.assign(pd.batch_size, nullptr);
+    pd.row_offset.assign(pd.batch_size + 1, 0);
+    pd.reset_ptrs.clear();
+    pd.reset_bytes.clear();
+    for (int i = 0; i < pd.batch_size; ++i) {
+        const Sequence&     request = *requests[i];
+        const SubmittedRow& row     = *request.submitted;
+        pd.row_offset[i + 1]        = pd.row_offset[i] + row.input_len;
+        CacheBlock* block           = TM_CHECK_NOTNULL(request.frontier.get());
+        TM_CHECK_NOTNULL(block->allocation.a);
+        void* ring = static_cast<char*>(block->base(0)) + ring_offset_;
+        pd.ring_base[i] = ring;
+        if (row.history_len + request.inflight_input_len == 0) {
+            pd.reset_ptrs.push_back(ring);
+            pd.reset_bytes.push_back(ring_bytes_);
+        }
+    }
+}
+
+void BlockDraftModel::Run(BatchOp op, int phase, TensorMap& env)
+{
+    if (op == BatchOp::kSetup) {
+        Setup(phase, env);
+    }
+    else if (op == BatchOp::kPrepare) {
+        Prepare(phase);
+    }
 }
 
 HiddenStateTap* BlockDraftModel::Tap(int)
@@ -161,11 +220,30 @@ HiddenStateTap* BlockDraftModel::Tap(int)
     return projection_.get();
 }
 
-void BlockDraftModel::MaterializeContext(const Tensor&       context_hidden,
-                                         const Buffer_<int>& base_dev,
-                                         const Buffer_<int>& committed_dev,
-                                         int                 rows,
-                                         cudaStream_t        stream)
+void BlockDraftModel::BindRing(void* ring_base)
+{
+    auto*          base  = static_cast<char*>(ring_base);
+    const DataType dtype = draft_.weights().data_type;
+    for (size_t l = 0; l < ring_layout_.size(); ++l) {
+        const auto& rl = ring_layout_[l];
+        if (ctx_kv_int4_) {
+            ctx_k_data_[l]  = Tensor{base + rl.k_data, Layout{{context_slots_, local_nkv_, hd_ / 2}}, kUint8, kDEVICE};
+            ctx_k_param_[l] = Tensor{base + rl.k_param, Layout{{context_slots_, local_nkv_, 2}}, dtype, kDEVICE};
+            ctx_v_data_[l]  = Tensor{base + rl.v_data, Layout{{context_slots_, local_nkv_, hd_ / 2}}, kUint8, kDEVICE};
+            ctx_v_param_[l] = Tensor{base + rl.v_param, Layout{{context_slots_, local_nkv_, 2}}, dtype, kDEVICE};
+        }
+        else {
+            ctx_k_[l] = Tensor{base + rl.k_data, Layout{{context_slots_, local_nkv_, hd_}}, dtype, kDEVICE};
+            ctx_v_[l] = Tensor{base + rl.v_data, Layout{{context_slots_, local_nkv_, hd_}}, dtype, kDEVICE};
+        }
+    }
+}
+
+void BlockDraftModel::MaterializeContext(const Tensor& context_hidden,
+                                         const int*    base_dev,
+                                         const int*    committed_dev,
+                                         int           rows,
+                                         cudaStream_t  stream)
 {
     const auto&    dw    = draft_.weights();
     auto&          lin   = *ctx_.linear;
@@ -174,7 +252,7 @@ void BlockDraftModel::MaterializeContext(const Tensor&       context_hidden,
     const DataType dtype = dw.data_type;
 
     Buffer_<int> pos_dev{rows, kDEVICE};
-    invokeDflash2CountUp(pos_dev.data(), base_dev.data(), rows, stream);
+    invokeDflash2CountUp(pos_dev.data(), base_dev, rows, stream);
 
     Tensor x{{rows, hidden_}, dtype, kDEVICE};
     invokeRMSNorm(x, context_hidden, hidden_norm_->weight, eps, zc, stream);
@@ -202,17 +280,15 @@ void BlockDraftModel::MaterializeContext(const Tensor&       context_hidden,
         invokeDflash2Rope(kc.raw_data(), pos_dev.data(), rows, local_nkv_, hd_, rope_base_, dtype, stream);
         if (ctx_kv_int4_) {
             invokeDflash2KvScatterInt4(ctx_k_data_[l].raw_data(), ctx_k_param_[l].raw_data(), kc.raw_data(),
-                                       base_dev.data(), committed_dev.data(), rows, local_nkv_, hd_, ring_slots_,
-                                       dtype, stream);
+                                       base_dev, committed_dev, rows, local_nkv_, hd_, ring_slots_, dtype, stream);
             invokeDflash2KvScatterInt4(ctx_v_data_[l].raw_data(), ctx_v_param_[l].raw_data(), vc.raw_data(),
-                                       base_dev.data(), committed_dev.data(), rows, local_nkv_, hd_, ring_slots_,
-                                       dtype, stream);
+                                       base_dev, committed_dev, rows, local_nkv_, hd_, ring_slots_, dtype, stream);
         }
         else {
-            invokeDflash2KvScatter(ctx_k_[l].raw_data(), kc.raw_data(), base_dev.data(), committed_dev.data(), rows,
-                                   per_row, ring_slots_, dtype, stream);
-            invokeDflash2KvScatter(ctx_v_[l].raw_data(), vc.raw_data(), base_dev.data(), committed_dev.data(), rows,
-                                   per_row, ring_slots_, dtype, stream);
+            invokeDflash2KvScatter(ctx_k_[l].raw_data(), kc.raw_data(), base_dev, committed_dev, rows, per_row,
+                                   ring_slots_, dtype, stream);
+            invokeDflash2KvScatter(ctx_v_[l].raw_data(), vc.raw_data(), base_dev, committed_dev, rows, per_row,
+                                   ring_slots_, dtype, stream);
         }
     }
 }
@@ -222,67 +298,74 @@ void BlockDraftModel::RunDraft(int phase, const DraftContext& ctx, TensorMap& en
     if (*ctx_.is_warm_up) {
         return;
     }
-    if (ctx.batch_size != 1) {
-        return;
-    }
+    const auto&    pd     = data_.at(phase);
     const auto&    dw     = draft_.weights();
     const auto     stream = core::Context::stream().handle();
     const DataType dtype  = dw.data_type;
 
+    TM_CHECK_EQ(pd.batch_size, ctx.batch_size);
     BeginRound();
-    state_.epoch.ResetIfNew(state_.committed.data(), stream);
 
     Tensor    context_hidden = projection_->ProjectAndGather(phase, stream);
-    const int rows           = context_hidden.shape(0);
-    if (rows == 0) {
+    const int hidden_dim     = static_cast<int>(context_hidden.shape(1));
+    TM_CHECK_EQ(static_cast<int>(context_hidden.shape(0)), pd.row_offset.back())
+        << "draft hidden rows do not match resolved request row offsets";
+    if (context_hidden.shape(0) == 0) {
         return;
     }
 
-    Buffer_<int> base_dev{1, kDEVICE};
-    cudaMemcpyAsync(base_dev.data(), state_.committed.data(), sizeof(int), cudaMemcpyDeviceToDevice, stream);
     Buffer_<int> committed_dev{1, kDEVICE};
-    invokeDflash2CommitLen(committed_dev.data(),
-                           ctx.sequence_length.data(),
-                           ctx.accept_len.data(),
-                           ctx.accept_len.data() != nullptr,
-                           stream);
-
-    MaterializeContext(context_hidden, base_dev, committed_dev, rows, stream);
-    cudaMemcpyAsync(state_.committed.data(), committed_dev.data(), sizeof(int), cudaMemcpyDeviceToDevice, stream);
-
-    cudaStreamSynchronize(stream);
-    int committed = 0;
-    int base_h    = 0;
-    cudaMemcpy(&committed, committed_dev.data(), sizeof(int), cudaMemcpyDeviceToHost);
-    cudaMemcpy(&base_h, base_dev.data(), sizeof(int), cudaMemcpyDeviceToHost);
-    TM_CHECK_LE(base_h, committed) << "draft state: base " << base_h << " > committed " << committed;
-    // The tap supplies the newly committed rows minus the block anchor (the last
-    // committed row), so rows == delta or delta - 1 is the historical contract.
-    TM_CHECK_GE((int)context_hidden.shape(0) + 1, committed - base_h)
-        << "draft state: context rows " << context_hidden.shape(0) << " + 1 < committed delta "
-        << (committed - base_h);
-    Lap(0);
-
     Buffer_<int> ids{block_, kDEVICE};
-    invokeDflash2BuildBlockIds(ids.data(), ctx.request_token_ids_ptrs, committed_dev.data(), block_, mask_token_id_,
-                               stream);
-
-    Tensor embed_buf{{block_, hidden_}, dtype, kDEVICE};
-    Tensor embeds = target_.Embed(ids, embed_buf, env);
     Buffer_<int> cstart{1, kDEVICE};
-    cudaMemcpyAsync(cstart.data(), &committed, sizeof(int), cudaMemcpyHostToDevice, stream);
     Buffer_<int> bpos_dev{block_, kDEVICE};
-    invokeDflash2CountUp(bpos_dev.data(), cstart.data(), block_, stream);
+    const int    L = block_ - 1;
+    Buffer_<int> tokens{L, kDEVICE};
+    Tensor       embed_buf{{block_, hidden_}, dtype, kDEVICE};
 
-    Tensor normed = ForwardBlock(embeds, bpos_dev, ids, block_, committed, stream, env);
-    Lap(1);
+    for (int i = 0; i < ctx.batch_size; ++i) {
+        const int row_start = pd.row_offset[i];
+        const int rows      = pd.row_offset[i + 1] - row_start;
+        if (rows <= 0) {
+            continue;
+        }
+        BindRing(pd.ring_base[i]);
+        int* cursor = reinterpret_cast<int*>(static_cast<char*>(pd.ring_base[i]) + cursor_offset_);
 
-    const int      L = block_ - 1;
-    Buffer_<int>   tokens{L, kDEVICE};
-    Propose(normed, ids, L, stream, env, tokens);
+        const int* accept = ctx.accept_len.data() ? ctx.accept_len.data() + i : nullptr;
+        invokeDflash2CommitLen(
+            committed_dev.data(), ctx.sequence_length.data() + i, accept, accept != nullptr, stream);
 
-    invokeDflash2StoreTokens(ctx.request_token_ids_ptrs, tokens.data(), committed_dev.data(), L, stream);
-    Lap(5);
+        Tensor req_hidden = context_hidden.slice({row_start, 0}, {rows, hidden_dim});
+        MaterializeContext(req_hidden, cursor, committed_dev.data(), rows, stream);
+
+        int base_h    = 0;
+        int committed = 0;
+        cudaMemcpyAsync(&base_h, cursor, sizeof(int), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(&committed, committed_dev.data(), sizeof(int), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        TM_CHECK_GE(base_h, 0) << "draft state: negative base " << base_h;
+        TM_CHECK_LE(base_h, committed) << "draft state: base " << base_h << " > committed " << committed;
+        TM_CHECK_LE(committed, max_ctx_) << "draft state: committed " << committed << " exceeds session " << max_ctx_;
+        TM_CHECK_GE(rows + 1, committed - base_h)
+            << "draft state: context rows " << rows << " + 1 < committed delta " << (committed - base_h);
+        invokeDflash2CommitLen(cursor, committed_dev.data(), nullptr, 0, stream);
+        Lap(0);
+
+        invokeDflash2BuildBlockIds(
+            ids.data(), ctx.request_token_ids_ptrs + i, committed_dev.data(), block_, mask_token_id_, stream);
+
+        Tensor embeds = target_.Embed(ids, embed_buf, env);
+        cudaMemcpyAsync(cstart.data(), &committed, sizeof(int), cudaMemcpyHostToDevice, stream);
+        invokeDflash2CountUp(bpos_dev.data(), cstart.data(), block_, stream);
+
+        Tensor normed = ForwardBlock(embeds, bpos_dev, ids, block_, committed, stream, env);
+        Lap(1);
+
+        Propose(normed, ids, L, stream, env, tokens);
+
+        invokeDflash2StoreTokens(ctx.request_token_ids_ptrs + i, tokens.data(), committed_dev.data(), L, stream);
+        Lap(5);
+    }
 }
 
 }  // namespace turbomind

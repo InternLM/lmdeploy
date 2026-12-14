@@ -25,7 +25,7 @@ public:
 
     explicit operator bool() const noexcept
     {
-        return static_cast<bool>(impl_);
+        return static_cast<bool>(impl_) || weights_ref_ != nullptr;
     }
 
     LanguageModel(CacheRegistry&     registry,
@@ -33,6 +33,8 @@ public:
                   const Context&     context,
                   const ModelWeight& weights,
                   int                phases);
+
+    explicit LanguageModel(const ModelWeight& weights);
 
     void Run(BatchOp op, int phase, TensorMap& env);
 
@@ -73,6 +75,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    const ModelWeight*    weights_ref_{};
 };
 
 }  // namespace turbomind

@@ -332,6 +332,8 @@ LanguageModel::LanguageModel(
     impl_ = std::make_unique<Impl>(registry, engine, ctx, weights, phases);
 }
 
+LanguageModel::LanguageModel(const ModelWeight& weights): weights_ref_{&weights} {}
+
 bool LanguageModel::has_embedding() const
 {
     return TM_CHECK_NOTNULL(impl_)->has_embedding();
@@ -359,7 +361,7 @@ Tensor LanguageModel::Logits(const Tensor& hidden, Tensor out, const TensorMap& 
 
 const ModelWeight& LanguageModel::weights() const
 {
-    return TM_CHECK_NOTNULL(impl_)->weights();
+    return impl_ ? impl_->weights() : *TM_CHECK_NOTNULL(weights_ref_);
 }
 
 int LanguageModel::max_logits_len(const TensorMap& env) const

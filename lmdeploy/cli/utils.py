@@ -614,6 +614,44 @@ class ArgumentHelper:
                                    help='Enable cache and match prefix')
 
     @staticmethod
+    def cache_prompt(parser):
+        """Add argument cache_prompt to parser."""
+
+        return parser.add_argument('--cache-prompt',
+                                   type=str,
+                                   default='auto',
+                                   choices=['all', 'auto'],
+                                   help='Partial prompt-boundary checkpoint publication mode (TurboMind).')
+
+    @staticmethod
+    def cache_generation(parser):
+        """Add argument cache_generation to parser."""
+
+        return parser.add_argument('--cache-generation',
+                                   type=str,
+                                   default='auto',
+                                   choices=['all', 'auto', 'none'],
+                                   help='Generated-block checkpoint caching mode (TurboMind).')
+
+    @staticmethod
+    def cache_checkpoint_interval(parser):
+        """Add argument cache_checkpoint_interval to parser."""
+
+        return parser.add_argument('--cache-checkpoint-interval',
+                                   type=int,
+                                   default=4096,
+                                   help='Minimum token interval between recurrent checkpoints (TurboMind).')
+
+    @staticmethod
+    def cache_prompt_boundary_skip(parser):
+        """Add argument cache_prompt_boundary_skip to parser."""
+
+        return parser.add_argument('--cache-prompt-boundary-skip',
+                                   type=int,
+                                   default=1,
+                                   help='Trailing prompt tokens excluded from the prompt-boundary checkpoint (TurboMind).')
+
+    @staticmethod
     def prefix_cache_state_budget(parser):
         """Add argument prefix_cache_state_budget to parser."""
 
@@ -710,6 +748,15 @@ class ArgumentHelper:
                                    type=int,
                                    default=8192,
                                    help='the max number of tokens per iteration during prefill')
+
+    @staticmethod
+    def max_context_token_num(parser):
+        return parser.add_argument('--max-context-token-num',
+                                   type=int,
+                                   default=0,
+                                   help='Total context tokens admitted per decode/verify batch (TurboMind). '
+                                   '0 defaults to session_len; set at least session_len * max_batch_size '
+                                   'for concurrent long-context slots.')
 
     @staticmethod
     def piecewise_cudagraph_max_tokens(parser):

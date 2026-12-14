@@ -58,7 +58,7 @@ def dflash2_attention(q, k_ctx, v_ctx, k_blk, v_blk, scale, window, out=None, tc
 
 
 def dflash2_attention_int4(q, k_ctx_data, k_ctx_param, v_ctx_data, v_ctx_param, k_blk, v_blk, scale, window,
-                           out=None):
+                           out=None, tc=None, ring_slots=0):
     q = q.contiguous()
     k_ctx_data = k_ctx_data.contiguous()
     k_ctx_param = k_ctx_param.contiguous()
@@ -68,6 +68,7 @@ def dflash2_attention_int4(q, k_ctx_data, k_ctx_param, v_ctx_data, v_ctx_param, 
     v_blk = v_blk.contiguous()
     if out is None:
         out = torch.empty_like(q)
+    tc_arg = -1 if tc is None else int(tc)
     _tm.dflash2_attention_int4(q, k_ctx_data, k_ctx_param, v_ctx_data, v_ctx_param, k_blk, v_blk, out, scale, window,
-                               _stream())
+                               _stream(), tc_arg, int(ring_slots))
     return out

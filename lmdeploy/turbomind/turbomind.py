@@ -275,6 +275,7 @@ class TurboMind:
         ec.quant_policy = engine_config.quant_policy
         ec.max_batch_size = engine_config.max_batch_size
         ec.max_prefill_token_num = engine_config.max_prefill_token_num
+        ec.max_context_token_num = engine_config.max_context_token_num
         ec.session_len = engine_config.session_len
         ec.cache_max_block_count = engine_config.cache_max_entry_count
         ec.cache_chunk_size = engine_config.cache_chunk_size

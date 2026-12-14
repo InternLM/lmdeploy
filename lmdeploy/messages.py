@@ -413,6 +413,7 @@ class TurbomindEngineConfig:
     max_batch_size: int = None
     cache_max_entry_count: float = 0.8
     cache_chunk_size: int = -1
+    max_context_token_num: int = 0
     cache_block_seq_len: int = 64
     enable_prefix_caching: bool = False
     cache_checkpoint_interval: int = 4096
@@ -454,6 +455,8 @@ class TurbomindEngineConfig:
         assert self.rope_scaling_factor >= 0, 'invalid rope_scaling_factor'
         assert self.max_prefill_token_num >= 0, \
             'invalid max_prefill_token_num'
+        assert self.max_context_token_num >= 0, \
+            'invalid max_context_token_num'
         assert self.num_tokens_per_iter >= 0, 'invalid num_tokens_per_iter'
         assert self.cache_prompt in ('all', 'auto'), 'invalid cache_prompt'
         assert self.cache_generation in ('all', 'auto', 'none'), 'invalid cache_generation'

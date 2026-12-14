@@ -147,6 +147,7 @@ class SubCliServe:
         cache_block_seq_len_act = ArgumentHelper.cache_block_seq_len(pt_group)
         prefix_caching_act = ArgumentHelper.enable_prefix_caching(pt_group)
         max_prefill_token_num_act = ArgumentHelper.max_prefill_token_num(pt_group)
+        max_context_token_num_act = ArgumentHelper.max_context_token_num(pt_group)
         quant_policy = ArgumentHelper.quant_policy(pt_group)
         model_format = ArgumentHelper.model_format(pt_group)
         hf_overrides = ArgumentHelper.hf_overrides(pt_group)
@@ -175,6 +176,7 @@ class SubCliServe:
         tb_group._group_actions.append(cache_block_seq_len_act)
         tb_group._group_actions.append(prefix_caching_act)
         tb_group._group_actions.append(max_prefill_token_num_act)
+        tb_group._group_actions.append(max_context_token_num_act)
         tb_group._group_actions.append(quant_policy)
         tb_group._group_actions.append(model_format)
         tb_group._group_actions.append(num_nodes_act)
@@ -192,6 +194,10 @@ class SubCliServe:
         ArgumentHelper.communicator(tb_group)
         ArgumentHelper.moe_a2a_backend(tb_group)
         ArgumentHelper.dist_init_addr(tb_group)
+        ArgumentHelper.cache_prompt(tb_group)
+        ArgumentHelper.cache_generation(tb_group)
+        ArgumentHelper.cache_checkpoint_interval(tb_group)
+        ArgumentHelper.cache_prompt_boundary_skip(tb_group)
 
         # vlm args
         vision_group = parser.add_argument_group('Vision model arguments')
@@ -328,7 +334,12 @@ class SubCliServe:
                                                    cache_max_entry_count=args.cache_max_entry_count,
                                                    cache_block_seq_len=args.cache_block_seq_len,
                                                    enable_prefix_caching=args.enable_prefix_caching,
+                                                   cache_prompt=args.cache_prompt,
+                                                   cache_generation=args.cache_generation,
+                                                   cache_checkpoint_interval=args.cache_checkpoint_interval,
+                                                   cache_prompt_boundary_skip=args.cache_prompt_boundary_skip,
                                                    max_prefill_token_num=args.max_prefill_token_num,
+                                                   max_context_token_num=args.max_context_token_num,
                                                    num_tokens_per_iter=args.num_tokens_per_iter,
                                                    max_prefill_iters=args.max_prefill_iters,
                                                    async_=args.async_,

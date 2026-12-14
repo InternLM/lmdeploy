@@ -1,24 +1,19 @@
 // Copyright (c) OpenMMLab. All rights reserved.
 //
-// Shared block-diffusion draft model. Owns the context-KV materialization, the
-// per-request epoch and the round skeleton; concrete drafters provide
-// ForwardBlock (layer stack) and Propose (candidate generation).
+// Shared block-diffusion draft model. Owns the context-KV materialization and
+// the round skeleton; concrete drafters provide ForwardBlock (layer stack) and
+// Propose (candidate generation).
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
 #include "src/turbomind/models/language_model.h"
-#include "src/turbomind/models/speculative/block/request_epoch.h"
 #include "src/turbomind/models/speculative/speculative_model.h"
 #include "src/turbomind/models/speculative/speculative_policy.h"
 
 namespace turbomind {
-
-struct DraftSequenceState {
-    Buffer_<int> committed;
-    RequestEpoch  epoch;
-};
 
 class Context;
 class LinearWeight;
@@ -84,11 +79,30 @@ protected:
 
     virtual void Lap(int) {}
 
-    void MaterializeContext(const Tensor&       context_hidden,
-                            const Buffer_<int>& base_dev,
-                            const Buffer_<int>& committed_dev,
-                            int                 rows,
-                            cudaStream_t        stream);
+    void MaterializeContext(const Tensor& context_hidden,
+                            const int*    base_dev,
+                            const int*    committed_dev,
+                            int           rows,
+                            cudaStream_t  stream);
+
+    struct RingLayerLayout {
+        size_t k_data{};
+        size_t k_param{};
+        size_t v_data{};
+        size_t v_param{};
+    };
+
+    struct PhaseData {
+        int               batch_size{};
+        std::vector<void*> ring_base;
+        std::vector<int>   row_offset;
+        std::vector<void*> reset_ptrs;
+        std::vector<size_t> reset_bytes;
+    };
+
+    void Setup(int phase, TensorMap& env);
+    void Prepare(int phase);
+    void BindRing(void* ring_base);
 
     const Context&     ctx_;
     const EngineParam& param_;
@@ -105,13 +119,17 @@ protected:
     float rope_base_{};
     bool  ctx_kv_int4_{};
 
+    std::vector<RingLayerLayout> ring_layout_;
+    size_t                       ring_offset_{}, ring_bytes_{};
+    int                          cursor_offset_{};
+    std::vector<PhaseData>       data_;
+
     std::vector<Tensor> ctx_k_;
     std::vector<Tensor> ctx_v_;
     std::vector<Tensor> ctx_k_data_;
     std::vector<Tensor> ctx_k_param_;
     std::vector<Tensor> ctx_v_data_;
     std::vector<Tensor> ctx_v_param_;
-    DraftSequenceState  state_;
 };
 
 }  // namespace turbomind

@@ -34,10 +34,7 @@ Dflash2Model::Dflash2Model(const SpeculativeModelArgs& args):
     sel_rank_ = param_.spec_selector_rank ? param_.spec_selector_rank : 256;
 
     TM_CHECK_EQ(top_k_, 16) << "DFlash2 requires selector_top_k 16";
-    TM_CHECK_GT(mask_token_id_, 0) << "DFlash2 requires dflash_config.mask_token_id";
-    TM_CHECK(!param_.enable_prefix_caching)
-        << "DFlash2 does not support prefix caching (its draft context KV is outside the cache manager)";
-}
+    TM_CHECK_GT(mask_token_id_, 0) << "DFlash2 requires dflash_config.mask_token_id";}
 
 Dflash2Model::~Dflash2Model() = default;
 
