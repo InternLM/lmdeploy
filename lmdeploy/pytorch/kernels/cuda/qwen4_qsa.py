@@ -7,32 +7,44 @@ The QAT NVFP4 writer and FP8 index scoring follow vLLM's Qwen4 implementation
 in vllm/models/qwen4_exp/nvidia/ops/{qsa_nvfp4,qsa_indexer}.py.
 """
 
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
 
 
+@cache
+def _sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
 @triton.jit
 def _fill_decode_coordinates(BlockTable, KVLengths, Positions, Slots, VisibleGroups, table_stride,
-                             PAGE_SIZE: tl.constexpr, RATIO: tl.constexpr, BATCH: tl.constexpr, BLOCK: tl.constexpr):
+                             PAGE_SIZE: tl.constexpr, RATIO: tl.constexpr, REAL_BATCH,
+                             OUT_BATCH, BLOCK: tl.constexpr):
     row = tl.arange(0, BLOCK)
-    position = tl.load(KVLengths + row, mask=row < BATCH, other=0) - 1
+    live = row < REAL_BATCH
+    out_mask = row < OUT_BATCH
+    position = tl.load(KVLengths + row, mask=live, other=0) - 1
     page = tl.load(BlockTable + row * table_stride + position // PAGE_SIZE,
-                   mask=(row < BATCH) & (position >= 0), other=-1)
+                   mask=live & (position >= 0), other=-1)
     slot = tl.where(page >= 0, page * PAGE_SIZE + position % PAGE_SIZE, -1)
-    tl.store(Positions + row, position, mask=row < BATCH)
-    tl.store(Slots + row, slot, mask=row < BATCH)
+    tl.store(Positions + row, position, mask=out_mask)
+    tl.store(Slots + row, slot, mask=out_mask)
     if VisibleGroups is not None:
-        tl.store(VisibleGroups + row, (position + 1) // RATIO, mask=row < BATCH)
+        tl.store(VisibleGroups + row, (position + 1) // RATIO, mask=out_mask)
 
 
 def fill_qsa_decode_coordinates(block_table: torch.Tensor, kv_lengths: torch.Tensor, positions: torch.Tensor,
                                 slots: torch.Tensor, page_size: int, visible_groups: torch.Tensor | None,
-                                ratio: int) -> None:
+                                ratio: int, *, real_batch: int | None = None) -> None:
     """Stage one live position and physical slot per request for replay."""
-    batch = kv_lengths.numel()
+    out_batch = kv_lengths.numel()
+    active_batch = out_batch if real_batch is None else max(0, min(real_batch, out_batch))
     _fill_decode_coordinates[(1,)](block_table, kv_lengths, positions, slots, visible_groups, block_table.stride(0),
-                                   page_size, ratio, batch, triton.next_power_of_2(batch), num_warps=1)
+                                   page_size, ratio, active_batch, out_batch, triton.next_power_of_2(out_batch),
+                                   num_warps=1)
 
 
 @triton.jit
@@ -289,21 +301,11 @@ def _score_index(
     rows = request_begin + tl.program_id(1) * TILE_ROWS + tl.arange(0, TILE_ROWS)
     visible = tl.load(Visible + rows, mask=rows < request_end, other=0)
     max_visible = tl.max(visible, axis=0)
-    first_column = tl.program_id(2) * TILE_COLUMNS
-    if max_visible <= TOPK or first_column >= max_visible:
+    col_block_start = tl.program_id(2)
+    if max_visible <= TOPK or col_block_start * TILE_COLUMNS >= max_visible:
         return
 
     dims = tl.arange(0, HEAD_DIM)
-    columns = first_column + tl.arange(0, TILE_COLUMNS)
-    live = (columns < max_visible) & (columns < num_columns)
-    page = tl.load(BlockTable + request * stride_table_row + columns // GROUPS_PER_PAGE,
-                   mask=live, other=0)
-    key = tl.load(
-        Keys + (page.to(tl.int64) * GROUPS_PER_PAGE + columns % GROUPS_PER_PAGE)[:, None] * HEAD_DIM
-        + dims[None, :],
-        mask=live[:, None],
-        other=0.0,
-    )
     lanes = tl.arange(0, TILE_ROWS * HEADS)
     q_rows = request_begin + tl.program_id(1) * TILE_ROWS + lanes // HEADS
     q = tl.load(
@@ -315,20 +317,37 @@ def _score_index(
     if FP16_DECODE:
         # E4M3 is exactly representable in FP16. One warp uses the same
         # mma.sync FP16-input, FP32-accumulator path as native SM90 decode.
-        dot = tl.dot(key.to(tl.float16), q.to(tl.float16), out_dtype=tl.float32)
-    else:
-        dot = tl.dot(key, q, out_dtype=tl.float32)
-    # E4M3FN has no infinities. Even at its maximum magnitude 448,
-    # the 128 products per head and the four-head sum fit in FP32.
-    # Keep the default non-propagating maximum explicit: a NaN dot
-    # contributes zero instead of reaching the finite-score selector.
-    relu = tl.maximum(dot, 0.0, propagate_nan=tl.PropagateNan.NONE)
-    score = tl.sum(tl.reshape(relu, (TILE_COLUMNS, TILE_ROWS, HEADS)), axis=2)
-    tl.store(
-        Scores + (rows - row_begin)[None, :] * stride_scores_row + columns[:, None],
-        score,
-        mask=(visible[None, :] > TOPK) & (columns[:, None] < visible[None, :]) & live[:, None],
-    )
+        q = q.to(tl.float16)
+
+    limit = tl.cdiv(tl.minimum(max_visible, num_columns), TILE_COLUMNS)
+    num_z = tl.num_programs(2)
+    for col_block in tl.range(col_block_start, limit, num_z):
+        first_column = col_block * TILE_COLUMNS
+        columns = first_column + tl.arange(0, TILE_COLUMNS)
+        live = (columns < max_visible) & (columns < num_columns)
+        page = tl.load(BlockTable + request * stride_table_row + columns // GROUPS_PER_PAGE,
+                       mask=live, other=0)
+        key = tl.load(
+            Keys + (page.to(tl.int64) * GROUPS_PER_PAGE + columns % GROUPS_PER_PAGE)[:, None] * HEAD_DIM
+            + dims[None, :],
+            mask=live[:, None],
+            other=0.0,
+        )
+        if FP16_DECODE:
+            dot = tl.dot(key.to(tl.float16), q, out_dtype=tl.float32)
+        else:
+            dot = tl.dot(key, q, out_dtype=tl.float32)
+        # E4M3FN has no infinities. Even at its maximum magnitude 448,
+        # the 128 products per head and the four-head sum fit in FP32.
+        # Keep the default non-propagating maximum explicit: a NaN dot
+        # contributes zero instead of reaching the finite-score selector.
+        relu = tl.maximum(dot, 0.0, propagate_nan=tl.PropagateNan.NONE)
+        score = tl.sum(tl.reshape(relu, (TILE_COLUMNS, TILE_ROWS, HEADS)), axis=2)
+        tl.store(
+            Scores + (rows - row_begin)[None, :] * stride_scores_row + columns[:, None],
+            score,
+            mask=(visible[None, :] > TOPK) & (columns[:, None] < visible[None, :]) & live[:, None],
+        )
 
 
 def score_qsa_index(query: torch.Tensor, keys: torch.Tensor, block_table: torch.Tensor, query_starts: torch.Tensor,
@@ -348,12 +367,21 @@ def score_qsa_index(query: torch.Tensor, keys: torch.Tensor, block_table: torch.
     query_rows = min(row_end - row_begin, max_query_len)
     # A wider FP8 WGMMA tile reuses the same 64 index keys across eight
     # times as many query rows, without changing the reduction dimensions.
-    long_hopper_prefill = (not fp16_decode and query_rows >= 128 and num_columns >= 4096
+    long_hopper_prefill = (not fp16_decode and query_rows >= 128 and num_columns >= 512
                            and query.is_cuda and torch.version.cuda is not None
                            and torch.cuda.get_device_capability(query.device) == (9, 0))
-    tile_rows = 32 if long_hopper_prefill else 4
-    tile_columns = 64
-    grid = (block_table.size(0), triton.cdiv(query_rows, tile_rows), triton.cdiv(num_columns, tile_columns))
+    tile_rows = (64 if query_rows >= 256 else 32) if long_hopper_prefill else 4
+    tile_columns = 128 if long_hopper_prefill else 64
+    num_col_blocks = triton.cdiv(num_columns, tile_columns)
+    if long_hopper_prefill:
+        row_blocks = triton.cdiv(query_rows, tile_rows) * max(1, block_table.size(0))
+        sm_count = _sm_count(query.device.index if query.device.index is not None else torch.cuda.current_device())
+        grid_z = min(num_col_blocks, max(16, (2 * sm_count) // max(1, row_blocks)))
+    elif fp16_decode and num_col_blocks > 128 and block_table.size(0) * num_col_blocks >= 8192:
+        grid_z = min(num_col_blocks, 128)
+    else:
+        grid_z = num_col_blocks
+    grid = (block_table.size(0), triton.cdiv(query_rows, tile_rows), grid_z)
     _score_index[grid](
         query, keys, block_table, query_starts, visible, out, *query.stride()[:2],
         block_table.stride(0), out.stride(0), row_begin, row_end, num_columns,
@@ -392,3 +420,166 @@ def expand_qsa_selection(positions: torch.Tensor, groups: torch.Tensor | None, t
     out = torch.empty((rows, width + 1), dtype=torch.int32, device=positions.device)
     _expand_selection[(rows,)](positions, groups, out, out.stride(0), topk, ratio, width, groups is not None)
     return out
+
+
+@triton.jit
+def _nvfp4_quant_store_256(dst, values):
+    groups = tl.reshape(values, (16, 16))
+    magnitude = tl.abs(groups)
+    amax = tl.max(tl.where(magnitude == magnitude, magnitude, float('inf')), axis=1)
+    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
+    scale_bytes = tl.where(amax < float('inf'), scale.to(tl.uint8, bitcast=True), 0x7f)
+    s = scale.to(tl.float32)[:, None]
+    code = (
+        (magnitude > 0.25 * s).to(tl.int32)
+        + (magnitude >= 0.75 * s).to(tl.int32)
+        + (magnitude > 1.25 * s).to(tl.int32)
+        + (magnitude >= 1.75 * s).to(tl.int32)
+        + (magnitude > 2.5 * s).to(tl.int32)
+        + (magnitude >= 3.5 * s).to(tl.int32)
+        + (magnitude > 5.0 * s).to(tl.int32)
+    )
+    sign = (groups.to(tl.int32, bitcast=True) >> 31) & 1
+    lo, hi = tl.split(tl.reshape(code | (sign << 3), (128, 2)))
+    tl.store(dst + tl.arange(0, 128), (lo | (hi << 4)).to(tl.uint8))
+    tl.store(dst + 128 + tl.arange(0, 16), scale_bytes)
+
+
+@triton.jit
+def _main_norm_rope_256(x_bf16, weight, cos, sin, dims, EPS: tl.constexpr):
+    x = x_bf16.to(tl.float32)
+    even, odd = tl.split(x.reshape(32, 4, 2))
+    pairs = tl.fma(even, even, odd * odd)
+    first, second = tl.split(pairs.reshape(32, 2, 2))
+    lo, hi = tl.split(first + second)
+    inv_rms = tl.rsqrt(tl.sum(lo + hi) / 256 + EPS)
+    normed = ((x * inv_rms) * weight).to(tl.bfloat16).to(tl.float32)
+    partner = tl.gather(normed, (dims + 32) % 64, axis=0)
+    signed = tl.where(dims < 32, -partner, partner)
+    rotated = normed * cos + signed * sin
+    return tl.where(dims < 64, rotated, normed).to(tl.bfloat16)
+
+
+@triton.jit
+def _fused_qsa_prepare_kernel(
+    Proj, QNormW, KNormW, IdxQNormW, Cos, Sin, Slots,
+    QOut, GateOut, KCache, VCache, IdxQOut,
+    IdxKPending, IdxKCache, IdxKNormW,
+    stride_proj, stride_cos, stride_sin, stride_pending, num_pages,
+    main_eps: tl.constexpr, idx_eps: tl.constexpr, idx_k_eps: tl.constexpr,
+    PAGE_SIZE: tl.constexpr, NEED_IDX_Q: tl.constexpr, FUSE_DECODE_IDX_K: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    pid1 = tl.program_id(1)
+    row_proj = Proj + token * stride_proj
+
+    if pid1 < 16:
+        dims256 = tl.arange(0, 256)
+        q_raw = tl.load(row_proj + pid1 * 512 + dims256)
+        gate_raw = tl.load(row_proj + pid1 * 512 + 256 + dims256)
+        q_w = tl.load(QNormW + dims256)
+        cos_q = tl.load(Cos + token * stride_cos + dims256 % 64).to(tl.float32)
+        sin_q = tl.load(Sin + token * stride_sin + dims256 % 64).to(tl.float32)
+        q_rot = _main_norm_rope_256(q_raw, q_w, cos_q, sin_q, dims256, main_eps)
+        out_off = (token * 16 + pid1) * 256 + dims256
+        tl.store(QOut + out_off, q_rot)
+        tl.store(GateOut + out_off, gate_raw)
+    elif pid1 < 18:
+        kv_head = pid1 - 16
+        slot = tl.load(Slots + token).to(tl.int64)
+        if slot < 0 or slot >= num_pages * PAGE_SIZE:
+            return
+        dims256_kv = tl.arange(0, 256)
+        k_raw = tl.load(row_proj + 8192 + kv_head * 256 + dims256_kv)
+        v_raw = tl.load(row_proj + 8704 + kv_head * 256 + dims256_kv)
+        k_w = tl.load(KNormW + dims256_kv)
+        cos_k = tl.load(Cos + token * stride_cos + dims256_kv % 64).to(tl.float32)
+        sin_k = tl.load(Sin + token * stride_sin + dims256_kv % 64).to(tl.float32)
+        k_rot = _main_norm_rope_256(k_raw, k_w, cos_k, sin_k, dims256_kv, main_eps)
+        cache_off = (slot * 2 + kv_head) * 144
+        _nvfp4_quant_store_256(KCache + cache_off, k_rot.to(tl.float32))
+        _nvfp4_quant_store_256(VCache + cache_off, v_raw.to(tl.float32))
+    elif pid1 < 22:
+        if not NEED_IDX_Q:
+            return
+        ih = pid1 - 18
+        dims128 = tl.arange(0, 128)
+        x_i = tl.load(row_proj + 9216 + ih * 128 + dims128).to(tl.float32)
+        w_i = tl.load(IdxQNormW + dims128)
+        var_i = tl.sum(x_i * x_i, axis=0) * float(1.0 / 128)
+        normed_i = (w_i * (x_i * tl.math.rsqrt(var_i + idx_eps))).to(tl.bfloat16)
+        cos_i = tl.load(Cos + token * stride_cos + dims128 % 32)
+        sin_i = tl.load(Sin + token * stride_sin + dims128 % 32)
+        res_i = _index_rope_bf16_fma(normed_i, cos_i, sin_i, dims128, 32)
+        tl.store(IdxQOut + (token * 4 + ih) * 128 + dims128, res_i)
+    else:
+        if not FUSE_DECODE_IDX_K:
+            return
+        slot = tl.load(Slots + token).to(tl.int64)
+        if slot < 0 or slot >= num_pages * PAGE_SIZE:
+            return
+        group = slot // 4
+        member = slot % 4
+        pending_base = IdxKPending + (slot // PAGE_SIZE) * stride_pending
+        rope = pending_base + 3 * 128
+        dims128 = tl.arange(0, 128)
+        if member < 3:
+            raw_key = tl.load(row_proj + 9728 + dims128)
+            tl.store(pending_base + member * 128 + dims128, raw_key)
+            if member == 0:
+                _store_index_group_rope(rope, Cos, Sin, token, stride_cos, stride_sin, 32)
+        else:
+            k0 = tl.load(pending_base + dims128).to(tl.float32)
+            k1 = tl.load(pending_base + 128 + dims128).to(tl.float32)
+            k2 = tl.load(pending_base + 256 + dims128).to(tl.float32)
+            k3 = tl.load(row_proj + 9728 + dims128).to(tl.float32)
+            pooled = (((k0 + k1) + (k2 + k3)) * 0.25).to(tl.bfloat16).to(tl.float32)
+            inv_rms = tl.rsqrt(tl.sum(pooled * pooled, axis=0) / 128 + idx_k_eps)
+            scale = tl.load(IdxKNormW + dims128).to(tl.float32)
+            normalized = (pooled * inv_rms * scale).to(tl.bfloat16)
+            cos_k = tl.load(rope + dims128 % 32)
+            sin_k = tl.load(rope + 32 + dims128 % 32)
+            key = _index_rope_bf16_fma(normalized, cos_k, sin_k, dims128, 32)
+            key = key.to(tl.bfloat16).to(IdxKCache.dtype.element_ty)
+            tl.store(IdxKCache + group * 128 + dims128, key)
+
+
+def fused_qsa_prepare(
+    proj: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    idx_q_norm_w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    slots: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    main_eps: float,
+    idx_eps: float,
+    need_idx_q: bool,
+    idx_k_pending: torch.Tensor | None = None,
+    idx_k_cache: torch.Tensor | None = None,
+    idx_k_norm_w: torch.Tensor | None = None,
+    idx_k_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Fused Q/gate/K/V/index-Q (and single-token decode index-K) norm, RoPE, E4M3 quant, and NVFP4 KV store."""
+    tokens = proj.size(0)
+    q_out = torch.empty((tokens, 16, 256), dtype=torch.bfloat16, device=proj.device)
+    gate_out = torch.empty((tokens, 16, 256), dtype=torch.bfloat16, device=proj.device)
+    idx_q_out = torch.empty((tokens, 4, 128), dtype=torch.float8_e4m3fn, device=proj.device) if need_idx_q else None
+    dummy_idx = idx_q_out if idx_q_out is not None else torch.empty((0,), dtype=torch.float8_e4m3fn, device=proj.device)
+    fuse_decode_idx_k = idx_k_pending is not None and idx_k_cache is not None and idx_k_norm_w is not None
+    grid_y = 23 if fuse_decode_idx_k else 22
+    pend_arg = idx_k_pending if fuse_decode_idx_k else q_out
+    cache_arg = idx_k_cache if fuse_decode_idx_k else dummy_idx
+    norm_arg = idx_k_norm_w if fuse_decode_idx_k else q_norm_w
+    pend_stride = idx_k_pending.stride(0) if fuse_decode_idx_k else 0
+    _fused_qsa_prepare_kernel[(tokens, grid_y)](
+        proj, q_norm_w, k_norm_w, idx_q_norm_w, cos, sin, slots,
+        q_out, gate_out, key_cache, value_cache, dummy_idx,
+        pend_arg, cache_arg, norm_arg,
+        proj.stride(0), cos.stride(0), sin.stride(0), pend_stride, key_cache.size(0),
+        main_eps, idx_eps, idx_k_eps, key_cache.size(1), need_idx_q, fuse_decode_idx_k,
+        num_warps=1,
+    )
+    return q_out, gate_out, idx_q_out

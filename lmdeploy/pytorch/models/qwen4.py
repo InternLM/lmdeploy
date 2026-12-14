@@ -11,13 +11,15 @@ from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from packaging.version import Version
 from torch import nn
-from torch.nn.modules import module as nn_module
 
 from lmdeploy.pytorch.config import QuantizationConfig
 from lmdeploy.pytorch.configurations.qwen4 import get_qwen4_quant_config
-from lmdeploy.pytorch.distributed import get_dist_manager
+from lmdeploy.pytorch.devices import is_ascend
+from lmdeploy.pytorch.distributed import get_dcp_world_rank, get_dist_manager
 from lmdeploy.pytorch.envs import enable_decode_torch_compile
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import build_rotary_embedding_from_config
@@ -30,15 +32,80 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_lo
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 
+from ..kernels.cuda.qwen4_small_m_gemm import small_m_bf16_linear, small_m_bf16_linear_argmax
+from ..kernels.cuda.step_metadata.fill_graph_common_inputs import fill_qwen4_decode_graph_inputs
 from .patch import get_build_model_context
 from .qwen3_5 import Qwen3_5GatedDeltaNet
 from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock, Qwen3_5MoeTopKRouter
 from .qwen3_vl import Qwen3VLInputProcessor, Qwen3VLVisionModel
-from .qwen4_attention import Qwen4Attention, qsa_decode_graph_geometry, qsa_graph_warmup_lengths
-from .qwen4_hc import Qwen4GatedResidual, _sm90
-from .qwen4_ple import Qwen4PLE, ple_layer_indices
+from .qwen4_attention import (
+    Qwen4Attention,
+    Qwen4AttentionMetaBuilder,
+    qsa_decode_graph_geometry,
+    qsa_decode_kv_buckets,
+    qsa_graph_warmup_lengths,
+    qsa_long_decode_upper,
+)
+from .qwen4_hc import Qwen4GatedResidual, _has_no_global_hooks, _is_unhooked_module, _sm90, set_hc_medium_small_m
+from .qwen4_ple import Qwen4PLE, ple_layer_indices, warm_ple_graph_streams
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
+
+
+@cache
+def _get_graph_side_stream(device: torch.device) -> torch.cuda.Stream:
+    """Return a persistent side stream for parallel CUDA graph DAG capture."""
+    return torch.cuda.Stream(device=device)
+
+
+@triton.jit
+def _pad_decode_graph_buffers_kernel(
+    input_ids_ptr,
+    qkv_lens_ptr,
+    cu_seqlens_ptr,
+    qkv_row_stride,
+    cu_row_stride,
+    real_batch,
+    max_batches,
+    BLOCK: tl.constexpr,
+):
+    rows = tl.arange(0, BLOCK)
+    pad = (rows >= real_batch) & (rows < max_batches)
+    pad_token = tl.load(input_ids_ptr, mask=real_batch > 0, other=0)
+    tl.store(input_ids_ptr + rows, pad_token, mask=pad)
+    # Keep q_start_loc monotonic and zero out padded q/kv sequence lengths.
+    tl.store(qkv_lens_ptr + rows, real_batch, mask=pad)
+    tl.store(qkv_lens_ptr + qkv_row_stride + rows, 0, mask=pad)
+    tl.store(qkv_lens_ptr + 2 * qkv_row_stride + rows, 0, mask=pad)
+    tl.store(cu_seqlens_ptr + rows + 1, real_batch, mask=pad)
+    cu_k_total = tl.load(cu_seqlens_ptr + cu_row_stride + real_batch)
+    tl.store(cu_seqlens_ptr + cu_row_stride + rows + 1, cu_k_total, mask=pad)
+
+
+def _pad_decode_graph_buffers(input_buffers: dict[str, torch.Tensor], real_batch: int, max_batches: int) -> None:
+    """Zero padded decode row lengths and clamp cumulative offsets in one launch."""
+    input_ids = input_buffers['input_ids']
+    qkv_lens = input_buffers['qkv_lens']
+    cu_seqlens = input_buffers['cu_seqlens']
+    if not input_ids.is_cuda:
+        pad_tok = input_ids[0, 0] if real_batch > 0 else 0
+        input_ids[0, real_batch:] = pad_tok
+        qkv_lens[0, real_batch:] = real_batch
+        qkv_lens[1:, real_batch:] = 0
+        cu_seqlens[0, real_batch + 1:] = real_batch
+        cu_seqlens[1, real_batch + 1:] = cu_seqlens[1, real_batch]
+        return
+    _pad_decode_graph_buffers_kernel[(1,)](
+        input_ids,
+        qkv_lens,
+        cu_seqlens,
+        qkv_lens.stride(0),
+        cu_seqlens.stride(0),
+        real_batch,
+        max_batches,
+        BLOCK=triton.next_power_of_2(max_batches),
+        num_warps=1,
+    )
 
 
 class Qwen4GatedRMSNorm(RMSNormGated):
@@ -65,11 +132,72 @@ class Qwen4GatedRMSNorm(RMSNormGated):
         return super().forward(x, z, residual, prenorm, residual_in_fp32)
 
 
+def _plain_gdn_linear(module: nn.Module) -> bool:
+    return (module.__class__.__name__ in ('BaseLinear', 'MergedBaseLinear')
+            and getattr(module, 'bias', None) is None
+            and not getattr(module, 'lora_adapters', None)
+            and getattr(module, 'tp', 1) == 1
+            and _is_unhooked_module(module)
+            and _has_no_global_hooks()
+            and not torch.is_autocast_enabled())
+
+
 class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
     """Add an SM90 compact-state path to packed Gated DeltaNet."""
     norm_cls = Qwen4GatedRMSNorm
 
     _hopper_chunk_gdn = staticmethod(hopper_chunk_gdn)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.register_buffer('_qkvzba_weight', None, persistent=False)
+
+    def _packed_qkvzba(self) -> torch.Tensor | None:
+        packed = getattr(self, '_qkvzba_weight', None)
+        if packed is None:
+            return None
+        qkv = self.in_proj_qkv.weight
+        z = self.in_proj_z.weight
+        ba = self.in_proj_ba.weight
+        qkv_rows = self.key_dim * 2 + self.value_dim
+        z_rows = self.value_dim
+        ba_rows = self.num_v_heads * 2
+        if (qkv.device == z.device == ba.device == packed.device
+                and qkv.dtype == z.dtype == ba.dtype == packed.dtype == torch.bfloat16
+                and qkv.shape == (qkv_rows, self.hidden_size)
+                and z.shape == (z_rows, self.hidden_size)
+                and ba.shape == (ba_rows, self.hidden_size)
+                and packed.shape == (qkv_rows + z_rows + ba_rows, self.hidden_size)
+                and qkv.is_contiguous() and z.is_contiguous() and ba.is_contiguous() and packed.is_contiguous()
+                and qkv.data_ptr() == packed.data_ptr()
+                and z.data_ptr() == packed.data_ptr() + qkv.numel() * qkv.element_size()
+                and ba.data_ptr() == packed.data_ptr() + (qkv.numel() + z.numel()) * qkv.element_size()):
+            return packed
+        return None
+
+    @torch.no_grad()
+    def process_weights_after_loading(self):
+        super().process_weights_after_loading()
+        if not (_plain_gdn_linear(self.in_proj_qkv) and _plain_gdn_linear(self.in_proj_z)
+                and _plain_gdn_linear(self.in_proj_ba)):
+            return
+        qkv, z, ba = self.in_proj_qkv.weight, self.in_proj_z.weight, self.in_proj_ba.weight
+        qkv_rows = self.key_dim * 2 + self.value_dim
+        z_rows = self.value_dim
+        ba_rows = self.num_v_heads * 2
+        if (not qkv.is_cuda or not _sm90(qkv.device)
+                or qkv.dtype != torch.bfloat16 or z.dtype != torch.bfloat16 or ba.dtype != torch.bfloat16
+                or not (qkv.device == z.device == ba.device)
+                or qkv.shape != (qkv_rows, self.hidden_size)
+                or z.shape != (z_rows, self.hidden_size)
+                or ba.shape != (ba_rows, self.hidden_size)
+                or self._packed_qkvzba() is not None):
+            return
+        packed = torch.cat((qkv, z, ba), dim=0)
+        qkv.data = packed[:qkv_rows]
+        z.data = packed[qkv_rows:qkv_rows + z_rows]
+        ba.data = packed[qkv_rows + z_rows:]
+        self._qkvzba_weight = packed
 
     def forward(self, hidden_states, past_key_value, meta, *, is_chunk=False):
         """Apply the recurrent update and return projected packed activations.
@@ -85,14 +213,16 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
             return super().forward(hidden_states, past_key_value, meta)
 
         tokens = hidden_states.shape[1]
-        if not (0 < tokens <= 48 or tokens in qwen4_prefill_tokens()):
+        if not (0 < tokens <= 64 or tokens in qwen4_prefill_tokens()):
             return super().forward(hidden_states, past_key_value, meta)
 
         from ..backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
 
         if not isinstance(meta, CudaCompactGatedDeltaMeta) or not isinstance(past_key_value, tuple):
             return super().forward(hidden_states, past_key_value, meta)
-        if tokens > 48 and (meta.is_decoding or (self.num_k_heads, self.num_v_heads) != (16, 32)):
+        if (tokens > (64 if meta.is_decoding else 48)
+                and (meta.is_decoding or tokens not in qwen4_prefill_tokens()
+                     or (self.num_k_heads, self.num_v_heads) != (16, 32))):
             return super().forward(hidden_states, past_key_value, meta)
         ids = meta.ssm_state_meta
         prefill = meta.ssm_prefill_meta
@@ -123,10 +253,28 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
 
         from ..kernels.cuda import qwen4_gated_delta as gdn
 
-        x = self.in_proj_qkv(hidden_states)[0]
-        z = self.in_proj_z(hidden_states).unflatten(-1, (-1, self.head_v_dim))
-        b, a = self.fix_ba_ordering(self.in_proj_ba(hidden_states))
-        a, b = a[0], b[0]
+        packed = self._packed_qkvzba()
+        if (packed is not None and _plain_gdn_linear(self.in_proj_qkv) and _plain_gdn_linear(self.in_proj_z)
+                and _plain_gdn_linear(self.in_proj_ba)):
+            qkv_rows = self.key_dim * 2 + self.value_dim
+            z_rows = self.value_dim
+            if meta.is_decoding and tokens <= 32 and (self.num_k_heads, self.num_v_heads) == (16, 32):
+                qkvzba = small_m_bf16_linear(hidden_states[0], packed)
+                if qkvzba is None:
+                    qkvzba = F.linear(hidden_states[0], packed)
+                x, z_flat, b, a = qkvzba.split((qkv_rows, z_rows, self.num_v_heads, self.num_v_heads), dim=-1)
+                z = z_flat.unsqueeze(0).unflatten(-1, (-1, self.head_v_dim))
+            else:
+                qkvz = F.linear(hidden_states[0], packed[:qkv_rows + z_rows])
+                x, z_flat = qkvz.split((qkv_rows, z_rows), dim=-1)
+                z = z_flat.unsqueeze(0).unflatten(-1, (-1, self.head_v_dim))
+                b, a = self.fix_ba_ordering(self.in_proj_ba(hidden_states))
+                a, b = a[0], b[0]
+        else:
+            x = self.in_proj_qkv(hidden_states)[0]
+            z = self.in_proj_z(hidden_states).unflatten(-1, (-1, self.head_v_dim))
+            b, a = self.fix_ba_ordering(self.in_proj_ba(hidden_states))
+            a, b = a[0], b[0]
         source, dest = ids.input_state_ids, ids.output_state_ids[:, 0]
         if meta.is_decoding:
             filtered = gdn.decode_conv(x, taps, conv, source, dest)
@@ -192,9 +340,19 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
         prefill_layout = None
         if prefill is not None and not is_chunk:
             prefill_layout = prefill.seq_idx, prefill.cu_seqlens, source, self.num_v_heads
-        normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim),
-                           prefill_layout=prefill_layout)
-        return self.out_proj(normed.reshape(z.shape).flatten(-2))
+        normed = None
+        if (_is_unhooked_module(self.norm, Qwen4GatedRMSNorm)
+                and _has_no_global_hooks()
+                and self.norm.hopper_reference and z.ndim == 4 and z.size(0) == 1 and not z.is_contiguous()):
+            from ..kernels.cuda.qwen4_gated_norm import try_sigmoid_rms_norm_strided_z
+
+            normed = try_sigmoid_rms_norm_strided_z(
+                core.reshape(-1, self.head_v_dim), self.norm.weight, z[0], self.norm.eps, hopper_reference=True)
+        if normed is None:
+            normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim),
+                               prefill_layout=prefill_layout)
+        out_in = normed.reshape(z.shape).flatten(-2)
+        return self.out_proj(out_in)
 
 
 class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
@@ -247,6 +405,7 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
 
     def __init__(self, config, layer_idx, dtype=None, device=None, prefix='', is_tp=True):
         super().__init__(config, layer_idx, dtype, device, prefix, is_tp)
+        self.register_buffer('_gate_shared_weight', None, persistent=False)
         experts = self.experts
         if type(experts) is not FusedMoE:
             return
@@ -266,9 +425,47 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
                 experts.impl = Qwen4Bf16MoEImpl(self.top_k, self.num_experts)
                 weight.weight_loader = experts.impl.load_gate_up
 
+    def _packed_gate_shared(self) -> torch.Tensor | None:
+        packed = getattr(self, '_gate_shared_weight', None)
+        if packed is None:
+            return None
+        router_w = self.gate.weight
+        shared_gu_w = self.shared_expert.gate_up_proj.weight
+        shared_g_w = self.shared_expert_gate.weight
+        if (router_w.device == shared_gu_w.device == shared_g_w.device == packed.device
+                and router_w.dtype == shared_gu_w.dtype == shared_g_w.dtype == packed.dtype == torch.bfloat16
+                and router_w.shape == (256, 2048)
+                and shared_gu_w.shape == (1024, 2048)
+                and shared_g_w.shape == (1, 2048)
+                and packed.shape == (1296, 2048)
+                and router_w.is_contiguous() and shared_gu_w.is_contiguous()
+                and shared_g_w.is_contiguous() and packed.is_contiguous()
+                and router_w.data_ptr() == packed.data_ptr()
+                and shared_gu_w.data_ptr() == packed.data_ptr() + router_w.numel() * router_w.element_size()
+                and shared_g_w.data_ptr() == shared_gu_w.data_ptr() + shared_gu_w.numel() * shared_gu_w.element_size()):
+            return packed
+        return None
+
+    @torch.no_grad()
     def process_weights_after_loading(self):
         """Select the Hopper FP8 arithmetic using the loaded expert layout."""
         experts = self.experts
+        if (type(self.gate) is Qwen4MoeTopKRouter
+                and _plain_gdn_linear(self.shared_expert.gate_up_proj)
+                and type(self.shared_expert_gate) is nn.Linear
+                and self.shared_expert_gate.bias is None):
+            rw, sgu, sg = self.gate.weight, self.shared_expert.gate_up_proj.weight, self.shared_expert_gate.weight
+            if (rw.is_cuda and _sm90(rw.device)
+                    and rw.dtype == sgu.dtype == sg.dtype == torch.bfloat16
+                    and rw.device == sgu.device == sg.device
+                    and rw.shape == (256, 2048) and sgu.shape == (1024, 2048) and sg.shape == (1, 2048)
+                    and self._packed_gate_shared() is None):
+                packed = torch.cat((rw, sgu, sg, rw.new_zeros((15, 2048))), dim=0)
+                rw.data = packed[:256]
+                sgu.data = packed[256:1280]
+                sg.data = packed[1280:1281]
+                self._gate_shared_weight = packed
+
         if type(experts) is not FusedMoEBlockedF8 or not _sm90(experts.gate_up.weight.device):
             return
 
@@ -293,6 +490,110 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
         if impl.use_qwen4_fp8 and self.layer_idx == 0:
             get_logger('lmdeploy').info('Using Qwen4 H200 FP8 experts for short batches and complete long prefills.')
 
+    def _forward_routes_for_hc(
+        self, hidden_states_2d: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        packed = self._packed_gate_shared()
+        rows = hidden_states_2d.size(0)
+        if (packed is not None and rows <= 64
+                and not torch.is_grad_enabled() and hidden_states_2d.is_cuda
+                and hidden_states_2d.dtype == torch.bfloat16 and hidden_states_2d.numel() > 0
+                and _has_no_global_hooks()
+                and _is_unhooked_module(self.gate, Qwen4MoeTopKRouter)
+                and _is_unhooked_module(self.shared_expert)
+                and _plain_gdn_linear(self.shared_expert.gate_up_proj)
+                and _is_unhooked_module(self.shared_expert.act_fn)
+                and _plain_gdn_linear(self.shared_expert.down_proj)
+                and _is_unhooked_module(self.shared_expert_gate, nn.Linear)
+                and _is_unhooked_module(self.experts, FusedMoEBlockedF8)):
+            router = self.gate._sm90_router(hidden_states_2d.device)
+            impl = self.experts.impl
+            if (router is not None and hasattr(impl, 'supports_qwen4_fp8')
+                    and impl.supports_qwen4_fp8(hidden_states_2d, torch.float32)):
+                from ..kernels.cuda.moe.blocked_fp8 import quant_fp8_and_silu_mul_ue8m0
+                from ..kernels.cuda.moe.qwen4_router import qwen4_topk_softmax_ids32
+
+                proj = small_m_bf16_linear(hidden_states_2d, packed) if rows <= 16 else None
+                if proj is None:
+                    proj = F.linear(hidden_states_2d, packed)
+                router_logits = proj[:, :256]
+                shared_gate_up = proj[:, 256:1280]
+                gate = proj[:, 1280:1281]
+                a1, a1_scale, shared_act = quant_fp8_and_silu_mul_ue8m0(
+                    hidden_states_2d, shared_gate_up, dtype=self.experts.gate_up.weight.dtype)
+                prequantized_a1 = (a1, a1_scale)
+                if torch.cuda.is_current_stream_capturing():
+                    main_stream = torch.cuda.current_stream(hidden_states_2d.device)
+                    side_stream = _get_graph_side_stream(hidden_states_2d.device)
+                    start_ev = torch.cuda.Event()
+                    start_ev.record(main_stream)
+                    side_stream.wait_event(start_ev)
+                    shared_act.record_stream(side_stream)
+                    with torch.cuda.stream(side_stream):
+                        shared = (small_m_bf16_linear(shared_act, self.shared_expert.down_proj.weight)
+                                  if shared_act.size(0) <= 32 else None)
+                        if shared is None:
+                            shared = self.shared_expert.down_proj(shared_act)
+                    shared.record_stream(main_stream)
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(side_stream)
+                    topk_weights, topk_ids = qwen4_topk_softmax_ids32(router_logits)
+                    down = impl.forward_qwen4_routes(
+                        hidden_states_2d, topk_weights, topk_ids,
+                        self.experts.gate_up.weight, self.experts.gate_up.weight_scale_inv,
+                        self.experts.down.weight, self.experts.down.weight_scale_inv,
+                        prequantized_a1=prequantized_a1)
+                    main_stream.wait_event(done_ev)
+                else:
+                    topk_weights, topk_ids = qwen4_topk_softmax_ids32(router_logits)
+                    down = impl.forward_qwen4_routes(
+                        hidden_states_2d, topk_weights, topk_ids,
+                        self.experts.gate_up.weight, self.experts.gate_up.weight_scale_inv,
+                        self.experts.down.weight, self.experts.down.weight_scale_inv,
+                        prequantized_a1=prequantized_a1)
+                    shared = (small_m_bf16_linear(shared_act, self.shared_expert.down_proj.weight)
+                              if shared_act.size(0) <= 64 else None)
+                    if shared is None:
+                        shared = self.shared_expert.down_proj(shared_act)
+                return down, shared, gate
+        if (rows > 64 and not torch.is_grad_enabled()
+                and hidden_states_2d.is_cuda and hidden_states_2d.dtype == torch.bfloat16
+                and _has_no_global_hooks()
+                and _is_unhooked_module(self.experts, FusedMoEBlockedF8)):
+            impl = self.experts.impl
+            if (hasattr(impl, 'supports_qwen4_fp8')
+                    and impl.supports_qwen4_fp8(hidden_states_2d, torch.float32)):
+                if torch.cuda.is_current_stream_capturing():
+                    main_stream = torch.cuda.current_stream(hidden_states_2d.device)
+                    side_stream = _get_graph_side_stream(hidden_states_2d.device)
+                    start_ev = torch.cuda.Event()
+                    start_ev.record(main_stream)
+                    side_stream.wait_event(start_ev)
+                    hidden_states_2d.record_stream(side_stream)
+                    with torch.cuda.stream(side_stream):
+                        shared = self.shared_expert(hidden_states_2d)
+                        gate = self.shared_expert_gate(hidden_states_2d)
+                    shared.record_stream(main_stream)
+                    gate.record_stream(main_stream)
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(side_stream)
+                    _, topk_weights, topk_ids = self.gate(hidden_states_2d)
+                    down = impl.forward_qwen4_routes(
+                        hidden_states_2d, topk_weights, topk_ids,
+                        self.experts.gate_up.weight, self.experts.gate_up.weight_scale_inv,
+                        self.experts.down.weight, self.experts.down.weight_scale_inv)
+                    main_stream.wait_event(done_ev)
+                else:
+                    _, topk_weights, topk_ids = self.gate(hidden_states_2d)
+                    down = impl.forward_qwen4_routes(
+                        hidden_states_2d, topk_weights, topk_ids,
+                        self.experts.gate_up.weight, self.experts.gate_up.weight_scale_inv,
+                        self.experts.down.weight, self.experts.down.weight_scale_inv)
+                    shared = self.shared_expert(hidden_states_2d)
+                    gate = self.shared_expert_gate(hidden_states_2d)
+                return down, shared, gate
+        return None
+
     def forward(self, hidden_states: torch.Tensor):
         """Return the FP32 expert sum with the input shape restored.
 
@@ -301,10 +602,35 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
         """
         shape = hidden_states.shape
         hidden_states = hidden_states.flatten(0, -2)
-        _, topk_weights, topk_ids = self.gate(hidden_states)
-        routed = self.experts(hidden_states, topk_weights, topk_ids)
-        shared = self.shared_expert(hidden_states)
-        gate = self.shared_expert_gate(hidden_states)
+        routes = self._forward_routes_for_hc(hidden_states)
+        if routes is not None:
+            from ..kernels.cuda.moe.blocked_fp8 import sum_and_shared_moe_combine
+
+            down, shared, gate = routes
+            return sum_and_shared_moe_combine(down, shared, gate).reshape(shape)
+
+        if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
+            main_stream = torch.cuda.current_stream(hidden_states.device)
+            side_stream = _get_graph_side_stream(hidden_states.device)
+            start_ev = torch.cuda.Event()
+            start_ev.record(main_stream)
+            side_stream.wait_event(start_ev)
+            hidden_states.record_stream(side_stream)
+            with torch.cuda.stream(side_stream):
+                shared = self.shared_expert(hidden_states)
+                gate = self.shared_expert_gate(hidden_states)
+            shared.record_stream(main_stream)
+            gate.record_stream(main_stream)
+            done_ev = torch.cuda.Event()
+            done_ev.record(side_stream)
+            _, topk_weights, topk_ids = self.gate(hidden_states)
+            routed = self.experts(hidden_states, topk_weights, topk_ids)
+            main_stream.wait_event(done_ev)
+        else:
+            _, topk_weights, topk_ids = self.gate(hidden_states)
+            routed = self.experts(hidden_states, topk_weights, topk_ids)
+            shared = self.shared_expert(hidden_states)
+            gate = self.shared_expert_gate(hidden_states)
         if (routed.shape == shared.shape == hidden_states.shape and gate.shape == (routed.shape[0], 1)
                 and routed.numel() > 0 and routed.dtype == shared.dtype == gate.dtype == torch.bfloat16
                 and routed.device == shared.device == gate.device and _sm90(routed.device)
@@ -374,6 +700,14 @@ class Qwen4DecoderLayer(nn.Module):
 
         mlp_input, injection = (mlp_hc.mix(residual) if normalized is None
                                 else mlp_hc.mix(residual, normalized=normalized))
+        routes = None
+        if fuse_hc and _is_unhooked_module(self.mlp, Qwen4SparseMoeBlock):
+            routes = self.mlp._forward_routes_for_hc(mlp_input.flatten(0, -2))
+        if routes is not None:
+            down, shared, gate = routes
+            if next_hc is not None:
+                return mlp_hc.combine_moe_and_normalize(residual, down, shared, gate, injection, next_hc)
+            return mlp_hc.combine_moe(residual, down, shared, gate, injection)
         mlp_output = self.mlp(mlp_input)
         if next_hc is not None:
             return mlp_hc.combine_and_normalize(residual, mlp_output, injection, next_hc)
@@ -418,38 +752,47 @@ class Qwen4TextModel(nn.Module):
         residual = torch.cat([hidden_states] * self.hc_count, dim=-1)
         layer_args = input_ids, context, rotary_pos_emb, gated_delta_meta, attn_metadata
         use_fused_hc = False
+        short_decode = False
         if (residual.dtype == torch.bfloat16 and residual.size(-1) == 8192
                 and not torch.is_grad_enabled() and _sm90(residual.device)):
             tokens = input_ids.numel()
-            short_decode = 0 < tokens <= 16 and context.global_is_decoding()
+            short_decode = 0 < tokens <= 64 and context.global_is_decoding()
             long_prefill = not context.is_decoding and not context.is_dummy and tokens in qwen4_prefill_tokens(context)
             # The fused path carries an optional normalized value between layers.
             # Hooks and replaced forwards still see the original tensor-only call.
             use_fused_hc = (
                 (short_decode or long_prefill)
-                and not (nn_module._global_forward_hooks or nn_module._global_forward_pre_hooks)
-                and all(type(layer) is Qwen4DecoderLayer and 'forward' not in vars(layer)
-                        and not (layer._forward_hooks or layer._forward_pre_hooks) for layer in self.layers))
+                and _has_no_global_hooks()
+                and all(_is_unhooked_module(layer, Qwen4DecoderLayer) for layer in self.layers))
 
         normalized = None
         mixer = self.hyper_connection_mixer
-        if use_fused_hc:
-            for i, layer in enumerate(self.layers):
-                next_hc = mixer
-                if i + 1 < len(self.layers):
-                    next_layer = self.layers[i + 1]
-                    # PLE changes the residual before the following HC read.
-                    next_hc = next_layer.attn_hyper_connection if next_layer.ple is None else None
-                if next_hc is None:
-                    residual = layer(residual, *layer_args, normalized=normalized, fuse_hc=True)
-                    normalized = None
-                else:
-                    residual, normalized = layer(residual, *layer_args, normalized=normalized, next_hc=next_hc,
-                                                 fuse_hc=True)
-        else:
-            for layer in self.layers:
-                residual = layer(residual, *layer_args)
-        hidden_states, _ = mixer.mix(residual) if normalized is None else mixer.mix(residual, normalized=normalized)
+        has_ctx_dict = hasattr(context, '__dict__')
+        if has_ctx_dict:
+            context._qwen4_ple_batch_cache = {}
+        prev_medium_m = set_hc_medium_small_m(short_decode)
+        try:
+            if use_fused_hc:
+                for i, layer in enumerate(self.layers):
+                    next_hc = mixer
+                    if i + 1 < len(self.layers):
+                        next_layer = self.layers[i + 1]
+                        # PLE changes the residual before the following HC read.
+                        next_hc = next_layer.attn_hyper_connection if next_layer.ple is None else None
+                    if next_hc is None:
+                        residual = layer(residual, *layer_args, normalized=normalized, fuse_hc=True)
+                        normalized = None
+                    else:
+                        residual, normalized = layer(residual, *layer_args, normalized=normalized, next_hc=next_hc,
+                                                     fuse_hc=True)
+            else:
+                for layer in self.layers:
+                    residual = layer(residual, *layer_args)
+            hidden_states, _ = mixer.mix(residual) if normalized is None else mixer.mix(residual, normalized=normalized)
+        finally:
+            set_hc_medium_small_m(prev_medium_m)
+            if has_ctx_dict:
+                context.__dict__.pop('_qwen4_ple_batch_cache', None)
         return hidden_states
 
 
@@ -501,8 +844,11 @@ class Qwen4ImageInputProcessor(Qwen3VLInputProcessor):
 class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     """Qwen4 image and text inference with Gated DeltaNet and QSA."""
 
+    supports_deferred_step_meta = True
     cudagraph_exact_batch_sizes = (1, 2, 3, 4)
+    cudagraph_default_capture_batch_sizes = (1, 2, 3, 4, 8, 16, 24, 32, 48, 64)
     _max_exact_decode_graph_batch_size = 32
+    _max_decode_graph_batch_size = 64
     _max_short_graphs_per_new_batch = 8
     _extra_graph_headroom_bytes = 512 * 1024**2
 
@@ -533,6 +879,9 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         self.num_experts = text_config.num_experts
         self.qsa_ratio = text_config.indexer_compress_ratio
         self.qsa_budget = text_config.indexer_budget
+        self.max_position_embeddings = getattr(text_config, 'max_position_embeddings', None)
+        self._logged_decode_graph_config = False
+        self._rejected_graph_keys: set[tuple] = set()
         self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8, hopper_reference=hopper_reference)
         self.lm_head = self.build_lm_head(text_config.hidden_size, text_config.vocab_size, dtype=dtype, device=device)
         self.visual = None
@@ -575,13 +924,40 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return ({}, *(dict(qsa_warmup_len=length) for length in qsa_graph_warmup_lengths(self.qsa_ratio,
                                                                                        self.qsa_budget)))
 
+    def _supports_padded_decode_cudagraph(self) -> bool:
+        """Enable 1..64 default buckets and padded decode graphs on CUDA."""
+        return self.lm_head.weight.is_cuda
+
     def get_cudagraph_exact_batch_sizes(self, cache_config) -> list[int]:
         """Allow larger exact shapes only when the engine config selects them."""
         sizes = cache_config.cudagraph_capture_batch_sizes
+        max_cap = (
+            self._max_decode_graph_batch_size
+            if self._supports_padded_decode_cudagraph()
+            else self._max_exact_decode_graph_batch_size
+        )
+        limit = min(cache_config.max_batches, max_cap)
         if sizes is None:
+            if self._supports_padded_decode_cudagraph():
+                selected = [size for size in self.cudagraph_default_capture_batch_sizes if size <= limit]
+                if limit > 0 and (not selected or selected[-1] < limit):
+                    selected.append(limit)
+                return selected
             sizes = self.cudagraph_exact_batch_sizes
-        limit = min(cache_config.max_batches, self._max_exact_decode_graph_batch_size)
         return [size for size in sizes if size <= limit]
+
+    def _resolve_decode_graph_batch_size(self, batch_size: int, cache_config,
+                                         qsa_warmup_len: int | None) -> int | None:
+        """Return the exact or smallest padded decode bucket covering ``batch_size``."""
+        sizes = self.get_cudagraph_exact_batch_sizes(cache_config)
+        if not self._supports_padded_decode_cudagraph():
+            return batch_size if batch_size in sizes else None
+        if qsa_warmup_len is not None and batch_size not in sizes:
+            return None
+        for size in sizes:
+            if size >= batch_size:
+                return size
+        return None
 
     def _decode_graph_geometry(self, context: StepContext, qsa_warmup_len: int | None):
         max_kv_len = context.max_kv_seqlen
@@ -589,10 +965,21 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             if not context.is_dummy:
                 raise ValueError('A Qwen4 QSA graph warmup length requires dummy inputs.')
             max_kv_len = qsa_warmup_len
-        return qsa_decode_graph_geometry(max_kv_len, context.cache_config, self.qsa_ratio, self.qsa_budget)
+        long_upper = qsa_long_decode_upper(context.cache_config, self.max_position_embeddings)
+        if not self._logged_decode_graph_config:
+            self._logged_decode_graph_config = True
+            pages = context.cache_config.num_gpu_blocks - context.cache_config.num_reserved_gpu_blocks
+            capacity = pages * context.cache_config.kernel_block_size
+            buckets = qsa_decode_kv_buckets(capacity, long_upper)
+            batches = self.get_cudagraph_exact_batch_sizes(context.cache_config)
+            get_logger('lmdeploy').info(
+                'Qwen4 decode CUDA graph config: batches=%s kv_buckets=%s session_len=%s capacity=%d',
+                batches, buckets, getattr(context.cache_config, 'session_len', None), capacity)
+        return qsa_decode_graph_geometry(
+            max_kv_len, context.cache_config, self.qsa_ratio, self.qsa_budget, long_upper=long_upper)
 
     def support_cuda_graph(self, input_ids, qsa_warmup_len=None, inputs_embeds=None, **kwargs):
-        """Capture exact single-token decode with bounded QSA geometry."""
+        """Capture single-token decode with exact or padded batches and bounded QSA geometry."""
         context = self.ctx_mgr.current_context()
         if (inputs_embeds is not None or not context.is_decoding or context.dp_meta is not None
                 or context.enable_microbatch or context.max_q_seqlen != 1 or enable_decode_torch_compile):
@@ -602,12 +989,17 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                 or compact.output_state_ids.shape[1] != 1 or context.ssm_prefill_meta is not None):
             return False
         batch_size = context.q_seqlens.numel()
-        # Padding would also change the GEMM/MoE input shape for real requests.
-        if (input_ids.numel() != batch_size
-                or batch_size not in self.get_cudagraph_exact_batch_sizes(context.cache_config)):
+        if input_ids.numel() != batch_size:
+            return False
+        cap_batch_size = self._resolve_decode_graph_batch_size(batch_size, context.cache_config, qsa_warmup_len)
+        if cap_batch_size is None:
             return False
         geometry = self._decode_graph_geometry(context, qsa_warmup_len)
-        return geometry is not None and geometry.fits_workspace(batch_size, self.qsa_budget // self.qsa_ratio)
+        eligible = geometry is not None and geometry.fits_workspace(cap_batch_size, self.qsa_budget // self.qsa_ratio)
+        if eligible and input_ids.is_cuda:
+            _get_graph_side_stream(input_ids.device)
+            warm_ple_graph_streams(input_ids.device)
+        return eligible
 
     def can_capture_cudagraph(self, graph_key, captured_keys, device):
         """Admit a new graph before executing the stateful capture warmup."""
@@ -618,13 +1010,17 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         if not score_width:
             short_graphs = sum(key[0] == batch_size and len(key) == len(graph_key) for key in captured_keys)
             if short_graphs >= self._max_short_graphs_per_new_batch:
-                logger.debug('Qwen4 CUDA graph short bucket limit reached: key=%s', graph_key)
+                if graph_key not in self._rejected_graph_keys:
+                    self._rejected_graph_keys.add(graph_key)
+                    logger.info('Qwen4 CUDA graph short bucket limit reached: key=%s', graph_key)
                 return False
         # Leave the normal eager runtime reserve in place. This check happens
         # only for a missing key, before any forward writes live cache state.
         free, total = torch.cuda.mem_get_info(device)
         if free < total // 10 + self._extra_graph_headroom_bytes:
-            logger.debug('Qwen4 CUDA graph memory budget exceeded: key=%s free_bytes=%d', graph_key, free)
+            if graph_key not in self._rejected_graph_keys:
+                self._rejected_graph_keys.add(graph_key)
+                logger.info('Qwen4 CUDA graph memory budget exceeded: key=%s free_bytes=%d', graph_key, free)
             return False
         return True
 
@@ -634,13 +1030,15 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
 
     def make_buffers_cudagraph(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata,
                                inputs_embeds, qsa_warmup_len=None, mrope_position_ids=None):
-        """Allocate exact-batch decode buffers bounded by the QSA KV bucket.
+        """Allocate bucketed decode buffers bounded by the QSA KV bucket.
 
         The warmup length sizes the QSA metadata during dummy capture. A live cache miss uses its own geometry.
         """
         context = self.ctx_mgr.current_context()
-        if graph_meta.max_batchs != context.q_seqlens.numel() or graph_meta.max_tokens != input_ids.numel():
-            raise ValueError('Qwen4 full CUDA graphs require an exact decode batch size.')
+        batch_size = context.q_seqlens.numel()
+        if (batch_size <= 0 or batch_size > graph_meta.max_batchs
+                or input_ids.numel() != batch_size or graph_meta.max_tokens != graph_meta.max_batchs):
+            raise ValueError('Qwen4 full CUDA graphs require single-token decode within the captured batch bucket.')
         geometry = self._decode_graph_geometry(context, qsa_warmup_len)
         if geometry is None:
             raise ValueError('Qwen4 CUDA graph requires a supported QSA bucket.')
@@ -658,7 +1056,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         """Stage live block offsets and scheduler state IDs for replay.
 
         Check that the live KV length fits the captured page capacity before slicing the block table to the number of
-        columns allocated at capture.
+        columns allocated at capture. When ``batch_size < graph_meta.max_batchs``, zero padded lengths and clamp
+        cumulative offsets while keeping exact batches unchanged.
         """
         context = self.ctx_mgr.current_context()
         if context.max_kv_seqlen > graph_meta.num_blocks * graph_meta.block_size:
@@ -666,11 +1065,81 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         metadata = copy(attn_metadata)
         # The scheduler can reserve extra pages. Only unused columns are
         # omitted, and the original table is kept for the eager path.
-        metadata.block_offsets = attn_metadata.block_offsets[:, :graph_meta.num_blocks]
+        block_offsets = attn_metadata.block_offsets[:, :graph_meta.num_blocks]
+        compact = context.ssm_state_meta
+        step_plan = graph_meta.step_meta_plan
+        step_buffers = graph_meta.step_meta_buffers
+        if (input_ids.is_cuda and not is_ascend() and inputs_embeds is None
+                and not graph_meta.use_mrope and not graph_meta.needs_replayssm_force_flush
+                and not graph_meta.use_flash_mla and not graph_meta.use_fa3_decoding
+                and not context.is_dummy and graph_meta.decode_query_len == 1
+                and compact is not None and not compact.runtime_is_auxiliary
+                and graph_meta.ssm_state_id_buffers is not None
+                and step_plan is not None and step_buffers is not None
+                and len(step_plan.attention_builders) == 1
+                and all(getattr(u, 'output_key', None) == 'gated_delta' and getattr(u, 'indexed_state', False)
+                        for u in step_plan.step_updaters)
+                and isinstance(step_plan.attention_builders[0], Qwen4AttentionMetaBuilder)
+                and block_offsets.size(0) == context.q_seqlens.numel()
+                and get_dcp_world_rank()[0] == 1):
+            ssm_dest = graph_meta.ssm_state_id_buffers
+            ssm_batch, bank_width = compact.state_ids.shape
+            padded_batch = ssm_dest.state_ids.shape[0]
+            width = compact.output_state_ids.shape[1]
+            if (ssm_batch > padded_batch or ssm_dest.state_ids.shape[1] != bank_width
+                    or ssm_dest.output_state_ids.shape[1] != width):
+                raise ValueError('Compact graph staging requires matching bank/update widths and batch capacity.')
+            if (compact.input_state_ids.device != ssm_dest.input_state_ids.device
+                    or compact.input_state_ids.device.type != 'cuda'):
+                raise ValueError('Compact graph staging requires CUDA tables on the same device.')
+            input_buffers = graph_meta.input_buffers
+            qsa_buf = step_buffers.attention_buffers[0]
+            builder = step_plan.attention_builders[0]
+            fill_qwen4_decode_graph_inputs(
+                input_ids,
+                position_ids,
+                block_offsets,
+                attn_metadata.q_start_loc,
+                attn_metadata.q_seqlens,
+                attn_metadata.kv_seqlens,
+                input_buffers['input_ids'],
+                input_buffers['position_ids'],
+                input_buffers['block_offsets'],
+                input_buffers['qkv_lens'],
+                input_buffers['cu_seqlens'],
+                compact,
+                ssm_dest,
+                qsa_buf.positions,
+                qsa_buf.slots,
+                qsa_buf.visible_groups,
+                graph_meta.block_size,
+                builder.ratio,
+                graph_meta.decode_query_len,
+            )
+            metadata.block_offsets = input_buffers['block_offsets']
+            metadata.q_start_loc = input_buffers['q_start_loc']
+            metadata.q_seqlens = input_buffers['q_seqlens']
+            metadata.kv_seqlens = input_buffers['kv_seqlens']
+            metadata.cu_seqlens_q = input_buffers['cu_seqlens_q']
+            metadata.cu_seqlens_k = input_buffers['cu_seqlens_k']
+            metadata.dcp_local_kv_seqlens = input_buffers['kv_seqlens']
+            step_plan._attach_attention_metadata(metadata, (qsa_buf, ))
+            return dict(
+                past_key_values=past_key_values,
+                attn_metadata=metadata,
+                mrope_position_ids=mrope_position_ids,
+                input_ids=input_buffers['input_ids'],
+                position_ids=input_buffers['position_ids'],
+            )
+
+        metadata.block_offsets = block_offsets
         padded = super().fill_buffers_cudagraph(graph_meta, input_ids, position_ids, past_key_values, metadata,
                                                 inputs_embeds,
                                                 mrope_position_ids=mrope_position_ids,
                                                 state_ids=context.state_offsets)
+        batch_size = context.q_seqlens.numel()
+        if batch_size < graph_meta.max_batchs:
+            _pad_decode_graph_buffers(graph_meta.input_buffers, batch_size, graph_meta.max_batchs)
         padded.pop('state_ids')
         return padded
 
@@ -682,6 +1151,50 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             raise ValueError('Qwen4 text-only mode requires token IDs.')
         return self.model(input_ids, position_ids, self.ctx_mgr.current_context(), attn_metadata,
                           inputs_embeds=inputs_embeds, mrope_position_ids=mrope_position_ids)
+
+    supports_greedy_stop_words = True
+    supports_greedy_bad_words = True
+
+    def get_greedy_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        stop_words: torch.Tensor | None = None,
+        stop_mask: torch.Tensor | None = None,
+        num_ignore_eos: torch.Tensor | None = None,
+        bad_words: torch.Tensor | None = None,
+        bad_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Compute greedy next tokens on small decode batches without materializing logits."""
+        if _plain_gdn_linear(self.lm_head) and hidden_states.ndim >= 2:
+            flat = hidden_states.flatten(0, -2)
+            if flat.size(0) <= 64:
+                head_dtype = self.lm_head.weight.dtype
+                if flat.dtype != head_dtype:
+                    flat = flat.to(dtype=head_dtype)
+                return small_m_bf16_linear_argmax(
+                    flat,
+                    self.lm_head.weight,
+                    stop_words=stop_words,
+                    stop_mask=stop_mask,
+                    num_ignore_eos=num_ignore_eos,
+                    bad_words=bad_words,
+                    bad_mask=bad_mask,
+                )
+        return None
+
+    def get_logits(self, hidden_states: torch.Tensor):
+        """Compute logits, using the small-M BF16 kernel on decode batches."""
+        head_dtype = self.lm_head.weight.dtype
+        if hidden_states.dtype != head_dtype:
+            hidden_states = hidden_states.to(dtype=head_dtype)
+        if _plain_gdn_linear(self.lm_head) and hidden_states.ndim >= 2:
+            flat = hidden_states.flatten(0, -2)
+            if flat.size(0) <= 64:
+                logits = small_m_bf16_linear(flat, self.lm_head.weight)
+                if logits is not None:
+                    return logits.view(*hidden_states.shape[:-1], -1)
+        return self.lm_head(hidden_states)
 
     def _embed_images(self, images, context: StepContext):
         """Encode packed patches and replace exactly their prompt rows."""
