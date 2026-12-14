@@ -852,6 +852,7 @@ class ReviewedScopeTests(RecordTestCase):
             c._compact_loads = {}
             c._kv_transfer_config = NS(is_kv_consumer=True, is_kv_producer=True)
             c._request_hash_trackers = {}
+            c._compact_publications = {}
             c._lookup_plans = {}
             c._failed_load_requests = set()
             c._next_save_block = {}

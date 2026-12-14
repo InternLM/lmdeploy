@@ -252,3 +252,47 @@ def test_fp8_gemm_nt_rejects_invalid_dtype_and_layout():
         fp8_gemm_nt(a, b, output, None, num_sms=0)
     with pytest.raises(ValueError, match='num_sms must be between 1 and'):
         fp8_gemm_nt(a, b, output, None, num_sms=device_num_sms + 1)
+
+
+@pytest.mark.parametrize(
+    ('m', 'n', 'k', 'block_n'),
+    [
+        (1, 200, 256, 8),
+        (8, 4096, 5120, 8),
+        (9, 4096, 5120, 16),
+        (16, 12288, 5120, 16),
+        (4, 5120, 17408, 8),
+    ],
+)
+@torch.inference_mode()
+def test_fp8_gemm_nt_swapab_matches_reference(m: int, n: int, k: int, block_n: int):
+    """Cover SwapAB small-M schedules for BN=8 and BN=16."""
+    from lmdeploy.pytorch.kernels.cuda.blocked_fp8_gemm_gluon import fp8_gemm_nt_swapab
+
+    a, b = _make_inputs(m, n, k)
+    expected = _dequantized_reference(a, b)
+    output = torch.full((m, n), torch.nan, device='cuda', dtype=torch.bfloat16)
+
+    fp8_gemm_nt_swapab(a, b, output, block_n=block_n, num_buffers=8)
+    first_output = output.clone()
+    for _ in range(2):
+        fp8_gemm_nt_swapab(a, b, output, block_n=block_n, num_buffers=8)
+        assert torch.equal(output, first_output)
+
+    assert torch.isfinite(output).all()
+    assert _calc_diff(output, expected) < 1e-3
+
+
+def test_fp8_gemm_nt_swapab_empty_m_and_invalid_block_n():
+    """Handle M=0 cleanly and reject unsupported SwapAB tile widths."""
+    from lmdeploy.pytorch.kernels.cuda.blocked_fp8_gemm_gluon import fp8_gemm_nt_swapab
+
+    a, b = _make_inputs(4, 128, 256)
+    empty_a = (a[0][:0], a[1][:0])
+    empty_out = torch.empty((0, 128), device='cuda', dtype=torch.bfloat16)
+    fp8_gemm_nt_swapab(empty_a, b, empty_out, block_n=8)
+    assert empty_out.shape == (0, 128)
+
+    valid_out = torch.empty((4, 128), device='cuda', dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match='block_n must be 8 or 16'):
+        fp8_gemm_nt_swapab(a, b, valid_out, block_n=32)
