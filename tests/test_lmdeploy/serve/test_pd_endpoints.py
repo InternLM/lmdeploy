@@ -123,11 +123,21 @@ def test_invalid_pd_control_never_starts_generation(api, path, payload):
     assert not engine.calls and not engine.session_mgr.sessions
 
 
+@pytest.mark.parametrize('path,payload', CASES[:2])
+def test_pd_prefill_rejects_multiple_choices(api, path, payload):
+    client, engine = api
+    engine.backend_config.role = EngineRole.Prefill
+    request = dict(model='model', **payload, pd_prefill=True, with_cache=True, preserve_cache=True, n=2)
+    response = client.post(path, json=request)
+    assert response.status_code == 400, response.text
+    assert not engine.calls and not engine.session_mgr.sessions
+
+
 @pytest.mark.parametrize('path,payload', CASES[2:])
 def test_native_pd_rejects_unowned_cache_and_legacy_migration(api, path, payload):
     client, engine = api
     migration = dict(protocol=2, remote_engine_id='prefill', remote_session_id=1)
-    for control in (dict(preserve_cache=True), dict(migration_request=migration)):
+    for control in (dict(with_cache=True), dict(preserve_cache=True), dict(migration_request=migration)):
         response = client.post(path, json=dict(model='model', **payload, **control))
         assert response.status_code == 400, response.text
         assert response.json()['error']['type'] == 'invalid_request_error'

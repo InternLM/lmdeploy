@@ -33,8 +33,9 @@ def parse_pd_request(body: dict, engine: AsyncEngine, *, allow_legacy: bool = Fa
         raise RequestError(ErrorCode.INVALID_REQUEST,
                            'pd_prefill requires with_cache=true, preserve_cache=true, stream=false and no migration.')
     if not allow_legacy:
-        if request.preserve_cache and not request.pd_prefill:
-            raise RequestError(ErrorCode.INVALID_REQUEST, 'preserve_cache requires pd_prefill on this endpoint.')
+        if not request.pd_prefill and (request.with_cache or request.preserve_cache):
+            raise RequestError(ErrorCode.INVALID_REQUEST,
+                               'with_cache and preserve_cache require pd_prefill on this endpoint.')
         if migration is not None and migration.handoff is None and not migration.is_dummy_prefill:
             raise RequestError(ErrorCode.INVALID_REQUEST, 'Migration requires a v4 PD handoff on this endpoint.')
     if request.pd_prefill or migration is not None:
