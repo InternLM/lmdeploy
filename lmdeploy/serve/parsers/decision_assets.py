@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from requests import RequestException
 
 from lmdeploy.vl.media.connection import load_from_url
-from lmdeploy.vl.media.image import ImageMediaIO
+from lmdeploy.vl.media.image import ImageMediaIO, convert_image
 
 # Maximum Systemone image file size in bytes, after base64 decoding or multipart extraction.
 MAX_FILE_BYTES = 16 * 1024**2
@@ -69,7 +69,7 @@ class DecisionImageIO(ImageMediaIO):
                 if max(width, height) / min(width, height) > 200:
                     raise ValueError('Image aspect ratio must not exceed 200:1.')
                 image.load()
-                return image.convert('RGB')
+                return convert_image(image, 'RGB')
         except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
             raise ValueError('Image payload is not a valid image.') from exc
 
@@ -151,7 +151,7 @@ def decode_asset(asset):
             image.verify()
         with Image.open(BytesIO(raw)) as decoded:
             decoded.load()
-            rgb = decoded.convert('RGB')
+            rgb = convert_image(decoded, 'RGB')
             rgb.info.clear()  # Do not retain metadata or apply EXIF orientation.
             return rgb
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError, SyntaxError):

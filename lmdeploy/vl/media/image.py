@@ -42,6 +42,17 @@ def apply_exif_orientation(image: Image.Image, *, shared: bool = True) -> Image.
             return image
 
 
+def convert_image(image: Image.Image, mode: str, *, orient: bool = False, shared: bool = False) -> Image.Image:
+    # EXIF transposition may return a copy without the original format.
+    scale_gray = mode == 'RGB' and image.format == 'PNG' and image.mode in ('I', 'I;16')
+    if orient:
+        image = apply_exif_orientation(image, shared=shared)
+    if scale_gray:
+        # Pillow clips values above 255. Round the full 16-bit range to 8 bits first.
+        image = image.point(lambda value: (value + 128) / 257)
+    return image.convert(mode)
+
+
 @dataclass(frozen=True)
 class EncodedImage:
     """Compressed image retained until a preprocessing cache miss."""
@@ -51,7 +62,7 @@ class EncodedImage:
 
     def decode(self) -> Image.Image:
         with Image.open(BytesIO(self.data)) as image:
-            return apply_exif_orientation(image, shared=False).convert(self.mode)
+            return convert_image(image, self.mode, orient=True)
 
 
 class ImageMediaIO(MediaIO[Image.Image | EncodedImage]):
@@ -68,7 +79,7 @@ class ImageMediaIO(MediaIO[Image.Image | EncodedImage]):
         if self.defer_decode:
             return EncodedImage(data, self.image_mode)
         image = Image.open(BytesIO(data))
-        return apply_exif_orientation(image, shared=False).convert(self.image_mode)
+        return convert_image(image, self.image_mode, orient=True)
 
     def load_base64(self, media_type: str, data: str) -> Image.Image | EncodedImage:
         return self.load_bytes(pybase64.b64decode(data))
@@ -80,7 +91,7 @@ class ImageMediaIO(MediaIO[Image.Image | EncodedImage]):
 
     def encode_base64(self, image: Image.Image, image_format: str = 'PNG') -> str:
         with BytesIO() as buffer:
-            image = apply_exif_orientation(image).convert(self.image_mode)
+            image = convert_image(image, self.image_mode, orient=True, shared=True)
             image.save(buffer, image_format)
             data = buffer.getvalue()
 
