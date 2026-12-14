@@ -1,23 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Ascend prefill selection for GLM's signed BF16 KPool indexer."""
+"""Ascend prefill and decode selection for GLM's BF16 KPool indexer."""
 
-import ctypes
-import os
 from dataclasses import dataclass
-from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
-
-
-@lru_cache(maxsize=1)
-def _load_signed_encoder(path: str):
-    library = ctypes.CDLL(path)
-    launch = library.launch_glm53_kpool_encode
-    launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_float, ctypes.c_int]
-    launch.restype = None
-    return launch
 
 
 @dataclass(frozen=True)
@@ -27,7 +15,6 @@ class KPoolPrefill:
     tails: torch.Tensor
     block_table: torch.Tensor
     visible: torch.Tensor
-    signed_weights: torch.Tensor | None = None
 
     @classmethod
     def build(cls, metadata, pool_size, tokens):
@@ -44,19 +31,12 @@ class KPoolPrefill:
         request = request.repeat_interleave(metadata.q_seqlens, output_size=tokens)
         visible = (lengths - query_ends).to(torch.int32)[request.long()]
         visible = visible + torch.arange(1, tokens + 1, dtype=torch.int32, device=lengths.device)
-        signed_weights = None
-        lib_path = os.getenv('LMD_GLM53_KPOOL_ASCENDC_LIB')
-        if lib_path and tokens >= 2048 and lengths.device.type == 'npu':
-            _load_signed_encoder(lib_path)
-            weights = torch.tensor((1, -1, 1, -1), dtype=torch.bfloat16, device=lengths.device)
-            signed_weights = weights.expand(tokens, 4).contiguous()
         return cls(
             query_ends,
             torch.div(lengths, pool_size, rounding_mode='floor'),
             lengths.remainder(pool_size),
             metadata.block_offsets.to(torch.int32).contiguous(),
             visible,
-            signed_weights,
         )
 
     @classmethod
@@ -131,78 +111,21 @@ def pack_sfa_pool_ids(token_indices: torch.Tensor, pool_size: int) -> torch.Tens
     return output
 
 
-@triton.jit
-def _encode_signed_query(query, gates, output, weights, tokens,
-                         heads: tl.constexpr, dim: tl.constexpr, scale: tl.constexpr,
-                         rows_per_tile: tl.constexpr, dim_per_tile: tl.constexpr):
-    feature_tile = tl.program_id(1)
-    rows = tl.program_id(0) * rows_per_tile + tl.arange(0, rows_per_tile)
-    h = tl.arange(0, heads)
-    d = feature_tile * dim_per_tile + tl.arange(0, dim_per_tile)
-    source = (rows[:, None, None] * heads + h[None, :, None]) * dim + d[None, None, :]
-    values = tl.load(query + source, rows[:, None, None] < tokens, 0).to(tl.float32)
-    gate = tl.load(gates + rows[:, None] * heads + h[None, :], rows[:, None] < tokens, 0).to(tl.float32)
-    reduced = tl.sum(values * (gate * scale)[:, :, None], axis=1)
-    high = reduced.to(tl.bfloat16)
-    low = (reduced - high.to(tl.float32)).to(tl.bfloat16)
-    dest = output + rows[:, None] * (4 * dim) + d[None, :]
-    active = rows[:, None] < tokens
-    tl.store(dest, high, active)
-    tl.store(dest + dim, -high, active)
-    tl.store(dest + 2 * dim, low, active)
-    tl.store(dest + 3 * dim, -low, active)
-    if feature_tile == 0:
-        weight = weights + rows * 4
-        tl.store(weight, 1, rows < tokens)
-        tl.store(weight + 1, -1, rows < tokens)
-        tl.store(weight + 2, 1, rows < tokens)
-        tl.store(weight + 3, -1, rows < tokens)
-
-
-def encode_signed_query(query, head_gate, softmax_scale, signed_weights=None):
-    tokens, heads, dim = query.shape
-    lib_path = os.getenv('LMD_GLM53_KPOOL_ASCENDC_LIB')
-    if (lib_path and signed_weights is not None and heads == 32 and dim == 128
-            and query.dtype == head_gate.dtype == torch.bfloat16
-            and query.is_contiguous() and head_gate.is_contiguous()):
-        signed = query.new_empty((tokens, 4, dim))
-        _load_signed_encoder(lib_path)(
-            torch.npu.current_stream(query.device).npu_stream, query.data_ptr(), head_gate.data_ptr(),
-            signed.data_ptr(), tokens, softmax_scale, min(tokens, 40))
-        return signed, signed_weights
-    if (os.getenv('LMD_GLM53_KPOOL_FUSED_QUERY') == '1' and heads == 32 and dim == 128
-            and query.is_contiguous() and head_gate.is_contiguous()):
-        signed = query.new_empty((tokens, 4, dim))
-        weights = query.new_empty((tokens, 4))
-        rows_per_tile, dim_per_tile = 4, 32
-        if tokens >= 2048 and os.getenv('LMD_GLM53_KPOOL_WIDE_TILE') == '1':
-            dim_per_tile = 128
-        _encode_signed_query[(triton.cdiv(tokens, rows_per_tile), dim // dim_per_tile)](
-            query, head_gate, signed, weights, tokens, heads, dim, softmax_scale, rows_per_tile, dim_per_tile)
-        return signed, weights
-
-    head_weight = head_gate.float() * softmax_scale
-    reduced = torch.bmm(head_weight.unsqueeze(1), query.float()).squeeze(1)
-    hi = reduced.to(torch.bfloat16)
-    lo = (reduced - hi.float()).to(torch.bfloat16)
-    signed_query = torch.stack((hi, -hi, lo, -lo), dim=1)
-    signed_weights = query.new_tensor((1, -1, 1, -1)).expand(tokens, 4).contiguous()
-    return signed_query, signed_weights
-
-
-def select_signed_bf16(query, head_gate, cache, metadata, topk, pool_size, softmax_scale, *, pool_output=None):
+def select_bf16(query, head_gate, cache, metadata, topk, pool_size, softmax_scale, *,
+                pool_output=None):
     """Select from rank-local replicated pools without inter-rank broadcast."""
     import cann_ops_transformer  # noqa: F401
 
-    # PoolKeyIndexer applies ReLU to each dot product. Encode the signed
-    # LMDeploy score using ReLU(s)-ReLU(-s). Two BF16 parts retain more of
-    # the precision of the head-reduced FP32 query near the TopK cutoff.
-    signed_query, signed_weights = encode_signed_query(query, head_gate, softmax_scale, metadata.signed_weights)
+    # CANN scales the dot product by head_dim**-0.5 before applying
+    # per-head ReLU. Keep all query heads through that operation.
+    scale = softmax_scale * query.size(-1)**0.5
+    weights = (head_gate.float() * scale).to(cache.dtype).contiguous()
+    query = query.to(cache.dtype).contiguous()
 
     indices, _ = torch.ops.cann_ops_transformer.pool_key_indexer(
-        signed_query,
+        query,
         cache,
-        signed_weights,
+        weights,
         metadata.tails,
         actual_seq_q=metadata.query_ends,
         actual_seq_k=metadata.pool_counts,

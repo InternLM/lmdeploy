@@ -180,29 +180,6 @@ def set_kpool_decode_session_tokens(session_len: int | None):
     _KPOOL_DECODE_SESSION_TOKENS = session_len
 
 
-def _paged_kpool_topk_npu(qbar: torch.Tensor, cache: torch.Tensor,
-                          pool_lens: torch.Tensor,
-                          block_table: torch.Tensor, width: int, k: int,
-                          rows_per_req: int = 1):
-    """Top-k KPool groups of a decode batch via the Ascend Triton kernel.
-
-    Thin dispatcher so the model file never imports triton itself: returns
-    ``(values, ids)`` with absolute group ids, or ``None`` off Ascend or on
-    any kernel failure, selecting the caller's portable gather loop.
-    ``rows_per_req > 1`` lets consecutive rows (a speculative decode window)
-    share one page-table row.
-    """
-    if qbar.device.type != 'npu':
-        return None
-    try:
-        from lmdeploy.pytorch.kernels.ascend.kpool_scores import (
-            paged_kpool_topk_bf16)
-    except Exception:
-        return None
-    return paged_kpool_topk_bf16(qbar, cache, pool_lens, block_table,
-                                 width, k, rows_per_req=rows_per_req)
-
-
 def _paged_kpool_expand_npu(best_ids: torch.Tensor,
                             kv_seqlens: torch.Tensor,
                             pool_size: int,
@@ -1493,15 +1470,13 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
     ) -> torch.Tensor:
         """Score/select on rank 0; expand decode group ids on each TP rank."""
         if getattr(self.indexer, 'paged_bf16_cache', False):
-            # Ascend BF16 paged pools: score with vLLM-Ascend's FP32 head
-            # reduction and select through the shared Torch reference.
             selection = None if kpool_metadata is None else kpool_metadata.selection
             if selection is not None:
-                from lmdeploy.pytorch.kernels.ascend.kpool_prefill import select_signed_bf16
+                from lmdeploy.pytorch.kernels.ascend.kpool_prefill import select_bf16
 
                 query = self.indexer.project_query(q_lora)[0]
                 head_gate = self.indexer.project_head_gate(hidden_states)[0]
-                return select_signed_bf16(
+                return select_bf16(
                     query, head_gate, indexer_k_cache, selection, self.index_topk,
                     self.index_kpool, self.indexer.softmax_scale, pool_output=pool_output)
             return self._select_kpool_indices_bf16(
@@ -1685,12 +1660,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
     ) -> torch.Tensor:
         """Select pooled history against the BF16 paged KPool cache.
 
-        This mirrors vLLM-Ascend's lightning indexer: one FP32 head-reduced
-        query ``qbar`` per row, plain FP32 dot products against the BF16
-        pooled keys (no per-head ReLU), group top-k, and expansion with the
-        causal tail packed behind the pooled history.  Decode rows reuse the
-        same loop because every decode step is a one-row query window whose
-        history ends at its own position.
+        Score the visible pools, select group top-k, and append the causal
+        tail. Decode uses a separate fixed-shape implementation.
         """
         dist_ctx = get_dist_manager().current_context()
         tp_group = dist_ctx.attn_tp_group
@@ -1739,7 +1710,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 # Bound the FP32 score tile so long prefill chunks stay in
                 # device memory, matching the chunked Ascend indexer.
                 row_chunk = max(1, _KPOOL_BF16_SCORE_TILE_BYTES //
-                                max(1, num_groups * 4))
+                                max(1, num_groups * query.size(1) * 4))
                 for chunk_start in range(0, q_len, row_chunk):
                     chunk_rows = min(q_len - chunk_start, row_chunk)
                     row = token_offset + chunk_start
@@ -1790,18 +1761,9 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
     ) -> torch.Tensor:
         """Fixed-shape batched KPool selection for single-token decode.
 
-        The per-request loop above drives every branch from ``tolist()``ed
-        lengths, which D2H-syncs and cannot be captured into an
-        ``torch.npu.NPUGraph``.  In plain decode each request contributes
-        exactly one query row, so the selection collapses to one batched
-        shape: on Ascend a single Triton launch (ported from vllm-ascend's
-        GLM-Next lightning indexer) first scores the whole static width
-        with device-side pooled lengths; otherwise - or whenever that
-        kernel is unavailable - gather the pooled groups of group tiles of
-        the page table, score with the same math as :func:`kpool_score_bf16`,
-        and merge each tile's top-k exactly.  Both paths yield absolute
-        group ids and reproduce :func:`kpool_topk`'s short-row/long-row
-        semantics with device-side ``where``/``topk``.
+        Gather tiles from the page table, score each query head before
+        combining the scores, and merge the tiles' top-k. The pooled lengths
+        and page table stay on-device for graph replay.
 
         The static width is capped by the scheduler session length when
         published via :func:`set_kpool_decode_session_tokens`; the scheduler
@@ -1839,8 +1801,6 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         if is_owner:
             query = self.indexer.project_query(q_lora)[0]
             head_gate = self.indexer.project_head_gate(hidden_states)[0]
-            # The Triton path consumes the raw page table; only the
-            # gather fallback below widens it to int64 indices.
             block_table = attn_metadata.block_offsets
             # A request can never hold more closed pools than its page table
             # addresses, and the scheduler caps every request below the
@@ -1853,86 +1813,68 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                     max_groups,
                     -(-_KPOOL_DECODE_SESSION_TOKENS // self.index_kpool))
 
-            query_weight = head_gate.float() * self.indexer.softmax_scale
-            qbar = torch.einsum('rh,rhd->rd', query_weight, query.float())
-
             topk_k = min(group_budget, max_groups)
             best_vals = None
             best_ids = None
-            # Ascend fast path, ported from vllm-ascend's GLM-Next lightning
-            # indexer: one Triton launch scores the whole static width with
-            # device-side pooled lengths, so key reads follow the actual
-            # request lengths while out-of-range groups come back as LOWEST
-            # sentinels.  The gather loop below reads at static width, which
-            # a wide pool makes prohibitive however short the requests are.
-            picked = _paged_kpool_topk_npu(qbar, indexer_k_cache,
-                                           group_lengths, block_table,
-                                           max_groups, topk_k,
-                                           rows_per_req=width)
-            if picked is not None:
-                best_vals, best_ids = picked
-            else:
-                # One BF16 gathered key, its FP32 scoring copy, and FP32
-                # logs per (row, group) bound a tile's working set.
-                bytes_per_group = indexer_k_cache.size(-1) * 6 + 4
-                tile_groups = max(
-                    1, _KPOOL_BF16_SCORE_TILE_BYTES //
-                    max(1, rows * bytes_per_group))
-                # Keep at least one group budget per tile so tile-wise
-                # top-k merges are exact: any entry of the global top-k
-                # sits inside its own tile's top-k.
-                tile_groups = min(max(tile_groups, group_budget),
-                                  max_groups)
-                group_ids_all = torch.arange(
-                    max_groups, dtype=torch.int64,
-                    device=hidden_states.device)
-                block_offsets = block_table.to(torch.int64)
-                if width > 1:
-                    # Fallback-only cost: the gather reads the table per row.
-                    block_offsets = block_offsets.repeat_interleave(
-                        width, 0)
-                # ``max(1, ...)`` keeps ``range`` valid when
-                # ``max_groups == 0`` (the loop body then never runs and
-                # ``best_ids`` stays None).
-                for chunk_start in range(0, max_groups,
-                                         max(1, tile_groups)):
-                    chunk_groups = min(tile_groups, max_groups - chunk_start)
-                    group_ids = group_ids_all[chunk_start:chunk_start +
-                                              chunk_groups]
-                    page_columns = torch.div(group_ids, entries_per_block,
-                                             rounding_mode='floor')
-                    pages = block_offsets.index_select(1, page_columns)
-                    slots = torch.remainder(group_ids,
-                                            entries_per_block).unsqueeze(
-                                                0).expand(rows, -1)
-                    # Unfilled slots read foreign or stale pools; the -inf mask
-                    # below keeps their scores (Inf/NaN included) out of the
-                    # selection.
-                    pooled_keys = indexer_k_cache[pages, slots, 0]
-                    logits = torch.einsum('rd,rgd->rg', qbar,
-                                          pooled_keys.float())
+            # Budget for the BF16 keys, FP32 keys and per-head scores.
+            bytes_per_group = indexer_k_cache.size(-1) * 6 + query.size(1) * 4
+            tile_groups = max(
+                1, _KPOOL_BF16_SCORE_TILE_BYTES //
+                max(1, rows * bytes_per_group))
+            # Keep at least one group budget per tile so tile-wise
+            # top-k merges are exact: any entry of the global top-k
+            # sits inside its own tile's top-k.
+            tile_groups = min(max(tile_groups, group_budget),
+                              max_groups)
+            group_ids_all = torch.arange(
+                max_groups, dtype=torch.int64,
+                device=hidden_states.device)
+            block_offsets = block_table.to(torch.int64)
+            if width > 1:
+                block_offsets = block_offsets.repeat_interleave(
+                    width, 0)
+            # ``max(1, ...)`` keeps ``range`` valid when
+            # ``max_groups == 0`` (the loop body then never runs and
+            # ``best_ids`` stays None).
+            for chunk_start in range(0, max_groups,
+                                     max(1, tile_groups)):
+                chunk_groups = min(tile_groups, max_groups - chunk_start)
+                group_ids = group_ids_all[chunk_start:chunk_start +
+                                          chunk_groups]
+                page_columns = torch.div(group_ids, entries_per_block,
+                                         rounding_mode='floor')
+                pages = block_offsets.index_select(1, page_columns)
+                slots = torch.remainder(group_ids,
+                                        entries_per_block).unsqueeze(
+                                            0).expand(rows, -1)
+                # Unfilled slots read foreign or stale pools; the -inf mask
+                # below keeps their scores (Inf/NaN included) out of the
+                # selection.
+                pooled_keys = indexer_k_cache[pages, slots, 0]
+                logits = kpool_score_bf16(query, head_gate, pooled_keys,
+                                          self.indexer.softmax_scale)
 
-                    valid_groups = (group_ids.unsqueeze(0)
-                                    < group_lengths.unsqueeze(1))
-                    logits = logits.float().masked_fill(
-                        ~valid_groups, float('-inf'))
-                    # ``aclnnTopk`` requires k <= column count, and eager steps
-                    # can present a single-page table (warmup decode:
-                    # max_groups == 8).
-                    chunk_k = min(group_budget, chunk_groups)
-                    top_vals, top_ids = torch.topk(logits, chunk_k, dim=-1,
-                                                   sorted=False)
-                    top_ids = top_ids + chunk_start
-                    if best_vals is None:
-                        best_vals, best_ids = top_vals, top_ids
-                    else:
-                        cand_vals = torch.cat([best_vals, top_vals], dim=-1)
-                        cand_ids = torch.cat([best_ids, top_ids], dim=-1)
-                        best_vals, order = torch.topk(
-                            cand_vals, topk_k, dim=-1, sorted=False)
-                        best_ids = cand_ids.gather(1, order)
-                    # Release the tile before allocating the next one.
-                    del pooled_keys, logits, top_vals, top_ids
+                valid_groups = (group_ids.unsqueeze(0)
+                                < group_lengths.unsqueeze(1))
+                logits = logits.float().masked_fill(
+                    ~valid_groups, float('-inf'))
+                # ``aclnnTopk`` requires k <= column count, and eager steps
+                # can present a single-page table (warmup decode:
+                # max_groups == 8).
+                chunk_k = min(group_budget, chunk_groups)
+                top_vals, top_ids = torch.topk(logits, chunk_k, dim=-1,
+                                               sorted=False)
+                top_ids = top_ids + chunk_start
+                if best_vals is None:
+                    best_vals, best_ids = top_vals, top_ids
+                else:
+                    cand_vals = torch.cat([best_vals, top_vals], dim=-1)
+                    cand_ids = torch.cat([best_ids, top_ids], dim=-1)
+                    best_vals, order = torch.topk(
+                        cand_vals, topk_k, dim=-1, sorted=False)
+                    best_ids = cand_ids.gather(1, order)
+                # Release the tile before allocating the next one.
+                del pooled_keys, logits, top_vals, top_ids
 
             # D6-r3: the blend + expand + tail-append below was ~60 tiny
             # elementwise/scatter kernels per indexer layer per decode step

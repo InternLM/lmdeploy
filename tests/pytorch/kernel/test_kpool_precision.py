@@ -11,7 +11,19 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
+from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views, kpool_score_bf16
+
+
+@pytest.mark.parametrize('per_query_keys', [False, True])
+def test_bf16_scores_clip_each_head_before_reduction(per_query_keys: bool) -> None:
+    query = torch.tensor([[[1., 0.], [0., 1.]]], dtype=torch.bfloat16)
+    head_gate = torch.ones((1, 2), dtype=torch.bfloat16)
+    keys = torch.tensor([[2., 1.], [4., -3.]], dtype=torch.bfloat16)
+    if per_query_keys:
+        keys = keys.unsqueeze(0)
+
+    relu_scores = kpool_score_bf16(query, head_gate, keys, softmax_scale=1.)
+    torch.testing.assert_close(relu_scores, torch.tensor([[3., 4.]]))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')

@@ -875,28 +875,26 @@ def kpool_score_bf16(
     pooled_keys: Tensor,
     softmax_scale: float | None = None,
 ) -> Tensor:
-    """FP32 head-reduced scores of BF16 pooled history.
+    """Score shared or per-query BF16 pools using FP32 accumulation.
 
-    Mirrors vLLM-Ascend's lightning indexer: ``qbar = sum_h w_h * q_h`` is
-    accumulated in FP32 once per row, then dotted against the BF16 pooled
-    keys.  There is deliberately no per-head ReLU (unlike the FP8 CUDA
-    reference) and no quantization scaling - vLLM-Ascend keeps this exact
-    formula and notes that a per-head ReLU would change selection.
-    ``head_gate`` is :meth:`KPoolIndexer.project_head_gate` output and already
-    carries the ``num_heads**-0.5`` factor.
+    The indexer clips each head's dot product before applying its weight.
+    ``head_gate`` already includes the head-count scaling factor.
     """
     if query.ndim != 3:
         raise ValueError('query must have shape [rows, heads, head_dim].')
     rows, heads, head_dim = query.shape
     if head_gate.shape != (rows, heads):
         raise ValueError(f'head_gate must have shape {(rows, heads)}, got {tuple(head_gate.shape)}.')
-    if pooled_keys.ndim != 2 or pooled_keys.size(1) != head_dim:
-        raise ValueError('pooled_keys must have shape [groups, head_dim].')
+    if (pooled_keys.ndim not in (2, 3) or pooled_keys.size(-1) != head_dim
+            or (pooled_keys.ndim == 3 and pooled_keys.size(0) != rows)):
+        raise ValueError('pooled_keys must have shape [groups, head_dim] or [rows, groups, head_dim].')
     if softmax_scale is None:
         softmax_scale = head_dim**-0.5
     query_weight = head_gate.float() * softmax_scale
-    qbar = torch.einsum('rh,rhd->rd', query_weight, query.float())
-    return torch.matmul(qbar, pooled_keys.float().transpose(0, 1))
+    query = query.float()
+    key_transpose = pooled_keys.float().transpose(-1, -2)
+    per_head = torch.matmul(query, key_transpose).relu_()
+    return per_head.mul_(query_weight.unsqueeze(-1)).sum(dim=1)
 
 
 def kpool_selected_token_counts(seq_lens: Tensor, topk: int, pool_size: int) -> Tensor:

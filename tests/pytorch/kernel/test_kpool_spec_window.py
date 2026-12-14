@@ -6,52 +6,45 @@ import torch
 
 def test_spec_window_rows_match_per_row_tables():
     pytest.importorskip('torch_npu')
+    pytest.importorskip('cann_ops_transformer')
     if not torch.npu.is_available():
         pytest.skip('requires Ascend NPU')
-    torch.manual_seed(0)
-    from lmdeploy.pytorch.kernels.dlinfer.kpool_scores import (
-        paged_kpool_topk_bf16,
-    )
+    from lmdeploy.pytorch.kernels.ascend.kpool_prefill import KPoolPrefill, select_bf16
 
-    batch, width = 6, 3  # 6 requests, 3 query rows (1 draft + 2 accepted wait)
-    rows, groups, head_dim, pools_per_block = batch * width, 300, 128, 4
-    blocks = (groups + pools_per_block - 1) // pools_per_block
-    pages = blocks * pools_per_block
-    dev = 'npu'
-    cache = torch.randn(pages, pools_per_block, 1, head_dim, device=dev,
-                        dtype=torch.bfloat16)
-    table = torch.stack([torch.randperm(blocks, device=dev)
-                         for _ in range(batch)])
-    qbar = torch.randn(rows, head_dim, device=dev, dtype=torch.float32)
-    # Row j of request r sees the pools closed up to its own position.
-    lens = torch.tensor([g - width + 1 + j
-                         for g in (150, 200, 240, 180, 260, 220)
-                         for j in range(width)], dtype=torch.int32, device=dev)
+    device = 'npu'
+    width, pool_size, topk = 3, 4, 2048
+    lengths = torch.tensor([2052, 2051], dtype=torch.int32, device=device)
+    table = torch.arange(17, dtype=torch.int32, device=device).expand(2, -1).contiguous()
+    cache = torch.zeros((17, 32, 1, 128), dtype=torch.bfloat16, device=device)
+    keys = cache.view(-1, 128)
+    keys[0, :2] = torch.tensor([2., 1.], device=device)
+    keys[1, :2] = torch.tensor([4., -3.], device=device)
+    keys[2:513, 0] = 3.5
+    query = torch.zeros((6, 32, 128), dtype=torch.bfloat16, device=device)
+    query[:, 0, 0] = query[:, 1, 1] = 1
+    head_gate = torch.zeros((6, 32), dtype=torch.bfloat16, device=device)
+    head_gate[:, :2] = 1
 
-    wide = paged_kpool_topk_bf16(qbar, cache, lens, table, groups, 4,
-                                 rows_per_req=width)
-    flat = paged_kpool_topk_bf16(qbar, cache, lens,
-                                 table.repeat_interleave(width, 0), groups, 4)
-    assert wide is not None and flat is not None, 'Triton scorer declined'
-    assert torch.equal(wide[1], flat[1])
-    torch.testing.assert_close(wide[0], flat[0])
+    wide = KPoolPrefill.build_decode(lengths, table, width, pool_size)
+    per_row_lengths = (lengths[:, None] - torch.arange(width - 1, -1, -1, device=device)).flatten()
+    flat = KPoolPrefill.build_decode(per_row_lengths, table.repeat_interleave(width, 0), 1, pool_size)
+    wide_ids = select_bf16(query, head_gate, cache, wide, topk, pool_size, 128**-0.5).cpu()
+    flat_ids = select_bf16(query, head_gate, cache, flat, topk, pool_size, 128**-0.5).cpu()
+    torch.testing.assert_close(wide_ids.sort().values, flat_ids.sort().values)
 
-    # Reference: the same pools scored row by row on the host.
-    for row in range(rows):
-        closed = int(lens[row])
-        pool_ids = torch.arange(closed, device=dev)
-        block_ids = table[row // width][pool_ids // pools_per_block].to(
-            torch.int64)
-        keys = cache[block_ids, pool_ids % pools_per_block, 0].float()
-        want = set(torch.topk(keys @ qbar[row], 4).indices.tolist())
-        assert want == set(wide[1][row].tolist()), f'row {row}'
+    # The 513th candidate forces a selection on the third row. ReLU makes
+    # pool 1 outrank pool 0; a head-reduced linear score picks pool 0.
+    assert 0 not in wide_ids[2]
+    assert 4 in wide_ids[2]
+    assert torch.count_nonzero(wide_ids[2] >= 0).item() == topk
+
 
 def test_spec_ring_update_matches_eager_loop():
     """The fused update reproduces the eager ring loop bitwise."""
     pytest.importorskip('torch_npu')
     if not torch.npu.is_available():
         pytest.skip('requires Ascend NPU')
-    from lmdeploy.pytorch.kernels.dlinfer.kpool_scores import (
+    from lmdeploy.pytorch.kernels.ascend.kpool_scores import (
         paged_kpool_update_npu,
     )
     from lmdeploy.pytorch.nn.kpool import (kpool_compress_bf16,
