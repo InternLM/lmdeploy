@@ -84,7 +84,7 @@ lmdeploy-router --host 0.0.0.0 --port 8000 \
     --policy round_robin
 ```
 
-Then start PyTorch API servers with `--role Prefill` or `--role Decode` and the same `--proxy-url`. All Prefill and Decode instances registered with that router must serve the same model and expose the same model name. See the [DistServe deployment guide](../../../lmdeploy/pytorch/disagg/README.md) for an example.
+Then start PyTorch API servers with `--role Prefill` or `--role Decode` and the same `--proxy-url`. All Prefill and Decode instances registered with that router must serve the same model and expose the same model name. See the [PD disaggregation guide](../advance/pd_disaggregation.md) for a complete deployment and supported scope.
 
 The PyTorch Mooncake PD backend defaults to 4 transfer threads per worker. All peers share the thread pool and the same number of submission slots.
 Set `LMDEPLOY_PD_TRANSFER_THREADS` to a positive integer before starting the API server to override this count. The setting is also forwarded to Ray workers. For example:
