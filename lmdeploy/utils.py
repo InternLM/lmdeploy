@@ -103,7 +103,9 @@ class FilterDuplicateWarning(logging.Filter):
         Returns:
             bool: Whether to output the log record.
         """
-        if record.levelno != logging.WARNING:
+        # Call sites with their own bounded cadence must remain observable on
+        # later intervals without accumulating dynamic messages in `seen`.
+        if record.levelno != logging.WARNING or record.__dict__.get('skip_duplicate_filter', False):
             return True
 
         if record.msg not in self.seen:

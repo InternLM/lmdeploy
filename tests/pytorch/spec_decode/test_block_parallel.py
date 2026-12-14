@@ -275,6 +275,8 @@ def test_host_plan_query_readiness_and_mtp_chunk_counts(
         inputs.logits_indices = torch.tensor([0])
         inputs.seq_logit_length = torch.tensor([1])
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
+    agent.rank = 0
+    agent._dp_schedule_round = 0
     agent.ssm_state_cursor = None
     agent.dist_config = SimpleNamespace(world_size=2)
     agent.dist_ctx = SimpleNamespace(cpu_group=None)

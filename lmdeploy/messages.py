@@ -224,6 +224,7 @@ class GenerationConfig:
     # for disaggregation
     with_cache: bool = False
     preserve_cache: bool = False
+    pd_prefill: bool = False
     migration_request: MigrationRequest | None = None
 
     # router replay
@@ -900,6 +901,11 @@ class ScheduleMetrics:
     external_prefix_cache_load_failures: int = 0
     external_prefix_cache_save_failures: int = 0
 
+    # PD receive states are subsets of waiting_seqs, not additional requests.
+    pd_queued_seqs: int = 0
+    pd_receiving_seqs: int = 0
+    pd_ready_seqs: int = 0
+
 
 @dataclass
 class RequestMetrics:
@@ -942,9 +948,14 @@ class EngineOutput:
     logits: torch.Tensor = None
     last_hidden_state: torch.Tensor = None
     cache_block_ids: list[int] | None = None
+    pd_handoff: dict | None = None
     req_metrics: RequestMetrics | None = None
     routed_experts: torch.Tensor = None
     ce_loss: float = None
+    # Internal request to materialize a PD prompt for this sequence before recomputation.
+    input_multimodals_request: int | None = None
+    # Original engine error detail, retained for server-side diagnostics.
+    error_msg: str = ''
 
 
 @dataclass

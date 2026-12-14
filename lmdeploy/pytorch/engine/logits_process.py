@@ -351,9 +351,13 @@ class SamplingInputs:
 def _apply_custom_logits_processors(batched_logits_processors, all_ids, logits):
     """Apply custom logits processors."""
     for seq_id, processors in enumerate(batched_logits_processors):
-        if processors is not None:
+        if processors:
+            # History tensors retain padding for batching and rejected MTP drafts.
+            # Materialize the committed row only at the custom-processor boundary.
+            history = all_ids[seq_id]
+            history = history[history >= 0]
             for processor in processors:
-                logits[seq_id] = processor(all_ids[seq_id], logits[seq_id])
+                logits[seq_id] = processor(history, logits[seq_id])
     return logits
 
 
@@ -421,21 +425,13 @@ class FusedLogitsProcessor:
                 ready_event.record()
             await asyncio.to_thread(self._accept_guided_tokens, next_token_ids, ready_event)
 
-    async def __call__(self, scores: torch.Tensor) -> torch.Tensor:
-        r"""
-        Args:
-            scores (torch.Tensor):
-                Prediction scores of a language modeling head.
-                These can be logits for each vocabulary when not using
-                beam search or log softmax for each vocabulary token
-                when using beam search
+    async def __call__(self, scores: torch.Tensor, *,
+                       apply_custom_processors: bool = True) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Process scores and optionally retain raw logits or logprobs.
 
-
-        Return:
-            torch.Tensor: The processed prediction scores.
-
+        Non-final AR prefill chunks still need the internal sampling result, but user callbacks may advance state on
+        every invocation.
         """
-
         num_logprobs = self.sampling_inputs.max_num_logprobs
         # get raw logprobs
         if num_logprobs < 0:
@@ -462,7 +458,7 @@ class FusedLogitsProcessor:
             await asyncio.to_thread(self._fill_guided_bitmask, guided_bitmask)
             self.guided_decoding_manager.apply_batched_bitmap(scores, guided_bitmask)
 
-        if any(custom_logits_processors):
+        if apply_custom_processors and any(custom_logits_processors):
             await self._wait_stream_once()
             scores = _apply_custom_logits_processors(custom_logits_processors, all_ids, scores)
 

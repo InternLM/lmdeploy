@@ -21,9 +21,9 @@ class SchedulerStats:
         |<─ success ─>|<──────── fail ────────>|<─ routed ─>|<───── waiting ─────>|
                       |<cancel>|<abort>|<error>|
 
-        Engine core request states (axis view):
-        |<────────────────── routed ──────────────────>|
-        |<───── running ──────>|<────── waiting ──────>|
+        Engine snapshots count running and waiting sequences, including PD
+        receivers. API routed requests also include dispatch and completion
+        transitions, so routed need not equal running + waiting at a poll.
 
     Attributes:
         # API server
@@ -37,11 +37,14 @@ class SchedulerStats:
         # Engine core
         num_running_reqs: Engine core, currently executing requests.
         num_waiting_reqs: Engine core, requests queued waiting for execution.
+        num_pd_queued_reqs: PD receivers waiting for admission; included in waiting.
+        num_pd_receiving_reqs: Admitted PD receivers preparing or transferring KV; included in waiting.
+        num_pd_ready_reqs: PD receivers with KV ready to resume; included in waiting.
         gpu_cache_usage: Fraction of GPU KV cache utilized (0.0 to 1.0).
         prefix_cache_hit_rate: Prefix caching hit rate.
-        external_prefix_cache_hit_rate: Cumulative external lookup hit rate; None when disabled.
+        external_prefix_cache_hit_rate: Cumulative external reuse rate; None when disabled.
         external_prefix_cache_queries: Cumulative queried tokens after excluding local prefixes.
-        external_prefix_cache_hits: Cumulative externally matched tokens at admission.
+        external_prefix_cache_hits: Store matches at admission plus successfully received PD tokens.
         external_prefix_cache_loaded_tokens: Cumulative external tokens published after a successful load.
         external_prefix_cache_load_failures: Cumulative failed loads that triggered local fallback.
         external_prefix_cache_save_failures: Cumulative completed saves with at least one failed worker.
@@ -58,6 +61,9 @@ class SchedulerStats:
     # engine core
     num_running_reqs: int = 0
     num_waiting_reqs: int = 0
+    num_pd_queued_reqs: int = 0
+    num_pd_receiving_reqs: int = 0
+    num_pd_ready_reqs: int = 0
     gpu_cache_usage: float = 0.0
     prefix_cache_hit_rate: float = 0.0
     external_prefix_cache_hit_rate: float | None = None
@@ -98,6 +104,9 @@ class SchedulerStats:
                 f'  num_api_waiting_reqs={self.num_api_waiting_reqs},\n'
                 f'  num_running_reqs={self.num_running_reqs},\n'
                 f'  num_waiting_reqs={self.num_waiting_reqs},\n'
+                f'  num_pd_queued_reqs={self.num_pd_queued_reqs},\n'
+                f'  num_pd_receiving_reqs={self.num_pd_receiving_reqs},\n'
+                f'  num_pd_ready_reqs={self.num_pd_ready_reqs},\n'
                 f'  gpu_cache_usage={self.gpu_cache_usage:.6f},\n'
                 f'  prefix_cache_hit_rate={self.prefix_cache_hit_rate:.6f},\n'
                 f'  external_prefix_cache_hit_rate={self.external_prefix_cache_hit_rate},\n'
@@ -112,6 +121,9 @@ class SchedulerStats:
     def update_from_schedule_metrics(self, scheduled_metrics: ScheduleMetrics):
         self.num_running_reqs = scheduled_metrics.active_seqs
         self.num_waiting_reqs = scheduled_metrics.waiting_seqs
+        self.num_pd_queued_reqs = scheduled_metrics.pd_queued_seqs
+        self.num_pd_receiving_reqs = scheduled_metrics.pd_receiving_seqs
+        self.num_pd_ready_reqs = scheduled_metrics.pd_ready_seqs
         self.gpu_cache_usage = scheduled_metrics.cache_usage
         self.prefix_cache_hit_rate = scheduled_metrics.prefix_cache_hit_rate
         self.external_prefix_cache_hit_rate = scheduled_metrics.external_prefix_cache_hit_rate

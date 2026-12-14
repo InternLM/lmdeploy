@@ -109,6 +109,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
                             chat_runner.stream(),
                             request_id=request_id,
                             request=chat_request,
+                            prompt_token_ids=chat_runner.prompt_token_ids,
                     ):
                         yield event
                 finally:
