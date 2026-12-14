@@ -170,7 +170,7 @@ full-attention 模型的 key 只包含 KV-head rank，因此 TP 变化后 rank 0
 每个副本使用相同的 master 地址和连接器参数：
 
 ```shell
---kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"my-model","cache_prefix":"run-42"}}'
+--kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"GLM-5.3-Flash","cache_prefix":"run-42","mooncake_config_path":"/path/to/mooncake_config.json"}}'
 ```
 
 新实例可以直接复用其他实例已写入的块，消除公共 system prompt、few-shot 示例
@@ -229,6 +229,10 @@ Full-attention 模型会忽略 hybrid checkpoint 选项。具体选点规则见
 的 `/update_weights` 请求（`finished=True`）中传入新权重的 `weight_version`
 （如 `step-1`），共享缓存的所有 rank 和副本使用同一版本号。如果同一引擎的所有
 rank 都省略版本号，引擎会生成新的私有版本，不会沿用上一轮版本。
+
+**版本号校验失败不会回滚已加载的权重。** 引擎先加载最后一个权重 bucket，再跨
+rank 校验 `weight_version`。如果校验失败，沿用旧版本号恢复推理可能会复用与当前
+权重不匹配的 KV 缓存。请重新加载完整权重，成功提交对应版本号后再唤醒 KV 缓存。
 
 sleep 会等待本地 I/O 完成再释放 worker 缓存。切换版本不会清空共享 Store；存活
 segment 上的旧对象可以保留到被淘汰。若希望 worker 休眠期间 Store 容量不变，可由

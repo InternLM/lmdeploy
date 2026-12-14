@@ -18,10 +18,9 @@ zero-copy RDMA handoff of the complete prompt state.
 3. Decode imports the transfer into its own cache pools and continues decoding
    without recomputing the prompt. The first token is returned from the
    transferred sampling state.
-4. Exported blocks remain owned by Prefill under a claim and lease until every
-   destination rank reports completion, or until the lease expires. If native
-   completion cannot be established, the buffers are retained and quarantined
-   rather than reused.
+4. Prefill holds the source blocks until Decode releases them or the lease
+   expires. Decode keeps its destination buffers quarantined if it cannot
+   confirm that native I/O has stopped on every rank.
 
 Mooncake TE registers each worker's GPU cache pools once, validates that both
 peers expose a compatible execution schema, and then transfers only the selected
@@ -51,7 +50,7 @@ with the request.
 | Device           | NVIDIA GPU with GPUDirect RDMA                                                                                                 |
 | DCP              | `--dcp 1`; attention context parallelism is rejected                                                                           |
 | Cache allocation | GPU only; `num_cpu_blocks` must be `0`                                                                                         |
-| Block size       | `block_size` must equal `kernel_block_size`                                                                                    |
+| Block size       | Prefill and Decode must match on both `block_size` (logical block) and `kernel_block_size` (physical page)                     |
 | KV eviction      | Complete prompt block table required; sliding-window eviction is rejected                                                      |
 | Models           | PyTorch models with a compatible cache schema; validated with GLM-5.3-Flash (hybrid attention, MTP) and other supported models |
 
@@ -59,7 +58,7 @@ Prefill and Decode must use:
 
 - the same model revision and weights;
 - the same dtype and quantization;
-- the same block size and cache layout;
+- the same cache layout;
 - the same attention TP configuration;
 - the same MTP method and draft-token count, if MTP is enabled.
 
@@ -119,13 +118,13 @@ mooncake_master \
 }
 ```
 
-The store is optional for PD, but this deployment also uses the multi-level
-cache, so `MOONCAKE_CONFIG_PATH` must point at the file above on every worker.
+Store is optional for PD. This deployment uses both levels of caching, so make
+the JSON file available to every Ray worker at the `mooncake_config_path` used
+in Steps 3 and 4.
 
 ### 3. Start the Prefill worker
 
 ```bash
-export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
 export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
 export LMDEPLOY_DP_MASTER_ADDR=127.0.0.1
 export LMDEPLOY_DP_MASTER_PORT=10500
@@ -146,7 +145,7 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --session-len 1048576 \
   --log-level INFO \
   --distributed-executor-backend ray \
-  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}' \
+  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"mooncake_config_path":"/path/to/mooncake_config.json"}}' \
   --prefill-save-alignment 64 \
   --prefix-cache-state-budget 16 \
   --speculative-algorithm deepseek_mtp \
@@ -160,7 +159,6 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
 ### 4. Start the Decode worker
 
 ```bash
-export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
 export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
 export LMDEPLOY_DP_MASTER_ADDR=127.0.0.1
 export LMDEPLOY_DP_MASTER_PORT=10700
@@ -181,7 +179,7 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --session-len 1048576 \
   --log-level INFO \
   --distributed-executor-backend ray \
-  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_producer"}' \
+  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"mooncake_config_path":"/path/to/mooncake_config.json"}}' \
   --prefill-save-alignment 64 \
   --prefix-cache-state-budget 16 \
   --speculative-algorithm deepseek_mtp \
@@ -284,14 +282,17 @@ export LMDEPLOY_PD_TRANSFER_THREADS=8
 
 ## Operations and limits
 
-- Transfers have a 180-second deadline, source leases are renewed every 30
-  seconds and expire after 300 seconds without renewal, and shutdown waits up to
-  30 seconds for outstanding native I/O. A transfer whose completion is unknown
-  keeps its buffers quarantined instead of returning them to the pool.
+- Transfers have a 180-second deadline. While native I/O is pending, Decode
+  continues to renew the Prefill lease every 30 seconds, even after a timeout
+  or cancellation. Shutdown waits up to 30 seconds for outstanding native I/O.
 - Prefill exports the complete prompt; there is no partial-prefix PD handoff.
   Configurations that would evict part of the prompt block table, such as
   sliding-window KV caches, are rejected.
-- PD does not support DCP, CPU KV paging, or `block_size != kernel_block_size`.
+- PD does not support DCP or CPU KV paging.
+- GLM-5.3 requires `block_size=64` and `kernel_block_size=64`. On models that
+  support multiple pages per logical block, Mooncake transfers all pages.
+  `block_size` must be a positive multiple of `kernel_block_size`, and both
+  sizes must match across Prefill and Decode.
 - Decode with the Store connector must use `kv_producer`. Prefill may use
   `kv_both` to restore earlier prefixes as well as publish new ones.
 - Store and PD share RDMA bandwidth. Capacity planning must account for both.
@@ -300,10 +301,13 @@ export LMDEPLOY_PD_TRANSFER_THREADS=8
 
 - **No RDMA devices**: Mooncake initialization fails with `No RDMA devices available`. Check `ibv_devices`, the RDMA driver, and container device access.
 - **Wrong NICs selected**: set `MC_TE_FILTERS` and restart all workers.
-- **Peer rejected at startup**: compare model revision, dtype, block size,
-  attention TP, and MTP settings. The error names the mismatched cache layout.
-- **Transfers time out**: check fabric reachability and `LMDEPLOY_PD_TRANSFER_THREADS`;
-  a timed-out export stays quarantined until its lease expires.
+- **Peer rejected at startup**: compare model revision, dtype, `block_size`,
+  `kernel_block_size`, attention TP, and MTP settings.
+- **Transfers time out**: check fabric reachability and `LMDEPLOY_PD_TRANSFER_THREADS`.
+  Decode keeps renewing the lease while native I/O is pending. Prefill can
+  reclaim source buffers after 300 seconds without renewal. Lease expiry does
+  not release Decode buffers. They remain quarantined until every rank confirms
+  that native I/O has stopped.
 - **Requests fail over the router**: confirm every endpoint is registered under
   the same model name, and that Prefill and Decode use the same PD-enabled
   router protocol version.

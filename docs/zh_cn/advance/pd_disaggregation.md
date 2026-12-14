@@ -16,8 +16,8 @@ worker 完整执行一次 prompt，Decode worker 导入生成的缓存后继续�
    - 展开后的 token ID 与多模态内容标识。
 3. Decode 把传输结果导入自己的缓存池并继续解码，不重新计算 prompt。首个 token
    直接来自交接的采样状态。
-4. 导出的块在 Prefill 侧以 claim 和 lease 的形式保留，直到所有目标 rank 报告完成，
-   或 lease 过期。无法确认原生传输完成时，缓冲区会被保留并隔离，而不会立即复用。
+4. Prefill 保留源端的块，直到 Decode 通知释放或租约过期。如果无法确认所有 rank 的
+   原生 I/O 都已结束，Decode 会继续隔离目标缓冲区。
 
 Mooncake TE 对每个 worker 的 GPU 缓存池只注册一次，校验双方执行 schema 兼容后，
 只传输选定的块区间。Prefill 和 Decode 的缓存容量、DP/EP 布局可以不同，但模型执行
@@ -42,7 +42,7 @@ Decode 不下载、不预处理媒体。若发生抢占需要本地重算，Deco
 | 设备     | 支持 GPUDirect RDMA 的 NVIDIA GPU                                                    |
 | DCP      | `--dcp 1`；不支持 attention context parallel                                         |
 | 缓存分配 | 仅 GPU；`num_cpu_blocks` 必须为 `0`                                                  |
-| 块大小   | `block_size` 必须等于 `kernel_block_size`                                            |
+| 块大小   | 两端的逻辑块大小 `block_size` 和物理页大小 `kernel_block_size` 须分别一致            |
 | KV 淘汰  | 需要完整 prompt block table；滑动窗口淘汰会被拒绝                                    |
 | 模型     | 缓存 schema 兼容的 PyTorch 模型；已验证 GLM-5.3-Flash（hybrid attention、MTP）等模型 |
 
@@ -50,7 +50,7 @@ Prefill 和 Decode 必须满足：
 
 - 模型 revision 和权重相同；
 - dtype 和量化方式相同；
-- block size 和缓存布局相同；
+- 缓存布局相同；
 - attention TP 配置相同；
 - 启用 MTP 时，MTP 方法和 draft token 数相同。
 
@@ -75,10 +75,10 @@ pip install mooncake-transfer-engine==0.3.14
 pip install mooncake-transfer-engine-cuda13==0.3.14
 ```
 
-请安装 [LMDeploy Router](https://github.com/DeepLink-org/router/releases) v0.1.2
-或更高版本。包括 v0.1.1 在内的更早版本在 PD 模式下会拒绝
-`--policy sticky_least_loaded`，且不会返回 `cache_block_ids`，无法运行本文示例。
-启动前检查 RDMA 设备：
+-请安装 [LMDeploy Router](https://github.com/DeepLink-org/router/releases) v0.1.2
+-或更高版本。包括 v0.1.1 在内的更早版本在 PD 模式下会拒绝
+-`--policy sticky_least_loaded`，且不会返回 `cache_block_ids`，无法运行本文示例。
+-启动前检查 RDMA 设备：
 
 ```shell
 ibv_devices
@@ -109,13 +109,12 @@ mooncake_master \
 }
 ```
 
-PD 本身不强制依赖 Store；但该部署同时启用了多级缓存，因此每个 worker 的
-`MOONCAKE_CONFIG_PATH` 都要指向上面的文件。
+PD 可以独立于 Store 运行。本示例同时启用了多级缓存，请确保每个 Ray worker 都能
+通过第 3、4 步中的 `mooncake_config_path` 读取上述 JSON 文件。
 
 ### 3. 启动 Prefill worker
 
 ```bash
-export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
 export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
 export LMDEPLOY_DP_MASTER_ADDR=127.0.0.1
 export LMDEPLOY_DP_MASTER_PORT=10500
@@ -136,7 +135,7 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --session-len 1048576 \
   --log-level INFO \
   --distributed-executor-backend ray \
-  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}' \
+  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"mooncake_config_path":"/path/to/mooncake_config.json"}}' \
   --prefill-save-alignment 64 \
   --prefix-cache-state-budget 16 \
   --speculative-algorithm deepseek_mtp \
@@ -150,7 +149,6 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
 ### 4. 启动 Decode worker
 
 ```bash
-export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
 export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
 export LMDEPLOY_DP_MASTER_ADDR=127.0.0.1
 export LMDEPLOY_DP_MASTER_PORT=10700
@@ -171,7 +169,7 @@ lmdeploy serve api_server /path/to/GLM-5.3-Flash \
   --session-len 1048576 \
   --log-level INFO \
   --distributed-executor-backend ray \
-  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_producer"}' \
+  --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"mooncake_config_path":"/path/to/mooncake_config.json"}}' \
   --prefill-save-alignment 64 \
   --prefix-cache-state-budget 16 \
   --speculative-algorithm deepseek_mtp \
@@ -267,12 +265,14 @@ export LMDEPLOY_PD_TRANSFER_THREADS=8
 
 ## 运维与限制
 
-- 单次传输超时为 180 秒；源端 lease 每 30 秒续约，300 秒未续约后过期；关闭时最多
-  等待 30 秒完成未结束的原生 I/O。无法确认完成的传输会保留缓冲区并隔离，不会
-  立即归还缓存池。
+- 单次传输超时为 180 秒。只要原生 I/O 仍在进行，Decode 就会每 30 秒向 Prefill
+  续租一次，即使请求已超时或取消。关闭时最多等待 30 秒让原生 I/O 结束。
 - Prefill 导出完整 prompt，不支持部分前缀的 PD 交接。会淘汰部分 prompt block
   table 的配置（如滑动窗口 KV 缓存）会被拒绝。
-- PD 不支持 DCP、CPU KV 分页，也不支持 `block_size != kernel_block_size`。
+- PD 不支持 DCP 和 CPU KV 分页。
+- GLM-5.3 要求 `block_size=64` 和 `kernel_block_size=64`。对于支持一个逻辑块
+  对应多个物理页的模型，Mooncake 会传输该块的所有页。`block_size` 必须是
+  `kernel_block_size` 的正整数倍，两个参数在 Prefill 和 Decode 两端须分别一致。
 - 使用 Store 连接器时，Decode 必须为 `kv_producer`；Prefill 可使用 `kv_both`，
   既恢复已有前缀又发布新块。
 - Store 与 PD 共享 RDMA 带宽，容量规划需要同时考虑两者。
@@ -282,9 +282,11 @@ export LMDEPLOY_PD_TRANSFER_THREADS=8
 - **找不到 RDMA 设备**：Mooncake 初始化报 `No RDMA devices available`。检查
   `ibv_devices`、RDMA 驱动以及容器内的设备映射。
 - **选错网卡**：设置 `MC_TE_FILTERS` 并重启所有 worker。
-- **启动时对端校验失败**：核对模型 revision、dtype、block size、attention TP 和
-  MTP 配置；错误信息会指出不匹配的缓存布局。
-- **传输超时**：检查网络可达性和 `LMDEPLOY_PD_TRANSFER_THREADS`；超时的导出会一直
-  隔离到 lease 过期。
+- **启动时对端校验失败**：核对模型 revision、dtype、`block_size`、
+  `kernel_block_size`、attention TP 和 MTP 配置。
+- **传输超时**：检查网络可达性和 `LMDEPLOY_PD_TRANSFER_THREADS`。超时后若原生
+  I/O 仍在进行，Decode 仍会定期续租。Prefill 连续 300 秒未收到续租请求后，
+  可回收源缓冲区。租约过期不会释放 Decode 的目标缓冲区。所有 rank 都确认原生
+  I/O 已结束后，Decode 才会解除隔离。
 - **经 router 请求失败**：确认所有端点使用相同 model name 注册，且 Prefill 与
   Decode 使用相同版本的 PD router 协议。

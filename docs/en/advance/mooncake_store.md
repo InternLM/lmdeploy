@@ -187,7 +187,7 @@ than relying on the key to isolate the old entries.
 Start each replica with the same master address and the same connector settings:
 
 ```shell
---kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"my-model","cache_prefix":"run-42"}}'
+--kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"model_name":"GLM-5.3-Flash","cache_prefix":"run-42","mooncake_config_path":"/path/to/mooncake_config.json"}}'
 ```
 
 A new instance immediately benefits from blocks already published by the others,
@@ -253,6 +253,12 @@ runs using the same prefix and version can hit each other’s cache. Pass the ne
 `weight_version` only in the final `/update_weights` request (`finished=True`),
 and use the same version on every rank and replica that shares the cache. If all
 ranks of an engine omit it, the engine generates a fresh private version.
+
+**A rejected version does not roll back loaded weights.** The engine applies
+the final weight bucket before validating `weight_version` across ranks. If
+validation fails, resuming inference under the previous version risks reusing
+incompatible KV entries. Reload the full set of weights and successfully commit
+their version before waking the KV cache.
 
 Sleep drains local I/O before releasing a worker's cache. Changing versions does
 not clear the shared store; old objects on live segments remain until eviction.
