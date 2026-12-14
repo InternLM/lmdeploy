@@ -2,12 +2,13 @@
 """Exercise the shared PD contract through each public HTTP endpoint."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
-from lmdeploy.messages import PytorchEngineConfig, TurbomindEngineConfig
+from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig, TurbomindEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.serve.anthropic import create_anthropic_router
 from lmdeploy.serve.managers import SessionManager
@@ -48,6 +49,7 @@ def api():
     class Engine:
         model_name = 'model'
         epoch = 0
+        speculative_config = None
         chat_template = None
         tokenizer = SimpleNamespace(model=SimpleNamespace(model=None))
 
@@ -163,6 +165,19 @@ def test_native_pd_accepts_text_fallback_and_dummy_decode(api, path, payload):
     assert client.post(path, json=dict(model='model', **payload)).status_code == 200
 
 
+@pytest.mark.parametrize('path,payload', CASES)
+def test_mtp_decode_rejects_dummy_without_handoff(api, path, payload):
+    client, engine = api
+    engine.speculative_config = SpeculativeConfig(method='deepseek_mtp', num_speculative_tokens=5)
+    migration = dict(protocol=2, remote_engine_id='dummy:dummy', remote_session_id=0, is_dummy_prefill=True)
+    with patch.object(engine.session_mgr, 'get', wraps=engine.session_mgr.get) as get_session:
+        response = client.post(path, json=dict(model='model', **payload, migration_request=migration))
+    assert response.status_code == 400, response.text
+    assert 'handoff' in response.text
+    get_session.assert_not_called()
+    assert not engine.calls
+
+
 @pytest.mark.parametrize('path,payload', CASES[:2])
 def test_legacy_cache_ownership_and_migration_remain_supported(api, path, payload):
     client, engine = api
@@ -173,3 +188,8 @@ def test_legacy_cache_ownership_and_migration_remain_supported(api, path, payloa
     response = client.post(path, json=dict(model='model', **payload, migration_request=migration))
     assert response.status_code == 200, response.text
     assert not engine.session_mgr.sessions
+
+    engine.speculative_config = SpeculativeConfig(method='deepseek_mtp')
+    response = client.post(path, json=dict(model='model', **payload, migration_request=migration))
+    assert response.status_code == 400, response.text
+    assert 'handoff' in response.text

@@ -4,9 +4,10 @@
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictBool, ValidationError
 
-from lmdeploy.messages import PytorchEngineConfig, TurbomindEngineConfig
+from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
+from lmdeploy.serve.core.async_engine import AsyncEngine
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
 
 
@@ -17,8 +18,7 @@ class PDRequest(BaseModel):
     migration_request: MigrationRequest | None = None
 
 
-def parse_pd_request(body: dict, engine_config: PytorchEngineConfig | TurbomindEngineConfig,
-                     *, allow_legacy: bool = False) -> dict:
+def parse_pd_request(body: dict, engine: AsyncEngine, *, allow_legacy: bool = False) -> dict:
     """Validate PD admission before creating a session.
 
     Only Chat and Completions expose the legacy cache ownership contract.
@@ -39,8 +39,13 @@ def parse_pd_request(body: dict, engine_config: PytorchEngineConfig | TurbomindE
             raise RequestError(ErrorCode.INVALID_REQUEST, 'Migration requires a v4 PD handoff on this endpoint.')
     if request.pd_prefill or migration is not None:
         role = EngineRole.Prefill if request.pd_prefill else EngineRole.Decode
+        engine_config = engine.backend_config
         if not isinstance(engine_config, PytorchEngineConfig) or engine_config.role != role:
             raise RequestError(ErrorCode.INVALID_REQUEST, f'This PD request requires a PyTorch {role.name} worker.')
+    # The legacy path supplies only the first token, even for dummy prefill.
+    if migration is not None and migration.handoff is None and engine.speculative_config is not None:
+        raise RequestError(ErrorCode.INVALID_REQUEST,
+                           'Speculative decoding requires a v4 PD handoff with draft token IDs.')
     if migration is not None and migration.handoff is not None:
         if (migration.prompt_token_ids is not None
                 and len(migration.prompt_token_ids) != migration.handoff.prompt_token_count):
