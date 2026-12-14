@@ -76,6 +76,7 @@ Qwen3-235B-A22B 有 4 个 KV 头。配置 `--tp 8 --dp 2` 时，`attn_tp=4`，�
 - 同时使用 `dp > 1` 和 `dcp > 1` 时，若模型将 MoE 层的输入拆成两个子批，请关闭 `--enable-microbatch`。DeepSeek V2/V3、V3.2、GLM-4.7-Flash 和 Kimi-K2 语言模型均使用这条路径。每个子批使用本批请求的页表行和全局 KV 长度。各 DCP rank 仍沿用整批请求的本地 KV 长度。采用 `GlmMoeDsaModel` 的模型用整批完成一次前向计算，共享 top-k 索引。
 - 兼容的 MLA 模型支持 prefix caching 和 `deepseek_mtp`，包括 DeepSeek V3/V3.1、DeepSeek V3.2 和 GLM DSA。Sparse MLA 也支持 FP8 KV cache。
 - GLM-5.3-Flash 将每 4 个 token 组成一个 KPool，并把该池的索引和 MLA KV 放在同一个 DCP rank 上。以 TP8、DCP2 为例，每组的一个 rank 保存 token 0–3、8–11 等，另一个保存 4–7、12–15 等。各 rank 对本地已满的池打分。按官方模型配置，每个 query 在组内最多选出 512 个已满的池（2,048 个 token），并关注末尾尚未成池的 token。KDA 层沿用原有的循环状态。模型自动选择这一布局。
+  使用 `--quant-policy fp8` 时，DCP 稀疏 prefill 直接使用当前块的 BF16 KV，仅从缓存反量化历史前缀。稠密 prefill 或关闭 DCP 时，当前块和历史前缀的 KV 都从 FP8 缓存读取。
 - GQA prefill 保持本地 Q heads，按有界分块收集 cached K/V；decode 收集 Q，按 softmax 归一化因子合并各上下文分片的输出。
 - 不支持滑窗、MemDecode、PD 分离、外部 KV-cache connector 和 TileLang attention backend。GQA 的滑窗检查逐层执行，覆盖 Gemma 3 这类局部/全局 attention 混合模型。非因果 GQA 和 SDAR/dLLM block-sparse attention（`dllm_block_length > 1`）也会被拒绝。
 - DFlash 和 DSpark 的草稿模型在写入 KV cache 和执行非因果 block attention 时要求 `dcp=1`。Llama EAGLE3 的草稿模型未分片，与 DCP 目标模型共用页表时也要求 `dcp=1`。共享兼容缓存布局的投机解码方法（如 `deepseek_mtp`）仍可使用 DCP。

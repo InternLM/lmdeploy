@@ -347,7 +347,7 @@ def _check_graph(rank, *, fp8=False, q_len=3):
 
 
 
-def _check_sparse_prefill(rank):
+def _check_sparse_prefill(rank, *, fp8=False):
     from lmdeploy.pytorch.backends.cp_utils import update_dcp_metadata
     from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionMetadata
     from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import FlashMLASparseImpl
@@ -356,9 +356,11 @@ def _check_sparse_prefill(rank):
     impl = FlashMLASparseImpl(mla_index_topk=2048, mla_index_tail=3, num_heads=4, num_kv_heads=1,
                               head_size=512, v_head_size=512, scale=512**-0.5)
     cfg = SimpleNamespace(use_flash_mla=True, head_dim=512, mla_index_topk=None, kpool_topk=2048,
-                          dcp_interleave=4, use_mla_fp8_cache=False)
+                          dcp_interleave=4, use_mla_fp8_cache=fp8)
     table = torch.arange(34, device='cuda', dtype=torch.int32).flip(0).view(2, 17)
-    cache = torch.zeros(34, 64, 1, 512, device='cuda', dtype=torch.bfloat16)
+    cache = torch.zeros(34, 64, 1, 656 if fp8 else 512, device='cuda',
+                        dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16)
+    v_cache = cache[..., :0] if fp8 else cache
     previous, lengths = (2050, 127), (2054, 129)
     keys = [torch.randn(n, 1, 512, device='cuda', dtype=torch.bfloat16) for n in lengths]
 
@@ -376,23 +378,41 @@ def _check_sparse_prefill(rank):
         return meta
 
     history = torch.cat([k[:n] for k, n in zip(keys, previous)])
-    impl._fill_kv_cache_impl(history, history, cache, cache, metadata(previous, previous), max(previous))
+    # The first 2,050 tokens still fit in 512 closed pools and a two-token tail.
+    columns = torch.arange(2051, device='cuda', dtype=torch.int32)
+    ends = torch.cat([torch.arange(n, device='cuda') for n in previous])
+    causal = torch.where(columns <= ends[:, None], columns, -1)
+    cold_query = history.expand(-1, 4, -1).contiguous()
+    cold = impl.forward(cold_query, history, history, cache, v_cache, metadata(previous, previous), nsa_indices=causal)
+    x = keys[0][:previous[0], 0].float()
+    weights = (x[-1] @ x.T * impl.scale).softmax(-1)
+    torch.testing.assert_close(cold[previous[0] - 1, 0].float(), weights @ x, rtol=0.025, atol=0.015)
     qlens = [e - p for e, p in zip(lengths, previous)]
     query = torch.randn(sum(qlens), 4, 512, device='cuda', dtype=torch.bfloat16) + rank * 0.125
     current = torch.cat([k[n:] for k, n in zip(keys, previous)])
     indices = torch.full((sum(qlens), 2051), -1, dtype=torch.int32, device='cuda')
     expected = []
     for req, (start, stop) in enumerate(zip(previous, lengths)):
+        reference = keys[req][:, 0].float()
+        if fp8:
+            # Only history is read back from FP8. Reproduce its per-128-element UE8M0 scaling independently.
+            latent = reference[:start].unflatten(-1, (4, 128))
+            scales = (latent.abs().amax(-1, keepdim=True).clamp_min(1e-6) / 448).log2().ceil().exp2()
+            reference[:start] = ((latent / scales).to(torch.float8_e4m3fn).float() * scales).flatten(-2)
         for end in range(start + 1, stop + 1):
             groups = end // 4
             ids = torch.cat((torch.arange(min(groups, 512) * 4, device='cuda'),
                              torch.arange(groups * 4, end, device='cuda')))
             row = len(expected)
             indices[row, :len(ids)] = ids
-            selected = keys[req][ids, 0].float()
+            if fp8:
+                # Focus one head on history and one on the current chunk to expose incorrect rounding.
+                query[row, 0] = keys[req][0, 0]
+                query[row, 1] = current[row, 0]
+            selected = reference[ids]
             weights = (query[row].float() @ selected.T * impl.scale).softmax(-1)
             expected.append(weights @ selected)
-    actual = impl.forward(query, current, current, cache, cache, metadata(qlens, lengths), nsa_indices=indices)
+    actual = impl.forward(query, current, current, cache, v_cache, metadata(qlens, lengths), nsa_indices=indices)
     torch.testing.assert_close(actual.float(), torch.stack(expected), rtol=0.025, atol=0.015)
 
 
@@ -412,7 +432,8 @@ def _worker(rank, rendezvous, case, tp=2, dcp=2):
                       'graph': _check_graph, 'fp8_graph': lambda rank: _check_graph(rank, fp8=True),
                       'mtp3_graph': lambda rank: _check_graph(rank, q_len=4),
                       'mtp3_fp8_graph': lambda rank: _check_graph(rank, fp8=True, q_len=4),
-                      'sparse_prefill': _check_sparse_prefill}
+                      'sparse_prefill': _check_sparse_prefill,
+                      'fp8_sparse_prefill': lambda rank: _check_sparse_prefill(rank, fp8=True)}
             checks[case](rank)
     finally:
         context.close()
@@ -433,7 +454,8 @@ def test_cuda_kpool_rejects_unsupported_selection_width():
                     reason='requires two Hopper CUDA devices')
 @pytest.mark.parametrize('case', ['cache', 'topk', 'topk_8192', 'prefill_topk', 'prefix', 'prefix_override',
                                   'draft', 'pool_writes',
-                                  'graph', 'fp8_graph', 'mtp3_graph', 'mtp3_fp8_graph', 'sparse_prefill'])
+                                  'graph', 'fp8_graph', 'mtp3_graph', 'mtp3_fp8_graph',
+                                  'sparse_prefill', 'fp8_sparse_prefill'])
 def test_kpool_dcp_against_unsharded_reference(tmp_path, case):
     mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), case), nprocs=2)
 

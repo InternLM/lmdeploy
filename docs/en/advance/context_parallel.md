@@ -103,6 +103,9 @@ Qwen3-235B-A22B has four KV heads. At `--tp 8 --dp 2`, `attn_tp=4` and each KV h
   up to 512 closed pools (2,048 tokens) across the group and attends to any
   remaining tokens in the open pool. KDA layers retain their recurrent state.
   The model selects this layout automatically.
+  With `--quant-policy fp8`, sparse prefill under DCP uses BF16 KV for the
+  current chunk and dequantizes the cached prefix. Dense prefill and
+  non-DCP prefill read both from the FP8 cache.
 - GQA prefill retains local query heads and gathers cached K/V in bounded
   chunks. Decode gathers query heads within each replicated-KV group and
   merges shard outputs using their softmax normalization factors.
