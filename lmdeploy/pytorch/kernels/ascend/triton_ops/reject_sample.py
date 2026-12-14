@@ -30,8 +30,7 @@ PLACEHOLDER_TOKEN_ID = -1
 #   DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON = "1"  (default) -> Triton kernels
 #                                           = "0"            -> PyTorch
 #
-# The PyTorch path is the accuracy-verified reference implementation ported
-# from the lmdeploy_ext device patch (see __init__torch_sample.py).
+# The PyTorch fallback delegates to LMDeploy's portable rejection sampler.
 # ---------------------------------------------------------------------------
 _USE_TRITON_ENV = 'DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON'
 
@@ -162,16 +161,16 @@ if _TRITON_AVAILABLE:
                     )
 
     @triton.jit(do_not_specialize=['max_spec_len'])
-    def _rejection_random_kernel(
-        output_token_ids_ptr,  # [batch_size, max_spec_len + 1]
-        cu_num_draft_tokens_ptr,  # [batch_size]
-        draft_token_ids_ptr,  # [num_tokens]
-        draft_probs_ptr,  # [num_tokens, vocab_size] or None
-        target_probs_ptr,  # [num_tokens, vocab_size]
-        bonus_token_ids_ptr,  # [batch_size]
-        recovered_token_ids_ptr,  # [num_tokens]
-        uniform_probs_ptr,  # [num_tokens]
-        is_greedy_ptr,  # [batch_size] bool
+    def _accept_draft_tokens_kernel(
+        output_token_ids_ptr,
+        rejected_positions_ptr,
+        cu_num_draft_tokens_ptr,
+        draft_token_ids_ptr,
+        draft_probs_ptr,
+        target_probs_ptr,
+        bonus_token_ids_ptr,
+        uniform_probs_ptr,
+        is_greedy_ptr,
         max_spec_len,
         vocab_size,
         vec_len,
@@ -180,233 +179,107 @@ if _TRITON_AVAILABLE:
     ):
         block_idx = tl.program_id(0)
         offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < vec_len
+        is_greedy = tl.load(is_greedy_ptr + offsets, offsets < vec_len, other=1)
+        random_rows = is_greedy == 0
 
-        is_greedy = tl.load(is_greedy_ptr + offsets, mask, other=1)
-        not_greedy_mask = is_greedy == 0
-
-        start_idxs = tl.load(
-            cu_num_draft_tokens_ptr + offsets - 1,
-            mask=not_greedy_mask & (offsets > 0),
-            other=0,
-        )
-        end_idxs = tl.load(cu_num_draft_tokens_ptr + offsets, mask=not_greedy_mask, other=0)
-        n_draft_tokens = end_idxs - start_idxs
+        starts = tl.load(cu_num_draft_tokens_ptr + offsets - 1,
+                         random_rows & (offsets > 0), other=0)
+        ends = tl.load(cu_num_draft_tokens_ptr + offsets, random_rows, other=0)
+        draft_counts = ends - starts
 
         for req_i in range(BLOCK_SIZE):
-            not_greedy = get_element(not_greedy_mask, (req_i,))
-            if not_greedy:
-                rejected = False
-                s = get_element(start_idxs, (req_i,))
+            if get_element(random_rows, (req_i,)):
                 req_idx = block_idx * BLOCK_SIZE + req_i
-                n = get_element(n_draft_tokens, (req_i,))
-                for pos in range(n):
-                    if not rejected:
-                        draft_id = tl.load(draft_token_ids_ptr + s + pos)
+                start = get_element(starts, (req_i,))
+                count = get_element(draft_counts, (req_i,))
+                output = output_token_ids_ptr + req_idx * (max_spec_len + 1)
+                rejected_pos = tl.full((), -1, tl.int32)
+                for pos in range(count):
+                    if rejected_pos < 0:
+                        draft_id = tl.load(draft_token_ids_ptr + start + pos)
+                        prob_offset = (start + pos) * vocab_size + draft_id
                         if NO_DRAFT_PROBS:
                             draft_prob = 1.0
                         else:
-                            draft_prob = tl.load(draft_probs_ptr + (s + pos) * vocab_size + draft_id)
-                        target_prob = tl.load(target_probs_ptr + (s + pos) * vocab_size + draft_id)
-                        uniform_prob = tl.load(uniform_probs_ptr + s + pos)
-                        if draft_prob > 0 and target_prob / draft_prob >= uniform_prob:
-                            token_id = draft_id
+                            draft_prob = tl.load(draft_probs_ptr + prob_offset)
+                        target_prob = tl.load(target_probs_ptr + prob_offset)
+                        uniform = tl.load(uniform_probs_ptr + req_idx * max_spec_len + pos)
+                        if draft_prob > 0 and target_prob / draft_prob >= uniform:
+                            tl.store(output + pos, draft_id)
                         else:
-                            rejected = True
-                            token_id = tl.load(recovered_token_ids_ptr + s + pos)
-                        tl.store(
-                            output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos,
-                            token_id,
-                        )
-                if not rejected:
-                    bonus = tl.load(bonus_token_ids_ptr + req_idx)
-                    tl.store(output_token_ids_ptr + req_idx * (max_spec_len + 1) + n, bonus)
+                            rejected_pos = pos.to(tl.int32)
+                if rejected_pos < 0:
+                    tl.store(output + count, tl.load(bonus_token_ids_ptr + req_idx))
+                tl.store(rejected_positions_ptr + req_idx, rejected_pos)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=['max_spec_len'])
     def _sample_recovered_tokens_kernel(
-        output_token_ids_ptr,  # [num_tokens]
-        cu_num_draft_tokens_ptr,  # [batch_size]
-        draft_token_ids_ptr,  # [num_tokens]
-        draft_probs_ptr,  # [num_tokens, vocab_size] or None
-        target_probs_ptr,  # [num_tokens, vocab_size]  read-only
-        q_ptr,  # [batch_size, vocab_size]  exponential samples
+        output_token_ids_ptr,
+        rejected_positions_ptr,
+        cu_num_draft_tokens_ptr,
+        draft_token_ids_ptr,
+        draft_probs_ptr,
+        target_probs_ptr,
+        inv_exponential_ptr,
+        max_spec_len,
         vocab_size,
-        PADDED_VOCAB_SIZE: tl.constexpr,
         NO_DRAFT_PROBS: tl.constexpr,
         SUB_BLOCK: tl.constexpr,
     ):
         req_idx = tl.program_id(0)
-        start_idx = 0 if req_idx == 0 else tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
-        end_idx = tl.load(cu_num_draft_tokens_ptr + req_idx)
-        num_draft_tokens = end_idx - start_idx
-
-        pos = tl.program_id(1)
-        if pos >= num_draft_tokens:
+        pos = tl.load(rejected_positions_ptr + req_idx)
+        if pos < 0:
             return
 
-        loop = (vocab_size + SUB_BLOCK - 1) // SUB_BLOCK
-        global_recovered_id = -1
-        global_max_score = -1.0
-
+        start = 0 if req_idx == 0 else tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
+        token_idx = start + pos
         if NO_DRAFT_PROBS:
-            # Load draft token id once; mask it out per sub-block via tl.where
-            # to avoid in-place modification of target_probs (which could cause
-            # memory pipeline hazards on Ascend with multibuffer enabled).
-            draft_id = tl.load(draft_token_ids_ptr + start_idx + pos)
-            for loop_i in range(loop):
-                vocab_start = loop_i * SUB_BLOCK
-                vocab_off = vocab_start + tl.arange(0, SUB_BLOCK)
-                prob = tl.load(
-                    target_probs_ptr + (start_idx + pos) * vocab_size + vocab_off,
-                    mask=vocab_off < vocab_size,
-                    other=0.0,
-                )
-                # Zero out the draft-token position without modifying the buffer.
-                prob = tl.where(vocab_off == draft_id, 0.0, prob)
-                q = tl.load(
-                    q_ptr + req_idx * vocab_size + vocab_off,
-                    mask=vocab_off < vocab_size,
-                    other=float('-inf'),
-                )
-                score = prob / q
-                local_id = tl.argmax(score, axis=-1)
-                local_max = get_element(score, (local_id,))
-                if local_max > global_max_score:
-                    global_max_score = local_max
-                    global_recovered_id = vocab_start + local_id
-        else:
-            for loop_i in range(loop):
-                vocab_start = loop_i * SUB_BLOCK
-                vocab_off = vocab_start + tl.arange(0, SUB_BLOCK)
-                draft_p = tl.load(
-                    draft_probs_ptr + (start_idx + pos) * vocab_size + vocab_off,
-                    mask=vocab_off < vocab_size,
-                    other=0.0,
-                )
-                target_p = tl.load(
-                    target_probs_ptr + (start_idx + pos) * vocab_size + vocab_off,
-                    mask=vocab_off < vocab_size,
-                    other=0.0,
-                )
-                prob = tl.maximum(target_p - draft_p, 0.0)
-                q = tl.load(
-                    q_ptr + req_idx * vocab_size + vocab_off,
-                    mask=vocab_off < vocab_size,
-                    other=float('-inf'),
-                )
-                score = prob / q
-                local_id = tl.argmax(score, axis=-1)
-                local_max = get_element(score, (local_id,))
-                if local_max > global_max_score:
-                    global_max_score = local_max
-                    global_recovered_id = vocab_start + local_id
+            draft_id = tl.load(draft_token_ids_ptr + token_idx)
 
-        tl.store(output_token_ids_ptr + start_idx + pos, global_recovered_id)
+        global_id = -1
+        global_score = -1.0
+        for tile in range(tl.cdiv(vocab_size, SUB_BLOCK)):
+            vocab_start = tile * SUB_BLOCK
+            vocab_ids = vocab_start + tl.arange(0, SUB_BLOCK)
+            valid = vocab_ids < vocab_size
+            offset = token_idx * vocab_size + vocab_ids
+            target_prob = tl.load(target_probs_ptr + offset, valid, other=0.0)
+            if NO_DRAFT_PROBS:
+                prob = tl.where(vocab_ids == draft_id, 0.0, target_prob)
+            else:
+                draft_prob = tl.load(draft_probs_ptr + offset, valid, other=0.0)
+                prob = tl.maximum(target_prob - draft_prob, 0.0)
+            inv_exponential = tl.load(inv_exponential_ptr + req_idx * vocab_size + vocab_ids,
+                                      valid, other=0.0)
+            score = tl.where(valid, prob * inv_exponential, float('-inf'))
+            local_id = tl.argmax(score, axis=-1)
+            local_score = get_element(score, (local_id,))
+            if local_score > global_score:
+                global_score = local_score
+                global_id = vocab_start + local_id
+
+        tl.store(output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos, global_id)
 
 
-# ---------------------------------------------------------------------------
-# PyTorch implementation  (accuracy-verified reference)
-#
-# Ported from the lmdeploy_ext device patch (__init__torch_sample.py), which
-# was evaluated for correctness. It operates directly on the
-# [batch, spec, vocab] tensors (no flattening) and handles the greedy, random
-# and mixed cases in a single per-request loop, so it is fully self-contained
-# and never falls back to the NVIDIA-Triton rejection_sample.
-# ---------------------------------------------------------------------------
+def _rejection_sample_torch(target_logits, draft_token_ids, bonus_token_ids, sampling_inputs, draft_probs=None):
+    from lmdeploy.pytorch.backends.default.rejection_sampling import DefaultRejectionSamplingImpl
 
+    sampler = DefaultRejectionSamplingImpl()
+    if sampling_inputs.max_top_k == 1 or draft_token_ids.size(1) == 0:
+        target_ids = torch.cat((target_logits.argmax(dim=-1), bonus_token_ids[:, None]), dim=-1)
+        return sampler.forward_greedy(target_ids, draft_token_ids)
 
-def _rejection_sample_torch(
-    target_logits,  # [batch_size, num_spec_tokens, vocab_size]
-    draft_token_ids,  # [batch_size, num_spec_tokens]
-    bonus_token_ids,  # [batch_size]
-    sampling_inputs,  # lmdeploy SamplingInputs
-    draft_probs=None,  # [batch_size, num_spec_tokens, vocab_size] or None
-):
-    assert draft_probs is None or draft_probs.is_contiguous()
-    if not draft_token_ids.is_contiguous():
-        draft_token_ids = draft_token_ids.contiguous()
-    if not target_logits.is_contiguous():
-        target_logits = target_logits.contiguous()
-
-    batch_size, num_spec_tokens = draft_token_ids.shape
-    device = target_logits.device
-
-    output_token_ids = torch.full(
-        (batch_size, num_spec_tokens + 1),
-        PLACEHOLDER_TOKEN_ID,
-        dtype=torch.long,
-        device=device,
-    )
-
-    target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
+    is_greedy = None
     if sampling_inputs.top_k is not None:
         is_greedy = sampling_inputs.top_k == 1
-        if not torch.is_tensor(is_greedy):
-            is_greedy = torch.full((batch_size,), bool(is_greedy), dtype=torch.bool, device=device)
+        if torch.is_tensor(is_greedy):
+            is_greedy = is_greedy.to(device=target_logits.device, dtype=torch.bool)
         else:
-            is_greedy = is_greedy.to(device=device, dtype=torch.bool)
-    else:
-        is_greedy = torch.zeros(batch_size, dtype=torch.bool, device=device)
+            is_greedy = torch.full((target_logits.size(0),), is_greedy, dtype=torch.bool, device=target_logits.device)
 
-    target_argmax = target_probs.argmax(dim=-1)
-    positions = sampling_inputs.random_offsets[:, None] + torch.arange(num_spec_tokens, device=device)
-    uniform_probs = rejection_uniform(sampling_inputs.random_seeds[:, None], positions, torch.zeros_like(positions), 1)
-    # Precompute the reciprocal of the exponential samples and multiply below:
-    # NPU in-kernel division uses a low-precision reciprocal, so performing the
-    # division here in torch keeps the recovered-token argmax accurate.
-    uniform = rejection_uniform(sampling_inputs.random_seeds[:, None], sampling_inputs.random_offsets[:, None],
-                                torch.arange(target_probs.shape[-1], device=device), 2, dtype=torch.float32)
-    inv_q = (-torch.log1p(-uniform)).reciprocal()
-
-    recovered_token_ids = torch.empty((batch_size, num_spec_tokens), dtype=torch.long, device=device)
-    zero = target_probs.new_tensor(0.0)
-    for batch_idx in range(batch_size):
-        if bool(is_greedy[batch_idx].item()):
-            continue
-        batch_inv_q = inv_q[batch_idx]
-        for pos in range(num_spec_tokens):
-            draft_token_id = draft_token_ids[batch_idx, pos]
-            if draft_probs is None:
-                prob = target_probs[batch_idx, pos].clone()
-                prob[draft_token_id] = 0.0
-            else:
-                prob = torch.maximum(
-                    target_probs[batch_idx, pos] - draft_probs[batch_idx, pos],
-                    zero,
-                )
-            recovered_token_ids[batch_idx, pos] = torch.argmax(prob * batch_inv_q)
-
-    for batch_idx in range(batch_size):
-        rejected = False
-        if bool(is_greedy[batch_idx].item()):
-            for pos in range(num_spec_tokens):
-                token_id = target_argmax[batch_idx, pos]
-                output_token_ids[batch_idx, pos] = token_id
-                if draft_token_ids[batch_idx, pos] != token_id:
-                    rejected = True
-                    break
-        else:
-            for pos in range(num_spec_tokens):
-                draft_token_id = draft_token_ids[batch_idx, pos]
-                if draft_probs is None:
-                    draft_prob = 1.0
-                else:
-                    draft_prob = float(draft_probs[batch_idx, pos, draft_token_id].item())
-                target_prob = float(target_probs[batch_idx, pos, draft_token_id].item())
-                uniform_prob = float(uniform_probs[batch_idx, pos].item())
-                if draft_prob > 0 and target_prob / draft_prob >= uniform_prob:
-                    token_id = draft_token_id
-                else:
-                    token_id = recovered_token_ids[batch_idx, pos]
-                    rejected = True
-                output_token_ids[batch_idx, pos] = token_id
-                if rejected:
-                    break
-
-        if not rejected:
-            output_token_ids[batch_idx, num_spec_tokens] = bonus_token_ids[batch_idx]
-
-    return _extract_outputs(output_token_ids, num_spec_tokens)
+    return sampler.forward(target_logits, draft_token_ids, bonus_token_ids,
+                           is_greedy=is_greedy, random_seeds=sampling_inputs.random_seeds,
+                           random_offsets=sampling_inputs.random_offsets, draft_probs=draft_probs)
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +302,6 @@ def _rejection_sample_impl(
     random_offsets,
 ):
     batch_size = len(num_draft_tokens)
-    num_tokens = draft_token_ids.shape[0]
     vocab_size = target_probs.shape[-1]
     device = target_probs.device
 
@@ -462,42 +334,19 @@ def _rejection_sample_impl(
         if all_greedy:
             return output_token_ids
 
-    # ------------------------------------------------------------------
-    # Random rejection pass — sample recovered tokens, then accept/reject
-    # ------------------------------------------------------------------
+    # Verify the prefix before sampling a replacement at its first rejection.
     positions = random_offsets[:, None] + torch.arange(max_spec_len, device=device)
     uniform_probs = rejection_uniform(
         random_seeds[:, None], positions, torch.zeros_like(positions), 1).flatten().float()
-
-    # q ~ Exp(1); recovered token = argmax((target - draft) / q)
-    uniform = rejection_uniform(random_seeds[:, None], random_offsets[:, None],
-                                torch.arange(vocab_size, device=device), 2, dtype=torch.float32)
-    q = -torch.log1p(-uniform)
-
-    recovered_token_ids = torch.empty(num_tokens, dtype=torch.int32, device=device)
-    padded_vocab = triton.next_power_of_2(vocab_size)
-    _sample_recovered_tokens_kernel[(batch_size, max_spec_len)](
-        recovered_token_ids,
-        cu_num_draft_tokens,
-        draft_token_ids,
-        draft_probs,
-        target_probs,
-        q,
-        vocab_size,
-        padded_vocab,
-        NO_DRAFT_PROBS=draft_probs is None,
-        SUB_BLOCK=4096,
-        multibuffer=False,
-    )
-
-    _rejection_random_kernel[(grid,)](
+    rejected_positions = torch.full((batch_size,), -1, dtype=torch.int32, device=device)
+    _accept_draft_tokens_kernel[(grid,)](
         output_token_ids,
+        rejected_positions,
         cu_num_draft_tokens,
         draft_token_ids,
         draft_probs,
         target_probs,
         bonus_token_ids.squeeze(1),
-        recovered_token_ids,
         uniform_probs,
         is_greedy,
         max_spec_len,
@@ -505,6 +354,26 @@ def _rejection_sample_impl(
         batch_size,
         NO_DRAFT_PROBS=draft_probs is None,
         BLOCK_SIZE=block_size,
+    )
+
+    recovery_positions = random_offsets + rejected_positions.clamp_min(0)
+    uniform = rejection_uniform(random_seeds[:, None], recovery_positions[:, None],
+                                torch.arange(vocab_size, device=device), 2, dtype=torch.float32)
+    # Compute the reciprocal in Torch so the kernel can multiply in FP32.
+    inv_exponential = (-torch.log1p(-uniform)).reciprocal()
+    _sample_recovered_tokens_kernel[(batch_size,)](
+        output_token_ids,
+        rejected_positions,
+        cu_num_draft_tokens,
+        draft_token_ids,
+        draft_probs,
+        target_probs,
+        inv_exponential,
+        max_spec_len,
+        vocab_size,
+        NO_DRAFT_PROBS=draft_probs is None,
+        SUB_BLOCK=4096,
+        multibuffer=False,
     )
 
     return output_token_ids
