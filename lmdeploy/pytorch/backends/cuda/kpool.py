@@ -329,6 +329,16 @@ def validate_kpool_group_topk(group_topk: int) -> None:
         raise ValueError(f'GLM-5.3 index_topk selects {group_topk} pools, which the CUDA selector does not support.')
 
 
+def prepare_kpool_selection(group_topk: int, device: torch.device | str | None) -> None:
+    """Check the CUDA selector and prepare the shared candidate buffer before
+    graph capture."""
+    if device is not None and torch.device(device).type == 'cuda':
+        validate_kpool_group_topk(group_topk)
+    if get_dcp_world_rank()[0] > 1:
+        from .attention.cp import get_dcp_manager
+        get_dcp_manager().prepare_candidate_gather(group_topk)
+
+
 def kpool_select_groups_cuda(
     logits: Tensor,
     group_lengths: Tensor,

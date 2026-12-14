@@ -33,7 +33,7 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_select_prefill_cuda,
     kpool_should_score,
     kpool_write_token_cache_cuda,
-    validate_kpool_group_topk,
+    prepare_kpool_selection,
 )
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
@@ -908,8 +908,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
                  all_reduce: bool = True):
-        if device is not None and torch.device(device).type == 'cuda':
-            validate_kpool_group_topk(config.index_topk // config.index_kpool)
+        prepare_kpool_selection(config.index_topk // config.index_kpool, device)
         super().__init__(config,
                          layer_idx,
                          dtype=dtype,
@@ -973,8 +972,6 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         )
         from lmdeploy.pytorch.backends.cuda.step_metadata import register_piecewise_graph_impl
 
-        if self.decode_attn_fwd.dcp_world_size > 1:
-            self.decode_attn_fwd.dcp_manager.prepare_candidate_gather(self.index_topk // self.index_kpool)
         self._piecewise_forward = None
         register_piecewise_graph_impl(self)
 

@@ -11,7 +11,7 @@ import torch.multiprocessing as mp
 
 
 def _check_selection(rank, token_topk=2048):
-    from lmdeploy.pytorch.backends.cuda.attention.cp import get_dcp_manager
+    from lmdeploy.pytorch.backends.cuda.kpool import prepare_kpool_selection
     from lmdeploy.pytorch.distributed import DefaultContext, get_dcp_world_rank, get_dist_manager
     from lmdeploy.pytorch.models.glm5_next import Glm5NextSparseAttention
     from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
@@ -19,8 +19,7 @@ def _check_selection(rank, token_topk=2048):
     device = torch.device('cuda', rank)
     group_topk = token_topk // 4
     size, local_rank = get_dcp_world_rank()
-    if size > 1:
-        get_dcp_manager().prepare_candidate_gather(group_topk)
+    prepare_kpool_selection(group_topk, device)
     group_id = rank // size if size > 1 else 0
     query = torch.ones(1, 1, 32, 128, device=device, dtype=torch.bfloat16)
     weights = torch.ones(1, 1, 32, device=device)
@@ -103,11 +102,11 @@ def _check_cache(rank):
 
 def _check_prefill_selection(rank):
     from lmdeploy.pytorch.backends.cuda.attention.cp import get_dcp_manager
-    from lmdeploy.pytorch.backends.cuda.kpool import kpool_select_prefill_cuda
+    from lmdeploy.pytorch.backends.cuda.kpool import kpool_select_prefill_cuda, prepare_kpool_selection
     from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
 
+    prepare_kpool_selection(512, torch.device('cuda', rank))
     manager = get_dcp_manager()
-    manager.prepare_candidate_gather(512)
     lengths, chunks = (2061, 131), (3, 2)
     table = torch.arange(34, device='cuda', dtype=torch.int32).flip(0).view(2, 17)
     q = torch.tensor(chunks, device='cuda', dtype=torch.int32)
