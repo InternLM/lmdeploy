@@ -228,8 +228,12 @@ class _FakeServerContext:
 
 class _FakeRawRequest:
 
-    def __init__(self, headers):
+    def __init__(self, headers, body=None):
         self.headers = headers
+        self.body = body or {}
+
+    async def json(self):
+        return self.body
 
     async def is_disconnected(self):
         return False
@@ -286,7 +290,7 @@ class _AnthropicTestClient:
         except ValidationError as exc:
             result = _validation_error_response(path, exc)
             return await self._response_from_result(result)
-        result = await endpoint(request, _FakeRawRequest(headers))
+        result = await endpoint(request, _FakeRawRequest(headers, json))
         return await self._response_from_result(result)
 
     async def _get(self, path: str):

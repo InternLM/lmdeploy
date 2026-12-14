@@ -7,6 +7,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.serve.openai.chat_completions import register
 from lmdeploy.serve.openai.protocol import DeltaMessage
 
@@ -120,6 +122,7 @@ def test_raw_input_ids_have_ids_without_rendered_prompt(chat_endpoint, stream, n
 @pytest.mark.parametrize('image', [False, True])
 def test_pd_reuses_prompt_ids_and_preserves_parser_messages(chat_endpoint, migrating, image, empty_messages):
     _, context = chat_endpoint
+    context.async_engine.backend_config = PytorchEngineConfig(role=EngineRole.Decode)
     ids = [91, 92, 93, 94]
     original_preprocess = context.async_engine.preprocess
     messages = [{'role': 'user', 'content': ([{'type': 'text', 'text': 'Hello'},
@@ -162,6 +165,7 @@ def test_pd_reuses_prompt_ids_and_preserves_parser_messages(chat_endpoint, migra
 ])
 def test_invalid_multimodal_handoff_is_rejected_before_preprocessing(chat_endpoint, invalid, error):
     _, context = chat_endpoint
+    context.async_engine.backend_config = PytorchEngineConfig(role=EngineRole.Decode)
 
     async def preprocess(*args, **kwargs):
         pytest.fail('Invalid handoffs must not preprocess or fetch media on Decode.')
