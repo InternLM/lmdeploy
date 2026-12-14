@@ -37,6 +37,7 @@ class LoggingStatLogger(StatLoggerBase):
         self.dp_rank = dp_rank
         self._reset(time.perf_counter())
         self.last_scheduler_stats = SchedulerStats()
+        self._was_active = False
 
     def _reset(self, now):
         self.last_log_time = now
@@ -97,15 +98,20 @@ class LoggingStatLogger(StatLoggerBase):
     def log(self):
         now = time.perf_counter()
 
-        # skip logging if no tokens were processed
-        if self.total_prompt_tokens == 0 and self.total_generation_tokens == 0:
+        scheduler_stats = self.last_scheduler_stats
+        # Keep stalled requests visible and print one final snapshot on drain.
+        is_active = any((self.total_prompt_tokens, self.total_generation_tokens,
+                         scheduler_stats.num_uncompleted_reqs, scheduler_stats.num_api_routed_reqs,
+                         scheduler_stats.num_running_reqs, scheduler_stats.num_waiting_reqs))
+        should_log = is_active or self._was_active
+        self._was_active = is_active
+        if not should_log:
             self._reset(now)
             return
 
         # derive log information
         prompt_throughput = self.total_prompt_tokens / (now - self.last_log_time)
         generation_throughput = self.total_generation_tokens / (now - self.last_log_time)
-        scheduler_stats = self.last_scheduler_stats
         spec_msg = self.get_spec_msg()
 
         # format and print
@@ -117,6 +123,11 @@ class LoggingStatLogger(StatLoggerBase):
                    f'Engine (running/waiting): '
                    f'{scheduler_stats.num_running_reqs} / {scheduler_stats.num_waiting_reqs}, '
                    f'KV cache: {scheduler_stats.gpu_cache_usage * 100 :.1f}%, ')
+
+        if (scheduler_stats.num_pd_queued_reqs or scheduler_stats.num_pd_receiving_reqs
+                or scheduler_stats.num_pd_ready_reqs):
+            log_msg += (f'PD (queued/receiving/ready): {scheduler_stats.num_pd_queued_reqs} / '
+                        f'{scheduler_stats.num_pd_receiving_reqs} / {scheduler_stats.num_pd_ready_reqs}, ')
 
         if scheduler_stats.prefix_cache_hit_rate != 0:
             log_msg += f'Prefix cache hit rate: {scheduler_stats.prefix_cache_hit_rate * 100 :.1f}%, '
@@ -131,7 +142,7 @@ class LoggingStatLogger(StatLoggerBase):
         if spec_msg is not None:
             log_msg += spec_msg
 
-        print(log_msg, flush=True)
+        logger.info(log_msg)
         self._reset(now)
 
 
@@ -194,6 +205,19 @@ class PrometheusStatLogger(StatLoggerBase):
             documentation='Number of requests waiting to be processed.',
             labelnames=labelnames).labels(*labelvalues)
 
+        self.gauge_pd_queued = prometheus_client.Gauge(
+            name='lmdeploy:num_pd_requests_queued',
+            documentation='PD receivers waiting for admission; included in num_requests_waiting.',
+            labelnames=labelnames).labels(*labelvalues)
+        self.gauge_pd_receiving = prometheus_client.Gauge(
+            name='lmdeploy:num_pd_requests_receiving',
+            documentation='Admitted PD receivers preparing or transferring KV; included in num_requests_waiting.',
+            labelnames=labelnames).labels(*labelvalues)
+        self.gauge_pd_ready = prometheus_client.Gauge(
+            name='lmdeploy:num_pd_requests_ready',
+            documentation='PD receivers with KV ready to resume; included in num_requests_waiting.',
+            labelnames=labelnames).labels(*labelvalues)
+
         #
         # GPU cache
         #
@@ -217,7 +241,7 @@ class PrometheusStatLogger(StatLoggerBase):
             labelnames=labelnames).labels(*labelvalues)
         self.counter_external_prefix_cache_hits = prometheus_client.Counter(
             name='lmdeploy:external_prefix_cache_hits',
-            documentation='External prefix-cache hits, in tokens, counted at request admission.',
+            documentation='External prefix-cache hits, in tokens: admitted Store matches and completed PD receives.',
             labelnames=labelnames).labels(*labelvalues)
         self.counter_external_prefix_cache_loaded_tokens = prometheus_client.Counter(
             name='lmdeploy:external_prefix_cache_loaded_tokens',
@@ -437,6 +461,9 @@ class PrometheusStatLogger(StatLoggerBase):
         self.gauge_scheduler_api_waiting.set(stats.num_api_waiting_reqs)
         self.gauge_scheduler_running.set(stats.num_running_reqs)
         self.gauge_scheduler_waiting.set(stats.num_waiting_reqs)
+        self.gauge_pd_queued.set(stats.num_pd_queued_reqs)
+        self.gauge_pd_receiving.set(stats.num_pd_receiving_reqs)
+        self.gauge_pd_ready.set(stats.num_pd_ready_reqs)
         self.gauge_gpu_cache_usage.set(stats.gpu_cache_usage)
         self.gauge_prefix_cache_hit_rate.set(stats.prefix_cache_hit_rate)
         if stats.external_prefix_cache_hit_rate is not None:

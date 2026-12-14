@@ -627,6 +627,11 @@ def test_hybrid_lookup_finds_joint_boundary(tmp_path, state_boundaries, missing_
         build_store_key(worker.key_metadata, rank, hashes[index], group_id=1)
         for index in (1, 3) for rank in range(8)
     ]]
+    predecessor = 128 if expected and 128 in state_boundaries else 0
+    assert worker.lookup(320, hashes, coverage_limit=192) == (expected, predecessor)
+    if predecessor:
+        store.existing_keys.remove(build_store_key(worker.key_metadata, 6, hashes[1], group_id=1))
+        assert worker.lookup(320, hashes, coverage_limit=192) == (expected if expected > 128 else 0, 0)
     worker.shutdown()
 
 
@@ -1645,6 +1650,10 @@ def test_r3_lookup_requires_contiguous_routes_and_exact_state(missing_group, mis
     assert len(worker.store.lookup_calls) == 1
     assert worker.store.get_calls == []
 
+    # The coverage predecessor must also have a complete route/KV prefix and exact state.
+    prior = 8 if expected >= 8 and missing_group != 1 else 0
+    assert worker.lookup(16, hashes, coverage_limit=8) == (expected, prior)
+
 
 def test_r3_shares_save_and_load_with_kv_without_replica_striping():
     store = BytesStore()
@@ -1899,6 +1908,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     agent.dist_config = SimpleNamespace(world_size=2, dp=1)
     agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object())
     agent.memdecode_agent = None
+    agent.pd_runtime = None
     model = torch.nn.Linear(1, 1)
     model.load_weights = lambda weights: model.load_state_dict(dict(weights), strict=False)
     agent.patched_model = SimpleNamespace(get_model=lambda: model)

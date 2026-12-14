@@ -66,6 +66,35 @@ sed 's/{{HUGGING_FACE_HUB_TOKEN}}/<your token>/' k8s/deployment.yaml | kubectl c
 
 示例中模型数据来源于node上的本地磁盘（hostPath），多副本部署时考虑替换为高可用共享存储，通过[PersistentVolume](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)方式挂载到容器中。
 
+### Mooncake PD RDMA 亲和性
+
+PyTorch Mooncake PD 后端根据已注册 buffer 的 GPU/NUMA 拓扑选择网卡，不再按 worker rank 分配单张网卡。启动服务前，应限定业务网络允许使用的设备：
+
+```shell
+export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+```
+
+LMDeploy 会将该变量传入 Ray worker。Prefill 和 Decode 可以使用相同的白名单，Mooncake 在集合内根据实际 GPU 位置选择就近网卡，并处理 CUDA 设备编号重映射。未设置非空白名单时，所有可发现的网卡都可能参与选路，包括管理网卡和 VF；拓扑距离不能保证网络互通或带宽隔离。
+
+`MC_TE_FILTERS` 也会约束同一 worker 中的 classic Mooncake Store 引擎。Store 显式设置 `device_name` 时，设备发现使用两者的交集。应保持配置一致，并重启 worker 使变更生效。Store 与 PD 仍可能共享网卡带宽。
+
+### 日志输出
+
+LMDeploy 的 Python 日志、周期性吞吐统计，以及 Uvicorn 的访问和错误日志均由后台线程输出。
+每个输出队列最多保存 8192 条记录；队列满时丢弃新日志（包括错误日志），格式化或输出失败时也丢弃，
+不会同步向 stderr 打印兜底错误。退出时不等待日志输出，因此尚未输出的记录可能丢失。
+`LMDEPLOY_LOG_FILE` 指定文件的创建操作在 logger 初始化时启动的后台线程中执行。
+首次打开文件失败时，通过异步控制台 handler 报告一次错误；后续日志会重试打开文件，但不重复报告该错误。
+logger 初始化不会等待文件打开或错误提示输出。
+
+日志在调用线程完成格式化，队列只保存确定的字符串，不保留可变参数、额外字段或异常对象的引用。
+后台线程有日志就按入队顺序逐条输出，不等待固定周期或攒批；0.1 秒的空闲超时仅用于检查关闭状态，
+新日志入队会立即唤醒线程。生产者只在入队和初始化日志线程时短暂持锁，格式化和输出 I/O 均不持有该锁。
+
+`--log-level` 控制 LMDeploy 日志（包括吞吐统计），`UVICORN_LOG_LEVEL` 控制 Uvicorn 日志。
+API 端口和独立 monitoring 端口共用 Uvicorn 日志处理器。
+上述保证适用于这些 Python 日志处理器；第三方库和原生后端日志使用各自的输出策略。
+
 ## RESTful API
 
 LMDeploy 的 RESTful API 兼容了 OpenAI 以下 3 个接口：
@@ -310,7 +339,7 @@ curl http://{server_ip}:{server_port}/v1/completions \
 
 两步直接启动多机多卡服务。先用下面的代码创建一个启动脚本。然后：
 
-1. 启动代理服务 `lmdeploy serve proxy`。
+1. 按照[安装说明](proxy_server.md#安装)安装 LMDeploy Router，然后执行 `lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin` 启动请求分发服务。
 2. torchrun 启动脚本 `torchrun --nproc_per_node 2 script.py InternLM/internlm2-chat-1_8b --proxy_url http://{proxy_node_name}:{proxy_node_port}`. **注意**： 多机多卡不要用默认 url `0.0.0.0:8000`，我们需要输入真实ip对应的地址，如：`11.25.34.55:8000`。多机情况下，因为不需要子节点间的通信，所以并不需要用户指定 torchrun 的 `--nnodes` 等参数，只要能保证每个节点执行一次单节点的 torchrun 就行。
 
 ```python
@@ -333,7 +362,7 @@ def get_host_ip():
 
 def main(model_path: str,
          tp: int = 1,
-         proxy_url: str = 'http://0.0.0.0:8000',
+         proxy_url: str = 'http://127.0.0.1:8000',
          port: int = 23333,
          backend: Literal['turbomind', 'pytorch'] = 'turbomind'):
     local_rank = int(os.environ.get('LOCAL_RANK', -1))
@@ -370,13 +399,13 @@ export HOME=/path/to/your/home
 MASTER_IP=${MLP_WORKER_0_HOST}
 # 检查是否为主节点
 if [ "${MLP_ROLE_INDEX}" -eq 0 ]; then
-    # 启动 lmdeploy serve proxy 并放入后台
-    echo "Starting lmdeploy serve proxy on master node..."
+    # 启动 lmdeploy-router 并放入后台
+    echo "Starting lmdeploy-router on master node..."
     PROXY_PORT=8000
-    lmdeploy serve proxy --server-name ${MASTER_IP} --server-port ${PROXY_PORT} &
+    lmdeploy-router --host ${MASTER_IP} --port ${PROXY_PORT} --policy round_robin &
 else
     # 这里我们默认调度平台同时启动了所有机器，否则要sleep一会，等待 proxy 启动成功
-    echo "Not starting lmdeploy serve proxy on worker node ${MLP_ROLE_INDEX}."
+    echo "Not starting lmdeploy-router on worker node ${MLP_ROLE_INDEX}."
 fi
 # 启动 torchrun 并放入后台
 # 再次强调多机环境下并不需要传--nnodes 或者 --master-addr 等参数，相当于每个机器上执行一次单节点的 torchrun 即可。

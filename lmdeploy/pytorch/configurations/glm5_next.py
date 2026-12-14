@@ -22,7 +22,7 @@ from lmdeploy.pytorch.consts import (
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.utils import get_logger
 
 from .builder import AutoModelConfigBuilder
@@ -40,8 +40,8 @@ _GLM5_FULL_LAYER_TYPES = frozenset({
 def update_cache_config(cache_config):
     """Keep the 64-token MLA / 16-entry KPool owner under one allocator
     reference."""
-    if cache_config.role != EngineRole.Hybrid:
-        raise ValueError('GLM-5.3 logical64/kernel64 cache does not support PD migration.')
+    if cache_config.role != EngineRole.Hybrid and cache_config.migration_backend != MigrationBackend.Mooncake:
+        raise ValueError('GLM-5.3 PD requires Mooncake and a full-prompt handoff.')
     if (cache_config.block_size, cache_config.kernel_block_size) != (64, 64):
         get_logger('lmdeploy').warning(
             'GLM-5.3 uses block_size=64 and kernel_block_size=64 '
@@ -285,9 +285,11 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         return getattr(hf_config, 'model_type', None) == 'glm5_next'
 
     @classmethod
-    def build(cls, hf_config, model_path: str | None = None, **kwargs):
+    def build(cls, hf_config, model_path: str | None = None, *, dcp: int = 1, **kwargs):
         if not hasattr(hf_config, 'text_config'):
             raise ValueError('GLM-5.3 config must define `text_config`.')
+        if dcp > 1:
+            raise ValueError('GLM-5.3 KPool attention requires an unsharded KV cache. Use dcp=1.')
 
         text_config = hf_config.text_config
         if text_config.index_kpool != 4:
@@ -312,9 +314,13 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             raise ValueError('GLM-5.3 MTP requires one checkpoint predictor layer.')
         if enable_replayssm and kwargs.get('spec_method') not in (None, 'deepseek_mtp'):
             raise ValueError('GLM-5.3 ReplaySSM supports deepseek_mtp only.')
+        # The V3.2 helper builds the target MLA layout. DSpark has a separate
+        # Qwen3 checkpoint, not a DeepSeek predictor in this checkpoint.
+        spec_method = kwargs.get('spec_method')
+        layout_method = None if spec_method == 'dspark' else spec_method
         config = DeepseekV32ModelConfigBuilder.build(
             text_config, model_path=model_path,
-            **dict(kwargs, is_draft_model=False))
+            **dict(kwargs, is_draft_model=False, spec_method=layout_method))
 
         tp = kwargs.get('tp', 1)
         num_linear_layers = len(linear_layer_ids)
@@ -385,9 +391,9 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
                 config, linear_layer_ids, local_heads, head_dim, conv_kernel_size,
                 num_spec_tokens, kwargs.get('replayssm_buffer_len', 16))
         config.update_cache_config_func = update_cache_config
-        if kwargs.get('spec_method') not in (None, 'deepseek_mtp'):
+        if spec_method not in (None, 'deepseek_mtp', 'dspark'):
             config.prefix_caching_unsupported_reason = (
-                'GLM-5.3 prefix caching supports AR and deepseek_mtp only.')
+                'GLM-5.3 prefix caching supports AR, deepseek_mtp and DSpark only.')
         config.check_env_func = _check_env_glm5_next
         config.hf_config = hf_config
         config.llm_config = text_config

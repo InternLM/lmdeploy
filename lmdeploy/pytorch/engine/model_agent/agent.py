@@ -2,6 +2,7 @@
 import asyncio
 import importlib
 import json
+import logging
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ import torch.distributed as dist
 from torch.profiler import record_function
 from tqdm.auto import tqdm
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
@@ -131,6 +133,8 @@ class BatchedOutputs:
     kv_connector_output: KVConnectorOutput | None = None
     decode_checkpoint_mask: torch.Tensor | None = None
     ssm_state_access_id: int | None = None
+    pd_state_ids: torch.Tensor | None = None
+    dp_schedule_round: int | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -179,6 +183,8 @@ class BatchedOutputs:
             kv_connector_output=_cpu(self.kv_connector_output),
             decode_checkpoint_mask=_cpu(self.decode_checkpoint_mask),
             ssm_state_access_id=self.ssm_state_access_id,
+            pd_state_ids=_cpu(self.pd_state_ids),
+            dp_schedule_round=self.dp_schedule_round,
         )
 
     def to_numpy(self):
@@ -464,6 +470,7 @@ class BaseModelAgent:
         self._d2h_slots: dict[int, tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], int]] = {}
 
         self.dist_ctx = dist_ctx
+        self._dp_schedule_round = 0
         self.device_ctx = device_ctx
 
         device = 'cuda'
@@ -485,6 +492,7 @@ class BaseModelAgent:
 
         self.patched_model = None
         self.cache_engine = None
+        self.pd_runtime = None
         self.block_cache_plan = None
         self.compact_state_plan = None
         # Exact target/draft bytes used when cache capacity was calculated.
@@ -611,11 +619,6 @@ class BaseModelAgent:
         inputs = self.inputs_strategy.make_dummy(batch_size, is_decoding=False, device='cuda',
                                                  vocab_size=self.model_config.vocab_size,
                                                  max_q_seqlen=max_q_seqlen, meta=self.make_dummy_meta)
-        if inputs.ssm_state_meta is not None:
-            from lmdeploy.pytorch.compact_state import SSMPrefillMetadata
-            # Dummy lengths are host-known; never read device lengths back.
-            prefill = SSMPrefillMetadata.from_lengths([max_q_seqlen] * batch_size, [0] * batch_size)
-            inputs.ssm_prefill_meta = prefill.to_device(inputs.input_ids.device)
         return inputs
 
     def _warmup_prefill(self) -> None:
@@ -764,7 +767,8 @@ class BaseModelAgent:
         hidden_states, ret = self.spec_agent.update_main_model_outputs(ret, inputs)
 
         if greedy_tokens_only:
-            model = self.patched_model.get_model() if hasattr(self.patched_model, 'get_model') else self.patched_model
+            patched_model = getattr(self, 'patched_model', None)
+            model = patched_model.get_model() if hasattr(patched_model, 'get_model') else patched_model
             get_greedy = getattr(model, 'get_greedy_tokens', None)
             if get_greedy is not None:
                 if greedy_sampling_inputs is not None:
@@ -875,29 +879,30 @@ class BaseModelAgent:
         with record_function('sampling_logits'):
             if logits.device.type == 'npu':
                 logits = logits.to(torch.float32)
+            guided_mgr = getattr(self, 'guided_decoding_manager', None)
             guided_active = (
-                self.guided_decoding_manager is not None
+                guided_mgr is not None
                 and any(
                     isinstance(_fmt, dict) and _fmt.get('type', 'text') != 'text'
                     for _fmt in (sampling_inputs.response_formats or ())
                 )
             )
-            if not guided_active and sampling_inputs.is_pure_greedy():
+            if not guided_active and getattr(sampling_inputs, 'is_pure_greedy', lambda: False)():
                 next_token_ids = logits.argmax(-1)
                 logprobs = None
             else:
                 logits_processor = FusedLogitsProcessor(
                     sampling_inputs,
                     logprobs_mode=self.misc_config.logprobs_mode,
-                    guided_decoding_manager=self.guided_decoding_manager,
+                    guided_decoding_manager=guided_mgr,
                 )
-                origin_logits = logits
-                logits, raw_logprobs = await logits_processor(origin_logits)
+                emits_token = not inputs.is_chunk or inputs.is_last_chunk
+                logits, raw_logprobs = await logits_processor(logits, apply_custom_processors=emits_token)
                 next_token_ids = logits_processor.sampling(logits)
                 # A non-final prefill chunk generates nothing: committing its sampled
                 # token would advance the guided-decoding grammar and constrain the
                 # real last chunk. Compact-state paths never sample a mid chunk.
-                if not (inputs.is_chunk and not inputs.is_last_chunk):
+                if emits_token:
                     await logits_processor.accept_guided_tokens(next_token_ids)
                 logprobs = logits_processor.compute_logprobs(raw_logprobs, next_token_ids)
                 if logprobs is not None:
@@ -921,6 +926,10 @@ class BaseModelAgent:
 
     def _push_output(self, output: BatchedOutputs):
         """Push output."""
+        if _envs.dp_prefill_period > 1 and self.dist_config.dp > 1:
+            # Last nonempty collective, including when this reply only
+            # reports connector progress. All-dummy polls leave it unchanged.
+            output.dp_schedule_round = self._dp_schedule_round
         event = torch.cuda.Event()
         event.record()
         if (getattr(self, '_d2h_stream', None) is not None
@@ -934,6 +943,7 @@ class BaseModelAgent:
                 and output.logits is None and output.logprobs is None
                 and output.all_routed_experts is None and output.ce_loss is None
                 and output.decode_checkpoint_mask is None
+                and output.pd_state_ids is None
                 and (output.extra_outputs is None
                      or (is_dataclass(output.extra_outputs) and not fields(output.extra_outputs)))
                 and output.model_metas is None and output.kv_connector_output is None):
@@ -1039,6 +1049,15 @@ class BaseModelAgent:
 
         # pad batch size for decoding
         all_num_tokens = gathered_meta.all_num_tokens
+        trace_admission = self.rank == 0 and logger.isEnabledFor(logging.DEBUG)
+        if _envs.dp_prefill_period > 1 or trace_admission:
+            # Alignment counts the same collective on every rank, including
+            # locally dummy ranks. Rank zero can also trace a baseline run.
+            self._dp_schedule_round += 1
+            if trace_admission and not global_is_decoding:
+                prefill = (~gathered_meta.is_dummy.bool() & ~gathered_meta.is_decoding.bool()).tolist()
+                logger.debug('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
+                             self._dp_schedule_round, time.time(), sum(prefill), all_num_tokens)
         if global_is_decoding:
             padding_batch_size = max(all_num_tokens)
             padding_batch_size = self.spec_agent.get_padding_batch_size(padding_batch_size)
@@ -1342,7 +1361,6 @@ class BaseModelAgent:
                 inputs,
                 delta,
             )
-
         if ssm_state_access_id is not None:
             if inputs.is_dummy or inputs.ssm_state_meta is None:
                 raise ValueError('Compact access identity requires real compact model inputs.')
@@ -1389,7 +1407,10 @@ class BaseModelAgent:
             mtp_cache_engine = self.spec_agent.cache_engine
             if mtp_cache_engine is not None and cache_inputs.kv_restore_plan is not None:
                 mtp_cache_engine.copy_logical_blocks(cache_inputs.kv_restore_plan)
-        pure_greedy = sampling_inputs is not None and sampling_inputs.is_pure_greedy()
+        pure_greedy = (
+            sampling_inputs is not None
+            and getattr(sampling_inputs, 'is_pure_greedy', lambda: False)()
+        )
         stop_words_greedy = (
             not pure_greedy
             and sampling_inputs is not None
@@ -1399,42 +1420,54 @@ class BaseModelAgent:
                 getattr(sampling_inputs, 'is_greedy_with_stop_words', lambda: False),
             )()
         )
-        guided_active = (
-            self.guided_decoding_manager is not None
-            and sampling_inputs is not None
-            and any(
-                isinstance(_fmt, dict) and _fmt.get('type', 'text') != 'text'
-                for _fmt in (sampling_inputs.response_formats or ())
+        spec_agent = getattr(self, 'spec_agent', None)
+        greedy_tokens_only = False
+        if (pure_greedy or stop_words_greedy) and not return_logits and not return_ce_loss:
+            guided_active = (
+                getattr(self, 'guided_decoding_manager', None) is not None
+                and sampling_inputs is not None
+                and any(
+                    isinstance(_fmt, dict) and _fmt.get('type', 'text') != 'text'
+                    for _fmt in (sampling_inputs.response_formats or ())
+                )
             )
-        )
-        greedy_tokens_only = (
-            not return_logits
-            and not return_ce_loss
-            and self.need_output
-            and self.memdecode_agent is None
-            and not self.spec_agent.is_enabled()
-            and not guided_active
-            and (self.misc_config.dllm_config is None
-                 or (getattr(self.model_config, 'model_paradigm', 'ar') != 'dllm'
-                     and getattr(self.misc_config.dllm_config, 'block_length', None) is None))
-            and not prefill_input_logprobs
-            and not inputs.is_dummy
-            and not (inputs.is_chunk and not inputs.is_last_chunk)
-            and (pure_greedy or stop_words_greedy)
-        )
-        if not inputs.is_dummy and self.state_cache_engine is not None:
+            misc_config = getattr(self, 'misc_config', None)
+            dllm_config = getattr(misc_config, 'dllm_config', None)
+            model_paradigm = getattr(getattr(self, 'model_config', None), 'model_paradigm', 'ar')
+            greedy_tokens_only = (
+                bool(getattr(self, 'need_output', False))
+                and getattr(self, 'memdecode_agent', None) is None
+                and not getattr(spec_agent, 'is_enabled', lambda: False)()
+                and not guided_active
+                and (dllm_config is None
+                     or (model_paradigm != 'dllm'
+                         and getattr(dllm_config, 'block_length', None) is None))
+                and not prefill_input_logprobs
+                and not inputs.is_dummy
+                and not (inputs.is_chunk and not inputs.is_last_chunk)
+            )
+        state_cache_engine = getattr(self, 'state_cache_engine', None)
+        if not inputs.is_dummy and state_cache_engine is not None:
+            forward_stream = getattr(self, 'stream', None)
             if cache_inputs is not None and cache_inputs.ssm_host_restore_pairs:
-                self.state_cache_engine.restore_host_checkpoints(cache_inputs.ssm_host_restore_pairs,
-                                                                 stream=self.stream)
-            if self.state_cache_engine.has_pending_unit_d2h:
-                self.state_cache_engine.wait_pending_unit_d2h(self.stream)
-        output = await self._async_model_forward(
-            inputs,
-            return_logits=return_logits or return_ce_loss,
-            cache_inputs=cache_inputs,
-            greedy_tokens_only=greedy_tokens_only,
-            greedy_sampling_inputs=sampling_inputs if stop_words_greedy else None,
-        )
+                state_cache_engine.restore_host_checkpoints(cache_inputs.ssm_host_restore_pairs,
+                                                            stream=forward_stream)
+            if getattr(state_cache_engine, 'has_pending_unit_d2h', False):
+                state_cache_engine.wait_pending_unit_d2h(forward_stream)
+        if greedy_tokens_only:
+            output = await self._async_model_forward(
+                inputs,
+                return_logits=return_logits or return_ce_loss,
+                cache_inputs=cache_inputs,
+                greedy_tokens_only=True,
+                greedy_sampling_inputs=sampling_inputs if stop_words_greedy else None,
+            )
+        else:
+            output = await self._async_model_forward(
+                inputs,
+                return_logits=return_logits or return_ce_loss,
+                cache_inputs=cache_inputs,
+            )
 
         if inputs.is_dummy and not self.spec_agent.is_enabled():
             # skip dummy forward output
@@ -1448,8 +1481,9 @@ class BaseModelAgent:
 
         if (cache_inputs is not None and cache_inputs.ssm_host_save_pairs
                 and not inputs.is_dummy and not inputs.is_decoding
-                and self.state_cache_engine is not None):
-            self.state_cache_engine.save_host_checkpoints(cache_inputs.ssm_host_save_pairs, stream=self.stream)
+                and state_cache_engine is not None):
+            state_cache_engine.save_host_checkpoints(cache_inputs.ssm_host_save_pairs,
+                                                     stream=getattr(self, 'stream', None))
 
         all_routed_experts = output.get('all_routed_experts') if self.need_output and return_routed_experts else None
 
@@ -1552,8 +1586,9 @@ class BaseModelAgent:
 
         if (cache_inputs is not None and cache_inputs.ssm_host_save_pairs
                 and not inputs.is_dummy and inputs.is_decoding
-                and self.state_cache_engine is not None):
-            self.state_cache_engine.save_host_checkpoints(cache_inputs.ssm_host_save_pairs, stream=self.stream)
+                and state_cache_engine is not None):
+            state_cache_engine.save_host_checkpoints(cache_inputs.ssm_host_save_pairs,
+                                                     stream=getattr(self, 'stream', None))
 
         # The speculative model writes the MTP cache during postprocess.  The
         # readiness event must be recorded only after that work has been
@@ -1571,11 +1606,16 @@ class BaseModelAgent:
         # connector output together; other TP ranks emit a connector-only
         # envelope so the executor can wait for all-rank completion.
         connector_output = finish_kv_connector_step(self.kv_connector, connector_step)
-        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None):
+        pd_export = cache_inputs is not None and cache_inputs.pd_export
+        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None or pd_export):
             batched_output = BatchedOutputs(next_token_ids=None, stopped=None)
         if batched_output is not None:
             batched_output.kv_connector_output = connector_output
             batched_output.ssm_state_access_id = ssm_state_access_id
+            if pd_export:
+                ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
+                       else torch.empty(0, dtype=torch.long, device=self.device))
+                batched_output.pd_state_ids = ids.unsqueeze(0)
             if ssm_state_access_id is None:
                 self._push_output(batched_output)
 
@@ -1858,7 +1898,8 @@ class BaseModelAgent:
         patched_model = build_patched_model(self.model_config, device=device, build_model_ctx=build_model_ctx)
         logger.debug(msg_with_rank(rank, 'loading weights.'))
         if not self.misc_config.empty_init:
-            load_model_weights(patched_model, model_path, device=device)
+            load_model_weights(patched_model, model_path, device=device,
+                               runai_config=self.backend_config.model_loader_extra_config)
         if adapters is not None:
             logger.debug(msg_with_rank(rank, 'loading adapters.'))
             add_adapters(patched_model, adapters, dtype=self.model_config.dtype, device=device)
@@ -1964,12 +2005,17 @@ class BaseModelAgent:
         self.kv_connector.shutdown()
         self.kv_connector = None
 
+    def _close_pd_runtime(self):
+        if self.pd_runtime is not None:
+            self.pd_runtime.close()
+            self.pd_runtime = None
+
     def _validate_mtp_parallel_config(self) -> None:
-        """Validate the target and MTP topology used by Mooncake Store."""
+        """Validate target and draft shards used by Store and PD."""
         transfer_config = self.cache_config.kv_transfer_config
-        if (transfer_config is None
+        if (self.cache_config.role == EngineRole.Hybrid and (transfer_config is None
                 or transfer_config.kv_connector != 'MooncakeStoreConnector'
-                or not transfer_config.is_kv_transfer_instance):
+                or not transfer_config.is_kv_transfer_instance)):
             return
 
         specdecode_config = self.spec_agent.specdecode_config
@@ -1992,7 +2038,7 @@ class BaseModelAgent:
         )
         if target_parallel != mtp_parallel:
             raise ValueError(
-                'Mooncake Store requires target and MTP parallel configs to match: '
+                'Mooncake cache transfer requires target and MTP parallel configs to match: '
                 f'target=(attn_tp={target_parallel[0]}, dp={target_parallel[1]}, '
                 f'ep={target_parallel[2]}, world_size={target_parallel[3]}), '
                 f'mtp=(attn_tp={mtp_parallel[0]}, dp={mtp_parallel[1]}, '
@@ -2035,11 +2081,19 @@ class BaseModelAgent:
 
         spec = self.spec_agent.specdecode_config
         plans = [self.block_cache_plan]
-        contract = dict(target_config=self.model_config.hf_config.to_dict(),
+        def config_identity(config):
+            fields = config.to_dict()
+            # Only opt into mount-independent keys with a caller-owned weight
+            # namespace. Keep nested configs, revisions and all execution fields.
+            if cache.kv_transfer_config.kv_connector_extra_config.get('cache_prefix'):
+                fields = {k: v for k, v in fields.items() if k != '_name_or_path'}
+            return fields
+
+        contract = dict(target_config=config_identity(self.model_config.hf_config),
                         target_dtype=str(self.model_config.dtype), method='ar')
         if spec is not None:
             contract.update(method=spec.method, width=spec.num_speculative_tokens,
-                            draft_config=spec.model_config.hf_config.to_dict(),
+                            draft_config=config_identity(spec.model_config.hf_config),
                             draft_dtype=str(spec.model_config.dtype))
             plans.append(self.spec_agent.cache_engine.block_cache_plan)
         spec_identity = json.dumps(contract, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
@@ -2053,6 +2107,7 @@ class BaseModelAgent:
         with self.all_context():
             self._validate_mtp_parallel_config()
             self._shutdown_kv_connector()
+            self._close_pd_runtime()
             dist_ctx = get_dist_manager().current_context()
             dist_cfg = self.dist_config
             tp = dist_cfg.attn_tp
@@ -2081,6 +2136,12 @@ class BaseModelAgent:
                 self.make_dummy_meta.compact_bank_width = plan.capacity.bank_width
                 self.make_dummy_meta.compact_auxiliary_runtime = plan.capacity.runtime_is_auxiliary
             self.spec_agent.build_cache_engine(self.cache_stream)
+            from lmdeploy.pytorch.disagg.config import MigrationBackend
+            if self.cache_config.migration_backend == MigrationBackend.Mooncake:
+                from lmdeploy.pytorch.disagg.runtime import PDWorkerRuntime
+                self.pd_runtime = PDWorkerRuntime(self.cache_engine, self.spec_agent.cache_engine,
+                                                  self.state_cache_engine, self.model_config, self.dist_config,
+                                                  self.spec_agent.specdecode_config)
             schema = self._get_compact_store_schema()
 
             self.kv_connector = build_kv_connector(
@@ -2526,8 +2587,10 @@ class BaseModelAgent:
         # Stop producers of GPU work and wait for queued work before closing the
         # connector threads that still reference registered cache addresses.
         self.shutdown_kv_connector()
+        self._close_pd_runtime()
         self._advance_rl_store_weight_version(reason='sleep')
         self.cache_engine = None
+        self.pd_runtime = None
         self.state_cache_engine = None
         self.reset_graph_runner()
         model = self.patched_model.get_model()
@@ -2607,6 +2670,7 @@ class BaseModelAgent:
     def release(self):
         """release."""
         self._shutdown_kv_connector()
+        self._close_pd_runtime()
         self.reset_graph_runner()
         if self._checkpoint_engine_zmq_ctx is not None:
             self._checkpoint_engine_zmq_ctx.destroy(linger=0)
@@ -2615,6 +2679,7 @@ class BaseModelAgent:
             self.memdecode_agent.release()
         self.patched_model = None
         self.cache_engine = None
+        self.pd_runtime = None
         self.block_cache_plan = None
         self.state_cache_engine = None
         self.spec_agent.cache_engine = None

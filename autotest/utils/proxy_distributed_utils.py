@@ -37,61 +37,40 @@ def is_port_open(host: str, port: int, timeout: float = 1.0) -> bool:
             return False
 
 
-def check_nodes_status(host: str, proxy_port: int, model_name: str, expected_instances: int, check_count: int,
-                       current_time: float, last_progress_print: float,
-                       progress_print_interval: int) -> tuple[bool, int]:
+def check_router_status(host: str, proxy_port: int, model_name: str, expected_instances: int, check_count: int,
+                        current_time: float, last_progress_print: float, progress_print_interval: int) -> bool:
+    should_print = current_time - last_progress_print >= progress_print_interval
+    router_url = f'http://{host}:{proxy_port}'
+    query_url = f'{router_url}/list_workers'
     try:
-        nodes_url = f'http://{host}:{proxy_port}/nodes/status'
-        resp = requests.get(nodes_url, timeout=10)
+        response = requests.get(query_url, timeout=10)
+        response.raise_for_status()
+        worker_urls = response.json()['urls']
+        worker_count = len(worker_urls)
+        if worker_count != expected_instances:
+            if should_print:
+                print(f'⏳ Check {check_count}: Waiting for {expected_instances} workers; '
+                      f'router currently lists {worker_count}')
+            return False
 
-        if resp.status_code != 200:
-            if current_time - last_progress_print >= progress_print_interval:
-                print(f'🔧 Check {check_count}: Failed to get node status, status code: {resp.status_code}')
-            return False, 0
-
-        nodes_data = resp.json()
-        ready_instances = 0
-        total_instances = len(nodes_data)
-
-        for node_info in nodes_data.values():
-            models = node_info.get('models', [])
-            if model_name in models:
-                ready_instances += 1
-
-        should_print = current_time - last_progress_print >= progress_print_interval
+        for worker_url in worker_urls:
+            query_url = f'{worker_url.rstrip("/")}/v1/models'
+            response = requests.get(query_url, timeout=10)
+            response.raise_for_status()
+            model_names = [model['id'] for model in response.json()['data']]
+            if model_name not in model_names:
+                if should_print:
+                    print(f'⏳ Check {check_count}: Waiting for model {model_name}; '
+                          f'worker {worker_url} currently advertises {model_names}')
+                return False
 
         if should_print:
-            basename = os.path.basename(model_name)
-            print(f'📊 Check {check_count}: Model registration progress: '
-                  f'{ready_instances}/{expected_instances} nodes with model, '
-                  f'{total_instances}/{expected_instances} nodes seen by proxy')
-            for node_url, node_info in nodes_data.items():
-                models = node_info.get('models', [])
-                if model_name in models:
-                    print(f'   ✅ Instance {node_url} registered model {basename}')
-                else:
-                    print(f'   ⏳ Instance {node_url} has not registered target model')
-
-        if total_instances != expected_instances:
-            if should_print:
-                print(f'⏳ Waiting for proxy to see exactly {expected_instances} nodes '
-                      f'(dp-sized cluster); currently {total_instances}')
-            return False, ready_instances
-
-        if ready_instances == expected_instances:
-            if should_print:
-                print(f'🎯 All {expected_instances} nodes registered the target model '
-                      f'(matches /nodes/status count)')
-            return True, ready_instances
-
+            print(f'🎯 All {worker_count} registered workers respond and advertise model {model_name}')
+        return True
+    except Exception as exc:
         if should_print:
-            print(f'⏳ Waiting for all nodes to register model... ({ready_instances}/{expected_instances})')
-        return False, ready_instances
-
-    except Exception as e:
-        if current_time - last_progress_print >= progress_print_interval:
-            print(f'🔧 Check {check_count}: Exception getting node status - {e}')
-        return False, 0
+            print(f'🔧 Check {check_count}: Failed to query {query_url} - {exc}')
+        return False
 
 
 def wait_for_model_service_ready(host: str,
@@ -129,11 +108,9 @@ def wait_for_model_service_ready(host: str,
                     continue
 
             if expected_instances:
-                instances_ready, ready_count = check_nodes_status(host, proxy_port, model_name, expected_instances,
-                                                                  check_count, current_time, last_progress_print,
-                                                                  progress_print_interval)
-                if not instances_ready:
-                    if ready_count is not None and current_time - last_progress_print >= progress_print_interval:
+                if not check_router_status(host, proxy_port, model_name, expected_instances,
+                                           check_count, current_time, last_progress_print, progress_print_interval):
+                    if current_time - last_progress_print >= progress_print_interval:
                         last_progress_print = current_time
                     time.sleep(10)
                     continue
@@ -141,7 +118,7 @@ def wait_for_model_service_ready(host: str,
             service_ready = verify_service_functionality(host, proxy_port, model_name, check_count)
             if service_ready:
                 if expected_instances:
-                    print(f'✅ All {expected_instances} API server instances are ready and service is functional!')
+                    print(f'✅ Router lists {expected_instances} API server instances and model service is functional!')
                 else:
                     print('✅ Model service is fully ready!')
                 return True
@@ -226,8 +203,8 @@ class ProxyDistributedManager:
             return
 
         cmd = [
-            'lmdeploy', 'serve', 'proxy', '--server-name', self.master_addr, '--server-port',
-            str(self.proxy_port), '--routing-strategy', 'min_expected_latency', '--serving-strategy', 'Hybrid'
+            'lmdeploy-router', '--host', self.master_addr, '--port',
+            str(self.proxy_port), '--policy', 'round_robin'
         ]
         print(f"[Proxy] Starting: {' '.join(cmd)}")
         self.proxy_process = subprocess.Popen(cmd)
@@ -333,3 +310,14 @@ class ApiServerPerTest:
                 self.api_process.kill()
         if hasattr(self, '_log_file') and self._log_file and not self._log_file.closed:
             self._log_file.close()
+        if self.is_master and hasattr(self, 'model_name'):
+            # The test session owns this router; remove its workers before the next test.
+            router_url = f'http://{self.master_addr}:{self.proxy_port}'
+            try:
+                response = requests.get(f'{router_url}/list_workers', timeout=10)
+                response.raise_for_status()
+                for node_url in response.json()['urls']:
+                    response = requests.post(f'{router_url}/nodes/remove', json={'url': node_url}, timeout=10)
+                    response.raise_for_status()
+            except requests.RequestException as exc:
+                print(f'[API Server] Failed to remove router registrations: {exc}')

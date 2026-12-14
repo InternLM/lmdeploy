@@ -17,15 +17,24 @@ pip install dlslime>=0.0.2
 
 ## Quick Start
 
+PD disaggregation requires a complete prompt block table. Configurations that use
+sliding-window KV eviction are rejected at scheduler startup. A failed Decode
+admission uses `revoke_unclaimed` to reclaim an unclaimed export without cancelling
+another reader. Older Prefill workers reject this action; their normal request
+cleanup or lease timeout still reclaims the export. Upgrade both P and D workers
+to enable conditional cleanup.
+
 A PD disaggregated deployment of internlm2_5-7b-chat is shown below:
 
 ### 1. Launch Router Service
 
+Install [LMDeploy Router](../../../docs/en/llm/proxy_server.md#installation) using a wheel from its [releases](https://github.com/DeepLink-org/router/releases).
+
 ```shell
-lmdeploy serve proxy --server-name 0.0.0.0 --server-port 8000 --routing-strategy "min_expected_latency" --serving-strategy DistServe --log-level INFO
+lmdeploy-router --host 0.0.0.0 --port 8000 --lmdeploy-pd-disaggregation --policy round_robin
 ```
 
-LMDeploy-DistServe support both NVLink and RDMA for kvcache transferring from Prefill Engine to Decode Engine. RDMA is default model. Set `--migration-protocol NVLink` for NVLink transport.
+LMDeploy-DistServe support both NVLink and RDMA for kvcache transferring from Prefill Engine to Decode Engine. RDMA is default model. Set `--lmdeploy-migration-protocol nvlink` for NVLink transport.
 
 ### 2. Configure Endpoints
 
@@ -33,9 +42,9 @@ First deploy your prefill and decode engines.
 
 ```shell
 # Prefill Engine
-CUDA_VISIBLE_DEVICES=0 lmdeploy serve api_server internlm/internlm2_5-7b-chat --server-port 23333 --role Prefill --proxy-url http://0.0.0.0:8000 --backend pytorch
+CUDA_VISIBLE_DEVICES=0 lmdeploy serve api_server internlm/internlm2_5-7b-chat --server-port 23333 --role Prefill --proxy-url http://127.0.0.1:8000 --backend pytorch
 # Decode Engine
-CUDA_VISIBLE_DEVICES=1 lmdeploy serve api_server internlm/internlm2_5-7b-chat --server-port 23334 --role Decode --proxy-url http://0.0.0.0:8000 --backend pytorch
+CUDA_VISIBLE_DEVICES=1 lmdeploy serve api_server internlm/internlm2_5-7b-chat --server-port 23334 --role Decode --proxy-url http://127.0.0.1:8000 --backend pytorch
 ```
 
 By now, only **Pytorch backend** supports PD Disaggregation.

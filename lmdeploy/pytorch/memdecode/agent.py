@@ -122,7 +122,8 @@ class MemDecodeAgent:
                 build_model_ctx=memory_build_model_ctx,
             )
             if not empty_init:
-                load_model_weights(self.model, self.memdecode_config.memory_model_path, device=self.device)
+                load_model_weights(self.model, self.memdecode_config.memory_model_path, device=self.device,
+                                   runai_config=self.backend_config.model_loader_extra_config)
 
     def _build_model_context(self, build_model_ctx=None):
         """Build context for memory model."""

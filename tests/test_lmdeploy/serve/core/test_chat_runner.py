@@ -56,6 +56,7 @@ class _FakeEngine:
                 }],
                 routed_experts=[[1]],
                 cache_block_ids=['cache'],
+                pd_handoff=None,
             )
         ]
         self.session_mgr = _FakeSessionManager()
@@ -263,6 +264,8 @@ def test_runner_rejects_required_tool_choice_for_unsupported_response_parser():
 
 def test_runner_stream_chunks_preserve_metadata():
     context = _FakeServerContext(_Parser)
+    handoff = {'version': 2, 'transfer_id': 'export', 'block_ids': [], 'state_ids': [7]}
+    context.async_engine.outputs[0].pd_handoff = handoff
 
     async def _run():
         chat_runner = await ChatRunner.prepare(
@@ -279,8 +282,50 @@ def test_runner_stream_chunks_preserve_metadata():
     assert chunks[0].logprobs == [{1: -0.1}]
     assert chunks[0].routed_experts == [[1]]
     assert chunks[0].reasoning_tokens == 2
+    assert chunks[0].pd_handoff == handoff
     assert context.async_engine.generator_closed is True
     assert context.session_manager.removed == [context.session_manager.session]
+
+
+def test_runner_collect_preserves_empty_replay_handoff():
+    context = _FakeServerContext(_Parser)
+    output = context.async_engine.outputs[0]
+    output.response, output.token_ids, output.generate_token_len = '', [], 0
+    output.pd_handoff = {'version': 2, 'valid_token_count': 0, 'block_ids': []}
+
+    async def run():
+        runner = await ChatRunner.prepare(context, _request())
+        return await runner.collect()
+
+    assert asyncio.run(run()).pd_handoff == output.pd_handoff
+
+
+@pytest.mark.parametrize('empty_finish', [False, True])
+def test_content_stop_collect_preserves_pd_handoff_without_matching(empty_finish):
+    class Parser(_Parser):
+        supports_glm_content_stop = True
+        preview_stop_text = None
+
+    context = _FakeServerContext(Parser)
+    context.async_engine.tokenizer = SimpleNamespace(encode=lambda word, add_bos: [2, 3])
+    handoff = {'version': 4, 'transfer_id': 'prefill-export', 'first_token_id': 1}
+    if empty_finish:
+        output = context.async_engine.outputs[0]
+        output.finish_reason = None
+        context.async_engine.outputs.append(SimpleNamespace(
+            **(vars(output) | dict(response='', token_ids=[], finish_reason='length'))))
+    context.async_engine.outputs[-1].pd_handoff = handoff
+
+    async def run():
+        runner = await ChatRunner.prepare(context, _request(stop='STOP_HERE'),
+                                          ChatRunnerOptions(match_glm_content_stop=True))
+        result = await runner.collect()
+        assert not runner.content_stop.matched
+        return result
+
+    result = asyncio.run(run())
+    assert result.pd_handoff == handoff
+    assert result.text == 'ok' and result.token_ids == [1]
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -428,7 +473,7 @@ def test_runner_preserves_empty_batches_and_final_boundary(stream):
     outputs = [SimpleNamespace(response=text, token_ids=ids, finish_reason='stop' if final else None,
                                input_token_len=3, generate_token_len=4, cached_tokens=0,
                                logprobs=[{i: -0.1} for i in ids], routed_experts=None,
-                               cache_block_ids=None) for text, ids, final in rows]
+                               cache_block_ids=None, pd_handoff=None) for text, ids, final in rows]
     engine = _FakeEngine(outputs)
     parser = StrictParser(_request(return_token_ids=True))
 
@@ -467,6 +512,76 @@ def test_legacy_parser_does_not_receive_new_keywords():
                 assert (await runner.collect()).text == 'ok'
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_runner_records_parser_reasoning_for_its_preprocessed_prompt(stream):
+    class ReasoningParser(_Parser):
+        reasoning_tokens = 0
+
+        def stream_chunk(self, delta_text, delta_token_ids, **kwargs):
+            self.reasoning_tokens = 2
+            return super().stream_chunk(delta_text, delta_token_ids, **kwargs)
+
+        def parse_complete(self, text, token_ids=None, **kwargs):
+            self.reasoning_tokens = 2
+            return super().parse_complete(text, token_ids, **kwargs)
+
+    context = _FakeServerContext(ReasoningParser)
+    recorded = []
+    preprocess = context.async_engine.preprocess
+
+    async def traced_preprocess(*args, **kwargs):
+        prepared = await preprocess(*args, **kwargs)
+        prepared.trace = SimpleNamespace(record_reasoning=lambda parser: recorded.append(parser.reasoning_tokens))
+        return prepared
+
+    context.async_engine.preprocess = traced_preprocess
+
+    async def run():
+        runner = await ChatRunner.prepare(context, _request())
+        if stream:
+            _ = [chunk async for chunk in runner.stream()]
+        else:
+            await runner.collect()
+
+    asyncio.run(run())
+    assert recorded == [2]
+
+
+def test_runner_records_partial_reasoning_on_explicit_stream_close():
+    class CountingParser(_Parser):
+        def __init__(self, request):
+            super().__init__(request)
+            self.reasoning_tokens = 0
+
+        def stream_chunk(self, delta_text, delta_token_ids, **kwargs):
+            self.reasoning_tokens += len(delta_token_ids)
+            return super().stream_chunk(delta_text, delta_token_ids, **kwargs)
+
+    context = _FakeServerContext(CountingParser)
+    final = context.async_engine.outputs[0]
+    context.async_engine.outputs = [SimpleNamespace(**{**vars(final), 'finish_reason': None}), final]
+    recorded = []
+    preprocess = context.async_engine.preprocess
+
+    async def traced_preprocess(*args, **kwargs):
+        prepared = await preprocess(*args, **kwargs)
+        prepared.trace = SimpleNamespace(record_reasoning=lambda parser: recorded.append(parser.reasoning_tokens))
+        return prepared
+
+    context.async_engine.preprocess = traced_preprocess
+
+    async def run():
+        runner = await ChatRunner.prepare(context, _request())
+        stream = runner.stream()
+        await anext(stream)
+        await runner.close()
+        assert recorded == [1]
+        await stream.aclose()
+
+    asyncio.run(run())
+    assert recorded == [1]
 
 
 @pytest.mark.parametrize('stream', [False, True])

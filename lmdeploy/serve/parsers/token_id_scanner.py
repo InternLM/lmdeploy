@@ -46,15 +46,22 @@ def build_token_profile(tokenizer: PreTrainedTokenizerBase,
     decoder = backend.decoder
     # Serialize only the decoder state, not the full vocabulary and BPE merges.
     decoder_config = json.loads(decoder.__getstate__()) if decoder is not None else None
-    expected_decoder = dict(type='ByteLevel', add_prefix_space=True, trim_offsets=True, use_regex=True)
-    if (decoder_config != expected_decoder or backend.normalizer is not None
+    normalizer = backend.normalizer
+    normalizer_config = json.loads(normalizer.__getstate__()) if normalizer is not None else None
+    # ByteLevel decoding ignores add_prefix_space/trim_offsets/use_regex, and
+    # encode-only NFC normalization (used by Qwen2/Qwen3/Qwen3.8) does not run
+    # during decoding.
+    if (not isinstance(decoder_config, dict) or decoder_config.get('type') != 'ByteLevel'
+            or normalizer_config not in (None, {'type': 'NFC'})
             or tokenizer.clean_up_tokenization_spaces):
         raise ValueError('Unsupported decoder configuration for token-ID parsing')
     added_tokens = backend.get_added_tokens_decoder()
     special_ids = frozenset(tokenizer.all_special_ids)
-    # Native incremental decoding filters through the HF wrapper, whereas
-    # scanner.decode uses the backend. Both must skip the same IDs.
-    if special_ids != frozenset(token_id for token_id, token in added_tokens.items() if token.special):
+    backend_special_ids = frozenset(token_id for token_id, token in added_tokens.items() if token.special)
+    # Native incremental decoding filters through tokenizer.all_special_ids;
+    # TokenIDScanner._decode filters the same set so both paths agree even when
+    # transformers 5.x omits legacy additional_special_tokens from all_special_ids.
+    if not special_ids.issubset(backend_special_ids):
         raise ValueError('Tokenizer special-token metadata differs between tokenizer and backend')
     controls = {added[tag]: tag for tag in token_id_terminals}
     if len(controls) != len(token_id_terminals):
@@ -85,15 +92,18 @@ class TokenIDScanner:
         self._cache: dict[int, str] = {}
         self._waiting: list[int] = []
 
-    def _decode(self, ids: list[int], skip: bool) -> str:
-        return self.tokenizer.decode(ids, skip_special_tokens=skip, clean_up_tokenization_spaces=False)
+    def decode(self, ids: list[int], skip_special_tokens: bool) -> str:
+        """Decode with native incremental decoding's special-ID filtering."""
+        if skip_special_tokens:
+            ids = [token_id for token_id in ids if token_id not in self.profile.special_ids]
+        return self.tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
     def preview_ordinary_text(self, ids: list[int]) -> str | None:
         """Preview a standalone ByteLevel batch without advancing the
         scanner."""
         if self._waiting or not self.control_ids.isdisjoint(ids):
             return None
-        text = self._decode(ids, self.skip_special_tokens)
+        text = self.decode(ids, self.skip_special_tokens)
         # An incomplete byte sequence can hide an earlier stop in the native
         # incremental decoder. Let individual tokens determine its boundary.
         return text if text and '\ufffd' not in text else None
@@ -129,7 +139,7 @@ class TokenIDScanner:
             else:
                 value = self._cache.get(token_id)
                 if value is None:
-                    value = self._decode([token_id], False)
+                    value = self.decode([token_id], False)
                     self._cache[token_id] = value
             if token_id in self.profile.controls:
                 control_indices.append(i)
@@ -154,7 +164,7 @@ class TokenIDScanner:
                 text_end = text_offsets[i + 1] if i + 1 < len(control_indices) else len(reconstructed)
                 segment = reconstructed[text_offsets[i]:text_end]
                 if not segment.startswith(tag) or not text.endswith(segment, 0, right):
-                    segment = self._decode(ids[begin:end], skip)
+                    segment = self.decode(ids[begin:end], skip)
                 if not segment.startswith(tag) or not text.endswith(segment, 0, right):
                     raise ValueError('Cannot align control IDs with decoded output')
                 right -= len(segment)

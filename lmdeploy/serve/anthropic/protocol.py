@@ -12,6 +12,7 @@ from pydantic_core import PydanticCustomError
 
 RoutedExperts = list[list[list[int]]] | str | None
 MessageStopReason = Literal['end_turn', 'max_tokens', 'stop_sequence', 'tool_use', 'parse_error']
+ReasoningEffort = Literal['low', 'medium', 'high', 'xhigh', 'max']
 LOCAL_THINKING_SIGNATURE = 'lmdeploy-local'
 
 
@@ -101,6 +102,12 @@ class ThinkingConfig(BaseModel):
     budget_tokens: int | None = Field(default=None, gt=0)
 
 
+class OutputConfig(BaseModel):
+    """Model output options supported by the Messages API."""
+
+    effort: ReasoningEffort | None = None
+
+
 class MessagesRequest(BaseModel):
     """Request body for ``POST /v1/messages``."""
 
@@ -117,6 +124,7 @@ class MessagesRequest(BaseModel):
     top_p: float | None = None
     top_k: int | None = None
     thinking: ThinkingConfig | None = None
+    output_config: OutputConfig | None = None
     metadata: dict[str, Any] | None = None
     tools: list[ToolParam] | None = None
     tool_choice: ToolChoiceParam | Literal['auto', 'any'] | None = None
@@ -153,7 +161,8 @@ class MessagesRequest(BaseModel):
     return_token_ids: bool | None = Field(
         default=False,
         description=('Whether to include output token IDs in the response. '
-                     'When enabled for a non-streaming request, also include `prompt_token_ids`.'),
+                     'When enabled, also include `prompt_token_ids` in non-streaming responses '
+                     'and once on the `message_start` event for streaming responses.'),
     )
     return_logprob: bool | None = Field(
         default=False,
@@ -282,6 +291,9 @@ class MessageStartEvent(BaseModel):
 
     type: Literal['message_start'] = 'message_start'
     message: MessageStartMessage
+    # LMDeploy extension: full prompt token IDs, emitted once on this event
+    # when the request asks for ``return_token_ids``.
+    prompt_token_ids: list[int] | None = None
 
 
 class ContentBlockStartEvent(BaseModel):
@@ -395,6 +407,7 @@ class CountTokensRequest(BaseModel):
     system: str | list[ContentBlockParam] | None = None
     tools: list[ToolParam] | None = None
     thinking: ThinkingConfig | None = None
+    output_config: OutputConfig | None = None
 
     @field_validator('messages')
     @classmethod

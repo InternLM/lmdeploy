@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
-from lmdeploy.serve.core.generation_config import build_generation_config
+from lmdeploy.serve.core.generation_config import build_generation_config, resolve_reasoning_effort_alias
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, Tool, ToolChoice, ToolChoiceFuncName
 from lmdeploy.serve.openai.responses.protocol import ResponsesRequest
 from lmdeploy.utils import get_logger
@@ -124,6 +124,7 @@ def check_request(
         if field_name in request.model_fields_set:
             chat_request_kwargs[field_name] = getattr(request, field_name)
     effort = None if request.reasoning is None else request.reasoning.effort
+    effort = resolve_reasoning_effort_alias(server_context.async_engine, effort)
     if effort is not None:
         if effort not in ('none', 'low', 'medium', 'high', 'max'):
             return None, error_response(

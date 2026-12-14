@@ -9,6 +9,7 @@ from typing import Any, Literal
 import torch
 
 from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 from lmdeploy.utils import get_logger, is_bf16_supported
@@ -152,6 +153,7 @@ class BackendConfig:
     piecewise_cudagraph_max_tokens: int | None = None
     enable_deterministic: bool = False
     moe_backend: str = 'default'
+    model_loader_extra_config: dict[str, Any] | None = None
 
 
 @dataclass
@@ -217,6 +219,12 @@ class CacheConfig:
     def __post_init__(self):
         """Post init."""
         assert self.dcp >= 1, 'invalid dcp'
+        if self.migration_backend == MigrationBackend.Mooncake:
+            if self.dcp != 1 or self.num_cpu_blocks:
+                raise ValueError('Mooncake PD requires DCP=1 and GPU-only cache allocation.')
+            if (self.role == EngineRole.Decode and self.use_mooncake_store
+                    and self.kv_transfer_config.kv_role != 'kv_producer'):
+                raise ValueError('Mooncake PD decode Store must use kv_producer.')
         assert self.prefix_cache_state_budget >= 0, 'invalid prefix_cache_state_budget'
         assert self.host_checkpoint_budget is None or self.host_checkpoint_budget >= 0, (
             'invalid host_checkpoint_budget')
@@ -253,6 +261,23 @@ class CacheConfig:
     def needs_prefix_cache_identity(self) -> bool:
         """Local APC and Mooncake Store need stable multimodal identities."""
         return self.enable_prefix_caching or self.use_mooncake_store
+
+    @property
+    def store_checkpoint_interval(self) -> int:
+        """Spacing for optional tail-relative Mooncake prefill checkpoints."""
+        if (not self.use_mooncake_store or not self.kv_transfer_config.is_kv_producer
+                or not self.prefill_save_last_only or self.compact_state_capacity is None
+                or self.compact_state_capacity.runtime_is_auxiliary):
+            return 0
+        if envs.store_checkpoint_keep < -1:
+            raise ValueError('LMDEPLOY_STORE_CHECKPOINT_KEEP must be -1 or a nonnegative grid point count')
+        interval = envs.store_checkpoint_interval
+        if interval <= 0 or envs.store_checkpoint_keep == 0:
+            return 0
+        if interval % 64 or interval % self.prefill_save_alignment:
+            raise ValueError('Store checkpoint interval must align to both the compact stride (64) '
+                             'and prefill saves')
+        return interval
 
     @property
     def enable_decode_checkpoints(self) -> bool:
@@ -301,8 +326,6 @@ class DistConfig:
         assert self.dp_rank < self.dp
         assert self.dp >= 1
         assert self.dcp >= 1
-        if self.dcp > 1:
-            assert self.dp == 1 and self.ep == 1, 'DCP currently requires dp=1 and ep=1'
 
         dp = self.dp
         tp = self.tp
@@ -331,8 +354,14 @@ class DistConfig:
         # attn tp
         self.attn_tp = self.attn_tp or self.world_size // dp
         self.tp = self.attn_tp
-        assert self.attn_tp % self.dcp == 0, (
-            f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
+        if self.dcp > 1:
+            if self.attn_tp * dp != world_size:
+                raise ValueError(f'DCP requires attn_tp ({self.attn_tp}) times dp ({dp}) '
+                                 f'to equal world_size ({world_size})')
+            assert self.attn_tp % self.dcp == 0, (
+                f'attn_tp {self.attn_tp} must be divisible by dcp {self.dcp}')
+            if ep > 1 and self.moe_tp != 1:
+                raise ValueError('DCP with expert parallelism requires moe_tp_size=1')
         if self.mlp_tp > 1:
             assert (self.mlp_tp >= self.attn_tp
                     and self.mlp_tp % self.attn_tp == 0), (f'mlp_tp {self.mlp_tp}, attn_tp {self.attn_tp}')
@@ -527,6 +556,10 @@ class SSMStateCapacity:
                           runtime_is_auxiliary: bool = False) -> 'SSMStateCapacity':
         """Normalize default state slots and derive capacity for a stateful
         target."""
+        # Prefill publishes one final state per chunk and never verifies draft
+        # tokens. Its MTP model still runs the prefix, but needs no candidate bank.
+        if cache.role == EngineRole.Prefill:
+            max_update_tokens = 1
         # CacheConfig.states_shapes is populated later than executor selection.
         store_budget = (cache.mooncake_state_save_slots
                         if cache.use_mooncake_store and cache.kv_transfer_config.is_kv_producer else 0)
@@ -730,7 +763,10 @@ class ModelConfig:
             hf_config = AutoConfig.from_pretrained(pretrained_model_name_or_path)
 
         # update quantization config
+        checkpoint_quant = getattr(hf_config, 'quantization_config', None)
         hf_config = _patch_quantization_config(hf_config, model_format=model_format)
+        online_dspark = (is_draft_model and spec_method == 'dspark' and model_format == 'fp8'
+                         and getattr(hf_config, 'quantization_config', None) is not checkpoint_quant)
 
         model_config = cls.from_hf_config(
             hf_config,
@@ -750,6 +786,15 @@ class ModelConfig:
             logger.warning(f'Overriding HF config with {hf_overrides}')
             fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
             override_hf_config(model_config.hf_config, hf_overrides)
+
+        if online_dspark:
+            # Only the backbone is quantized online. Keep the exclusion in the HF
+            # policy (also serialized for Store identity), alongside user overrides.
+            policy = model_config.hf_config.quantization_config
+            key = 'ignored_layers' if policy.get('ignored_layers') else 'modules_to_not_convert'
+            excluded = policy.get(key) or []
+            if 'fc' not in excluded:
+                policy[key] = [*excluded, 'fc']
 
         # for fp32 head
         model_config.fp32_lm_head = fp32_lm_head
@@ -788,6 +833,7 @@ class ModelConfig:
             hf_config,
             model_path,
             tp=tp,
+            dcp=dist_config.dcp,
             is_draft_model=is_draft_model,
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
@@ -817,7 +863,7 @@ class ModelConfig:
                 replicas = model_config.num_replicate_key_value_heads
                 assert replicas % dist_config.dcp == 0, (
                     'GQA DCP groups must share replicated KV heads: '
-                    f'KV replication factor {replicas} must be divisible by dcp {dist_config.dcp}')
+                    f'KV replication factor {replicas} at attn_tp {tp} must be divisible by dcp {dist_config.dcp}')
             assert model_config.sliding_window < 0, 'DCP does not support sliding-window attention'
             if model_config.mla_index_topk is not None:
                 from lmdeploy.pytorch import envs
@@ -1068,7 +1114,7 @@ class SpecDecodeConfig:
             )
             validate_dspark_target_config(
                 model_config.hf_config,
-                target_model_config.llm_config,
+                target_model_config.hf_config,
                 dspark_config,
             )
             target_layer_ids = dspark_config.target_layer_ids

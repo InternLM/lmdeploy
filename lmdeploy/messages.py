@@ -12,6 +12,7 @@ from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 
 from .tokenizer import Tokenizer
+from .trace import PrefillMetrics
 from .utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -223,6 +224,7 @@ class GenerationConfig:
     # for disaggregation
     with_cache: bool = False
     preserve_cache: bool = False
+    pd_prefill: bool = False
     migration_request: MigrationRequest | None = None
 
     # router replay
@@ -560,6 +562,8 @@ class PytorchEngineConfig:
             substituted by the mapping ones
         download_dir: Directory to download and load the weights,
             default to the default cache directory of huggingface.
+        model_loader_extra_config: Run:ai S3 loader options (distributed,
+            concurrency, memory_limit). distributed=true shares reads across GPU ranks.
         revision: The specific model version to use.
             It can be a branch name, a tag name, or a commit id.
             If unspecified, will use the default version.
@@ -637,6 +641,7 @@ class PytorchEngineConfig:
     eager_mode: bool = False
     custom_module_map: dict[str, str] = None
     download_dir: str = None
+    model_loader_extra_config: dict[str, Any] | None = field(default=None, kw_only=True)
     revision: str = None
     quant_policy: QuantPolicy = QuantPolicy.NONE
     distributed_executor_backend: str = None
@@ -678,7 +683,7 @@ class PytorchEngineConfig:
         assert self.dtype in ['auto', 'float16', 'bfloat16']
         assert self.tp >= 1, 'invalid tp'
         assert self.dcp >= 1, 'invalid dcp'
-        assert self.tp % self.dcp == 0, 'tp must be divisible by dcp'
+        # DistConfig checks DCP divisibility once the attention TP size is known.
         if self.dcp > 1:
             assert self.device_type == 'cuda', 'DCP requires CUDA'
             assert self.kv_transfer_config is None, 'DCP does not support KV-cache connectors'
@@ -906,6 +911,11 @@ class ScheduleMetrics:
     external_prefix_cache_load_failures: int = 0
     external_prefix_cache_save_failures: int = 0
 
+    # PD receive states are subsets of waiting_seqs, not additional requests.
+    pd_queued_seqs: int = 0
+    pd_receiving_seqs: int = 0
+    pd_ready_seqs: int = 0
+
 
 @dataclass
 class RequestMetrics:
@@ -921,6 +931,9 @@ class RequestMetrics:
     spec_info: dict[str, Any] | None = None
     cached_tokens: int = 0
     first_token_timestamp: float = 0.0
+    # Keep absent summaries out of per-token pickle payloads. The first API
+    # read after an accepted prefill attaches the summary only once.
+    prefill: PrefillMetrics | None = field(default=None, init=False)
 
 
 @dataclass
@@ -945,9 +958,14 @@ class EngineOutput:
     logits: torch.Tensor = None
     last_hidden_state: torch.Tensor = None
     cache_block_ids: list[int] | None = None
+    pd_handoff: dict | None = None
     req_metrics: RequestMetrics | None = None
     routed_experts: torch.Tensor = None
     ce_loss: float = None
+    # Internal request to materialize a PD prompt for this sequence before recomputation.
+    input_multimodals_request: int | None = None
+    # Original engine error detail, retained for server-side diagnostics.
+    error_msg: str = ''
 
 
 @dataclass

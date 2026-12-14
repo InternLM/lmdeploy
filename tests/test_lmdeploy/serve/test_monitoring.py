@@ -326,22 +326,32 @@ def test_monitoring_binds_all_hostname_addresses(monkeypatch, addresses):
         hosts = addresses if host == 'monitoring.test' else (host,)
         return [info for address in hosts for info in resolve(address, port, *args, **kwargs)]
 
+    # Port zero can assign a different port to each resolved address.
+    bound_ports = {}
+    serve = uvicorn.Server.run
+
+    def serve_on_bound_sockets(server, sockets):
+        bound_ports.update(sock.getsockname()[:2] for sock in sockets)
+        return serve(server, sockets=sockets)
+
     monkeypatch.setattr(socket, 'getaddrinfo', getaddrinfo)
+    monkeypatch.setattr(uvicorn.Server, 'run', serve_on_bound_sockets)
 
     async def run():
         monitor = make_monitor()
         await monitor.probe_once()
         try:
-            with socket.create_server(('::1', 0), family=socket.AF_INET6) as reserved:
-                port = reserved.getsockname()[1]
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                probe.bind(('::1', 0))
         except OSError as exc:
             if exc.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
                 pytest.skip(f'IPv6 loopback is unavailable: {exc}')
             raise
         async with monitoring_server(monitor, draining=threading.Event(), host='monitoring.test',
-                                     port=port, enable_metrics=False):
+                                     port=0, enable_metrics=False):
+            assert set(bound_ports) == set(addresses)
             for host in addresses:
-                assert get(port, '/health', host=host)[0] == 200
+                assert get(bound_ports[host], '/health', host=host)[0] == 200
     asyncio.run(run())
 
 

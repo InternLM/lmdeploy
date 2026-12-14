@@ -98,7 +98,7 @@ def test_aligned_store_resume_rebuilds_target_and_mtp_tails():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-@pytest.mark.parametrize('depth', [0, 3, 5])
+@pytest.mark.parametrize('depth', [0, 3, 5, 8])
 def test_aligned_prefix_resume_ignores_stale_raw_ring(depth):
     from lmdeploy.pytorch.kernels.cuda.kpool import read_raw_tail, update_raw_kpool
 
@@ -108,7 +108,7 @@ def test_aligned_prefix_resume_ignores_stale_raw_ring(depth):
     keys = torch.randn(2 * steps, width, device='cuda', dtype=torch.bfloat16)
     scores = torch.randn_like(keys)
     ids = torch.tensor([2, 1], device='cuda')
-    history = torch.tensor([64, 128], device='cuda')
+    history = torch.tensor([64, 1024], device='cuda')
     lengths = torch.tensor([steps, 1], device='cuda')
     starts = torch.tensor([0, steps], device='cuda')
     results = []

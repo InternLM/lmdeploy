@@ -123,7 +123,8 @@ class BaseSpecProposer:
         )
         logger.debug('loading weights for draft model.')
         if not empty_init:
-            load_model_weights(patched_model, model_path, device=self.device)
+            load_model_weights(patched_model, model_path, device=self.device,
+                               runai_config=getattr(self, 'model_loader_extra_config', None))
         self.model = patched_model
         self.target_model = target_model
 

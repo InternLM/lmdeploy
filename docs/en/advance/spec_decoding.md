@@ -155,7 +155,9 @@ DSpark uses a parallel DFlash-style draft backbone followed by a lightweight
 left-to-right Markov correction. The first LMDeploy implementation uses a
 fixed verification window. Draft proposals are deterministic, while target
 verification supports both greedy and non-greedy sampling through the common
-rejection sampler. Qwen3.5 uses a separate DSpark draft checkpoint.
+rejection sampler. Qwen3.5 and GLM-5.3-Flash use separate DSpark draft checkpoints.
+For GLM-5.3-Flash, set the target to `zai-org/GLM-5.3-Flash` and the draft to
+`RedHatAI/GLM-5.3-Flash-speculator.dspark` with up to 8 speculative tokens.
 
 ```python
 from lmdeploy import PytorchEngineConfig, pipeline
@@ -198,6 +200,29 @@ DSpark supports Mooncake Store with EP > 1 when the target and draft KV-head
 replication factors match. To reuse periodic decode checkpoints, set the same
 `prefill_save_alignment` and nonzero `prefix_cache_decode_state_interval` on the
 Store producer and consumer. A read-only consumer does not need local prefix caching.
+
+GLM-5.3-Flash uses the separate `RedHatAI/GLM-5.3-Flash-speculator.dspark` draft (up to 8 proposals).
+Local prefix caching reuses each attention TP rank's own aligned prefill checkpoints; it does not require TP=1.
+Mooncake Store still requires matching target and draft KV-head replication factors. With this model pair,
+attention TP4 and TP8 have different replication factors: use local prefix caching without Store.
+Attention TP1, including DP/EP, supports both. Disable decode checkpoints when using local prefix caching or Mooncake Store with this target.
+
+For this checkpoint, `PytorchEngineConfig(hf_overrides={"fp32_lm_head": True})` enables FP32 output
+projection for both the target and the draft. The draft keeps its own checkpoint head; no additional
+`SpeculativeConfig` option is needed. The draft backbone and the vanilla Markov head's W1 embedding keep their original
+precision. Its W2 output projection and the resulting Markov bias use FP32.
+
+Loading the native FP8 target alone leaves the published BF16 draft unchanged. With explicit online
+`model_format="fp8"`, only the draft backbone's attention and MLP projections are quantized (35 matrices
+across five layers); its auxiliary `fc` projection stays BF16. Already-quantized draft checkpoints use
+their own weight and scale layout.
+
+The GLM draft requires paged CUDA FA3 for its block-anchored causal sliding window: all rows of a proposal
+block share one history cutoff, while each row can see only its causal prefix inside the block.
+To reuse identical checkpoints across mount paths, set the same `model_name` and versioned `cache_prefix` in
+the producer and consumer `kv_connector_extra_config`, for example `{"model_name":"glm53-flash","cache_prefix":"target-r1-dspark-r1"}`. This is the connector's `model_name`,
+not the HTTP model name; its default is the basename of the resolved target path. Change the prefix when either
+checkpoint changes. The target/draft configurations and cache layouts must also match.
 
 ## Guided Decoding with Speculative Decoding
 

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import os
+import runpy
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +16,22 @@ from lmdeploy.pytorch.config import DistConfig
 from lmdeploy.pytorch.engine.executor import ray_executor
 
 LEGACY_FLAGS = ('enable_flashinfer_allreduce', 'enable_symm_mem_allreduce', 'enable_symm_mem_lmhead')
+
+
+@pytest.mark.parametrize('filters', [None, '', 'mlx5_0,mlx5_4'])
+def test_mooncake_fabric_filter_reaches_ray_workers(monkeypatch, filters):
+    if filters is None:
+        monkeypatch.delenv('MC_TE_FILTERS', raising=False)
+    else:
+        monkeypatch.setenv('MC_TE_FILTERS', filters)
+    config = runpy.run_path(envs.__file__)
+    monkeypatch.setattr(envs, 'get_all_envs', config['get_all_envs'])
+    runtime_env = ray_executor._update_runtime_envs({'env_vars': {'EXISTING': 'preserved'}})
+    assert runtime_env['env_vars']['EXISTING'] == 'preserved'
+    if filters is None:
+        assert 'MC_TE_FILTERS' not in runtime_env['env_vars']
+    else:
+        assert runtime_env['env_vars']['MC_TE_FILTERS'] == filters
 
 
 @pytest.mark.parametrize('backend,flag,expected', [

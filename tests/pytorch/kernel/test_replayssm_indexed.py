@@ -83,8 +83,8 @@ def test_conv_restore_and_internal_export(monkeypatch, spec, offset):
 
 
 @pytest.mark.parametrize('spec', [0, 5])
-@pytest.mark.parametrize('kind', ['kda', 'gdn'])
-def test_backend_prefill_shared_checkpoint_restore(monkeypatch, spec, kind):
+@pytest.mark.parametrize('kind,fused', [('kda', False), ('gdn', False), ('gdn', True)])
+def test_backend_prefill_shared_checkpoint_restore(monkeypatch, spec, kind, fused):
     from lmdeploy.pytorch.backends.cuda.causal_conv1d import CausalConv1dTilelangImpl
     from lmdeploy.pytorch.backends.cuda.gated_delta_rule import CudaGatedDeltaRuleImpl
     from lmdeploy.pytorch.backends.cuda.kda import CudaKdaImpl
@@ -112,6 +112,12 @@ def test_backend_prefill_shared_checkpoint_restore(monkeypatch, spec, kind):
         if kind == 'kda':
             output = backend.forward(raw[:, start:end], gate[:, start:end], beta[:, start:end], weight, None,
                                       a_log, bias, None, st, meta, 1, 128, -5.0)
+        elif fused and backend is impl and not decode:
+            def unexpected_conv(*args):
+                pytest.fail('eligible ReplaySSM prefill fell back to separate convolution')
+            output = backend.forward_mixer(raw[:, start:end], unexpected_conv, weight, None, 'silu',
+                                           beta[:, start:end], gate[:, start:end], bias, -a_log.exp(),
+                                           st, st, meta, 128, 128, 128, 128, 1, True, allow_fused_prefill=True)
         else:
             mixed = conv_backend.forward(raw[:, start:end], weight, None,
                                           st if st.shared_conv_state is not None else st.conv_state, meta, 'silu')
@@ -158,13 +164,23 @@ def test_backend_prefill_shared_checkpoint_restore(monkeypatch, spec, kind):
     torch.testing.assert_close(got, ref, rtol=0.02, atol=0.002)
     torch.testing.assert_close(state.checkpoint[3], legacy_state.checkpoint[2], rtol=0.001, atol=0.001)
 
+    history += 8
+
+    # A short suffix needs the preceding convolution history even after ring wrap.
+    if fused:
+        got = run(impl, conv, state, history, history+2, 3)
+        ref = run(legacy, legacy_conv, legacy_state, history, history+2, 2)
+        torch.testing.assert_close(got, ref, rtol=0.02, atol=0.002)
+        torch.testing.assert_close(state.conv_state[3], legacy_state.conv_state[2], rtol=0, atol=0)
+        history += 2
+
     if not spec:
         # AR may publish between natural L flushes. Both matrix and conv must be exact.
         flagged = replace(state, force_flush=torch.ones(1, device='cuda', dtype=torch.bool))
         legacy_flagged = replace(legacy_state, force_flush=flagged.force_flush)
         checkpoint_before = state.shared_checkpoint[1].clone()
-        got = run(impl, conv, flagged, history+8, history+9, 3, cp=4, decode=True)
-        ref = run(legacy, legacy_conv, legacy_flagged, history+8, history+9, 2, decode=True)
+        got = run(impl, conv, flagged, history, history+1, 3, cp=4, decode=True)
+        ref = run(legacy, legacy_conv, legacy_flagged, history, history+1, 2, decode=True)
         torch.testing.assert_close(got, ref, rtol=0.02, atol=0.002)
         torch.testing.assert_close(state.shared_checkpoint[4], legacy_state.checkpoint[2], rtol=0.001, atol=0.001)
         torch.testing.assert_close(state.shared_conv_state[4], legacy_state.conv_state[2, :, 1:], rtol=0, atol=0)

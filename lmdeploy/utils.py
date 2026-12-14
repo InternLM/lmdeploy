@@ -12,6 +12,8 @@ from logging import Logger, LogRecord
 import torch
 from transformers import PretrainedConfig
 
+from lmdeploy._logging import AsyncLogHandler
+
 logger_initialized = {}
 # Put REQUEST between DEBUG(10) and INFO(20): INFO hides request
 # payload logs, while REQUEST shows them together with normal INFO logs.
@@ -101,7 +103,9 @@ class FilterDuplicateWarning(logging.Filter):
         Returns:
             bool: Whether to output the log record.
         """
-        if record.levelno != logging.WARNING:
+        # Call sites with their own bounded cadence must remain observable on
+        # later intervals without accumulating dynamic messages in `seen`.
+        if record.levelno != logging.WARNING or record.__dict__.get('skip_duplicate_filter', False):
             return True
 
         if record.msg not in self.seen:
@@ -139,13 +143,13 @@ def get_logger(name: str | None = None,
     """Initialize and get a logger by name.
 
     If the logger has not been initialized, this method will initialize the
-    logger by adding one or two handlers, otherwise the initialized logger will
-    be directly returned. During initialization, a StreamHandler will always be
-    added. If `log_file` is specified, a FileHandler will also be added.
+    logger by adding one or two asynchronous handlers, otherwise the initialized
+    logger will be directly returned. Each output has a bounded queue; slow or
+    failed output may lose logs but never blocks the caller on output I/O.
     Args:
         name (str): Logger name.
-        log_file (str | None): The log filename. If specified, a FileHandler
-            will be added to the logger.
+        log_file (str | None): The log filename. If specified, an asynchronous
+            file output will be added to the logger.
         log_level (int): The logger level.
         file_mode (str): The file mode used in opening log file.
             Defaults to 'a'.
@@ -168,21 +172,17 @@ def get_logger(name: str | None = None,
         if type(handler) is logging.StreamHandler:
             handler.setLevel(logging.ERROR)
 
-    stream_handler = logging.StreamHandler(stream=sys.stdout)
+    stream_handler = AsyncLogHandler(stream=sys.stdout)
     handlers = [stream_handler]
 
     # set log_file from env
     log_file = log_file or os.getenv('LMDEPLOY_LOG_FILE')
 
     if log_file is not None:
-        log_file = os.path.expanduser(log_file)
-        log_dir = os.path.dirname(log_file)
-        if log_dir:
-            os.makedirs(log_dir, exist_ok=True)
         # Here, the default behaviour of the official logger is 'a'. Thus, we
         # provide an interface to change the file mode to the default
         # behaviour.
-        file_handler = logging.FileHandler(log_file, file_mode)
+        file_handler = AsyncLogHandler(filename=log_file, mode=file_mode, error_handler=stream_handler)
         handlers.append(file_handler)
 
     formatter = ColorFormatter(log_formatter)
@@ -197,6 +197,10 @@ def get_logger(name: str | None = None,
     logger.setLevel(log_level)
     logger.propagate = False
     logger_initialized[name] = True
+    if log_file is not None:
+        # Detect invalid paths during startup even before the first log record.
+        # Configure both handlers first so the diagnostic uses the normal format.
+        file_handler.start()
 
     return logger
 
@@ -263,8 +267,14 @@ def get_hf_gen_cfg(path: str, trust_remote_code: bool = False):
 
 
 def get_model(pretrained_model_name_or_path: str, download_dir: str = None, revision: str = None, token: str = None):
-    """Get model from huggingface, modelscope or openmind_hub."""
+    """Get model from a hub or cache S3 metadata for Run:ai streaming."""
     import os
+    if pretrained_model_name_or_path.startswith('s3://'):
+        if revision is not None:
+            raise ValueError('S3 model paths do not support a Hugging Face revision.')
+        configure_runai_streamer()
+        return _get_runai_s3_model(pretrained_model_name_or_path, download_dir)
+
     if os.getenv('LMDEPLOY_USE_MODELSCOPE', 'False').lower() == 'true':
         from modelscope import snapshot_download
     elif os.getenv('LMDEPLOY_USE_OPENMIND_HUB', 'False').lower() == 'true':
@@ -282,6 +292,180 @@ def get_model(pretrained_model_name_or_path: str, download_dir: str = None, revi
 
     model_path = snapshot_download(pretrained_model_name_or_path, ignore_patterns=['*.pth'], **download_kwargs)
     return model_path
+
+
+# The marker identifies a metadata-only S3 cache and preserves its weight URI.
+_RUNAI_SOURCE_FILE = '.lmdeploy_runai_source.json'
+_RUNAI_METADATA_PATTERNS = ('*.json', '*.py', '*.txt', '*.model', '*.tiktoken', '*.jinja', '*.vocab')
+
+
+def get_runai_s3_endpoint(env: dict | None = None) -> str | None:
+    """Resolve the endpoint shared by Run:ai weights and S3 metadata."""
+    env = os.environ if env is None else env
+    return (env.get('RUNAI_STREAMER_S3_ENDPOINT') or env.get('AWS_ENDPOINT_URL_S3')
+            or env.get('AWS_ENDPOINT_URL'))
+
+
+def get_runai_s3_credentials():
+    """Pass custom S3 endpoints to the Run:ai native reader."""
+    endpoint = get_runai_s3_endpoint()
+    if not endpoint:
+        return None
+    from runai_model_streamer_s3.credentials.credentials import S3Credentials
+
+    region = os.getenv('AWS_DEFAULT_REGION') or os.getenv('AWS_REGION')
+    return S3Credentials(endpoint=endpoint, region_name=region)
+
+
+def configure_runai_streamer(extra_config: dict | None = None, env: dict | None = None) -> None:
+    """Validate Run:ai options and scope a custom endpoint to S3 metadata."""
+    import os
+
+    env = os.environ if env is None else env
+
+    config = {} if extra_config is None else extra_config
+    if not isinstance(config, dict):
+        raise ValueError('model_loader_extra_config must be a JSON object.')
+    unknown = set(config) - {'distributed', 'concurrency', 'memory_limit'}
+    if unknown:
+        raise ValueError(f'Unknown Run:ai loader options: {sorted(unknown)}')
+    distributed = config.get('distributed', False)
+    if not isinstance(distributed, bool):
+        raise ValueError('distributed must be a boolean.')
+    concurrency = config.get('concurrency')
+    if concurrency is not None and (isinstance(concurrency, bool) or not isinstance(concurrency, int)
+                                    or concurrency <= 0):
+        raise ValueError('concurrency must be a positive integer.')
+    memory_limit = config.get('memory_limit')
+    if memory_limit is not None and (isinstance(memory_limit, bool) or not isinstance(memory_limit, int)
+                                     or memory_limit < -1):
+        raise ValueError('memory_limit must be an integer >= -1.')
+
+    if 'RUNAI_STREAMER_S3_ENDPOINT' in env:
+        # pull_files uses boto3. Limit its endpoint override to S3, not STS.
+        env['AWS_ENDPOINT_URL_S3'] = env['RUNAI_STREAMER_S3_ENDPOINT']
+
+
+def _get_runai_metadata_signature(model_uri: str) -> str:
+    """Fingerprint remote metadata without downloading checkpoint weights."""
+    import fnmatch
+    import hashlib
+    import json
+    from urllib.parse import urlsplit
+
+    import boto3
+    from botocore import UNSIGNED
+    from botocore.config import Config
+
+    parsed = urlsplit(model_uri)
+    if parsed.scheme != 's3' or not parsed.netloc:
+        raise ValueError(f'Invalid S3 model URI: {model_uri}')
+    prefix = parsed.path.lstrip('/').rstrip('/')
+    prefix = f'{prefix}/' if prefix else ''
+    # Match the boto3 overrides used by Run:ai 0.17.0 pull_files().
+    config = {}
+    if os.getenv('RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING') == '0':
+        config['s3'] = {'addressing_style': 'path'}
+    if os.getenv('RUNAI_STREAMER_S3_UNSIGNED') == '1':
+        config['signature_version'] = UNSIGNED
+    client = boto3.client('s3', endpoint_url=get_runai_s3_endpoint(), config=Config(**config) if config else None)
+    records = []
+    continuation = None
+    while True:
+        request = {'Bucket': parsed.netloc, 'Prefix': prefix}
+        if continuation is not None:
+            request['ContinuationToken'] = continuation
+        page = client.list_objects_v2(**request)
+        for item in page.get('Contents', ()):
+            relative = item['Key'][len(prefix):]
+            basename = relative.rsplit('/', 1)[-1]
+            if basename and any(fnmatch.fnmatchcase(basename, pattern) for pattern in _RUNAI_METADATA_PATTERNS):
+                records.append((relative, item.get('ETag'), item.get('Size'),
+                                item['LastModified'].isoformat() if item.get('LastModified') else None))
+        if not page.get('IsTruncated'):
+            break
+        continuation = page['NextContinuationToken']
+    if not records:
+        raise FileNotFoundError(f'S3 model metadata was not found: {model_uri}')
+    payload = json.dumps(sorted(records), separators=(',', ':'))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _get_runai_s3_model(model_uri: str, download_dir: str | None = None) -> str:
+    """Cache only model metadata; keep the original S3 URI for weight
+    loading."""
+    import fcntl
+    import hashlib
+    import json
+    import os
+    import re
+    import tempfile
+
+    try:
+        from runai_model_streamer import pull_files
+    except ImportError as exc:
+        raise ImportError('S3 model loading requires runai-model-streamer[s3]==0.17.0.') from exc
+
+    cache_root = download_dir or os.getenv('LMDEPLOY_RUNAI_CACHE_DIR') or os.path.join(tempfile.gettempdir(),
+                                                                                       'lmdeploy_runai')
+    os.makedirs(cache_root, exist_ok=True)
+    endpoint = get_runai_s3_endpoint()
+    cache_key = hashlib.sha256(f'{endpoint or ""}\0{model_uri}'.encode()).hexdigest()
+    metadata_signature = _get_runai_metadata_signature(model_uri)
+    model_name = re.sub(r'[^A-Za-z0-9._-]', '-', model_uri.rstrip('/').rsplit('/', 1)[-1])[:64]
+    model_dir = os.path.join(cache_root, f's3-{cache_key[:16]}-{metadata_signature}-{model_name}')
+    with open(model_dir + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.isdir(model_dir):
+            if (get_runai_model_uri(model_dir) != model_uri
+                    or not os.path.isfile(os.path.join(model_dir, 'config.json'))):
+                raise RuntimeError(f'Incomplete Run:ai metadata cache: {model_dir}')
+            return model_dir
+        # Publish a complete metadata snapshot in one rename. A failed download
+        # leaves no partial model directory and never removes a pre-existing one.
+        with tempfile.TemporaryDirectory(prefix='lmdeploy_runai_', dir=cache_root) as staging:
+            # Run:ai Model Streamer 0.17.0 pull_files accepts allow_pattern.
+            pull_files(model_uri, staging, allow_pattern=list(_RUNAI_METADATA_PATTERNS))
+            if not os.path.isfile(os.path.join(staging, 'config.json')):
+                raise FileNotFoundError(f'S3 model metadata is missing config.json: {model_uri}')
+            if _get_runai_metadata_signature(model_uri) != metadata_signature:
+                raise RuntimeError(f'S3 model metadata changed during download; retry: {model_uri}')
+            with open(os.path.join(staging, _RUNAI_SOURCE_FILE), 'w', encoding='utf-8') as f:
+                json.dump({'model_uri': model_uri, 's3_endpoint': endpoint,
+                           'metadata_signature': metadata_signature}, f)
+            os.rename(staging, model_dir)
+    return model_dir
+
+
+def get_runai_model_uri(model_dir: str) -> str | None:
+    """Return the S3 weight source recorded by get_model, if any."""
+    import json
+    import os
+
+    source_file = os.path.join(model_dir, _RUNAI_SOURCE_FILE)
+    if not os.path.isfile(source_file):
+        return None
+    try:
+        with open(source_file, encoding='utf-8') as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'Invalid Run:ai model URI marker: {source_file}') from exc
+    model_uri = data.get('model_uri') if isinstance(data, dict) else None
+    if not isinstance(model_uri, str) or not model_uri.startswith('s3://'):
+        raise ValueError(f'Invalid Run:ai model URI in {source_file}')
+    if 's3_endpoint' not in data:
+        raise ValueError(f'Run:ai metadata cache has no recorded S3 endpoint: {model_dir}. '
+                         f'Pass {model_uri} to prepare metadata for the current endpoint.')
+    if data['s3_endpoint'] != get_runai_s3_endpoint():
+        raise ValueError(f'Run:ai metadata cache belongs to a different S3 endpoint: {model_dir}. '
+                         f'Pass {model_uri} to prepare metadata for the current endpoint.')
+    return model_uri
+
+
+def is_runai_model(model_path: str) -> bool:
+    """Return whether a path is an S3 URI or its metadata cache."""
+    model_path = os.fsdecode(model_path)
+    return model_path.startswith('s3://') or get_runai_model_uri(model_path) is not None
 
 
 def logging_timer(op_name: str, logger: Logger, level: int = logging.DEBUG):

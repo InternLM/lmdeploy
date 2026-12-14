@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
@@ -33,6 +34,7 @@ from lmdeploy.serve.parsers.response_parser import BaseResponseParser
 from lmdeploy.serve.parsers.tool_parser.interns2preview_tool_parser import InternS2PreviewToolParser
 from lmdeploy.serve.parsers.tool_parser.qwen3_tool_parser import Qwen3ToolParser
 from lmdeploy.serve.parsers.tool_parser.qwen3coder_tool_parser import Qwen3CoderToolParser
+from lmdeploy.serve.processors import MultimodalProcessor
 from lmdeploy.serve.utils.server_utils import protocol_error_response
 
 ANTHROPIC_HEADERS = {'anthropic-version': '2023-06-01'}
@@ -123,6 +125,9 @@ class _ThinkingChatTemplate(_FakeChatTemplate):
 
 class _FakeEngine:
 
+    arch = None
+    _has_configured_model_name = True
+
     def __init__(
             self,
             *,
@@ -141,7 +146,9 @@ class _FakeEngine:
 
     async def preprocess(self, *args, **kwargs):
         self.preprocess_calls.append((args, kwargs))
-        return SimpleNamespace(args=args, kwargs=kwargs, inputs={'input_ids': list(range(8))})
+        input_ids = kwargs.get('input_ids')
+        resolved_ids = list(input_ids) if input_ids is not None else list(range(8))
+        return SimpleNamespace(args=args, kwargs=kwargs, inputs={'input_ids': resolved_ids})
 
     def generate(self, request, **kwargs):
         self.generate_calls.append((request, kwargs))
@@ -155,6 +162,7 @@ class _FakeEngine:
                 finish_reason=None,
                 cached_tokens=0,
                 cache_block_ids=None,
+                pd_handoff=None,
                 routed_experts=[[[1, 2, 3]]],
                 logprobs=[{101: -0.5, 102: -1.2}],
             )
@@ -166,6 +174,7 @@ class _FakeEngine:
                 finish_reason='stop',
                 cached_tokens=0,
                 cache_block_ids=None,
+                pd_handoff=None,
                 routed_experts=[[[1, 2, 3]]],
                 logprobs=[{102: -0.3, 103: -2.1}],
             )
@@ -712,6 +721,8 @@ async def _parsed_stream(result_generator, response_parser):
 
 
 def _collect_stream_response_payloads(result_generator, response_parser, **kwargs):
+    prompt_token_ids = kwargs.pop('prompt_token_ids', None)
+
     async def _collect_events():
         return [
             event async for event in stream_messages_response(
@@ -722,6 +733,7 @@ def _collect_stream_response_payloads(result_generator, response_parser, **kwarg
                     messages=[],
                     **kwargs,
                 ),
+                prompt_token_ids=prompt_token_ids,
             )
         ]
 
@@ -943,6 +955,62 @@ def test_messages_streaming_usage_matches_anthropic_event_spec():
     }
     assert message_delta['usage'] == {'output_tokens': 2, 'output_tokens_details': {'thinking_tokens': 0}}
     assert len(context.session_mgr.removed) == 1
+
+
+@pytest.mark.parametrize('return_token_ids', [False, True])
+def test_messages_streaming_prompt_token_ids_emitted_once_on_message_start(return_token_ids):
+    client = _make_client()
+    status_code, body = _stream_messages_body(client, return_token_ids=return_token_ids)
+    payloads = _sse_payloads(body)
+
+    assert status_code == 200
+    message_start = next(item for item in payloads if item['type'] == 'message_start')
+    if return_token_ids:
+        assert message_start['prompt_token_ids'] == list(range(8))
+        # The prompt IDs are a large array; they must ride exactly one event.
+        assert sum('prompt_token_ids' in item for item in payloads) == 1
+    else:
+        assert 'prompt_token_ids' not in body
+
+
+def test_messages_streaming_raw_input_ids_emits_prompt_token_ids_once():
+    context = _FakeServerContext()
+    client = _make_client(server_context=context)
+    raw_ids = [101, 202, 303]
+    status_code, body = _stream_messages_body(
+        client,
+        messages=[],
+        input_ids=raw_ids,
+        return_token_ids=True,
+    )
+    payloads = _sse_payloads(body)
+
+    assert status_code == 200
+    assert context.async_engine.preprocess_calls[-1][1]['do_preprocess'] is False
+    message_start = next(item for item in payloads if item['type'] == 'message_start')
+    assert message_start['prompt_token_ids'] == raw_ids
+    assert sum('prompt_token_ids' in item for item in payloads) == 1
+
+
+def test_stream_messages_response_gates_prompt_token_ids_on_request_flag():
+
+    async def _result_generator():
+        yield SimpleNamespace(
+            response='Hello',
+            token_ids=[1],
+            input_token_len=2,
+            generate_token_len=1,
+            finish_reason='stop',
+        )
+
+    payloads = _collect_stream_response_payloads(
+        _result_generator(),
+        _BasicParser(None),
+        prompt_token_ids=[7, 8],
+    )
+    message_start = next(item for item in payloads if item['type'] == 'message_start')
+
+    assert 'prompt_token_ids' not in message_start
 
 
 def test_messages_unconsumed_streaming_response_cleans_up_session():
@@ -1335,6 +1403,17 @@ def test_messages_non_stream_does_not_add_prompt_ids_without_opt_in():
             'input_ids': [1, 2, 3],
             'system': 'ignored system prompt',
         }, 'system', id='system-with-input-ids'),
+        pytest.param({
+            'messages': [],
+            'input_ids': [1, 2, 3],
+            'output_config': {'effort': 'low'},
+        }, 'output_config.effort', id='effort-with-input-ids'),
+        pytest.param({
+            'messages': [],
+            'input_ids': [1, 2, 3],
+            'image_data': 'https://example.com/img.png',
+            'output_config': {'effort': 'low'},
+        }, 'output_config.effort', id='effort-with-input-ids-and-image'),
     ],
 )
 def test_messages_rejects_invalid_input_combinations(overrides, error_fragment):
@@ -1376,6 +1455,7 @@ def test_messages_raw_tokens_preserve_tool_parsing(stream, choice):
                 response=fragment, token_ids=[101 + index], input_token_len=3,
                 generate_token_len=index + 1, finish_reason='stop' if index == 2 else None,
                 cached_tokens=0, cache_block_ids=None, routed_experts=None, logprobs=None,
+                pd_handoff=None,
             )
 
     context.async_engine.generate = generate
@@ -1441,6 +1521,169 @@ def test_messages_forwards_thinking_to_template_and_parser(stream, thinking_type
     assert status == 200
     expected = None if thinking_type is None else {'enable_thinking': thinking_type != 'disabled'}
     assert context.async_engine.preprocess_calls[0][1]['chat_template_kwargs'] == expected
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('options, effort, suffix', [
+    pytest.param({}, None, '<think>', id='omitted'),
+    pytest.param({'output_config': {}}, None, '<think>', id='omitted-effort'),
+    pytest.param({'output_config': None}, None, '<think>', id='null-config'),
+    pytest.param({'output_config': {'effort': None}}, None, '<think>', id='null-effort'),
+    pytest.param({'output_config': {'effort': 'low'}}, 'low', '<think>', id='low'),
+    pytest.param({'output_config': {'effort': 'medium'}}, 'high', '<think>', id='medium-to-high'),
+    pytest.param({'output_config': {'effort': 'xhigh'}}, 'max', '<think>', id='xhigh-to-max'),
+    pytest.param({
+        'output_config': {'effort': 'high'},
+        'thinking': {'type': 'adaptive'},
+    }, 'high', '<think>', id='adaptive-high'),
+    pytest.param({
+        'output_config': {'effort': 'max'},
+        'thinking': {'type': 'enabled'},
+    }, 'max', '<think>', id='enabled-max'),
+    pytest.param({
+        'output_config': {'effort': 'xhigh'},
+        'thinking': {'type': 'disabled'},
+    }, None, '<think></think>', id='disabled-wins-over-alias'),
+])
+def test_messages_glm_effort_renders_the_same_prompt_for_counting_and_generation(
+        hf_media_template, stream, options, effort, suffix):
+    template = hf_media_template()
+    context = _FakeServerContext(chat_template=template)
+    engine = context.async_engine
+    engine.arch = 'Glm5NextForConditionalGeneration'
+    engine.tokenizer.encode = Mock(wraps=engine.tokenizer.encode)
+    client = _make_client(server_context=context)
+
+    count = _post_count_tokens(client, **options)
+    assert count.status_code == 200
+    counted_prompt = engine.tokenizer.encode.call_args.args[0]
+
+    if stream:
+        status, body = _stream_messages_body(client, **options)
+        assert 'event: message_stop' in body
+    else:
+        status = _post_messages(client, **options).status_code
+    assert status == 200
+    (args, kwargs), = engine.preprocess_calls
+    assert kwargs['reasoning_effort'] == effort
+    processor = MultimodalProcessor(engine.tokenizer, template)
+    prompt_input = asyncio.run(processor.get_prompt_input(
+        args[0], do_preprocess=kwargs['do_preprocess'], reasoning_effort=kwargs['reasoning_effort'],
+        chat_template_kwargs=kwargs['chat_template_kwargs']))
+    assert prompt_input['prompt'] == counted_prompt
+    assert f'Reasoning Effort: {(effort or "max").capitalize()}' in counted_prompt
+    assert counted_prompt.endswith(suffix)
+    assert len(prompt_input['input_ids']) == count.json()['input_tokens']
+    if suffix == '<think></think>':
+        assert counted_prompt == template.messages2prompt(args[0], enable_thinking=False)
+
+
+@pytest.mark.parametrize('post', [_post_messages, _post_count_tokens])
+@pytest.mark.parametrize('effort', ['ultra', 'invalid'])
+def test_messages_glm_rejects_unsupported_effort_even_with_thinking_disabled(post, effort):
+    client, context = _make_client(return_context=True)
+    context.async_engine.arch = 'Glm5NextForConditionalGeneration'
+    response = post(client, output_config={'effort': effort}, thinking={'type': 'disabled'})
+
+    assert response.status_code == 400
+    assert response.json()['error']['type'] == 'invalid_request_error'
+    assert 'output_config.effort:' in response.json()['error']['message']
+    assert context.async_engine.preprocess_calls == []
+    assert context.async_engine.generate_calls == []
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('options, effort, expected_level', [
+    pytest.param({}, None, 'medium', id='omitted'),
+    pytest.param({'output_config': {'effort': 'low'}}, 'low', 'low', id='low'),
+    pytest.param({'output_config': {'effort': 'medium'}}, 'medium', 'medium', id='medium'),
+    pytest.param({'output_config': {'effort': 'high'}}, 'high', 'high', id='high'),
+])
+def test_messages_gpt_oss_effort_renders_the_same_prompt_for_counting_and_generation(
+        hf_media_template, stream, options, effort, expected_level):
+    template = hf_media_template('gpt_oss')
+    context = _FakeServerContext(chat_template=template)
+    engine = context.async_engine
+    engine.arch = 'GptOssForCausalLM'
+    engine.tokenizer.encode = Mock(wraps=engine.tokenizer.encode)
+    client = _make_client(server_context=context)
+
+    count = _post_count_tokens(client, **options)
+    assert count.status_code == 200
+    counted_prompt = engine.tokenizer.encode.call_args.args[0]
+
+    if stream:
+        status, body = _stream_messages_body(client, **options)
+        assert 'event: message_stop' in body
+    else:
+        status = _post_messages(client, **options).status_code
+    assert status == 200
+    (args, kwargs), = engine.preprocess_calls
+    assert kwargs['reasoning_effort'] == effort
+    processor = MultimodalProcessor(engine.tokenizer, template)
+    prompt_input = asyncio.run(processor.get_prompt_input(
+        args[0], do_preprocess=kwargs['do_preprocess'], reasoning_effort=kwargs['reasoning_effort'],
+        chat_template_kwargs=kwargs['chat_template_kwargs']))
+    assert prompt_input['prompt'] == counted_prompt
+    assert f'Reasoning: {expected_level}\n\n' in counted_prompt
+    assert len(prompt_input['input_ids']) == count.json()['input_tokens']
+
+
+@pytest.mark.parametrize('post', [_post_messages, _post_count_tokens])
+@pytest.mark.parametrize('effort', ['max', 'xhigh'])
+@pytest.mark.parametrize('thinking', [None, {'type': 'disabled'}])
+def test_messages_gpt_oss_rejects_unsupported_effort_before_rendering(hf_media_template, post, effort, thinking):
+    template = hf_media_template('gpt_oss')
+    context = _FakeServerContext(chat_template=template)
+    engine = context.async_engine
+    engine.arch = 'GptOssForCausalLM'
+    engine.tokenizer.encode = Mock(wraps=engine.tokenizer.encode)
+    client = _make_client(server_context=context)
+
+    options = {'output_config': {'effort': effort}}
+    if thinking is not None:
+        options['thinking'] = thinking
+    response = post(client, **options)
+
+    assert response.status_code == 400
+    assert response.json()['error']['type'] == 'invalid_request_error'
+    assert f'Unsupported reasoning_effort {effort!r}' in response.json()['error']['message']
+    assert 'Supported efforts are low, medium and high.' in response.json()['error']['message']
+    assert engine.preprocess_calls == []
+    assert engine.generate_calls == []
+    assert engine.tokenizer.encode.call_count == 0
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('thinking', [None, {'type': 'enabled'}, {'type': 'disabled'}])
+def test_messages_preserves_xhigh_compat_for_other_models(stream, thinking):
+    template = _ThinkingChatTemplate()
+    template.messages2prompt = Mock(wraps=template.messages2prompt)
+    context = _FakeServerContext(chat_template=template)
+    engine = context.async_engine
+    engine.arch = 'Qwen3ForCausalLM'
+    client = _make_client(server_context=context)
+
+    base_options = {} if thinking is None else {'thinking': thinking}
+    xhigh_options = {**base_options, 'output_config': {'effort': 'xhigh'}}
+
+    baseline_count = _post_count_tokens(client, **base_options)
+    xhigh_count = _post_count_tokens(client, **xhigh_options)
+    assert baseline_count.status_code == 200
+    assert xhigh_count.status_code == 200
+    assert xhigh_count.json() == baseline_count.json()
+    assert 'reasoning_effort' not in template.messages2prompt.call_args.kwargs
+
+    if stream:
+        status, body = _stream_messages_body(client, **xhigh_options)
+        assert 'event: message_stop' in body
+    else:
+        status = _post_messages(client, **xhigh_options).status_code
+    assert status == 200
+    (_, kwargs), = engine.preprocess_calls
+    assert kwargs['reasoning_effort'] is None
+    expected_template_kwargs = None if thinking is None else {'enable_thinking': thinking['type'] != 'disabled'}
+    assert kwargs['chat_template_kwargs'] == expected_template_kwargs
 
 
 @pytest.mark.parametrize('stream', [False, True])

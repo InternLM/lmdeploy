@@ -79,10 +79,10 @@ fi
 
 if [[ "${CUDA_VERSION_SHORT}" == cu13* ]]; then
     pip install nvidia-nvshmem-cu13==3.4.5
-    pip install mooncake-transfer-engine-cuda13==0.3.12.post1
+    pip install mooncake-transfer-engine-cuda13==0.3.14
 else
     pip install nvidia-nvshmem-cu12==3.4.5
-    pip install mooncake-transfer-engine==0.3.12.post1
+    pip install mooncake-transfer-engine==0.3.14
 fi
 
 required_wheels=(deep_ep deep_gemm flash_attn_3 lmdeploy_router)
@@ -120,6 +120,9 @@ pip install ninja einops packaging
 # install requirements/serve.txt dependencies such as timm
 if [ -f /tmp/requirements/serve.txt ]; then
     pip install -r /tmp/requirements/serve.txt
+fi
+if [ -f /tmp/requirements/runai_streamer.txt ]; then
+    python -m pip install -r /tmp/requirements/runai_streamer.txt
 fi
 
 # PyTorch cu130 pins an older NCCL release in its wheel metadata. Check the

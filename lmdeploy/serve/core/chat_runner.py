@@ -44,6 +44,7 @@ class ChatStreamChunk:
     cached_tokens: int
     routed_experts: Any = None
     cache_block_ids: list[int] | None = None
+    pd_handoff: dict | None = None
     reasoning_tokens: int | None = None
     is_last_delta: bool = True
     stop_sequence: str | None = None
@@ -65,6 +66,7 @@ class ChatResult:
     routed_experts: Any = None
     cache_block_ids: list[Any] = field(default_factory=list)
     remote_token_ids: list[Any] = field(default_factory=list)
+    pd_handoff: dict | None = None
     reasoning_tokens: int | None = None
     stop_sequence: str | None = None
 
@@ -82,6 +84,7 @@ class ChatRunner:
     prompt_text: str | None = None
     prompt_token_ids: list[int] | None = None
     content_stop: ChatContentStop | None = None
+    trace: Any = None
     _closed: bool = False
 
     @classmethod
@@ -137,6 +140,11 @@ class ChatRunner:
             adapter_name = parsed_request.model
 
         engine_messages = None if options.input_ids is not None else parsed_request.messages
+        do_preprocess = options.do_preprocess
+        migration = gen_config.migration_request
+        if migration is not None and migration.handoff is not None and migration.handoff.multimodal_spans:
+            engine_messages = parsed_request.messages
+            do_preprocess = True
         session = server_context.create_session(parsed_request.session_id)
         try:
             preprocessed = await server_context.async_engine.preprocess(
@@ -145,7 +153,7 @@ class ChatRunner:
                 gen_config=gen_config,
                 tools=parsed_request.tools,
                 reasoning_effort=parsed_request.reasoning_effort,
-                do_preprocess=options.do_preprocess,
+                do_preprocess=do_preprocess,
                 adapter_name=adapter_name,
                 trace_model=parsed_request.model,
                 chat_template_kwargs=_chat_template_kwargs_from_request(parsed_request),
@@ -184,13 +192,16 @@ class ChatRunner:
             content_stop=content_stop,
             prompt_text=preprocessed.inputs.get('prompt') if parsed_request.return_prompt_text else None,
             prompt_token_ids=prompt_token_ids,
+            trace=getattr(preprocessed, 'trace', None),
         )
 
-    async def close(self) -> None:
+    async def close(self, *, record_reasoning: bool = True) -> None:
         """Close the engine generator and remove the API session."""
         if self._closed:
             return
         self._closed = True
+        if record_reasoning and self.trace is not None:
+            self.trace.record_reasoning(self.response_parser)
         cleanup_task = asyncio.create_task(
             cleanup_result_generators(
                 [self.result_generator],
@@ -284,6 +295,7 @@ class ChatRunner:
                         cached_tokens=res.cached_tokens,
                         routed_experts=res.routed_experts if finish_reason is not None else None,
                         cache_block_ids=res.cache_block_ids,
+                        pd_handoff=res.pd_handoff,
                         reasoning_tokens=self.response_parser.reasoning_tokens,
                         is_last_delta=is_last_delta,
                         stop_sequence=stop_sequence if is_last_delta else None,
@@ -338,6 +350,7 @@ class ChatRunner:
             routed_experts=last.routed_experts,
             cache_block_ids=cache_blocks,
             remote_token_ids=remote_ids,
+            pd_handoff=last.pd_handoff,
             reasoning_tokens=last.reasoning_tokens,
             stop_sequence=last.stop_sequence,
         )
@@ -354,6 +367,7 @@ class ChatRunner:
         remote_token_ids: list[Any] = []
         output_chunks: list[tuple[str, list[int], bool]] | None = (
             [] if getattr(self.response_parser, 'requires_output_chunks', False) else None)
+        completed = False
         try:
             async for res in self.result_generator:
                 if raw_request is not None and await raw_request.is_disconnected():
@@ -371,26 +385,32 @@ class ChatRunner:
                     final_logprobs.extend(res.logprobs)
                 cache_block_ids.append(res.cache_block_ids)
                 remote_token_ids.append(res.token_ids)
+            completed = final_res is not None
         finally:
-            await self.close()
+            await self.close(record_reasoning=not completed)
 
         if final_res is None:
             raise RequestError(ErrorCode.INTERNAL_ERROR, 'No generation output from engine.')
 
         try:
-            parser_kwargs = {'output_chunks': output_chunks} if output_chunks is not None else {}
-            text, tool_calls, reasoning_content = self.response_parser.parse_complete(
-                text, final_token_ids, **parser_kwargs)
-            if (isinstance(tool_calls, list) and len(tool_calls) and final_res.finish_reason == 'stop'
-                    and getattr(final_res, 'stop_sequence', None) is None):
-                final_res.finish_reason = 'tool_calls'
-        except Exception as err:
-            raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
+            try:
+                parser_kwargs = {'output_chunks': output_chunks} if output_chunks is not None else {}
+                text, tool_calls, reasoning_content = self.response_parser.parse_complete(
+                    text, final_token_ids, **parser_kwargs)
+                if (isinstance(tool_calls, list) and len(tool_calls) and final_res.finish_reason == 'stop'
+                        and getattr(final_res, 'stop_sequence', None) is None):
+                    final_res.finish_reason = 'tool_calls'
+            except Exception as err:
+                raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
 
-        if isinstance(self.request.tool_choice, ToolChoice):
-            names = [call['function']['name'] if isinstance(call, dict) else call.function.name
-                     for call in tool_calls or []]
-            self._validate_named_tool_output(names, final_res.finish_reason, getattr(final_res, 'stop_sequence', None))
+            if isinstance(self.request.tool_choice, ToolChoice):
+                names = [call['function']['name'] if isinstance(call, dict) else call.function.name
+                         for call in tool_calls or []]
+                self._validate_named_tool_output(names, final_res.finish_reason,
+                                                 getattr(final_res, 'stop_sequence', None))
+        finally:
+            if self.trace is not None:
+                self.trace.record_reasoning(self.response_parser)
 
         return ChatResult(
             text=text,
@@ -405,6 +425,7 @@ class ChatRunner:
             routed_experts=final_res.routed_experts,
             cache_block_ids=cache_block_ids,
             remote_token_ids=remote_token_ids,
+            pd_handoff=final_res.pd_handoff,
             reasoning_tokens=self.response_parser.reasoning_tokens,
             stop_sequence=getattr(final_res, 'stop_sequence', None),
         )

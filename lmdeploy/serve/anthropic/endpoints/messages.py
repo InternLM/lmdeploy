@@ -16,9 +16,9 @@ from lmdeploy.serve.utils.streaming_response import ManagedStreamingResponse
 
 from ..adapter import (
     build_message_content_blocks,
-    chat_template_kwargs_from_thinking,
     map_finish_reason,
     normalize_tool_choice,
+    resolve_thinking,
     to_openai_messages,
     to_openai_tools,
 )
@@ -36,6 +36,11 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
         validation_error = check_request(request, raw_request, server_context)
         if validation_error is not None:
             return validation_error
+
+        try:
+            reasoning_effort, template_kwargs = resolve_thinking(request, server_context.async_engine)
+        except RequestError as error:
+            return create_request_error_response(error)
 
         # Resolve fallback input when messages is empty.
         parser_messages = None
@@ -79,7 +84,8 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             return_routed_experts=bool(request.return_routed_experts),
             routed_experts_start_len=request.routed_experts_start_len,
             include_stop_str_in_output=bool(request.include_stop_str_in_output),
-            chat_template_kwargs=chat_template_kwargs_from_thinking(request.thinking),
+            reasoning_effort=reasoning_effort,
+            chat_template_kwargs=template_kwargs,
         )
         try:
             chat_runner = await ChatRunner.prepare(
@@ -103,6 +109,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
                             chat_runner.stream(),
                             request_id=request_id,
                             request=chat_request,
+                            prompt_token_ids=chat_runner.prompt_token_ids,
                     ):
                         yield event
                 finally:

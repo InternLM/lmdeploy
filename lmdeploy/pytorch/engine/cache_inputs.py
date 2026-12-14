@@ -42,6 +42,10 @@ class CacheCheckpointInputs:
     # ((gpu_unit_id, host_slot), ...).
     ssm_host_restore_pairs: tuple[tuple[int, int], ...] | None = None
     ssm_host_save_pairs: tuple[tuple[int, int], ...] | None = None
+    pd_export: bool = False
+    # One P-sampled, committed first output token per newly admitted PD decode row.
+    # Host IDs replay into D's grammar matcher; excludes speculative drafts.
+    pd_first_token_ids: tuple[int, ...] | None = None
 
     def __post_init__(self):
         if self.ssm_checkpoint_steps is not None:
@@ -85,6 +89,8 @@ class CacheCheckpointInputs:
             ssm_state_access_id=self.ssm_state_access_id,
             ssm_host_restore_pairs=self.ssm_host_restore_pairs,
             ssm_host_save_pairs=self.ssm_host_save_pairs,
+            pd_export=self.pd_export,
+            pd_first_token_ids=self.pd_first_token_ids,
         )
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:

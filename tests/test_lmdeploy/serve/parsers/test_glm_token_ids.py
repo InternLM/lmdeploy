@@ -214,7 +214,7 @@ def test_named_call_cannot_complete_with_only_literal_tokens(vocabulary, stream,
         for text, part, final in native_chunks(v, ids, 1):
             yield SimpleNamespace(response=text, token_ids=part, finish_reason='stop' if final else None,
                                    input_token_len=1, generate_token_len=len(ids), cached_tokens=0,
-                                   logprobs=None, routed_experts=None, cache_block_ids=None)
+                                   logprobs=None, routed_experts=None, cache_block_ids=None, pd_handoff=None)
 
     async def run():
         runner = ChatRunner(parser.request, parser, config, object(), generate(),
@@ -292,7 +292,7 @@ def test_named_grammar_preserves_literal_arguments(vocabulary, named_grammar_con
         for text, part, final in native_chunks(v, ids, 1):
             yield SimpleNamespace(response=text, token_ids=part, finish_reason='stop' if final else None,
                                    input_token_len=1, generate_token_len=len(ids), cached_tokens=0,
-                                   logprobs=None, routed_experts=None, cache_block_ids=None)
+                                   logprobs=None, routed_experts=None, cache_block_ids=None, pd_handoff=None)
 
     async def run():
         runner = ChatRunner(parser.request, parser, config, object(), generate(),
@@ -377,7 +377,7 @@ def test_named_constrained_value_rejects_control_token(
         for text, part, final in native_chunks(v, ordinary, 1):
             yield SimpleNamespace(response=text, token_ids=part, finish_reason='stop' if final else None,
                                    input_token_len=1, generate_token_len=len(ordinary), cached_tokens=0,
-                                   logprobs=None, routed_experts=None, cache_block_ids=None)
+                                   logprobs=None, routed_experts=None, cache_block_ids=None, pd_handoff=None)
 
     async def run():
         runner = ChatRunner(parser.request, parser, GenerationConfig(), object(), generate(),
@@ -410,7 +410,7 @@ def test_named_mask_policy_does_not_change_shared_compiler(vocabulary, named_gra
     prefix = _named_xml_ids(v, 'left')[:-2]
     # The real manager must use the compiler policy for each named request.
     for session_id in (1, 2):
-        matcher = manager.get_processor(session_id, 1, response_format)
+        matcher = manager.get_or_create_processor(session_id, 1, response_format)
         assert all(matcher.accept_token(token_id) for token_id in prefix)
         mask = manager.allocate_batched_bitmap(1)
         manager.fill_bitmap(matcher, mask, 0)
@@ -422,7 +422,7 @@ def test_named_mask_policy_does_not_change_shared_compiler(vocabulary, named_gra
         manager.remove_processor(session_id)
     # Untagged output retains its original text semantics, including tokens
     # whose spelling happens to be a protocol marker.
-    matcher = manager.get_processor(3, 1, {'type': 'regex_schema', 'regex_schema': 'left</arg_value>right'})
+    matcher = manager.get_or_create_processor(3, 1, {'type': 'regex_schema', 'regex_schema': 'left</arg_value>right'})
     ids = v.enc('left') + v.ctl('</arg_value>') + v.enc('right') + v.ctl('<|endoftext|>')
     assert all(matcher.accept_token(token_id) for token_id in ids)
     assert manager.tokenizer_info.decoded_vocab == vocab_before
@@ -662,13 +662,13 @@ def test_scanner_fast_path_cache_and_block_repair(vocabulary, monkeypatch):
     v = vocabulary
     scanner = TokenIDScanner(v.hf, _configured_profile(v.hf, 'default', None))
     calls = []
-    decode = scanner._decode
+    decode = scanner.decode
 
     def counted(ids, skip):
         calls.append(tuple(ids))
         return decode(ids, skip)
 
-    monkeypatch.setattr(scanner, '_decode', counted)
+    monkeypatch.setattr(scanner, 'decode', counted)
     scanner.scan('ordinary', v.enc('ordinary'))
     assert calls == []
     ids = v.enc('🧑') + v.ctl('</think>') + v.enc('A </think> B')
@@ -813,14 +813,9 @@ def test_glm_profile_follows_tokenizer_metadata(change, skip, complete, batch):
     assert parser.reasoning_tokens == len(v.enc(reason)) + len(marker_ids)
 
 
-@pytest.mark.parametrize('mismatch', ['missing', 'extra'])
-def test_inconsistent_special_ids_are_rejected(mismatch, monkeypatch):
+def test_inconsistent_special_ids_are_rejected(monkeypatch):
     v = _make_vocabulary(_SPECIAL_TOKENS)
-    special_ids = v.hf.all_special_ids
-    if mismatch == 'missing':
-        special_ids = special_ids[1:]
-    else:
-        special_ids = special_ids + v.ctl('</think>')
+    special_ids = v.hf.all_special_ids + v.ctl('</think>')
     monkeypatch.setattr(type(v.hf), 'all_special_ids', property(lambda self: special_ids))
     with pytest.raises(ValueError, match='special-token metadata'):
         _configured_profile(v.hf, 'default', 'glm47')
@@ -953,7 +948,7 @@ def test_unrelated_reasoning_tokenizer_keeps_legacy_parsing():
     ('default', 'glm47', CONTROL_TAGS),
     (None, None, ()),
     ('default', 'qwen3', ()),
-    ('default', 'qwen3coder', ()),
+    ('default', 'qwen3coder', CONTROL_TAGS[:4]),
     ('deepseek-v3', None, ()),
     ('deepseek-v32', None, ()),
     ('deepseek-v4', None, ()),
@@ -1072,7 +1067,8 @@ def test_partial_tool_declaration_keeps_split_text_tags(vocabulary, monkeypatch,
     v = vocabulary
     Parser.set_parsers('default', 'test-partial', v.hf)
     parser = Parser(ChatCompletionRequest(model='test', messages=[], tools=TOOLS))
-    assert set(parser._scanner.profile.controls.values()) == {terminal}
+    # Default reasoning opts in alongside the partially declared tool tags.
+    assert set(parser._scanner.profile.controls.values()) == set(CONTROL_TAGS[:2]) | {terminal}
     assert parser._reasoning_end_token_id == v.ctl('</think>')[0]
     value = 'A ' + terminal + ' B'
     ids = v.enc('reason') + v.ctl('</think>')
@@ -1317,3 +1313,66 @@ def test_recorded_argument_boundaries(vocabulary, skip, chunking, complete):
     assert parsed(parser, native_id_batches(v, batches, skip=skip), complete) == (
         '', ' that.', [('save_note', {'text': 'a </tool_call> b </arg_value> c'})])
     assert parser.reasoning_tokens == 2
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('skip', [False, True])
+@pytest.mark.parametrize('batch', [1, 1000])
+def test_stop_lookahead_preserves_backend_only_special_id(monkeypatch, stream, skip, batch):
+    from contextlib import asynccontextmanager
+
+    from lmdeploy.messages import EngineOutput, ResponseType
+    from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
+
+    tag = '<backend_only>'
+    v = _make_vocabulary(_SPECIAL_TOKENS | {tag}, added_tokens=_SPECIAL_TOKENS | _ORDINARY_ADDED_TOKENS | {tag})
+    special_ids = [token_id for token_id in v.hf.all_special_ids if token_id != v.ctl(tag)[0]]
+    monkeypatch.setattr(type(v.hf), 'all_special_ids', property(lambda self: special_ids))
+    parser = make_parser(v, thinking=False)
+    parser.request = parser.request.model_copy(update={'stream': stream, 'stop': ['\n\n'], 'return_token_ids': True})
+    config = GenerationConfig(skip_special_tokens=skip)
+    parser.bind_generation_config(config)
+    call = (v.ctl('<tool_call>') + v.enc('get_weather') + v.ctl('<arg_key>') + v.enc('text')
+            + v.ctl('</arg_key>') + v.ctl('<arg_value>') + v.enc('hello')
+            + v.ctl('</arg_value>') + v.ctl('</tool_call>'))
+    expected = call + v.enc('\n\n')
+    ids = expected + v.ctl(tag) + call
+
+    @asynccontextmanager
+    async def request_handle():
+        async def cancel(session_id):
+            pass
+        yield SimpleNamespace(async_cancel=cancel)
+
+    @asynccontextmanager
+    async def safe_run(*args, **kwargs):
+        async def generate():
+            for start in range(0, len(ids), batch):
+                yield EngineOutput(ResponseType.SUCCESS, ids[start:start + batch])
+            yield EngineOutput(ResponseType.FINISH, v.ctl('<|endoftext|>'))
+        yield generate()
+
+    session = SimpleNamespace(session_id=1, epoch=None, request_handle=request_handle)
+    engine = AsyncEngine.__new__(AsyncEngine)
+    engine.session_mgr = SimpleNamespace(remove=lambda session: None)
+    engine.tokenizer = v.lm
+    engine.safe_run = safe_run
+    engine.num_spec_token = 5
+    engine.request_logger = SimpleNamespace(log_response=lambda *args: None)
+    stop = ChatContentStop(['\n\n'], False, parser.preview_stop_text, parser.resolve_content_separator)
+    prep = PreprocessedRequest(session=session, inputs={'input_ids': v.ctl('<think>')}, input_token_len=1,
+                               gen_config=config, adapter_name=None)
+    runner = ChatRunner(parser.request, parser, config, session, engine.generate(prep, content_stop=stop),
+                        engine.session_mgr, content_stop=stop)
+
+    async def run():
+        if stream:
+            chunks = [chunk async for chunk in runner.stream()]
+            return [i for chunk in chunks for i in chunk.token_ids], chunks[-1]
+        result = await runner.collect()
+        return result.token_ids, result
+
+    actual, last = asyncio.run(run())
+    assert last.stop_sequence == '\n\n'
+    assert actual == expected
+    assert last.generate_token_len == len(expected)

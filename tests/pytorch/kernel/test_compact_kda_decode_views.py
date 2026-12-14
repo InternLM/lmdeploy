@@ -23,13 +23,14 @@ def contiguous_reference(impl, mixed, gate, beta, weight, bias, alog, dtbias, co
 
 
 @pytest.mark.parametrize('batch,heads,width', [(64, 64, 6), (64, 64, 1), (8, 64, 6), (64, 8, 6),
-                                               (1, 64, 6), (1, 8, 6), (8, 64, 1), (64, 8, 1)])
+                                               (1, 64, 6), (1, 8, 6), (8, 64, 1), (64, 8, 1),
+                                               (2, 8, 4), (2, 8, 9)])
 @pytest.mark.parametrize('weight_dtype', [torch.bfloat16, torch.float32])
 def test_compact_decode_qkv_views_full_backing_and_graph(monkeypatch, batch, heads, width, weight_dtype):
     from lmdeploy.pytorch.backends.cuda.kda import CudaKdaImpl
     torch.manual_seed(202621)
     impl = CudaKdaImpl(indexed_state=True)
-    channels, units = 3 * heads * 128, batch * 6 + 2
+    channels, units = 3 * heads * 128, batch * width + 2
     mixed = torch.randn(1, batch * width, channels, device='cuda', dtype=torch.bfloat16) / 8
     gate = torch.randn(1, batch * width, heads * 128, device='cuda', dtype=torch.bfloat16)
     beta = torch.randn(1, batch * width, heads, device='cuda', dtype=torch.bfloat16)
@@ -42,7 +43,7 @@ def test_compact_decode_qkv_views_full_backing_and_graph(monkeypatch, batch, hea
     initial_conv[0].zero_()
     actual_state, ref_state = initial_state.clone(), initial_state.clone()
     actual_conv, ref_conv = initial_conv.clone(), initial_conv.clone()
-    src = 1 + torch.arange(batch, device='cuda') * 6
+    src = 1 + torch.arange(batch, device='cuda') * width
     dst = src[:, None] + torch.arange(1, width + 1, device='cuda')
     dst[:, -1] = src
     if batch > 1:

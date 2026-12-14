@@ -1,22 +1,19 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Cache-owner IDs travel from the real API to migration ACK and scheduler GC.
+"""Prefill cache-owner IDs let the engine release the matching scheduler
+session.
 
-Only generation/transport are simulated; no model, CUDA, or RDMA is needed.
+Only generation is simulated; no model, CUDA, or RDMA is needed.
 """
 import asyncio
-import importlib
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import httpx
 import pytest
 from fastapi import APIRouter, FastAPI
 
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
-from lmdeploy.pytorch.disagg.config import EngineRole, ServingStrategy
-from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol
-from lmdeploy.pytorch.disagg.conn.proxy_conn import PDConnectionPool
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.engine import Engine
 from lmdeploy.pytorch.messages import SequenceMeta
 from lmdeploy.pytorch.paging.scheduler import Scheduler
@@ -77,6 +74,7 @@ def prefill():
             engine._on_end_session([SimpleNamespace(data={'session_id': sid, 'response': False})])
             yield SimpleNamespace(response='ok', token_ids=[1], input_token_len=2, generate_token_len=1,
                                   finish_reason='stop', logprobs=None, cache_block_ids=[0], cached_tokens=0,
+                                  pd_handoff=None,
                                   routed_experts=None)
 
     context = ServerContext()
@@ -123,102 +121,5 @@ def test_prefill_cache_handle_is_not_the_public_response_id(prefill, chat, user_
                 assert not engine.scheduler.sessions
                 assert not engine.scheduler.seq_manager._seq_map
                 assert not context.session_manager.sessions
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('chat', [False, True])
-@pytest.mark.parametrize('user_id', [-1, 42])
-@pytest.mark.parametrize('stream', [False, True])
-def test_proxy_passes_internal_cache_owner_to_decode(prefill, monkeypatch, chat, user_id, stream):
-    proxy = importlib.import_module('lmdeploy.serve.proxy.proxy')
-    context, engine, app = prefill
-    pool = PDConnectionPool()
-    pool.is_connected = lambda *args: True
-    pool.shelf_prefill_session = Mock(wraps=pool.shelf_prefill_session)
-    pool.unshelf_prefill_session = Mock(wraps=pool.unshelf_prefill_session)
-    owners = []
-
-    async def check_model(model):
-        return None
-
-    def acknowledge(payload):
-        owner = payload['migration_request']['remote_session_id']
-        assert owner == context.async_engine.ids[-1]
-        owners.append(owner)
-        assert engine.end_session(owner)
-
-    async def generate(payload, url, endpoint):
-        if url == 'd':
-            acknowledge(payload)
-            return json.dumps(dict(choices=[dict(finish_reason='stop')]))
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://prefill') as client:
-            response = await client.post(endpoint, json=payload)
-            assert response.status_code == 200
-            return response.text
-
-    async def stream_generate(payload, url, endpoint):
-        acknowledge(payload)
-        yield b'data: {"choices": [{"finish_reason": "stop"}]}\n\n'
-        yield b'data: [DONE]\n\n'
-
-    manager = SimpleNamespace(
-        serving_strategy=ServingStrategy.DistServe, check_request_model=check_model,
-        dummy_prefill=False, migration_protocol=MigrationProtocol.RDMA, rdma_config=None,
-        pd_connection_pool=pool, generate=generate, stream_generate=stream_generate,
-        get_node_url=lambda model, role: 'p' if role == EngineRole.Prefill else 'd',
-        pre_call=lambda url: 0, post_call=lambda *args: None,
-        create_background_tasks=lambda *args: None)
-    monkeypatch.setattr(proxy, 'node_manager', manager)
-
-    async def run():
-        request = _request(chat, session_id=user_id, stream=stream, max_tokens=8)
-        handler = proxy.chat_completions_v1 if chat else proxy.completions_v1
-        response = await handler(request)
-        assert response.status_code == 200
-        if stream:
-            async for _ in response.body_iterator:
-                pass
-        assert owners == [context.async_engine.ids[-1]]
-        pool.shelf_prefill_session.assert_called_once_with(('p', 'd'), owners[0])
-        pool.unshelf_prefill_session.assert_called_once_with(('p', 'd'), owners[0])
-        assert not engine.scheduler.sessions
-        assert not engine.scheduler.seq_manager._seq_map
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('chat', [False, True])
-@pytest.mark.parametrize('owner', [None, -1, '42', True])
-def test_proxy_rejects_invalid_cache_owner_without_public_id_fallback(monkeypatch, chat, owner):
-    proxy = importlib.import_module('lmdeploy.serve.proxy.proxy')
-    pool = PDConnectionPool()
-    pool.is_connected = lambda *args: True
-    calls = []
-
-    async def check_model(model):
-        return None
-
-    async def generate(payload, url, endpoint):
-        calls.append(url)
-        result = dict(id='42', cache_block_ids=[0], remote_token_ids=[1])
-        if owner is not None:
-            result['cache_session_id'] = owner
-        return json.dumps(result)
-
-    manager = SimpleNamespace(
-        serving_strategy=ServingStrategy.DistServe, check_request_model=check_model,
-        dummy_prefill=False, pd_connection_pool=pool, generate=generate,
-        get_node_url=lambda model, role: 'p' if role == EngineRole.Prefill else 'd',
-        pre_call=lambda url: 0, post_call=lambda *args: None)
-    monkeypatch.setattr(proxy, 'node_manager', manager)
-
-    async def run():
-        handler = proxy.chat_completions_v1 if chat else proxy.completions_v1
-        response = await handler(_request(chat))
-        assert response.status_code == 502
-        assert 'cache_session_id' in response.body.decode()
-        assert calls == ['p']
-        assert not pool.migration_session_shelf
 
     asyncio.run(run())

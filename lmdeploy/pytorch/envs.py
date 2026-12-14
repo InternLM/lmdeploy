@@ -113,6 +113,10 @@ def set_envs():
 
 
 with set_envs():
+    # Bound remote Prefill holds while Decode waits for execution capacity.
+    pd_max_pending_receives = env_to_int('LMDEPLOY_PD_MAX_PENDING_RECEIVES', 1024)
+    pd_queue_timeout = env_to_float('LMDEPLOY_PD_QUEUE_TIMEOUT', 14400.0)
+
     # loader
     random_load_weight = env_to_bool('LMDEPLOY_RANDOM_LOAD_WEIGHT', True)
 
@@ -129,6 +133,11 @@ with set_envs():
 
     # executor
     executor_backend = os.getenv('LMDEPLOY_EXECUTOR_BACKEND', None)
+
+    # PD transfer - passed to Ray workers
+    os.getenv('LMDEPLOY_PD_TRANSFER_THREADS', None)
+    # Mooncake's fabric whitelist applies to both PD and Store engines.
+    os.getenv('MC_TE_FILTERS', None)
 
     # torch profiler
     torch_profile_cpu = env_to_bool('LMDEPLOY_PROFILE_CPU', False)
@@ -270,6 +279,13 @@ with set_envs():
     # NCCL remains the default; launch and small-token policies are internal.
     enable_symm_mem_lmhead = env_to_bool('LMDEPLOY_ENABLE_SYMM_MEM_LMHEAD', False)
     symm_mem_lmhead_max_mb = max(1, env_to_int('LMDEPLOY_SYMM_MEM_LMHEAD_MAX_MB', 64))
+
+    store_checkpoint_interval = env_to_int('LMDEPLOY_STORE_CHECKPOINT_INTERVAL', 0)
+    store_checkpoint_keep = env_to_int('LMDEPLOY_STORE_CHECKPOINT_KEEP', 2)
+
+    # Hybrid-engine latency control: bound prefill service while decode is runnable.
+    interleaved_prefill_tokens = env_to_int('LMDEPLOY_INTERLEAVED_PREFILL_TOKENS', 0)
+    dp_prefill_period = env_to_int('LMDEPLOY_DP_PREFILL_PERIOD', 0)
 
     # opt-ttft
     opt_ttft_policy = env_to_choice('LMDEPLOY_PT_TTFT_POLICY', 'size', {'fifo', 'size'})

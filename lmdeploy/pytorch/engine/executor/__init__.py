@@ -146,6 +146,10 @@ def build_executor(
         language_model_only=getattr(misc_config, 'language_model_only', False),
     )
 
+    if envs.interleaved_prefill_tokens > 0 and model_config.model_paradigm == 'dllm':
+        raise ValueError('LMDEPLOY_INTERLEAVED_PREFILL_TOKENS enables AR-only scheduling. '
+                         'For dLLM, unset it or set it to 0.')
+
     if cache_config.enable_replayssm:
         if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] != 9:
             capability = torch.cuda.get_device_capability()

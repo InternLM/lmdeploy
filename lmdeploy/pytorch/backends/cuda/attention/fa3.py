@@ -159,6 +159,43 @@ def build_fa3_graph_metadata(step_context,
 
 
 @dataclass(frozen=True)
+class FA3AnchorMetadata:
+    lengths: torch.Tensor
+    leftpad: torch.Tensor
+
+
+@dataclass(frozen=True)
+class FA3AnchorMetaBuilder(CudaAttentionMetaBuilder[torch.Tensor, FA3AnchorMetadata | None]):
+    """One token cutoff per sequence, shared by layers with the same window."""
+
+    window: int
+
+    @property
+    def key(self) -> Hashable:
+        return (type(self), self.window)
+
+    def build(self, step_context, sequence_metadata):
+        if not step_context.is_decoding:
+            return None
+        lengths = sequence_metadata.kv_seqlens.to(torch.int32)
+        q = step_context.input_ids.size(1) // lengths.numel()
+        return FA3AnchorMetadata(lengths, (lengths - (self.window + q)).clamp_min_(0))
+
+    def apply_legacy_metadata(self, attn_metadata, metadata):
+        # Anchor layers read their own grouped result, even in a single-group model.
+        pass
+
+    def make_cudagraph_buffer(self, graph_meta, input_buffers, step_context):
+        return torch.empty_like(input_buffers['kv_seqlens'])
+
+    def fill_cudagraph_buffer(self, graph_meta, input_buffers, step_context, buffer):
+        lengths = input_buffers['kv_seqlens']  # runner-owned int32 [padded batch]
+        torch.sub(lengths, self.window + graph_meta.decode_query_len, out=buffer)
+        buffer.clamp_min_(0)
+        return FA3AnchorMetadata(lengths, buffer)
+
+
+@dataclass(frozen=True)
 class FA3AttentionMetaBuilder(CudaAttentionMetaBuilder[torch.Tensor | None, FA3AttentionMetadata]):
     """Build metadata requested by one selected FA3 configuration."""
 
@@ -298,6 +335,8 @@ class FA3Impl(TritonAttentionImpl):
 
     def get_step_metadata_provider(self):
         """Describe metadata required by this selected implementation."""
+        if self.block_anchor_window is not None:
+            return FA3AnchorMetaBuilder(self.block_anchor_window)
         return FA3AttentionMetaBuilder(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
@@ -330,6 +369,13 @@ class FA3Impl(TritonAttentionImpl):
             batch_size = attn_metadata.q_seqlens.size(0)
             max_q_seqlen = max_q_seqlen // batch_size
         return max_q_seqlen
+
+    block_anchor_window: int | None = None
+
+    def set_block_anchor_window(self, window: int) -> None:
+        if not self.causal or window <= 0:
+            raise ValueError('Block-anchored sliding attention requires a positive window and causal queries.')
+        self.block_anchor_window = window
 
     def _normalize_sliding_window(self, sliding_window):
         """Normalize sliding window to tuple format.
@@ -482,6 +528,23 @@ class FA3Impl(TritonAttentionImpl):
         Returns:
             Attention output tensor.
         """
+        if self.block_anchor_window is not None:
+            # KV contains history followed by Q draft rows. FA3 skips a
+            # per-sequence number of tokens (not pages); causal alignment
+            # handles the triangular part of the block. Ordinary per-row SWA
+            # scheduler metadata has different bounds and must not be reused.
+            if self._step_meta_group is not None and attn_metadata.kernel_metadata:
+                meta = attn_metadata.kernel_metadata[self._step_meta_group]
+                lengths, leftpad = meta.lengths, meta.leftpad
+            else:
+                # Direct calls and backends without a supported step plan.
+                lengths = attn_metadata.kv_seqlens.to(torch.int32)
+                leftpad = (lengths - (max_q_seqlen + self.block_anchor_window)).clamp_min_(0)
+            return self.flash_attn_with_kvcache_v3(
+                query.unflatten(0, (-1, max_q_seqlen)), k_cache, v_cache,
+                cache_seqlens=lengths, cache_leftpad=leftpad, page_table=attn_metadata.block_offsets,
+                max_seqlen_q=max_q_seqlen, softmax_scale=self.scale, causal=True,
+                softcap=self.logit_softcapping)
         if max_q_seqlen > 1:
             return self._decoding_speculative(query, k_cache, v_cache, attn_metadata, max_q_seqlen)
         return self._decoding_standard(

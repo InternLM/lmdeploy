@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from lmdeploy.pytorch.nn.embedding import ParallelLMHead
+from lmdeploy.pytorch.nn.linear import BlockedF8Linear
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .dspark_heads import build_dspark_head, compute_dspark_proposal_ids
@@ -125,9 +126,12 @@ class Qwen3DSparkModel(DFlashDraftModel):
                     load_weight(self.draft_id_to_target_id, loaded_weight)
                     self._loaded_dspark_weights.add('d2t')
                 continue
-            if name.startswith('markov_head.'):
+            if name.startswith(('markov_head.', 'fc.')):
                 load_weight(own_params[name], loaded_weight)
                 self._loaded_dspark_weights.add(name)
+                if (name == 'fc.weight' and isinstance(self.fc, BlockedF8Linear)
+                        and self.fc.generates_weight_scale(loaded_weight)):
+                    self._loaded_dspark_weights.add('fc.weight_scale_inv')
                 continue
             if name == 'lm_head.weight':
                 load_weight(self.output_head.weight, loaded_weight)
@@ -145,6 +149,7 @@ class Qwen3DSparkModel(DFlashDraftModel):
             required.add('d2t')
             if not self.has_own_output_head:
                 required.add('lm_head.weight')
+        required.update(f'fc.{name}' for name, _ in self.fc.named_parameters())
         missing = required - self._loaded_dspark_weights
         if missing:
             raise ValueError(f'DSpark checkpoint is missing required weights: {", ".join(sorted(missing))}.')

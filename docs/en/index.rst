@@ -124,6 +124,7 @@ Documentation
    advance/spec_decoding.md
    advance/update_weights.md
    advance/checkpoint_engine.md
+   advance/runai_model_streamer.md
 
 .. toctree::
    :maxdepth: 1

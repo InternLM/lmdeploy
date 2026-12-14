@@ -1558,7 +1558,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_state: HcState = None,
                 prepare_hc_fp32: bool = False,
                 all_routed_experts: torch.Tensor | None = None,
-                fuse_mhc: bool = False) -> tuple[torch.Tensor, HcState]:
+                fuse_mhc: bool = False,
+                materialize_ffn_post: bool = False) -> tuple[torch.Tensor, HcState]:
         residual, hidden_states, post, comb = self.hc_prepost.pre_with_norm(
             hidden_states,
             self.hc_attn_fn,
@@ -1594,8 +1595,8 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states = self.mlp(hidden_states, all_routed_experts=all_routed_experts)
         else:
             hidden_states = self.mlp(hidden_states)
-        # The last FFN has no following Pre. Materialize its residual for the model head.
-        defer_post = fuse_mhc and self.layer_idx + 1 < self.config.num_hidden_layers
+        # Both the target head and DSpark feature taps consume the completed residual streams.
+        defer_post = fuse_mhc and not materialize_ffn_post and self.layer_idx + 1 < self.config.num_hidden_layers
         return self.hc_prepost.post(hidden_states, residual, post, comb, prepare_hc_fp32, defer_post)
 
 
@@ -1608,6 +1609,8 @@ class Glm5NextModel(nn.Module):
                  device: torch.device | None = None):
         super().__init__()
         self.config = config
+        spec_ctx = get_build_model_context().spec_model_ctx
+        self.aux_hidden_state_layers = frozenset(spec_ctx.target_aux_hidden_state_layers)
         self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
         self.embed_tokens = build_embedding(config.vocab_size,
                                             config.hidden_size,
@@ -1641,7 +1644,7 @@ class Glm5NextModel(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         all_routed_experts: torch.Tensor | None = None,
         kpool_all_fit: bool = False,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         del position_ids  # GLM-5.3 text attention has qk_rope_head_dim == 0.
         if state_ids is None:
             raise RuntimeError('GLM-5.3 KDA requires stable state cache ids.')
@@ -1678,7 +1681,9 @@ class Glm5NextModel(nn.Module):
         fuse_mhc = (small_cuda_batch and self.layers[0].hc_prepost.can_fuse_decode(
             hidden_states, self.norm.weight, attn_metadata.is_decoding))
         prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
-        for layer, past_key_value in zip(self.layers, past_key_values):
+        aux_hidden_states = []
+        for idx, (layer, past_key_value) in enumerate(zip(self.layers, past_key_values)):
+            capture_aux = idx in self.aux_hidden_state_layers
             kpool_tail_state = None
             if not layer.is_linear_attention:
                 past_key_value, kpool_tail_state = past_key_value[:-2], past_key_value[-2:]
@@ -1686,9 +1691,14 @@ class Glm5NextModel(nn.Module):
                 hidden_states, past_key_value=past_key_value, attn_metadata=attn_metadata,
                 kda_metadata=kda_metadata, kpool_tail_state=kpool_tail_state, state_ids=state_ids,
                 kpool_metadata=kpool_metadata, hc_state=hc_state, fuse_mhc=fuse_mhc,
-                prepare_hc_fp32=prepare_hc_fp32, all_routed_experts=all_routed_experts)
-        hidden_states = hidden_states.mean(dim=2)
-        return self.norm(hidden_states)
+                prepare_hc_fp32=prepare_hc_fp32, all_routed_experts=all_routed_experts,
+                materialize_ffn_post=capture_aux)
+            if capture_aux:
+                aux_hidden_states.append(hidden_states.mean(dim=2))
+        hidden_states = self.norm(hidden_states.mean(dim=2))
+        if aux_hidden_states:
+            return dict(hidden_states=hidden_states, aux_hidden_states=torch.cat(aux_hidden_states, dim=-1))
+        return hidden_states
 
     def get_input_embeddings(self):
         return self.embed_tokens
@@ -1754,7 +1764,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return_input_embeds: bool = False,
         kpool_all_fit: bool = False,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         if inputs_embeds is None and (vision_groups or
                                       pixel_values is not None):
             inputs_embeds = self.get_input_embeddings()(input_ids)
@@ -1810,7 +1820,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                           kpool_all_fit=kpool_all_fit)
         if all_routed_experts is None and not return_input_embeds:
             return hidden_states
-        outputs = dict(hidden_states=hidden_states)
+        outputs = hidden_states if isinstance(hidden_states, dict) else dict(hidden_states=hidden_states)
         if all_routed_experts is not None:
             outputs['all_routed_experts'] = all_routed_experts
         if return_input_embeds:
@@ -1821,10 +1831,12 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return self.model.get_input_embeddings()
 
     def get_outputs_cudagraph(self, output_buffers, input_ids, **kwargs):
-        """Retain prefill embeddings needed by the first MTP draft pass."""
+        """Return only live embeddings and block-draft features from the graph
+        bucket."""
         outputs = super().get_outputs_cudagraph(output_buffers, input_ids, **kwargs)
-        if 'target_inputs_embeds' in output_buffers:
-            outputs['target_inputs_embeds'] = output_buffers['target_inputs_embeds'][:, :input_ids.size(-1)]
+        for name in ('target_inputs_embeds', 'aux_hidden_states'):
+            if name in output_buffers:
+                outputs[name] = output_buffers[name][:, :input_ids.size(-1)]
         return outputs
 
     def get_input_processor(self):
@@ -2051,9 +2063,11 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                     vision_groups=vision_groups,
                     vision_prompt_order=vision_prompt_order,
                     multimodal_mask=multimodal_mask,
+                    # Mixed DP decode reuses the global prefill graph. Its output
+                    # contract must match the plan captured during prefill warmup.
                     return_input_embeds=(
                         self.ctx_mgr.build_ctx.num_spec_tokens > 0
-                        and not context.is_decoding))
+                        and not context.global_is_decoding()))
 
     @staticmethod
     def _layer_idx(name: str) -> int | None:

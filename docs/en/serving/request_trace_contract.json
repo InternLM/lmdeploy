@@ -1,17 +1,13 @@
 {
-  "status": "platform change specification; not deployed",
+  "status": "LMDeploy OTLP source schema; gateway filtering and normalization are receiver-owned",
   "service": "lmdeploy-full",
   "engine": "lmdeploy",
   "role": "full",
-  "span_mapping": {
-    "llm_request": "llm_request",
-    "inference": "inference",
-    "model.prefill": "model.prefill",
-    "model.decode": "model.decode"
-  },
-  "add_span_names": [
+  "emitted_span_names": [
     "llm_request",
-    "inference"
+    "model.inference",
+    "model.prefill",
+    "model.decode"
   ],
   "allowed_attributes": [
     "inference.engine",
@@ -36,6 +32,9 @@
     "lmdeploy.prompt_index",
     "lmdeploy.backend",
     "lmdeploy.finish_reason",
+    "lmdeploy.requested_max_output_tokens",
+    "lmdeploy.max_output_tokens",
+    "lmdeploy.reasoning_tokens",
     "lmdeploy.queue_seconds",
     "lmdeploy.store_lookup_seconds",
     "lmdeploy.store_matched_tokens",
@@ -55,7 +54,20 @@
     "lmdeploy.token_counts_complete",
     "lmdeploy.preprocess_seconds",
     "lmdeploy.choice_index",
-    "lmdeploy.base_model"
+    "lmdeploy.base_model",
+    "lmdeploy.prefill.chunk_count",
+    "lmdeploy.prefill.computed_tokens",
+    "lmdeploy.prefill.computed_input_tokens",
+    "lmdeploy.prefill.recomputed_tokens",
+    "lmdeploy.prefill.min_chunk_tokens",
+    "lmdeploy.prefill.max_chunk_tokens",
+    "lmdeploy.prefill.local_cached_tokens",
+    "lmdeploy.prefill.external_cached_tokens",
+    "lmdeploy.prefill.inter_chunk_wait_seconds",
+    "lmdeploy.prefill.max_inter_chunk_wait_seconds",
+    "lmdeploy.prefill.preemption_wait_seconds",
+    "lmdeploy.prefill.preemption_count",
+    "lmdeploy.prefill.reschedule_count"
   ],
   "events": [
     "request.received",
@@ -78,10 +90,11 @@
     "inference.role"
   ],
   "span_parent_mapping": {
-    "inference": "llm_request",
+    "model.inference": "llm_request",
     "model.prefill": "propagated parent, otherwise local llm_request",
     "model.decode": "propagated parent, otherwise local llm_request"
   },
+  "prefill_diagnostics_span": "model.prefill",
   "batch_phase_correlation": "lmdeploy.prompt_index and optional lmdeploy.choice_index",
-  "service_configuration": "lmdeploy-full by default; register any configured service.name in the platform exact allowlist before deployment"
+  "service_configuration": "lmdeploy-full by default; the receiver owns filtering and normalization for configured service names"
 }
