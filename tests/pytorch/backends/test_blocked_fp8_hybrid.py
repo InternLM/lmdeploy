@@ -361,8 +361,9 @@ def test_hopper_hybrid_transposed_input_matches_deepgemm(m: int):
 
 
 @pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM')
+@pytest.mark.parametrize(('in_features', 'out_features'), [(5120, 4096), (17408, 5120)])
 @torch.inference_mode()
-def test_hopper_hybrid_transposed_single_row_cudagraph():
+def test_hopper_hybrid_transposed_single_row_cudagraph(in_features: int, out_features: int):
     from lmdeploy.pytorch.backends.cuda.blockedf8_modules import (
         DeepGemmLinearBlockedF8Impl,
         HopperHybridSmallMLinearBlockedF8Impl,
@@ -372,7 +373,6 @@ def test_hopper_hybrid_transposed_single_row_cudagraph():
     from lmdeploy.pytorch.nn.quant_utils import quant_blocked_fp8
 
     torch.manual_seed(19)
-    in_features, out_features = 5120, 4096
     weight_bf16 = torch.randn(out_features, in_features, device='cuda', dtype=torch.bfloat16) * 0.25
     weight_q, weight_s = quant_blocked_fp8(weight_bf16, torch.float8_e4m3fn, 128, scale_fmt=None)
     hybrid = HopperHybridSmallMLinearBlockedF8Impl(in_features, out_features, 128)
