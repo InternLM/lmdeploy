@@ -190,7 +190,7 @@ def _check_prefix(rank, override_topk=None):
 
 
 def _check_draft(rank):
-    from lmdeploy.pytorch.kernels.cuda.kpool import gather_kpool_token_tail, write_kpool_token_cache
+    from lmdeploy.pytorch.backends.cuda.kpool import kpool_gather_token_tail_cuda, kpool_write_token_cache_cuda
 
     table = torch.tensor([[2, 1], [3, 0]], dtype=torch.int32, device='cuda')
     cache = torch.full((4, 64, 2, 128), -1, dtype=torch.bfloat16, device='cuda')
@@ -203,8 +203,8 @@ def _check_draft(rank):
         cu = torch.nn.functional.pad(q.cumsum(0, dtype=torch.int32), (1, 0))
         offsets = torch.cat([torch.arange(s, e, device='cuda') for s, e in zip(start, end)])
         key = (offsets + shift).to(cache.dtype)[:, None].expand(-1, 128).contiguous()
-        write_kpool_token_cache(cache, key, -key, table, q, kv, cu, pool_size=4, dcp_world_rank=(2, rank))
-        tail, scores, _ = gather_kpool_token_tail(cache, table, torch.ones_like(q), kv + 1, 4, (2, rank))
+        kpool_write_token_cache_cuda(cache, key, -key, table, q, kv, cu, pool_size=4)
+        tail, scores, _ = kpool_gather_token_tail_cuda(cache, table, torch.ones_like(q), kv + 1, 4)
         for req, length in enumerate(end):
             begin = start[req]
             history[req][begin:length] = torch.arange(begin, length, device='cuda') + shift

@@ -2246,7 +2246,7 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
         score = self.indexer.project_compress_score(hidden_states)[0]
         tail_keys, tail_scores, state_ids = kpool_gather_token_tail_cuda(
             cache, attn_metadata.block_offsets, attn_metadata.q_seqlens,
-            attn_metadata.kv_seqlens, self.index_kpool, get_dcp_world_rank())
+            attn_metadata.kv_seqlens, self.index_kpool)
         if attn_metadata.is_decoding:
             batch = state_ids.numel()
             if not batch or key.size(0) % batch:
@@ -2265,7 +2265,7 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
         kpool_write_token_cache_cuda(
             cache, key, score, attn_metadata.block_offsets,
             attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-            attn_metadata.cu_seqlens_q, pool_size=self.index_kpool, dcp_world_rank=get_dcp_world_rank())
+            attn_metadata.cu_seqlens_q, pool_size=self.index_kpool)
         return result
 
 

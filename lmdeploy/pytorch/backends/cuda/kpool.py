@@ -44,8 +44,6 @@ from .nsa import _get_max_score_rows
 # [tokens, topk] masks and int64 temporaries separately during prefill or decode.
 kpool_expand_groups_cuda = torch.compile(kpool_expand_selected_groups, dynamic=True, fullgraph=True)
 kpool_rotate_query_cuda = rotate_kpool_query
-kpool_gather_token_tail_cuda = gather_kpool_token_tail
-kpool_write_token_cache_cuda = write_kpool_token_cache
 
 
 @dataclass(frozen=True)
@@ -119,6 +117,20 @@ def kpool_dense_indices_cuda(q_seqlens, kv_seqlens, rows, pool_size, topk):
     _, _, seq, lengths, _, _ = kpool_prefill_metadata(q_seqlens, kv_seqlens, rows, pool_size)
     groups = torch.arange(topk // pool_size, device=q_seqlens.device, dtype=torch.int32)
     return kpool_expand_groups_cuda(groups.expand(rows, -1), lengths, pool_size, topk, seq_lens=seq)
+
+
+def kpool_gather_token_tail_cuda(cache, block_offsets, q_seqlens, kv_seqlens, pool_size):
+    """Restore the accepted draft tail from the local KPool shard."""
+    return gather_kpool_token_tail(cache, block_offsets, q_seqlens, kv_seqlens, pool_size,
+                                   dcp_world_rank=get_dcp_world_rank())
+
+
+def kpool_write_token_cache_cuda(cache, keys, scores, block_offsets, q_seqlens,
+                                 kv_seqlens, cu_seqlens_q, *, pool_size=4):
+    """Keep draft projections on the rank that owns their pool."""
+    write_kpool_token_cache(cache, keys, scores, block_offsets, q_seqlens,
+                            kv_seqlens, cu_seqlens_q, pool_size=pool_size,
+                            dcp_world_rank=get_dcp_world_rank())
 
 
 def kpool_decode_update_cuda(keys, scores, tail_keys, tail_scores, state_ids,
