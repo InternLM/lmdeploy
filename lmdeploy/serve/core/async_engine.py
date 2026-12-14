@@ -405,6 +405,9 @@ class AsyncEngine:
                 weights and discard the kv cache. Level 2 sleep will
                 discard both the model weights and the kv cache.
         """
+        if self.backend == 'pytorch':
+            if error := await self.engine.get_sleep_error(level):
+                raise RequestError(ErrorCode.UNSUPPORTED_FEATURE, error)
         self.is_sleeping = True
         self.sleeping_tags = {'weights', 'kv_cache'}
         try:

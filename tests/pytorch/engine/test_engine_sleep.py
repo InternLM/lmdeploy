@@ -174,6 +174,7 @@ def test_frontend_sleep_failure_uses_authoritative_backend_state(event_loop, fai
 
     backend, _ = _build_sleeping_test_engine(event_loop)
     frontend = AsyncEngine.__new__(AsyncEngine)
+    frontend.backend = 'pytorch'
     frontend.engine = backend
     frontend.is_sleeping, frontend.sleeping_tags = False, set()
 

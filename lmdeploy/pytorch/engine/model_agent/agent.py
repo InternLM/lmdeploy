@@ -1831,6 +1831,19 @@ class BaseModelAgent:
         )
         return json.dumps(schema, sort_keys=True, default=str)
 
+    def _get_connector_kv_head_replica_num(self) -> int:
+        """A Flash/DFlash2 Store object contains a rank's *joint* KV rows.
+
+        Target MLA is replicated, but draft GQA heads differ across attention TP ranks. Deduplicating the joint object
+        as MLA would lose draft shards. Only the connector's ownership changes; target tensor layouts do not.
+        """
+        if not self.cache_config.use_mooncake_store:
+            return self.model_config.num_replicate_key_value_heads
+        from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store
+        if uses_paired_dflash2_store(self.model_config, self.cache_config, self.spec_agent.specdecode_config):
+            return 1
+        return self.model_config.num_replicate_key_value_heads
+
     def _get_compact_store_schema(self) -> str | None:
         """Fingerprint retained layouts and execution contracts, not weights.
 
@@ -1860,6 +1873,9 @@ class BaseModelAgent:
                             draft_config=config_identity(spec.model_config.hf_config),
                             draft_dtype=str(spec.model_config.dtype))
             plans.append(self.spec_agent.cache_engine.block_cache_plan)
+        from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store
+        if uses_paired_dflash2_store(self.model_config, cache, spec):
+            contract['paired_layout'] = 'paired-by-attn-rank-v1'
         spec_identity = json.dumps(contract, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
         return build_compact_store_schema(self.state_cache_engine.compact_plan.unit_specs, block_plans=plans,
                                            spec_identity=spec_identity,
@@ -1914,7 +1930,7 @@ class BaseModelAgent:
                 global_rank=self.rank,
                 tp_rank=tp_rank,
                 tp_size=tp,
-                kv_head_replica_num=self.model_config.num_replicate_key_value_heads,
+                kv_head_replica_num=self._get_connector_kv_head_replica_num(),
             )
             if self.kv_connector is not None:
                 self.kv_connector.register_kv_caches(
@@ -2358,12 +2374,16 @@ class BaseModelAgent:
         self.state_cache_engine = None
         self.reset_graph_runner()
         model = self.patched_model.get_model()
-        model.to(device=device, non_blocking=True)
-
         spec_model = self.spec_agent.get_model()
+        # Nonblocking D2H uses pinned host allocations. Their power-of-two
+        # rounding can exceed host capacity for the full GLM DFlash2 pair even
+        # when exact parameter bytes fit. This delivery uses pageable offload;
+        # the existing path for other models and level-2 meta moves is unchanged.
+        non_blocking = not (level == 1 and getattr(spec_model, 'prefer_pageable_cpu_offload', False))
+        model.to(device=device, non_blocking=non_blocking)
         if spec_model is not None:
             self.spec_agent.cache_engine = None
-            spec_model.to(device=device, non_blocking=True)
+            spec_model.to(device=device, non_blocking=non_blocking)
 
         torch.cuda.synchronize()
         mega_moe = getattr(model, 'mega_moe', None)

@@ -1017,14 +1017,16 @@ class SpecDecodeConfig:
     ):
         if method == 'dspark' and not model:
             raise ValueError('DSpark requires an explicit external draft model; bundled drafts are not supported.')
-        block_draft_archs = {'dflash': (['DFlashDraftModel'],),
+        block_draft_archs = {'dflash': (['DFlashDraftModel'], ['DFlash2DraftModel']),
                              'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'])}.get(method)
         if block_draft_archs is not None:
             if target_cache_cfg.device_type != 'cuda':
                 raise ValueError(f'{method} requires CUDA for draft context KV materialization; '
                                  f'got device_type={target_cache_cfg.device_type!r}.')
             from lmdeploy.pytorch.spec_decode.dflash_utils import validate_block_draft_cache_config
-            validate_block_draft_cache_config(target_cache_cfg, method)
+            # Prefix capability needs the actual target/draft pair below.
+            # Quantized KV still fails before either model is constructed.
+            validate_block_draft_cache_config(target_cache_cfg, method, allow_prefix=True)
         draft_model = model or target_model
         dist_config = dist_config or DistConfig()
         model_config = ModelConfig.from_pretrained(draft_model,
@@ -1034,8 +1036,8 @@ class SpecDecodeConfig:
                                                    is_draft_model=True,
                                                    spec_method=method,
                                                    block_size=target_cache_cfg.block_size,
-                                                   model_format=model_format,
-                                                   hf_overrides=hf_overrides,
+                                                   model_format=None if method == 'dflash' else model_format,
+                                                   hf_overrides=None if method == 'dflash' else hf_overrides,
                                                    device_type=target_cache_cfg.device_type,
                                                    )
         if block_draft_archs is not None and model_config.hf_config.architectures not in block_draft_archs:
@@ -1072,6 +1074,24 @@ class SpecDecodeConfig:
                 num_speculative_tokens,
                 target_num_layers=target_num_layers,
             )
+            if target_cache_cfg.enable_prefix_caching:
+                from lmdeploy.pytorch.spec_decode.dflash_utils import is_glm5_dflash2_pair
+                validate_block_draft_cache_config(
+                    target_cache_cfg, method, allow_prefix=is_glm5_dflash2_pair(target_model_config, model_config))
+            if 'DFlash2DraftModel' in model_config.hf_config.architectures:
+                draft = model_config.hf_config
+                target = target_model_config.llm_config
+                for field in ('hidden_size', 'vocab_size'):
+                    if getattr(draft, field) != getattr(target, field):
+                        raise ValueError(f'DFlash2 target/draft {field} mismatch.')
+                if getattr(draft, 'quantization_config', None):
+                    raise ValueError('DFlash2 quantized drafts are not supported.')
+                from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_dist_config
+                validate_dflash2_dist_config(target_model_config, model_config, dist_config)
+                if target_cache_cfg.use_mooncake_store:
+                    from lmdeploy.pytorch.spec_decode.dflash_utils import is_glm5_dflash2_pair
+                    if not is_glm5_dflash2_pair(target_model_config, model_config):
+                        raise ValueError('DFlash2 Mooncake Store requires the GLM-5.3-Flash/DFlash2 pair.')
         elif method == 'dspark':
             from lmdeploy.pytorch.spec_decode.dspark_utils import (
                 parse_dspark_config,
