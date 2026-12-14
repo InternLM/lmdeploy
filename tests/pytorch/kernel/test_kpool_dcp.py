@@ -102,7 +102,11 @@ def _check_cache(rank):
 
 def _check_prefill_selection(rank):
     from lmdeploy.pytorch.backends.cuda.attention.cp import get_dcp_manager
-    from lmdeploy.pytorch.backends.cuda.kpool import kpool_select_prefill_cuda, prepare_kpool_selection
+    from lmdeploy.pytorch.backends.cuda.kpool import (
+        kpool_prefill_metadata_cuda,
+        kpool_select_prefill_cuda,
+        prepare_kpool_selection,
+    )
     from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
 
     prepare_kpool_selection(512, torch.device('cuda', rank))
@@ -111,6 +115,7 @@ def _check_prefill_selection(rank):
     table = torch.arange(34, device='cuda', dtype=torch.int32).flip(0).view(2, 17)
     q = torch.tensor(chunks, device='cuda', dtype=torch.int32)
     kv = torch.tensor(lengths, device='cuda', dtype=torch.int32)
+    metadata = kpool_prefill_metadata_cuda(q, kv, table, sum(chunks), 4, page_size=16)
     for dtype in (torch.bfloat16, torch.float8_e4m3fn):
         packed = torch.zeros(34, 16, 1, 128 * dtype.itemsize + 4, device='cuda', dtype=torch.uint8)
         keys, scales = kpool_packed_cache_views(packed, 128)
@@ -130,7 +135,7 @@ def _check_prefill_selection(rank):
         query = torch.ones(sum(chunks), 32, 128, device='cuda', dtype=torch.bfloat16).to(dtype)
         gates = torch.ones(sum(chunks), 32, device='cuda')
         ids = kpool_select_prefill_cuda(query, gates, packed, q, kv, table, sum(lengths), 4, 2048,
-                                        return_groups=True, dcp_manager=manager)
+                                        return_groups=True, metadata=metadata, dcp_manager=manager)
         torch.testing.assert_close(ids, torch.stack(expected), rtol=0, atol=0)
 
 

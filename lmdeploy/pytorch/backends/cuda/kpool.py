@@ -66,6 +66,7 @@ class KPoolPrefillMetadata:
     starts: Tensor
     seq_lens: Tensor
     group_lengths: Tensor
+    local_group_lengths: Tensor
     query_starts: Tensor
     query_ends: Tensor
     block_table: Tensor
@@ -73,15 +74,18 @@ class KPoolPrefillMetadata:
 
 def kpool_prefill_metadata_cuda(q_seqlens, kv_seqlens, block_offsets, rows, pool_size, *, page_size=64):
     """Share causal bounds and cache addressing across prefill layers."""
+    dcp_world_rank = get_dcp_world_rank()
     counts, starts, seq, lengths, query_starts, query_ends = kpool_prefill_metadata(
-        q_seqlens, kv_seqlens, rows, pool_size, get_dcp_world_rank())
+        q_seqlens, kv_seqlens, rows, pool_size, dcp_world_rank)
+    # Score rank-local pools, but expand the selected IDs against global causal lengths.
+    local_lengths = lengths if dcp_world_rank[0] == 1 else query_ends - query_starts
     blocks = kpool_pooled_block_offsets(block_offsets, pool_size, page_size).contiguous()
     # Sum(floor(kv / pool)) can be up to batch - 1 below floor(sum(kv) / pool).
     # Give the flatten kernel enough pages to zero this padded tail.
     tail_pages = (counts.numel() + page_size - 1) // page_size
     if tail_pages > blocks.size(1):
         blocks = torch.nn.functional.pad(blocks, (0, tail_pages - blocks.size(1)))
-    return KPoolPrefillMetadata(counts, starts, seq, lengths, query_starts, query_ends, blocks)
+    return KPoolPrefillMetadata(counts, starts, seq, lengths, local_lengths, query_starts, query_ends, blocks)
 
 
 def kpool_should_score() -> bool:
@@ -275,7 +279,7 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
     if metadata is None:
         metadata = kpool_prefill_metadata_cuda(
             q_seqlens, kv_seqlens, block_offsets, rows, pool_size, page_size=keys.size(1))
-    local_lengths = metadata.query_ends - metadata.query_starts
+    local_lengths = metadata.local_group_lengths
     if query_fp8.dtype == torch.bfloat16:
         tables = metadata.block_table.repeat_interleave(q_seqlens.long(), dim=0, output_size=rows)
         max_rows = _get_max_score_rows(tables.size(1) * keys.size(1),
