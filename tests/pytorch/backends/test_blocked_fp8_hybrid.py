@@ -220,16 +220,45 @@ def test_hopper_hybrid_small_m_matches_deepgemm_and_zero_m(in_features: int, out
 
     hybrid = HopperHybridSmallMLinearBlockedF8Impl(in_features, out_features, 128, torch.bfloat16, torch.float8_e4m3fn)
     baseline = DeepGemmLinearBlockedF8Impl(in_features, out_features, 128, torch.bfloat16, torch.float8_e4m3fn)
+    swapab_calls: list[int] = []
+    orig_swapab = hybrid._fp8_gemm_nt_swapab
+
+    def spy_swapab(*args, **kwargs):
+        swapab_calls.append(kwargs['block_n'])
+        return orig_swapab(*args, **kwargs)
+
+    hybrid._fp8_gemm_nt_swapab = spy_swapab
 
     x = torch.randn(m, in_features, device='cuda', dtype=torch.bfloat16)
     out_hybrid = hybrid.forward(x, weight_q, weight_s)
     out_base = baseline.forward(x, weight_q, weight_s)
 
+    assert swapab_calls == []
     assert out_hybrid.shape == (m, out_features)
     assert out_hybrid.dtype == torch.bfloat16
     assert torch.isfinite(out_hybrid).all()
     if m > 0:
         assert _calc_diff(out_hybrid, out_base) < 1e-3
+
+        expected_bn = 8 if m <= 8 else (16 if m <= 16 and out_features <= 16384 and in_features <= 8192 else 0)
+        if expected_bn:
+            hybrid._warmup_swapab = True
+            try:
+                hybrid.forward(x, weight_q, weight_s)
+            finally:
+                hybrid._warmup_swapab = False
+            swapab_calls.clear()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_graph = hybrid.forward(x, weight_q, weight_s)
+        graph.replay()
+
+        assert swapab_calls == ([expected_bn] if expected_bn else [])
+        assert out_graph.shape == (m, out_features)
+        assert out_graph.dtype == torch.bfloat16
+        assert torch.isfinite(out_graph).all()
+        assert _calc_diff(out_graph, out_base) < 1e-3
 
 
 @pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM')
