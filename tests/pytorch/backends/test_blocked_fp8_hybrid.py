@@ -267,6 +267,50 @@ def test_hopper_hybrid_transposed_input_matches_deepgemm(m: int):
 
 @pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM')
 @torch.inference_mode()
+def test_hopper_hybrid_transposed_single_row_cudagraph():
+    from lmdeploy.pytorch.backends.cuda.blockedf8_modules import (
+        DeepGemmLinearBlockedF8Impl,
+        HopperHybridSmallMLinearBlockedF8Impl,
+    )
+    from lmdeploy.pytorch.backends.cuda.warmup_manager import WarmupMeta
+    from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
+    from lmdeploy.pytorch.nn.quant_utils import quant_blocked_fp8
+
+    torch.manual_seed(19)
+    in_features, out_features = 5120, 4096
+    weight_bf16 = torch.randn(out_features, in_features, device='cuda', dtype=torch.bfloat16) * 0.25
+    weight_q, weight_s = quant_blocked_fp8(weight_bf16, torch.float8_e4m3fn, 128, scale_fmt=None)
+    hybrid = HopperHybridSmallMLinearBlockedF8Impl(in_features, out_features, 128)
+    baseline = DeepGemmLinearBlockedF8Impl(in_features, out_features, 128)
+
+    x = torch.randn(in_features, 1, device='cuda', dtype=torch.bfloat16).t()
+    assert x.is_contiguous() and x.stride() == (1, 1)
+    x_std = x.clone(memory_format=torch.contiguous_format)
+    assert x_std.stride() == (in_features, 1)
+
+    q, _ = quant_fp8(x, 128, dtype=torch.float8_e4m3fn, trans_scale=True)
+    assert q.stride() == (in_features, 1)
+
+    hybrid.warmup(WarmupMeta(max_num_tokens=1, max_batch_size=1, dtype=torch.bfloat16))
+    graph_t = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_t):
+        out_t = hybrid.forward(x, weight_q, weight_s)
+    graph_t.replay()
+
+    graph_std = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_std):
+        out_std = hybrid.forward(x_std, weight_q, weight_s)
+    graph_std.replay()
+
+    assert out_t.shape == (1, out_features)
+    assert out_t.dtype == torch.bfloat16
+    assert torch.isfinite(out_t).all()
+    assert _calc_diff(out_t, baseline.forward(x_std, weight_q, weight_s)) < 1e-3
+    torch.testing.assert_close(out_t, out_std, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM')
+@torch.inference_mode()
 def test_hopper_hybrid_ue8m0_fallback_and_cudagraph():
     from lmdeploy.pytorch.backends.cuda.blockedf8_modules import (
         DeepGemmLinearBlockedF8Impl,
