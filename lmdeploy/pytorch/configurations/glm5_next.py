@@ -251,19 +251,66 @@ def configure_kda_replayssm(config, layer_ids, heads, dim, conv_width,
     config.states_shapes = [(tuple(spec.shape), spec.dtype) for spec in config.state_cache_specs]
 
 
+def assert_sm80_prefill_dense_buildable(model_config, cache_config, device: str = 'cuda') -> None:
+    """Assert glm5_next prefill/dense attention is constructible on SM < 9.
+
+    On SM80 the FlashMLA dense paged path is unavailable (flash_mla requires
+    SM90). The dense/prefill fallback must therefore be a buildable Triton MLA
+    (or FA3 when installed) so a misconfigured SM80 engine fails at startup
+    with a clear error instead of inside the first forward.
+    """
+    if device != 'cuda' or not torch.cuda.is_available():
+        return
+    major, _ = torch.cuda.get_device_capability()
+    if major >= 9:
+        return
+    hf_config = getattr(model_config, 'hf_config', None)
+    use_flash_mla = bool(getattr(hf_config, 'use_flash_mla', False))
+    if use_flash_mla:
+        return
+    # flash_mla is unavailable: only the Triton MLA chain (or FA3) can serve
+    # dense MLA; verify its implementation module is importable.
+    try:
+        from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionImpl  # noqa: F401
+        from lmdeploy.pytorch.backends.cuda.attention import mla as _mla_mod  # noqa: F401
+    except Exception as e:  # pragma: no cover - environment dependent
+        raise RuntimeError(
+            f'GLM-5.3 on SM{major} requires a buildable dense/prefill MLA '
+            'backend (Triton MLA or FA3); FlashMLA is unavailable. Install '
+            'flash_attn with MLA support or upgrade to an SM90 device.'
+        ) from e
+
+
+def sm80_sparse_backend_error(major: int) -> str:
+    """Shared SM80 gating text: FlashMLA is unavailable below SM90, so the
+    sparse decode backend must be the TileLang SM80 implementation."""
+    return (f'glm5_next on SM{major} requires LMDEPLOY_SPARSE_MLA_BACKEND=tilelang '
+            f'(got {_envs.sparse_mla_backend!r}).')
+
+
 def _check_env_glm5_next(device: str):
     """Validate the reused KDA, dense-MLA, and FA3 dependencies."""
     _check_env_qwen3_next(device)
     if device != 'cuda':
         return
 
-    try:
-        import flash_mla
-    except ImportError:
-        raise ImportError('GLM-5.3 CUDA support requires <flash_mla>.')
-    if not hasattr(flash_mla, 'flash_mla_with_kvcache'):
-        raise RuntimeError(
-            'GLM-5.3 requires FlashMLA dense paged-attention support.')
+    if torch.cuda.get_device_capability()[0] >= 9:
+        try:
+            import flash_mla
+        except ImportError:
+            raise ImportError('GLM-5.3 CUDA support requires <flash_mla>.')
+        if not hasattr(flash_mla, 'flash_mla_with_kvcache'):
+            raise RuntimeError(
+                'GLM-5.3 requires FlashMLA dense paged-attention support.')
+    else:
+        # SM < 9 cannot run FlashMLA kernels: the sparse decode backend must
+        # be the TileLang SM80 implementation (and tilelang importable).
+        if _envs.sparse_mla_backend != 'tilelang':
+            raise RuntimeError(sm80_sparse_backend_error(torch.cuda.get_device_capability()[0]))
+        try:
+            import tilelang  # noqa: F401
+        except ImportError:
+            raise ImportError('GLM-5.3 on SM < 9 requires the <tilelang> package.')
 
     # KPool group selection reuses LMDeploy's shared sparse-index Top-K
     # implementation; validate the two model geometries without importing
