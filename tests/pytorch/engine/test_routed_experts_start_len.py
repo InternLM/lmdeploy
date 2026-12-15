@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
@@ -15,18 +15,27 @@ from lmdeploy.serve.openai.protocol import ChatCompletionRequest, GenerateReqInp
 
 @pytest.mark.parametrize('start', [0, 3, 8, 11])
 @pytest.mark.parametrize('finish', [ResponseType.FINISH, ResponseType.CANCEL])
-@pytest.mark.parametrize('shared_store', [False, True])
-def test_crop_only_returned_routes(start, finish, shared_store):
+@pytest.mark.parametrize('transport', ['inline', 'store_put', 'direct_transfer'])
+def test_crop_only_returned_routes(start, finish, transport, monkeypatch):
+    from lmdeploy.pytorch import envs
+
+    monkeypatch.setattr(envs, 'r3_direct_transfer', transport == 'direct_transfer')
     routes = np.arange(44, dtype=np.uint16).reshape(11, 2, 2)
     original = routes.copy()
     resp = SimpleNamespace(type=finish, data={'routed_experts': routes})
-    instance = SimpleNamespace(_enable_transfer_obj_ref=shared_store)
-    store = MagicMock()
-    store.put.remote.return_value = 'object-ref'
+    instance = SimpleNamespace(_enable_transfer_obj_ref=transport != 'inline')
+    store = MagicMock(spec=['put', 'put_ref'])
+    store.put.remote = AsyncMock(return_value='key')
+    store.put_ref.remote = AsyncMock(return_value='key')
     with patch('lmdeploy.pytorch.engine.engine_instance._SHARED_STORE', store, create=True), \
-            patch('ray.get', return_value='key'):
-        out = EngineInstance._get_extra_outputs(instance, resp, 12, start)
-    if shared_store:
+            patch('ray.put') as put:
+        out = asyncio.run(EngineInstance._get_extra_outputs(instance, resp, 12, start))
+    if transport == 'direct_transfer':
+        np.testing.assert_array_equal(put.call_args.args[0], routes[start:])
+        store.put_ref.remote.assert_awaited_once_with((put.return_value, len(routes) - start),
+                                                     nbytes=routes[start:].nbytes)
+        assert out['routed_experts'] == 'key'
+    elif transport == 'store_put':
         np.testing.assert_array_equal(store.put.remote.call_args.args[0], routes[start:])
         assert out['routed_experts'] == 'key'
     else:
@@ -38,7 +47,7 @@ def test_crop_only_returned_routes(start, finish, shared_store):
 @pytest.mark.parametrize('kind', [ResponseType.SUCCESS, ResponseType.FINISH, ResponseType.CANCEL])
 def test_missing_routes_are_not_fabricated(kind):
     resp = SimpleNamespace(type=kind, data={'routed_experts': None})
-    assert EngineInstance._get_extra_outputs(SimpleNamespace(), resp, 8, 5) == {'routed_experts': None}
+    assert asyncio.run(EngineInstance._get_extra_outputs(SimpleNamespace(), resp, 8, 5)) == {'routed_experts': None}
 
 
 @pytest.mark.parametrize('bad', [-1, 1.5, True, '2'])
@@ -89,6 +98,7 @@ def test_crop_after_valid_target_route_selection(speculative):
     target_routes = sequence_type.routed_experts.fget(sequence)
     assert len(target_routes) == 8  # Draft / unaccepted tail rows are already excluded.
     resp = SimpleNamespace(type=ResponseType.FINISH, data={'routed_experts': target_routes})
-    out = EngineInstance._get_extra_outputs(SimpleNamespace(_enable_transfer_obj_ref=False), resp, 9, 5)
+    instance = SimpleNamespace(_enable_transfer_obj_ref=False)
+    out = asyncio.run(EngineInstance._get_extra_outputs(instance, resp, 9, 5))
     np.testing.assert_array_equal(out['routed_experts'], routes[5:8])
     np.testing.assert_array_equal(history.get_real(), routes)

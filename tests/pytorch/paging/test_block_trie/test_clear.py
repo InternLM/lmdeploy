@@ -73,3 +73,44 @@ def test_clear_rejects_checkpoint_copy_pins(ssm_scheduler):
     trie.state_checkpoints.unpin_save(seq)
     trie.clear()
     assert scheduler.state_manager.get_num_allocated_checkpoint_states() == 0
+
+
+@pytest.mark.parametrize('evict', [False, True])
+def test_end_releases_response_and_detach_releases_cached_copy(scheduler, evict):
+    import weakref
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from lmdeploy.pytorch.messages import SamplingParam
+
+    trie = scheduler.block_trie
+    sess = scheduler.add_session(0)
+    size = sess.seq_meta.block_size
+    seq = sess.add_sequence([1] * size + [2], sampling_param=SamplingParam(return_routed_experts=True))
+    scheduler.block_manager.allocate(seq)
+    trie.allocate(seq)
+    experts = np.arange(size * 2, dtype=np.uint16).reshape(size, 2, 1)
+    seq.append_routed_experts(experts)
+    trie.cache_routed_experts_for_seq(seq)
+    node = seq.prefix_cache.trie_cursor
+    block = weakref.ref(node.routed_experts)
+    seq.resp = queued = SimpleNamespace(data={'routed_experts': seq.all_routed_experts.get_real()})
+    root = weakref.ref(seq.all_routed_experts._data)
+    scheduler.stop_session(0)
+    assert seq.resp is queued
+    with pytest.raises(RuntimeError, match='referenced'):
+        trie.clear()
+    assert block() is not None
+    scheduler.end_session(0)
+    assert seq.resp is None
+    np.testing.assert_array_equal(queued.data['routed_experts'], experts)
+    del queued
+    assert root() is None
+    np.testing.assert_array_equal(block(), experts)
+    if evict:
+        trie.evict(1)
+    else:
+        trie.clear()
+    assert node.routed_experts is None
+    assert block() is None

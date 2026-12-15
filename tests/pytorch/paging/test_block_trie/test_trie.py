@@ -1,3 +1,5 @@
+import asyncio
+
 import numpy as np
 import pytest
 
@@ -501,8 +503,8 @@ class TestBlockTrie(BlockTrieTestMixin):
 
         routes = matched.all_routed_experts.get_real()
         resp = SimpleNamespace(type=ResponseType.FINISH, data={'routed_experts': routes})
-        result = EngineInstance._get_extra_outputs(
-            SimpleNamespace(_enable_transfer_obj_ref=False), resp, len(routes) + 1, return_start)
+        result = asyncio.run(EngineInstance._get_extra_outputs(
+            SimpleNamespace(_enable_transfer_obj_ref=False), resp, len(routes) + 1, return_start))
         np.testing.assert_array_equal(result['routed_experts'], experts[return_start:])
         assert matched.num_history_ids > return_start
         np.testing.assert_array_equal(matched.all_routed_experts.get_real(), experts)

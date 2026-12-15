@@ -1,9 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import threading
+from collections import OrderedDict
+from contextlib import contextmanager
+from time import monotonic, sleep
 from typing import Any
 
 from lmdeploy.messages import EngineOutput, GenerationConfig
 from lmdeploy.utils import get_logger
 
+from .. import envs
 from ..messages import SamplingParam
 from .base import EngineInstanceBase
 from .engine import Engine
@@ -73,35 +78,93 @@ def cancel(req_sender: RequestSender, session_id: int):
 
 
 class SharedStore:
+    # Measured from registration, not request start. Allow delayed rollout readers.
+    _TTL = 6 * 3600
+    _SWEEP_INTERVAL = 60
+
     def __init__(self):
-        self._data = {}
+        # key -> (registration time, backing bytes, (ObjectRef, valid rows))
+        self._pending = OrderedDict()
+        self._expired = 0
+        self._pending_bytes = 0
+        self._peak_bytes = 0
+        self._lock = threading.Lock()
+        self._sweeping = False
+
+    def _pop(self, key):
+        _, size, value = self._pending.pop(key)
+        self._pending_bytes -= size
+        return value
 
     def put(self, data):
         import ray
-        ref = ray.put(data)
-        key = ref.hex()
-        self._data[key] = ref
+        return self.put_ref((ray.put(data), len(data)), nbytes=data.nbytes)
+
+    def put_ref(self, entry: tuple[Any, int], nbytes: int) -> str:
+        # Nest the ref so Ray does not resolve producer-owned data on the directory node.
+        key = entry[0].hex()
+        with self._lock:
+            self._expire()
+            if nbytes < 0:
+                raise ValueError('Negative R3 size')
+            if key in self._pending:
+                self._pop(key)
+            self._pending_bytes += nbytes
+            self._peak_bytes = max(self._peak_bytes, self._pending_bytes)
+            if not self._sweeping:
+                threading.Thread(target=self._sweep, daemon=True).start()
+                self._sweeping = True
+            self._pending[key] = (monotonic(), nbytes, entry)
         return key
 
-    def get(self, key):
-        import ray
-        ref = self._data.pop(key)
-        return ray.get(ref)
+    def _sweep(self):
+        # A detached actor may receive no more RPCs after a job exits.
+        while True:
+            sleep(self._SWEEP_INTERVAL)
+            with self._lock:
+                self._expire()
+                if not self._pending:
+                    self._sweeping = False
+                    return
+
+    def _expire(self):
+        cutoff = monotonic() - self._TTL
+        while self._pending:
+            key = next(iter(self._pending))
+            if self._pending[key][0] > cutoff:
+                break
+            self._pop(key)
+            self._expired += 1
+
+    def stats(self):
+        with self._lock:
+            self._expire()
+            oldest = next(iter(self._pending.values()), None)
+            return dict(pending_keys=len(self._pending),
+                        pending_bytes=self._pending_bytes,
+                        peak_pending_bytes=self._peak_bytes,
+                        oldest_age_s=monotonic() - oldest[0] if oldest else 0.,
+                        expired=self._expired)
+
+    def take_ref(self, key: str):
+        with self._lock:
+            self._expire()
+            return self._pop(key)
 
     def truncate(self, key: str, num_rows: int) -> str:
-        import ray
-        data = ray.get(self._data[key])
-        if len(data) <= num_rows:
+        if num_rows < 0:
+            raise ValueError('Negative routed expert row count')
+        with self._lock:
+            self._expire()
+            registered, size, (ref, rows) = self._pending[key]
+            self._pending[key] = (registered, size, (ref, min(rows, num_rows)))
             return key
-        new_key = self.put(data[:num_rows])
-        del self._data[key]
-        return new_key
 
     def clear(self):
-        import ray
-        all_data = list(self._data.values())
-        if len(all_data) > 0:
-            ray.internal.free(all_data, local_only=False)
+        # Drop directory references without forcibly freeing a consumer's object.
+        with self._lock:
+            self._pending.clear()
+            self._pending_bytes = 0
 
 
 _SHARED_STORE = None
@@ -111,18 +174,28 @@ def _lazy_create_ray_store():
     global _SHARED_STORE
     if _SHARED_STORE is None:
         import ray
-        name = 'shared_store'
-        try:
-            _SHARED_STORE = ray.get_actor(name, namespace='lmdeploy')
-        except ValueError:
-            try:
-                _SHARED_STORE = ray.remote(num_cpus=0,)(SharedStore).options(
-                    name=name,
-                    namespace='lmdeploy',
-                    lifetime='detached',
-                ).remote()
-            except ray.exceptions.ActorAlreadyExistsError:
-                _SHARED_STORE = ray.get_actor(name, namespace='lmdeploy')
+        store = ray.remote(num_cpus=0)(SharedStore).options(
+            name='shared_store',
+            namespace='lmdeploy',
+            lifetime='detached',
+            get_if_exists=True,
+        ).remote()
+        _SHARED_STORE = store
+
+
+@contextmanager
+def _shared_store():
+    """Invalidate only the failed handle; never replay a one-shot operation."""
+    global _SHARED_STORE
+    import ray
+    _lazy_create_ray_store()
+    store = _SHARED_STORE
+    try:
+        yield store
+    except ray.exceptions.ActorDiedError:
+        if _SHARED_STORE is store:
+            _SHARED_STORE = None
+        raise
 
 
 class EngineInstance(EngineInstanceBase):
@@ -148,13 +221,10 @@ class EngineInstance(EngineInstanceBase):
 
     @staticmethod
     async def trim_routed_experts(key: str, num_rows: int) -> str:
-        # A detached store can outlive the server version that created it.
-        if hasattr(_SHARED_STORE, 'truncate'):
-            return await _SHARED_STORE.truncate.remote(key, num_rows)
-        data = await _SHARED_STORE.get.remote(key)
-        return await _SHARED_STORE.put.remote(data[:num_rows])
+        with _shared_store() as store:
+            return await store.truncate.remote(key, num_rows)
 
-    def _get_extra_outputs(self, resp: Response, num_all_ids: int, routed_experts_start_len: int = 0):
+    async def _get_extra_outputs(self, resp: Response, num_all_ids: int, routed_experts_start_len: int = 0):
         """Get extra outputs."""
         outputs = dict(routed_experts=None)
         routed_experts = resp.data.get('routed_experts', None) if resp.data else None
@@ -168,7 +238,13 @@ class EngineInstance(EngineInstanceBase):
                                    f'but got {routed_experts.shape[0]}')
                     routed_experts = routed_experts[:num_expected_experts]
                 routed_experts = routed_experts[routed_experts_start_len:]
-                key = ray.get(_SHARED_STORE.put.remote(routed_experts))
+                with _shared_store() as store:
+                    if envs.r3_direct_transfer:
+                        ref = ray.put(routed_experts)
+                        entry = (ref, len(routed_experts))
+                        key = await store.put_ref.remote(entry, nbytes=routed_experts.nbytes)
+                    else:
+                        key = await store.put.remote(routed_experts)
                 outputs['routed_experts'] = key
             else:
                 outputs['routed_experts'] = routed_experts[routed_experts_start_len:]
@@ -293,7 +369,7 @@ class EngineInstance(EngineInstanceBase):
 
                     num_ids = len(token_ids)
                     num_all_ids = prompt_ids_len + output_offset + num_ids
-                    extra_outputs = self._get_extra_outputs(
+                    extra_outputs = await self._get_extra_outputs(
                         resp, num_all_ids, gen_config.routed_experts_start_len)
                     routed_experts = extra_outputs.get('routed_experts', None)
 

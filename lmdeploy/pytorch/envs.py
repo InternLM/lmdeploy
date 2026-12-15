@@ -120,6 +120,9 @@ with set_envs():
     # loader
     random_load_weight = env_to_bool('LMDEPLOY_RANDOM_LOAD_WEIGHT', True)
 
+    # R3 transport (requires upgraded consumers and a live producer).
+    r3_direct_transfer = env_to_bool('LMDEPLOY_R3_DIRECT_TRANSFER', False)
+
     # profile
     ray_nsys_enable = env_to_bool('LMDEPLOY_RAY_NSYS_ENABLE', False)
     ray_nsys_output_prefix = os.getenv('LMDEPLOY_RAY_NSYS_OUT_PREFIX', None)

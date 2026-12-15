@@ -346,3 +346,12 @@ def test_engine_instance_new_request_after_sleep_returns_cancel(event_loop):
     assert len(outputs) == 1
     assert outputs[0].status == ResponseType.CANCEL
     assert engine.req_manager._loop_task is None
+
+
+def test_late_migration_output_skips_removed_response():
+    from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.resp_queue = asyncio.Queue()
+    asyncio.run(loop._migration_loop_get_outputs([SimpleNamespace(session_id=1, resp=None)]))
+    assert loop.resp_queue.get_nowait() == {}

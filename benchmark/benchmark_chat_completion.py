@@ -124,20 +124,36 @@ def init_shared_store() -> Any:
 
     import ray
 
-    ray_address = os.environ.get('RAY_ADDRESS', 'auto')
-    ctx = ray.init(address=ray_address, namespace=SHARED_STORE_NAMESPACE, ignore_reinit_error=True)
-    print(f'ray cluster address: {ctx.address_info["address"]}')
+    if not ray.is_initialized():
+        ray_address = os.environ.get('RAY_ADDRESS', 'auto')
+        ctx = ray.init(address=ray_address, namespace=SHARED_STORE_NAMESPACE, ignore_reinit_error=True)
+        print(f'ray cluster address: {ctx.address_info["address"]}')
     _shared_store_actor = ray.get_actor(SHARED_STORE, namespace=SHARED_STORE_NAMESPACE)
     return _shared_store_actor
 
 
-async def fetch_routed_experts(shared_store: Any, key: str) -> Any:
+async def fetch_routed_experts(key: str) -> Any:
     """Fetch routed_experts from shared_store without blocking the event
     loop."""
     import ray
 
-    ref = shared_store.get.remote(key)
-    return await asyncio.to_thread(ray.get, ref)
+    global _shared_store_actor
+    shared_store = init_shared_store()
+    try:
+        # Select the protocol before claiming: both operations consume the key.
+        if not hasattr(shared_store, 'take_ref'):
+            return await shared_store.get.remote(key)
+        ref, rows = await shared_store.take_ref.remote(key)
+    except ray.exceptions.ActorDiedError:
+        if _shared_store_actor is shared_store:
+            _shared_store_actor = None
+        raise
+
+    # Never retry a successful claim if the producer died.
+    routes = await ref
+    if not 0 <= rows <= len(routes):
+        raise ValueError('Invalid routed expert row count')
+    return routes[:rows]
 
 
 def _split_csv(value: str | None) -> list[str] | None:
@@ -466,7 +482,6 @@ async def request_chat_completion(
     extra_body: dict[str, Any] | None,
     headers: dict[str, str] | None = None,
     save_response_text: bool = False,
-    shared_store: Any | None = None,
 ) -> RequestTrace:
     payload = build_payload(
         request=request,
@@ -525,9 +540,9 @@ async def request_chat_completion(
                             event.usage.get('completion_tokens', trace.completion_tokens) or 0
                         )
                         trace.cached_tokens = _cached_tokens_from_usage(event.usage)
-                    if event.routed_experts and shared_store is not None:
+                    if event.routed_experts and return_routed_experts:
                         try:
-                            await fetch_routed_experts(shared_store, event.routed_experts)
+                            await fetch_routed_experts(event.routed_experts)
                         except Exception as e:  # noqa: BLE001 - record and keep consuming SSE.
                             trace.error = repr(e)
 
@@ -1015,10 +1030,6 @@ async def run_benchmark(args: argparse.Namespace) -> tuple[list[RequestTrace], l
         headers['Authorization'] = f'Bearer {args.api_key}'
     extra_body = json.loads(args.extra_request_body) if args.extra_request_body else {}
 
-    shared_store = None
-    if args.return_routed_experts:
-        shared_store = init_shared_store()
-
     tokenizer = None
     if args.input_ids:
         model_path = args.model_path
@@ -1084,7 +1095,6 @@ async def run_benchmark(args: argparse.Namespace) -> tuple[list[RequestTrace], l
                 extra_body=extra_body,
                 headers=headers,
                 save_response_text=args.save_response_text,
-                shared_store=shared_store,
             )
 
         all_traces: list[RequestTrace] = []

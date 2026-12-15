@@ -101,6 +101,8 @@ class Node:
             raise RuntimeError('Cannot detach an inconsistent prefix-cache trie edge.')
         parent.children.pop(self.block_hash)
         self._parent = None
+        # Detached nodes can outlive the cache. Replayed routes are independent copies.
+        self.routed_experts = None
         return True
 
     def is_attached(self):
