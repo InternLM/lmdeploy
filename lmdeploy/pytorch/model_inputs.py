@@ -265,6 +265,9 @@ class ModelInputs:
     ssm_prefill_meta: SSMPrefillMetadata | None = None
     # -1 keeps the cursor, 0 resets to zero state, >0 reads a checkpoint.
     ssm_source_state_ids: torch.Tensor | None = None
+    # Translated aux-family physical ids (one per request) for kernels that
+    # address aux pool slots directly; None falls back to state_offsets.
+    ssm_aux_state_ids: torch.Tensor | None = None
 
     def __post_init__(self):
         ids = self.ssm_source_state_ids
@@ -392,6 +395,8 @@ class StepContext:
     # states for ssm
     state_caches: list | None = None
     state_offsets: torch.LongTensor | None = None
+    # Translated aux-family physical ids; None means identity with state_offsets.
+    aux_state_ids: torch.LongTensor | None = None
 
     # named views for operator-owned block caches and configured state caches
     block_caches: Mapping[str, torch.Tensor] | None = None
@@ -481,6 +486,8 @@ class StepContext:
             enable_microbatch=inputs.enable_microbatch,
             state_caches=state_caches,
             state_offsets=inputs.state_offsets,
+            aux_state_ids=(inputs.ssm_aux_state_ids
+                           if inputs.ssm_aux_state_ids is not None else inputs.state_offsets),
             ssm_state_meta=inputs.ssm_state_meta,
             ssm_prefill_meta=inputs.ssm_prefill_meta,
             target_hidden_states=inputs.target_hidden_states,

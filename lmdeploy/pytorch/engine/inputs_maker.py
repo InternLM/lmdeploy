@@ -18,6 +18,7 @@ from torch.profiler import record_function
 
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.consts import FAMILY_STATE_AUX
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.long_context import (
     get_long_context_chunk_capacity,
@@ -1078,6 +1079,13 @@ class InputsMakerAsync:
             if (inputs.state_offsets is None or inputs.state_offsets.device.type != 'cpu'
                     or inputs.state_offsets.tolist() != [bank.auxiliary_id for bank in banks]):
                 raise ValueError('Compact prefill auxiliary IDs must match admitted request order.')
+            # Aux-family physical ids: keep state_offsets as the cursor slot
+            # index, but ship kernels a translated view for aux pool slots.
+            if getattr(inputs, 'ssm_aux_state_ids', None) is None:
+                if FAMILY_STATE_AUX in owner.translation.families:
+                    inputs.ssm_aux_state_ids = owner.translate_tensor(FAMILY_STATE_AUX, inputs.state_offsets)
+                else:
+                    inputs.ssm_aux_state_ids = inputs.state_offsets.clone()
             if inputs.seq_length.device.type != 'cpu' or inputs.history_lengths.device.type != 'cpu':
                 raise ValueError('Compact prefill layout must be built from host lengths, without device readback.')
             lengths, histories = inputs.seq_length.tolist(), inputs.history_lengths.tolist()
