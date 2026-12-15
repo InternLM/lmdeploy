@@ -1150,10 +1150,17 @@ class BaseModelAgent:
             # on the GPU so every rank saves exactly the same accepted prefix.
             dist.broadcast(mask, src=dist.get_global_rank(group, 0), group=group)
         if inputs.ssm_state_meta is not None:
-            outputs = inputs.ssm_state_meta.family(0).output_state_ids
             rows = plan[0]
-            offsets = (plan[1] - inputs.history_lengths[rows] - 1).clamp(0, outputs.shape[1] - 1)
-            plan[2].copy_(outputs[rows, offsets])
+            num_families = len(inputs.ssm_state_meta.families)
+            if plan.size(0) == 2 + 2 * num_families:
+                for fam_idx in range(num_families):
+                    outputs = inputs.ssm_state_meta.family(fam_idx).output_state_ids
+                    offsets = (plan[1] - inputs.history_lengths[rows] - 1).clamp(0, outputs.shape[1] - 1)
+                    plan[2 + 2 * fam_idx].copy_(outputs[rows, offsets])
+            else:
+                outputs = inputs.ssm_state_meta.family(0).output_state_ids
+                offsets = (plan[1] - inputs.history_lengths[rows] - 1).clamp(0, outputs.shape[1] - 1)
+                plan[2].copy_(outputs[rows, offsets])
         self.state_cache_engine.copy_decode_slots(plan, mask)
         if output is not None:
             output.decode_checkpoint_mask = mask

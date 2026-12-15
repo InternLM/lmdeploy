@@ -114,7 +114,13 @@ class DecodeCheckpointCoordinator:
                                            reference.unit_id if local else -1, reference.unit_id if store else -1,
                                            blocks, len(copies), reference, pin_id))
                 # The worker resolves the exact source unit from its verified output table.
-                copies.append((row, step, -1, reference.unit_id))
+                if getattr(owner, '_block_pool', None) is not None:
+                    row_plan = [row, step]
+                    for fam in owner.families:
+                        row_plan.extend((-1, int(owner.translate(fam, reference.unit_id))))
+                    copies.append(tuple(row_plan))
+                else:
+                    copies.append((row, step, -1, reference.unit_id))
                 continue
             local_slot = (-1 if pending.is_pending and pending.step == step
                           else checkpoints.reserve_decode_snapshot())

@@ -15,6 +15,8 @@ import torch
 from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES
 from lmdeploy.pytorch.config import SSMStateCapacity
 from lmdeploy.pytorch.consts import FAMILY_STATE_AUX
+from lmdeploy.pytorch.paging.block_pool.contracts import (HOLDER_KIND_RESERVATION, HOLDER_KIND_STATE_AUX,
+                                                          HolderRef)
 from lmdeploy.pytorch.paging.state_translation import StateTranslationTable
 
 if TYPE_CHECKING:
@@ -34,6 +36,10 @@ class _Unit:
     phase: str | None = None  # failed may precede physical producer completion
     producer: 'StateAccess | None' = None
     producer_bank: 'StateBank | None' = None
+    # Unified pool (PR-C1b): per-family physical slot ids and the overriding
+    # pool holder while the slot is a bank expansion reservation.
+    physical_ids: dict[str, int] = field(default_factory=dict)
+    pool_holder: 'HolderRef | None' = None
 
 
 @dataclass(eq=False)
@@ -62,6 +68,11 @@ class StateBank:
     # Prefill owns only its current/output units. Decode admission grows this
     # bank before a fixed-width device ring may be submitted.
     phase: Literal['prefill', 'decode'] = 'decode'
+    # Unified pool (PR-C1b): promotion-commitment units held as physical
+    # reservations in BlockPool until decode promotion, and this bank's
+    # auxiliary-family physical slot (None when the pool has no aux family).
+    reserved_unit_ids: tuple[int, ...] = ()
+    aux_physical_id: int | None = None
 
 
 @dataclass(eq=False)
@@ -155,10 +166,20 @@ class SSMStateManager:
         from .state_manager import StateAllocator
 
         self.families = tuple(families)
+        # PR-C1b: physical admission only when a unified pool is supplied.
+        self._block_pool = block_pool if (block_pool is not None and block_pool.geometry.unified) else None
+        self._has_pool_aux = (self._block_pool is not None
+                              and FAMILY_STATE_AUX in self._block_pool.geometry.families)
         # Row 0 is the zero-state slot; the table stays identity until a
         # family-aware allocator reroutes physical ids (PR-C3).
-        table_families = (*self.families, FAMILY_STATE_AUX) if auxiliary_family else self.families
-        self.translation = StateTranslationTable(capacity.num_units + 1, table_families)
+        table_families = (*self.families, FAMILY_STATE_AUX) if (auxiliary_family
+                                                                or self._has_pool_aux) else self.families
+        # Aux rows are addressed by request slots, which may exceed the unit
+        # id space when the pool backs an auxiliary runtime.
+        table_slots = capacity.num_units + 1
+        if self._has_pool_aux:
+            table_slots = max(table_slots, capacity.request_slots)
+        self.translation = StateTranslationTable(table_slots, table_families)
         self.capacity = capacity
         self.allocator = StateAllocator(max(0, capacity.num_units - 1), offset=1)
         self._units: dict[int, _Unit] = {}
@@ -166,6 +187,119 @@ class SSMStateManager:
         self._store_refs = 0
         self._next_access_id = 1
         self._accesses: dict[int, StateAccess] = {}
+        # Unified pool reverse index: block id -> live units holding a
+        # physical slot inside that block (O(1) repurposing-gate queries).
+        self._block_units: dict[int, set[_Unit]] = {}
+        # Auxiliary-family banks keyed by the block hosting their aux slot.
+        self._aux_block_banks: dict[int, set[StateBank]] = {}
+
+    # ------------------------------------------------------------------
+    # Unified pool queries (PR-C1b, DESIGN §3.4 five-condition gate)
+    # ------------------------------------------------------------------
+    def _unit_pool_blocks(self, unit: _Unit) -> tuple[int, ...]:
+        """Blocks hosting this unit's physical slots (one per family)."""
+        geom = self._block_pool.geometry
+        return tuple(geom.unit_id_to_block_slot(family, unit.physical_ids[family])[0]
+                     for family in self.families)
+
+    def has_in_flight_access(self, block_id: int) -> bool:
+        """Repurposing gate query 3: any submitted access touches the
+        block's state slots (including the aux slot resident there)."""
+        for unit in self._block_units.get(block_id, ()):
+            if unit.accesses:
+                return True
+        for bank in self._aux_block_banks.get(block_id, ()):
+            if bank.accesses:
+                return True
+        return False
+
+    def has_active_writer(self, block_id: int) -> bool:
+        """Repurposing gate query 4: any active writer on the block."""
+        for unit in self._block_units.get(block_id, ()):
+            if unit.writers:
+                return True
+        return False
+
+    def has_reserved_phase(self, block_id: int) -> bool:
+        """Repurposing gate query 5: any reserved-phase unit in the block."""
+        for unit in self._block_units.get(block_id, ()):
+            if unit.phase == 'reserved':
+                return True
+        return False
+
+    def gated_blocks(self) -> set[int]:
+        """Blocks currently blocked from repurposing by in-flight accesses,
+        active writers, or reserved-phase checkpoints (O(|active state blocks|))."""
+        gated: set[int] = set()
+        for block_id, units in self._block_units.items():
+            for unit in units:
+                if unit.accesses or unit.writers or unit.phase == 'reserved':
+                    gated.add(block_id)
+                    break
+        for block_id, banks in self._aux_block_banks.items():
+            if block_id in gated:
+                continue
+            for bank in banks:
+                if bank.accesses:
+                    gated.add(block_id)
+                    break
+        return gated
+
+    # ------------------------------------------------------------------
+    # Unified joint capacity (PR-C1b, DESIGN §3.6 admission)
+    # ------------------------------------------------------------------
+    def runtime_bank_demands(self) -> dict[str, int]:
+        """Pool demands of one complete runtime bank, per family."""
+        demands: dict[str, int] = {}
+        width = self.capacity.bank_width
+        if width > 0:
+            for family in self.families:
+                demands[family] = width
+        if self._has_pool_aux:
+            demands[FAMILY_STATE_AUX] = 1
+        return demands
+
+    def can_reserve_checkpoint_unit(self) -> bool:
+        """Whether one more checkpoint unit can be admitted physically."""
+        if self._block_pool is not None:
+            return (self.allocator.get_num_free() >= 1
+                    and self._block_pool.can_reserve_joint({f: 1 for f in self.families}))
+        return self.get_num_free_optional() > 0
+
+    def can_reserve_runtime_bank(self) -> bool:
+        """Whether one complete runtime bank can be admitted physically."""
+        if self._block_pool is not None:
+            return (self.get_num_free_runtime_slots() > 0
+                    and self.allocator.get_num_free() >= self.capacity.bank_width
+                    and self._block_pool.can_reserve_joint(self.runtime_bank_demands()))
+        return self.get_num_free_runtime() > 0
+
+    def check_pool_liveness(self) -> None:
+        """I5: exact bidirectional state-holder reconciliation with the pool."""
+        pool = self._block_pool
+        if pool is None:
+            return
+        geom = pool.geometry
+        expected: Counter = Counter()
+        for unit in self._units.values():
+            for family in self.families:
+                holder = unit.pool_holder if unit.pool_holder is not None else HolderRef(family, unit.unit_id)
+                expected[(family, holder, unit.physical_ids[family])] += 1
+        for bank in self._banks.values():
+            if bank.aux_physical_id is not None:
+                holder = HolderRef(HOLDER_KIND_STATE_AUX, bank.auxiliary_id)
+                expected[(FAMILY_STATE_AUX, holder, bank.aux_physical_id)] += 1
+        actual: Counter = Counter()
+        for key, counter in pool._unit_holders.items():
+            if not isinstance(key, tuple):
+                continue
+            family, block, slot_k = key
+            uid = geom.slot_unit_id(family, block, slot_k)
+            for holder, count in counter.items():
+                actual[(family, holder, uid)] += count
+        if actual != expected:
+            raise ValueError('Unified pool state-holder liveness mismatch: '
+                             f'expected={dict(expected)} actual={dict(actual)}')
 
     def is_allocated(self, seq: 'SchedulerSequence') -> bool:
         """The sequence's logical state identifies its auxiliary request
@@ -203,6 +337,18 @@ class SSMStateManager:
 
     def get_num_free_runtime(self) -> int:
         """Admit only requests whose eventual complete ring still fits."""
+        if self._block_pool is not None:
+            if not self.can_reserve_runtime_bank():
+                return 0
+            pool = self._block_pool
+            width = self.capacity.bank_width
+            free = self.get_num_free_runtime_slots()
+            if width > 0:
+                free = min(free, self.allocator.get_num_free() // width,
+                           *(pool.num_free(pool.geometry.families[f]) // width for f in self.families))
+            if self._has_pool_aux:
+                free = min(free, pool.num_free(pool.geometry.families[FAMILY_STATE_AUX]))
+            return free
         if not self.capacity.bank_width:
             return self.get_num_free_runtime_slots()
         return min(self.get_num_free_runtime_slots(),
@@ -214,6 +360,10 @@ class SSMStateManager:
         These credits are capacity, not allocations or payload holds. Optional checkpoints/Store leases may borrow
         unadmitted capacity, but cannot prevent an already admitted prefill from becoming runnable decode.
         """
+        if self._block_pool is not None:
+            # Unified mode holds expansion as physical reservations in the
+            # pool, so no credit subtraction ever happens.
+            return self.get_num_free()
         reserved = sum(self.capacity.bank_width - len(bank.unit_ids)
                        for bank in self._banks.values() if bank.phase == 'prefill' and not bank.closing)
         return max(0, self.get_num_free() - reserved)
@@ -225,6 +375,10 @@ class SSMStateManager:
         is not allocated payload; decode submission requires the complete ring.
         """
         width = min(1, self.capacity.bank_width) if prefill else self.capacity.bank_width
+        if self._block_pool is not None:
+            if not self.can_reserve_runtime_bank():
+                raise RuntimeError('No capacity for a complete state bank.')
+            return self._allocate_bank_unified(stream, prefill=prefill, width=width)
         if self.get_num_free_runtime() == 0:
             raise RuntimeError('No capacity for a complete state bank.')
         slot = next(i for i in range(1, self.capacity.request_slots) if i not in self._banks)
@@ -236,6 +390,74 @@ class SSMStateManager:
             unit.bank = bank
         return bank
 
+    def _allocate_bank_unified(self, stream: int, *, prefill: bool, width: int) -> StateBank:
+        """Physically reserve the promotion commitment at admission time.
+
+        Active units take their per-family holder immediately; unused
+        prefill-expansion units are held under ``HOLDER_KIND_RESERVATION``
+        so KV can never steal them before promotion. Atomic: any failure
+        rolls back every pool hold and logical id taken so far.
+        """
+        slot = next(i for i in range(1, self.capacity.request_slots) if i not in self._banks)
+        bank = StateBank(slot, (), stream, phase='prefill' if prefill else 'decode')
+        active_units: list[_Unit] = []
+        reserved_units: list[_Unit] = []
+        try:
+            for _ in range(width):
+                unit = self._allocate_unit()
+                active_units.append(unit)
+                unit.bank = bank
+            if prefill and self.capacity.bank_width > width:
+                holder = HolderRef(HOLDER_KIND_RESERVATION, slot)
+                for _ in range(self.capacity.bank_width - width):
+                    unit = self._allocate_unit(holder_override=holder)
+                    reserved_units.append(unit)
+                    unit.bank = bank
+            if self._has_pool_aux:
+                self._reserve_bank_aux(bank)
+        except Exception:
+            for unit in reserved_units + active_units:
+                unit.bank = None
+                self._recycle(unit)
+            if bank.aux_physical_id is not None:
+                self._release_bank_aux(bank)
+            raise
+        self._banks[slot] = bank
+        bank.unit_ids = tuple(unit.unit_id for unit in active_units)
+        bank.reserved_unit_ids = tuple(unit.unit_id for unit in reserved_units)
+        return bank
+
+    def _reserve_bank_aux(self, bank: StateBank) -> None:
+        """Reserve the auxiliary-family slot of one bank in the pool."""
+        pool = self._block_pool
+        aux_family = pool.geometry.families[FAMILY_STATE_AUX]
+        aux_uids = pool.reserve(HolderRef(HOLDER_KIND_STATE_AUX, bank.auxiliary_id), aux_family, 1)
+        aux_uid = int(aux_uids[0])
+        bank.aux_physical_id = aux_uid
+        self.translation._table[FAMILY_STATE_AUX][bank.auxiliary_id] = aux_uid
+        aux_block = pool.geometry.unit_id_to_block_slot(FAMILY_STATE_AUX, aux_uid)[0]
+        self._aux_block_banks.setdefault(aux_block, set()).add(bank)
+
+    def _release_bank_aux(self, bank: StateBank) -> None:
+        """Release a bank's auxiliary-family pool slot and restore its
+        translation row."""
+        if bank.aux_physical_id is None:
+            return
+        pool = self._block_pool
+        aux_block = pool.geometry.unit_id_to_block_slot(FAMILY_STATE_AUX, bank.aux_physical_id)[0]
+        banks = self._aux_block_banks.get(aux_block)
+        if banks is not None:
+            banks.discard(bank)
+            if not banks:
+                self._aux_block_banks.pop(aux_block, None)
+        pool.release(HolderRef(HOLDER_KIND_STATE_AUX, bank.auxiliary_id),
+                     np.array([bank.aux_physical_id], dtype=np.int64),
+                     family=pool.geometry.families[FAMILY_STATE_AUX])
+        slot = bank.auxiliary_id
+        if 0 <= slot < self.translation.num_slots:
+            self.translation._table[FAMILY_STATE_AUX][slot] = slot
+        bank.aux_physical_id = None
+
 
     def promote_to_decode(self, bank: StateBank) -> bool:
         """Atomically acquire missing ring units, retaining every existing ID.
@@ -245,8 +467,48 @@ class SSMStateManager:
         accesses keep their original snapshots and completion holds.
         """
         self._check_bank(bank)
+        if self._block_pool is not None:
+            width = self.capacity.bank_width
+            if bank.phase == 'decode' and len(bank.unit_ids) == width:
+                return True
+            if bank.phase != 'prefill' or len(bank.unit_ids) + len(bank.reserved_unit_ids) != width:
+                return False
+            return self._promote_reservations(bank)
         if not self._grow_bank(bank, self.capacity.bank_width):
             return False
+        bank.phase = 'decode'
+        return True
+
+    def _promote_reservations(self, bank: StateBank) -> bool:
+        """Convert expansion reservations into active holders without any
+        new pool allocation (KV can never steal them mid-promotion)."""
+        pool = self._block_pool
+        geom = pool.geometry
+        reservation = HolderRef(HOLDER_KIND_RESERVATION, bank.auxiliary_id)
+        converted: list[tuple[_Unit, list[tuple[str, int]]]] = []
+        try:
+            for uid in bank.reserved_unit_ids:
+                unit = self._units[uid]
+                transferred: list[tuple[str, int]] = []
+                for family in self.families:
+                    phys = unit.physical_ids[family]
+                    pool.retain(HolderRef(family, unit.unit_id), np.array([phys], dtype=np.int64),
+                                family=geom.families[family])
+                    transferred.append((family, phys))
+                converted.append((unit, transferred))
+        except Exception:
+            # Undo the retains taken so far; reservations stay untouched.
+            for unit, transferred in reversed(converted):
+                for family, phys in transferred:
+                    pool.release(HolderRef(family, unit.unit_id), np.array([phys], dtype=np.int64),
+                                 family=geom.families[family])
+            return False
+        for unit, transferred in converted:
+            for family, phys in transferred:
+                pool.release(reservation, np.array([phys], dtype=np.int64), family=geom.families[family])
+            unit.pool_holder = None
+        bank.unit_ids = bank.unit_ids + tuple(unit.unit_id for unit, _ in converted)
+        bank.reserved_unit_ids = ()
         bank.phase = 'decode'
         return True
 
@@ -274,6 +536,16 @@ class SSMStateManager:
         if bank.input_ref is not None:
             self.release_reference(bank.input_ref)
             bank.input_ref = None
+        if self._block_pool is not None:
+            # Reserved expansion units were never submitted to any forward,
+            # so they are released even when submitted accesses still hold
+            # the active ring units.
+            for uid in bank.reserved_unit_ids:
+                unit = self._units.get(uid)
+                if unit is not None and unit.bank is bank:
+                    unit.bank = None
+                    self._recycle(unit)
+            bank.reserved_unit_ids = ()
         # Device acceptance may select any private candidate. Decode pins the
         # bank as a whole, instead of creating V host holds every token step.
         if not any(access.bank_ids for access in bank.accesses):
@@ -296,7 +568,7 @@ class SSMStateManager:
             raise ValueError('One pending checkpoint per request is supported.')
         if boundary < 0:
             raise ValueError('Checkpoint boundary must be non-negative.')
-        if self.get_num_free_optional() == 0:
+        if not self.can_reserve_checkpoint_unit():
             raise RuntimeError('No free states outside reserved decode expansion capacity.')
         unit = self._allocate_unit()
         unit.boundary = boundary
@@ -331,7 +603,7 @@ class SSMStateManager:
         self._check_bank(bank)
         if access.finished or access.failed or bank not in access._banks or not access.bank_ids:
             raise ValueError('Decode snapshots require this bank\'s live model forward.')
-        if boundary <= 0 or self.get_num_free_optional() == 0:
+        if boundary <= 0 or not self.can_reserve_checkpoint_unit():
             raise ValueError('Decode snapshots require a positive boundary and optional capacity.')
         unit = self._allocate_unit()
         unit.boundary = boundary
@@ -524,7 +796,7 @@ class SSMStateManager:
                 or bank.loaded_input is not None):
             raise ValueError('A compact load requires an idle, unbound request bank.')
         if self.capacity.runtime_is_auxiliary:
-            if not self.get_num_free_optional():
+            if not self.can_reserve_checkpoint_unit():
                 raise RuntimeError('No unit available for a shared Store load destination.')
             unit = self._allocate_unit()
             unit.boundary, unit.phase = boundary, 'submitted'
@@ -743,6 +1015,10 @@ class SSMStateManager:
             bank.accesses.remove(access)
             self._retire_bank(bank)
         del self._accesses[access.access_id]
+        if self._block_pool is not None:
+            # Flush pending physical frees whose in-flight accesses this
+            # completion just drained (DESIGN §3.4 I1 gate).
+            self._block_pool.reclaim_finished_accesses()
 
     def finish_cancelled_forwards_after_worker_drain(self, *, preserve_store: bool = False) -> None:
         """Retire discarded completions after every worker has stopped using
@@ -776,6 +1052,10 @@ class SSMStateManager:
             self.complete(access, success=False)
 
     def get_num_free(self) -> int:
+        if self._block_pool is not None:
+            pool = self._block_pool
+            return min([self.allocator.get_num_free()]
+                       + [pool.num_free(pool.geometry.families[f]) for f in self.families])
         return self.allocator.get_num_free()
 
     def _register_access(self, access: StateAccess) -> StateAccess:
@@ -784,8 +1064,35 @@ class SSMStateManager:
         self._accesses[access.access_id] = access
         return access
 
-    def _allocate_unit(self) -> _Unit:
+    def _allocate_unit(self, holder_override: 'HolderRef | None' = None) -> _Unit:
         unit = _Unit(int(self.allocator.allocate()))
+        if self._block_pool is not None:
+            pool = self._block_pool
+            geom = pool.geometry
+            physical: dict[str, int] = {}
+            try:
+                for family in self.families:
+                    holder = holder_override if holder_override is not None else HolderRef(family, unit.unit_id)
+                    reserved = pool.reserve(holder, geom.families[family], 1)
+                    physical[family] = int(reserved[0])
+            except Exception:
+                # Roll back the per-family holds taken so far and the id.
+                for family, phys in physical.items():
+                    holder = holder_override if holder_override is not None else HolderRef(family, unit.unit_id)
+                    pool.release(holder, np.array([phys], dtype=np.int64), family=geom.families[family])
+                self.allocator.free(unit.unit_id)
+                raise
+            unit.physical_ids = physical
+            unit.pool_holder = holder_override
+            row_physical = dict(physical)
+            aux_table = self.translation._table.get(FAMILY_STATE_AUX)
+            if aux_table is not None and unit.unit_id < aux_table.shape[0]:
+                # Aux rows are bank-slot addressed; never clobber a bank's
+                # aux binding that numerically shares this row.
+                row_physical[FAMILY_STATE_AUX] = int(aux_table[unit.unit_id])
+            self.translation.bind(unit.unit_id, row_physical)
+            for block in self._unit_pool_blocks(unit):
+                self._block_units.setdefault(block, set()).add(unit)
         self._units[unit.unit_id] = unit
         return unit
 
@@ -811,6 +1118,26 @@ class SSMStateManager:
 
     def _recycle(self, unit: _Unit) -> None:
         if unit.bank is None and not unit.accesses and not any(unit.holders.values()):
+            if self._block_pool is not None:
+                pool = self._block_pool
+                geom = pool.geometry
+                for family in self.families:
+                    holder = unit.pool_holder if unit.pool_holder is not None else HolderRef(family, unit.unit_id)
+                    pool.release(holder, np.array([unit.physical_ids[family]], dtype=np.int64),
+                                 family=geom.families[family])
+                for block in self._unit_pool_blocks(unit):
+                    units = self._block_units.get(block)
+                    if units is not None:
+                        units.discard(unit)
+                        if not units:
+                            self._block_units.pop(block, None)
+                # Restore only the unit-family columns: aux rows are
+                # bank-slot addressed and may share the numeric row.
+                for family in self.families:
+                    self.translation._table[family][unit.unit_id] = unit.unit_id
+                del self._units[unit.unit_id]
+                self.allocator.free(unit.unit_id)
+                return
             del self._units[unit.unit_id]
             self.translation.release(unit.unit_id)
             self.allocator.free(unit.unit_id)
@@ -830,4 +1157,6 @@ class SSMStateManager:
                 if unit is not None and unit.bank is bank:
                     unit.bank = None
                     self._recycle(unit)
+            if self._block_pool is not None:
+                self._release_bank_aux(bank)
             del self._banks[bank.auxiliary_id]

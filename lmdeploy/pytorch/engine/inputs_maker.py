@@ -1157,7 +1157,8 @@ class InputsMakerAsync:
                     checkpoints = list(checkpoints)
                     for row, (bank, step) in enumerate(zip(banks, store_steps)):
                         if step and checkpoints[row] is None and bank.pending_checkpoint is None:
-                            if not owner.get_num_free_optional():
+                            if not (owner.can_reserve_checkpoint_unit() if hasattr(owner, 'can_reserve_checkpoint_unit')
+                                    else owner.get_num_free_optional()):
                                 store_skipped.append((int(running[row].seq_id), step, 'unit'))
                                 continue
                             reference = owner.reserve_checkpoint(bank, step)
