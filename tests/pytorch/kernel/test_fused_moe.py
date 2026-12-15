@@ -888,3 +888,48 @@ def test_bf16_ep_masked_experts(deep_gemm_bf16, custom_act):
             activated = F.silu(gate.float()).bfloat16() * value
         ref = (activated.float() @ down[idx].float().T).bfloat16()
         torch.testing.assert_close(out[idx, :count], ref, atol=0.5 if not custom_act else 0.08, rtol=0.025)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('fp32_acc', [False, True])
+@pytest.mark.parametrize('output_scale', [1.0, 2.5])
+def test_moe_reduce_matches_torch(fp32_acc, output_scale):
+    from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import moe_reduce
+
+    torch.manual_seed(7)
+    hidden_states = torch.randn(7, 4, 96, device='cuda', dtype=torch.bfloat16)
+    topk_weights = torch.rand(7, 4, device='cuda', dtype=torch.float32)
+    out = moe_reduce(hidden_states, topk_weights, fp32_acc=fp32_acc, output_scale=output_scale)
+    if fp32_acc:
+        ref = (hidden_states.float() * topk_weights[:, :, None]).sum(dim=1)
+    else:
+        ref = (hidden_states.float() * topk_weights.to(hidden_states.dtype).float()[:, :, None]).sum(dim=1)
+    ref = (ref * output_scale).to(hidden_states.dtype)
+    assert out.shape == (7, 96)
+    assert out.dtype == hidden_states.dtype
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_moe_reduce_large_int64_row_offsets():
+    from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import moe_reduce
+
+    # mid * K * N exceeds 2^31 - 1 for mid = 32768 (bf16 would need ~4 GiB for
+    # hidden_states). uint8 keeps the regression around 2.5 GiB while
+    # exercising the same signed int32 pointer-offset overflow; skip instead of
+    # OOMing on smaller CI GPUs.
+    M, K, N = 32769, 8, 8192
+    required = M * K * N + M * N + 512 * 1024 * 1024
+    if torch.cuda.mem_get_info()[0] < required:
+        pytest.skip('not enough free GPU memory for int64 row-offset regression')
+
+    hidden_states = torch.ones((M, K, N), device='cuda', dtype=torch.uint8)
+    topk_weights = torch.full((M, K), 1.0 / K, device='cuda', dtype=torch.float32)
+    out = moe_reduce(hidden_states, topk_weights, fp32_acc=True)
+    torch.cuda.synchronize()
+
+    assert out.shape == (M, N)
+    assert out.dtype == torch.uint8
+    assert out[0, 0].item() == 1
+    assert out[-1, -1].item() == 1
+    assert out.sum(dtype=torch.int64).item() == M * N
