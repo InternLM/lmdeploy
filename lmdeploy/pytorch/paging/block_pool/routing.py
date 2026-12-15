@@ -52,7 +52,7 @@ def _stateless_draft(specdecode_config) -> bool:
     return not (getattr(draft_config, 'states_shapes', None) or getattr(draft_config, 'state_cache_specs', None))
 
 
-def _check_spec_kernel_matrix(model_config, specdecode_config) -> str | None:
+def _check_spec_kernel_matrix(model_config, specdecode_config, cache_config=None) -> str | None:
     """2D (attention decode kernel x spec mode) eligibility of DESIGN §3.7.
 
     Returns ``None`` when the combination is eligible, else the reason.
@@ -71,8 +71,18 @@ def _check_spec_kernel_matrix(model_config, specdecode_config) -> str | None:
         except Exception:
             return None
         if major < 9 and envs.sparse_mla_backend != 'tilelang':
-            return (f'glm5_next on SM{major} requires LMDEPLOY_SPARSE_MLA_BACKEND=tilelang '
-                    f'(got {envs.sparse_mla_backend!r})')
+            from lmdeploy.pytorch.configurations.glm5_next import sm80_sparse_backend_error
+            return sm80_sparse_backend_error(major)
+        if major < 9:
+            # SM80 dense/prefill must select a buildable backend (FlashMLA is
+            # unavailable below SM90); fail fast with a clear reason.
+            from lmdeploy.pytorch.configurations.glm5_next import (
+                assert_sm80_prefill_dense_buildable,
+            )
+            try:
+                assert_sm80_prefill_dense_buildable(model_config, cache_config)
+            except Exception as e:
+                return f'glm5_next SM{major} prefill/dense attention not buildable: {e}'
         return None
 
     # Plain AR runs the full Triton chain. Speculative mode is active whenever
@@ -150,7 +160,7 @@ def resolve_unified_pool_eligibility(model_config,
             elif getattr(cache_config, 'compact_state_capacity', None) is None:
                 reason = 'compact_state_capacity required'
             else:
-                reason = _check_spec_kernel_matrix(model_config, specdecode_config)
+                reason = _check_spec_kernel_matrix(model_config, specdecode_config, cache_config)
     if reason is not None:
         if mode == 'all':
             raise ValueError(f'LMDEPLOY_UNIFIED_POOL=all cannot enable unified pool: {reason}')
