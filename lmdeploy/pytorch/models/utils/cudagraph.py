@@ -196,9 +196,12 @@ class CudaGraphMixin:
             if not graph_meta.is_ssm or not context.is_decoding:
                 raise ValueError('Compact full-graph buffers require stateful decode.')
             graph_meta.ssm_state_id_buffers = SSMStateMetadata(
-                torch.full((max_batches, compact.state_ids.shape[1]), -1, dtype=torch.int64, device=device),
-                torch.full((max_batches,), -1, dtype=torch.int64, device=device),
-                torch.full((max_batches, decode_query_len), -1, dtype=torch.int64, device=device))
+                compact.families,
+                torch.full((len(compact.families), max_batches, compact.state_ids.shape[2]), -1,
+                           dtype=torch.int64, device=device),
+                torch.full((len(compact.families), max_batches), -1, dtype=torch.int64, device=device),
+                torch.full((len(compact.families), max_batches, decode_query_len), -1,
+                           dtype=torch.int64, device=device))
 
         # ssm
         if graph_meta.is_ssm:

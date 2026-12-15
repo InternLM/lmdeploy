@@ -22,6 +22,7 @@ from lmdeploy.pytorch.consts import (
     GDN_REPLAY_RAW_V_CACHE_NAME,
 )
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
+from lmdeploy.pytorch.compact_state import unit_state_families
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.utils import get_logger
@@ -655,6 +656,7 @@ class ExecutorBase:
         self._sync_spec_cache_block_size()
         self._validate_memdecode_configs()
         self.cache_config.states_shapes = self.model_config.states_shapes
+        self.cache_config.state_families = unit_state_families(self.model_config)
         self._validate_compact_state_config()
         if (self.cache_config.states_shapes and self.cache_config.needs_prefix_cache_identity
                 and self.cache_config.prefill_save_alignment % self.cache_config.block_size != 0):

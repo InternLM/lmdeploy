@@ -7,6 +7,7 @@ import torch
 
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayCursor, GatedDeltaReplayState
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 
 
 def _state(spec, kind='kda'):
@@ -32,7 +33,8 @@ def _metadata(monkeypatch, lengths, histories, slots, sources, cps, offsets, spe
                         lambda: SimpleNamespace(build_ctx=SimpleNamespace(num_spec_tokens=spec)))
     prefill = SSMPrefillMetadata.from_lengths(lengths, histories, checkpoint_ids=None if decode else cps,
                                              checkpoint_offsets=None if decode else offsets).to_device('cuda')
-    ids = SSMStateMetadata(torch.empty((len(slots), 0), device='cuda', dtype=torch.long),
+    ids = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC),
+                           torch.empty((len(slots), 0), device='cuda', dtype=torch.long),
                            torch.tensor(sources, device='cuda'),
                            torch.tensor(cps, device='cuda')[:, None] if decode else
                            torch.full((len(slots), 1), -1, device='cuda', dtype=torch.long))
@@ -192,24 +194,25 @@ def test_auxiliary_cursor_graph_staging_and_padding():
     from lmdeploy.pytorch.kernels.cuda.compact_state import stage_compact_state_ids
     cursor = SSMStateCursor(8, device='cuda')
     slots = torch.tensor([4, 1], device='cuda')
-    state = SSMStateMetadata(torch.empty(2, 0, device='cuda', dtype=torch.long),
-                             torch.full((2,), -1, device='cuda'), torch.full((2, 1), -1, device='cuda'))
-    bound = cursor.bind(state, slots, torch.tensor([0, 64], device='cuda'), torch.tensor([3, 7], device='cuda'))
-    assert bound.input_state_ids.tolist() == [-1, 7]
+    state = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), torch.empty(2, 0, device='cuda', dtype=torch.long),
+                                       torch.full((2,), -1, device='cuda'), torch.full((2, 1), -1, device='cuda'))
+    source = torch.tensor([[3, 7], [3, 7]], device='cuda', dtype=torch.long)
+    bound = cursor.bind(state, slots, torch.tensor([0, 64], device='cuda'), source)
+    assert bound.family(0).input_state_ids.tolist() == [-1, 7]
     state = cursor.advance(bound, slots, torch.tensor([1, 1], device='cuda'), width=6)
-    static = SSMStateMetadata(torch.empty(4, 0, device='cuda', dtype=torch.long),
-                              torch.zeros(4, device='cuda', dtype=torch.long),
-                              torch.zeros(4, 6, device='cuda', dtype=torch.long))
+    static = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), torch.empty(4, 0, device='cuda', dtype=torch.long),
+                                        torch.zeros(4, device='cuda', dtype=torch.long),
+                                        torch.zeros(4, 6, device='cuda', dtype=torch.long))
     stage_compact_state_ids(state, static)
-    assert static.input_state_ids.tolist() == [-1]*4
-    assert static.output_state_ids.tolist() == [[-1]*6]*4
+    assert static.family(0).input_state_ids.tolist() == [-1]*4
+    assert static.family(0).output_state_ids.tolist() == [[-1]*6]*4
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         stage_compact_state_ids(state, static)
-    state.output_state_ids[1, 5] = 8
+    state.family(0).output_state_ids[1, 5] = 8
     graph.replay()
-    assert static.output_state_ids[1, 5] == 8
-    assert static.output_state_ids[2:].eq(-1).all()
+    assert static.family(0).output_state_ids[1, 5] == 8
+    assert static.family(0).output_state_ids[2:].eq(-1).all()
 
 
 @pytest.mark.parametrize('spec', [0, 5])

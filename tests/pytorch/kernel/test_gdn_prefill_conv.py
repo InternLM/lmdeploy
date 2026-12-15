@@ -50,6 +50,7 @@ def test_can_use_indexed_gdn_prefill_contracts():
     from lmdeploy.pytorch.backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
     from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
     from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import can_use_indexed_gdn_prefill
 
     lengths = [8, 19]
@@ -57,7 +58,8 @@ def test_can_use_indexed_gdn_prefill_contracts():
     heads, ratio, head_dim = 4, 2, 128
     channels = heads * (2 + ratio) * head_dim
     prefill = SSMPrefillMetadata.from_lengths(lengths, [0, 8]).to_device('cuda')
-    ids = SSMStateMetadata(
+    ids = SSMStateMetadata.identical(
+        (FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC),
         torch.tensor([[1], [2]], device='cuda', dtype=torch.int64),
         torch.tensor([0, 1], device='cuda', dtype=torch.int64),
         torch.tensor([[1], [2]], device='cuda', dtype=torch.int64),
@@ -95,7 +97,8 @@ def test_can_use_indexed_gdn_prefill_contracts():
 
     decode_meta = CudaCompactGatedDeltaMeta(2, True, ids, None)
     no_prefill_meta = SimpleNamespace(is_decoding=False, ssm_prefill_meta=None, ssm_state_meta=ids)
-    aux_ids = SSMStateMetadata(
+    aux_ids = SSMStateMetadata.identical(
+        (FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC),
         torch.empty((2, 0), device='cuda', dtype=torch.int64),
         torch.tensor([-1, -1], device='cuda', dtype=torch.int64),
         torch.tensor([[-1], [-1]], device='cuda', dtype=torch.int64),
@@ -289,6 +292,7 @@ def test_conv_prepare_matches_reference_across_boundaries_and_strides(head_dim: 
 def test_forward_mixer_fused_matches_unfused_and_checkpoints(in_place_slots: bool, with_checkpoints: bool):
     from lmdeploy.pytorch.backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta, CudaGatedDeltaRuleImpl
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
     from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import try_indexed_gdn_prefill
     from lmdeploy.pytorch.nn.gated_delta import CausalConv1d
 
@@ -308,7 +312,8 @@ def test_forward_mixer_fused_matches_unfused_and_checkpoints(in_place_slots: boo
 
     prefill = SSMPrefillMetadata.from_lengths(
         lengths, histories, checkpoint_ids=ckpt_ids, checkpoint_offsets=ckpt_offsets).to_device('cuda')
-    ids = SSMStateMetadata(
+    ids = SSMStateMetadata.identical(
+        (FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC),
         torch.tensor([[s] for s in out_slots], device='cuda', dtype=torch.int64),
         torch.tensor(in_slots, device='cuda', dtype=torch.int64),
         torch.tensor([[s] for s in out_slots], device='cuda', dtype=torch.int64),
@@ -427,6 +432,7 @@ def test_piecewise_forward_mixer_single_split_and_padded_replay():
         trace_piecewise_cuda_graph,
     )
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
     from lmdeploy.pytorch.nn.gated_delta import CausalConv1d
 
     torch.manual_seed(7)
@@ -462,7 +468,8 @@ def test_piecewise_forward_mixer_single_split_and_padded_replay():
     rec_pool_pcg = torch.zeros(8, heads * ratio, head_dim, head_dim, device='cuda', dtype=torch.float32)
 
     def make_meta(lengths, in_slots, out_slots):
-        ids = SSMStateMetadata(
+        ids = SSMStateMetadata.identical(
+            (FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC),
             torch.tensor([[s] for s in out_slots], device='cuda', dtype=torch.int64),
             torch.tensor(in_slots, device='cuda', dtype=torch.int64),
             torch.tensor([[s] for s in out_slots], device='cuda', dtype=torch.int64),

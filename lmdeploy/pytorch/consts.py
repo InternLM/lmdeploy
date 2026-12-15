@@ -54,3 +54,23 @@ def dsa_packed_indexer_k_cache_shape(entries_per_block: int, head_dim: int) -> t
 # Shared exact-boundary payloads; Replay runtime uses auxiliary request IDs.
 GDN_REPLAY_SHARED_STATE_CACHE_NAME = 'gdn_replay_shared_state'
 GDN_REPLAY_SHARED_CONV_CACHE_NAME = 'gdn_replay_shared_conv'
+
+# StateCacheSpec.family (spec side) logical state-unit family names.
+STATE_FAMILY_CONV = 'conv'
+STATE_FAMILY_REC = 'rec'
+STATE_FAMILY_AUX = 'aux'
+
+# Unified block pool family names (UnitFamily.name values). Canonical,
+# dependency-free definitions; lmdeploy.pytorch.paging.block_pool.contracts
+# re-exports them.
+FAMILY_KV_PAGE = 'kv_page'
+FAMILY_STATE_UNIT_CONV = 'state_unit_conv'
+FAMILY_STATE_UNIT_REC = 'state_unit_rec'
+FAMILY_STATE_AUX = 'state_aux'
+
+# StateCacheSpec.family (spec side) -> pool family name (pool side).
+SPEC_FAMILY_TO_POOL_FAMILY = {
+    STATE_FAMILY_CONV: FAMILY_STATE_UNIT_CONV,
+    STATE_FAMILY_REC: FAMILY_STATE_UNIT_REC,
+    STATE_FAMILY_AUX: FAMILY_STATE_AUX,
+}

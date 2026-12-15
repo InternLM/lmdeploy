@@ -168,15 +168,21 @@ def conv_prepare(x, weight, history, row_ids, starts, input_ids, b, a, dt, a_sca
 
 def indexed_gdn_prefill_tensors(x, conv_weight, b, a, dt_bias, a_log_exp, history, state, meta, *, head_dim, ratio):
     """Run fused width-4 conv + QK L2Norm + gate prep + indexed chunk GDN."""
-    ids, prefill = meta.ssm_state_meta, meta.ssm_prefill_meta
-    input_ids, final_ids = ids.input_state_ids, ids.output_state_ids[:, 0]
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
+
+    conv_ids = meta.ssm_state_meta.family(FAMILY_STATE_UNIT_CONV)
+    conv_prefill = meta.ssm_prefill_meta.family(FAMILY_STATE_UNIT_CONV)
+    rec_ids = meta.ssm_state_meta.family(FAMILY_STATE_UNIT_REC)
+    rec_prefill = meta.ssm_prefill_meta.family(FAMILY_STATE_UNIT_REC)
+    conv_input_ids, conv_final_ids = conv_ids.input_state_ids, conv_ids.output_state_ids[:, 0]
+    rec_input_ids, rec_final_ids = rec_ids.input_state_ids, rec_ids.output_state_ids[:, 0]
     q, k, v, beta, g = conv_prepare(
         x,
         conv_weight,
         history,
-        prefill.seq_idx,
-        prefill.cu_seqlens,
-        input_ids,
+        conv_prefill.seq_idx,
+        conv_prefill.cu_seqlens,
+        conv_input_ids,
         b,
         a,
         dt_bias,
@@ -187,9 +193,10 @@ def indexed_gdn_prefill_tensors(x, conv_weight, b, a, dt_bias, a_log_exp, histor
     )
     # An input slot can also be a final destination. Export only after all readers complete.
     export = _export_conv_history(
-        x.size(-1), 4, x.dtype, x.stride(1), history.stride(), input_ids.dtype, prefill.checkpoint_ids is not None)
-    export(
-        x[0].T, history, input_ids, final_ids, prefill.cu_seqlens, prefill.checkpoint_ids, prefill.checkpoint_offsets)
+        x.size(-1), 4, x.dtype, x.stride(1), history.stride(), conv_input_ids.dtype,
+        conv_prefill.checkpoint_ids is not None)
+    export(x[0].T, history, conv_input_ids, conv_final_ids, conv_prefill.cu_seqlens,
+           conv_prefill.checkpoint_ids, conv_prefill.checkpoint_offsets)
     return indexed_chunk_gated_delta_rule(
         q,
         k,
@@ -197,14 +204,14 @@ def indexed_gdn_prefill_tensors(x, conv_weight, b, a, dt_bias, a_log_exp, histor
         g,
         beta,
         state,
-        input_ids,
-        final_ids,
+        rec_input_ids,
+        rec_final_ids,
         state_v_first=True,
-        cu_seqlens=prefill.cu_seqlens,
-        chunk_indices=prefill.chunk_indices,
-        chunk_offsets=prefill.chunk_offsets,
-        checkpoint_ids=prefill.checkpoint_ids,
-        checkpoint_offsets=prefill.checkpoint_offsets,
+        cu_seqlens=rec_prefill.cu_seqlens,
+        chunk_indices=rec_prefill.chunk_indices,
+        chunk_offsets=rec_prefill.chunk_offsets,
+        checkpoint_ids=rec_prefill.checkpoint_ids,
+        checkpoint_offsets=rec_prefill.checkpoint_offsets,
     )
 
 

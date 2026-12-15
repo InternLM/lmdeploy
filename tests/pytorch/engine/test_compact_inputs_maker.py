@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from lmdeploy.pytorch.compact_state import SSMStateCursor
+from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMStateCursor
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
@@ -94,8 +94,8 @@ def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(wi
     assert inputs.history_lengths.tolist() == [32]
     assert inputs.seq_length.tolist() == [width]
     assert inputs.ssm_prefill_meta is None
-    assert inputs.ssm_source_state_ids.tolist() == [loaded_id]
-    assert inputs.ssm_state_meta.output_state_ids.shape == (1, width)
+    assert inputs.ssm_source_state_ids.tolist() == [[loaded_id] for _ in DEFAULT_UNIT_FAMILIES]
+    assert inputs.ssm_state_meta.family(0).output_state_ids.shape == (1, width)
     assert carrier.pd_first_token_ids == (100,)
     assert bank.loaded_input is None and seq.num_new_tokens == 1
     assert seq.sampling_param.random_seed == 42
@@ -113,12 +113,12 @@ def test_real_prefill_and_decode_have_distinct_owner_tickets_and_held_snapshots(
     inputs = prefill['inputs']
     assert prefill['running'] == seqs
     assert inputs.ssm_state_meta.partial_bank
-    assert inputs.ssm_state_meta.state_ids.tolist() == [
+    assert inputs.ssm_state_meta.family(0).state_ids.tolist() == [
         list(owner.bank_for(seq).unit_ids) + [-1] * (owner.capacity.bank_width - 1) for seq in seqs
     ]
     assert all(len(owner.bank_for(seq).unit_ids) == 1 for seq in seqs)
-    assert inputs.ssm_state_meta.input_state_ids.tolist() == [-1, -1]
-    assert inputs.ssm_state_meta.output_state_ids.tolist() == [[-1], [-1]]
+    assert inputs.ssm_state_meta.family(0).input_state_ids.tolist() == [-1, -1]
+    assert inputs.ssm_state_meta.family(0).output_state_ids.tolist() == [[-1], [-1]]
     assert inputs.state_offsets.tolist() == [1, 2]
     carrier = prefill['cache_inputs']
     assert inputs.ssm_prefill_meta.cu_seqlens.tolist() == [0, 72, 137]
@@ -130,9 +130,9 @@ def test_real_prefill_and_decode_have_distinct_owner_tickets_and_held_snapshots(
     assert decode['inputs'] is None
     ticket = decode['cache_inputs'].ssm_state_access_id
     assert ticket != carrier.ssm_state_access_id
-    assert decode['delta'].ssm_state_ids.tolist() == [list(owner.bank_for(seq).unit_ids) for seq in seqs]
+    assert decode['delta'].ssm_state_ids[0].tolist() == [list(owner.bank_for(seq).unit_ids) for seq in seqs]
     assert all(len(owner.bank_for(seq).unit_ids) == owner.capacity.bank_width for seq in seqs)
-    assert decode['delta'].ssm_state_ids[:, 0].tolist() == inputs.ssm_state_meta.state_ids[:, 0].tolist()
+    assert decode['delta'].ssm_state_ids[0][:, 0].tolist() == inputs.ssm_state_meta.family(0).state_ids[:, 0].tolist()
     assert len(owner._accesses) == 2
     original = inputs.ssm_state_meta.state_ids.clone()
     scheduler.end_session(0)
@@ -229,7 +229,8 @@ def test_real_host_packets_bind_then_decode_after_worker_batch_shrink(width, rep
     agent.ssm_state_cursor = SSMStateCursor(owner.capacity.request_slots)
     agent._prev_chunk_output = None
     inputs = agent._prepare_inputs_prefill(inputs, None)
-    torch.testing.assert_close(inputs.ssm_state_meta.input_state_ids, torch.zeros(2, device='cuda', dtype=torch.long))
+    torch.testing.assert_close(inputs.ssm_state_meta.family(0).input_state_ids,
+                               torch.zeros(2, device='cuda', dtype=torch.long))
     decoding = get_model_inputs_next_decoding(inputs, torch.zeros((1, 2 * width), device='cuda', dtype=torch.long),
                                               width, None, ssm_state_cursor=agent.ssm_state_cursor)
     maker.scheduler.activate_seqs(seqs)
@@ -262,16 +263,21 @@ def test_real_host_packets_bind_then_decode_after_worker_batch_shrink(width, rep
     previous = decoding.ssm_state_meta
     actual, *_ = agent._get_inputs_from_delta(delta, SimpleNamespace(update_delta=lambda _: None))
     assert actual.state_offsets.tolist() == [seqs[1].logical_state]
-    torch.testing.assert_close(actual.ssm_state_meta.input_state_ids, previous.input_state_ids[1:], rtol=0, atol=0)
+    torch.testing.assert_close(actual.ssm_state_meta.family(0).input_state_ids,
+                               previous.family(0).input_state_ids[1:],
+                               rtol=0,
+                               atol=0)
     torch.testing.assert_close(actual.ssm_state_meta.state_ids, delta.ssm_state_ids, rtol=0, atol=0)
-    assert not torch.isin(actual.ssm_state_meta.output_state_ids[:, :-1], actual.ssm_state_meta.input_state_ids).any()
+    assert not torch.isin(actual.ssm_state_meta.family(0).output_state_ids[:, :-1],
+                          actual.ssm_state_meta.family(0).input_state_ids).any()
     if not (replace_bank and width == 1):
-        torch.testing.assert_close(actual.ssm_state_meta.output_state_ids[:, -1], actual.ssm_state_meta.input_state_ids)
+        torch.testing.assert_close(actual.ssm_state_meta.family(0).output_state_ids[:, -1],
+                                   actual.ssm_state_meta.family(0).input_state_ids)
     assert actual.ssm_state_meta is not previous
     if frozen is not None:
-        assert frozen.unit_id not in previous.state_ids[1].tolist()
-        assert frozen.unit_id not in actual.ssm_state_meta.state_ids[0].tolist()
-        assert frozen.unit_id not in actual.ssm_state_meta.output_state_ids[0].tolist()
+        assert frozen.unit_id not in previous.family(0).state_ids[1].tolist()
+        assert frozen.unit_id not in actual.ssm_state_meta.family(0).state_ids[0].tolist()
+        assert frozen.unit_id not in actual.ssm_state_meta.family(0).output_state_ids[0].tolist()
     # Numerical operator tests are separate; this test covers actual CPU packet
     # construction, H2D, worker reindex/binding and owner snapshot lifetimes.
     torch.cuda.synchronize()
@@ -421,8 +427,8 @@ def test_real_trie_to_inputmaker_checkpoint_source_and_internal_producer_packet(
     access = owner._accesses[carrier.ssm_state_access_id]
     reference = reader.prefix_cache.pending_save.node.state_checkpoint.state_reference
     assert carrier.ssm_checkpoint_steps is None
-    assert inputs.ssm_source_state_ids.tolist() == [slot]
-    assert inputs.ssm_prefill_meta.checkpoint_ids.tolist() == [reference.unit_id]
+    assert inputs.ssm_source_state_ids.tolist() == [[slot] for _ in DEFAULT_UNIT_FAMILIES]
+    assert inputs.ssm_prefill_meta.checkpoint_ids[0].tolist() == [reference.unit_id]
     assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [64]
     assert inputs.ssm_prefill_meta.cu_seqlens.tolist() == [0, 72]
     assert inputs.history_lengths.tolist() == [2048] and inputs.seq_length.tolist() == [72]
@@ -437,8 +443,9 @@ def test_real_trie_to_inputmaker_checkpoint_source_and_internal_producer_packet(
     agent.ssm_state_cursor = SSMStateCursor(owner.capacity.request_slots)
     agent._prev_chunk_output = None
     gpu_inputs = agent._prepare_inputs_prefill(gpu_inputs, None)
-    assert gpu_inputs.ssm_state_meta.input_state_ids.tolist() == [slot]
-    assert not torch.isin(gpu_inputs.ssm_state_meta.output_state_ids, gpu_inputs.ssm_prefill_meta.checkpoint_ids).any()
+    assert gpu_inputs.ssm_state_meta.family(0).input_state_ids.tolist() == [slot]
+    assert not torch.isin(gpu_inputs.ssm_state_meta.family(0).output_state_ids,
+                          gpu_inputs.ssm_prefill_meta.checkpoint_ids[0]).any()
     assert node.state_checkpoint.pin_count == 1
     maker.state_checkpoints.publish_save(reader)
     assert not reader.prefix_cache.restore.is_selected  # Pin transferred to exact forward.
@@ -458,7 +465,7 @@ def test_partial_checkpoint_packet_copies_only_frozen_kv_tail():
     packet = _prefix_packet(maker, [reader], (144,))
     maker._bind_compact_state(packet)
     carrier = packet['cache_inputs']
-    assert packet['inputs'].ssm_source_state_ids.tolist() == [slot]
+    assert packet['inputs'].ssm_source_state_ids.tolist() == [[slot] for _ in DEFAULT_UNIT_FAMILIES]
     assert packet['inputs'].ssm_prefill_meta.checkpoint_offsets.tolist() == [64]
     assert carrier.kv_restore_plan.shape == carrier.kv_save_plan.shape == (2, 1)
     assert carrier.state_restore_plan is carrier.state_save_plan is None
@@ -568,10 +575,10 @@ def test_cold_and_skipped_checkpoint_packets_preserve_runtime_cold_binding(skip_
     payload = _prefix_packet(maker, [seq], (0 if skip_save else 72,))
     maker._bind_compact_state(payload)
     carrier = payload['cache_inputs']
-    assert payload['inputs'].ssm_source_state_ids.tolist() == [-1]
+    assert payload['inputs'].ssm_source_state_ids.tolist() == [[-1] for _ in DEFAULT_UNIT_FAMILIES]
     assert payload['inputs'].ssm_prefill_meta.is_init_token[0]
     if skip_save:
-        assert payload['inputs'].ssm_prefill_meta.checkpoint_ids.tolist() == [-1]
+        assert payload['inputs'].ssm_prefill_meta.checkpoint_ids[0].tolist() == [-1]
         assert not seq.prefix_cache.pending_save.is_pending
     else:
         assert payload['inputs'].ssm_prefill_meta.checkpoint_offsets.tolist() == [72]
@@ -623,7 +630,7 @@ def test_ordered_prefetch_preserves_first_producer_and_respects_live_reservation
     maker._bind_compact_state(second)
     next_reference = owner.bank_for(seq).pending_checkpoint
     assert next_reference is not None and next_reference.unit_id != reference.unit_id
-    assert second['inputs'].ssm_prefill_meta.checkpoint_ids.tolist() == [next_reference.unit_id]
+    assert second['inputs'].ssm_prefill_meta.checkpoint_ids[0].tolist() == [next_reference.unit_id]
     assert reference.producing and first_checkpoint.published
     assert first_checkpoint.state_reference.active
     assert len(owner._accesses) == 2
@@ -764,8 +771,8 @@ def test_same_anchor_save_cannot_replace_the_selected_source_before_binding():
     checkpoint = node.state_checkpoint
     packet = _prefix_packet(maker, [reader], (96,))
     maker._bind_compact_state(packet)
-    assert packet['inputs'].ssm_source_state_ids.tolist() == [slot]
-    assert packet['inputs'].ssm_prefill_meta.checkpoint_ids.tolist() == [-1]
+    assert packet['inputs'].ssm_source_state_ids.tolist() == [[slot] for _ in DEFAULT_UNIT_FAMILIES]
+    assert packet['inputs'].ssm_prefill_meta.checkpoint_ids[0].tolist() == [-1]
     assert node.state_checkpoint is checkpoint and checkpoint.pin_count == 1
     owner = maker.compact_state_manager
     assert owner.bank_for(reader).input_ref.unit_id == slot
@@ -845,7 +852,7 @@ def test_compact_prefill_save_alignment_preserves_chunk_progress(width, apc, sto
             inputs, carrier = packet['inputs'], packet['cache_inputs']
             assert inputs.history_lengths.tolist() == [start]
             assert inputs.seq_length.tolist() == [end - start]
-            checkpoint_id, = inputs.ssm_prefill_meta.checkpoint_ids.tolist()
+            checkpoint_id, = inputs.ssm_prefill_meta.checkpoint_ids[0].tolist()
             assert (checkpoint_id >= 0) == bool(checkpoint)
             assert seq.prefix_cache.pending_save.step == (checkpoint if apc else 0)
             metadata = packet['kv_connector_metadata']
@@ -882,7 +889,7 @@ def test_compact_prefill_save_alignment_allows_mixed_checkpoint_batch():
         inputs = packet['inputs']
         assert inputs.seq_length.tolist() == [128, 264]
         assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [0, 256]
-        checkpoint_ids = inputs.ssm_prefill_meta.checkpoint_ids.tolist()
+        checkpoint_ids = inputs.ssm_prefill_meta.checkpoint_ids[0].tolist()
         assert checkpoint_ids[0] == -1 and checkpoint_ids[1] >= 0
         assert not seqs[0].prefix_cache.pending_save.is_pending
         assert seqs[1].prefix_cache.pending_save.step == 256
@@ -908,7 +915,7 @@ def test_real_scheduler_and_inputmaker_emit_72_or_legacy_checkpoint_cut(compact)
     assert maker.has_pending_long_context_chunk() == (not compact)
     assert seq.prefix_cache.pending_save.step == 2112
     if compact:
-        assert inputs.ssm_source_state_ids.tolist() == [slot]
+        assert inputs.ssm_source_state_ids.tolist() == [[slot] for _ in DEFAULT_UNIT_FAMILIES]
         assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [64]
         assert carrier.state_restore_plan is carrier.state_save_plan is None
         ticket = carrier.ssm_state_access_id
@@ -980,7 +987,7 @@ def test_final_checkpoint_binding_survives_producer_then_releases_after_consumer
     node = seq.prefix_cache.pending_save.node
     assert ref is not None and ref.unit_id == node.state_checkpoint.slot
     assert ref.unit_id not in bank.unit_ids
-    assert first['inputs'].ssm_state_meta.state_ids.tolist() == [list(bank.unit_ids)]
+    assert first['inputs'].ssm_state_meta.family(0).state_ids.tolist() == [list(bank.unit_ids)]
     first_id = first['cache_inputs'].ssm_state_access_id
     lifecycle.publish_forward(first_id)
     # Prepare another forward BEFORE producer completion, as EngineLoop does.
@@ -1073,7 +1080,7 @@ def test_engine_loop_final_checkpoint_prefetch_has_no_future_writer(cancel):
     initial = first['inputs'].to_device('cuda')
     state = runtime.bind(initial.ssm_state_meta, initial.state_offsets, initial.history_lengths,
                          initial.ssm_source_state_ids, prefill=initial.ssm_prefill_meta)
-    assert state.output_state_ids.tolist() == [[ref.unit_id]]
+    assert state.family(0).output_state_ids.tolist() == [[ref.unit_id]]
     original_bank = initial.ssm_state_meta.state_ids.clone()
     stream = torch.cuda.Stream()
     first_done, second_done = torch.cuda.Event(), torch.cuda.Event()
@@ -1103,13 +1110,13 @@ def test_engine_loop_final_checkpoint_prefetch_has_no_future_writer(cancel):
         packet, = second
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            pool.index_fill_(0, state.output_state_ids.flatten(), 17)
+            pool.index_fill_(0, state.family(0).output_state_ids.flatten(), 17)
             runtime.advance(state, initial.state_offsets, consumed)
             first_done.record()
             inputs = packet['inputs'].to_device('cuda', non_blocking=True)
             following = runtime.bind(inputs.ssm_state_meta, inputs.state_offsets, inputs.history_lengths,
                                      inputs.ssm_source_state_ids, prefill=inputs.ssm_prefill_meta)
-            pool.index_fill_(0, following.output_state_ids.flatten(), 29)
+            pool.index_fill_(0, following.family(0).output_state_ids.flatten(), 29)
             second_done.record()
         await asyncio.to_thread(first_done.synchronize)
         return BatchedOutputs(None, None, ssm_state_access_id=first['cache_inputs'].ssm_state_access_id)
@@ -1152,7 +1159,7 @@ def test_decode_checkpoint_boundary_accounts_for_queued_output_before_cpu_append
     maker._bind_compact_state(packet)
     carrier = packet['cache_inputs']
     assert packet['inputs'] is None
-    destination = delta.ssm_checkpoint_state_ids.item()
+    destination = delta.ssm_checkpoint_state_ids[0].item()
     assert destination not in bank.unit_ids
     assert bank.input_ref.unit_id == destination
     if pending:
@@ -1182,7 +1189,7 @@ def test_bad_decode_checkpoint_packet_rejects_before_any_reservation(kind):
     delta = SimpleNamespace(max_q_seqlen=2 if kind == 'wide' else 1,
                             block_offsets=torch.zeros((1, 2), dtype=torch.long),
                             ssm_state_ids=None, ssm_checkpoint_state_ids=None)
-    delta.ssm_checkpoint_state_ids = torch.tensor([99]) if kind == 'double' else None
+    delta.ssm_checkpoint_state_ids = torch.tensor([[99] for _ in DEFAULT_UNIT_FAMILIES]) if kind == 'double' else None
     carrier = CacheCheckpointInputs(ssm_checkpoint_steps=(64 if kind == 'stale' else 128,))
     before = owner.get_num_free()
     with pytest.raises(ValueError):
@@ -1481,7 +1488,7 @@ def test_selected_failed_checkpoint_rolls_back_to_uncached_scheduler_admission(m
     assert failed == [(ticket,)]
     assert fallback['inputs'].history_lengths.tolist() == [0]
     assert fallback['inputs'].seq_length.tolist() == [136]
-    assert fallback['inputs'].ssm_source_state_ids.tolist() == [-1]
+    assert fallback['inputs'].ssm_source_state_ids.tolist() == [[-1] for _ in DEFAULT_UNIT_FAMILIES]
     assert not reader.prefix_cache.restore.is_selected
     assert not lifecycle._failed_nodes
     scheduler.end_session(1)
@@ -1536,7 +1543,7 @@ def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix, 
     maker._bind_compact_state(payload)
     carrier = payload['cache_inputs']
     assert inputs.ssm_source_state_ids is not None
-    assert inputs.ssm_source_state_ids.tolist() == [source]
+    assert inputs.ssm_source_state_ids.tolist() == [[source] for _ in DEFAULT_UNIT_FAMILIES]
     assert carrier.state_restore_plan is carrier.state_save_plan is None
     assert bank.loaded_input is None and (source in bank.unit_ids) != freeze
     runtime = SSMStateCursor(owner.capacity.request_slots)
@@ -1544,8 +1551,8 @@ def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix, 
     device_inputs.ssm_state_meta = runtime.bind(
         device_inputs.ssm_state_meta, device_inputs.state_offsets, device_inputs.history_lengths,
         source_ids=inputs.ssm_source_state_ids.cuda())
-    assert device_inputs.ssm_state_meta.input_state_ids.tolist() == [source]
-    assert (source in device_inputs.ssm_state_meta.output_state_ids.flatten().tolist()) != freeze
+    assert device_inputs.ssm_state_meta.family(0).input_state_ids.tolist() == [source]
+    assert (source in device_inputs.ssm_state_meta.family(0).output_state_ids.flatten().tolist()) != freeze
     assert len(bank.unit_ids) == (1)
     runtime.advance(device_inputs.ssm_state_meta, device_inputs.state_offsets, torch.tensor([1], device='cuda'))
     # A subsequent packet must retain device current ID, not replay the load.
@@ -1555,8 +1562,9 @@ def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix, 
     assert next_payload['inputs'].ssm_source_state_ids is None
     next_device = follow.to_device('cuda')
     rebound = runtime.bind(next_device.ssm_state_meta, next_device.state_offsets, next_device.history_lengths)
-    assert rebound.input_state_ids.tolist() == device_inputs.ssm_state_meta.output_state_ids[:, 0].tolist()
-    assert (rebound.input_state_ids.tolist() == [source]) != freeze
+    assert rebound.family(0).input_state_ids.tolist() == device_inputs.ssm_state_meta.family(
+        0).output_state_ids[:, 0].tolist()
+    assert (rebound.family(0).input_state_ids.tolist() == [source]) != freeze
     torch.cuda.synchronize()
     scheduler.end_session(0)
     owner.acknowledge(carrier.ssm_state_access_id)
@@ -1617,15 +1625,16 @@ def test_loaded_and_cold_rows_use_independent_device_source_overrides(order):
     payload = dict(inputs=inputs, delta=None, running=running, cache_inputs=None, kv_connector_metadata=None)
     maker._bind_compact_state(payload)
     carrier = payload['cache_inputs']
-    assert inputs.ssm_source_state_ids.tolist() == [source if i == 0 else -1 for i in order]
+    assert inputs.ssm_source_state_ids.tolist() == [[source if i == 0 else -1 for i in order]
+                                                    for _ in DEFAULT_UNIT_FAMILIES]
     device = inputs.to_device('cuda')
     runtime = SSMStateCursor(owner.capacity.request_slots)
     bound = runtime.bind(device.ssm_state_meta, device.state_offsets, device.history_lengths,
                          source_ids=inputs.ssm_source_state_ids.cuda())
-    assert bound.input_state_ids.tolist() == [source if i == 0 else 0 for i in order]
-    assert torch.equal(bound.output_state_ids[:, 0], bound.state_ids[:, 0])
-    assert bound.output_state_ids[order.index(0), 0] == source
-    assert (bound.output_state_ids > 0).all()
+    assert bound.family(0).input_state_ids.tolist() == [source if i == 0 else 0 for i in order]
+    assert torch.equal(bound.family(0).output_state_ids[:, 0], bound.family(0).state_ids[:, 0])
+    assert bound.family(0).output_state_ids[order.index(0), 0] == source
+    assert (bound.family(0).output_state_ids > 0).all()
     torch.cuda.synchronize()
     owner.acknowledge(carrier.ssm_state_access_id)
     for i in range(2):
@@ -1682,7 +1691,7 @@ def test_store_chunk_prefetch_exports_next_checkpoint_before_previous_ack(width,
             save, = packet['kv_connector_metadata'].save_requests
             assert save.state.boundary_tokens == end // 64 * 64
             assert save.state.forward_end == end
-            assert inputs.ssm_prefill_meta.checkpoint_ids.tolist() == [save.state.unit_id]
+            assert inputs.ssm_prefill_meta.checkpoint_ids[0].tolist() == [save.state.unit_id]
             assert save.state.unit_id not in owner.bank_for(seq).unit_ids
             assert all(save.state.unit_id != old.state.unit_id for old in saves)
             if packets:
@@ -1728,7 +1737,7 @@ def test_store_prefill_has_one_direct_producer_with_independent_trie_lease(apc, 
     request, = metadata.save_requests
     boundary = 64 if tokens <= 72 else 128
     assert request.state.boundary_tokens == boundary and request.state.forward_end == tokens
-    cp_id, = inputs.ssm_prefill_meta.checkpoint_ids.tolist()
+    cp_id, = inputs.ssm_prefill_meta.checkpoint_ids[0].tolist()
     assert request.state.unit_id == cp_id
     hashes = build_prefix_block_hashes(seq.all_ids[:tokens], 64)
     assert request.state.boundary_hash == hashes[boundary // 64 - 1]
@@ -1777,7 +1786,7 @@ def test_store_credit_exhaustion_skips_store_not_local_producer_or_request(apc):
     second = maker._make_forward_inputs(True)
     assert second['kv_connector_metadata'].save_requests == ()
     assert store._num_skipped_state_saves == 1
-    second_cp, = second['inputs'].ssm_prefill_meta.checkpoint_ids.tolist()
+    second_cp, = second['inputs'].ssm_prefill_meta.checkpoint_ids[0].tolist()
     assert (second_cp > 0) == apc
     assert owner._store_refs == 1
     scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={0}))
@@ -1984,7 +1993,7 @@ def test_decode_bank_elision_is_invalidated_by_changed_context(monkeypatch, chan
         # An out-of-bank reservation must not invalidate the bank snapshot.
         assert changed['delta'].ssm_state_ids is None
     else:
-        assert changed['delta'].ssm_state_ids.tolist() == [list(owner.bank_for(s).unit_ids) for s in seqs]
+        assert changed['delta'].ssm_state_ids[0].tolist() == [list(owner.bank_for(s).unit_ids) for s in seqs]
     owner.acknowledge(changed['cache_inputs'].ssm_state_access_id)
     for session_id in (0, 1):
         maker.scheduler.end_session(session_id)
@@ -2087,11 +2096,14 @@ def test_elided_host_delta_preserves_worker_advance_and_graph_ids(monkeypatch, w
 
     # This destination simulates graph-padded metadata. Its address stays fixed
     # across all replays, including padding poison before every iteration.
-    source = SSMStateMetadata(actual.ssm_state_meta.state_ids.clone(), actual.ssm_state_meta.input_state_ids.clone(),
-                                actual.ssm_state_meta.output_state_ids.clone())
-    destination = SSMStateMetadata(torch.empty((8, owner.capacity.bank_width), device='cuda', dtype=torch.long),
-                                     torch.empty(8, device='cuda', dtype=torch.long),
-                                     torch.empty((8, width), device='cuda', dtype=torch.long))
+    source = SSMStateMetadata(actual.ssm_state_meta.families, actual.ssm_state_meta.state_ids.clone(),
+                              actual.ssm_state_meta.input_state_ids.clone(),
+                              actual.ssm_state_meta.output_state_ids.clone())
+    destination = SSMStateMetadata(
+        actual.ssm_state_meta.families,
+        torch.empty((len(DEFAULT_UNIT_FAMILIES), 8, owner.capacity.bank_width), device='cuda', dtype=torch.long),
+        torch.empty((len(DEFAULT_UNIT_FAMILIES), 8), device='cuda', dtype=torch.long),
+        torch.empty((len(DEFAULT_UNIT_FAMILIES), 8, width), device='cuda', dtype=torch.long))
     stage_compact_state_ids(source, destination)
     captured = None
     if graph:
@@ -2127,8 +2139,8 @@ def test_elided_host_delta_preserves_worker_advance_and_graph_ids(monkeypatch, w
         else:
             stage_compact_state_ids(source, destination)
         for field in ('state_ids', 'input_state_ids', 'output_state_ids'):
-            torch.testing.assert_close(getattr(destination, field)[:2], getattr(expected, field), rtol=0, atol=0)
-            assert (getattr(destination, field)[2:] == -1).all()
+            torch.testing.assert_close(getattr(destination, field)[:, :2], getattr(expected, field), rtol=0, atol=0)
+            assert (getattr(destination, field)[:, 2:] == -1).all()
         torch.cuda.synchronize()
         owner.acknowledge(packet['cache_inputs'].ssm_state_access_id)
     for seq in seqs:
@@ -2147,7 +2159,7 @@ def test_prefetched_chunks_allocate_only_phase_units_before_any_cpu_ack(width):
         packet = maker._make_forward_inputs(True)
         packets.append(packet)
         bank = owner.bank_for(seq)
-        ids = packet['inputs'].ssm_state_meta.state_ids[0].tolist()
+        ids = packet['inputs'].ssm_state_meta.family(0).state_ids[0].tolist()
         assert len(bank.unit_ids) == count
         assert ids == list(bank.unit_ids) + [-1] * (owner.capacity.bank_width - count)
         assert packet['inputs'].history_lengths.tolist() == [history]
@@ -2155,7 +2167,8 @@ def test_prefetched_chunks_allocate_only_phase_units_before_any_cpu_ack(width):
         scheduler.activate_seqs([seq])
         maker.update_running_seqs([seq], packet['inputs'])
     assert len(owner._accesses) == 3
-    assert packets[0]['inputs'].ssm_state_meta.state_ids[0, 1:].tolist() == [-1] * (owner.capacity.bank_width - 1)
+    assert packets[0]['inputs'].ssm_state_meta.family(0).state_ids[0, 1:].tolist() == [-1] * (
+        owner.capacity.bank_width - 1)
     decode = maker._make_forward_inputs(False)
     assert len(bank.unit_ids) == owner.capacity.bank_width
     scheduler.end_session(0)
@@ -2180,7 +2193,7 @@ def test_lingering_shared_reference_is_not_proof_current_input_is_shared():
     following['inputs'].history_lengths = torch.tensor([128])
     following['inputs'].seq_length = torch.tensor([32])
     maker._bind_compact_state(following)
-    assert following['inputs'].ssm_source_state_ids.tolist() == [-1]
+    assert following['inputs'].ssm_source_state_ids.tolist() == [[-1] for _ in DEFAULT_UNIT_FAMILIES]
     assert bank.input_ref is not None and len(bank.unit_ids) == 1
     for packet in (first, following):
         owner.acknowledge(packet['cache_inputs'].ssm_state_access_id)
@@ -2381,7 +2394,7 @@ def test_replay_native_8k_hit_finishes_16k_in_one_prefill(auxiliary, width):
     inputs, carrier = packet['inputs'], packet['cache_inputs']
     assert inputs.history_lengths.tolist() == [8192]
     assert inputs.seq_length.tolist() == [8192]
-    assert inputs.ssm_source_state_ids.tolist() == [source]
+    assert inputs.ssm_source_state_ids.tolist() == [[source] for _ in DEFAULT_UNIT_FAMILIES]
     assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [7680]
     assert seq.prefix_cache.pending_save.step == 15872
     assert carrier.state_restore_plan is carrier.state_save_plan is None

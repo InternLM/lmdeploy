@@ -208,21 +208,25 @@ def _stage_ids(bank, inputs, outputs, static_bank, static_inputs, static_outputs
 def stage_compact_state_ids(source, destination):
     """Copy a submitted ID snapshot into runner-owned buffers; pad with -1.
 
-    No input mutation, allocation, payload movement or accepted-ID selection. The runner must order this fill after the
-    prior replay on its forward stream.
+    Per-family blocks are staged independently because the graph buffers pad
+    each family to ``max_batches`` rows: a flat family-major view would
+    misalign family blocks of different sizes. No input mutation, allocation, payload movement or accepted-ID
+    selection. The runner must order this fill after the prior replay on its forward stream.
     """
-    batch, bank_width = source.state_ids.shape
-    padded_batch = destination.state_ids.shape[0]
-    width = source.output_state_ids.shape[1]
-    if (batch > padded_batch or destination.state_ids.shape[1] != bank_width
-            or destination.output_state_ids.shape[1] != width):
+    families, batch, bank_width = source.state_ids.shape
+    padded_families, padded_batch, _ = destination.state_ids.shape
+    width = source.output_state_ids.shape[2]
+    if (families != padded_families or batch > padded_batch or destination.state_ids.shape[2] != bank_width
+            or destination.output_state_ids.shape[2] != width):
         raise ValueError('Compact graph staging requires matching bank/update widths and sufficient batch capacity.')
     if (source.input_state_ids.device != destination.input_state_ids.device
             or source.input_state_ids.device.type != 'cuda'):
         raise ValueError('Compact graph staging requires CUDA tables on the same device.')
     if padded_batch:
-        _stage_ids[(triton.cdiv(padded_batch, 32),)](
-            source.state_ids, source.input_state_ids, source.output_state_ids,
-            destination.state_ids, destination.input_state_ids, destination.output_state_ids,
-            B=batch, PAD_B=padded_batch, V=bank_width, W=width,
-            ROWS=32, COLS=triton.next_power_of_2(max(bank_width, width)), num_warps=4)
+        for family in range(families):
+            _stage_ids[(triton.cdiv(padded_batch, 32),)](
+                source.state_ids[family], source.input_state_ids[family], source.output_state_ids[family],
+                destination.state_ids[family], destination.input_state_ids[family],
+                destination.output_state_ids[family],
+                B=batch, PAD_B=padded_batch, V=bank_width, W=width,
+                ROWS=32, COLS=triton.next_power_of_2(max(bank_width, width)), num_warps=4)

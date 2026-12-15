@@ -7,7 +7,14 @@ import numpy as np
 import pytest
 import torch
 
-from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateCursor, SSMStateMetadata
+from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMPrefillMetadata, SSMStateCursor, SSMStateMetadata
+
+F = len(DEFAULT_UNIT_FAMILIES)
+
+
+def _fam(values):
+    """Broadcast one per-row table to every family."""
+    return values[None].expand(F, -1).contiguous()
 from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 from lmdeploy.pytorch.strategies.ar.model_inputs import (
@@ -36,24 +43,25 @@ def _inputs(batch=3, width=4, prefill=False, base=10):
 def test_prefill_to_decode_chooses_final_not_token_count(width):
     prefill = _inputs(width=width, prefill=True)
     prefill.ssm_prefill_meta = SSMPrefillMetadata.from_lengths([72] * 3, [2048] * 3).to_device('cuda')
-    prefill.ssm_source_state_ids = torch.zeros(3, device='cuda', dtype=torch.long)
+    prefill.ssm_source_state_ids = torch.zeros(F, 3, device='cuda', dtype=torch.long)
     old = prefill.ssm_state_meta
     decoding = get_model_inputs_next_decoding(prefill, torch.zeros(1, 3 * width, device='cuda', dtype=torch.long),
                                                max_q_seqlen=width, model_metas=None,
                                                ssm_state_cursor=SSMStateCursor(1100))
-    torch.testing.assert_close(decoding.ssm_state_meta.input_state_ids, old.output_state_ids[:, 0], rtol=0, atol=0)
-    assert decoding.ssm_state_meta.output_state_ids.shape == (3, width)
+    torch.testing.assert_close(decoding.ssm_state_meta.family(0).input_state_ids, old.family(0).output_state_ids[:, 0],
+                               rtol=0, atol=0)
+    assert decoding.ssm_state_meta.output_state_ids.shape == (F, 3, width)
     assert decoding.ssm_prefill_meta is decoding.ssm_source_state_ids is None
     assert decoding.history_lengths.tolist() == [2120] * 3
     torch.testing.assert_close(decoding.state_offsets, prefill.state_offsets, rtol=0, atol=0)
-    assert prefill.ssm_state_meta is old and old.output_state_ids.shape == (3, 1)
+    assert prefill.ssm_state_meta is old and old.family(0).output_state_ids.shape == (3, 1)
 
 
 @pytest.mark.parametrize('width', [1, 2, 4, 6])
 def test_actual_spec_step_uses_consumed_count_including_target_token(width):
     inputs = _inputs(width=width)
     inputs.ssm_prefill_meta = SSMPrefillMetadata.from_lengths([4] * 3, [2048] * 3).to_device('cuda')
-    inputs.ssm_source_state_ids = torch.zeros(3, device='cuda', dtype=torch.long)
+    inputs.ssm_source_state_ids = torch.zeros(F, 3, device='cuda', dtype=torch.long)
     original = inputs.ssm_state_meta
     # All rejected draft tokens still consume the initial target token.
     rejected = torch.tensor([0, width - 1, (width - 1) // 2], device='cuda')
@@ -70,14 +78,14 @@ def test_actual_spec_step_uses_consumed_count_including_target_token(width):
     assert next_inputs.ssm_prefill_meta is next_inputs.ssm_source_state_ids is None
     consumed = inputs.seq_length - rejected
     torch.testing.assert_close(steps.sampling_delta.random_offsets, 2049 + consumed, rtol=0, atol=0)
-    expected = original.output_state_ids[torch.arange(3, device='cuda'), consumed - 1]
-    torch.testing.assert_close(next_inputs.ssm_state_meta.input_state_ids, expected, rtol=0, atol=0)
+    expected = original.family(0).output_state_ids[torch.arange(3, device='cuda'), consumed - 1]
+    torch.testing.assert_close(next_inputs.ssm_state_meta.family(0).input_state_ids, expected, rtol=0, atol=0)
     torch.testing.assert_close(next_inputs.history_lengths, inputs.history_lengths + consumed, rtol=0, atol=0)
     assert consumed[1] == 1
-    assert next_inputs.ssm_state_meta.input_state_ids[1] == original.output_state_ids[1, 0]
+    assert next_inputs.ssm_state_meta.family(0).input_state_ids[1] == original.family(0).output_state_ids[1, 0]
     torch.testing.assert_close(next_inputs.state_offsets, inputs.state_offsets, rtol=0, atol=0)
     assert inputs.ssm_state_meta is original
-    torch.testing.assert_close(runtime.current_ids[inputs.state_offsets], expected, rtol=0, atol=0)
+    torch.testing.assert_close(runtime.current_ids[:, inputs.state_offsets], _fam(expected), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('width', [1, 4])
@@ -88,7 +96,7 @@ def test_merge_reindex_clone_transfer_keep_unit_and_auxiliary_identities(width, 
     inputs.ssm_state_meta = replace(inputs.ssm_state_meta, partial_bank=partial_bank)
     other.ssm_state_meta = replace(other.ssm_state_meta, partial_bank=other_partial)
     merged = merge_model_inputs(inputs, other)
-    assert merged.ssm_state_meta.state_ids.shape == (5, width + 1)
+    assert merged.ssm_state_meta.state_ids.shape == (F, 5, width + 1)
     assert merged.ssm_state_meta.partial_bank == (partial_bank or other_partial)
     expected_aux = torch.cat((inputs.state_offsets, other.state_offsets))
     torch.testing.assert_close(merged.state_offsets, expected_aux, rtol=0, atol=0)
@@ -101,21 +109,24 @@ def test_merge_reindex_clone_transfer_keep_unit_and_auxiliary_identities(width, 
     for field in fields(SSMStateMetadata):
         value = getattr(merged.ssm_state_meta, field.name)
         if isinstance(value, torch.Tensor):
-            torch.testing.assert_close(getattr(selected.ssm_state_meta, field.name), value[indices], rtol=0, atol=0)
+            torch.testing.assert_close(getattr(selected.ssm_state_meta, field.name), value[:, indices], rtol=0, atol=0)
         else:
             assert getattr(selected.ssm_state_meta, field.name) == value
     torch.testing.assert_close(selected.state_offsets, expected_aux[indices], rtol=0, atol=0)
     assert selected.clone().ssm_state_meta is selected.ssm_state_meta
     moved = selected.to_device('cpu').to_device('cuda')
     for field in fields(SSMStateMetadata):
-        torch.testing.assert_close(getattr(moved.ssm_state_meta, field.name),
-                                   getattr(selected.ssm_state_meta, field.name), rtol=0, atol=0)
+        value = getattr(selected.ssm_state_meta, field.name)
+        if not isinstance(value, torch.Tensor):
+            assert getattr(moved.ssm_state_meta, field.name) == value
+            continue
+        torch.testing.assert_close(getattr(moved.ssm_state_meta, field.name), value, rtol=0, atol=0)
     moved.record_stream(torch.cuda.current_stream())
     with pytest.raises(ValueError, match='compact and legacy'):
         merge_model_inputs(inputs, other.clone(ssm_state_meta=None))
     # One-shot checkpoints are intentionally absent from persistent metadata.
     assert {f.name for f in fields(SSMStateMetadata)} == {
-        'state_ids', 'input_state_ids', 'output_state_ids', 'partial_bank'
+        'families', 'state_ids', 'input_state_ids', 'output_state_ids', 'partial_bank'
     }
 
 
@@ -147,7 +158,7 @@ def test_standard_mtp_draft_does_not_inherit_target_unit_metadata(prefill):
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
     inputs = _inputs(width=4, prefill=prefill)
     inputs.ssm_prefill_meta = SSMPrefillMetadata.from_lengths([inputs.max_q_seqlen] * 3, [2048] * 3).to_device('cuda')
-    inputs.ssm_source_state_ids = torch.zeros(3, device='cuda', dtype=torch.long)
+    inputs.ssm_source_state_ids = torch.zeros(F, 3, device='cuda', dtype=torch.long)
     original = inputs.ssm_state_meta
     extra = ARSpecExtraInputs(next_token_ids=torch.ones(3, device='cuda', dtype=torch.long),
                               last_token_indices=inputs.seq_length.cumsum(0) - 1)
@@ -166,7 +177,7 @@ def test_chunk_continuation_selects_final_or_empty_input_without_host_readback(m
     current = _inputs(batch=3, width=width, prefill=True, base=100).ssm_state_meta
     lengths = torch.tensor([0, 72, 4096], device='cuda')
     snapshots = [t.clone() for obj in (previous, current)
-                 for t in (obj.state_ids, obj.input_state_ids, obj.output_state_ids)]
+                 for t in (obj.family(0).state_ids, obj.family(0).input_state_ids, obj.family(0).output_state_ids)]
     cursor = SSMStateCursor(4)
     requests = torch.arange(1, 4, device='cuda')
 
@@ -178,11 +189,11 @@ def test_chunk_continuation_selects_final_or_empty_input_without_host_readback(m
             patch.setattr(torch.Tensor, name, forbidden)
         cursor.advance(previous, requests, (lengths > 0).long())
         continued = cursor.bind(current, requests, lengths)
-    expected = torch.cat((previous.input_state_ids[:1], previous.output_state_ids[1:, 0]))
-    torch.testing.assert_close(continued.input_state_ids, expected, rtol=0, atol=0)
-    torch.testing.assert_close(continued.output_state_ids, current.state_ids[:, :1], rtol=0, atol=0)
-    for original, saved in zip((t for obj in (previous, current)
-                                for t in (obj.state_ids, obj.input_state_ids, obj.output_state_ids)), snapshots):
+    expected = torch.cat((previous.family(0).input_state_ids[:1], previous.family(0).output_state_ids[1:, 0]))
+    torch.testing.assert_close(continued.family(0).input_state_ids, expected, rtol=0, atol=0)
+    torch.testing.assert_close(continued.family(0).output_state_ids, current.family(0).state_ids[:, :1], rtol=0, atol=0)
+    for original, saved in zip((t for obj in (previous, current) for t in (
+            obj.family(0).state_ids, obj.family(0).input_state_ids, obj.family(0).output_state_ids)), snapshots):
         torch.testing.assert_close(original, saved, rtol=0, atol=0)
 
 
@@ -199,7 +210,7 @@ def test_compact_transition_requires_cursor(transition):
 def test_cursor_rebind_rejects_changed_bank_geometry():
     cursor = SSMStateCursor(4)
     current = _inputs(batch=3, width=4).ssm_state_meta
-    for bank in (current.state_ids[:1], current.state_ids[:, :1].contiguous()):
+    for bank in (current.state_ids[:, :1], current.state_ids[0].contiguous()):
         with pytest.raises(ValueError, match='bank capacity or batch rows'):
             cursor.rebind(current, bank)
 
@@ -208,7 +219,7 @@ def test_prefill_interior_checkpoint_uses_final_host_reservations():
     plan = SSMPrefillMetadata.from_lengths([137, 79, 0], [0, 0, 0],
                                            checkpoint_ids=[1, 1, -1], checkpoint_offsets=[64, 79, 0])
     assert plan.needs_interior_checkpoint
-    terminal = replace(plan, checkpoint_ids=torch.tensor([-1, 5, -1]))
+    terminal = replace(plan, checkpoint_ids=_fam(torch.tensor([-1, 5, -1])))
     assert not terminal.needs_interior_checkpoint
     assert not terminal.to_device('meta').needs_interior_checkpoint
     assert plan.to_device('meta').needs_interior_checkpoint
@@ -223,11 +234,11 @@ def test_one_forward_model_metadata_pickle_transfer_and_stream(monkeypatch):
     inputs = _inputs(prefill=True)
     inputs.ssm_prefill_meta = SSMPrefillMetadata.from_lengths([72] * 3, [2048] * 3,
         checkpoint_ids=[7, 8, 9], checkpoint_offsets=[64] * 3).to_device('cuda')
-    inputs.ssm_source_state_ids = torch.tensor([-1, 0, 7], device='cuda')
+    inputs.ssm_source_state_ids = _fam(torch.tensor([-1, 0, 7], device='cuda'))
     restored = pickle.loads(pickle.dumps(inputs.to_device('cpu')))
-    assert restored.ssm_prefill_meta.checkpoint_ids.tolist() == [7, 8, 9]
+    assert restored.ssm_prefill_meta.checkpoint_ids[0].tolist() == [7, 8, 9]
     assert restored.ssm_prefill_meta.checkpoint_offsets.tolist() == [64] * 3
-    assert restored.ssm_source_state_ids.tolist() == [-1, 0, 7]
+    assert restored.ssm_source_state_ids.tolist() == [[-1, 0, 7]] * F
     moved = restored.to_device('meta')
     assert moved.ssm_prefill_meta.cu_seqlens.device.type == 'meta'
     assert moved.ssm_prefill_meta.checkpoint_ids.device.type == 'meta'
@@ -241,7 +252,7 @@ def test_one_forward_model_metadata_pickle_transfer_and_stream(monkeypatch):
         if isinstance(tensor, torch.Tensor):
             assert id(tensor) in recorded
     for invalid in (inputs.ssm_source_state_ids.int(), inputs.ssm_source_state_ids[None],
-                    inputs.ssm_source_state_ids[::2]):
+                    inputs.ssm_source_state_ids[:, ::2]):
         with pytest.raises(ValueError, match='contiguous per-request int64'):
             inputs.clone(ssm_source_state_ids=invalid)
 
@@ -270,40 +281,41 @@ def test_step_inputs_apply_delta_reindexes_then_rebinds(monkeypatch, width, chec
     steps.stopping_criteria = SimpleNamespace(update=lambda delta: None)
     steps.extra_inputs = SimpleNamespace(update=lambda delta: None)
     indices = torch.tensor([2, 0], device='cuda')
-    bank = (old.state_ids[indices] + 50).contiguous()
-    destinations = torch.tensor([150, 151], device='cuda') if checkpoint else None
+    bank = (old.state_ids.index_select(1, indices) + 50).contiguous()
+    destinations = _fam(torch.tensor([150, 151], device='cuda')) if checkpoint else None
     delta = ModelInputsDelta(indices, inputs.block_offsets[indices], np.array([2, 0]), width, 2120, 4240,
                              ssm_state_ids=bank, ssm_checkpoint_state_ids=destinations)
     # Decode destinations belong to this delta, not retained model state.
     steps.apply_delta(delta)
     current = steps.model_inputs.ssm_state_meta
     assert not current.partial_bank and old.partial_bank
-    torch.testing.assert_close(current.input_state_ids, old.input_state_ids[indices], rtol=0, atol=0)
+    torch.testing.assert_close(current.family(0).input_state_ids, old.family(0).input_state_ids[indices], rtol=0, atol=0)
     torch.testing.assert_close(current.state_ids, bank, rtol=0, atol=0)
     torch.testing.assert_close(steps.model_inputs.state_offsets, inputs.state_offsets[indices], rtol=0, atol=0)
     assert steps.model_inputs.ssm_prefill_meta is steps.model_inputs.ssm_source_state_ids is None
     assert torch.all(cursor.current_ids == -1), 'rebind must not advance the current-state ledger'
     if checkpoint:
-        torch.testing.assert_close(current.output_state_ids[:, 0], destinations, rtol=0, atol=0)
+        torch.testing.assert_close(current.family(0).output_state_ids[:, 0], destinations[0], rtol=0, atol=0)
     else:
-        assert torch.isin(current.output_state_ids, bank).all()
+        assert torch.isin(current.family(0).output_state_ids, bank[0]).all()
     assert inputs.ssm_state_meta is old
 
 
 def test_delta_decode_destinations_pickle_device_and_stream(monkeypatch):
     import pickle
     delta = ModelInputsDelta(torch.tensor([0]), torch.zeros(1, 1, dtype=torch.long), np.array([0]), 1, 64, 64,
-                             ssm_state_ids=torch.tensor([[10]]), ssm_checkpoint_state_ids=torch.tensor([7]))
+                             ssm_state_ids=torch.tensor([[10]])[None].expand(F, -1, -1).contiguous(),
+                             ssm_checkpoint_state_ids=torch.full((F, 1), 7, dtype=torch.long))
     restored = pickle.loads(pickle.dumps(delta))
-    assert restored.ssm_checkpoint_state_ids.tolist() == [7]
+    assert restored.ssm_checkpoint_state_ids.tolist() == [[7]] * F
     assert restored.to_device('meta').ssm_checkpoint_state_ids.device.type == 'meta'
     gpu = restored.to_device('cuda')
     recorded = []
     monkeypatch.setattr(torch.Tensor, 'record_stream', lambda self, stream: recorded.append(id(self)))
     gpu.record_stream(object())
     assert id(gpu.ssm_checkpoint_state_ids) in recorded
-    ids = torch.tensor([7, 8, 9])
-    for invalid in (ids.int(), ids[None], ids[::2]):
+    ids = torch.full((F, 3), 7, dtype=torch.long)
+    for invalid in (ids.int(), ids[:, None], ids[:, ::2]):
         with pytest.raises(ValueError, match='contiguous per-request int64'):
             replace(delta, ssm_checkpoint_state_ids=invalid)
 
@@ -314,7 +326,7 @@ def test_mtp_proposer_drops_target_one_forward_metadata():
     inputs = _inputs(prefill=True)
     plan = SSMPrefillMetadata.from_lengths([inputs.max_q_seqlen] * 3, [2048] * 3).to_device('cuda')
     inputs.ssm_prefill_meta = plan
-    inputs.ssm_source_state_ids = torch.zeros(3, device='cuda', dtype=torch.long)
+    inputs.ssm_source_state_ids = torch.zeros(F, 3, device='cuda', dtype=torch.long)
     tokens = torch.zeros(3, device='cuda', dtype=torch.long)
     output = BaseSpecProposer.update_inputs_decoding(
         object(), inputs, SimpleNamespace(num_rejected_tokens=None), tokens[None], None, None)

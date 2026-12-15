@@ -180,7 +180,7 @@ class ModelInputsDelta:
 
     def __post_init__(self):
         ids = self.ssm_checkpoint_state_ids
-        if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
+        if ids is not None and (ids.ndim != 2 or ids.dtype != torch.int64 or not ids.is_contiguous()):
             raise ValueError('Compact decode binding requires contiguous per-request int64 IDs.')
 
     @property
@@ -268,7 +268,7 @@ class ModelInputs:
 
     def __post_init__(self):
         ids = self.ssm_source_state_ids
-        if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
+        if ids is not None and (ids.ndim != 2 or ids.dtype != torch.int64 or not ids.is_contiguous()):
             raise ValueError('Compact source binding requires contiguous per-request int64 IDs.')
 
     def step(self,

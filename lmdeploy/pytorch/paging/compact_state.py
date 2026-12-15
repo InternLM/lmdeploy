@@ -5,10 +5,17 @@ Private banks belong to requests. Checkpoints remove write permission before pub
 accesses independently delay recycling. The caller reports *actual* forward/I/O completion, not dispatch completion.
 """
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
+import numpy as np
+import torch
+
+from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES
 from lmdeploy.pytorch.config import SSMStateCapacity
+from lmdeploy.pytorch.consts import FAMILY_STATE_AUX
+from lmdeploy.pytorch.paging.state_translation import StateTranslationTable
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.messages import SchedulerSequence
@@ -141,11 +148,17 @@ class SSMStateManager:
     checkpoint-format conversion.
     """
 
-    def __init__(self, capacity: SSMStateCapacity):
+    def __init__(self, capacity: SSMStateCapacity, families: 'Sequence[str]' = DEFAULT_UNIT_FAMILIES, *,
+                 auxiliary_family: bool = False):
         # Imported here so state_manager can expose the mutually exclusive
         # construction branch without a module-level cycle.
         from .state_manager import StateAllocator
 
+        self.families = tuple(families)
+        # Row 0 is the zero-state slot; the table stays identity until a
+        # family-aware allocator reroutes physical ids (PR-C3).
+        table_families = (*self.families, FAMILY_STATE_AUX) if auxiliary_family else self.families
+        self.translation = StateTranslationTable(capacity.num_units + 1, table_families)
         self.capacity = capacity
         self.allocator = StateAllocator(max(0, capacity.num_units - 1), offset=1)
         self._units: dict[int, _Unit] = {}
@@ -799,7 +812,16 @@ class SSMStateManager:
     def _recycle(self, unit: _Unit) -> None:
         if unit.bank is None and not unit.accesses and not any(unit.holders.values()):
             del self._units[unit.unit_id]
+            self.translation.release(unit.unit_id)
             self.allocator.free(unit.unit_id)
+
+    def translate(self, family: str, ids) -> np.ndarray:
+        """Thin forward to the host translation table."""
+        return self.translation.translate(family, ids)
+
+    def translate_tensor(self, family: str, tensor: torch.Tensor) -> torch.Tensor:
+        """Thin forward to the host translation table."""
+        return self.translation.translate_tensor(family, tensor)
 
     def _retire_bank(self, bank: StateBank) -> None:
         if bank.closing and not bank.accesses:

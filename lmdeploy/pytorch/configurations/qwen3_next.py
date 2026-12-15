@@ -107,9 +107,9 @@ def configure_gdn_replayssm(cfg,
         *runtime_specs,
         replace(conv_spec, name=GDN_REPLAY_SHARED_CONV_CACHE_NAME,
                 shape=(conv_spec.shape[0], hf_config.linear_conv_kernel_dim - 1),
-                prefix_checkpoint=True, store_cacheable=True),
+                prefix_checkpoint=True, store_cacheable=True, family='conv'),
         replace(recurrent_spec, name=GDN_REPLAY_SHARED_STATE_CACHE_NAME,
-                prefix_checkpoint=True, store_cacheable=True),
+                prefix_checkpoint=True, store_cacheable=True, family='rec'),
     ]
     cfg.states_shapes = [(tuple(spec.shape), spec.dtype) for spec in cfg.state_cache_specs]
     # Shared exact checkpoints use unit IDs; Replay runtime uses auxiliary IDs.

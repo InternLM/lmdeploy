@@ -6,10 +6,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from lmdeploy.pytorch.compact_state import SSMStateMetadata as _SSMStateMetadata
+from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
+
 
 def contiguous_reference(impl, mixed, gate, beta, weight, bias, alog, dtbias, conv, state, meta, heads):
     from lmdeploy.pytorch.backends.cuda.causal_conv1d import CausalConv1dTilelangImpl
-    ids = meta.ssm_state_meta
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_REC
+    ids = meta.ssm_state_meta.family(FAMILY_STATE_UNIT_REC)
     batch, width = ids.output_state_ids.shape
     mixed = CausalConv1dTilelangImpl.forward_indexed(mixed, weight, bias, conv, meta, 'silu')
     q, k, v = [x.unflatten(-1, (heads, 128)).contiguous() for x in mixed.split(heads * 128, dim=-1)]
@@ -50,7 +54,8 @@ def test_compact_decode_qkv_views_full_backing_and_graph(monkeypatch, batch, hea
         src[-1] = -1
         dst[-1].fill_(-1)
     meta = SimpleNamespace(is_decoding=True,
-                           ssm_state_meta=SimpleNamespace(input_state_ids=src, output_state_ids=dst))
+                           ssm_state_meta=_SSMStateMetadata.identical(
+                               (FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), dst, src, dst))
     args = (mixed, gate, beta, weight, bias, alog, dtbias)
     expected = contiguous_reference(impl, *args, ref_conv[:, 1], ref_state[:, 1], meta, heads)
     actual = impl.forward(*args, actual_conv[:, 1], actual_state[:, 1], meta, heads, 128, -5.)

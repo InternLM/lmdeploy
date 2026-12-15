@@ -1,7 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import numpy as np
 
+from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES
 from lmdeploy.pytorch.config import CacheConfig
+from lmdeploy.pytorch.consts import FAMILY_STATE_AUX
 from lmdeploy.pytorch.messages import SchedulerSequence
 
 from .compact_state import SSMStateManager
@@ -147,7 +149,9 @@ def build_state_manager(cache_config: CacheConfig) -> StateManager | SSMStateMan
     """Select one state owner before allocation; never instantiate both
     pools."""
     if cache_config.compact_state_capacity is not None:
-        return SSMStateManager(cache_config.compact_state_capacity)
+        families = getattr(cache_config, 'state_families', None) or DEFAULT_UNIT_FAMILIES
+        return SSMStateManager(cache_config.compact_state_capacity, families,
+                               auxiliary_family=FAMILY_STATE_AUX in families)
     # state is different from block, we always reserve one state for system use
     num_reserved = 1
     num_state_caches = cache_config.num_state_caches

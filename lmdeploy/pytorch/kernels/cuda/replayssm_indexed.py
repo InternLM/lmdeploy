@@ -30,15 +30,19 @@ def _copy_state(runtime, shared, slots, units, histories,
 
 
 def restore_replay_checkpoint(state, metadata):
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_REC
     runtime, shared = state.checkpoint, state.shared_checkpoint
-    _copy_checkpoint(runtime, shared, metadata.origin_state_ids, metadata.ssm_state_meta.input_state_ids,
+    _copy_checkpoint(runtime, shared, metadata.origin_state_ids,
+                     metadata.ssm_state_meta.family(FAMILY_STATE_UNIT_REC).input_state_ids,
                      metadata.history_lengths, restore=True)
 
 
 def export_replay_checkpoint(state, metadata):
     """AR force-flush has materialized the current exact boundary."""
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_REC
     _copy_checkpoint(state.checkpoint, state.shared_checkpoint, metadata.origin_state_ids,
-                     metadata.ssm_state_meta.output_state_ids[:, 0], metadata.history_lengths, restore=False)
+                     metadata.ssm_state_meta.family(FAMILY_STATE_UNIT_REC).output_state_ids[:, 0],
+                     metadata.history_lengths, restore=False)
 
 
 def _copy_checkpoint(runtime, shared, slots, units, histories, *, restore):
@@ -115,12 +119,14 @@ def replay_conv_boundaries(x: torch.Tensor, state, metadata, width: int):
     if shared.shape[1:] != (runtime.shape[1], width - 1):
         raise ValueError('Shared Replay conv checkpoint must contain W-1 chronological inputs.')
     decode = metadata.is_decoding
-    prefill = metadata.ssm_prefill_meta
-    cp_ids = metadata.ssm_state_meta.output_state_ids[:, 0] if decode else prefill.checkpoint_ids
-    cp_offsets = None if decode else prefill.checkpoint_offsets
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV
+    conv_ids = metadata.ssm_state_meta.family(FAMILY_STATE_UNIT_CONV)
+    conv_prefill = None if decode else metadata.ssm_prefill_meta.family(FAMILY_STATE_UNIT_CONV)
+    cp_ids = conv_ids.output_state_ids[:, 0] if decode else conv_prefill.checkpoint_ids
+    cp_offsets = None if decode else conv_prefill.checkpoint_offsets
     _conv_boundaries[(metadata.origin_state_ids.numel(), triton.cdiv(runtime.shape[1], 128))](
-        x, runtime, shared, metadata.origin_state_ids, metadata.ssm_state_meta.input_state_ids,
-        metadata.history_lengths, None if decode else prefill.cu_seqlens, cp_ids, cp_offsets,
+        x, runtime, shared, metadata.origin_state_ids, conv_ids.input_state_ids,
+        metadata.history_lengths, None if decode else conv_prefill.cu_seqlens, cp_ids, cp_offsets,
         x.stride(1), x.stride(2), *runtime.stride(), *shared.stride(), runtime.shape[1], width,
         runtime.shape[-1], runtime.shape[0], shared.shape[0], state.cursor.Tmax > 1,
         decode, cp_ids is not None, 128)

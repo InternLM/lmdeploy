@@ -286,11 +286,11 @@ def model_forward(
 
         if replay_enabled and context.ssm_state_meta is not None:
             if context.is_decoding and model_config.model_paradigm == 'ar':
-                context.replayssm_force_flush = context.ssm_state_meta.output_state_ids[:, 0] > 0
+                context.replayssm_force_flush = context.ssm_state_meta.family(0).output_state_ids[:, 0] > 0
             elif not context.is_decoding:
                 from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm import reset_gdn_replayssm_cursor
                 # Fresh/restore discards the previous slot occupant, but continuation must fold its accepted history.
-                reset = (inputs.history_lengths == 0) | (context.ssm_state_meta.input_state_ids > 0)
+                reset = (inputs.history_lengths == 0) | (context.ssm_state_meta.family(0).input_state_ids > 0)
                 reset_gdn_replayssm_cursor(context.named_state_caches[GDN_REPLAY_CURSOR_CACHE_NAME],
                                            torch.where(reset, context.state_offsets, -1))
 
@@ -1143,7 +1143,7 @@ class BaseModelAgent:
             # on the GPU so every rank saves exactly the same accepted prefix.
             dist.broadcast(mask, src=dist.get_global_rank(group, 0), group=group)
         if inputs.ssm_state_meta is not None:
-            outputs = inputs.ssm_state_meta.output_state_ids
+            outputs = inputs.ssm_state_meta.family(0).output_state_ids
             rows = plan[0]
             offsets = (plan[1] - inputs.history_lengths[rows] - 1).clamp(0, outputs.shape[1] - 1)
             plan[2].copy_(outputs[rows, offsets])
@@ -1392,7 +1392,7 @@ class BaseModelAgent:
             batched_output.kv_connector_output = connector_output
             batched_output.ssm_state_access_id = ssm_state_access_id
             if pd_export:
-                ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
+                ids = (inputs.ssm_state_meta.family(0).output_state_ids[:, 0] if inputs.ssm_state_meta is not None
                        else torch.empty(0, dtype=torch.long, device=self.device))
                 batched_output.pd_state_ids = ids.unsqueeze(0)
             if ssm_state_access_id is None:
@@ -1910,8 +1910,9 @@ class BaseModelAgent:
                                        StateCacheEngine(self.cache_config, self.model_config))
             plan = self.state_cache_engine.compact_plan
             if plan is not None and plan.unit_specs:
-                from lmdeploy.pytorch.compact_state import SSMStateCursor
-                self.ssm_state_cursor = SSMStateCursor(plan.capacity.request_slots, self.device)
+                from lmdeploy.pytorch.compact_state import SSMStateCursor, unit_state_families
+                self.ssm_state_cursor = SSMStateCursor(plan.capacity.request_slots, self.device,
+                                                       families=unit_state_families(self.model_config))
                 self.step_inputs.ssm_state_cursor = self.ssm_state_cursor
                 self.make_dummy_meta.compact_bank_width = plan.capacity.bank_width
                 self.make_dummy_meta.compact_auxiliary_runtime = plan.capacity.runtime_is_auxiliary
