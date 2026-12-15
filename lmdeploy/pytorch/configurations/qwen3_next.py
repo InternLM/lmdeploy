@@ -3,6 +3,7 @@ from dataclasses import replace
 
 import torch
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.config import StateCacheSpec, validate_replayssm_config
 from lmdeploy.pytorch.consts import (
     GDN_CONV_STATE_CACHE_NAME,
@@ -117,6 +118,27 @@ def configure_gdn_replayssm(cfg,
     cfg.enable_replayssm = True
 
 
+def qwen3_next_state_cache_specs(hf_config, *, tp: int, dtype: torch.dtype) -> list[StateCacheSpec]:
+    """Indexed compact state declaration (DESIGN §2.2, exact-boundary conv).
+
+    Conv width is ``linear_conv_kernel_dim - 1`` (indexed convention, same as
+    qwen3_5); recurrent keeps the per-head view.
+    """
+    head_k_dim = hf_config.linear_key_head_dim
+    head_v_dim = hf_config.linear_value_head_dim
+    num_v_heads = hf_config.linear_num_value_heads // tp
+    num_k_heads = hf_config.linear_num_key_heads // tp
+    key_dim = head_k_dim * num_k_heads
+    value_dim = head_v_dim * num_v_heads
+    conv_dim = key_dim * 2 + value_dim
+    num_delta_layers = hf_config.layer_types.count('linear_attention')
+    return [
+        StateCacheSpec('state_0', (num_delta_layers, conv_dim, hf_config.linear_conv_kernel_dim - 1), dtype,
+                       family='conv'),
+        StateCacheSpec('state_1', (num_delta_layers, num_v_heads, head_v_dim, head_k_dim), dtype, family='rec'),
+    ]
+
+
 class Qwen3NextModelConfigBuilder(AutoModelConfigBuilder):
 
     @classmethod
@@ -153,6 +175,18 @@ class Qwen3NextModelConfigBuilder(AutoModelConfigBuilder):
         recurrent_state_shape = (num_delta_layers, num_v_heads, head_v_dim, head_k_dim)
         dtype = torch.bfloat16
         cfg.states_shapes = [(conv_state_shape, dtype), (recurrent_state_shape, dtype)]
+        # Unified block pool indexed declaration (DESIGN §2.2). The switch is
+        # read once here; env 装配层 reads it once and may pass it explicitly.
+        mode = kwargs.get('unified_pool_mode')
+        if mode is None:
+            mode = _envs.unified_pool_mode
+        device_type = kwargs.get('device_type', 'auto')
+        indexed = (mode != 'off' and device_type in ('cuda', 'auto') and not is_draft_model
+                   and not enable_replayssm and hf_config.model_type == 'qwen3_next')
+        cfg.state_cache_is_indexed = indexed
+        if indexed:
+            cfg.state_cache_specs = qwen3_next_state_cache_specs(hf_config, tp=tp, dtype=dtype)
+            cfg.states_shapes = [(tuple(spec.shape), spec.dtype) for spec in cfg.state_cache_specs]
         cfg.is_gated_delta = True
         cfg.check_env_func = _check_env_qwen3_next
         configure_gdn_replayssm(

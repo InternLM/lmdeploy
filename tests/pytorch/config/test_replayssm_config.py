@@ -361,8 +361,13 @@ def test_qwen_next_replayssm_is_target_only(enabled, draft):
                          layer_types=['linear_attention'] * 3 + ['full_attention'],
                          linear_key_head_dim=64, linear_value_head_dim=128,
                          linear_num_key_heads=4, linear_num_value_heads=8)
-    baseline = Qwen3NextModelConfigBuilder.build(hf, enable_replayssm=False, is_draft_model=draft)
-    cfg = Qwen3NextModelConfigBuilder.build(hf, enable_replayssm=enabled, is_draft_model=draft)
+    # This test pins the legacy (non-unified-pool) ring declaration; the
+    # indexed compact declaration for LMDEPLOY_UNIFIED_POOL=auto is covered by
+    # tests/pytorch/configurations/test_qwen3_next_indexed.py.
+    baseline = Qwen3NextModelConfigBuilder.build(hf, enable_replayssm=False, is_draft_model=draft,
+                                                 unified_pool_mode='off')
+    cfg = Qwen3NextModelConfigBuilder.build(hf, enable_replayssm=enabled, is_draft_model=draft,
+                                            unified_pool_mode='off')
     assert cfg.enable_replayssm == (enabled and not draft)
     assert bool(cfg.state_cache_specs) == (enabled and not draft)
     assert cfg.state_cache_is_indexed == (enabled and not draft)
