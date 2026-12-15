@@ -160,7 +160,17 @@ def test_hybrid_eager_uses_padded_deepgemm(monkeypatch):
         assert impl._gemm(x, None, None) is x
 
 
-@pytest.mark.usefixtures('hybrid_warmup_manager')
+@pytest.fixture
+def cpu_warmup_tensors(monkeypatch):
+    empty = torch.empty
+
+    def cpu_empty(*args, device, **kwargs):
+        return empty(*args, device='cpu', **kwargs)
+
+    monkeypatch.setattr(torch, 'empty', cpu_empty)
+
+
+@pytest.mark.usefixtures('hybrid_warmup_manager', 'cpu_warmup_tensors')
 def test_hybrid_warmup_resets_on_error(monkeypatch):
     from lmdeploy.pytorch.backends.cuda import blockedf8_modules as modules
     from lmdeploy.pytorch.backends.cuda.warmup_manager import WarmupMeta
@@ -177,34 +187,98 @@ def test_hybrid_warmup_resets_on_error(monkeypatch):
     assert not impl._warmup_swapab
 
 
-@pytest.mark.usefixtures('hybrid_warmup_manager')
+@pytest.mark.usefixtures('hybrid_warmup_manager', 'cpu_warmup_tensors')
+@pytest.mark.parametrize('eager_mode', [False, True])
 @pytest.mark.parametrize(('max_num_tokens', 'small_m', 'aligned_m'), [
     (8192, [1, 4, 8, 12, 15, 16], list(range(128, 8193, 128))),
     (10, [1, 4, 8, 10], [128]),
     (129, [1, 4, 8, 12, 15, 16], [128, 256]),
 ])
-def test_hybrid_warmup_token_counts(monkeypatch, max_num_tokens, small_m, aligned_m):
+def test_hybrid_warmup_token_counts(monkeypatch, eager_mode, max_num_tokens, small_m, aligned_m):
     from lmdeploy.pytorch.backends.cuda import blockedf8_modules
     from lmdeploy.pytorch.backends.cuda.warmup_manager import WarmupMeta
 
     impl = blockedf8_modules.HopperHybridSmallMLinearBlockedF8Impl(128, 128, 128)
-    empty = torch.empty
-
-    def cpu_empty(*args, device, **kwargs):
-        return empty(*args, device='cpu', **kwargs)
-
     calls = []
-    monkeypatch.setattr(torch, 'empty', cpu_empty)
     monkeypatch.setattr(impl, '_gemm', lambda x, weight, scale: calls.append((x.size(0), impl._warmup_swapab)))
 
-    impl.warmup(WarmupMeta(max_num_tokens=max_num_tokens, max_batch_size=1, dtype=torch.bfloat16))
+    meta = WarmupMeta(max_num_tokens=max_num_tokens, max_batch_size=1, dtype=torch.bfloat16, eager_mode=eager_mode)
+    impl.warmup(meta)
 
+    if eager_mode:
+        small_m = []
     assert calls[:len(small_m)] == [(m, True) for m in small_m]
     assert sorted(calls[len(small_m):]) == [(m, False) for m in aligned_m]
 
 
+@pytest.mark.usefixtures('hybrid_warmup_manager')
+def test_hybrid_narrow_n_bn16_pdl_gating_and_warmup_cutoff(monkeypatch):
+    import importlib
+
+    from lmdeploy.pytorch.backends.cuda import blockedf8_modules
+    from lmdeploy.pytorch.backends.cuda.warmup_manager import WarmupMeta
+
+    cuda_utils = importlib.import_module('lmdeploy.pytorch.kernels.cuda.utils')
+    monkeypatch.setattr(cuda_utils, 'get_device_props', lambda dev=None: {'multi_processor_count': 132})
+
+    # Narrow-N long-K (e.g. down_proj 17408->5120) enables BN16 for M=9..16; wide-N long-K stays DeepGEMM.
+    narrow_long_k = blockedf8_modules.HopperHybridSmallMLinearBlockedF8Impl(17408, 5120, 128)
+    wide_long_k = blockedf8_modules.HopperHybridSmallMLinearBlockedF8Impl(17408, 12288, 128)
+    assert narrow_long_k._use_swapab_bn(8) == 8
+    assert narrow_long_k._use_swapab_bn(16) == 16
+    assert narrow_long_k._use_swapab_bn(17) == 0
+    assert wide_long_k._use_swapab_bn(8) == 8
+    assert wide_long_k._use_swapab_bn(9) == 0
+
+    # Single-wave quant_fp8 PDL gating: K=5120 -> 10 CTAs/row -> cutoff M=6 on 132-SM H200.
+    impl = blockedf8_modules.HopperHybridSmallMLinearBlockedF8Impl(5120, 4096, 128)
+    impl.pdl_enabled = True
+    assert impl._quant_pdl_max_m() == 6
+    assert impl._allow_quant_pdl(6) is True
+    assert impl._allow_quant_pdl(7) is False
+
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+    narrow_long_k.pdl_enabled = True
+    assert narrow_long_k._quant_pdl_max_m() == 1
+    launches = []
+    monkeypatch.setattr(narrow_long_k, '_fp8_gemm_nt_swapab', lambda *args, **kw: launches.append(kw))
+    monkeypatch.setattr(blockedf8_modules, 'quant_fp8', lambda x, *args, **kw: (x, None))
+    for m in range(12, 17):
+        narrow_long_k._gemm(torch.empty(m, 17408), torch.empty(5120, 1), None)
+    assert launches == [dict(block_n=16, launch_pdl=False, signal_pdl=False, preload_weights_before_pdl=False)] * 5
+
+    quant_pdl_flags = []
+    swapab_kwargs = []
+
+    def mock_quant_fp8(x, block_size, *, dtype, trans_scale, launch_pdl=False, **kwargs):
+        assert trans_scale is True
+        quant_pdl_flags.append((x.size(0), launch_pdl))
+        return torch.empty_like(x, dtype=dtype), None
+
+    monkeypatch.setattr(blockedf8_modules, 'quant_fp8', mock_quant_fp8)
+    monkeypatch.setattr(impl, '_fp8_gemm_nt_swapab', lambda a, b, out, **kw: swapab_kwargs.append(dict(kw)))
+    weight = torch.empty(4096, 5120, dtype=torch.float8_e4m3fn)
+    scale = torch.empty(32, 40, dtype=torch.float32)
+
+    for m in (6, 7):
+        impl.forward(torch.empty(m, 5120, dtype=torch.bfloat16), weight, scale)
+    assert quant_pdl_flags == [(6, True), (7, False)]
+    assert swapab_kwargs == [
+        {'block_n': 8, 'launch_pdl': True, 'signal_pdl': False, 'preload_weights_before_pdl': True},
+        {'block_n': 8, 'launch_pdl': False, 'signal_pdl': False, 'preload_weights_before_pdl': False},
+    ]
+
+    # Warmup includes M=6 (PDL cutoff inside the stride_ask=8 bucket) when PDL is enabled.
+    empty = torch.empty
+    monkeypatch.setattr(torch, 'empty', lambda *args, device, **kwargs: empty(*args, device='cpu', **kwargs))
+    warmed = []
+    monkeypatch.setattr(impl, '_gemm', lambda x, w, s: warmed.append(x.size(0)))
+    impl.warmup(WarmupMeta(max_num_tokens=128, max_batch_size=1, dtype=torch.bfloat16))
+    assert warmed == [1, 4, 6, 7, 8, 12, 15, 16, 128]
+
+
 @pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM')
-@pytest.mark.parametrize(('in_features', 'out_features'), [(5120, 4096), (8192, 24576)])
+@pytest.mark.parametrize(('in_features', 'out_features'), [(5120, 4096), (17408, 5120), (8192, 24576)])
 @pytest.mark.parametrize('m', [0, 1, 8, 9, 16, 17, 24, 32, 128, 129])
 @torch.inference_mode()
 def test_hopper_hybrid_small_m_matches_deepgemm_and_zero_m(in_features: int, out_features: int, m: int):
@@ -240,7 +314,8 @@ def test_hopper_hybrid_small_m_matches_deepgemm_and_zero_m(in_features: int, out
     if m > 0:
         assert _calc_diff(out_hybrid, out_base) < 1e-3
 
-        expected_bn = 8 if m <= 8 else (16 if m <= 16 and out_features <= 16384 and in_features <= 8192 else 0)
+        expected_bn = 8 if m <= 8 else (
+            16 if m <= 16 and out_features <= 16384 and (in_features <= 8192 or out_features <= 8192) else 0)
         if expected_bn:
             hybrid._warmup_swapab = True
             try:
@@ -295,8 +370,9 @@ def test_hopper_hybrid_transposed_input_matches_deepgemm(m: int):
 
 
 @pytest.mark.skipif(not _has_hopper_hybrid_deps(), reason='Requires Hopper GPU with Gluon and DeepGEMM')
+@pytest.mark.parametrize(('in_features', 'out_features'), [(5120, 4096), (17408, 5120)])
 @torch.inference_mode()
-def test_hopper_hybrid_transposed_single_row_cudagraph():
+def test_hopper_hybrid_transposed_single_row_cudagraph(in_features: int, out_features: int):
     from lmdeploy.pytorch.backends.cuda.blockedf8_modules import (
         DeepGemmLinearBlockedF8Impl,
         HopperHybridSmallMLinearBlockedF8Impl,
@@ -306,7 +382,6 @@ def test_hopper_hybrid_transposed_single_row_cudagraph():
     from lmdeploy.pytorch.nn.quant_utils import quant_blocked_fp8
 
     torch.manual_seed(19)
-    in_features, out_features = 5120, 4096
     weight_bf16 = torch.randn(out_features, in_features, device='cuda', dtype=torch.bfloat16) * 0.25
     weight_q, weight_s = quant_blocked_fp8(weight_bf16, torch.float8_e4m3fn, 128, scale_fmt=None)
     hybrid = HopperHybridSmallMLinearBlockedF8Impl(in_features, out_features, 128)

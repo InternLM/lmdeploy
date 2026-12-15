@@ -402,6 +402,7 @@ class CudaOpsBackend(DefaultOpsBackend):
             max_batch_size=cache_config.max_batches,
             dtype=model_config.dtype,
             model_config=model_config,
+            eager_mode=backend_config.eager_mode,
         )
         get_warmup_manager().warmup(warmup_meta)
 
