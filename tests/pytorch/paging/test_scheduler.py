@@ -320,6 +320,28 @@ class TestScheduler:
         assert seq2.status == MessageStatus.READY
         assert block_manager.get_num_free_gpu_blocks() == 0
 
+    @pytest.mark.parametrize('num_spec_tokens', [2, 3])
+    def test_speculative_decode_reserves_next_page(self, cache_config, scheduler_config, seq_meta, num_spec_tokens):
+        from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
+        from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
+
+        scheduler_config.prefill_interval = 1
+        seq_meta.strategy = ARSpecSequenceStrategy()
+        scheduler = Scheduler(scheduler_config, cache_config, seq_meta)
+        strategy = ARSpecEngineStrategy(scheduler_config, cache_config, num_spec_tokens)
+        # The pending verify window fills the page. Draft steps still use this same table.
+        remaining = strategy.get_num_decode_tokens()
+        seq = scheduler.add_session(0).add_sequence([1] * (cache_config.block_size - remaining))
+        scheduler.schedule(is_prefill=True)
+        scheduler.activate_seqs([seq])
+        assert seq.num_blocks == 1
+
+        valid = scheduler.schedule_running([seq],
+                                           num_required_tokens=strategy.get_num_required_tokens(),
+                                           prealloc_size=strategy.get_prealloc_size(is_decoding=True))
+        assert valid == [True]
+        assert seq.num_blocks == 2
+
     def test_decode_requires_schedule_running(self, scheduler):
         with pytest.raises(ValueError, match='schedule_running'):
             scheduler.schedule(is_prefill=False)
