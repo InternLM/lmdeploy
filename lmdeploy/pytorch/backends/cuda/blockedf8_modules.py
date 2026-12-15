@@ -302,12 +302,12 @@ class HopperHybridSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
         return out
 
     def warmup(self, warmup_meta: WarmupMeta):
-        """Warm up small-M SwapAB and larger DeepGEMM token buckets."""
+        """Warm up DeepGEMM and skip SwapAB in eager mode."""
         max_num_tokens = warmup_meta.max_num_tokens
         if max_num_tokens <= 0:
             return
 
-        if self.scale_fmt is not None:
+        if warmup_meta.eager_mode or self.scale_fmt is not None:
             return super().warmup(warmup_meta)
 
         device = 'cuda'
