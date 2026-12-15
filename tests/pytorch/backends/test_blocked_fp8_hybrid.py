@@ -160,7 +160,17 @@ def test_hybrid_eager_uses_padded_deepgemm(monkeypatch):
         assert impl._gemm(x, None, None) is x
 
 
-@pytest.mark.usefixtures('hybrid_warmup_manager')
+@pytest.fixture
+def cpu_warmup_tensors(monkeypatch):
+    empty = torch.empty
+
+    def cpu_empty(*args, device, **kwargs):
+        return empty(*args, device='cpu', **kwargs)
+
+    monkeypatch.setattr(torch, 'empty', cpu_empty)
+
+
+@pytest.mark.usefixtures('hybrid_warmup_manager', 'cpu_warmup_tensors')
 def test_hybrid_warmup_resets_on_error(monkeypatch):
     from lmdeploy.pytorch.backends.cuda import blockedf8_modules as modules
     from lmdeploy.pytorch.backends.cuda.warmup_manager import WarmupMeta
@@ -177,28 +187,26 @@ def test_hybrid_warmup_resets_on_error(monkeypatch):
     assert not impl._warmup_swapab
 
 
-@pytest.mark.usefixtures('hybrid_warmup_manager')
+@pytest.mark.usefixtures('hybrid_warmup_manager', 'cpu_warmup_tensors')
+@pytest.mark.parametrize('eager_mode', [False, True])
 @pytest.mark.parametrize(('max_num_tokens', 'small_m', 'aligned_m'), [
     (8192, [1, 4, 8, 12, 15, 16], list(range(128, 8193, 128))),
     (10, [1, 4, 8, 10], [128]),
     (129, [1, 4, 8, 12, 15, 16], [128, 256]),
 ])
-def test_hybrid_warmup_token_counts(monkeypatch, max_num_tokens, small_m, aligned_m):
+def test_hybrid_warmup_token_counts(monkeypatch, eager_mode, max_num_tokens, small_m, aligned_m):
     from lmdeploy.pytorch.backends.cuda import blockedf8_modules
     from lmdeploy.pytorch.backends.cuda.warmup_manager import WarmupMeta
 
     impl = blockedf8_modules.HopperHybridSmallMLinearBlockedF8Impl(128, 128, 128)
-    empty = torch.empty
-
-    def cpu_empty(*args, device, **kwargs):
-        return empty(*args, device='cpu', **kwargs)
-
     calls = []
-    monkeypatch.setattr(torch, 'empty', cpu_empty)
     monkeypatch.setattr(impl, '_gemm', lambda x, weight, scale: calls.append((x.size(0), impl._warmup_swapab)))
 
-    impl.warmup(WarmupMeta(max_num_tokens=max_num_tokens, max_batch_size=1, dtype=torch.bfloat16))
+    meta = WarmupMeta(max_num_tokens=max_num_tokens, max_batch_size=1, dtype=torch.bfloat16, eager_mode=eager_mode)
+    impl.warmup(meta)
 
+    if eager_mode:
+        small_m = []
     assert calls[:len(small_m)] == [(m, True) for m in small_m]
     assert sorted(calls[len(small_m):]) == [(m, False) for m in aligned_m]
 
