@@ -461,7 +461,7 @@ class TestContracts:
         holder = HolderRef(kind='seq', id=1)
         assert (holder.kind, holder.id) == ('seq', 1)
         methods = ('reserve', 'retain', 'release', 'num_free', 'is_evictable', 'repurposable',
-                   'holder_kinds', 'iter_holders', 'check_invariants')
+                   'holder_kinds', 'iter_holder_kinds', 'check_invariants')
         for method in methods:
             assert hasattr(BlockPoolProtocol, method)
         assert SPEC_FAMILY_TO_POOL_FAMILY == {

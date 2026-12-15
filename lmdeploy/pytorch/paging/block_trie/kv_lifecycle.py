@@ -10,6 +10,7 @@ import numpy as np
 
 from lmdeploy.utils import get_logger
 
+from ..block_pool.contracts import HOLDER_KIND_SEQ, HOLDER_KIND_TRIE, HolderRef
 from .node import Node
 
 if TYPE_CHECKING:
@@ -41,21 +42,53 @@ class KVBlockLifecycle:
 
     def commit_path_extension(self,
                               node: Node,
-                              ref_blocks: list[int],
-                              free_blocks: list[int]):
+                              ref_blocks=None,
+                              free_blocks=(),
+                              *,
+                              trie_ref_blocks=(),
+                              seq_ref_blocks=(),
+                              seq_id=None):
         """Commit leaf bookkeeping and batched allocator ref changes.
 
-        Each block in ``ref_blocks`` needs one new owner: either the
-        trie ref for a fresh node or the sequence ref after collision
-        deduplication selected an existing trie block. ``free_blocks`` are
-        the fresh sequence blocks replaced by that deduplication.
+        Each block in ``trie_ref_blocks`` needs one new owner: the trie ref
+        for a fresh node. ``seq_ref_blocks`` are existing trie blocks the
+        sequence newly shares after collision deduplication, so they take a
+        sequence ref instead. ``free_blocks`` are the fresh sequence blocks
+        replaced by that deduplication; they release the sequence holder.
+        The legacy positional ``ref_blocks`` argument is kept for direct
+        callers and is treated as trie refs.
         """
         if node.parent is not None and len(node.children) == 0:
             self.leaves.add(node)
-        if len(ref_blocks) > 0:
-            self.allocator.add_ref_count(np.array(ref_blocks), 1)
+        if ref_blocks:
+            trie_ref_blocks = tuple(trie_ref_blocks) + tuple(ref_blocks)
+        trie_holder = HolderRef(HOLDER_KIND_TRIE, 0)
+        seq_holder = HolderRef(HOLDER_KIND_SEQ, seq_id or 0)
+        if len(trie_ref_blocks) > 0:
+            self.allocator.add_ref_count(np.array(trie_ref_blocks, dtype=np.int64), 1, holder=trie_holder)
+        if len(seq_ref_blocks) > 0:
+            self.allocator.add_ref_count(np.array(seq_ref_blocks, dtype=np.int64), 1, holder=seq_holder)
         if len(free_blocks) > 0:
-            self.allocator.free(np.array(free_blocks))
+            self.allocator.free(np.array(free_blocks, dtype=np.int64), holder=seq_holder)
+
+    def _is_block_evictable(self, block_id: int) -> bool:
+        """Whether only the trie owns ``block_id``, verified on both ledgers.
+
+        A logical ref count of one means the trie is the sole owner; for a
+        GPU-resident block the pool holder ledger must independently agree
+        that the trie is the only holder kind.
+        """
+        if int(self.allocator.get_ref_count(block_id)) != 1:
+            return False
+        block_pool = self.allocator.block_pool
+        phy_block = int(self.get_physical_block(block_id))
+        if phy_block < self.allocator.cpu_mem_offset():
+            return block_pool.is_evictable(np.array([phy_block], dtype=np.int64))
+        return True
+
+    def get_physical_block(self, block_id: int) -> int:
+        """Resolve one logical block id to its physical page."""
+        return int(self.allocator.get_physical_blocks(np.array([block_id], dtype=np.int64))[0])
 
     @classmethod
     def _is_attached_leaf(cls, node: Node):
@@ -79,7 +112,7 @@ class KVBlockLifecycle:
                 continue
             if self.state_checkpoints.is_pinned(leaf):
                 continue
-            if int(self.allocator.get_ref_count(leaf.block_id)) != 1:
+            if not self._is_block_evictable(leaf.block_id):
                 continue
             break
         else:
@@ -97,7 +130,7 @@ class KVBlockLifecycle:
         if not self._is_attached_leaf(parent) or parent in self.leaves:
             return
         self.leaves.add(parent)
-        if self.allocator.get_ref_count(parent.block_id) == 1:
+        if self._is_block_evictable(parent.block_id):
             access_time = self.allocator.get_access_time(parent.block_id)
             heapq.heappush(candidate_heap, (access_time, id(parent), parent))
 
@@ -115,10 +148,11 @@ class KVBlockLifecycle:
         if len(candidates) == 0:
             return 0
 
-        # A ref count of one means only the trie owns the block.
+        # A ref count of one means only the trie owns the block; the pool
+        # holder ledger must agree before a candidate becomes evictable.
         candidate_blocks = np.array([leaf.block_id for leaf in candidates])
-        ref_counts = self.allocator.get_ref_count(candidate_blocks)
-        evictable_indices = (ref_counts == 1).nonzero()[0]
+        evictable_indices = [index for index in range(len(candidates))
+                             if self._is_block_evictable(int(candidate_blocks[index]))]
         if len(evictable_indices) == 0:
             return 0
 
@@ -140,5 +174,5 @@ class KVBlockLifecycle:
 
         if len(evicted_blocks) == 0:
             return 0
-        self.allocator.free(np.array(evicted_blocks))
+        self.allocator.free(np.array(evicted_blocks), holder=HolderRef(HOLDER_KIND_TRIE, 0))
         return len(evicted_blocks)

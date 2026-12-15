@@ -117,8 +117,8 @@ class BlockPoolProtocol(Protocol):
         """Kinds of holders referencing anything inside ``block``."""
         ...
 
-    def iter_holders(self, block: int) -> Iterator[HolderRef]:
-        """Iterate holders referencing anything inside ``block``."""
+    def iter_holder_kinds(self, block: int) -> Iterator[str]:
+        """Iterate the holder kinds referencing anything inside ``block``."""
         ...
 
     def check_invariants(self) -> None:

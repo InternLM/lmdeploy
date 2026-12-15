@@ -287,6 +287,9 @@ with set_envs():
     interleaved_prefill_tokens = env_to_int('LMDEPLOY_INTERLEAVED_PREFILL_TOKENS', 0)
     dp_prefill_period = env_to_int('LMDEPLOY_DP_PREFILL_PERIOD', 0)
 
+    # Debug switch for the unified-pool ledger: re-derive ledger-dependent caches after every write.
+    unified_pool_ledger_paranoid = env_to_bool('LMDEPLOY_UNIFIED_POOL_LEDGER_PARANOID', False)
+
     # opt-ttft
     opt_ttft_policy = env_to_choice('LMDEPLOY_PT_TTFT_POLICY', 'size', {'fifo', 'size'})
     opt_ttft_short_turns = max(1, env_to_int('LMDEPLOY_PT_TTFT_SHORT_TURNS', 3))

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lmdeploy.pytorch.kv_connector import KVConnectorMetadata, KVOperationId
+from .block_pool.contracts import HOLDER_KIND_STORE_UPLOAD, HolderRef
 
 if TYPE_CHECKING:
     from .block_manager import BaseBlockManager
@@ -58,7 +59,8 @@ class KVSaveCoordinator:
                 # its metadata is dispatched on the next normal forward.
                 continue
             logical_block_ids = np.asarray(lease.logical_block_ids, dtype=np.int64)
-            block_manager.pin_logical_blocks(logical_block_ids)
+            block_manager.pin_logical_blocks(logical_block_ids,
+                                             holder=HolderRef(HOLDER_KIND_STORE_UPLOAD, int(lease.operation_id)))
             self._leases[lease.operation_id] = logical_block_ids
 
     def release_completed_leases(self, completed_save_ids: frozenset[KVOperationId]) -> None:
@@ -68,7 +70,8 @@ class KVSaveCoordinator:
         for operation_id in completed_save_ids:
             logical_block_ids = self._leases.pop(operation_id, None)
             if logical_block_ids is not None:
-                block_manager.release_logical_blocks(logical_block_ids)
+                block_manager.release_logical_blocks(
+                    logical_block_ids, holder=HolderRef(HOLDER_KIND_STORE_UPLOAD, int(operation_id)))
 
     def has_pending(self) -> bool:
         return bool(self._leases)
@@ -80,6 +83,7 @@ class KVSaveCoordinator:
         no longer read these blocks, so explicit per-operation completion is no longer required.
         """
         block_manager = self.block_manager
-        for logical_block_ids in self._leases.values():
-            block_manager.release_logical_blocks(logical_block_ids)
+        for operation_id, logical_block_ids in self._leases.items():
+            block_manager.release_logical_blocks(logical_block_ids,
+                                                 holder=HolderRef(HOLDER_KIND_STORE_UPLOAD, int(operation_id)))
         self._leases.clear()

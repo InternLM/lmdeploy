@@ -7,17 +7,21 @@ the permanent read-only zero block; the KV page view base starts at byte
 offset +B (block 1), so ``num_gpu_blocks`` keeps its page-count semantics
 1:1 with the existing KV view.
 """
+from __future__ import annotations
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from math import ceil, gcd, prod
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
 from lmdeploy.pytorch.config import SSMStateCapacity, StateCacheSpec
-from lmdeploy.pytorch.engine.cache_engine.schema import CacheTensorSpec
 
 from .contracts import FAMILY_KV_PAGE, FAMILY_STATE_AUX, SPEC_FAMILY_TO_POOL_FAMILY, UnitFamily
+
+if TYPE_CHECKING:
+    from lmdeploy.pytorch.engine.cache_engine.schema import CacheTensorSpec
 
 __all__ = [
     'DEFAULT_MAX_UNIFIED_BLOCK_BYTES', 'TMA_ALIGNMENT_BYTES', 'MAX_INT32_UNITS', 'StateSubSpecPlacement',
@@ -320,7 +324,7 @@ def build_off_mode_geometry(page_bytes: int, num_gpu_blocks: int) -> UnifiedPool
     """Off-mode pool config (DESIGN §3.1 off clause): B = page bytes, no zero
     block, no state families, no rounding; ``num_gpu_blocks`` semantics are
     byte-for-byte today's."""
-    if page_bytes <= 0 or num_gpu_blocks <= 0:
+    if page_bytes <= 0 or num_gpu_blocks < 0:
         raise ValueError(f'Invalid off-mode pool: page_bytes={page_bytes}, '
                          f'num_gpu_blocks={num_gpu_blocks}.')
     pool_bytes = num_gpu_blocks * page_bytes

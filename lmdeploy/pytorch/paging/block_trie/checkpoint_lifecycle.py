@@ -23,6 +23,7 @@ from lmdeploy.pytorch.long_context import get_last_prefill_save_step
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.utils import get_logger
 
+from ..block_pool.contracts import HOLDER_KIND_CHECKPOINT, HolderRef
 from .checkpoint import StateCheckpointIndex, checkpoint_anchor_step
 from .node import Node, NodeStateCheckpoint
 
@@ -74,6 +75,27 @@ class StateCheckpointLifecycle:
         # checkpoint. Only the shared eviction loop counts them, so discarding a
         # reservation, replacing a checkpoint, or clearing the trie does not.
         self.num_frozen_blocks_evicted = 0
+        # Pool holders of live frozen partial-KV blocks, keyed by block id.
+        # The registry stays out of ``NodeStateCheckpoint`` so the dataclass
+        # keeps its legacy shape.
+        self._next_frozen_holder_id = 0
+        self._frozen_holders: dict[int, HolderRef] = {}
+
+    def _allocate_frozen_block(self) -> int:
+        """Allocate one frozen GPU block registered under a checkpoint
+        holder."""
+        holder = HolderRef(HOLDER_KIND_CHECKPOINT, self._next_frozen_holder_id)
+        self._next_frozen_holder_id += 1
+        block_id = int(self._allocator.allocate(1, 'gpu', holder=holder)[0])
+        self._frozen_holders[block_id] = holder
+        return block_id
+
+    def _free_frozen_block(self, block_id: int) -> None:
+        """Release a frozen GPU block through its registered checkpoint
+        holder."""
+        block_id = int(block_id)
+        holder = self._frozen_holders.pop(block_id, None)
+        self._allocator.free(np.array([block_id], dtype=np.int64), holder=holder)
 
     def prepare_restore_batch(self, seqs: list[SchedulerSequence]) -> CheckpointCopyPlan:
         """Pin selected restores and expose their logical copy pairs."""
@@ -371,7 +393,7 @@ class StateCheckpointLifecycle:
             raise RuntimeError('Cannot release a pinned SSM prefix-cache checkpoint.')
         self._unindex_checkpoint(node)
         if checkpoint.frozen_block_id >= 0:
-            self._allocator.free(np.array([checkpoint.frozen_block_id], dtype=np.int64))
+            self._free_frozen_block(checkpoint.frozen_block_id)
         if checkpoint.slot < 0:
             if checkpoint.published:
                 self._warn_unexpected_state(
@@ -520,7 +542,7 @@ class StateCheckpointLifecycle:
         try:
             frozen_block_id = -1
             if checkpoint_anchor_step(step, self._block_size) != step:
-                frozen_block_id = int(self._allocator.allocate(1, 'gpu')[0])
+                frozen_block_id = self._allocate_frozen_block()
         except Exception:
             self._state_manager.free_checkpoint_state(slot)
             raise
@@ -536,13 +558,13 @@ class StateCheckpointLifecycle:
         is_partial = checkpoint_anchor_step(step, self._block_size) != step
         frozen_block_id = checkpoint.frozen_block_id
         if is_partial and frozen_block_id < 0:
-            frozen_block_id = int(self._allocator.allocate(1, 'gpu')[0])
+            frozen_block_id = self._allocate_frozen_block()
 
         logger.debug('Replace SSM prefix-cache checkpoint: adapter=%s step=%s state_idx=%s', node.adapter_name,
                      checkpoint.step, checkpoint.slot)
         self._unindex_checkpoint(node)
         if not is_partial and checkpoint.frozen_block_id >= 0:
-            self._allocator.free(np.array([checkpoint.frozen_block_id], dtype=np.int64))
+            self._free_frozen_block(checkpoint.frozen_block_id)
             frozen_block_id = -1
 
         checkpoint.step = step
