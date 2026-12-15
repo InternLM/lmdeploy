@@ -19,6 +19,7 @@ from lmdeploy.pytorch.config import (
 )
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.strategies.base import StrategyFactoryBase
+from lmdeploy.pytorch.engine.cache_engine.unified_guards import resolve_page_table_width
 from lmdeploy.utils import get_logger
 
 from ...graph_runner import GraphRunner, is_preparing_prefill
@@ -129,7 +130,13 @@ class CUDAGraphRunner(GraphRunner):
     def __init__(self, model: torch.nn.Module, model_config: ModelConfig, cache_config: CacheConfig,
                  backend_config: BackendConfig, device: torch.device):
         super().__init__(model, model_config, cache_config, backend_config, device)
-        self.num_blocks = cache_config.num_gpu_blocks
+        # Unified pools expand logical blocks to physical kernel pages so the
+        # page-table width matches the device-side block_offsets (PR-B).
+        self.num_blocks = resolve_page_table_width(cache_config.num_gpu_blocks,
+                                                   cache_config.block_size,
+                                                   cache_config.kernel_block_size,
+                                                   unified_mode=getattr(cache_config, 'unified_pool_enabled',
+                                                                        False))
         _validate_speculative_decoding(model_config)
 
         self.enable_graph = self.check_enable_graph()

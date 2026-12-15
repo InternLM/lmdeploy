@@ -217,6 +217,11 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
 
+    # Unified block pool: router verdict (three-state LMDEPLOY_UNIFIED_POOL
+    # env resolved in the executor); None geometry keeps the legacy path.
+    unified_pool_enabled: bool = False
+    unified_pool_geometry: Any = None  # finalized `UnifiedPoolGeometry | None`
+
     def __post_init__(self):
         """Post init."""
         assert self.dcp >= 1, 'invalid dcp'

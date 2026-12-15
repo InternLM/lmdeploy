@@ -145,13 +145,15 @@ class StateManager:
         return len(self._checkpoint_states)
 
 
-def build_state_manager(cache_config: CacheConfig) -> StateManager | SSMStateManager:
+def build_state_manager(cache_config: CacheConfig, *,
+                        block_pool=None) -> StateManager | SSMStateManager:
     """Select one state owner before allocation; never instantiate both
     pools."""
     if cache_config.compact_state_capacity is not None:
         families = getattr(cache_config, 'state_families', None) or DEFAULT_UNIT_FAMILIES
         return SSMStateManager(cache_config.compact_state_capacity, families,
-                               auxiliary_family=FAMILY_STATE_AUX in families)
+                               auxiliary_family=FAMILY_STATE_AUX in families,
+                               block_pool=block_pool)
     # state is different from block, we always reserve one state for system use
     num_reserved = 1
     num_state_caches = cache_config.num_state_caches

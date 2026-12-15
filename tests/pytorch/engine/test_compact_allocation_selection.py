@@ -115,7 +115,7 @@ def test_worker_retains_exact_plan_for_sizing_real_allocation_and_dummy(
     agent.make_dummy_meta = SimpleNamespace(compact_bank_width=0)
     sizes = _WorkerCachePlanSizes(*agent.build_cache_plans(cache))
     plan = agent.compact_state_plan
-    assert sizes.compact_state == sum(plan.get_nbytes()) + 8 * 4
+    assert sizes.compact_state == sum(plan.get_nbytes()) + 8 * 2 * 4
     assert sizes.total == sizes.target  # State bytes are NOT per-KV-block.
     free = 1 << 24
     assert executor._reserve_state_cache_mem([free], [sizes]) == [free - sizes.compact_state]
@@ -132,7 +132,7 @@ def test_worker_retains_exact_plan_for_sizing_real_allocation_and_dummy(
     assert agent.step_inputs.ssm_state_cursor is agent.ssm_state_cursor
     assert agent.make_dummy_meta.compact_bank_width == width + 0
     assert draft_calls == ['allocate']
-    assert agent.ssm_state_cursor.current_ids.tolist() == [-1] * 4
+    assert agent.ssm_state_cursor.current_ids.tolist() == [[-1] * 4] * 2  # (families, request_slots)
     assert agent.state_cache_engine.state_caches[0].shape[0] == cache.compact_state_capacity.num_units
     assert cache.num_gpu_blocks == 32 and cache.num_state_caches == 4
     # A changed geometry must not allocate a different pool than the sized plan.
@@ -717,3 +717,74 @@ def test_compact_target_accepts_stateless_block_draft(method, architecture):
     spec.model_config.states_shapes = [((2,), torch.float32)]
     with pytest.raises(NotImplementedError, match='stateless draft'):
         executor._validate_compact_state_config()
+
+
+@pytest.mark.parametrize('budget', [0.04, 0.06, 0.25, 0.8, 1.0])
+def test_unified_pool_budget_equals_off_kv_plus_off_state_pool(budget):
+    """Unified pool = off KV budget + the separate state pool off mode keeps.
+
+    A bare ``free * budget`` is only ~20% larger than off KV while every
+    running request still carves its state slot out of the pool, so small
+    budgets let state dominate and resident tokens fall below off mode
+    (L3 saturation gate)."""
+    from lmdeploy.pytorch.paging.block_pool.sizing import unified_pool_budget_bytes
+
+    free, state = 64 << 30, 12 << 30
+    off_kv = int((free - state) * budget)
+    assert unified_pool_budget_bytes(free, state, budget) == off_kv + state
+    # budget 1.0: both modes fill the whole free memory.
+    assert unified_pool_budget_bytes(free, state, 1.0) == free
+    # The old behaviour (``free * budget``) is exactly what this replaces.
+    assert unified_pool_budget_bytes(free, state, 0.06) > int(free * 0.06)
+
+
+def test_unified_pool_budget_rejects_invalid_inputs():
+    from lmdeploy.pytorch.paging.block_pool.sizing import unified_pool_budget_bytes
+
+    with pytest.raises(ValueError, match='free_bytes'):
+        unified_pool_budget_bytes(-1, 0, 0.5)
+    with pytest.raises(ValueError, match='state_reserve_bytes'):
+        unified_pool_budget_bytes(1 << 20, -1, 0.5)
+    with pytest.raises(ValueError, match='cache_max_entry_count'):
+        unified_pool_budget_bytes(1 << 20, 0, 0.0)
+
+
+def test_unified_reserve_keeps_state_pool_in_budget_instead_of_deducting():
+    """Unified mode deducts nothing but records the off-mode state pool so the
+    shared pool can absorb it; off mode still deducts it rank-locally."""
+    model, cache, _ = _configs()
+    executor = _executor(model, cache)
+    sizes = [_WorkerCachePlanSizes(64, 16, compact_state=128),
+             _WorkerCachePlanSizes(96, 16, compact_state=256)]
+    cache.unified_pool_enabled = True
+    assert executor._reserve_state_cache_mem([1024, 2048], sizes) == [1024, 2048]
+    assert executor._unified_state_reserve_bytes == 128  # min across ranks
+    with pytest.raises(ValueError, match='retained worker'):
+        executor._reserve_state_cache_mem([1024, 2048], sizes[:1])
+    with pytest.raises(ValueError, match='retained worker'):
+        executor._reserve_state_cache_mem([1024], [_WorkerCachePlanSizes(64)])
+
+
+def test_worker_reports_off_mode_state_bytes_in_unified_mode_too():
+    """The worker must not zero ``compact_state`` under the unified switch: the
+    executor needs the off-mode pool size to grow the shared budget."""
+    model, cache, _ = _configs()
+    cache.unified_pool_enabled = True
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.pd_runtime = None
+    agent.all_context = nullcontext
+    agent.rank, agent.device = 0, 'cuda'
+    agent.dist_config = DistConfig()
+    agent.model_config, agent.cache_config = model, cache
+    agent.patched_model = torch.nn.Module()
+    agent.memdecode_agent = None
+    agent.spec_agent = SimpleNamespace(build_cache_plan=lambda _: 0,
+                                       build_cache_engine=lambda _: None)
+    agent.kv_connector = None
+    agent.cache_stream = torch.cuda.Stream()
+    agent.step_inputs = SimpleNamespace(ssm_state_cursor=None)
+    agent.make_dummy_meta = SimpleNamespace(compact_bank_width=0)
+    sizes = _WorkerCachePlanSizes(*agent.build_cache_plans(cache))
+    plan = agent.compact_state_plan
+    assert sizes.compact_state == sum(plan.get_nbytes()) + 8 * 2 * 4
+    assert sizes.total == sizes.target  # State bytes are NOT per-KV-block.

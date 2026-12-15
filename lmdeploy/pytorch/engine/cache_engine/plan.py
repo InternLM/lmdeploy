@@ -9,7 +9,8 @@ import torch
 from lmdeploy.pytorch.backends import get_backend
 
 from ...config import CacheConfig, ModelConfig
-from .layout import BlockCacheLayout, CacheAllocation
+from .layout import BlockCacheLayout, CacheAllocation, CompositeBlockCacheLayout, ContiguousBlockCacheLayout, \
+    PageMajorBlockCacheLayout
 from .schema import (
     BlockCacheGeometry,
     BlockCacheRequest,
@@ -17,6 +18,7 @@ from .schema import (
     CacheTensorSpec,
     build_model_block_cache_tensor_specs,
 )
+from .unified_guards import assert_page_major_specs_eligible
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,32 @@ def build_block_cache_plan(
                                                         cache_config,
                                                         world_size,
                                                         block_requests=block_requests)
+    if getattr(cache_config, 'unified_pool_enabled', False):
+        # Unified pool (DESIGN §3.2): one page-major KV layout shares the
+        # single backing byte pool. Non-KV side payloads stay out of the
+        # page-sequential region.
+        kv_specs = []
+        side_specs = []
+        for spec in tensor_specs:
+            if spec.per_row_contiguous or spec.consumer_rows is not None:
+                if spec.name != 'routed_experts':
+                    assert_page_major_specs_eligible((spec, ))
+                side_specs.append(spec)
+            else:
+                kv_specs.append(spec)
+        kv_layout = PageMajorBlockCacheLayout(tuple(kv_specs), num_layers=model_config.num_layers)
+        if side_specs:
+            # routed_experts rides its own allocation until PR-D migrates it
+            # onto the KV page holders; the KV pool keeps its single backing.
+            layout = CompositeBlockCacheLayout(
+                (kv_layout, ContiguousBlockCacheLayout(tuple(side_specs), num_layers=model_config.num_layers)))
+        else:
+            layout = kv_layout
+        return BlockCachePlan(
+            tensor_specs=tensor_specs,
+            layout=layout,
+            kernel_blocks_per_logical_block=geometry.kernel_blocks_per_logical_block,
+        )
     layout = get_backend().get_cache_backend().build_block_layout(tensor_specs,
                                                                   num_layers=model_config.num_layers)
     return BlockCachePlan(

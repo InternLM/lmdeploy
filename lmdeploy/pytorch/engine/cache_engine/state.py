@@ -5,6 +5,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from operator import index as as_index
+from typing import Any
 
 import torch
 
@@ -12,7 +13,7 @@ from lmdeploy.pytorch.backends import get_backend
 
 from ...config import CacheConfig, ModelConfig, SSMStateCapacity, StateCacheSpec
 from ...kv_connector.base import KVCachePool
-from .layout import CacheAllocation, CachePool, PackedStateCacheLayout
+from .layout import CacheAllocation, CachePool, PackedStateCacheLayout, build_unified_state_view
 from .schema import CacheTensorSpec, build_state_cache_tensor_specs
 from .view import NamedCacheView
 
@@ -132,7 +133,8 @@ class StateCacheEngine:
     """Own state-cache allocation and state-slot transitions."""
 
     def __init__(self, cache_config: CacheConfig, model_config: ModelConfig,
-                 *, compact_plan: SSMStatePlan | None = None):
+                 *, compact_plan: SSMStatePlan | None = None, unified_raw_pool: torch.Tensor | None = None,
+                 unified_geometry: Any = None):
         self.cache_config = cache_config
         self.compact_plan = compact_plan
         tensor_specs = build_state_cache_tensor_specs(cache_config.states_shapes,
@@ -141,11 +143,65 @@ class StateCacheEngine:
         # Non-CUDA integrations patch the canonical device in the legacy path.
         # An explicitly selected compact plan replaces that allocation entirely;
         # sizing and real allocation retain the same backend-compiled plan.
-        if compact_plan is None:
+        if unified_raw_pool is not None or unified_geometry is not None:
+            # Unified pool (DESIGN §3.3): build per-family strided views over
+            # the shared backing byte pool instead of owning any storage. The
+            # pool's block 0 stays the permanent zero block.
+            if compact_plan is None or unified_raw_pool is None or unified_geometry is None:
+                raise ValueError('Unified state views require both the compact plan and the '
+                                 'raw pool plus finalized geometry.')
+            if tuple(model_config.state_cache_specs) != compact_plan.model_declarations:
+                raise ValueError('Compact plan does not match model state bindings.')
+            tensor_specs = compact_plan.tensor_specs
+            views_by_name: dict[str, torch.Tensor] = {}
+            unified_checkpoint_slots: list[tuple[int, torch.Tensor, int, int]] = []
+            unit_family_idx = 0
+            for family in unified_geometry.state_family_specs:
+                unit_family = unified_geometry.families[family.pool_family]
+                fam_idx = unit_family_idx if family.prefix_checkpoint else -1
+                if family.prefix_checkpoint:
+                    unit_family_idx += 1
+                for sub in family.sub_specs:
+                    if sub.name in views_by_name:
+                        raise ValueError(f'Duplicate unified state view for {sub.name!r}.')
+                    slot_shape = sub.shape
+                    if sub.layer_ids is not None:
+                        slot_shape = (len(sub.layer_ids), *sub.shape)
+                    # The last gcd-view row must keep its whole slot inside the
+                    # pool; clamp accounting for both intra-slot offset and size.
+                    num_units = min(unit_family.num_units,
+                                    (unified_raw_pool.numel() - sub.offset_bytes - sub.nbytes) // unit_family.g + 1)
+                    view = build_unified_state_view(unified_raw_pool,
+                                                    g_bytes=unit_family.g,
+                                                    slot_shape=slot_shape,
+                                                    dtype=sub.dtype,
+                                                    num_units=num_units,
+                                                    intra_slot_offset_bytes=sub.offset_bytes)
+                    if sub.layer_ids is not None:
+                        # Match PackedStateCacheLayout: layer rows lead, state
+                        # slots follow.
+                        dims = list(range(view.dim()))
+                        view = view.permute(1, 0, *dims[2:])
+                    views_by_name[sub.name] = view
+                    if family.prefix_checkpoint:
+                        unified_checkpoint_slots.append(
+                            (fam_idx, unified_raw_pool[sub.offset_bytes:], unit_family.g, sub.nbytes))
+            missing = [spec.name for spec in tensor_specs if spec.name not in views_by_name]
+            if missing:
+                raise ValueError(f'Unified pool geometry misses state views: {missing}.')
+            ordered_views = tuple(views_by_name[spec.name] for spec in tensor_specs)
+            # Zero owning bytes: the unified backing buffer owns the storage.
+            self.allocation = CacheAllocation(pools=(), tensor_views=ordered_views)
+            self.unit_allocation = self.auxiliary_allocation = CacheAllocation(pools=(), tensor_views=())
+            checkpoint_pools = ()
+            self._unified_checkpoint_slots = tuple(unified_checkpoint_slots)
+        elif compact_plan is None:
+            self._unified_checkpoint_slots = ()
             self.allocation, checkpoint_pools = _allocate_state_cache_groups(
                 tensor_specs, model_config.state_cache_specs, cache_config.num_state_caches, device='cuda')
             self.unit_allocation = self.auxiliary_allocation = None
         else:
+            self._unified_checkpoint_slots = ()
             if tuple(model_config.state_cache_specs) != compact_plan.model_declarations:
                 raise ValueError('Compact plan does not match model state bindings.')
             tensor_specs = compact_plan.tensor_specs
@@ -294,4 +350,11 @@ class StateCacheEngine:
     def copy_decode_slots(self, plan: torch.Tensor, copy_mask: torch.Tensor) -> None:
         """Freeze accepted state rings before the next forward can overwrite
         them."""
+        if self._unified_checkpoint_slots:
+            from lmdeploy.pytorch.kernels.cuda.copy_cache import copy_strided_state_slots
+
+            for fam_idx, base_bytes, stride_bytes, slot_bytes in self._unified_checkpoint_slots:
+                copy_strided_state_slots(base_bytes, stride_bytes, slot_bytes,
+                                         plan[2 + 2 * fam_idx], plan[3 + 2 * fam_idx], copy_mask)
+            return
         get_backend().get_cache_backend().copy_decode_slots(self._checkpoint_slot_tensors, plan, copy_mask)

@@ -149,7 +149,7 @@ class SSMStateManager:
     """
 
     def __init__(self, capacity: SSMStateCapacity, families: 'Sequence[str]' = DEFAULT_UNIT_FAMILIES, *,
-                 auxiliary_family: bool = False):
+                 auxiliary_family: bool = False, block_pool=None):
         # Imported here so state_manager can expose the mutually exclusive
         # construction branch without a module-level cycle.
         from .state_manager import StateAllocator
