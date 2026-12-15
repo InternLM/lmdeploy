@@ -205,6 +205,10 @@ class CacheConfig:
     # reserved blocks for dummy inputs, init to 0 for unit test.
     num_reserved_gpu_blocks: int = 0
 
+    # Unified block pool: per-model cap on the derived unified block size B
+    # (None -> default 64 MiB cap in block_pool.geometry).
+    max_unified_block_bytes: int | None = None
+
     # For PD Disaggregation
     role: EngineRole = EngineRole.Hybrid
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
@@ -223,6 +227,11 @@ class CacheConfig:
         assert self.prefix_cache_decode_state_interval >= 0, 'invalid prefix_cache_decode_state_interval'
         assert self.prefill_save_alignment > 0, 'invalid prefill_save_alignment'
         assert self.mooncake_state_save_slots > 0, 'invalid mooncake_state_save_slots'
+        if self.max_unified_block_bytes is not None:
+            if isinstance(self.max_unified_block_bytes, bool) or not isinstance(
+                    self.max_unified_block_bytes, int) or self.max_unified_block_bytes <= 0:
+                raise ValueError('max_unified_block_bytes must be a positive integer, '
+                                 f'got {self.max_unified_block_bytes!r}.')
         if self.window_size > 1 and self.enable_prefix_caching:
             logger.warning('Prefix caching is not available for window attention.')
             self.enable_prefix_caching = False
@@ -607,6 +616,15 @@ class StateCacheSpec:
     # False only when resuming at every supported prefix boundary needs no
     # prior contents. Runtime allocation and speculative rollback are unchanged.
     prefix_checkpoint: bool = True
+    # Unified block pool family declaration: 'conv'/'rec' are unit families
+    # (zero-state slots, prefix checkpointable); 'aux' is an aux family.
+    family: Literal['conv', 'rec', 'aux'] | None = None
+
+    def __post_init__(self):
+        """Post init."""
+        if self.family is not None and self.family not in ('conv', 'rec', 'aux'):
+            raise ValueError(f'Invalid state cache family {self.family!r}; '
+                             "expected one of 'conv', 'rec', 'aux' or None.")
 
 
 @dataclass
