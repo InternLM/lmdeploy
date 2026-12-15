@@ -146,6 +146,12 @@ Full-attention 模型可去掉 `--prefill-save-alignment`、
 | `kv_consumer` | 只加载命中的块，不写入           |
 | `kv_both`     | 既写入也加载；共享缓存池使用该值 |
 
+**State 发布一致性**。读取端默认使用 `LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=0`。
+对于同一前缀，允许加载不同批次写入的 State 和边界处的全注意力 KV 块。例如，另一个请求可以为已有的 KV 块补写 State。
+若要求两者的发布 ID 相同，请设为 `1`。此时 ID 不一致会触发回退重算。
+两种模式都会校验读取长度、KV 与 R3 路由数据的发布 ID（若启用 R3），并检查各 TP rank 的发布 ID 是否一致。
+LMDeploy 会将此变量传给 Ray worker。切换模式不会改变 Store 的键和数据格式。
+
 **按需续租 State**。在读取端设置 `LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1`
 即可启用，默认关闭。LMDeploy 会将此变量传给 Ray worker。Hybrid 模型要求
 Mooncake 客户端和 Master 支持 `batch_probe_key` 的 `LastHitOnly` 策略（例如 v0.3.14）。

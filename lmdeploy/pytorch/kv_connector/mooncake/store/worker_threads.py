@@ -14,6 +14,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.utils import get_logger
 
 from .data import (
@@ -702,13 +703,15 @@ class KVCacheStoreRecvingThread(threading.Thread):
                     kv_tags, tags[num_blocks:2 * num_blocks]):
                 logger.warning('Rejecting mixed Store KV/R3 publications: request_id=%s', request.request_id)
                 return False
-            # Group-1 is state-only; compare with KV, not the optional last R3 object.
-            if request.state_destination is not None and (not num_blocks or not np.array_equal(tags[-1], kv_tags[-1])):
-                logger.warning('Rejecting mixed Store KV/state publications: request_id=%s tp_rank=%d',
-                               request.request_id, self.tp_rank)
-                return False
             common_tags = kv_tags.tobytes()
             if request.state_destination is not None:
+                # A shared prefix can acquire its state after the boundary KV was written.
+                if not num_blocks or (_envs.mooncake_store_strict_state_publication
+                                      and not np.array_equal(tags[-1], kv_tags[-1])):
+                    logger.warning('Rejecting mixed Store KV/state publications: request_id=%s tp_rank=%d',
+                                   request.request_id, self.tp_rank)
+                    return False
+                # Always include state in the cross-TP consistency check.
                 common_tags += tags[-1].tobytes()
             self.publication_digest = hashlib.sha256(common_tags).digest()
         return True

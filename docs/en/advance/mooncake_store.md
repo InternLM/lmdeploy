@@ -161,6 +161,16 @@ independent of the store and may be omitted when MTP is not used.
 | `kv_consumer` | Load matched blocks; do not publish          |
 | `kv_both`     | Publish and load; use this for a shared pool |
 
+**State publication consistency.** Store readers default to
+`LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=0`. For a matching prefix,
+the state and the full-attention KV block at its boundary can come from
+different writes. For example, another request can supply the missing state
+for an existing KV block. Set the variable to `1` to require matching
+publication IDs and recompute on a mismatch. Both modes validate read sizes,
+check KV and R3 publication IDs when routing data is present, and check
+publication consistency across TP ranks. LMDeploy forwards this setting to
+Ray workers. Switching modes preserves the Store keys and data format.
+
 **Selective state leases** are off by default. Set
 `LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1` on a Store consumer. LMDeploy forwards
 the setting to Ray workers. For hybrid models the client and master must support

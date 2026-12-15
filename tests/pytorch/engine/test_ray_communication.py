@@ -21,6 +21,7 @@ LEGACY_FLAGS = ('enable_flashinfer_allreduce', 'enable_symm_mem_allreduce', 'ena
 @pytest.mark.parametrize('name,value', [
     *[('MC_TE_FILTERS', value) for value in (None, '', 'mlx5_0,mlx5_4')],
     *[('LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE', value) for value in (None, '0', '1')],
+    *[('LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION', value) for value in (None, '0', '1')],
 ])
 def test_mooncake_env_reaches_ray_workers(monkeypatch, name, value):
     if value is None:
@@ -35,8 +36,8 @@ def test_mooncake_env_reaches_ray_workers(monkeypatch, name, value):
         assert name not in runtime_env['env_vars']
     else:
         assert runtime_env['env_vars'][name] == value
-    if name == 'LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE':
-        assert config['mooncake_store_selective_lease'] == (value == '1')
+    if name.startswith('LMDEPLOY_MOONCAKE_STORE_'):
+        assert config[name.removeprefix('LMDEPLOY_').lower()] == (value == '1')
 
 
 @pytest.mark.parametrize('backend,flag,expected', [

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput, KVConnectorOutputAggregator
 from lmdeploy.pytorch.kv_connector.mooncake.store.data import (
     MooncakeStoreCompactStateSave,
@@ -146,7 +147,9 @@ def test_compact_publication_normal_multigeneration_blocks():
 
 @pytest.mark.parametrize('tp', [1, 2])
 @pytest.mark.parametrize('all_ranks', [False, True])
-def test_state_only_refill_rejected_even_when_all_ranks_agree(tp, all_ranks):
+@pytest.mark.parametrize('strict', [False, True])
+def test_state_only_refill_checks_publication_policy_and_tp_consistency(monkeypatch, tp, all_ranks, strict):
+    monkeypatch.setattr(envs, 'mooncake_store_strict_state_publication', strict)
     wire = CompactWire(tp=tp)
     wire.seed()
     ranks = range(tp) if all_ranks else [tp - 1]
@@ -158,9 +161,14 @@ def test_state_only_refill_rejected_even_when_all_ranks_agree(tp, all_ranks):
     assert wire.hit() == 2048  # Lookup is existence-only, the real GET validates publication.
     loaded = [wire.load(rank) for rank in range(tp)]
     for rank in ranks:
-        assert loaded[rank] == (False, None, [30 + rank, 33 + rank, 87 + rank])
+        ok, digest, values = loaded[rank]
+        assert ok == (not strict)
+        assert (digest is None) == strict
+        assert values == [30 + rank, 33 + rank, 87 + rank]
     result = KVConnectorOutputAggregator(tp).aggregate([output(ok, digest) for ok, digest, _ in loaded])
-    assert result.finished_receiving == {17} and result.failed_receiving == {17}
+    assert result.finished_receiving == {17}
+    # Even in relaxed mode, refilling just one TP shard must fail at aggregation.
+    assert result.failed_receiving == ({17} if strict or len(ranks) < tp else set())
 
 
 @pytest.mark.parametrize('block', [0, 17, 31])
