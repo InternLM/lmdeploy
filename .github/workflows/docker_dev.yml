@@ -34,6 +34,13 @@ jobs:
           large-packages: true
           swap-storage: false
 
+      - name: Add swap for CUDA compilation
+        run: |
+          sudo fallocate -l 32G /swapfile-lmdeploy-build
+          sudo chmod 600 /swapfile-lmdeploy-build
+          sudo mkswap /swapfile-lmdeploy-build
+          sudo swapon /swapfile-lmdeploy-build
+
       - name: Get docker info
         run: |
           docker info
@@ -49,5 +56,5 @@ jobs:
       - name: Build and push Docker image
         run: |
           echo $TAG
-          docker build . -f docker/Dockerfile_dev -t ${TAG}
+          docker build . -f docker/Dockerfile_dev -t ${TAG} --build-arg CMAKE_BUILD_PARALLEL_LEVEL=1
           docker push $TAG
