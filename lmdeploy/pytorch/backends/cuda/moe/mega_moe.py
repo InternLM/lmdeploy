@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from lmdeploy.messages import validate_sm90_mega_moe_topology
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul
 from lmdeploy.pytorch.kernels.cuda.moe.ep_fp8 import project_gate_up
@@ -232,10 +233,9 @@ def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_
     """Build the decode runner and a larger prefill runner when needed."""
     dist_ctx = get_dist_manager().current_context()
     dist_config = dist_ctx.dist_config
-    if (dist_config.dp, dist_config.ep, dist_config.tp) != (8, 8, 1):
-        raise ValueError('SM90 MegaMoE requires DP8 + EP8 + TP1.')
-    if dtype != torch.bfloat16 or device is None or torch.device(device).type != 'cuda' or (
-            torch.cuda.get_device_capability(device) != (9, 0)):
+    device_type = torch.device(device).type if device is not None else None
+    validate_sm90_mega_moe_topology(dist_config.dp, dist_config.ep, dist_config.tp, device_type)
+    if dtype != torch.bfloat16 or torch.cuda.get_device_capability(device) != (9, 0):
         raise ValueError('SM90 MegaMoE requires BF16 activations on a CUDA SM90 GPU.')
     quant = build_ctx.quant_config
     if quant.quant_method != 'fp8' or tuple(quant.weight_block_size or ()) != (128, 128) or quant.scale_fmt is not None:

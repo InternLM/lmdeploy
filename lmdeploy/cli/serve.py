@@ -186,7 +186,8 @@ class SubCliServe:
         pt_group.add_argument('--moe-backend',
                               choices=['default', 'deepgemm_mega_moe'],
                               default='default',
-                              help='Routed MoE backend for GLM-5.3-Flash on a single SM90 node.')
+                              help='Routed MoE backend for GLM-5.3-Flash on a single SM90 node. '
+                                   'DeepGEMM MegaMoE requires TP1 with DP4 + EP4 or DP8 + EP8.')
         ArgumentHelper.role(pt_group)
         ArgumentHelper.migration_backend(pt_group)
         ArgumentHelper.cudagraph_capture_batch_sizes(pt_group)

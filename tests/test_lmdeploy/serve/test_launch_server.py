@@ -2,7 +2,7 @@
 import importlib
 import signal
 import socket
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -89,7 +89,8 @@ def test_dp_children_keep_parent_device_order(launcher, monkeypatch, devices):
 
 @pytest.mark.parametrize('devices', [None, '6,5,4,3,2,1,0,7,9', ','.join(f'GPU-{i}' for i in reversed(range(8)))])
 @pytest.mark.parametrize('backend', ['default', 'deepgemm_mega_moe'])
-def test_dp_frontends_get_final_ids_and_requested_cuda_peers(launcher, monkeypatch, devices, backend):
+@pytest.mark.parametrize('size', [4, 8])
+def test_dp_frontends_get_final_ids_and_requested_cuda_peers(launcher, monkeypatch, devices, backend, size):
     import os
 
     from lmdeploy.pytorch.envs import CUDA_PEER_DEVICES_ENV
@@ -97,9 +98,9 @@ def test_dp_frontends_get_final_ids_and_requested_cuda_peers(launcher, monkeypat
     monkeypatch.delenv(CUDA_PEER_DEVICES_ENV, raising=False)
     if devices is not None:
         monkeypatch.setenv('CUDA_VISIBLE_DEVICES', devices)
-    config = PytorchEngineConfig(dp=8, tp=1, ep=8, moe_backend=backend)
+    config = PytorchEngineConfig(dp=size, tp=1, ep=size, moe_backend=backend)
     launcher.launch_server(1, 0, '/unused', config, server_port=9200)
-    ids = devices.split(',')[:8] if devices is not None else list(map(str, range(8)))
+    ids = devices.split(',')[:size] if devices is not None else list(map(str, range(size)))
     expected_peers = ','.join(ids) if backend == 'deepgemm_mega_moe' else None
     observed = []
 
@@ -110,7 +111,9 @@ def test_dp_frontends_get_final_ids_and_requested_cuda_peers(launcher, monkeypat
     monkeypatch.setattr(launcher.os, 'setpgrp', Mock())
     monkeypatch.setattr(launcher, 'serve', serve)
     for child in launcher.mp.Process.call_args_list:
-        child.kwargs['target'](*child.kwargs['args'], **child.kwargs['kwargs'])
+        # A real child has its own environment. Keep its GPU masks out of the parent and sibling ranks.
+        with patch.dict(os.environ):
+            child.kwargs['target'](*child.kwargs['args'], **child.kwargs['kwargs'])
     assert observed == [(device, expected_peers) for device in ids]
 
 

@@ -15,15 +15,18 @@ from lmdeploy.pytorch.nn.moe.blocked_fp8 import LinearWeightsBlockedF8
 
 
 @pytest.mark.parametrize('backend', ['default', 'deepgemm_mega_moe'])
-def test_sm90_mega_moe_backend_is_passed_to_the_model_builder(backend):
-    cfg = PytorchEngineConfig(dp=8, ep=8, tp=1, moe_backend=backend)
+@pytest.mark.parametrize('size', [4, 8])
+def test_sm90_mega_moe_backend_is_passed_to_the_model_builder(backend, size):
+    cfg = PytorchEngineConfig(dp=size, ep=size, tp=1, moe_backend=backend)
     assert ConfigBuilder.build_backend_config(cfg).moe_backend == backend
 
 
-@pytest.mark.parametrize('change', [dict(dp=1), dict(ep=4), dict(tp=2), dict(device_type='maca')])
+@pytest.mark.parametrize('change', [
+    dict(dp=1), dict(dp=4), dict(ep=4), dict(dp=2, ep=2), dict(tp=2), dict(dp=4, ep=4, tp=2), dict(device_type='maca'),
+])
 def test_sm90_mega_moe_rejects_an_incompatible_topology(change):
     config = dict(dp=8, ep=8, tp=1, moe_backend='deepgemm_mega_moe') | change
-    with pytest.raises(ValueError, match=r'DP8 \+ EP8 \+ TP1'):
+    with pytest.raises(ValueError, match=r'DP4 \+ EP4 \+ TP1 or DP8 \+ EP8 \+ TP1'):
         PytorchEngineConfig(**config)
 
 
@@ -321,17 +324,18 @@ def test_symmetric_workspaces_release_all_views_and_restore_in_order(monkeypatch
     assert decode.workspace is not None and prefill.workspace is not None
 
 
-@pytest.mark.parametrize(('prefill_limit', 'capacities'), [
-    (8193, [144, 8193]), (64, [144]), (261120, [144, 261120]), (262144, [144, 261120]),
+@pytest.mark.parametrize(('size', 'prefill_limit', 'capacities'), [
+    (4, 8193, [160, 8193]), (4, 262144, [160, 261120]),
+    (8, 8193, [144, 8193]), (8, 64, [144]), (8, 261120, [144, 261120]), (8, 262144, [144, 261120]),
 ])
-def test_model_workspace_build_uses_configured_limits(monkeypatch, prefill_limit, capacities):
+def test_model_workspace_build_uses_configured_limits(monkeypatch, size, prefill_limit, capacities):
     from lmdeploy.pytorch import model_inputs
     from lmdeploy.pytorch.backends.cuda.moe import mega_moe
 
-    dist_config = SimpleNamespace(dp=8, ep=8, tp=1)
+    dist_config = SimpleNamespace(dp=size, ep=size, tp=1)
     ctx = SimpleNamespace(dist_config=dist_config, ep_gpu_group=object())
     monkeypatch.setattr(mega_moe, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
-    monkeypatch.setattr(model_inputs.dist, 'get_ep_world_rank', lambda: (8, 0))
+    monkeypatch.setattr(model_inputs.dist, 'get_ep_world_rank', lambda: (size, 0))
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (9, 0))
     model = SimpleNamespace(hidden_size=4096, moe_intermediate_size=2048, n_routed_experts=288,
                             num_experts_per_tok=8, n_shared_experts=1)
@@ -355,10 +359,10 @@ def test_model_workspace_build_uses_configured_limits(monkeypatch, prefill_limit
     assert allocated == capacities
     assert build.max_prefill_token_num == prefill_limit
     if prefill_limit > capacities[-1]:
-        # Rotate the single large prefill among eight EP ranks. Even a local
+        # Rotate the single large prefill among EP ranks. Even a local
         # decode/dummy rank must select the same collective as its peers.
-        for large_rank in range(8):
-            counts = [4] * 8
+        for large_rank in range(size):
+            counts = [4] * size
             ctx = SimpleNamespace(global_is_decoding=lambda: False, dp_meta=DPMeta(dp_token_counts=counts),
                                   cache_config=SimpleNamespace(max_prefill_token_num=prefill_limit))
             counts[large_rank] = capacities[-1]
