@@ -62,10 +62,13 @@ HOLDER_KINDS: frozenset[str] = frozenset({
 
 @dataclass(frozen=True)
 class UnitFamily:
-    """Family descriptor (DESIGN §3.3). ``g`` is the gcd view stride(0) in
+    """Family descriptor (DESIGN §3.3).
+
+    ``g`` is the gcd view stride(0) in
     bytes, ``sigma`` the whole-family slot size in bytes, ``num_units`` the
     view length floor(P / g). ``zero_id`` is always 0: the zero-state slot
-    lives in block 0 and is never handed out by the allocator."""
+    lives in block 0 and is never handed out by the allocator.
+    """
 
     name: str
     g: int
@@ -82,12 +85,15 @@ class HolderRef(NamedTuple):
 
 
 class BlockPoolProtocol(Protocol):
-    """Single occupancy authority over GPU pages and state slots
-    (DESIGN §3.4). Implemented in PR-C1a; signatures frozen here."""
+    """Single occupancy authority over GPU pages and state slots (DESIGN §3.4).
+
+    Implemented in PR-C1a; signatures frozen here.
+    """
     def reserve(self, holder: HolderRef, family: UnitFamily, count: int) -> np.ndarray:
-        """Allocate ``count`` units of ``family`` for ``holder``. State
-        families use count=1; KV uses page counts (returns contiguous page
-        runs at block granularity)."""
+        """Allocate ``count`` units of ``family`` for ``holder``.
+
+        State families use count=1; KV uses page counts (returns contiguous page runs at block granularity).
+        """
         ...
 
     def retain(self, holder: HolderRef, blocks: np.ndarray) -> None:
@@ -95,18 +101,24 @@ class BlockPoolProtocol(Protocol):
         ...
 
     def release(self, holder: HolderRef, blocks: np.ndarray) -> np.ndarray:
-        """Symmetric dereference; returns ids logically deregistered this
-        call. Physical reuse gate: zero live slots and no in-flight accesses
-        (I1)."""
+        """Symmetric dereference; returns ids logically deregistered this call.
+
+        Physical reuse gate: zero live slots and no in-flight accesses
+        (I1).
+        """
         ...
 
     def num_free(self, family: UnitFamily) -> int:
         """Free slots of ``family``: idle slots in f-type blocks (b>=1) plus
-        repurposable blocks times U_f. Off mode: convertible term is always 0."""
+        repurposable blocks times U_f.
+
+        Off mode: convertible term is always 0.
+        """
         ...
 
     def is_evictable(self, blocks: np.ndarray) -> bool:
-        """KV page-level holders check; reserved entries explicitly excluded."""
+        """KV page-level holders check; reserved entries explicitly
+        excluded."""
         ...
 
     def repurposable(self, block: int) -> bool:

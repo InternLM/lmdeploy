@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lmdeploy.pytorch.kv_connector import KVConnectorMetadata, KVOperationId
+
 from .block_pool.contracts import HOLDER_KIND_STORE_UPLOAD, HolderRef
 
 if TYPE_CHECKING:

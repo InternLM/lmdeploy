@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Scheduler hot-path allocator overhead guard (unified block pool goal: perf >= 97%).
+"""Scheduler hot-path allocator overhead guard (unified block pool goal: perf
+>= 97%).
 
 Times the per-step KV page alloc/free traffic of ``LogicalAllocator`` (the scheduler
 process runs it on the CPU critical path) against the pre-unified-pool implementation
@@ -54,7 +55,8 @@ class _LegacyPhysicalAllocator:
 
 
 class _LegacyLogicalAllocator:
-    """``LogicalAllocator`` exactly as of main @ 3ce1cb11 (GPU side only matters here)."""
+    """``LogicalAllocator`` exactly as of main @ 3ce1cb11 (GPU side only
+    matters here)."""
 
     def __init__(self, num_cpu_blocks, num_gpu_blocks, num_gpu_reserved=0):
         self._log_mem = _LegacyLogicalMemory(num_cpu_blocks + num_gpu_blocks)
@@ -119,7 +121,8 @@ def decode_step(allocator, batch):
 
 
 def prefill_with_prefix(allocator, prefix_blocks, private_blocks, *, legacy=True):
-    """Admit one prefill sharing ``prefix_blocks`` trie pages plus fresh private pages.
+    """Admit one prefill sharing ``prefix_blocks`` trie pages plus fresh
+    private pages.
 
     ``legacy=True`` exercises the bare (holder-less) API; ``legacy=False`` the
     holder-explicit API the scheduler uses (owner seq, trie, a matching seq).
@@ -153,12 +156,12 @@ def main():
     parser.add_argument('--max-ratio', type=float, default=1.10)
     args = parser.parse_args()
     cases = {
-        'decode_step_b%d' % args.batch: (lambda a: decode_step(a, args.batch), args.max_ratio),
+        f'decode_step_b{args.batch}': (lambda a: decode_step(a, args.batch), args.max_ratio),
         'prefill_prefix64_private16': (lambda a: prefill_with_prefix(a, 64, 16), None),
         'alloc_free_8': (lambda a: a.free(a.allocate(8, 'gpu')), None),
     }
     failed = False
-    print(f'{'case':<28}{'legacy us':>12}{'pooled us':>12}{'delta us':>10}{'ratio':>8}{'budget':>8}')
+    print(f'{"case":<28}{"legacy us":>12}{"pooled us":>12}{"delta us":>10}{"ratio":>8}{"budget":>8}')
     for name, (fn, budget) in cases.items():
         budget = budget if budget is not None else MICRO_SHAPE_MAX_RATIO[name]
         legacy = _LegacyLogicalAllocator(0, args.num_blocks, 1)

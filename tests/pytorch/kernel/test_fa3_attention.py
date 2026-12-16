@@ -3,7 +3,6 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-
 import torch
 
 from lmdeploy.messages import QuantPolicy
@@ -153,7 +152,8 @@ def test_fa3_speculative_decode_uses_normalized_disabled_softcap():
 
 
 def _spec_decode_metadata(kv_seqlens, block_offsets, device='cuda'):
-    """Metadata shape mirrors test_fa3_speculative_decode_uses_normalized_disabled_softcap."""
+    """Metadata shape mirrors
+    test_fa3_speculative_decode_uses_normalized_disabled_softcap."""
     return SimpleNamespace(
         quant_policy=QuantPolicy.NONE,
         block_offsets=block_offsets.to(device=device, dtype=torch.int32),
@@ -219,7 +219,7 @@ def _fp32_causal_reference(query, full_k, full_v, kv_seqlens, width, scale):
 def test_speculative_decode_strided_page_major_view_matches_contiguous(width):
     pytest.importorskip('flash_attn_interface')
 
-    B, Hq, Hk, D, P, NB = 2, 8, 2, 128, 64, 16
+    B, Hq, Hk, D, P = 2, 8, 2, 128, 64
     kv_seqlens = [70, 33]
     block_offsets = [[3, 7], [11, 0]]
     num_pages = int(max(max(row) for row in block_offsets)) + 1

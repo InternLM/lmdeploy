@@ -94,8 +94,11 @@ class UnifiedPoolGeometry:
         return (self.slots_per_block(family_name) * family.sigma) / self.block_bytes
 
     def slot_byte_addr(self, family_name: str, block_id: int, slot_k: int) -> int:
-        """Byte address of family slot (block_id, slot_k); 0-based k in
-        [0, U_f). Block 0 hosts only the zero slot (0, 0) at byte 0."""
+        """Byte address of family slot (block_id, slot_k); 0-based k in [0,
+        U_f).
+
+        Block 0 hosts only the zero slot (0, 0) at byte 0.
+        """
         if block_id == 0 and slot_k == 0:
             return 0
         if block_id < 1 or block_id >= self.num_unified_blocks:
@@ -136,8 +139,11 @@ class UnifiedPoolGeometry:
         return (block_id, slot_k)
 
     def kv_page_to_block_subpage(self, kv_page_id: int) -> tuple[int, int]:
-        """KV page -> (unified block, sub-page). Scheme A: physical KV page p
-        lives at byte B + p * page_bytes. Off mode: identity (page, 0)."""
+        """KV page -> (unified block, sub-page).
+
+        Scheme A: physical KV page p
+        lives at byte B + p * page_bytes. Off mode: identity (page, 0).
+        """
         if kv_page_id < 0 or kv_page_id >= self.num_gpu_blocks:
             raise ValueError(f'kv page id {kv_page_id} out of range [0, {self.num_gpu_blocks}).')
         if not self.unified:
@@ -152,7 +158,10 @@ class UnifiedPoolGeometry:
 
     def block_to_kv_pages(self, block_id: int) -> range:
         """KV pages hosted by ``block_id``; only KV-typed unified blocks
-        (block_id >= 1) map to pages. Off mode: identity."""
+        (block_id >= 1) map to pages.
+
+        Off mode: identity.
+        """
         if not self.unified:
             if block_id < 0 or block_id >= self.num_unified_blocks:
                 raise ValueError(f'Block {block_id} out of range.')
@@ -179,7 +188,8 @@ def compute_kv_page_bytes(tensor_specs: Sequence[CacheTensorSpec], num_layers: i
 
 
 def _state_spec_nbytes(spec: StateCacheSpec) -> int:
-    """Raw byte size of one state spec, matching schema.py layer_ids convention.
+    """Raw byte size of one state spec, matching schema.py layer_ids
+    convention.
 
     When ``layer_ids`` is provided, ``spec.shape`` is the per-layer payload shape
     and ``schema.build_state_cache_tensor_specs`` prepends ``len(layer_ids)``.
@@ -211,11 +221,11 @@ def derive_state_families(
                              'prefix_checkpoint == store_cacheable.')
         if spec.family in ('conv', 'rec'):
             if not spec.prefix_checkpoint:
-                raise ValueError(f"Unit family spec {spec.name!r} ({spec.family}) "
+                raise ValueError(f'Unit family spec {spec.name!r} ({spec.family}) '
                                  'requires prefix_checkpoint=True.')
         else:
             if spec.prefix_checkpoint:
-                raise ValueError(f"Aux family spec {spec.name!r} requires prefix_checkpoint=False.")
+                raise ValueError(f'Aux family spec {spec.name!r} requires prefix_checkpoint=False.')
 
     families_by_kind: dict[Literal['conv', 'rec', 'aux'], list[StateCacheSpec]] = {
         'conv': [],

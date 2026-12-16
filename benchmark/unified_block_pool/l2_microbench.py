@@ -17,17 +17,16 @@ import os
 import statistics
 import sys
 
-import torch
-import triton
 import tilelang
+import torch
 from tilelang import language as T
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from lmdeploy.pytorch.engine.cache_engine.layout import (  # noqa: E402
     CacheTensorSpec,
-    PageMajorBlockCacheLayout,
     PackedBlockCacheLayout,
+    PageMajorBlockCacheLayout,
     build_unified_state_view,
 )
 from lmdeploy.pytorch.engine.cache_engine.schema import CacheDesc  # noqa: E402
@@ -46,7 +45,8 @@ from lmdeploy.pytorch.kernels.cuda.pagedattention import flash_attn_with_kvcache
 )
 def sparse_mla_fwd_nope(heads, dim, topk, kv_group=1, sm_scale=None, block_I=64, num_stages=1,
                         threads=256):
-    """GLM-5.3 NoPE-512 SparseMLA (tail_dim=0) SM80 variant; .scratch tilelang_sm80_spike."""
+    """GLM-5.3 NoPE-512 SparseMLA (tail_dim=0) SM80 variant; .scratch
+    tilelang_sm80_spike."""
     sm_scale = (sm_scale or (1.0 / dim) ** 0.5) * 1.44269504
     batch = T.dynamic('batch')
     seq_len = T.dynamic('seq_len')
@@ -178,7 +178,8 @@ def build_allocations(shape_name, num_pages, device):
 
 
 class L2Flusher:
-    """Large dummy write invalidating L2 between timed runs (linear_attn precedent)."""
+    """Large dummy write invalidating L2 between timed runs (linear_attn
+    precedent)."""
 
     def __init__(self, device):
         props = torch.cuda.get_device_properties(device)
@@ -258,9 +259,9 @@ def case_fill_prefill(cfg, q_len, batch, num_pages, gen, kv_len=4096):
 def case_fill_decode(cfg, batch, num_pages, gen, kv_len=None):
     """Shared inputs for fill_kv_cache decode (one token per request).
 
-    Decode fill writes exactly one token per request regardless of kv_len, so
-    tables are sized to stay disjoint within the pool (fill has no cross-batch
-    page ordering)."""
+    Decode fill writes exactly one token per request regardless of kv_len, so tables are sized to stay disjoint within
+    the pool (fill has no cross-batch page ordering).
+    """
     if kv_len is None:
         kv_len = max(BLOCK_SIZE, (num_pages // batch) * BLOCK_SIZE)
     kv_lens = [kv_len] * batch
@@ -324,7 +325,8 @@ TAIL_SPEC_BYTES = TAIL_ROWS * TAIL_DIM * 2
 
 
 def bench_kpool(batch, mode, num_units=4096, pool_size=4):
-    """kpool tail read/write: contiguous vs gcd-strided (build_unified_state_view) pools.
+    """Kpool tail read/write: contiguous vs gcd-strided
+    (build_unified_state_view) pools.
 
     mode: 'contig' for a dense pool, else a shape name whose block_bytes sets
     the gcd-strided pool (g = gcd(B, sigma)).
@@ -374,7 +376,6 @@ def bench_tilelang(cfg, packed, page_major, num_pages, layer, batch=64, topk=204
     """
     import tilelang  # noqa: F401  (import guards availability)
 
-    from lmdeploy.pytorch.kernels.cuda.tilelang_sparse_mla import sparse_mla_fwd
 
     kv_heads, head_dim = cfg['kv_heads'], cfg['head_dim']
     assert kv_heads == 1 and head_dim == 512
@@ -386,7 +387,8 @@ def bench_tilelang(cfg, packed, page_major, num_pages, layer, batch=64, topk=204
 
     def make_storage(pool_bytes):
         """Whole-pool contiguous row storage (pool_rows, 1, d); the layer
-        offset folds into the index mapping (row = page*704 + layer*64 + slot)."""
+        offset folds into the index mapping (row = page*704 + layer*64 +
+        slot)."""
         flat = pool_bytes.view(torch.bfloat16)
         storage = torch.as_strided(flat, (pool_rows, 1, d), (d, d, 1))
         assert storage.is_contiguous()
@@ -470,7 +472,7 @@ def run_shape(shape_name, num_pages, warmup, repeat, device):
             record('flatten_kv_cache', f'{layout}_b4_s2048',
                    runner((lm_k[0], lm_v[0])), runner((pm_k[0], pm_v[0])))
     for batch in (64, 256):
-        for op in ("read", "write"):
+        for op in ('read', 'write'):
             read_c, write_c = bench_kpool(batch, 'contig')
             read_g, write_g = bench_kpool(batch, shape_name)
             fnc, fng = (read_c, read_g) if op == 'read' else (write_c, write_g)

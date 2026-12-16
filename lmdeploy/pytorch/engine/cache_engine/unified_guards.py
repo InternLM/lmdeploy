@@ -6,7 +6,7 @@ All checks are explicit ``if ...: raise ValueError(...)`` guards immune to
 import the paging block pool, keeping ``cache_engine`` self-contained.
 """
 
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 
@@ -35,9 +35,8 @@ def assert_flatten_kv_cache_strided_compatible(k_caches: torch.Tensor,
                                                kv_layout: str = 'bshd') -> None:
     """Validate page-major KV tensors before handing them to flatten kernels.
 
-    Inner (s, h, d) axes must be contiguous within each physical page,
-    stride(d) must be 1, and each page stride must be 16B aligned. MLA caches
-    with a zero-size value head dim skip strict value inner-axis checks.
+    Inner (s, h, d) axes must be contiguous within each physical page, stride(d) must be 1, and each page stride must be
+    16B aligned. MLA caches with a zero-size value head dim skip strict value inner-axis checks.
     """
     if kv_layout not in ('bshd', 'bhsd'):
         raise ValueError(f'Unsupported kv_layout {kv_layout!r}.')
@@ -87,7 +86,8 @@ def assert_no_separate_checkpoint_pool(runtime_pool: torch.Tensor,
                                        checkpoint_pool: torch.Tensor | None,
                                        *,
                                        unified_mode: bool = False) -> None:
-    """Forbid separate checkpoint pools that alias or accompany the runtime pool."""
+    """Forbid separate checkpoint pools that alias or accompany the runtime
+    pool."""
     if checkpoint_pool is None:
         return
     if unified_mode:
@@ -103,7 +103,8 @@ def assert_num_gpu_blocks_page_semantics(num_gpu_blocks: int,
                                          kernel_blocks_per_logical_block: int = 1,
                                          pages_per_unified_block: int | None = None,
                                          unified_mode: bool = False) -> None:
-    """Assert ``num_gpu_blocks`` stays a physical-page count across consumers."""
+    """Assert ``num_gpu_blocks`` stays a physical-page count across
+    consumers."""
     if kernel_blocks_per_logical_block <= 0:
         raise ValueError('kernel_blocks_per_logical_block must be positive.')
     if num_gpu_blocks * kernel_blocks_per_logical_block != kv_view_pages:

@@ -32,9 +32,7 @@ from .contracts import (
     HolderRef,
     UnitFamily,
 )
-
 from .geometry import UnifiedPoolGeometry, build_off_mode_geometry
-
 
 __all__ = ['BlockPool']
 
@@ -66,8 +64,8 @@ def _check_holder_kind(holder: HolderRef) -> None:
 
 
 class BlockPool(BlockPoolProtocol):
-    """Single occupancy authority over GPU pages and state slots
-    (DESIGN v8 §3.4)."""
+    """Single occupancy authority over GPU pages and state slots (DESIGN v8
+    §3.4)."""
 
     geometry: UnifiedPoolGeometry
     kv_family: UnitFamily
@@ -217,11 +215,13 @@ class BlockPool(BlockPoolProtocol):
     # ------------------------------------------------------------------
     def _delta(self, page: int, kind: int, n: int, *, fresh: bool = False) -> None:
         """Scalar shape of the KV ledger's single write entry: add ``n``
-        references of holder kind ``kind`` on ``page`` (``n`` may be
-        negative). ``fresh=True`` registers the first reference of a page
+        references of holder kind ``kind`` on ``page`` (``n`` may be negative).
+
+        ``fresh=True`` registers the first reference of a page
         that must be free; otherwise a retain needs a live page and a
         release may not drop a kind count below zero. Raises ``ValueError``
-        and leaves the page as it was."""
+        and leaves the page as it was.
+        """
         cnt = self._cnt
         b = page * _STRIDE
         c = cnt[b + kind] + n
@@ -310,7 +310,8 @@ class BlockPool(BlockPoolProtocol):
             self._gated_blocks_query = gated_blocks_query
 
     def _sync_block_bucket(self, block: int) -> None:
-        """Refresh the empty/partial membership of ``block`` from its free-slot bitmap."""
+        """Refresh the empty/partial membership of ``block`` from its free-slot
+        bitmap."""
         name = self._block_type[block]
         bits = self._free_mask(block)
         bit = 1 << block
@@ -320,7 +321,8 @@ class BlockPool(BlockPoolProtocol):
         self._partial_bits[name] = (self._partial_bits[name] & ~bit) | (bit if partial else 0)
 
     def _repurposable_empty_counts(self) -> dict[str, int]:
-        """Per-family count of empty blocks that currently pass the 5-condition gate.
+        """Per-family count of empty blocks that currently pass the 5-condition
+        gate.
 
         O(F + |gated|) when ``gated_blocks_query`` is bound (production); falls back
         to checking only empty blocks when custom per-block lambdas are used in tests.
@@ -347,8 +349,8 @@ class BlockPool(BlockPoolProtocol):
             bits ^= low
 
     def can_reserve_joint(self, demands: Mapping[str, int]) -> bool:
-        """Exact necessary-and-sufficient feasibility check across
-        simultaneous family demands (``{family_name: count}``).
+        """Exact necessary-and-sufficient feasibility check across simultaneous
+        family demands (``{family_name: count}``).
 
         O(F + |gated|) in production via incremental per-family counters.
         """
@@ -377,8 +379,8 @@ class BlockPool(BlockPoolProtocol):
         return blocks_needed <= fungible_blocks
 
     def has_repurposable_block(self, exclude_family: str | None = None) -> bool:
-        """Whether some non-zero block passes the repurposing gate (and is
-        not typed ``exclude_family`` when given)."""
+        """Whether some non-zero block passes the repurposing gate (and is not
+        typed ``exclude_family`` when given)."""
         if not self.geometry.unified:
             return False
         rep_counts = self._repurposable_empty_counts()
@@ -388,8 +390,8 @@ class BlockPool(BlockPoolProtocol):
     # num_free / repurposable
     # ------------------------------------------------------------------
     def num_free(self, family: UnitFamily) -> int:
-        """Free units of ``family``; no double-counting of empty
-        same-family blocks; convertible term is 0 off mode."""
+        """Free units of ``family``; no double-counting of empty same-family
+        blocks; convertible term is 0 off mode."""
         if not self.geometry.unified:
             return self._kv_free_count if family.name == FAMILY_KV_PAGE else 0
         geom = self.geometry
@@ -434,7 +436,8 @@ class BlockPool(BlockPoolProtocol):
             words[base + i] = (mask >> (64 * i)) & _WORD_MASK
 
     def _full_mask(self, block: int) -> int:
-        """Usable-slot mask of ``block`` (reserved pages of block 1 excluded)."""
+        """Usable-slot mask of ``block`` (reserved pages of block 1
+        excluded)."""
         words = self._full_words
         if self._wb == 1:
             return words[block]
@@ -454,8 +457,8 @@ class BlockPool(BlockPoolProtocol):
             words[base + i] = (mask >> (64 * i)) & _WORD_MASK
 
     def _block_live(self, block: int) -> int:
-        """Units taken from ``block`` and not returned yet; the reserved
-        pages of block 1 count as live (never free, never reusable)."""
+        """Units taken from ``block`` and not returned yet; the reserved pages
+        of block 1 count as live (never free, never reusable)."""
         return 0 if block == 0 else self._block_capacity(block) - self._free_mask(block).bit_count()
 
     def _block_pending_count(self, block: int) -> int:
@@ -463,7 +466,10 @@ class BlockPool(BlockPoolProtocol):
             1 for (_, b, _) in self._pending_physical_free if b == block)
 
     def repurposable(self, block: int) -> bool:
-        """Five-condition repurposing gate (DESIGN §3.4). Off mode: never."""
+        """Five-condition repurposing gate (DESIGN §3.4).
+
+        Off mode: never.
+        """
         if not self.geometry.unified:
             return False
         geom = self.geometry
@@ -516,8 +522,8 @@ class BlockPool(BlockPoolProtocol):
         return self._reserve_unified_state(holder, family.name, count)
 
     def _register_reserve(self, kind: int, pages: np.ndarray) -> None:
-        """Record one fresh reference of holder kind ``kind`` on just-freed
-        KV pages (every page is validated before the first write)."""
+        """Record one fresh reference of holder kind ``kind`` on just-freed KV
+        pages (every page is validated before the first write)."""
         if pages.size == 0:
             return
         if pages.size == 1:
@@ -647,7 +653,8 @@ class BlockPool(BlockPoolProtocol):
         return best
 
     def _flip_block(self, block: int, name: str) -> None:
-        """Retype the empty ``block`` to family ``name`` with all slots free."""
+        """Retype the empty ``block`` to family ``name`` with all slots
+        free."""
         old_type = self._block_type[block]
         self._type_free_units[old_type] -= self._block_capacity(block)
         bit = 1 << block
@@ -665,8 +672,11 @@ class BlockPool(BlockPoolProtocol):
     # retain / release
     # ------------------------------------------------------------------
     def retain(self, holder: HolderRef, blocks: np.ndarray, *, family: UnitFamily | None = None) -> None:
-        """Add (holder, unit) references with Counter semantics. Raises
-        ``ValueError`` on a unit that is not currently live."""
+        """Add (holder, unit) references with Counter semantics.
+
+        Raises
+        ``ValueError`` on a unit that is not currently live.
+        """
         _check_holder_kind(holder)
         name = family.name if family is not None else FAMILY_KV_PAGE
         if not self.geometry.unified or name == FAMILY_KV_PAGE:
@@ -681,8 +691,8 @@ class BlockPool(BlockPoolProtocol):
             counter[holder] += n
 
     def _retain_kv(self, kind: int, blocks: np.ndarray, name: str) -> None:
-        """KV retain through the ledger's write entry (every page is
-        validated before any ledger state changes)."""
+        """KV retain through the ledger's write entry (every page is validated
+        before any ledger state changes)."""
         pages = np.asarray(blocks, dtype=np.int64).reshape(-1)
         if pages.size == 0:
             return
@@ -694,8 +704,9 @@ class BlockPool(BlockPoolProtocol):
 
     @staticmethod
     def _multiplicities(pages: np.ndarray) -> tuple[np.ndarray, int | np.ndarray]:
-        """``(unique pages, per-page multiplicity)``: the scalar 1 when ``pages``
-        has no duplicates, else the counts aligned with the sorted uniques."""
+        """``(unique pages, per-page multiplicity)``: the scalar 1 when
+        ``pages`` has no duplicates, else the counts aligned with the sorted
+        uniques."""
         lst = pages.tolist()
         if len(set(lst)) == len(lst):
             return pages, 1
@@ -705,7 +716,10 @@ class BlockPool(BlockPoolProtocol):
         """Batch shape of the KV ledger's single write entry: add ``n``
         references of holder kind ``kind`` on every page of the duplicate-free
         ``uniq`` (``n`` is a scalar, or the per-page multiplicity aligned with
-        ``uniq``). Every page is validated before anything changes."""
+        ``uniq``).
+
+        Every page is validated before anything changes.
+        """
         cnt = self._cnt
         if not isinstance(n, (int, np.integer)):
             ns = [int(x) for x in n]
@@ -753,10 +767,13 @@ class BlockPool(BlockPoolProtocol):
 
     def release(self, holder: HolderRef, blocks: np.ndarray, *, family: UnitFamily | None = None,
                 unique: bool | None = None) -> np.ndarray:
-        """Symmetric dereference for ``holder``; returns unit ids whose
-        holder count hit zero this call (physically freed unless blocked by
-        in-flight accesses). Callers that know ``blocks`` has no duplicate
-        ids may pass ``unique=True`` to skip the duplicate scan."""
+        """Symmetric dereference for ``holder``; returns unit ids whose holder
+        count hit zero this call (physically freed unless blocked by in-flight
+        accesses).
+
+        Callers that know ``blocks`` has no duplicate
+        ids may pass ``unique=True`` to skip the duplicate scan.
+        """
         _check_holder_kind(holder)
         name = family.name if family is not None else FAMILY_KV_PAGE
         if not self.geometry.unified or name == FAMILY_KV_PAGE:
@@ -781,8 +798,8 @@ class BlockPool(BlockPoolProtocol):
         return np.array(deregistered, dtype=np.int64)
 
     def _release_kv(self, kind: int, pages: np.ndarray, name: str, *, unique: bool) -> np.ndarray:
-        """KV release through the ledger's write entry; returns the pages
-        that lost their last reference this call, in first-occurrence order."""
+        """KV release through the ledger's write entry; returns the pages that
+        lost their last reference this call, in first-occurrence order."""
         if pages.size == 0:
             return np.empty((0, ), dtype=np.int64)
         if pages.size == 1:
@@ -798,8 +815,8 @@ class BlockPool(BlockPoolProtocol):
         """Batch body of ``release`` (holder ``kind``) and ``release_any_seq``
         (``kind is None``: the kind is picked per page): release one reference
         or the per-page multiplicity on every page after validating all of
-        them; returns the pages that lost their last reference, in
-        first-occurrence order."""
+        them; returns the pages that lost their last reference, in first-
+        occurrence order."""
         lst = None if unique else pages.tolist()
         if unique or len(set(lst)) == len(lst):
             uniq, n = pages, -1
@@ -827,8 +844,8 @@ class BlockPool(BlockPoolProtocol):
         return self._freed_result(lst, uniq)
 
     def _freed_result(self, lst: list[int] | None, uniq: np.ndarray) -> np.ndarray:
-        """Pages of ``uniq`` whose total dropped to zero, in ``lst`` order
-        when ``lst`` is given (duplicate ids collapse to their first occurrence)."""
+        """Pages of ``uniq`` whose total dropped to zero, in ``lst`` order when
+        ``lst`` is given (duplicate ids collapse to their first occurrence)."""
         dead = self._view[uniq, _TOTAL] == 0
         if lst is None:
             result = uniq[dead]
@@ -840,9 +857,12 @@ class BlockPool(BlockPoolProtocol):
 
     def release_any_seq(self, pages: np.ndarray, *, unique: bool | None = None) -> np.ndarray:
         """Legacy bare ``LogicalAllocator.free`` path: release each page via
-        its sequence-kind reference (else any holder kind). Callers that know
+        its sequence-kind reference (else any holder kind).
+
+        Callers that know
         ``pages`` has no duplicate ids may pass ``unique=True`` to skip the
-        duplicate scan."""
+        duplicate scan.
+        """
         pages = np.asarray(pages, dtype=np.int64).reshape(-1)
         if pages.size == 0:
             return np.empty((0, ), dtype=np.int64)
@@ -921,7 +941,8 @@ class BlockPool(BlockPoolProtocol):
             self._sync_block_bucket(b)
 
     def _free_units_small(self, name: str, is_kv: bool, units: list[int] | np.ndarray) -> None:
-        """Return a handful of zero-holder units to their blocks without numpy."""
+        """Return a handful of zero-holder units to their blocks without
+        numpy."""
         geom = self.geometry
         ppb = geom.pages_per_block
         if not is_kv:
@@ -1063,8 +1084,10 @@ class BlockPool(BlockPoolProtocol):
     # ------------------------------------------------------------------
     def reconcile_logical_allocator(self, allocator: object) -> None:
         """Bidirectional numerical check against ``LogicalAllocator``:
+
         1:1 bijection between live GPU logical blocks and live GPU pages,
-        plus exact ``ref_count == page_ref_count`` equality per pair."""
+        plus exact ``ref_count == page_ref_count`` equality per pair.
+        """
         num_gpu_blocks = self.geometry.num_gpu_blocks
         log_mem = getattr(allocator, '_log_mem', allocator)
         ref_count = np.asarray(log_mem.ref_count)
@@ -1106,9 +1129,9 @@ class BlockPool(BlockPoolProtocol):
         self._check_i7_zero_state()
 
     def _check_ledger_consistency(self) -> None:
-        """KV holder ledger internal consistency (all modes): no negative
-        kind count, kind counts sum to the page total, and reserved pages
-        never carry holders."""
+        """KV holder ledger internal consistency (all modes): no negative kind
+        count, kind counts sum to the page total, and reserved pages never
+        carry holders."""
         v = self._view
         if (v[:, :_NUM_KINDS] < 0).any():
             raise AssertionError('Ledger drift: negative holder count.')

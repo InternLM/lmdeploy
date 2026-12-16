@@ -74,9 +74,8 @@ class KVBlockLifecycle:
     def _is_block_evictable(self, block_id: int) -> bool:
         """Whether only the trie owns ``block_id``, verified on both ledgers.
 
-        A logical ref count of one means the trie is the sole owner; for a
-        GPU-resident block the pool holder ledger must independently agree
-        that the trie is the only holder kind.
+        A logical ref count of one means the trie is the sole owner; for a GPU-resident block the pool holder ledger
+        must independently agree that the trie is the only holder kind.
         """
         if int(self.allocator.get_ref_count(block_id)) != 1:
             return False

@@ -6,11 +6,11 @@ from lmdeploy.pytorch.backends.cuda.cache import CudaCacheBackend
 from lmdeploy.pytorch.backends.default.cache import DefaultCacheBackend
 from lmdeploy.pytorch.engine.cache_engine.engine import CacheEngine
 from lmdeploy.pytorch.engine.cache_engine.layout import (
+    TMA_ALIGNMENT_BYTES,
     CacheAllocation,
     CachePool,
-    TMA_ALIGNMENT_BYTES,
-    PageMajorBlockCacheLayout,
     PackedBlockCacheLayout,
+    PageMajorBlockCacheLayout,
     build_unified_state_view,
     check_tma_16b_alignment,
 )
@@ -46,7 +46,8 @@ def _quant_specs():
 
 
 def _mirror_into_page_major(raw_pool, page_bytes, layer_stride_bytes, packed_pool):
-    """Copy packed layout bytes into page-major byte order for equivalence checks."""
+    """Copy packed layout bytes into page-major byte order for equivalence
+    checks."""
     num_pages = raw_pool.size(0)
     for layer in range(packed_pool.size(0)):
         start = layer * layer_stride_bytes
@@ -156,7 +157,8 @@ def test_torch_block_cache_copy_on_page_major_pool():
 
 
 def test_connector_kv_caches_rejects_page_major_entry_axis():
-    """Unmigrated external KV connectors must reject entry_axis=0 pools (PR-D pending)."""
+    """Unmigrated external KV connectors must reject entry_axis=0 pools (PR-D
+    pending)."""
     layout = PageMajorBlockCacheLayout(_gqa_specs(), num_layers=2)
     _, allocation = layout.allocate_with_backing(2, 'cpu')
 
@@ -228,7 +230,8 @@ def test_flatten_kv_cache_matches_packed_layout(kv_layout, flatten_kv_layout):
 
 @pytest.mark.skipif(not cuda_available, reason='requires CUDA')
 def test_indexed_chunk_state_rejects_aliased_separate_checkpoint_pool():
-    """Verify indexed_chunk_state.py:486-487 rejects a separate checkpoint view from the unified pool."""
+    """Verify indexed_chunk_state.py:486-487 rejects a separate checkpoint view
+    from the unified pool."""
     from lmdeploy.pytorch.kernels.cuda.indexed_chunk_state import indexed_chunk_state_fwd
 
     raw_pool = torch.zeros(4 * 4096, dtype=torch.uint8, device='cuda')

@@ -8,16 +8,34 @@ import torch
 
 from lmdeploy.pytorch.config import CacheConfig, SSMStateCapacity, StateCacheSpec
 from lmdeploy.pytorch.engine.cache_engine.schema import CacheDesc, CacheTensorSpec
-from lmdeploy.pytorch.paging.block_pool import (HOLDER_KINDS, BlockPoolProtocol, HolderRef, UnitFamily,
-                                                build_off_mode_geometry, build_unified_pool_geometry,
-                                                check_pinned_num_gpu_blocks_floor, compute_kv_page_bytes,
-                                                compute_unified_block_bytes, compute_unified_num_gpu_blocks,
-                                                derive_state_families, unified_pool_budget_bytes,
-                                                validate_state_capacity_for_pool)
-from lmdeploy.pytorch.paging.block_pool.contracts import (FAMILY_KV_PAGE, FAMILY_STATE_AUX, FAMILY_STATE_UNIT_CONV,
-                                                          FAMILY_STATE_UNIT_REC, SPEC_FAMILY_TO_POOL_FAMILY)
-from lmdeploy.pytorch.paging.block_pool.geometry import (DEFAULT_MAX_UNIFIED_BLOCK_BYTES, StateFamilySpec,
-                                                         TMA_ALIGNMENT_BYTES, validate_unified_pool_geometry)
+from lmdeploy.pytorch.paging.block_pool import (
+    HOLDER_KINDS,
+    BlockPoolProtocol,
+    HolderRef,
+    UnitFamily,
+    build_off_mode_geometry,
+    build_unified_pool_geometry,
+    check_pinned_num_gpu_blocks_floor,
+    compute_kv_page_bytes,
+    compute_unified_block_bytes,
+    compute_unified_num_gpu_blocks,
+    derive_state_families,
+    unified_pool_budget_bytes,
+    validate_state_capacity_for_pool,
+)
+from lmdeploy.pytorch.paging.block_pool.contracts import (
+    FAMILY_KV_PAGE,
+    FAMILY_STATE_AUX,
+    FAMILY_STATE_UNIT_CONV,
+    FAMILY_STATE_UNIT_REC,
+    SPEC_FAMILY_TO_POOL_FAMILY,
+)
+from lmdeploy.pytorch.paging.block_pool.geometry import (
+    DEFAULT_MAX_UNIFIED_BLOCK_BYTES,
+    TMA_ALIGNMENT_BYTES,
+    StateFamilySpec,
+    validate_unified_pool_geometry,
+)
 
 
 def family(pool_family: str, spec_family: str, sigma: int) -> StateFamilySpec:
@@ -196,8 +214,9 @@ class TestSchemeAZeroBlock:
                 for k in range(geom.slots_per_block(name)):
                     unit_id = geom.slot_unit_id(name, block, k)
                     ids.append(unit_id)
-                    assert geom.slot_byte_addr(name, block, k) % geom.families[name].g == 0
-                    assert geom.slot_byte_addr(name, block, k) == block * geom.block_bytes + k * geom.families[name].sigma
+                    addr = geom.slot_byte_addr(name, block, k)
+                    assert addr % geom.families[name].g == 0
+                    assert addr == block * geom.block_bytes + k * geom.families[name].sigma
                     assert geom.unit_id_to_block_slot(name, unit_id) == (block, k)
             assert len(ids) == len(set(ids))
             assert ids == sorted(ids)
@@ -336,8 +355,8 @@ class TestComputeKvPageBytes:
 class TestSizingRules:
 
     def test_pool_budget_absorbs_off_mode_state_pool(self):
-        """Unified pool = off KV budget + off state pool; a bare ``free * entry`` is
-        what starved small budgets (L3 saturation gate)."""
+        """Unified pool = off KV budget + off state pool; a bare ``free *
+        entry`` is what starved small budgets (L3 saturation gate)."""
         free, state = 64 << 30, 12 << 30
         assert unified_pool_budget_bytes(free, state, 0.06) == int((free - state) * 0.06) + state
         assert unified_pool_budget_bytes(free, state, 1.0) == free

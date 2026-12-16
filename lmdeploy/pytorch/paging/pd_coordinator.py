@@ -16,8 +16,8 @@ from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest, PDHandoff
 from lmdeploy.pytorch.disagg.messages import PDReceiveRequest
 from lmdeploy.pytorch.messages import UpdateTokenMode
 
-from .compact_state import SSMStateManager, StateAccess
 from .block_pool.contracts import HOLDER_KIND_TRANSFER, HolderRef
+from .compact_state import SSMStateManager, StateAccess
 
 logger = get_logger('lmdeploy')
 

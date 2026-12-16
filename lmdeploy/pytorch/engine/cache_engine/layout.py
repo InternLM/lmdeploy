@@ -353,7 +353,8 @@ class PageMajorBlockCacheLayout:
             offset += spec.desc.aligned_size
 
     def build_kv_views(self, kv_pool_bytes: torch.Tensor, num_blocks: int) -> tuple[torch.Tensor, ...]:
-        """Build typed (num_layers, num_blocks, *shape) views on the page-major pool."""
+        """Build typed (num_layers, num_blocks, *shape) views on the page-major
+        pool."""
         if not kv_pool_bytes.is_contiguous() or kv_pool_bytes.dtype != torch.uint8:
             raise ValueError('kv_pool_bytes must be a contiguous uint8 tensor.')
         if tuple(kv_pool_bytes.shape) != (num_blocks, self.page_bytes):

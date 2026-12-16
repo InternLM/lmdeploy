@@ -24,9 +24,14 @@ from lmdeploy.pytorch.kv_connector import KVConnectorMetadata, KVSaveBlockLease
 from lmdeploy.pytorch.messages import SequenceMeta, UpdateTokenMode
 from lmdeploy.pytorch.paging.block_manager.base_block_manager import LogicalAllocator, PhysicalAllocator
 from lmdeploy.pytorch.paging.block_pool.contracts import (
-    HOLDER_KIND_CHECKPOINT, HOLDER_KIND_SEQ, HOLDER_KIND_STORE_UPLOAD, HOLDER_KIND_TRANSFER, HOLDER_KIND_TRIE,
-    HolderRef)
-from lmdeploy.pytorch.paging.block_pool.pool import BlockPool, _KIND_INDEX, _TOTAL
+    HOLDER_KIND_CHECKPOINT,
+    HOLDER_KIND_SEQ,
+    HOLDER_KIND_STORE_UPLOAD,
+    HOLDER_KIND_TRANSFER,
+    HOLDER_KIND_TRIE,
+    HolderRef,
+)
+from lmdeploy.pytorch.paging.block_pool.pool import _KIND_INDEX, _TOTAL, BlockPool
 from lmdeploy.pytorch.paging.pd_coordinator import prompt_digest
 from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
@@ -373,7 +378,6 @@ class TestTrieOffEquivalence:
     def test_clear_rejects_references_then_releases_trie_pages(self):
         scheduler = _make_scheduler(num_gpu_blocks=8, num_cpu_blocks=2)
         block_mgr = scheduler.block_manager
-        pool = _pool(scheduler)
         tokens = torch.arange(2 * BLOCK_SIZE)
         seq1, _ = self._seed_trie(scheduler, tokens)
         seq2 = scheduler.add_session(1).add_sequence(tokens)

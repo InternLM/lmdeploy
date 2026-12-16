@@ -5,11 +5,17 @@ import pytest
 
 from lmdeploy.pytorch.paging.block_manager.base_block_manager import PhysicalAllocator
 from lmdeploy.pytorch.paging.block_pool import BlockPool
-from lmdeploy.pytorch.paging.block_pool.contracts import (FAMILY_KV_PAGE, FAMILY_STATE_AUX,
-                                                          FAMILY_STATE_UNIT_CONV, HOLDER_KIND_RESERVATION,
-                                                          HOLDER_KIND_SEQ, HOLDER_KIND_TRANSFER,
-                                                          HOLDER_KIND_TRIE, HolderRef,
-                                                          UnitFamily)
+from lmdeploy.pytorch.paging.block_pool.contracts import (
+    FAMILY_KV_PAGE,
+    FAMILY_STATE_AUX,
+    FAMILY_STATE_UNIT_CONV,
+    HOLDER_KIND_RESERVATION,
+    HOLDER_KIND_SEQ,
+    HOLDER_KIND_TRANSFER,
+    HOLDER_KIND_TRIE,
+    HolderRef,
+    UnitFamily,
+)
 from lmdeploy.pytorch.paging.block_pool.geometry import UnifiedPoolGeometry, build_off_mode_geometry
 
 SEQ = HolderRef(HOLDER_KIND_SEQ, 0)

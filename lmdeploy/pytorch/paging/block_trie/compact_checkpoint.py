@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import numpy as np
-
 from lmdeploy.pytorch.messages import SchedulerSequence
 
 from ..compact_state import SSMStateManager, StateAccess, StateBank, StateReference

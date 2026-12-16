@@ -12,8 +12,8 @@ from lmdeploy.pytorch.kv_connector.base import KVConnectorStepInput
 from lmdeploy.pytorch.long_context import get_decode_save_step
 from lmdeploy.pytorch.messages import SchedulerSequence
 
-from .compact_state import SSMStateManager, StateReference
 from .block_pool.contracts import HOLDER_KIND_CHECKPOINT, HolderRef
+from .compact_state import SSMStateManager, StateReference
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.kv_connector.base import KVConnectorBase
