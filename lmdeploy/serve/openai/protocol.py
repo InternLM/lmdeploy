@@ -608,7 +608,8 @@ class UpdateWeightsFromDistributedRequest(BaseModel):
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False  # trigger mod.update_weights() finalization when True
 
-    weight_version: str | None = Field(default=None, min_length=1)
+    # The trainer can already be broadcasting. Validate after receiving the bucket.
+    weight_version: str | None = None
 
 
 class DestroyWeightsUpdateGroupRequest(BaseModel):

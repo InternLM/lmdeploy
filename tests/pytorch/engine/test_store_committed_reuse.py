@@ -25,6 +25,7 @@ class TestCommittedStoreReuse:
         a.pd_runtime = None
         a.memdecode_agent = None
         a._rl_store_needs_commit = False
+        a._pending_weight_group = None
         a.dist_config = SimpleNamespace(world_size=1, dp=1)
         a.dist_ctx = SimpleNamespace(rank=0, cpu_group=None)
         a.state = SimpleNamespace(is_sleeping=False, to_sleep=asyncio.Event())
@@ -75,6 +76,45 @@ class TestCommittedStoreReuse:
         assert extra['weight_version'] == 'committed-v1'
 
 
+def test_empty_init_rejects_marker_without_data(monkeypatch):
+    """An empty-init worker cannot publish a version from a marker alone."""
+    a, extra = TestCommittedStoreReuse.agent()
+    a._rl_store_needs_commit = True
+    a._model_update_group = {'g': object()}
+    a._split_updated_weights = lambda weights: (weights, [])
+    a.state.is_sleeping = True
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    marker = UpdateWeightsFromDistributedRequest(names=[], dtypes=[], shapes=[], group_name='g',
+                                                finished=True, weight_version='v2')
+    ok, message = a.update_weights_from_distributed(marker)
+    assert not ok and 'without distributed weights' in message
+    assert a._rl_store_needs_commit and not a.can_reuse_weight_version('v2')
+    assert extra['weight_version'] == 'committed-v1'
+
+
+async def _post_bucket(agent, request):
+    """Exercise FastAPI validation before a real Gloo receive."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from fastapi import APIRouter, FastAPI
+
+    from lmdeploy.serve.openai.endpoints.management import register
+
+    receive = AsyncMock(side_effect=agent.update_weights_from_distributed)
+    backend = SimpleNamespace(update_weights_from_distributed=receive)
+    frontend = SimpleNamespace(backend='pytorch', engine=backend, complete_weights_update=Mock())
+    app = FastAPI()
+    router = APIRouter()
+    register(router, SimpleNamespace(async_engine=frontend))
+    app.include_router(router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        response = await client.post('/update_weights_from_distributed', json=request.model_dump())
+    assert response.status_code == 400 and 'non-empty string' in response.text
+    frontend.complete_weights_update.assert_not_called()
+
+
 def _exercise_live_receiver(rank, rendezvous):
     """Use a real CPU broadcast with the same sender/receiver ordering as
     NCCL."""
@@ -95,6 +135,15 @@ def _exercise_live_receiver(rank, rendezvous):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
             patch.setattr(torch.cuda, 'synchronize', lambda: None)
+            if rank == 0:
+                dist.broadcast(torch.full((2, 2), 9.), src=0)
+            else:
+                a.kv_connector = object()
+                req = UpdateWeightsFromDistributedRequest(names=['weight'], dtypes=['float32'], shapes=[[2, 2]],
+                                                          group_name='g', finished=True, weight_version='')
+                asyncio.run(_post_bucket(a, req))
+                assert (model.weight == 1.).all() and a.can_reuse_weight_version('committed-v1')
+            dist.barrier()
             for fmt, active, finished in [(None, True, True), ('flattened_bucket', True, True),
                                           (None, False, False), (None, False, True)]:
                 if rank == 0:

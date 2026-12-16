@@ -503,6 +503,7 @@ class BaseModelAgent:
         self._checkpoint_engine_zmq_ctx: Any = None
 
         # disaggregated weight-update process groups, keyed by group_name
+        self._pending_weight_group: str | None = None
         self._model_update_group: dict[str, dist.ProcessGroup] = {}
 
         # microbatch
@@ -2421,7 +2422,15 @@ class BaseModelAgent:
                     weights = []
 
                 try:
+                    if request.weight_version == '':
+                        raise ValueError('weight_version must be a non-empty string or None')
+                    # XTuner ends a refresh with a separate empty marker.
+                    if (request.finished and not weights and self._rl_store_versioning_enabled()
+                            and self._pending_weight_group != group_name):
+                        raise ValueError('Cannot commit a Store refresh without distributed weights')
                     self._load_updated_weight_bucket(weights, 'update_weights_from_distributed')
+                    if weights:
+                        self._pending_weight_group = group_name
                 except Exception as exc:
                     if request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1:
                         # Peers that loaded successfully will vote after finalization.
@@ -2438,7 +2447,11 @@ class BaseModelAgent:
                 msg = (f'Failed to update parameter online: {e}. The model weights are partially updated; '
                        'please discard them and reload.')
                 logger.exception(msg)
+                self._pending_weight_group = None
                 return False, msg
+            finally:
+                if request.finished:
+                    self._pending_weight_group = None
 
     def destroy_weights_update_group(self, request: DestroyWeightsUpdateGroupRequest):
         """Destroy a previously initialized weights-update process group."""
@@ -2449,6 +2462,8 @@ class BaseModelAgent:
         try:
             dist.destroy_process_group(pg)
             self._model_update_group.pop(group_name)
+            if self._pending_weight_group == group_name:
+                self._pending_weight_group = None
             return True, f'Succeeded to destroy group {group_name!r}.'
         except Exception as e:
             msg = f'Failed to destroy weights update group {group_name!r}: {e}'
@@ -2472,6 +2487,7 @@ class BaseModelAgent:
                 raise ValueError('Committed-weight reuse requires level 1 and a non-empty weight_version')
             if not self.can_reuse_weight_version(weight_version):
                 raise RuntimeError('Committed-weight reuse requires a successful Store weight commit')
+        self._pending_weight_group = None
         self.state.is_sleeping = True
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()

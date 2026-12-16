@@ -203,6 +203,10 @@ class AsyncEngine:
             raise ValueError(f'unsupported backend {backend}')
         self.backend_config = self.engine.engine_config
         self.speculative_config = speculative_config
+        # Empty init blocks inference but still builds the model on device.
+        # Only a completed sleep can be retried without offloading again.
+        self._initial_offload_pending = backend_config.empty_init
+        self._sleep_level: int | None = None
         self.is_sleeping = backend_config.empty_init
         self.sleeping_tags: set[str] = set() if not backend_config.empty_init else {'weights', 'kv_cache'}
         logger.info(f'updated backend_config={self.backend_config}')
@@ -415,6 +419,13 @@ class AsyncEngine:
         if self.backend == 'pytorch':
             if error := await self.engine.get_sleep_error(level):
                 raise RequestError(ErrorCode.UNSUPPORTED_FEATURE, error)
+            # DP workers wait for wakeup after a successful sleep. A retry
+            # must not wait for a second sleep signal under the lifecycle lock.
+            if self.sleeping_tags == {'weights', 'kv_cache'} and not self._initial_offload_pending:
+                if self._sleep_level == level:
+                    return
+                raise RequestError(ErrorCode.REQUEST_CONFLICT, 'Wake up before changing the sleep level.')
+        self._initial_offload_pending = False
         self.is_sleeping = True
         self.sleeping_tags = {'weights', 'kv_cache'}
         try:
@@ -423,6 +434,7 @@ class AsyncEngine:
                 await self.engine.sleep(level)
             else:
                 await self.engine.sleep(level, weight_version=weight_version)
+            self._sleep_level = level
         except BaseException:
             # RPC errors do not preserve the backend exception type. Only its
             # authoritative state can distinguish a rejected drain from partial sleep.
@@ -450,6 +462,7 @@ class AsyncEngine:
             logger.warning(f'some tag in {tags} not in sleeping tags {self.sleeping_tags}')
             return
         self.engine.wakeup(tags)
+        self._sleep_level = None
         # for TM backend, sleep/wakeup will reset gateway, therefore we need to rebuild instances
         if self.backend == 'turbomind' and 'kv_cache' in tags:
             self.session_mgr.build_request_handle_pool(self.engine, self.backend_config.max_batch_size)

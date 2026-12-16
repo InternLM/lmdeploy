@@ -127,8 +127,12 @@ class TestCrossEngineStoreEpoch:
         assert model(**payload).weight_version is None
         for version in (None, 'step-17'):
             assert model(**payload, weight_version=version).weight_version == version
-        with pytest.raises(ValidationError, match='weight_version'):
-            model(**payload, weight_version='')
+        if name == 'UpdateWeightsFromDistributedRequest':
+            # The receiver must drain the broadcast before rejecting the version.
+            assert model(**payload, weight_version='').weight_version == ''
+        else:
+            with pytest.raises(ValidationError, match='weight_version'):
+                model(**payload, weight_version='')
 
 
 @pytest.mark.parametrize('values', [

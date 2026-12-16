@@ -195,3 +195,75 @@ def test_cancelled_http_waiter_does_not_abandon_inflight_weight_update():
             assert not frontend.is_sleeping and frontend.sleeping_tags == backend_tags == set()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('query', ['', '?weight_version=v1'])
+def test_sleep_retry_does_not_wait_for_another_dp_round(query):
+    """A sleeping DP worker cannot acknowledge another sleep until wakeup."""
+    import httpx
+    from fastapi import FastAPI
+
+    async def exercise():
+        frontend, _ = make_endpoint(tags=())
+        frontend.stop_all_session = AsyncMock()
+        backend = frontend.engine
+        backend.get_sleep_error = AsyncMock(return_value=None)
+        backend.can_reuse_weight_version = AsyncMock(side_effect=lambda v: v == 'v1')
+        sleeping = asyncio.Event()
+        sleeping.set()
+
+        async def sleep(level, weight_version=None):
+            await sleeping.wait()
+            sleeping.clear()
+
+        backend.sleep = AsyncMock(side_effect=sleep)
+        backend.wakeup.side_effect = lambda tags: sleeping.set()
+        router = APIRouter()
+        register(router, SimpleNamespace(async_engine=frontend))
+        app = FastAPI()
+        app.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            for suffix, status in [(query, 200), (query, 200), ('?weight_version=stale', 409), ('?level=2', 409)]:
+                response = await client.post('/sleep' + suffix, json={})
+                assert response.status_code == status
+            assert (await client.post('/wakeup', json={})).status_code == 200
+        backend.sleep.assert_awaited_once()
+        frontend.stop_all_session.assert_awaited_once()
+        backend.wakeup.assert_called_once()
+        assert sleeping.is_set() and not frontend.is_sleeping
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+@pytest.mark.parametrize('fail_offload', [False, True])
+def test_empty_init_offloads_once_before_retry(fail_offload):
+    """Initial tags do not prove that the model was offloaded successfully."""
+    import httpx
+    from fastapi import FastAPI
+
+    async def exercise():
+        frontend, _ = make_endpoint()
+        frontend._initial_offload_pending = True
+        frontend._sleep_level = None
+        frontend.stop_all_session = AsyncMock()
+        backend = frontend.engine
+        backend.get_sleep_error = AsyncMock(return_value=None)
+        backend.get_health_status = AsyncMock(return_value={'alive': True, 'sleeping_tags': ['weights', 'kv_cache']})
+        backend.sleep = AsyncMock(side_effect=RuntimeError('offload failed') if fail_offload else None)
+        router = APIRouter()
+        register(router, SimpleNamespace(async_engine=frontend))
+        app = FastAPI()
+        app.include_router(router)
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+            first = await client.post('/sleep?level=2', json={})
+            retry = await client.post('/sleep?level=2', json={})
+            assert (first.status_code, retry.status_code) == ((500, 409) if fail_offload else (200, 200))
+            backend.sleep.assert_awaited_once_with(2)
+            frontend.stop_all_session.assert_awaited_once()
+            if not fail_offload:
+                assert (await client.post('/wakeup?tags=weights', json={})).status_code == 200
+                backend.wakeup.assert_called_once_with(['weights'])
+                assert frontend.sleeping_tags == {'kv_cache'}
+
+    asyncio.run(exercise())
