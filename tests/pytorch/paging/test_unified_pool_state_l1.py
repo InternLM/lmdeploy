@@ -436,6 +436,43 @@ class TestConvergenceLoop:
         owner.check_pool_liveness()
         owner.release_bank(bank)
 
+    def test_one_empty_block_does_not_satisfy_a_multi_family_bank(self):
+        """Regression (2026-12-16, engine waves trace): with the conv family
+        exactly full, one empty block cannot host a {conv: 1, rec: 1} bank;
+        the state-direction loop must keep evicting trie leaves instead of
+        returning False with pages still evictable (admission stalled at the
+        completion rate under multi-wave loads)."""
+        pool, owner, allocator, trie = make_component_stack(7, requests=3, width=1, checkpoints=0, rec=True)
+        helper = make_eviction_helper(pool, owner, allocator, trie)
+        # Block 1 hosts the reserved page 0, one trie-owned dead leaf and two
+        # free pages: a persistent KV-typed block whose free pages can cover
+        # the KV part of the demand. Block 2 holds three dead leaves over one
+        # free page: emptying it is the only way to free a second block.
+        add_trie_leaf(allocator, trie._kv_lifecycle, 0)
+        live_holder = HolderRef(HOLDER_KIND_SEQ, 800)
+        for _ in range(2):
+            allocator.allocate(1, 'gpu', holder=live_holder)
+        for block_hash in (1, 2, 3):
+            add_trie_leaf(allocator, trie._kv_lifecycle, block_hash)
+        # Two banks fill the conv family exactly (both units of block 3) and
+        # the rec family (blocks 4 and 5), leaving only block 6 empty.
+        bank = owner.allocate_bank(prefill=True)
+        bank2 = owner.allocate_bank(prefill=True)
+        # Both families are exactly full; one empty block (block 6) exists
+        # but a bank needs one block per family.
+        assert pool.has_repurposable_block() is True
+        assert owner.can_reserve_runtime_bank() is False
+        assert pool.can_reserve_joint(owner.runtime_bank_demands()) is False
+        seq = fake_seq(num_tokens=16)  # 1 KV page + one full bank
+        assert helper.try_make_capacity_for(seq, [], 0) is True
+        # The loop emptied the KV-typed block instead of returning early.
+        assert len(list(trie._kv_lifecycle.leaves)) == 0
+        assert owner.can_reserve_runtime_bank() is True
+        pool.check_invariants()
+        owner.check_pool_liveness()
+        owner.release_bank(bank)
+        owner.release_bank(bank2)
+
     def test_joint_deficit_and_same_segment_recheck(self):
         pool, owner, allocator, trie = make_component_stack(5, requests=2, width=1, checkpoints=2)
         helper = make_eviction_helper(pool, owner, allocator, trie)

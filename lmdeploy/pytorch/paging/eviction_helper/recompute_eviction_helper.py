@@ -176,9 +176,11 @@ class RecomputeEvictionHelper:
                 if not freed:
                     # State needs a repurposable block even though KV pages
                     # cover the current KV demand: free KV trie leaves one by
-                    # one until a whole block empties.
+                    # one until the whole bank fits. A bank spans one block
+                    # per family, so one empty block is not enough — stop
+                    # only when the pool can place it.
                     while not self._is_joint_ready(num_required_blocks, has_runtime_state):
-                        if pool.has_repurposable_block():
+                        if pool.can_reserve_joint(state_manager.runtime_bank_demands()):
                             break
                         step = kv_lifecycle.evict(1)
                         if not step:
