@@ -355,8 +355,10 @@ def build_model_context(ctx: BuildModelContext):
     old_ctx = BUILD_MODEL_CTX
     ctx = ctx or old_ctx
     BUILD_MODEL_CTX = ctx
-    yield
-    BUILD_MODEL_CTX = old_ctx
+    try:
+        yield
+    finally:
+        BUILD_MODEL_CTX = old_ctx
 
 
 def get_build_model_context() -> BuildModelContext:

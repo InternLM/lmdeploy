@@ -275,6 +275,8 @@ def test_host_plan_query_readiness_and_mtp_chunk_counts(
         inputs.logits_indices = torch.tensor([0])
         inputs.seq_logit_length = torch.tensor([1])
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
+    agent.rank = 0
+    agent._dp_schedule_round = 0
     agent.ssm_state_cursor = None
     agent.dist_config = SimpleNamespace(world_size=2)
     agent.dist_ctx = SimpleNamespace(cpu_group=None)
@@ -434,7 +436,8 @@ def test_distributed_block_capability_guards(
     from lmdeploy.pytorch.disagg.config import EngineRole
     from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 
-    resolved = SimpleNamespace()
+    resolved = SimpleNamespace(model_config=SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=['DFlashDraftModel'])))
     monkeypatch.setattr(SpecDecodeConfig, 'from_config',
                         lambda **kwargs: resolved)
     transfer = {'kv_connector': 'MooncakeStoreConnector', 'kv_role': 'kv_both'}

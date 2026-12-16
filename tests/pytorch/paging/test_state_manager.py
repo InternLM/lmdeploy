@@ -98,6 +98,8 @@ def test_state_manager_checkpoint_can_borrow_idle_runtime_slots():
 
     checkpoints = [manager.allocate_checkpoint_state() for _ in range(4)]
     assert checkpoints == [1, 2, 3, 4]
+    assert manager.get_num_free_runtime_slots() == 2
+    assert manager.get_num_free_runtime() == 0
     with pytest.raises(RuntimeError, match='No free states'):
         manager.allocate_checkpoint_state()
 
@@ -116,6 +118,7 @@ def test_state_manager_caps_runtime_count_even_with_extra_free_slots():
     assert manager.allocate_state() == 1
     assert manager.allocate_state() == 2
     assert manager.get_num_free() == 3
+    assert manager.get_num_free_runtime_slots() == 0
     assert manager.get_num_free_runtime() == 0
     with pytest.raises(RuntimeError, match='No free states'):
         manager.allocate_state()

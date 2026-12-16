@@ -9,8 +9,8 @@ import os
 import re
 import struct
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import dataclass, field
+from functools import lru_cache, partial
 from typing import Any, Literal
 
 import numpy as np
@@ -21,6 +21,8 @@ DEFAULT_GLOBAL_SEGMENT_SIZE = 4 * 1024 * 1024 * 1024
 DEFAULT_LOCAL_BUFFER_SIZE = 4 * 1024 * 1024 * 1024
 MOONCAKE_CONFIG_PATH_ENV = 'MOONCAKE_CONFIG_PATH'
 MOONCAKE_BLOCK_HASH_BYTES = hashlib.sha256().digest_size
+
+PUBLICATION_ID_BYTES = 16
 
 _BLOCK_HASH_SCHEMA = b'lmdeploy-mooncake-prefix-block-v1\x00'
 
@@ -272,6 +274,8 @@ class MooncakeStoreKeyMetadata:
     state_schema: str | None = None
     layout_fingerprint: str = ''
     routed_experts_shape: tuple[int, int] | None = None
+    tagged_shards: bool = False
+    store_routed_experts: bool = False
 
     def __post_init__(self) -> None:
         validate_kv_head_replica_num(self.kv_head_replica_num, self.tp_size)
@@ -304,10 +308,14 @@ def build_store_key(
     if group_id == 2:
         layers, topk = metadata.routed_experts_shape
         route_schema = f'@r3:u16-token-layer-topk-v2:{metadata.block_size}:{layers}:{topk}:tp{metadata.tp_size}'
+    # R3 is part of the publication contract even on ranks without its pool.
+    # Isolate every group: adding R3 to existing KV/state cannot preserve IDs.
+    # v2 also avoids reusing already mixed objects from the old shared namespace.
+    publication_schema = f'@publication-v2:r3:{int(metadata.store_routed_experts)}' if metadata.tagged_shards else ''
     return (
         f'{prefix}{metadata.model_name}{layout}'
         f'@tp_rank:{kv_head_rank}'
-        f'@group:{group_id}{state_schema}{route_schema}'
+        f'@group:{group_id}{state_schema}{route_schema}{publication_schema}'
         f'@{block_hash.hex()}'
     )
 
@@ -538,6 +546,8 @@ class MooncakeStoreSaveRequest:
     logical_block_ids: tuple[int, ...]
     block_hashes: tuple[bytes, ...]
     state: MooncakeStoreStateSave | MooncakeStoreCompactStateSave | None = None
+    # Assigned before TP fan-out; operation IDs alone repeat across producers.
+    publication_id: bytes = field(default_factory=partial(os.urandom, PUBLICATION_ID_BYTES))
 
 
 @dataclass(frozen=True)

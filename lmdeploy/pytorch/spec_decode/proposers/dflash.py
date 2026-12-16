@@ -1,15 +1,18 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 import torch
+from torch.profiler import record_function
 
 from lmdeploy.utils import get_logger
 
 from ...config import CacheConfig, ModelConfig
+from ...distributed import get_tp_world_rank
 from ...engine.cache_engine import CacheEngine
 from ...model_inputs import ModelInputs, step_ctx_manager
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ..block_parallel import context_inputs as prepare_context_inputs
 from ..block_parallel import prepare_query
+from ..proposal import CandidateProposal
 from .base import (
     SPEC_PROPOSERS,
     BaseSpecProposer,
@@ -38,6 +41,27 @@ class DFlash(BaseSpecProposer):
         self.model.set_input_embeddings(target_model.get_input_embeddings())
         if self.model.get_input_embeddings() is None:
             raise RuntimeError('DFlash target input embeddings are not available.')
+        if hasattr(self.model, 'select_proposal'):
+            # Qualification uses runtime TP-sharded tensors, not checkpoint size.
+            unique = {id(t): t for model in (target_model, self.model)
+                      for t in (*model.parameters(), *model.buffers())}
+            sizes = [t.numel() * t.element_size() for t in unique.values() if t.numel()]
+            logger.info('DFlash2 rank-local offload bytes: exact=%d pinned_bucket_upper_bound=%d; pageable=True',
+                        sum(sizes), sum(1 << (n - 1).bit_length() for n in sizes))
+            head = target_model.lm_head.weight
+            embed = self.model.get_input_embeddings().weight
+            if head.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                raise ValueError('DFlash2 requires an unquantized shared target head.')
+            logger.info('DFlash2 target=%s draft=%s head=%s embedding=%s draft_dtype=%s '
+                        'draft_quant=%s draft_rope=%s draft_attention=%s; selector=not-yet-warmed',
+                        type(target_model).__name__, type(self.model).__name__, head.dtype, embed.dtype,
+                        self.model.dtype, getattr(self.model.config, 'quantization_config', None),
+                        getattr(self.model.config, 'rope_parameters', None),
+                        type(self.model.layers[0].self_attn.attn_fwd.impl).__name__)
+            quant = getattr(target_model.config, 'quantization_config', {}) or {}
+            quant = {key: quant.get(key) for key in ('quant_method', 'activation_scheme', 'weight_block_size', 'fmt')}
+            logger.info('DFlash2 target dtype=%s quantization=%s rope=%s', target_model.config.dtype, quant,
+                        getattr(target_model.config, 'rope_parameters', None))
 
     def get_target_hidden_size(self, model_config):
         """Get concatenated DFlash target hidden size."""
@@ -181,8 +205,16 @@ class DFlash(BaseSpecProposer):
             target_hidden_states=None,
             target_position_ids=query_positions.reshape(1, -1),
             target_inputs_embeds=None,
+            # These identities belong to the target's recurrent state, not
+            # the stateless draft. Inheriting them also changes graph mode
+            # relative to the draft's stateless warmup inputs.
+            state_offsets=None,
+            ssm_state_meta=None,
+            ssm_prefill_meta=None,
+            ssm_source_state_ids=None,
         )
 
+    @record_function('dflash_context_materialize')
     def _materialize_context(
         self,
         context_inputs: ModelInputs,
@@ -231,6 +263,10 @@ class DFlash(BaseSpecProposer):
                 is_decoding=False,
                 target_hidden_states=None,
                 target_inputs_embeds=None,
+                state_offsets=None,
+                ssm_state_meta=None,
+                ssm_prefill_meta=None,
+                ssm_source_state_ids=None,
             )
             return context_inputs, target_hidden, context_lengths, query_start_positions
 
@@ -246,6 +282,10 @@ class DFlash(BaseSpecProposer):
             is_decoding=False,
             target_hidden_states=None,
             target_inputs_embeds=None,
+            state_offsets=None,
+            ssm_state_meta=None,
+            ssm_prefill_meta=None,
+            ssm_source_state_ids=None,
         )
         return context_inputs, target_hidden, context_lengths, query_start_positions
 
@@ -268,8 +308,12 @@ class DFlash(BaseSpecProposer):
         model_inputs: ModelInputs,
         extra_inputs: ARSpecExtraInputs,
         cache_engine: CacheEngine,
+        guided_processors: dict | None = None,
+        sampling_inputs=None,
     ):
         """Run a one-shot DFlash draft proposal."""
+        if guided_processors:
+            raise NotImplementedError('DFlash guided decoding is not implemented yet.')
         if cache_engine is None:
             raise RuntimeError('DFlash requires a draft cache engine for context K/V materialization.')
         if extra_inputs.next_token_ids is None:
@@ -282,8 +326,10 @@ class DFlash(BaseSpecProposer):
 
         self._materialize_context(context_inputs, target_hidden, cache_engine)
         local_batch = model_inputs.seq_length.numel()
+        active = not model_inputs.is_dummy and not (model_inputs.is_chunk and not model_inputs.is_last_chunk)
         query_inputs = prepare_query(self, query_inputs, cache_engine)
-        outputs = self._forward(query_inputs, cache_engine=cache_engine)
+        with record_function('dflash_query_forward'):
+            outputs = self._forward(query_inputs, cache_engine=cache_engine)
         hidden_states = outputs['hidden_states']
         if hidden_states.dim() == 3:
             hidden_states = hidden_states[0]
@@ -293,7 +339,46 @@ class DFlash(BaseSpecProposer):
         hidden_size = hidden_states.size(-1)
         mask_hidden_states = hidden_states.reshape(batch_size, query_len, hidden_size)[:, 1:].reshape(
             1, batch_size * self.num_speculative_tokens, hidden_size)
-        logits = self.get_logits(mask_hidden_states)[0]
+        with record_function('dflash_shared_head'):
+            logits = self.get_logits(mask_hidden_states)[0]
+        # All participants finish the shared head before discarding padding.
+        # Inactive ranks never consume sampling policies or publish q.
+        if not active:
+            return extra_inputs.next_token_ids.new_zeros(local_batch, self.num_speculative_tokens)
+        mask_hidden_states = mask_hidden_states.reshape(
+            batch_size, self.num_speculative_tokens, hidden_size)[:local_batch]
+        logits = logits.reshape(batch_size, self.num_speculative_tokens, -1)[:local_batch]
+        batch_size = local_batch
+        draft_model = self._draft_model()
+        if hasattr(draft_model, 'select_proposal'):
+            # get_logits above MUST run on all ranks for ParallelLMHead collectives.
+            if get_tp_world_rank('attn')[1] != 0:
+                return extra_inputs.next_token_ids.new_zeros(batch_size, self.num_speculative_tokens)
+            if sampling_inputs is None:
+                raise RuntimeError('DFlash2 selector requires owner-rank sampling policy.')
+            if sampling_inputs.sequence_ids is None:
+                raise RuntimeError('DFlash2 selector requires sequence identity.')
+            temperature = sampling_inputs.temperature
+            if temperature is None:
+                temperature = logits.new_ones(batch_size, dtype=torch.float32)
+            if sampling_inputs.max_top_k == 1:
+                greedy = torch.ones(batch_size, device=logits.device, dtype=torch.bool)
+            elif sampling_inputs.has_greedy:
+                greedy = sampling_inputs.top_k == 1
+            else:
+                greedy = torch.zeros(batch_size, device=logits.device, dtype=torch.bool)
+            with record_function('dflash2_selector'):
+                draft_token_ids, candidates, probs = draft_model.select_proposal(
+                    mask_hidden_states.reshape(batch_size, self.num_speculative_tokens, hidden_size),
+                    logits.reshape(batch_size, self.num_speculative_tokens, -1),
+                    extra_inputs.next_token_ids, temperature, greedy,
+                    sampling_inputs.random_seeds, sampling_inputs.random_offsets)
+            extra_inputs.proposal = CandidateProposal(
+                candidates, probs, draft_token_ids.clone(), extra_inputs.next_token_ids.clone(),
+                query_inputs.history_lengths[:local_batch].clone(),
+                torch.full((batch_size,), not model_inputs.is_dummy, device=logits.device, dtype=torch.bool),
+                sequence_ids=sampling_inputs.sequence_ids.clone())
+            return draft_token_ids
         draft_token_ids = logits.argmax(dim=-1).view(batch_size, self.num_speculative_tokens)
         return draft_token_ids[:local_batch]
 
@@ -305,15 +390,23 @@ class DFlash(BaseSpecProposer):
         """Produce all DFlash draft tokens in one block proposal."""
         if proposal_ctx is None:
             raise RuntimeError('DFlash requires ProposalContext with a draft cache engine.')
+        orig_processors = self.guided_helper.get_processors(
+            sampling_inputs.session_ctx if sampling_inputs else None,
+            sampling_inputs.response_formats if sampling_inputs else None)
+        if orig_processors:
+            raise NotImplementedError('DFlash guided decoding is not implemented yet.')
+
+        extra_inputs.proposal = None
         plan = model_inputs.dp_meta.block_plan if model_inputs.dp_meta is not None else None
         skip_query = (not plan.run_query if plan is not None else
-                      model_inputs.is_chunk and not model_inputs.is_last_chunk)
+                      model_inputs.is_dummy or (model_inputs.is_chunk and not model_inputs.is_last_chunk))
         if skip_query:
             self.materialize_context(model_inputs, extra_inputs, proposal_ctx.cache_engine)
             output_draft_ids = model_inputs.input_ids.new_zeros(model_inputs.seq_length.size(0),
                                                                 self.num_speculative_tokens)
         else:
-            output_draft_ids = await self.propose_block(model_inputs, extra_inputs, proposal_ctx.cache_engine)
+            kwargs = dict(sampling_inputs=sampling_inputs) if hasattr(self._draft_model(), 'select_proposal') else {}
+            output_draft_ids = await self.propose_block(model_inputs, extra_inputs, proposal_ctx.cache_engine, **kwargs)
 
         return ARSpecExtraInputs(
             output_draft_token_ids=output_draft_ids,
@@ -321,6 +414,7 @@ class DFlash(BaseSpecProposer):
             num_rejected_tokens=extra_inputs.num_rejected_tokens,
             output_token_ids=extra_inputs.output_token_ids,
             logprobs=extra_inputs.logprobs,
+            proposal=extra_inputs.proposal,
         )
 
     async def get_outputs(self,

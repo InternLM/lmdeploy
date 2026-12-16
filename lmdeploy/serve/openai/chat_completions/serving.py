@@ -9,12 +9,12 @@ from http import HTTPStatus
 import shortuuid
 from fastapi import APIRouter, Depends, Request
 
-from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 from lmdeploy.serve.core.chat_runner import (
     ChatRunner,
     ChatRunnerOptions,
 )
 from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.core.pd import parse_pd_request
 from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.endpoints.common import validate_request
 from lmdeploy.serve.openai.errors import (
@@ -134,6 +134,16 @@ def register(router: APIRouter, server_context) -> None:
         - **frequency_penalty** (replaced with repetition_penalty)
         """
         json_request = await raw_request.json()
+        try:
+            pd_options = parse_pd_request(json_request, server_context.async_engine, allow_legacy=True)
+        except RequestError as error:
+            return create_request_error_response(error)
+        migration_request = pd_options['migration_request']
+        if migration_request:
+            if (migration_request.handoff is not None and migration_request.prompt_token_ids is not None
+                    and not request.messages and request.image_data is None):
+                # Validate processed raw-ID requests without requiring their original media payload.
+                request = request.model_copy(update=dict(input_ids=migration_request.prompt_token_ids, image_data=None))
         error_check_ret = validate_request(
             request,
             server_context,
@@ -178,12 +188,7 @@ def register(router: APIRouter, server_context) -> None:
                     })
                 resolved_input_ids = None  # image_data conversion takes over
 
-        migration_request = json_request.pop('migration_request', None)
-        with_cache = json_request.pop('with_cache', False)
-        preserve_cache = json_request.pop('preserve_cache', False)
-        if migration_request:
-            migration_request = MigrationRequest.model_validate(
-                migration_request)
+        with_cache = pd_options['with_cache']
 
         model_name = request.model
         adapter_name = None
@@ -215,12 +220,12 @@ def register(router: APIRouter, server_context) -> None:
                     gen_config_kwargs=dict(
                         logits_processors=logits_processors,
                         random_seed=request.seed,
-                        migration_request=migration_request,
-                        with_cache=with_cache,
-                        preserve_cache=preserve_cache,
+                        **pd_options,
                     ),
                 ),
             )
+            if pd_options['pd_prefill']:
+                return await chat_runner.collect_prefill(raw_request)
         except RequestError as error:
             return create_request_error_response(error)
         # request is normalized and may be adjusted by the parser
@@ -317,6 +322,7 @@ def register(router: APIRouter, server_context) -> None:
                         response_json['cache_session_id'] = chat_runner.session.session_id
                         response_json['cache_block_ids'] = chunk.cache_block_ids
                         response_json['remote_token_ids'] = chunk.token_ids
+                        response_json['pd_handoff'] = chunk.pd_handoff
                     yield trace_frame(f'data: {json.dumps(response_json, ensure_ascii=False)}\n\n', response_json)
                 if final_usage is not None:
                     yield trace_frame(f'data: {create_stream_usage_response_json(final_usage)}\n\n')
@@ -379,7 +385,7 @@ def register(router: APIRouter, server_context) -> None:
 
         if with_cache:
             cache_block_ids = res.cache_block_ids[0]
-            remote_token_ids = [res.remote_token_ids[0][-1]]
+            remote_token_ids = res.remote_token_ids[-1][-1:] if res.remote_token_ids else []
 
         usage = UsageInfo.build(
             prompt_tokens=res.input_token_len,
@@ -404,5 +410,6 @@ def register(router: APIRouter, server_context) -> None:
             response['cache_session_id'] = chat_runner.session.session_id
             response['cache_block_ids'] = cache_block_ids
             response['remote_token_ids'] = remote_token_ids
+            response['pd_handoff'] = res.pd_handoff
 
         return response

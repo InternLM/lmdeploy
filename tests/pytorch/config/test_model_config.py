@@ -149,6 +149,31 @@ def test_dcp_rejects_dllm_block_sparse_attention(dcp, block_length, raises):
         validate_dcp_dllm_compatibility(model_config, block_length)
 
 
+@pytest.mark.parametrize('budget,period', [(0, 0), (0, 4), (3, 0), (4, 2)])
+def test_dllm_startup_rejects_interleaved_prefill(monkeypatch, budget, period):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.config import BackendConfig, MiscConfig
+    from lmdeploy.pytorch.engine.executor import build_executor, uni_executor
+
+    model = _make_model_config()
+    model.model_paradigm = 'dllm'
+    model.dllm_block_length = 4
+    monkeypatch.setattr(ModelConfig, 'from_pretrained', lambda *args, **kwargs: model)
+    constructor = Mock()
+    monkeypatch.setattr(uni_executor, 'UniExecutor', constructor)
+    monkeypatch.setattr(envs, 'interleaved_prefill_tokens', budget)
+    monkeypatch.setattr(envs, 'dp_prefill_period', period)
+    cache = CacheConfig(max_batches=1, block_size=16, num_cpu_blocks=0, num_gpu_blocks=4)
+    expected = pytest.raises(ValueError, match='LMDEPLOY_INTERLEAVED_PREFILL_TOKENS.*dLLM') if budget else nullcontext()
+    with expected:
+        build_executor('unused', cache, BackendConfig(), model.dist_config, MiscConfig(),
+                       distributed_executor_backend='uni')
+    assert constructor.call_count == (0 if budget else 1)
+
+
 def test_dllm_strategy_rejects_default_block_sparse_length_with_dcp():
     from lmdeploy.pytorch.strategies.dllm import DLLMStrategyFactory
 
