@@ -265,6 +265,13 @@ def test_glm_image_cache_respects_request_processor_options(native_glm_model, op
     item = custom['multimodal'][0]
     num_tokens = int(reference['image_grid_thw'].prod()) // model.processor.image_processor.merge_size**2
     assert custom['input_ids'] == [9] * num_tokens
+    expanded = model._preprocess_images([image], [42] + [9] * num_tokens, {'image': options},
+                                        image_tokens_expanded=True)
+    assert expanded['input_ids'] == [42] + custom['input_ids']
+    assert expanded['multimodal'][0]['offset'] == (1, num_tokens + 1)
+    assert expanded['multimodal'][0]['pixel_values'] is item['pixel_values']
+    with pytest.raises(ValueError, match=r'image\[0\].*expected'):
+        model._preprocess_images([image], [9] * (num_tokens + 1), {'image': options}, image_tokens_expanded=True)
     assert item['offset'] == (0, num_tokens)
     assert torch.equal(item['pixel_values'], reference['pixel_values'].to(model.mm_feature_dtype))
     assert torch.equal(item['image_grid_thw'], reference['image_grid_thw'][0])

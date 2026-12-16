@@ -17,6 +17,7 @@ from lmdeploy.vl.model.base import (
 )
 from lmdeploy.vl.model.image_cache import ImageProcessorCache, ProcessedImage
 from lmdeploy.vl.model.preprocess_utils import (
+    expanded_image_offsets,
     get_expanded_mm_items,
     get_processor_kwargs,
 )
@@ -28,6 +29,7 @@ class GLM5NextVisionModel(VisionModel):
 
     _arch = ['Glm5NextForConditionalGeneration']
     supports_image_cache = True
+    supports_expanded_image_tokens = True
 
     @classmethod
     def match(cls, config):
@@ -183,7 +185,7 @@ class GLM5NextVisionModel(VisionModel):
         content_hash = make_multimodal_content_hash(pixels, meta, get_image_mrope_pos_ids(grid))
         return ProcessedImage(pixels, grid, content_hash)
 
-    def _preprocess_images(self, images, input_prompt, mm_processor_kwargs):
+    def _preprocess_images(self, images, input_prompt, mm_processor_kwargs, image_tokens_expanded=False):
         image_kwargs = get_processor_kwargs(self.processor.image_processor,
                                             (mm_processor_kwargs or {}).get('image'), modality='image')
         processed = self.image_cache.process(images, self._preprocess_image, self.mm_feature_dtype, image_kwargs)
@@ -194,38 +196,45 @@ class GLM5NextVisionModel(VisionModel):
             # IDs below instead of constructing a huge repeated text.
             input_prompt = self.processor.tokenizer(text=[input_prompt], padding=True,
                                                     return_tensors='pt')['input_ids'][0].tolist()
-        image_count = input_prompt.count(self.image_token_id)
-        if image_count != len(processed):
-            raise ValueError(f'Image placeholder count ({image_count}) does not match '
-                             f'the number of images ({len(processed)}).')
-        merge_length = self.processor.image_processor.merge_size**2
-        input_ids, multimodal = [], []
-        image_index = 0
-        for token in input_prompt:
-            if token != self.image_token_id:
-                input_ids.append(token)
-                continue
-            item = processed[image_index]
-            num_tokens = int(item.image_grid_thw.prod().item()) // merge_length
-            start = len(input_ids)
-            input_ids.extend([self.image_token_id] * num_tokens)
-            multimodal.append(dict(modality=Modality.IMAGE,
-                                   pixel_values=item.pixel_values,
-                                   image_grid_thw=item.image_grid_thw,
-                                   content_hash=item.content_hash,
-                                   offset=(start, len(input_ids)),
-                                   image_token_id=self.image_token_id))
-            image_index += 1
+        merge_size = self.processor.image_processor.merge_size
+        if image_tokens_expanded:
+            input_ids = input_prompt
+            offsets = expanded_image_offsets(torch.tensor(input_ids), self.image_token_id,
+                                             [item.image_grid_thw for item in processed], merge_size, len(images))
+        else:
+            image_count = input_prompt.count(self.image_token_id)
+            if image_count != len(processed):
+                raise ValueError(f'Image placeholder count ({image_count}) does not match '
+                                 f'the number of images ({len(processed)}).')
+            input_ids, offsets = [], []
+            for token in input_prompt:
+                if token != self.image_token_id:
+                    input_ids.append(token)
+                    continue
+                item = processed[len(offsets)]
+                num_tokens = int(item.image_grid_thw.prod().item()) // merge_size**2
+                start = len(input_ids)
+                input_ids.extend([token] * num_tokens)
+                offsets.append((start, len(input_ids)))
+
+        multimodal = [dict(modality=Modality.IMAGE, pixel_values=item.pixel_values,
+                           image_grid_thw=item.image_grid_thw, content_hash=item.content_hash,
+                           offset=offset, image_token_id=self.image_token_id)
+                      for item, offset in zip(processed, offsets)]
         return dict(input_ids=input_ids, multimodal=multimodal)
 
     def preprocess(self,
                    messages: list[dict],
                    input_prompt: str | list[int],
-                   mm_processor_kwargs: dict[str, Any] | None = None):
+                   mm_processor_kwargs: dict[str, Any] | None = None,
+                   *, image_tokens_expanded: bool = False):
         mm_items = self.collect_multimodal_items(messages)
         modalities = {item[0] for item in mm_items}
+        if image_tokens_expanded and modalities != {Modality.IMAGE}:
+            raise ValueError('image_tokens_expanded requires static images only')
         if self.backend == 'pytorch' and modalities == {Modality.IMAGE}:
-            return self._preprocess_images([item[1] for item in mm_items], input_prompt, mm_processor_kwargs)
+            return self._preprocess_images([item[1] for item in mm_items], input_prompt, mm_processor_kwargs,
+                                           image_tokens_expanded)
         is_raw_video = (not isinstance(input_prompt, str)
                         and Modality.VIDEO in modalities)
         is_mixed = {Modality.IMAGE, Modality.VIDEO} <= modalities

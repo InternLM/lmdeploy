@@ -99,6 +99,9 @@ def _validate_sampling_request(request: MessagesRequest):
 
 
 def _validate_input_request(request: MessagesRequest):
+    if request.image_tokens_expanded and (not request.input_ids or not request.image_data):
+        return create_error_response(HTTPStatus.BAD_REQUEST,
+                                     'image_tokens_expanded requires non-empty input_ids and image_data only')
     # messages has higher priority. input_ids and image_data are only used when
     # messages is empty. image_data requires input_ids.
     if not messages_empty(request):

@@ -35,6 +35,7 @@ class Qwen3_5Model(Qwen3VLModel):
         *_INTERN_S2_ARCHS,
     ]
     _turbomind_native_vision = True
+    supports_expanded_image_tokens = True
 
     def build_preprocessor(self, trust_remote_code: bool = False):
         check_transformers()

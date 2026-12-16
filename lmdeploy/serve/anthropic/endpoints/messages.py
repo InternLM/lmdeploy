@@ -76,6 +76,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             top_k=request.top_k,
             repetition_penalty=request.repetition_penalty,
             media_io_kwargs=request.media_io_kwargs,
+            image_tokens_expanded=request.image_tokens_expanded,
             mm_processor_kwargs=request.mm_processor_kwargs,
             stop=request.stop_sequences,
             tools=to_openai_tools(request.tools),

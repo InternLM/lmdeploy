@@ -607,6 +607,20 @@ ______________________________________________________________________
 
 raw 图像 token-ID 请求保留调用者原始的文本 IDs。LMDeploy 向 processor 提供与图像数量匹配的占位文本，再根据处理后的 grid 展开原始图像占位 IDs。原生 GLM 的 raw 视频/混合媒体请求使用 `text=None` 进行纯媒体处理后展开原始 IDs。这不代表为其他模型新增了通用 raw 视频支持。普通字符串 prompt 保持原样传入。
 
+在 PyTorch Hybrid 上使用 GLM-5.3-Flash 或 Qwen3.5 静态图像时，可以直接传训练侧完整的、未 padding 的 IDs：
+
+```python
+payload = dict(input_ids=training_ids, image_data=image_urls, image_tokens_expanded=True)
+requests.post(base_url + '/generate', json=payload)
+for route in ('/v1/chat/completions', '/v1/messages'):
+    requests.post(base_url + route, json=dict(payload, model=model, messages=[], max_tokens=32, return_token_ids=True),
+                  headers={'anthropic-version': '2023-06-01'})
+```
+
+按出现顺序传入所有原图，并在 `mm_processor_kwargs.image` 使用与训练相同的预算（GLM 按视觉 token，Qwen 按像素）。每张图对应一段独立连续的图像 ID；段长不符返回 HTTP 400。回滚时同时恢复每图一个占位符并去掉开关。
+
+PyTorch 的 Prefill/Decode 分离部署使用 `/v1/chat/completions` 或 `/v1/messages`。Prefill 逐图校验 token 段；转发给 Decode 时，除 v4 handoff 和 Prefill 最终的 prompt IDs 外，还要保留请求原始 IDs、原图、开关和预处理参数。Decode 直接复用导入的 IDs，只在需要重算时处理原图。`/generate` 不解析 PD handoff，其仅打分模式仍限 Hybrid。
+
 ### 视频抽帧与向后兼容
 
 对于视频文件和 URL，LMDeploy 的媒体加载器在调用 HF processor **之前**解码并抽帧。使用 `media_io_kwargs.video.fps/num_frames` 控制抽帧。加载器默认最多取 32 帧；正值 `fps` 与 `num_frames` 同时起作用时，采用更严格的帧数限制。processor 自身的抽帧默认值不会自动配置媒体加载器。

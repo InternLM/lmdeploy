@@ -30,6 +30,23 @@ def get_mm_items_offset(input_ids: torch.Tensor, mm_token_id: int) -> list[tuple
     return list(zip(start_positions.tolist(), end_positions.tolist()))
 
 
+def expanded_image_offsets(input_ids, image_token_id, grids, merge_size, image_count):
+    """Validate each maximal image run against its own processor grid."""
+    offsets = get_mm_items_offset(input_ids, image_token_id)
+    if not image_count or len(grids) != image_count or len(offsets) != image_count:
+        raise ValueError(f'image_tokens_expanded: {image_count} images, {len(grids)} grids, {len(offsets)} runs')
+    for i, ((start, end), grid) in enumerate(zip(offsets, grids)):
+        shape = grid.tolist()
+        if (not isinstance(shape, list) or len(shape) != 3 or not all(type(x) is int and x > 0 for x in shape)
+                or merge_size <= 0 or shape[1] % merge_size or shape[2] % merge_size):
+            raise ValueError(f'image_tokens_expanded: image[{i}] invalid grid={shape}, merge_size={merge_size}')
+        expected = shape[0] * shape[1] * shape[2] // merge_size**2
+        if end - start != expected:
+            raise ValueError(f'image_tokens_expanded: image[{i}] at offset {start} expected {expected} tokens, '
+                             f'got {end - start}; grid={shape}, merge_size={merge_size}')
+    return offsets
+
+
 def get_override_size(processor, mm_processor_kwargs: dict[str, Any] | None = None, modality: str = ''):
     """Return overridden size dict from mm_processor_kwargs, or None if not
     applicable."""

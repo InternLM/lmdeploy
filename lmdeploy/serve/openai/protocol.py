@@ -261,6 +261,7 @@ class ChatCompletionRequest(BaseModel):
         description=('Token IDs as input. Only used when messages is empty. '
                      'Mutually exclusive with non-empty messages.'),
     )
+    image_tokens_expanded: bool = Field(default=False, strict=True)
     image_data: ImageDataFormat | None = Field(
         default=None,
         examples=[None],
@@ -618,6 +619,7 @@ class GenerateReqInput(BaseModel):
     session_id: int | None = -1
     prompt: str | None = None
     input_ids: list[int] | None = None
+    image_tokens_expanded: bool = Field(default=False, strict=True)
     image_data: ImageDataFormat | None = None
     return_logprob: bool | None = None
     top_logprobs_num: int | None = None
@@ -667,6 +669,10 @@ class GenerateReqOutput(BaseModel):
     text: str
     output_ids: list[int]
     meta_info: GenerateReqMetaOutput
+
+
+class ExpandedGenerateReqOutput(GenerateReqOutput):
+    prompt_token_ids: list[int]
 
 
 class AbortRequest(BaseModel):

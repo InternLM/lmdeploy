@@ -13,6 +13,7 @@ from lmdeploy.archs import get_model_arch
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 from lmdeploy.vl.model.preprocess_utils import (
+    expanded_image_offsets,
     get_expanded_input_ids,
     get_expanded_mm_items,
     get_mm_items_offset,
@@ -29,6 +30,7 @@ class VisionModel(ABC):
     _arch: str | list[str] = None
     _turbomind_native_vision = False
     supports_image_cache = False
+    supports_expanded_image_tokens = False
 
     # mapping from processor output attribute names to modality types
     ATTR_NAME_TO_MODALITY = {
@@ -126,7 +128,8 @@ class VisionModel(ABC):
     def preprocess(self,
                    messages: list[dict],
                    input_prompt: str | list[int],
-                   mm_processor_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+                   mm_processor_kwargs: dict[str, Any] | None = None,
+                   *, image_tokens_expanded: bool = False) -> dict[str, Any]:
         """Preprocess multimodal data and return a dict with ``input_ids`` and
         multimodal features.
 
@@ -224,13 +227,21 @@ class VisionModel(ABC):
         # get input_ids, expand multimodal tokens only when we receive input ids from /generate endpoint
         if isinstance(input_prompt, str):
             input_ids = processor_outputs['input_ids'].flatten()
+        elif image_tokens_expanded:
+            input_ids = torch.tensor(input_prompt, dtype=torch.long)
+            if set(collected_mm_items) != {Modality.IMAGE}:
+                raise ValueError('image_tokens_expanded requires image-only processor output')
+            image = collected_mm_items[Modality.IMAGE]
+            image['offset'] = expanded_image_offsets(input_ids, self.mm_tokens.image_token_id,
+                                                     image.get('image_grid_thw', ()),
+                                                     self.processor.image_processor.merge_size, len(raw_images))
         else:
             input_ids = get_expanded_input_ids(input_prompt, collected_mm_items, self.processor, self.mm_tokens)
 
-        # compute offsets for all items
-        for modality, item in collected_mm_items.items():
-            mm_token_id = self.mm_tokens.get_token_id_by_modality(modality)
-            item['offset'] = get_mm_items_offset(input_ids=input_ids, mm_token_id=mm_token_id)
+        if not image_tokens_expanded:
+            for modality, item in collected_mm_items.items():
+                mm_token_id = self.mm_tokens.get_token_id_by_modality(modality)
+                item['offset'] = get_mm_items_offset(input_ids=input_ids, mm_token_id=mm_token_id)
 
         # expand bundled hf processor outputs into per-image/video entry for lmdeploy to consume
         expanded_mm_items = get_expanded_mm_items(collected_mm_items, self.mm_tokens)
