@@ -16,6 +16,7 @@ from lmdeploy.serve.utils.request_cleanup import cleanup_result_generators
 
 from .content_stop import ChatContentStop
 from .exceptions import ErrorCode, RequestError
+from .pd import prefill_response
 
 
 @dataclass
@@ -44,6 +45,7 @@ class ChatStreamChunk:
     cached_tokens: int
     routed_experts: Any = None
     cache_block_ids: list[int] | None = None
+    pd_handoff: dict | None = None
     reasoning_tokens: int | None = None
     is_last_delta: bool = True
     stop_sequence: str | None = None
@@ -65,6 +67,7 @@ class ChatResult:
     routed_experts: Any = None
     cache_block_ids: list[Any] = field(default_factory=list)
     remote_token_ids: list[Any] = field(default_factory=list)
+    pd_handoff: dict | None = None
     reasoning_tokens: int | None = None
     stop_sequence: str | None = None
 
@@ -137,7 +140,17 @@ class ChatRunner:
         if adapter_name is None and parsed_request.model != server_context.async_engine.model_name:
             adapter_name = parsed_request.model
 
-        engine_messages = None if options.input_ids is not None else parsed_request.messages
+        migration = gen_config.migration_request
+        input_ids = options.input_ids
+        if migration is not None and migration.handoff is not None and migration.prompt_token_ids is not None:
+            input_ids = migration.prompt_token_ids
+            # The IDs now belong to the input, not the copied generation config.
+            migration.prompt_token_ids = None
+        engine_messages = None if input_ids is not None else parsed_request.messages
+        do_preprocess = options.do_preprocess and input_ids is None
+        if migration is not None and migration.handoff is not None and migration.handoff.multimodal_spans:
+            engine_messages = parsed_request.messages
+            do_preprocess = True
         session = server_context.create_session(parsed_request.session_id)
         try:
             preprocessed = await server_context.async_engine.preprocess(
@@ -146,11 +159,11 @@ class ChatRunner:
                 gen_config=gen_config,
                 tools=parsed_request.tools,
                 reasoning_effort=parsed_request.reasoning_effort,
-                do_preprocess=options.do_preprocess,
+                do_preprocess=do_preprocess,
                 adapter_name=adapter_name,
                 trace_model=parsed_request.model,
                 chat_template_kwargs=_chat_template_kwargs_from_request(parsed_request),
-                input_ids=options.input_ids,
+                input_ids=input_ids,
                 media_io_kwargs=parsed_request.media_io_kwargs,
                 mm_processor_kwargs=parsed_request.mm_processor_kwargs,
                 **options.preprocess_kwargs,
@@ -164,7 +177,8 @@ class ChatRunner:
                 if (gen_config.min_new_tokens and gen_config.min_new_tokens > gen_config.max_new_tokens
                         and server_context.async_engine.backend == 'pytorch'):
                     gen_config = replace(gen_config, min_new_tokens=0)
-            prompt_token_ids = list(preprocessed.inputs['input_ids']) if parsed_request.return_token_ids else None
+            prompt_token_ids = (list(preprocessed.inputs['input_ids'])
+                                if parsed_request.return_token_ids or gen_config.pd_prefill else None)
             generate_kwargs = {'content_stop': content_stop} if content_stop is not None else {}
             result_generator = server_context.async_engine.generate(
                 preprocessed, stream_response=True, **generate_kwargs)
@@ -287,12 +301,27 @@ class ChatRunner:
                         cached_tokens=res.cached_tokens,
                         routed_experts=res.routed_experts if finish_reason is not None else None,
                         cache_block_ids=res.cache_block_ids,
+                        pd_handoff=res.pd_handoff,
                         reasoning_tokens=self.response_parser.reasoning_tokens,
                         is_last_delta=is_last_delta,
                         stop_sequence=stop_sequence if is_last_delta else None,
                     )
         finally:
             await self.close()
+
+    async def collect_prefill(self, raw_request):
+        """Drain the prefill phase; only Decode parses the complete answer."""
+        handoff = None
+        try:
+            async for result in self.result_generator:
+                if await raw_request.is_disconnected():
+                    await self.session.async_abort()
+                    raise RequestError(ErrorCode.REQUEST_CANCELLED, 'Client disconnected')
+                if result.pd_handoff is not None:
+                    handoff = result.pd_handoff
+        finally:
+            await self.close(record_reasoning=False)
+        return prefill_response(handoff, self.prompt_token_ids, self.prompt_text)
 
     async def _collect_content_stream(self, raw_request) -> ChatResult:
         """Collect the same parsed deltas on which a streaming request would
@@ -341,6 +370,7 @@ class ChatRunner:
             routed_experts=last.routed_experts,
             cache_block_ids=cache_blocks,
             remote_token_ids=remote_ids,
+            pd_handoff=last.pd_handoff,
             reasoning_tokens=last.reasoning_tokens,
             stop_sequence=last.stop_sequence,
         )
@@ -415,6 +445,7 @@ class ChatRunner:
             routed_experts=final_res.routed_experts,
             cache_block_ids=cache_block_ids,
             remote_token_ids=remote_token_ids,
+            pd_handoff=final_res.pd_handoff,
             reasoning_tokens=self.response_parser.reasoning_tokens,
             stop_sequence=getattr(final_res, 'stop_sequence', None),
         )

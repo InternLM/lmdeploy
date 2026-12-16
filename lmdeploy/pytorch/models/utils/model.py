@@ -5,6 +5,7 @@ from collections.abc import Iterable
 import torch
 
 from lmdeploy.pytorch.config import QuantizationConfig
+from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, StepContext
 from lmdeploy.pytorch.models.patch import get_build_model_context
@@ -194,6 +195,15 @@ def vlm_model(vlm_cls):
             return vlm_cls(*args, **kwargs)
 
     return wrapper
+
+
+def validate_dcp_joint_expert_reduction(block_name: str) -> None:
+    """Check DCP before jointly reducing routed and shared expert outputs."""
+    dist_config = get_dist_manager().current_config()
+    if dist_config.dcp > 1 and dist_config.moe_tp != dist_config.attn_tp:
+        raise ValueError(f'{block_name} requires matching attention and routed-expert TP widths with DCP '
+                         f'(attn_tp={dist_config.attn_tp}, moe_tp={dist_config.moe_tp}) '
+                         'to avoid summing the routed output more than once.')
 
 
 def build_embedding(vocab_size: int,

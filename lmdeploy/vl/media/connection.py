@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import ipaddress
 import os
+import re
 import socket
 from pathlib import Path
 from typing import TypeVar
@@ -15,6 +16,7 @@ from .image import ImageMediaIO
 from .video import VideoMediaIO
 
 _M = TypeVar('_M')
+_PETREL_URL_RE = re.compile(r'^(?:[A-Za-z0-9._-]+:)?s3://')
 
 headers = {
     'User-Agent':
@@ -172,11 +174,31 @@ def _load_file_url(url_spec: ParseResult, media_io: MediaIO[_M]) -> _M:
 
 def load_from_url(url: str, media_io: MediaIO[_M], allowed_media_domains: list[str] | None = None, *,
                   max_download_bytes: int | None = None) -> _M:
-    """Load media from a HTTP, data or file url.
+    """Load media from a HTTP, data, file, or Petrel object-storage url.
+
+    Petrel URLs use the ``[cluster:]s3://bucket/key`` form; the optional ``petrel_client`` package reads them using the
+    configuration file named by ``PETREL_CONF_PATH``. The cluster prefix is optional and resolved by the client's
+    configured default, so no particular cluster name is assumed here.
 
     An optional HTTP byte budget stops oversized downloads before decoding and requires identity Content-Encoding. Other
-    callers retain unlimited downloads. Data and file URLs remain subject to the media IO's own limits.
+    callers retain unlimited downloads. Data, file, and Petrel URLs remain subject to the media IO's own limits.
     """
+    if _PETREL_URL_RE.match(url):
+        conf_path = os.environ.get('PETREL_CONF_PATH')
+        if not conf_path:
+            raise ValueError('PETREL_CONF_PATH is required for Petrel s3 URLs')
+        try:
+            from petrel_client.client import Client
+        except ImportError as exc:
+            raise RuntimeError('petrel_client is required for Petrel s3 URLs') from exc
+        client = getattr(load_from_url, '_petrel_client', None)
+        client_conf = getattr(load_from_url, '_petrel_conf', None)
+        if client is None or client_conf != conf_path:
+            client = Client(conf_path=conf_path)
+            load_from_url._petrel_client = client
+            load_from_url._petrel_conf = conf_path
+        return media_io.load_bytes(client.get(url))
+
     url_spec = urlparse(url)
 
     if url_spec.scheme and url_spec.scheme.startswith('http'):

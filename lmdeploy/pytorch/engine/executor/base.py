@@ -21,7 +21,7 @@ from lmdeploy.pytorch.consts import (
     GDN_REPLAY_RAW_K_CACHE_NAME,
     GDN_REPLAY_RAW_V_CACHE_NAME,
 )
-from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.utils import get_logger
@@ -75,6 +75,11 @@ class ExecutorBase:
             specdecode_config is not None
             and specdecode_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'))
         self._validate_compact_state_config()
+        from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store, validate_dflash2_prefix_config
+        if validate_dflash2_prefix_config(model_config, cache_config, dist_config, specdecode_config):
+            # The target builder cannot see the external draft architecture.
+            # Replace its conservative method-only rejection after pair validation.
+            model_config.prefix_caching_unsupported_reason = None
         from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
         validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
         store = cache_config.use_mooncake_store
@@ -83,7 +88,8 @@ class ExecutorBase:
             cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval > 0))
         needs_state_checkpoints = checkpoints_enabled and bool(model_config.states_shapes)
         dspark_store = store and specdecode_config is not None and specdecode_config.method == 'dspark'
-        if specdecode_config is not None and needs_state_checkpoints and not dspark_store:
+        dflash2_store = uses_paired_dflash2_store(model_config, cache_config, specdecode_config)
+        if specdecode_config is not None and needs_state_checkpoints and not (dspark_store or dflash2_store):
             supported_mtp = (specdecode_config.method == 'qwen3_5_mtp'
                              or (specdecode_config.method == 'deepseek_mtp'
                                  and model_config.hf_config.model_type == 'glm5_next'))
@@ -120,8 +126,10 @@ class ExecutorBase:
         if (self.device_type != 'cuda' or model.model_paradigm not in ('ar', 'ar_spec')
                 or not model.state_cache_is_indexed):
             raise NotImplementedError('Compact state requires an adapted CUDA Qwen3.5/GLM5.3 AR/MTP target.')
-        if cache.role != EngineRole.Hybrid or self.misc_config.memdecode_config is not None:
-            raise NotImplementedError('Compact state does not support PD/MemDecode.')
+        if self.misc_config.memdecode_config is not None:
+            raise NotImplementedError('Compact state does not support MemDecode.')
+        if cache.role != EngineRole.Hybrid and cache.migration_backend != MigrationBackend.Mooncake:
+            raise NotImplementedError('Compact PD requires the Mooncake migration backend.')
         if (cache.kv_transfer_config is not None and cache.kv_transfer_config.is_kv_transfer_instance
                 and not cache.use_mooncake_store):
             raise NotImplementedError('Compact state supports only the Mooncake Store connector.')
@@ -132,7 +140,15 @@ class ExecutorBase:
         spec = self.specdecode_config
         if spec is not None:
             expected_method = 'deepseek_mtp' if model.hf_config.model_type == 'glm5_next' else 'qwen3_5_mtp'
-            block_draft = spec.method in ('dflash', 'dspark')
+            # DFlash owns only attention KV; target verification uses the same
+            # indexed state banks and accepted-token advancement as MTP. Its
+            # independent, stateless draft need not have exactly one layer.
+            target_type = model.hf_config.model_type
+            dflash_target = (target_type in ('qwen3_5', 'qwen3_5_moe')
+                             or (target_type == 'glm5_next' and 'DFlash2DraftModel' in
+                                 (getattr(spec.model_config.hf_config, 'architectures', None) or ())))
+            dflash = spec.method == 'dflash' and dflash_target and not model.enable_replayssm
+            block_draft = spec.method == 'dspark' or dflash
             if (spec.model_config.states_shapes
                     or (spec.cache_config is not None and spec.cache_config.compact_state_capacity is not None)):
                 raise NotImplementedError('Compact state requires a stateless draft without its own compact pool.')
@@ -162,7 +178,8 @@ class ExecutorBase:
             logger.warning('Sliding window prefix caching is not supported.')
             self.cache_config.enable_prefix_caching = False
             return
-        if self.cache_config.role != EngineRole.Hybrid:
+        if (self.cache_config.role != EngineRole.Hybrid
+                and self.cache_config.migration_backend != MigrationBackend.Mooncake):
             logger.warning('PD prefix caching is not supported.')
             self.cache_config.enable_prefix_caching = False
 
@@ -255,6 +272,11 @@ class ExecutorBase:
         """Release resources."""
         raise NotImplementedError('Not Implemented.')
 
+    def terminate(self):
+        """Stop isolated workers without releasing live allocations in-
+        process."""
+        raise RuntimeError('Cannot terminate an in-process executor with live PD holds; stop the host process.')
+
     async def forward_async(self, inputs):
         """Start forward."""
         raise NotImplementedError('Not Implemented')
@@ -344,6 +366,24 @@ class ExecutorBase:
             kv_width=get_dcp_kv_width(model),
         )
 
+    def _get_dflash2_runtime_size(self, num_tokens):
+        """Estimate transient DFlash2 feature and selector memory in bytes.
+
+        Resident weights and persistent proposal buffers are excluded because they are already reflected in free memory.
+        """
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+        spec = getattr(self, 'specdecode_config', None)
+        model_config = getattr(spec, 'model_config', None)
+        if model_config is None or not is_dflash2(model_config.hf_config):
+            return 0
+        # Selected snapshots plus concatenation coexist before materialization.
+        # Replicated weights and persistent q/selector inputs are already resident
+        # when free memory is sampled. Reserve transient activations/graph pools.
+        tokens = max(num_tokens, self.cache_config.max_batches * (spec.num_speculative_tokens + 1))
+        aux = 2 * tokens * len(spec.target_layer_ids) * self.model_config.hidden_size * 2
+        selection = self.cache_config.max_batches * spec.num_speculative_tokens * self.model_config.vocab_size * 8
+        return aux + selection
+
     def _get_runtime_size(self, free_mems: list[int], cache_block_sizes: list[_WorkerCachePlanSizes],
                           vocab_size: int) -> tuple[int, int]:
         """Find best prefill num."""
@@ -362,6 +402,7 @@ class ExecutorBase:
             # The DCP phase estimate already includes indexer scores.
             runtime_cache_size += max(dsa_score_workspace, self._get_dcp_workspace_size(max_prefill_token_num))
             runtime_cache_size += replay_workspace
+            runtime_cache_size += self._get_dflash2_runtime_size(max_prefill_token_num)
             available_mems = [int((free_mem - runtime_cache_size) * cache_max_entry_count) for free_mem in free_mems]
             # Keep at least a small number of KV blocks after runtime reserve.
             # If not possible, reduce the prefill token budget and try again.

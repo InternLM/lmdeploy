@@ -115,6 +115,21 @@ class TestScheduler:
 
         assert scheduler.schedule_metrics.cache_usage == 0.0
 
+    def test_waiting_metrics_cover_pd_and_media_but_exclude_preserved_exports(self, scheduler):
+        from lmdeploy.pytorch.paging.seq_states import StateBase
+
+        # One sequence in every lifecycle state, including terminal/cache-only states.
+        for session_id, status in enumerate(MessageStatus):
+            seq = scheduler.add_session(session_id).add_sequence([1])
+            seq.state.to_state(StateBase._registry[status])
+        metrics = scheduler.schedule_metrics
+        assert metrics.active_seqs == 1
+        assert metrics.waiting_seqs == 8
+        assert (metrics.pd_queued_seqs, metrics.pd_receiving_seqs, metrics.pd_ready_seqs) == (1, 2, 1)
+        for session in scheduler.get_sessions():
+            scheduler.end_session(session.session_id)
+        assert scheduler.schedule_metrics.waiting_seqs == 0
+
     @pytest.mark.parametrize(('save_alignment', 'chunks'), [
         (16, [(32, False), (16, False), (1, True)]),
         (32, [(32, False), (17, True)]),

@@ -510,7 +510,8 @@ def test_ordinary_non_final_chunk_keeps_upstream_generated_logprob_row(monkeypat
         def __init__(self, *args, **kwargs):
             pass
 
-        async def __call__(self, logits):
+        async def __call__(self, logits, *, apply_custom_processors):
+            assert not apply_custom_processors
             return logits, logits
 
         def sampling(self, logits):
@@ -2297,7 +2298,8 @@ class TestModelAgentWakeup:
         assert 'build_graph_runner' not in events
         assert agent.misc_config.empty_init is False
 
-    def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch):
+    @pytest.mark.parametrize('pageable_offload', [False, True])
+    def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch, pageable_offload):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
         from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
@@ -2342,6 +2344,7 @@ class TestModelAgentWakeup:
 
         spec_agent = SpecModelAgent.__new__(SpecModelAgent)
         spec_agent.proposer = type('Proposer', (), {'model': _SpecGraphRunner()})()
+        spec_agent.proposer.model.model.prefer_pageable_cpu_offload = pageable_offload
         spec_agent.cache_engine = object()
 
         @contextmanager
@@ -2357,6 +2360,7 @@ class TestModelAgentWakeup:
         model_agent.dist_config = SimpleNamespace(dp=1)
         model_agent.memdecode_agent = None
         model_agent.kv_connector = None
+        model_agent.pd_runtime = None
         model_agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         model_agent.cache_engine = object()
         model_agent.state_cache_engine = object()
@@ -2402,6 +2406,9 @@ class TestModelAgentWakeup:
         assert 'main_reset' in events
         assert 'spec_reset' in events
         assert 'build_step_inputs' in events
+        moves = [event for event in events if isinstance(event, tuple) and len(event) == 4 and event[1] == 'to']
+        assert len(moves) == 2
+        assert all(event[3] == dict(device='cpu', non_blocking=not pageable_offload) for event in moves)
 
     def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
@@ -2579,6 +2586,7 @@ class TestMemDecodeModelAgentLifecycle:
         agent.dist_config = SimpleNamespace(dp=1)
         agent.patched_model = object()
         agent.kv_connector = None
+        agent.pd_runtime = None
         agent.cache_engine = object()
         agent.state_cache_engine = object()
         agent._checkpoint_engine_zmq_ctx = None

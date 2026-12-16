@@ -3,10 +3,12 @@ import inspect
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.model_inputs import DPMeta, ModelInputs
 from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
@@ -44,7 +46,9 @@ def test_get_proposal_method_without_rank_local_dependency(monkeypatch, method, 
     assert agent.get_proposal_method() == expected
 
 
-def test_rejection_sampling_delegates_complete_logits(monkeypatch):
+@pytest.mark.parametrize('policy', ['greedy', 'sampled', 'mixed'])
+@pytest.mark.parametrize('proposal_mode', ['legacy', 'valid', 'missing', 'stale'])
+def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode, policy):
     """The agent delegates routing and bonus sampling to RejectionSampler."""
     batch_size = 2
     num_spec_tokens = 2
@@ -93,7 +97,11 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch):
             self.target_logits = None
 
         def __call__(self, actual_target_logits, actual_draft_token_ids,
-                     actual_sampling_inputs):
+                     actual_sampling_inputs, draft_probs=None):
+            if proposal_mode == 'valid' and policy != 'greedy':
+                torch.testing.assert_close(draft_probs, expected_draft_probs)
+            else:
+                assert draft_probs is None
             self.target_logits = actual_target_logits
             assert torch.equal(actual_draft_token_ids, draft_token_ids)
             assert actual_sampling_inputs.batch_size == batch_size * num_positions
@@ -111,6 +119,7 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch):
     rejection_sampler = _RecordingRejectionSampler()
     agent = object.__new__(SpecModelAgent)
     agent.num_spec_tokens = num_spec_tokens
+    agent.specdecode_config = SimpleNamespace(model_config=None)
     agent.misc_config = SimpleNamespace(logprobs_mode=None)
     agent.guided_helper = _GuidedHelper()
     agent.rejection_sampler = rejection_sampler
@@ -129,7 +138,25 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch):
         target_logits=target_logits,
         output_draft_token_ids=draft_token_ids,
     )
-    sampling_inputs = SamplingInputs(max_top_k=1, batch_size=batch_size)
+    sampling_inputs = SamplingInputs(max_top_k=1 if policy == 'greedy' else 4, batch_size=batch_size,
+                                     top_k=torch.tensor([1 if policy != 'sampled' else 4,
+                                                         1 if policy == 'greedy' else 4]),
+                                     has_greedy=policy != 'sampled')
+    if proposal_mode != 'legacy':
+        from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
+        agent.specdecode_config.model_config = SimpleNamespace(hf_config=SimpleNamespace(
+            architectures=['DFlash2DraftModel']))
+        if proposal_mode != 'missing':
+            extra_inputs.proposal = CandidateProposal(
+                draft_token_ids[:, :, None], torch.ones(batch_size, num_spec_tokens, 1),
+                draft_token_ids, torch.zeros(batch_size, dtype=torch.long),
+                torch.full((batch_size,), int(proposal_mode == 'stale')), torch.ones(batch_size, dtype=torch.bool))
+            expected_draft_probs = extra_inputs.proposal.dense(vocab_size)
+            extra_inputs.proposal.dense = Mock(wraps=extra_inputs.proposal.dense)
+        if proposal_mode in ('missing', 'stale'):
+            with pytest.raises(RuntimeError, match='missing|stale'):
+                asyncio.run(agent._rejection_sampling(model_inputs, extra_inputs, sampling_inputs))
+            return
 
     output = asyncio.run(
         agent._rejection_sampling(model_inputs, extra_inputs, sampling_inputs))
@@ -138,6 +165,12 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch):
         rejection_sampler.target_logits,
         target_logits.view(batch_size, num_positions, vocab_size),
     )
+    if proposal_mode == 'valid':
+        if policy == 'greedy':
+            extra_inputs.proposal.dense.assert_not_called()
+        else:
+            extra_inputs.proposal.dense.assert_called_once()
+    assert output.proposal is None
     assert torch.equal(output.output_token_ids, expected_target_ids)
     assert torch.equal(output.next_token_ids, expected_target_ids[:, -1])
 
@@ -540,13 +573,20 @@ def test_non_qwen35_mtp_builds_draft_dist_context(monkeypatch, backend):
     assert draft_dist_config.communication_backend == backend
 
 
-def test_async_model_forward_dp1_non_last_chunk_skips_remaining_spec_forwards():
+@pytest.mark.parametrize('pd_prefill', [False, True])
+def test_only_nonfinal_local_chunks_skip_draft_generation(pd_prefill, monkeypatch):
     """DP=1 non-last chunks should keep the local shortcut."""
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
     inputs, extra_inputs = _make_non_last_chunk_inputs()
 
     agent = object.__new__(SpecModelAgent)
+    agent.cache_config = SimpleNamespace(role=EngineRole.Hybrid)
+    if pd_prefill:
+        agent.cache_config.role = EngineRole.Prefill
+        inputs.dp_meta = DPMeta(dp_batches=[2, 2])
+        inputs.is_last_chunk = True
+    monkeypatch.setattr(DPMeta, 'build', staticmethod(lambda *args: DPMeta(dp_batches=[2, 2])))
     agent.num_spec_tokens = 3
     agent.rank = 0
     agent.proposer = _DummyProposer()
@@ -562,11 +602,12 @@ def test_async_model_forward_dp1_non_last_chunk_skips_remaining_spec_forwards():
 
     output = asyncio.run(agent._async_autoregressive_model_forward(inputs, extra_inputs, sampling_inputs=None))
 
-    expected = torch.zeros((2, 3), dtype=torch.long)
+    expected = (torch.tensor([[0, 1, 2], [0, 1, 2]]) if pd_prefill else
+                torch.zeros((2, 3), dtype=torch.long))
     torch.testing.assert_close(output.output_draft_token_ids, expected)
-    assert forward_calls == 1
-    assert agent.proposer.get_outputs_calls == 0
-    assert agent.proposer.update_inputs_decoding_calls == 0
+    assert forward_calls == (3 if pd_prefill else 1)
+    assert agent.proposer.get_outputs_calls == (3 if pd_prefill else 0)
+    assert agent.proposer.update_inputs_decoding_calls == int(pd_prefill)
 
 
 def test_async_model_forward_dp_non_last_chunk_pads_block_offsets(monkeypatch):
@@ -583,7 +624,7 @@ def test_async_model_forward_dp_non_last_chunk_pads_block_offsets(monkeypatch):
     agent.rank = 0
     agent.proposer = _DummyProposer()
     agent.guided_helper = GuidedSpecHelper()
-    agent.cache_config = SimpleNamespace(kernel_block_size=1, num_reserved_gpu_blocks=1)
+    agent.cache_config = SimpleNamespace(kernel_block_size=1, num_reserved_gpu_blocks=1, role=EngineRole.Hybrid)
     forward_calls = 0
     forwarded_inputs = []
 
@@ -634,6 +675,7 @@ def test_async_model_forward_transitions_dp_global_phase_in_draft_loop(
     inputs.is_dummy = is_dummy
     inputs.is_decoding = local_decode
     agent = object.__new__(SpecModelAgent)
+    agent.cache_config = SimpleNamespace(role=EngineRole.Hybrid)
     agent.num_spec_tokens = num_spec_tokens
     agent.rank = 0
     agent.proposer = _DummyProposer()
@@ -906,6 +948,7 @@ def test_block_draft_rejects_guided_before_scheduling(method):
     from lmdeploy.pytorch.engine.engine import Engine
 
     engine = SimpleNamespace(specdecode_config=SimpleNamespace(method=method), scheduler=Mock(),
+                             _is_dflash2=lambda: False,
                              _response=Mock(), _add_message=Mock())
     requests = [SimpleNamespace(resp=i, data=dict(session_id=i, sampling_param=SimpleNamespace(response_format=fmt)))
                 for i, fmt in enumerate([None, {'type': 'json_schema'}, {'type': 'text'}])]
@@ -1184,3 +1227,21 @@ def test_multimodal_mtp_chunks_match_full_prefill_kv_and_outputs(store_enabled, 
     assert torch.equal(logits.argmax(-1), expected_logits.argmax(-1))
     assert target.visual.encoded_tokens == sum(end - start for start, end in spans if start >= history)
     scheduler.shutdown()
+
+
+def test_mtp_chunk_uses_known_successor_and_final_prefill_uses_sample():
+    agent = SpecModelAgent.__new__(SpecModelAgent)
+    agent.proposer = _DummyProposer()
+    inputs = _model_inputs([10, 11, 12])
+    inputs.is_chunk = True
+    inputs.is_last_chunk = False
+    inputs.prefill_next_token_ids = torch.tensor([13])
+    extra = _extra([[1, 2], [3, 4], [5, 6]])
+    extra.next_token_ids = torch.tensor([99])
+    draft, _ = agent._prepare_inputs_from_main(inputs, extra)
+    assert draft.input_ids.tolist() == [[11, 12, 13]]
+    assert extra.next_token_ids.tolist() == [99]
+    inputs.is_last_chunk = True
+    inputs.prefill_next_token_ids = None
+    draft, _ = agent._prepare_inputs_from_main(inputs, extra)
+    assert draft.input_ids.tolist() == [[11, 12, 99]]

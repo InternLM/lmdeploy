@@ -74,7 +74,7 @@ class Session:
         logger.debug(f'Session {self.session_id} has been reset.')
 
     @asynccontextmanager
-    async def request_handle(self):
+    async def request_handle(self, *, pd_receive=False):
         if self._handle is not None:
             raise RequestError(
                 ErrorCode.REQUEST_CONFLICT,
@@ -82,7 +82,7 @@ class Session:
         logger.debug(f'[request_handle] session {self.session_id} acquiring an instance')
 
         hnd_pool = self._session_mgr().request_handle_pool
-        self._handle = await hnd_pool.get()
+        self._handle = await hnd_pool.get(pd_receive=pd_receive)
         self._active = asyncio.Event()
         logger.debug(f'[request_handle] session {self.session_id} acquired an instance')
         try:
@@ -145,10 +145,9 @@ class Session:
 class RequestHandlePool:
     """Manages a pool of request handles for concurrent request processing.
 
-    This class maintains a fixed-size pool of request handles that can be reused
-    across multiple inference requests. It implements a lazy-initialized queue-based
-    pool pattern to efficiently manage handle lifecycle and enable concurrent
-    request handling.
+    Ordinary requests reuse a fixed-size pool. PD receivers use separately bounded
+    transient handles so they can reach the engine's lease loop while its execution
+    batch is full. Both kinds are counted until the request exits.
 
     Each session or request should acquire a handle from the pool before inference and
     return it after completion. The manager supports:
@@ -167,13 +166,25 @@ class RequestHandlePool:
     """
 
     def __init__(self, engine, size: int):
+        self.engine = engine
         self.size = size
         self.handles = [engine.create_instance() for _ in range(size)]
+        self.pd_handles = {}
         # `asyncio.Queue` must be created in an async context, refer to `get` method
         self.pool: asyncio.Queue = None
 
-    async def get(self):
+    async def get(self, *, pd_receive=False):
         """Get a handle from pool."""
+        if pd_receive:
+            from lmdeploy.pytorch.envs import pd_max_pending_receives
+
+            # Waiting for a model-sized handle would strand P's export before
+            # the scheduler can claim it. These handles own no GPU capacity.
+            if len(self.pd_handles) >= pd_max_pending_receives:
+                raise RequestError(ErrorCode.ENGINE_UNAVAILABLE, 'PD request handle limit exceeded.')
+            handle = self.engine.create_instance()
+            self.pd_handles[id(handle)] = handle
+            return handle
         # Lazy initialization: create pool on first use
         if self.pool is None:
             self.pool = asyncio.Queue()
@@ -184,19 +195,20 @@ class RequestHandlePool:
 
     def put(self, handle):
         """Put a handle back to the pool."""
+        if self.pd_handles.pop(id(handle), None) is not None:
+            return
         if handle is not None and self.pool is not None:
             self.pool.put_nowait(handle)
 
     @property
     def num_dispatched(self) -> int:
         """Number of handles currently checked out from the pool."""
-        if self.pool is None:
-            return 0
-        return self.size - self.pool.qsize()
+        return len(self.pd_handles) + (self.size - self.pool.qsize() if self.pool is not None else 0)
 
     def clear(self):
         """Clear all handles."""
         self.handles = []
+        self.pd_handles.clear()
         self.pool = None
 
 

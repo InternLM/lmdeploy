@@ -767,6 +767,33 @@ class TestBlockTrie(BlockTrieTestMixin):
         assert node is not None
         assert node.prefix_len == 0
 
+    @pytest.mark.parametrize('block_size', [64])
+    @pytest.mark.parametrize('score_start,images,hit', [
+        pytest.param(194, [(120, 150, 1.0)], 0, id='score-rounds-into-image'),
+        pytest.param(256, [(120, 150, 1.0)], 256, id='reuse-two-pages'),
+        pytest.param(384, [(120, 150, 1.0), (210, 270, 2.0)], 0, id='match-rewinds-across-two-images'),
+    ])
+    def test_dcp_logprob_prefix_respects_image_spans(self, cache_config, scheduler_config, seq_meta, block_size,
+                                                     score_start, images, hit):
+        cache_config.dcp = 2
+        scheduler_config.max_session_len = 385
+        scheduler = Scheduler(scheduler_config, cache_config, seq_meta)
+        session = scheduler.add_session(0)
+        token_ids = [99] * scheduler_config.max_session_len
+        cached = session.add_sequence(token_ids, multimodals=self._multi_image_multimodals(images))
+        scheduler.block_manager.allocate(cached)
+        scheduler.block_trie.allocate(cached)
+
+        # The first two 128-token pages match. The third contains a different token.
+        scored_ids = token_ids.copy()
+        scored_ids[300] = 3
+        scored = session.add_sequence(scored_ids, multimodals=self._multi_image_multimodals(images),
+                                      sampling_param=SamplingParam(num_logprobs=0, logprob_start_len=score_start))
+        scheduler.block_trie.match(scored)
+        assert scored.num_history_ids == hit
+        pages = hit // (block_size * cache_config.dcp)
+        np.testing.assert_array_equal(scored.logical_blocks.get_real_blocks(), cached.logical_blocks[:pages])
+
     def test_match_multimodal_identity_order_is_canonical(self, block_trie, block_mgr, scheduler):
         sess = scheduler.add_session(0)
         block_size = sess.seq_meta.block_size

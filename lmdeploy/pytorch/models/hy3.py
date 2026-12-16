@@ -29,6 +29,7 @@ from .utils.cudagraph import CudaGraphMixin
 from .utils.model import (
     DeployModelMixinV1,
     build_embedding,
+    validate_dcp_joint_expert_reduction,
 )
 
 _HY3_SHARED_EXPERT_STREAMS: dict[int, torch.cuda.Stream] = {}
@@ -123,6 +124,7 @@ class Hy3MoE(nn.Module):
         prefix: str = '',
     ):
         super().__init__()
+        validate_dcp_joint_expert_reduction(type(self).__name__)
 
         quantization_config = getattr(
             config,

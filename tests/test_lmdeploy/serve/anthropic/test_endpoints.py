@@ -146,7 +146,9 @@ class _FakeEngine:
 
     async def preprocess(self, *args, **kwargs):
         self.preprocess_calls.append((args, kwargs))
-        return SimpleNamespace(args=args, kwargs=kwargs, inputs={'input_ids': list(range(8))})
+        input_ids = kwargs.get('input_ids')
+        resolved_ids = list(input_ids) if input_ids is not None else list(range(8))
+        return SimpleNamespace(args=args, kwargs=kwargs, inputs={'input_ids': resolved_ids})
 
     def generate(self, request, **kwargs):
         self.generate_calls.append((request, kwargs))
@@ -160,6 +162,7 @@ class _FakeEngine:
                 finish_reason=None,
                 cached_tokens=0,
                 cache_block_ids=None,
+                pd_handoff=None,
                 routed_experts=[[[1, 2, 3]]],
                 logprobs=[{101: -0.5, 102: -1.2}],
             )
@@ -171,6 +174,7 @@ class _FakeEngine:
                 finish_reason='stop',
                 cached_tokens=0,
                 cache_block_ids=None,
+                pd_handoff=None,
                 routed_experts=[[[1, 2, 3]]],
                 logprobs=[{102: -0.3, 103: -2.1}],
             )
@@ -224,8 +228,12 @@ class _FakeServerContext:
 
 class _FakeRawRequest:
 
-    def __init__(self, headers):
+    def __init__(self, headers, body=None):
         self.headers = headers
+        self.body = body or {}
+
+    async def json(self):
+        return self.body
 
     async def is_disconnected(self):
         return False
@@ -282,7 +290,7 @@ class _AnthropicTestClient:
         except ValidationError as exc:
             result = _validation_error_response(path, exc)
             return await self._response_from_result(result)
-        result = await endpoint(request, _FakeRawRequest(headers))
+        result = await endpoint(request, _FakeRawRequest(headers, json))
         return await self._response_from_result(result)
 
     async def _get(self, path: str):
@@ -717,6 +725,8 @@ async def _parsed_stream(result_generator, response_parser):
 
 
 def _collect_stream_response_payloads(result_generator, response_parser, **kwargs):
+    prompt_token_ids = kwargs.pop('prompt_token_ids', None)
+
     async def _collect_events():
         return [
             event async for event in stream_messages_response(
@@ -727,6 +737,7 @@ def _collect_stream_response_payloads(result_generator, response_parser, **kwarg
                     messages=[],
                     **kwargs,
                 ),
+                prompt_token_ids=prompt_token_ids,
             )
         ]
 
@@ -948,6 +959,62 @@ def test_messages_streaming_usage_matches_anthropic_event_spec():
     }
     assert message_delta['usage'] == {'output_tokens': 2, 'output_tokens_details': {'thinking_tokens': 0}}
     assert len(context.session_mgr.removed) == 1
+
+
+@pytest.mark.parametrize('return_token_ids', [False, True])
+def test_messages_streaming_prompt_token_ids_emitted_once_on_message_start(return_token_ids):
+    client = _make_client()
+    status_code, body = _stream_messages_body(client, return_token_ids=return_token_ids)
+    payloads = _sse_payloads(body)
+
+    assert status_code == 200
+    message_start = next(item for item in payloads if item['type'] == 'message_start')
+    if return_token_ids:
+        assert message_start['prompt_token_ids'] == list(range(8))
+        # The prompt IDs are a large array; they must ride exactly one event.
+        assert sum('prompt_token_ids' in item for item in payloads) == 1
+    else:
+        assert 'prompt_token_ids' not in body
+
+
+def test_messages_streaming_raw_input_ids_emits_prompt_token_ids_once():
+    context = _FakeServerContext()
+    client = _make_client(server_context=context)
+    raw_ids = [101, 202, 303]
+    status_code, body = _stream_messages_body(
+        client,
+        messages=[],
+        input_ids=raw_ids,
+        return_token_ids=True,
+    )
+    payloads = _sse_payloads(body)
+
+    assert status_code == 200
+    assert context.async_engine.preprocess_calls[-1][1]['do_preprocess'] is False
+    message_start = next(item for item in payloads if item['type'] == 'message_start')
+    assert message_start['prompt_token_ids'] == raw_ids
+    assert sum('prompt_token_ids' in item for item in payloads) == 1
+
+
+def test_stream_messages_response_gates_prompt_token_ids_on_request_flag():
+
+    async def _result_generator():
+        yield SimpleNamespace(
+            response='Hello',
+            token_ids=[1],
+            input_token_len=2,
+            generate_token_len=1,
+            finish_reason='stop',
+        )
+
+    payloads = _collect_stream_response_payloads(
+        _result_generator(),
+        _BasicParser(None),
+        prompt_token_ids=[7, 8],
+    )
+    message_start = next(item for item in payloads if item['type'] == 'message_start')
+
+    assert 'prompt_token_ids' not in message_start
 
 
 def test_messages_unconsumed_streaming_response_cleans_up_session():
@@ -1392,6 +1459,7 @@ def test_messages_raw_tokens_preserve_tool_parsing(stream, choice):
                 response=fragment, token_ids=[101 + index], input_token_len=3,
                 generate_token_len=index + 1, finish_reason='stop' if index == 2 else None,
                 cached_tokens=0, cache_block_ids=None, routed_experts=None, logprobs=None,
+                pd_handoff=None,
             )
 
     context.async_engine.generate = generate

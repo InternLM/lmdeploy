@@ -19,6 +19,7 @@ class WarmupMeta:
     max_batch_size: int
     dtype: torch.dtype
     model_config: Any = None
+    eager_mode: bool = False
 
 
 @singleton

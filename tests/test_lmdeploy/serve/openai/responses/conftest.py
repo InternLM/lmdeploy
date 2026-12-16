@@ -41,6 +41,7 @@ class FakeAsyncEngine:
                 logprobs=None,
                 routed_experts=None,
                 cache_block_ids=None,
+                pd_handoff=None,
             )
 
         return _generator()
@@ -114,6 +115,9 @@ class FakeSession:
 
 
 class FakeRawRequest:
+
+    async def json(self):
+        return {}
 
     async def is_disconnected(self):
         return False

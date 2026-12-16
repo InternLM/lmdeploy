@@ -33,8 +33,8 @@ def test_first_accepted_prefill_output_publishes_summary(monkeypatch):
     trace = PrefillTrace(summary=summary())
     msg = NS(session_id=7, status=MessageStatus.RUNNING, num_token_ids=3, generated_ids=np.array([1]),
              resp=response, resp_cache=False, sampling_param=SamplingParam(max_new_tokens=8),
-             cached_tokens=0, prefill_trace=trace, engine_events=[], routed_experts=None,
-             return_ce_loss=False, return_logits=False)
+             cached_tokens=0, remote_prefill_cached_tokens=None, prefill_trace=trace, engine_events=[],
+             routed_experts=None, return_ce_loss=False, return_logits=False)
     inputs = NS(is_decoding=False, logits_indices=None, is_chunk=False, is_last_chunk=True)
     batched = NS(logprobs=None, logits=None, all_routed_experts=None, ce_loss=None,
                  new_token_timestamp=10.0, stop_pos=torch.tensor([-1]), next_token_ids=torch.tensor([1]))

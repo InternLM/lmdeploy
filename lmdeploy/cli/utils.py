@@ -187,7 +187,7 @@ class ArgumentHelper:
             type=int,
             default=1,
             help='Decode context parallelism size for the PyTorch backend. '
-            'It reuses ranks inside each tensor-parallel group, and tp must be a multiple of dcp')
+            'It reuses ranks inside each attention TP group; the attention TP size must be a multiple of dcp')
 
     @staticmethod
     def dp(parser):

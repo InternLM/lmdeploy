@@ -9,6 +9,56 @@ import pytest
 import torch
 
 
+def _check_deepseek_expert_reduction(rank, rendezvous):
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from torch.nn.functional import silu
+
+    from lmdeploy.pytorch.backends.default.activation import DefaultSiluAndMulImpl
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
+    from lmdeploy.pytorch.models import deepseek_v2
+
+    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=4)
+    try:
+        for tp, dp, ep, dcp, shared in [(4, 1, 4, 2, True), (4, 1, 4, 2, False), (1, 1, 4, 2, True),
+                                         (4, 1, 4, 1, True), (4, 1, 1, 2, True), (4, 2, 4, 2, True)]:
+            cfg = DistConfig(tp=tp, dp=dp, dp_rank=rank // (4 // dp), ep=ep, dcp=dcp)
+            ctx = DistContext.build(rank, cfg, ccl_backend='gloo')
+            model = SimpleNamespace(hidden_size=1, moe_intermediate_size=4, n_routed_experts=4,
+                                    n_shared_experts=1 if shared else None, num_experts_per_tok=1, norm_topk_prob=False,
+                                    routed_scaling_factor=1., topk_method='greedy', n_group=1, topk_group=1)
+            # EP returns a complete routed row. Plain TP returns a partial on each rank.
+            routed_scale = 4 if ep > 1 else 1
+            with (get_dist_manager().context(ctx), torch.inference_mode(),
+                  patch.object(deepseek_v2, 'MoEGate', return_value=lambda *a, **kw: (None, None)),
+                  patch.object(deepseek_v2, 'build_fused_moe', return_value=lambda x, *args: x * routed_scale)):
+                layer = deepseek_v2.DeepseekV2MoE(model, 0, dtype=torch.float32, device='cpu')
+                if shared:
+                    mlp = layer.shared_experts
+                    mlp.act_fn.impl = DefaultSiluAndMulImpl(inplace=False)
+                    mlp.gate_up_proj.weight.fill_(1)
+                    mlp.down_proj.weight_loader(mlp.down_proj.weight, torch.arange(1., 5.).view(1, 4))
+                for dtype in (torch.float32, torch.bfloat16):
+                    layer.to(dtype)
+                    for rows in (1, 3, 5):
+                        x = torch.arange(1, rows + 1, dtype=torch.float32).view(1, rows, 1) + cfg.dp_rank
+                        expected = 4 * x
+                        if shared:
+                            expected += 10 * silu(x) * x  # unsharded down weights sum to 1 + 2 + 3 + 4
+                        torch.testing.assert_close(layer(x.to(dtype)), expected.to(dtype))
+            ctx.close()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_deepseek_expert_reduction(tmp_path):
+    from tests.pytorch.distributed_test_utils import spawn_with_timeout
+
+    spawn_with_timeout(_check_deepseek_expert_reduction, (f'file://{tmp_path}/moe',), nprocs=4)
+
+
 def test_dist_checker_requires_deepep_and_deepgemm(monkeypatch):
     from lmdeploy.pytorch.check_env import dist as dist_check
     from lmdeploy.pytorch.config import DistConfig

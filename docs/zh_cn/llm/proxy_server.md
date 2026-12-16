@@ -9,7 +9,7 @@ LMDeploy 内置的 proxy 服务及 `lmdeploy serve proxy` 命令已移除。推�
 例如，可以直接安装适用于 Linux x86_64 的 v0.1.0 wheel 包：
 
 ```shell
-python -m pip install https://github.com/DeepLink-org/router/releases/download/v0.1.1/lmdeploy_router-0.1.1-py3-none-linux_x86_64.whl
+python -m pip install https://github.com/DeepLink-org/router/releases/download/v0.1.0/lmdeploy_router-0.1.0-py3-none-linux_x86_64.whl
 lmdeploy-router --help
 ```
 
@@ -84,7 +84,16 @@ lmdeploy-router --host 0.0.0.0 --port 8000 \
     --policy round_robin
 ```
 
-随后启动 PyTorch API server，分别指定 `--role Prefill` 或 `--role Decode`，并使用同一个 `--proxy-url`。注册到同一 Router 的所有 Prefill 和 Decode 实例必须提供相同的模型，并使用相同的模型名称。完整示例请参考 [DistServe 部署指南](../../../lmdeploy/pytorch/disagg/README.md)。
+随后启动 PyTorch API server，分别指定 `--role Prefill` 或 `--role Decode`，并使用同一个 `--proxy-url`。注册到同一 Router 的所有 Prefill 和 Decode 实例必须提供相同的模型，并使用相同的模型名称。完整部署方式和支持范围见 [PD 分离指南](../advance/pd_disaggregation.md)。
+
+PyTorch Mooncake PD 后端默认每个 worker 使用 4 个传输线程，所有 peer 共享线程池和相同数量的提交 slot。
+启动 API server 前可通过环境变量 `LMDEPLOY_PD_TRANSFER_THREADS` 设置线程数，取值必须为正整数；该配置也会透传给 Ray workers。例如：
+
+```shell
+export LMDEPLOY_PD_TRANSFER_THREADS=8
+```
+
+使用 Rust lmdeploy-router 的完整 prefill PD 链路时，Prefill 处理图片并传输完整的 prompt KV/状态缓存、首个输出 token、展开后的 token IDs、图片身份和后续位置状态。Decode 保存原始图文请求，正常 decode 不下载或预处理图片。请求被抢占、需要本地重算时，Decode 异步读取和预处理图片，校验其内容及位置与 Prefill 一致，然后恢复原请求；补齐后的数据保留至请求结束，可用于后续重算。图片 URL/路径必须在首次重算时仍可访问且内容不变；base64 图片随请求保存。handoff 不传输图片或视觉 embedding。该链路使用 handoff version 4，需要同时更新 Prefill、Decode 和 router，无需新增部署参数。
 
 ## 分发策略
 
