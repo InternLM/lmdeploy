@@ -19,9 +19,9 @@ from lmdeploy.pytorch.kernels.cuda.tilelang_sparse_mla import (  # noqa: E402
     _HEAD_DIM,
     _NOPE_HEAD_DIM,
     _VALUE_DIM,
+    _launch,
     _resolve_num_stages,
     tilelang_sparse_mla_forward,
-    _launch,
 )
 
 DEVICE = 'cuda:0'
@@ -147,11 +147,12 @@ def test_decoding_sparse_bf16_strided_cache_matches_contiguous(monkeypatch):
     """`_decoding_sparse_bf16` on a strided page-major cache: no raise, and
     bit-identical output to the equivalent contiguous run."""
     _require_cuda()
+    from types import SimpleNamespace
+
     from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import (
         FlashMLAIndexMapper,
         TileLangSparseMLAImpl,
     )
-    from types import SimpleNamespace
 
     heads, head_dim = 16, _NOPE_HEAD_DIM
     block_size, topk = 64, 128

@@ -254,10 +254,9 @@ def configure_kda_replayssm(config, layer_ids, heads, dim, conv_width,
 def assert_sm80_prefill_dense_buildable(model_config, cache_config, device: str = 'cuda') -> None:
     """Assert glm5_next prefill/dense attention is constructible on SM < 9.
 
-    On SM80 the FlashMLA dense paged path is unavailable (flash_mla requires
-    SM90). The dense/prefill fallback must therefore be a buildable Triton MLA
-    (or FA3 when installed) so a misconfigured SM80 engine fails at startup
-    with a clear error instead of inside the first forward.
+    On SM80 the FlashMLA dense paged path is unavailable (flash_mla requires SM90). The dense/prefill fallback must
+    therefore be a buildable Triton MLA (or FA3 when installed) so a misconfigured SM80 engine fails at startup with a
+    clear error instead of inside the first forward.
     """
     if device != 'cuda' or not torch.cuda.is_available():
         return
@@ -271,8 +270,8 @@ def assert_sm80_prefill_dense_buildable(model_config, cache_config, device: str 
     # flash_mla is unavailable: only the Triton MLA chain (or FA3) can serve
     # dense MLA; verify its implementation module is importable.
     try:
-        from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionImpl  # noqa: F401
         from lmdeploy.pytorch.backends.cuda.attention import mla as _mla_mod  # noqa: F401
+        from lmdeploy.pytorch.backends.cuda.attention.default import TritonAttentionImpl  # noqa: F401
     except Exception as e:  # pragma: no cover - environment dependent
         raise RuntimeError(
             f'GLM-5.3 on SM{major} requires a buildable dense/prefill MLA '
