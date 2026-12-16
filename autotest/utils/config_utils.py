@@ -1584,6 +1584,12 @@ def get_workerid(worker_id: str | None) -> int:
     return int(worker_id.replace('gw', ''))
 
 
+def get_pr_workerid(worker_id: str | None, tp: int) -> str:
+    """Map a PR test worker to a GPU slot in its runner's container."""
+    first_gpu = int(os.environ.get('PR_E2E_FIRST_GPU', '6'))
+    return f'gw{first_gpu // tp + get_workerid(worker_id)}'
+
+
 def is_quantization_model(model: str) -> bool:
     """Check if model name contains quantization related keywords."""
     lower_name = model.lower()
