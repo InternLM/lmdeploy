@@ -25,17 +25,27 @@ def collect_abi(include_torch: bool) -> dict:
     return abi
 
 
+def load_native_abi(path: Path) -> dict:
+    runtime = json.loads(path.read_text())
+    return {key: runtime[key] for key in NATIVE_ABI_KEYS}
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--check-native', type=Path, help='Check native builder ABI against a runtime ABI JSON file')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--extract-native', type=Path, help='Print the native fields from a runtime ABI JSON file')
+    modes.add_argument('--check-native', type=Path, help='Check the builder against a native ABI JSON file')
     args = parser.parse_args()
+
+    if args.extract_native is not None:
+        print(json.dumps(load_native_abi(args.extract_native), sort_keys=True))
+        return
 
     if args.check_native is None:
         print(json.dumps(collect_abi(include_torch=True), sort_keys=True))
         return
 
-    runtime = json.loads(args.check_native.read_text())
-    expected = {key: runtime[key] for key in NATIVE_ABI_KEYS}
+    expected = load_native_abi(args.check_native)
     actual = collect_abi(include_torch=False)
     if actual != expected:
         diff = difflib.unified_diff(

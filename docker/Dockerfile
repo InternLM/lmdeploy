@@ -166,17 +166,21 @@ RUN --mount=type=bind,from=deepgemm-mega-wheel,source=/mega-wheels,target=/mega-
 
 FROM ${PATCH_BASE} AS patch-selected-base
 
+FROM patch-selected-base AS patch-native-abi
+RUN --network=none --mount=type=bind,source=docker/cuda13_patch_abi.py,target=/tmp/patch-abi.py \
+    python /tmp/patch-abi.py --extract-native /etc/lmdeploy-build-abi.json > /tmp/native-abi.json
+
 FROM dev AS patch-turbomind
 ARG CMAKE_BUILD_PARALLEL_LEVEL=2
 WORKDIR /opt/turbomind-src
 COPY requirements/build.txt /tmp/build-requirements.txt
-COPY --from=patch-selected-base /etc/lmdeploy-build-abi.json /tmp/runtime-abi.json
+COPY --from=patch-native-abi /tmp/native-abi.json /tmp/native-abi.json
 RUN --mount=type=cache,target=/root/.cache \
     --mount=type=secret,id=pip_config,target=/etc/pip.conf \
     --mount=type=bind,source=docker/cuda13_patch_abi.py,target=/tmp/patch-abi.py \
-    nccl="$(python -c 'import json; print(json.load(open("/tmp/runtime-abi.json"))["nccl"])')" && \
+    nccl="$(python -c 'import json; print(json.load(open("/tmp/native-abi.json"))["nccl"])')" && \
     python -m pip install -r /tmp/build-requirements.txt "cmake<4.0" ninja "nvidia-nccl-cu13==$nccl" && \
-    python /tmp/patch-abi.py --check-native /tmp/runtime-abi.json
+    python /tmp/patch-abi.py --check-native /tmp/native-abi.json
 COPY CMakeLists.txt ./
 COPY cmake ./cmake
 COPY src ./src
