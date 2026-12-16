@@ -118,6 +118,8 @@ with set_envs():
     ray_nsys_output_prefix = os.getenv('LMDEPLOY_RAY_NSYS_OUT_PREFIX', None)
 
     # ascend
+    ascend_vocab_restore = env_to_choice('LMDEPLOY_ASCEND_VOCAB_RESTORE', 'auto', {'auto', 'sort', 'ascendc'})
+    ascend_vocab_mask_sort = env_to_bool('LMDEPLOY_ASCEND_VOCAB_MASK_SORT', True)
     ascend_set_rt_visable_devices_by_ray = env_to_bool('ASCEND_SET_RT_VISIBLE_DEVICES_BY_RAY', False)
 
     # dp
