@@ -8,7 +8,6 @@ import torch
 
 from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 
-
 DEFAULT_UNIT_FAMILIES = (FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC)
 
 
@@ -144,8 +143,8 @@ class SSMStateMetadata:
                   output_state_ids: torch.Tensor, *, partial_bank: bool = False) -> 'SSMStateMetadata':
         """Broadcast ONE logical table to every family (identity translation).
 
-        Per-family tensors are independent (no aliasing) so later per-family
-        mutation cannot leak across the family axis.
+        Per-family tensors are independent (no aliasing) so later per-family mutation cannot leak across the family
+        axis.
         """
         families = tuple(families)
         count = len(families)

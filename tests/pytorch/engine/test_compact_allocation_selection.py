@@ -726,7 +726,8 @@ def test_unified_pool_budget_equals_off_kv_plus_off_state_pool(budget):
     A bare ``free * budget`` is only ~20% larger than off KV while every
     running request still carves its state slot out of the pool, so small
     budgets let state dominate and resident tokens fall below off mode
-    (L3 saturation gate)."""
+    (L3 saturation gate).
+    """
     from lmdeploy.pytorch.paging.block_pool.sizing import unified_pool_budget_bytes
 
     free, state = 64 << 30, 12 << 30

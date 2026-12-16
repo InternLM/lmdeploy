@@ -5,8 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lmdeploy.pytorch.compact_state import (DEFAULT_UNIT_FAMILIES, SSMPrefillMetadata, SSMStateCursor,
-                                            SSMStateMetadata)
+from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMPrefillMetadata, SSMStateCursor, SSMStateMetadata
 from lmdeploy.pytorch.kernels.cuda.compact_state import select_compact_state_ids
 from tests.pytorch.compact_state_reference import plan_inputs
 

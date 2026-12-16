@@ -6,6 +6,7 @@ import math
 from typing import Any, NamedTuple
 
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.compact_state import unit_state_families
 from lmdeploy.pytorch.config import (
     BackendConfig,
     CacheConfig,
@@ -22,13 +23,16 @@ from lmdeploy.pytorch.consts import (
     GDN_REPLAY_RAW_V_CACHE_NAME,
 )
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
-from lmdeploy.pytorch.compact_state import unit_state_families
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
-from lmdeploy.pytorch.paging.block_pool.geometry import (build_unified_pool_geometry, compute_unified_block_bytes,
-                                                        derive_state_families, validate_state_capacity_for_pool)
+from lmdeploy.pytorch.paging.block_pool.geometry import (
+    build_unified_pool_geometry,
+    compute_unified_block_bytes,
+    derive_state_families,
+    validate_state_capacity_for_pool,
+)
 from lmdeploy.pytorch.paging.block_pool.routing import resolve_unified_pool_eligibility
-from lmdeploy.pytorch.paging.block_pool.sizing import (compute_unified_num_gpu_blocks, unified_pool_budget_bytes)
+from lmdeploy.pytorch.paging.block_pool.sizing import compute_unified_num_gpu_blocks, unified_pool_budget_bytes
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -86,7 +90,8 @@ class ExecutorBase:
     def _validate_checkpoint_config(self):
         """Validate Store checkpoint, MTP draft, and conv-backend bindings.
 
-        Extracted verbatim from the constructor (DESIGN §4 stable contract)."""
+        Extracted verbatim from the constructor (DESIGN §4 stable contract).
+        """
         model_config, cache_config = self.model_config, self.cache_config
         specdecode_config = self.specdecode_config
         dist_config = self.dist_config
@@ -178,7 +183,8 @@ class ExecutorBase:
         """Route the three-state LMDEPLOY_UNIFIED_POOL env onto cache config.
 
         Ineligible configs keep the legacy path (``auto`` logs and falls back,
-        ``all`` raises from the router)."""
+        ``all`` raises from the router).
+        """
         enabled, reason = resolve_unified_pool_eligibility(
             self.model_config,
             self.cache_config,

@@ -17,9 +17,9 @@ from lmdeploy.pytorch.config import (
     TPMode,
     normalize_cudagraph_capture_batch_sizes,
 )
+from lmdeploy.pytorch.engine.cache_engine.unified_guards import resolve_page_table_width
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.strategies.base import StrategyFactoryBase
-from lmdeploy.pytorch.engine.cache_engine.unified_guards import resolve_page_table_width
 from lmdeploy.utils import get_logger
 
 from ...graph_runner import GraphRunner, is_preparing_prefill

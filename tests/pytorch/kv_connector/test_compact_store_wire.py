@@ -558,22 +558,14 @@ def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed
                 assert (dst[load.state_unit_id, 256:280] == expected // 64 + 1).all()
                 assert torch.equal(target_kv[list(load.block_ids)], source_kv[list(published_kv[:expected // 64])])
                 packet = consumer._make_forward_inputs(True)
-<<<<<<< HEAD
                 assert packet['inputs'].history_lengths.tolist() == [0 if mixed_state else expected]
                 if not mixed_state:
-                    assert packet['inputs'].ssm_source_state_ids.tolist() == [load.state_unit_id]
-||||||| parent of d092cbe3 (feat(pytorch): route and build the unified block pool)
-                assert packet['inputs'].history_lengths.tolist() == [expected]
-                assert packet['inputs'].ssm_source_state_ids.tolist() == [load.state_unit_id]
-=======
-                assert packet['inputs'].history_lengths.tolist() == [expected]
-                # Per-family channel: ssm_source_state_ids is (F, banks);
-                # the translation table is an identity map in this
-                # single-worker scenario, so every family row carries the
-                # same unit id.
-                num_families = len(packet['inputs'].ssm_state_meta.families)
-                assert packet['inputs'].ssm_source_state_ids.tolist() == [[load.state_unit_id]] * num_families
->>>>>>> d092cbe3 (feat(pytorch): route and build the unified block pool)
+                    # Per-family channel: ssm_source_state_ids is (F, banks);
+                    # the translation table is an identity map in this
+                    # single-worker scenario, so every family row carries the
+                    # same unit id.
+                    num_families = len(packet['inputs'].ssm_state_meta.families)
+                    assert packet['inputs'].ssm_source_state_ids.tolist() == [[load.state_unit_id]] * num_families
                 ticket = packet['cache_inputs'].ssm_state_access_id
                 consumer.compact_state_manager.acknowledge(ticket)
                 consumer.state_checkpoints.complete_forward(ticket)

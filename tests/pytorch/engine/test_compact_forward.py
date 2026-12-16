@@ -10,8 +10,8 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateCursor, SSMStateMetadata
-from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 from lmdeploy.pytorch.config import BackendConfig
+from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs, StepContextManager
@@ -38,7 +38,8 @@ def _inputs(batch=3, width=4, prefill=False, device='cuda', base=10):
         compact = plan_inputs(bank, torch.ones(batch, device=device, dtype=torch.long),
                                            1 if prefill else width)
     else:
-        compact = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), bank, torch.ones(batch, dtype=torch.long),
+        compact = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), bank,
+                                             torch.ones(batch, dtype=torch.long),
                                              bank[:, :1].contiguous())
     return ModelInputs(input_ids=torch.arange(batch * length, device=device)[None] % 16,
                        seq_length=torch.full((batch,), length, device=device),

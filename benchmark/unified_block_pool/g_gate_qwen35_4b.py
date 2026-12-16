@@ -183,7 +183,8 @@ def main() -> None:
     off_res = _run_subprocess('off', args)
     uni_res = _run_subprocess('auto', args)
 
-    kv_gain_pct = (uni_res['usable_kv_tokens'] - off_res['usable_kv_tokens']) / max(1, off_res['usable_kv_tokens']) * 100
+    kv_gain_pct = (uni_res['usable_kv_tokens'] - off_res['usable_kv_tokens']) / max(
+        1, off_res['usable_kv_tokens']) * 100
     gen_ratio_pct = uni_res['gen_tok_per_s'] / max(1e-9, off_res['gen_tok_per_s']) * 100
     tot_ratio_pct = uni_res['total_tok_per_s'] / max(1e-9, off_res['total_tok_per_s']) * 100
     greedy_exact = uni_res['greedy_texts'] == off_res['greedy_texts']
@@ -211,10 +212,13 @@ def main() -> None:
     }
     print('\n=== G-GATE SUMMARY (Qwen3.5-4B) ===')
     print(f"Unified activated : {summary['comparison']['unified_activated']}")
-    print(f"Usable KV tokens  : off={off_res['usable_kv_tokens']:,} -> unified={uni_res['usable_kv_tokens']:,} ({kv_gain_pct:+.2f}%)")
-    print(f"Gen tok/s         : off={off_res['gen_tok_per_s']:.2f} -> unified={uni_res['gen_tok_per_s']:.2f} ({gen_ratio_pct:.2f}%)")
-    print(f"Total tok/s       : off={off_res['total_tok_per_s']:.2f} -> unified={uni_res['total_tok_per_s']:.2f} ({tot_ratio_pct:.2f}%)")
-    print(f"Greedy exact match: {greedy_exact}")
+    print(f"Usable KV tokens  : off={off_res['usable_kv_tokens']:,} -> "
+          f"unified={uni_res['usable_kv_tokens']:,} ({kv_gain_pct:+.2f}%)")
+    print(f"Gen tok/s         : off={off_res['gen_tok_per_s']:.2f} -> "
+          f"unified={uni_res['gen_tok_per_s']:.2f} ({gen_ratio_pct:.2f}%)")
+    print(f"Total tok/s       : off={off_res['total_tok_per_s']:.2f} -> "
+          f"unified={uni_res['total_tok_per_s']:.2f} ({tot_ratio_pct:.2f}%)")
+    print(f'Greedy exact match: {greedy_exact}')
     print(f"Zero block nonzero: {uni_res['zero_block_nonzero']}  |  repurpose_count: {uni_res['repurpose_count']}")
     if not greedy_exact:
         for idx, (a, b) in enumerate(zip(off_res['greedy_texts'], uni_res['greedy_texts'])):

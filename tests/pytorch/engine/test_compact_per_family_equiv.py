@@ -1,14 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """PR-C1b-i dual-run equivalence anchor and per-family CUDA graph tests.
 
-Run A uses contiguous pools with identity translation; run B carves conv/rec
-views out of one unified uint8 pool (Scheme A zero block) with distinct
-non-identity per-family physical ids. Greedy tokens, logits and untouched
-slots must match exactly.
+Run A uses contiguous pools with identity translation; run B carves conv/rec views out of one unified uint8 pool (Scheme
+A zero block) with distinct non-identity per-family physical ids. Greedy tokens, logits and untouched slots must match
+exactly.
 
-Unified fixtures follow the real pool geometry (DESIGN §3.3 I2): KV pages,
-conv slots and rec slots own mutually disjoint byte ranges of one pool, so a
-block hosts exactly one family.
+Unified fixtures follow the real pool geometry (DESIGN §3.3 I2): KV pages, conv slots and rec slots own mutually
+disjoint byte ranges of one pool, so a block hosts exactly one family.
 """
 import itertools
 import math
@@ -17,15 +15,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateCursor, SSMStateMetadata
+from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 from lmdeploy.pytorch.engine.cache_engine.layout import PageMajorBlockCacheLayout, build_unified_state_view
-from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.kernels.cuda.compact_state import select_compact_state_ids
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs, StepContextManager
 from lmdeploy.pytorch.paging.block_pool.geometry import (
-    StateFamilySpec, build_unified_pool_geometry, compute_unified_block_bytes)
+    StateFamilySpec,
+    build_unified_pool_geometry,
+    compute_unified_block_bytes,
+)
 from lmdeploy.pytorch.paging.state_translation import StateTranslationTable
 
 FAMILIES = (FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC)
@@ -183,7 +183,8 @@ class _Run:
 
 
 def _check_untouched(run, used_slots):
-    """State units whose logical slot was never addressed keep exact fill bytes."""
+    """State units whose logical slot was never addressed keep exact fill
+    bytes."""
     for fam, live in ((FAMILY_STATE_UNIT_CONV, run.conv), (FAMILY_STATE_UNIT_REC, run.rec)):
         fill = run.pool.view(run.filled, fam, live[0].shape, live.dtype)
         for slot in range(1, UNITS):
@@ -362,7 +363,6 @@ def test_dual_family_fused_prefill_distinct_ids():
     src = torch.tensor(in_slots, device='cuda', dtype=torch.int64)
     conv_ids = _logical(bank, src, 1).family(0)
     rec_ids = _logical(bank, src, 1).family(0)
-    cp = torch.tensor([conv_cp, rec_cp], device='cuda', dtype=torch.int64)
     meta_ids = SSMStateMetadata(FAMILIES, torch.stack((conv_ids.state_ids, rec_ids.state_ids)).contiguous(),
                                 torch.stack((conv_ids.input_state_ids, rec_ids.input_state_ids)).contiguous(),
                                 torch.stack((conv_ids.output_state_ids, rec_ids.output_state_ids)).contiguous())
@@ -415,7 +415,8 @@ def test_dual_family_fused_prefill_distinct_ids():
         torch.stack((table.translate_tensor(FAMILY_STATE_UNIT_CONV, conv_ids.input_state_ids.cpu()),
                      table.translate_tensor(FAMILY_STATE_UNIT_REC, rec_ids.input_state_ids.cpu()))).cuda().contiguous(),
         torch.stack((table.translate_tensor(FAMILY_STATE_UNIT_CONV, conv_ids.output_state_ids.cpu()),
-                     table.translate_tensor(FAMILY_STATE_UNIT_REC, rec_ids.output_state_ids.cpu()))).cuda().contiguous())
+                     table.translate_tensor(FAMILY_STATE_UNIT_REC,
+                                            rec_ids.output_state_ids.cpu()))).cuda().contiguous())
     translated_meta = CudaCompactGatedDeltaMeta(total, False, translated_ids, plan_translated)
 
     # Runs in place on the strided pool views.
@@ -548,7 +549,7 @@ def test_graph_capture_per_family_distinct_buffers_replay_bit_exact():
                 ssm_state_meta=_disjoint_meta(bank, width))
 
         def _disjoint_meta(bank, w):
-            """conv physical ids in [32..60], rec ids in [2..10]: disjoint."""
+            """Conv physical ids in [32..60], rec ids in [2..10]: disjoint."""
             def shifted(offset, cap):
                 moved = bank + offset
                 return moved.clamp(max=cap - w - 1)
@@ -570,7 +571,6 @@ def test_graph_capture_per_family_distinct_buffers_replay_bit_exact():
         saved_pointers = None
         for batch in (2, 3):
             inputs = _inputs(batch, 10)
-            before = model.conv.clone(), model.recurrent.clone()
             actual = model_forward(wrapper, inputs, model_config, cache, state_cache)['hidden_states']
             static = runner.meta.ssm_state_id_buffers
             assert static.state_ids.shape == (2, 4, width + 1) or static.state_ids.shape[0] == 2

@@ -149,9 +149,8 @@ def test_routing_glm5_next_sm80_requires_tilelang(monkeypatch):
 
 
 def _make_pool(num_blocks=5, page_bytes=16, pages_per_block=4):
-    from lmdeploy.pytorch.paging.block_pool.geometry import UnitFamily, UnifiedPoolGeometry
+    from lmdeploy.pytorch.paging.block_pool.geometry import UnifiedPoolGeometry, UnitFamily
     from lmdeploy.pytorch.paging.block_pool.pool import BlockPool
-    block_bytes = num_blocks * 1  # sizes only matter relatively
     families = {
         FAMILY_KV_PAGE: UnitFamily(FAMILY_KV_PAGE, g=page_bytes, sigma=page_bytes, num_units=0),
         FAMILY_STATE_UNIT_CONV: UnitFamily(FAMILY_STATE_UNIT_CONV, g=32, sigma=32, num_units=0),
@@ -176,7 +175,8 @@ def _make_pool(num_blocks=5, page_bytes=16, pages_per_block=4):
 
 
 def test_aux_reroute_translates_aux_ids():
-    """ssm_aux_state_ids follow the aux translation; state_offsets keep slots."""
+    """ssm_aux_state_ids follow the aux translation; state_offsets keep
+    slots."""
     pool = _make_pool(10)
     owner = SSMStateManager(SSMStateCapacity(9, 4, 2, 0), (FAMILY_STATE_UNIT_CONV, ),
                             auxiliary_family=True, block_pool=pool)
@@ -204,8 +204,8 @@ def test_aux_reroute_translates_aux_ids():
 
 
 def test_graph_frame_aux_binding_is_translated_aux_id():
-    """The CUDA graph frame binds `kpool_tail_states` ids from a fixed
-    aux-physical-id buffer whose per-frame values equal the translation."""
+    """The CUDA graph frame binds `kpool_tail_states` ids from a fixed aux-
+    physical-id buffer whose per-frame values equal the translation."""
     from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 
     pool = _make_pool(10)

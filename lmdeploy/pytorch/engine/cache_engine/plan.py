@@ -9,8 +9,13 @@ import torch
 from lmdeploy.pytorch.backends import get_backend
 
 from ...config import CacheConfig, ModelConfig
-from .layout import BlockCacheLayout, CacheAllocation, CompositeBlockCacheLayout, ContiguousBlockCacheLayout, \
-    PageMajorBlockCacheLayout
+from .layout import (
+    BlockCacheLayout,
+    CacheAllocation,
+    CompositeBlockCacheLayout,
+    ContiguousBlockCacheLayout,
+    PageMajorBlockCacheLayout,
+)
 from .schema import (
     BlockCacheGeometry,
     BlockCacheRequest,

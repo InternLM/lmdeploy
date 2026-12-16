@@ -38,7 +38,8 @@ LONG_BASE = (
 
 def _make_mixed_prompts(count: int, long_frac: float) -> list[str]:
     """Mixed long (~60-word text repeated 12-16x, unique id/question) and short
-    (~40-80 token, all distinct) prompts; unique ids avoid exact prefix hits."""
+    (~40-80 token, all distinct) prompts; unique ids avoid exact prefix
+    hits."""
     n_long = max(0, min(count, round(count * long_frac)))
     prompts: list[str] = []
     for i in range(count):
@@ -194,7 +195,6 @@ def _run_worker(args: argparse.Namespace) -> dict:
             'rejected': int(rejected),
             'completed': int(completed),
             'reject_rate': round(rejected / max(1, len(responses)), 6),
-            'resident_tokens_peak': int(sampler.resident_tokens_peak),
             'resident_tokens_peak_pct_of_usable': round(
                 sampler.resident_tokens_peak / max(1, usable_tokens) * 100, 2),
             'max_running': int(sampler.max_running),
@@ -306,8 +306,8 @@ def main() -> None:
     for label, key in rows:
         print(f'{label:34s} {str(off_res[key]):>18s} {str(uni_res[key]):>18s}')
     print(f"invariants_ok: off={off_res['invariants_ok']} unified={uni_res['invariants_ok']}")
-    print(f"resident_tokens_peak: unified/off = {resident_ratio:.2f}%")
-    print(f"usable_kv_tokens    : unified/off = {kv_ratio:.2f}%")
+    print(f'resident_tokens_peak: unified/off = {resident_ratio:.2f}%')
+    print(f'usable_kv_tokens    : unified/off = {kv_ratio:.2f}%')
 
     gen_ratio = uni_res['gen_tok_per_s'] / max(1e-9, off_res['gen_tok_per_s']) * 100
     uni_rejected = uni_res['rejected']

@@ -24,19 +24,20 @@ from tqdm.auto import tqdm
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
-from lmdeploy.pytorch.config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.compact_state import unit_state_families
+from lmdeploy.pytorch.config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
-from lmdeploy.pytorch.compact_state import unit_state_families
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
 from lmdeploy.pytorch.engine.cache_engine.layout import PageMajorBlockCacheLayout
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
-from lmdeploy.pytorch.engine.cache_engine.unified_guards import (assert_num_gpu_blocks_page_semantics,
-                                                                 assert_zero_block_reservation)
+from lmdeploy.pytorch.engine.cache_engine.unified_guards import (
+    assert_num_gpu_blocks_page_semantics,
+    assert_zero_block_reservation,
+)
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk

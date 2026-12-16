@@ -94,7 +94,8 @@ class CudaCompactGatedDeltaMeta(GatedDeltaMeta):
         else:
             if (width != 1 or ssm_prefill_meta is None or ssm_prefill_meta.cu_seqlens.numel() != batch + 1
                     or ssm_prefill_meta.seq_idx.numel() != num_tokens
-                    or ssm_prefill_meta.cu_seqlens.device != ssm_state_meta.family(FAMILY_STATE_UNIT_REC).input_state_ids.device):
+                    or ssm_prefill_meta.cu_seqlens.device != ssm_state_meta.family(
+                        FAMILY_STATE_UNIT_REC).input_state_ids.device):
                 raise ValueError('Compact prefill requires matching packed metadata and one final destination.')
             self.is_init_token = ssm_prefill_meta.is_init_token
 

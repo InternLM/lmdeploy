@@ -15,8 +15,7 @@ import torch
 from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES
 from lmdeploy.pytorch.config import SSMStateCapacity
 from lmdeploy.pytorch.consts import FAMILY_STATE_AUX
-from lmdeploy.pytorch.paging.block_pool.contracts import (HOLDER_KIND_RESERVATION, HOLDER_KIND_STATE_AUX,
-                                                          HolderRef)
+from lmdeploy.pytorch.paging.block_pool.contracts import HOLDER_KIND_RESERVATION, HOLDER_KIND_STATE_AUX, HolderRef
 from lmdeploy.pytorch.paging.state_translation import StateTranslationTable
 
 if TYPE_CHECKING:
@@ -229,7 +228,8 @@ class SSMStateManager:
 
     def gated_blocks(self) -> set[int]:
         """Blocks currently blocked from repurposing by in-flight accesses,
-        active writers, or reserved-phase checkpoints (O(|active state blocks|))."""
+        active writers, or reserved-phase checkpoints (O(|active state
+        blocks|))."""
         gated: set[int] = set()
         for block_id, units in self._block_units.items():
             for unit in units:
@@ -480,8 +480,8 @@ class SSMStateManager:
         return True
 
     def _promote_reservations(self, bank: StateBank) -> bool:
-        """Convert expansion reservations into active holders without any
-        new pool allocation (KV can never steal them mid-promotion)."""
+        """Convert expansion reservations into active holders without any new
+        pool allocation (KV can never steal them mid-promotion)."""
         pool = self._block_pool
         geom = pool.geometry
         reservation = HolderRef(HOLDER_KIND_RESERVATION, bank.auxiliary_id)

@@ -4,9 +4,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
+from ...messages import SchedulerSequence
 from ..block_pool.contracts import FAMILY_KV_PAGE
 from ..block_trie.compact_checkpoint import SSMStateCheckpointLifecycle
-from ...messages import SchedulerSequence
 
 if TYPE_CHECKING:
     from ..block_manager import BaseBlockManager
@@ -109,7 +109,7 @@ class RecomputeEvictionHelper:
     # ------------------------------------------------------------------
     # Unified-mode bidirectional convergence (DESIGN §3.6, PR-C1b-ii)
     # ------------------------------------------------------------------
-    def _unified_pool(self) -> 'BlockPool | None':
+    def _unified_pool(self) -> BlockPool | None:
         """The pool when unified mode drives this helper, else ``None``."""
         pool = getattr(self.block_manager, 'block_pool', None)
         if pool is None or not pool.geometry.unified:

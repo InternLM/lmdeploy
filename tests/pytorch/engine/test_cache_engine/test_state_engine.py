@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 import torch
 
-from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMStateMetadata
 import lmdeploy.pytorch.engine.cache_engine.state as state_module
+from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMStateMetadata
 from lmdeploy.pytorch.config import CacheConfig, StateCacheSpec
 from lmdeploy.pytorch.engine.cache_engine import StateCacheEngine
 from lmdeploy.pytorch.engine.cache_engine.layout import (

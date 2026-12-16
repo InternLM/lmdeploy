@@ -109,7 +109,6 @@ class _DiagSampler(threading.Thread):
 
                 live_pages = 0
                 live_tokens = 0
-                run_page_set: set[int] = set()
                 for seq in running:
                     lb = seq.logical_blocks
                     live_pages += len(lb)
@@ -119,7 +118,6 @@ class _DiagSampler(threading.Thread):
                 try:
                     import numpy as np
                     log_mem = sched.block_manager.allocator._log_mem
-                    gpu_offset = sched.block_manager.allocator._cpu_mem_offset
                     all_addrs = np.concatenate(
                         [np.asarray(s.logical_blocks, dtype=np.int64) for s in running]) \
                         if running else np.empty(0, dtype=np.int64)

@@ -8,13 +8,6 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMPrefillMetadata, SSMStateCursor, SSMStateMetadata
-
-F = len(DEFAULT_UNIT_FAMILIES)
-
-
-def _fam(values):
-    """Broadcast one per-row table to every family."""
-    return values[None].expand(F, -1).contiguous()
 from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 from lmdeploy.pytorch.strategies.ar.model_inputs import (
@@ -24,6 +17,13 @@ from lmdeploy.pytorch.strategies.ar.model_inputs import (
 )
 from lmdeploy.pytorch.strategies.ar_spec.step_inputs import ARSpecStepInputs, _reindex_model_inputs_arspec
 from tests.pytorch.compact_state_reference import plan_inputs
+
+F = len(DEFAULT_UNIT_FAMILIES)
+
+
+def _fam(values):
+    """Broadcast one per-row table to every family."""
+    return values[None].expand(F, -1).contiguous()
 
 
 def _inputs(batch=3, width=4, prefill=False, base=10):
@@ -289,7 +289,8 @@ def test_step_inputs_apply_delta_reindexes_then_rebinds(monkeypatch, width, chec
     steps.apply_delta(delta)
     current = steps.model_inputs.ssm_state_meta
     assert not current.partial_bank and old.partial_bank
-    torch.testing.assert_close(current.family(0).input_state_ids, old.family(0).input_state_ids[indices], rtol=0, atol=0)
+    torch.testing.assert_close(current.family(0).input_state_ids,
+                               old.family(0).input_state_ids[indices], rtol=0, atol=0)
     torch.testing.assert_close(current.state_ids, bank, rtol=0, atol=0)
     torch.testing.assert_close(steps.model_inputs.state_offsets, inputs.state_offsets[indices], rtol=0, atol=0)
     assert steps.model_inputs.ssm_prefill_meta is steps.model_inputs.ssm_source_state_ids is None

@@ -194,13 +194,15 @@ def test_auxiliary_cursor_graph_staging_and_padding():
     from lmdeploy.pytorch.kernels.cuda.compact_state import stage_compact_state_ids
     cursor = SSMStateCursor(8, device='cuda')
     slots = torch.tensor([4, 1], device='cuda')
-    state = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), torch.empty(2, 0, device='cuda', dtype=torch.long),
+    state = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC),
+                                       torch.empty(2, 0, device='cuda', dtype=torch.long),
                                        torch.full((2,), -1, device='cuda'), torch.full((2, 1), -1, device='cuda'))
     source = torch.tensor([[3, 7], [3, 7]], device='cuda', dtype=torch.long)
     bound = cursor.bind(state, slots, torch.tensor([0, 64], device='cuda'), source)
     assert bound.family(0).input_state_ids.tolist() == [-1, 7]
     state = cursor.advance(bound, slots, torch.tensor([1, 1], device='cuda'), width=6)
-    static = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), torch.empty(4, 0, device='cuda', dtype=torch.long),
+    static = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC),
+                                        torch.empty(4, 0, device='cuda', dtype=torch.long),
                                         torch.zeros(4, device='cuda', dtype=torch.long),
                                         torch.zeros(4, 6, device='cuda', dtype=torch.long))
     stage_compact_state_ids(state, static)

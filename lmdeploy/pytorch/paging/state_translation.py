@@ -90,7 +90,7 @@ class StateTranslationTable:
         return out
     def translate_tensor(self, family: str, tensor: torch.Tensor) -> torch.Tensor:
         """CPU int tensor in, translated same-dtype/same-shape tensor out."""
-        if tensor.device.type != 'cpu' or not tensor.dtype in (torch.int8, torch.int16, torch.int32,
+        if tensor.device.type != 'cpu' or tensor.dtype not in (torch.int8, torch.int16, torch.int32,
                                                                torch.int64, torch.uint8, torch.bool):
             raise ValueError('Translation tensors must be CPU integer tensors.')
         if self.identity:
@@ -102,7 +102,8 @@ class StateTranslationTable:
         return torch.from_numpy(translated.copy()).to(tensor.dtype).reshape(tensor.shape)
 
     def check_invariants(self) -> None:
-        """Zero row stays identity; physical ids stay injective within each family."""
+        """Zero row stays identity; physical ids stay injective within each
+        family."""
         for family in self._families:
             table = self._table[family]
             if int(table[0]) != 0:

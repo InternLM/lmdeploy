@@ -24,8 +24,11 @@ from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.config import CacheConfig, ModelConfig, SSMStateCapacity, StateCacheSpec
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.executor.base import ExecutorBase, _WorkerCachePlanSizes
-from lmdeploy.pytorch.paging.block_pool.geometry import (build_unified_pool_geometry, derive_state_families,
-                                                        validate_state_capacity_for_pool)
+from lmdeploy.pytorch.paging.block_pool.geometry import (
+    build_unified_pool_geometry,
+    derive_state_families,
+    validate_state_capacity_for_pool,
+)
 from lmdeploy.pytorch.paging.block_pool.routing import ELIGIBLE_UNIFIED_POOL_MODELS, resolve_unified_pool_eligibility
 
 # ---------------------------------------------------------------------------
@@ -492,8 +495,10 @@ def _build_unified_engines(model_config, poison):
     from lmdeploy.pytorch.engine.cache_engine.layout import PageMajorBlockCacheLayout
     from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
     from lmdeploy.pytorch.engine.cache_engine.state import SSMStatePlan
-    from lmdeploy.pytorch.engine.cache_engine.unified_guards import (assert_num_gpu_blocks_page_semantics,
-                                                                     assert_zero_block_reservation)
+    from lmdeploy.pytorch.engine.cache_engine.unified_guards import (
+        assert_num_gpu_blocks_page_semantics,
+        assert_zero_block_reservation,
+    )
     from lmdeploy.pytorch.paging.state_translation import StateTranslationTable
 
     cache_config = CacheConfig(max_batches=30, block_size=BLOCK, num_cpu_blocks=0,
@@ -825,8 +830,8 @@ def test_single_backing_pool_zero_block_and_poison_regression():
 @pytest.mark.skipif(not _has_cuda(), reason='CUDA is required')
 def test_unified_copy_decode_slots_copies_per_family_strided_views():
     """Unified decode-checkpoint freeze copies each family using its distinct
-    gcd-strided physical source/destination ids without touching masked rows
-    or Block 0."""
+    gcd-strided physical source/destination ids without touching masked rows or
+    Block 0."""
     from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 
     model, model_config = _tiny_qwen35_model()

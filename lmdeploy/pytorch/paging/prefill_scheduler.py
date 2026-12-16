@@ -555,8 +555,8 @@ class _PrefillAdmissionAttempt:
         """Terminate a request whose whole-demand upper bound exceeds the
         unified pool (DESIGN §3.6 third semantic change).
 
-        The request can never run, so evicting for it would livelock the
-        queue head; stopping it here keeps the scheduling loop healthy.
+        The request can never run, so evicting for it would livelock the queue head; stopping it here keeps the
+        scheduling loop healthy.
         """
         if not self.prefill_scheduler.exceeds_unified_pool_capacity(
                 self.seq, matched_prefix_tokens=self.seq.num_history_ids):

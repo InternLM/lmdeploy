@@ -48,7 +48,8 @@ def test_indexed_gated_delta_preserves_first_chunk_precision(lengths):
     # Resume all three sequences from their saved states, including the formerly
     # fresh sequence. Its first gate must now retain the supplied history.
     resumed_source = destinations[:, 0].contiguous()
-    resumed_ids = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), banks, resumed_source, banks[:, 1:].contiguous())
+    resumed_ids = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), banks,
+                                             resumed_source, banks[:, 1:].contiguous())
     resumed_plan = SSMPrefillMetadata.from_lengths(lengths, lengths).to_device('cuda')
     resumed_meta = CudaCompactGatedDeltaMeta(total, False, resumed_ids, resumed_plan)
     expected, final = chunk_gated_delta_rule(

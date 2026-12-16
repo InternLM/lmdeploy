@@ -14,15 +14,20 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity
-from lmdeploy.pytorch.consts import (FAMILY_KV_PAGE, FAMILY_STATE_AUX, FAMILY_STATE_UNIT_CONV,
-                                     FAMILY_STATE_UNIT_REC)
+from lmdeploy.pytorch.consts import FAMILY_KV_PAGE, FAMILY_STATE_AUX, FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 from lmdeploy.pytorch.messages import MessageStatus, SamplingParam, SequenceMeta
 from lmdeploy.pytorch.paging.block_manager import build_block_manager
 from lmdeploy.pytorch.paging.block_manager.base_block_manager import LogicalAllocator
 from lmdeploy.pytorch.paging.block_pool import BlockPool
-from lmdeploy.pytorch.paging.block_pool.contracts import (HOLDER_KIND_CHECKPOINT, HOLDER_KIND_RESERVATION,
-                                                          HOLDER_KIND_SEQ, HOLDER_KIND_STATE_AUX,
-                                                          HOLDER_KIND_TRIE, HolderRef, UnitFamily)
+from lmdeploy.pytorch.paging.block_pool.contracts import (
+    HOLDER_KIND_CHECKPOINT,
+    HOLDER_KIND_RESERVATION,
+    HOLDER_KIND_SEQ,
+    HOLDER_KIND_STATE_AUX,
+    HOLDER_KIND_TRIE,
+    HolderRef,
+    UnitFamily,
+)
 from lmdeploy.pytorch.paging.block_pool.geometry import UnifiedPoolGeometry
 from lmdeploy.pytorch.paging.block_trie.compact_checkpoint import SSMStateCheckpointLifecycle
 from lmdeploy.pytorch.paging.block_trie.node import Node, NodeStateCheckpoint
@@ -438,8 +443,8 @@ class TestConvergenceLoop:
 
     def test_one_empty_block_does_not_satisfy_a_multi_family_bank(self):
         """Regression (2026-12-16, engine waves trace): with the conv family
-        exactly full, one empty block cannot host a {conv: 1, rec: 1} bank;
-        the state-direction loop must keep evicting trie leaves instead of
+        exactly full, one empty block cannot host a {conv: 1, rec: 1} bank; the
+        state-direction loop must keep evicting trie leaves instead of
         returning False with pages still evictable (admission stalled at the
         completion rate under multi-wave loads)."""
         pool, owner, allocator, trie = make_component_stack(7, requests=3, width=1, checkpoints=0, rec=True)

@@ -214,9 +214,9 @@ class TestSchemeAZeroBlock:
                 for k in range(geom.slots_per_block(name)):
                     unit_id = geom.slot_unit_id(name, block, k)
                     ids.append(unit_id)
-                    addr = geom.slot_byte_addr(name, block, k)
-                    assert addr % geom.families[name].g == 0
-                    assert addr == block * geom.block_bytes + k * geom.families[name].sigma
+                    assert geom.slot_byte_addr(name, block, k) % geom.families[name].g == 0
+                    assert geom.slot_byte_addr(name, block, k) == (
+                        block * geom.block_bytes + k * geom.families[name].sigma)
                     assert geom.unit_id_to_block_slot(name, unit_id) == (block, k)
             assert len(ids) == len(set(ids))
             assert ids == sorted(ids)
