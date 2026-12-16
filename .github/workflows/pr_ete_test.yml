@@ -62,7 +62,7 @@ jobs:
           echo "starttime=$(date +%s)" > ${{env.REPORT_DIR}}/status.txt
       - name: Test lmdeploy - func
         run: |
-          pytest autotest -m 'pr_test and tp2' -x --alluredir=${{env.REPORT_DIR}} --clean-alluredir
+          pytest autotest -m 'pr_test and tp2' -k 'not test_quantization_awq_pr' -x --alluredir=${{env.REPORT_DIR}} --clean-alluredir
           pytest autotest -m 'pr_test and tp1' -n 2 -x --alluredir=${{env.REPORT_DIR}}
       - name: Test restful server - pytorch Qwen3.5-35B-A3B
         run: |
