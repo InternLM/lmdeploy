@@ -116,3 +116,40 @@ def test_spec_ring_update_matches_eager_loop():
         assert torch.equal(got_s[1:], ref_s[1:])
         assert torch.equal(got_c, ref_c)
         assert torch.equal(got_k[0], tail[0])
+
+
+@pytest.mark.parametrize('decode,multi,skip,width,backend,expected', [
+    (True, False, False, 4, 'cann', True),
+    (False, True, False, 4, 'cann', True),
+    (False, False, False, 4, 'cann', False),
+    (True, False, True, 4, 'cann', False),
+    (True, False, False, 1, 'cann', False),
+    (True, False, False, 4, '', False),
+])
+def test_mtp_decode_kpool_route(monkeypatch, decode, multi, skip, width, backend, expected):
+    """Only the first four-token decode draft needs a fresh CANN selection."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    pytest.importorskip('torch_npu')
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextMTPDecoderLayer
+
+    monkeypatch.setenv('LMD_GLM53_DECODE_KPOOL', backend)
+    metadata = SimpleNamespace(is_decoding=decode, is_multi_token_decoding=multi,
+                               q_seqlens=torch.tensor([width, width]),
+                               kv_seqlens=torch.tensor([2052, 65]),
+                               block_offsets=torch.arange(66).reshape(2, 33))
+    hidden = SimpleNamespace(device=SimpleNamespace(type='npu'), size=lambda dim: 2 * width)
+    attention = Mock(index_kpool=4, return_value=hidden)
+    layer = SimpleNamespace(self_attn=attention, input_layernorm=lambda x: x,
+                            post_attention_layernorm=lambda x, residual: (x, residual), mlp=lambda x: x)
+    buffer = object()
+    Glm5NextMTPDecoderLayer.forward(layer, hidden, None, None, metadata, buffer, skip)
+    kwargs = attention.call_args.kwargs
+    assert kwargs['topk_indices_buffer'] is buffer
+    assert kwargs['skip_topk'] is skip
+    step = kwargs['kpool_metadata']
+    assert (step is not None) == expected
+    if expected:
+        assert step.update is None and step.dense_attention is None
+        assert step.selection.visible.tolist() == [2049, 2050, 2051, 2052, 62, 63, 64, 65]

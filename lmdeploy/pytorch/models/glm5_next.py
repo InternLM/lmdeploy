@@ -548,6 +548,19 @@ class _AscendKPoolStep:
     update: Any
     dense_attention: Any
 
+    @classmethod
+    def for_decode(cls, attn_metadata, token_count, pool_size):
+        # Verify and the first MTP draft both see the full 1+3 token window.
+        width = 4
+        if (os.getenv('LMD_GLM53_DECODE_KPOOL') != 'cann'
+                or token_count != width * attn_metadata.q_seqlens.numel()):
+            return None
+        from lmdeploy.pytorch.kernels.ascend.kpool_prefill import KPoolPrefill
+
+        selection = KPoolPrefill.build_decode(
+            attn_metadata.kv_seqlens, attn_metadata.block_offsets, width, pool_size)
+        return cls(selection, None, None)
+
 
 @dataclass(frozen=True)
 class _GlmSequenceParallel:
@@ -2552,14 +2565,8 @@ class Glm5NextModel(nn.Module):
             )
         kpool_metadata = None
         is_decode = attn_metadata.is_decoding or getattr(attn_metadata, 'is_multi_token_decoding', False)
-        if (hidden_states.device.type == 'npu' and is_decode
-                and os.getenv('LMD_GLM53_DECODE_KPOOL') == 'cann'
-                and token_count == 4 * attn_metadata.q_seqlens.numel()):
-            from lmdeploy.pytorch.kernels.ascend.kpool_prefill import KPoolPrefill
-
-            selection = KPoolPrefill.build_decode(
-                attn_metadata.kv_seqlens, attn_metadata.block_offsets, 4, self.config.index_kpool)
-            kpool_metadata = _AscendKPoolStep(selection, None, None)
+        if hidden_states.device.type == 'npu' and is_decode:
+            kpool_metadata = _AscendKPoolStep.for_decode(attn_metadata, token_count, self.config.index_kpool)
         elif hidden_states.device.type == 'npu' and not is_decode:
             selection = update = dense_attention = None
             max_kv = int(attn_metadata.max_kv_seq_len)
@@ -3303,9 +3310,17 @@ class Glm5NextMTPDecoderLayer(nn.Module):
                 skip_topk=False, **kwargs):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+        # Only the seed draft selects pools. Later drafts update the raw
+        # token cache and reuse the saved indices, including after rejection.
+        kpool_metadata = None
+        if (not skip_topk and hidden_states.device.type == 'npu' and attn_metadata is not None
+                and (attn_metadata.is_decoding or getattr(attn_metadata, 'is_multi_token_decoding', False))):
+            kpool_metadata = _AscendKPoolStep.for_decode(
+                attn_metadata, hidden_states.size(1), self.self_attn.index_kpool)
         hidden_states = self.self_attn(
             hidden_states, past_key_value, attn_metadata,
-            topk_indices_buffer=topk_indices_buffer, skip_topk=skip_topk)
+            topk_indices_buffer=topk_indices_buffer, skip_topk=skip_topk,
+            kpool_metadata=kpool_metadata)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         return self.mlp(hidden_states), residual
 
