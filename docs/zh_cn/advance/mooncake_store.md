@@ -158,9 +158,17 @@ Mooncake 客户端和 Master 支持 `batch_probe_key` 的 `LastHitOnly` 策略�
 
 1. Worker 用一次 `batch_is_exist` 检查候选 FA 块和可选的专家路由，同时给已有
    key 续租，包括 GPU 已命中的块，以及前缀缺口之后仍存在的块。
-2. Worker 根据连续 FA、MTP 回退和路由覆盖范围确定可恢复的边界。若存在候选
-   State，按边界升序、每组 TP 个分片调用一次 `batch_probe_key`。Master 从后向前
-   复查并给最深的完整分片组续租。更早的 State 仍可用于判断已有覆盖范围。
+2. Worker 根据连续 FA 前缀、MTP 回退和路由覆盖范围筛选候选 State 检查点。
+   若有候选，Worker 按检查点对应的前缀长度从小到大排列，每个检查点的分片 key
+   按 TP rank 顺序连续存放。Worker 将整个列表一次性传给 `batch_probe_key`，
+   设置 `policy='LastHitOnly'` 和 `candidate_size=TP`。
+3. Master 先探测所有 key 的可读性，再从列表末尾向前扫描，每组包含连续的 TP 个 key。
+   对于所有分片均可读的组，Master 逐个复查分片并续租，直到一组全部成功或查完所有组。
+   Master 返回每个 key 的探测结果，Worker 据此确定恢复边界，并利用更早的检查点判断已有覆盖范围。
+
+例如，TP=2 时，Worker 将 1024、2048、3072 token 处的三个检查点按此顺序放入同一批次。
+若探测结果为 `[1, 1, 1, 1, 1, 0]`，Master 会跳过缺少一个可读分片的 3072 组，
+为最深的完整检查点（2048）续租。1024 处的两个分片仍报告命中，本次查询不会为它们续租。
 
 默认查询在一次 `batch_is_exist` 中给全部已命中的候选 key 续租。开启后 hybrid
 查询最多调用两次 Store 接口。纯 FA 模型和写入前的去重查询保持原样。

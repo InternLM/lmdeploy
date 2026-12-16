@@ -179,11 +179,22 @@ the setting to Ray workers. For hybrid models the client and master must support
 1. One `batch_is_exist` call checks candidate FA blocks and optional expert
    routes. It renews all existing keys in the batch, including GPU hits and
    blocks beyond a gap in the prefix.
-2. The worker limits state candidates to the contiguous FA prefix after MTP
-   rewind and route checks. If any remain, it calls `batch_probe_key` once,
-   ordering checkpoints by increasing boundary with one shard per TP rank.
-   The master rechecks and leases the deepest complete group. Earlier states
-   still count towards coverage.
+2. The worker limits state checkpoints to the contiguous FA prefix after MTP
+   rewind and route checks. If any candidates remain, it orders them by
+   increasing prefix length and places each checkpoint's shard keys together
+   in TP rank order. It passes the entire list to `batch_probe_key` in one
+   call with `policy='LastHitOnly'` and `candidate_size=TP`.
+3. The master probes all keys for readability, then scans the list backwards
+   in groups of TP consecutive keys. For each group with all shards readable,
+   it rechecks and leases each shard. It stops when an entire group succeeds
+   or it runs out of groups. The worker uses the per-key results to choose
+   the resume boundary and determine coverage at earlier checkpoints.
+
+For example, with TP=2, the worker sends checkpoints at 1024, 2048 and 3072
+tokens in that order in one batch. If the probe returns `[1, 1, 1, 1, 1, 0]`,
+the master skips 3072 because one shard is unreadable. It renews both leases
+at 2048, the deepest complete checkpoint. The lookup reports both shards at
+1024 as hits without renewing their leases.
 
 The default single `batch_is_exist` call renews every candidate hit. Enabling
 this option takes up to two Store calls for hybrid lookups. FA-only models
