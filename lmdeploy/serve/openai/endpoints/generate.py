@@ -19,7 +19,6 @@ from lmdeploy.serve.openai.errors import (
     request_error_payload,
 )
 from lmdeploy.serve.openai.protocol import (
-    ExpandedGenerateReqOutput,
     GenerateReqInput,
     GenerateReqMetaOutput,
     GenerateReqOutput,
@@ -188,10 +187,8 @@ def register(router: APIRouter, server_context) -> None:
                 routed_experts=routed_experts,
                 completion_tokens=res.generate_token_len)
 
-            if prompt_token_ids is not None:
-                return ExpandedGenerateReqOutput(text=text, output_ids=output_ids, meta_info=meta,
-                                                 prompt_token_ids=prompt_token_ids)
-            return GenerateReqOutput(text=text, output_ids=output_ids, meta_info=meta)
+            return GenerateReqOutput(text=text, output_ids=output_ids, meta_info=meta,
+                                     prompt_token_ids=prompt_token_ids)
 
         async def generate_stream_generator():
             first = True

@@ -1,9 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 from fastapi import APIRouter
+from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError
 
 from lmdeploy.messages import PytorchEngineConfig, TurbomindEngineConfig
@@ -14,7 +16,19 @@ from lmdeploy.serve.openai.endpoints.generate import (
     check_request,
     register,
 )
-from lmdeploy.serve.openai.protocol import GenerateReqInput
+from lmdeploy.serve.openai.protocol import GenerateReqInput, GenerateReqMetaOutput, GenerateReqOutput
+
+
+@pytest.mark.parametrize('prompt_ids', [None, [], [1, 2]])
+def test_generate_prompt_ids_wire_format(prompt_ids):
+    meta = GenerateReqMetaOutput(prompt_tokens=2)
+    response = GenerateReqOutput(text='', output_ids=[], meta_info=meta, prompt_token_ids=prompt_ids)
+    expected = dict(text='', output_ids=[], meta_info=meta.model_dump())
+    if prompt_ids is not None:
+        expected['prompt_token_ids'] = prompt_ids
+    assert expected['meta_info']['finish_reason'] is None
+    assert jsonable_encoder(response) == expected
+    assert json.loads(response.model_dump_json()) == expected
 
 
 def _make_generate(context):

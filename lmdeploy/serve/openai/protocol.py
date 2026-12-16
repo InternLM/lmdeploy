@@ -5,7 +5,7 @@ import time
 from typing import Any, Literal
 
 import shortuuid
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, model_serializer
 
 
 class ErrorResponse(BaseModel):
@@ -669,10 +669,15 @@ class GenerateReqOutput(BaseModel):
     text: str
     output_ids: list[int]
     meta_info: GenerateReqMetaOutput
+    prompt_token_ids: list[int] | None = None
 
-
-class ExpandedGenerateReqOutput(GenerateReqOutput):
-    prompt_token_ids: list[int]
+    @model_serializer(mode='wrap')
+    def _serialize(self, handler):
+        data = handler(self)
+        # Legacy responses omit this key, but keep null fields in meta_info.
+        if self.prompt_token_ids is None:
+            data.pop('prompt_token_ids', None)
+        return data
 
 
 class AbortRequest(BaseModel):

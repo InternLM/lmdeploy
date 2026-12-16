@@ -224,7 +224,7 @@ class VisionModel(ABC):
 
                 collected_mm_items[current_modality][attr_name] = value
 
-        # get input_ids, expand multimodal tokens only when we receive input ids from /generate endpoint
+        # Text uses processor IDs. For raw IDs, validate expanded image spans or expand placeholders.
         if isinstance(input_prompt, str):
             input_ids = processor_outputs['input_ids'].flatten()
         elif image_tokens_expanded:
@@ -255,8 +255,7 @@ class VisionModel(ABC):
 
         This is True when the first (and only) user message content is a list
         whose first item carries a ``text`` field that is itself a list of
-        token ids (i.e. the output of the ``/generate`` endpoint rather than a
-        plain text prompt).
+        token IDs rather than a plain-text prompt.
 
         Args:
             messages (list[dict]): a list of message, which is supposed to be
@@ -279,8 +278,7 @@ class VisionModel(ABC):
                          chat_template_kwargs: dict | None = None) -> str | list[int]:
         """Return the input prompt for the preprocessor.
 
-        When the messages already carry embedded token ids (from the
-        ``/generate`` endpoint), extract and return them directly.
+        When the messages carry raw token IDs, return those IDs directly.
         Otherwise, render the messages through *chat_template* to produce a
         plain-text prompt string.
 
