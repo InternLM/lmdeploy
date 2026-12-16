@@ -3,6 +3,7 @@
 import argparse
 from importlib import import_module
 from importlib.metadata import version
+from pathlib import Path
 
 
 def main():
@@ -31,6 +32,10 @@ def main():
         import_module('deep_gemm_mega')
     expected_turbomind = args.turbomind == 'enabled'
     assert turbomind.is_available() == expected_turbomind, turbomind._import_error
+    if expected_turbomind:
+        turbomind_dir = Path(turbomind.__file__).resolve().parent
+        assert (turbomind_dir / 'include' / 'deep_ep' / 'common' / 'compiled.cuh').is_file()
+        assert (turbomind_dir / 'lib' / 'libturbomind_nccl_stub.so').is_file()
     print(f'CUDA {torch.version.cuda}, {torch.cuda.get_device_name()}, LMDeploy {version("lmdeploy")}')
     print(f'FlashInfer {version("flashinfer-python")}, Run:ai Streamer {version("runai-model-streamer")}')
     print(f'TurboMind {args.turbomind}')

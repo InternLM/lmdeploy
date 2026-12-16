@@ -152,8 +152,9 @@ if prebuilt_turbomind:
             source = Path(prebuilt_turbomind)
             target.parent.mkdir(parents=True, exist_ok=True)
             copy2(source / target.name, target)
-            if (source / 'lib').is_dir():
-                copytree(source / 'lib', target.parent / 'lib', dirs_exist_ok=True)
+            for subdir in ('lib', 'include'):
+                if (source / subdir).is_dir():
+                    copytree(source / subdir, target.parent / subdir, dirs_exist_ok=True)
 
     ext_modules = [Extension('lmdeploy.turbomind._turbomind', sources=[])]
     cmdclass = dict(build_ext=PrebuiltTurboMind)

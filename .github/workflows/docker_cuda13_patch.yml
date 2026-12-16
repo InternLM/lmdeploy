@@ -51,13 +51,13 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: cuda13-h200-patch-${{ inputs.operation || 'base' }}-${{ github.event_name == 'push' || inputs.deepgemm_megamoe }}
-  cancel-in-progress: false
-
 jobs:
   build:
     if: github.event_name != 'push' || vars.LMDEPLOY_CUDA13_PATCH_REPOSITORY != ''
+    concurrency:
+      group: cuda13-h200-patch-${{ inputs.operation || 'base' }}-${{ github.event_name == 'push' || inputs.deepgemm_megamoe }}
+      cancel-in-progress: false
+      queue: max
     runs-on: [self-hosted, "${{ vars.LMDEPLOY_A100_RUNNER_LABEL || 'linux-a100-s2' }}"]
     env:
       GIT_CONFIG_COUNT: '1'
