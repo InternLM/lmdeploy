@@ -381,12 +381,12 @@ def test_block_draft_scoring_can_restore_but_never_reserves_paired_checkpoint(wi
     assert packet['cache_inputs'].ssm_checkpoint_steps == (0,)
     maker._bind_compact_state(packet)
     inputs, carrier = packet['inputs'], packet['cache_inputs']
-    assert inputs.ssm_prefill_meta.checkpoint_ids.tolist() == [-1]
+    assert inputs.ssm_prefill_meta.checkpoint_ids[0].tolist() == [-1]
     assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [0]
     assert not reader.prefix_cache.pending_save.is_pending
     assert owner.bank_for(reader).pending_checkpoint is None
     assert owner.get_num_free_optional() == free_before
-    assert inputs.ssm_source_state_ids.tolist() == [slot]
+    assert inputs.ssm_source_state_ids.tolist() == [[slot] for _ in DEFAULT_UNIT_FAMILIES]
     assert inputs.history_lengths.tolist() == [2048 if warm else 0]
     owner.acknowledge(carrier.ssm_state_access_id)
     maker.state_checkpoints.complete_forward(carrier.ssm_state_access_id)
@@ -404,7 +404,7 @@ def test_block_draft_scoring_does_not_reserve_store_save_ids_or_credits(width, p
     owner, connector = maker.compact_state_manager, maker.scheduler.kv_connector
     credits = owner.get_num_free_store_saves()
     packet = maker._make_forward_inputs(True)
-    assert packet['inputs'].ssm_prefill_meta.checkpoint_ids.tolist() == [-1]
+    assert packet['inputs'].ssm_prefill_meta.checkpoint_ids[0].tolist() == [-1]
     assert not seq.prefix_cache.pending_save.is_pending
     assert owner.bank_for(seq).pending_checkpoint is None
     assert not connector.connector_scheduler._inflight_saves

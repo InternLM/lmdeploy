@@ -710,6 +710,7 @@ def test_qwen3_5_gdn_allow_fused_prefill_quantized():
 def test_conv_prepare_strided_qkvz_split_slice():
     from lmdeploy.pytorch.backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
     from lmdeploy.pytorch.kernels.cuda.causal_conv1d import indexed_causal_conv1d_fwd
     from lmdeploy.pytorch.kernels.cuda.gated_delta_preprocess import gated_delta_preprocess
     from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import can_use_indexed_gdn_prefill, conv_prepare
@@ -723,7 +724,8 @@ def test_conv_prepare_strided_qkvz_split_slice():
     z_dim = v_heads * head_dim
 
     prefill = SSMPrefillMetadata.from_lengths(lengths, [0, 8, 16]).to_device('cuda')
-    ids = SSMStateMetadata(
+    ids = SSMStateMetadata.identical(
+        (FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC),
         torch.tensor([[1], [2], [3]], device='cuda', dtype=torch.int64),
         torch.tensor([0, 1, 2], device='cuda', dtype=torch.int64),
         torch.tensor([[1], [2], [3]], device='cuda', dtype=torch.int64),
@@ -762,7 +764,7 @@ def test_conv_prepare_strided_qkvz_split_slice():
         history,
         prefill.seq_idx,
         prefill.cu_seqlens,
-        ids.input_state_ids,
+        ids.input_state_ids[0],
         b,
         a,
         dt_bias,
@@ -776,8 +778,8 @@ def test_conv_prepare_strided_qkvz_split_slice():
         x_slice.transpose(1, 2),
         w.reshape(qkv_dim, 4),
         history,
-        ids.input_state_ids,
-        torch.full_like(ids.input_state_ids, -1),
+        ids.input_state_ids[0],
+        torch.full_like(ids.input_state_ids[0], -1),
         seq_idx=prefill.seq_idx,
         cu_seqlens=prefill.cu_seqlens,
         activation='silu',
