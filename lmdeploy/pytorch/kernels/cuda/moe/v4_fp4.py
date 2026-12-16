@@ -92,6 +92,8 @@ def fused_moe_v4_fp4_kernel(
         offs_am = sid // top_k
     else:
         offs_am = offs_sid
+    # int64: `row * stride` passes 2**31 elements for large M.
+    offs_am = offs_am.to(tl.int64)
     a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
 
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
@@ -186,6 +188,7 @@ def fused_moe_v4_fp4_kernel(
         offs_cm = sid
     else:
         offs_cm = offs_sid
+    offs_cm = offs_cm.to(tl.int64)
     c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_bn[None, :]
     tl.store(c_ptrs, c, mask=mask_sid[:, None])
 
