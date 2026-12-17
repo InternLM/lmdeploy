@@ -8,7 +8,7 @@ from lmdeploy.pytorch.backends.default.rejection_sampling import (
     torch_greedy_rejection_sample,
 )
 from lmdeploy.pytorch.backends.rejection_sampling import PLACEHOLDER_TOKEN_ID
-from lmdeploy.pytorch.engine.logits_process import SamplingInputs
+from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
 from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
 
@@ -78,6 +78,55 @@ def _extract_valid(output_token_ids):
     for row in output_token_ids:
         out.append(row[row != PLACEHOLDER_TOKEN_ID].tolist())
     return out
+
+
+@pytest.mark.parametrize('policy', ['top_p', 'mixed', 'unfiltered'])
+def test_filter_spec_logits_matches_separate_sampling(monkeypatch, policy):
+    """Share the sort but keep the exact bonus RNG rows and draft
+    distributions."""
+    batch, width, vocab = 4, 6, 257
+    logits = torch.randn(batch, width, vocab, device=device)
+    logits[0, :, :2] = 10  # greedy argmax must still choose token zero
+    original = logits.clone()
+    inputs = SamplingInputs(batch_size=batch, max_top_k=0,
+                            random_seeds=torch.arange(batch, device=device),
+                            random_offsets=torch.arange(batch, device=device) * 23)
+    if policy != 'unfiltered':
+        inputs.top_p = torch.tensor([1., .95, .5, .85], device=device)
+    if policy == 'mixed':
+        inputs.max_top_k = 17
+        inputs.has_greedy = True
+        inputs.top_k = torch.tensor([1, 17, 3, 5], device=device)
+        inputs.min_p = torch.tensor([0., .05, 0., .2], device=device)
+    expanded = _expand_sampling_inputs(inputs, width)
+    bonus = expanded.select_sampling_rows(slice(width - 1, None, width))
+    processor = FusedLogitsProcessor(expanded)
+    scores, indices = processor._filter_sorted_logits(logits.flatten(0, 1))
+    reference = torch.full_like(logits.flatten(0, 1), -torch.inf).scatter_(1, indices, scores)
+
+    calls = []
+    sort = FusedLogitsProcessor._filter_sorted_logits
+
+    def record_sort(self, x):
+        calls.append(x.size(0))
+        return sort(self, x)
+
+    # The portable multinomial backend uses the global PyTorch RNG.
+    if device == 'cpu':
+        from lmdeploy.pytorch.backends.default.multinomial_sampling import DefaultMultinomialSamplingImpl
+        monkeypatch.setattr('lmdeploy.pytorch.engine.logits_process._multinomial_sampling',
+                            DefaultMultinomialSamplingImpl().forward)
+    torch.manual_seed(42)
+    expected = FusedLogitsProcessor(bonus).sampling(logits[:, -1])
+    monkeypatch.setattr(FusedLogitsProcessor, '_filter_sorted_logits', record_sort)
+    torch.manual_seed(42)
+    drafts, sampled = processor.filter_spec_logits(logits, bonus)
+    assert calls == [batch if policy == 'unfiltered' else batch * width]
+    torch.testing.assert_close(sampled, expected)
+    torch.testing.assert_close(drafts, reference.view_as(logits)[:, :-1])
+    torch.testing.assert_close(logits, original)
+    if policy == 'mixed':
+        assert sampled[0].item() == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')

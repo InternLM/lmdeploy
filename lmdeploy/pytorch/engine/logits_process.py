@@ -523,17 +523,22 @@ class FusedLogitsProcessor:
         return scores, indices
 
     @torch.inference_mode()
-    def filter_logits(self, logits: torch.Tensor):
-        """Apply sampling filters in vocabulary order without modifying logits.
-
-        Speculative verification needs the same target distribution as AR, but its backend consumes logits rather than
-        sampled token IDs.
-        """
+    def filter_spec_logits(self, logits: torch.Tensor, bonus_inputs: SamplingInputs):
+        """Filter [batch, drafts + 1, vocab] once and sample the bonus rows."""
         inputs = self.sampling_inputs
+        batch, width, _ = logits.shape
+        bonus = FusedLogitsProcessor(bonus_inputs)
         if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
-            return logits
-        scores, indices = self._filter_sorted_logits(logits)
-        return torch.full_like(logits, -float('inf')).scatter_(1, indices, scores)
+            return logits[:, :-1], bonus.sampling(logits[:, -1])
+
+        scores, indices = self._filter_sorted_logits(logits.flatten(0, 1))
+        scores = scores.view(batch, width, -1)
+        indices = indices.view(batch, width, -1)
+        bonus_ids = bonus._sample_sorted(logits[:, -1], scores[:, -1], indices[:, -1])
+        # Only the draft positions need to be restored to vocabulary order.
+        drafts = logits.new_full(logits[:, :-1].shape, -float('inf'))
+        drafts.scatter_(-1, indices[:, :-1], scores[:, :-1])
+        return drafts, bonus_ids
 
     @torch.inference_mode()
     def sampling(self, logits: torch.Tensor):
@@ -541,7 +546,11 @@ class FusedLogitsProcessor:
         sampling_inputs = self.sampling_inputs
         if sampling_inputs.max_top_k == 1:
             return logits.argmax(-1)
-        scores, indices = self._filter_sorted_logits(logits)
+        return self._sample_sorted(logits, *self._filter_sorted_logits(logits))
+
+    def _sample_sorted(self, logits, scores, indices):
+        """Sample filtered scores using the original logits for greedy ties."""
+        sampling_inputs = self.sampling_inputs
         output = _multinomial_sampling(scores.softmax(1), sampling_inputs.random_seeds,
                                        sampling_inputs.random_offsets, indices)
         if sampling_inputs.has_greedy:

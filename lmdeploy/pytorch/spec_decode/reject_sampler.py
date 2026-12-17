@@ -43,16 +43,8 @@ class RejectionSampler(nn.Module):
 
         bonus_sampling_inputs = expanded_sampling_inputs.select_sampling_rows(
             slice(num_tokens - 1, None, num_tokens))
-        bonus_logits = target_logits[:, -1]
-        bonus_token_ids = FusedLogitsProcessor(
-            bonus_sampling_inputs).sampling(bonus_logits)
-        # Bonus sampling above consumes the original logits and applies its
-        # policy once. Verification must use that same filtered target p, not
-        # softmax over the unfiltered vocabulary. Filter expanded rows together
-        # to preserve their policy alignment; discard the filtered bonus row.
-        filtered_logits = FusedLogitsProcessor(expanded_sampling_inputs).filter_logits(
-            target_logits.flatten(0, 1)).view_as(target_logits)
-        target_draft_logits = filtered_logits[:, :-1]
+        target_draft_logits, bonus_token_ids = FusedLogitsProcessor(
+            expanded_sampling_inputs).filter_spec_logits(target_logits, bonus_sampling_inputs)
 
         is_greedy = None
         if bonus_sampling_inputs.has_greedy:
