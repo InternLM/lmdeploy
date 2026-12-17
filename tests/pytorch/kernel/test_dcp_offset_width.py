@@ -1,6 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import re
+
 import pytest
 import torch
+
+_SSA_VALUE = re.compile(r'%[A-Za-z0-9_$.]+')
+_LOCATION = re.compile(r'\s+loc\(.*\)$')
 
 
 def _ttirs(kernel):
@@ -16,11 +21,28 @@ def _ttirs(kernel):
     return ttirs
 
 
-def _row_head_offset_muls(ttir):
-    return [
-        line for line in ttir.splitlines()
-        if 'arith.muli' in line and ('%row' in line or '%head' in line)
-    ]
+def _pid_derived_offset_muls(ttir):
+    derived = set()
+    muls = []
+    for raw in ttir.splitlines():
+        line = raw.strip()
+        if not line.startswith('%') or ' = ' not in line:
+            continue
+        result, rhs = line.split(' = ', 1)
+        result = result.strip()
+        rhs = _LOCATION.sub('', rhs).strip()
+        op = rhs.split(' ', 1)[0]
+        head, _, tail = rhs.partition(' : ')
+        if op == 'tt.get_program_id':
+            derived.add(result)
+            continue
+        operands = _SSA_VALUE.findall(head)
+        if any(operand in derived for operand in operands):
+            derived.add(result)
+            if op == 'arith.muli':
+                result_type = tail.split(' to ')[-1].split(',')[0].strip()
+                muls.append((line, result_type))
+    return muls
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
@@ -46,7 +68,7 @@ def test_dcp_attention_offset_products_are_int64():
     for kernel in (_merge_attention_states_kernel, _correct_dcp_attention_output_kernel):
         ttirs = _ttirs(kernel)
         assert ttirs, f'no TTIR cached for {kernel.__name__}'
-        muls = [line for ttir in ttirs for line in _row_head_offset_muls(ttir)]
-        assert muls, f'no row/head offset products found in {kernel.__name__}'
-        narrow = [line.strip() for line in muls if ': i64' not in line]
-        assert not narrow, f'{kernel.__name__} keeps 32-bit row/head offset products: {narrow}'
+        muls = [mul for ttir in ttirs for mul in _pid_derived_offset_muls(ttir)]
+        assert muls, f'no program-id offset products found in {kernel.__name__}'
+        narrow = [line for line, result_type in muls if result_type != 'i64']
+        assert not narrow, f'{kernel.__name__} keeps 32-bit program-id offset products: {narrow}'
