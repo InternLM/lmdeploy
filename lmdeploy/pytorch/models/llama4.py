@@ -17,7 +17,7 @@ from lmdeploy.pytorch.nn.linear import (
     build_qkv_proj,
     build_rowwise_linear,
 )
-from lmdeploy.pytorch.nn.moe import build_fused_moe
+from lmdeploy.pytorch.nn.moe import build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.nn.rotary_embedding import get_rope_theta
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
@@ -180,6 +180,8 @@ class Llama4TextMLP(nn.Module):
 class Llama4TextMoe(nn.Module):
     """attention."""
 
+    _plain_ep = False
+
     def __init__(self, config: Llama4TextConfig, dtype: torch.dtype = None, device: torch.device = None):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
@@ -198,6 +200,7 @@ class Llama4TextMoe(nn.Module):
             is_tp=False,
             quant_config=None,
         )
+        plain_ep = ep_routed_reduce_required()
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -206,13 +209,14 @@ class Llama4TextMoe(nn.Module):
             renormalize=False,
             dtype=dtype,
             device=device,
-            all_reduce=False,
+            all_reduce=plain_ep,
             quant_config=quantization_config,
         )
         self.shared_expert = Llama4TextMLP(config, dtype=dtype, device=device, is_tp=True, all_reduce=False)
 
         dist_config = dist.get_dist_manager().current_config()
         self.tp = dist_config.tp
+        self._plain_ep = plain_ep
 
     def forward(self, hidden_states: torch.Tensor):
         """forward."""
@@ -238,10 +242,12 @@ class Llama4TextMoe(nn.Module):
         out_states = out_states.sum(1)
 
         shared_states = self.shared_expert(hidden_states)
+        if self._plain_ep and self.tp > 1:
+            dist.all_reduce(shared_states)
         out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch, seq_len, -1)
 
-        if self.tp > 1:
+        if self.tp > 1 and not self._plain_ep:
             dist.all_reduce(out_states)
 
         return out_states

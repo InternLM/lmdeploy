@@ -11,7 +11,7 @@ from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_proj, build_rowwise_linear
-from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
+from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .utils.cudagraph import CudaGraphMixin
@@ -188,6 +188,8 @@ class Glm4MoeMLP(nn.Module):
 class Glm4MoE(nn.Module):
     """Moe block."""
 
+    _plain_ep_reduce_shared = False
+
     def __init__(self,
                  config: PretrainedConfig,
                  layer_idx: int,
@@ -207,7 +209,8 @@ class Glm4MoE(nn.Module):
         dist_config = get_dist_manager().current_config()
         dp = dist_config.dp
         world_size = dist_config.world_size
-        moe_all_reduce = dp > 1 and dist_config.tp > 1
+        plain_ep = ep_routed_reduce_required()
+        moe_all_reduce = (dp > 1 and dist_config.tp > 1) or plain_ep
 
         # build gate
         # refers to https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/glm4_moe.py
@@ -251,7 +254,11 @@ class Glm4MoE(nn.Module):
         )
 
         # get all reduce
-        if dp == 1 and world_size > 1:
+        # Plain EP (dp == 1, ep > 1): the route hands back a complete routed
+        # result; reduce only the attn-TP-sharded shared expert in forward so
+        # routed (or replicated shared) outputs are not multiplied by EP.
+        self._plain_ep_reduce_shared = plain_ep and dist_config.tp > 1
+        if not plain_ep and dp == 1 and world_size > 1:
             self._all_reduce = True
         else:
             self._all_reduce = False
@@ -274,6 +281,8 @@ class Glm4MoE(nn.Module):
 
         # shared experts
         shared_states = self.shared_experts(hidden_states)
+        if self._plain_ep_reduce_shared:
+            dist.all_reduce(shared_states)
 
         out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch_size, sequence_length, -1)

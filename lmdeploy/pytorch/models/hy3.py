@@ -17,7 +17,7 @@ from lmdeploy.pytorch.nn import (
     RMSNorm,
     build_rotary_embedding_from_config,
 )
-from lmdeploy.pytorch.nn.moe import build_fused_moe
+from lmdeploy.pytorch.nn.moe import build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.nn.moe.route import NoauxTCRouter
 from lmdeploy.pytorch.weight_loader.model_weight_loader import (
     load_weight,
@@ -115,6 +115,8 @@ class Hy3Router(nn.Module):
 class Hy3MoE(nn.Module):
     """Mixture-of-experts block for Hy3."""
 
+    _plain_ep = False
+
     def __init__(
         self,
         config,
@@ -152,6 +154,7 @@ class Hy3MoE(nn.Module):
             requires_grad=False,
         )
 
+        plain_ep = ep_routed_reduce_required()
         self.experts = build_fused_moe(
             config.hidden_size,
             config.moe_intermediate_size,
@@ -161,7 +164,7 @@ class Hy3MoE(nn.Module):
             dtype=dtype,
             device=device,
             quant_config=quantization_config,
-            all_reduce=False,
+            all_reduce=plain_ep,
             layer_idx=layer_idx,
             prefix=add_prefix('experts', prefix),
         )
@@ -182,6 +185,7 @@ class Hy3MoE(nn.Module):
         )
 
         world_size, _ = get_tp_world_rank()
+        self._plain_ep = plain_ep
         self._all_reduce = world_size > 1
         self._enable_shared_expert_overlap = (
             _envs.hy3_shared_expert_overlap
@@ -195,6 +199,9 @@ class Hy3MoE(nn.Module):
         output_dtype: torch.dtype,
     ):
         """Combine routed and shared experts in the original order."""
+        shared_output = shared_output.reshape(routed_output.shape)
+        if self._plain_ep and self._all_reduce:
+            dist.all_reduce(shared_output)
         if self.enable_moe_fp32_combine:
             return (
                 routed_output.float()
@@ -278,17 +285,15 @@ class Hy3MoE(nn.Module):
             )
             shared_output = self.shared_mlp(hidden_states)
 
-            if self.enable_moe_fp32_combine:
-                output = (
-                    routed_output.float()
-                    + shared_output.float()
-                ).to(hidden_states.dtype)
-            else:
-                output = routed_output + shared_output
+            output = self._combine_expert_outputs(
+                routed_output,
+                shared_output,
+                hidden_states.dtype,
+            )
 
         output = output.reshape(original_shape)
 
-        if self._all_reduce:
+        if self._all_reduce and not self._plain_ep:
             dist.all_reduce(output)
 
         return output

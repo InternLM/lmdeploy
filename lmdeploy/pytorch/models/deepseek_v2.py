@@ -30,7 +30,7 @@ from lmdeploy.pytorch.nn.linear import (
     build_gateup_linear,
     build_o_proj,
 )
-from lmdeploy.pytorch.nn.moe import MoeType, SoftmaxTopK, build_fused_moe
+from lmdeploy.pytorch.nn.moe import MoeType, SoftmaxTopK, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.nn.moe.route import RouterGemm
 from lmdeploy.pytorch.nn.rotary_embedding import get_rope_parameters, get_rope_theta
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
@@ -749,7 +749,11 @@ class DeepseekV2MoE(nn.Module):
         dist_config = dist_ctx.dist_config
         dp = dist_config.dp
         world_size = dist_config.world_size
-        moe_all_reduce = dp > 1 and dist_config.tp > 1
+        # Under plain EP (dp == 1, ep > 1), self._all_reduce is False and
+        # shared_experts handles its own reduction when sharded, so grouped
+        # partial-producing routes must sum routed partials themselves; on
+        # DeepEP routes the flag is a no-op at moe_tp == 1.
+        moe_all_reduce = (dp > 1 and dist_config.tp > 1) or ep_routed_reduce_required()
         if get_dist_manager().current_context().dist_config.enable_eplb:
             eplb_dispatch_info = EPLBManager.get_dispatch_info(
                 ep_rank=dist_ctx.ep_rank,

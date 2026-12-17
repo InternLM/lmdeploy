@@ -453,7 +453,7 @@ def test_layer_sleep_hooks_delegate_and_repack_from_cpu():
     layer = FusedMoETmW4A16.__new__(FusedMoETmW4A16)
     torch.nn.Module.__init__(layer)
     layer.impl = SimpleNamespace(
-        sleep_release=lambda: events.append('impl_release'),
+        sleep_release=lambda retire_sync=True: events.append(('impl_release', retire_sync)),
         update_weights=lambda *args: events.append('impl_update'),
     )
 
@@ -465,13 +465,13 @@ def test_layer_sleep_hooks_delegate_and_repack_from_cpu():
     layer.down = down
 
     layer.sleep_release(level=1)
-    assert events == ['impl_release']
+    assert events == [('impl_release', True)]
     # The host storages are untouched: sleep only drops the packed handles.
     assert gate_up.qweight.numel() != 0 and down.qweight.numel() != 0
     assert gate_up.qweight.device.type == 'cpu'
 
     layer.sleep_wakeup()
-    assert events == ['impl_release', 'impl_update']
+    assert events == [('impl_release', True), 'impl_update']
     # The steady state is unchanged: host storages stay authoritative.
     assert gate_up.qweight.numel() != 0 and down.qweight.numel() != 0
 
@@ -481,7 +481,7 @@ def test_layer_sleep_hooks_delegate_and_repack_from_cpu():
     empty = FusedMoETmW4A16.__new__(FusedMoETmW4A16)
     torch.nn.Module.__init__(empty)
     empty.impl = SimpleNamespace(
-        sleep_release=lambda: None,
+        sleep_release=lambda retire_sync=True: None,
         update_weights=lambda *args: None,
     )
     empty.gate_up = TmMoeWeights(2, 8, 16, 8, 'gate_up', torch.device('cpu'))
@@ -494,10 +494,14 @@ def test_layer_sleep_hooks_delegate_and_repack_from_cpu():
     assert gate_up.qweight.device.type == 'cpu'
     assert down.qweight.device.type == 'cpu'
 
-    layer.sleep_release(level=2)
-    assert events[-1] == 'impl_release'
+    layer.sleep_release(level=2, retire_sync=False)
+    assert events[-1] == ('impl_release', False)
     assert all(param.device.type == 'meta'
                for weights in (gate_up, down) for param in weights.parameters())
+    assert all(getattr(param, 'weight_loader', None) == weights.weight_loader
+               for weights in (gate_up, down) for param in weights.parameters())
+    assert gate_up._loaded_parts == set() and down._loaded_parts == set()
+    assert gate_up.cpu_resident is False and down.cpu_resident is False
 
 
 @torch.inference_mode()
@@ -845,6 +849,7 @@ def test_global_top_k_invariant_rejects_build():
 
 def test_ep_combine_sums_partials_over_ep_group(monkeypatch):
     """The EP combine performs exactly one all-reduce over the EP group."""
+    import lmdeploy.pytorch.distributed as dist
     from lmdeploy.pytorch.nn.moe.base import MoeType
     from lmdeploy.pytorch.nn.moe.tm_w4a16 import FusedMoETmW4A16
 
@@ -860,7 +865,7 @@ def test_ep_combine_sums_partials_over_ep_group(monkeypatch):
         calls.append(group)
         tensor.add_(1.0)
 
-    monkeypatch.setattr(torch.distributed, 'all_reduce', fake_all_reduce)
+    monkeypatch.setattr(dist, 'all_reduce', fake_all_reduce)
     hidden = torch.zeros(4, 8)
     out = layer.combine({'hidden_states': hidden, 'moe_type': MoeType.Default})
     assert out['hidden_states'] is hidden and bool((hidden == 1).all())
@@ -929,6 +934,7 @@ def test_combine_ep_reduce_contract(monkeypatch):
     only shared (Kimi-style) depend on exactly this; blocks that reduce
     routed+shared at block level keep the flag off, so a regression here
     either double-reduces or silently returns per-rank partials."""
+    import lmdeploy.pytorch.distributed as dist
     import lmdeploy.pytorch.nn.moe.tm_w4a16 as tm_w4a16
 
     FusedMoETmW4A16 = tm_w4a16.FusedMoETmW4A16
@@ -943,8 +949,7 @@ def test_combine_ep_reduce_contract(monkeypatch):
     route.tp_mode = 'DEFAULT'
 
     seen = []
-    monkeypatch.setattr(torch.distributed, 'all_reduce',
-                        lambda tensor, group=None: seen.append((tensor, group)))
+    monkeypatch.setattr(dist, 'all_reduce', lambda tensor, group=None: seen.append((tensor, group)))
 
     state = {'hidden_states': torch.ones((2, 3)), 'moe_type': MoeType.Default}
 
@@ -958,3 +963,278 @@ def test_combine_ep_reduce_contract(monkeypatch):
     out = route.combine(dict(state))
     assert out['hidden_states'] is state['hidden_states']
     assert seen == []
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 regressions (T-C4-1 / T-C5-2)
+# ---------------------------------------------------------------------------
+
+
+def test_w4a16_update_weights_closes_partial_handles_on_failure(monkeypatch):
+    """T-C4-1: mid-pack failures close already-created handles in both split
+    and fused paths without publishing partial state."""
+    from types import SimpleNamespace
+
+    import lmdeploy.pytorch.backends.cuda.tm_moe_modules as tm_mod
+
+    class FakeHandle:
+
+        def __init__(self, name):
+            self.name = name
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def _dummy_tensors():
+        return (
+            torch.zeros(2, 16, 4, dtype=torch.int32),
+            torch.zeros(2, 1, 32, dtype=torch.float16),
+            torch.zeros(2, 1, 4, dtype=torch.int32),
+            torch.zeros(2, 16, 2, dtype=torch.int32),
+            torch.zeros(2, 1, 16, dtype=torch.float16),
+            torch.zeros(2, 1, 2, dtype=torch.int32),
+        )
+
+    # Split path: gate and up succeed, down fails.
+    split_handles = []
+
+    class SplitLinear:
+
+        def get_weight_plan(self, **kwargs):
+            return SimpleNamespace(shape_constraints=((1, 1), (1, 1)))
+
+        def fuse_weight(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def prepare_weight(self, *args, **kwargs):
+            if len(split_handles) == 2:
+                raise RuntimeError('down pack oom')
+            handle = FakeHandle(f'split-{len(split_handles)}')
+            split_handles.append(handle)
+            return handle
+
+    monkeypatch.setattr(
+        tm_mod,
+        '_load_turbomind_channel',
+        lambda: ((lambda: SplitLinear(), lambda **kw: None, lambda **kw: None, FakeHandle), None),
+    )
+    impl = tm_mod.TurbomindMoeW4A16Impl(top_k=1, num_experts=2, hidden_dim=16, ffn_dim=16, group_size=16)
+    with pytest.raises(RuntimeError, match='down pack oom'):
+        impl.update_weights(*_dummy_tensors())
+    assert len(split_handles) == 2 and all(h.closed for h in split_handles)
+    assert impl._w_gate is None and impl._w_up is None and impl._w_down is None and impl._published is False
+
+    # Fused path: w13 succeeds, down fails.
+    fused_handle = FakeHandle('fused')
+
+    class FusedLinear:
+
+        def get_weight_plan(self, **kwargs):
+            return SimpleNamespace(shape_constraints=((1, 1), (1, 1)))
+
+        def fuse_weight(self, *args, **kwargs):
+            return fused_handle
+
+        def prepare_weight(self, *args, **kwargs):
+            raise RuntimeError('down pack oom')
+
+    monkeypatch.setattr(
+        tm_mod,
+        '_load_turbomind_channel',
+        lambda: ((lambda: FusedLinear(), lambda **kw: None, lambda **kw: None, FakeHandle), None),
+    )
+    impl_fused = tm_mod.TurbomindMoeW4A16Impl(top_k=1, num_experts=2, hidden_dim=16, ffn_dim=16, group_size=16)
+    with pytest.raises(RuntimeError, match='down pack oom'):
+        impl_fused.update_weights(*_dummy_tensors())
+    assert fused_handle.closed is True
+    assert impl_fused._w13 is None and impl_fused._w_down is None and impl_fused._published is False
+
+
+def test_w4a16_ready_event_per_stream_query_and_capture(monkeypatch):
+    """T-C4-1: _ready_event waits once per stream, skips during capture, drops
+    when query() is True, and sleep_release respects retire_sync and resets
+    _published."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda.tm_moe_modules import TurbomindMoeW4A16Impl
+
+    class FakeEvent:
+
+        def __init__(self):
+            self.ready = False
+            self.waited = []
+
+        def query(self):
+            return self.ready
+
+        def wait(self, stream):
+            self.waited.append(stream.cuda_stream)
+
+    class FakeHandle:
+
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    impl = TurbomindMoeW4A16Impl(top_k=1, num_experts=2, hidden_dim=16, ffn_dim=16, group_size=16)
+    impl._w13 = FakeHandle()
+    impl._w_down = FakeHandle()
+    impl._linear = SimpleNamespace()
+    impl._published = True
+    event = FakeEvent()
+    impl._ready_event = event
+
+    state = {'stream': SimpleNamespace(cuda_stream=101), 'capturing': False}
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda *a, **k: state['stream'])
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: state['capturing'])
+
+    x = torch.zeros(0, 16, dtype=torch.float16)
+    w = torch.zeros(0, 1, dtype=torch.float32)
+    ids = torch.zeros(0, 1, dtype=torch.long)
+
+    assert impl.forward(x, w, ids).shape == (0, 16)
+    assert impl.forward(x, w, ids).shape == (0, 16)
+    assert event.waited == [101]
+
+    state['stream'] = SimpleNamespace(cuda_stream=202)
+    impl.forward(x, w, ids)
+    assert event.waited == [101, 202]
+
+    state['stream'] = SimpleNamespace(cuda_stream=303)
+    state['capturing'] = True
+    with pytest.raises(RuntimeError, match='CUDA graph capture'):
+        impl.forward(x, w, ids)
+    assert event.waited == [101, 202]
+
+    state['capturing'] = False
+    event.ready = True
+    impl.forward(x, w, ids)
+    assert impl._ready_event is None and impl._ready_waited_streams == set()
+    assert event.waited == [101, 202]
+
+    # 3D empty input returns 2D (0, hidden_dim).
+    assert impl.forward(torch.zeros(2, 0, 16, dtype=torch.float16), w, ids).shape == (0, 16)
+
+    # retire_sync=False skips device-wide synchronize and resets _published.
+    sync_calls = []
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda *a, **k: sync_calls.append(True))
+    impl._ready_event = FakeEvent()
+    impl._ready_waited_streams.add(101)
+    h13, hdown = impl._w13, impl._w_down
+    impl.sleep_release(retire_sync=False)
+    assert sync_calls == []
+    assert h13.closed and hdown.closed
+    assert impl._published is False and impl._ready_event is None and impl._ready_waited_streams == set()
+
+
+def test_w4a16_support_reason_cached_per_device(monkeypatch):
+    """T-C4-1: turbomind_moe_support_reason caches registry constraints by
+    (group_size, probe_dtype, device) while checking each shape."""
+    from types import SimpleNamespace
+
+    import lmdeploy.pytorch.backends.cuda.tm_moe_modules as tm_mod
+    import lmdeploy.turbomind.linear as tm_linear
+
+    monkeypatch.setattr(tm_mod, '_MOE_PLAN_CONSTRAINTS_CACHE', {})
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    dev = {'idx': 0}
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: dev['idx'])
+    monkeypatch.setattr(turbomind, 'is_available', lambda: True)
+
+    calls = []
+
+    class FakeLinear:
+
+        def get_weight_plan(self, **kwargs):
+            calls.append((kwargs['dtype'], dev['idx']))
+            return SimpleNamespace(shape_constraints=((16, 16), (16, 16)))
+
+    monkeypatch.setattr(tm_linear, 'get_linear', lambda: FakeLinear())
+
+    assert tm_mod.turbomind_moe_support_reason(128, 64, 4, 32, torch.float16) is None
+    assert tm_mod.turbomind_moe_support_reason(128, 50, 4, 32, torch.float16) is not None
+    assert len(calls) == 1
+
+    dev['idx'] = 1
+    assert tm_mod.turbomind_moe_support_reason(128, 64, 4, 32, torch.float16) is None
+    assert len(calls) == 2
+
+    assert tm_mod.turbomind_moe_support_reason(128, 64, 4, 32, torch.bfloat16) is None
+    assert len(calls) == 3
+
+    assert tm_mod.turbomind_moe_support_reason(128, 64, 4, 64, torch.bfloat16) is None
+    assert len(calls) == 4
+
+
+def test_w4a16_meta_init_to_empty_and_level2_sleep():
+    """T-C5-2: meta-init does not swallow to_empty(), redirects CUDA target to
+    CPU while preserving weight_loader, and level-2 sleep guards
+    update_weights/sleep_wakeup."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.nn.moe.tm_w4a16 import FusedMoETmW4A16, TmMoeWeights
+
+    layer = FusedMoETmW4A16.__new__(FusedMoETmW4A16)
+    torch.nn.Module.__init__(layer)
+    pack_calls = []
+    layer.impl = SimpleNamespace(
+        sleep_release=lambda retire_sync=True: None,
+        update_weights=lambda *args: pack_calls.append(args),
+    )
+    layer.gate_up = TmMoeWeights(2, 8, 16, 8, 'gate_up', torch.device('meta'))
+    layer.down = TmMoeWeights(2, 16, 8, 8, 'down', torch.device('meta'))
+
+    assert layer.gate_up.cpu_resident is False and layer.down.cpu_resident is False
+    layer.update_weights()
+    assert pack_calls == []
+    with pytest.raises(RuntimeError, match='empty or meta'):
+        layer.sleep_wakeup()
+
+    layer.to_empty(device='cuda')
+    for weights in (layer.gate_up, layer.down):
+        assert weights.cpu_resident is True
+        assert all(p.device.type == 'cpu' for p in weights.parameters())
+        assert all(getattr(p, 'weight_loader', None) == weights.weight_loader for p in weights.parameters())
+
+    layer.to('cuda')
+    assert layer.gate_up.qweight.device.type == 'cpu' and layer.down.qweight.device.type == 'cpu'
+
+    layer.gate_up._loaded_parts = layer.gate_up._expected_keys()
+    layer.down._loaded_parts = layer.down._expected_keys()
+    layer.sleep_release(level=2, retire_sync=False)
+    layer.to(device='meta', non_blocking=True)
+    assert layer.gate_up.qweight.is_meta and layer.gate_up._loaded_parts == set()
+    assert layer.gate_up.qweight.weight_loader == layer.gate_up.weight_loader
+    layer.update_weights()
+    assert pack_calls == []
+    with pytest.raises(RuntimeError, match='empty or meta'):
+        layer.sleep_wakeup()
+
+
+def test_ep_combine_promotes_to_tp_reduce_dtype(monkeypatch):
+    """T-C5-2: EP combine uses lmdeploy.pytorch.distributed.all_reduce and
+    promotes to tp_reduce_dtype before casting back."""
+    import lmdeploy.pytorch.distributed as dist
+    from lmdeploy.pytorch.nn.moe.base import MoeType
+    from lmdeploy.pytorch.nn.moe.tm_w4a16 import FusedMoETmW4A16
+
+    layer = FusedMoETmW4A16.__new__(FusedMoETmW4A16)
+    layer.ep = 2
+    layer.all_reduce = True
+    layer.ep_group = 'ep-group'
+
+    seen_dtypes = []
+
+    def fake_all_reduce(tensor, group=None):
+        seen_dtypes.append((tensor.dtype, group))
+        tensor.add_(2.0)
+
+    monkeypatch.setattr(dist, 'all_reduce', fake_all_reduce)
+    hidden = torch.ones((2, 4), dtype=torch.float16)
+    out = layer.combine({'hidden_states': hidden, 'moe_type': MoeType.Default})['hidden_states']
+    assert seen_dtypes == [(torch.float32, 'ep-group')]
+    assert out.dtype == torch.float16
+    assert torch.equal(out, torch.full((2, 4), 3.0, dtype=torch.float16))
