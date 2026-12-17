@@ -4,9 +4,10 @@
 
 Both lanes are weight-only float formats with no native fallback: the
 TurboMind channel is the only serving path, so a declined route is a loud
-error. Merged projections (gate/up, QKV) keep one packed handle per shard
-because NVFP4 carries a per-tensor global scale per checkpoint module;
-forward concatenates the shard outputs before the module-level activation.
+error. Merged projections (gate/up, QKV) pack compatible shards into a single
+handle along the output dimension (when global scales match and blocked FP8
+shard widths align), falling back to one packed handle per shard and
+concatenating shard outputs otherwise.
 
 Serving queries (registry-verified on SM86):
 
@@ -35,8 +36,22 @@ from ..tm_quant_modules import LinearTmQuantBuildSpec
 
 logger = get_logger('lmdeploy')
 
+_EXEC_PLAN_CACHE_MAX_SIZE = 2048
+_PER_TENSOR_RTOL = 1e-5
+
 if TYPE_CHECKING:
     from lmdeploy.turbomind.linear import Linear, Weight
+
+
+def _per_tensor_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Compare two per-tensor scalars with the same tolerance as w1/w3 fusion."""
+    if a.numel() == 1 and b.numel() == 1:
+        af = a.float().reshape(1)
+        bf = b.float().reshape(1).to(af.device)
+        return bool(torch.allclose(af, bf, rtol=_PER_TENSOR_RTOL, atol=0))
+    if a.shape != b.shape or a.device != b.device:
+        return False
+    return bool(torch.allclose(a.float(), b.float(), rtol=_PER_TENSOR_RTOL, atol=0))
 
 
 def _load_turbomind_channel(lane: str):
@@ -158,11 +173,116 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
         self._ready_event: torch.cuda.Event | None = None
         self._ready_waited_streams: set[int] = set()
         self._bf16_warned = False
+        self._merged_shards = False
+        self._merged_out_features = 0
+        self._shard_out_features: list[int] = []
+        self._exec_plan_cache: dict[tuple[int, int, torch.dtype, int], object] = {}
+        self._weight_version = 0
+
+    def clear_exec_plan_cache(self) -> None:
+        """Drop cached execution plans so the next forward re-queries the
+        executor."""
+        self._exec_plan_cache.clear()
+
+    def tm_tune_targets(self) -> list[dict]:
+        """Return dense GEMM tune targets for the currently packed handles."""
+        linear = self._linear
+        dtype = self._compute_dtype
+        if not self._weights or linear is None or dtype is None:
+            return []
+        k = int(self.in_features)
+        targets: list[dict] = []
+        for idx, weight in enumerate(self._weights):
+            if self._merged_shards:
+                n = int(self._merged_out_features)
+            elif idx < len(self._shard_out_features):
+                n = int(self._shard_out_features[idx])
+            elif len(self._weights) == 1:
+                n = int(self.out_features)
+            else:
+                continue
+            targets.append({
+                'kind': 'dense',
+                'linear': linear,
+                'weight': weight,
+                'k': k,
+                'n': n,
+                'dtype': dtype,
+                'key': ('dense', self.lane, self.fp8_block_out, self.dynamic_input, k, n, str(dtype)),
+            })
+        return targets
+
+    def _can_merge_shards(
+        self,
+        weights: list[torch.Tensor],
+        scales: list[torch.Tensor],
+        global_scales: list[torch.Tensor | None],
+    ) -> bool:
+        """Whether multiple shards can be concatenated along dim 0 into one
+        handle."""
+        if len(weights) <= 1 or len(scales) != len(weights) or len(global_scales) != len(weights):
+            return False
+        non_null_gs = [gs for gs in global_scales if gs is not None]
+        if non_null_gs:
+            if len(non_null_gs) != len(global_scales):
+                return False
+            gs0 = non_null_gs[0]
+            if not all(_per_tensor_equal(gs0, gs) for gs in non_null_gs[1:]):
+                return False
+
+        w0 = weights[0]
+        if w0.ndim != 2 or w0.shape[0] <= 0:
+            return False
+        for w in weights[1:]:
+            if w.ndim != 2 or w.shape[0] <= 0 or w.shape[1] != w0.shape[1] or w.dtype != w0.dtype:
+                return False
+            if w.device != w0.device:
+                return False
+
+        s0 = scales[0]
+        if s0.ndim < 1:
+            return False
+        for s in scales[1:]:
+            if s.ndim != s0.ndim or s.shape[1:] != s0.shape[1:] or s.dtype != s0.dtype or s.device != s0.device:
+                return False
+
+        block_out = self.fp8_block_out if self.lane == 'ct_fp8' and self.fp8_block_out is not None else 1
+        if self.lane == 'nvfp4':
+            # weight_packed is [N, K // 2] uint8; weight_scale is [N, K // 16].
+            if s0.ndim != 2 or s0.shape[1] * 8 != w0.shape[1]:
+                return False
+            if any(s.shape[0] != w.shape[0] for w, s in zip(weights, scales)):
+                return False
+        elif block_out > 1:
+            # Every shard must align to fp8_block_out so scale blocks do not
+            # straddle shard boundaries after concatenation.
+            if s0.ndim != 2:
+                return False
+            for w, s in zip(weights, scales):
+                if w.shape[0] % block_out != 0 or s.shape[0] != w.shape[0] // block_out:
+                    return False
+        else:
+            if s0.ndim not in (1, 2) or (s0.ndim == 2 and s0.shape[1] != 1):
+                return False
+            if any(s.shape[0] != w.shape[0] for w, s in zip(weights, scales)):
+                return False
+
+        constraints = getattr(self._plan, 'shape_constraints', None)
+        if constraints is not None:
+            merged_out = sum(w.shape[0] for w in weights)
+            merged_in = w0.shape[1] * 2 if self.lane == 'nvfp4' else w0.shape[1]
+            if _check_shape_constraints(merged_in, merged_out, constraints) is not None:
+                return False
+        return True
 
     def _release(self, retire_sync: bool = True):
         weights, self._weights = self._weights, []
         self._ready_event = None
         self._ready_waited_streams.clear()
+        self._exec_plan_cache.clear()
+        self._merged_shards = False
+        self._merged_out_features = 0
+        self._shard_out_features = []
         if not weights:
             self._linear = None
             return
@@ -204,13 +324,15 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
         global_scales: list[torch.Tensor | None] | None = None,
         biases: list[torch.Tensor | None] | None = None,
     ):
-        """Pack one weight per shard into the TurboMind channel.
+        """Pack shard weights into the TurboMind channel.
 
-        ``weights``/``scales`` hold the raw checkpoint-layout tensors of
-        each shard (already TP-sliced). The format's ``finalize`` runs
-        inside ``prepare_weight``: NVFP4 consumes the checkpoint global
-        scale (a divisor) as-is, FP8 per-channel scales arrive as
-        ``[N, 1]`` and expand to the kernel's K-grouped layout.
+        Compatible multi-shard projections (e.g. QKV, gate/up) are concatenated
+        along the output dimension into one packed handle; incompatible shards
+        keep one handle per shard. ``weights``/``scales`` hold the raw
+        checkpoint-layout tensors of each shard (already TP-sliced). The
+        format's ``finalize`` runs inside ``prepare_weight``: NVFP4 consumes
+        the checkpoint global scale (a divisor) as-is, FP8 per-channel scales
+        arrive as ``[N, 1]`` and expand to the kernel's K-grouped layout.
         """
         loaded, err = _load_turbomind_channel(self.lane)
         if loaded is None:
@@ -240,19 +362,38 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
         elif self._compute_dtype is None:
             self._compute_dtype = self._plan._dtype
 
+        weights = list(weights)
+        scales = list(scales)
         if global_scales is None:
             global_scales = [None] * len(weights)
+        else:
+            global_scales = list(global_scales)
+        merge_shards = self._can_merge_shards(weights, scales, global_scales)
+        shard_out_features = [int(w.shape[0]) for w in weights]
         prepared = []
         try:
             with linear._activate():
-                for shard_weight, shard_scales, shard_global_scale in zip(weights, scales, global_scales, strict=True):
+                if merge_shards:
+                    merged_w = torch.cat(weights, dim=0)
+                    merged_s = torch.cat(scales, dim=0)
+                    merged_gs = global_scales[0] if global_scales[0] is not None else None
                     prepared.append(
                         linear.prepare_weight(
-                            shard_weight,
+                            merged_w,
                             plan=self._plan,
-                            scales=shard_scales,
-                            global_scale=shard_global_scale,
+                            scales=merged_s,
+                            global_scale=merged_gs,
                         ))
+                else:
+                    for shard_weight, shard_scales, shard_global_scale in zip(
+                            weights, scales, global_scales, strict=True):
+                        prepared.append(
+                            linear.prepare_weight(
+                                shard_weight,
+                                plan=self._plan,
+                                scales=shard_scales,
+                                global_scale=shard_global_scale,
+                            ))
         except BaseException:
             if prepared and torch.cuda.is_available():
                 try:
@@ -280,6 +421,11 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
 
         self._linear = linear
         self._weights = prepared
+        self._merged_shards = merge_shards
+        self._shard_out_features = shard_out_features
+        self._merged_out_features = sum(shard_out_features) if merge_shards else 0
+        self._exec_plan_cache.clear()
+        self._weight_version += 1
 
     def sleep_wakeup(self, weights, scales, global_scales=None, biases=None):
         """Re-pack the restored torch weights after wakeup."""
@@ -337,28 +483,51 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
             x = x.contiguous()
 
         outs = []
-        for weight in self._weights:
-            exec_plan = linear.get_exec_plan(x, weight)
+        num_rows = x.shape[0]
+        x_dtype = x.dtype
+        weight_version = self._weight_version
+        cache = self._exec_plan_cache
+        for shard_idx, weight in enumerate(self._weights):
+            cache_key = (shard_idx, num_rows, x_dtype, weight_version)
+            if cache_key in cache:
+                exec_plan = cache[cache_key]
+            else:
+                exec_plan = linear.get_exec_plan(x, weight)
+                if len(cache) >= _EXEC_PLAN_CACHE_MAX_SIZE:
+                    cache.pop(next(iter(cache)))
+                cache[cache_key] = exec_plan
             out, _ = linear(x, weight, exec_plan=exec_plan)
             outs.append(out)
         out = outs[0] if len(outs) == 1 else torch.cat(outs, dim=-1)
 
         # The kernel has no epilogue bias. Add it per layer in python.
         if biases is not None and any(bias is not None for bias in biases):
-            # The kernel has no epilogue bias and each bias matches one
-            # out-slice of the concatenated output, so a None entry must be
-            # substituted with a zero vector of the matching slice width to
-            # keep the fused bias aligned.
-            slices = []
-            for shard_out, shard_bias in zip(outs, biases):
-                if shard_bias is None:
-                    slices.append(shard_out.new_zeros(shard_out.shape[-1]))
-                elif shard_bias.dtype != shard_out.dtype:
-                    slices.append(shard_bias.to(shard_out.dtype))
-                else:
-                    slices.append(shard_bias)
-            bias = torch.cat(slices)
-            out = out + bias
+            if self._merged_shards:
+                if len(biases) != len(self._shard_out_features):
+                    raise ValueError(
+                        f'Expected {len(self._shard_out_features)} biases for merged shards, got {len(biases)}')
+                offset = 0
+                for shard_n, shard_bias in zip(self._shard_out_features, biases):
+                    if shard_bias is not None:
+                        if shard_bias.dtype != out.dtype:
+                            shard_bias = shard_bias.to(out.dtype)
+                        out[:, offset:offset + shard_n].add_(shard_bias)
+                    offset += shard_n
+            else:
+                # The kernel has no epilogue bias and each bias matches one
+                # out-slice of the concatenated output, so a None entry must be
+                # substituted with a zero vector of the matching slice width to
+                # keep the fused bias aligned.
+                slices = []
+                for shard_out, shard_bias in zip(outs, biases):
+                    if shard_bias is None:
+                        slices.append(shard_out.new_zeros(shard_out.shape[-1]))
+                    elif shard_bias.dtype != shard_out.dtype:
+                        slices.append(shard_bias.to(shard_out.dtype))
+                    else:
+                        slices.append(shard_bias)
+                bias = torch.cat(slices)
+                out = out + bias
 
         out = out.reshape(in_shape[:-1] + (self.out_features,))
         if out.ndim == 2:

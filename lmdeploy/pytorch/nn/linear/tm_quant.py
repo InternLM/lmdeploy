@@ -12,10 +12,10 @@ Two lanes served by one implementation family:
   (per-channel ``weight_scale`` ``[N, 1]`` or 128-blocked). Compute dtype
   is bf16; the kernel quantizes activations dynamically.
 
-Merged projections (gate/up, QKV) keep one packed handle per shard:
-NVFP4 carries a per-tensor global scale per checkpoint module, so shard
-outputs are computed separately and concatenated before the module-level
-activation.
+Merged projections (gate/up, QKV) pack compatible shards into a single handle
+when their global scales match and scale blocks align; otherwise each shard
+keeps its own packed handle and forward concatenates the shard outputs before
+the module-level activation.
 
 CPU-direct packing: the checkpoint-layout quant parameters
 (``weight_packed``/``weight_scale``/``weight_global_scale``/``weight``)
@@ -301,6 +301,30 @@ class TmQuantLinearMixin:
                     'off by the global scale)')
         self.impl.update_weights(weights, scales, global_scales, biases)
 
+    def release_cpu_weights(self) -> bool:
+        """Replace CPU-resident quant source params with ``meta`` tensors.
+
+        Keeps ``bias`` untouched and preserves ``weight_loader`` metadata on
+        each replaced parameter. Returns ``False`` when the module is not
+        CPU-resident or its source parameters are already on ``meta``.
+        """
+        if not getattr(self, 'cpu_resident', False):
+            return False
+        released = False
+        for name, param in tuple(self._parameters.items()):
+            if name == 'bias' or param is None or param.is_meta or param.device.type != 'cpu':
+                continue
+            meta_param = nn.Parameter(torch.empty_like(param, device='meta'), requires_grad=False)
+            for attr in ('weight_loader', 'weight_spliter', '_weight_type', '_tm_scale_block_out'):
+                value = getattr(param, attr, None)
+                if value is not None:
+                    setattr(meta_param, attr, value)
+            self._parameters[name] = meta_param
+            released = True
+        if released:
+            self.cpu_resident = False
+        return released
+
     def sleep_release(self, level: int = 1, retire_sync: bool = True):
         """Release packed handles and level-two checkpoint storages."""
         self.impl.sleep_release(retire_sync=retire_sync)
@@ -312,6 +336,15 @@ class TmQuantLinearMixin:
 
     def sleep_wakeup(self):
         """Re-pack from the unchanged host params after wakeup."""
+        source_names = (('weight_packed', 'weight_scale', 'weight_global_scale')
+                        if self.lane == 'nvfp4' else ('weight', 'weight_scale'))
+        for name in source_names:
+            param = getattr(self, name, None)
+            if param is None or param.is_meta or param.numel() == 0:
+                raise RuntimeError(
+                    f'TurboMind {self.lane} parameter {name!r} was never loaded or was released; '
+                    'wakeup cannot re-pack an empty or meta module. '
+                    'Set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 to retain host source weights for sleep/wakeup.')
         self.update_weights()
 
     def _forward_default(self, x, all_reduce, tp_sizes):
@@ -456,8 +489,9 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
 class MergedTmQuantLinear(TmQuantLinear):
     """Fused-output float-quantized linear (gate/up style).
 
-    Checkpoint modules keep per-shard global scales; the packed channel holds one handle per shard and forward
-    concatenates the outputs.
+    Compatible shards merge into a single packed handle; shards with distinct
+    global scales or unaligned blocked scales keep one handle per shard and
+    forward concatenates the outputs.
     """
 
     def __init__(

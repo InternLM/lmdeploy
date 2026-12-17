@@ -363,6 +363,7 @@ class FusedMoETmMXFP4(FusedMoEBase):
                 output_dtype=dtype,
                 act_func=act_func,
                 prefix=f'layer_{layer_idx}',
+                ep=self.ep,
             ),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
@@ -407,6 +408,41 @@ class FusedMoETmMXFP4(FusedMoEBase):
             return
         self._pack()
 
+    def _release_source_params(self, *, require_cpu_resident: bool) -> bool:
+        """Replace non-meta source parameters with meta placeholders while
+        preserving ``weight_loader``."""
+        released = False
+        for weights in (self.gate_up, self.down):
+            if require_cpu_resident and not weights.cpu_resident:
+                continue
+            for name, param in tuple(weights._parameters.items()):
+                if param is not None and not param.is_meta:
+                    meta_param = nn.Parameter(torch.empty_like(param, device='meta'), requires_grad=False)
+                    weight_loader = getattr(param, 'weight_loader', None)
+                    if weight_loader is not None:
+                        meta_param.weight_loader = weight_loader
+                    weights._parameters[name] = meta_param
+                    released = True
+            weights._loaded_parts.clear()
+            weights.cpu_resident = False
+        return released
+
+    @property
+    def cpu_resident(self) -> bool:
+        """Whether either source weight holder retains CPU-resident tensors."""
+        return bool(self.gate_up.cpu_resident or self.down.cpu_resident)
+
+    def release_cpu_weights(self) -> bool:
+        """Release CPU-resident source parameters after packing.
+
+        Replaces materialized host parameters with ``meta`` placeholders while
+        preserving ``weight_loader``. No-op if the parameters are not
+        CPU-resident or are already ``meta``.
+        """
+        if not self.gate_up.cpu_resident and not self.down.cpu_resident:
+            return False
+        return self._release_source_params(require_cpu_resident=True)
+
     def sleep_release(self, level: int = 1, retire_sync: bool = True):
         """Free packed handles and level-two CPU-direct source bytes.
 
@@ -415,16 +451,7 @@ class FusedMoETmMXFP4(FusedMoEBase):
         """
         self.impl.sleep_release(retire_sync=retire_sync)
         if level == 2:
-            for weights in (self.gate_up, self.down):
-                for name, param in tuple(weights._parameters.items()):
-                    if param is not None:
-                        meta_param = nn.Parameter(torch.empty_like(param, device='meta'), requires_grad=False)
-                        weight_loader = getattr(param, 'weight_loader', None)
-                        if weight_loader is not None:
-                            meta_param.weight_loader = weight_loader
-                        weights._parameters[name] = meta_param
-                weights._loaded_parts.clear()
-                weights.cpu_resident = False
+            self._release_source_params(require_cpu_resident=False)
 
     def sleep_wakeup(self):
         """Re-pack from the CPU-resident parameters.
@@ -435,8 +462,10 @@ class FusedMoETmMXFP4(FusedMoEBase):
         step runs.
         """
         if self.gate_up.blocks.is_meta or self.gate_up.blocks.numel() == 0:
-            raise RuntimeError('TurboMind MXFP4 MoE weights were never loaded or were released; '
-                               'wakeup cannot re-pack an empty or meta module.')
+            raise RuntimeError(
+                'TurboMind MXFP4 MoE weights were never loaded or were released; '
+                'wakeup cannot re-pack an empty or meta module. '
+                'Set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 to retain CPU-resident source weights for sleep/wakeup.')
         self._pack()
 
     def dispatch(self, state: dict):

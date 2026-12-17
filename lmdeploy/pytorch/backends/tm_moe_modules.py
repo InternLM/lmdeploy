@@ -60,6 +60,13 @@ class FusedMoETmW4A16Impl(ABC):
         packed-weight backends override this to close their handles.
         """
 
+    def tm_tune_targets(self) -> list[dict]:
+        """Return unique TurboMind grouped-GEMM tuning target descriptors."""
+        return []
+
+    def clear_exec_plan_cache(self) -> None:
+        """Drop any cached execution plans (e.g. after tuning)."""
+
 
 @dataclass(frozen=True)
 class FusedMoETmW4A16BuildSpec(BuildSpec[FusedMoETmW4A16Impl]):
@@ -81,6 +88,7 @@ class FusedMoETmW4A16BuildSpec(BuildSpec[FusedMoETmW4A16Impl]):
     output_dtype: torch.dtype
     # Module path carried for routing logs only.
     prefix: str = ''
+    ep: int = 1
 
 
 class FusedMoETmMXFP4Impl(ABC):
@@ -128,6 +136,13 @@ class FusedMoETmMXFP4Impl(ABC):
         """Free packed native handles and device bias copies before
         ``ModelAgent.sleep`` moves the model."""
 
+    def tm_tune_targets(self) -> list[dict]:
+        """Return unique TurboMind grouped-GEMM tuning target descriptors."""
+        return []
+
+    def clear_exec_plan_cache(self) -> None:
+        """Drop any cached execution plans (e.g. after tuning)."""
+
 
 @dataclass(frozen=True)
 class FusedMoETmMXFP4BuildSpec(BuildSpec[FusedMoETmMXFP4Impl]):
@@ -150,3 +165,4 @@ class FusedMoETmMXFP4BuildSpec(BuildSpec[FusedMoETmMXFP4Impl]):
     act_func: Callable | None
     # Module path carried for routing logs only.
     prefix: str = ''
+    ep: int = 1

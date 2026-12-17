@@ -614,6 +614,14 @@ class Linear:
         exec_plan._impl = impl
         return exec_plan, out, out_scales
 
+    def set_measure(self, measure: bool) -> None:
+        """Select measurement (``True``) or cache-reuse (``False``) dispatch."""
+        self._impl.set_measure(bool(measure))
+
+    def get_tuning_seq(self) -> list[int]:
+        """Return the configured tuning batch-size sequence."""
+        return [int(v) for v in self._impl.get_tuning_seq()]
+
     def import_records(self, path: str | os.PathLike[str]) -> int:
         """Import cached kernel-selection records from a file."""
         return int(self._impl.import_records(os.fspath(path)))

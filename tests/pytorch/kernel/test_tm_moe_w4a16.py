@@ -1013,7 +1013,7 @@ def test_w4a16_update_weights_closes_partial_handles_on_failure(monkeypatch):
             raise NotImplementedError
 
         def prepare_weight(self, *args, **kwargs):
-            if len(split_handles) == 2:
+            if len(split_handles) == 1:
                 raise RuntimeError('down pack oom')
             handle = FakeHandle(f'split-{len(split_handles)}')
             split_handles.append(handle)
@@ -1027,8 +1027,9 @@ def test_w4a16_update_weights_closes_partial_handles_on_failure(monkeypatch):
     impl = tm_mod.TurbomindMoeW4A16Impl(top_k=1, num_experts=2, hidden_dim=16, ffn_dim=16, group_size=16)
     with pytest.raises(RuntimeError, match='down pack oom'):
         impl.update_weights(*_dummy_tensors())
-    assert len(split_handles) == 2 and all(h.closed for h in split_handles)
-    assert impl._w_gate is None and impl._w_up is None and impl._w_down is None and impl._published is False
+    assert len(split_handles) == 1 and all(h.closed for h in split_handles)
+    assert impl._w13 is None and impl._w_gate is None and impl._w_up is None and impl._w_down is None
+    assert impl._published is False
 
     # Fused path: w13 succeeds, down fails.
     fused_handle = FakeHandle('fused')

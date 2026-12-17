@@ -32,6 +32,7 @@ logger = get_logger('lmdeploy')
 # First-fallback reasons already warned at WARNING level (see
 # _build_linear_tm_gemm); repeats log at debug to avoid per-layer spam.
 _fallback_reasons_warned: set[str] = set()
+_MAX_EXEC_PLAN_CACHE_SIZE = 2048
 
 if TYPE_CHECKING:
     from lmdeploy.turbomind.linear import Linear, Weight
@@ -80,11 +81,41 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         self._published = False
         self._ready_event: torch.cuda.Event | None = None
         self._ready_waited_streams: set[int] = set()
+        self._exec_plan_cache: dict[tuple[int, torch.dtype, int], object] = {}
+        self._weight_version: int = 0
+
+    def clear_exec_plan_cache(self) -> None:
+        """Clear cached execution plans (e.g. after autotuning)."""
+        self._exec_plan_cache.clear()
+
+    def tm_tune_targets(self) -> list[dict]:
+        """Return the packed dense GEMM target for startup autotuning."""
+        if self._weight is None or self._linear is None:
+            return []
+        dtype = self._compute_dtype or torch.float16
+        return [{
+            'kind': 'dense',
+            'linear': self._linear,
+            'weight': self._weight,
+            'k': int(self.in_features),
+            'n': int(self.out_features),
+            'dtype': dtype,
+            'key': (
+                'dense',
+                'w4a16',
+                int(self.in_features),
+                int(self.out_features),
+                int(self.group_size),
+                self.fusion_type,
+                str(dtype),
+            ),
+        }]
 
     def _release(self, retire_sync: bool = True):
         weight, self._weight = self._weight, None
         self._ready_event = None
         self._ready_waited_streams.clear()
+        self._exec_plan_cache.clear()
         if weight is None:
             self._linear = None
             return
@@ -195,6 +226,8 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         self._linear = linear
         self._weight = weight
         self._compute_dtype = compute_dtype
+        self._weight_version += 1
+        self._exec_plan_cache.clear()
         return qweight, scales, qzeros, bias
 
     def forward(
@@ -249,7 +282,13 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         if not x.is_contiguous():
             x = x.contiguous()
 
-        exec_plan = linear.get_exec_plan(x, weight)
+        cache_key = (x.shape[0], x.dtype, self._weight_version)
+        exec_plan = self._exec_plan_cache.get(cache_key)
+        if exec_plan is None:
+            if len(self._exec_plan_cache) >= _MAX_EXEC_PLAN_CACHE_SIZE:
+                self._exec_plan_cache.clear()
+            exec_plan = linear.get_exec_plan(x, weight)
+            self._exec_plan_cache[cache_key] = exec_plan
         out, _ = linear(x, weight, exec_plan=exec_plan)
 
         # The kernel has no epilogue bias. Add it per layer in python.

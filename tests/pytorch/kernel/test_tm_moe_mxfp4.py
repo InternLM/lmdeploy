@@ -548,7 +548,7 @@ def test_mxfp4_update_weights_closes_partial_handles_on_failure(monkeypatch):
             return SimpleNamespace(shape_constraints=((32, 32), (32, 32)))
 
         def prepare_weight(self, *args, **kwargs):
-            if len(created) == 2:
+            if len(created) == 1:
                 raise RuntimeError('down pack oom')
             h = FakeHandle()
             created.append(h)
@@ -570,5 +570,6 @@ def test_mxfp4_update_weights_closes_partial_handles_on_failure(monkeypatch):
             torch.zeros(2, 64, 2, dtype=torch.uint8),
             None,
         )
-    assert len(created) == 2 and all(h.closed for h in created)
-    assert impl._w_gate is None and impl._w_up is None and impl._w_down is None and impl._published is False
+    assert len(created) == 1 and all(h.closed for h in created)
+    assert impl._w13 is None and impl._w_gate is None and impl._w_up is None and impl._w_down is None
+    assert impl._published is False
