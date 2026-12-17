@@ -1587,6 +1587,8 @@ def get_workerid(worker_id: str | None) -> int:
 def get_pr_workerid(worker_id: str | None, tp: int) -> str:
     """Map a PR test worker to a GPU slot in its runner's container."""
     first_gpu = int(os.environ.get('PR_E2E_FIRST_GPU', '6'))
+    if tp <= 0 or first_gpu < 0 or first_gpu % tp:
+        raise ValueError(f'PR_E2E_FIRST_GPU ({first_gpu}) must be a non-negative multiple of positive TP ({tp}).')
     return f'gw{first_gpu // tp + get_workerid(worker_id)}'
 
 

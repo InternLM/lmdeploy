@@ -30,7 +30,8 @@ env:
 jobs:
   pr_functions_test:
     runs-on: [self-hosted, linux-a100-pr-4gpu]
-    timeout-minutes: 120
+    # Container startup can wait up to 120 minutes for the shared GPU pool.
+    timeout-minutes: 270
     env:
       RUN_ID: pr_${{ github.run_id }}_${{ github.run_attempt }}
       PR_E2E_FIRST_GPU: '0'
@@ -51,7 +52,7 @@ jobs:
         shell: bash
         run: |
           devices=$(nvidia-smi --query-gpu=uuid --format=csv,noheader)
-          count=$(printf '%s\n' "$devices" | wc -l)
+          count=$(awk 'NF { ++count } END { print count + 0 }' <<< "$devices")
           if [[ "$count" -ne 4 ]]; then
             echo "::error::Expected four GPUs in the PR job container, found $count."
             exit 1
