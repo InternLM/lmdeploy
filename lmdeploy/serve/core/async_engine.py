@@ -460,7 +460,13 @@ class AsyncEngine:
         """Determine the generation configuration."""
         gen_config = deepcopy(gen_config) or GenerationConfig()
         gen_config.convert_stop_bad_words_to_ids(self.tokenizer)
-        gen_config.stop_token_ids = gen_config.stop_token_ids or self.stop_words
+        # Request-level stop words add to the chat template's stop words instead of
+        # replacing them.
+        stop_token_ids = list(gen_config.stop_token_ids or [])
+        for token_id in self.stop_words or []:
+            if token_id not in stop_token_ids:
+                stop_token_ids.append(token_id)
+        gen_config.stop_token_ids = stop_token_ids or None
         gen_config.update_from_hf_gen_cfg(self.hf_gen_cfg, self.tokenizer.eos_token_id)
         if not gen_config.do_sample:
             # greedy decode
