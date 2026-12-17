@@ -367,3 +367,23 @@ def test_generate_nonempty_input_logprobs_stream():
     assert body.count('"routed_experts":[[[0,1]],[[2,3]]]') == 1
     assert body.count('\ndata: ') == 1
     assert body.endswith('data: [DONE]\n\n')
+
+
+class _StopCaptureEngine(_DecodeEngine):
+
+    def __init__(self):
+        super().__init__()
+        self.seen_stop_words = None
+
+    async def preprocess(self, **kwargs):
+        self.seen_stop_words = kwargs['gen_config'].stop_words
+        return SimpleNamespace(input_token_len=2)
+
+
+def test_generate_normalizes_scalar_stop_to_list():
+    engine = _StopCaptureEngine()
+    context = _ServerContext(engine.backend_config, async_engine=engine)
+    generate = _make_generate(context)
+    request = GenerateReqInput(input_ids=[1, 2], max_tokens=1, stop='END')
+    asyncio.run(generate(request, raw_request=_RawRequest()))
+    assert engine.seen_stop_words == ['END']
