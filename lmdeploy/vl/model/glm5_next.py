@@ -230,8 +230,12 @@ class GLM5NextVisionModel(VisionModel):
                    *, image_tokens_expanded: bool = False):
         mm_items = self.collect_multimodal_items(messages)
         modalities = {item[0] for item in mm_items}
-        if image_tokens_expanded and modalities != {Modality.IMAGE}:
-            raise ValueError('image_tokens_expanded requires static images only')
+        if image_tokens_expanded:
+            if modalities != {Modality.IMAGE}:
+                raise ValueError('image_tokens_expanded requires static images only')
+            # Native GLM can encode video frames with the image ID; check the raw placeholder instead.
+            if self.input_video_token_id != self.image_token_id and self.input_video_token_id in input_prompt:
+                raise ValueError('Expanded image-only input_ids contain a video token.')
         if self.backend == 'pytorch' and modalities == {Modality.IMAGE}:
             return self._preprocess_images([item[1] for item in mm_items], input_prompt, mm_processor_kwargs,
                                            image_tokens_expanded)

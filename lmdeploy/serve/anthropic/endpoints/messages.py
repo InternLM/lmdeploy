@@ -90,7 +90,9 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             chat_template_kwargs=template_kwargs,
         )
         try:
-            pd_options = parse_pd_request(await raw_request.json(), server_context.async_engine)
+            pd_options = parse_pd_request(
+                await raw_request.json(), server_context.async_engine,
+                expanded_image_ids=request.input_ids if request.image_tokens_expanded else None)
             chat_runner = await ChatRunner.prepare(
                 server_context,
                 openai_request,

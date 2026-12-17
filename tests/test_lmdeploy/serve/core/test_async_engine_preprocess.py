@@ -363,7 +363,7 @@ def expanded_image_case():
     model = Qwen3_5Model.__new__(Qwen3_5Model)
     model.processor = Qwen3VLProcessor(tokenizer=tokenizer, image_processor=Qwen2VLImageProcessor(patch_size=16),
                                        video_processor=Qwen3VLVideoProcessor())
-    model.mm_tokens = MultimodalSpecialTokens(image_token=image_token, image_token_id=7)
+    model.mm_tokens = MultimodalSpecialTokens(image_token=image_token, image_token_id=7, video_token_id=8)
     encoder = ImageEncoder.__new__(ImageEncoder)
     encoder.model, encoder.executor, encoder._uses_new_preprocess = model, None, True
     engine = _engine(MultimodalProcessor(None, BaseChatTemplate(), vl_encoder=encoder, backend='pytorch'))
@@ -407,6 +407,8 @@ def test_expanded_image_spans_checked_before_generate_stream(expanded_image_case
     with TestClient(app) as client:
         bad = client.post('/generate', json=dict(payload, input_ids=[19] + [7] * 5 + [23] + [7] * 5 + [29]))
         assert bad.status_code == 400 and 'image[0]' in bad.json()['message']
+        orphan = client.post('/generate', json=dict(payload, input_ids=[*good, 8]))
+        assert orphan.status_code == 400 and 'video token' in orphan.json()['message']
         engine.generate.assert_not_called()
         assert not engine.session_mgr.sessions
         ok = client.post('/generate', json=dict(payload, input_ids=good))

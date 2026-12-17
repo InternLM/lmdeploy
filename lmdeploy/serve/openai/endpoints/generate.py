@@ -6,7 +6,7 @@ from contextlib import aclosing
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
@@ -222,7 +222,7 @@ def register(router: APIRouter, server_context) -> None:
                         routed_experts=routed_experts if res.finish_reason is not None else None,
                         prompt_token_ids=prompt_ids if first else None)
                     first = False
-                    yield trace_frame(f'data: {response_json.model_dump_json()}\n\n', response_json)
+                    yield trace_frame(f'data: {response_json.to_wire_json()}\n\n', response_json)
             except RequestError as e:
                 error_payload = {'error': request_error_payload(e)}
                 yield trace_frame(f'data: {json.dumps(error_payload, ensure_ascii=False)}\n\n', error_payload)
@@ -274,8 +274,9 @@ def register(router: APIRouter, server_context) -> None:
                                                            request.top_logprobs_num)
                                       if request.top_logprobs_num else None)
 
-            return create_generate_response(
+            response = create_generate_response(
                 res, text, output_ids, output_token_logprobs or None, input_token_logprobs, output_top_logprobs,
                 input_top_logprobs, routed_experts=res.routed_experts, prompt_token_ids=prompt_ids)
+            return Response(content=response.to_wire_json(), media_type='application/json')
 
         return await _inner_call()

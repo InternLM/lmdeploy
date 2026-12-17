@@ -136,6 +136,13 @@ class VisionModel(ABC):
         New-style models inherit this implementation. Legacy models override with `def preprocess(self, messages)`.
         """
 
+        if image_tokens_expanded:
+            # The HF processor sees synthetic image placeholders, not these submitted IDs.
+            for modality in (Modality.VIDEO, Modality.AUDIO, Modality.TIME_SERIES):
+                token = self.mm_tokens.get_token_id_by_modality(modality)
+                if token is not None and token != self.mm_tokens.image_token_id and token in input_prompt:
+                    raise ValueError(f'Expanded image-only input_ids contain a {modality.value} token.')
+
         mm_items = self.collect_multimodal_items(messages)
 
         raw_images, raw_videos, video_metadatas = [], [], []

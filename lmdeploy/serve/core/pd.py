@@ -18,7 +18,8 @@ class PDRequest(BaseModel):
     migration_request: MigrationRequest | None = None
 
 
-def parse_pd_request(body: dict, engine: AsyncEngine, *, allow_legacy: bool = False) -> dict:
+def parse_pd_request(body: dict, engine: AsyncEngine, *, allow_legacy: bool = False,
+                     expanded_image_ids: list[int] | None = None) -> dict:
     """Validate PD admission before creating a session.
 
     Only Chat and Completions expose the legacy cache ownership contract.
@@ -48,6 +49,10 @@ def parse_pd_request(body: dict, engine: AsyncEngine, *, allow_legacy: bool = Fa
         raise RequestError(ErrorCode.INVALID_REQUEST,
                            'Speculative decoding requires a v4 PD handoff with draft token IDs.')
     if migration is not None and migration.handoff is not None:
+        if expanded_image_ids is not None and (
+                not migration.handoff.multimodal_spans or expanded_image_ids != migration.prompt_token_ids):
+            raise RequestError(ErrorCode.INVALID_REQUEST,
+                               'Expanded input_ids must match the multimodal Prefill handoff prompt_token_ids.')
         if (migration.prompt_token_ids is not None
                 and len(migration.prompt_token_ids) != migration.handoff.prompt_token_count):
             raise RequestError(ErrorCode.INVALID_REQUEST,

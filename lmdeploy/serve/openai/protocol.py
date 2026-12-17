@@ -5,7 +5,7 @@ import time
 from typing import Any, Literal
 
 import shortuuid
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, model_serializer
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field
 
 
 class ErrorResponse(BaseModel):
@@ -671,13 +671,9 @@ class GenerateReqOutput(BaseModel):
     meta_info: GenerateReqMetaOutput
     prompt_token_ids: list[int] | None = None
 
-    @model_serializer(mode='wrap')
-    def _serialize(self, handler):
-        data = handler(self)
-        # Legacy responses omit this key, but keep null fields in meta_info.
-        if self.prompt_token_ids is None:
-            data.pop('prompt_token_ids', None)
-        return data
+    def to_wire_json(self) -> str:
+        # Exclude only the absent extension; serialize large scoring arrays directly to JSON.
+        return self.model_dump_json(exclude={'prompt_token_ids'} if self.prompt_token_ids is None else None)
 
 
 class AbortRequest(BaseModel):

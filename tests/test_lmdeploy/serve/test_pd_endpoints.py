@@ -109,6 +109,21 @@ def test_prefill_and_decode_keep_native_protocol(api, path, payload):
             assert field in response.json()
 
 
+@pytest.mark.parametrize('path', ['/v1/chat/completions', '/v1/messages'])
+@pytest.mark.parametrize('submitted', [[1, 7, 3], [2, 7, 7]])
+def test_expanded_decode_rejects_different_submitted_ids_before_stream(api, path, submitted):
+    client, engine = api
+    migration = dict(protocol=2, remote_engine_id='prefill', remote_session_id=1,
+                     handoff=dict(HANDOFF, multimodal_spans=[(1, 3, 'image', 'hash')]),
+                     prompt_token_ids=[1, 7, 7])
+    payload = dict(model='model', messages=[], image_data=['unused.png'], max_tokens=3, stream=True,
+                   image_tokens_expanded=True, migration_request=migration)
+    response = client.post(path, json=dict(payload, input_ids=submitted))
+    assert response.status_code == 400 and 'handoff prompt_token_ids' in response.text
+    assert not engine.calls and not engine.session_mgr.sessions
+    assert client.post(path, json=dict(payload, input_ids=[1, 7, 7])).status_code == 200
+
+
 @pytest.mark.parametrize('path,payload', CASES)
 def test_invalid_pd_control_never_starts_generation(api, path, payload):
     client, engine = api
