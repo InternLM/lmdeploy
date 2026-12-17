@@ -87,6 +87,7 @@ wscripts/
 # Outputs and logs
 *.txt
 !requirements/*.txt
+!requirements/docker/*.txt
 *.log
 *.out
 *.csv
