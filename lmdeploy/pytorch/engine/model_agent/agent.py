@@ -41,6 +41,7 @@ from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
 from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
 from lmdeploy.pytorch.spec_decode import build_spec_agent
+from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch, PackedVerification
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.strategies import build_strategy_factory
 from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
@@ -164,6 +165,8 @@ class BatchedOutputs:
     pd_state_ids: torch.Tensor | None = None
     dp_schedule_round: int | None = None
     pd_forward_id: int | None = None
+    verified_lengths: torch.Tensor | None = None
+    av_capacities: torch.Tensor | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -522,6 +525,10 @@ class BaseModelAgent:
         self.agent_strategy = self.strategy_factory.build_model_agent_strategy()
         self.sampling_strategy = self.strategy_factory.build_sampling_strategy()
 
+        self.packed_verification = None
+        if getattr(specdecode_config, 'enable_adaptive_verification', False):
+            self.packed_verification = PackedVerification(specdecode_config.num_speculative_tokens + 1)
+
         # spec decoding
         self.spec_agent = build_spec_agent(specdecode_config,
                                            backend_config,
@@ -642,10 +649,25 @@ class BaseModelAgent:
             torch.cuda.synchronize()
             logger.debug('Warmup prefill done.')
 
+    def _decode_warmup_variants(self):
+        runner = self.patched_model
+        backend = getattr(runner, 'backend_config', None)
+        if (getattr(self, 'packed_verification', None) is not None
+                and backend is not None
+                and backend.device_type == 'cuda' and backend.eager_mode):
+            # Eager GLM still has two KPool paths even without graph capture.
+            variants = getattr(runner.get_model(), 'get_decode_warmup_variants', None)
+            if variants is not None:
+                return variants()
+        return runner.get_decode_warmup_variants()
+
     def warmup(self):
         """warmup."""
         from lmdeploy.pytorch.envs import skip_warmup
+        packed = getattr(self, 'packed_verification', None)
         if skip_warmup:
+            if packed is not None:
+                raise ValueError('Adaptive verification needs warmup measurements. Set LMDEPLOY_SKIP_WARMUP=0.')
             if self.rank == 0:
                 logger.warning('Engine warmup is skipped. Set LMDEPLOY_SKIP_WARMUP=0 to enable warmup.')
             return
@@ -667,10 +689,16 @@ class BaseModelAgent:
 
             # warmup decoding(with cuda graph)
             capture_batch_sizes = self.patched_model.get_capture_batch_sizes()
+            if packed is not None and not capture_batch_sizes:
+                capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
             if self.cache_config.role == EngineRole.Prefill:
                 # do not warmup decoding for prefill engine
                 capture_batch_sizes = []
+            if packed is not None:
+                packed.warmup_target(self, capture_batch_sizes)
+                # Also capture the regular full-block graph. AV can use it
+                # when every live replica admits every draft at the same cost.
             for num_tokens in tqdm(capture_batch_sizes, desc='Warming up decoding', disable=self.rank != 0):
                 inputs = self.inputs_strategy.make_dummy(num_tokens,
                                                          is_decoding=True,
@@ -682,13 +710,18 @@ class BaseModelAgent:
                     inputs.build_dp_meta([num_tokens] * world_size)
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
-                for overrides in self.patched_model.get_decode_warmup_variants():
+                for overrides in self._decode_warmup_variants():
                     self._forward_impl(inputs, decode_warmup_kwargs=overrides)
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
             # warmup draft model
             self.spec_agent.warmup(max_batches, self.model_config)
+            if packed is not None:
+                packed.finish_warmup(self)
+                if self.need_output:
+                    logger.info('DFlash2 Adaptive Verification: fixed D=%d, packed graph sizes=%s.',
+                                packed.width - 1, packed.graphs)
         elapsed_seconds = time.perf_counter() - warmup_start
         if self.rank == 0:
             logger.info(f'Engine warmup completed in {elapsed_seconds:.2f} seconds.')
@@ -875,7 +908,8 @@ class BaseModelAgent:
             yield handle
 
     @record_function('prepare_dp')
-    async def _prepare_dp_v1(self, inputs: ModelInputs):
+    async def _prepare_dp_v1(self, inputs: ModelInputs,
+                             verification: PackedBatch | None = None):
         """Prepare dp.
 
         If all inputs are dummy inputs, skip forward. If any of the inputs is prefill, then do prefill. Set padding
@@ -917,18 +951,20 @@ class BaseModelAgent:
             dp_forward_meta.enable_microbatch = enable_microbatch
         group = self.dist_ctx.cpu_group
         device = 'cpu'
+        fields = dp_forward_meta.values(
+            is_spec_enabled=is_spec_enabled,
+            is_microbatch_enabled=is_microbatch_enabled,
+            is_block_spec_enabled=is_block_spec_enabled,
+        )
         gathered_meta = DistGatherScalar(
-            dp_forward_meta.values(
-                is_spec_enabled=is_spec_enabled,
-                is_microbatch_enabled=is_microbatch_enabled,
-                is_block_spec_enabled=is_block_spec_enabled,
-            ),
+            fields if verification is None else fields + verification.values(),
             world_size,
             device=device,
             group=group,
         )
+        gathered = (await gathered_meta.async_wait()).cpu()
         gathered_meta = GatheredDPForwardMeta.from_values(
-            (await gathered_meta.async_wait()).cpu(),
+            gathered[:, :len(fields)],
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
             is_block_spec_enabled=is_block_spec_enabled,
@@ -945,6 +981,9 @@ class BaseModelAgent:
         if is_all_dummy:
             return None, is_all_sleeping
 
+        if verification is not None:
+            inputs = verification.resolve(inputs, gathered_meta, gathered[:, len(fields):])
+
         # pad batch size for decoding
         all_num_tokens = gathered_meta.all_num_tokens
         trace_admission = self.rank == 0 and logger.isEnabledFor(logging.DEBUG)
@@ -957,8 +996,10 @@ class BaseModelAgent:
                 logger.debug('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
                              self._dp_schedule_round, time.time(), sum(prefill), all_num_tokens)
         if global_is_decoding:
-            padding_batch_size = max(all_num_tokens)
-            padding_batch_size = self.spec_agent.get_padding_batch_size(padding_batch_size)
+            if verification is None:
+                padding_batch_size = self.spec_agent.get_padding_batch_size(max(all_num_tokens))
+            else:
+                padding_batch_size = max(all_batch_sizes) if verification.full_block else max(all_num_tokens)
             meta = self.patched_model.get_meta()
             meta.padding_batch_size = padding_batch_size
             logger.debug(f'padding_batch_size={padding_batch_size}')
@@ -1049,7 +1090,8 @@ class BaseModelAgent:
                                             return_ce_loss: bool = False,
                                             seq_length: torch.Tensor = None,
                                             all_routed_experts: Any = None,
-                                            extra_inputs: ExtraInputs = None):
+                                            extra_inputs: ExtraInputs = None,
+                                            verification: PackedBatch | None = None):
         """Step postprocess with output."""
         rank = self.rank
         logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
@@ -1066,6 +1108,14 @@ class BaseModelAgent:
         with self._broadcast_next_token(next_token_ids, extra_inputs, enable=need_broadcast_next):
             logger.debug(f'<ForwardTask> rank[{rank}]: synchronize token ids')
 
+        # DFlash2 rejection already finalized the output tokens and length.
+        # Stage the next budget before enqueueing the independent draft work.
+        stop = None
+        if verification is not None and inputs.is_decoding and not inputs.is_dummy:
+            stop = stopping_criteria.step(next_token_ids, sampling_inputs.stop_words, inputs=inputs,
+                                          extra_inputs=extra_inputs)
+            verification.stage_budget(stop[2])
+
         extra_inputs = await self.spec_agent.async_model_forward(inputs, extra_inputs, sampling_inputs)
 
         if inputs.is_dummy:
@@ -1081,12 +1131,10 @@ class BaseModelAgent:
             logits = None
 
         # stopping criteria
-        stopped, stop_pos, stopping_criteria = stopping_criteria.step(
-            next_token_ids,
-            sampling_inputs.stop_words,
-            inputs=inputs,
-            extra_inputs=extra_inputs,
-        )
+        if stop is None:
+            stop = stopping_criteria.step(next_token_ids, sampling_inputs.stop_words, inputs=inputs,
+                                          extra_inputs=extra_inputs)
+        stopped, stop_pos, stopping_criteria = stop
 
         # send output
         logger.debug(f'<ForwardTask> rank[{rank}]: Output')
@@ -1253,9 +1301,18 @@ class BaseModelAgent:
         elif not inputs.is_dummy and inputs.ssm_state_meta is not None:
             raise ValueError('Compact model work requires an owner access identity on every dispatch.')
 
+        plan = None
+        if getattr(self, 'packed_verification', None) is not None:
+            plan = self.packed_verification.prepare(self, inputs, extra_inputs, stopping_criteria)
+            if dp == 1:
+                inputs = plan.pack(inputs, local=True)
+
         if dp > 1:
-            # update inputs for dp
-            inputs, is_all_sleeping = await self._prepare_dp_v1(inputs)
+            # Resolve the per-replica budgets in the existing metadata gather.
+            if plan is None:
+                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs)
+            else:
+                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, plan)
             # skip dummy forward.
             if inputs is None:
                 start_kv_connector_save(self.kv_connector, connector_step)
@@ -1298,6 +1355,9 @@ class BaseModelAgent:
             return_logits=return_logits or return_ce_loss,
             cache_inputs=cache_inputs,
         )
+
+        if plan is not None:
+            inputs = plan.restore(inputs)
 
         if inputs.is_dummy and not self.spec_agent.is_enabled():
             # skip dummy forward output
@@ -1351,7 +1411,9 @@ class BaseModelAgent:
 
         logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
         seq_length = output.get('seq_length', inputs.seq_length)
-        last_logits = self._slice_outs(logits, seq_length)
+        # The packed logits already contain exactly the admitted positions.
+        last_logits = (logits if getattr(extra_inputs, 'verification_layout', None) is not None
+                       else self._slice_outs(logits, seq_length))
         extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
         model_metas = output.get('model_metas')
 
@@ -1379,6 +1441,7 @@ class BaseModelAgent:
                     seq_length=seq_length,
                     all_routed_experts=all_routed_experts,
                     extra_inputs=extra_inputs,
+                    verification=plan,
                 ))
         else:
             batched_output = None
@@ -1395,6 +1458,9 @@ class BaseModelAgent:
                     sampling_inputs,
                     need_broadcast_next,
                 ))
+
+        if plan is not None:
+            plan.complete(extra_inputs, batched_output, stopping_criteria)
 
         if cache_inputs is not None and cache_inputs.decode_save_plan is not None:
             self._save_decode_checkpoints(cache_inputs, inputs, batched_output)

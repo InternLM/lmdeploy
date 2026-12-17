@@ -7,7 +7,13 @@ from datetime import datetime
 
 import numpy as np
 
-from lmdeploy.metrics.stats import IterationStats, RequestStats, SchedulerStats, SpeculativeDecodingStats
+from lmdeploy.metrics.stats import (
+    IterationStats,
+    RequestStats,
+    SchedulerStats,
+    SpeculativeDecodingStats,
+    format_spec_acceptance_rates,
+)
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -48,6 +54,7 @@ class LoggingStatLogger(StatLoggerBase):
         self.num_draft_tokens: int = 0
         self.num_accepted_tokens: int = 0
         self.num_accepted_tokens_per_pos: np.ndarray = None
+        self.num_draft_tokens_per_pos: np.ndarray = None
 
     def record_schedule(self, stats: SchedulerStats):
         self.last_scheduler_stats = stats
@@ -65,10 +72,12 @@ class LoggingStatLogger(StatLoggerBase):
             return
         if self.num_accepted_tokens_per_pos is None:
             self.num_accepted_tokens_per_pos = np.zeros(stats.num_spec_tokens)
+            self.num_draft_tokens_per_pos = np.zeros(stats.num_spec_tokens)
         self.num_drafts += stats.num_drafts
         self.num_draft_tokens += stats.num_draft_tokens
         self.num_accepted_tokens += stats.num_accepted_tokens
         self.num_accepted_tokens_per_pos += stats.num_accepted_tokens_per_pos
+        self.num_draft_tokens_per_pos += stats.num_draft_tokens_per_pos
 
     def record_finish(self, stats: RequestStats):
         pass
@@ -84,8 +93,7 @@ class LoggingStatLogger(StatLoggerBase):
         # conventionally, mean acceptance length includes the bonus token
         mean_acceptance_length = 1 + (self.num_accepted_tokens / self.num_drafts)
 
-        acceptance_rates = self.num_accepted_tokens_per_pos / self.num_drafts
-        rates_str = ', '.join(f'{p:.3f}' for p in acceptance_rates)
+        rates_str = format_spec_acceptance_rates(self.num_accepted_tokens_per_pos, self.num_draft_tokens_per_pos)
 
         log_msg = ('SpecDecoding metrics: '
                    f'Draft acceptance rate: {draft_acceptance_rate:.2f}%, '
@@ -282,7 +290,7 @@ class PrometheusStatLogger(StatLoggerBase):
         #   1 + rate(accepted_tokens) / rate(drafts)
         self.counter_spec_decode_num_drafts = prometheus_client.Counter(
             name='lmdeploy:spec_decode_num_drafts_total',
-            documentation='Number of speculative decoding drafts.',
+            documentation='Number of speculative decoding request steps, including steps with zero verified drafts.',
             labelnames=labelnames).labels(*labelvalues)
 
         self.counter_spec_decode_num_draft_tokens = prometheus_client.Counter(
@@ -300,6 +308,11 @@ class PrometheusStatLogger(StatLoggerBase):
             documentation='Number of accepted speculative decoding tokens per draft position.',
             labelnames=labelnames + ['position'])
         self.counter_spec_decode_num_accepted_tokens_per_pos: dict[int, prometheus_client.Counter] = {}
+        self.counter_spec_decode_num_draft_tokens_per_pos_base = prometheus_client.Counter(
+            name='lmdeploy:spec_decode_num_draft_tokens_per_pos_total',
+            documentation='Number of verified draft tokens per position.',
+            labelnames=labelnames + ['position'])
+        self.counter_spec_decode_num_draft_tokens_per_pos: dict[int, prometheus_client.Counter] = {}
         self.spec_decode_labelvalues = labelvalues
 
         self.gauge_spec_decode_mean_accept_rate = prometheus_client.Gauge(
@@ -547,13 +560,18 @@ class PrometheusStatLogger(StatLoggerBase):
                 labelvalues = self.spec_decode_labelvalues + [str(pos)]
                 counter = self.counter_spec_decode_num_accepted_tokens_per_pos_base.labels(*labelvalues)
                 self.counter_spec_decode_num_accepted_tokens_per_pos[pos] = counter
+                verified = self.counter_spec_decode_num_draft_tokens_per_pos_base.labels(*labelvalues)
+                self.counter_spec_decode_num_draft_tokens_per_pos[pos] = verified
                 gauge = self.gauge_spec_decode_per_position_accept_rate_base.labels(*labelvalues)
                 self.gauge_spec_decode_per_position_accept_rate[pos] = gauge
             self.counter_spec_decode_num_accepted_tokens_per_pos[pos].inc(num_accepted_tokens)
             per_pos_accepted_tokens = self._get_counter_value(
                 self.counter_spec_decode_num_accepted_tokens_per_pos[pos])
+            verified = self.counter_spec_decode_num_draft_tokens_per_pos[pos]
+            verified.inc(float(stats.num_draft_tokens_per_pos[pos]))
+            count = self._get_counter_value(verified)
             self.gauge_spec_decode_per_position_accept_rate[pos].set(
-                per_pos_accepted_tokens / num_drafts)
+                per_pos_accepted_tokens / count if count else float('nan'))
 
 
 def build_buckets(mantissa_lst: list[int], max_value: int) -> list[int]:

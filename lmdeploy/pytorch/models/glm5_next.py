@@ -34,7 +34,7 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_write_token_cache_cuda,
 )
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
-from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
+from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer, kpool_all_fit_limit
 from lmdeploy.pytorch.consts import (
     GDN_REPLAY_CURSOR_CACHE_NAME,
     GLM5_KDA_CONV_STATE,
@@ -900,6 +900,13 @@ class Glm5NextLinearAttention(nn.Module):
             conv_state, recurrent_state = None, past_key_value
         else:
             conv_state, recurrent_state = past_key_value
+        packed = getattr(kda_metadata, 'packed_state', None)
+        if packed is not None:
+            # Only the existing indexed recurrence requires a rectangular
+            # input. Padded destinations have been disabled in its bank.
+            mixed_qkv = mixed_qkv.index_select(1, packed.expand)
+            raw_gate = raw_gate.index_select(1, packed.expand)
+            raw_beta = raw_beta.index_select(1, packed.expand)
         core_output = self.kda(
             mixed_qkv=mixed_qkv,
             raw_gate=raw_gate,
@@ -915,6 +922,8 @@ class Glm5NextLinearAttention(nn.Module):
             head_dim=self.head_dim,
             lower_bound=self.lower_bound,
         )
+        if packed is not None:
+            core_output = core_output.index_select(1, packed.compact)
         norm_gate = norm_gate.unflatten(-1,
                                         (self.local_num_heads, self.head_dim))
         output_shape = core_output.shape
@@ -1093,9 +1102,14 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             key = self.indexer.project_key(hidden_states)[0]
             score = self.indexer.project_compress_score(hidden_states)[0]
             cache = self.indexer.get_block_cache()
+            packed = getattr(attn_metadata, 'packed_state', None)
+            if packed is not None:
+                key, score, q, kv, starts, blocks = packed.kpool_inputs(key, score)
+            else:
+                q, kv = attn_metadata.q_seqlens, attn_metadata.kv_seqlens
+                starts, blocks = attn_metadata.cu_seqlens_q, attn_metadata.block_offsets
             kpool_raw_decode_update_cuda(
-                key, score, *tail_state, state_ids, attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-                attn_metadata.cu_seqlens_q, cache, attn_metadata.block_offsets,
+                key, score, *tail_state, state_ids, q, kv, starts, cache, blocks,
                 self.indexer.index_kpool_compress_ape, self.index_kpool, self.indexer.scale_fmt is not None)
             return cache
         from lmdeploy.pytorch.kernels.cuda.kpool import read_raw_tail, write_raw_ring
@@ -1692,6 +1706,8 @@ class Glm5NextModel(nn.Module):
         kda_metadata = self.gated_delta_meta_builder(hidden_states.size(1),
                                       self.config.linear_conv_kernel_dim,
                                       state_ids, attn_metadata)
+        if getattr(kda_metadata, 'packed_state', None) is not None:
+            attn_metadata.packed_state = kda_metadata.packed_state
         if len(past_key_values) != len(self.layers):
             raise RuntimeError(
                 f'GLM-5.3 expects {len(self.layers)} layer caches, got {len(past_key_values)}.'
@@ -2014,8 +2030,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
             if not context.dp_meta.dp_is_decoding:
                 return False
             bound = context.dp_meta.max_kv_seqlen
-        pool = self.config.index_kpool
-        return bound is not None and 0 < bound and bound // pool <= self.config.index_topk // pool
+        return bound is not None and 0 < bound <= kpool_all_fit_limit(self.config)
 
     def prepare_inputs_for_generation(
         self,

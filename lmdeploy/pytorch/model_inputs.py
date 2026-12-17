@@ -266,6 +266,10 @@ class ModelInputs:
     # -1 keeps the cursor, 0 resets to zero state, >0 reads a checkpoint.
     ssm_source_state_ids: torch.Tensor | None = None
 
+    # Each packed AV query is a one-token causal attention row. Keep the
+    # original request boundaries for recurrent states and raw KPool writes.
+    packed_q_lengths: torch.Tensor | None = None
+
     def __post_init__(self):
         ids = self.ssm_source_state_ids
         if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
@@ -416,6 +420,7 @@ class StepContext:
     # Full-graph device scalar: zero for dummy DP steps, otherwise the
     # unpadded token count. Its address stays fixed while replay values change.
     moe_valid_token_count: torch.Tensor | None = None
+    packed_q_lengths: torch.Tensor | None = None
 
     @classmethod
     def new(
@@ -483,6 +488,7 @@ class StepContext:
             state_offsets=inputs.state_offsets,
             ssm_state_meta=inputs.ssm_state_meta,
             ssm_prefill_meta=inputs.ssm_prefill_meta,
+            packed_q_lengths=inputs.packed_q_lengths,
             target_hidden_states=inputs.target_hidden_states,
             target_inputs_embeds=inputs.target_inputs_embeds,
             mrope_position_ids=inputs.mrope_pos_ids,
