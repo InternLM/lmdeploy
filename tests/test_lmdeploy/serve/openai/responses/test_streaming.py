@@ -325,6 +325,58 @@ def test_responses_streaming_tool_call_events(sse_payloads):
     assert payloads[-1]['response']['output'][0]['status'] == 'completed'
 
 
+@pytest.mark.parametrize(('finish_reason', 'terminal_event', 'expected_statuses'), [
+    ('length', 'response.incomplete', ['completed', 'incomplete']),
+    ('stop', 'response.completed', ['completed', 'completed']),
+])
+def test_responses_streaming_truncated_tool_call_is_incomplete(finish_reason, terminal_event, expected_statuses,
+                                                               sse_payloads):
+    request = ResponsesRequest(model='fake-model', input='Hi there', stream=True)
+
+    class _TruncatedToolParser:
+        reasoning_tokens = 0
+
+        def stream_chunk(self, delta_text: str, delta_token_ids: list[int], **kwargs):
+            return [(
+                DeltaMessage(
+                    role='assistant',
+                    tool_calls=[
+                        DeltaToolCall(index=0, id='call_123',
+                                      function=DeltaFunctionCall(name='search', arguments='{"query": "lmdeploy"}')),
+                        DeltaToolCall(index=1, id='call_456',
+                                      function=DeltaFunctionCall(name='weather', arguments=delta_text)),
+                    ],
+                ),
+                True,
+            )]
+
+    async def _result_generator():
+        yield SimpleNamespace(
+            response='{"city": "Par' if finish_reason == 'length' else '{"city": "Paris"}',
+            token_ids=[101],
+            input_token_len=8,
+            generate_token_len=1,
+            finish_reason=finish_reason,
+        )
+
+    async def _collect_events():
+        return [
+            event async for event in stream_response(
+                _parsed_stream(_result_generator(), _TruncatedToolParser()),
+                request=request,
+                model_name='fake-model',
+                created_time=123,
+            )
+        ]
+
+    payloads = sse_payloads(asyncio.run(_collect_events()))
+    done_items = [payload['item'] for payload in payloads if payload['type'] == 'response.output_item.done']
+
+    assert [item['status'] for item in done_items] == expected_statuses
+    assert payloads[-1]['type'] == terminal_event
+    assert [item['status'] for item in payloads[-1]['response']['output']] == expected_statuses
+
+
 @pytest.mark.parametrize(('parallel_tool_calls', 'expected_call_ids'), [
     (False, ['call_123']),
     (None, ['call_123', 'call_456']),
