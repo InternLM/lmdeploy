@@ -622,6 +622,26 @@ def test_prepare_inputs_prefill_final_chunk_consumes_chunk_model_metas():
     assert agent._prev_chunk_output is None
 
 
+def test_prepare_inputs_prefill_skips_delta_without_decode_state():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.ssm_state_cursor = None
+    agent._prev_chunk_output = None
+    reindexed = []
+    agent.step_inputs = SimpleNamespace(model_inputs=None, reindex=reindexed.append)
+    inputs = SimpleNamespace(is_chunk=False, is_first_chunk=False, is_last_chunk=False,
+                             ssm_state_meta=None, ssm_prefill_meta=None, ssm_source_state_ids=None)
+
+    delta = object()
+    agent._prepare_inputs_prefill(inputs, delta=delta)
+    assert reindexed == []
+
+    agent.step_inputs.model_inputs = object()
+    agent._prepare_inputs_prefill(inputs, delta=delta)
+    assert reindexed == [delta]
+
+
 def test_model_agent_reset_runtime_state_discards_decode_and_chunk_carry():
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 

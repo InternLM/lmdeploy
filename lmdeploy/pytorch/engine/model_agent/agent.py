@@ -971,9 +971,10 @@ class BaseModelAgent:
     ):
         """Prepare prefill inputs."""
 
-        if delta is not None:
-            # update decoding inputs with delta
-            # for second round chat
+        # delta shrinks the retained decoding state of the previous turn; skip
+        # when no state exists (a chunked prefill can be aborted before the
+        # first merge_prefill, leaving a delta but nothing to reindex).
+        if delta is not None and self.step_inputs.model_inputs is not None:
             self.step_inputs.reindex(delta)
 
         if inputs.is_first_chunk:
