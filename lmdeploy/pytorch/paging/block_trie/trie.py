@@ -229,7 +229,10 @@ class BlockTrie:
     @staticmethod
     def _hash_block(token_ids: np.ndarray, extra_identity: PrefixCacheExtraIdentity):
         """Hash token ids plus non-token cache identity for trie lookup."""
-        return hash(('random', tuple(token_ids), extra_identity))
+        # Hash one buffer instead of boxing every token. Equal IDs must share a
+        # key even when a caller supplies a different integer dtype or stride.
+        token_bytes = np.asarray(token_ids, dtype=np.int64).tobytes()
+        return hash(('random', token_bytes, extra_identity))
 
     @staticmethod
     def _node_matches_block(node: Node, token_ids: np.ndarray, extra_identity: PrefixCacheExtraIdentity):
