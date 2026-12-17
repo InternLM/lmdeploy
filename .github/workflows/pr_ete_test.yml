@@ -31,7 +31,7 @@ env:
 jobs:
   pr_functions_test:
     runs-on: [self-hosted, linux-a100-pr-2gpu]
-    # Dedicated 2-GPU runners avoid pool waits; allow headroom for concurrent builds and up to 60m shared-pool waits.
+    # Dedicated 2-GPU runners avoid pool waits; allow headroom for concurrent builds.
     timeout-minutes: 180
     env:
       RUN_ID: pr_${{ github.run_id }}_${{ github.run_attempt }}
@@ -73,12 +73,12 @@ jobs:
         run: |
           python3 -m pip list
           lmdeploy check_env
-          mkdir ${{env.REPORT_DIR}} -p
-          mkdir ${{env.SERVER_LOG}} -p
-          echo "starttime=$(date +%s)" > ${{env.REPORT_DIR}}/status.txt
+          rm -rf "${REPORT_DIR:?}"
+          mkdir -p "$REPORT_DIR" "$SERVER_LOG"
+          echo "starttime=$(date +%s)" > "$REPORT_DIR/status.txt"
       - name: Test lmdeploy - func
         run: |
-          pytest autotest -m 'pr_test and tp2' -k 'not test_quantization_awq_pr' -x --alluredir=${{env.REPORT_DIR}} --clean-alluredir
+          pytest autotest -m 'pr_test and tp2' -k 'not test_quantization_awq_pr' -x --alluredir="$REPORT_DIR"
           pytest autotest -m 'pr_test and tp1' -n 2 -x --alluredir=${{env.REPORT_DIR}}
       - name: Test restful server - pytorch Qwen3.5-35B-A3B
         run: |
@@ -224,7 +224,7 @@ jobs:
       - name: Clear workfile
         if: always()
         run: |
-          if [ -f "$REPORT_DIR/status.txt" ]; then
+          if [ -d "$REPORT_DIR" ]; then
             echo "status=done" >> "$REPORT_DIR/status.txt"
           fi
           export workdir=$(pwd)
