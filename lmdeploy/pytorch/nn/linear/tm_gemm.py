@@ -145,7 +145,7 @@ class TmGemmLinearMixin:
         qweight, scales, qzeros, bias = self.impl.update_weights(self.qweight, self.scales, self.qzeros, self.bias)
         self.register_all_parameters(qweight, scales, qzeros, bias)
 
-    def sleep_release(self, level: int = 1):
+    def sleep_release(self, level: int = 1, retire_sync: bool = True):
         """Release native and, for level 2, host packing storages.
 
         Level-1 wakeup re-packs from the CPU-direct storages. Level 2 rebuilds the model, so retaining those storages
@@ -153,7 +153,7 @@ class TmGemmLinearMixin:
         """
         if not isinstance(self.impl, TurbomindGemmW4A16Impl):
             return
-        self.impl.sleep_release()
+        self.impl.sleep_release(retire_sync=retire_sync)
         if level == 2 and self.cpu_resident:
             for name in ('qweight', 'scales', 'qzeros'):
                 param = self._parameters.get(name)

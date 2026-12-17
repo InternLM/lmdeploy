@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import importlib
+import inspect
 import json
 import logging
 import time
@@ -2056,16 +2057,36 @@ class BaseModelAgent:
             with torch.inference_mode():
                 target.load_weights(iter(renamed))
 
-    def _finalize_updated_weights(self):
+    def _finalize_updated_weights(self, *, reset_graph: bool = True):
         """Finalize module-specific weights and invalidate captured graphs."""
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
+        targets = list(filter(None, [model, spec_model]))
+
+        def _cuda_param_ptrs(target):
+            named_params = getattr(target, 'named_parameters', None)
+            if named_params is None:
+                return None
+            ptrs = {
+                ('p', name): param.data_ptr()
+                for name, param in named_params()
+                if param is not None and not param.is_meta and getattr(param, 'is_cuda', False)
+            }
+            named_bufs = getattr(target, 'named_buffers', None)
+            if named_bufs is not None:
+                for name, buf in named_bufs():
+                    if buf is not None and not buf.is_meta and getattr(buf, 'is_cuda', False):
+                        ptrs[('b', name)] = buf.data_ptr()
+            return ptrs
+
+        before_ptrs = None if reset_graph else [_cuda_param_ptrs(t) for t in targets]
         try:
-            for target in filter(None, [model, spec_model]):
-                # retire_sync=False: the walk pre-syncs once for the whole model
-                # instead of every TurboMind module syncing the device before
-                # closing its old handle (~2 device-wide syncs per module on
-                # RLHF-scale hot updates).
+            # Release existing TurboMind packed handles up front with one
+            # device-wide sync (retire_sync=False per module) instead of
+            # syncing before each module retires its old handle during
+            # process_weights_after_loading.
+            self._tm_sleep_release(1)
+            for target in targets:
                 process_weights_after_loading(target)
                 torch.cuda.synchronize()
         except Exception:
@@ -2074,16 +2095,25 @@ class BaseModelAgent:
             # Invalidate the graphs before raising so a failed update can
             # never replay freed memory; serving falls back to eager on the
             # mixed per-layer state until the operator discards or reloads.
-            self.reset_graph_runner()
+            if not reset_graph and before_ptrs is not None:
+                reset_graph = any(
+                    bp is not None and _cuda_param_ptrs(t) != bp for t, bp in zip(targets, before_ptrs))
+            if reset_graph:
+                self.reset_graph_runner()
             raise
-        # FusedMoE finalization may replace Parameter objects, and TurboMind
-        # repacking closes the native allocations that captured graphs still
-        # reference, so graphs must be dropped and recaptured before the
-        # next replay.
-        self.reset_graph_runner()
+        if not reset_graph and before_ptrs is not None:
+            reset_graph = any(
+                bp is not None and _cuda_param_ptrs(t) != bp for t, bp in zip(targets, before_ptrs))
+        # FusedMoE finalization may replace Parameter storage pointers, and
+        # TurboMind repacking closes the native allocations that captured
+        # graphs still reference, so graphs must be dropped and recaptured
+        # before the next replay.
+        if reset_graph:
+            self.reset_graph_runner()
+        return reset_graph
 
     def _advance_version_and_warmup(self, reason: str = 'weights', version: str | None = None,
-                                    local_error: str | None = None):
+                                    local_error: str | None = None, *, warmup: bool = True):
         """Publish the RL Store weight version, then refresh PCG warmup.
 
         All engine-owned update channels (checkpoint-engine IPC, the NCCL
@@ -2098,6 +2128,8 @@ class BaseModelAgent:
         barrier indefinitely.
         """
         self._advance_rl_store_weight_version(reason=reason, version=version, local_error=local_error)
+        if local_error is not None or not warmup:
+            return
         # PCG serving never captures missing plans. An active PCG runner must
         # be refreshed here; a sleeping runner has no cache arena and is
         # warmed by KV-cache wakeup instead.
@@ -2235,7 +2267,10 @@ class BaseModelAgent:
                 return list(bucket.reconstruct_tensors())
             return [(k, _construct(v)) for k, v in weights]
 
+        needs_graph_rebuild = False
+
         def _apply_bucket():
+            nonlocal needs_graph_rebuild
             self._check_rl_store_weights_update()
             # A second update can start after a successful commit but before KV wakeup.
             if (self._rl_store_versioning_enabled()
@@ -2268,12 +2303,15 @@ class BaseModelAgent:
                     self._update_params_ipc_event.record()
 
             if request.finished:
-                # TurboMind repacking closes the native allocations that
-                # captured graphs still reference, so graphs must be dropped
-                # and recaptured before the next replay.
-                self._finalize_updated_weights()
-                self._update_params_ipc_event = None
-                self._update_params_ipc_tensor = None
+                # Only models with TurboMind modules drop native allocations on
+                # repack and need captured graphs invalidated/re-warmed here;
+                # plain BF16/FP8 models keep the pre-stack path.
+                needs_graph_rebuild = bool(self._tm_sleep_modules(filter(None, [model, spec_model])))
+                try:
+                    needs_graph_rebuild = bool(self._finalize_updated_weights(reset_graph=needs_graph_rebuild))
+                finally:
+                    self._update_params_ipc_event = None
+                    self._update_params_ipc_tensor = None
 
             torch.cuda.empty_cache()
 
@@ -2288,7 +2326,9 @@ class BaseModelAgent:
                 # failed before loading a tensor (e.g. malformed per-rank IPC).
                 local_error = f'{type(e).__name__}: {e}'
             if request.finished:
-                self._advance_version_and_warmup(version=request.weight_version, local_error=local_error)
+                self._advance_version_and_warmup(version=request.weight_version,
+                                                 local_error=local_error,
+                                                 warmup=needs_graph_rebuild)
 
     def init_weights_update_group(self, request: InitWeightsUpdateGroupRequest):
         """Create a NCCL process group with an external trainer for the
@@ -2387,20 +2427,51 @@ class BaseModelAgent:
             logger.exception(msg)
             return False, msg
 
-    @torch.inference_mode()
+    @staticmethod
+    def _tm_sleep_modules(targets):
+        """Return modules exposing a TurboMind ``sleep_release`` hook."""
+        modules = []
+        for target in targets:
+            modules_fn = getattr(target, 'modules', None)
+            if modules_fn is None:
+                continue
+            for mod in modules_fn():
+                if getattr(mod, 'sleep_release', None) is not None:
+                    modules.append(mod)
+        return modules
+
+    @staticmethod
+    def _has_published_tm_weight(mod) -> bool:
+        """Return whether a TM module may still own a live native handle."""
+        impl = getattr(mod, 'impl', None)
+        if impl is None:
+            return True
+        return bool(getattr(impl, '_published', False) or getattr(impl, '_weight', None) is not None)
+
+    @staticmethod
+    def _call_sleep_release(hook, level: int, retire_sync: bool):
+        """Invoke ``sleep_release`` passing ``retire_sync`` when accepted."""
+        params = inspect.signature(hook).parameters
+        if 'retire_sync' in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            hook(level, retire_sync=retire_sync)
+        else:
+            hook(level)
+
     def _tm_sleep_release(self, level: int):
         """Release TurboMind packing resources before the model moves.
 
         Level 1 retains host packing buffers for wakeup. Level 2 rebuilds the model and therefore releases them with the
         packed native handles.
         """
-        model = self.patched_model.get_model()
+        model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
-        for target in filter(None, [model, spec_model]):
-            for mod in target.modules():
-                hook = getattr(mod, 'sleep_release', None)
-                if hook is not None:
-                    hook(level)
+        mods = self._tm_sleep_modules(filter(None, [model, spec_model]))
+        if not mods:
+            return
+        if any(self._has_published_tm_weight(mod) for mod in mods):
+            torch.cuda.synchronize()
+        for mod in mods:
+            self._call_sleep_release(mod.sleep_release, level, retire_sync=False)
 
     def _tm_sleep_wakeup(self):
         """Restore and re-pack TurboMind weights after the model is back."""
@@ -2412,6 +2483,7 @@ class BaseModelAgent:
                 if hook is not None:
                     hook()
 
+    @torch.inference_mode()
     async def sleep(self, level: int = 1):
         """Sleep."""
         if self.memdecode_agent is not None:
@@ -2419,35 +2491,40 @@ class BaseModelAgent:
         self.state.is_sleeping = True
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()
-        device = 'cpu' if level == 1 else 'meta'
-        # Stop producers of GPU work and wait for queued work before closing the
-        # connector threads that still reference registered cache addresses.
-        self.shutdown_kv_connector()
-        self._close_pd_runtime()
-        self._advance_rl_store_weight_version(reason='sleep')
-        self.cache_engine = None
-        self.pd_runtime = None
-        self.state_cache_engine = None
-        self.reset_graph_runner()
-        self._tm_sleep_release(level)
-        model = self.patched_model.get_model()
-        model.to(device=device, non_blocking=True)
+        # PyTorch's ``@torch.inference_mode()`` decorator wraps coroutine
+        # creation rather than execution; enter the context explicitly after
+        # ``await`` so inference mode is active during offload without leaking
+        # across concurrent event-loop tasks.
+        with torch.inference_mode():
+            device = 'cpu' if level == 1 else 'meta'
+            # Stop producers of GPU work and wait for queued work before closing the
+            # connector threads that still reference registered cache addresses.
+            self.shutdown_kv_connector()
+            self._close_pd_runtime()
+            self._advance_rl_store_weight_version(reason='sleep')
+            self.cache_engine = None
+            self.pd_runtime = None
+            self.state_cache_engine = None
+            self.reset_graph_runner()
+            self._tm_sleep_release(level)
+            model = self.patched_model.get_model()
+            model.to(device=device, non_blocking=True)
 
-        spec_model = self.spec_agent.get_model()
-        if spec_model is not None:
-            self.spec_agent.cache_engine = None
-            spec_model.to(device=device, non_blocking=True)
+            spec_model = self.spec_agent.get_model()
+            if spec_model is not None:
+                self.spec_agent.cache_engine = None
+                spec_model.to(device=device, non_blocking=True)
 
-        torch.cuda.synchronize()
-        mega_moe = getattr(model, 'mega_moe', None)
-        if mega_moe is not None:
-            mega_moe.release_workspaces()
-        self.reset_runtime_state()
-        # force clean _update_params_ipc tensor and event after all gpu jobs done
-        self._update_params_ipc_tensor = None
-        self._update_params_ipc_event = None
-        torch.cuda.empty_cache()
-        self.state.to_sleep.clear()
+            torch.cuda.synchronize()
+            mega_moe = getattr(model, 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.release_workspaces()
+            self.reset_runtime_state()
+            # force clean _update_params_ipc tensor and event after all gpu jobs done
+            self._update_params_ipc_tensor = None
+            self._update_params_ipc_event = None
+            torch.cuda.empty_cache()
+            self.state.to_sleep.clear()
 
     def _rebuild_models_after_level2_sleep(self):
         """Rebuild models, cache bindings, and graph runners in that order."""
