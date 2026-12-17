@@ -207,7 +207,7 @@ if _TRITON_AVAILABLE:
                         if draft_prob > 0 and target_prob / draft_prob >= uniform:
                             tl.store(output + pos, draft_id)
                         else:
-                            rejected_pos = pos.to(tl.int32)
+                            rejected_pos = tl.cast(pos, tl.int32)
                 if rejected_pos < 0:
                     tl.store(output + count, tl.load(bonus_token_ids_ptr + req_idx))
                 tl.store(rejected_positions_ptr + req_idx, rejected_pos)
