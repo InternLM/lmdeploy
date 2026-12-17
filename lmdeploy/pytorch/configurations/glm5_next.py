@@ -37,6 +37,13 @@ _GLM5_FULL_LAYER_TYPES = frozenset({
 })
 
 
+def kpool_all_fit_limit(config) -> int:
+    """Largest KV bound whose complete KPool groups fit the dense top-k
+    path."""
+    pool = config.index_kpool
+    return (config.index_topk // pool + 1) * pool - 1
+
+
 def update_cache_config(cache_config):
     """Keep the 64-token MLA / 16-entry KPool owner under one allocator
     reference."""

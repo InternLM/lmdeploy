@@ -50,7 +50,7 @@ _GLOBAL_FIELDS = frozenset({
 })
 
 
-def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int) -> SamplingInputs:
+def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int, layout=None) -> SamplingInputs:
     """Expand per-batch SamplingInputs to per-token by repeating each batch
     element num_tokens times via repeat_interleave.
 
@@ -70,6 +70,14 @@ def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int) ->
         k = f.name
         v = getattr(sampling_inputs, k)
         if isinstance(v, torch.Tensor):
+            if layout is not None:
+                v = v.index_select(0, layout.rows)
+                if k == 'random_offsets':
+                    v = v + layout.columns
+                elif k == 'num_ignore_eos':
+                    v = v - layout.columns
+                out_dict[k] = v
+                continue
             v = v.repeat_interleave(num_tokens, dim=0)
             if k == 'random_offsets':
                 # Each token position needs a different offset for
@@ -86,7 +94,7 @@ def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int) ->
             v = type(v)(_item for elem in v for _item in [elem] * num_tokens)
         out_dict[k] = v
 
-    out_dict['batch_size'] = sampling_inputs.batch_size * num_tokens
+    out_dict['batch_size'] = layout.rows.numel() if layout is not None else sampling_inputs.batch_size * num_tokens
     return SamplingInputs(**out_dict)
 
 
@@ -117,6 +125,8 @@ class SpecModelAgent(BaseSpecModelAgent):
         self.rejection_sampler = RejectionSampler(backend_config.device_type)
         self.proposer = build_specdecode_proposer(specdecode_config, device=device)
         self.proposer.model_loader_extra_config = backend_config.model_loader_extra_config
+        self.adaptive_verification = getattr(specdecode_config, 'enable_adaptive_verification', False)
+        self.proposer.adaptive_verification = self.adaptive_verification
         self.proposer.guided_helper = self.guided_helper
 
         # make dummy meta
@@ -360,12 +370,21 @@ class SpecModelAgent(BaseSpecModelAgent):
                 )
             return new_extra_inputs
 
-        num_expand_sampling = 1 if not model_inputs.is_decoding else self.num_spec_tokens + 1
-        expanded_sampling_inputs = _expand_sampling_inputs(sampling_inputs, num_expand_sampling)
+        num_expand_sampling = self.num_spec_tokens + 1 if model_inputs.is_decoding else 1
         guided_helper = self.guided_helper
         guided_helper.cleanup_sessions(sampling_inputs.session_to_cleanup)
         guided_processors = guided_helper.get_processors(
             sampling_inputs.session_ctx, sampling_inputs.response_formats)
+        layout = getattr(extra_inputs, 'verification_layout', None)
+        # Full admission is already contiguous. Stateful processors still
+        # require one entry per original position for partial admission.
+        if layout is not None and layout.full:
+            layout = None
+        packed = layout is not None and not guided_processors and not any(sampling_inputs.logits_processors or ())
+        if layout is not None and not packed:
+            target_logits = target_logits.index_select(0, layout.restore.flatten())
+        expanded_sampling_inputs = _expand_sampling_inputs(
+            sampling_inputs, num_expand_sampling, layout if packed else None)
 
         if model_inputs.is_decoding:
             if guided_processors:
@@ -382,8 +401,17 @@ class SpecModelAgent(BaseSpecModelAgent):
                 )
                 processed_logits, raw_logprobs = await logits_processor(target_logits)
 
-            processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
             sampler_kwargs = {}
+            sampler = self.rejection_sampler
+            if not packed:
+                processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
+            if layout is not None:
+                sampler_kwargs['layout'] = layout
+                if packed and sampling_inputs.max_top_k != 1:
+                    sampler = sampler.forward_packed
+                    sampler_kwargs['request_inputs'] = sampling_inputs
+                if packed and raw_logprobs is not None:
+                    raw_logprobs = raw_logprobs.index_select(0, layout.restore.flatten())
             if extra_inputs.proposal is not None:
                 extra_inputs.proposal.validate(extra_inputs.output_draft_token_ids,
                                               model_inputs.input_ids.reshape(batch_size, -1),
@@ -396,7 +424,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 if is_dflash2(getattr(getattr(self.specdecode_config, 'model_config', None), 'hf_config', None)):
                     raise RuntimeError('DFlash2 verification is missing its matching proposal q.')
             output_token_ids, num_rejected_tokens, next_token_ids = (
-                self.rejection_sampler(
+                sampler(
                     processed_logits,
                     extra_inputs.output_draft_token_ids,
                     expanded_sampling_inputs,
@@ -644,6 +672,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                 dist.barrier(group=self.draft_dist_ctx.cpu_group)
 
             capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
+            adaptive = getattr(self, 'adaptive_verification', False)
+            if adaptive and not capture_batch_sizes:
+                capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
 
             def _make_dummy(batch_size: int,
@@ -679,6 +710,20 @@ class SpecModelAgent(BaseSpecModelAgent):
                     else:
                         execution = f'CUDA graph buckets {sorted(selector_graphs)}' if selector_graphs else 'eager'
                     logger.info('DFlash2 selector execution: %s', execution)
+                if adaptive:
+                    from .packed_verification import median_latency
+                    self.context_costs = {}
+                    self.projection_costs = {}
+                    self.profile_costs = {}
+                    hidden_size = self.proposer.get_target_hidden_size(target_model_config)
+                    width = self.num_spec_tokens + 1
+                    for batch in capture_batch_sizes:
+                        inputs = _make_dummy(batch, True, width, hidden_size)
+                        extra = ARSpecExtraInputs(next_token_ids=inputs.input_ids.new_zeros(batch),
+                                                  target_hidden_states=inputs.target_hidden_states)
+                        fn = partial(self.proposer.materialize_context, inputs, extra, cache_engine)
+                        fn()
+                        self.context_costs[batch, width] = median_latency(fn)
                 for case in warmup_plan.cases:
                     inputs = _make_dummy(case.batch_size,
                                          is_decoding=case.is_decoding,
@@ -687,7 +732,13 @@ class SpecModelAgent(BaseSpecModelAgent):
                     self._build_warmup_dp_meta(inputs)
                     forward_inputs = self.proposer.prepare_warmup_forward(inputs, cache_engine)
                     if forward_inputs is not None:
-                        self._forward_impl(forward_inputs)
+                        out = self._forward_impl(forward_inputs)
+                        if adaptive and case.is_decoding:
+                            key = case.batch_size, case.max_q_seqlen
+                            self.profile_costs[key] = median_latency(partial(self._forward_impl, forward_inputs))
+                            self.projection_costs[key] = self.proposer.profile_head(
+                                out['hidden_states'], case.batch_size, case.max_q_seqlen - 1)
+                        del out
                     torch.cuda.synchronize()
                 return
 

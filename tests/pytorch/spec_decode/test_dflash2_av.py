@@ -1,0 +1,136 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from argparse import ArgumentParser
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector, DFlash2SelectorGraph
+from lmdeploy.pytorch.spec_decode.proposers.dflash import admission_features
+
+
+def test_adaptive_verification_is_opt_in():
+    from lmdeploy.cli.utils import ArgumentHelper, get_speculative_config
+    from lmdeploy.messages import SpeculativeConfig
+
+    parser = ArgumentParser()
+    ArgumentHelper.add_spec_group(parser)
+    args = ['--speculative-algorithm', 'dflash', '--speculative-dflash-block-size', '8']
+    flag = '--enable-adaptive-verification'
+    assert not get_speculative_config(parser.parse_args(args)).enable_adaptive_verification
+    enabled = get_speculative_config(parser.parse_args([*args, flag]))
+    assert enabled.enable_adaptive_verification and enabled.num_speculative_tokens == 7
+    with pytest.raises(ValueError, match='requires --speculative-algorithm'):
+        get_speculative_config(parser.parse_args([flag]))
+    for method in ('dspark', 'mtp'):
+        with pytest.raises(ValueError, match='requires the dflash method'):
+            SpeculativeConfig(method=method, enable_adaptive_verification=True)
+    with pytest.raises(ValueError, match='positive integer'):
+        SpeculativeConfig(method='dflash', num_speculative_tokens=0, enable_adaptive_verification=True)
+
+
+def test_sampling_admission_does_not_depend_on_previous_draws():
+    # Conditional selector scores after the first position depend on the draw.
+    features = torch.tensor([[2., -4., 1.], [2., 5., -9.], [3., 1., 0.]])
+    mixed = admission_features(features, torch.tensor([False, False, True]))
+    torch.testing.assert_close(mixed[:2], torch.full((2, 3), 2.))
+    torch.testing.assert_close(mixed[2], features[2])
+    torch.testing.assert_close(admission_features(features), features[:, :1].expand_as(features))
+
+
+def _selector(adaptive, device='cpu'):
+    cfg = SimpleNamespace(hidden_size=8, vocab_size=16, adaptive_verification=adaptive,
+                          dflash_config={'selector_rank': 4, 'selector_top_k': 4})
+    selector = CandidateSelector(cfg, dtype=torch.float32, device=device)
+    for parameter in selector.parameters():
+        parameter.data.normal_(std=.1)
+    return selector
+
+
+def test_conditional_confidence_temperature_ties_and_invalid():
+    scores = torch.tensor([[[1., 1., 1.], [100., 40., 0.], [7., -torch.inf, -torch.inf],
+                            [0., 0., 2.], [4., torch.nan, 0.], [4., torch.inf, 0.], [-torch.inf] * 3]])
+    temperature = torch.tensor([.5, 0., 2.])
+    feature = _selector(True)._confidence_feature(scores.expand(3, -1, -1), temperature)
+    expected = torch.tensor([[0., 40., 40., v] for v in [4., 2., 1.]])
+    expected[2, 1] = 30.
+    expected[:, [0, 3]] -= torch.tensor(2.).log()
+    torch.testing.assert_close(feature[:, :4], expected)
+    assert feature[:, 4:].isnan().all()
+
+
+@pytest.mark.parametrize('adaptive,top_k', [(True, 4), (True, 1), (False, 4)])
+@pytest.mark.parametrize('steps', [5, 7])
+@torch.inference_mode()
+def test_selector_replay_matches_padded_selection_on_cpu(monkeypatch, adaptive, top_k, steps):
+    import lmdeploy.pytorch.nn.multinomial_sampling as sampling
+
+    # Exercise the same mixed-policy inputs without a device-specific sampler.
+    def sample(scores, seeds, offsets, order):
+        idx = (seeds + offsets) % scores.size(-1)
+        return order.gather(-1, idx[:, None]).squeeze(-1)
+
+    monkeypatch.setattr(sampling, 'multinomial_sampling', sample)
+    torch.manual_seed(91)
+    selector = _selector(adaptive)
+    selector.top_k = top_k
+    graph = DFlash2SelectorGraph(selector, 4, steps, 8, 16, torch.float32, torch.bfloat16, 'cpu')
+
+    def replay():
+        graph.outputs = graph._run()
+
+    graph.graph = SimpleNamespace(replay=replay)
+    if adaptive:
+        assert graph.logits is None
+        assert graph.candidates.shape == graph.unary.shape == (4, steps, top_k)
+        addresses = graph.candidates.data_ptr(), graph.unary.data_ptr()
+    previous = None
+    for n in (4, 1, 3, 2):
+        rows = torch.arange(n)
+        logits = torch.randn(n, steps, 16)
+        logits[:, :, :2] = 3.  # Also cover ties after FP32 to BF16 conversion.
+        args = (torch.randn(n, steps, 8), logits, rows, torch.ones(n), rows % 2 == 0, rows + 13, rows + 9)
+        actual = graph.replay(*args)
+        expected = selector.select(args[0], logits.bfloat16(), *args[2:])
+        torch.testing.assert_close(actual, expected)
+        if adaptive:
+            assert addresses == (graph.candidates.data_ptr(), graph.unary.data_ptr())
+        if previous is not None:
+            torch.testing.assert_close(*previous, atol=0, rtol=0)
+        previous = actual, tuple(value.clone() for value in actual)
+
+
+def test_output_owner_stages_remaining_budget_before_drafting():
+    import asyncio
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs, ARSpecStoppingCriteria
+
+    # An anchor-only row and a row stopped by EOS in an accepted prefix.
+    ids = torch.tensor([[3, -1, -1], [4, 5, 6]])
+    extra = ARSpecExtraInputs(output_token_ids=ids, num_rejected_tokens=torch.tensor([2, 0]))
+    staged = []
+
+    async def draft(*args):
+        assert len(staged) == 1
+        assert staged[0].num_appendable_ids.tolist() == [4, 0]
+        return extra
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank, agent.dist_ctx = 0, None
+    agent.async_sampling_logits = AsyncMock(return_value=(torch.tensor([3, 6]), None, ids, extra))
+    agent._broadcast_next_token = lambda *args, **kwargs: nullcontext()
+    agent._commit_mtp_replayssm = lambda *args: None
+    agent.agent_strategy = SimpleNamespace(make_extra_outputs=lambda _: None)
+    agent.spec_agent = SimpleNamespace(async_model_forward=draft, post_broadcast=lambda *args: nullcontext(),
+                                       is_enabled=lambda: True)
+    result = asyncio.run(agent._step_postprocess_with_output(
+        last_logits=None, logits=None, inputs=SimpleNamespace(is_decoding=True, is_dummy=False),
+        sampling_inputs=SimpleNamespace(stop_words=torch.tensor([[5], [5]])),
+        stopping_criteria=ARSpecStoppingCriteria(num_appendable_ids=torch.tensor([5, 5])),
+        model_metas=None, need_broadcast_next=False, extra_inputs=extra,
+        verification=SimpleNamespace(stage_budget=staged.append)))
+    assert result[2] is staged[0]
+    assert result[-1].stop_pos.tolist() == [-1, 1]

@@ -99,9 +99,12 @@ def get_speculative_config(args):
             model=args.speculative_draft_model,
             num_speculative_tokens=args.speculative_num_draft_tokens,
             dflash_block_size=dflash_block_size,
+            enable_adaptive_verification=getattr(args, 'enable_adaptive_verification', False),
         )
     elif dflash_block_size is not None:
         raise ValueError('--speculative-dflash-block-size requires --speculative-algorithm dflash.')
+    elif getattr(args, 'enable_adaptive_verification', False):
+        raise ValueError('--enable-adaptive-verification requires --speculative-algorithm dflash.')
     return speculative_config
 
 
@@ -919,6 +922,9 @@ class ArgumentHelper:
                                 type=int,
                                 default=1,
                                 help='The number of speculative tokens to generate per step')
+
+        spec_group.add_argument('--enable-adaptive-verification', action='store_true',
+                                help='Verify a per-request prefix of each fixed DFlash2 proposal on Sage2.1-Flash.')
 
         spec_group.add_argument(
             '--speculative-dflash-block-size',

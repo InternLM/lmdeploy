@@ -75,7 +75,12 @@ class ExecutorBase:
             specdecode_config is not None
             and specdecode_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'))
         self._validate_compact_state_config()
-        from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store, validate_dflash2_prefix_config
+        from lmdeploy.pytorch.spec_decode.dflash_utils import (
+            uses_paired_dflash2_store,
+            validate_dflash2_prefix_config,
+            validate_packed_dflash2_target,
+        )
+        validate_packed_dflash2_target(model_config, specdecode_config)
         if validate_dflash2_prefix_config(model_config, cache_config, dist_config, specdecode_config):
             # The target builder cannot see the external draft architecture.
             # Replace its conservative method-only rejection after pair validation.
