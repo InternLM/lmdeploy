@@ -105,6 +105,18 @@ def test_build_generation_config_from_merged_values():
     assert gen_config.do_sample is True
 
 
+def test_build_generation_config_extra_kwargs_override_defaults():
+    request = CompletionRequest(model='test', prompt='hello')
+    gen_config = build_generation_config(
+        request,
+        {'temperature': 0.7, 'stop_words': ['<|end|>']},
+        stop_words=['</s>'],
+    )
+
+    assert gen_config.temperature == 0.7
+    assert gen_config.stop_words == ['</s>']
+
+
 def test_build_generation_config_max_new_tokens_defaults_to_none():
     request = CompletionRequest(model='test', prompt='hello')
     gen_config = build_generation_config(request, {})
