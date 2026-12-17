@@ -127,7 +127,7 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
         # while a concurrent forward may run on any engine stream.
         self._published = False
         self._ready_event: torch.cuda.Event | None = None
-        self._ready_waited = False
+        self._ready_waited_streams: set[int] = set()
         # None means the fusion probe has not run yet. False is sticky: the
         # SM86 u4 families have no gated-silu block, and re-probing on every
         # hot update would waste a failed pack.
@@ -158,15 +158,18 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
         """Split one stacked expert tensor into its per-expert views."""
         return [tensor[expert] for expert in range(tensor.shape[0])]
 
-    def _release(self):
+    def _release(self, retire_sync: bool = True):
         weights = (self._w_gate, self._w_up, self._w_down, self._w13)
         self._w_gate = self._w_up = self._w_down = self._w13 = None
+        self._ready_event = None
+        self._ready_waited_streams.clear()
         if all(weight is None for weight in weights):
             self._linear = None
             return
-        # Forward is asynchronous and may use any engine stream. Release the
-        # prepared weights only after all device work completes.
-        torch.cuda.synchronize()
+        if retire_sync:
+            # Forward is asynchronous and may use any engine stream. Release the
+            # prepared weights only after all device work completes.
+            torch.cuda.synchronize()
         for weight in weights:
             if weight is not None:
                 weight.close()
@@ -205,9 +208,12 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
             raise RuntimeError(
                 'TurboMind grouped MoE channel is unavailable on this installation.'
             ) from err
-        # Retire the previous handles only after the channel check: a failed
-        # update keeps serving the previous good weights instead of leaving
-        # the layer handle-less ("update_weights() must run before forward").
+        # Retire the previous handles only after the channel check: an
+        # unavailable channel keeps serving the previous good weights. Release
+        # happens before packing to avoid holding 2x packed expert VRAM; if
+        # packing fails past this point, any intermediate handles are closed
+        # below and the layer stays handle-less until a subsequent
+        # update_weights() succeeds.
         self._release()
 
         num_words = self.ffn_dim // 8
@@ -223,75 +229,90 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
         linear = get_linear()
         dtype = self._activation_dtype
         new_w13 = new_w_gate = new_w_up = new_w_down = None
-        if self._fused_silu is None:
-            # The probe is the pack itself: families without a fusion block
-            # (SM86 u4) reject inside fuse_weight, and the fallback packing
-            # below keeps the layer on the separate w1/w3 path.
-            try:
-                new_w13 = linear.fuse_weight(
-                    (self._expert_views(gate_qweight), self._expert_views(up_qweight)),
-                    plan=self._weight_plan(linear, 'silu', dtype),
-                    scales=(self._expert_views(gate_scales), self._expert_views(up_scales)),
-                    zeros=(self._expert_views(gate_qzeros), self._expert_views(up_qzeros)),
+        ready_event: torch.cuda.Event | None = None
+        try:
+            if self._fused_silu is None:
+                # The probe is the pack itself: families without a fusion block
+                # (SM86 u4) reject inside fuse_weight, and the fallback packing
+                # below keeps the layer on the separate w1/w3 path.
+                try:
+                    new_w13 = linear.fuse_weight(
+                        (self._expert_views(gate_qweight), self._expert_views(up_qweight)),
+                        plan=self._weight_plan(linear, 'silu', dtype),
+                        scales=(self._expert_views(gate_scales), self._expert_views(up_scales)),
+                        zeros=(self._expert_views(gate_qzeros), self._expert_views(up_qzeros)),
+                    )
+                    self._fused_silu = True
+                except NotImplementedError:
+                    # Sticky: the sticky flag spares hot updates a repeated
+                    # failed pack on devices without a fused family.
+                    self._fused_silu = False
+
+            if self._fused_silu:
+                if new_w13 is None:
+                    new_w13 = linear.fuse_weight(
+                        (self._expert_views(gate_qweight), self._expert_views(up_qweight)),
+                        plan=self._weight_plan(linear, 'silu', dtype),
+                        scales=(self._expert_views(gate_scales), self._expert_views(up_scales)),
+                        zeros=(self._expert_views(gate_qzeros), self._expert_views(up_qzeros)),
+                    )
+            else:
+                plan = self._weight_plan(linear, None, dtype)
+                new_w_gate = linear.prepare_weight(
+                    self._expert_views(gate_qweight),
+                    plan=plan,
+                    scales=self._expert_views(gate_scales),
+                    zeros=self._expert_views(gate_qzeros),
                 )
-                self._fused_silu = True
-            except NotImplementedError:
-                # Sticky: the sticky flag spares hot updates a repeated
-                # failed pack on devices without a fused family.
-                self._fused_silu = False
-
-        if self._fused_silu:
-            if new_w13 is None:
-                new_w13 = linear.fuse_weight(
-                    (self._expert_views(gate_qweight), self._expert_views(up_qweight)),
-                    plan=self._weight_plan(linear, 'silu', dtype),
-                    scales=(self._expert_views(gate_scales), self._expert_views(up_scales)),
-                    zeros=(self._expert_views(gate_qzeros), self._expert_views(up_qzeros)),
+                new_w_up = linear.prepare_weight(
+                    self._expert_views(up_qweight),
+                    plan=plan,
+                    scales=self._expert_views(up_scales),
+                    zeros=self._expert_views(up_qzeros),
                 )
-        else:
-            plan = self._weight_plan(linear, None, dtype)
-            new_w_gate = linear.prepare_weight(
-                self._expert_views(gate_qweight),
-                plan=plan,
-                scales=self._expert_views(gate_scales),
-                zeros=self._expert_views(gate_qzeros),
+            new_w_down = linear.prepare_weight(
+                self._expert_views(down_qweight),
+                plan=self._weight_plan(linear, None, dtype),
+                scales=self._expert_views(down_scales),
+                zeros=self._expert_views(down_qzeros),
             )
-            new_w_up = linear.prepare_weight(
-                self._expert_views(up_qweight),
-                plan=plan,
-                scales=self._expert_views(up_scales),
-                zeros=self._expert_views(up_qzeros),
-            )
-        new_w_down = linear.prepare_weight(
-            self._expert_views(down_qweight),
-            plan=self._weight_plan(linear, None, dtype),
-            scales=self._expert_views(down_scales),
-            zeros=self._expert_views(down_qzeros),
-        )
 
-        if self._published:
-            # Hot update: a concurrent forward may execute on any engine
-            # stream. Forward reads the handle fields directly, so none of
-            # them may point at in-flight packing — publish everything only
-            # after the packing work completes.
-            torch.cuda.current_stream().synchronize()
-        else:
-            # Initial load: no forward is in flight while weights load, so
-            # the per-module sync is dropped. Record the packing completion
-            # as an event instead; the consuming stream waits on it exactly
-            # once before its first use of the handles.
-            self._ready_event = torch.cuda.Event()
-            self._ready_event.record(torch.cuda.current_stream())
-            self._ready_waited = False
-            self._published = True
+            if self._published:
+                # Hot update: a concurrent forward may execute on any engine
+                # stream. Forward reads the handle fields directly, so none of
+                # them may point at in-flight packing — publish everything only
+                # after the packing work completes.
+                torch.cuda.current_stream().synchronize()
+            else:
+                # Initial load: no forward is in flight while weights load, so
+                # the per-module sync is dropped. Record the packing completion
+                # as an event instead; each consuming stream waits on it once
+                # before its first use of the handles.
+                stream = torch.cuda.current_stream()
+                ready_event = torch.cuda.Event()
+                ready_event.record(stream)
+        except BaseException:
+            handles = (new_w13, new_w_gate, new_w_up, new_w_down)
+            if any(h is not None for h in handles) and torch.cuda.is_available():
+                try:
+                    torch.cuda.current_stream().synchronize()
+                except Exception:
+                    pass
+            for handle in handles:
+                if handle is not None:
+                    handle.close()
+            raise
 
+        self._ready_event = ready_event
+        self._ready_waited_streams = {stream.cuda_stream} if ready_event is not None else set()
+        self._published = True
         self._w13 = new_w13
         self._w_gate = new_w_gate
         self._w_up = new_w_up
         self._w_down = new_w_down
         self._linear = linear
 
-    def sleep_release(self):
+    def sleep_release(self, retire_sync: bool = True):
         """Free the packed expert handles so sleep actually releases GPU
         memory.
 
@@ -299,7 +320,8 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
         but the packed expert weights are not registered tensors and would
         otherwise stay allocated.
         """
-        self._release()
+        self._release(retire_sync=retire_sync)
+        self._published = False
 
     def forward(
         self,
@@ -312,29 +334,41 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
             raise RuntimeError('update_weights() must run before forward (TM packed expert weights missing)')
         # Initial load publishes the packed handles while their packing
         # kernels may still run on the loading stream. Wait on the recorded
-        # readiness event exactly once, before any kernel consumes them.
-        if self._ready_event is not None and not self._ready_waited:
-            self._ready_event.wait(torch.cuda.current_stream())
-            self._ready_waited = True
+        # readiness event once per consuming stream and drop it once completed.
+        ready_event = self._ready_event
+        if ready_event is not None:
+            if ready_event.query():
+                self._ready_event = None
+                self._ready_waited_streams.clear()
+            else:
+                stream = torch.cuda.current_stream()
+                if stream.cuda_stream not in self._ready_waited_streams:
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            'TurboMind MoE weight packing is still in flight '
+                            'during CUDA graph capture; run an eager warmup or '
+                            'synchronize before capturing.'
+                        )
+                    ready_event.wait(stream)
+                    self._ready_waited_streams.add(stream.cuda_stream)
         linear = self._linear
-
-        # Deferred like _get_sorted_idx in blocked_route: kernel modules
-        # import triton at module scope and fail on CPU-only installs.
-        from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul
-        from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import moe_reduce
 
         if self.renormalize:
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
         if not topk_weights.is_contiguous():
             topk_weights = topk_weights.contiguous()
 
-        in_shape = hidden_states.shape
         x = hidden_states.flatten(0, -2)
         if not x.is_contiguous():
             x = x.contiguous()
         num_tokens = x.shape[0]
         if num_tokens == 0:
-            return x.new_zeros(in_shape[:-1] + (self.hidden_dim, ))
+            return x.new_zeros((0, self.hidden_dim))
+
+        # Deferred like _get_sorted_idx in blocked_route: kernel modules
+        # import triton at module scope and fail on CPU-only installs.
+        from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul
+        from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import moe_reduce
 
         indices, offsets, sorted_routes, valid = blocked_route(topk_ids, self.num_experts)
         slots = indices.shape[0]
@@ -369,6 +403,39 @@ class TurbomindMoeW4A16Impl(FusedMoETmW4A16Impl):
         return moe_reduce(expert_out, topk_weights, fp32_acc=True)
 
 
+# Registry verdicts are deterministic per (group_size, dtype, device); cache
+# the translated constraints (matching ``tm_probe._PLAN_CONSTRAINTS_CACHE``) so
+# per-layer probes do not churn short-lived executors and device syncs.
+_MOE_PLAN_CONSTRAINTS_CACHE: dict = {}
+
+
+def _moe_registry_constraints(group_size: int, probe_dtype: torch.dtype):
+    """Return the grouped AWQ registry shape constraints, or a rejection
+    string."""
+    key = (group_size, probe_dtype, torch.cuda.current_device())
+    if key in _MOE_PLAN_CONSTRAINTS_CACHE:
+        return _MOE_PLAN_CONSTRAINTS_CACHE[key]
+
+    from lmdeploy.turbomind.linear import get_linear
+    from lmdeploy.turbomind.weight_format import AWQFormat
+
+    try:
+        plan = get_linear().get_weight_plan(
+            weight_format=AWQFormat(block_in=group_size),
+            dtype=probe_dtype,
+            grouped=True,
+        )
+    except NotImplementedError as e:
+        logger.debug('TurboMind grouped probe rejected format '
+                     f'awq group_size={group_size} dtype={probe_dtype}: {e}')
+        constraints = (f'no grouped GEMM family accepts awq group_size={group_size} '
+                       f'dtype={probe_dtype}: {e}')
+    else:
+        constraints = plan.shape_constraints
+    _MOE_PLAN_CONSTRAINTS_CACHE[key] = constraints
+    return constraints
+
+
 def turbomind_moe_support_reason(in_features: int, out_features: int, w_bit: int, group_size: int,
                                  dtype: torch.dtype | None = None) -> str | None:
     """Return why the TurboMind grouped MoE route cannot serve this expert
@@ -389,23 +456,12 @@ def turbomind_moe_support_reason(in_features: int, out_features: int, w_bit: int
     if not turbomind.is_available():
         return 'TurboMind native modules are not built'
 
-    from lmdeploy.turbomind.linear import get_linear
-    from lmdeploy.turbomind.weight_format import AWQFormat
-
     probe_dtype = torch.float16 if dtype is None else dtype
-    try:
-        plan = get_linear().get_weight_plan(
-            weight_format=AWQFormat(block_in=group_size),
-            dtype=probe_dtype,
-            grouped=True,
-        )
-    except NotImplementedError as e:
-        logger.debug('TurboMind grouped probe rejected format '
-                     f'awq group_size={group_size} dtype={probe_dtype}: {e}')
-        return f'no grouped GEMM family accepts awq group_size={group_size} ' \
-               f'dtype={probe_dtype}: {e}'
+    constraints = _moe_registry_constraints(group_size, probe_dtype)
+    if isinstance(constraints, str):
+        return constraints
 
-    (min_k, min_n), (align_k, align_n) = plan.shape_constraints
+    (min_k, min_n), (align_k, align_n) = constraints
     for name, in_features_dim, out_features_dim in (('gate_up', in_features, out_features),
                                                     ('down', out_features, in_features)):
         if in_features_dim % align_k != 0:
