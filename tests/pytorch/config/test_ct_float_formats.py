@@ -5,9 +5,18 @@ Covers the two new formats (`nvfp4-pack-quantized`, `float-quantized`) plus the 
 behavior, the quant-method dispatch matrix, and the load-time normalization guard (float lanes keep their raw checkpoint
 suffixes).
 """
-import pytest
+from types import SimpleNamespace
 
-from lmdeploy.pytorch.config import QuantizationConfig, _parse_compressed_tensors_config, _resolve_ct_fp8_layout
+import pytest
+import torch
+
+import lmdeploy.pytorch.config as pytorch_config
+from lmdeploy.pytorch.config import (
+    QuantizationConfig,
+    _parse_compressed_tensors_config,
+    _resolve_ct_fp8_layout,
+    _update_torch_dtype,
+)
 
 _NVFP4_CONFIG = {
     'quant_method': 'compressed-tensors',
@@ -304,6 +313,40 @@ class TestParse:
         config = dict(_FP8_PER_CHANNEL_CONFIG, unexpected_key={'a': 1})
         assert _parse_compressed_tensors_config(config)[2] == ['lm_head']
 
+    def test_accepts_group_level_only_format(self):
+        config = dict(_FP8_PER_CHANNEL_CONFIG)
+        config.pop('format')
+        bits, group_size, _, ct_format = _parse_compressed_tensors_config(config)
+        assert (bits, group_size, ct_format) == (8, None, 'float-quantized')
+
+    def test_rejects_conflicting_top_and_group_format(self):
+        config = dict(_FP8_PER_CHANNEL_CONFIG, format='pack-quantized')
+        with pytest.raises(ValueError, match='Conflicting compressed-tensors `format`'):
+            _parse_compressed_tensors_config(config)
+
+    @pytest.mark.parametrize('bad_act', [
+        'dynamic',
+        ['token'],
+        {'dynamic': True, 'type': 'int', 'num_bits': 8, 'strategy': 'token'},
+        {'dynamic': True, 'type': 'float', 'num_bits': 4, 'strategy': 'tensor_group'},
+        {'dynamic': True, 'type': 'float', 'num_bits': 8, 'strategy': 'tensor'},
+    ])
+    def test_rejects_invalid_dynamic_input_activations(self, bad_act):
+        config = dict(_FP8_PER_CHANNEL_CONFIG)
+        config['config_groups'] = {
+            'group_0': dict(_FP8_PER_CHANNEL_CONFIG['config_groups']['group_0'], input_activations=bad_act),
+        }
+        with pytest.raises(ValueError, match='input_activations'):
+            _parse_compressed_tensors_config(config)
+
+    def test_ct_fp8_activation_scheme_reflects_input_activations(self):
+        assert _from(_FP8_PER_CHANNEL_CONFIG).activation_scheme == 'dynamic'
+        weight_only = dict(_FP8_PER_CHANNEL_CONFIG)
+        weight_only['config_groups'] = {
+            'group_0': dict(_FP8_PER_CHANNEL_CONFIG['config_groups']['group_0'], input_activations=None),
+        }
+        assert _from(weight_only).activation_scheme is None
+
 
 class TestDispatch:
 
@@ -346,3 +389,50 @@ class TestLoadNormalize:
         assert _from(_NVFP4_CONFIG).load_normalize() is False
         assert _from(_FP8_PER_CHANNEL_CONFIG).load_normalize() is False
         assert _from(_PACK_QUANTIZED_CONFIG).load_normalize() is True
+
+
+class TestGptqConfigValidation:
+
+    @pytest.mark.parametrize('bad_group_size', [-1, 0, None, True, False, '128'])
+    def test_rejects_non_positive_group_size(self, bad_group_size):
+        with pytest.raises(ValueError, match='group_size'):
+            _from({'quant_method': 'gptq', 'bits': 4, 'group_size': bad_group_size})
+
+    def test_accepts_positive_or_default_group_size_and_null_modules_to_not_convert(self):
+        assert _from({'quant_method': 'gptq', 'bits': 4}).group_size == 128
+        assert _from({'quant_method': 'gptq', 'bits': 4, 'group_size': 32}).group_size == 32
+        qc = _from({'quant_method': 'gptq', 'bits': 4, 'group_size': 128, 'modules_to_not_convert': None})
+        assert qc.ignored_layers == []
+
+
+class TestUpdateTorchDtype:
+
+    def _pin_bf16(self, monkeypatch, supported: bool):
+        monkeypatch.setattr(torch.cuda, 'is_available', lambda: supported)
+        monkeypatch.setattr(pytorch_config, 'is_bf16_supported', lambda device_type='auto': supported)
+
+    def test_ct_fp16_force_skips_non_pack_quantized(self, monkeypatch):
+        self._pin_bf16(monkeypatch, True)
+        for qcfg in (
+            {
+                'quant_method': 'compressed-tensors',
+                'format': 'float-quantized',
+                'config_groups': {'group_0': {'weights': {'group_size': 128}}},
+            },
+            {
+                'quant_method': 'compressed-tensors',
+                'config_groups': {'group_0': {'format': 'float-quantized', 'weights': {'group_size': 128}}},
+            },
+        ):
+            cfg = SimpleNamespace(hf_config=SimpleNamespace(quantization_config=qcfg, torch_dtype='bfloat16'),
+                                  dtype=torch.bfloat16)
+            assert _update_torch_dtype(cfg, 'auto').dtype == torch.bfloat16
+
+        pack_cfg = {
+            'quant_method': 'compressed-tensors',
+            'format': 'pack-quantized',
+            'config_groups': {'group_0': {'weights': {'group_size': 128}}},
+        }
+        cfg = SimpleNamespace(hf_config=SimpleNamespace(quantization_config=pack_cfg, torch_dtype='bfloat16'),
+                              dtype=torch.bfloat16)
+        assert _update_torch_dtype(cfg, 'auto').dtype == torch.float16

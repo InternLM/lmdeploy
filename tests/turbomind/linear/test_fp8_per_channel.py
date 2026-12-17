@@ -214,3 +214,78 @@ def test_cpu_source_packing_parity(block_out):
         _, out_gpu, _ = linear.tune(x, weight_gpu)
 
     assert torch.equal(out_cpu, out_gpu), f'block_out={block_out}: CPU-source packing diverged'
+
+
+def test_converter_ct_group_format_and_group_size_validation(monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdeploy.messages import TurbomindEngineConfig
+    from lmdeploy.turbomind import converter
+
+    class _StopAfterFormats(RuntimeError):
+        pass
+
+    recorded = {}
+
+    def _capture_formats(model_format, group_size, fp8_block_out=None):
+        recorded['args'] = (model_format, group_size, fp8_block_out)
+        raise _StopAfterFormats()
+
+    monkeypatch.setattr(converter, '_build_quantized_formats', _capture_formats)
+
+    # Group-level-only format (no top-level format) is accepted consistently.
+    fp8_cfg = {
+        'quant_method': 'compressed-tensors',
+        'quantization_status': 'compressed',
+        'config_groups': {
+            'group_0': {
+                'format': 'float-quantized',
+                'targets': ['Linear'],
+                'weights': {
+                    'num_bits': 8,
+                    'type': 'float',
+                    'strategy': 'channel',
+                    'group_size': None,
+                    'dynamic': False,
+                    'symmetric': True,
+                },
+                'input_activations': None,
+                'output_activations': None,
+            },
+        },
+    }
+    hf_fp8 = SimpleNamespace(to_dict=lambda: {'quantization_config': fp8_cfg})
+    monkeypatch.setattr(converter, 'get_model_arch', lambda *_a, **_kw: ('Stub', hf_fp8))
+    with pytest.raises(_StopAfterFormats):
+        converter.get_tm_config('unused', TurbomindEngineConfig())
+    assert recorded['args'] == ('compressed-tensors', 128, 1)
+
+    # CLI group_size is validated after populating _group_size from config_groups.
+    pack_cfg = {
+        'quant_method': 'compressed-tensors',
+        'format': 'pack-quantized',
+        'quantization_status': 'compressed',
+        'config_groups': {
+            'group_0': {
+                'targets': ['Linear'],
+                'weights': {
+                    'num_bits': 4,
+                    'type': 'int',
+                    'strategy': 'group',
+                    'group_size': 128,
+                    'dynamic': False,
+                    'symmetric': True,
+                },
+                'input_activations': None,
+                'output_activations': None,
+            },
+        },
+    }
+    hf_pack = SimpleNamespace(to_dict=lambda: {'quantization_config': pack_cfg})
+    monkeypatch.setattr(converter, 'get_model_arch', lambda *_a, **_kw: ('Stub', hf_pack))
+    with pytest.raises(_StopAfterFormats):
+        converter.get_tm_config('unused', TurbomindEngineConfig(), group_size=128)
+    assert recorded['args'] == ('compressed-tensors', 128, None)
+
+    with pytest.raises(ValueError, match='mismatched quant group size'):
+        converter.get_tm_config('unused', TurbomindEngineConfig(), group_size=64)
