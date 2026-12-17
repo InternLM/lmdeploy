@@ -82,9 +82,18 @@ def test_dp_children_keep_parent_device_order(launcher, monkeypatch, devices):
     observed = []
     monkeypatch.setattr(launcher, 'serve', lambda *args, **kwargs: observed.append(os.environ['CUDA_VISIBLE_DEVICES']))
     for child in calls:
-        child.kwargs['target'](*child.kwargs['args'], **child.kwargs['kwargs'])
+        with patch.dict(os.environ):
+            child.kwargs['target'](*child.kwargs['args'], **child.kwargs['kwargs'])
     ids = devices.split(',')
     assert observed == [','.join(ids[:2]), ','.join(ids[2:])]
+
+
+@pytest.mark.parametrize('size', [4, 8])
+def test_megamoe_rejects_multiple_nodes_before_spawn(launcher, size):
+    config = PytorchEngineConfig(dp=size, ep=size, tp=1, moe_backend='deepgemm_mega_moe')
+    with pytest.raises(ValueError, match='single node'):
+        launcher.launch_server(2, 0, '/unused', config)
+    launcher.mp.Process.assert_not_called()
 
 
 @pytest.mark.parametrize('devices', [None, '6,5,4,3,2,1,0,7,9', ','.join(f'GPU-{i}' for i in reversed(range(8)))])

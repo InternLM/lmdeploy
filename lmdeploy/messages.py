@@ -478,10 +478,14 @@ class TurbomindEngineConfig:
             'invalid moe_a2a_backend'
 
 
-def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str | None) -> None:
+def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str | None, *,
+                                    moe_tp_size: int | None) -> None:
     """Validate the requested or resolved SM90 MegaMoE topology."""
     if device_type != 'cuda' or (dp, ep, tp) not in ((4, 4, 1), (8, 8, 1)):
         raise ValueError('SM90 MegaMoE requires CUDA and either DP4 + EP4 + TP1 or DP8 + EP8 + TP1.')
+    # EP partitions whole routed experts. Their FP8 scales cannot be TP-sharded.
+    if moe_tp_size not in (None, 1):
+        raise ValueError('SM90 MegaMoE requires moe_tp_size=1 for unsharded routed experts.')
 
 
 @dataclass
@@ -579,6 +583,10 @@ class PytorchEngineConfig:
         enable_eplb: enable eplb for specified model
         moe_backend: Routed MoE backend for GLM-5.3-Flash on SM90.
             DeepGEMM MegaMoE supports TP1 with DP4 + EP4 or DP8 + EP8 on one node.
+            Keep moe_tp_size unset or set it to 1. All participating GPUs need
+            mutual CUDA peer access. DP4 was tested on four H200 GPUs (141 GB each).
+            It places 72 routed experts per GPU, twice as many as DP8. Size the KV
+            cache for the available memory.
         enable_metrics: enable metrics system
         role: role of engin, options: ['Hybrid', 'Prefill',
             'Decode']. Default to `EngineRole.Hybrid`.
@@ -676,7 +684,8 @@ class PytorchEngineConfig:
         if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
             raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
         if self.moe_backend != 'default':
-            validate_sm90_mega_moe_topology(self.dp, self.ep, self.tp, self.device_type)
+            validate_sm90_mega_moe_topology(self.dp, self.ep, self.tp, self.device_type,
+                                            moe_tp_size=self.moe_tp_size)
         if self.kernel_block_size == -1:
             self.kernel_block_size = self.block_size
         assert self.dtype in ['auto', 'float16', 'bfloat16']

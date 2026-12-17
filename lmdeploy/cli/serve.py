@@ -187,7 +187,9 @@ class SubCliServe:
                               choices=['default', 'deepgemm_mega_moe'],
                               default='default',
                               help='Routed MoE backend for GLM-5.3-Flash on a single SM90 node. '
-                                   'DeepGEMM MegaMoE requires TP1 with DP4 + EP4 or DP8 + EP8.')
+                                   'DeepGEMM MegaMoE requires TP1 with DP4 + EP4 or DP8 + EP8 and mutual CUDA '
+                                   'peer access. DP4 was tested on four 141 GB H200 GPUs. Adjust the KV cache '
+                                   'budget for the larger expert shards.')
         ArgumentHelper.role(pt_group)
         ArgumentHelper.migration_backend(pt_group)
         ArgumentHelper.cudagraph_capture_batch_sizes(pt_group)

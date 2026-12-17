@@ -234,7 +234,8 @@ def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_
     dist_ctx = get_dist_manager().current_context()
     dist_config = dist_ctx.dist_config
     device_type = torch.device(device).type if device is not None else None
-    validate_sm90_mega_moe_topology(dist_config.dp, dist_config.ep, dist_config.tp, device_type)
+    validate_sm90_mega_moe_topology(dist_config.dp, dist_config.ep, dist_config.tp, device_type,
+                                    moe_tp_size=dist_config.moe_tp)
     if dtype != torch.bfloat16 or torch.cuda.get_device_capability(device) != (9, 0):
         raise ValueError('SM90 MegaMoE requires BF16 activations on a CUDA SM90 GPU.')
     quant = build_ctx.quant_config
