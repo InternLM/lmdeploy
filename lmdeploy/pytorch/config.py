@@ -290,14 +290,12 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
         torch_dtype = str(torch_dtype).split('.')[1]
 
     if torch_dtype is None:
-        # Mirror the TurboMind converter's auto resolution (converter.py):
-        # no publisher dtype at all means capability-based fallback —
-        # bfloat16 when the device supports it, else float16, so both
-        # engines resolve a dtype-less checkpoint identically. A present
-        # non-16-bit publisher dtype still resolves differently (TM
-        # capability-falls, PT honors it) — that path is pre-existing and
-        # out of scope here.
-        _dtype = ('bfloat16' if dtype == 'auto' and _bf16_supported() else
+        # Keep the historical float16 default for dtype-less checkpoints so
+        # legacy non-quantized models do not silently switch to bfloat16 on
+        # SM80+. Only mxfp4 (which omits torch_dtype in gpt-oss checkpoints
+        # and executes natively in bf16 on SM80+/SM90) selects bfloat16 when
+        # the device supports it.
+        _dtype = ('bfloat16' if dtype == 'auto' and quant_method == 'mxfp4' and _bf16_supported() else
                   'float16' if dtype == 'auto' else dtype)
         logger.warning('Model config does not have `torch_dtype`,'
                        f' use: {_dtype}')
