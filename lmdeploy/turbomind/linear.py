@@ -60,6 +60,8 @@ def _from_dlpack(tensor, device: torch.device):
     stream there and the native side never imports them into a graph).
     """
     if tensor.device.type == 'cuda':
+        if tensor.device != device:
+            raise ValueError(f'Expected CUDA tensor on {device}, but got {tensor.device}')
         stream = torch.cuda.current_stream(device)
         # Stream pointer 0 (legacy default stream) is what a no-stream export
         # already names as the consumer, and producers reject the literal 0.

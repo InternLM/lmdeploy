@@ -170,6 +170,10 @@ def test_moe_tp2_down_bias_counts_once():
         for rank, (layer, _rank_ctx) in enumerate(layers):
             expected_bias_sum = NUM_EXPERTS * HIDDEN if rank == 0 else 0
             assert layer.down.bias.data.sum().item() == expected_bias_sum
+            if rank == 0:
+                assert layer.impl._down_bias is not None
+            else:
+                assert layer.impl._down_bias is None
     finally:
         for layer, _rank_ctx in layers:
             _release(layer)
@@ -258,3 +262,108 @@ def test_hot_update_resets_ledger_per_ownership():
             assert module.down.bias.data.sum().item() == 2.0 * NUM_EXPERTS * HIDDEN
         else:
             assert module.down.bias.data.abs().sum().item() == 0
+
+
+def test_nonlead_pack_passes_none_down_bias():
+    """T-C9-2: FusedMoETmMXFP4._pack passes None for down_bias on non-lead
+    moe-TP ranks so no all-zero GPU bias tensor is allocated or added."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.nn.moe.tm_mxfp4 import FusedMoETmMXFP4
+
+    seen = {}
+    for rank in (0, 1):
+        holder, rank_ctx = _build_weights(moe_tp=2, moe_rank=rank)
+        _feed_experts(holder, rank_ctx, down_bias=torch.ones(NUM_EXPERTS, HIDDEN), update=False)
+        layer = FusedMoETmMXFP4.__new__(FusedMoETmMXFP4)
+        nn.Module.__init__(layer)
+        layer.gate_up = holder.gate_up
+        layer.down = holder.down
+        layer.impl = SimpleNamespace(
+            update_weights=lambda g_b, g_s, g_bias, d_b, d_s, d_bias, r=rank: seen.__setitem__(r, (g_bias, d_bias)),
+        )
+        layer.update_weights()
+
+    assert seen[0][0] is not None and seen[0][1] is not None
+    assert seen[1][0] is not None and seen[1][1] is None
+
+
+def test_mxfp4_rejects_ep_with_tp_and_invalid_counts():
+    """T-C9-2: FusedMoETmMXFP4 rejects ep > 1 with moe_tp > 1 as well as
+    top_k < 1 or num_experts < 1 with ValueError."""
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext, DistGroup
+    from lmdeploy.pytorch.nn.moe.tm_mxfp4 import FusedMoETmMXFP4
+
+    cfg = DistConfig(ep=2, dp=1)
+    cfg.moe_tp = 2
+    ctx = DistContext(rank=0, dp_rank=0, ep_rank=0, dist_config=cfg, moe_tp_group=DistGroup(rank=0))
+    with get_dist_manager().context(ctx):
+        with pytest.raises(ValueError, match='EP=2 and moe_tp=2'):
+            FusedMoETmMXFP4(hidden_dim=64, ffn_dim=64, num_experts=4, top_k=1, device=torch.device('cpu'))
+
+    plain_ctx = _moe_tp_dist_context(moe_tp=1, moe_rank=0)
+    with get_dist_manager().context(plain_ctx):
+        with pytest.raises(ValueError, match='top_k >= 1'):
+            FusedMoETmMXFP4(hidden_dim=64, ffn_dim=64, num_experts=4, top_k=0, device=torch.device('cpu'))
+        with pytest.raises(ValueError, match='num_experts >= 1'):
+            FusedMoETmMXFP4(hidden_dim=64, ffn_dim=64, num_experts=0, top_k=1, device=torch.device('cpu'))
+
+
+def test_mxfp4_meta_init_and_level2_sleep_lifecycle():
+    """T-C9-2: meta-init does not swallow to_empty(), preserves weight_loader,
+    redirects CUDA target to CPU (zeroing non-lead down bias), and level-2
+    sleep clears _loaded_parts and guards update_weights/sleep_wakeup."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.nn.moe.tm_mxfp4 import FusedMoETmMXFP4, TmMoeMXFP4Weights
+
+    rank_ctx = _moe_tp_dist_context(moe_tp=2, moe_rank=1)
+    with get_dist_manager().context(rank_ctx):
+        gate_up = TmMoeMXFP4Weights(2, 64, 128, True, 'gate_up', torch.bfloat16, 'meta')
+        down = TmMoeMXFP4Weights(2, 64, 64, True, 'down', torch.bfloat16, 'meta')
+
+    layer = FusedMoETmMXFP4.__new__(FusedMoETmMXFP4)
+    nn.Module.__init__(layer)
+    events = []
+    layer.impl = SimpleNamespace(
+        sleep_release=lambda retire_sync=True: events.append(('release', retire_sync)),
+        update_weights=lambda *args: events.append('pack'),
+    )
+    layer.gate_up = gate_up
+    layer.down = down
+
+    assert gate_up.cpu_resident is False and down.cpu_resident is False
+    layer.update_weights()
+    assert events == []
+    with pytest.raises(RuntimeError, match='empty or meta'):
+        layer.sleep_wakeup()
+
+    # Simulate to_empty(device='cuda') without requiring a CUDA GPU: _apply
+    # probes with a 0-element meta tensor and redirects cuda -> cpu.
+    def fake_to_empty_cuda(t):
+        if t.numel() == 0 and t.is_meta:
+            return SimpleNamespace(device=torch.device('cuda', 0), dtype=t.dtype)
+        raise AssertionError('must not allocate full CUDA buffer')
+
+    layer._apply(fake_to_empty_cuda)
+    for weights in (gate_up, down):
+        assert weights.cpu_resident is True
+        assert all(p.device.type == 'cpu' for p in weights.parameters())
+        assert all(getattr(p, 'weight_loader', None) == weights.weight_loader for p in weights.parameters())
+    assert down.bias.data.abs().sum().item() == 0
+
+    gate_up._loaded_parts = gate_up._expected_keys()
+    down._loaded_parts = down._expected_keys()
+    layer.sleep_release(level=2, retire_sync=False)
+    assert events == [('release', False)]
+    layer.to(device='meta', non_blocking=True)
+    assert gate_up.blocks.is_meta and down.blocks.is_meta
+    assert gate_up._loaded_parts == set() and down._loaded_parts == set()
+    assert gate_up.cpu_resident is False and down.cpu_resident is False
+    assert all(getattr(p, 'weight_loader', None) == weights.weight_loader
+               for weights in (gate_up, down) for p in weights.parameters())
+    layer.update_weights()
+    assert events == [('release', False)]
+    with pytest.raises(RuntimeError, match='empty or meta'):
+        layer.sleep_wakeup()

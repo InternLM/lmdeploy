@@ -654,7 +654,13 @@ def test_convert_checkpoint_gathers_shards_and_rewrites_metadata(tmp_path, monke
     assert (dst / 'tokenizer_config.json').read_text() == '{"do_sample": true}'
     assert (dst / 'generation_config.json').read_text() == '{"max_length": 20}'
 
-    converted = load_file(str(dst / 'model.safetensors'))
+    index = json.loads((dst / 'model.safetensors.index.json').read_text())
+    assert index['metadata']['total_size'] > 0
+    assert len(set(index['weight_map'].values())) == 2
+    converted = {}
+    for shard_name in sorted(set(index['weight_map'].values())):
+        converted.update(load_file(str(dst / shard_name)))
+    assert set(converted) == set(index['weight_map'])
     assert 'lm_head.weight' in converted
     assert not any(name.endswith('g_idx') for name in converted)
     reference = dict(normalize_gptq_weights(iter(a), checkpoint_format='gptq_v2'))
@@ -663,9 +669,9 @@ def test_convert_checkpoint_gathers_shards_and_rewrites_metadata(tmp_path, monke
     config = json.loads((dst / 'config.json').read_text())
     assert config['quantization_config']['quant_method'] == 'awq'
     assert config['quantization_config']['version'] == 'gemm'
+    assert config['quantization_config']['zero_point'] is True
     assert 'format' not in config['quantization_config']
     assert 'checkpoint_format' not in config['quantization_config']
-    assert not os.path.exists(dst / 'model.safetensors.index.json')
 
     from types import SimpleNamespace
 
@@ -865,3 +871,364 @@ def test_finalize_leftover_applies_v2_offset():
     assert set(leftover) == {'layers.0.qweight', 'layers.0.scales', 'layers.0.qzeros'}
     deq = awq_dequant(leftover['layers.0.qweight'], leftover['layers.0.scales'], leftover['layers.0.qzeros'])
     assert bool((deq == 0).all()), f'expected zeros, got {deq.abs().max().item()}'
+
+
+def test_gptq_to_awq_direct_int32_matches_reference_all_nibbles():
+    """Direct int32 packing matches naive unpack+permute on full-range int32."""
+    k8, n = 16, 40
+    k = k8 * 8
+    gen = torch.Generator().manual_seed(123)
+    raw = torch.randint(-2**31, 2**31 - 1, (k8, n + 8), dtype=torch.int32, generator=gen)
+    raw[0, :8] = torch.tensor(
+        [0, 1, 0x01234567, 0x76543210, -1, V2_WORD, -2147483648, 0x7FFFFFFF],
+        dtype=torch.int32,
+    )
+    # Use a non-contiguous slice to ensure reshape works without mutating input.
+    qweight = raw[:, :n]
+    before = qweight.clone()
+    scales = torch.ones(2, n, dtype=torch.float16)
+
+    got_qw, got_sc, _ = gptq_repack.gptq_to_awq(qweight, scales)
+    assert torch.equal(qweight, before)
+    assert got_qw.is_contiguous()
+    assert got_sc.is_contiguous()
+
+    codes = gptq_repack.unpack_u4_lsb(qweight).permute(0, 2, 1).contiguous().view(k, n // 8, 8)
+    ref_qw = torch.zeros(k, n // 8, dtype=torch.int32)
+    for seq_j, nibble_pos in enumerate(AWQ_NIBBLE_ORDER):
+        ref_qw |= codes[..., seq_j].to(torch.int32) << (4 * nibble_pos)
+    assert torch.equal(got_qw, ref_qw)
+
+
+def test_multi_shard_sym_gptq_without_qzeros_flushes_early_and_streams(tmp_path, monkeypatch):
+    """Multi-shard symmetric GPTQ without qzeros keeps staged peak <= 1, skips
+    cloning on disk loads, and streams finalize without list materialization."""
+    import json
+    from collections.abc import Iterator
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    import lmdeploy.pytorch.weight_loader.model_weight_loader as mwl
+
+    weight_map = {}
+    num_shards = 4
+    modules_per_shard = 3
+    for s in range(num_shards):
+        shard_name = f'model-{s + 1:05d}-of-{num_shards:05d}.safetensors'
+        tensors = {}
+        for m in range(modules_per_shard):
+            idx = s * modules_per_shard + m
+            prefix = f'layers.{idx:02d}.mlp.'
+            for name, tensor in _gptq_shard(prefix, seed=idx):
+                if not name.endswith('.qzeros'):
+                    tensors[name] = tensor
+                    weight_map[name] = shard_name
+        save_file(tensors, str(tmp_path / shard_name))
+    (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weight_map}))
+
+    peak_staged = 0
+    clone_flags = []
+    orig_normalize = mwl.normalize_gptq_weights
+
+    def tracking_normalize(iterator, state=None, *args, clone_staged=None, **kwargs):
+        nonlocal peak_staged
+        clone_flags.append(clone_staged)
+        for item in orig_normalize(iterator, state, *args, clone_staged=clone_staged, **kwargs):
+            peak_staged = max(peak_staged, len(state['staged']))
+            yield item
+        peak_staged = max(peak_staged, len(state['staged']))
+
+    monkeypatch.setattr(mwl, 'normalize_gptq_weights', tracking_normalize)
+
+    loaded = []
+    seen_types = []
+
+    def load_weights(weights):
+        seen_types.append(isinstance(weights, Iterator))
+        for item in weights:
+            loaded.append(item)
+
+    model = SimpleNamespace(rename_weight=lambda n: n, load_weights=load_weights, named_modules=lambda: iter(()))
+    mwl.ModelWeightLoader(str(tmp_path)).load_model_weights(model, normalize_quant=True, sym=True)
+
+    assert peak_staged <= 1, f'expected staged peak <= 1, got {peak_staged}'
+    assert clone_flags == [False] * num_shards
+    assert all(seen_types)
+    assert len(loaded) == num_shards * modules_per_shard * 3
+
+    # Also verify clone_staged=False does not clone staged tensors directly.
+    state = mwl.new_gptq_normalize_state()
+    qw = _gptq_shard('x.', seed=0)[0][1]
+    list(orig_normalize(iter([('x.qweight', qw)]), state, clone_staged=False))
+    assert state['staged']['x.']['qweight'] is qw
+
+    # When known_qzeros_prefixes is None, finalize streams via an iterator (no list()).
+    leftover_events = []
+    orig_finalize = mwl.finalize_gptq_weights
+
+    def tracking_finalize(state, checkpoint_format='gptq', sym=True):
+        for item in orig_finalize(state, checkpoint_format=checkpoint_format, sym=sym):
+            leftover_events.append(('yield', item[0]))
+            yield item
+
+    monkeypatch.setattr(mwl, 'finalize_gptq_weights', tracking_finalize)
+    monkeypatch.setattr(mwl, 'normalize_gptq_weights', orig_normalize)
+
+    m0 = [(n, t) for n, t in _gptq_shard('m0.', seed=1) if not n.endswith('.qzeros')]
+    m1 = [(n, t) for n, t in _gptq_shard('m1.', seed=2) if not n.endswith('.qzeros')]
+    fake_shards = {'s0': m0 + m1}
+
+    def load_tracking(weights):
+        assert isinstance(weights, Iterator)
+        for name, _ in weights:
+            leftover_events.append(('consume', name))
+
+    loader = mwl.ModelWeightLoader.__new__(mwl.ModelWeightLoader)
+    loader._shard_paths = ['s0']
+    loader._weight_type = 'safetensors'
+    loader._prefix = None
+    loader._runai_uri = None
+    loader._get_weights_iterator = lambda p: iter(fake_shards[p])
+    loader.load_model_weights(
+        SimpleNamespace(rename_weight=lambda n: n, load_weights=load_tracking, named_modules=lambda: iter(())),
+        normalize_quant=True,
+    )
+    # Yield and consume strictly interleave (not all yields buffered before first consume).
+    assert [tag for tag, _ in leftover_events] == ['yield', 'consume'] * 6
+
+
+def test_normalizer_known_qzeros_present_late_and_asymmetric():
+    """Modules listed in known_qzeros_prefixes wait for all 3; unlisted symmetric
+    modules flush early and validate a single late symmetric qzeros."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import (
+        finalize_gptq_weights,
+        new_gptq_normalize_state,
+        normalize_gptq_weights,
+    )
+
+    # Present in known_qzeros_prefixes -> waits until qzeros arrives.
+    full = _gptq_shard('a.', seed=4)
+    state = new_gptq_normalize_state()
+    assert list(normalize_gptq_weights(iter(full[:2]), state, known_qzeros_prefixes=frozenset({'a.'}))) == []
+    assert 'a.' in state['staged']
+    out = dict(normalize_gptq_weights(iter([full[2]]), state, known_qzeros_prefixes=frozenset({'a.'})))
+    assert set(out) == {'a.qweight', 'a.scales', 'a.qzeros'}
+    assert list(finalize_gptq_weights(state)) == []
+
+    # sym=False waits even when known_qzeros_prefixes is empty, and rejects missing qzeros.
+    w = _make_weight(64, 256, seed=5)
+    asym_qw, asym_sc, asym_qz = gptq_repack.quantize_gptq(w, sym=False)
+    asym_state = new_gptq_normalize_state()
+    assert list(normalize_gptq_weights(
+        iter([('b.qweight', asym_qw), ('b.scales', asym_sc)]),
+        asym_state,
+        sym=False,
+        known_qzeros_prefixes=frozenset(),
+    )) == []
+    asym_out = dict(normalize_gptq_weights(
+        iter([('b.qzeros', asym_qz)]), asym_state, sym=False, known_qzeros_prefixes=frozenset()))
+    assert set(asym_out) == {'b.qweight', 'b.scales', 'b.qzeros'}
+
+    # Unlisted symmetric module flushes at 2 and accepts one late symmetric qzeros.
+    for fmt, word in (('gptq', 0x77777777), ('gptq_v2', V2_WORD)):
+        s = new_gptq_normalize_state()
+        flushed = dict(normalize_gptq_weights(
+            iter(full[:2]), s, checkpoint_format=fmt, sym=True, known_qzeros_prefixes=frozenset()))
+        assert set(flushed) == {'a.qweight', 'a.scales', 'a.qzeros'}
+        late_sym = torch.full((2, 8), word, dtype=torch.int32)
+        assert list(normalize_gptq_weights(
+            iter([('a.qzeros', late_sym)]), s, checkpoint_format=fmt, sym=True,
+            known_qzeros_prefixes=frozenset())) == []
+        # A second late qzeros is a duplicate and must raise.
+        with pytest.raises(ValueError, match='Duplicate quant key'):
+            list(normalize_gptq_weights(
+                iter([('a.qzeros', late_sym)]), s, checkpoint_format=fmt, sym=True,
+                known_qzeros_prefixes=frozenset()))
+
+    # Late asymmetric qzeros after early symmetric flush is rejected.
+    s_bad = new_gptq_normalize_state()
+    list(normalize_gptq_weights(iter(full[:2]), s_bad, sym=True, known_qzeros_prefixes=frozenset()))
+    with pytest.raises(ValueError, match='Duplicate quant key'):
+        list(normalize_gptq_weights(iter([('a.qzeros', asym_qz)]), s_bad, sym=True, known_qzeros_prefixes=frozenset()))
+
+
+def test_normalizer_duplicate_qzeros_after_full_triple_raises():
+    """A duplicate qzeros after all 3 parts were collected raises explicitly."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
+
+    full = _gptq_shard('a.', seed=6)
+    with pytest.raises(ValueError, match='Duplicate quant key'):
+        list(normalize_gptq_weights(iter(full + [full[2]])))
+
+
+def test_normalizer_suffix_matching_requires_dot_boundary():
+    """Non-dot-boundary suffixes like k_scales/input_scales pass through untouched."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
+
+    extras = [
+        ('layers.0.self_attn.k_scales', torch.ones(4)),
+        ('layers.0.self_attn.v_scales', torch.ones(4)),
+        ('layers.0.mlp.input_scales', torch.ones(4)),
+        ('layers.0.mlp.expert_scales', torch.ones(4)),
+        ('layers.0.mlp.aux_qweight', torch.zeros(4, dtype=torch.int32)),
+        ('layers.0.mlp.aux_qzeros', torch.zeros(4, dtype=torch.int32)),
+        ('layers.0.mlp.aux_g_idx', torch.tensor([3, 1, 0, 2])),
+    ]
+    out = list(normalize_gptq_weights(iter(extras)))
+    assert len(out) == len(extras)
+    for (gn, gt), (en, et) in zip(out, extras):
+        assert gn == en and gt is et
+
+
+def test_normalizer_rejects_g_idx_wrong_numel_and_non_divisible_run_len():
+    """g_idx validation checks numel == k and exact k == g * run_len."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import (
+        new_gptq_normalize_state,
+        normalize_gptq_weights,
+    )
+
+    # numel=128 != k=256 even though run_len=128 matches k // g = 128.
+    short_g_idx = _g_idx(1, 128)
+    with pytest.raises(ValueError, match='g_idx length 128 does not match in_features 256'):
+        list(normalize_gptq_weights(iter([('m.g_idx', short_g_idx)] + _mismatch_shard())))
+
+    # Same check when g_idx arrives after conversion.
+    state = new_gptq_normalize_state()
+    list(normalize_gptq_weights(iter(_mismatch_shard()), state=state))
+    with pytest.raises(ValueError, match='g_idx length 128 does not match in_features 256'):
+        list(normalize_gptq_weights(iter([('m.g_idx', short_g_idx)]), state=state))
+
+    # Floor division 256 // 100 == 2, but 256 != 2 * 100 must still be rejected.
+    with pytest.raises(ValueError, match='g_idx run length 100'):
+        gptq_repack.validate_g_idx_grouping('m.', g_idx_run=100, g_idx_numel=None, k=256, g=2)
+
+
+def test_loader_dispatches_ct_and_gptq_exclusively(monkeypatch):
+    """normalize_ct runs only CT (even with normalize_quant=True); normalize_quant alone runs only GPTQ."""
+    from types import SimpleNamespace
+
+    import lmdeploy.pytorch.weight_loader.model_weight_loader as mwl
+
+    calls = []
+
+    def fake_ct(it, state=None, clone_staged=None):
+        calls.append(('ct', clone_staged))
+        yield from it
+
+    def fake_gptq(it, state=None, *args, clone_staged=None, **kwargs):
+        calls.append(('gptq', clone_staged))
+        yield from it
+
+    monkeypatch.setattr(mwl, 'normalize_ct_weights', fake_ct)
+    monkeypatch.setattr(mwl, 'normalize_gptq_weights', fake_gptq)
+
+    def run(normalize_ct, normalize_quant):
+        calls.clear()
+        loader = mwl.ModelWeightLoader.__new__(mwl.ModelWeightLoader)
+        loader._shard_paths = ['s0']
+        loader._weight_type = 'safetensors'
+        loader._prefix = None
+        loader._runai_uri = None
+        loader._get_weights_iterator = lambda _p: iter([('w', torch.zeros(1))])
+        model = SimpleNamespace(
+            rename_weight=lambda n: n,
+            load_weights=lambda it: list(it),
+            named_modules=lambda: iter(()),
+        )
+        loader.load_model_weights(model, normalize_ct=normalize_ct, normalize_quant=normalize_quant)
+        return list(calls)
+
+    assert run(normalize_ct=True, normalize_quant=False) == [('ct', False)]
+    assert run(normalize_ct=True, normalize_quant=True) == [('ct', False)]
+    assert run(normalize_ct=False, normalize_quant=True) == [('gptq', False)]
+    assert run(normalize_ct=False, normalize_quant=False) == []
+
+
+def test_convert_shard_verify_raises_on_mismatch(monkeypatch):
+    """convert_shard(verify=True) explicitly raises when error exceeds 1e-3."""
+    qw, sc, qz = gptq_repack.quantize_gptq(_make_weight(64, 128, seed=15), sym=True)
+    orig = gptq_repack.gptq_to_awq
+
+    def corrupt(*args, **kwargs):
+        aqw, asc, aqz = orig(*args, **kwargs)
+        return aqw ^ 1, asc, aqz
+
+    monkeypatch.setattr(gptq_repack, 'gptq_to_awq', corrupt)
+    with pytest.raises(ValueError, match='verification failed'):
+        gptq_repack.convert_shard({'qweight': qw, 'scales': sc, 'qzeros': qz}, verify=True)
+
+
+def test_convert_checkpoint_streaming_and_hardening(tmp_path, monkeypatch):
+    """Offline converter skips dirs, validates bits/desc_act, rewrites all
+    quantization_config dicts with zero_point=True, uses dot-boundary suffixes,
+    and streams shards instead of writing the whole model in one save_file."""
+    import json
+
+    import safetensors.torch as st
+
+    src = tmp_path / 'src'
+    dst = tmp_path / 'dst'
+    src.mkdir()
+    # Subdirectories (including one named like a shard) must be skipped.
+    (src / 'nested_dir').mkdir()
+    (src / 'fake.safetensors').mkdir()
+    (src / 'nested_dir' / 'ignored.txt').write_text('x')
+
+    m0 = [(n, t) for n, t in _gptq_shard('layers.0.', seed=31) if not n.endswith('.qzeros')]
+    m1 = _gptq_shard('layers.1.', seed=32)
+    # Use a filename sorting before 'config.json' to ensure config loads first.
+    st.save_file(dict(m0 + [('layers.0.k_scales', torch.ones(4))]), str(src / 'a-00001.safetensors'))
+    st.save_file(dict(m1), str(src / 'a-00002.safetensors'))
+    (src / 'config.json').write_text(json.dumps({
+        'quantization_config': {'quant_method': 'gptq', 'bits': 4, 'group_size': 128, 'desc_act': False, 'sym': True},
+        'text_config': {
+            'quantization_config': {'quant_method': 'gptq', 'bits': 4, 'group_size': 128, 'format': 'gptq'},
+        },
+        'vision_config': {'quantization_config': {'quant_method': 'fp8'}},
+    }))
+    (src / 'tokenizer.json').write_text('{}')
+
+    saved_batches = []
+    orig_save = st.save_file
+
+    def tracking_save(tensors, filename, *args, **kwargs):
+        saved_batches.append(sorted(tensors.keys()))
+        return orig_save(tensors, filename, *args, **kwargs)
+
+    monkeypatch.setattr(st, 'save_file', tracking_save)
+    num_modules, err = gptq_repack.convert_checkpoint(str(src), str(dst), verify=True)
+
+    assert num_modules == 2 and err == 0.0
+    assert len(saved_batches) == 2
+    assert not (dst / 'nested_dir').exists()
+    assert not (dst / 'fake.safetensors').exists()
+    assert (dst / 'tokenizer.json').read_text() == '{}'
+
+    # Both GPTQ quantization_config blocks rewritten with zero_point=True; fp8 untouched.
+    out_cfg = json.loads((dst / 'config.json').read_text())
+    for qc in (out_cfg['quantization_config'], out_cfg['text_config']['quantization_config']):
+        assert qc['quant_method'] == 'awq'
+        assert qc['version'] == 'gemm'
+        assert qc['zero_point'] is True
+        assert 'desc_act' not in qc and 'format' not in qc
+    assert out_cfg['vision_config']['quantization_config'] == {'quant_method': 'fp8'}
+
+    # Index references both shards and preserves non-GPTQ k_scales.
+    index = json.loads((dst / 'model.safetensors.index.json').read_text())
+    assert 'layers.0.k_scales' in index['weight_map']
+    assert 'layers.0.qzeros' in index['weight_map']
+    assert len(set(index['weight_map'].values())) == 2
+
+    # Reject bits != 4 and desc_act=True (including nested) without leaving output temp files.
+    for bad_cfg, match in (
+        ({'quantization_config': {'quant_method': 'gptq', 'bits': 8}}, 'bits'),
+        ({'text_config': {'quantization_config': {'quant_method': 'gptq', 'bits': 4, 'desc_act': True}}}, 'desc_act'),
+    ):
+        bad_src = tmp_path / f'bad_{match}'
+        bad_dst = tmp_path / f'bad_{match}_out'
+        bad_src.mkdir()
+        (bad_src / 'config.json').write_text(json.dumps(bad_cfg))
+        with pytest.raises(ValueError, match=match):
+            gptq_repack.convert_checkpoint(str(bad_src), str(bad_dst))
+        assert not bad_dst.exists()

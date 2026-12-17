@@ -314,7 +314,7 @@ class MiniCPMVForCausalLM(nn.Module, CudaGraphMixin):
                                             bias=False,
                                             dtype=dtype,
                                             device=device,
-                                            prefix=add_prefix('lm_head', ''))
+                                            prefix=add_prefix('lm_head', 'llm'))
 
     def forward(
         self,

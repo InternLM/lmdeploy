@@ -211,6 +211,8 @@ class TmQuantLinearMixin:
     def _update_all_out_features(self, all_out_features: list[int]):
         """TP-distribute each fused section, keeping kernel N alignment."""
         world_size, rank = self.get_tp_world_rank()
+        if world_size == 1:
+            return list(all_out_features)
         align = 8  # the channel's dense families align N to 8 on both lanes
         return [get_distribute_size(out_feat, world_size, rank, align) for out_feat in all_out_features]
 
@@ -299,9 +301,9 @@ class TmQuantLinearMixin:
                     'off by the global scale)')
         self.impl.update_weights(weights, scales, global_scales, biases)
 
-    def sleep_release(self, level: int = 1):
+    def sleep_release(self, level: int = 1, retire_sync: bool = True):
         """Release packed handles and level-two checkpoint storages."""
-        self.impl._release()
+        self.impl.sleep_release(retire_sync=retire_sync)
         if level == 2 and self.cpu_resident:
             for name, param in tuple(self._parameters.items()):
                 if name != 'bias' and param is not None:
@@ -352,12 +354,10 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
         self.tm_prefix = prefix
         self.bias_flag = bias
         self.cpu_resident = cpu_resident
-        if fp8_blocked and is_tp:
-            # Builders coerce is_tp down before construction, so a module
-            # asked for TP sharding genuinely has tp > 1.
+        self.init_tp_args(is_tp, all_reduce, colwise, layer_type)
+        if fp8_blocked and self.tp > 1:
             raise NotImplementedError('Blocked CT FP8 TP sharding is not implemented; '
                                       'serve blocked float-quantized checkpoints with tp=1.')
-        self.init_tp_args(is_tp, all_reduce, colwise, layer_type)
         self.num_shards = getattr(self, 'num_shards', 1)
         if self.is_tp and not out_features_local:
             world_size, rank = self.get_tp_world_rank()
@@ -552,6 +552,9 @@ class MergedTmQuantLinear(TmQuantLinear):
         """Weight loader splitting the fused parameter rows by shard."""
         idx = self.out_names_map[shard_id]
         param_w = self._target_shard(param, idx)
+        if self.tp == 1:
+            param_w.copy_(loaded_weight)
+            return
         align = 1 if param._weight_type == 'weight_scale' and self._fp8_block_out != 1 else 8
         weight = chunk_aligned(loaded_weight, self.tp, 0, align)[self.tp_rank]
         param_w.copy_(weight)
@@ -638,6 +641,14 @@ class QKVTmQuantLinear(MergedTmQuantLinear, QKVMixin):
             align = self.head_size_v if shard_id == 'v' else self.head_size
         weight = chunk_aligned(loaded_weight, chunk_size, 0, align)[chunk_idx]
         param_w.copy_(weight)
+
+    def blocked_scale_spliter(self, loaded_weight: torch.Tensor, layout: str = 'default'):
+        """Split a physical fused QKV checkpoint's blocked scales."""
+        check_qkv_split_layout(layout)
+        if layout != 'default':
+            raise NotImplementedError(
+                f'Blocked CT FP8 QKV scale splitting only supports layout="default", got {layout!r}.')
+        return super().blocked_scale_spliter(loaded_weight)
 
     def weight_spliter(self, loaded_weight: torch.Tensor, layout: str = 'default'):
         """Split fused QKV checkpoint tensors in source layout."""

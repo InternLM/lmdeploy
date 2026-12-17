@@ -51,7 +51,7 @@ class FusedMoETmW4A16Impl(ABC):
         """Run the routed experts and return the combined token outputs."""
         raise NotImplementedError
 
-    def sleep_release(self):
+    def sleep_release(self, retire_sync: bool = True):
         """Free packed native handles before ``ModelAgent.sleep`` moves the
         model.
 
@@ -124,7 +124,7 @@ class FusedMoETmMXFP4Impl(ABC):
         """Run the routed experts and return the combined token outputs."""
         raise NotImplementedError
 
-    def sleep_release(self):
+    def sleep_release(self, retire_sync: bool = True):
         """Free packed native handles and device bias copies before
         ``ModelAgent.sleep`` moves the model."""
 
