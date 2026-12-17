@@ -2985,7 +2985,7 @@ def test_update_params_finalizes_weights_only_on_finished_bucket(weight_update_a
     finalize_calls = []
     agent.patched_model = SimpleNamespace(get_model=lambda: model('main'))
     agent.spec_agent.get_model = lambda: model('draft')
-    agent._finalize_updated_weights = lambda: finalize_calls.append('finalize')
+    agent._finalize_updated_weights = lambda **kwargs: finalize_calls.append('finalize')
     bucket = FlattenedTensorBucket(
         named_tensors=[(f'{prefix}5.enorm.weight', torch.tensor([2.]))])
     agent.all_context = nullcontext
@@ -3002,3 +3002,178 @@ def test_update_params_finalizes_weights_only_on_finished_bucket(weight_update_a
         assert agent._update_params_ipc_tensor is None
     else:
         assert agent._update_params_ipc_event.record.call_count == 1
+
+
+def test_sleep_runs_in_inference_mode(monkeypatch):
+    """sleep() retains @torch.inference_mode() and enables it while running."""
+    from lmdeploy.pytorch.engine.model_agent.agent import SleepWakeupState
+
+    assert hasattr(BaseModelAgent.sleep, '__wrapped__')
+    observed = {}
+
+    class _Model:
+
+        def modules(self):
+            observed['tm_release_walk'] = torch.is_inference_mode_enabled()
+            return iter(())
+
+        def to(self, *args, **kwargs):
+            observed['model_to'] = torch.is_inference_mode_enabled()
+            return self
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.state = SleepWakeupState()
+    agent.dist_config = SimpleNamespace(dp=1)
+    agent.memdecode_agent = None
+    agent.kv_connector = None
+    agent.pd_runtime = None
+    agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.cache_engine = None
+    agent.state_cache_engine = None
+    agent.patched_model = SimpleNamespace(get_model=lambda: _Model(), reset=lambda: None)
+    agent.spec_agent = SimpleNamespace(get_model=lambda: None, reset_graph_runner=lambda: None)
+    agent.reset_runtime_state = lambda: None
+    agent.all_context = nullcontext
+    agent._pre_in_que = asyncio.Queue()
+    agent._in_que = asyncio.Queue()
+    agent._out_que = asyncio.Queue()
+    agent._pending_h2d_transfers = deque()
+    agent._update_params_ipc_tensor = None
+    agent._update_params_ipc_event = None
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+
+    assert not torch.is_inference_mode_enabled()
+    asyncio.run(agent.sleep(1))
+    assert observed == {'tm_release_walk': True, 'model_to': True}
+    assert not torch.is_inference_mode_enabled()
+
+
+@pytest.mark.parametrize('tm_location', [None, 'main', 'spec'])
+def test_update_params_rebuilds_graph_only_for_tm_models(weight_update_agent, monkeypatch, tm_location):
+    """update_params(finished=True) skips graph reset/warmup without TM modules."""
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+
+    events = []
+
+    class _TmLayer:
+
+        def __init__(self):
+            self.impl = SimpleNamespace(_published=True)
+
+        def sleep_release(self, level, retire_sync=True):
+            events.append(('sleep_release', level, retire_sync))
+
+    class _Model:
+
+        def __init__(self, has_tm):
+            self._mods = (_TmLayer(), ) if has_tm else ()
+
+        def modules(self):
+            return iter(self._mods)
+
+        def load_weights(self, weights):
+            pass
+
+    agent = weight_update_agent
+    agent.state = SimpleNamespace(is_sleeping=False)
+    agent.all_context = nullcontext
+    agent.patched_model = SimpleNamespace(
+        get_model=lambda: _Model(tm_location == 'main'),
+        get_prefill_warmup_token_sizes=lambda: [512],
+    )
+    agent.spec_agent.get_model = lambda: _Model(tm_location == 'spec')
+    agent.reset_graph_runner = lambda: events.append('reset_graph_runner')
+    agent.warmup = lambda: events.append('warmup')
+    agent._update_params_ipc_tensor = None
+    agent._update_params_ipc_event = None
+    monkeypatch.setattr(agent_module, 'process_weights_after_loading',
+                        lambda target: events.append('process_weights'))
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('synchronize'))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('empty_cache'))
+
+    payload = pybase64.b64encode(pickle.dumps([])).decode()
+    agent.update_params(UpdateParamsRequest(serialized_named_tensors=payload, finished=True))
+
+    if tm_location is None:
+        assert 'reset_graph_runner' not in events
+        assert 'warmup' not in events
+    else:
+        assert ('sleep_release', 1, False) in events
+        assert events.index('synchronize') < events.index(('sleep_release', 1, False))
+        assert 'reset_graph_runner' in events
+        assert 'warmup' in events
+
+
+@pytest.mark.parametrize('local_error,expect_warmup', [(None, True), ('RuntimeError: boom', False)])
+def test_advance_version_and_warmup_skips_warmup_on_local_error(local_error, expect_warmup):
+    """_advance_version_and_warmup skips warmup when local_error is set."""
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.state = SimpleNamespace(is_sleeping=False)
+    agent.patched_model = SimpleNamespace(get_prefill_warmup_token_sizes=lambda: [256])
+    recorded = []
+    agent._advance_rl_store_weight_version = lambda **kwargs: recorded.append(('advance', kwargs['local_error']))
+    agent.warmup = lambda: recorded.append(('warmup', None))
+
+    agent._advance_version_and_warmup(version='v1', local_error=local_error)
+
+    expected = [('advance', local_error)]
+    if expect_warmup:
+        expected.append(('warmup', None))
+    assert recorded == expected
+
+
+def test_update_params_clears_ipc_handles_when_finalize_raises(weight_update_agent, monkeypatch):
+    """IPC event and tensor are cleared even if _finalize_updated_weights raises."""
+    agent = weight_update_agent
+    agent.all_context = nullcontext
+    agent.patched_model = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: iter(())))
+    agent.spec_agent.get_model = lambda: None
+    agent._update_params_ipc_event = object()
+    agent._update_params_ipc_tensor = object()
+    agent._finalize_updated_weights = lambda **kwargs: (_ for _ in ()).throw(RuntimeError('finalize failed'))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+
+    payload = pybase64.b64encode(pickle.dumps([])).decode()
+    with pytest.raises(RuntimeError, match='finalize failed'):
+        agent.update_params(UpdateParamsRequest(serialized_named_tensors=payload, finished=True))
+
+    assert agent._update_params_ipc_event is None
+    assert agent._update_params_ipc_tensor is None
+
+
+def test_tm_sleep_release_syncs_once_and_passes_retire_sync(monkeypatch):
+    """_tm_sleep_release syncs once for published modules and supports legacy hooks."""
+    events = []
+
+    class _RetireSyncLayer:
+
+        def __init__(self, name, published):
+            self.name = name
+            self.impl = SimpleNamespace(_published=published)
+
+        def sleep_release(self, level, retire_sync=True):
+            events.append((self.name, level, retire_sync))
+
+    class _LegacyLayer:
+
+        def sleep_release(self, level):
+            events.append(('legacy', level))
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('sync'))
+
+    # Unpublished modules do not trigger a device-wide synchronize.
+    agent.patched_model = SimpleNamespace(
+        get_model=lambda: SimpleNamespace(modules=lambda: iter([_RetireSyncLayer('u', False)])))
+    agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+    agent._tm_sleep_release(1)
+    assert events == [('u', 1, False)]
+
+    # Multiple published modules share a single leading synchronize.
+    events.clear()
+    agent.patched_model = SimpleNamespace(
+        get_model=lambda: SimpleNamespace(
+            modules=lambda: iter([_RetireSyncLayer('a', True), _RetireSyncLayer('b', True), _LegacyLayer()])))
+    agent._tm_sleep_release(1)
+    assert events == ['sync', ('a', 1, False), ('b', 1, False), ('legacy', 1)]

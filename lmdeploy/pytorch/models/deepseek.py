@@ -13,7 +13,7 @@ from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.models.patch import add_prefix
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_proj, build_rowwise_linear
-from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
+from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .utils.cudagraph import CudaGraphMixin
@@ -113,6 +113,8 @@ class DeepseekAttention(nn.Module):
 class DeepseekMoE(nn.Module):
     """Deepseek MoE."""
 
+    _plain_ep_reduce_shared = False
+
     def __init__(self,
                  config: PretrainedConfig,
                  dtype: torch.dtype = None,
@@ -141,6 +143,7 @@ class DeepseekMoE(nn.Module):
             n_groups=getattr(config, 'router_n_groups', -1),
         )
 
+        plain_ep = ep_routed_reduce_required()
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -149,7 +152,7 @@ class DeepseekMoE(nn.Module):
             renormalize=self.renormalize,
             dtype=dtype,
             device=device,
-            all_reduce=False,
+            all_reduce=plain_ep,
             prefix=add_prefix('experts', prefix),
         )
 
@@ -166,7 +169,8 @@ class DeepseekMoE(nn.Module):
                 prefix=add_prefix('shared_experts', prefix),
             )
         world_size, _ = get_tp_world_rank()
-        if world_size > 1:
+        self._plain_ep_reduce_shared = plain_ep and world_size > 1
+        if not plain_ep and world_size > 1:
             self._all_reduce = True
         else:
             self._all_reduce = False
@@ -186,6 +190,8 @@ class DeepseekMoE(nn.Module):
 
         if self.shared_experts is not None:
             shared_states = self.shared_experts(hidden_states)
+            if self._plain_ep_reduce_shared:
+                dist.all_reduce(shared_states)
             out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch_size, sequence_length, -1)
 

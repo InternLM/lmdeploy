@@ -60,6 +60,8 @@ def _from_dlpack(tensor, device: torch.device):
     stream there and the native side never imports them into a graph).
     """
     if tensor.device.type == 'cuda':
+        if tensor.device != device:
+            raise ValueError(f'Expected CUDA tensor on {device}, but got {tensor.device}')
         stream = torch.cuda.current_stream(device)
         # Stream pointer 0 (legacy default stream) is what a no-stream export
         # already names as the consumer, and producers reject the literal 0.
@@ -611,6 +613,14 @@ class Linear:
         exec_plan = ExecPlan()
         exec_plan._impl = impl
         return exec_plan, out, out_scales
+
+    def set_measure(self, measure: bool) -> None:
+        """Select measurement (``True``) or cache-reuse (``False``) dispatch."""
+        self._impl.set_measure(bool(measure))
+
+    def get_tuning_seq(self) -> list[int]:
+        """Return the configured tuning batch-size sequence."""
+        return [int(v) for v in self._impl.get_tuning_seq()]
 
     def import_records(self, path: str | os.PathLike[str]) -> int:
         """Import cached kernel-selection records from a file."""

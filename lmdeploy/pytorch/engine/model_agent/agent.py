@@ -1,8 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import importlib
+import inspect
+import itertools
 import json
 import logging
+import os
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -651,6 +654,7 @@ class BaseModelAgent:
                 group = self.dist_ctx.cpu_group
                 dist.barrier(group=group)
 
+            self._tune_tm_kernels()
             self._warmup_prefill()
 
             # warmup decoding(with cuda graph)
@@ -1682,14 +1686,15 @@ class BaseModelAgent:
         logger.debug(msg_with_rank(rank, 'loading weights.'))
         if not self.misc_config.empty_init:
             quant_config = self.model_config.quant_config
-            normalize_ct = (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
-                            and getattr(quant_config, 'group_size', None) == 128)
+            normalize_quant = self._load_normalize()
+            normalize_ct = (normalize_quant
+                            and getattr(quant_config, 'quant_method', None) == 'compressed-tensors')
             load_model_weights(patched_model,
                                model_path,
                                device=device,
                                runai_config=self.backend_config.model_loader_extra_config,
                                normalize_ct=normalize_ct,
-                               normalize_quant=self._load_normalize(),
+                               normalize_quant=normalize_quant and not normalize_ct,
                                checkpoint_format=self._gptq_checkpoint_format(),
                                sym=self._gptq_is_symmetric())
         if adapters is not None:
@@ -1697,6 +1702,8 @@ class BaseModelAgent:
             add_adapters(patched_model, adapters, dtype=self.model_config.dtype, device=device)
         self.patched_model = patched_model
         self.build_model_ctx = build_model_ctx
+        if not self.misc_config.empty_init:
+            self._release_tm_cpu_weights()
 
     def build_model(self):
         """Build model api."""
@@ -1705,6 +1712,8 @@ class BaseModelAgent:
             self.spec_agent.build_model(self.misc_config.empty_init,
                                         self.patched_model,
                                         build_model_ctx=self.build_model_ctx)
+            if not self.misc_config.empty_init:
+                self._release_tm_cpu_weights()
             if self.memdecode_agent is not None:
                 self.memdecode_agent.build_model(self.misc_config.empty_init, build_model_ctx=self.build_model_ctx)
 
@@ -2100,24 +2109,28 @@ class BaseModelAgent:
     def _renamed_update_weights(self, weights, target, tag: str):
         """Rename one update stream for ``target``, repacking quant keys."""
         if self._load_normalize(tag):
-            # One staging state per normalizer AND per destination spans the
-            # whole update transaction: a module may arrive split across
-            # buckets, and each destination must only see its own stream.
-            # Tensors handed to the normalizers own their storage, so reused
-            # IPC buffers cannot corrupt staged data. _finalize_updated_weights
-            # validates the leftovers and resets the states when the update
-            # finishes.
-            if self._ct_normalize_state is None:
-                self._ct_normalize_state = {}
-            if self._gptq_normalize_state is None:
-                self._gptq_normalize_state = {}
-            ct_state = self._ct_normalize_state.setdefault(tag, new_ct_normalize_state())
-            gptq_state = self._gptq_normalize_state.setdefault(tag, new_gptq_normalize_state())
-            renamed = normalize_gptq_weights(
-                normalize_ct_weights(weights, ct_state),
-                gptq_state,
-                self._gptq_checkpoint_format(tag),
-                self._gptq_is_symmetric(tag))
+            # One staging state per destination spans the whole update
+            # transaction: a module may arrive split across buckets, and each
+            # destination must only see its own stream. Hot-update buckets may
+            # alias reused IPC buffers, so clone_staged=True ensures staged
+            # tensors own their storage. _finalize_updated_weights validates
+            # the leftovers and resets the states when the update finishes.
+            quant_config = self._update_quant_config(tag)
+            if getattr(quant_config, 'quant_method', None) == 'compressed-tensors':
+                if self._ct_normalize_state is None:
+                    self._ct_normalize_state = {}
+                ct_state = self._ct_normalize_state.setdefault(tag, new_ct_normalize_state())
+                renamed = normalize_ct_weights(weights, ct_state, clone_staged=True)
+            else:
+                if self._gptq_normalize_state is None:
+                    self._gptq_normalize_state = {}
+                gptq_state = self._gptq_normalize_state.setdefault(tag, new_gptq_normalize_state())
+                renamed = normalize_gptq_weights(
+                    weights,
+                    gptq_state,
+                    self._gptq_checkpoint_format(tag),
+                    self._gptq_is_symmetric(tag),
+                    clone_staged=True)
             renamed = ModelWeightLoader._rename_weights_iterator(renamed, target)
         else:
             renamed = ModelWeightLoader._rename_weights_iterator(weights, target)
@@ -2146,7 +2159,7 @@ class BaseModelAgent:
             with torch.inference_mode():
                 target.load_weights(iter(renamed))
 
-    def _finalize_updated_weights(self):
+    def _finalize_updated_weights(self, *, reset_graph: bool = True):
         """Finalize module-specific weights and invalidate captured graphs."""
         # An update transaction that ends with a staged-but-incomplete module
         # is a corrupt bucket sequence: raise instead of leaving state behind.
@@ -2156,29 +2169,30 @@ class BaseModelAgent:
                     finalize_ct_weights(state)
                 self._ct_normalize_state = None
             if self._gptq_normalize_state is not None:
-                # Flushed leftovers still carry data; feed them through the same
-                # load path the shard streams used. Staging happens before the
-                # rename pass (normalize-then-rename), so leftovers carry
-                # checkpoint names: translate them per destination exactly like
-                # the bucket path, and flush each destination's leftovers only
-                # into its own model.
-                leftover = {
-                    tag: list(finalize_gptq_weights(state,
-                                                    checkpoint_format=self._gptq_checkpoint_format(tag),
-                                                    sym=self._gptq_is_symmetric(tag)))
-                    for tag, state in self._gptq_normalize_state.items()
-                }
+                # Stream flushed leftovers through the per-destination rename
+                # pass instead of materializing a full list across the model.
+                states = self._gptq_normalize_state
                 self._gptq_normalize_state = None
                 model = self.patched_model.get_model() if self.patched_model is not None else None
                 spec_model = self.spec_agent.get_model()
                 targets = {'main': model, 'draft': spec_model}
-                for tag, tensors in leftover.items():
+                for tag, state in states.items():
+                    leftover = finalize_gptq_weights(
+                        state,
+                        checkpoint_format=self._gptq_checkpoint_format(tag),
+                        sym=self._gptq_is_symmetric(tag))
                     target = targets[tag]
-                    if target is None or not tensors:
+                    if target is None:
+                        for _ in leftover:
+                            pass
                         continue
-                    renamed = ModelWeightLoader._rename_weights_iterator(tensors, target)
+                    first = next(leftover, None)
+                    if first is None:
+                        continue
+                    renamed = ModelWeightLoader._rename_weights_iterator(
+                        itertools.chain((first, ), leftover), target)
                     with torch.inference_mode():
-                        target.load_weights(iter(renamed))
+                        target.load_weights(renamed)
         except Exception:
             # A finalize failure must not leave the staging armed: the next
             # transaction would reuse the stale state (setdefault) and fail
@@ -2187,12 +2201,32 @@ class BaseModelAgent:
             raise
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
+        targets = list(filter(None, [model, spec_model]))
+
+        def _cuda_param_ptrs(target):
+            named_params = getattr(target, 'named_parameters', None)
+            if named_params is None:
+                return None
+            ptrs = {
+                ('p', name): param.data_ptr()
+                for name, param in named_params()
+                if param is not None and not param.is_meta and getattr(param, 'is_cuda', False)
+            }
+            named_bufs = getattr(target, 'named_buffers', None)
+            if named_bufs is not None:
+                for name, buf in named_bufs():
+                    if buf is not None and not buf.is_meta and getattr(buf, 'is_cuda', False):
+                        ptrs[('b', name)] = buf.data_ptr()
+            return ptrs
+
+        before_ptrs = None if reset_graph else [_cuda_param_ptrs(t) for t in targets]
         try:
-            for target in filter(None, [model, spec_model]):
-                # retire_sync=False: the walk pre-syncs once for the whole model
-                # instead of every TurboMind module syncing the device before
-                # closing its old handle (~2 device-wide syncs per module on
-                # RLHF-scale hot updates).
+            # Release existing TurboMind packed handles up front with one
+            # device-wide sync (retire_sync=False per module) instead of
+            # syncing before each module retires its old handle during
+            # process_weights_after_loading.
+            self._tm_sleep_release(1, skip_meta_sources=True)
+            for target in targets:
                 process_weights_after_loading(target)
                 torch.cuda.synchronize()
         except Exception:
@@ -2201,16 +2235,26 @@ class BaseModelAgent:
             # Invalidate the graphs before raising so a failed update can
             # never replay freed memory; serving falls back to eager on the
             # mixed per-layer state until the operator discards or reloads.
-            self.reset_graph_runner()
+            if not reset_graph and before_ptrs is not None:
+                reset_graph = any(
+                    bp is not None and _cuda_param_ptrs(t) != bp for t, bp in zip(targets, before_ptrs))
+            if reset_graph:
+                self.reset_graph_runner()
             raise
-        # FusedMoE finalization may replace Parameter objects, and TurboMind
-        # repacking closes the native allocations that captured graphs still
-        # reference, so graphs must be dropped and recaptured before the
-        # next replay.
-        self.reset_graph_runner()
+        if not reset_graph and before_ptrs is not None:
+            reset_graph = any(
+                bp is not None and _cuda_param_ptrs(t) != bp for t, bp in zip(targets, before_ptrs))
+        self._release_tm_cpu_weights()
+        # FusedMoE finalization may replace Parameter storage pointers, and
+        # TurboMind repacking closes the native allocations that captured
+        # graphs still reference, so graphs must be dropped and recaptured
+        # before the next replay.
+        if reset_graph:
+            self.reset_graph_runner()
+        return reset_graph
 
     def _advance_version_and_warmup(self, reason: str = 'weights', version: str | None = None,
-                                    local_error: str | None = None):
+                                    local_error: str | None = None, *, warmup: bool = True):
         """Publish the RL Store weight version, then refresh PCG warmup.
 
         All engine-owned update channels (checkpoint-engine IPC, the NCCL
@@ -2225,6 +2269,8 @@ class BaseModelAgent:
         barrier indefinitely.
         """
         self._advance_rl_store_weight_version(reason=reason, version=version, local_error=local_error)
+        if local_error is not None or not warmup:
+            return
         # PCG serving never captures missing plans. An active PCG runner must
         # be refreshed here; a sleeping runner has no cache arena and is
         # warmed by KV-cache wakeup instead.
@@ -2366,7 +2412,10 @@ class BaseModelAgent:
                 return list(bucket.reconstruct_tensors())
             return [(k, _construct(v)) for k, v in weights]
 
+        needs_graph_rebuild = False
+
         def _apply_bucket():
+            nonlocal needs_graph_rebuild
             self._check_rl_store_weights_update()
             # A second update can start after a successful commit but before KV wakeup.
             if (self._rl_store_versioning_enabled()
@@ -2399,12 +2448,15 @@ class BaseModelAgent:
                     self._update_params_ipc_event.record()
 
             if request.finished:
-                # TurboMind repacking closes the native allocations that
-                # captured graphs still reference, so graphs must be dropped
-                # and recaptured before the next replay.
-                self._finalize_updated_weights()
-                self._update_params_ipc_event = None
-                self._update_params_ipc_tensor = None
+                # Only models with TurboMind modules drop native allocations on
+                # repack and need captured graphs invalidated/re-warmed here;
+                # plain BF16/FP8 models keep the pre-stack path.
+                needs_graph_rebuild = bool(self._tm_sleep_modules(filter(None, [model, spec_model])))
+                try:
+                    needs_graph_rebuild = bool(self._finalize_updated_weights(reset_graph=needs_graph_rebuild))
+                finally:
+                    self._update_params_ipc_event = None
+                    self._update_params_ipc_tensor = None
 
             torch.cuda.empty_cache()
 
@@ -2423,7 +2475,9 @@ class BaseModelAgent:
                 # failed before loading a tensor (e.g. malformed per-rank IPC).
                 local_error = f'{type(e).__name__}: {e}'
             if request.finished:
-                self._advance_version_and_warmup(version=request.weight_version, local_error=local_error)
+                self._advance_version_and_warmup(version=request.weight_version,
+                                                 local_error=local_error,
+                                                 warmup=needs_graph_rebuild)
 
     def init_weights_update_group(self, request: InitWeightsUpdateGroupRequest):
         """Create a NCCL process group with an external trainer for the
@@ -2523,20 +2577,341 @@ class BaseModelAgent:
             logger.exception(msg)
             return False, msg
 
-    @torch.inference_mode()
-    def _tm_sleep_release(self, level: int):
+    @staticmethod
+    def _unwrap_model(model):
+        """Return the underlying module when wrapped by a graph runner."""
+        if model is None:
+            return None
+        get_model = getattr(model, 'get_model', None)
+        return get_model() if callable(get_model) else model
+
+    def _tm_target_models(self) -> list[Any]:
+        """Return loaded main and draft models (raw or graph-wrapped)."""
+        targets = []
+        main_model = self._unwrap_model(getattr(self, 'patched_model', None))
+        if main_model is not None:
+            targets.append(main_model)
+        spec_agent = getattr(self, 'spec_agent', None)
+        if spec_agent is not None:
+            proposer = getattr(spec_agent, 'proposer', None)
+            if 'get_model' in getattr(spec_agent, '__dict__', ()):
+                spec_model = spec_agent.get_model()
+            elif proposer is not None:
+                spec_model = self._unwrap_model(getattr(proposer, 'model', None))
+            else:
+                get_model = getattr(spec_agent, 'get_model', None)
+                spec_model = get_model() if callable(get_model) else None
+            if spec_model is not None:
+                targets.append(spec_model)
+        return targets
+
+    def _tune_tm_kernels(self) -> None:
+        """Autotune unique TurboMind GEMM shapes before warmup and capture.
+
+        Returns immediately with zero TurboMind imports or synchronization when
+        the model has no TurboMind modules or when tuning is disabled.
+        """
+        tm_modules = self._tm_sleep_modules(self._tm_target_models())
+        if not tm_modules:
+            return
+        if not _envs.tm_tune_enabled():
+            return
+
+        impls = []
+        seen_impls: set[int] = set()
+        unique_targets: dict[Any, dict] = {}
+        for mod in tm_modules:
+            impl = getattr(mod, 'impl', None)
+            if impl is None:
+                continue
+            targets_fn = getattr(impl, 'tm_tune_targets', None)
+            if not callable(targets_fn):
+                continue
+            impl_id = id(impl)
+            if impl_id not in seen_impls:
+                seen_impls.add(impl_id)
+                impls.append(impl)
+            for target in targets_fn():
+                dedup_key = (id(target['linear']), target['key'])
+                if dedup_key not in unique_targets:
+                    unique_targets[dedup_key] = target
+
+        if not unique_targets:
+            return
+
+        groups: dict[int, tuple[Any, list[dict]]] = {}
+        for target in unique_targets.values():
+            linear = target['linear']
+            lid = id(linear)
+            if lid not in groups:
+                groups[lid] = (linear, [])
+            groups[lid][1].append(target)
+
+        import_path = (os.getenv('TM_GEMM_IMPORT') or '').strip() or _envs.tm_tune_cache_path()
+        export_path = (os.getenv('TM_GEMM_EXPORT') or '').strip() or _envs.tm_tune_cache_path()
+        rank = getattr(self, 'rank', 0)
+
+        cache_config = getattr(self, 'cache_config', None)
+        max_m = max(
+            getattr(cache_config, 'max_prefill_token_num', 0) or 0,
+            getattr(cache_config, 'max_batches', 0) or 0,
+            64,
+        )
+        buckets = [m for m in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096) if m <= max_m]
+        if max_m not in buckets and max_m <= 8192:
+            buckets.append(max_m)
+        max_slots_cap = 16384
+
+        tuned_keys = getattr(self, '_tm_tuned_keys', None)
+        if tuned_keys is None:
+            tuned_keys = set()
+            self._tm_tuned_keys = tuned_keys
+
+        start = time.perf_counter()
+        tuned_any = False
+        imported_any = False
+        multi_group = len(groups) > 1
+        buffers: dict[tuple[torch.dtype, Any], torch.Tensor] = {}
+
+        def _get_flat_buf(numel: int, dtype: torch.dtype, device) -> torch.Tensor:
+            buf_key = (dtype, device)
+            buf = buffers.get(buf_key)
+            if buf is None or buf.numel() < numel:
+                buf = torch.zeros(numel, dtype=dtype, device=device)
+                buffers[buf_key] = buf
+            return buf
+
+        with torch.inference_mode():
+            for group_idx, (linear, targets) in enumerate(groups.values()):
+                lid = id(linear)
+                pending = [t for t in targets if (lid, t['key'], max_m) not in tuned_keys]
+                if not pending:
+                    continue
+                if multi_group:
+                    dev_obj = getattr(linear, 'device', None)
+                    dev_idx = getattr(dev_obj, 'index', None)
+                    suffix = f'.dev{dev_idx}' if dev_idx is not None else f'.g{group_idx}'
+                else:
+                    suffix = ''
+                grp_import = f'{import_path}{suffix}' if import_path else None
+                grp_export = f'{export_path}{suffix}' if export_path else None
+                if grp_import and os.path.isfile(grp_import):
+                    try:
+                        n_imported = linear.import_records(grp_import)
+                    except Exception as e:
+                        logger.warning('Failed to import TurboMind GEMM tuning cache %s: %s', grp_import, e)
+                        n_imported = 0
+                    if n_imported > 0:
+                        linear.set_measure(False)
+                        imported_any = True
+                        for t in pending:
+                            tuned_keys.add((lid, t['key'], max_m))
+                        if rank == 0:
+                            logger.info('Imported %d TurboMind GEMM tuning records from %s.', n_imported, grp_import)
+                        continue
+
+                tuned_any = True
+                device = getattr(linear, 'device', None)
+                if device is None:
+                    device = getattr(self, 'device', 'cuda')
+
+                max_numel_by_dtype: dict[torch.dtype, int] = {}
+                for target in pending:
+                    dtype = target['dtype']
+                    k = int(target['k'])
+                    if target['kind'] == 'moe' and not target['indexed']:
+                        top_k = int(target['top_k'])
+                        max_rows = max((m * top_k for m in buckets if m * top_k <= max_slots_cap), default=0)
+                    else:
+                        max_rows = max(buckets)
+                    needed = max_rows * k
+                    if needed > max_numel_by_dtype.get(dtype, 0):
+                        max_numel_by_dtype[dtype] = needed
+                for dtype, needed in max_numel_by_dtype.items():
+                    if needed > 0:
+                        try:
+                            _get_flat_buf(needed, dtype, device)
+                        except Exception as e:
+                            logger.warning('Failed to pre-allocate TurboMind tune buffer (%s, %d): %s',
+                                           dtype, needed, e)
+
+                for target in pending:
+                    kind = target['kind']
+                    weight = target['weight']
+                    k = int(target['k'])
+                    dtype = target['dtype']
+                    if kind == 'dense':
+                        for m in buckets:
+                            try:
+                                x = _get_flat_buf(m * k, dtype, device)[:m * k].view(m, k)
+                                linear.tune(x, weight)
+                            except Exception as e:
+                                logger.warning('TurboMind GEMM dense tune failed for key=%s m=%d: %s',
+                                               target['key'], m, e)
+                    elif kind == 'moe':
+                        num_e = int(target['num_experts'])
+                        top_k = int(target['top_k'])
+                        ep = max(1, int(target.get('ep', 1)))
+                        indexed = bool(target['indexed'])
+                        if num_e <= 0 or top_k <= 0:
+                            continue
+                        for m in buckets:
+                            slots = m * top_k
+                            if not indexed and slots > max_slots_cap:
+                                continue
+                            eff_slots = max(1, (slots + ep - 1) // ep) if ep > 1 else slots
+                            try:
+                                offsets = torch.tensor(
+                                    [(e * eff_slots) // num_e for e in range(num_e + 1)],
+                                    dtype=torch.int32,
+                                    device=device,
+                                )
+                                if indexed:
+                                    x = _get_flat_buf(m * k, dtype, device)[:m * k].view(m, k)
+                                    indices = torch.arange(slots, dtype=torch.int32, device=device) % m
+                                    linear.tune(x, weight, offsets=offsets, indices=indices)
+                                else:
+                                    x = _get_flat_buf(slots * k, dtype, device)[:slots * k].view(slots, k)
+                                    linear.tune(x, weight, offsets=offsets)
+                            except Exception as e:
+                                logger.warning('TurboMind GEMM MoE tune failed for key=%s m=%d: %s',
+                                               target['key'], m, e)
+                    else:
+                        logger.warning('Ignoring unknown TurboMind tune target kind=%r', kind)
+
+                for t in pending:
+                    tuned_keys.add((lid, t['key'], max_m))
+                linear.set_measure(False)
+                if grp_export and rank == 0:
+                    tmp_path = f'{grp_export}.tmp.{os.getpid()}'
+                    try:
+                        parent = os.path.dirname(grp_export)
+                        if parent:
+                            os.makedirs(parent, exist_ok=True)
+                        n_exported = linear.export_records(tmp_path)
+                        os.replace(tmp_path, grp_export)
+                        logger.info('Exported %d TurboMind GEMM tuning records to %s.', n_exported, grp_export)
+                    except Exception as e:
+                        logger.warning('Failed to export TurboMind GEMM tuning cache %s: %s', grp_export, e)
+                        if os.path.exists(tmp_path):
+                            try:
+                                os.unlink(tmp_path)
+                            except OSError:
+                                pass
+
+        if tuned_any or imported_any:
+            for impl in impls:
+                clear_fn = getattr(impl, 'clear_exec_plan_cache', None)
+                if callable(clear_fn):
+                    clear_fn()
+        buffers.clear()
+        if tuned_any:
+            stream = getattr(self, 'stream', None)
+            if stream is not None and callable(getattr(stream, 'synchronize', None)):
+                stream.synchronize()
+            else:
+                torch.cuda.synchronize()
+            if rank == 0:
+                logger.info('TurboMind GEMM autotuning completed (%d unique shapes) in %.2f seconds.',
+                            len(unique_targets), time.perf_counter() - start)
+
+    def _release_tm_cpu_weights(self) -> int:
+        """Release CPU-resident TurboMind source weights after GPU packing.
+
+        Returns the count of modules released. Performs zero synchronization
+        when kept via env, while sleeping, or when no module holds CPU-resident
+        source weights.
+        """
+        if _envs.tm_keep_cpu_weights() or getattr(getattr(self, 'state', None), 'is_sleeping', False):
+            return 0
+        candidates = []
+        seen: set[int] = set()
+        for target in self._tm_target_models():
+            modules_fn = getattr(target, 'modules', None)
+            if modules_fn is None:
+                continue
+            for mod in modules_fn():
+                mid = id(mod)
+                if mid in seen:
+                    continue
+                if callable(getattr(mod, 'release_cpu_weights', None)) and getattr(mod, 'cpu_resident', False):
+                    seen.add(mid)
+                    candidates.append(mod)
+        if not candidates:
+            return 0
+        torch.cuda.synchronize()
+        released = 0
+        for mod in candidates:
+            if mod.release_cpu_weights():
+                released += 1
+        if released:
+            self._tm_cpu_weights_released = True
+            if getattr(self, 'rank', 0) == 0:
+                logger.info('Released CPU-resident source weights for %d TurboMind modules.', released)
+        return released
+
+    @staticmethod
+    def _tm_sleep_modules(targets):
+        """Return modules exposing a TurboMind ``sleep_release`` hook."""
+        modules = []
+        for target in targets:
+            modules_fn = getattr(target, 'modules', None)
+            if modules_fn is None:
+                continue
+            for mod in modules_fn():
+                if getattr(mod, 'sleep_release', None) is not None:
+                    modules.append(mod)
+        return modules
+
+    @staticmethod
+    def _has_published_tm_weight(mod) -> bool:
+        """Return whether a TM module may still own a live native handle."""
+        impl = getattr(mod, 'impl', None)
+        if impl is None:
+            return True
+        return bool(getattr(impl, '_published', False) or getattr(impl, '_weight', None) is not None)
+
+    @staticmethod
+    def _call_sleep_release(hook, level: int, retire_sync: bool):
+        """Invoke ``sleep_release`` passing ``retire_sync`` when accepted."""
+        params = inspect.signature(hook).parameters
+        if 'retire_sync' in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            hook(level, retire_sync=retire_sync)
+        else:
+            hook(level)
+
+    @staticmethod
+    def _has_meta_tm_source(mod) -> bool:
+        """Return True if a TM module's source parameters are all released to meta."""
+        named_params = getattr(mod, 'named_parameters', None)
+        if named_params is None:
+            return False
+        saw_source = False
+        for name, param in named_params():
+            if param is None or name == 'bias' or name.endswith('.bias'):
+                continue
+            saw_source = True
+            if not getattr(param, 'is_meta', False):
+                return False
+        return saw_source
+
+    def _tm_sleep_release(self, level: int, *, skip_meta_sources: bool = False):
         """Release TurboMind packing resources before the model moves.
 
         Level 1 retains host packing buffers for wakeup. Level 2 rebuilds the model and therefore releases them with the
         packed native handles.
         """
-        model = self.patched_model.get_model()
+        model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
-        for target in filter(None, [model, spec_model]):
-            for mod in target.modules():
-                hook = getattr(mod, 'sleep_release', None)
-                if hook is not None:
-                    hook(level)
+        mods = self._tm_sleep_modules(filter(None, [model, spec_model]))
+        if skip_meta_sources:
+            mods = [m for m in mods if not self._has_meta_tm_source(m)]
+        if not mods:
+            return
+        if any(self._has_published_tm_weight(mod) for mod in mods):
+            torch.cuda.synchronize()
+        for mod in mods:
+            self._call_sleep_release(mod.sleep_release, level, retire_sync=False)
 
     def _tm_sleep_wakeup(self):
         """Restore and re-pack TurboMind weights after the model is back."""
@@ -2548,42 +2923,53 @@ class BaseModelAgent:
                 if hook is not None:
                     hook()
 
+    @torch.inference_mode()
     async def sleep(self, level: int = 1):
         """Sleep."""
         if self.memdecode_agent is not None:
             raise NotImplementedError('MemDecode sleep/wakeup is not supported yet.')
+        if level == 1 and getattr(self, '_tm_cpu_weights_released', False):
+            raise RuntimeError(
+                'Level-1 sleep requires CPU-resident TurboMind weights; '
+                'set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 before loading.'
+            )
         self.state.is_sleeping = True
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()
-        device = 'cpu' if level == 1 else 'meta'
-        # Stop producers of GPU work and wait for queued work before closing the
-        # connector threads that still reference registered cache addresses.
-        self.shutdown_kv_connector()
-        self._close_pd_runtime()
-        self._advance_rl_store_weight_version(reason='sleep')
-        self.cache_engine = None
-        self.pd_runtime = None
-        self.state_cache_engine = None
-        self.reset_graph_runner()
-        self._tm_sleep_release(level)
-        model = self.patched_model.get_model()
-        model.to(device=device, non_blocking=True)
+        # PyTorch's ``@torch.inference_mode()`` decorator wraps coroutine
+        # creation rather than execution; enter the context explicitly after
+        # ``await`` so inference mode is active during offload without leaking
+        # across concurrent event-loop tasks.
+        with torch.inference_mode():
+            device = 'cpu' if level == 1 else 'meta'
+            # Stop producers of GPU work and wait for queued work before closing the
+            # connector threads that still reference registered cache addresses.
+            self.shutdown_kv_connector()
+            self._close_pd_runtime()
+            self._advance_rl_store_weight_version(reason='sleep')
+            self.cache_engine = None
+            self.pd_runtime = None
+            self.state_cache_engine = None
+            self.reset_graph_runner()
+            self._tm_sleep_release(level)
+            model = self.patched_model.get_model()
+            model.to(device=device, non_blocking=True)
 
-        spec_model = self.spec_agent.get_model()
-        if spec_model is not None:
-            self.spec_agent.cache_engine = None
-            spec_model.to(device=device, non_blocking=True)
+            spec_model = self.spec_agent.get_model()
+            if spec_model is not None:
+                self.spec_agent.cache_engine = None
+                spec_model.to(device=device, non_blocking=True)
 
-        torch.cuda.synchronize()
-        mega_moe = getattr(model, 'mega_moe', None)
-        if mega_moe is not None:
-            mega_moe.release_workspaces()
-        self.reset_runtime_state()
-        # force clean _update_params_ipc tensor and event after all gpu jobs done
-        self._update_params_ipc_tensor = None
-        self._update_params_ipc_event = None
-        torch.cuda.empty_cache()
-        self.state.to_sleep.clear()
+            torch.cuda.synchronize()
+            mega_moe = getattr(model, 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.release_workspaces()
+            self.reset_runtime_state()
+            # force clean _update_params_ipc tensor and event after all gpu jobs done
+            self._update_params_ipc_tensor = None
+            self._update_params_ipc_event = None
+            torch.cuda.empty_cache()
+            self.state.to_sleep.clear()
 
     def _rebuild_models_after_level2_sleep(self):
         """Rebuild models, cache bindings, and graph runners in that order."""
@@ -2628,6 +3014,7 @@ class BaseModelAgent:
                 self._tm_sleep_wakeup()
             else:
                 # user should update weights after wakeup
+                self._tm_cpu_weights_released = False
                 self._rebuild_models_after_level2_sleep()
 
         if 'kv_cache' in tags:

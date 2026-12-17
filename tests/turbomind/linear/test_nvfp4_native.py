@@ -115,6 +115,40 @@ def test_w1w3_merge_rejects_mismatched_global_scales():
     _check_w1w3_global_scales(bare, Linear(tensors={}, weight_format=one_sided.weight_format))
 
 
+def test_transform_output_dim_and_dequant_mixed_global_scale_consistency():
+    """transform_output_dim validates per-tensor global_scale across Linear
+    inputs and dequant_mixed matches _check_w1w3_global_scales's rtol=1e-5."""
+    from lmdeploy.turbomind.builders.linear import Linear, dequant_mixed, transform_output_dim
+
+    @transform_output_dim
+    def _concat(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.cat([a, b], dim=-1)
+
+    def mk(gs):
+        fmt = NVFP4Format()
+        tensors = {
+            'weight': torch.ones((16, 8), dtype=torch.uint8),
+            'scales': torch.ones((1, 8), dtype=torch.float8_e4m3fn),
+        }
+        if gs is not None:
+            tensors['global_scale'] = torch.tensor([gs], dtype=torch.float32)
+            tensors = fmt.finalize(tensors)
+        return Linear(tensors=tensors, weight_format=fmt)
+
+    with pytest.raises(ValueError, match='inconsistent per-tensor'):
+        _concat(mk(2.0), mk(None))
+    with pytest.raises(ValueError, match='inconsistent per-tensor'):
+        _concat(mk(None), mk(2.0))
+    with pytest.raises(ValueError, match='mismatched per-tensor'):
+        _concat(mk(2.0), mk(4.0))
+
+    # Within rtol=1e-5: kept quantized by both transform_output_dim and dequant_mixed.
+    a, b = mk(2.0), mk(2.0 * (1.0 + 1e-6))
+    a2, b2 = dequant_mixed(a, b, dtype=torch.float16)
+    assert 'global_scale' in a2.tensors and 'global_scale' in b2.tensors
+    assert 'global_scale' in _concat(a, b).tensors
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_nvfp4_native_forward_matches_reference():
     """End-to-end: raw NVFP4 checkpoint -> native GEMM vs first-principles
