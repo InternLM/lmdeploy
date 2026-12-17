@@ -1288,6 +1288,8 @@ class QuantizationConfig:
             group_size = quant_config.get('group_size', 128)
             if bits != 4:
                 raise ValueError(f'Unsupported gptq `bits`: expected 4, got {bits!r}.')
+            if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size <= 0:
+                raise ValueError(f'Unsupported gptq `group_size`: expected a positive integer, got {group_size!r}.')
             if quant_config.get('desc_act'):
                 raise ValueError('Unsupported gptq `desc_act`: act-order reorders groups '
                                  'and the load-time repack assumes identity group order.')
@@ -1310,7 +1312,7 @@ class QuantizationConfig:
                 # HF GPTQ (and compressed-tensors) spell exclusion `ignore`.
                 ignored_layers = quant_config.get('ignore', [])
             if not ignored_layers:
-                ignored_layers = quant_config.get('modules_to_not_convert', [])
+                ignored_layers = quant_config.get('modules_to_not_convert') or []
 
         return cls(
             quant_method=quant_method,
