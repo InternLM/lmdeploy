@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parent
 SCOPE_LABEL = 'io.lmdeploy.ci.gpu-scope'
 POOL_LABEL = 'io.lmdeploy.ci.gpu-pool'
 ACTIVE_STATES = {'running', 'restarting', 'paused'}
-PR_GPU_WAIT_SECONDS = 120 * 60
+POOL_GPU_COUNT = 2
+PR_GPU_WAIT_SECONDS = 60 * 60
+QUEUE_STALE_SECONDS = 120
 CREATE_SWITCHES = {
     '--disable-content-trust', '--help', '--init', '--interactive', '--no-healthcheck',
     '--oom-kill-disable', '--privileged', '--publish-all', '--quiet', '--read-only',
@@ -63,10 +65,30 @@ def create_options(args):
 
 
 def limit_devices(args, index, devices):
-    if len(devices) != 4 or len(set(devices)) != 4:
-        raise ValueError('The runner GPU pool must have four distinct GPU UUIDs.')
+    if len(devices) != POOL_GPU_COUNT or len(set(devices)) != POOL_GPU_COUNT:
+        raise ValueError(f'The runner GPU pool must have {POOL_GPU_COUNT} distinct GPU UUIDs.')
     request = '"device=' + ','.join(devices) + '"'
     args[index] = f'--gpus={request}' if args[index].startswith('--gpus=') else request
+
+
+def validate_pool(config):
+    pool = config.get('pool')
+    if not isinstance(pool, str) or not pool or '/' in pool or pool in ('.', '..'):
+        raise ValueError('The runner GPU pool name must be a non-empty filename.')
+    return pool
+
+
+def remap_visible_devices(args, options, image_index, count):
+    target = 'CUDA_VISIBLE_DEVICES=' + ','.join(str(index) for index in range(count))
+    replaced = False
+    for flag, value, index in options:
+        if flag == '--env' and value.partition('=')[0] == 'CUDA_VISIBLE_DEVICES':
+            args[index] = args[index][:-len(value)] + target
+            replaced = True
+    if not replaced:
+        args[image_index:image_index] = ['-e', target]
+        return image_index + 2
+    return image_index
 
 
 def configure_create(args, config):
@@ -86,11 +108,15 @@ def configure_create(args, config):
         raise ValueError(f'Expected one {SCOPE_LABEL}=pr-e2e label.')
     if any(flag == '--label-file' for flag, _, _ in options):
         raise ValueError('GPU job containers must set labels with --label.')
-    if scopes or config['role'] == 'unit':
+    pool = validate_pool(config)
+    if scopes:
         limit_devices(args, gpu_requests[0][1], config.get('devices', []))
+    elif config['role'] == 'unit':
+        limit_devices(args, gpu_requests[0][1], config.get('devices', []))
+        image_index = remap_visible_devices(args, options, image_index, POOL_GPU_COUNT)
     elif not config.get('allow_legacy_pr_all', False):
         raise ValueError(f'PR GPU job containers require the {SCOPE_LABEL}=pr-e2e label.')
-    args[image_index:image_index] = ['--label', f"{POOL_LABEL}={config['pool']}"]
+    args[image_index:image_index] = ['--label', f'{POOL_LABEL}={pool}']
 
 
 def docker_snapshot(args):
@@ -136,26 +162,98 @@ def docker_start(args, lock):
             signal.signal(signal.SIGTERM, previous)
 
 
+def read_queue(lock, now):
+    lock.seek(0)
+    queue = []
+    for line in lock.read().splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        cid, raw_ts = parts
+        try:
+            timestamp = float(raw_ts)
+        except ValueError:
+            continue
+        # Drop expired heartbeats and timestamps from an earlier host boot.
+        if -1.0 <= now - timestamp <= QUEUE_STALE_SECONDS:
+            queue.append((cid, timestamp))
+    return queue
+
+
+def write_queue(lock, queue):
+    lock.seek(0)
+    lock.write(''.join(f'{cid} {timestamp:.3f}\n' for cid, timestamp in queue))
+    lock.truncate()
+    lock.flush()
+
+
+def touch_queue(lock, container_id, now):
+    queue = read_queue(lock, now)
+    for index, (cid, _) in enumerate(queue):
+        if cid == container_id:
+            queue[index] = (cid, now)
+            break
+    else:
+        queue.append((container_id, now))
+    write_queue(lock, queue)
+    return queue
+
+
+def leave_queue(lock, container_id, now):
+    queue = [(cid, timestamp) for cid, timestamp in read_queue(lock, now) if cid != container_id]
+    write_queue(lock, queue)
+
+
+def try_leave_queue(lock, container_id):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    try:
+        leave_queue(lock, container_id, time.monotonic())
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _raise_sigterm(signum, _):
+    raise SystemExit(128 + signum)
+
+
 def start_with_pool(args, container_id, pool, legacy_workdirs, wait_seconds=float('inf')):
     deadline = time.monotonic() + wait_seconds
     warned = False
+    in_queue = False
+    previous_term = signal.signal(signal.SIGTERM, _raise_sigterm)
     with (ROOT / 'locks' / pool).open('r+') as lock:
-        while time.monotonic() < deadline:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                pass
-            else:
+        try:
+            while time.monotonic() < deadline:
                 try:
-                    busy = pool_is_busy(container_id, pool) or legacy_job_running(legacy_workdirs, container_id)
-                    if not busy and time.monotonic() < deadline:
-                        return docker_start(args, lock)
-                finally:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
-            if not warned:
-                print(f'Waiting for the {pool} GPU pool', file=sys.stderr, flush=True)
-                warned = True
-            time.sleep(max(0, min(3, deadline - time.monotonic())))
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    try:
+                        queue = touch_queue(lock, container_id, time.monotonic())
+                        in_queue = True
+                        is_head = queue[0][0] == container_id
+                        busy = (not is_head or pool_is_busy(container_id, pool)
+                                or legacy_job_running(legacy_workdirs, container_id))
+                        if not busy and time.monotonic() < deadline:
+                            try:
+                                return docker_start(args, lock)
+                            finally:
+                                leave_queue(lock, container_id, time.monotonic())
+                                in_queue = False
+                    finally:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                if not warned:
+                    print(f'Waiting for the {pool} GPU pool', file=sys.stderr, flush=True)
+                    warned = True
+                time.sleep(max(0, min(3, deadline - time.monotonic())))
+        finally:
+            if in_queue:
+                try_leave_queue(lock, container_id)
+            signal.signal(signal.SIGTERM, previous_term)
     print(f'Timed out waiting for the {pool} GPU pool after {wait_seconds:g} seconds.', file=sys.stderr)
     return 1
 
@@ -177,9 +275,9 @@ def main():
             return container.returncode
         container_id, _, raw_labels = container.stdout.strip().partition(' ')
         labels = json.loads(raw_labels) or {}
-        pool = labels.get(POOL_LABEL)
-        if pool:
-            if pool != config['pool']:
+        if POOL_LABEL in labels:
+            pool = labels[POOL_LABEL]
+            if not isinstance(pool, str) or not pool or pool != config.get('pool'):
                 print('The container GPU pool does not match this runner.', file=sys.stderr)
                 return 1
             is_pr = labels.get(SCOPE_LABEL) == 'pr-e2e' or config['role'] == 'pr'
