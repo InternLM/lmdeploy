@@ -126,6 +126,8 @@ class TmQuantLinearMixin:
     def _update_all_out_features(self, all_out_features: list[int]):
         """TP-distribute each fused section, keeping kernel N alignment."""
         world_size, rank = self.get_tp_world_rank()
+        if world_size == 1:
+            return list(all_out_features)
         align = 8  # the channel's dense families align N to 8 on both lanes
         return [get_distribute_size(out_feat, world_size, rank, align) for out_feat in all_out_features]
 
@@ -195,9 +197,9 @@ class TmQuantLinearMixin:
                     'off by the global scale)')
         self.impl.update_weights(weights, scales, global_scales, biases)
 
-    def sleep_release(self, level: int = 1):
+    def sleep_release(self, level: int = 1, retire_sync: bool = True):
         """Release packed handles and level-two checkpoint storages."""
-        self.impl._release()
+        self.impl.sleep_release(retire_sync=retire_sync)
         if level == 2 and self.cpu_resident:
             for name, param in tuple(self._parameters.items()):
                 if name != 'bias' and param is not None:
