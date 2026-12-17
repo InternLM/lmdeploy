@@ -14,3 +14,5 @@ Keep `runners.json` next to the script and key its entries by runner name. The r
 | `legacy_workdirs` | Optional runner workspace mount paths to check for active containers started before the lock was installed. |
 
 Apply the `linux-a100-pr-4gpu` label only after confirming that the runner's job container sees exactly four devices. Unit-test runners sharing a pool must load the same script so their jobs using GPUs 2 and 3 wait for that pool.
+
+The wrapper assigns the GPU group at container creation and acquires the pool at container startup. Running, restarting, and paused containers hold their pool.

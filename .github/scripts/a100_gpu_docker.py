@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Allocate GPUs when the Actions runner creates its job container."""
+"""Assign GPUs to Actions job containers and coordinate their startup."""
 
 import fcntl
 import json
@@ -13,7 +13,7 @@ DOCKER = '/usr/bin/docker'
 ROOT = Path(__file__).resolve().parent
 SCOPE = 'io.lmdeploy.ci.gpu-scope=pr-e2e'
 POOL_LABEL = 'io.lmdeploy.ci.gpu-pool'
-ACTIVE_STATES = {'created', 'running', 'restarting', 'paused'}
+ACTIVE_STATES = {'running', 'restarting', 'paused'}
 
 
 def has_option(args, flag, value):
@@ -35,10 +35,20 @@ def limit_pr_devices(args, devices):
     raise RuntimeError('The PR job container must request GPUs through the runner.')
 
 
-def legacy_job_running(workdirs):
+def configure_create(args, config):
+    if 'devices' in config and has_option(args, '--label', SCOPE):
+        limit_pr_devices(args, config['devices'])
+    elif config['role'] != 'unit' or not any(
+            has_option(args, flag, 'CUDA_VISIBLE_DEVICES=2,3') for flag in ('-e', '--env')):
+        return
+    args[1:1] = ['--label', f"{POOL_LABEL}={config['pool']}"]
+
+
+def legacy_job_running(workdirs, container_id):
     if not workdirs:
         return False
-    containers = subprocess.check_output([DOCKER, 'ps', '-q'], text=True).split()
+    running = subprocess.check_output([DOCKER, 'ps', '-q', '--no-trunc'], text=True).split()
+    containers = [item for item in running if item != container_id]
     if not containers:
         return False
     mounts = subprocess.run(
@@ -50,17 +60,19 @@ def legacy_job_running(workdirs):
     return any(source == workdir for source in mounts.stdout.splitlines() for workdir in workdirs)
 
 
-def create_with_pool(args, pool, legacy_workdirs):
+def start_with_pool(args, container_id, pool, legacy_workdirs):
     label = f"{POOL_LABEL}={pool}"
-    args[1:1] = ['--label', label]
     waiting = False
     with (ROOT / 'locks' / pool).open('r+') as lock:
         while True:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 states = subprocess.check_output(
-                    [DOCKER, 'ps', '-a', '--filter', f"label={label}", '--format', '{{.State}}'], text=True)
-                if not (set(states.splitlines()) & ACTIVE_STATES) and not legacy_job_running(legacy_workdirs):
+                    [DOCKER, 'ps', '-a', '--no-trunc', '--filter', f"label={label}",
+                     '--format', '{{.ID}} {{.State}}'], text=True)
+                containers = (line.split() for line in states.splitlines())
+                pool_busy = any(item != container_id and state in ACTIVE_STATES for item, state in containers)
+                if not pool_busy and not legacy_job_running(legacy_workdirs, container_id):
                     return subprocess.call([DOCKER, *args])
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
@@ -72,18 +84,24 @@ def create_with_pool(args, pool, legacy_workdirs):
 
 def main():
     args = sys.argv[1:]
-    if args[:1] != ['create']:
+    # Actions starts each job container with a single ID.
+    starting_job = len(args) == 2 and args[0] == 'start' and not args[1].startswith('-')
+    if args[:1] != ['create'] and not starting_job:
         os.execv(DOCKER, [DOCKER, *args])
 
     runner = Path(sys.argv[0]).parent.name
     config = json.loads((ROOT / 'runners.json').read_text())[runner]
-    legacy_workdirs = config.get('legacy_workdirs', [])
-    if 'devices' in config and has_option(args, '--label', SCOPE):
-        limit_pr_devices(args, config['devices'])
-        return create_with_pool(args, config['pool'], legacy_workdirs)
-    if config['role'] == 'unit' and any(
-            has_option(args, flag, 'CUDA_VISIBLE_DEVICES=2,3') for flag in ('-e', '--env')):
-        return create_with_pool(args, config['pool'], legacy_workdirs)
+    if starting_job:
+        inspect_format = '{{.Id}} {{with .Config.Labels}}{{index . "' + POOL_LABEL + '"}}{{end}}'
+        container = subprocess.run(
+            [DOCKER, 'container', 'inspect', '--format', inspect_format, args[1]], stdout=subprocess.PIPE, text=True)
+        if container.returncode:
+            return container.returncode
+        container_id, _, pool = container.stdout.strip().partition(' ')
+        if pool == config['pool']:
+            return start_with_pool(args, container_id, pool, config.get('legacy_workdirs', []))
+    else:
+        configure_create(args, config)
 
     os.execv(DOCKER, [DOCKER, *args])
 
