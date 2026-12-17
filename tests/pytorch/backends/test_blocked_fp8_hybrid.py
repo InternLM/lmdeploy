@@ -23,6 +23,41 @@ def _has_hopper_hybrid_deps() -> bool:
         return False
 
 
+@pytest.mark.parametrize('triton_version, supported', [
+    ('3.5.1', False),
+    ('3.6.0', True),
+    ('3.7.1', True),
+    ('3.8.0', True),
+    ('3.8.1', False),
+])
+def test_gluon_triton_version(triton_version, supported):
+    from lmdeploy.pytorch.backends.cuda.blockedf8_modules import _is_supported_gluon_triton_version
+
+    assert _is_supported_gluon_triton_version(triton_version) is supported
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+                    reason='Requires Hopper')
+@torch.inference_mode()
+def test_forced_gluon_on_triton_380(monkeypatch):
+    # Do not gate this test on _has_gluon(), which includes the version check under test.
+    if pytest.importorskip('triton').__version__ != '3.8.0':
+        pytest.skip('Requires Triton 3.8.0')
+
+    from lmdeploy.pytorch.backends.blockedf8_modules import LinearBlockedF8BuildSpec
+    from lmdeploy.pytorch.backends.cuda import blockedf8_modules as backend
+
+    monkeypatch.setattr(backend, 'blocked_fp8_gemm_backend', 'gluon')
+    spec = LinearBlockedF8BuildSpec(128, 128, 128, False, torch.bfloat16, torch.float8_e4m3fn, None)
+    impl = backend._build_linear_blocked_f8(spec)
+    assert isinstance(impl, backend.GluonLinearBlockedF8Impl)
+
+    x = torch.ones((1, 128), dtype=torch.bfloat16, device='cuda')
+    weight = torch.ones((128, 128), device='cuda').to(torch.float8_e4m3fn)
+    scale = torch.ones((1, 1), device='cuda')
+    torch.testing.assert_close(impl.forward(x, weight, scale), torch.full_like(x, 128))
+
+
 def test_hybrid_dispatch_selection(monkeypatch):
     from lmdeploy.pytorch.backends.blockedf8_modules import LinearBlockedF8BuildSpec
     from lmdeploy.pytorch.backends.cuda import blockedf8_modules
