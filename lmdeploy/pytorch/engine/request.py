@@ -206,11 +206,15 @@ class RequestManager:
 
         self._send_count += 1
         self._send_event.set()
-        async with self._condition:
-            await self._condition.wait()
-        self._send_count -= 1
-        if self._send_count == 0:
-            self._send_event.clear()
+        try:
+            async with self._condition:
+                await self._condition.wait()
+        finally:
+            # Release even when the wait is cancelled or the sender wait loop
+            # has already cleared _send_event during shutdown.
+            self._send_count -= 1
+            if self._send_count == 0 and self._send_event is not None:
+                self._send_event.clear()
 
     async def sender_wait_loop(self):
         """Wait for loop to be created."""

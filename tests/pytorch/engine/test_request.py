@@ -161,3 +161,41 @@ class TestRequestHander:
         task_to_cancel = manager._loop_task
         manager.stop_loop()
         event_loop.run_until_complete(asyncio.gather(task_to_cancel, return_exceptions=True))
+
+
+    def test_prepare_send_releases_count_on_cancel(self, manager, event_loop):
+
+        async def case():
+            manager._condition = asyncio.Condition()
+            manager._send_count = 0
+            manager._send_event = asyncio.Event()
+
+            task = asyncio.create_task(manager.prepare_send())
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert manager._send_count == 0
+            assert not manager._send_event.is_set()
+
+        event_loop.run_until_complete(case())
+
+    def test_prepare_send_tolerates_cleared_send_event(self, manager, event_loop):
+
+        async def case():
+            manager._condition = asyncio.Condition()
+            manager._send_count = 0
+            manager._send_event = asyncio.Event()
+
+            task = asyncio.create_task(manager.prepare_send())
+            await asyncio.sleep(0)
+            # sender_wait_loop()'s finally clears the event on shutdown.
+            manager._send_event = None
+            async with manager._condition:
+                manager._condition.notify()
+            await task
+
+            assert manager._send_count == 0
+
+        event_loop.run_until_complete(case())
