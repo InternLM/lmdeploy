@@ -217,3 +217,280 @@ def test_shared_state_clones_staged_tensors():
     staged = state['staged']['x.']['weight_packed']
     buffer.fill_(12345)
     assert not torch.equal(staged, buffer)
+
+
+def test_ct_suffix_matching_requires_dot_boundary():
+    """Keys ending with CT suffixes without a dot boundary pass through."""
+    passthrough = [
+        ('model.layers.0.kv_weight_scale', torch.ones(4)),
+        ('model.layers.0.aux_weight_packed', torch.zeros(4, dtype=torch.int32)),
+        ('model.layers.0.aux_weight_zero_point', torch.ones(4, dtype=torch.int8)),
+        ('model.layers.0.aux_weight_shape', torch.tensor([1, 2])),
+    ]
+    out = list(normalize_ct_weights(iter(passthrough)))
+    assert len(out) == len(passthrough)
+    for (got_name, got_t), (exp_name, exp_t) in zip(out, passthrough):
+        assert got_name == exp_name and got_t is exp_t
+
+    # Bare suffix names (no leading dot) still match.
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    bare = dict(normalize_ct_weights(iter([('weight_packed', packed), ('weight_scale', scale)])))
+    assert set(bare) == {'qweight', 'scales', 'qzeros'}
+
+
+def test_ct_late_packed_int32_zero_point():
+    """A trailing packed int32 weight_zero_point is accepted iff all 0x88888888."""
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    sym_packed = torch.full((4, 1), ct_repack.AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32)
+    out = dict(normalize_ct_weights(iter([
+        ('x.weight_packed', packed),
+        ('x.weight_scale', scale),
+        ('x.weight_zero_point', sym_packed),
+    ])))
+    assert set(out) == {'x.qweight', 'x.scales', 'x.qzeros'}
+
+    bad_packed = torch.full((4, 1), 8, dtype=torch.int32)
+    with pytest.raises(ValueError, match='Duplicate compressed-tensors'):
+        list(normalize_ct_weights(iter([
+            ('x.weight_packed', packed),
+            ('x.weight_scale', scale),
+            ('x.weight_zero_point', bad_packed),
+        ])))
+
+
+def test_shared_state_clone_staged_false_avoids_copy():
+    """Disk shard loading opts out of cloning staged tensors via clone_staged=False."""
+    packed, _, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    state = new_ct_normalize_state()
+    list(normalize_ct_weights(iter([('x.weight_packed', packed)]), state, clone_staged=False))
+    assert state['staged']['x.']['weight_packed'] is packed
+
+
+def test_ct_asymmetric_g32_waits_for_zero_point_across_shards():
+    """Asymmetric CT g=32 stages until weight_zero_point arrives and rejects duplicates."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import finalize_ct_weights
+
+    torch.manual_seed(9)
+    n, k = 32, 128
+    g = k // 32
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(n, k), group=32)
+    zp_raw = torch.randint(0, 16, (n, g), dtype=torch.int32)
+    zp_packed = torch.zeros(n // 8, g, dtype=torch.int32)
+    for j in range(8):
+        zp_packed |= zp_raw.view(n // 8, 8, g)[:, j, :] << (4 * j)
+
+    state = new_ct_normalize_state()
+    out1 = list(normalize_ct_weights(iter([
+        ('x.weight_packed', packed),
+        ('x.weight_scale', scale.to(torch.bfloat16)),
+    ]), state, symmetric=False))
+    assert out1 == []
+    with pytest.raises(ValueError, match='Incomplete'):
+        finalize_ct_weights(state)
+
+    out2 = dict(normalize_ct_weights(iter([('x.weight_zero_point', zp_packed)]), state, symmetric=False))
+    finalize_ct_weights(state)
+    ref_qw, ref_sc, ref_qz = ct_repack.ct_to_awq(packed, scale.to(torch.bfloat16), zp_packed, symmetric=False)
+    assert torch.equal(out2['x.qweight'], ref_qw)
+    assert torch.equal(out2['x.scales'], ref_sc)
+    assert torch.equal(out2['x.qzeros'], ref_qz)
+
+    # Even an all-8 trailing zero point is a duplicate for asymmetric checkpoints.
+    sym_packed = torch.full((n // 8, g), ct_repack.AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32)
+    with pytest.raises(ValueError, match='Duplicate compressed-tensors'):
+        list(normalize_ct_weights(iter([('x.weight_zero_point', sym_packed)]), state, symmetric=False))
+
+
+def test_ct_repack_device_roundtrip_and_preserves_orig_device(monkeypatch):
+    """When state['repack_device'] is set, convert_shard runs on that device and returns to orig."""
+    from lmdeploy.pytorch.weight_loader import model_weight_loader as mwl
+
+    torch.manual_seed(11)
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(16, 128), group=32)
+    scale_bf16 = scale.to(torch.bfloat16)
+
+    assert mwl._resolve_cuda_repack_device(None) is None
+    assert mwl._resolve_cuda_repack_device('cpu') is None
+
+    seen_devices = []
+    orig_convert = ct_repack.convert_shard
+
+    def spy_convert(shard, **kwargs):
+        seen_devices.append({k: v.device for k, v in shard.items()})
+        return orig_convert(shard, **kwargs)
+
+    monkeypatch.setattr(ct_repack, 'convert_shard', spy_convert)
+    if torch.cuda.is_available():
+        dev = mwl._resolve_cuda_repack_device('cuda')
+        assert dev is not None and dev.type == 'cuda' and dev.index is not None
+        state = new_ct_normalize_state()
+        state['repack_device'] = dev
+        out = dict(normalize_ct_weights(iter([('x.weight_packed', packed), ('x.weight_scale', scale_bf16)]), state))
+        assert seen_devices == [{'weight_packed': dev, 'weight_scale': dev}]
+        assert all(t.device.type == 'cpu' for t in out.values())
+        ref_qw, ref_sc, ref_qz = ct_repack.ct_to_awq(packed, scale_bf16)
+        assert torch.equal(out['x.qweight'], ref_qw)
+        assert torch.equal(out['x.scales'], ref_sc)
+        assert torch.equal(out['x.qzeros'], ref_qz)
+
+        # OOM during CUDA repack falls back cleanly to CPU and disables further CUDA staging.
+        def oom_on_cuda(shard, **kwargs):
+            if shard['weight_packed'].device.type == 'cuda':
+                raise torch.cuda.OutOfMemoryError('simulated')
+            return orig_convert(shard, **kwargs)
+
+        monkeypatch.setattr(ct_repack, 'convert_shard', oom_on_cuda)
+        state_oom = new_ct_normalize_state()
+        state_oom['repack_device'] = dev
+        out_oom = dict(
+            normalize_ct_weights(iter([('y.weight_packed', packed), ('y.weight_scale', scale_bf16)]), state_oom))
+        assert state_oom['repack_device'] is None
+        assert torch.equal(out_oom['y.qweight'], ref_qw)
+
+
+def test_loader_skips_unused_shards_and_keys_before_ct_normalize(monkeypatch):
+    """Unused target shards/keys are dropped before normalize_ct_weights (e.g. bundled MTP draft)."""
+    from lmdeploy.pytorch.weight_loader import model_weight_loader as mwl
+
+    torch.manual_seed(12)
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(16, 128), group=32)
+    mtp_w = torch.randn(4, 4)
+
+    opened_shards = []
+    shards = {
+        '/fake/s0.safetensors': [
+            ('model.layers.0.mlp.weight_packed', packed),
+            ('model.layers.0.mlp.weight_scale', scale),
+        ],
+        '/fake/s1.safetensors': [
+            ('model.layers.1.mlp.weight_packed', packed),
+            ('model.layers.1.mlp.weight_scale', scale),
+            ('mtp.layers.0.mlp.weight_packed', packed),
+            ('mtp.layers.0.mlp.weight_scale', scale),
+            ('mtp.layers.0.norm.weight', mtp_w),
+        ],
+    }
+
+    converted_count = {'n': 0}
+    orig_convert = ct_repack.convert_shard
+
+    def spy_convert(shard, **kwargs):
+        converted_count['n'] += 1
+        return orig_convert(shard, **kwargs)
+
+    monkeypatch.setattr(ct_repack, 'convert_shard', spy_convert)
+    loaded = {}
+
+    class _DraftModel:
+        def named_modules(self):
+            return []
+
+        def is_unused_checkpoint_weight(self, name):
+            return not name.startswith('mtp.')
+
+        def rename_weight(self, name):
+            return name
+
+        def load_weights(self, it):
+            for k, v in it:
+                loaded[k] = v
+
+        def eval(self):
+            pass
+
+    loader = mwl.ModelWeightLoader.__new__(mwl.ModelWeightLoader)
+    loader.model_path = '/fake'
+    loader._runai_uri = None
+    loader._prefix = None
+    loader._weight_type = 'safetensors'
+    loader._weight_map = {k: p.rsplit('/', 1)[-1] for p, items in shards.items() for k, _ in items}
+    loader._shard_paths = tuple(shards.keys())
+    loader._get_weights_iterator = lambda p: (opened_shards.append(p) or iter(shards[p]))
+
+    loader.load_model_weights(_DraftModel(), device=None, normalize_ct=True, normalize_quant=True)
+    # Only shard 1 contains mtp.* keys; shard 0 is never even opened.
+    assert opened_shards == ['/fake/s1.safetensors']
+    # Only the single mtp.* CT linear was converted; both model.layers.* were skipped.
+    assert converted_count['n'] == 1
+    assert set(loaded) == {
+        'mtp.layers.0.mlp.qweight',
+        'mtp.layers.0.mlp.scales',
+        'mtp.layers.0.mlp.qzeros',
+        'mtp.layers.0.norm.weight',
+    }
+
+
+def test_get_weight_type_prefers_index_over_single_file(tmp_path):
+    """Valid index files win over single-file defaults; stale indexes fall back."""
+    import json
+
+    from lmdeploy.pytorch.weight_loader import model_weight_loader as mwl
+
+    (tmp_path / 'model.safetensors').write_bytes(b'')
+    assert mwl._get_weight_type(str(tmp_path)) == ('safetensors', False)
+
+    # Stale index pointing at a missing shard falls back to the single file.
+    (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {'a': 'missing.safetensors'}}))
+    assert mwl._get_weight_type(str(tmp_path)) == ('safetensors', False)
+
+    # Valid index listing existing shards wins over model.safetensors.
+    (tmp_path / 'model_mtp.safetensors').write_bytes(b'')
+    (tmp_path / 'model.safetensors.index.json').write_text(
+        json.dumps({'weight_map': {'a': 'model.safetensors', 'b': 'model_mtp.safetensors'}}))
+    assert mwl._get_weight_type(str(tmp_path)) == ('safetensors', True)
+
+    pt_dir = tmp_path / 'pt'
+    pt_dir.mkdir()
+    (pt_dir / 'pytorch_model.bin').write_bytes(b'')
+    assert mwl._get_weight_type(str(pt_dir)) == ('pytorch', False)
+    (pt_dir / 'pytorch_model.bin.index.json').write_text(json.dumps({'weight_map': {'a': 'pytorch_model.bin'}}))
+    assert mwl._get_weight_type(str(pt_dir)) == ('pytorch', True)
+
+
+def test_loader_skips_undeclared_ct_scalar_kv_scales_and_keeps_declared(caplog):
+    """Undeclared scalar k_scale/v_scale in CT checkpoints are skipped with one warning."""
+    import logging
+
+    from lmdeploy.pytorch.weight_loader import model_weight_loader as mwl
+
+    items = [
+        ('layers.0.self_attn.k_scale', torch.tensor([0.02], dtype=torch.bfloat16)),
+        ('layers.0.self_attn.v_scale', torch.tensor([0.03], dtype=torch.bfloat16)),
+        ('layers.0.self_attn.declared.k_scale', torch.tensor([0.04], dtype=torch.bfloat16)),
+        ('layers.0.self_attn.buf.v_scale', torch.tensor([0.05], dtype=torch.bfloat16)),
+        ('layers.0.self_attn.non_scalar.k_scale', torch.ones(2)),
+        ('layers.0.norm.weight', torch.ones(4)),
+    ]
+    loaded = {}
+
+    class _Model(torch.nn.Module):
+        def named_parameters(self, prefix='', recurse=True, remove_duplicate=True):
+            return iter([('layers.0.self_attn.declared.k_scale', torch.nn.Parameter(torch.ones(1)))])
+
+        def named_buffers(self, prefix='', recurse=True, remove_duplicate=True):
+            return iter([('layers.0.self_attn.buf.v_scale', torch.ones(1))])
+
+        def load_weights(self, it):
+            for k, v in it:
+                loaded[k] = v
+
+    loader = mwl.ModelWeightLoader.__new__(mwl.ModelWeightLoader)
+    loader.model_path = '/fake'
+    loader._runai_uri = None
+    loader._prefix = None
+    loader._weight_type = 'safetensors'
+    loader._weight_map = None
+    loader._shard_paths = ('/fake/s0.safetensors', )
+    loader._get_weights_iterator = lambda _p: iter(items)
+
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        loader.load_model_weights(_Model(), device=None, normalize_ct=True, normalize_quant=True)
+    assert set(loaded) == {
+        'layers.0.self_attn.declared.k_scale',
+        'layers.0.self_attn.buf.v_scale',
+        'layers.0.self_attn.non_scalar.k_scale',
+        'layers.0.norm.weight',
+    }
+    assert any('Ignored 2 compressed-tensors scalar KV-cache scale' in rec.message for rec in caplog.records)
+
+

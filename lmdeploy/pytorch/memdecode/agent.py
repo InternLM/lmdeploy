@@ -123,14 +123,15 @@ class MemDecodeAgent:
             )
             if not empty_init:
                 quant_config = self.model_config.quant_config
-                normalize_ct = (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
-                                and getattr(quant_config, 'group_size', None) == 128)
+                normalize_quant = quant_config is not None and quant_config.load_normalize()
+                normalize_ct = (normalize_quant
+                                and getattr(quant_config, 'quant_method', None) == 'compressed-tensors')
                 checkpoint_format = (quant_config.checkpoint_format
                                      if quant_config is not None else 'gptq')
                 load_kwargs = dict(
                     runai_config=self.backend_config.model_loader_extra_config,
                     normalize_ct=normalize_ct,
-                    normalize_quant=quant_config is not None and quant_config.load_normalize(),
+                    normalize_quant=normalize_quant,
                     checkpoint_format=checkpoint_format,
                 )
                 if quant_config is not None and quant_config.quant_method == 'gptq':
@@ -139,6 +140,8 @@ class MemDecodeAgent:
                     # narrow load_model_weights stubs (upstream tests) must
                     # keep working.
                     load_kwargs['sym'] = bool(quant_config.get('sym', True))
+                elif normalize_ct and not getattr(quant_config, 'ct_symmetric', True):
+                    load_kwargs['sym'] = False
                 load_model_weights(self.model,
                                    self.memdecode_config.memory_model_path,
                                    device=self.device,

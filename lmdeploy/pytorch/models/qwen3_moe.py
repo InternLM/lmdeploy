@@ -232,7 +232,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         experts_prefix = add_prefix('experts', prefix)
         source_prefixes = [
             add_prefix(f'{expert_id}.{projection}', experts_prefix)
-            for expert_id in range(self.num_experts)
+            for expert_id in range(config.num_experts)
             for projection in ('gate_proj', 'up_proj', 'down_proj')
         ]
         self.experts = build_fused_moe(

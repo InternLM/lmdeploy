@@ -10,6 +10,7 @@ from transformers.configuration_utils import PretrainedConfig
 from lmdeploy.pytorch.nn import LayerNorm
 from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_rowwise_linear
 
+from .patch import add_prefix
 from .whisper import WhisperEncoderLayer
 
 
@@ -36,7 +37,7 @@ class InternS1ProTimeSeriesEncoder(nn.Module):
         self.embed_positions = nn.Embedding(self.max_source_positions, self.embed_dim, dtype=dtype, device=device)
 
         self.layers = nn.ModuleList([
-            WhisperEncoderLayer(config, dtype=dtype, device=device, prefix=f'{prefix}.layers.{layer_idx}')
+            WhisperEncoderLayer(config, dtype=dtype, device=device, prefix=add_prefix(f'layers.{layer_idx}', prefix))
             for layer_idx in range(config.encoder_layers)
         ])
         self.layer_norm = LayerNorm(config.d_model, eps=1e-5, dtype=dtype, device=device)
