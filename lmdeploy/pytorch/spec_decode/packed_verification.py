@@ -4,7 +4,10 @@
 The host chooses the *number* of slots using delayed predictions. Device predictions from the current drafts decide
 which prefixes fill those slots. See vllm-project/vllm@d1fcf9bb, v1/worker/gpu/spec_decode.
 """
-from dataclasses import dataclass
+import time
+from collections import deque
+from dataclasses import dataclass, replace
+from statistics import median
 
 import numpy as np
 import torch
@@ -46,6 +49,8 @@ class AcceptanceEstimator:
     REFIT_INTERVAL = 100
     L2 = 1e-3
     DAMPING = 50.
+    MAX_LOG_ODDS = 40.
+    MAX_LOGIT_STEP = 2.
 
     def __init__(self, width, device):
         self.slope = torch.full((), .5, device=device, dtype=torch.float32)
@@ -53,6 +58,7 @@ class AcceptanceEstimator:
         self.stats = self.slope.new_zeros(6, width)
         self.positions = torch.arange(width, device=device)
         self.steps = 0
+        self._update_graphs = {}
 
     def predict(self, features):
         """Save predictions at draft time, before the next parameter update."""
@@ -65,17 +71,52 @@ class AcceptanceEstimator:
         No labels on prefill or on stopped, padded, and anchor-only rows.
         """
         if features is not None:
-            pos = self.positions
-            seen = (pos < verified[:, None]) & (pos <= accepted[:, None]) & features.isfinite()
-            x = torch.where(seen, features, 0.)
-            weight = torch.where(seen, predicted * (1. - predicted), 0.)
-            residual = torch.where(seen, (pos < accepted[:, None]).float() - predicted, 0.)
-            rows = (weight*x*x, weight*x, weight, residual*x, residual, seen.float())
-            self.stats.add_(torch.stack(rows).sum(1))
+            graph = self._update_graphs.get(features.size(0))
+            if graph is None:
+                self._accumulate(features, predicted, verified, accepted)
+            else:
+                buffers, replay = graph
+                for dest, source in zip(buffers, (features, predicted, verified, accepted)):
+                    dest.copy_(source)
+                replay.replay()
         self.steps += 1
         if self.steps == self.REFIT_INTERVAL:
             self._refit()
             self.steps = 0
+
+    def _accumulate(self, features, predicted, verified, accepted):
+        pos = self.positions
+        seen = (pos < verified[:, None]) & (pos <= accepted[:, None]) & features.isfinite()
+        x = torch.where(seen, features, 0.)
+        weight = torch.where(seen, predicted * (1. - predicted), 0.)
+        residual = torch.where(seen, (pos < accepted[:, None]).float() - predicted, 0.)
+        rows = (weight*x*x, weight*x, weight, residual*x, residual, seen.float())
+        self.stats.add_(torch.stack(rows).sum(1))
+
+    def capture_updates(self, max_batch):
+        """Replay the same statistics operations with fewer CPU launches.
+
+        Capture each live batch size to retain the exact reduction shape. Refit cadence and parameter updates stay
+        outside the graphs. No observation is recorded during capture because verified counts are zero.
+        """
+        if not self.stats.is_cuda:
+            return
+        stream = torch.cuda.Stream(device=self.stats.device)
+        stream.wait_stream(torch.cuda.current_stream())
+        for batch in range(1, max_batch + 1):
+            features = self.stats.new_zeros(batch, self.positions.numel())
+            predicted = torch.zeros_like(features)
+            verified = torch.zeros(batch, dtype=torch.long, device=self.stats.device)
+            buffers = features, predicted, verified, verified.clone()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    self._accumulate(*buffers)
+            torch.cuda.current_stream().wait_stream(stream)
+            replay = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(replay):
+                self._accumulate(*buffers)
+            self._update_graphs[batch] = buffers, replay
 
     def _refit(self):
         # Solve the arrowhead normal equations by eliminating the diagonal
@@ -85,10 +126,18 @@ class AcceptanceEstimator:
         n = count.sum()
         step = (gx.sum() - (xb * gb / bb).sum()) / (xx.sum() + self.L2 - (xb.square() / bb).sum())
         step = step * (n / (n + self.DAMPING))
-        step = torch.where(step.isfinite() & (step + self.slope >= 0.), step, 0.)
+        # vLLM bounds a refit's change in predicted log odds. Saturated
+        # probabilities contribute residuals without curvature; damping and
+        # ridge alone can otherwise throw the fit far outside its useful range.
+        step = torch.where(step.isfinite(), step, 0.)
+        limit = self.MAX_LOGIT_STEP / (2. * self.MAX_LOG_ODDS)
+        step = step.clamp(-limit, limit)
+        step = torch.where(step + self.slope >= 0., step, 0.)
         delta = (gb - xb * step) / bb * (count / (count + self.DAMPING))
+        delta = torch.where(delta.isfinite(), delta, 0.)
+        limit = self.MAX_LOGIT_STEP - step.abs() * self.MAX_LOG_ODDS
         self.slope.add_(step)
-        self.bias.add_(torch.where(delta.isfinite(), delta, 0.))
+        self.bias.add_(delta.clamp(-limit, limit))
         self.stats.zero_()
 
 
@@ -96,8 +145,8 @@ class AcceptanceEstimator:
 class DraftConfidence:
     """Carry exact predictions with q across reorders and prefill merges.
 
-    CPU rows carry the previous prediction, available drafts and generation step. A fresh request has a prior of one. A
-    gap (e.g. an intervening prefill) makes even the newest prediction eligible for the host budget.
+    CPU rows carry the previous prediction, available drafts and generation step. A fresh request has a prior of one.
+    Even after an intervening prefill, total budgets never inspect the current unverified proposal's path.
     """
 
     current: torch.Tensor
@@ -138,14 +187,10 @@ class DraftConfidence:
 
     def budget_inputs(self, step):
         row = self.read()
-        stale = row[:, :-2]
-        # Only an intervening prefill (or other gap) makes newer predictions
-        # eligible. Ordinary consecutive steps never wait for the draft.
-        gap = row[:, -1] < step - 1
-        if gap.any():
-            stale = stale.copy()
-            stale[gap] = self.current.detach().cpu().numpy()[gap]
-        return stale, row[:, -2].astype(np.int64)
+        # Time passing does not make an unverified proposal an observation.
+        # A current conditional feature may depend on earlier draft draws;
+        # using its suffix to choose the total would select on those draws.
+        return row[:, :-2], row[:, -2].astype(np.int64)
 
     def select(self, indices, cpu_indices=None):
         if indices is Ellipsis:
@@ -180,22 +225,51 @@ def cost_table(samples, limit, graph_limit, minimum=1e-6):
     return result.clip(min=minimum)
 
 
-def choose_budget(stale, available, draft_ms, verify_ms):
-    """Maximize expected committed tokens per ms for a single packed launch."""
+def _expected_tokens(stale, available):
+    """Expected committed tokens for each feasible prefix budget."""
     batch, width = stale.shape
     survival = np.cumprod(stale, axis=1, dtype=np.float64)
-    scores = np.sort(survival[np.arange(width) < available[:, None]])[::-1]
+    if batch == 1:
+        scores = survival[0, :available[0]]
+    else:
+        scores = np.sort(survival[np.arange(width) < available[:, None]])[::-1]
     gain = np.empty(scores.size + 1)
     gain[0] = 0.
     np.cumsum(scores, out=gain[1:])
-    costs = draft_ms[batch] + verify_ms[batch:batch + gain.size]
-    return int(np.argmax((batch + gain) / costs))
+    return batch + gain
+
+
+def _budget_pair(expected, batch, draft_ms, verify_ms, native_ms=None, overhead_ms=0., native_overhead_ms=None):
+    """Return the packed optimum and the optimum if native replay is
+    possible."""
+    common = draft_ms[batch] + overhead_ms
+    throughput = expected / (common + verify_ms[batch:batch + expected.size])
+    packed = int(throughput.argmax())
+    if native_ms is None:
+        return packed, packed
+    # Every budget in the last graph bucket triggers full refill. Compare
+    # the native cost once, with all available drafts and their full gain.
+    # A non-power-of-two batch may only reach part of the last bucket.
+    last = verify_ms.size - 1
+    width = (expected.size - 1) // batch + 1
+    partial = last - last // width - batch + 1
+    best = int(throughput[:partial].argmax())
+    native_common = common if native_overhead_ms is None else draft_ms[batch] + native_overhead_ms
+    if expected[-1] / (native_common + native_ms) > throughput[best]:
+        best = expected.size - 1
+    return packed, best
+
+
+def choose_budget(stale, available, draft_ms, verify_ms):
+    """Maximize expected committed tokens per ms for a single packed launch."""
+    return _budget_pair(_expected_tokens(stale, available), len(stale), draft_ms, verify_ms)[0]
 
 
 def allocate_prefixes(current, available, budget):
     """Admit the globally best survival scores.
 
-    Equal scores favor row order.
+    Equal scores favor row order. With a fixed/stale total, this is equivalent to admitting one frontier slot at a time.
+    Each frontier's confidence depends only on its preceding proposal prefix, never on the token being admitted.
     """
     batch, width = current.shape
     if budget == 0:
@@ -223,6 +297,10 @@ class VerificationLayout:
     columns: torch.Tensor
     flat_indices: torch.Tensor
     restore: torch.Tensor
+    # Bound only for the current round after target execution. The shared
+    # static layout cache must never retain request data.
+    context_ids: torch.Tensor | None = None
+    context_lengths: torch.Tensor | None = None
 
     @classmethod
     def build(cls, verified, width, tokens):
@@ -290,13 +368,11 @@ class PackedState:
     kv_lengths: torch.Tensor
     offsets: torch.Tensor
     blocks: torch.Tensor
-    expand: torch.Tensor
-    compact: torch.Tensor
+    expand: torch.Tensor | None
+    compact: torch.Tensor | None
 
     @classmethod
     def build(cls, tokens, lengths, attention, bank):
-        from dataclasses import replace
-
         batch, width = bank.output_state_ids.shape
         if lengths.shape != (batch,) or tokens > batch * width or bank.runtime_is_auxiliary:
             raise ValueError('Packed verification requires indexed per-request state banks.')
@@ -307,6 +383,14 @@ class PackedState:
         kv = attention.kv_seqlens.index_select(0, starts) + lengths - 1
         kv = torch.where(lengths > 0, kv, 0)
         blocks = attention.block_offsets.index_select(0, starts)
+        # A one-request graph already has a contiguous time axis. Its
+        # capacity (unlike its live length) is static during graph replay.
+        # Retain the complete bank, narrowing only this call's destinations.
+        if batch == 1:
+            dest = bank.output_state_ids[:, :tokens]
+            valid = torch.arange(tokens, device=lengths.device) < lengths[:, None]
+            state = replace(bank, output_state_ids=dest.masked_fill(~valid, -1))
+            return cls(lengths, kv, offsets, blocks, None, None), state
         steps = torch.arange(width, device=lengths.device)
         active = steps < lengths[:, None]
         dest = bank.output_state_ids.masked_fill(~active, -1)
@@ -318,7 +402,7 @@ class PackedState:
 
     def kpool_inputs(self, key, score):
         """The raw-ring API reads only the packed prefix via offsets."""
-        pad = self.expand.numel() - key.size(0)
+        pad = 0 if self.expand is None else self.expand.numel() - key.size(0)
         if pad:
             key = torch.nn.functional.pad(key, (0, 0, 0, pad))
             score = torch.nn.functional.pad(score, (0, 0, 0, pad))
@@ -336,6 +420,62 @@ def median_latency(forward):
     return max(float(np.median([a.elapsed_time(b) for a, b in zip(marks, marks[1:])])), 1e-6)
 
 
+class DecodeTiming:
+    """Estimate per-round overhead missing from isolated graph timings.
+
+    Only measure consecutive pure decode rounds at the existing DP gather. A median rejects occasional scheduler stalls.
+    Never subtract time from the measured device cost or time a gap across a prefill.
+    """
+
+    def __init__(self):
+        self.previous = None
+        self.samples = {}
+        self.mode_samples = {}
+        self.previous_native = None
+        self.mixed_previous = None
+        self.mixed_samples = deque(maxlen=31)
+
+    def observe_mixed(self, mixed, device_ms, now):
+        """Charge a decoding replica the shared prefill work it waits for.
+
+        Observe the preceding round at the existing metadata gather. Pure prefill, idle polls and client think time are
+        never training samples. This is a separate cost from the pure-decode launch overhead.
+        """
+        if self.mixed_previous is not None:
+            start, cost = self.mixed_previous
+            self.mixed_samples.append((now-start)*1000-cost)
+        self.mixed_previous = (now, device_ms) if mixed else None
+
+    def mixed_overhead(self):
+        if len(self.mixed_samples) < 7:
+            return 0.
+        return max(0., median(self.mixed_samples))
+
+    def update(self, key, device_ms, now, *, native=False):
+        if self.previous is not None:
+            last_key, last_cost, start = self.previous
+            if last_key == key:
+                samples = self.samples.get(key)
+                if samples is None:
+                    samples = self.samples[key] = deque(maxlen=31)
+                residual = (now - start) * 1000 - last_cost
+                samples.append(residual)
+                # This interval measured the preceding round. The current
+                # route has not run yet; requiring it to match discards
+                # isolated native replays and biases their cost estimate.
+                self.mode_samples.setdefault((key, self.previous_native), deque(maxlen=31)).append(residual)
+        self.previous = key, device_ms, now
+        self.previous_native = native
+
+    def overhead(self, key, native=None):
+        samples = self.mode_samples.get((key, native)) if native is not None else None
+        if not samples or len(samples) < 7:
+            samples = self.samples.get(key)
+        if not samples or len(samples) < 7:
+            return 0.
+        return max(0., median(samples))
+
+
 class PackedVerification:
     """One policy per replica.
 
@@ -349,8 +489,12 @@ class PackedVerification:
         self.graphs = ()
         self.batches = ()
         self.target = {}
+        self.native = {}
+        self.native_live = {}
+        self.all_fit_limit = 0
         self.draft = None
         self._static_layouts = {}
+        self.timing = None
 
     def static_layout(self, seq_length, budget):
         """Reuse immutable indices when all TP ranks can infer every length."""
@@ -363,10 +507,79 @@ class PackedVerification:
             self._static_layouts[key] = VerificationLayout.build(verified, self.width, batch + budget)
         return self._static_layouts[key]
 
+    @staticmethod
+    def profile_inputs(agent, inputs, overrides=None):
+        """Profile real cache reads and private state writes before serving.
+
+        Like vLLM's AV profile, use a synthetic history rather than an empty prompt. Cache pages and state units are
+        disjoint across requests. This is only called during AV startup, while every cache slot is free.
+        """
+        from lmdeploy.pytorch import envs
+        if not inputs.is_dummy:
+            raise ValueError('AV cost profiling requires startup dummy inputs.')
+        batch = inputs.seq_length.numel()
+        width = inputs.max_q_seqlen
+        config = agent.cache_config
+        requested = envs.adaptive_verification_profile_context_len
+        if requested < 0:
+            raise ValueError('AV profile context length must be non-negative.')
+        # Keep page zero reserved and retain space for the whole query block.
+        pages_per_row = (config.num_gpu_blocks - 1) // batch
+        max_position = getattr(agent.model_config.hf_config, 'max_position_embeddings', requested + width)
+        limit = min(max_position, pages_per_row * config.block_size) - width
+        if (overrides or {}).get('kpool_all_fit'):
+            from lmdeploy.pytorch.configurations.glm5_next import kpool_all_fit_limit
+            limit = min(limit, kpool_all_fit_limit(agent.patched_model.get_model().config) - width)
+        if limit < 0:
+            raise ValueError('Insufficient cache for the AV startup profile.')
+        history = min(requested, limit)
+        pages = (history + width + config.block_size - 1) // config.block_size
+        device = inputs.input_ids.device
+        blocks = torch.arange(1, 1 + batch * pages, device=device).view(batch, pages)
+        state = inputs.ssm_state_meta
+        state_offsets = inputs.state_offsets
+        if state is not None and not state.runtime_is_auxiliary:
+            bank_width = state.state_ids.size(1)
+            capacity = config.compact_state_capacity
+            if batch > capacity.request_capacity or width > bank_width:
+                raise ValueError('Insufficient private state banks for the AV profile.')
+            bank = torch.arange(1, 1 + batch * bank_width, device=device).view(batch, bank_width)
+            state = replace(state, state_ids=bank, input_state_ids=bank[:, -1].contiguous(),
+                            output_state_ids=bank[:, :width].contiguous())
+            state_offsets = torch.arange(1, batch + 1, device=device)
+        return inputs.clone(history_lengths=torch.full_like(inputs.history_lengths, history),
+                            block_offsets=blocks, max_kv_seqlen=history + width,
+                            sum_kv_seqlen=batch * (history + width), ssm_state_meta=state,
+                            state_offsets=state_offsets)
+
+    @staticmethod
+    def _initialize_profile_states(agent):
+        """Initialize borrowed startup state units before any valid read."""
+        state_engine = agent.state_cache_engine
+        for pool in state_engine.allocation.pools:
+            pool.tensor.zero_()
+
+    @staticmethod
+    def _measure_target(agent, inputs, overrides):
+        def run():
+            output = agent._forward_impl(inputs, decode_warmup_kwargs=overrides)
+            hidden, _ = agent.spec_agent.update_main_model_outputs(output, inputs)
+            agent.get_logits(hidden)
+
+        run()
+        # Repeated warmed windows keep a transient stall from inflating
+        # every larger bucket when the cost table enforces monotonicity.
+        return median(median_latency(run) for _ in range(3))
+
+    def warmup_native(self, agent, inputs, overrides):
+        """Time the actual full-width graph, including the vocabulary
+        projection."""
+        key = (bool(overrides.get('kpool_all_fit')), inputs.seq_length.numel())
+        self.native[key] = self._measure_target(agent, self.profile_inputs(agent, inputs, overrides), overrides)
+
     def warmup_target(self, agent, batches):
         """Measure token costs at the request capacity of each replay."""
-        from functools import partial
-
+        self._initialize_profile_states(agent)
         if agent.patched_model.backend_config.eager_mode:
             shapes = [(t, (t + self.width - 1) // self.width) for t in capture_sizes(batches, self.width)]
         else:
@@ -383,23 +596,16 @@ class PackedVerification:
                 verified.fill_(tokens // batch - 1)
             else:
                 verified[-1] = (tokens - 1) % self.width
-            packed = VerificationLayout.build(verified, self.width, tokens).pack(inputs)
-            if agent.dist_config.dp > 1:
-                packed.build_dp_meta([tokens] * agent.dist_config.world_size)
-                packed.dp_meta.dp_batches = [batch] * agent.dist_config.world_size
-                packed.dp_meta.dp_is_decoding = True
-                agent.patched_model.get_meta().padding_batch_size = tokens
             for overrides in agent._decode_warmup_variants():
-                forward = partial(agent._forward_impl, packed, decode_warmup_kwargs=overrides)
-
-                def run(call=forward, sample=packed):
-                    output = call()
-                    hidden, _ = agent.spec_agent.update_main_model_outputs(output, sample)
-                    agent.get_logits(hidden)
-
-                run()
+                profile = self.profile_inputs(agent, inputs, overrides)
+                packed = VerificationLayout.build(verified, self.width, tokens).pack(profile)
+                if agent.dist_config.dp > 1:
+                    packed.build_dp_meta([tokens] * agent.dist_config.world_size)
+                    packed.dp_meta.dp_batches = [batch] * agent.dist_config.world_size
+                    packed.dp_meta.dp_is_decoding = True
+                    agent.patched_model.get_meta().padding_batch_size = tokens
                 table = costs.setdefault((bool(overrides.get('kpool_all_fit')), batch if self.graphs else None), {})
-                table[tokens] = median_latency(run)
+                table[tokens] = self._measure_target(agent, packed, overrides)
         if agent.dist_config.dp > 1:
             agent.patched_model.get_meta().padding_batch_size = None
         self.target = {key: cost_table(curve, max(curve), max(curve) if self.graphs else 0)
@@ -410,14 +616,44 @@ class PackedVerification:
         else:
             self.all_fit_limit = 0
 
+    def warmup_native_live(self, agent, limit):
+        """Measure existing full graphs with each real request occupancy.
+
+        Padding rows do not read or write private states. Charging an underfilled replay the full bucket's cost can hide
+        a cheaper native execution route.
+        """
+        if not self.graphs:
+            return
+        for batch in range(1, limit + 1):
+            if batch in self.batches:
+                for fit in (False, True):
+                    if (fit, batch) in self.native:
+                        self.native_live[fit, batch] = self.native[fit, batch]
+                continue
+            inputs = agent.inputs_strategy.make_dummy(batch, is_decoding=True, device=agent.device,
+                                                       vocab_size=agent.model_config.vocab_size,
+                                                       meta=agent.make_dummy_meta)
+            if agent.dist_config.dp > 1:
+                inputs.build_dp_meta([batch * self.width] * agent.dist_config.world_size)
+                inputs.dp_meta.dp_is_decoding = True
+            for overrides in agent._decode_warmup_variants():
+                profile = self.profile_inputs(agent, inputs, overrides)
+                self.native_live[bool(overrides.get('kpool_all_fit')), batch] = self._measure_target(
+                    agent, profile, overrides)
+
     def finish_warmup(self, agent):
         spec = agent.spec_agent
         samples = {b: cost + spec.projection_costs[b, w] + spec.context_costs[b, w]
                    for (b, w), cost in spec.profile_costs.items() if w == self.width}
         limit = agent.cache_config.max_batches
         self.draft = cost_table(samples, limit, limit if self.graphs else 0, minimum=0.)
+        self.warmup_native_live(agent, limit)
         if agent.need_output:
             self.estimator = AcceptanceEstimator(self.width - 1, agent.device)
+            if self.graphs:
+                self.estimator.capture_updates(limit)
+            if self.graphs and agent.dist_config.dp > 1:
+                self.timing = DecodeTiming()
 
     def prepare(self, agent, inputs, extra, stopping):
         """Publish owner budgets through the existing CPU DP metadata
@@ -431,9 +667,45 @@ class PackedVerification:
             stale, available = extra.draft_confidence.budget_inputs(self.step)
             plan.available = (stopping.num_appendable_ids - 1).clamp(0, self.width - 1)
             plan.limit = int(available.sum())
-            all_fit = 0 < inputs.max_kv_seqlen <= self.all_fit_limit
-            capacity = padded_tokens(self.batches, len(available)) if self.batches else None
-            plan.budget = choose_budget(stale, available, self.draft, self.target[all_fit, capacity])
+            batch = len(available)
+            capacity = padded_tokens(self.batches, batch) if self.batches else None
+            expected = _expected_tokens(stale, available)
+            can_fill = capacity is not None and plan.limit == batch * (self.width - 1)
+
+            def budgets(all_fit):
+                key = (all_fit, capacity)
+                measured_native = self.native_live.get((all_fit, batch), self.native.get(key))
+                native = measured_native if can_fill else None
+                overhead = self.timing.overhead(key, False) if self.timing is not None else 0.
+                native_overhead = self.timing.overhead(key, True) if self.timing is not None else 0.
+                pair = _budget_pair(expected, batch, self.draft, self.target[key], native, overhead, native_overhead)
+                full_tokens = ((batch * self.width + capacity - 1) // capacity * capacity
+                               if capacity is not None else batch * self.width)
+                faster = (measured_native is not None
+                          and measured_native + native_overhead <= self.target[key][full_tokens] + overhead)
+                return pair, faster
+
+            if self.timing is not None:
+                # The current gather will determine whether another replica
+                # prefills. Publish that alternative with the ordinary vote;
+                # do not add a collective or inspect current draft draws.
+                plan.mixed_budget = _budget_pair(expected, batch, self.draft, self.target[False, capacity],
+                                                  overhead_ms=self.timing.mixed_overhead())[0]
+            else:
+                plan.mixed_budget = 0
+
+            # The KPool variant and native eligibility depend on every DP
+            # replica. Piggyback the alternatives on the existing gather.
+            if agent.dist_config.dp > 1:
+                (plan.budget, plan.native_budget), faster = budgets(False)
+                fit_faster = False
+                if self.all_fit_limit:
+                    plan.fit_budgets, fit_faster = budgets(True)
+                plan.faster_native = (faster, fit_faster)
+                if self.timing is None:
+                    plan.mixed_budget = plan.budget
+            else:
+                (_, plan.budget), _ = budgets(0 < inputs.max_kv_seqlen <= self.all_fit_limit)
         return plan
 
 
@@ -453,9 +725,35 @@ class PackedBatch:
     layout: VerificationLayout | None = None
     full_block: bool = False
     staged_budget: tuple | None = None
+    native_budget: int = 0
+    fit_budgets: tuple[int, int] = (0, 0)
+    faster_native: tuple[bool, bool] = (False, False)
+    mixed_budget: int = 0
 
     def values(self):
-        return [self.leader, self.budget, self.limit]
+        return [self.leader, self.limit, self.budget, self.native_budget, *self.fit_budgets,
+                *map(int, self.faster_native), self.mixed_budget]
+
+    def _select_budgets(self, meta, votes, fit):
+        if not meta.global_is_decoding:
+            return votes[:, 8]
+        column = 4 if fit else 2
+        packed = votes[:, column]
+        if not self.policy.graphs:
+            return packed
+        # Only apply measured native alternatives at the shared batch
+        # capacity. A capped live row disqualifies the native graph for all.
+        largest = int(meta.batch_size.max())
+        capacity = padded_tokens(self.policy.batches, largest)
+        full = meta.batch_size * self.policy.width
+        allowed = (meta.batch_size + votes[:, 1] == full) | meta.is_dummy.bool()
+        if not bool((allowed & (meta.num_tokens == full)).all()):
+            return packed
+        # A local native vote was profiled at its own request bucket. Only
+        # reuse it if it is also the bucket agreed across DP ranks.
+        previous_capacity = max((b for b in self.policy.batches if b < capacity), default=0)
+        same_capacity = meta.batch_size > previous_capacity
+        return torch.where(same_capacity, votes[:, column + 1], packed)
 
     def resolve(self, inputs, meta, gathered):
         # TP peers take *their* owner's vote. Different replicas still choose
@@ -463,22 +761,62 @@ class PackedBatch:
         leaders = gathered[:, 0].long()
         votes = gathered.index_select(0, leaders)
         decoding = meta.is_decoding.bool()
-        budgets = votes[:, 1]
+        fit = meta.global_is_decoding and self.policy.all_fit_limit and (
+            0 < int(meta.max_kv_seqlen.max()) <= self.policy.all_fit_limit)
+        budgets = self._select_budgets(meta, votes, fit)
         tokens = torch.where(decoding, meta.batch_size + budgets, meta.num_tokens)
         if meta.global_is_decoding and self.policy.graphs:
             capacity, physical = packed_graph_shape(self.policy.batches, int(meta.batch_size.max()), int(tokens.max()),
                                                     self.policy.width)
-            budgets = torch.minimum(votes[:, 2], physical - meta.batch_size)
+            budgets = torch.minimum(votes[:, 1], physical - meta.batch_size)
             tokens = meta.batch_size + budgets
             # The native graph avoids per-layer KDA gathers. Decide from
             # shared CPU metadata so all EP ranks launch the same graph.
             # Never round a partial prefix up to a full verification.
-            if physical == capacity * self.policy.width:
+            # A native batch graph can pad request rows too. When every
+            # real row is full, it may be cheaper even if a packed graph has
+            # fewer physical tokens. Use the largest replica's measured
+            # preference, carried in this same gather, on every EP rank.
+            largest = meta.batch_size.max()
+            fastest = votes[:, 6 + int(bool(fit))].bool() & (meta.batch_size == largest) & ~meta.is_dummy.bool()
+            if physical == capacity * self.policy.width or bool(fastest.any()):
                 full = meta.batch_size * self.policy.width
                 live_full = (tokens == full) | meta.is_dummy.bool()
                 self.full_block = bool((live_full & (meta.num_tokens == full)).all())
                 if self.full_block:
                     tokens = full
+            if self.policy.timing is not None:
+                key = (bool(fit), capacity)
+                target = (self.policy.native_live.get((bool(fit), int(largest)), self.policy.native[key])
+                          if self.full_block else self.policy.target[key][physical])
+                self.policy.timing.update(key, self.policy.draft[capacity] + target, time.perf_counter(),
+                                          native=self.full_block)
+        elif self.policy.timing is not None:
+            self.policy.timing.previous = None
+        if not meta.global_is_decoding:
+            # Eager mixed rounds can also reuse the ordinary target layout.
+            # Only bypass packing when every live decode row was admitted in
+            # full; capped requests and partial prefixes keep the packed path.
+            active = decoding & ~meta.is_dummy.bool()
+            full = meta.batch_size * self.policy.width
+            self.full_block = bool(active.any() and ((tokens == full) | ~active).all())
+            if self.full_block:
+                # Idle decode ranks also return their original full-width
+                # dummy input. EP counts must describe those physical rows.
+                tokens = torch.where(decoding, full, tokens)
+        if self.policy.timing is not None:
+            active = decoding & ~meta.is_dummy.bool()
+            mixed = bool(active.any() and (~decoding & ~meta.is_dummy.bool()).any())
+            cost = 0.
+            if mixed:
+                largest = int(meta.batch_size[active].max())
+                capacity = padded_tokens(self.policy.batches, largest)
+                physical = padded_tokens(range(capacity, capacity*self.policy.width+1, capacity),
+                                         int(tokens[active].max()))
+                target = (self.policy.native_live.get((False, largest), self.policy.native[False, capacity])
+                          if self.full_block else self.policy.target[False, capacity][physical])
+                cost = self.policy.draft[largest] + target
+            self.policy.timing.observe_mixed(mixed, cost, time.perf_counter())
         meta.num_tokens = tokens
         meta.draft_num_tokens = torch.where(decoding, meta.batch_size * self.policy.width, tokens)
         self.budget = int(budgets[self.rank])
@@ -505,8 +843,13 @@ class PackedBatch:
         if self.layout is not None:
             return self.layout.pack(inputs)
         if self.rank == self.leader:
-            probs = self.extra.draft_confidence.current
-            verified = allocate_prefixes(probs, self.available, self.budget)
+            if self.budget == self.limit:
+                # All available drafts fit, including request-specific EOS
+                # and length caps. Keep broadcasting to the other TP ranks.
+                verified = self.available
+            else:
+                probs = self.extra.draft_confidence.current
+                verified = allocate_prefixes(probs, self.available, self.budget)
         else:
             verified = inputs.seq_length.new_empty(batch)
         if self.group is not None:
@@ -523,7 +866,8 @@ class PackedBatch:
             return packed
         # From this point the engine again owns a full proposal window.
         # The target's auxiliary output and logits remain physically packed.
-        self.extra.verification_layout = self.layout
+        self.extra.verification_layout = replace(self.layout, context_ids=packed.input_ids,
+                                                  context_lengths=packed.packed_q_lengths)
         return self.original.clone(dp_meta=packed.dp_meta)
 
     def stage_budget(self, stopping):

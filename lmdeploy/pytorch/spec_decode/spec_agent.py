@@ -402,6 +402,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                 processed_logits, raw_logprobs = await logits_processor(target_logits)
 
             sampler_kwargs = {}
+            if (extra_inputs.draft_confidence is not None and sampling_inputs.max_top_k != 1
+                    and batch_size >= 4):
+                sampler_kwargs['sort_bonus_blocks'] = True
             sampler = self.rejection_sampler
             if not packed:
                 processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)

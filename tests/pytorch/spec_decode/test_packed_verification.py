@@ -10,11 +10,13 @@ from lmdeploy.pytorch.compact_state import SSMStateMetadata
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.spec_decode.packed_verification import (
     AcceptanceEstimator,
+    DecodeTiming,
     DraftConfidence,
     PackedBatch,
     PackedState,
     PackedVerification,
     VerificationLayout,
+    _budget_pair,
     allocate_prefixes,
     capture_sizes,
     choose_budget,
@@ -57,10 +59,13 @@ def test_fit_against_direct_newton_solve():
     info = (mat.T * weights) @ mat + np.eye(8) * .001
     grad = mat.T @ residual
     delta = np.linalg.solve(info, grad)[0] * len(mat) / (len(mat) + 50.)
+    delta = np.clip(delta, -.025, .025)
     if delta < -.5:
         delta = 0.
     counts = mat[:, 1:].sum(0)
     bias = (grad[1:] - info[1:, 0]*delta) / info.diagonal()[1:] * counts / (counts + 50.)
+    limit = 2. - abs(delta)*40.
+    bias = np.clip(bias, -limit, limit)
     assert fit.slope.item() == pytest.approx(.5 + delta, abs=2e-6)
     np.testing.assert_allclose(fit.bias, bias - .2, atol=2e-6)
     assert not fit.stats.any() and fit.steps == 0
@@ -75,10 +80,25 @@ def test_observe_only_graded_positions():
     assert fit.stats.isfinite().all()
     fit.stats[3].fill_(-1e5)
     fit._refit()
-    assert fit.slope.item() == .5
+    assert fit.slope.item() == pytest.approx(.475)
     fit.stats[3].fill_(float('inf'))
     fit._refit()
-    assert fit.slope.item() == .5 and fit.bias.isfinite().all()
+    assert fit.slope.item() == pytest.approx(.475) and fit.bias.isfinite().all()
+
+
+@pytest.mark.parametrize('label', [0, 1])
+def test_saturated_fit_has_vllm_bounded_logit_steps(label):
+    fit = AcceptanceEstimator(7, 'cpu')
+    fit.bias.fill_(-100. if label else 100.)
+    features = torch.linspace(-40., 40., 35).view(5, 7)
+    before = features * fit.slope + fit.bias
+    slope = fit.slope.clone()
+    for _ in range(100):
+        fit.step(features, fit.predict(features), torch.full((5,), 7), torch.full((5,), 7*label))
+    after = features * fit.slope + fit.bias
+    assert (after-before).abs().max() <= 2.00001
+    assert abs(fit.slope.item()-slope.item()) <= .025001
+    assert fit.slope >= 0 and fit.bias.isfinite().all() and not fit.stats.any()
 
 
 def test_eager_only_costs_interpolate_between_measurements():
@@ -227,7 +247,7 @@ def test_confidence_history_and_merged_request_order():
     new = make([.7], [10], 2)
     actual = old.merge(new).select_rows(torch.tensor([2, 1, 0]), [2, 1, 0]).draft_confidence
     stale, limit = actual.budget_inputs(3)
-    np.testing.assert_allclose(stale[:, 0], [1., .3, .4])
+    np.testing.assert_allclose(stale[:, 0], [1., .1, .2])
     np.testing.assert_equal(limit, [7, 0, 4])
     np.testing.assert_allclose(actual.current[:, 0], [.7, .3, .4])
     np.testing.assert_allclose(old.draft_confidence.budget_inputs(2)[0][:, 0], [.2, .1])
@@ -257,11 +277,11 @@ def test_staged_budget_reuses_prior_but_keeps_fresh_limits(device):
     stale, available = confidence.budget_inputs(3)
     np.testing.assert_equal(stale, prior.cpu().numpy())
     np.testing.assert_equal(available, [2, 0, 7])
-    # An intervening prefill makes the new prediction eligible without
-    # overwriting the staged snapshot retained by the original batch.
+    # An intervening prefill must not expose an unverified proposal's path
+    # to the total-budget decision. Reordering retains the stale snapshot.
     selected = confidence.select(torch.tensor([2, 0], device=device), [2, 0])
-    fresh, available = selected.budget_inputs(4)
-    np.testing.assert_equal(fresh, policy.estimator.predict(updated.draft_features)[[2, 0]].cpu().numpy())
+    stale, available = selected.budget_inputs(4)
+    np.testing.assert_equal(stale, prior[[2, 0]].cpu().numpy())
     np.testing.assert_equal(available, [7, 2])
     np.testing.assert_equal(confidence.budget_inputs(3)[0], prior.cpu().numpy())
 
@@ -301,6 +321,147 @@ def test_token_axis_and_state_banks(lengths):
     assert (groups.offsets[1:] - groups.offsets[:-1]).tolist() == padded.tolist()
 
 
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='CUDA required'))])
+def test_single_request_graph_keeps_packed_time_axis(device):
+    bank = torch.arange(1, 9, device=device).view(1, 8)
+    state = SSMStateMetadata(bank, bank[:, 0], bank)
+    for tokens in range(1, 9):
+        attention = SimpleNamespace(kv_seqlens=torch.arange(101, 101 + tokens, device=device),
+                                    block_offsets=torch.arange(tokens, device=device)[:, None])
+        key = torch.randn(tokens, 8, device=device)
+        for length in range(tokens + 1):
+            lengths = bank.new_tensor([length])
+            groups, masked = PackedState.build(tokens, lengths, attention, state)
+            assert groups.expand is groups.compact is None
+            assert masked.state_ids is state.state_ids
+            assert masked.output_state_ids.tolist() == [list(range(1, length+1)) + [-1]*(tokens-length)]
+            assert groups.kv_lengths.item() == (100 + length if length else 0)
+            assert all(t is key for t in groups.kpool_inputs(key, key)[:2])
+    assert state.output_state_ids.tolist() == [list(range(1, 9))]
+
+
+@pytest.mark.parametrize('kv,cap,native_ms,expected', [
+    (128, 7, .5, 14),   # All replicas can use the fast native graph.
+    (128, 6, .5, 12),   # A remote truncated request forces packed costs.
+    (129, 7, .5, 0),    # The longest context selects the normal KPool path.
+    (128, 7, 10., 12),  # A slower native graph can lose to a shorter prefix.
+])
+def test_dp_native_budget_global_admission(kv, cap, native_ms, expected):
+    policy = PackedVerification(8)
+    policy.batches = (1, 2)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.all_fit_limit = 128
+    policy.draft = np.ones(3)
+    policy.target[True, 2] = np.array([1.]*15 + [10.]*2)
+    policy.target[False, 2] = np.array([1.]*3 + [20.]*14)
+    policy.native = {(True, 2): native_ms, (False, 2): 20.}
+    agent = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(attn_tp=1, dp=2))
+    inputs = make_dummy_inputs(2, 8, True)
+    inputs.is_dummy = False
+    stop = SimpleNamespace(num_appendable_ids=torch.tensor([8, 8]))
+    features = torch.ones(2, 7)
+    extra = SimpleNamespace(draft_features=features,
+                            draft_confidence=DraftConfidence.publish(features, stop.num_appendable_ids, 0))
+    plan = policy.prepare(agent, inputs, extra, stop)
+    votes = torch.tensor([plan.values(), [1, cap, 0, 0, 0, 0, 0, 0, 0]])
+    meta = SimpleNamespace(is_dummy=torch.zeros(2, dtype=torch.bool), max_kv_seqlen=torch.tensor([1, kv]),
+                           is_decoding=torch.ones(2), global_is_decoding=True, batch_size=torch.tensor([2, 1]),
+                           num_tokens=torch.tensor([16, 8]))
+    result = plan.resolve(inputs, meta, votes)
+    assert plan.budget == expected
+    assert result.input_ids.numel() == 2 + expected
+    assert plan.full_block == (expected == 14)
+
+
+@pytest.mark.parametrize('spike', [0, 1, 2])
+def test_target_warmup_isolates_transient_cost_spikes(monkeypatch, spike):
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch.spec_decode import packed_verification as module
+
+    # One timing window stalls. A single window would make all larger
+    # graph buckets inherit that inflated cost.
+    samples = [10., 11., 12.]
+    samples[spike] = 100.
+    samples = iter(samples)
+
+    def measure(forward):
+        for _ in range(5):
+            forward()
+        return next(samples)
+
+    monkeypatch.setattr(module, 'median_latency', measure)
+    hidden = torch.empty(1)
+    agent = SimpleNamespace(_forward_impl=Mock(return_value={'hidden_states': hidden}),
+                            spec_agent=SimpleNamespace(update_main_model_outputs=Mock(return_value=(hidden, {}))),
+                            get_logits=Mock(return_value=hidden))
+    inputs = object()
+    cost = PackedVerification._measure_target(agent, inputs, {'kpool_all_fit': False})
+    assert cost == (12. if spike < 2 else 11.)
+    assert agent.get_logits.call_count == 16
+    assert agent.spec_agent.update_main_model_outputs.call_count == 16
+    agent._forward_impl.assert_called_with(inputs, decode_warmup_kwargs={'kpool_all_fit': False})
+
+
+def test_av_decode_overhead_is_local_to_consecutive_matching_graphs():
+    timing = DecodeTiming()
+    key = False, 16
+    for i in range(7):
+        timing.update(key, 20., i * .025)
+    assert timing.overhead(key) == 0.
+    timing.update(key, 20., .175)
+    assert timing.overhead(key) == pytest.approx(5.)
+    timing.update(key, 20., 20.)  # an isolated long stall
+    assert timing.overhead(key) == pytest.approx(5.)
+    timing.update((True, 16), 10., 21.)
+    timing.update((False, 8), 10., 22.)
+    assert timing.overhead((True, 16)) == timing.overhead((False, 8)) == 0.
+    assert len(timing.samples[key]) == 8
+    for i in range(40):
+        timing.update(key, 20., 50. + i * .015)
+    assert len(timing.samples[key]) == 31
+    assert timing.overhead(key) == 0.
+
+
+def test_av_overhead_changes_break_even_not_gain():
+    draft = np.ones(2)
+    verify = np.array([1., 1., 2.])
+    expected = np.array([1., 1.3])
+    assert _budget_pair(expected, 1, draft, verify, 2.) == (0, 0)
+    assert _budget_pair(expected, 1, draft, verify, 2., 5.) == (1, 1)
+    assert _budget_pair(np.ones(2), 1, draft, verify, 2., 5.) == (0, 0)
+
+
+@pytest.mark.parametrize('native_ms,expected', [(1., 105), (10., 97)])
+def test_native_budget_non_power_of_two(native_ms, expected):
+    # Fifteen requests fit in a 16-row graph. Its 112-token bucket still
+    # holds 97 drafts. The final 8 slots trigger full replay.
+    gains = np.arange(15, 121)
+    curve = np.ones(129)
+    assert _budget_pair(gains, 15, np.ones(17), curve, native_ms) == (105, expected)
+
+
+def test_full_capped_admission_skips_device_sort(monkeypatch):
+    def unexpected(*args):
+        raise AssertionError('All admissible positions are known')
+
+    monkeypatch.setattr('lmdeploy.pytorch.spec_decode.packed_verification.allocate_prefixes', unexpected)
+    inputs = make_dummy_inputs(3, 8, True)
+    caps = torch.tensor([0, 2, 7])
+    plan = PackedBatch(PackedVerification(8), inputs, None, 0, 0, None, budget=9, limit=9, available=caps)
+    assert plan.pack(inputs).packed_q_lengths.tolist() == [1, 3, 8]
+
+
+def _packed_votes(*owners):
+    """One leader per TP pair, with identical costs for both KPool variants."""
+    votes = []
+    for rank, (budget, limit) in enumerate(owners):
+        votes.extend([[2*rank, limit, budget, budget, budget, budget, 0, 0, budget],
+                      [2*rank, 0, 0, 0, 0, 0, 0, 0, 0]])
+    return torch.tensor(votes)
+
+
 @pytest.mark.parametrize('mixed,eager', [(False, False), (True, False), (False, True)])
 def test_dp4_tp2_ep8_one_gather_refills_only_full_graphs(mixed, eager):
     policy = PackedVerification(8)
@@ -311,10 +472,10 @@ def test_dp4_tp2_ep8_one_gather_refills_only_full_graphs(mixed, eager):
     inputs.is_dummy = False
     extra = SimpleNamespace(draft_confidence=SimpleNamespace(current=torch.tensor([[.9]*7, [.8]*7, [.5]*7])))
     plan = PackedBatch(policy, inputs, extra, 2, 2, None, available=torch.tensor([7, 5, 3]))
-    assert len(plan.values()) == 3
-    votes = torch.tensor([[0, 9, 14], [0, 0, 0], [2, 4, 15], [2, 0, 0],
-                          [4, 0, 0], [4, 0, 0], [6, 1, 7], [6, 0, 0]])
-    meta = SimpleNamespace(is_decoding=torch.tensor([1]*6 + [int(not mixed)]*2),
+    assert len(plan.values()) == 9
+    votes = _packed_votes((9, 14), (4, 15), (0, 0), (1, 7))
+    meta = SimpleNamespace(is_dummy=torch.zeros(8, dtype=torch.bool),
+                           is_decoding=torch.tensor([1]*6 + [int(not mixed)]*2),
                            batch_size=torch.tensor([2, 2, 3, 3, 1, 1, 1, 1]),
                            global_is_decoding=not mixed, num_tokens=torch.tensor([16]*6 + [21]*2))
     packed = plan.resolve(inputs, meta, votes)
@@ -347,8 +508,7 @@ def test_full_block_requires_global_admission_and_same_capacity(batch, limit, na
     policy.graphs = capture_sizes(policy.batches, 8)
     counts = torch.tensor([batch, batch, 2, 2, 1, 1, 1, 1])
     idle = torch.arange(8) >= 4
-    votes = torch.tensor([[0, 7*batch, 7*batch], [0, 0, 0], [2, 8, limit], [2, 0, 0],
-                          [4, 0, 0], [4, 0, 0], [6, 0, 0], [6, 0, 0]])
+    votes = _packed_votes((7*batch, 7*batch), (8, limit), (0, 0), (0, 0))
     for rank in (0, 2, 4, 6):
         n = int(counts[rank])
         meta = SimpleNamespace(global_is_decoding=True, is_decoding=torch.ones_like(idle), is_dummy=idle,
@@ -367,6 +527,45 @@ def test_full_block_requires_global_admission_and_same_capacity(batch, limit, na
         restored = plan.restore(actual)
         assert (extra.verification_layout is None) == native
         assert restored.input_ids.shape == (1, n*8)
+
+
+@pytest.mark.parametrize('fast,fit,cap,expected', [
+    (True, False, 84, True),
+    (True, True, 84, True),
+    (False, False, 84, False),
+    (False, True, 84, False),
+    (True, False, 83, False),
+])
+def test_underfilled_native_graph_uses_shared_cost_vote(fast, fit, cap, expected):
+    policy = PackedVerification(8)
+    policy.batches = (1, 2, 4, 8, 16)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.all_fit_limit = 128
+    counts = torch.tensor([14, 14, 12, 12, 4, 4, 1, 1])
+    votes = _packed_votes((98, 98), (cap, cap), (28, 28), (7, 7))
+    # Opposite preferences for the two KPool modes. All ranks must use the
+    # global context bound when selecting the largest replica's vote.
+    votes[0, 6:8] = torch.tensor([int(fast != fit), int(fast == fit)])
+    # A smaller replica must not override the largest graph's preference.
+    votes[4, 6:8] = 1
+    for rank in (0, 2, 4, 6):
+        n = int(counts[rank])
+        inputs = make_dummy_inputs(n, 8, True)
+        inputs.is_dummy = False
+        limits = torch.full((n,), 7)
+        if rank == 2:
+            limits[-1] = cap - 77
+        meta = SimpleNamespace(global_is_decoding=True, is_decoding=torch.ones(8, dtype=torch.bool),
+                               is_dummy=torch.zeros(8, dtype=torch.bool),
+                               max_kv_seqlen=torch.full((8,), 128 if fit else 129),
+                               batch_size=counts, num_tokens=counts*8)
+        extra = SimpleNamespace(draft_confidence=SimpleNamespace(current=torch.full((n, 7), .8)))
+        plan = PackedBatch(policy, inputs, extra, rank, rank, None, available=limits)
+        actual = plan.resolve(inputs, meta, votes)
+        assert plan.full_block == expected
+        assert (actual is inputs) == expected
+        assert actual.input_ids.numel() == meta.num_tokens[rank]
+        assert plan.layout.verified.tolist() == limits.tolist()
 
 
 @pytest.mark.parametrize('batch,native', [(1, True), (3, False), (4, True)])
@@ -390,6 +589,47 @@ def test_local_full_block_preserves_feedback(batch, native):
     plan.complete(updated, output, SimpleNamespace(num_appendable_ids=caps))
     assert output.verified_lengths.tolist() == [7]*batch
     assert policy.estimator.stats[-1].tolist() == [batch]*3 + [0]*4
+
+
+def test_av_cpu_gather_waits_once_off_loop():
+    import asyncio
+    import threading
+
+    from lmdeploy.pytorch.engine.model_agent.dp_utils import DistGatherScalar
+
+    owner = threading.get_ident()
+    seen = []
+    gather = DistGatherScalar.__new__(DistGatherScalar)
+    gather.device = 'cpu'
+    gather.all_vals = torch.tensor([1, 2])
+    gather.worker = SimpleNamespace(is_completed=lambda: False, wait=lambda: seen.append(threading.get_ident()))
+    assert asyncio.run(gather.async_wait(timeout=None)) is gather.all_vals
+    assert len(seen) == 1 and seen[0] != owner
+
+
+@pytest.mark.parametrize('budget', [0, 5])
+def test_context_reuses_current_packed_tokens(budget, monkeypatch):
+    from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
+
+    proposer = DFlash(SimpleNamespace(mask_token_id=99, target_layer_ids=(1,),
+                                      num_speculative_tokens=7, model_config=None), device='cpu')
+    policy = PackedVerification(8)
+    inputs = make_dummy_inputs(2, 8, True)
+    inputs.input_ids = torch.arange(16)[None]
+    caps = torch.tensor([4, 1])
+    extra = SimpleNamespace(num_rejected_tokens=7 - caps, target_hidden_states=torch.zeros(2 + budget, 4))
+    plan = PackedBatch(policy, inputs, extra, 0, 0, None, budget=budget, limit=5, available=caps)
+    packed = plan.pack(inputs)
+    original = plan.restore(packed)
+    assert plan.layout.context_ids is None and plan.layout.context_lengths is None
+
+    def no_repack(*args):
+        raise AssertionError('This target query is already packed')
+
+    monkeypatch.setattr(VerificationLayout, 'pack_tokens', no_repack)
+    ctx, _, _, _ = proposer._prepare_context_materialization(original, extra)
+    assert ctx.input_ids is packed.input_ids
+    assert ctx.seq_length is packed.packed_q_lengths
 
 
 @pytest.mark.parametrize('batch,budget', [(1, 0), (1, 5), (3, 0), (3, 21)])

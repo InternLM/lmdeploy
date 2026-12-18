@@ -245,7 +245,12 @@ def _standalone_av_dp_worker(rank, rendezvous, tp):
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
-    from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, PackedVerification, capture_sizes
+    from lmdeploy.pytorch.spec_decode.packed_verification import (
+        DecodeTiming,
+        DraftConfidence,
+        PackedVerification,
+        capture_sizes,
+    )
     from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
     from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
 
@@ -302,6 +307,48 @@ def _standalone_av_dp_worker(rank, rendezvous, tp):
                 assert prepared.dp_meta.dp_token_counts == tuple(expected)
                 assert plan.layout.verified.tolist() == ([0] if inputs.is_dummy else available.tolist())
                 assert plan.restore(prepared).input_ids.shape == (1, 8 * batch)
+
+            # No model call occurs while all replicas are idle. Resuming
+            # the same graph must not treat the idle interval as decode.
+            policy.timing = DecodeTiming() if agent.need_output else None
+            if policy.timing is not None:
+                policy.timing.update((False, 2), 1., 0.)
+            idle = make_dummy_inputs(1, 8, True)
+            idle.is_dummy = True
+            plan = policy.prepare(agent, idle, None, None)
+            result, _ = asyncio.run(agent._prepare_dp_v1(idle, plan))
+            assert result is None
+            if policy.timing is not None:
+                assert policy.timing.previous is None
+                policy.timing.update((False, 2), 1., 3600.)
+                assert not policy.timing.samples
+
+            # Real DP/TP peers must agree on a native replay even when
+            # three requests leave a fourth captured row unused.
+            policy.timing = None
+            policy.batches = (1, 2, 4)
+            policy.graphs = capture_sizes(policy.batches, policy.width)
+            policy.draft = torch.ones(5).numpy()
+            policy.target = {(False, n): torch.ones(8*n+1).numpy() for n in policy.batches}
+            for faster in (False, True):
+                policy.native = {(False, n): (.5 if faster else 2.) for n in policy.batches}
+                batch = (3, 2, 1, 1)[replica]
+                inputs = make_dummy_inputs(batch, 8, True)
+                inputs.is_dummy = replica == 3
+                available = torch.full((batch,), 7)
+                extra = SimpleNamespace(draft_confidence=None, draft_features=None)
+                if not inputs.is_dummy and agent.need_output:
+                    extra.draft_features = torch.ones(batch, 7)
+                    extra.draft_confidence = DraftConfidence.publish(
+                        extra.draft_features, available + 1, policy.step)
+                plan = policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=available + 1))
+                prepared, _ = asyncio.run(agent._prepare_dp_v1(inputs, plan))
+                assert plan.full_block == faster
+                assert runner.padding_batch_size == (3 if faster else 24)
+                expected = [n*8 if faster or r != 3 else 1
+                            for r, n in enumerate((3, 2, 1, 1)) for _ in range(tp)]
+                assert prepared.dp_meta.dp_token_counts == tuple(expected)
+                assert prepared.input_ids.numel() == expected[rank]
     finally:
         dist.destroy_process_group()
 

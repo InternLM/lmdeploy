@@ -26,14 +26,6 @@ from .base import (
 logger = get_logger('lmdeploy')
 
 
-def admission_features(features: torch.Tensor, greedy: torch.Tensor | None = None) -> torch.Tensor:
-    """Use only confidence known before any draw on sampled rows."""
-    first = features[:, :1]
-    if greedy is None:
-        return first.expand_as(features)
-    return torch.where(greedy[:, None], features, first)
-
-
 @SPEC_PROPOSERS.register_module(name='dflash')
 class DFlash(BaseSpecProposer):
     """DFlash proposer with one-shot block drafting."""
@@ -283,8 +275,9 @@ class DFlash(BaseSpecProposer):
                 # suffixes. Materialize precisely the packed query ranges;
                 # rejected trial KV is hidden by the committed history.
                 context_inputs = model_inputs.clone(
-                    input_ids=layout.pack_tokens(model_inputs.input_ids),
-                    seq_length=layout.verified + 1,
+                    input_ids=(layout.context_ids if layout.context_ids is not None
+                               else layout.pack_tokens(model_inputs.input_ids)),
+                    seq_length=(layout.context_lengths if layout.context_lengths is not None else layout.verified + 1),
                     is_decoding=False,
                     target_hidden_states=None,
                     target_inputs_embeds=None,
@@ -446,12 +439,10 @@ class DFlash(BaseSpecProposer):
                     sampling_inputs.random_seeds, sampling_inputs.random_offsets)
                 draft_token_ids, candidates, probs = selected[:3]
                 if getattr(self, 'adaptive_verification', False):
-                    features = selected[3]
-                    if sampling_inputs.max_top_k != 1:
-                        # Later confidence depends on earlier sampled tokens.
-                        # Admission and its DP vote must not inspect that path.
-                        features = admission_features(features, greedy if sampling_inputs.has_greedy else None)
-                    extra_inputs.draft_features = features
+                    # Like vLLM, score each conditional distribution before
+                    # that position's draw. Prefix allocation may use these
+                    # current scores; the host total uses only stale scores.
+                    extra_inputs.draft_features = selected[3]
             extra_inputs.proposal = CandidateProposal(
                 candidates, probs, draft_token_ids.clone(), extra_inputs.next_token_ids.clone(),
                 query_inputs.history_lengths[:local_batch].clone(),

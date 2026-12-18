@@ -711,7 +711,10 @@ class BaseModelAgent:
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
                 for overrides in self._decode_warmup_variants():
-                    self._forward_impl(inputs, decode_warmup_kwargs=overrides)
+                    if packed is not None and packed.graphs:
+                        packed.warmup_native(self, inputs, overrides)
+                    else:
+                        self._forward_impl(inputs, decode_warmup_kwargs=overrides)
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
@@ -962,7 +965,10 @@ class BaseModelAgent:
             device=device,
             group=group,
         )
-        gathered = (await gathered_meta.async_wait()).cpu()
+        if verification is not None and is_decoding:
+            gathered = await gathered_meta.async_wait(timeout=None)
+        else:
+            gathered = (await gathered_meta.async_wait()).cpu()
         gathered_meta = GatheredDPForwardMeta.from_values(
             gathered[:, :len(fields)],
             is_spec_enabled=is_spec_enabled,
@@ -979,6 +985,9 @@ class BaseModelAgent:
         is_all_sleeping = gathered_meta.is_all_sleeping
         all_batch_sizes = gathered_meta.all_batch_sizes
         if is_all_dummy:
+            if verification is not None and verification.policy.timing is not None:
+                verification.policy.timing.previous = None
+                verification.policy.timing.mixed_previous = None
             return None, is_all_sleeping
 
         if verification is not None:

@@ -135,7 +135,7 @@ class CudaGatedDeltaMetaImpl(GatedDeltaMetaImpl):
             from lmdeploy.pytorch.spec_decode.packed_verification import PackedState
             packed, state = PackedState.build(num_tokens, context.packed_q_lengths, attn_metadata,
                                               context.ssm_state_meta)
-            meta = CudaCompactGatedDeltaMeta(packed.expand.numel(), True, state, None)
+            meta = CudaCompactGatedDeltaMeta(state.output_state_ids.numel(), True, state, None)
             meta.packed_state = packed
             return meta
         if context.ssm_state_meta.runtime_is_auxiliary:

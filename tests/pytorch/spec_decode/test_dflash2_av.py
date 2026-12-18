@@ -6,7 +6,6 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector, DFlash2SelectorGraph
-from lmdeploy.pytorch.spec_decode.proposers.dflash import admission_features
 
 
 def test_adaptive_verification_is_opt_in():
@@ -29,15 +28,6 @@ def test_adaptive_verification_is_opt_in():
         SpeculativeConfig(method='dflash', num_speculative_tokens=0, enable_adaptive_verification=True)
 
 
-def test_sampling_admission_does_not_depend_on_previous_draws():
-    # Conditional selector scores after the first position depend on the draw.
-    features = torch.tensor([[2., -4., 1.], [2., 5., -9.], [3., 1., 0.]])
-    mixed = admission_features(features, torch.tensor([False, False, True]))
-    torch.testing.assert_close(mixed[:2], torch.full((2, 3), 2.))
-    torch.testing.assert_close(mixed[2], features[2])
-    torch.testing.assert_close(admission_features(features), features[:, :1].expand_as(features))
-
-
 def _selector(adaptive, device='cpu'):
     cfg = SimpleNamespace(hidden_size=8, vocab_size=16, adaptive_verification=adaptive,
                           dflash_config={'selector_rank': 4, 'selector_top_k': 4})
@@ -45,6 +35,39 @@ def _selector(adaptive, device='cpu'):
     for parameter in selector.parameters():
         parameter.data.normal_(std=.1)
     return selector
+
+
+@torch.inference_mode()
+def test_sampling_proposer_retains_each_conditional_feature(monkeypatch):
+    import asyncio
+
+    from lmdeploy.pytorch.spec_decode.proposers import dflash
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+
+    monkeypatch.setattr(dflash, 'get_tp_world_rank', lambda _: (1, 0))
+    config = SimpleNamespace(num_speculative_tokens=3, mask_token_id=10,
+                             target_layer_ids=(0,), model_config=None)
+    proposer = dflash.DFlash(config, device='cpu')
+    proposer.adaptive_verification = True
+    features = torch.tensor([[2., -4., 1.], [2., 5., -9.]])
+    tokens = torch.zeros(2, 3, dtype=torch.long)
+    candidates = torch.zeros(2, 3, 2, dtype=torch.long)
+    probs = torch.full((2, 3, 2), .5)
+    proposer.model = SimpleNamespace(select_proposal=lambda *args: (tokens, candidates, probs, features))
+    query = SimpleNamespace(seq_length=torch.full((2,), 4), history_lengths=torch.full((2,), 7),
+                            dp_meta=None, ssm_state_meta=None)
+    proposer._prepare_context_materialization = lambda *args: (None, None, None, None)
+    proposer._build_query_inputs = lambda *args, **kwargs: query
+    proposer._materialize_context = lambda *args: None
+    proposer._forward = lambda *args, **kwargs: {'hidden_states': torch.zeros(1, 8, 8)}
+    proposer._project_masks = lambda *args: (torch.zeros(2, 3, 8), torch.zeros(2, 3, 16))
+    inputs = SimpleNamespace(is_dummy=False, is_chunk=False, seq_length=query.seq_length)
+    extra = ARSpecExtraInputs(next_token_ids=torch.zeros(2, dtype=torch.long))
+    sampling = SimpleNamespace(temperature=torch.ones(2), max_top_k=0, has_greedy=False,
+                               random_seeds=torch.arange(2), random_offsets=torch.full((2,), 7),
+                               sequence_ids=torch.arange(2))
+    asyncio.run(proposer.propose_block(inputs, extra, object(), sampling_inputs=sampling))
+    assert extra.draft_features is features
 
 
 def test_conditional_confidence_temperature_ties_and_invalid():

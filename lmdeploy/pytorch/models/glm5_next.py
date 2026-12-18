@@ -901,7 +901,7 @@ class Glm5NextLinearAttention(nn.Module):
         else:
             conv_state, recurrent_state = past_key_value
         packed = getattr(kda_metadata, 'packed_state', None)
-        if packed is not None:
+        if packed is not None and packed.expand is not None:
             # Only the existing indexed recurrence requires a rectangular
             # input. Padded destinations have been disabled in its bank.
             mixed_qkv = mixed_qkv.index_select(1, packed.expand)
@@ -922,7 +922,7 @@ class Glm5NextLinearAttention(nn.Module):
             head_dim=self.head_dim,
             lower_bound=self.lower_bound,
         )
-        if packed is not None:
+        if packed is not None and packed.compact is not None:
             core_output = core_output.index_select(1, packed.compact)
         norm_gate = norm_gate.unflatten(-1,
                                         (self.local_num_heads, self.head_dim))

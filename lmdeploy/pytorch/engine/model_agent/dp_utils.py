@@ -21,7 +21,12 @@ class DistGatherScalar:
                                                   group=group,
                                                   async_op=True)
 
-    async def async_wait(self, timeout: float = 0.001):
+    async def async_wait(self, timeout: float | None = 0.001):
+        if timeout is None and self.device == 'cpu' and not self.worker.is_completed():
+            # Let Gloo signal completion without holding up the actor loop or
+            # rounding every short decode collective up to a timer tick.
+            await asyncio.to_thread(self.worker.wait)
+            return self.all_vals
         while not self.worker.is_completed():
             await asyncio.sleep(timeout)
         self.worker.wait()
