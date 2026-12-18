@@ -250,3 +250,32 @@ def test_filter_ngram():
     stop_words = torch.randint(0, vocab_size, (batch_size, 3), dtype=torch.int64)
     _filter_repetition_ngram_(scores, stop_words, generated_ids, n, threshold, max_n, max_window_size)
     assert scores[0].isinf().sum().item() == vocab_size - 1
+
+
+def test_ngram_exact_token_ids():
+    from lmdeploy.pytorch.engine.logits_process import ngram
+
+    # trigrams that differ in one large token id are not repetitions
+    generated_ids = torch.tensor([
+        [120001, 120002, 120003, 5, 120001, 120002, 120004],
+        [1000, 2000, 3000, 7, 1000, 2000, 3001],
+        [120001, 120002, 120003, 5, 120001, 120002, 120003],
+    ])
+    threshold = torch.tensor([2, 2, 2])
+    matched_mask, found = ngram(generated_ids, None, threshold, 3, 1024)
+    assert found.tolist() == [False, False, True]
+    assert matched_mask.tolist() == [
+        [False, False, False, False, True],
+        [False, False, False, False, True],
+        [True, False, False, False, True],
+    ]
+
+    # n < max_n compares the last n tokens only
+    n = torch.tensor([3, 2, 3])
+    generated_ids = torch.tensor([
+        [9, 1, 2, 9, 1, 2],
+        [8, 1, 2, 9, 1, 2],
+        [8, 1, 2, 9, 1, 2],
+    ])
+    _, found = ngram(generated_ids, n, torch.tensor([2, 2, 2]), 3, 1024)
+    assert found.tolist() == [True, True, False]
