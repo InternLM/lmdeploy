@@ -194,8 +194,7 @@ def _select(query, gates, cache, table, lengths, pool_size, topk, num_groups, sc
     rows = lengths.numel()
     group_lengths = lengths // pool_size
     budget = topk // pool_size
-    ranks = torch.arange(budget, device=query.device).expand(rows, -1)
-    groups = ranks.masked_fill(ranks >= group_lengths[:, None], -1)
+    best = None
     if num_groups > budget:
         scores = []
         # Tile the BF16 gather and FP32 dots to bound graph workspace.
@@ -207,6 +206,13 @@ def _select(query, gates, cache, table, lengths, pool_size, topk, num_groups, sc
             logits = kpool_score_bf16(query, gates, keys, scale)
             scores.append(logits.masked_fill(ids[None] >= group_lengths[:, None], -torch.inf))
         best = torch.cat(scores, dim=-1).topk(budget, dim=-1, sorted=False).indices
+    if envs.ascend_kpool_expand and query.device.type == 'npu' and rows and pool_size == 4 and topk == 2048:
+        from lmdeploy.pytorch.kernels.ascend.triton_ops.kpool import expand_indices
+
+        return expand_indices(best, lengths, topk, pool_size)
+    ranks = torch.arange(budget, device=query.device).expand(rows, -1)
+    groups = ranks.masked_fill(ranks >= group_lengths[:, None], -1)
+    if best is not None:
         groups = torch.where(group_lengths[:, None] > budget, best, groups)
     return kpool_expand_selected_groups(groups, group_lengths, pool_size, topk, seq_lens=lengths)
 
