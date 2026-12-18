@@ -7,7 +7,7 @@ from tools.common_case_config import (
     TURBOMIND_PR_TEST_LLM_GPU1,
     TURBOMIND_PR_TEST_LLM_GPU2,
 )
-from utils.config_utils import get_workerid
+from utils.config_utils import get_pr_workerid
 from utils.pytest_layout_utils import LOCAL_TP_LAYOUTS, build_layout_params, layout_mark
 from utils.run_restful_chat import run_llm_test, run_logprob_test
 
@@ -67,7 +67,7 @@ def test_restful_chat_fallback_backend_tp2(config, run_config, common_case_confi
 @layout_mark({'tp': 2})
 @pytest.mark.parametrize('run_config', TURBOMIND_PR_TEST_LLM_GPU2)
 def test_restful_chat_pr_tp2(config, run_config, common_case_config, worker_id):
-    worker_id = 'gw' + str(3 + get_workerid(worker_id))
+    worker_id = get_pr_workerid(worker_id, tp=2)
     case_config = {k: v for k, v in common_case_config.items() if k == 'memory_test'}
     run_llm_test(config, run_config, case_config, worker_id)
 
@@ -78,7 +78,7 @@ def test_restful_chat_pr_tp2(config, run_config, common_case_config, worker_id):
 @layout_mark({'tp': 1})
 @pytest.mark.parametrize('run_config', TURBOMIND_PR_TEST_LLM_GPU1)
 def test_restful_chat_pr_tp1(config, run_config, common_case_config, worker_id):
-    worker_id = 'gw' + str(6 + get_workerid(worker_id))
+    worker_id = get_pr_workerid(worker_id, tp=1)
     case_config = {k: v for k, v in common_case_config.items() if k == 'memory_test'}
     run_llm_test(config, run_config, case_config, worker_id)
 
@@ -88,7 +88,7 @@ def test_restful_chat_pr_tp1(config, run_config, common_case_config, worker_id):
 @layout_mark({'tp': 2})
 @pytest.mark.parametrize('run_config', TURBOMIND_LOGPROBS_TEST_LLM_GPU2)
 def test_restful_logprobs(config, run_config, worker_id):
-    worker_id = 'gw' + str(3 + get_workerid(worker_id))
+    worker_id = get_pr_workerid(worker_id, tp=2)
     run_logprob_test(config, run_config, worker_id)
 
 
