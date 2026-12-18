@@ -336,3 +336,144 @@ def test_routed_experts_start_uses_processed_prompt_length(start, tokenize):
             assert prepared.gen_config.routed_experts_start_len == start
 
     asyncio.run(_run())
+
+
+@pytest.fixture
+def expanded_image_case():
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast, Qwen2VLImageProcessor, Qwen3VLProcessor, Qwen3VLVideoProcessor
+
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.model import BaseChatTemplate
+    from lmdeploy.serve.processors.multimodal import MultimodalProcessor
+    from lmdeploy.vl.engine import ImageEncoder
+    from lmdeploy.vl.model.base import MultimodalSpecialTokens
+    from lmdeploy.vl.model.qwen3_5 import Qwen3_5Model
+
+    image_token = '<|image_pad|>'
+    vocab = {f'w{i}': i for i in range(30) if i != 7}
+    vocab[image_token] = 7
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel(vocab, unk_token='w0')),
+                                        unk_token='w0', pad_token='w0', additional_special_tokens=[image_token])
+    model = Qwen3_5Model.__new__(Qwen3_5Model)
+    model.processor = Qwen3VLProcessor(tokenizer=tokenizer, image_processor=Qwen2VLImageProcessor(patch_size=16),
+                                       video_processor=Qwen3VLVideoProcessor())
+    model.mm_tokens = MultimodalSpecialTokens(image_token=image_token, image_token_id=7, video_token_id=8)
+    encoder = ImageEncoder.__new__(ImageEncoder)
+    encoder.model, encoder.executor, encoder._uses_new_preprocess = model, None, True
+    engine = _engine(MultimodalProcessor(None, BaseChatTemplate(), vl_encoder=encoder, backend='pytorch'))
+    engine.backend_config = PytorchEngineConfig()
+    good = [19] + [7] * 4 + [23] + [7] * 6 + [29]
+
+    images = []
+    # 16-pixel patches and 2x2 merging: the independent PNGs yield grids [1,4,4] and [1,4,6].
+    for width in (64, 96):
+        buf = BytesIO()
+        Image.new('RGB', (width, 64), color=(width, 0, 0)).save(buf, format='PNG')
+        images.append('data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode())
+    return engine, images, good
+
+
+def test_expanded_image_spans_checked_before_generate_stream(expanded_image_case):
+    import json
+    from unittest.mock import Mock
+
+    from fastapi import APIRouter, FastAPI
+    from fastapi.testclient import TestClient
+
+    from lmdeploy.serve.openai.endpoints.generate import register
+
+    engine, images, good = expanded_image_case
+
+    async def generate(request, stream_response):
+        assert request.inputs['input_ids'] == good
+        assert [item['offset'] for item in request.inputs['multimodal']] == [(1, 5), (6, 12)]
+        yield SimpleNamespace(response='x', token_ids=[1], input_token_len=len(good), generate_token_len=1,
+                              finish_reason='length', routed_experts=None, logprobs=None)
+
+    engine.generate = Mock(side_effect=generate)
+    context = SimpleNamespace(async_engine=engine, engine_config=engine.backend_config,
+                              session_manager=engine.session_mgr, create_session=engine.session_mgr.get,
+                              default_gen_config={})
+    app, router = FastAPI(), APIRouter()
+    register(router, context)
+    app.include_router(router)
+    payload = dict(image_data=images, image_tokens_expanded=True, stream=True, session_id=17, max_tokens=1)
+    with TestClient(app) as client:
+        bad = client.post('/generate', json=dict(payload, input_ids=[19] + [7] * 5 + [23] + [7] * 5 + [29]))
+        assert bad.status_code == 400 and 'image[0]' in bad.json()['message']
+        orphan = client.post('/generate', json=dict(payload, input_ids=[*good, 8]))
+        assert orphan.status_code == 400 and 'video token' in orphan.json()['message']
+        engine.generate.assert_not_called()
+        assert not engine.session_mgr.sessions
+        ok = client.post('/generate', json=dict(payload, input_ids=good))
+        assert ok.status_code == 200 and ok.headers['content-type'].startswith('text/event-stream')
+        assert json.loads(ok.text.splitlines()[0].removeprefix('data: '))['prompt_token_ids'] == good
+        engine.generate.assert_called_once()
+        assert not engine.session_mgr.sessions
+
+
+def test_pd_expanded_spans_reused_and_recomputed(expanded_image_case):
+    from unittest.mock import AsyncMock
+
+    import torch
+
+    from lmdeploy.pytorch.disagg.config import EngineRole
+
+    engine, images, ids = expanded_image_case
+    media = [dict(type='image_url', image_url=dict(url=url)) for url in images]
+
+    def messages(raw_ids):
+        return [dict(role='user', content=[dict(type='text', text=raw_ids), *media])]
+
+    async def run():
+        engine.backend_config.role = EngineRole.Prefill
+        with pytest.raises(RequestError, match=r'image\[0\]'):
+            await engine.preprocess(messages([19] + [7] * 5 + [23] + [7] * 5 + [29]), 1,
+                                    image_tokens_expanded=True)
+        assert not engine.session_mgr.sessions
+        p = await engine.preprocess(messages(ids), 1, image_tokens_expanded=True)
+        assert p.inputs['input_ids'] == ids
+        spans = [(1, 5), (6, 12)]
+        assert [m['offset'] for m in p.inputs['multimodal']] == spans
+        migration = MigrationRequest.model_validate(dict(
+            protocol=2, remote_engine_id='prefill', remote_session_id=1,
+            handoff=dict(transfer_id='transfer', engine_epoch='epoch', cache_schema='schema',
+                         prompt_digest='digest', prompt_token_count=len(ids), valid_token_count=len(ids),
+                         multimodal_spans=[(*span, 'image', 'hash') for span in spans], first_token_id=9,
+                         random_seed=42, random_offset=len(ids) + 1, block_size=64, block_ids=[1])))
+        engine.backend_config.role = EngineRole.Decode
+        processor = engine.prompt_processor
+        processor.get_prompt_input = AsyncMock(wraps=processor.get_prompt_input)
+        d = await engine.preprocess(messages(ids), 2, input_ids=p.inputs['input_ids'], image_tokens_expanded=True,
+                                    gen_config=GenerationConfig(max_new_tokens=8, migration_request=migration))
+        assert d.inputs == {'input_ids': ids}
+        processor.get_prompt_input.assert_not_awaited()
+
+        async def outputs():
+            yield EngineOutput(ResponseType.SUCCESS, [9])
+            yield EngineOutput(ResponseType.SUCCESS, [], input_multimodals_request=13)
+            yield EngineOutput(ResponseType.FINISH, [11])
+
+        resume = AsyncMock()
+        stream = engine._stream_with_multimodal_recompute(
+            outputs(), SimpleNamespace(async_resume_multimodal=resume), d.session, d.recompute_prompt)
+        assert (await anext(stream)).token_ids == [9]
+        processor.get_prompt_input.assert_not_awaited()
+        assert (await anext(stream)).token_ids == [11]
+        await stream.aclose()
+        processor.get_prompt_input.assert_awaited_once()
+        resume.assert_awaited_once()
+        sid, seq, replay = resume.await_args.args
+        assert (sid, seq, replay['input_ids']) == (2, 13, ids)
+        for got, expected in zip(replay['multimodal'], p.inputs['multimodal'], strict=True):
+            assert got['offset'] == expected['offset']
+            assert torch.equal(got['image_grid_thw'], expected['image_grid_thw'])
+            assert torch.equal(got['pixel_values'], expected['pixel_values'])
+
+    asyncio.run(run())

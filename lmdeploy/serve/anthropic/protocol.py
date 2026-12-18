@@ -143,6 +143,7 @@ class MessagesRequest(BaseModel):
         description=('Token IDs as input. Only used when messages is empty. '
                      'Mutually exclusive with non-empty messages.'),
     )
+    image_tokens_expanded: bool = Field(default=False, strict=True)
     # Mirrors ImageDataFormat from lmdeploy/serve/openai/protocol.py
     image_data: str | dict | list[str | dict] | None = Field(
         default=None,

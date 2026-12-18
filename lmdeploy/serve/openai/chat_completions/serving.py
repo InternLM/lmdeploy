@@ -135,7 +135,9 @@ def register(router: APIRouter, server_context) -> None:
         """
         json_request = await raw_request.json()
         try:
-            pd_options = parse_pd_request(json_request, server_context.async_engine, allow_legacy=True)
+            pd_options = parse_pd_request(
+                json_request, server_context.async_engine, allow_legacy=True,
+                expanded_image_ids=request.input_ids if request.image_tokens_expanded else None)
         except RequestError as error:
             return create_request_error_response(error)
         migration_request = pd_options['migration_request']

@@ -551,6 +551,7 @@ class AsyncEngine:
             chat_template_kwargs: dict | None = None,
             media_io_kwargs: dict[str, Any] | None = None,
             mm_processor_kwargs: dict[str, Any] | None = None,
+            image_tokens_expanded: bool = False,
             **kwargs) -> PreprocessedRequest:
         """Validate and prepare one request before generation starts.
 
@@ -620,6 +621,10 @@ class AsyncEngine:
                     media_io_kwargs=media_io_kwargs,
                     mm_processor_kwargs=mm_processor_kwargs,
                     **kwargs)
+                if image_tokens_expanded:
+                    if not isinstance(self.backend_config, PytorchEngineConfig):
+                        raise ValueError('image_tokens_expanded requires a PyTorch engine')
+                    processor_args['image_tokens_expanded'] = True
                 if deferred_media:
                     # Keep raw IDs/placeholders and media options; never expand P's IDs again.
                     recompute_prompt = deepcopy(processor_args)

@@ -230,3 +230,22 @@ def test_expand_audio_items_use_compact_tensor_storage():
     for entry in expanded:
         _assert_compact_storage(entry['input_features'])
         _assert_compact_storage(entry['feature_attention_mask'])
+
+
+def test_expanded_image_runs_use_per_image_grid():
+    from lmdeploy.vl.model.preprocess_utils import expanded_image_offsets
+
+    grids = torch.tensor([[1, 4, 4], [1, 4, 6]])
+
+    def offsets(a, b, separator):
+        return expanded_image_offsets(torch.tensor([7] * a + separator + [7] * b), 7, grids, 2, 2)
+
+    assert offsets(4, 6, [8]) == [(0, 4), (5, 11)]
+    with pytest.raises(ValueError, match=r'image\[0\].*expected 4 tokens, got 5'):
+        offsets(5, 5, [8])
+    with pytest.raises(ValueError, match='2 images, 2 grids, 1 runs'):
+        offsets(4, 6, [])
+
+    assert expanded_image_offsets(torch.tensor([7]), 7, torch.tensor([[1, 2, 2]]), 2, 1) == [(0, 1)]
+    with pytest.raises(ValueError, match=r'invalid grid'):
+        expanded_image_offsets(torch.tensor([7, 7]), 7, torch.tensor([[1, 1, 8]]), 2, 1)

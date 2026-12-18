@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 import torch
@@ -123,17 +124,21 @@ class ImageEncoder:
     async def preprocess(self,
                          messages: list[dict],
                          input_prompt: str | list[int] | None = None,
-                         mm_processor_kwargs: dict[str, Any] | None = None) -> list[dict]:
+                         mm_processor_kwargs: dict[str, Any] | None = None,
+                         *, image_tokens_expanded: bool = False) -> list[dict]:
         """Preprocess multimodal data in the messages."""
+        preprocess = self.model.preprocess
+        if image_tokens_expanded:
+            if not isinstance(input_prompt, list) or not input_prompt:
+                raise ValueError('image_tokens_expanded requires a non-empty raw-ID prompt')
+            preprocess = partial(preprocess, image_tokens_expanded=True)
         if self._uses_new_preprocess:
             future = asyncio.get_event_loop().run_in_executor(
-                self.executor, self.model.preprocess, messages, input_prompt, mm_processor_kwargs)
+                self.executor, preprocess, messages, input_prompt, mm_processor_kwargs)
         else:
             future = asyncio.get_event_loop().run_in_executor(
                 self.executor, self.model.preprocess, messages)
-        future.add_done_callback(_raise_exception_on_finish)
-        outputs = await future
-        return outputs
+        return await future
 
     async def async_infer(self, messages: list[dict]) -> list[dict]:
         """Get multimodal embedding.
