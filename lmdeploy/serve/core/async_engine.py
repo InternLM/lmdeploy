@@ -1028,7 +1028,6 @@ class AsyncEngine:
 
         logits = await self.async_get_logits(input_ids=input_ids)
 
-        logits = [x.squeeze() for x in logits]
         scores = [x[-1].cpu().item() for x in logits]
         return scores
 
