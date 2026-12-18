@@ -42,6 +42,8 @@ class CacheCheckpointInputs:
     # One P-sampled, committed first output token per newly admitted PD decode row.
     # Host IDs replay into D's grammar matcher; excludes speculative drafts.
     pd_first_token_ids: tuple[int, ...] | None = None
+    # Per-dispatch Decode KV ownership, independent of Store and SSM saves.
+    pd_forward_id: int | None = None
 
     def __post_init__(self):
         if self.ssm_checkpoint_steps is not None:
@@ -85,6 +87,7 @@ class CacheCheckpointInputs:
             ssm_state_access_id=self.ssm_state_access_id,
             pd_export=self.pd_export,
             pd_first_token_ids=self.pd_first_token_ids,
+            pd_forward_id=self.pd_forward_id,
         )
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:

@@ -677,8 +677,9 @@ class RayExecutor(ExecutorBase):
         ]
         cache_inputs = inputs.get('cache_inputs')
         access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
-        collect_ranks = inputs.get('kv_connector_metadata') is not None or (cache_inputs is not None
-                                                                            and cache_inputs.pd_export)
+        collect_ranks = (inputs.get('kv_connector_metadata') is not None
+                         or (cache_inputs is not None and (cache_inputs.pd_export
+                                                           or cache_inputs.pd_forward_id is not None)))
         self._output_steps.append((collect_ranks, access_id))
 
     async def get_output_async(self):
@@ -701,6 +702,8 @@ class RayExecutor(ExecutorBase):
         # owner identity only after every shard completes; dispatch RPCs and
         # leader-only D2H do not establish this condition.
         output = outputs[0]
+        if any(rank.pd_forward_id != output.pd_forward_id for rank in outputs):
+            raise RuntimeError('PD forward completion identity mismatch across workers.')
         if output.pd_state_ids is not None:
             output.pd_state_ids = torch.cat([rank.pd_state_ids for rank in outputs], dim=0)
         if connector_step:

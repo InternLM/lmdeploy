@@ -163,6 +163,7 @@ class BatchedOutputs:
     ssm_state_access_id: int | None = None
     pd_state_ids: torch.Tensor | None = None
     dp_schedule_round: int | None = None
+    pd_forward_id: int | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -1206,6 +1207,7 @@ class BaseModelAgent:
         dp = dist_config.dp
         need_update_inputs = False
         ssm_state_access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
+        pd_forward_id = cache_inputs.pd_forward_id if cache_inputs is not None else None
         if ssm_state_access_id is not None and inputs is None and delta is None:
             raise ValueError('Compact access completion requires model work, not a connector-only step.')
         # Connector metadata can describe either work for this forward or a
@@ -1335,9 +1337,11 @@ class BaseModelAgent:
                 output.all_routed_experts = all_routed_experts
             else:
                 output = BatchedOutputs(next_token_ids=None, stopped=None)
-            if self.need_output or connector_output is not None or ssm_state_access_id is not None:
+            if (self.need_output or connector_output is not None or ssm_state_access_id is not None
+                    or pd_forward_id is not None):
                 output.kv_connector_output = connector_output
                 output.ssm_state_access_id = ssm_state_access_id
+                output.pd_forward_id = pd_forward_id
                 self._push_output(output)
             if inputs.is_chunk and not inputs.is_last_chunk:
                 self._prev_chunk_output = {'model_metas': model_metas}
@@ -1416,11 +1420,13 @@ class BaseModelAgent:
         # envelope so the executor can wait for all-rank completion.
         connector_output = finish_kv_connector_step(self.kv_connector, connector_step)
         pd_export = cache_inputs is not None and cache_inputs.pd_export
-        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None or pd_export):
+        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None or pd_export
+                                       or pd_forward_id is not None):
             batched_output = BatchedOutputs(next_token_ids=None, stopped=None)
         if batched_output is not None:
             batched_output.kv_connector_output = connector_output
             batched_output.ssm_state_access_id = ssm_state_access_id
+            batched_output.pd_forward_id = pd_forward_id
             if pd_export:
                 ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
                        else torch.empty(0, dtype=torch.long, device=self.device))
