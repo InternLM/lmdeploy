@@ -3,7 +3,29 @@ from typing import Any
 
 import torch
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.kda import KdaImpl
+
+
+def _flat_state(state: torch.Tensor):
+    """Expose [request, slot, H, V, K] as rows without copying neighboring
+    layers."""
+    size = state.shape[2:].numel()
+    if (not state.numel() or not state[0].is_contiguous() or state.stride(0) % size
+            or state.stride(0) < state.size(1) * size):
+        return None, 0
+    stride = state.stride(0) // size
+    span = (state.size(0) - 1) * stride + state.size(1)
+    return state.as_strided((span, *state.shape[2:]), state.stride()[1:]), stride
+
+
+def _window_slots(ids, history, stride, ring, steps):
+    """Column zero holds the input state and is overwritten by the first
+    output."""
+    rows = ids.clamp_min(0) * stride
+    offset = torch.arange(1, steps + 1, device=ids.device)
+    table = rows[:, None] + (history[:, None] + offset).remainder(ring)
+    return table, rows + history.remainder(ring), table[:, 0].contiguous()
 
 
 def _load_ops():
@@ -43,6 +65,14 @@ class AscendKdaImpl(KdaImpl):
                 read_slots = history.to(torch.int64).remainder(ring)
             else:
                 read_slots = torch.zeros_like(state_ids)
+            if envs.ascend_kda_window and recurrent_state.device.type == 'npu':
+                flat, stride = _flat_state(recurrent_state)
+                if flat is not None:
+                    from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
+
+                    initial = flat.new_empty((state_ids.numel(), *flat.shape[1:]))
+                    copy_state_rows(flat, initial, src_ids=state_ids * stride + read_slots)
+                    return initial, ring, read_slots
             initial = recurrent_state[state_ids, read_slots].contiguous()
             return initial, ring, read_slots
         return recurrent_state.index_select(0, state_ids).contiguous(), None, None
@@ -71,8 +101,15 @@ class AscendKdaImpl(KdaImpl):
             write_slots = history.to(torch.int64) + (0 if prefill else 1)
         else:
             write_slots = read_slots if read_slots is not None else torch.zeros_like(state_ids)
-        # Advanced indexing returns a copy, so assign back into the ring directly.
-        recurrent_state[state_ids, write_slots.remainder(ring)] = final_state
+        write_slots = write_slots.remainder(ring)
+        if envs.ascend_kda_window and recurrent_state.device.type == 'npu' and final_state.is_contiguous():
+            flat, stride = _flat_state(recurrent_state)
+            if flat is not None:
+                from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
+
+                copy_state_rows(final_state, flat, dst_ids=state_ids * stride + write_slots)
+                return
+        recurrent_state[state_ids, write_slots] = final_state
 
     def forward(
         self,
@@ -99,16 +136,38 @@ class AscendKdaImpl(KdaImpl):
         beta = raw_beta.unflatten(-1, (num_heads,)).contiguous()
         cu = metadata.cu_seqlens
         state_ids = metadata.state_ids.long()
+        decode = metadata.is_decoding or metadata.is_multi_token_decoding
+        pool = None
         if metadata.is_decoding and recurrent_state.dim() == 4:
+            pool, indices = recurrent_state, metadata.conv_state_indices
+        elif decode and recurrent_state.dim() == 5 and envs.ascend_kda_window and recurrent_state.device.type == 'npu':
+            # The AscendC recurrent op supports a table of output slots, one
+            # column per draft position. Stage the history one slot ahead to
+            # preserve the accepted prefix through speculative verification.
+            steps = q.size(1) // state_ids.numel()
+            ring = recurrent_state.size(1)
+            flat, stride = _flat_state(recurrent_state)
+            if flat is not None and 1 < steps <= ring and steps * state_ids.numel() == q.size(1):
+                from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
+
+                slots = getattr(metadata, 'kda_window_slots', None)
+                key = (stride, ring, steps)
+                if slots is None or slots[0] != key:
+                    slots = (key, _window_slots(state_ids, metadata.cache_seqlens, stride, ring, steps))
+                    metadata.kda_window_slots = slots
+                indices, src, dst = slots[1]
+                copy_state_rows(flat, flat, src, dst)
+                pool = flat
+        if pool is not None:
             output, _ = self.recurrent_kda(
                 q.contiguous(),
                 k.contiguous(),
                 v.contiguous(),
                 gate.contiguous(),
                 beta.contiguous(),
-                recurrent_state,
+                pool,
                 cu_seqlens=cu,
-                ssm_state_indices=metadata.conv_state_indices,
+                ssm_state_indices=indices,
                 A_log=a_log.reshape(-1).contiguous(),
                 dt_bias=dt_bias.contiguous(),
                 layout='BSND',
