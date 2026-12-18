@@ -1,11 +1,13 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 from collections.abc import Callable
+from functools import cache
 from inspect import signature
 
 import torch
 import torch.distributed as dist
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends.cuda.token_dispatcher import (
     DeepEPBuffer,
     DeepEPTokenDispatcherLowLatency,
@@ -621,6 +623,285 @@ class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
         return deepep_moe
 
 
+_TM_EMPTY_CACHE_THRESHOLD_BYTES = 4 << 30
+
+
+@cache
+def _has_tm_blocked_fp8_moe(device_index: int | None = None) -> bool:
+    """Return whether SM80..SM87 TurboMind grouped W8A16 FP8 MoE is usable."""
+    if not torch.cuda.is_available():
+        return False
+    idx = torch.cuda.current_device() if device_index is None else device_index
+    sm = torch.cuda.get_device_capability(idx)
+    if sm < (8, 0) or sm >= (8, 9):
+        return False
+    try:
+        from lmdeploy import turbomind
+
+        if not turbomind.is_available():
+            return False
+        from lmdeploy.turbomind.linear import get_linear
+        from lmdeploy.turbomind.weight_format import FP8Format
+
+        with torch.cuda.device(idx):
+            get_linear().get_weight_plan(weight_format=FP8Format(block_out=128), dtype=torch.bfloat16, grouped=True)
+        return True
+    except Exception as exc:
+        logger.debug('TurboMind blocked-FP8 MoE unavailable on cuda:%d: %s', idx, exc)
+        return False
+
+
+def _supports_tm_blocked_fp8_moe(spec: FusedMoEBlockedF8BuildSpec) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    if (spec.ep_size != 1 or spec.block_size != 128 or spec.fp8_dtype != torch.float8_e4m3fn
+            or spec.scale_fmt is not None or spec.output_dtype not in (None, torch.bfloat16)
+            or spec.act_func is not None or spec.has_bias):
+        return False
+    if spec.hidden_dim <= 0 or spec.hidden_dim % 128 != 0:
+        return False
+    if spec.ffn_dim is not None and (spec.ffn_dim <= 0 or spec.ffn_dim % 128 != 0):
+        return False
+    return _has_tm_blocked_fp8_moe(torch.cuda.current_device())
+
+
+class TmFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
+    """Pre-Ada (SM80..SM87) blocked-FP8 MoE via TurboMind grouped W8A16 FP8.
+
+    Packs per-expert E4M3 weights and 128x128 FP32 inverse scales into single
+    grouped ``w13`` (``[2*ffn_dim, hidden_dim]``) and ``w_down`` handles via
+    ``FP8Format(block_out=128)`` with BF16 activations (avoiding Triton's
+    ``fp8e4nv`` W8A8 kernels unsupported below SM89).
+    """
+
+    _is_tm_packed = True
+
+    def __init__(self,
+                 top_k: int,
+                 num_experts: int,
+                 hidden_dim: int,
+                 renormalize: bool = False,
+                 block_size: int = 128,
+                 out_dtype: torch.dtype = torch.bfloat16,
+                 output_scale: float = 1.0,
+                 ffn_dim: int | None = None):
+        super().__init__()
+        self.top_k = top_k
+        self.num_experts = num_experts
+        self.hidden_dim = hidden_dim
+        self.ffn_dim = ffn_dim or 0
+        self.renormalize = renormalize
+        self.block_size = block_size
+        self.out_dtype = out_dtype or torch.bfloat16
+        self.output_scale = output_scale
+        self._linear = None
+        self._plan = None
+        self._w13 = None
+        self._w_down = None
+        self._published = False
+        self._ready_event: torch.cuda.Event | None = None
+        self._ready_waited_streams: set[int] = set()
+        self._exec_plan_cache: dict = {}
+        self._weight_version = 0
+
+    def ep_expert_list(self, world_size: int, rank: int):
+        num_experts = self.num_experts
+        per_rank = (num_experts + world_size - 1) // world_size
+        start = rank * per_rank
+        return list(range(start, min(start + per_rank, num_experts)))
+
+    def _release(self, retire_sync: bool = True) -> None:
+        linear, self._linear = self._linear, None
+        w13, self._w13 = self._w13, None
+        w_down, self._w_down = self._w_down, None
+        self._ready_event = None
+        self._ready_waited_streams.clear()
+        self._exec_plan_cache.clear()
+        if w13 is not None or w_down is not None:
+            if retire_sync and torch.cuda.is_available():
+                torch.cuda.synchronize(linear.device if linear is not None else None)
+            if w13 is not None:
+                w13.close()
+            if w_down is not None:
+                w_down.close()
+
+    def __del__(self):
+        try:
+            linear = getattr(self, '_linear', None)
+            if linear is None:
+                return
+            with torch.cuda.device(linear.device):
+                self._release()
+        except Exception:
+            pass
+
+    def sleep_release(self, retire_sync: bool = True) -> None:
+        self._release(retire_sync=retire_sync)
+        self._published = False
+
+    def clear_exec_plan_cache(self) -> None:
+        self._exec_plan_cache.clear()
+
+    def tm_tune_targets(self) -> list[dict]:
+        from ..tm_moe_modules import _build_moe_tune_targets
+
+        return _build_moe_tune_targets(
+            fmt='fp8',
+            group_size=self.block_size,
+            linear=self._linear,
+            w13=self._w13,
+            w_gate=None,
+            w_up=None,
+            w_down=self._w_down,
+            fused_silu=False,
+            hidden_dim=self.hidden_dim,
+            ffn_dim=self.ffn_dim,
+            num_experts=self.num_experts,
+            top_k=self.top_k,
+            ep=1,
+            dtype=self.out_dtype,
+        )
+
+    def update_weights(self, gate_up_weights: torch.Tensor, down_weights: torch.Tensor, gate_up_scale: torch.Tensor,
+                       down_scale: torch.Tensor):
+        from lmdeploy.turbomind.linear import get_linear
+        from lmdeploy.turbomind.weight_format import FP8Format
+
+        ffn_dim = int(down_weights.shape[-1])
+        if ffn_dim % self.block_size != 0 or int(gate_up_weights.shape[-1]) % self.block_size != 0:
+            raise ValueError(
+                f'TmFusedMoEBlockedF8Impl requires hidden_dim and ffn_dim divisible by {self.block_size}, '
+                f'got hidden_dim={gate_up_weights.shape[-1]}, ffn_dim={ffn_dim}.')
+
+        self._release()
+        if torch.cuda.is_available() and torch.cuda.mem_get_info()[0] < _TM_EMPTY_CACHE_THRESHOLD_BYTES:
+            torch.cuda.empty_cache()
+
+        linear = get_linear()
+        if self._plan is None:
+            self._plan = linear.get_weight_plan(
+                weight_format=FP8Format(block_out=self.block_size),
+                dtype=self.out_dtype,
+                grouped=True,
+            )
+
+        new_w13 = None
+        new_w_down = None
+        stream = torch.cuda.current_stream()
+        try:
+            new_w13 = linear.prepare_weight(
+                list(gate_up_weights.unbind(0)),
+                plan=self._plan,
+                scales=list(gate_up_scale.unbind(0)),
+            )
+            new_w_down = linear.prepare_weight(
+                list(down_weights.unbind(0)),
+                plan=self._plan,
+                scales=list(down_scale.unbind(0)),
+            )
+            if self._published:
+                stream.synchronize()
+                ready_event = None
+            else:
+                ready_event = torch.cuda.Event()
+                ready_event.record(stream)
+        except BaseException:
+            self._published = False
+            if (new_w13 is not None or new_w_down is not None) and torch.cuda.is_available():
+                try:
+                    stream.synchronize()
+                except Exception:
+                    pass
+            if new_w13 is not None:
+                new_w13.close()
+            if new_w_down is not None:
+                new_w_down.close()
+            raise
+
+        self.ffn_dim = ffn_dim
+        self._linear = linear
+        self._w13 = new_w13
+        self._w_down = new_w_down
+        self._ready_event = ready_event
+        self._ready_waited_streams = {stream.cuda_stream} if ready_event is not None else set()
+        self._exec_plan_cache.clear()
+        self._weight_version += 1
+        self._published = True
+
+        if _envs.tm_keep_cpu_weights():
+            return gate_up_weights.cpu(), down_weights.cpu(), gate_up_scale.cpu(), down_scale.cpu()
+        return (
+            torch.empty_like(gate_up_weights, device='meta'),
+            torch.empty_like(down_weights, device='meta'),
+            torch.empty_like(gate_up_scale, device='meta'),
+            torch.empty_like(down_scale, device='meta'),
+        )
+
+    def forward(self,
+                hidden_states: torch.Tensor,
+                topk_weights: torch.Tensor,
+                topk_ids: torch.LongTensor,
+                gate_up_weights: torch.Tensor,
+                gate_up_scale: torch.Tensor,
+                down_weights: torch.Tensor,
+                down_scale: torch.Tensor,
+                gate_up_bias: torch.Tensor = None,
+                down_bias: torch.Tensor = None,
+                expert_list: list[int] = None,
+                act_func: Callable = None):
+        if gate_up_bias is not None or down_bias is not None:
+            raise NotImplementedError('TmFusedMoEBlockedF8Impl does not support expert bias.')
+        if act_func is not None:
+            raise NotImplementedError('TmFusedMoEBlockedF8Impl does not support custom act_func.')
+        if self._w13 is None or self._w_down is None or self._linear is None:
+            raise RuntimeError('update_weights() must run before forward (TM packed FP8 expert weights missing)')
+
+        ready_event = self._ready_event
+        if ready_event is not None:
+            if ready_event.query():
+                self._ready_event = None
+                self._ready_waited_streams.clear()
+            else:
+                stream = torch.cuda.current_stream()
+                if stream.cuda_stream not in self._ready_waited_streams:
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            'TurboMind FP8 MoE weight packing is still in flight during CUDA graph capture; '
+                            'run an eager warmup or synchronize before capturing.')
+                    ready_event.wait(stream)
+                    self._ready_waited_streams.add(stream.cuda_stream)
+
+        input_size = hidden_states.shape
+        x = hidden_states.flatten(0, -2)
+        if x.dtype != self.out_dtype:
+            x = x.to(self.out_dtype)
+        if not x.is_contiguous():
+            x = x.contiguous()
+        if x.shape[0] == 0:
+            return x.new_zeros(input_size)
+
+        from ..tm_moe_modules import _get_exec_plan, _get_moe_kernels
+
+        silu_and_mul, _, tm_blocked_route, tm_moe_combine, _ = _get_moe_kernels()
+        indices, offsets, inv_slots, _ = tm_blocked_route(topk_ids, self.num_experts)
+        slots = indices.shape[0]
+        linear = self._linear
+        wv = self._weight_version
+
+        exec13 = _get_exec_plan(self._exec_plan_cache, ('g13', slots, x.dtype, wv),
+                                linear, x, self._w13, offsets=offsets, indices=indices)
+        inter_gu, _ = linear.forward_moe(x, self._w13, exec_plan=exec13, offsets=offsets, indices=indices)
+        inter = silu_and_mul(inter_gu)
+
+        exec2 = _get_exec_plan(self._exec_plan_cache, ('down', slots, inter.dtype, wv),
+                               linear, inter, self._w_down, offsets=offsets)
+        slot_out, _ = linear.forward_moe(inter, self._w_down, exec_plan=exec2, offsets=offsets)
+        output = tm_moe_combine(slot_out, inv_slots, topk_weights, fp32_acc=True, renormalize=self.renormalize)
+        if self.output_scale != 1.0:
+            output = output * self.output_scale
+        return output.unflatten(0, input_size[:-1])
+
+
 def _build_fused_moe_blocked_f8(spec: FusedMoEBlockedF8BuildSpec) -> FusedMoEBlockedF8Impl:
     """Build a CUDA blocked-FP8 fused MoE implementation."""
     if spec.ep_size > 1:
@@ -652,6 +933,17 @@ def _build_fused_moe_blocked_f8(spec: FusedMoEBlockedF8BuildSpec) -> FusedMoEBlo
             layer_idx=spec.layer_idx,
             output_scale=spec.output_scale,
             fp32_acc=spec.fp32_acc,
+        )
+    elif _supports_tm_blocked_fp8_moe(spec):
+        impl = TmFusedMoEBlockedF8Impl(
+            top_k=spec.top_k,
+            num_experts=spec.num_experts,
+            hidden_dim=spec.hidden_dim,
+            renormalize=spec.renormalize,
+            block_size=spec.block_size,
+            out_dtype=spec.output_dtype,
+            output_scale=spec.output_scale,
+            ffn_dim=spec.ffn_dim,
         )
     else:
         impl = TritonFusedMoEBlockedF8Impl(

@@ -33,7 +33,7 @@ def _is_supported_gluon_triton_version(triton_version: str) -> bool:
 class CudaLinearBlockedF8Impl(LinearBlockedF8Impl):
     """Common CUDA blocked-FP8 linear lifecycle around a provider GEMM."""
 
-    _is_tm_packed = True
+    _is_tm_packed = False
 
     def __init__(self,
                  in_features: int,
@@ -160,8 +160,6 @@ class TmLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
 class GluonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
     """Hopper Gluon blocked-FP8 linear implementation."""
 
-    _is_tm_packed = True
-
     def __init__(self,
                  in_features: int,
                  out_features: int,
@@ -214,8 +212,6 @@ class GluonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
 
 class DeepGemmLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
     """DeepGEMM blocked-FP8 linear implementation."""
-
-    _is_tm_packed = True
 
     def __init__(self,
                  in_features: int,
@@ -270,8 +266,6 @@ class DeepGemmLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
 
 class HopperSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
     """Avoid a padded DeepGEMM tile for the validated small dense-MLP shape."""
-
-    _is_tm_packed = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

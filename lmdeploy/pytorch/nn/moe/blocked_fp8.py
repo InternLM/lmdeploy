@@ -194,6 +194,9 @@ class FusedMoEBlockedF8(FusedMoEBase):
         dist_ctx = get_dist_manager().current_context()
         self.ep_size, rank = get_ep_world_rank()
         build_ctx = get_build_model_context()
+        local_ffn_dim = None
+        if self.ep_size == 1:
+            hidden_dim, local_ffn_dim = self._update_args(hidden_dim, ffn_dim, align=self.block_size)
         self.impl = get_backend().build_op(
             FusedMoEBlockedF8BuildSpec(
                 top_k=top_k,
@@ -211,15 +214,23 @@ class FusedMoEBlockedF8(FusedMoEBase):
                 scale_fmt=scale_fmt,
                 output_scale=output_scale,
                 fp32_acc=fp32_acc,
+                ffn_dim=local_ffn_dim,
+                has_bias=bias,
             ),
             enable_deterministic=build_ctx.enable_deterministic,
         )
+        # Expose sleep hooks only when backed by a TurboMind-packed impl so
+        # non-TM blocked-FP8 MoE modules (SM89/SM90+) are never collected by
+        # the agent's TurboMind sleep/tune/graph-invalidation scans.
+        if getattr(self.impl, '_is_tm_packed', False):
+            self.sleep_release = self._tm_sleep_release
+            self.sleep_wakeup = self._tm_sleep_wakeup
 
         if self.ep_size > 1:
             expert_list = self.impl.ep_expert_list(self.ep_size, rank)
             num_experts = len(expert_list)
         else:
-            hidden_dim, ffn_dim = self._update_args(hidden_dim, ffn_dim, align=self.block_size)
+            ffn_dim = local_ffn_dim
             expert_list = None
         self.expert_list = expert_list
 
@@ -267,6 +278,32 @@ class FusedMoEBlockedF8(FusedMoEBase):
                                                 self.down.weight_scale_inv)
         self.gate_up.update_weight(gate_up_weights, gate_up_scale)
         self.down.update_weight(down_weights, down_scale)
+        if getattr(self.impl, '_is_tm_packed', False) and gate_up_weights.is_meta and torch.cuda.is_available():
+            if torch.cuda.mem_get_info()[0] < (4 << 30):
+                torch.cuda.empty_cache()
+
+    def _tm_sleep_release(self, level: int = 1, retire_sync: bool = True):
+        if level == 1 and (self.gate_up.weight.is_meta or self.down.weight.is_meta):
+            raise RuntimeError(
+                'Level-1 sleep requires CPU-resident FusedMoEBlockedF8 source weights; '
+                'set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 before loading.')
+        self.impl.sleep_release(retire_sync=retire_sync)
+        if level == 2 and not self.gate_up.weight.is_meta:
+            self.gate_up.update_weight(
+                torch.empty_like(self.gate_up.weight, device='meta'),
+                torch.empty_like(self.gate_up.weight_scale_inv, device='meta'),
+            )
+            self.down.update_weight(
+                torch.empty_like(self.down.weight, device='meta'),
+                torch.empty_like(self.down.weight_scale_inv, device='meta'),
+            )
+
+    def _tm_sleep_wakeup(self):
+        if self.gate_up.weight.is_meta or self.down.weight.is_meta:
+            raise RuntimeError(
+                'FusedMoEBlockedF8 raw source weights were released after TurboMind packing; '
+                'set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 to retain host source weights for sleep/wakeup.')
+        self.update_weights()
 
     def before_dispatch(self, state: DispatchInputs):
         """Before dispatch."""

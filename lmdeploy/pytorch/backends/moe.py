@@ -260,6 +260,8 @@ class FusedMoEBlockedF8BuildSpec(BuildSpec[FusedMoEBlockedF8Impl]):
     scale_fmt: str | None
     output_scale: float = 1.0
     fp32_acc: bool = False
+    ffn_dim: int | None = None
+    has_bias: bool = False
 
 
 class FusedMoEV4FP4Impl(ABC):
