@@ -847,8 +847,9 @@ class Glm5NextLinearAttention(nn.Module):
             torch.cat(weights, out=self._beta_fg_weight)
 
     def _project_beta_gates(self, x: torch.Tensor, is_decoding: bool):
+        # Include all 16 requests x 6 verification positions on SM90.
         if (is_decoding and self._beta_fg_weight is not None and x.dtype == torch.bfloat16
-                and 0 < x.numel() // self.hidden_size <= 32
+                and 0 < x.numel() // self.hidden_size <= 96
                 and not self.b_proj.lora_adapters and not self.fg_a_proj.lora_adapters):
             merged = F.linear(x, self._beta_fg_weight)
             return merged.split((self.local_num_heads, 2 * self.head_dim), dim=-1)

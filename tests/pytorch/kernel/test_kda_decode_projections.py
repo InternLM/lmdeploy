@@ -23,21 +23,26 @@ def test_packed_kda_decode_and_weight_reload():
     assert layer._beta_fg_weight.shape == (320, 4096)
     assert '_beta_fg_weight' not in layer.state_dict()
     address = layer._beta_fg_weight.data_ptr()
-    for rows in (1, 16, 32, 33):
+    graphs = []
+    for rows in (1, 16, 32, 33, 36, 48, 60, 72, 84, 96, 97):
         x = torch.randn(1, rows, 4096, device='cuda', dtype=torch.bfloat16)
         actual = layer._project_beta_gates(x, True)
         reference = layer._project_beta_gates(x, False)
+        # The packed projection returns two views of a single GEMM result.
+        shared = actual[0].untyped_storage().data_ptr() == actual[1].untyped_storage().data_ptr()
+        assert shared == (rows <= 96)
         for result, expected in zip(actual, reference):
             torch.testing.assert_close(result, expected, rtol=0.016, atol=0.016)
-    x = x[:, :1].contiguous()
-    layer._project_beta_gates(x, True)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        beta, gates = layer._project_beta_gates(x, True)
+        if rows in (1, 60):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                beta, gates = layer._project_beta_gates(x, True)
+            graphs.append((graph, x, beta, gates))
     for proj in (layer.b_proj, layer.fg_a_proj):
         proj.weight.zero_()
     layer.process_weights_after_loading()
     assert address == layer._beta_fg_weight.data_ptr()
-    graph.replay()
-    assert not torch.count_nonzero(beta)
-    assert not torch.count_nonzero(gates)
+    for graph, _, beta, gates in graphs:
+        graph.replay()
+        assert not torch.count_nonzero(beta)
+        assert not torch.count_nonzero(gates)
