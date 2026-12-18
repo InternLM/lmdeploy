@@ -6,6 +6,7 @@ import math
 from typing import Any, NamedTuple
 
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.compact_state import unit_state_families
 from lmdeploy.pytorch.config import (
     BackendConfig,
     CacheConfig,
@@ -24,6 +25,14 @@ from lmdeploy.pytorch.consts import (
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
+from lmdeploy.pytorch.paging.block_pool.geometry import (
+    build_unified_pool_geometry,
+    compute_unified_block_bytes,
+    derive_state_families,
+    validate_state_capacity_for_pool,
+)
+from lmdeploy.pytorch.paging.block_pool.routing import resolve_unified_pool_eligibility
+from lmdeploy.pytorch.paging.block_pool.sizing import compute_unified_num_gpu_blocks, unified_pool_budget_bytes
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -75,6 +84,18 @@ class ExecutorBase:
             specdecode_config is not None
             and specdecode_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'))
         self._validate_compact_state_config()
+        self._validate_checkpoint_config()
+        self._maybe_disable_unsupported_prefix_caching(check_window=not self._has_cache_update_hook())
+
+    def _validate_checkpoint_config(self):
+        """Validate Store checkpoint, MTP draft, and conv-backend bindings.
+
+        Extracted verbatim from the constructor (DESIGN §4 stable contract).
+        """
+        model_config, cache_config = self.model_config, self.cache_config
+        specdecode_config = self.specdecode_config
+        dist_config = self.dist_config
+        device_type = self.device_type
         from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store, validate_dflash2_prefix_config
         if validate_dflash2_prefix_config(model_config, cache_config, dist_config, specdecode_config):
             # The target builder cannot see the external draft architecture.
@@ -104,7 +125,6 @@ class ExecutorBase:
             if not has_tilelang():
                 raise RuntimeError('Hybrid prefix-cache restore requires TileLang causal convolution on CUDA: '
                                    'the Dao backend does not restore prefill initial states')
-        self._maybe_disable_unsupported_prefix_caching(check_window=not self._has_cache_update_hook())
 
     def _validate_compact_state_config(self):
         """Validate compact state before building workers/pools."""
@@ -158,6 +178,22 @@ class ExecutorBase:
         expected = SSMStateCapacity.from_cache_config(cache, width, runtime_is_auxiliary=model.enable_replayssm)
         if capacity != expected:
             raise ValueError('Compact state capacity must preserve configured M/B/S and the target update width.')
+
+    def _resolve_unified_pool_mode(self):
+        """Route the three-state LMDEPLOY_UNIFIED_POOL env onto cache config.
+
+        Ineligible configs keep the legacy path (``auto`` logs and falls back,
+        ``all`` raises from the router).
+        """
+        enabled, reason = resolve_unified_pool_eligibility(
+            self.model_config,
+            self.cache_config,
+            device_type=self.device_type,
+            specdecode_config=self.specdecode_config,
+            memdecode_config=self.misc_config.memdecode_config)
+        self.cache_config.unified_pool_enabled = enabled
+        if not enabled and _envs.unified_pool_mode != 'off':
+            logger.info('Unified block pool disabled (%s); using legacy path.', reason)
 
     def _has_cache_update_hook(self):
         """Return whether the model may normalize cache config later."""
@@ -549,6 +585,18 @@ class ExecutorBase:
     def _reserve_state_cache_mem(self, free_mems: list[int],
                                  cache_plan_sizes: list[_WorkerCachePlanSizes] | None = None) -> list[int]:
         """Reserve non-pageable state cache memory from free memory."""
+        if getattr(self.cache_config, 'unified_pool_enabled', False):
+            # State slots live inside the shared pool (DESIGN §3.6), so nothing
+            # is deducted here. Record what off mode would have reserved so the
+            # unified sizing can add that separate pool into the shared budget.
+            reserve = 0
+            if self.cache_config.compact_state_capacity is not None:
+                if (cache_plan_sizes is None or len(cache_plan_sizes) != len(free_mems)
+                        or any(plan.compact_state is None or plan.compact_state <= 0 for plan in cache_plan_sizes)):
+                    raise ValueError('Unified pool sizing requires every retained worker state plan.')
+                reserve = min(plan.compact_state for plan in cache_plan_sizes)
+            self._unified_state_reserve_bytes = reserve
+            return free_mems
         if self.cache_config.compact_state_capacity is not None:
             if (cache_plan_sizes is None or len(cache_plan_sizes) != len(free_mems)
                     or any(plan.compact_state is None or plan.compact_state <= 0 for plan in cache_plan_sizes)):
@@ -629,6 +677,9 @@ class ExecutorBase:
     def _update_num_gpu_blocks(self, free_mems: list[int], cache_block_sizes: list[_WorkerCachePlanSizes],
                                spec_cache_config: CacheConfig | None) -> None:
         """Update target and spec GPU block counts from remaining memory."""
+        if getattr(self.cache_config, 'unified_pool_enabled', False):
+            self._update_unified_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
+            return
         if self.cache_config.num_gpu_blocks != 0:
             # User supplied an explicit block count. Do not resize it from the
             # current free-memory snapshot.
@@ -648,6 +699,73 @@ class ExecutorBase:
         if spec_cache_config is not None:
             spec_cache_config.num_gpu_blocks = self.cache_config.num_gpu_blocks
 
+    def _update_unified_num_gpu_blocks(self, free_mems: list[int],
+                                       cache_block_sizes: list[_WorkerCachePlanSizes],
+                                       spec_cache_config: CacheConfig | None) -> None:
+        """Size the unified block pool: one zero block plus whole blocks.
+
+        ``num_gpu_blocks`` keeps its page-count semantics: it counts KV pages
+        hosted by blocks 1..N_B-1, floored to whole unified blocks. State
+        families share the same byte pool, so only the KV page bytes (plus a
+        stateless draft's KV pages) count against free memory (DESIGN §3.6).
+        """
+        cache_config = self.cache_config
+        targets = [plan.target for plan in cache_block_sizes]
+        page_bytes = targets[0]
+        if any(size != page_bytes for size in targets):
+            raise ValueError('Unified block pool requires all ranks to agree on the target KV page bytes: '
+                             f'got {targets}.')
+        spec_sizes = [plan.spec for plan in cache_block_sizes]
+        if any(size != spec_sizes[0] for size in spec_sizes):
+            raise ValueError('Unified block pool requires all ranks to agree on the spec draft page bytes: '
+                             f'got {spec_sizes}.')
+        state_families = derive_state_families(self.model_config.state_cache_specs)
+        block_bytes, pages_per_block = compute_unified_block_bytes(page_bytes,
+                                                                  state_families,
+                                                                  max_unified_block_bytes=cache_config
+                                                                  .max_unified_block_bytes)
+        state_reserve = getattr(self, '_unified_state_reserve_bytes', 0)
+        available_mems = [
+            unified_pool_budget_bytes(free_mem, state_reserve, cache_config.cache_max_entry_count)
+            for free_mem in free_mems
+        ]
+        min_available = min(available_mems)
+        # Per-page KV cost across target and stateless draft pools.
+        total_block_size = page_bytes + spec_sizes[0]
+        explicit_num_gpu_blocks = cache_config.num_gpu_blocks
+        num_gpu_blocks = compute_unified_num_gpu_blocks(min_available,
+                                                        page_bytes,
+                                                        pages_per_block,
+                                                        num_state_families=len(state_families),
+                                                        explicit_num_gpu_blocks=explicit_num_gpu_blocks)
+        if explicit_num_gpu_blocks > 0:
+            # Match off-mode explicit pin semantics (:604): check against total
+            # free memory, not cache_max_entry_count-scaled auto budget.
+            min_free = min(free_mems)
+            if block_bytes + num_gpu_blocks * total_block_size > min_free:
+                raise RuntimeError(
+                    'Explicit num_gpu_blocks exceeds the unified pool memory budget: '
+                    f'{num_gpu_blocks} pages need {block_bytes + num_gpu_blocks * total_block_size} bytes '
+                    f'({block_bytes} bytes zero block plus {total_block_size} bytes per page), '
+                    f'but only {min_free} bytes are available.')
+        else:
+            # unified blocks; charge the draft KV pool per page on top.
+            while num_gpu_blocks > 0 and block_bytes + num_gpu_blocks * total_block_size > min_available:
+                num_gpu_blocks -= pages_per_block
+        if num_gpu_blocks <= 0:
+            raise RuntimeError('No enough gpu memory for unified kv cache.')
+        geom = build_unified_pool_geometry(page_bytes,
+                                           state_families,
+                                           num_gpu_blocks,
+                                           max_unified_block_bytes=cache_config.max_unified_block_bytes)
+        validate_state_capacity_for_pool(cache_config.compact_state_capacity, geom)
+        cache_config.num_gpu_blocks = num_gpu_blocks
+        cache_config.unified_pool_geometry = geom
+        if spec_cache_config is not None:
+            spec_cache_config.num_gpu_blocks = num_gpu_blocks
+        logger.info('Unified block pool enabled: B=%d bytes (%d pages/block), N_B=%d, num_gpu_blocks=%d',
+                    block_bytes, pages_per_block, geom.num_unified_blocks, num_gpu_blocks)
+
     def update_configs(self) -> None:
         """Update cache config."""
         self._adjust_block_size()
@@ -655,7 +773,9 @@ class ExecutorBase:
         self._sync_spec_cache_block_size()
         self._validate_memdecode_configs()
         self.cache_config.states_shapes = self.model_config.states_shapes
+        self.cache_config.state_families = unit_state_families(self.model_config)
         self._validate_compact_state_config()
+        self._resolve_unified_pool_mode()
         if (self.cache_config.states_shapes and self.cache_config.needs_prefix_cache_identity
                 and self.cache_config.prefill_save_alignment % self.cache_config.block_size != 0):
             raise ValueError('prefill_save_alignment must be a multiple of block_size')

@@ -74,6 +74,34 @@ def copy_cache_blocks(cache: torch.Tensor,
         num_warps=num_warps,
     )
 
+def copy_strided_state_slots(base_bytes: torch.Tensor,
+                             stride_bytes: int,
+                             slot_bytes: int,
+                             src_unit_ids: torch.Tensor,
+                             dst_unit_ids: torch.Tensor,
+                             copy_mask: torch.Tensor | None = None) -> None:
+    """Copy gcd-strided state slots inside one unified uint8 backing buffer."""
+    num_pairs = src_unit_ids.numel()
+    if num_pairs == 0 or slot_bytes == 0 or base_bytes.numel() == 0:
+        return
+    if base_bytes.dtype != torch.uint8 or not base_bytes.is_contiguous():
+        raise ValueError('Unified state slot copy requires a contiguous uint8 backing view.')
+    block_bytes = min(4096, triton.next_power_of_2(slot_bytes))
+    num_warps = 8 if block_bytes >= 2048 else 4
+    num_tiles = triton.cdiv(slot_bytes, block_bytes)
+    _copy_cache_blocks_kernel[(num_tiles, 1, num_pairs)](
+        base_bytes,
+        src_unit_ids,
+        dst_unit_ids,
+        copy_mask,
+        0,
+        stride_bytes,
+        bytes_per_block=slot_bytes,
+        HAS_MASK=copy_mask is not None,
+        BLOCK_BYTES=block_bytes,
+        num_warps=num_warps,
+    )
+
 
 @triton.jit
 def _decode_save_mask_kernel(plan, history, query_lengths, tokens, stop_pos, mask,

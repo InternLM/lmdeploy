@@ -287,6 +287,10 @@ with set_envs():
     interleaved_prefill_tokens = env_to_int('LMDEPLOY_INTERLEAVED_PREFILL_TOKENS', 0)
     dp_prefill_period = env_to_int('LMDEPLOY_DP_PREFILL_PERIOD', 0)
 
+    # Unified block pool routing (DESIGN §3.7): off keeps the legacy path,
+    # auto routes only eligible models, all hard-requires eligibility.
+    unified_pool_mode = env_to_choice('LMDEPLOY_UNIFIED_POOL', 'auto', {'off', 'auto', 'all'})
+
     # Debug switch for the unified-pool ledger: re-derive ledger-dependent caches after every write.
     unified_pool_ledger_paranoid = env_to_bool('LMDEPLOY_UNIFIED_POOL_LEDGER_PARANOID', False)
 

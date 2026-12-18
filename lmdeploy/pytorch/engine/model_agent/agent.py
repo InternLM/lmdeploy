@@ -5,7 +5,7 @@ import json
 import logging
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from functools import partial
@@ -24,6 +24,7 @@ from tqdm.auto import tqdm
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
+from lmdeploy.pytorch.compact_state import unit_state_families
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
@@ -31,7 +32,12 @@ from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
+from lmdeploy.pytorch.engine.cache_engine.layout import PageMajorBlockCacheLayout
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
+from lmdeploy.pytorch.engine.cache_engine.unified_guards import (
+    assert_num_gpu_blocks_page_semantics,
+    assert_zero_block_reservation,
+)
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk
@@ -286,11 +292,11 @@ def model_forward(
 
         if replay_enabled and context.ssm_state_meta is not None:
             if context.is_decoding and model_config.model_paradigm == 'ar':
-                context.replayssm_force_flush = context.ssm_state_meta.output_state_ids[:, 0] > 0
+                context.replayssm_force_flush = context.ssm_state_meta.family(0).output_state_ids[:, 0] > 0
             elif not context.is_decoding:
                 from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm import reset_gdn_replayssm_cursor
                 # Fresh/restore discards the previous slot occupant, but continuation must fold its accepted history.
-                reset = (inputs.history_lengths == 0) | (context.ssm_state_meta.input_state_ids > 0)
+                reset = (inputs.history_lengths == 0) | (context.ssm_state_meta.family(0).input_state_ids > 0)
                 reset_gdn_replayssm_cursor(context.named_state_caches[GDN_REPLAY_CURSOR_CACHE_NAME],
                                            torch.where(reset, context.state_offsets, -1))
 
@@ -456,6 +462,8 @@ class BaseModelAgent:
         self.pd_runtime = None
         self.block_cache_plan = None
         self.compact_state_plan = None
+        # Unified pool backing buffer (None keeps the legacy multi-pool path).
+        self.unified_raw_pool: torch.Tensor | None = None
         # Exact target/draft bytes used when cache capacity was calculated.
         self._cache_plan_block_nbytes: tuple[int, int]
         self.state_cache_engine = None
@@ -1143,10 +1151,17 @@ class BaseModelAgent:
             # on the GPU so every rank saves exactly the same accepted prefix.
             dist.broadcast(mask, src=dist.get_global_rank(group, 0), group=group)
         if inputs.ssm_state_meta is not None:
-            outputs = inputs.ssm_state_meta.output_state_ids
             rows = plan[0]
-            offsets = (plan[1] - inputs.history_lengths[rows] - 1).clamp(0, outputs.shape[1] - 1)
-            plan[2].copy_(outputs[rows, offsets])
+            num_families = len(inputs.ssm_state_meta.families)
+            if plan.size(0) == 2 + 2 * num_families:
+                for fam_idx in range(num_families):
+                    outputs = inputs.ssm_state_meta.family(fam_idx).output_state_ids
+                    offsets = (plan[1] - inputs.history_lengths[rows] - 1).clamp(0, outputs.shape[1] - 1)
+                    plan[2 + 2 * fam_idx].copy_(outputs[rows, offsets])
+            else:
+                outputs = inputs.ssm_state_meta.family(0).output_state_ids
+                offsets = (plan[1] - inputs.history_lengths[rows] - 1).clamp(0, outputs.shape[1] - 1)
+                plan[2].copy_(outputs[rows, offsets])
         self.state_cache_engine.copy_decode_slots(plan, mask)
         if output is not None:
             output.decode_checkpoint_mask = mask
@@ -1392,7 +1407,7 @@ class BaseModelAgent:
             batched_output.kv_connector_output = connector_output
             batched_output.ssm_state_access_id = ssm_state_access_id
             if pd_export:
-                ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
+                ids = (inputs.ssm_state_meta.family(0).output_state_ids[:, 0] if inputs.ssm_state_meta is not None
                        else torch.empty(0, dtype=torch.long, device=self.device))
                 batched_output.pd_state_ids = ids.unsqueeze(0)
             if ssm_state_access_id is None:
@@ -1717,7 +1732,15 @@ class BaseModelAgent:
                 memory_nbytes = self.memdecode_agent.build_cache_plan(cache_config)
             self._cache_plan_block_nbytes = (target_nbytes, spec_nbytes)
             if self.compact_state_plan is not None:
-                state_nbytes = sum(self.compact_state_plan.get_nbytes()) + 8 * capacity.request_slots
+                # Report the off-mode state pool size in both modes: the
+                # executor deducts it in off mode and adds it into the shared
+                # budget in unified mode (DESIGN §3.6, see
+                # ``unified_pool_budget_bytes``).
+                # The cursor ledger is 8 bytes per (family, request slot):
+                # SSMStateCursor.current_ids is a (families, request_slots)
+                # int64 table in both off and unified modes.
+                state_nbytes = (sum(self.compact_state_plan.get_nbytes()) +
+                                8 * len(unit_state_families(self.model_config)) * capacity.request_slots)
                 return target_nbytes, spec_nbytes, memory_nbytes, state_nbytes
             return target_nbytes, spec_nbytes, memory_nbytes
 
@@ -1897,21 +1920,62 @@ class BaseModelAgent:
             capacity = self.cache_config.compact_state_capacity
             if (plan is None) != (capacity is None) or (plan is not None and plan.capacity != capacity):
                 raise ValueError('Compact allocation requires the exact retained worker sizing plan.')
-            # StateCacheEngine validates model bindings before either compact or KV allocation.
-            state_cache_engine = (StateCacheEngine(self.cache_config, self.model_config, compact_plan=plan)
-                                  if plan is not None else None)
+            if getattr(self.cache_config, 'unified_pool_enabled', False):
+                # Unified pool (Scheme A): allocate ONE backing buffer whose
+                # block 0 is the permanent zero block, carve the page-major KV
+                # views out of it, and back the state views on the same bytes.
+                if plan is None:
+                    raise ValueError('Unified block pool requires the compact state plan.')
+                geom = self.cache_config.unified_pool_geometry
+                if geom is None:
+                    raise ValueError('Unified block pool requires the finalized pool geometry.')
+                pm_layout = PageMajorBlockCacheLayout(self.block_cache_plan.tensor_specs,
+                                                      num_layers=self.model_config.num_layers,
+                                                      kv_base_offset_bytes=geom.block_bytes,
+                                                      block_bytes=geom.block_bytes)
+                num_kernel_blocks = (self.cache_config.num_gpu_blocks
+                                     * self.block_cache_plan.kernel_blocks_per_logical_block)
+                raw_pool, gpu_alloc = pm_layout.allocate_with_backing(num_kernel_blocks, 'cuda')
+                assert_zero_block_reservation(raw_pool,
+                                              gpu_alloc,
+                                              block_bytes=geom.block_bytes,
+                                              num_reserved_gpu_blocks=self.cache_config.num_reserved_gpu_blocks)
+                assert_num_gpu_blocks_page_semantics(
+                    self.cache_config.num_gpu_blocks,
+                    kv_view_pages=self.cache_config.num_gpu_blocks *
+                    self.block_cache_plan.kernel_blocks_per_logical_block,
+                    kernel_blocks_per_logical_block=self.block_cache_plan.kernel_blocks_per_logical_block,
+                    pages_per_unified_block=geom.pages_per_block,
+                    unified_mode=True)
+                self.unified_raw_pool = raw_pool
+                state_cache_engine = StateCacheEngine(self.cache_config,
+                                                      self.model_config,
+                                                      compact_plan=plan,
+                                                      unified_raw_pool=raw_pool,
+                                                      unified_geometry=geom)
+                self.cache_engine = CacheEngine(self.cache_config,
+                                                rank=self.rank,
+                                                tp_rank=tp_rank,
+                                                cache_stream=self.cache_stream,
+                                                block_cache_plan=self.block_cache_plan,
+                                                gpu_allocation=gpu_alloc)
+            else:
+                # StateCacheEngine validates model bindings before either compact or KV allocation.
+                state_cache_engine = (StateCacheEngine(self.cache_config, self.model_config, compact_plan=plan)
+                                      if plan is not None else None)
 
-            self.cache_engine = CacheEngine(self.cache_config,
-                                            rank=self.rank,
-                                            tp_rank=tp_rank,
-                                            cache_stream=self.cache_stream,
-                                            block_cache_plan=self.block_cache_plan)
+                self.cache_engine = CacheEngine(self.cache_config,
+                                                rank=self.rank,
+                                                tp_rank=tp_rank,
+                                                cache_stream=self.cache_stream,
+                                                block_cache_plan=self.block_cache_plan)
             self.state_cache_engine = (state_cache_engine if state_cache_engine is not None else
                                        StateCacheEngine(self.cache_config, self.model_config))
             plan = self.state_cache_engine.compact_plan
             if plan is not None and plan.unit_specs:
                 from lmdeploy.pytorch.compact_state import SSMStateCursor
-                self.ssm_state_cursor = SSMStateCursor(plan.capacity.request_slots, self.device)
+                self.ssm_state_cursor = SSMStateCursor(plan.capacity.request_slots, self.device,
+                                                       families=unit_state_families(self.model_config))
                 self.step_inputs.ssm_state_cursor = self.ssm_state_cursor
                 self.make_dummy_meta.compact_bank_width = plan.capacity.bank_width
                 self.make_dummy_meta.compact_auxiliary_runtime = plan.capacity.runtime_is_auxiliary
@@ -1946,6 +2010,26 @@ class BaseModelAgent:
             if self.memdecode_agent is not None:
                 self.memdecode_agent.set_cache_config(self.cache_config)
                 self.memdecode_agent.build_cache_engine(self.cache_stream)
+
+    def zero_unified_blocks(self, block_ids: Sequence[int]) -> None:
+        """8th unified-pool write entry: block repurposing memset.
+
+        Zeros each whole unified block ``raw_pool[b*B:(b+1)*B]`` on the
+        current CUDA compute stream (DESIGN §3.4 writer discipline). Block 0
+        is the permanent zero block and is rejected.
+        """
+        if self.unified_raw_pool is None:
+            raise ValueError('zero_unified_blocks requires an enabled unified block pool.')
+        geom = self.cache_config.unified_pool_geometry
+        if geom is None:
+            raise ValueError('zero_unified_blocks requires the finalized unified pool geometry.')
+        block_bytes = geom.block_bytes
+        for block_id in block_ids:
+            block_id = int(block_id)
+            if block_id <= 0 or block_id >= geom.num_unified_blocks:
+                raise ValueError(f'Unified block id {block_id} is outside the allocatable range '
+                                 f'[1, {geom.num_unified_blocks}); block 0 is the permanent zero block.')
+            self.unified_raw_pool[block_id * block_bytes:(block_id + 1) * block_bytes].zero_()
 
     def _forward_impl(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None,
                       *, decode_warmup_kwargs: dict | None = None):

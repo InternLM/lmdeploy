@@ -11,6 +11,7 @@ def test_indexed_gated_delta_preserves_first_chunk_precision(lengths):
 
     from lmdeploy.pytorch.backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta, CudaGatedDeltaRuleImpl
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 
     torch.manual_seed(451)
     total, dim, heads = sum(lengths), 128, 2
@@ -18,7 +19,7 @@ def test_indexed_gated_delta_preserves_first_chunk_precision(lengths):
     banks = torch.tensor([[3, 4], [5, 6], [7, 8]], device='cuda')
     source = torch.tensor([0, 1, 1], device='cuda')
     destinations = banks[:, :1].contiguous()
-    ids = SSMStateMetadata(banks, source, destinations)
+    ids = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), banks, source, destinations)
     meta = CudaCompactGatedDeltaMeta(total, False, ids, plan)
     pool = torch.randn(10, heads, dim, dim, dtype=torch.bfloat16, device='cuda') / 16
     pool[0].zero_()
@@ -47,7 +48,8 @@ def test_indexed_gated_delta_preserves_first_chunk_precision(lengths):
     # Resume all three sequences from their saved states, including the formerly
     # fresh sequence. Its first gate must now retain the supplied history.
     resumed_source = destinations[:, 0].contiguous()
-    resumed_ids = SSMStateMetadata(banks, resumed_source, banks[:, 1:].contiguous())
+    resumed_ids = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), banks,
+                                             resumed_source, banks[:, 1:].contiguous())
     resumed_plan = SSMPrefillMetadata.from_lengths(lengths, lengths).to_device('cuda')
     resumed_meta = CudaCompactGatedDeltaMeta(total, False, resumed_ids, resumed_plan)
     expected, final = chunk_gated_delta_rule(

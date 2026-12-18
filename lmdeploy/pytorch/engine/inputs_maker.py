@@ -18,6 +18,7 @@ from torch.profiler import record_function
 
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.consts import FAMILY_STATE_AUX
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.long_context import (
     get_long_context_chunk_capacity,
@@ -1035,6 +1036,7 @@ class InputsMakerAsync:
                 payload['kv_connector_metadata'] = self.scheduler.build_connector_meta([])
             return
         owner = self.compact_state_manager
+        families = owner.families
         running = payload['running']
         if not running:
             raise ValueError('Compact model work requires admitted request banks.')
@@ -1060,8 +1062,12 @@ class InputsMakerAsync:
         bank_signature = tuple((seq.seq_id, bank.auxiliary_id, ids)
                                for seq, bank, ids in zip(running, banks, submitted_banks))
         unchanged_decode = inputs is None and steps is None and bank_signature == previous_banks
-        bank_ids = (None if inputs is not None or unchanged_decode else
-                    torch.tensor(submitted_banks, dtype=torch.int64))
+        bank_ids = None
+        if inputs is None and not unchanged_decode:
+            logical = torch.tensor(
+                [ids + (-1, ) * (owner.capacity.bank_width - len(ids)) for ids in submitted_banks],
+                dtype=torch.int64)
+            bank_ids = torch.stack([owner.translate_tensor(fam, logical) for fam in families])
         state = None
         prefill = None
         if inputs is not None:
@@ -1073,6 +1079,13 @@ class InputsMakerAsync:
             if (inputs.state_offsets is None or inputs.state_offsets.device.type != 'cpu'
                     or inputs.state_offsets.tolist() != [bank.auxiliary_id for bank in banks]):
                 raise ValueError('Compact prefill auxiliary IDs must match admitted request order.')
+            # Aux-family physical ids: keep state_offsets as the cursor slot
+            # index, but ship kernels a translated view for aux pool slots.
+            if getattr(inputs, 'ssm_aux_state_ids', None) is None:
+                if FAMILY_STATE_AUX in owner.translation.families:
+                    inputs.ssm_aux_state_ids = owner.translate_tensor(FAMILY_STATE_AUX, inputs.state_offsets)
+                else:
+                    inputs.ssm_aux_state_ids = inputs.state_offsets.clone()
             if inputs.seq_length.device.type != 'cpu' or inputs.history_lengths.device.type != 'cpu':
                 raise ValueError('Compact prefill layout must be built from host lengths, without device readback.')
             lengths, histories = inputs.seq_length.tolist(), inputs.history_lengths.tolist()
@@ -1094,7 +1107,8 @@ class InputsMakerAsync:
             # pinning KV. Actual unit IDs replace these validation placeholders.
             if not inputs.is_decoding:
                 prefill = SSMPrefillMetadata.from_lengths(
-                    lengths, histories, checkpoint_ids=None if steps is None else [int(step > 0) for step in steps],
+                    lengths, histories, families=families,
+                    checkpoint_ids=None if steps is None else [int(step > 0) for step in steps],
                     checkpoint_offsets=offsets)
             if prefill is not None and prefill.cu_seqlens.numel() != len(banks) + 1:
                 raise ValueError('Compact prefill lengths must match admitted request count.')
@@ -1122,6 +1136,7 @@ class InputsMakerAsync:
                     checkpoints = tuple(by_bank.get(bank.auxiliary_id) for bank in banks)
                     decode_ids = torch.tensor([ref.unit_id if ref is not None else -1 for ref in checkpoints],
                                               dtype=torch.int64)
+                    decode_ids = torch.stack([owner.translate_tensor(fam, decode_ids) for fam in families])
             elif steps is not None:
                 if carrier.kv_restore_plan is not None or carrier.kv_save_plan is not None:
                     raise ValueError('Compact checkpoint planning owns its KV-tail copy plans.')
@@ -1150,7 +1165,8 @@ class InputsMakerAsync:
                     checkpoints = list(checkpoints)
                     for row, (bank, step) in enumerate(zip(banks, store_steps)):
                         if step and checkpoints[row] is None and bank.pending_checkpoint is None:
-                            if not owner.get_num_free_optional():
+                            if not (owner.can_reserve_checkpoint_unit() if hasattr(owner, 'can_reserve_checkpoint_unit')
+                                    else owner.get_num_free_optional()):
                                 store_skipped.append((int(running[row].seq_id), step, 'unit'))
                                 continue
                             reference = owner.reserve_checkpoint(bank, step)
@@ -1158,8 +1174,12 @@ class InputsMakerAsync:
                             store_only.append(reference)
                     checkpoints = tuple(checkpoints)
                 ids = [reference.unit_id if reference is not None else -1 for reference in checkpoints]
-                prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64))
-                source_ids = torch.tensor(sources, dtype=torch.int64)
+                logical_ids = torch.tensor(ids, dtype=torch.int64)
+                prefill = replace(prefill,
+                                  checkpoint_ids=torch.stack(
+                                      [owner.translate_tensor(fam, logical_ids) for fam in families]))
+                logical_sources = torch.tensor(sources, dtype=torch.int64)
+                source_ids = torch.stack([owner.translate_tensor(fam, logical_sources) for fam in families])
                 carrier = replace(carrier,
                                   kv_restore_plan=(self._make_kv_prefix_cache_copy_plan(restore_pairs)
                                                    if restore_pairs else None),
@@ -1167,19 +1187,22 @@ class InputsMakerAsync:
                                                 if save_pairs else None))
             if any(loaded_inputs):
                 if source_ids is None:
-                    source_ids = torch.full((len(banks),), -1, dtype=torch.int64)
+                    source_ids = torch.full((len(families), len(banks)), -1, dtype=torch.int64)
                 for row, loaded in enumerate(loaded_inputs):
                     if loaded is not None:
-                        source_ids[row] = loaded[0]
+                        for f_idx, fam in enumerate(families):
+                            source_ids[f_idx, row] = int(owner.translate(fam, loaded[0]))
             carrier = replace(carrier, ssm_checkpoint_steps=None)
             if inputs is not None:
-                bank_ids = torch.tensor(
-                    [bank.unit_ids + (-1,) * (owner.capacity.bank_width - len(bank.unit_ids)) for bank in banks],
+                logical_banks = torch.tensor(
+                    [bank.unit_ids + (-1, ) * (owner.capacity.bank_width - len(bank.unit_ids)) for bank in banks],
                     dtype=torch.int64)
-                state = SSMStateMetadata(bank_ids, torch.full((len(banks),), -1, dtype=torch.int64),
-                                           torch.full((len(banks), inputs.max_q_seqlen if inputs.is_decoding else 1),
-                                                      -1, dtype=torch.int64),
-                                           partial_bank=not inputs.is_decoding)
+                bank_ids = torch.stack([owner.translate_tensor(fam, logical_banks) for fam in families])
+                width = inputs.max_q_seqlen if inputs.is_decoding else 1
+                state = SSMStateMetadata(families, bank_ids,
+                                         torch.full((len(families), len(banks)), -1, dtype=torch.int64),
+                                         torch.full((len(families), len(banks), width), -1, dtype=torch.int64),
+                                         partial_bank=not inputs.is_decoding)
                 access = (owner.submit_decode(banks) if inputs.is_decoding else
                           owner.submit_prefill(banks, checkpoints=checkpoints))
             else:

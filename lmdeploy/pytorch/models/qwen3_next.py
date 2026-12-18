@@ -13,7 +13,7 @@ from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
 from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
-from lmdeploy.pytorch.nn.gated_delta import CausalConv1d, GatedDelta, GatedDeltaMeta
+from lmdeploy.pytorch.nn.gated_delta import CausalConv1d, GatedDelta, GatedDeltaMeta, GatedDeltaMetaBuilder
 from lmdeploy.pytorch.nn.linear import (
     build_colwise_linear,
     build_merged_colwise_linear,
@@ -555,6 +555,9 @@ class Qwen3NextModel(nn.Module):
         # build rotary embedding
         self.rotary_emb = build_rotary_embedding_from_config(config)
 
+        # shared gated-delta metadata via the selected backend (indexed-aware)
+        self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
+
     def forward(
         self,
         input_ids: torch.LongTensor,
@@ -577,8 +580,8 @@ class Qwen3NextModel(nn.Module):
         cos, sin = cos[0], sin[0]
         rotary_pos_emb = (cos, sin)
 
-        gated_delta_meta = GatedDeltaMeta(hidden_states.size(1), self.config.linear_conv_kernel_dim, state_ids,
-                                          attn_metadata)
+        gated_delta_meta = self.gated_delta_meta_builder(hidden_states.size(1), self.config.linear_conv_kernel_dim,
+                                                         state_ids, attn_metadata)
 
         # decoding
         residual = None

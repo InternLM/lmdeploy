@@ -242,10 +242,10 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
                     old.pin_count += 1
                 reference = None
                 try:
-                    while self._state_manager.get_num_free_optional() == 0:
+                    while not self._state_manager.can_reserve_checkpoint_unit():
                         if self.evict(1) == 0:
                             break
-                    if self._state_manager.get_num_free_optional():
+                    if self._state_manager.can_reserve_checkpoint_unit():
                         reference = self._state_manager.reserve_checkpoint(bank, step)
                 finally:
                     if reference is None and old is not None:
@@ -264,7 +264,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         bank = owner.bank_for(seq)
         self.collect_completed()
         old_node = seq.prefix_cache.decode_checkpoint_node
-        while owner.get_num_free_optional() == 0:
+        while not owner.can_reserve_checkpoint_unit():
             # Do not evict this request's last accepted checkpoint to make room
             # for an unconfirmed replacement.
             # Readers/Store may retain an evicted unit, so recheck physical capacity.
@@ -411,6 +411,43 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             elif not self.is_pinned(node):
                 self.release_checkpoint(node)
 
+    def evict_non_frozen_checkpoints(self, max_num_checkpoints: int) -> int:
+        """Evict published unpinned checkpoints that hold no frozen KV tail
+        (DESIGN §3.6 KV-direction step 3).
+
+        Unlocking these pure state checkpoints lets the pool flip their
+        whole (now empty) state block to KV without touching cached KV.
+        LRU order follows ``_evict_checkpoints`` (``last_access_time``,
+        ``id(node)``).
+        """
+        nodes = (node for node in self._index.unique_nodes()
+                 if node.state_checkpoint is not None
+                 and node.state_checkpoint.frozen_block_id < 0)
+        return self._evict_checkpoints(nodes, max_num_checkpoints)
+
+    def check_frozen_tail_liveness(self, block_pool) -> None:
+        """I5: all three frozen-tail holder classes match the pool's
+        checkpoint holders and ``_frozen_holders`` 1:1."""
+        expected_blocks: set[int] = set()
+        for node in self._index.unique_nodes():
+            checkpoint = node.state_checkpoint
+            if checkpoint is not None and checkpoint.frozen_block_id >= 0:
+                expected_blocks.add(int(checkpoint.frozen_block_id))
+        for checkpoint in self._retired_tails:
+            if checkpoint.frozen_block_id >= 0:
+                expected_blocks.add(int(checkpoint.frozen_block_id))
+        for checkpoint in self._failed_nodes.values():
+            if checkpoint.frozen_block_id >= 0:
+                expected_blocks.add(int(checkpoint.frozen_block_id))
+        frozen_holders = dict(getattr(self, '_frozen_holders', {}))
+        if set(frozen_holders) != expected_blocks:
+            raise ValueError('Frozen-tail liveness mismatch: registry blocks '
+                             f'{sorted(frozen_holders)} != live frozen tails {sorted(expected_blocks)}.')
+        for block_id, holder in frozen_holders.items():
+            if holder.kind not in block_pool.holder_kinds(block_id):
+                raise ValueError(f'Frozen block {block_id} has no '
+                                 f'{holder.kind!r} holder in the pool.')
+
     def make_runtime_state_available(self):
         """Reclaim enough physical units for a full bank, not one legacy
         slot."""
@@ -429,7 +466,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             return False
         owner = self._state_manager
         if owner.capacity.runtime_is_auxiliary:
-            while owner.get_num_free_optional() == 0:
+            while not owner.can_reserve_checkpoint_unit():
                 # Dropping a trie reference need not release a reader-held unit.
                 if self.evict(1) == 0:
                     return False
@@ -488,7 +525,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         owner = self._state_manager
         bank = owner.bank_for(seq)
         self.collect_completed()
-        while owner.get_num_free_optional() == 0:
+        while not owner.can_reserve_checkpoint_unit():
             # Replacement cannot overwrite/reuse a unit that a detached node's
             # consumer still holds. Eviction may drop only a logical reference,
             # so keep checking physical capacity. Never evict our old node to

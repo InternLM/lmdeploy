@@ -259,16 +259,17 @@ class CudaKdaImpl(KdaImpl):
                                                 state, metadata, 'silu')
         heads, dim = kwargs['num_heads'], kwargs['head_dim']
         q, k, v = [x.unflatten(-1, (heads, dim)) for x in mixed.split(heads * dim, dim=-1)]
-        prefill = metadata.ssm_prefill_meta
+        from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_REC
+        rec_prefill = metadata.ssm_prefill_meta.family(FAMILY_STATE_UNIT_REC)
         return indexed_chunk_kda(
             q, k, v, raw_gate.unflatten(-1, (heads, dim)), raw_beta, state.checkpoint,
             metadata.origin_state_ids, metadata.origin_state_ids,
             A_log=kwargs['a_log'], dt_bias=kwargs['dt_bias'], use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True, safe_gate=True,
             lower_bound=kwargs['lower_bound'], state_v_first=True,
-            cu_seqlens=prefill.cu_seqlens, chunk_indices=prefill.chunk_indices,
-            chunk_offsets=prefill.chunk_offsets, checkpoint_ids=prefill.checkpoint_ids,
-            checkpoint_offsets=prefill.checkpoint_offsets, checkpoint_pool=state.shared_checkpoint)
+            cu_seqlens=rec_prefill.cu_seqlens, chunk_indices=rec_prefill.chunk_indices,
+            chunk_offsets=rec_prefill.chunk_offsets, checkpoint_ids=rec_prefill.checkpoint_ids,
+            checkpoint_offsets=rec_prefill.checkpoint_offsets, checkpoint_pool=state.shared_checkpoint)
 
     def _decode_recurrent(self, q, k, v, g, beta, A_log, dt_bias, initial_state,
                           output_final_state=True, lower_bound=None, state_indices=None, cache_seqlens=None,
@@ -472,8 +473,10 @@ class CudaKdaImpl(KdaImpl):
         head_dim: int,
         lower_bound: float,
     ) -> torch.Tensor:
+        from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_REC
+
         from .causal_conv1d import CausalConv1dTilelangImpl
-        ids = metadata.ssm_state_meta
+        rec_ids = metadata.ssm_state_meta.family(FAMILY_STATE_UNIT_REC)
         mixed = CausalConv1dTilelangImpl.forward_indexed(
             mixed_qkv, conv_weight, conv_bias, conv_state, metadata, 'silu')
         q, k, v = [x.unflatten(-1, (num_heads, head_dim))
@@ -481,27 +484,27 @@ class CudaKdaImpl(KdaImpl):
         gate = raw_gate.unflatten(-1, (num_heads, head_dim)).contiguous()
         beta = raw_beta.contiguous()
         if metadata.is_decoding:
-            batch, width = ids.output_state_ids.shape
+            batch, width = rec_ids.output_state_ids.shape
             q, k, v = [x[0].unflatten(0, (batch, width)) for x in (q, k, v)]
             gate, beta = [x[0].unflatten(0, (batch, width)).contiguous() for x in (gate, beta)]
             output, _ = self._decode_recurrent(
                 q, k, v, g=gate, beta=beta, A_log=a_log, dt_bias=dt_bias, lower_bound=lower_bound,
                 initial_state=recurrent_state, output_final_state=True,
-                state_indices=ids.input_state_ids, output_state_indices=ids.output_state_ids)
+                state_indices=rec_ids.input_state_ids, output_state_indices=rec_ids.output_state_ids)
             return output.flatten(0, 1).unsqueeze(0)
-        prefill = metadata.ssm_prefill_meta
+        rec_prefill = metadata.ssm_prefill_meta.family(FAMILY_STATE_UNIT_REC)
         if (self.flashkda_prefill is not None and head_dim == 128 and q.dtype == torch.bfloat16
                 and recurrent_state.dtype in (torch.float32, torch.bfloat16) and lower_bound is not None
                 and recurrent_state[0].is_contiguous()
-                and (prefill.checkpoint_ids is None or self.flashkda_supports_checkpoints)):
-            return self.flashkda_prefill(q, k, v, gate, beta, recurrent_state, ids.input_state_ids,
-                                         ids.output_state_ids[:, 0], prefill, a_log, dt_bias, lower_bound)
+                and (rec_prefill.checkpoint_ids is None or self.flashkda_supports_checkpoints)):
+            return self.flashkda_prefill(q, k, v, gate, beta, recurrent_state, rec_ids.input_state_ids,
+                                         rec_ids.output_state_ids[:, 0], rec_prefill, a_log, dt_bias, lower_bound)
         # indexed_chunk_kda normalizes projection views for FLA's chunk math.
         from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_kda
         return indexed_chunk_kda(
-            q, k, v, gate, beta, recurrent_state, ids.input_state_ids, ids.output_state_ids[:, 0],
+            q, k, v, gate, beta, recurrent_state, rec_ids.input_state_ids, rec_ids.output_state_ids[:, 0],
             A_log=a_log, dt_bias=dt_bias, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
             use_beta_sigmoid_in_kernel=True, safe_gate=True, lower_bound=lower_bound, state_v_first=True,
-            cu_seqlens=prefill.cu_seqlens, chunk_indices=prefill.chunk_indices,
-            chunk_offsets=prefill.chunk_offsets, checkpoint_ids=prefill.checkpoint_ids,
-            checkpoint_offsets=prefill.checkpoint_offsets)
+            cu_seqlens=rec_prefill.cu_seqlens, chunk_indices=rec_prefill.chunk_indices,
+            chunk_offsets=rec_prefill.chunk_offsets, checkpoint_ids=rec_prefill.checkpoint_ids,
+            checkpoint_offsets=rec_prefill.checkpoint_offsets)

@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import lmdeploy.pytorch.engine.cache_engine.state as state_module
+from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMStateMetadata
 from lmdeploy.pytorch.config import CacheConfig, StateCacheSpec
 from lmdeploy.pytorch.engine.cache_engine import StateCacheEngine
 from lmdeploy.pytorch.engine.cache_engine.layout import (
@@ -232,7 +233,9 @@ def test_glm_compact_checkpoint_copies_exact_accepted_state_unit(monkeypatch, bo
         current_context=lambda: SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1))))
     inputs = SimpleNamespace(history_lengths=torch.tensor([history], device='cuda'),
                              seq_length=torch.tensor([4], device='cuda'), is_decoding=True,
-                             ssm_state_meta=SimpleNamespace(output_state_ids=outputs))
+                             ssm_state_meta=SSMStateMetadata.identical(
+                                 DEFAULT_UNIT_FAMILIES, outputs, torch.ones(1, device='cuda', dtype=torch.long),
+                                 outputs))
     output = agent_module.BatchedOutputs(
         next_token_ids=torch.tensor([[7] * boundary_offset + [-1] * (4 - boundary_offset)], device='cuda'),
         stopped=torch.tensor([False], device='cuda'), stop_pos=torch.tensor([-1], device='cuda'))

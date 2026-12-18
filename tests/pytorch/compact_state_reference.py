@@ -139,8 +139,8 @@ def submit(owner, rows: tuple[StateAccessRow, ...], stream: int = 0,
 def plan_inputs(bank_ids, input_ids, width, *, decode_ids=None, partial_bank=False):
     """Build operator-test metadata through the ID kernel, without a serving
     cursor."""
-    from lmdeploy.pytorch.compact_state import SSMStateMetadata
+    from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMStateMetadata
     from lmdeploy.pytorch.kernels.cuda.compact_state import select_compact_state_ids
     inputs, outputs = select_compact_state_ids(bank_ids, input_ids, width, decode_ids=decode_ids,
                                                allow_partial_bank=partial_bank)
-    return SSMStateMetadata(bank_ids, inputs, outputs, partial_bank=partial_bank)
+    return SSMStateMetadata.identical(DEFAULT_UNIT_FAMILIES, bank_ids, inputs, outputs, partial_bank=partial_bank)

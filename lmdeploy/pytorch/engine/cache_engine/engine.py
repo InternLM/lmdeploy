@@ -23,7 +23,7 @@ from lmdeploy.utils import get_logger
 
 from ....messages import QuantPolicy
 from ...config import CacheConfig
-from .layout import CachePool
+from .layout import CacheAllocation, CachePool
 from .migration import (
     build_cache_pool_assignments,
     describe_cache_pools,
@@ -66,6 +66,7 @@ class CacheEngine:
         cache_stream: torch.cuda.Stream | None = None,
         *,
         block_cache_plan: BlockCachePlan,
+        gpu_allocation: CacheAllocation | None = None,
     ) -> None:
         self.rank = rank
         self.tp_rank = tp_rank
@@ -76,6 +77,9 @@ class CacheEngine:
             logger.info('Using %s.', quant_desc)
 
         self.block_cache_plan = block_cache_plan
+        # Unified pools hand in the allocation carved out of the single
+        # backing byte pool; legacy paths allocate through the plan layout.
+        self._preallocated_gpu_allocation = gpu_allocation
 
         # Initialize the cache.
         self.local_gpu_cache = self.allocate_gpu_cache()
@@ -117,10 +121,15 @@ class CacheEngine:
         """Allocate caches on GPU."""
         # Non-CUDA device integrations patch the canonical "cuda" device path
         # before reaching this layer, so keep using it here.
-        self.gpu_allocation = self.block_cache_plan.allocate(
-            num_logical_blocks=self.cache_config.num_gpu_blocks,
-            device='cuda',
-        )
+        if getattr(self, '_preallocated_gpu_allocation', None) is not None:
+            # Unified pool: reuse the allocation carved out of the shared
+            # backing byte pool without allocating again.
+            self.gpu_allocation = self._preallocated_gpu_allocation
+        else:
+            self.gpu_allocation = self.block_cache_plan.allocate(
+                num_logical_blocks=self.cache_config.num_gpu_blocks,
+                device='cuda',
+            )
         caches = self.gpu_allocation.tensor_views
         self._block_caches = self._build_block_cache_view(caches)
         return self._build_model_layer_cache(caches)

@@ -598,7 +598,9 @@ def test_decode_snapshot_mask_is_shared_across_tp_ranks(monkeypatch, tp, compact
                              is_decoding=True, ssm_state_meta=None)
     if compact:
         inputs.ssm_state_meta = SimpleNamespace(
-            output_state_ids=torch.tensor([[9, 8, 7, 6], [5, 4, 3, 2]], device='cuda'))
+            families=('state', ),
+            family=lambda i: SimpleNamespace(
+                output_state_ids=torch.tensor([[9, 8, 7, 6], [5, 4, 3, 2]], device='cuda')))
     output = agent_module.BatchedOutputs(next_token_ids=torch.tensor([[7, 8, 9, 10], [7, 8, 9, 10]], device='cuda'),
                                          stopped=torch.tensor([True, False]),
                                          stop_pos=torch.tensor([0, -1], device='cuda'))

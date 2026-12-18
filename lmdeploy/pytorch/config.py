@@ -201,6 +201,9 @@ class CacheConfig:
     enable_replayssm: bool = False
     replayssm_buffer_len: int = 16
     states_shapes: list[tuple] = field(default_factory=list)
+    # Declared unit pool families in declaration order (pool names, e.g.
+    # 'state_unit_conv'); empty means undetermined until executor binding.
+    state_families: tuple[str, ...] = ()
 
     # reserved blocks for dummy inputs, init to 0 for unit test.
     num_reserved_gpu_blocks: int = 0
@@ -213,6 +216,11 @@ class CacheConfig:
     role: EngineRole = EngineRole.Hybrid
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
+
+    # Unified block pool: router verdict (three-state LMDEPLOY_UNIFIED_POOL
+    # env resolved in the executor); None geometry keeps the legacy path.
+    unified_pool_enabled: bool = False
+    unified_pool_geometry: Any = None  # finalized `UnifiedPoolGeometry | None`
 
     def __post_init__(self):
         """Post init."""

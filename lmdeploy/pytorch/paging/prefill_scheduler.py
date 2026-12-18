@@ -25,6 +25,7 @@ from lmdeploy.pytorch.long_context import (
 from lmdeploy.utils import get_logger
 
 from ..config import CacheConfig, SchedulerConfig
+from ..consts import FAMILY_KV_PAGE
 from ..messages import SchedulerSequence
 from .block_trie import BlockTrie
 from .kv_load_coordinator import KVLoadAdmission, KVLoadCoordinator
@@ -543,9 +544,26 @@ class _PrefillAdmissionAttempt:
             load_result = self._try_external_load()
             if load_result is not None:
                 return load_result
+        rejection = self._unified_pool_prefilter_rejection()
+        if rejection is not None:
+            return rejection
         if not self._prepare_and_make_capacity():
             return _PrefillAdmissionResult.stop()
         return None
+
+    def _unified_pool_prefilter_rejection(self) -> '_PrefillAdmissionResult | None':
+        """Terminate a request whose whole-demand upper bound exceeds the
+        unified pool (DESIGN §3.6 third semantic change).
+
+        The request can never run, so evicting for it would livelock the queue head; stopping it here keeps the
+        scheduling loop healthy.
+        """
+        if not self.prefill_scheduler.exceeds_unified_pool_capacity(
+                self.seq, matched_prefix_tokens=self.seq.num_history_ids):
+            return None
+        self._prefix_match.rollback('request exceeds unified pool capacity')
+        self.seq.state.stop()
+        return _PrefillAdmissionResult.skip()
 
     def _admit_prefix_cache_resources(self):
         """Resolve the prefix source, then admit its paging resources."""
@@ -576,6 +594,11 @@ class _PrefillAdmissionAttempt:
         prefill = self.prefill_scheduler
         seq = self.seq
         had_ssm_restore = prefill.is_ssm and seq.prefix_cache.restore.is_selected
+        # The prefilter runs after prefix resolution so the match's token
+        # share is credited against the whole-demand upper bound.
+        rejection = self._unified_pool_prefilter_rejection()
+        if rejection is not None:
+            return rejection
         if not self._prefix_match.pin_restore():
             gate_rejection = self._rollback_match_after_resource_failure(
                 'failed to pin SSM restore checkpoint')
@@ -919,6 +942,41 @@ class _PrefillScheduler:
     def _waiting_kv_token_limit(self, seq: SchedulerSequence, token_budget: int | None = None):
         refresh_store_checkpoint_split(seq, self.load_coordinator.connector)
         return self._prefill_kv_token_limit(seq, token_budget)
+
+    def exceeds_unified_pool_capacity(self, seq: SchedulerSequence, *, matched_prefix_tokens: int = 0) -> bool:
+        """Reject prefilter (DESIGN §3.6): the request's whole-demand upper
+        bound (prompt + max_new - prefix share) must fit in the entire pool
+        alongside one full runtime state bank.
+
+        Active only in unified mode; a True verdict means the request can
+        never run, so admitting it would livelock the queue head.
+        """
+        block_pool = getattr(self.block_manager, 'block_pool', None)
+        if block_pool is None or not block_pool.geometry.unified:
+            return False
+        geom = block_pool.geometry
+        scheduler_block_size = seq.block_size * getattr(self.block_manager, 'dcp', 1)
+        if scheduler_block_size <= 0:
+            return False
+        max_new = max(0, getattr(seq.sampling_param, 'max_new_tokens', 0) or 0)
+        total_pages = (seq.num_all_ids + max_new + scheduler_block_size - 1) // scheduler_block_size
+        prefix_pages = max(0, matched_prefix_tokens) // scheduler_block_size
+        upper_kv_pages = max(seq.num_blocks, total_pages - prefix_pages)
+        state_demands: dict[str, int] = {}
+        if self.is_ssm and not self.state_manager.is_allocated(seq):
+            demands = getattr(self.state_manager, 'runtime_bank_demands', None)
+            if demands is not None:
+                state_demands = demands()
+        state_bank_blocks = 0
+        for family, need in state_demands.items():
+            if need <= 0 or family not in geom.families:
+                continue
+            unit_cap = (geom.pages_per_block if family == FAMILY_KV_PAGE else geom.slots_per_block(family))
+            state_bank_blocks += -(-need // unit_cap)
+        max_kv_pages_with_state = max(
+            0, (geom.num_unified_blocks - 1 - state_bank_blocks) * geom.pages_per_block
+            - block_pool.num_gpu_reserved)
+        return upper_kv_pages > max_kv_pages_with_state
 
     def has_waiting_long_prefill(self, waiting: SeqList, token_budget: int | None = None):
         """Whether a waiting request needs a non-final prefill chunk."""
