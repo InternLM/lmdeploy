@@ -190,7 +190,7 @@ class InternS2MobiusDecoderLayer(Qwen3_5DecoderLayer):
         shared_states = self.shared_expert(hidden_states)
         shared_states = self.shared_expert_gate(hidden_states).sigmoid() * shared_states
 
-        out_states += shared_states
+        out_states += shared_states.reshape(out_states.shape)
         hidden_states = out_states.reshape(batch_size, sequence_length, -1)
 
         moe_all_reduce = getattr(moe_block, 'moe_all_reduce', None)
