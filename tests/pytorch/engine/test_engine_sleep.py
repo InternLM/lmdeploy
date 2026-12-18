@@ -355,3 +355,30 @@ def test_late_migration_output_skips_removed_response():
     loop.resp_queue = asyncio.Queue()
     asyncio.run(loop._migration_loop_get_outputs([SimpleNamespace(session_id=1, resp=None)]))
     assert loop.resp_queue.get_nowait() == {}
+
+
+@pytest.mark.parametrize('terminal', [ResponseType.FINISH, ResponseType.CANCEL])
+def test_sleep_during_route_publication_preserves_terminal_type(event_loop, terminal):
+    from unittest.mock import AsyncMock, Mock
+
+    engine, resp = _build_sleeping_test_engine(event_loop)
+    resp.type = terminal
+    resp.data = dict(token_ids=torch.tensor([1, 8]))
+    instance = Mock(max_input_len=8)
+    instance.req_sender.send_async.side_effect = [SimpleNamespace(is_done=True), resp]
+    instance.req_sender.async_recv = AsyncMock(return_value=resp)
+
+    async def publish(*args):
+        await asyncio.sleep(0)
+        engine._cancel_and_end_all_sessions()
+        assert resp.type == ResponseType.CANCEL
+        return dict(routed_experts='key')
+
+    instance._get_extra_outputs = publish
+
+    async def run():
+        return [out async for out in EngineInstance.async_stream_infer(instance, 1, [1, 2])]
+
+    output, = event_loop.run_until_complete(run())
+    assert output.status == terminal
+    assert output.routed_experts == 'key'

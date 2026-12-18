@@ -102,3 +102,45 @@ def test_crop_after_valid_target_route_selection(speculative):
     out = asyncio.run(EngineInstance._get_extra_outputs(instance, resp, 9, 5))
     np.testing.assert_array_equal(out['routed_experts'], routes[5:8])
     np.testing.assert_array_equal(history.get_real(), routes)
+
+
+@pytest.mark.parametrize('direct', [False, True])
+def test_abandoned_registration_releases_only_its_key(monkeypatch, direct):
+    from lmdeploy.pytorch.engine import engine_instance as module
+
+    async def run():
+        store = module.SharedStore()
+        registered = asyncio.Event()
+        resume = asyncio.Event()
+        discarded = asyncio.Event()
+        ref = MagicMock()
+        ref.hex.return_value = 'key'
+
+        async def register(*args, **kwargs):
+            registered.set()
+            await resume.wait()
+            return store.put_ref((ref, 2), nbytes=16)
+
+        def discard(key):
+            store.discard(key)
+            store.discard(key)
+            discarded.set()
+
+        actor = MagicMock()
+        actor.put.remote = actor.put_ref.remote = register
+        actor.discard.remote = discard
+        monkeypatch.setattr(module, '_SHARED_STORE', actor)
+        monkeypatch.setattr(module.envs, 'r3_direct_transfer', direct)
+        resp = SimpleNamespace(type=ResponseType.FINISH, data={'routed_experts': np.zeros(2)})
+        instance = SimpleNamespace(_enable_transfer_obj_ref=True)
+        with patch('ray.put', return_value=ref):
+            task = asyncio.create_task(EngineInstance._get_extra_outputs(instance, resp, 3))
+            await asyncio.wait_for(registered.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            resume.set()
+            await asyncio.wait_for(discarded.wait(), 3)
+        assert store.stats()['pending_keys'] == store.stats()['pending_bytes'] == 0
+
+    asyncio.run(run())

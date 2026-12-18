@@ -409,3 +409,66 @@ def test_shared_store_reaps_without_reads(monkeypatch):
         assert key not in store._pending
         assert store._expired == 1
         assert store._pending_bytes == 0
+
+
+@pytest.mark.parametrize('polled', [False, True])
+def test_drop_discards_only_undelivered_routes(monkeypatch, polled):
+    from lmdeploy.pytorch.engine import engine_instance
+
+    store = Mock()
+    monkeypatch.setattr(engine_instance, '_SHARED_STORE', store)
+    worker = _make_worker()
+    mailbox = worker._stream_aiter[1] = StreamMailbox()
+    mailbox.publish(EngineOutput(ResponseType.CANCEL, [], routed_experts='key'))
+    mailbox.finish()
+
+    async def run():
+        if polled:
+            result = await worker.get_stream_task_result(1)
+            assert result.output.routed_experts == 'key'
+        await worker.drop_stream_task(1)
+
+    asyncio.run(run())
+    if polled:
+        store.discard.remote.assert_not_called()
+    else:
+        store.discard.remote.assert_called_once_with('key')
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_ray_poll_delivery_owns_routes(monkeypatch, cancel):
+    store = Mock()
+    monkeypatch.setattr(ray, 'get_actor', Mock(return_value=store))
+
+    async def run():
+        drained = asyncio.Event()
+        reply = asyncio.get_running_loop().create_future()
+        discarded = asyncio.Event()
+        store.discard.remote.side_effect = lambda key: discarded.set()
+
+        class PollRef:
+            def __await__(self):
+                # Like a Ray ObjectRef, cancellation affects only this waiter.
+                drained.set()
+                return asyncio.shield(reply).__await__()
+
+        worker = Mock()
+        worker.get_stream_task_result.remote.return_value = PollRef()
+        client = SimpleNamespace(worker=worker)
+        recv = asyncio.create_task(RayMPEngine._collective_rpc_async(client, 'get_stream_task_result', 1))
+        await asyncio.wait_for(drained.wait(), timeout=1)
+        if cancel:
+            recv.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await recv
+        output = EngineOutput(ResponseType.FINISH, [], routed_experts='key')
+        reply.set_result(StreamPollResult(output=output, has_output=True, done=True))
+        if cancel:
+            await asyncio.wait_for(discarded.wait(), timeout=2)
+            store.discard.remote.assert_called_once_with('key')
+        else:
+            assert (await recv).output is output
+            store.discard.remote.assert_not_called()
+        worker.get_stream_task_result.remote.assert_called_once_with(1)
+
+    asyncio.run(run())

@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -146,6 +147,13 @@ class SharedStore:
                         oldest_age_s=monotonic() - oldest[0] if oldest else 0.,
                         expired=self._expired)
 
+    def discard(self, key: str):
+        """Release an abandoned registration unless already claimed or
+        expired."""
+        with self._lock:
+            if key in self._pending:
+                self._pop(key)
+
     def take_ref(self, key: str):
         with self._lock:
             self._expire()
@@ -168,6 +176,49 @@ class SharedStore:
 
 
 _SHARED_STORE = None
+# Bound submissions to the event loop's thread pool, including puts still running after cancellation.
+_PUT_SLOTS = asyncio.Semaphore(2)
+
+
+async def _put_routes(routes):
+    import ray
+    await _PUT_SLOTS.acquire()
+    try:
+        task = asyncio.get_running_loop().run_in_executor(None, ray.put, routes)
+    except Exception:
+        _PUT_SLOTS.release()
+        raise
+
+    def finished(done):
+        _PUT_SLOTS.release()
+        if not done.cancelled():
+            done.exception()  # The caller may already have gone away.
+
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+def discard_routed_experts(key: str, store=None):
+    """Drop an undelivered key without recreating a dead or legacy
+    directory."""
+    store = _SHARED_STORE if store is None else store
+    if store is not None and hasattr(store, 'discard'):
+        store.discard.remote(key)
+
+
+async def _register_routes(store, registration):
+    # Cancelling the local waiter does not reliably cancel an already submitted actor call.
+    pending = asyncio.ensure_future(registration)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+
+        def discard(done):
+            if not done.cancelled() and done.exception() is None:
+                discard_routed_experts(done.result(), store)
+
+        pending.add_done_callback(discard)
+        raise
 
 
 def _lazy_create_ray_store():
@@ -178,6 +229,7 @@ def _lazy_create_ray_store():
             name='shared_store',
             namespace='lmdeploy',
             lifetime='detached',
+            scheduling_strategy='DEFAULT',  # Do not inherit the first producer's placement group.
             get_if_exists=True,
         ).remote()
         _SHARED_STORE = store
@@ -230,7 +282,6 @@ class EngineInstance(EngineInstanceBase):
         routed_experts = resp.data.get('routed_experts', None) if resp.data else None
         if routed_experts is not None and resp.type in [ResponseType.FINISH, ResponseType.CANCEL]:
             if self._enable_transfer_obj_ref:
-                import ray
                 # validate experts
                 num_expected_experts = num_all_ids - 1
                 if routed_experts.shape[0] != num_expected_experts:
@@ -240,11 +291,12 @@ class EngineInstance(EngineInstanceBase):
                 routed_experts = routed_experts[routed_experts_start_len:]
                 with _shared_store() as store:
                     if envs.r3_direct_transfer:
-                        ref = ray.put(routed_experts)
+                        ref = await _put_routes(routed_experts)
                         entry = (ref, len(routed_experts))
-                        key = await store.put_ref.remote(entry, nbytes=routed_experts.nbytes)
+                        registration = store.put_ref.remote(entry, nbytes=routed_experts.nbytes)
                     else:
-                        key = await store.put.remote(routed_experts)
+                        registration = store.put.remote(routed_experts)
+                    key = await _register_routes(store, registration)
                 outputs['routed_experts'] = key
             else:
                 outputs['routed_experts'] = routed_experts[routed_experts_start_len:]
@@ -369,12 +421,14 @@ class EngineInstance(EngineInstanceBase):
 
                     num_ids = len(token_ids)
                     num_all_ids = prompt_ids_len + output_offset + num_ids
+                    # Sleep cleanup can mark the shared response CANCEL while registration is pending.
+                    terminal_type = resp.type
                     extra_outputs = await self._get_extra_outputs(
                         resp, num_all_ids, gen_config.routed_experts_start_len)
                     routed_experts = extra_outputs.get('routed_experts', None)
 
                     logger.debug(f'session[{session_id}] finish: num_out_ids={num_ids}.')
-                    yield EngineOutput(resp.type,
+                    yield EngineOutput(terminal_type,
                                        token_ids,
                                        logits=logits,
                                        cache_block_ids=cache_block_ids,

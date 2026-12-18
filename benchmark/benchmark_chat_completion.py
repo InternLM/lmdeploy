@@ -113,23 +113,17 @@ SendOne = Callable[[BenchmarkRequest, str, float, int], Awaitable[RequestTrace]]
 SHARED_STORE = 'shared_store'
 SHARED_STORE_NAMESPACE = 'lmdeploy'
 _shared_store_actor: Any | None = None
+_shared_store_lock = asyncio.Lock()
 
 
-def init_shared_store() -> Any:
-    """Connect to the Ray cluster and return the LMDeploy shared_store
-    actor."""
-    global _shared_store_actor
-    if _shared_store_actor is not None:
-        return _shared_store_actor
-
+def _connect_ray():
+    """Connect before timing requests; the directory may not exist yet."""
     import ray
 
     if not ray.is_initialized():
         ray_address = os.environ.get('RAY_ADDRESS', 'auto')
         ctx = ray.init(address=ray_address, namespace=SHARED_STORE_NAMESPACE, ignore_reinit_error=True)
         print(f'ray cluster address: {ctx.address_info["address"]}')
-    _shared_store_actor = ray.get_actor(SHARED_STORE, namespace=SHARED_STORE_NAMESPACE)
-    return _shared_store_actor
 
 
 async def fetch_routed_experts(key: str) -> Any:
@@ -138,7 +132,12 @@ async def fetch_routed_experts(key: str) -> Any:
     import ray
 
     global _shared_store_actor
-    shared_store = init_shared_store()
+    if _shared_store_actor is None:
+        async with _shared_store_lock:
+            if _shared_store_actor is None:
+                _shared_store_actor = await asyncio.to_thread(ray.get_actor, SHARED_STORE,
+                                                              namespace=SHARED_STORE_NAMESPACE)
+    shared_store = _shared_store_actor
     try:
         # Select the protocol before claiming: both operations consume the key.
         if not hasattr(shared_store, 'take_ref'):
@@ -1029,6 +1028,8 @@ async def run_benchmark(args: argparse.Namespace) -> tuple[list[RequestTrace], l
     if args.api_key:
         headers['Authorization'] = f'Bearer {args.api_key}'
     extra_body = json.loads(args.extra_request_body) if args.extra_request_body else {}
+    if args.return_routed_experts:
+        await asyncio.to_thread(_connect_ray)
 
     tokenizer = None
     if args.input_ids:
