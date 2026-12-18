@@ -7,6 +7,7 @@ import torch
 from packaging import version
 
 import lmdeploy.pytorch.distributed as dist
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.envs import blocked_fp8_gemm_backend
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import blocked_gemm_fp8, deep_gemm_fp8, quant_fp8, quant_fp8_tma
 from lmdeploy.utils import get_logger
@@ -31,6 +32,8 @@ def _is_supported_gluon_triton_version(triton_version: str) -> bool:
 
 class CudaLinearBlockedF8Impl(LinearBlockedF8Impl):
     """Common CUDA blocked-FP8 linear lifecycle around a provider GEMM."""
+
+    _is_tm_packed = True
 
     def __init__(self,
                  in_features: int,
@@ -87,8 +90,77 @@ class TritonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
         return blocked_gemm_fp8(input_quant, input_scale, weight.t(), scale.t(), out_dtype=x.dtype)
 
 
+class TmLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
+    """Pre-Ada (SM80/SM86) blocked-FP8 linear via TurboMind W8A16 FP8 GEMM.
+
+    Official ``quant_method="fp8"`` (``weight_block_size=[128, 128]``) models
+    cannot run Triton's ``fp8e4nv`` W8A8 kernels on SM < 89. This adapter packs
+    raw E4M3 weights and 128x128 FP32 inverse scales into the existing
+    TurboMind ``ct_fp8`` (``block_out=128``) BF16-activation W8A16 lane.
+    """
+
+    _is_tm_packed = True
+
+    def __init__(self,
+                 in_features: int,
+                 out_features: int,
+                 block_size: int,
+                 out_dtype: torch.dtype = torch.bfloat16,
+                 fp8_dtype: torch.dtype = torch.float8_e4m3fn):
+        super().__init__(in_features, out_features, block_size, out_dtype, fp8_dtype)
+        from .tm_quant_modules import TurbomindQuantLinearImpl
+
+        self._tm = TurbomindQuantLinearImpl(
+            in_features=in_features,
+            out_features=out_features,
+            lane='ct_fp8',
+            fp8_block_out=block_size,
+            dynamic_input=False,
+            preferred_dtype=out_dtype,
+        )
+
+    @property
+    def _published(self) -> bool:
+        # Read by BaseModelAgent._has_published_tm_weight to trigger one
+        # device-wide sync before retiring handles with retire_sync=False.
+        return self._tm._published
+
+    def update_weights(self,
+                       weight: torch.Tensor,
+                       scale: torch.Tensor,
+                       bias: torch.Tensor | None = None,
+                       shard_outs: list[int] | None = None):
+        """Pack raw E4M3 weight/scale into TurboMind and release GPU raw copy."""
+        if shard_outs and len(shard_outs) > 1 and any(s % self.block_size != 0 for s in shard_outs):
+            scale_sections = [(s + self.block_size - 1) // self.block_size for s in shard_outs]
+            weights = list(weight.split(shard_outs, dim=0))
+            scales = list(scale.split(scale_sections, dim=0))
+        else:
+            weights, scales = [weight], [scale]
+        self._tm.update_weights(weights, scales)
+        if _envs.tm_keep_cpu_weights():
+            return weight.cpu(), scale.cpu(), bias
+        return torch.empty_like(weight, device='meta'), torch.empty_like(scale, device='meta'), bias
+
+    def tm_tune_targets(self) -> list[dict]:
+        return self._tm.tm_tune_targets()
+
+    def clear_exec_plan_cache(self) -> None:
+        self._tm.clear_exec_plan_cache()
+
+    def sleep_release(self, retire_sync: bool = True) -> None:
+        self._tm.sleep_release(retire_sync=retire_sync)
+
+    def _gemm(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor):
+        # Consumes the packed handle stored in self._tm; callers must invoke
+        # update_weights() after mutating weight/scale (matching other packed impls).
+        return self._tm.forward(x).reshape(x.size(0), self.out_features)
+
+
 class GluonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
     """Hopper Gluon blocked-FP8 linear implementation."""
+
+    _is_tm_packed = True
 
     def __init__(self,
                  in_features: int,
@@ -143,6 +215,8 @@ class GluonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
 class DeepGemmLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
     """DeepGEMM blocked-FP8 linear implementation."""
 
+    _is_tm_packed = True
+
     def __init__(self,
                  in_features: int,
                  out_features: int,
@@ -196,6 +270,8 @@ class DeepGemmLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
 
 class HopperSmallMLinearBlockedF8Impl(DeepGemmLinearBlockedF8Impl):
     """Avoid a padded DeepGEMM tile for the validated small dense-MLP shape."""
+
+    _is_tm_packed = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -253,6 +329,44 @@ def _supports_deep_gemm(block_size: int, dtype: torch.dtype, fp8_dtype: torch.dt
             and fp8_dtype == torch.float8_e4m3fn)
 
 
+@functools.lru_cache
+def _has_tm_blocked_fp8(device_index: int | None = None) -> bool:
+    """Whether the TurboMind W8A16 FP8 lane can serve blocked-FP8 on ``device_index``.
+
+    Strictly gated to SM80..SM87 so SM89/SM90+ never passively import
+    ``_turbomind``. Also probes ``FP8Format(block_out=128)`` availability so
+    builds or sub-architectures without a matching GEMM family fall back cleanly.
+    """
+    if not torch.cuda.is_available():
+        return False
+    idx = torch.cuda.current_device() if device_index is None else device_index
+    sm = torch.cuda.get_device_capability(idx)
+    if sm < (8, 0) or sm >= (8, 9):
+        return False
+    try:
+        from lmdeploy import turbomind
+
+        if not turbomind.is_available():
+            return False
+        from lmdeploy.turbomind.linear import get_linear
+        from lmdeploy.turbomind.weight_format import FP8Format
+
+        with torch.cuda.device(idx):
+            get_linear().get_weight_plan(weight_format=FP8Format(block_out=128), dtype=torch.bfloat16)
+        return True
+    except Exception:
+        return False
+
+
+def _supports_tm_blocked_fp8(in_features: int, out_features: int, block_size: int, dtype: torch.dtype | None,
+                             fp8_dtype: torch.dtype, scale_fmt: str | None) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    return (_has_tm_blocked_fp8(torch.cuda.current_device()) and block_size == 128
+            and fp8_dtype == torch.float8_e4m3fn and scale_fmt is None
+            and dtype in (None, torch.bfloat16) and in_features % 128 == 0 and out_features % 8 == 0)
+
+
 def _supports_gluon(in_features: int, out_features: int, block_size: int, dtype: torch.dtype,
                     fp8_dtype: torch.dtype) -> bool:
     return (_has_gluon() and block_size == 128 and dtype == torch.bfloat16
@@ -272,6 +386,9 @@ def _build_linear_blocked_f8(spec: LinearBlockedF8BuildSpec) -> LinearBlockedF8I
                 impl_cls = HopperSmallMLinearBlockedF8Impl
         elif _supports_gluon(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype):
             impl_cls = GluonLinearBlockedF8Impl
+        elif _supports_tm_blocked_fp8(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype,
+                                      spec.fp8_dtype, spec.scale_fmt):
+            impl_cls = TmLinearBlockedF8Impl
         else:
             impl_cls = TritonLinearBlockedF8Impl
     elif provider == 'deepgemm':
