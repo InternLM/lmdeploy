@@ -58,8 +58,8 @@ def _validate_speculative_decoding(model_config: ModelConfig) -> None:
     if model_config.model_paradigm != 'ar_spec' or model_config.use_flash_mla:
         return
 
-    from ..attention import require_fa3_for_speculative_decoding
-    require_fa3_for_speculative_decoding()
+    from ..attention import use_fa3_for_speculative_decoding
+    use_fa3_for_speculative_decoding()
 
 
 def _make_piecewise_graph_manager(model: torch.nn.Module, model_config: ModelConfig, cache_config: CacheConfig,
