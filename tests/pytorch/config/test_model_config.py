@@ -300,27 +300,33 @@ def test_update_torch_dtype_scopes_ct_fp16_force_to_group_128(monkeypatch):
     # without a bf16-capable device (mirrors test_fp8_quant_scope.py).
     monkeypatch.setattr(pytorch_config, 'is_bf16_supported', lambda device_type='auto': True)
 
-    def _ct_config(group_size):
-        return SimpleNamespace(
-            hf_config=SimpleNamespace(
-                quantization_config={
-                    'quant_method': 'compressed-tensors',
-                    'config_groups': {
-                        'group_0': {
-                            'weights': {'group_size': group_size},
-                        }
-                    },
+    def _ct_config(group_size, num_experts=None):
+        hf_kwargs = dict(
+            quantization_config={
+                'quant_method': 'compressed-tensors',
+                'config_groups': {
+                    'group_0': {
+                        'weights': {'group_size': group_size},
+                    }
                 },
-                torch_dtype='bfloat16'),
-            dtype=torch.bfloat16)
+            },
+            torch_dtype='bfloat16',
+        )
+        if num_experts is not None:
+            hf_kwargs['num_experts'] = num_experts
+        return SimpleNamespace(hf_config=SimpleNamespace(**hf_kwargs), dtype=torch.bfloat16)
 
-    # Group-128 normalizes into the fp16 AWQ family: forced.
+    # Group-128 and dense group-32 normalize into the fp16 AWQ family: forced.
     config = _update_torch_dtype(_ct_config(128), 'auto')
     assert config.dtype == torch.float16
     assert config.hf_config.torch_dtype == 'float16'
 
-    # Group-32 packed ct keeps the configured dtype.
     config = _update_torch_dtype(_ct_config(32), 'auto')
+    assert config.dtype == torch.float16
+    assert config.hf_config.torch_dtype == 'float16'
+
+    # Group-32 packed ct MoE keeps the configured dtype (DeepEP requires bf16).
+    config = _update_torch_dtype(_ct_config(32, num_experts=8), 'auto')
     assert config.dtype == torch.bfloat16
     assert config.hf_config.torch_dtype == 'bfloat16'
 

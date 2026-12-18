@@ -5,9 +5,18 @@ Covers the two new formats (`nvfp4-pack-quantized`, `float-quantized`) plus the 
 behavior, the quant-method dispatch matrix, and the load-time normalization guard (float lanes keep their raw checkpoint
 suffixes).
 """
-import pytest
+from types import SimpleNamespace
 
-from lmdeploy.pytorch.config import QuantizationConfig, _parse_compressed_tensors_config, _resolve_ct_fp8_layout
+import pytest
+import torch
+
+import lmdeploy.pytorch.config as pytorch_config
+from lmdeploy.pytorch.config import (
+    QuantizationConfig,
+    _parse_compressed_tensors_config,
+    _resolve_ct_fp8_layout,
+    _update_torch_dtype,
+)
 
 _NVFP4_CONFIG = {
     'quant_method': 'compressed-tensors',
@@ -304,6 +313,40 @@ class TestParse:
         config = dict(_FP8_PER_CHANNEL_CONFIG, unexpected_key={'a': 1})
         assert _parse_compressed_tensors_config(config)[2] == ['lm_head']
 
+    def test_accepts_group_level_only_format(self):
+        config = dict(_FP8_PER_CHANNEL_CONFIG)
+        config.pop('format')
+        bits, group_size, _, ct_format = _parse_compressed_tensors_config(config)
+        assert (bits, group_size, ct_format) == (8, None, 'float-quantized')
+
+    def test_rejects_conflicting_top_and_group_format(self):
+        config = dict(_FP8_PER_CHANNEL_CONFIG, format='pack-quantized')
+        with pytest.raises(ValueError, match='Conflicting compressed-tensors `format`'):
+            _parse_compressed_tensors_config(config)
+
+    @pytest.mark.parametrize('bad_act', [
+        'dynamic',
+        ['token'],
+        {'dynamic': True, 'type': 'int', 'num_bits': 8, 'strategy': 'token'},
+        {'dynamic': True, 'type': 'float', 'num_bits': 4, 'strategy': 'tensor_group'},
+        {'dynamic': True, 'type': 'float', 'num_bits': 8, 'strategy': 'tensor'},
+    ])
+    def test_rejects_invalid_dynamic_input_activations(self, bad_act):
+        config = dict(_FP8_PER_CHANNEL_CONFIG)
+        config['config_groups'] = {
+            'group_0': dict(_FP8_PER_CHANNEL_CONFIG['config_groups']['group_0'], input_activations=bad_act),
+        }
+        with pytest.raises(ValueError, match='input_activations'):
+            _parse_compressed_tensors_config(config)
+
+    def test_ct_fp8_activation_scheme_reflects_input_activations(self):
+        assert _from(_FP8_PER_CHANNEL_CONFIG).activation_scheme == 'dynamic'
+        weight_only = dict(_FP8_PER_CHANNEL_CONFIG)
+        weight_only['config_groups'] = {
+            'group_0': dict(_FP8_PER_CHANNEL_CONFIG['config_groups']['group_0'], input_activations=None),
+        }
+        assert _from(weight_only).activation_scheme is None
+
 
 class TestDispatch:
 
@@ -339,6 +382,55 @@ class TestDispatch:
         assert qc.ct_format == 'pack-quantized'
         assert qc.get_quant_method('model.layers.0.mlp.down_proj') == 'awq'
 
+    @pytest.mark.parametrize('symmetric', [True, False])
+    def test_group32_dense_routes_to_awq_and_normalizes(self, symmetric, monkeypatch):
+        monkeypatch.setattr(pytorch_config, 'is_bf16_supported', lambda device_type='auto': True)
+        qcfg = {
+            'quant_method': 'compressed-tensors',
+            'format': 'pack-quantized',
+            'quantization_status': 'compressed',
+            'config_groups': {
+                'group_0': {
+                    'targets': ['Linear'],
+                    'weights': {
+                        'num_bits': 4,
+                        'group_size': 32,
+                        'strategy': 'group',
+                        'symmetric': symmetric,
+                        'dynamic': False,
+                        'type': 'int',
+                    },
+                },
+            },
+        }
+        dense_hf = SimpleNamespace(quantization_config=qcfg, torch_dtype='bfloat16')
+        qc = QuantizationConfig.from_config(dense_hf)
+        assert qc.group_size == 32
+        assert qc.ct_symmetric is symmetric
+        assert qc.ct_is_moe is False
+        assert qc.get_quant_method('model.layers.0.mlp.down_proj', module_kind='linear') == 'awq'
+        assert qc.load_normalize() is True
+        cfg = SimpleNamespace(hf_config=SimpleNamespace(quantization_config=qcfg, torch_dtype='bfloat16'),
+                              dtype=torch.bfloat16)
+        assert _update_torch_dtype(cfg, 'auto').dtype == torch.float16
+
+        for moe_hf in (
+            SimpleNamespace(text_config=SimpleNamespace(num_experts=64), quantization_config=qcfg,
+                            torch_dtype='bfloat16'),
+            SimpleNamespace(thinker_config={'text_config': {'n_routed_experts': 32}}, quantization_config=qcfg,
+                            torch_dtype='bfloat16'),
+        ):
+            if symmetric:
+                qc_moe = QuantizationConfig.from_config(moe_hf)
+                assert qc_moe.ct_is_moe is True
+                assert qc_moe.get_quant_method('model.layers.0.mlp.experts', module_kind='moe') == 'compressed-tensors'
+                assert qc_moe.load_normalize() is False
+                assert _update_torch_dtype(SimpleNamespace(hf_config=moe_hf, dtype=torch.bfloat16),
+                                           'auto').dtype == torch.bfloat16
+            else:
+                with pytest.raises(ValueError, match='group-32 MoE'):
+                    QuantizationConfig.from_config(moe_hf)
+
 
 class TestLoadNormalize:
 
@@ -346,3 +438,70 @@ class TestLoadNormalize:
         assert _from(_NVFP4_CONFIG).load_normalize() is False
         assert _from(_FP8_PER_CHANNEL_CONFIG).load_normalize() is False
         assert _from(_PACK_QUANTIZED_CONFIG).load_normalize() is True
+
+
+class TestGptqConfigValidation:
+
+    @pytest.mark.parametrize('bad_group_size', [-1, 0, None, True, False, '128'])
+    def test_rejects_non_positive_group_size(self, bad_group_size):
+        with pytest.raises(ValueError, match='group_size'):
+            _from({'quant_method': 'gptq', 'bits': 4, 'group_size': bad_group_size})
+
+    def test_accepts_positive_or_default_group_size_and_null_modules_to_not_convert(self):
+        assert _from({'quant_method': 'gptq', 'bits': 4}).group_size == 128
+        assert _from({'quant_method': 'gptq', 'bits': 4, 'group_size': 32}).group_size == 32
+        qc = _from({'quant_method': 'gptq', 'bits': 4, 'group_size': 128, 'modules_to_not_convert': None})
+        assert qc.ignored_layers == []
+
+
+class TestUpdateTorchDtype:
+
+    def _pin_bf16(self, monkeypatch, supported: bool):
+        monkeypatch.setattr(torch.cuda, 'is_available', lambda: supported)
+        monkeypatch.setattr(pytorch_config, 'is_bf16_supported', lambda device_type='auto': supported)
+
+    def test_ct_fp16_force_skips_non_pack_quantized(self, monkeypatch):
+        self._pin_bf16(monkeypatch, True)
+        for qcfg in (
+            {
+                'quant_method': 'compressed-tensors',
+                'format': 'float-quantized',
+                'config_groups': {'group_0': {'weights': {'group_size': 128}}},
+            },
+            {
+                'quant_method': 'compressed-tensors',
+                'config_groups': {'group_0': {'format': 'float-quantized', 'weights': {'group_size': 128}}},
+            },
+        ):
+            cfg = SimpleNamespace(hf_config=SimpleNamespace(quantization_config=qcfg, torch_dtype='bfloat16'),
+                                  dtype=torch.bfloat16)
+            assert _update_torch_dtype(cfg, 'auto').dtype == torch.bfloat16
+
+        pack_cfg = {
+            'quant_method': 'compressed-tensors',
+            'format': 'pack-quantized',
+            'config_groups': {'group_0': {'weights': {'group_size': 128}}},
+        }
+        cfg = SimpleNamespace(hf_config=SimpleNamespace(quantization_config=pack_cfg, torch_dtype='bfloat16'),
+                              dtype=torch.bfloat16)
+        assert _update_torch_dtype(cfg, 'auto').dtype == torch.float16
+
+    def test_auto_dtype_defaults_to_fp16_except_mxfp4(self, monkeypatch):
+        self._pin_bf16(monkeypatch, True)
+        plain = SimpleNamespace(hf_config=SimpleNamespace(), dtype=None)
+        assert _update_torch_dtype(plain, 'auto').dtype == torch.float16
+
+        fp8 = SimpleNamespace(hf_config=SimpleNamespace(quantization_config={'quant_method': 'fp8'}), dtype=None)
+        assert _update_torch_dtype(fp8, 'auto').dtype == torch.float16
+
+        mxfp4 = SimpleNamespace(hf_config=SimpleNamespace(quantization_config={'quant_method': 'mxfp4'}), dtype=None)
+        assert _update_torch_dtype(mxfp4, 'auto').dtype == torch.bfloat16
+
+        mxfp4_explicit = SimpleNamespace(
+            hf_config=SimpleNamespace(quantization_config={'quant_method': 'mxfp4'}), dtype=None)
+        assert _update_torch_dtype(mxfp4_explicit, 'float16').dtype == torch.float16
+
+        self._pin_bf16(monkeypatch, False)
+        mxfp4_no_bf16 = SimpleNamespace(
+            hf_config=SimpleNamespace(quantization_config={'quant_method': 'mxfp4'}), dtype=None)
+        assert _update_torch_dtype(mxfp4_no_bf16, 'auto').dtype == torch.float16

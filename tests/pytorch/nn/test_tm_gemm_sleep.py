@@ -30,3 +30,30 @@ def test_sleep_releases_host_packing_buffers_only_at_level_two(level, expected_d
 
     assert {parameter.device.type for parameter in module.parameters()} == {expected_device}
     assert {name: parameter.shape for name, parameter in module.named_parameters()} == shapes
+
+
+@pytest.mark.parametrize('retire_sync', [True, False])
+def test_sleep_release_resets_published_and_honors_retire_sync(monkeypatch, retire_sync):
+    events = []
+
+    class _FakeWeight:
+
+        def close(self):
+            events.append('close')
+
+    module = _host_resident_linear()
+    module.impl._weight = _FakeWeight()
+    module.impl._linear = object()
+    module.impl._published = True
+    module.impl._ready_event = object()
+    module.impl._ready_waited_streams = {1, 2}
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('sync'))
+
+    module.sleep_release(level=1, retire_sync=retire_sync)
+
+    assert events == (['sync', 'close'] if retire_sync else ['close'])
+    assert module.impl._weight is None
+    assert module.impl._linear is None
+    assert module.impl._published is False
+    assert module.impl._ready_event is None
+    assert module.impl._ready_waited_streams == set()
