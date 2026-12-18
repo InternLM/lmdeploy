@@ -151,12 +151,16 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         ep_group: torch.distributed.ProcessGroup = None,
         out_dtype: torch.dtype = torch.bfloat16,
         quant_dtype: torch.dtype = torch.int8,
+        act_func=None,
+        output_scale: float = 1.0,
     ):
         AscendFusedMoEImpl.__init__(self, top_k, num_experts, renormalize, ep_size, ep_group)
         if quant_dtype != torch.int8:
             raise ValueError(f"Ascend W8A8 MoE requires torch.int8, got {quant_dtype}")
         self.out_dtype = out_dtype
         self.quant_dtype = quant_dtype
+        self.act_func = act_func
+        self.output_scale = output_scale
 
     def update_weights(
         self,
@@ -188,7 +192,7 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         if moe_metadata is None:
             raise RuntimeError('Ascend W8A8 MoE requires moe_metadata in the current step context.')
         moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
-        return fused_moe_w8a8(
+        output = fused_moe_w8a8(
             hidden_states,
             gate_up_weights,
             gate_up_scale,
@@ -199,7 +203,9 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
             self.top_k,
             self.renormalize,
             moe_metadata,
+            act_func=self.act_func,
         )
+        return output * self.output_scale if self.output_scale != 1.0 else output
 
 
 def _build_fused_moe_w8a8(spec: FusedMoEW8A8BuildSpec) -> FusedMoEW8A8Impl:
@@ -212,4 +218,6 @@ def _build_fused_moe_w8a8(spec: FusedMoEW8A8BuildSpec) -> FusedMoEW8A8Impl:
         ep_group=spec.ep_group,
         out_dtype=spec.output_dtype,
         quant_dtype=spec.quant_dtype,
+        act_func=spec.act_func,
+        output_scale=spec.output_scale,
     )

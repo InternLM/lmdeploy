@@ -10,9 +10,10 @@ from ..gated_delta_rule import GatedDeltaMeta
 class AscendCausalConv1dImpl(CausalConv1dImpl):
     """Wrap LMDeploy's Ascend Triton causal-convolution kernels."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_kda: bool = False) -> None:
         from lmdeploy.pytorch.kernels.ascend.triton_ops.causal_conv1d import causal_conv1d_fn, causal_conv1d_update_npu
 
+        self.use_kda = use_kda
         self.causal_conv1d_fn = causal_conv1d_fn
         self.causal_conv1d_update = causal_conv1d_update_npu
 
@@ -34,6 +35,13 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
     ) -> torch.Tensor:
         weight = self._weight_2d(weight)
         x = x.squeeze(0)
+
+        if self.use_kda and gated_delta_meta.is_decoding and not gated_delta_meta.is_multi_token_decoding:
+            from fla_npu.ops.ascendc import causal_conv1d_update
+            out = causal_conv1d_update(
+                x, conv_state, weight.t().contiguous().to(x.dtype), bias, activation=activation,
+                conv_state_indices=gated_delta_meta.conv_state_indices, null_block_id=-1)
+            return out.unsqueeze(0)
 
         if gated_delta_meta.is_decoding or gated_delta_meta.is_multi_token_decoding:
             out = self.update_fn(
@@ -61,6 +69,7 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
             bias,
             activation=activation,
             conv_states=conv_state.transpose(1, 2),
+            use_unfold=self.use_kda,
             has_initial_state=gated_delta_meta.has_initial_state,
             cache_indices=gated_delta_meta.conv_state_indices,
             query_start_loc=gated_delta_meta.cu_seqlens,

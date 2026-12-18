@@ -211,6 +211,7 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    max_session_len: int | None = None
 
     def __post_init__(self):
         """Post init."""
