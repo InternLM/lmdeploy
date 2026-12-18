@@ -129,6 +129,7 @@ with set_envs():
 
     # ascend
     ascend_fused_mhc = env_to_bool('LMDEPLOY_ASCEND_FUSED_MHC', True)
+    ascend_kda_window = env_to_bool('LMDEPLOY_ASCEND_KDA_WINDOW', True)
     ascend_set_rt_visable_devices_by_ray = env_to_bool('ASCEND_SET_RT_VISIBLE_DEVICES_BY_RAY', False)
 
     # dp

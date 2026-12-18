@@ -122,6 +122,19 @@ def test_kda_prefill_state_slots():
     assert states.sum() == 2
 
 
+def test_kda_window_respects_layer_stride_and_wraparound():
+    from lmdeploy.pytorch.backends.ascend.kda import _flat_state, _window_slots
+
+    pool = torch.arange(3 * 2 * 4 * 9).view(3, 2, 4, 1, 3, 3)
+    flat, stride = _flat_state(pool[:, 1])
+    assert stride == 8
+    table, src, dst = _window_slots(torch.tensor([2, 1]), torch.tensor([3, 6]), stride, 4, 4)
+    assert table.tolist() == [[16, 17, 18, 19], [11, 8, 9, 10]]
+    assert src.tolist() == [19, 10] and dst.tolist() == [16, 11]
+    assert torch.equal(flat[table[1, 0]], pool[1, 1, 3])
+    assert _flat_state(pool[:, 1].transpose(-2, -1)) == (None, 0)
+
+
 def test_mhc_normalization_and_residual():
     from lmdeploy.pytorch.backends.ascend.hc_prepost import AscendHCPrePostImpl
 
