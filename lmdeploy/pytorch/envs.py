@@ -273,6 +273,36 @@ def tm_kernel_state(cls):
     return state
 
 
+def tm_tune_enabled() -> bool:
+    """Return whether startup TurboMind GEMM autotuning is enabled."""
+    value = os.getenv('LMDEPLOY_TM_TUNE')
+    if value is None or not value.strip():
+        return True
+    return env_to_bool(
+        'LMDEPLOY_TM_TUNE',
+        True,
+        true_values={'auto', 'true', '1', 'yes', 'on'},
+        false_values={'false', '0', 'no', 'off'},
+    )
+
+
+def tm_tune_cache_path() -> str | None:
+    """Return the TurboMind GEMM tuning cache path, or ``None`` if unset."""
+    value = os.getenv('TM_GEMM_TUNE_CACHE')
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def tm_keep_cpu_weights() -> bool:
+    """Return whether to retain CPU-resident source weights after packing."""
+    value = os.getenv('LMDEPLOY_TM_KEEP_CPU_WEIGHTS')
+    if value is None or not value.strip():
+        return False
+    return env_to_bool('LMDEPLOY_TM_KEEP_CPU_WEIGHTS', False)
+
+
 with set_envs():
     # Bound remote Prefill holds while Decode waits for execution capacity.
     pd_max_pending_receives = env_to_int('LMDEPLOY_PD_MAX_PENDING_RECEIVES', 1024)
@@ -364,6 +394,13 @@ with set_envs():
                                                {'auto', 'triton', 'turbomind'})
     w4a16_gemm_backend = _w4a16_gemm_backend_legacy
     w4a16_gemm_backend = _TM_STATE_PROVIDERS[tm_kernel_state('w4a16')]
+
+    # TurboMind tuning and host-weight lifecycle - passed to Ray workers when set
+    os.getenv('LMDEPLOY_TM_TUNE', None)
+    os.getenv('TM_GEMM_TUNE_CACHE', None)
+    os.getenv('TM_GEMM_IMPORT', None)
+    os.getenv('TM_GEMM_EXPORT', None)
+    os.getenv('LMDEPLOY_TM_KEEP_CPU_WEIGHTS', None)
 
     # model agent
     skip_warmup = env_to_bool('LMDEPLOY_SKIP_WARMUP', False)

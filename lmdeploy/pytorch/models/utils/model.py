@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import functools
+import re
 from collections.abc import Iterable
 
 import torch
@@ -32,7 +33,28 @@ def add_language_root_rules(quant_config: QuantizationConfig, root: str,
     ignored = getattr(quant_config, 'ignored_layers', None)
     if not ignored:
         return quant_config
-    stripped = [replacement + rule[len(root):] for rule in ignored if rule.startswith(root)]
+    stripped = []
+    escaped_root = re.escape(root)
+    escaped_replacement = re.escape(replacement)
+    for rule in ignored:
+        if rule.startswith('re:'):
+            body = rule[3:]
+            anchor = '^' if body.startswith('^') else ''
+            if anchor:
+                body = body[1:]
+            if body.startswith(escaped_root):
+                suffix = body[len(escaped_root):]
+            elif body.startswith(root):
+                suffix = body[len(root):]
+            else:
+                continue
+            if not (escaped_replacement or suffix):
+                continue
+            stripped.append(f're:{anchor}{escaped_replacement}{suffix}')
+        elif rule.startswith(root):
+            rerooted = replacement + rule[len(root):]
+            if rerooted:
+                stripped.append(rerooted)
     quant_config.ignored_layers = list(dict.fromkeys(ignored + stripped))
     return quant_config
 
@@ -114,6 +136,14 @@ class DeployModelMixin:
         original_ignored = list(quant_config.ignored_layers)
         ignored_layers = [cls.rename_weight(name) for name in original_ignored]
 
+        if quant_config.quant_method == 'gptq':
+            # GPTQ matches exact/ancestor prefixes and builders already resolve
+            # fused projections per source (rejecting partial exclusion). Keep
+            # both checkpoint and renamed spellings without densifying a whole
+            # fused projection or routed-expert stack from a single rule.
+            quant_config.ignored_layers = list(dict.fromkeys(original_ignored + ignored_layers))
+            return quant_config
+
         added_ignore_layers = set()
 
         # The densify arms must run over both spellings. A re-rooting wrapper
@@ -128,11 +158,12 @@ class DeployModelMixin:
                     '.q_proj',
                     '.qkv_proj',
                 ))
-            elif '.gate_proj' in layer_name:
+            elif '.gate_proj' in layer_name or '.up_proj' in layer_name:
                 if '.experts' in layer_name:
                     added_ignore_layers.add(layer_name.split('.experts', 1)[0] + '.experts')
                 else:
-                    added_ignore_layers.add(layer_name.replace('.gate_proj', '.gate_up_proj'))
+                    proj = '.gate_proj' if '.gate_proj' in layer_name else '.up_proj'
+                    added_ignore_layers.add(layer_name.replace(proj, '.gate_up_proj'))
             elif '.down_proj' in layer_name:
                 if '.experts' in layer_name:
                     added_ignore_layers.add(layer_name.split('.experts', 1)[0] + '.experts')

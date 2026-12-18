@@ -239,7 +239,34 @@ class TestCtFp8Linear:
         assert names['weight_scale'].shape == (64, 1)
         assert names['weight_scale'].dtype == torch.bfloat16
 
-    def test_blocked_tp_is_rejected(self):
+    def test_blocked_tp_is_rejected(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from lmdeploy.pytorch.config import TPMode
+        from lmdeploy.pytorch.nn.linear import base as linear_base
+        from lmdeploy.pytorch.nn.linear import utils as linear_utils
+
+        # At tp=1, is_tp=True coerces down and is accepted.
+        mod = TmQuantLinear(256, 64, lane='ct_fp8', fp8_blocked=True, bias=False, device=torch.device('cuda'),
+                            is_tp=True)
+        assert mod.tp == 1
+
+        # At tp=2, blocked CT FP8 TP sharding is rejected.
+        for target in (linear_base, linear_utils):
+            monkeypatch.setattr(target, 'get_tp_world_rank', lambda layer_type=None: (2, 0))
+        monkeypatch.setattr(
+            linear_base,
+            'get_dist_manager',
+            lambda: SimpleNamespace(
+                current_config=lambda: SimpleNamespace(get_tp_by_layer=lambda lt: (2, TPMode.DEFAULT)),
+                current_context=lambda: SimpleNamespace(dist_config=SimpleNamespace(mlp_tp=2, attn_tp=2)),
+            ),
+        )
+        monkeypatch.setattr(
+            linear_base,
+            'get_dist_group',
+            lambda layer_type='attn': SimpleNamespace(gpu_group=None, gpu_gather_group=None),
+        )
         with pytest.raises(NotImplementedError, match='Blocked CT FP8 TP sharding'):
             TmQuantLinear(256, 64, lane='ct_fp8', fp8_blocked=True, bias=False, device=torch.device('cuda'),
                           is_tp=True)

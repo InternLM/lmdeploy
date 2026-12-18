@@ -611,3 +611,207 @@ def test_deepseek_mla_post_load_hook_matches_dense_reference():
 # The finding-9 fallback-accessor test moved to
 # tests/pytorch/kernel/test_awq_fallback_accessor.py: it must run on
 # PyTorch-only installs, which this TurboMind-gated file skips entirely.
+
+
+def _make_fake_tm_runtime(monkeypatch, *, ready=False, capturing=False, scale_dtype=torch.bfloat16):
+    """Stub the TurboMind channel and CUDA stream/event primitives."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda import tm_gemm_modules as tm_mod
+
+    state = {'stream_id': 1, 'ready': ready, 'capturing': capturing, 'waits': [], 'seen_dtypes': [], 'syncs': 0}
+
+    class _FakeStream:
+
+        def __init__(self, stream_id):
+            self.cuda_stream = stream_id
+
+        def synchronize(self):
+            state['syncs'] += 1
+
+    class _FakeEvent:
+
+        def __init__(self):
+            self.recorded_on = None
+
+        def record(self, stream):
+            self.recorded_on = stream.cuda_stream
+
+        def query(self):
+            return state['ready']
+
+        def wait(self, stream):
+            state['waits'].append(stream.cuda_stream)
+
+    class _FakeWeight:
+
+        def close(self):
+            pass
+
+    class _FakeLinear:
+
+        def get_weight_plan(self, *, weight_format, dtype, fusion_type=None):
+            return SimpleNamespace(_dtype=dtype)
+
+        def prepare_weight(self, qweight, *, plan, scales, zeros):
+            return _FakeWeight()
+
+        def get_exec_plan(self, x, weight):
+            return 'plan'
+
+        def __call__(self, x, weight, *, exec_plan):
+            state['seen_dtypes'].append(x.dtype)
+            return torch.zeros(x.shape[0], scales.shape[1], dtype=x.dtype), None
+
+    scales = torch.ones(1, 16, dtype=scale_dtype)
+    qw = torch.zeros(16, 2, dtype=torch.int32)
+    qz = torch.zeros(1, 2, dtype=torch.int32)
+    linear = _FakeLinear()
+    monkeypatch.setattr(tm_mod, '_load_turbomind_channel',
+                        lambda: ((lambda: linear, lambda **kw: kw), None))
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda *a, **kw: _FakeStream(state['stream_id']))
+    monkeypatch.setattr(torch.cuda, 'Event', _FakeEvent)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: state['capturing'])
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: state.__setitem__('syncs', state['syncs'] + 1))
+    return state, qw, scales, qz
+
+
+def test_forward_uses_recorded_compute_dtype(monkeypatch):
+    """forward() converts inputs to the packed plan dtype instead of fp16."""
+    state, qw, scales, qz = _make_fake_tm_runtime(monkeypatch, ready=True, scale_dtype=torch.bfloat16)
+    impl = TurbomindGemmW4A16Impl(16, 16, 16)
+    impl.update_weights(qw, scales, qz)
+    assert impl._compute_dtype == torch.bfloat16
+
+    out_bf16 = impl.forward(torch.randn(2, 16, dtype=torch.bfloat16), qw, scales, qz)
+    out_fp16 = impl.forward(torch.randn(2, 16, dtype=torch.float16), qw, scales, qz)
+    assert state['seen_dtypes'] == [torch.bfloat16, torch.bfloat16]
+    assert out_bf16.dtype == torch.bfloat16
+    assert out_fp16.dtype == torch.float16
+
+
+def test_ready_event_waits_per_stream_clears_and_guards_capture(monkeypatch):
+    """_ready_event waits once per stream, guards capture, and drops once ready."""
+    state, qw, scales, qz = _make_fake_tm_runtime(monkeypatch, ready=False, scale_dtype=torch.float16)
+    impl = TurbomindGemmW4A16Impl(16, 16, 16)
+    x = torch.randn(2, 16, dtype=torch.float16)
+
+    state['stream_id'] = 10
+    impl.update_weights(qw, scales, qz)
+    assert impl._ready_waited_streams == {10}
+
+    # Recording stream does not issue a redundant wait.
+    impl.forward(x, qw, scales, qz)
+    assert state['waits'] == []
+
+    # Distinct streams each wait once while packing is in flight.
+    state['stream_id'] = 20
+    impl.forward(x, qw, scales, qz)
+    impl.forward(x, qw, scales, qz)
+    state['stream_id'] = 30
+    impl.forward(x, qw, scales, qz)
+    assert state['waits'] == [20, 30]
+
+    # An unwaited stream cannot wait on an in-flight event during capture.
+    state['stream_id'] = 40
+    state['capturing'] = True
+    with pytest.raises(RuntimeError, match='CUDA graph capture'):
+        impl.forward(x, qw, scales, qz)
+    assert state['waits'] == [20, 30]
+    assert 40 not in impl._ready_waited_streams
+
+    # Once ready, the event and waited-stream set are cleared even during capture.
+    state['ready'] = True
+    impl.forward(x, qw, scales, qz)
+    assert impl._ready_event is None
+    assert impl._ready_waited_streams == set()
+
+    # Sleep release resets _published so wakeup uses async event again without sync.
+    state['ready'] = False
+    state['capturing'] = False
+    state['stream_id'] = 50
+    impl.sleep_release(retire_sync=False)
+    syncs_before = state['syncs']
+    impl.update_weights(qw, scales, qz)
+    assert state['syncs'] == syncs_before
+    assert impl._ready_event is not None
+    assert impl._ready_waited_streams == {50}
+
+    # Hot update synchronizes and clears the readiness event.
+    impl.update_weights(qw, scales, qz)
+    assert state['syncs'] > syncs_before
+    assert impl._ready_event is None
+    assert impl._ready_waited_streams == set()
+
+
+def test_probe_handles_key_error_and_fusion_type(monkeypatch):
+    """tm_probe catches KeyError and validates fusion_type / out_features."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda import tm_probe
+    from lmdeploy.turbomind import linear as tm_linear
+    from lmdeploy.turbomind import weight_format as tm_weight_format
+
+    gate_up_block = {'value': 0}
+
+    class _FakePlanImpl:
+
+        def gate_up(self, act_type, projection_n):
+            block = gate_up_block['value']
+            if not block or projection_n % block:
+                return 0
+            return block
+
+    class _FakeLinear:
+
+        def get_weight_plan(self, *, weight_format, dtype, fusion_type=None):
+            if dtype == torch.float64:
+                raise KeyError(dtype)
+            min_n = 16 if fusion_type == 'silu' else 32
+            return SimpleNamespace(shape_constraints=((16, min_n), (16, 8)), _impl=_FakePlanImpl())
+
+    monkeypatch.setattr(tm_probe, '_PLAN_CONSTRAINTS_CACHE', {})
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(turbomind, 'is_available', lambda: True)
+    monkeypatch.setattr(turbomind, '_tm', SimpleNamespace(ActivationType=SimpleNamespace(kSilu='silu')),
+                        raising=False)
+    monkeypatch.setattr(tm_linear, 'get_linear', lambda: _FakeLinear())
+    monkeypatch.setattr(tm_weight_format, 'AWQFormat', lambda **kw: kw)
+
+    reason = tm_probe.turbomind_support_reason(64, 64, 4, 128, torch.float64)
+    assert reason is not None and 'no GEMM family accepts' in reason
+
+    reason = tm_probe.turbomind_support_reason(64, 64, 4, 128, torch.float16, fusion_type='gelu')
+    assert reason is not None and 'unsupported fusion_type' in reason
+
+    # Family without SiLU fusion rejects.
+    reason = tm_probe.turbomind_support_reason(64, 64, 4, 128, torch.float16, fusion_type='silu')
+    assert reason is not None and 'SiLU fusion' in reason
+
+    # Family with gate_up_block=16 rejects N=24 and accepts N=32.
+    tm_probe._PLAN_CONSTRAINTS_CACHE.clear()
+    gate_up_block['value'] = 16
+    reason = tm_probe.turbomind_support_reason(64, 24, 4, 128, torch.float16, fusion_type='silu')
+    assert reason is not None and 'gate/up block 16' in reason
+    assert tm_probe.turbomind_support_reason(64, 32, 4, 128, torch.float16, fusion_type='silu') is None
+
+
+@pytest.mark.parametrize('backend', ['auto', 'triton'])
+def test_builder_rejects_silu_fallback_to_triton(monkeypatch, backend):
+    """fusion_type='silu' must not silently fall back to AwqLinearW4A16Impl."""
+    from lmdeploy.pytorch.backends.cuda import tm_gemm_modules as tm_mod
+
+    _set_backend(monkeypatch, backend)
+    monkeypatch.setattr(tm_mod, 'turbomind_support_reason', lambda *a, **kw: 'no silu')
+    spec = LinearTmGemmBuildSpec(
+        in_features=512,
+        out_features=256,
+        w_bit=4,
+        group_size=128,
+        bias=False,
+        output_dtype=torch.float16,
+        fusion_type='silu',
+    )
+    with pytest.raises(RuntimeError, match='fusion_type'):
+        _build_linear_tm_gemm(spec)

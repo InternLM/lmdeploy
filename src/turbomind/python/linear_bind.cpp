@@ -287,6 +287,8 @@ void bind_linear(py::module_& m)
             py::arg("output"),
             py::arg("input_scales")  = py::none(),
             py::arg("output_scales") = py::none())
+        .def("set_measure", &LlamaLinear::set_measure, py::arg("measure"))
+        .def("get_tuning_seq", &LlamaLinear::GetTuningSeq)
         .def(
             "import_records",
             [](LlamaLinear& self, const std::string& path) {

@@ -217,3 +217,85 @@ def test_shared_state_clones_staged_tensors():
     staged = state['staged']['x.']['weight_packed']
     buffer.fill_(12345)
     assert not torch.equal(staged, buffer)
+
+
+def test_ct_suffix_matching_requires_dot_boundary():
+    """Keys ending with CT suffixes without a dot boundary pass through."""
+    passthrough = [
+        ('model.layers.0.kv_weight_scale', torch.ones(4)),
+        ('model.layers.0.aux_weight_packed', torch.zeros(4, dtype=torch.int32)),
+        ('model.layers.0.aux_weight_zero_point', torch.ones(4, dtype=torch.int8)),
+        ('model.layers.0.aux_weight_shape', torch.tensor([1, 2])),
+    ]
+    out = list(normalize_ct_weights(iter(passthrough)))
+    assert len(out) == len(passthrough)
+    for (got_name, got_t), (exp_name, exp_t) in zip(out, passthrough):
+        assert got_name == exp_name and got_t is exp_t
+
+    # Bare suffix names (no leading dot) still match.
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    bare = dict(normalize_ct_weights(iter([('weight_packed', packed), ('weight_scale', scale)])))
+    assert set(bare) == {'qweight', 'scales', 'qzeros'}
+
+
+def test_ct_late_packed_int32_zero_point():
+    """A trailing packed int32 weight_zero_point is accepted iff all 0x88888888."""
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    sym_packed = torch.full((4, 1), ct_repack.AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32)
+    out = dict(normalize_ct_weights(iter([
+        ('x.weight_packed', packed),
+        ('x.weight_scale', scale),
+        ('x.weight_zero_point', sym_packed),
+    ])))
+    assert set(out) == {'x.qweight', 'x.scales', 'x.qzeros'}
+
+    bad_packed = torch.full((4, 1), 8, dtype=torch.int32)
+    with pytest.raises(ValueError, match='Duplicate compressed-tensors'):
+        list(normalize_ct_weights(iter([
+            ('x.weight_packed', packed),
+            ('x.weight_scale', scale),
+            ('x.weight_zero_point', bad_packed),
+        ])))
+
+
+def test_shared_state_clone_staged_false_avoids_copy():
+    """Disk shard loading opts out of cloning staged tensors via clone_staged=False."""
+    packed, _, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    state = new_ct_normalize_state()
+    list(normalize_ct_weights(iter([('x.weight_packed', packed)]), state, clone_staged=False))
+    assert state['staged']['x.']['weight_packed'] is packed
+
+
+def test_ct_asymmetric_g32_waits_for_zero_point_across_shards():
+    """Asymmetric CT g=32 stages until weight_zero_point arrives and rejects duplicates."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import finalize_ct_weights
+
+    torch.manual_seed(9)
+    n, k = 32, 128
+    g = k // 32
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(n, k), group=32)
+    zp_raw = torch.randint(0, 16, (n, g), dtype=torch.int32)
+    zp_packed = torch.zeros(n // 8, g, dtype=torch.int32)
+    for j in range(8):
+        zp_packed |= zp_raw.view(n // 8, 8, g)[:, j, :] << (4 * j)
+
+    state = new_ct_normalize_state()
+    out1 = list(normalize_ct_weights(iter([
+        ('x.weight_packed', packed),
+        ('x.weight_scale', scale.to(torch.bfloat16)),
+    ]), state, symmetric=False))
+    assert out1 == []
+    with pytest.raises(ValueError, match='Incomplete'):
+        finalize_ct_weights(state)
+
+    out2 = dict(normalize_ct_weights(iter([('x.weight_zero_point', zp_packed)]), state, symmetric=False))
+    finalize_ct_weights(state)
+    ref_qw, ref_sc, ref_qz = ct_repack.ct_to_awq(packed, scale.to(torch.bfloat16), zp_packed, symmetric=False)
+    assert torch.equal(out2['x.qweight'], ref_qw)
+    assert torch.equal(out2['x.scales'], ref_sc)
+    assert torch.equal(out2['x.qzeros'], ref_qz)
+
+    # Even an all-8 trailing zero point is a duplicate for asymmetric checkpoints.
+    sym_packed = torch.full((n // 8, g), ct_repack.AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32)
+    with pytest.raises(ValueError, match='Duplicate compressed-tensors'):
+        list(normalize_ct_weights(iter([('x.weight_zero_point', sym_packed)]), state, symmetric=False))
