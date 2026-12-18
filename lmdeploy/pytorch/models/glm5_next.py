@@ -1678,7 +1678,7 @@ class Glm5NextModel(nn.Module):
         hc_state = None
         num_tokens = hidden_states.size(0) * hidden_states.size(1)
         small_cuda_batch = hidden_states.is_cuda and num_tokens <= 32
-        fuse_mhc = (small_cuda_batch and self.layers[0].hc_prepost.can_fuse_decode(
+        fuse_mhc = (hidden_states.is_cuda and self.layers[0].hc_prepost.can_fuse_decode(
             hidden_states, self.norm.weight, attn_metadata.is_decoding))
         prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
         aux_hidden_states = []
@@ -2183,6 +2183,10 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                                             update_pe_mapping=[])
                 continue
 
+            if name.endswith(('.hc_attn_fn', '.hc_ffn_fn')):
+                # The model stores both projections as FP32. Only use TF32
+                # MMA when the checkpoint coefficients are exactly BF16.
+                params_dict[name].hc_from_bf16 = loaded_weight.dtype == torch.bfloat16
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
