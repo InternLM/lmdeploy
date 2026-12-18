@@ -258,6 +258,23 @@ class Linear:
         """
         raw = {'weight': weight, 'scales': scales, 'zeros': zeros, 'global_scale': global_scale}
         raw = {kind: tensor for kind, tensor in raw.items() if tensor is not None}
+        # Stage CPU-resident INT4/UINT4 packed tensors onto self.device before
+        # bit-level nibble unpack/transpose/bridge so heavy u4 normalization runs
+        # on GPU HBM instead of host threads (copy_from sends them there next
+        # regardless). Scoped to TYPE_UINT4 so dense BF16/FP8/NVFP4/MXFP4 paths
+        # (e.g. tight-VRAM H200 checkpoints) keep identical allocation behavior.
+        # Callers execute inside _activate(), where `stream` IS
+        # torch.cuda.current_stream(self.device), so PyTorch's caching allocator
+        # strictly orders reuse after copy_from/prepare on that stream.
+        stage_device = self.device
+        if (weight_format.weight_dtype == _tm.DataType.TYPE_UINT4
+                and isinstance(stage_device, torch.device) and stage_device.type == 'cuda'
+                and any(isinstance(t, torch.Tensor) and t.device != stage_device for t in raw.values())):
+            raw = {
+                kind: tensor.to(stage_device) if isinstance(tensor, torch.Tensor) and tensor.device != stage_device else
+                tensor
+                for kind, tensor in raw.items()
+            }
         normalized = {kind: weight_format.normalize(tensor, kind).contiguous() for kind, tensor in raw.items()}
         if weight_format.zeros_dtype != _tm.DataType.TYPE_INVALID and 'zeros' not in normalized:
             normalized['zeros'] = weight_format.synthesize_zeros(normalized['scales']).contiguous()
@@ -307,20 +324,29 @@ class Linear:
 
     def _prepare_grouped(self, normalized_experts, *, weight_format, plan, dtype, stored_output_dim, stream):
         """Prepare expert weights and link them into one grouped weight
-        handle."""
+        handle.
+
+        Accepts any iterable of normalized parameter dicts and releases each
+        expert's staging buffers right after ``impl.prepare()`` so peak
+        transient VRAM stays ``O(1)`` in the expert count.
+        """
         experts = []
         try:
             for params in normalized_experts:
+                out_dim = params['weight'].shape[1] if stored_output_dim is None else stored_output_dim
                 experts.append(
                     self._prepare_one(
                         params,
                         weight_format=weight_format,
                         plan=plan,
                         dtype=dtype,
-                        stored_output_dim=stored_output_dim,
+                        stored_output_dim=out_dim,
                         stream=stream,
                     )
                 )
+
+            if not experts:
+                raise IndexError('grouped weight preparation requires at least one expert')
 
             impl = _tm.LinkLinearExperts([expert._impl for expert in experts])
             handle = Weight()
@@ -366,22 +392,32 @@ class Linear:
                 )
 
         weights = list(weight)
-        expert_scales = [None] * len(weights) if scales is None else list(scales)
-        expert_zeros = [None] * len(weights) if zeros is None else list(zeros)
-        expert_global_scales = ([None] * len(weights) if global_scale is None else list(global_scale))
+        count = len(weights)
+        if count == 0:
+            raise IndexError('grouped prepare_weight requires at least one expert')
+        expert_scales = [None] * count if scales is None else list(scales)
+        expert_zeros = [None] * count if zeros is None else list(zeros)
+        expert_global_scales = ([None] * count if global_scale is None else list(global_scale))
+        if (len(expert_scales) != count or len(expert_zeros) != count or len(expert_global_scales) != count):
+            raise ValueError('grouped prepare_weight inputs must have matching lengths')
 
         with self._activate() as stream:
-            normalized_experts = [
-                self._normalize_params(weight_format, expert_weight, expert_scale, expert_zero, impl_plan.bridge,
-                                       expert_global_scale) for expert_weight, expert_scale, expert_zero,
-                expert_global_scale in zip(weights, expert_scales, expert_zeros, expert_global_scales, strict=True)
-            ]
+            first = self._normalize_params(weight_format, weights[0], expert_scales[0], expert_zeros[0],
+                                           impl_plan.bridge, expert_global_scales[0])
+            stored_output_dim = first['weight'].shape[1]
+
+            def _iter_experts():
+                yield first
+                for idx in range(1, count):
+                    yield self._normalize_params(weight_format, weights[idx], expert_scales[idx], expert_zeros[idx],
+                                                 impl_plan.bridge, expert_global_scales[idx])
+
             return self._prepare_grouped(
-                normalized_experts,
+                _iter_experts(),
                 weight_format=weight_format,
                 plan=impl_plan,
                 dtype=dtype,
-                stored_output_dim=normalized_experts[0]['weight'].shape[1],
+                stored_output_dim=stored_output_dim,
                 stream=stream,
             )
 
@@ -443,38 +479,52 @@ class Linear:
             gate_zeros = list(gate_zero_arg) if plan._grouped else [gate_zero_arg]
             up_zeros = list(up_zero_arg) if plan._grouped else [up_zero_arg]
 
-        with self._activate() as stream:
-            normalized_pairs = []
-            for gate_weight, up_weight, gate_scale, up_scale, gate_zero, up_zero in zip(
-                gate_weights, up_weights, gate_scales, up_scales, gate_zeros, up_zeros, strict=True
-            ):
-                gate = self._normalize_params(weight_format, gate_weight, gate_scale, gate_zero, impl_plan.bridge)
-                up = self._normalize_params(weight_format, up_weight, up_scale, up_zero, impl_plan.bridge)
-                normalized_pairs.append((gate, up))
+        if (len(up_weights) != count or len(gate_scales) != count or len(up_scales) != count
+                or len(gate_zeros) != count or len(up_zeros) != count):
+            raise ValueError('fuse_weight inputs must have matching lengths')
+        if count == 0:
+            raise IndexError('grouped fuse_weight requires at least one expert')
 
-            projection_n = normalized_pairs[0][0]['weight'].shape[1]
+        with self._activate() as stream:
+            # Validate the SiLU fusion contract on the first expert before
+            # allocating any native LinearWeight handles.
+            first_gate = self._normalize_params(weight_format, gate_weights[0], gate_scales[0], gate_zeros[0],
+                                                impl_plan.bridge)
+            first_up = self._normalize_params(weight_format, up_weights[0], up_scales[0], up_zeros[0], impl_plan.bridge)
+            projection_n = first_gate['weight'].shape[1]
             activation = _tm.ActivationType.kSilu
             gate_up_block = impl_plan.gate_up(activation, projection_n)
             if not gate_up_block:
                 raise NotImplementedError('selected family cannot represent SiLU fusion')
             groups = projection_n // gate_up_block
-            combined_experts = []
-            for gate, up in normalized_pairs:
-                combined = {kind: self._interleave_gate_up(gate[kind], up[kind], groups) for kind in gate}
-                combined_experts.append(combined)
-
             stored_output_dim = projection_n * 2
-            if plan._grouped:
-                return self._prepare_grouped(
-                    combined_experts,
+
+            first_combined = {
+                kind: self._interleave_gate_up(first_gate[kind], first_up[kind], groups)
+                for kind in first_gate
+            }
+            del first_gate, first_up
+            if not plan._grouped:
+                return self._prepare_one(
+                    first_combined,
                     weight_format=weight_format,
                     plan=impl_plan,
                     dtype=dtype,
                     stored_output_dim=stored_output_dim,
                     stream=stream,
                 )
-            return self._prepare_one(
-                combined_experts[0],
+
+            def _iter_combined():
+                yield first_combined
+                for idx in range(1, count):
+                    gate = self._normalize_params(weight_format, gate_weights[idx], gate_scales[idx], gate_zeros[idx],
+                                                  impl_plan.bridge)
+                    up = self._normalize_params(weight_format, up_weights[idx], up_scales[idx], up_zeros[idx],
+                                                impl_plan.bridge)
+                    yield {kind: self._interleave_gate_up(gate[kind], up[kind], groups) for kind in gate}
+
+            return self._prepare_grouped(
+                _iter_combined(),
                 weight_format=weight_format,
                 plan=impl_plan,
                 dtype=dtype,

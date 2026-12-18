@@ -73,6 +73,27 @@ _CT_TO_AWQ_SUFFIX = {
 }
 
 
+def _resolve_cuda_repack_device(device) -> torch.device | None:
+    """Return a concrete CUDA device for transient weight repacking, or None."""
+    if device is None:
+        return None
+    dev = torch.device(device)
+    if dev.type != 'cuda' or not torch.cuda.is_available():
+        return None
+    if dev.index is None:
+        return torch.device('cuda', torch.cuda.current_device())
+    return dev
+
+
+def _is_unused_weight(name: str, is_unused, rename_func) -> bool:
+    """Return True when a checkpoint weight is unused in raw and renamed form."""
+    if not is_unused(name):
+        return False
+    if callable(rename_func):
+        return bool(is_unused(rename_func(name)))
+    return True
+
+
 def new_ct_normalize_state() -> dict:
     """Create staging state that lets one linear's tensors split across
     streams.
@@ -198,9 +219,29 @@ def normalize_ct_weights(iterator,
             continue
 
         shard.pop('weight_shape', None)
-        out_shard, _ = ct_repack.convert_shard(shard, symmetric=symmetric)
+        packed = shard['weight_packed']
+        out_features, words = packed.shape
+        repack_dev = state.get('repack_device')
+        if repack_dev is not None and packed.device != repack_dev:
+            # Repack on the target CUDA device (bit-exact, ~11x faster than CPU
+            # on 27B dense checkpoints) and return tensors to their original
+            # device so downstream loaders preserve host/device placement.
+            orig_dev = packed.device
+            dev_shard = None
+            try:
+                dev_shard = {k: v.to(repack_dev) for k, v in shard.items()}
+                out_shard, _ = ct_repack.convert_shard(dev_shard, symmetric=symmetric)
+                del dev_shard
+                dev_shard = None
+                out_shard = {k: v.to(orig_dev) for k, v in out_shard.items()}
+            except torch.cuda.OutOfMemoryError:
+                del dev_shard
+                torch.cuda.empty_cache()
+                state['repack_device'] = None
+                out_shard, _ = ct_repack.convert_shard(shard, symmetric=symmetric)
+        else:
+            out_shard, _ = ct_repack.convert_shard(shard, symmetric=symmetric)
         staged.pop(prefix)
-        out_features, words = shard['weight_packed'].shape
         converted[prefix] = (out_features, words * 8)
         for awq_name, awq_tensor in out_shard.items():
             yield f'{prefix}{awq_name}', awq_tensor
@@ -632,6 +673,25 @@ class ModelWeightLoader:
                 dummy_prefix.append(f'{name}.')
 
         paths = sorted(paths)
+        is_unused = getattr(model, 'is_unused_checkpoint_weight', None)
+        rename_func = getattr(model, 'rename_weight', None)
+        weight_map = getattr(self, '_weight_map', None)
+        if callable(is_unused) and weight_map is not None:
+            # Mirror _load_runai_weights: skip entire shards that only hold
+            # unused weights (e.g. target-model layers when loading a bundled
+            # MTP draft from the same checkpoint).
+            key_prefix = getattr(self, '_prefix', None) or ''
+            model_root = getattr(self, 'model_path', None)
+            needed_files = {
+                fname
+                for key, fname in weight_map.items()
+                if not _is_unused_weight(f'{key_prefix}{key}', is_unused, rename_func)
+            }
+            if needed_files:
+                needed_paths = {f'{model_root}/{fname}' if model_root is not None else fname for fname in needed_files}
+                filtered_paths = [p for p in paths if p in needed_paths]
+                if filtered_paths:
+                    paths = filtered_paths
         if _envs.random_load_weight:
             np.random.shuffle(paths)
         # Dispatch strictly to one normalizer: CT-g128 emits canonical AWQ and
@@ -642,10 +702,19 @@ class ModelWeightLoader:
         # split across shard boundaries. Disk shards own their tensor storages,
         # so clone_staged=False avoids copying every staged tensor.
         ct_state = new_ct_normalize_state() if run_ct else None
+        if ct_state is not None:
+            repack_dev = _resolve_cuda_repack_device(device)
+            if repack_dev is not None:
+                # Attach via state rather than a new kwarg so narrow
+                # ``normalize_ct_weights`` test doubles keep matching.
+                ct_state['repack_device'] = repack_dev
         gptq_state = new_gptq_normalize_state() if run_gptq else None
         known_qzeros_prefixes = self._get_qzeros_prefixes(paths) if (run_gptq and sym) else None
         for path in tqdm(paths, desc='Loading weights from safetensors', disable=disable_tqdm):
             weights_iterator = self._get_weights_iterator(path)
+            if callable(is_unused):
+                weights_iterator = ((name, tensor) for name, tensor in weights_iterator
+                                    if not _is_unused_weight(name, is_unused, rename_func))
             if run_ct:
                 # Omit the ``symmetric`` kwarg on the default symmetric path so
                 # narrow ``normalize_ct_weights`` test doubles keep matching.
