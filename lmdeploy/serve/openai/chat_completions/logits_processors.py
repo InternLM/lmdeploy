@@ -11,6 +11,17 @@ if TYPE_CHECKING:
 from lmdeploy.messages import LogitsProcessor
 
 
+def _logit_bias_processor(
+    logit_bias,
+    token_ids,
+    logits,
+):
+    # Module-level so that the returned partial can be pickled to the engine
+    for token_id, bias in logit_bias.items():
+        logits[token_id] = logits[token_id] + bias
+    return logits
+
+
 # modified from https://github.com/vllm-project/vllm/blob/v0.5.4/vllm/entrypoints/openai/logits_processors.py#L51  # noqa
 def logit_bias_logits_processor(
         logit_bias: dict[int, float] | dict[str, float],
@@ -32,14 +43,5 @@ def logit_bias_logits_processor(
         if token_id < 0 or token_id >= tokenizer.vocab_size:
             raise ValueError(f'token_id {token_id} in logit_bias contains '
                              'out-of-vocab token id')
-
-    def _logit_bias_processor(
-        logit_bias,
-        token_ids,
-        logits,
-    ):
-        for token_id, bias in logit_bias.items():
-            logits[token_id] = logits[token_id] + bias
-        return logits
 
     return partial(_logit_bias_processor, clamped_logit_bias)
