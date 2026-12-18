@@ -66,6 +66,16 @@ def _tensorlize_block_offsets(block_offsets, dtype=torch.int32):
     return torch.as_tensor(out, dtype=dtype)
 
 
+def _is_prefill_input_logprobs(inputs: ModelInputs | None) -> bool:
+    """Return whether a prefill step uses the scoring-only input-logprob path.
+
+    Must stay aligned with ``BaseModelAgent._is_prefill_input_logprobs``: only
+    that path returns before ``step_inputs.merge_prefill()``.
+    """
+    return (inputs is not None and not inputs.is_dummy and not inputs.is_decoding
+            and inputs.logits_indices is not None and inputs.seq_logit_length is not None)
+
+
 def _make_state_checkpoint_copy_plan(
         pairs: Sequence[tuple[int, int]]) -> StateCacheCopyPlan | None:
     """Transpose logical owner pairs into the compact engine carrier."""
@@ -1495,14 +1505,22 @@ class InputsMakerAsync:
         num_required_tokens = self.engine_strategy.get_num_required_tokens()
         max_q_seqlen = num_decode_tokens
         prealloc_size = self.engine_strategy.get_prealloc_size(True)
-        valid_mask = self.scheduler.schedule_running(self.running_seqs,
-                                                     num_required_tokens=num_required_tokens,
-                                                     prealloc_size=prealloc_size)
-
-        valid_mask = np.array(valid_mask)
+        can_decode = [seq.sampling_param.max_new_tokens > 0 for seq in self.running_seqs]
+        decode_candidates = [seq for seq, ok in zip(self.running_seqs, can_decode) if ok]
+        sched_mask = (self.scheduler.schedule_running(decode_candidates,
+                                                      num_required_tokens=num_required_tokens,
+                                                      prealloc_size=prealloc_size)
+                      if decode_candidates else [])
+        sched_iter = iter(sched_mask)
+        valid_mask = np.array([bool(next(sched_iter)) if ok else False for ok in can_decode], dtype=bool)
         indices_cpu = np.arange(0, batch_size)[valid_mask]
         valid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in indices_cpu]
-        invalid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in range(batch_size) if not valid_mask[i]]
+        # Never preempt max_new_tokens<=0 prefills (e.g. output_logits='all')
+        # still finishing in flight; they are kept in running_seqs solely to
+        # match worker step_inputs and are dropped cleanly by delta indexing.
+        invalid_seqs: list[SchedulerSequence] = [
+            self.running_seqs[i] for i in range(batch_size) if not valid_mask[i] and can_decode[i]
+        ]
         if len(valid_seqs) == 0:
             return None, valid_seqs, invalid_seqs
 
@@ -1546,7 +1564,10 @@ class InputsMakerAsync:
         from lmdeploy.pytorch.messages import MessageStatus
         batch_size = len(self.running_seqs)
 
-        valid_mask = [seq.status == MessageStatus.RUNNING for seq in self.running_seqs]
+        valid_mask = [
+            seq.status == MessageStatus.RUNNING and seq.sampling_param.max_new_tokens > 0
+            for seq in self.running_seqs
+        ]
         if all(valid_mask):
             return None, self.running_seqs, []
 
@@ -1594,10 +1615,12 @@ class InputsMakerAsync:
 
         if is_decoding:
             self.running_seqs = running
-        else:
-            for seq in running:
-                if seq.sampling_param.max_new_tokens > 0:
-                    self.running_seqs.append(seq)
+        elif not inputs.is_dummy and not _is_prefill_input_logprobs(inputs):
+            # ModelAgent merges every non-dummy, non-input-logprob prefill into
+            # worker step_inputs — including max_new_tokens=0 requests such as
+            # output_logits='all'. Keep running_seqs in lockstep so the next
+            # delta drops those rows instead of shifting subsequent requests.
+            self.running_seqs.extend(running)
 
     def preempt_invalid_decode_seqs(self):
         """Return decode sequences rejected during prefetch to waiting."""
@@ -1627,7 +1650,8 @@ class InputsMakerAsync:
         rows exist."""
         if not self._interleaved_prefill_enabled():
             return None
-        if not any(seq.status == MessageStatus.RUNNING for seq in self.running_seqs):
+        if not any(seq.status == MessageStatus.RUNNING and seq.sampling_param.max_new_tokens > 0
+                   for seq in self.running_seqs):
             return None
         return min(self.config.interleaved_prefill_tokens, self.config.max_prefill_token_num)
 
