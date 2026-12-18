@@ -156,7 +156,8 @@ def _validate_tool_choice_request(request: MessagesRequest, parser_cls):
                 HTTPStatus.BAD_REQUEST,
                 f"Tool choice 'tool' not found in `tools`: {tool_name!r}.")
 
-    if request.tools and (parser_cls is None or parser_cls.tool_parser_cls is None):
+    if request.tools and not _is_tool_choice_none(request.tool_choice) and (
+            parser_cls is None or parser_cls.tool_parser_cls is None):
         return create_error_response(
             HTTPStatus.BAD_REQUEST,
             'Please launch the api_server with --tool-call-parser if you want to use tool calling.')
@@ -178,6 +179,14 @@ def _is_tool_choice_any(tool_choice) -> bool:
     if isinstance(tool_choice, str):
         return tool_choice == 'any'
     return tool_choice.type == 'any'
+
+
+def _is_tool_choice_none(tool_choice) -> bool:
+    if tool_choice is None:
+        return False
+    if isinstance(tool_choice, str):
+        return tool_choice == 'none'
+    return tool_choice.type == 'none'
 
 
 def _is_tool_choice_tool(tool_choice) -> bool:

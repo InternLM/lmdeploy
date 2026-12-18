@@ -85,6 +85,12 @@ class ToolChoiceAnyParam(BaseModel):
     type: Literal['any'] = 'any'
 
 
+class ToolChoiceNoneParam(BaseModel):
+    """Disable tool calls for this request."""
+
+    type: Literal['none'] = 'none'
+
+
 class ToolChoiceToolParam(BaseModel):
     """Require one concrete tool by name."""
 
@@ -92,7 +98,7 @@ class ToolChoiceToolParam(BaseModel):
     name: str
 
 
-ToolChoiceParam = ToolChoiceAutoParam | ToolChoiceAnyParam | ToolChoiceToolParam
+ToolChoiceParam = ToolChoiceAutoParam | ToolChoiceAnyParam | ToolChoiceNoneParam | ToolChoiceToolParam
 
 
 class ThinkingConfig(BaseModel):
@@ -127,7 +133,7 @@ class MessagesRequest(BaseModel):
     output_config: OutputConfig | None = None
     metadata: dict[str, Any] | None = None
     tools: list[ToolParam] | None = None
-    tool_choice: ToolChoiceParam | Literal['auto', 'any'] | None = None
+    tool_choice: ToolChoiceParam | Literal['auto', 'any', 'none'] | None = None
     service_tier: Literal['auto', 'standard_only'] | None = None
     # LMDeploy-compatible generation extensions.
     repetition_penalty: float | None = Field(default=None, gt=0, allow_inf_nan=False)

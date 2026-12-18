@@ -85,6 +85,8 @@ def normalize_tool_choice(tool_choice: ToolChoiceParam | str | None) -> ToolChoi
         return ToolChoice(function=ToolChoiceFuncName(name=tool_choice.name))
     if tool_choice.type == 'any':
         return 'required'
+    if tool_choice.type == 'none':
+        return 'none'
     return 'auto'
 
 
