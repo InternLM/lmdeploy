@@ -1131,7 +1131,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         """Score/select on rank 0; expand decode group ids on each TP rank."""
         if self.indexer.paged_bf16_cache:
             from lmdeploy.pytorch.backends.ascend.kpool import select_indices
-            return select_indices(self.indexer, hidden_states, q_lora, indexer_k_cache, attn_metadata, self.index_topk)
+            return select_indices(self.indexer, hidden_states, q_lora, indexer_k_cache, attn_metadata,
+                                  self.index_topk, kpool_metadata)
         if attn_metadata.is_decoding and kpool_metadata is not None and kpool_metadata.dense_indices is not None:
             return kpool_metadata.dense_indices
         if (hidden_states.is_cuda and not attn_metadata.is_decoding
@@ -1400,7 +1401,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
              hidden_states, num_heads=num_heads)
         if self.indexer.paged_bf16_cache:
             indices = self._kpool_indices(hidden_states, q_lora, kpool_tail_state, state_ids, attn_metadata,
-                                          True, topk_indices_buffer, skip_topk)
+                                          True, topk_indices_buffer, skip_topk, kpool_metadata)
             query = self._absorbed_query(unabsorbed_query, num_heads)
             latent = self.attn_fwd(query, key_states, key_states[..., :self.kv_lora_rank],
                                    past_key_value[0], past_key_value[0][..., :self.kv_lora_rank],
@@ -1706,8 +1707,13 @@ class Glm5NextModel(nn.Module):
                 f'GLM-5.3 expects {len(self.layers)} layer caches, got {len(past_key_values)}.'
             )
         kpool_metadata = None
-        if hidden_states.device.type == 'cuda' and (attn_metadata.is_decoding
-                                      or attn_metadata.max_kv_seqlen > self.config.index_topk):
+        if hidden_states.device.type == 'npu':
+            from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import build_pool_key_metadata
+
+            kpool_metadata = build_pool_key_metadata(
+                attn_metadata, hidden_states.size(1), self.config.index_kpool, self.config.index_topk)
+        elif hidden_states.device.type == 'cuda' and (attn_metadata.is_decoding
+                                                     or attn_metadata.max_kv_seqlen > self.config.index_topk):
             first_full_layer = next(layer for layer in self.layers if not layer.is_linear_attention)
             page_size = first_full_layer.self_attn.indexer.get_block_cache().size(1)
             if attn_metadata.is_decoding:
@@ -2360,9 +2366,18 @@ class Glm5NextMTPDecoderLayer(nn.Module):
                 skip_topk=False, **kwargs):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+        # Only the first draft selects indices. Later drafts still update
+        # the cache but reuse the saved selection from the first window.
+        kpool_metadata = None
+        if (hidden_states.device.type == 'npu' and not skip_topk and attn_metadata is not None
+                and (attn_metadata.is_decoding or attn_metadata.is_multi_token_decoding)):
+            from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import build_pool_key_metadata
+
+            kpool_metadata = build_pool_key_metadata(
+                attn_metadata, hidden_states.size(1), self.self_attn.index_kpool, self.self_attn.index_topk)
         hidden_states = self.self_attn(
             hidden_states, past_key_value, attn_metadata,
-            topk_indices_buffer=topk_indices_buffer, skip_topk=skip_topk)
+            topk_indices_buffer=topk_indices_buffer, skip_topk=skip_topk, kpool_metadata=kpool_metadata)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         return self.mlp(hidden_states), residual
 
