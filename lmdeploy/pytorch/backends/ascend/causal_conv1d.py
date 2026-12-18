@@ -3,6 +3,8 @@
 
 import torch
 
+from lmdeploy.pytorch import envs
+
 from ..causal_conv1d import CausalConv1dImpl
 from ..gated_delta_rule import GatedDeltaMeta
 
@@ -62,6 +64,20 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         write_conv_offsets = None
         if gated_delta_meta.spec_conv_offsets is not None:
             read_conv_offsets, write_conv_offsets = gated_delta_meta.spec_conv_offsets
+
+        if (self.use_kda and envs.ascend_kda_prefill_conv and x.device.type == 'npu'
+                and x.dtype == torch.bfloat16 and x.numel() and x.stride(-1) == 1
+                and weight.shape == (x.size(1), 4) and weight.dtype == torch.float32
+                and bias is None and activation in ('silu', 'swish')
+                and conv_state.ndim == 3 and conv_state.size(-1) == x.size(1) and conv_state.stride(-1) == 1
+                and gated_delta_meta.has_initial_state is not None and gated_delta_meta.cu_seqlens.numel() > 1):
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_prefill_conv import causal_conv1d_prefill
+
+            out = causal_conv1d_prefill(
+                x, weight.t().contiguous(), conv_state, gated_delta_meta.cu_seqlens,
+                gated_delta_meta.conv_state_indices, gated_delta_meta.has_initial_state,
+                read_conv_offsets, write_conv_offsets)
+            return out.unsqueeze(0)
 
         out = self.causal_conv1d_fn(
             x.t(),
