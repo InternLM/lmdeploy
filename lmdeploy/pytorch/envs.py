@@ -134,6 +134,7 @@ with set_envs():
     ascend_kda_tiled_norm = env_to_bool('LMDEPLOY_ASCEND_KDA_TILED_NORM', True)
     ascend_kpool_update = env_to_bool('LMDEPLOY_ASCEND_KPOOL_UPDATE', True)
     ascend_kpool_expand = env_to_bool('LMDEPLOY_ASCEND_KPOOL_EXPAND', True)
+    ascend_kpool_indexer = env_to_bool('LMDEPLOY_ASCEND_KPOOL_INDEXER', True)
     ascend_set_rt_visable_devices_by_ray = env_to_bool('ASCEND_SET_RT_VISIBLE_DEVICES_BY_RAY', False)
 
     # dp

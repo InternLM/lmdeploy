@@ -202,3 +202,34 @@ def test_w8a8_dispatch_preserves_activation(monkeypatch, route):
         act_func=lambda t: t.clamp_max(10),
     )
     assert output.item() == 10
+
+
+def test_glm_pool_key_prefill_metadata():
+    from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import PoolKeyMetadata
+
+    meta = SimpleNamespace(q_seqlens=torch.tensor([2, 3], dtype=torch.int32),
+                           kv_seqlens=torch.tensor([2051, 7], dtype=torch.int32),
+                           block_offsets=torch.arange(66).reshape(2, 33))
+    selection = PoolKeyMetadata.for_prefill(meta, 5, 4, 2048)
+    assert selection.query_ends.tolist() == [2, 5]
+    assert selection.pool_counts.tolist() == [512, 1]
+    assert selection.tails.tolist() == [3, 3]
+    assert selection.visible.tolist() == [2050, 2051, 5, 6, 7]
+    assert PoolKeyMetadata.for_prefill(meta, 4, 4, 2048) is None
+    meta.kv_seqlens[1] = 3
+    assert PoolKeyMetadata.for_prefill(meta, 5, 4, 2048) is None
+
+
+def test_glm_pool_key_decode_padding():
+    from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import PoolKeyMetadata
+
+    table = torch.arange(1, 100, dtype=torch.int32).reshape(3, 33)
+    meta = SimpleNamespace(kv_seqlens=torch.tensor([0, 2, 2063]), block_offsets=table.clone())
+    selection = PoolKeyMetadata.for_decode(meta, 4, 4)
+    assert selection.query_ends.tolist() == [4, 8, 12]
+    assert selection.pool_counts.tolist() == [1, 1, 515]
+    assert selection.tails.tolist() == [0, 0, 3]
+    assert selection.visible.tolist() == [0, 0, 0, 0, 0, 0, 1, 2, 2060, 2061, 2062, 2063]
+    assert not selection.block_table[:2].any()
+    assert torch.equal(selection.block_table[2], table[2])
+    assert torch.equal(meta.block_offsets, table)

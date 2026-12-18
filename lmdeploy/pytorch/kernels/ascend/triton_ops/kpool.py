@@ -93,3 +93,29 @@ def expand_indices(groups: torch.Tensor | None, lengths: torch.Tensor, topk: int
     _expand_indices[(lengths.numel(), triton.cdiv(width, block))](
         groups, lengths.contiguous(), out, TOPK=topk, POOL=pool_size, BLOCK=block)
     return out
+
+
+@triton.jit
+def _append_causal_tail(indices, visible, output, TOPK: tl.constexpr, POOL: tl.constexpr, TILE: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, TILE)
+    length = tl.load(visible + row)
+    tail_start = length // POOL * POOL
+    history = tl.minimum(tail_start, TOPK)
+    width = TOPK + POOL - 1
+    offset = row * width + cols
+    selected = tl.load(indices + offset, mask=cols < history, other=-1)
+    lane = cols - history
+    token = tl.where((lane >= 0) & (lane < length - tail_start), tail_start + lane, selected)
+    tl.store(output + offset, token, mask=cols < width)
+
+
+def append_causal_tail(indices, visible, topk, pool_size):
+    """CANN returns token indices for closed pools in TND order."""
+    width = topk + pool_size - 1
+    if indices.numel() != visible.numel() * width:
+        raise ValueError('Unexpected PoolKeyIndexer output width.')
+    output = indices.new_empty((visible.numel(), width), dtype=torch.int32)
+    _append_causal_tail[(visible.numel(),)](
+        indices.contiguous(), visible, output, TOPK=topk, POOL=pool_size, TILE=triton.next_power_of_2(width))
+    return output

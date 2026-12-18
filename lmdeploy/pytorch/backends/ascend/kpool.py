@@ -217,7 +217,7 @@ def _select(query, gates, cache, table, lengths, pool_size, topk, num_groups, sc
     return kpool_expand_selected_groups(groups, group_lengths, pool_size, topk, seq_lens=lengths)
 
 
-def select_indices(indexer, hidden_states, q_lora, cache, meta, topk):
+def select_indices(indexer, hidden_states, q_lora, cache, meta, topk, selection=None):
     """Prefill uses ragged requests.
 
     Decode keeps a fixed shape for graph replay.
@@ -225,6 +225,12 @@ def select_indices(indexer, hidden_states, q_lora, cache, meta, topk):
     query = indexer.project_query(q_lora)[0]
     gates = indexer.project_head_gate(hidden_states)[0]
     pool_size = indexer.index_kpool
+    if selection is not None:
+        from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import select_pool_keys
+
+        indices = select_pool_keys(query, gates, cache, selection, topk, pool_size, indexer.softmax_scale)
+        if indices is not None:
+            return indices
     table = meta.block_offsets
     if meta.is_decoding or meta.is_multi_token_decoding:
         width = query.size(0) // table.size(0)

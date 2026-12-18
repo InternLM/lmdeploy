@@ -158,3 +158,29 @@ def test_glm_kda_tiled_norm(monkeypatch, rows):
     monkeypatch.setattr(envs, 'ascend_kda_tiled_norm', True)
     tiled = rmsnorm_fn(x, weight, None, z=gate, activation='sigmoid')
     torch.testing.assert_close(tiled, reference, rtol=1e-2, atol=1e-3)
+
+
+def test_glm_pool_key_indexer(monkeypatch):
+    from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import _get_indexer, build_pool_key_metadata, select_pool_keys
+    from lmdeploy.pytorch.kernels.ascend.utils import SocVersion
+
+    if not SocVersion.is_A3() or _get_indexer() is None:
+        pytest.skip('Requires A3 and CANN PoolKeyIndexer')
+    monkeypatch.setattr(envs, 'ascend_kpool_indexer', True)
+    table = torch.arange(1, 34, dtype=torch.int32, device='npu').expand(2, -1).contiguous()
+    meta = SimpleNamespace(block_size=64, is_decoding=True, is_multi_token_decoding=True,
+                           kv_seqlens=torch.tensor([2063, 0], device='npu'), block_offsets=table)
+    selection = build_pool_key_metadata(meta, 8, 4, 2048)
+    assert selection is not None
+    cache = torch.full((34, 16, 1, 128), -1., device='npu', dtype=torch.bfloat16)
+    cache[1:33] = 1
+    query = torch.ones((8, 32, 128), device='npu', dtype=torch.bfloat16)
+    gates = torch.ones((8, 32), device='npu', dtype=torch.bfloat16)
+    actual = select_pool_keys(query, gates, cache, selection, 2048, 4, 128**-0.5).cpu()
+    # The first 512 pools win regardless of tie ordering. The incomplete
+    # pool may contribute only tokens visible at this position.
+    history = torch.arange(2048, dtype=torch.int32).expand(4, -1)
+    torch.testing.assert_close(actual[:4, :2048].sort(dim=-1).values, history)
+    for row in range(4):
+        assert actual[row, 2048:].tolist() == list(range(2060, 2060 + row)) + [-1] * (3 - row)
+    assert (actual[4:] == -1).all()
