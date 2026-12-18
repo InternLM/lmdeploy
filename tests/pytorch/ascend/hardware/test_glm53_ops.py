@@ -66,3 +66,33 @@ def test_glm_kda_window(width, monkeypatch):
     expected = run(False)
     actual = run(True)
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize('width', [1, 2, 4])
+def test_glm_kpool_decode_updates(width, monkeypatch):
+    from lmdeploy.pytorch.backends.ascend.kpool import update_cache
+    from lmdeploy.pytorch.kernels.ascend.triton_ops.kpool import update_pools
+
+    torch.manual_seed(45)
+    ids = torch.tensor([2, 1], device='npu')
+    history = torch.tensor([63, 66], device='npu', dtype=torch.int32)
+    table = torch.tensor([[2, 3], [1, 4]], device='npu', dtype=torch.int32)
+    meta = SimpleNamespace(is_decoding=True, kv_seqlens=history + width, block_offsets=table,
+                           q_seqlens=torch.full_like(history, width))
+
+    def rand(*shape):
+        return torch.randn(*shape, device='npu', dtype=torch.bfloat16)
+
+    key, score = rand(2 * width, 128), rand(2 * width, 128)
+    ape = rand(4, 128)
+    cache = rand(5, 16, 1, 128)
+    expected = cache.clone()
+    indexer = SimpleNamespace(index_kpool=4, index_kpool_compress_ape=ape, get_block_cache=lambda: expected)
+    shape = (3, 2, width, 4, 128) if width > 1 else (3, 2, 4, 128)
+    tails = (rand(*shape), rand(*shape))
+    reference = tuple(t.clone() for t in tails)
+    monkeypatch.setattr(envs, 'ascend_kpool_update', False)
+    update_cache(indexer, (key, score), tuple(t[:, 1] for t in reference), ids, meta)
+    assert update_pools(key, score, tails[0][:, 1], tails[1][:, 1], ids, history, cache, table, ape, width)
+    torch.testing.assert_close(cache, expected)
+    torch.testing.assert_close(tails, reference, rtol=0, atol=0)
