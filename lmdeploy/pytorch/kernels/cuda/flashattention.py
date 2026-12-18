@@ -270,7 +270,7 @@ def _flash_prefill_fwd_kernel(
         k_bound0: tl.constexpr = None
         k_bound1: tl.constexpr = (1, )
     else:
-        k_bound0: tl.constexpr = (1, )
+        k_bound0: tl.constexpr = (0, )
         k_bound1: tl.constexpr = (0, 1)
     if head_dim_v == BLOCK_DV:
         v_bound0: tl.constexpr = None
