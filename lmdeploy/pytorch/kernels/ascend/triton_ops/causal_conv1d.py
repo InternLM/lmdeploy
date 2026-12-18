@@ -25,6 +25,7 @@ def causal_conv1d_ref(
     return_final_states: bool = False,
     final_states_out: torch.Tensor | None = None,
     activation: str | None = 'silu',
+    use_unfold: bool = False,
 ):
     """PyTorch reference implementation of causal conv1d.
 
@@ -42,12 +43,18 @@ def causal_conv1d_ref(
     seqlen = x.shape[-1]
     dim, width = weight.shape
 
-    if initial_states is None:
-        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=width - 1, groups=dim)
-    else:
+    if initial_states is not None:
         x = torch.cat([initial_states, x], dim=-1)
-        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=0, groups=dim)
-    out = out[..., :seqlen]
+    if use_unfold:
+        # Short KDA prefills can select unsupported depthwise Conv2D tilings on Ascend.
+        if initial_states is None:
+            x = F.pad(x, (width - 1, 0))
+        out = (x.unfold(-1, width, 1) * weight.unsqueeze(-2)).sum(-1)
+        if bias is not None:
+            out = out + bias.unsqueeze(-1)
+    else:
+        padding = width - 1 if initial_states is None else 0
+        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=padding, groups=dim)[..., :seqlen]
 
     if return_final_states:
         final_states = F.pad(x, (width - 1 - x.shape[-1], 0)).to(dtype_in)
@@ -72,6 +79,7 @@ def causal_conv1d_fn(
     pad_slot_id: int = PAD_SLOT_ID,
     read_conv_offsets: torch.Tensor | None = None,
     write_conv_offsets: torch.Tensor | None = None,
+    use_unfold: bool = False,
 ):
     """Prefill-phase varlen causal conv1d using PyTorch reference
     implementation.
@@ -132,6 +140,7 @@ def causal_conv1d_fn(
             return_final_states=not is_ring,
             final_states_out=(None if is_ring else conv_states[cache_indices[i]][..., : (width - 1)].unsqueeze(0)),
             initial_states=init_state,
+            use_unfold=use_unfold,
         )
         out_chunks.append(out_ref_b[0])
 

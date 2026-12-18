@@ -42,6 +42,7 @@ def fused_moe_w8a8(
     topk: int,
     renormalize: bool,
     moe_metadata: AscendMoeMetadata,
+    act_func=None,
 ):
     """Ascend dynamic W8A8 MoE using the Ascend public-op fallback."""
     return ext_ops.fused_moe_w8a8(
@@ -55,4 +56,5 @@ def fused_moe_w8a8(
         topk,
         renormalize,
         moe_metadata,
+        act_func=act_func,
     )

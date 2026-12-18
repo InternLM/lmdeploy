@@ -1,0 +1,241 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""BF16 KPool reference implementation for Ascend sparse MLA."""
+
+from functools import partial
+
+import torch
+from torch import Tensor
+
+from lmdeploy.pytorch.nn.kpool import (
+    kpool_compress_two_pass,
+    kpool_decode_update,
+    kpool_expand_selected_groups,
+    kpool_partition_update,
+)
+
+kpool_compress_bf16 = partial(kpool_compress_two_pass, rotate=False)
+
+
+def _write_pools(cache, table, ids, keys):
+    entries = cache.size(1)
+    pages = table.long().index_select(0, ids.long() // entries)
+    cache[pages, ids % entries, 0] = keys
+
+
+def _write_decode_pools(cache, table, ids, keys, valid):
+    """Keep the existing value for rows that have not closed a pool."""
+    entries = cache.size(1)
+    columns = (ids.long() // entries).clamp(0, table.size(1) - 1)
+    pages = table.long().gather(1, columns[:, None]).squeeze(1)
+    slots = ids % entries
+    cache[pages, slots, 0] = torch.where(valid[:, None], keys, cache[pages, slots, 0])
+
+
+def kpool_score_bf16(
+    query: Tensor,
+    head_gate: Tensor,
+    pooled_keys: Tensor,
+    softmax_scale: float | None = None,
+) -> Tensor:
+    """Score shared or per-query BF16 pools using FP32 accumulation.
+
+    The indexer clips each head's dot product before applying its weight.
+    ``head_gate`` already includes the head-count scaling factor.
+    """
+    if query.ndim != 3:
+        raise ValueError('query must have shape [rows, heads, head_dim].')
+    rows, heads, head_dim = query.shape
+    if head_gate.shape != (rows, heads):
+        raise ValueError(f"head_gate must have shape {(rows, heads)}, got {tuple(head_gate.shape)}.")
+    if (
+        pooled_keys.ndim not in (2, 3)
+        or pooled_keys.size(-1) != head_dim
+        or (pooled_keys.ndim == 3 and pooled_keys.size(0) != rows)
+    ):
+        raise ValueError('pooled_keys must have shape [groups, head_dim] or [rows, groups, head_dim].')
+    if softmax_scale is None:
+        softmax_scale = head_dim**-0.5
+    query_weight = head_gate.float() * softmax_scale
+    query = query.float()
+    key_transpose = pooled_keys.float().transpose(-1, -2)
+    per_head = torch.matmul(query, key_transpose).relu_()
+    return per_head.mul_(query_weight.unsqueeze(-1)).sum(dim=1)
+
+
+def update_cache(indexer, projections, tail_state, state_ids, attn_metadata):
+    """Update closed pools and the incomplete per-request suffix."""
+    pool_size = indexer.index_kpool
+    tail_k_state, tail_score_state = tail_state
+    if tail_k_state.ndim not in (3, 4):
+        raise RuntimeError(
+            'Ascend KPool tail state must be [state, pool, head_dim] or '
+            f"[state, ring, pool, head_dim], got "
+            f"{tuple(tail_k_state.shape)}."
+        )
+    ring = tail_k_state.size(1) if tail_k_state.ndim == 4 else 0
+    history_lengths = attn_metadata.kv_seqlens - attn_metadata.q_seqlens
+    indexer_k_cache = indexer.get_block_cache()
+    key, score = projections
+    is_decode = attn_metadata.is_decoding or bool(getattr(attn_metadata, 'is_multi_token_decoding', False))
+    if is_decode:
+        batch_size = state_ids.numel()
+        if not batch_size or key.size(0) % batch_size:
+            raise RuntimeError('KPool decode rows must be divisible by request count.')
+        steps = key.size(0) // batch_size
+        key = key.unflatten(0, (batch_size, steps))
+        score = score.unflatten(0, (batch_size, steps))
+        safe_state_ids = state_ids.to(torch.int64).clamp_min(0)
+        row_ids = torch.arange(batch_size, dtype=torch.int64, device=state_ids.device)
+        valid = state_ids >= 0
+        for step in range(steps):
+            if ring:
+                read_slots = (history_lengths + step).remainder(ring)
+                step_k = tail_k_state[safe_state_ids, read_slots]
+                step_score = tail_score_state[safe_state_ids, read_slots]
+                state_index = row_ids
+            else:
+                step_k, step_score = tail_k_state, tail_score_state
+                state_index = state_ids
+            update = kpool_decode_update(
+                key[:, step], score[:, step], step_k, step_score, state_index, history_lengths + step, pool_size
+            )
+            pooled = kpool_compress_bf16(update.closed_keys, update.closed_scores, indexer.index_kpool_compress_ape)
+            closed = update.should_close & valid
+            _write_decode_pools(indexer_k_cache, attn_metadata.block_offsets, update.group_ids, pooled, closed)
+            if ring:
+                write_slots = torch.remainder(history_lengths + step + 1, ring)
+                tail_k_state[safe_state_ids, write_slots] = torch.where(
+                    valid[:, None, None], update.next_tail_keys, step_k
+                )
+                tail_score_state[safe_state_ids, write_slots] = torch.where(
+                    valid[:, None, None], update.next_tail_scores, step_score
+                )
+            else:
+                tail_k_state.index_copy_(0, update.safe_state_ids, update.next_tail_keys)
+                tail_score_state.index_copy_(0, update.safe_state_ids, update.next_tail_scores)
+        return indexer_k_cache
+
+    # Unlike decode, prefill has ragged lengths and runs outside graph capture.
+    q_seqlens = attn_metadata.q_seqlens.tolist()
+    kv_seqlens = attn_metadata.kv_seqlens.tolist()
+    if len(q_seqlens) != len(kv_seqlens):
+        raise RuntimeError('KPool query/KV batch lengths do not match.')
+    if state_ids.numel() != len(q_seqlens):
+        raise RuntimeError('KPool state id count does not match the request batch.')
+
+    token_offset = 0
+    for batch_idx, (q_len, kv_len, state_id) in enumerate(zip(q_seqlens, kv_seqlens, state_ids.tolist())):
+        history_len = kv_len - q_len
+        if history_len < 0:
+            raise RuntimeError(f"KPool received q_len={q_len} greater than kv_len={kv_len}.")
+        previous_tail_len = history_len % pool_size
+        if state_id >= 0:
+            slot_k = tail_k_state[state_id] if not ring else tail_k_state[state_id, history_len % ring]
+            slot_s = tail_score_state[state_id] if not ring else tail_score_state[state_id, history_len % ring]
+            previous_tail_k = slot_k[:previous_tail_len]
+            previous_tail_score = slot_s[:previous_tail_len]
+        else:
+            previous_tail_k = key.new_zeros(previous_tail_len, indexer.head_dim)
+            previous_tail_score = score.new_zeros(previous_tail_len, indexer.head_dim)
+
+        token_end = token_offset + q_len
+        update = kpool_partition_update(
+            key[token_offset:token_end],
+            score[token_offset:token_end],
+            history_length=history_len,
+            pool_size=pool_size,
+            tail_keys=previous_tail_k,
+            tail_scores=previous_tail_score,
+        )
+        if update.closed_group_ids.numel():
+            pooled = kpool_compress_bf16(
+                update.closed_keys,
+                update.closed_scores,
+                indexer.index_kpool_compress_ape,
+            )
+            _write_pools(
+                indexer_k_cache,
+                attn_metadata.block_offsets[batch_idx],
+                update.closed_group_ids,
+                pooled,
+            )
+
+        if state_id >= 0:
+            slot_k = tail_k_state[state_id] if not ring else tail_k_state[state_id, kv_len % ring]
+            slot_s = tail_score_state[state_id] if not ring else tail_score_state[state_id, kv_len % ring]
+            slot_k.zero_()
+            slot_s.zero_()
+            tail_len = update.tail_keys.size(0)
+            if tail_len:
+                slot_k[:tail_len].copy_(update.tail_keys)
+                slot_s[:tail_len].copy_(update.tail_scores)
+        token_offset = token_end
+
+    if token_offset != key.size(0):
+        raise RuntimeError(f"KPool metadata accounts for {token_offset} tokens, but projections contain {key.size(0)}.")
+    return indexer_k_cache
+
+
+def _select(query, gates, cache, table, lengths, pool_size, topk, num_groups, scale):
+    """Select complete pools and append the causal tail for each query row."""
+    rows = lengths.numel()
+    group_lengths = lengths // pool_size
+    budget = topk // pool_size
+    ranks = torch.arange(budget, device=query.device).expand(rows, -1)
+    groups = ranks.masked_fill(ranks >= group_lengths[:, None], -1)
+    if num_groups > budget:
+        scores = []
+        # Tile the BF16 gather and FP32 dots to bound graph workspace.
+        tile = max(1, (32 << 20) // (rows * (6 * cache.size(-1) + 4 * query.size(1))))
+        for start in range(0, num_groups, tile):
+            ids = torch.arange(start, min(start + tile, num_groups), device=query.device)
+            pages = table.index_select(-1, ids // cache.size(1))
+            keys = cache[pages.long(), ids % cache.size(1), 0]
+            logits = kpool_score_bf16(query, gates, keys, scale)
+            scores.append(logits.masked_fill(ids[None] >= group_lengths[:, None], -torch.inf))
+        best = torch.cat(scores, dim=-1).topk(budget, dim=-1, sorted=False).indices
+        groups = torch.where(group_lengths[:, None] > budget, best, groups)
+    return kpool_expand_selected_groups(groups, group_lengths, pool_size, topk, seq_lens=lengths)
+
+
+def select_indices(indexer, hidden_states, q_lora, cache, meta, topk):
+    """Prefill uses ragged requests.
+
+    Decode keeps a fixed shape for graph replay.
+    """
+    query = indexer.project_query(q_lora)[0]
+    gates = indexer.project_head_gate(hidden_states)[0]
+    pool_size = indexer.index_kpool
+    table = meta.block_offsets
+    if meta.is_decoding or meta.is_multi_token_decoding:
+        width = query.size(0) // table.size(0)
+        steps = torch.arange(width, device=query.device)
+        lengths = (meta.kv_seqlens.long()[:, None] - width + 1 + steps).flatten().clamp_min(0)
+        if width > 1:
+            table = table.repeat_interleave(width, dim=0)
+        return _select(
+            query, gates, cache, table, lengths, pool_size, topk, table.size(1) * cache.size(1), indexer.softmax_scale
+        )
+
+    results = []
+    offset = 0
+    for i, (q, kv) in enumerate(zip(meta.q_seqlens.tolist(), meta.kv_seqlens.tolist())):
+        for start in range(0, q, 128):
+            end = min(start + 128, q)
+            rows = slice(offset + start, offset + end)
+            lengths = torch.arange(kv - q + start + 1, kv - q + end + 1, device=query.device)
+            results.append(
+                _select(
+                    query[rows],
+                    gates[rows],
+                    cache,
+                    table[i],
+                    lengths,
+                    pool_size,
+                    topk,
+                    kv // pool_size,
+                    indexer.softmax_scale,
+                )
+            )
+        offset += q
+    return torch.cat(results)

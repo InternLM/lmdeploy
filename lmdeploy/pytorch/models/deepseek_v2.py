@@ -782,7 +782,7 @@ class DeepseekV2MoE(nn.Module):
             layer_idx=layer_idx,
             act_func=type(self).fused_moe_act_func,
             output_scale=type(self).fused_moe_output_scale,
-            fp32_acc=type(self).fused_moe_fp32_acc,
+            fp32_acc=self.fused_moe_fp32_acc,
             prefix=add_prefix('experts', prefix),
         )
         self.shared_experts = None
