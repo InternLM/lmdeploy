@@ -106,6 +106,7 @@ class CompressedTensorsMoEWeights(nn.Module):
         self.ep_world = ep_world
         self.ep_rank = ep_rank
         self._loaded_parts: set[tuple[int, str, str]] = set()
+        self._validated = False
 
         if weight_type == 'gate_up':
             packed_shape = (num_local_experts, 2 * local_ffn_dim,
@@ -265,7 +266,9 @@ class CompressedTensorsMoEWeights(nn.Module):
         loaded."""
         expected = set(
             product(self.expert_list, self._expected_shards(), _PART_DTYPES))
-        missing = sorted(expected - self._loaded_parts)
+        # Once the initial load is complete, online updates may send only some
+        # tensors; untouched parts keep their previously validated values.
+        missing = [] if self._validated else sorted(expected - self._loaded_parts)
         unexpected = sorted(self._loaded_parts - expected)
         if missing or unexpected:
             missing_preview = ', '.join(map(str, missing[:8]))
@@ -274,6 +277,9 @@ class CompressedTensorsMoEWeights(nn.Module):
                 f'Incomplete compressed-tensors {self.weight_type} weights: missing={len(missing)} '
                 f'[{missing_preview}], unexpected={len(unexpected)} [{unexpected_preview}]'
             )
+        # Duplicate detection is per load pass; start fresh for the next update.
+        self._loaded_parts.clear()
+        self._validated = True
 
 
 class FusedMoEW4A16(FusedMoEBase):
