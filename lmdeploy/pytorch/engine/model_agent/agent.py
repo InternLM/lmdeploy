@@ -2180,6 +2180,7 @@ class BaseModelAgent:
         if versioned and local_error is None:
             try:
                 self._begin_rl_store_weight_update()
+                self._pending_weight_group = None
             except RuntimeError as exc:
                 local_error = str(exc)  # Reject the write, but finish the handshake.
 
@@ -2302,6 +2303,7 @@ class BaseModelAgent:
 
         def _apply_bucket():
             self._begin_rl_store_weight_update()
+            self._pending_weight_group = None
             # After deserialization, weights is a dict with following keys:
             # - metadata: List[FlattenedTensorMetadata]
             # - flattened_tensor: the flattened tensor for weights, optional

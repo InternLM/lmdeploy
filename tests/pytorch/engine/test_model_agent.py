@@ -2545,7 +2545,11 @@ class TestCheckpointEngineWeightUpdate:
         request = UpdateWeightsFromIPCRequest(
             zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'}, weight_version=version)
 
+        # A CE refresh supersedes any unfinished distributed update.
+        agent._pending_weight_group = 'old-group'
         success, message = agent.update_weights_from_ipc(request)
+        if store:
+            assert agent._pending_weight_group is None
         if fail:
             reason = 'received no tensors' if fail in ('no-callback', 'empty-bucket') else f'injected {fail} failure'
             assert not success and reason in message

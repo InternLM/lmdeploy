@@ -209,6 +209,7 @@ def test_sleep_retry_does_not_wait_for_another_dp_round(query):
         backend = frontend.engine
         backend.get_sleep_error = AsyncMock(return_value=None)
         backend.can_reuse_weight_version = AsyncMock(side_effect=lambda v: v == 'v1')
+        frontend.backend_config = SimpleNamespace(dp=2)
         sleeping = asyncio.Event()
         sleeping.set()
 
@@ -217,7 +218,7 @@ def test_sleep_retry_does_not_wait_for_another_dp_round(query):
             sleeping.clear()
 
         backend.sleep = AsyncMock(side_effect=sleep)
-        backend.wakeup.side_effect = lambda tags: sleeping.set()
+        backend.wakeup.side_effect = lambda tags: sleeping.set() if 'kv_cache' in tags else None
         router = APIRouter()
         register(router, SimpleNamespace(async_engine=frontend))
         app = FastAPI()
@@ -226,10 +227,15 @@ def test_sleep_retry_does_not_wait_for_another_dp_round(query):
             for suffix, status in [(query, 200), (query, 200), ('?weight_version=stale', 409), ('?level=2', 409)]:
                 response = await client.post('/sleep' + suffix, json={})
                 assert response.status_code == status
-            assert (await client.post('/wakeup', json={})).status_code == 200
+            other = '' if query else '?weight_version=v1'
+            assert (await client.post('/sleep' + other, json={})).status_code == 409
+            assert (await client.post('/wakeup?tags=weights', json={})).status_code == 200
+            assert (await client.post('/sleep' + query, json={})).status_code == 409
+            assert frontend.sleeping_tags == {'kv_cache'} and not sleeping.is_set()
+            assert (await client.post('/wakeup?tags=kv_cache', json={})).status_code == 200
         backend.sleep.assert_awaited_once()
         frontend.stop_all_session.assert_awaited_once()
-        backend.wakeup.assert_called_once()
+        assert backend.wakeup.call_count == 2
         assert sleeping.is_set() and not frontend.is_sleeping
 
     asyncio.run(asyncio.wait_for(exercise(), 5))
@@ -244,7 +250,7 @@ def test_empty_init_offloads_once_before_retry(fail_offload):
     async def exercise():
         frontend, _ = make_endpoint()
         frontend._initial_offload_pending = True
-        frontend._sleep_level = None
+        frontend._sleep_request = None
         frontend.stop_all_session = AsyncMock()
         backend = frontend.engine
         backend.get_sleep_error = AsyncMock(return_value=None)
