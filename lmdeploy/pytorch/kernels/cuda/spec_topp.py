@@ -117,6 +117,18 @@ def _filter(scores, ids, probs, top_p, width):
     return drafts, bonus
 
 
+@lru_cache
+def _supports_sort() -> bool:
+    # For these row sizes torch.sort uses stable radix ordering. Verify
+    # ordering of BF16 zeros, infinities and NaN payloads before widening.
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return (Version(torch.__version__).release[:2] == (2, 12)
+                and Version(version('tilelang')).release[:3] == (0, 1, 11))
+    except (PackageNotFoundError, InvalidVersion):
+        return False
+
+
 def try_spec_topp(logits: torch.Tensor, top_p: torch.Tensor):
     """Restore filtered draft positions to vocab order and keep bonus rows
     sorted."""
@@ -130,7 +142,14 @@ def try_spec_topp(logits: torch.Tensor, top_p: torch.Tensor):
             and _supports_scan() and torch.cuda.get_device_capability(logits.device)[0] == 9):
         return None
 
-    scores, ids = logits.reshape(rows, vocab).contiguous().sort(dim=1, descending=True)
+    flat = logits.reshape(rows, vocab).contiguous()
+    if vocab <= 163840 and _supports_sort():
+        from .spec_sort import sort_bf16_rows
+        scores, ids = sort_bf16_rows(flat)
+    else:
+        scores, ids = flat.sort(dim=1, descending=True)
     probs = scores.softmax(-1)
     drafts, bonus = _filter(scores, ids, probs, top_p, width)
-    return drafts, bonus, ids.view(batch, width, vocab)[:, -1]
+    # Only the final rows enter the sampler, which returns ids of the
+    # same dtype as its indices. Preserve its int64 contract.
+    return drafts, bonus, ids.view(batch, width, vocab)[:, -1].long()
