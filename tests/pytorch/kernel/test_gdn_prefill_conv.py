@@ -87,6 +87,14 @@ def test_can_use_indexed_gdn_prefill_contracts():
     )
     assert can_use_indexed_gdn_prefill(**base_kwargs) is True
     assert can_use_indexed_gdn_prefill(**{**base_kwargs, 'conv_weight': w2d}) is True
+    assert can_use_indexed_gdn_prefill(**{
+        **base_kwargs,
+        'x': x.half(),
+        'conv_weight': w3d.half(),
+        'b': b.half(),
+        'a': a.half(),
+        'history': history.half(),
+    }) is True
 
     padded_x = torch.randn(1, total, channels + 64, device='cuda', dtype=torch.bfloat16)[:, :, :channels]
     padded_ba = torch.randn(1, total, heads * ratio * 2, device='cuda', dtype=torch.bfloat16)
@@ -130,7 +138,8 @@ def test_can_use_indexed_gdn_prefill_contracts():
         {'use_qk_l2norm_in_kernel': False},
         {'conv_bias': torch.zeros(channels, device='cuda', dtype=torch.bfloat16)},
         {'conv_activation': 'gelu'},
-        {'x': x.half(), 'conv_weight': w3d.half(), 'b': b.half(), 'a': a.half(), 'history': history.half()},
+        {'x': x.float(), 'conv_weight': w3d.float(), 'b': b.float(), 'a': a.float(), 'history': history.float()},
+        {'x': x.half(), 'conv_weight': w3d.half(), 'b': b.half(), 'a': a.half()},
         {'x': x.expand(2, -1, -1)},
         {'x': x[:, :0], 'b': b[:, :0], 'a': a[:, :0]},
         {
@@ -695,7 +704,146 @@ def test_qwen3_5_gdn_allow_fused_prefill_quantized():
 
         with build_model_context(ctx):
             fp16_layer = Qwen3_5GatedDeltaNet(cfg, 0, dtype=torch.float16, device='cuda')
-        assert fp16_layer.allow_fused_prefill is False
+        assert fp16_layer.allow_fused_prefill is True
+
+        with build_model_context(ctx):
+            fp32_layer = Qwen3_5GatedDeltaNet(cfg, 0, dtype=torch.float32, device='cuda')
+        assert fp32_layer.allow_fused_prefill is False
+
+
+@pytest.mark.skipif(not _has_gdn_prefill_deps(), reason='CUDA BF16/FP16, triton, tilelang and fla are required')
+@pytest.mark.parametrize('expand_qk', [False, True])
+@torch.inference_mode()
+def test_conv_prepare_fp16_parity(expand_qk):
+    from lmdeploy.pytorch.compact_state import SSMPrefillMetadata
+    from lmdeploy.pytorch.kernels.cuda.causal_conv1d import indexed_causal_conv1d_fwd
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_preprocess import gated_delta_preprocess
+    from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import conv_prepare
+
+    torch.manual_seed(17)
+    lengths = [1, 3, 19, 64]
+    total = sum(lengths)
+    heads, ratio, head_dim = 4, 2, 128
+    v_heads = heads * ratio
+    channels = heads * (2 + ratio) * head_dim
+    prefill = SSMPrefillMetadata.from_lengths(lengths, [0, 1, 4, 23]).to_device('cuda')
+    input_ids = torch.tensor([0, 2, 0, 5], device='cuda', dtype=torch.int64)
+
+    x = (torch.randn(1, total, channels, device='cuda', dtype=torch.float16) * 0.5).contiguous()
+    w = (torch.randn(channels, 1, 4, device='cuda', dtype=torch.float16) * 0.25).contiguous()
+    history = (torch.randn(7, channels, 3, device='cuda', dtype=torch.float16) * 0.5).contiguous()
+    history[0].zero_()
+    b = torch.randn(1, total, v_heads, device='cuda', dtype=torch.float16)
+    a = torch.randn(1, total, v_heads, device='cuda', dtype=torch.float16)
+    dt_bias = torch.randn(v_heads, device='cuda', dtype=torch.float16)
+    a_scale = -torch.rand(v_heads, device='cuda', dtype=torch.float32) - 0.1
+
+    q_out, k_out, v_out, beta_out, g_out = conv_prepare(
+        x,
+        w,
+        history,
+        prefill.seq_idx,
+        prefill.cu_seqlens,
+        input_ids,
+        b,
+        a,
+        dt_bias,
+        a_scale,
+        head_dim=head_dim,
+        ratio=ratio,
+        expand_qk=expand_qk,
+    )
+    assert q_out.dtype == torch.float16
+    assert k_out.dtype == torch.float16
+    assert v_out.dtype == torch.float16
+    assert beta_out.dtype == torch.float16
+    assert g_out.dtype == torch.float32
+
+    conv_ref = indexed_causal_conv1d_fwd(
+        x.transpose(1, 2),
+        w.reshape(channels, 4),
+        history,
+        input_ids,
+        torch.full_like(input_ids, -1),
+        seq_idx=prefill.seq_idx,
+        cu_seqlens=prefill.cu_seqlens,
+        activation='silu',
+    ).transpose(1, 2)
+    q_raw, k_raw, v_raw = torch.split(conv_ref, [heads * head_dim, heads * head_dim, v_heads * head_dim], dim=-1)
+    q_ref, k_ref, beta_ref, g_ref = gated_delta_preprocess(
+        q_raw.unflatten(-1, (heads, head_dim)),
+        k_raw.unflatten(-1, (heads, head_dim)),
+        b,
+        a,
+        dt_bias,
+        a_scale,
+        ratio,
+        init_token_mask=None,
+        apply_qk_l2norm=True,
+        repeat_kv=expand_qk,
+    )
+    torch.testing.assert_close(v_out, v_raw.unflatten(-1, (v_heads, head_dim)), rtol=2e-3, atol=2e-3)
+    torch.testing.assert_close(q_out, q_ref, rtol=2e-3, atol=2e-3)
+    torch.testing.assert_close(k_out, k_ref, rtol=2e-3, atol=2e-3)
+    torch.testing.assert_close(beta_out, beta_ref, rtol=2e-3, atol=2e-3)
+    torch.testing.assert_close(g_out, g_ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not _has_gdn_prefill_deps(), reason='CUDA BF16/FP16, triton, tilelang and fla are required')
+@torch.inference_mode()
+def test_indexed_gdn_prefill_fp16_end_to_end_parity():
+    from lmdeploy.pytorch.backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
+    from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+    from lmdeploy.pytorch.kernels.cuda.causal_conv1d import indexed_causal_conv1d_fwd
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_preprocess import gated_delta_preprocess
+    from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import indexed_gdn_prefill_tensors
+    from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_gated_delta_rule
+
+    torch.manual_seed(23)
+    lengths = [5, 70]
+    total = sum(lengths)
+    heads, ratio, head_dim = 2, 2, 128
+    v_heads = heads * ratio
+    channels = heads * (2 + ratio) * head_dim
+    prefill = SSMPrefillMetadata.from_lengths(lengths, [0, 5]).to_device('cuda')
+    input_ids = torch.tensor([0, 1], device='cuda', dtype=torch.int64)
+    final_ids = torch.tensor([2, 3], device='cuda', dtype=torch.int64)
+    meta = CudaCompactGatedDeltaMeta(
+        total, False, SSMStateMetadata(final_ids[:, None], input_ids, final_ids[:, None]), prefill)
+
+    x = (torch.randn(1, total, channels, device='cuda', dtype=torch.float16) * 0.25).contiguous()
+    w = (torch.randn(channels, 1, 4, device='cuda', dtype=torch.float16) * 0.25).contiguous()
+    b = torch.randn(1, total, v_heads, device='cuda', dtype=torch.float16)
+    a = torch.randn(1, total, v_heads, device='cuda', dtype=torch.float16)
+    dt_bias = torch.randn(v_heads, device='cuda', dtype=torch.float16)
+    a_scale = -torch.rand(v_heads, device='cuda', dtype=torch.float32) - 0.1
+    hist_fused = (torch.randn(4, channels, 3, device='cuda', dtype=torch.float16) * 0.25).contiguous()
+    hist_fused[0].zero_()
+    hist_ref = hist_fused.clone()
+    state_fused = (torch.randn(4, v_heads, head_dim, head_dim, device='cuda', dtype=torch.float16) * 0.1).contiguous()
+    state_fused[0].zero_()
+    state_ref = state_fused.clone()
+
+    out_fused = indexed_gdn_prefill_tensors(
+        x, w, b, a, dt_bias, a_scale, hist_fused, state_fused, meta, head_dim=head_dim, ratio=ratio)
+
+    conv_ref = indexed_causal_conv1d_fwd(
+        x.transpose(1, 2), w.reshape(channels, 4), hist_ref, input_ids, final_ids,
+        seq_idx=prefill.seq_idx, cu_seqlens=prefill.cu_seqlens, activation='silu').transpose(1, 2)
+    q_raw, k_raw, v_raw = torch.split(conv_ref, [heads * head_dim, heads * head_dim, v_heads * head_dim], dim=-1)
+    q_ref, k_ref, beta_ref, g_ref = gated_delta_preprocess(
+        q_raw.unflatten(-1, (heads, head_dim)), k_raw.unflatten(-1, (heads, head_dim)),
+        b, a, dt_bias, a_scale, ratio, init_token_mask=None, apply_qk_l2norm=True, repeat_kv=False)
+    out_ref = indexed_chunk_gated_delta_rule(
+        q_ref, k_ref, v_raw.unflatten(-1, (v_heads, head_dim)), g_ref, beta_ref, state_ref,
+        input_ids, final_ids, state_v_first=True, cu_seqlens=prefill.cu_seqlens,
+        chunk_indices=prefill.chunk_indices, chunk_offsets=prefill.chunk_offsets)
+
+    assert out_fused.dtype == torch.float16
+    assert torch.isfinite(out_fused).all()
+    torch.testing.assert_close(out_fused, out_ref, rtol=5e-3, atol=5e-3)
+    torch.testing.assert_close(hist_fused[final_ids], hist_ref[final_ids], rtol=0, atol=0)
+    torch.testing.assert_close(state_fused[final_ids], state_ref[final_ids], rtol=5e-3, atol=5e-3)
 
 
 @pytest.mark.skipif(not _has_gdn_prefill_deps(), reason='CUDA BF16, triton, tilelang and fla are required')
