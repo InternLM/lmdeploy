@@ -507,6 +507,28 @@ class TestBlockTrie(BlockTrieTestMixin):
         assert matched.num_history_ids > return_start
         np.testing.assert_array_equal(matched.all_routed_experts.get_real(), experts)
 
+    @pytest.mark.parametrize('num_blocks', [1, 2])
+    def test_replayed_experts_do_not_alias_cached_rows(self, block_trie, block_mgr, scheduler, num_blocks):
+        sess = scheduler.add_session(0)
+        prefix_len = num_blocks * sess.seq_meta.block_size
+        token_ids = list(range(prefix_len + 1))
+        sampling_param = SamplingParam(return_routed_experts=True)
+        source = sess.add_sequence(token_ids, sampling_param=sampling_param)
+        block_mgr.allocate(source)
+        block_trie.allocate(source)
+        experts = self._routed_experts(prefix_len)
+        source.append_routed_experts(experts)
+        block_trie.cache_routed_experts_for_seq(source)
+
+        first = sess.add_sequence(token_ids, sampling_param=sampling_param)
+        block_trie.match(first)
+        np.testing.assert_array_equal(first.all_routed_experts.get_real(), experts)
+        first.all_routed_experts.get_real().fill(0)
+
+        second = sess.add_sequence(token_ids, sampling_param=sampling_param)
+        block_trie.match(second)
+        np.testing.assert_array_equal(second.all_routed_experts.get_real(), experts)
+
     def test_match_skips_routed_expert_replay_when_not_requested(self, block_trie, block_mgr, scheduler):
         sess = scheduler.add_session(0)
         block_size = sess.seq_meta.block_size

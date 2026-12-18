@@ -301,7 +301,10 @@ class BlockTrie:
                 return
             expert_slices.append(routed_experts)
 
-        seq.append_routed_experts(np.concatenate(expert_slices, axis=0).copy())
+        # Appending copies the rows into sequence-owned history. A single
+        # cached block needs no intermediate buffer at all.
+        experts = expert_slices[0] if len(expert_slices) == 1 else np.concatenate(expert_slices, axis=0)
+        seq.append_routed_experts(experts)
 
     def _append_state_checkpoint_routed_experts(self, seq: SchedulerSequence, node: Node, start: int):
         """Replay checkpoint-path experts only when the request asks for
