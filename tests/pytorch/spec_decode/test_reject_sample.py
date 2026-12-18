@@ -481,3 +481,90 @@ def test_seeded_rejection_preserves_target_distribution(backend):
         random_offsets=torch.zeros(1, dtype=torch.long, device=sample_device))
     assert output.tolist() == [[1, PLACEHOLDER_TOKEN_ID]]
     assert last.item() == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+                    reason='requires SM90')
+@pytest.mark.parametrize('batch,width,vocab', [(1, 2, 65536), (5, 6, 154880), (16, 6, 154889)])
+@torch.inference_mode()
+def test_bf16_spec_topp_matches_seeded_sampling_and_exact_mask(batch, width, vocab, monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda import spec_topp
+
+    if not spec_topp._supports_scan():
+        pytest.skip('requires a verified ATen scan implementation')
+    launches = []
+    kernel = spec_topp._filter
+
+    def record(*args):
+        launches.append(args[-1])
+        return kernel(*args)
+
+    monkeypatch.setattr(spec_topp, '_filter', record)
+    generator = torch.Generator(device='cuda').manual_seed(5691)
+    logits = torch.empty(batch, width, vocab + 7, dtype=torch.bfloat16, device='cuda')[..., :vocab]
+    policy = SamplingInputs(
+        batch_size=batch, max_top_k=0, top_p=torch.linspace(.95, 1., batch, device='cuda'),
+        random_seeds=torch.arange(batch, device='cuda') + 1,
+        random_offsets=torch.arange(batch, device='cuda') * 29)
+    expanded = _expand_sampling_inputs(policy, width)
+    bonus = expanded.select_sampling_rows(slice(width - 1, None, width))
+    processor = FusedLogitsProcessor(expanded)
+    sampler = FusedLogitsProcessor(bonus)
+    for i in range(5):
+        logits.normal_(generator=generator)
+        if i == 0:
+            logits.mul_(8)
+        elif i == 1:
+            logits.round_()
+            logits[0].zero_()
+        elif i == 2:
+            logits.mul_(2)
+            logits[0, 0, 1030:] = -torch.inf
+            logits[:, -1, :2] = 8.
+        elif i == 3:
+            # A BF16 prefix equal to the threshold is still valid.
+            logits.fill_(-torch.inf)
+            logits[..., :2048] = 0
+            expanded.top_p.fill_(.5)
+        else:
+            expanded.top_p.uniform_(generator=generator)
+            expanded.top_p[0] = 0.
+            expanded.top_p[1] = 1.
+        original = logits.clone()
+        scores, ids = processor._filter_sorted_logits(logits.flatten(0, 1))
+        expected = torch.full_like(scores, -torch.inf).scatter_(1, ids, scores).view_as(logits)
+        expected_ids = sampler._sample_sorted(logits[:, -1], scores.view_as(logits)[:, -1],
+                                              ids.view_as(logits)[:, -1])
+        drafts, bonus_ids = processor.filter_spec_logits(logits, bonus)
+        torch.testing.assert_close(drafts, expected[:, :-1], atol=0, rtol=0)
+        torch.testing.assert_close(bonus_ids, expected_ids, atol=0, rtol=0)
+        torch.testing.assert_close(logits, original, atol=0, rtol=0)
+    assert launches == [width] * 5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+                    reason='requires SM90')
+def test_spec_topp_nonfinite_and_dispatch():
+    from lmdeploy.pytorch.kernels.cuda.spec_topp import _supports_scan, try_spec_topp
+
+    if not _supports_scan():
+        pytest.skip('requires a verified ATen scan implementation')
+    rows, vocab = 6, 65537
+    logits = torch.randn(1, rows, vocab, dtype=torch.bfloat16, device='cuda')
+    top_p = torch.full((rows,), 0.95, device='cuda')
+    assert try_spec_topp(logits[:, :, :1024], top_p) is None
+    assert try_spec_topp(logits[:, :1], top_p[:1]) is None
+    assert try_spec_topp(logits, top_p[::2]) is None
+    assert try_spec_topp(logits, top_p.double()) is None
+    assert try_spec_topp(logits.half(), top_p) is None
+    logits[0, 0].fill_(-torch.inf)
+    logits[0, 1, 1234] = torch.inf
+    logits[0, 2, 49] = torch.nan
+    logits[0, -1, 25] = torch.nan
+    processor = FusedLogitsProcessor(SamplingInputs(batch_size=rows, max_top_k=0, top_p=top_p))
+    scores, ids = processor._filter_sorted_logits(logits[0])
+    drafts, bonus, bonus_ids = try_spec_topp(logits, top_p)
+    expected = torch.empty_like(scores).scatter_(1, ids, scores)
+    torch.testing.assert_close(drafts[0], expected[:-1], atol=0, rtol=0, equal_nan=True)
+    torch.testing.assert_close(bonus[0], scores[-1], atol=0, rtol=0, equal_nan=True)
+    assert torch.equal(bonus_ids[0], ids[-1])

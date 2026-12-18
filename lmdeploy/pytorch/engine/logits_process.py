@@ -528,8 +528,16 @@ class FusedLogitsProcessor:
         inputs = self.sampling_inputs
         batch, width, _ = logits.shape
         bonus = FusedLogitsProcessor(bonus_inputs)
-        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
-            return logits[:, :-1], bonus.sampling(logits[:, -1])
+        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.min_p is None:
+            if inputs.top_p is None:
+                return logits[:, :-1], bonus.sampling(logits[:, -1])
+            if logits.is_cuda and torch.version.cuda is not None and logits.dtype == torch.bfloat16:
+                from lmdeploy.pytorch.kernels.cuda.spec_topp import try_spec_topp
+
+                filtered = try_spec_topp(logits, inputs.top_p)
+                if filtered is not None:
+                    drafts, scores, indices = filtered
+                    return drafts, bonus._sample_sorted(logits[:, -1], scores, indices)
 
         scores, indices = self._filter_sorted_logits(logits.flatten(0, 1))
         scores = scores.view(batch, width, -1)
