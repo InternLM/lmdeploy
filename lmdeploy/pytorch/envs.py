@@ -133,6 +133,7 @@ with set_envs():
 
     # executor
     executor_backend = os.getenv('LMDEPLOY_EXECUTOR_BACKEND', None)
+    ray_local_ipc = env_to_bool('LMDEPLOY_RAY_LOCAL_IPC', True)
 
     # PD transfer - passed to Ray workers
     os.getenv('LMDEPLOY_PD_TRANSFER_THREADS', None)
