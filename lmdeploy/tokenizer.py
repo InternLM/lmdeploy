@@ -533,6 +533,29 @@ class Tokenizer:
         """
         return self.model.decode(t, offset, skip_special_tokens)
 
+    def detokenize_context(self, prompt: list[int], skip_special_tokens: bool) -> list[int]:
+        """Copy just the prompt context needed to decode the first PD chunk.
+
+        A plain ByteLevel decoder concatenates token bytes and decodes UTF-8. A character straddling the cut can consume
+        at most three bytes after it. With four or more visible bytes the cut can only change a common prefix of the two
+        strings compared by detokenize_incrementally.
+        """
+        if len(prompt) > 16 and type(self.model) is HuggingFaceTokenizer:
+            from tokenizers.decoders import ByteLevel
+            from transformers import PreTrainedTokenizerFast
+
+            hf = self.model.model
+            # Tokenizers with custom conversion, normalization or chained
+            # decoders can still depend on the full context.
+            if type(hf) is PreTrainedTokenizerFast and isinstance(hf.backend_tokenizer.decoder, ByteLevel):
+                tail = prompt[-16:]
+                pieces = hf.convert_ids_to_tokens(tail, skip_special_tokens=skip_special_tokens)
+                # Each visible character represents at least one byte. The
+                # last 16 ids may include skipped special or unknown tokens.
+                if sum(len(piece) for piece in pieces if piece) >= 4:
+                    return tail
+        return prompt.copy()
+
     def detokenize_incrementally(self,
                                  all_input_ids: Sequence[int],
                                  state: DetokenizeState,
