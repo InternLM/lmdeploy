@@ -483,24 +483,50 @@ def normalize_gptq_weights(iterator,
                                       group_counts=group_counts)
 
 
+def _index_shards_present(model_path: str, index_name: str) -> bool:
+    """Return True when an index file maps a non-empty set of existing shards."""
+    index_path = osp.join(model_path, index_name)
+    try:
+        with open(index_path, encoding='utf-8') as f:
+            weight_map = json.load(f).get('weight_map')
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    if not isinstance(weight_map, dict) or not weight_map:
+        return False
+    return all(isinstance(fname, str) and osp.isfile(osp.join(model_path, fname)) for fname in set(weight_map.values()))
+
+
 def _get_weight_type(model_path: str, use_safetensors: bool = None):
-    """Get weight type."""
+    """Get weight type, preferring valid shard index files over single files.
+
+    Some checkpoints (e.g. ``RedHatAI/Qwen3.8-27B-INT4``) ship both
+    ``model.safetensors`` and a companion shard such as
+    ``model_mtp.safetensors`` listed together in
+    ``model.safetensors.index.json``. Checking the index first matches
+    ``sleep_utils`` and the Run:ai streaming path so companion shards are not
+    silently ignored. When both a single file and an index exist, a stale index
+    referencing missing shards falls back to the single file.
+    """
     weight_type = None
     is_sharded = False
-    if use_safetensors is not False and osp.isfile(osp.join(model_path, SAFE_WEIGHTS_NAME)):
-        # Load from a safetensors checkpoint
-        weight_type = 'safetensors'
-    elif use_safetensors is not False and osp.isfile(osp.join(model_path, SAFE_WEIGHTS_INDEX_NAME)):
+    has_safe_file = use_safetensors is not False and osp.isfile(osp.join(model_path, SAFE_WEIGHTS_NAME))
+    has_safe_index = use_safetensors is not False and osp.isfile(osp.join(model_path, SAFE_WEIGHTS_INDEX_NAME))
+    has_pt_file = osp.isfile(osp.join(model_path, WEIGHTS_NAME))
+    has_pt_index = osp.isfile(osp.join(model_path, WEIGHTS_INDEX_NAME))
+    if has_safe_index and (not has_safe_file or _index_shards_present(model_path, SAFE_WEIGHTS_INDEX_NAME)):
         # Load from a sharded safetensors checkpoint
         weight_type = 'safetensors'
         is_sharded = True
-    elif osp.isfile(osp.join(model_path, WEIGHTS_NAME)):
-        # Load from a PyTorch checkpoint
-        weight_type = 'pytorch'
-    elif osp.isfile(osp.join(model_path, WEIGHTS_INDEX_NAME)):
+    elif has_safe_file:
+        # Load from a safetensors checkpoint
+        weight_type = 'safetensors'
+    elif has_pt_index and (not has_pt_file or _index_shards_present(model_path, WEIGHTS_INDEX_NAME)):
         # Load from a sharded PyTorch checkpoint
         weight_type = 'pytorch'
         is_sharded = True
+    elif has_pt_file:
+        # Load from a PyTorch checkpoint
+        weight_type = 'pytorch'
     else:
         raise RuntimeError('Unknown weight type.')
 
@@ -710,6 +736,26 @@ class ModelWeightLoader:
                 ct_state['repack_device'] = repack_dev
         gptq_state = new_gptq_normalize_state() if run_gptq else None
         known_qzeros_prefixes = self._get_qzeros_prefixes(paths) if (run_gptq and sym) else None
+        named_params_fn = getattr(model, 'named_parameters', None) if run_ct else None
+        named_buffers_fn = getattr(model, 'named_buffers', None) if run_ct else None
+        if callable(named_params_fn) or callable(named_buffers_fn):
+            ct_declared_names = set()
+            if callable(named_params_fn):
+                ct_declared_names.update(n for n, _ in named_params_fn())
+            if callable(named_buffers_fn):
+                ct_declared_names.update(n for n, _ in named_buffers_fn())
+        else:
+            ct_declared_names = None
+        skipped_kv_scales = 0
+
+        def _skip_unused_ct_kv_scales(iterator):
+            nonlocal skipped_kv_scales
+            for name, tensor in iterator:
+                if (name.endswith(('.k_scale', '.v_scale')) and isinstance(tensor, torch.Tensor)
+                        and tensor.numel() == 1 and name not in ct_declared_names):
+                    skipped_kv_scales += 1
+                    continue
+                yield name, tensor
         for path in tqdm(paths, desc='Loading weights from safetensors', disable=disable_tqdm):
             weights_iterator = self._get_weights_iterator(path)
             if callable(is_unused):
@@ -734,6 +780,8 @@ class ModelWeightLoader:
                     clone_staged=False,
                     known_qzeros_prefixes=known_qzeros_prefixes)
             weights_iterator = self._rename_weights_iterator(weights_iterator, model)
+            if ct_declared_names is not None:
+                weights_iterator = _skip_unused_ct_kv_scales(weights_iterator)
             if len(dummy_prefix) > 0:
                 weights_iterator = self._skip_dummy_iterator(weights_iterator, dummy_prefix)
             model.load_weights(weights_iterator)
@@ -751,6 +799,12 @@ class ModelWeightLoader:
                 model.load_weights(leftover)
         if run_ct:
             finalize_ct_weights(ct_state)
+            if skipped_kv_scales > 0 and rank == 0:
+                logger.warning(
+                    'Ignored %d compressed-tensors scalar KV-cache scale tensor(s) '
+                    '(k_scale/v_scale) not declared as model parameters; PyTorch Engine '
+                    'keeps KV cache unquantized by default and uses fixed 1.0 scales when '
+                    'FP8 KV cache is enabled.', skipped_kv_scales)
         if device is not None:
             model.to(device)
 

@@ -419,3 +419,78 @@ def test_loader_skips_unused_shards_and_keys_before_ct_normalize(monkeypatch):
         'mtp.layers.0.norm.weight',
     }
 
+
+def test_get_weight_type_prefers_index_over_single_file(tmp_path):
+    """Valid index files win over single-file defaults; stale indexes fall back."""
+    import json
+
+    from lmdeploy.pytorch.weight_loader import model_weight_loader as mwl
+
+    (tmp_path / 'model.safetensors').write_bytes(b'')
+    assert mwl._get_weight_type(str(tmp_path)) == ('safetensors', False)
+
+    # Stale index pointing at a missing shard falls back to the single file.
+    (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {'a': 'missing.safetensors'}}))
+    assert mwl._get_weight_type(str(tmp_path)) == ('safetensors', False)
+
+    # Valid index listing existing shards wins over model.safetensors.
+    (tmp_path / 'model_mtp.safetensors').write_bytes(b'')
+    (tmp_path / 'model.safetensors.index.json').write_text(
+        json.dumps({'weight_map': {'a': 'model.safetensors', 'b': 'model_mtp.safetensors'}}))
+    assert mwl._get_weight_type(str(tmp_path)) == ('safetensors', True)
+
+    pt_dir = tmp_path / 'pt'
+    pt_dir.mkdir()
+    (pt_dir / 'pytorch_model.bin').write_bytes(b'')
+    assert mwl._get_weight_type(str(pt_dir)) == ('pytorch', False)
+    (pt_dir / 'pytorch_model.bin.index.json').write_text(json.dumps({'weight_map': {'a': 'pytorch_model.bin'}}))
+    assert mwl._get_weight_type(str(pt_dir)) == ('pytorch', True)
+
+
+def test_loader_skips_undeclared_ct_scalar_kv_scales_and_keeps_declared(caplog):
+    """Undeclared scalar k_scale/v_scale in CT checkpoints are skipped with one warning."""
+    import logging
+
+    from lmdeploy.pytorch.weight_loader import model_weight_loader as mwl
+
+    items = [
+        ('layers.0.self_attn.k_scale', torch.tensor([0.02], dtype=torch.bfloat16)),
+        ('layers.0.self_attn.v_scale', torch.tensor([0.03], dtype=torch.bfloat16)),
+        ('layers.0.self_attn.declared.k_scale', torch.tensor([0.04], dtype=torch.bfloat16)),
+        ('layers.0.self_attn.buf.v_scale', torch.tensor([0.05], dtype=torch.bfloat16)),
+        ('layers.0.self_attn.non_scalar.k_scale', torch.ones(2)),
+        ('layers.0.norm.weight', torch.ones(4)),
+    ]
+    loaded = {}
+
+    class _Model(torch.nn.Module):
+        def named_parameters(self, prefix='', recurse=True, remove_duplicate=True):
+            return iter([('layers.0.self_attn.declared.k_scale', torch.nn.Parameter(torch.ones(1)))])
+
+        def named_buffers(self, prefix='', recurse=True, remove_duplicate=True):
+            return iter([('layers.0.self_attn.buf.v_scale', torch.ones(1))])
+
+        def load_weights(self, it):
+            for k, v in it:
+                loaded[k] = v
+
+    loader = mwl.ModelWeightLoader.__new__(mwl.ModelWeightLoader)
+    loader.model_path = '/fake'
+    loader._runai_uri = None
+    loader._prefix = None
+    loader._weight_type = 'safetensors'
+    loader._weight_map = None
+    loader._shard_paths = ('/fake/s0.safetensors', )
+    loader._get_weights_iterator = lambda _p: iter(items)
+
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        loader.load_model_weights(_Model(), device=None, normalize_ct=True, normalize_quant=True)
+    assert set(loaded) == {
+        'layers.0.self_attn.declared.k_scale',
+        'layers.0.self_attn.buf.v_scale',
+        'layers.0.self_attn.non_scalar.k_scale',
+        'layers.0.norm.weight',
+    }
+    assert any('Ignored 2 compressed-tensors scalar KV-cache scale' in rec.message for rec in caplog.records)
+
+
