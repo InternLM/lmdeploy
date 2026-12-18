@@ -1158,7 +1158,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 )
                 selected_groups = kpool_select_groups_cuda(
                     logits,
-                    group_lengths,
+                    # Reuse the int32 copy made once for all decode layers.
+                    kpool_metadata.context_lens.view(-1) if kpool_metadata is not None else group_lengths,
                     group_topk=self.index_topk // self.index_kpool,
                 )
                 logical_indices = selected_groups
