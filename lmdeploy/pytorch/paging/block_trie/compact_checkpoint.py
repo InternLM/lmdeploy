@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import numpy as np
-
 from lmdeploy.pytorch.messages import SchedulerSequence
 
 from ..compact_state import SSMStateManager, StateAccess, StateBank, StateReference
@@ -405,7 +403,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             if checkpoint.state_reference.producing:
                 pending.append(checkpoint)
             else:
-                self._allocator.free(np.array([checkpoint.frozen_block_id], dtype=np.int64))
+                self._free_frozen_block(checkpoint.frozen_block_id)
         self._retired_tails = pending
         for node, checkpoint in tuple(self._failed_nodes.items()):
             if node.state_checkpoint is not checkpoint:
@@ -501,7 +499,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         reference = owner.reserve_checkpoint(bank, step)
         try:
             tail = (-1 if checkpoint_anchor_step(step, self._block_size) == step else
-                    int(self._allocator.allocate(1, 'gpu')[0]))
+                    self._allocate_frozen_block())
         except Exception:
             owner.cancel_checkpoint(reference)
             raise
@@ -562,4 +560,4 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             if reference.producing:
                 self._retired_tails.append(checkpoint)
             else:
-                self._allocator.free(np.array([checkpoint.frozen_block_id], dtype=np.int64))
+                self._free_frozen_block(checkpoint.frozen_block_id)

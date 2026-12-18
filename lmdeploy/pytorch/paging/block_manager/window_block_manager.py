@@ -3,6 +3,7 @@ import numpy as np
 
 from ...block import LogicalTokenBlocks
 from ...messages import SchedulerSequence
+from ..block_pool.contracts import HOLDER_KIND_SEQ, HolderRef
 from .default_block_manager import DefaultBlockManager
 
 BlockTable = np.ndarray
@@ -93,6 +94,7 @@ class WindowBlockManager(DefaultBlockManager):
         num_drop_blocks = _num_blocks_to_drop(msg, self.window_size)
         num_required_blocks = self.num_required_blocks(msg, prealloc_size)
         msg.num_ignored_history += num_drop_blocks * msg.block_size
+        seq_holder = HolderRef(HOLDER_KIND_SEQ, msg.seq_id)
 
         droped_blocks = __get_droped_blocks(num_drop_blocks)
 
@@ -101,9 +103,9 @@ class WindowBlockManager(DefaultBlockManager):
                 num_required_blocks, droped_blocks = __reuse_droped_blocks(num_required_blocks, num_drop_blocks,
                                                                            droped_blocks)
             if num_required_blocks > 0:
-                blocks = self.allocator.allocate(num_required_blocks, 'gpu')
+                blocks = self.allocator.allocate(num_required_blocks, 'gpu', holder=seq_holder)
                 logical_blocks.append(blocks)
 
         # drop unused blocks
         if droped_blocks is not None:
-            self.allocator.free(droped_blocks)
+            self.allocator.free(droped_blocks, holder=seq_holder)

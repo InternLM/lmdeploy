@@ -401,11 +401,13 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
                 (num_linear_layers, conv_dim,
                  conv_kernel_size - 1 if config.state_cache_is_indexed else conv_kernel_size + num_spec_tokens),
                 torch.bfloat16,
+                family='conv',
             ),
             StateCacheSpec(
                 GLM5_KDA_RECURRENT_STATE,
                 (num_linear_layers, *ring_shape, local_heads, head_dim, head_dim),
                 torch.float32,
+                family='rec',
             ),
             StateCacheSpec(
                 GLM5_KPOOL_TAIL_K_STATE,
@@ -417,6 +419,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
                 # the incomplete pool is empty at restore. Keep the runtime
                 # raw ring for chunk continuation and speculative rejection.
                 prefix_checkpoint=False,
+                family='aux',
             ),
             StateCacheSpec(
                 GLM5_KPOOL_TAIL_SCORE_STATE,
@@ -425,6 +428,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
                 torch.bfloat16,
                 store_cacheable=False,
                 prefix_checkpoint=False,
+                family='aux',
             ),
         ]
         # Scheduler compatibility: named specs own allocation, while this

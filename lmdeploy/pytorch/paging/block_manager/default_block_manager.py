@@ -3,6 +3,7 @@
 import numpy as np
 
 from ...messages import SchedulerSequence
+from ..block_pool.contracts import HOLDER_KIND_SEQ, HolderRef
 from .base_block_manager import BaseBlockManager
 
 
@@ -52,12 +53,12 @@ class DefaultBlockManager(BaseBlockManager):
         logical_blocks = msg.logical_blocks
         num_required_blocks = self.num_required_blocks(msg, prealloc_size)
         if num_required_blocks > 0:
-            blocks = self.allocator.allocate(num_required_blocks, 'gpu')
+            blocks = self.allocator.allocate(num_required_blocks, 'gpu', holder=HolderRef(HOLDER_KIND_SEQ, msg.seq_id))
             logical_blocks.append(blocks)
 
     def free(self, msg: SchedulerSequence):
         """Free all physical blocks allocated for the session."""
-        self.allocator.free(msg.logical_blocks.get_real_blocks())
+        self.allocator.free(msg.logical_blocks.get_real_blocks(), holder=HolderRef(HOLDER_KIND_SEQ, msg.seq_id))
         msg.logical_blocks.reset()
 
     def try_swap_out(self, msg: SchedulerSequence):
@@ -67,7 +68,6 @@ class DefaultBlockManager(BaseBlockManager):
         cpu_mem_offset = self.allocator.cpu_mem_offset()
         phy_blocks = self.allocator.get_physical_blocks(logical_blocks)
         cpu_allocator = self.allocator.get_phy_allocator('cpu')
-        gpu_allocator = self.allocator.get_phy_allocator('gpu')
 
         def _can_swap():
             """Check swap."""
@@ -97,7 +97,8 @@ class DefaultBlockManager(BaseBlockManager):
             old_blocks = phy_blocks
             swap_map = dict(zip(old_blocks, new_blocks - self.num_gpu_blocks))
 
-            gpu_allocator.free(old_blocks)
+            seq_holder = HolderRef(HOLDER_KIND_SEQ, msg.seq_id)
+            self.allocator.release_gpu_physical(old_blocks, holder=seq_holder)
             self.allocator.update_phy_map(logical_blocks.get_real_blocks(), new_blocks)
             return True, swap_map
 
@@ -113,7 +114,6 @@ class DefaultBlockManager(BaseBlockManager):
         cpu_mem_offset = self.allocator.cpu_mem_offset()
         phy_blocks = self.allocator.get_physical_blocks(logical_blocks)
         cpu_allocator = self.allocator.get_phy_allocator('cpu')
-        gpu_allocator = self.allocator.get_phy_allocator('gpu')
 
         def _can_swap():
             """Check swap."""
@@ -138,7 +138,8 @@ class DefaultBlockManager(BaseBlockManager):
 
         def _do_swap():
             """Perform swap."""
-            new_blocks = gpu_allocator.allocate(len(logical_blocks))
+            seq_holder = HolderRef(HOLDER_KIND_SEQ, msg.seq_id)
+            new_blocks = self.allocator.reserve_gpu_physical(len(logical_blocks), holder=seq_holder)
 
             old_blocks = phy_blocks
             swap_map = dict(zip(old_blocks - self.num_gpu_blocks, new_blocks))

@@ -16,6 +16,7 @@ from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest, PDHandoff
 from lmdeploy.pytorch.disagg.messages import PDReceiveRequest
 from lmdeploy.pytorch.messages import UpdateTokenMode
 
+from .block_pool.contracts import HOLDER_KIND_TRANSFER, HolderRef
 from .compact_state import SSMStateManager, StateAccess
 
 logger = get_logger('lmdeploy')
@@ -47,6 +48,7 @@ class PDExport:
     published_at: float = field(default_factory=monotonic)
     renewed_at: float = field(default_factory=monotonic)
     reason: str = ''
+    pin_holder: HolderRef | None = None
 
 
 @dataclass
@@ -68,6 +70,7 @@ class PDReceive:
     cancelled: str = ''
     failed_at: float | None = None
     error: str = ''
+    pin_holder: HolderRef | None = None
 
     @property
     def quarantined(self):
@@ -99,6 +102,7 @@ class PDCoordinator:
         if self.max_pending_receives <= 0 or not 0 < self.queue_timeout < float('inf'):
             raise ValueError('PD pending receive limit and queue timeout must be positive and finite.')
         self.forced_releases = 0
+        self._next_pin_id = 0
         # External prefix statistics include P-to-D tokens not already present in D's local prefix.
         self.external_prefix_cache_queries = 0
         self.external_prefix_cache_hits = 0
@@ -142,8 +146,11 @@ class PDCoordinator:
         request.state_id, request.auxiliary_id, request.legacy_state_id = state_id, auxiliary_id, legacy_id
         request.deadline = time() + self.transfer_timeout
         blocks = seq.logical_blocks.get_real_blocks().copy()
-        self.block_manager.pin_logical_blocks(blocks)
+        pin_holder = HolderRef(HOLDER_KIND_TRANSFER, self._next_pin_id)
+        self._next_pin_id += 1
+        self.block_manager.pin_logical_blocks(blocks, holder=pin_holder)
         receive.logical_blocks, receive.state_access = blocks, access
+        receive.pin_holder = pin_holder
         receive.external_tokens = external_tokens
         receive.changed.set()
         # Count the eligible external span at admission; only completed receives count as hits.
@@ -215,7 +222,7 @@ class PDCoordinator:
         elif receive.request.legacy_state_id is not None:
             self.state_manager.free_state(receive.request.legacy_state_id)
         if receive.logical_blocks is not None:
-            self.block_manager.release_logical_blocks(receive.logical_blocks)
+            self.block_manager.release_logical_blocks(receive.logical_blocks, holder=receive.pin_holder)
         del self.receives[receive.sequence.seq_id]
 
     def publish(self, seq, cache_schema, state_ids, *, attn_tp=1,
@@ -262,8 +269,11 @@ class PDCoordinator:
                 raise ValueError('Worker export state is not owned by the frozen request bank.')
         elif legacy is not None:
             self.state_manager.retain_state(legacy)
-        self.block_manager.pin_logical_blocks(blocks)
-        self.exports[handoff.transfer_id] = PDExport(seq, handoff, blocks, access)
+        pin_holder = HolderRef(HOLDER_KIND_TRANSFER, self._next_pin_id)
+        self._next_pin_id += 1
+        self.block_manager.pin_logical_blocks(blocks, holder=pin_holder)
+        export = PDExport(seq, handoff, blocks, access, pin_holder=pin_holder)
+        self.exports[handoff.transfer_id] = export
         self._export_by_sequence[seq.seq_id] = handoff.transfer_id
         logger.info('PD export published: transfer_id=%s session_id=%s seq_id=%s engine_epoch=%s '
                     'prompt_tokens=%s block_count=%s', handoff.transfer_id, seq.session_id, seq.seq_id,
@@ -444,7 +454,7 @@ class PDCoordinator:
 
     def _release_export(self, export, *, reason):
         """Release this export's cache holds and return its sequence."""
-        self.block_manager.release_logical_blocks(export.logical_blocks)
+        self.block_manager.release_logical_blocks(export.logical_blocks, holder=export.pin_holder)
         if export.state_access is not None:
             self.state_manager.complete(export.state_access)
         elif export.handoff.legacy_state_id is not None:

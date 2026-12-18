@@ -2,6 +2,7 @@
 import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from lmdeploy.messages import QuantPolicy
@@ -148,3 +149,137 @@ def test_fa3_speculative_decode_uses_normalized_disabled_softcap():
 
     assert output.shape == (2, 2, 2, 8)
     assert captured['softcap'] == 0.0
+
+
+def _spec_decode_metadata(kv_seqlens, block_offsets, device='cuda'):
+    """Metadata shape mirrors
+    test_fa3_speculative_decode_uses_normalized_disabled_softcap."""
+    return SimpleNamespace(
+        quant_policy=QuantPolicy.NONE,
+        block_offsets=block_offsets.to(device=device, dtype=torch.int32),
+        kv_seqlens=torch.tensor(kv_seqlens, dtype=torch.int64, device=device),
+        scheduler_metadata=None,
+        kernel_metadata=(),
+    )
+
+
+def _make_spec_impl(scale):
+    impl = FA3Impl.__new__(FA3Impl)
+    impl.scale = scale
+    impl.causal = True
+    impl.sliding_window = None
+    impl.logit_softcapping = 0.0
+    impl._step_meta_group = None
+    impl.block_anchor_window = None
+    from lmdeploy.pytorch.third_party.flash_attn_interface import flash_attn_with_kvcache
+    impl.flash_attn_with_kvcache_v3 = flash_attn_with_kvcache
+    return impl
+
+
+def _fill_paged_cache(k_cache, v_cache, block_offsets, full_k, full_v, kv_seqlens, block_size):
+    """Write per-request full sequences into paged caches."""
+    for b, offsets in enumerate(block_offsets):
+        for block_id, page in enumerate(offsets):
+            start = block_id * block_size
+            size = min(block_size, kv_seqlens[b] - start)
+            if size <= 0:
+                break
+            k_cache[page, :size] = full_k[b, start:start + size]
+            v_cache[page, :size] = full_v[b, start:start + size]
+
+
+def _fp32_causal_reference(query, full_k, full_v, kv_seqlens, width, scale):
+    """Standard causal attention reference.
+
+    Query token i of request b sits at absolute position kv_seqlens[b] - width + i;
+    the draft tokens are already written into the KV cache, so kv_seqlens includes
+    them and the causal window is [0, pos_i].
+    """
+    B = query.size(0)
+    outputs = []
+    for b in range(B):
+        kv_len = int(kv_seqlens[b])
+        k = full_k[b, :kv_len].double()
+        v = full_v[b, :kv_len].double()
+        num_heads_q = query.size(-2)
+        if full_k.size(2) != num_heads_q:
+            k = k.repeat_interleave(num_heads_q // full_k.size(2), dim=1)
+            v = v.repeat_interleave(num_heads_q // full_v.size(2), dim=1)
+        q = query[b].double()
+        logits = torch.einsum('qhd,khd->hqk', q, k) * scale
+        pos = kv_len - width + torch.arange(width, device=query.device)
+        mask = torch.arange(kv_len, device=query.device)[None, :] > pos[:, None]
+        logits = logits.masked_fill(mask[None, :, :], float('-inf'))
+        probs = torch.softmax(logits, dim=-1)
+        outputs.append(torch.einsum('hqk,khd->qhd', probs, v))
+    return torch.stack(outputs, dim=0)
+
+
+@pytest.mark.parametrize('width', [2, 4])
+def test_speculative_decode_strided_page_major_view_matches_contiguous(width):
+    pytest.importorskip('flash_attn_interface')
+
+    B, Hq, Hk, D, P = 2, 8, 2, 128, 64
+    kv_seqlens = [70, 33]
+    block_offsets = [[3, 7], [11, 0]]
+    num_pages = int(max(max(row) for row in block_offsets)) + 1
+    scale = 1.0 / D**0.5
+    gen = torch.Generator(device='cuda').manual_seed(42)
+
+    query = torch.randn((B * width, Hq, D), device='cuda', dtype=torch.bfloat16, generator=gen)
+    full_k = torch.randn((B, B * P, Hk, D), device='cuda', dtype=torch.bfloat16, generator=gen)
+    full_v = torch.randn((B, B * P, Hk, D), device='cuda', dtype=torch.bfloat16, generator=gen)
+
+    # Contiguous layout.
+    k_cache = full_k.new_zeros((num_pages, P, Hk, D))
+    v_cache = full_v.new_zeros((num_pages, P, Hk, D))
+    _fill_paged_cache(k_cache, v_cache, block_offsets, full_k, full_v, kv_seqlens, P)
+
+    impl = _make_spec_impl(scale)
+    metadata = _spec_decode_metadata(kv_seqlens, torch.tensor(block_offsets))
+    out_contig = impl._decoding_speculative(query, k_cache, v_cache, metadata, max_q_seqlen=width)
+    assert out_contig.shape == (B, width, Hq, D)
+
+    # Strided page-major view: pages of the k layer and v layer are interleaved
+    # inside one unified block pool, so each layer's cache is a non-contiguous
+    # strided view over the pool instead of a dense tensor.
+    pool = torch.zeros((num_pages, 2, P, Hk, D), device='cuda', dtype=torch.bfloat16)
+    k_strided = torch.as_strided(pool, (num_pages, P, Hk, D), (2 * P * Hk * D, Hk * D, D, 1))
+    v_strided = torch.as_strided(
+        pool, (num_pages, P, Hk, D), (2 * P * Hk * D, Hk * D, D, 1), storage_offset=P * Hk * D)
+    k_strided.copy_(k_cache)
+    v_strided.copy_(v_cache)
+    assert not k_strided.is_contiguous() and not v_strided.is_contiguous()
+
+    out_strided = impl._decoding_speculative(query, k_strided, v_strided, metadata, max_q_seqlen=width)
+    assert out_strided.shape == (B, width, Hq, D)
+    assert torch.equal(out_strided, out_contig)
+
+
+def test_speculative_decode_matches_fp32_reference():
+    pytest.importorskip('flash_attn_interface')
+
+    B, Hq, Hk, D, P = 2, 8, 2, 128, 64
+    width = 2
+    kv_seqlens = [70, 33]
+    block_offsets = [[3, 7], [11, 0]]
+    num_pages = int(max(max(row) for row in block_offsets)) + 1
+    scale = 1.0 / D**0.5
+    gen = torch.Generator(device='cuda').manual_seed(1234)
+
+    query = torch.randn((B * width, Hq, D), device='cuda', dtype=torch.bfloat16, generator=gen)
+    full_k = torch.randn((B, kv_seqlens[0], Hk, D), device='cuda', dtype=torch.bfloat16, generator=gen)
+    full_v = torch.randn((B, kv_seqlens[0], Hk, D), device='cuda', dtype=torch.bfloat16, generator=gen)
+
+    k_cache = full_k.new_zeros((num_pages, P, Hk, D))
+    v_cache = full_v.new_zeros((num_pages, P, Hk, D))
+    _fill_paged_cache(k_cache, v_cache, block_offsets, full_k, full_v, kv_seqlens, P)
+
+    impl = _make_spec_impl(scale)
+    metadata = _spec_decode_metadata(kv_seqlens, torch.tensor(block_offsets))
+    output = impl._decoding_speculative(query, k_cache, v_cache, metadata, max_q_seqlen=width)
+
+    reference = _fp32_causal_reference(query.view(B, width, Hq, D), full_k, full_v, kv_seqlens, width, scale)
+    diff = (output.double() - reference).abs()
+    assert torch.allclose(output.double(), reference, atol=2e-2, rtol=1e-2), \
+        f'max abs diff {diff.max().item()}'

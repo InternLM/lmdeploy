@@ -12,6 +12,7 @@ from lmdeploy.pytorch.kv_connector.base import KVConnectorStepInput
 from lmdeploy.pytorch.long_context import get_decode_save_step
 from lmdeploy.pytorch.messages import SchedulerSequence
 
+from .block_pool.contracts import HOLDER_KIND_CHECKPOINT, HolderRef
 from .compact_state import SSMStateManager, StateReference
 
 if TYPE_CHECKING:
@@ -35,6 +36,7 @@ class _Snapshot:
     blocks: np.ndarray
     copy_index: int
     reference: StateReference | None = None
+    pin_id: int = 0
 
 
 class DecodeCheckpointCoordinator:
@@ -53,6 +55,7 @@ class DecodeCheckpointCoordinator:
         self.connector = connector
         self.save_coordinator = save_coordinator
         self._next_id = 0
+        self._next_pin_id = 0
         self._batches: dict[int, list[_Snapshot]] = {}
 
     def prepare(self, running: list[SchedulerSequence], inputs: 'ModelInputs | None',
@@ -104,10 +107,12 @@ class DecodeCheckpointCoordinator:
                 if reference is None:
                     continue
                 blocks = seq.logical_blocks.get_real_blocks()[:step // self.block_trie.block_size].copy()
-                self.block_manager.pin_logical_blocks(blocks)
+                pin_id = self._next_pin_id
+                self._next_pin_id += 1
+                self.block_manager.pin_logical_blocks(blocks, holder=HolderRef(HOLDER_KIND_CHECKPOINT, pin_id))
                 snapshots.append(_Snapshot(seq, seq.input_end_pos, step, int(seq.logical_state),
                                            reference.unit_id if local else -1, reference.unit_id if store else -1,
-                                           blocks, len(copies), reference))
+                                           blocks, len(copies), reference, pin_id))
                 # The worker resolves the exact source unit from its verified output table.
                 copies.append((row, step, -1, reference.unit_id))
                 continue
@@ -119,9 +124,11 @@ class DecodeCheckpointCoordinator:
             blocks = seq.logical_blocks.get_real_blocks()[:step // self.block_trie.block_size].copy()
             source = int(seq.logical_state)
             self.state_manager.retain_state(source)
-            self.block_manager.pin_logical_blocks(blocks)
+            pin_id = self._next_pin_id
+            self._next_pin_id += 1
+            self.block_manager.pin_logical_blocks(blocks, holder=HolderRef(HOLDER_KIND_CHECKPOINT, pin_id))
             snapshots.append(_Snapshot(seq, seq.input_end_pos, step, source, local_slot,
-                                       store_slot, blocks, len(copies)))
+                                       store_slot, blocks, len(copies), pin_id=pin_id))
             for slot in (local_slot, store_slot):
                 if slot >= 0:
                     copies.append((row, step, source, slot))
@@ -181,13 +188,14 @@ class DecodeCheckpointCoordinator:
         self._batches.clear()
 
     def _release(self, snapshot: _Snapshot) -> None:
+        pin_holder = HolderRef(HOLDER_KIND_CHECKPOINT, snapshot.pin_id)
         if snapshot.reference is not None:
             self.state_manager.release_reference(snapshot.reference)
-            self.block_manager.release_logical_blocks(snapshot.blocks)
+            self.block_manager.release_logical_blocks(snapshot.blocks, holder=pin_holder)
             return
         if snapshot.local_slot >= 0:
             self.state_manager.free_checkpoint_state(snapshot.local_slot)
         if snapshot.store_slot >= 0:
             self.connector.release_decode_snapshot(snapshot.store_slot)
         self.state_manager.free_state(snapshot.source)
-        self.block_manager.release_logical_blocks(snapshot.blocks)
+        self.block_manager.release_logical_blocks(snapshot.blocks, holder=pin_holder)
