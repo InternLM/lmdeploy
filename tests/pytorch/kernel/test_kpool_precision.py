@@ -97,7 +97,7 @@ def test_model_bf16_selection_matches_cache_precision(
     query = torch.randn(3, 32, 128, dtype=activation_dtype)
     head_gate = torch.randn(3, 32)
     forbidden = Mock(side_effect=AssertionError('BF16 selection must skip FP8 preparation'))
-    indexer = SimpleNamespace(cache_dtype=torch.bfloat16, softmax_scale=128**-0.5,
+    indexer = SimpleNamespace(cache_dtype=torch.bfloat16, paged_bf16_cache=False, softmax_scale=128**-0.5,
                               project_query=lambda _: query.unsqueeze(0),
                               project_head_gate=lambda _: head_gate.unsqueeze(0), quantize_fp8=forbidden)
     expected = torch.zeros(3, 2051, dtype=torch.int32)
