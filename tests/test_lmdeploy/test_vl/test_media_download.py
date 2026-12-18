@@ -1,8 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Exercise the real requests/urllib3 streaming and redirect machinery."""
 import gzip
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from threading import Thread
 from unittest.mock import Mock
+from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -192,3 +195,154 @@ def test_invalid_budget_does_not_start_download(transport, budget):
     with pytest.raises(ValueError, match='max_download_bytes'):
         load(Mock(), max_download_bytes=budget)
     assert not transport.requests
+
+
+def test_default_download_rejects_declared_2gib_without_reading_body(transport):
+    transport.replies = [(200, {'Content-Length': str(2 * 1024**3)}, b'0' * 131072)]
+    decoder = Mock()
+    with pytest.raises(ValueError, match='byte limit'):
+        load(decoder)
+    assert transport.bodies[0].bytes_read == 0
+    assert transport.bodies[0].closed and transport.closed
+    decoder.load_bytes.assert_not_called()
+
+
+@pytest.mark.parametrize('headers', [
+    {}, {'Content-Length': 'invalid'}, {'Transfer-Encoding': 'chunked'},
+    {'Content-Length': '1', 'Transfer-Encoding': 'chunked'},
+])
+def test_default_download_stops_unknown_length_stream_at_env_cap(transport, monkeypatch, headers):
+    monkeypatch.setenv('LMDEPLOY_MEDIA_MAX_BYTES', str(1024**2))
+    transport.replies = [(200, headers, b'x' * (3 * 1024**2))]
+    decoder = Mock()
+    with pytest.raises(ValueError, match='byte limit'):
+        load(decoder)
+    assert 1024**2 < transport.bodies[0].bytes_read <= 1024**2 + 65536
+    assert transport.bodies[0].closed and transport.closed
+    decoder.load_bytes.assert_not_called()
+
+
+def test_default_download_bounds_compressed_inflation(transport, monkeypatch):
+    monkeypatch.setenv('LMDEPLOY_MEDIA_MAX_BYTES', '1024')
+    compressed = gzip.compress(b'x' * (2 * 1024**2))
+    assert len(compressed) < 4096
+    transport.replies = [(200, {'Content-Encoding': 'gzip', 'Content-Length': str(len(compressed))}, compressed)]
+    decoder = Mock()
+    with pytest.raises(ValueError, match='byte limit'):
+        load(decoder)
+    assert transport.bodies[0].closed and transport.closed
+    decoder.load_bytes.assert_not_called()
+
+
+def test_default_redirect_and_error_do_not_buffer_body(transport):
+    transport.replies = [
+        (302, {'Location': '/final', 'Content-Length': str(2 * 1024**3)}, b'x' * 131072),
+        (500, {'Content-Length': str(2 * 1024**3)}, b'x' * 131072),
+    ]
+    decoder = Mock()
+    with pytest.raises(requests.HTTPError):
+        load(decoder)
+    assert [body.bytes_read for body in transport.bodies] == [0, 0]
+    assert all(body.closed for body in transport.bodies) and transport.closed
+    decoder.load_bytes.assert_not_called()
+
+
+def test_modality_env_and_media_io_kwargs_clamp_to_server_cap(transport, monkeypatch):
+    import zlib
+
+    from lmdeploy.vl.media.image import ImageMediaIO
+
+    monkeypatch.setenv('LMDEPLOY_MEDIA_MAX_BYTES', '2048')
+    monkeypatch.setenv('LMDEPLOY_IMAGE_MAX_BYTES', '1024')
+
+    transport.replies = [(200, {}, b'x' * 513)]
+    with pytest.raises(ValueError, match='512-byte limit'):
+        load(ImageMediaIO(defer_decode=True, max_download_bytes=512))
+
+    transport.replies = [(200, {}, b'x' * 1025)]
+    with pytest.raises(ValueError, match='1024-byte limit'):
+        load(ImageMediaIO(defer_decode=True, max_download_bytes=10 * 1024**2))
+
+    raw_deflate = zlib.compressobj(level=6, wbits=-zlib.MAX_WBITS)
+    deflated = raw_deflate.compress(b'hello-deflate') + raw_deflate.flush()
+    transport.replies = [(200, {'Content-Encoding': 'deflate'}, deflated)]
+    decoder = Mock()
+    load(decoder)
+    decoder.load_bytes.assert_called_once_with(b'hello-deflate')
+
+    transport.replies = [(200, {'Content-Encoding': 'gzip'}, gzip.compress(b'incomplete')[:-4])]
+    with pytest.raises(ValueError, match='compressed|gzip'):
+        load(Mock())
+
+    monkeypatch.setenv('LMDEPLOY_MEDIA_MAX_BYTES', 'not-an-int')
+    with pytest.raises(ValueError, match='LMDEPLOY_MEDIA_MAX_BYTES'):
+        load(Mock())
+
+
+def test_real_http_server_rejects_oversized_stream_without_buffering(monkeypatch):
+    monkeypatch.setenv('LMDEPLOY_MEDIA_MAX_BYTES', str(128 * 1024))
+    monkeypatch.setattr(connection, '_is_safe_url', lambda url: (True, 'local test server'))
+    stats = {'declared_sent': 0, 'stream_sent': 0}
+
+    class OversizedHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/declared-2gib':
+                self.send_response(200)
+                self.send_header('Content-Length', str(2 * 1024**3))
+                self.end_headers()
+                try:
+                    self.wfile.write(b'\x00' * 65536)
+                    self.wfile.flush()
+                    stats['declared_sent'] += 65536
+                except OSError:
+                    pass
+                return
+
+            self.send_response(200)
+            self.end_headers()
+            chunk = b'\x00' * 65536
+            for _ in range(64):
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    stats['stream_sent'] += len(chunk)
+                except OSError:
+                    break
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), OversizedHandler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    decoder = Mock()
+    try:
+        with pytest.raises(ValueError, match='byte limit'):
+            connection._load_http_url(urlparse(f'http://{host}:{port}/declared-2gib'), decoder)
+
+        with pytest.raises(ValueError, match='byte limit'):
+            connection._load_http_url(urlparse(f'http://{host}:{port}/stream'), decoder)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    decoder.load_bytes.assert_not_called()
+    assert stats['stream_sent'] < 2 * 1024**2
+
+
+def test_multimodal_processor_enforces_default_http_cap(transport, monkeypatch):
+    from lmdeploy.serve.processors.multimodal import MultimodalProcessor
+
+    monkeypatch.setenv('LMDEPLOY_IMAGE_MAX_BYTES', '1024')
+    transport.replies = [(200, {'Content-Length': str(2 * 1024**3)}, b'x' * 65536)]
+    in_messages = [{
+        'role': 'user',
+        'content': [{'type': 'image_url', 'image_url': {'url': 'https://media.example/huge.png'}}],
+    }]
+    out_messages = [None]
+    with pytest.raises(ValueError, match='1024-byte limit'):
+        MultimodalProcessor._parse_multimodal_item(0, in_messages, out_messages, {})
+    assert transport.bodies[0].bytes_read == 0
+    assert transport.bodies[0].closed and transport.closed
