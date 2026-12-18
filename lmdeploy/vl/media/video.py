@@ -37,6 +37,8 @@ class VideoMediaIO(MediaIO[tuple[npt.NDArray, dict[str, Any]]]):
         super().__init__()
 
         self.image_io = image_io
+        if not isinstance(num_frames, int) or isinstance(num_frames, bool) or num_frames <= 0:
+            raise ValueError(f'num_frames must be a positive integer, got {num_frames!r}.')
         self.num_frames = num_frames
 
         # for potential custom arguments from --media-io-kwargs

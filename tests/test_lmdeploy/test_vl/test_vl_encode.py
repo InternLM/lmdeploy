@@ -257,3 +257,12 @@ def test_invalid_inputs():
         load_video('/non_existent/path/video.mp4')
     with pytest.raises(Exception):
         load_time_series('/non_existent/path/data.npy')
+
+
+@pytest.mark.parametrize('num_frames', [-1, 0, True, '2', None])
+def test_video_media_io_rejects_invalid_num_frames(num_frames):
+    from lmdeploy.vl.media.image import ImageMediaIO
+    from lmdeploy.vl.media.video import VideoMediaIO
+
+    with pytest.raises(ValueError, match='num_frames must be a positive integer'):
+        VideoMediaIO(image_io=ImageMediaIO(), num_frames=num_frames)
