@@ -429,7 +429,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                                                 dtype=dtype,
                                                 device=device,
                                                 is_tp=True,
-                                                quant_config=quantization_config)
+                                                quant_config=quantization_config,
+                                                prefix=add_prefix('in_proj_qkv', prefix))
         self._patch_qkv_weight_loader(self.in_proj_qkv)
 
         # projection of z, b, a
@@ -441,7 +442,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                                               dtype=dtype,
                                               device=device,
                                               is_tp=True,
-                                              quant_config=quantization_config)
+                                              quant_config=quantization_config,
+                                              prefix=add_prefix('in_proj_z', prefix))
 
         self.in_proj_ba = build_merged_colwise_linear(self.hidden_size,
                                               [self.num_v_heads, self.num_v_heads],
@@ -468,13 +470,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                                      dtype=dtype,
                                      device=device,
                                      is_tp=True,
-                                     quant_config=quantization_config)
+                                     quant_config=quantization_config,
+                                     prefix=add_prefix('out_proj', prefix))
 
         self.gated_delta = GatedDelta()
         # Select fusion automatically for eligible layers (both unquantized and
-        # quantized layers producing BF16 activations are bit-exact with unfused).
+        # quantized layers producing BF16/FP16 activations match the unfused
+        # path within dtype precision).
         self.allow_fused_prefill = bool(
-            dtype == torch.bfloat16
+            dtype in (torch.bfloat16, torch.float16)
             and device is not None and torch.device(device).type == 'cuda'
             and torch.cuda.get_device_capability(device)[0] >= 8
             and not get_build_model_context().enable_deterministic and self.conv1d.tp == 1

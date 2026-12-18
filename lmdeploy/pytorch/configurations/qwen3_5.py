@@ -33,6 +33,30 @@ class Qwen3_5ModelConfigBuilder(AutoModelConfigBuilder):
         text_config = hf_config.text_config
         # propagate quantization_config from top-level hf_config into text_config
         quantization_config = getattr(hf_config, 'quantization_config', None)
+        if quantization_config is not None:
+            qcfg_dict = (dict(quantization_config) if isinstance(quantization_config, dict)
+                         else (quantization_config.to_dict() if hasattr(quantization_config, 'to_dict') else None))
+            if isinstance(qcfg_dict, dict) and qcfg_dict.get('quant_method') == 'awq':
+                changed = False
+                for key in ('ignored_layers', 'modules_to_not_convert'):
+                    rules = qcfg_dict.get(key)
+                    if not isinstance(rules, list) or not any(
+                            isinstance(r, str) and r.startswith('model.layers.') for r in rules):
+                        continue
+                    expanded = list(rules)
+                    seen = set(expanded)
+                    for rule in rules:
+                        if isinstance(rule, str) and rule.startswith('model.layers.'):
+                            alias = 'model.language_model.' + rule[len('model.'):]
+                            if alias not in seen:
+                                expanded.append(alias)
+                                seen.add(alias)
+                    if len(expanded) != len(rules):
+                        qcfg_dict[key] = expanded
+                        changed = True
+                if changed:
+                    quantization_config = qcfg_dict
+                    hf_config.quantization_config = quantization_config
         if quantization_config is not None and not hasattr(text_config, 'quantization_config'):
             text_config.quantization_config = quantization_config
         cfg = DefaultModelConfigBuilder.build(text_config, model_path, tp=tp, **kwargs)
