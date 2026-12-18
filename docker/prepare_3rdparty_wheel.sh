@@ -35,8 +35,19 @@ deepgemm_cache_args=()
 if [[ "${DG_FORCE_BUILD:-0}" == 1 ]]; then
     deepgemm_cache_args+=(--no-cache-dir)
 fi
-pip wheel -v "${deepgemm_cache_args[@]}" --no-build-isolation --no-deps -w /wheels \
-    "git+https://github.com/deepseek-ai/DeepGEMM.git@${DEEP_GEMM_VERSION}"
+# PyTorch 2.14 requires C++20, but DeepGEMM appends -std=c++17 after CXXFLAGS.
+# Override only the host compiler for this wheel, keeping the pinned checkout clean.
+(
+    cxx=$(mktemp) || exit 1
+    trap 'rm -- "$cxx"' EXIT
+    cat > "$cxx" <<'EOF'
+#!/bin/bash
+exec g++ "${@/-std=c++17/-std=c++20}"
+EOF
+    chmod +x "$cxx" || exit 1
+    CXX="$cxx" pip wheel -v "${deepgemm_cache_args[@]}" --no-build-isolation --no-deps -w /wheels \
+        "git+https://github.com/deepseek-ai/DeepGEMM.git@${DEEP_GEMM_VERSION}"
+) || exit 1
 
 # Optional SM90 indexed KDA provider for the CUDA 13 runtime and dev images.
 if [[ "${CUDA_VERSION_SHORT}" == "cu130" ]]; then

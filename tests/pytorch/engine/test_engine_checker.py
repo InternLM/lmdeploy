@@ -20,6 +20,23 @@ def _build_checker(engine_config: PytorchEngineConfig):
     return checker
 
 
+def test_triton_version_warning(monkeypatch):
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch.check_env.triton import TritonChecker
+
+    triton = pytest.importorskip('triton')
+    logger = Mock()
+    checker = TritonChecker(logger=logger)
+    monkeypatch.setattr(triton, '__version__', '3.8.0')
+    checker.check_version()
+    logger.warning.assert_not_called()
+
+    monkeypatch.setattr(triton, '__version__', '3.8.1')
+    checker.check_version()
+    logger.warning.assert_called_once()
+
+
 def test_engine_checker_rejects_split_kernel_blocks_for_pd_migration():
     engine_config = PytorchEngineConfig(max_batch_size=1,
                                         role=EngineRole.Prefill,
