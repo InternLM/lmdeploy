@@ -1,19 +1,26 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """BF16 KPool reference implementation for Ascend sparse MLA."""
 
-from functools import partial
-
 import torch
 from torch import Tensor
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.nn.kpool import (
-    kpool_compress_two_pass,
+    _finish_compressed_pool,
+    _validate_compress_inputs,
     kpool_decode_update,
     kpool_expand_selected_groups,
     kpool_partition_update,
 )
 
-kpool_compress_bf16 = partial(kpool_compress_two_pass, rotate=False)
+
+def kpool_compress_bf16(closed_keys: Tensor, closed_scores: Tensor, ape: Tensor) -> Tensor:
+    """Reduce a closed BF16 pool across all slots in FP32."""
+    _validate_compress_inputs(closed_keys, closed_scores, ape)
+    scores = closed_scores.float() + ape.float()
+    weights = (scores - scores.amax(dim=1, keepdim=True)).exp()
+    pooled = (closed_keys.float() * weights).sum(dim=1) / weights.sum(dim=1)
+    return _finish_compressed_pool(pooled, rotate=False)
 
 
 def _write_pools(cache, table, ids, keys):
@@ -82,6 +89,12 @@ def update_cache(indexer, projections, tail_state, state_ids, attn_metadata):
         if not batch_size or key.size(0) % batch_size:
             raise RuntimeError('KPool decode rows must be divisible by request count.')
         steps = key.size(0) // batch_size
+        if envs.ascend_kpool_update and key.device.type == 'npu' and pool_size == 4:
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.kpool import update_pools
+
+            if update_pools(key, score, tail_k_state, tail_score_state, state_ids, history_lengths,
+                            indexer_k_cache, attn_metadata.block_offsets, indexer.index_kpool_compress_ape, steps):
+                return indexer_k_cache
         key = key.unflatten(0, (batch_size, steps))
         score = score.unflatten(0, (batch_size, steps))
         safe_state_ids = state_ids.to(torch.int64).clamp_min(0)

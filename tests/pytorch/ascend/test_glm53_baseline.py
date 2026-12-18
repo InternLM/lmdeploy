@@ -135,6 +135,18 @@ def test_kda_window_respects_layer_stride_and_wraparound():
     assert _flat_state(pool[:, 1].transpose(-2, -1)) == (None, 0)
 
 
+def test_kpool_vectorized_compression():
+    from lmdeploy.pytorch.backends.ascend.kpool import kpool_compress_bf16
+    from lmdeploy.pytorch.nn.kpool import kpool_compress_two_pass
+
+    generator = torch.Generator().manual_seed(7)
+    keys = torch.randn(16, 4, 128, generator=generator).bfloat16()
+    scores = torch.randn(16, 4, 128, generator=generator).bfloat16() * 100
+    ape = torch.randn(4, 128, generator=generator)
+    expected = kpool_compress_two_pass(keys, scores, ape, rotate=False)
+    torch.testing.assert_close(kpool_compress_bf16(keys, scores, ape), expected)
+
+
 def test_mhc_normalization_and_residual():
     from lmdeploy.pytorch.backends.ascend.hc_prepost import AscendHCPrePostImpl
 
