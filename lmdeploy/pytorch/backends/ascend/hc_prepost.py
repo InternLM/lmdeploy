@@ -1,6 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import torch
 
+from lmdeploy.pytorch import envs
+
 from ..hc_prepost import HCPrePostImpl
 
 
@@ -18,10 +20,14 @@ class AscendHCPrePostImpl(HCPrePostImpl):
         post = 2 * torch.sigmoid(post * hc_scale[1] + hc_base[self.hc_mult : 2 * self.hc_mult])
         comb = (comb * hc_scale[2] + hc_base[2 * self.hc_mult :]).unflatten(-1, (self.hc_mult, self.hc_mult))
         comb = torch.softmax(comb, dim=-1) + self.eps
-        comb = comb / (comb.sum(-2, keepdim=True) + self.eps)
-        for _ in range(self.sinkhorn_iters - 1):
-            comb = comb / (comb.sum(-1, keepdim=True) + self.eps)
+        if envs.ascend_fused_mhc and comb.device.type == 'npu' and self.hc_mult == 4 and comb.numel():
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.mhc import sinkhorn
+            comb = sinkhorn(comb, self.eps, self.sinkhorn_iters)
+        else:
             comb = comb / (comb.sum(-2, keepdim=True) + self.eps)
+            for _ in range(self.sinkhorn_iters - 1):
+                comb = comb / (comb.sum(-1, keepdim=True) + self.eps)
+                comb = comb / (comb.sum(-2, keepdim=True) + self.eps)
         # The contract casts the reduced state before applying RMSNorm.
         y = self.pre_reduce(x, pre, out_dtype)
         if norm_weight is not None:
