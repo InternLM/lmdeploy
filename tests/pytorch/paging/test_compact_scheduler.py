@@ -10,6 +10,57 @@ from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 
 
+@pytest.mark.parametrize('width', [3, 8])
+def test_completed_remote_checkpoint_is_reusable_locally_with_short_suffix(width):
+    from unittest.mock import Mock
+
+    from lmdeploy.messages import KVTransferConfig
+    from lmdeploy.pytorch.kv_connector import KVConnectorOutput
+    from lmdeploy.pytorch.kv_connector.mooncake.store.scheduler import MooncakeStoreScheduler
+    from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
+
+    cache = CacheConfig(max_batches=2, block_size=64, num_cpu_blocks=0, num_gpu_blocks=128,
+        max_prefill_token_num=1024, states_shapes=[((2,), torch.float32)], enable_prefix_caching=True,
+        prefix_cache_state_budget=2, prefill_save_alignment=1024, mooncake_state_save_slots=1,
+        kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both'))
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, width)
+    connector = MooncakeStoreScheduler(cache)
+    connector.client.lookup = Mock(return_value=3072)
+    scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=8192), cache,
+        seq_meta=SequenceMeta(64, strategy=ARSpecSequenceStrategy(recompute_blocks=1)), kv_connector=connector)
+    try:
+        seq = scheduler.add_session(0).add_sequence(list(range(4128)))
+        output = scheduler.schedule(is_prefill=True)
+        assert not output.running
+        metadata = connector.build_connector_meta(output)
+        load = metadata.load_requests[0]
+        bank = scheduler.state_manager.bank_for(seq)
+        assert bank.pending_load is not None and bank.input_ref is None
+        scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id}))
+        assert seq.num_history_ids == 3072
+        # Imported state must not remain writable in the request's runtime bank.
+        assert bank.input_ref is not None and bank.input_ref.unit_id == load.state_unit_id
+        assert load.state_unit_id not in bank.unit_ids
+        # Complete the suffix's KV publication, as ordinary prefill does. A
+        # checkpoint at4096 alone cannot serve4128 with a64-token overlap.
+        scheduler.block_manager.allocate(seq)
+        seq.set_step(4096)
+        scheduler.block_trie.allocate(seq)  # First suffix chunk retires the fresh-overlap range.
+        seq.set_step(4128)
+        scheduler.block_trie.allocate(seq)
+        repeat = scheduler.add_session(1).add_sequence(list(range(4128)))
+        scheduler.block_trie.match(repeat)
+        assert repeat.num_history_ids == 3072
+        assert repeat.prefix_cache.restore.slot == load.state_unit_id
+        scheduler.end_session(0)
+        assert repeat.prefix_cache.restore.node.state_checkpoint.state_reference.active
+    finally:
+        for session_id in list(scheduler.sessions):
+            scheduler.end_session(session_id)
+        scheduler.reset_cache_after_worker_drain()
+        scheduler.shutdown()
+
+
 def _scheduler(width=4, requests=2, **kwargs):
     config = CacheConfig(max_batches=requests, block_size=16, num_cpu_blocks=0, num_gpu_blocks=32,
                           states_shapes=[((2,), torch.float32)], num_state_caches=requests + 1,

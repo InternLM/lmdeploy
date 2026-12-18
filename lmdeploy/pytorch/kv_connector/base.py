@@ -108,6 +108,8 @@ class KVConnectorOutput:
     failed_save_ids: set[KVOperationId] = field(default_factory=set)
     # Independent CPU copies of only the suffix loaded by the output rank.
     routed_experts: dict[RequestId, 'np.ndarray'] = field(default_factory=dict)
+    # Digest of the ordered object publications actually read by this worker.
+    publication_digests: dict[RequestId, bytes] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -174,6 +176,7 @@ class KVConnectorOutputAggregator:
         # Load success is carried separately by ``failed_receiving``.
         self._receiving_ranks: dict[RequestId, set[int]] = {}
         self._routed_experts: dict[RequestId, np.ndarray] = {}
+        self._publication_digests: dict[RequestId, bytes | None] = {}
 
     def _aggregate_completions(
         self,
@@ -225,7 +228,17 @@ class KVConnectorOutputAggregator:
             failed_receiving.update(output.failed_receiving)
             failed_save_ids.update(output.failed_save_ids)
             self._routed_experts.update(output.routed_experts)
+            for req_id in output.finished_receiving or ():
+                if req_id in output.failed_receiving:
+                    continue
+                digest = output.publication_digests.get(req_id)
+                if self._publication_digests.setdefault(req_id, digest) != digest:
+                    from lmdeploy.utils import get_logger
+                    get_logger('lmdeploy').warning('Rejecting mixed Store shard publications: request_id=%s', req_id)
+                    failed_receiving.add(req_id)
         finished_receiving = self._aggregate_completions(receiving_by_rank, self._receiving_ranks)
+        for req_id in finished_receiving or ():
+            self._publication_digests.pop(req_id, None)
         return KVConnectorOutput(
             completed_save_ids=self._aggregate_completions(
                 saving_by_rank,
@@ -243,6 +256,7 @@ class KVConnectorOutputAggregator:
         self._saving_ranks.clear()
         self._receiving_ranks.clear()
         self._routed_experts.clear()
+        self._publication_digests.clear()
 
 
 class KVConnectorBase(ABC):

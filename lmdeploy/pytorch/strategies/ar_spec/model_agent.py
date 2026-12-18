@@ -11,6 +11,7 @@ from lmdeploy.pytorch.distributed import DistContext
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
+from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
 
 from ..ar.model_agent import ARStoppingCriteria
 from ..base.model_agent import ExtraInputs, ExtraOutputs, ModelAgentStrategy
@@ -29,6 +30,9 @@ class ARSpecExtraInputs(ExtraInputs):
     # used in draft inputs and draft outputs
     next_token_ids: torch.LongTensor = None
     last_token_indices: torch.LongTensor = None
+
+    # Owner-rank only; worker state, never a scheduler output.
+    proposal: CandidateProposal | None = None
 
     # draft model outputs
     output_draft_token_ids: torch.Tensor = None
@@ -52,15 +56,20 @@ class ARSpecExtraInputs(ExtraInputs):
     def clone(self, **kwargs):
         """Get new ARSpecExtraInputs with updated fields."""
         out_dict = {f.name: getattr(self, f.name) for f in fields(self)}
+        if self.proposal is not None and 'proposal' not in kwargs:
+            out_dict['proposal'] = self.proposal.clone()
         out_dict.update(kwargs)
         return ARSpecExtraInputs(**out_dict)
 
     def merge(self, other: 'ARSpecExtraInputs'):
         """Merge extra inputs."""
+        if (self.proposal is None) != (other.proposal is None):
+            raise RuntimeError('Cannot merge DFlash2 proposal state with missing q.')
+        proposal = self.proposal.merge(other.proposal) if self.proposal is not None else None
         self.output_draft_token_ids = torch.cat([self.output_draft_token_ids, other.output_draft_token_ids], dim=0)
         self.num_rejected_tokens = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
         return ARSpecExtraInputs(output_draft_token_ids=self.output_draft_token_ids,
-                                 num_rejected_tokens=self.num_rejected_tokens)
+                                 num_rejected_tokens=self.num_rejected_tokens, proposal=proposal)
 
     def update(self, delta: 'ModelInputsDelta'):
         """Update stopping criteria."""
@@ -71,6 +80,7 @@ class ARSpecExtraInputs(ExtraInputs):
         return ARSpecExtraInputs(output_draft_token_ids=output_draft_token_ids,
                                  num_rejected_tokens=num_rejected_tokens,
                                  output_token_ids=output_token_ids,
+                                 proposal=self.proposal.select(indices) if self.proposal is not None else None,
                                  )
 
 

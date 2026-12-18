@@ -116,6 +116,9 @@ class FakeSession:
 
 class FakeRawRequest:
 
+    async def json(self):
+        return {}
+
     async def is_disconnected(self):
         return False
 

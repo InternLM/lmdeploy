@@ -1595,7 +1595,7 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states = self.mlp(hidden_states, all_routed_experts=all_routed_experts)
         else:
             hidden_states = self.mlp(hidden_states)
-        # Both the target head and DSpark feature taps consume the completed residual streams.
+        # Both the target head and external draft feature taps consume the completed residual streams.
         defer_post = fuse_mhc and not materialize_ffn_post and self.layer_idx + 1 < self.config.num_hidden_layers
         return self.hc_prepost.post(hidden_states, residual, post, comb, prepare_hc_fp32, defer_post)
 
@@ -1818,7 +1818,9 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                           state_ids=state_ids,
                           all_routed_experts=all_routed_experts,
                           kpool_all_fit=kpool_all_fit)
-        if all_routed_experts is None and not return_input_embeds:
+        if isinstance(hidden_states, dict):
+            outputs = hidden_states
+        elif all_routed_experts is None and not return_input_embeds:
             return hidden_states
         outputs = hidden_states if isinstance(hidden_states, dict) else dict(hidden_states=hidden_states)
         if all_routed_experts is not None:
