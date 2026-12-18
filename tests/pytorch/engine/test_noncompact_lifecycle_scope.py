@@ -153,6 +153,33 @@ def test_engine_finally_keeps_baseline_release(monkeypatch, compact):
     assert events == ['stop', 'release']
 
 
+@pytest.mark.parametrize('device,tp,method,drain', [
+    ('ascend', 8, 'deepseek_mtp', True),
+    ('ascend', 1, 'deepseek_mtp', False),
+    ('ascend', 8, None, False),
+    ('cuda', 8, 'deepseek_mtp', False),
+])
+def test_mtp_shutdown_orders_broadcast_before_release(monkeypatch, device, tp, method, drain):
+    from unittest.mock import AsyncMock
+
+    from lmdeploy.pytorch.engine import engine_loop
+    from lmdeploy.pytorch.engine.engine import Engine
+
+    events = []
+    engine = Engine.__new__(Engine)
+    engine.scheduler = SimpleNamespace(pd_coordinator=SimpleNamespace(has_pending=lambda: False))
+    engine.cache_config = SimpleNamespace(use_mooncake_store=False)
+    engine.specdecode_config = SimpleNamespace(method=method) if method else None
+    engine.executor = SimpleNamespace(device_type=device, dist_config=SimpleNamespace(attn_tp=tp),
+                                      drain_for_shutdown=AsyncMock(side_effect=lambda: events.append('drain')))
+    engine._loop_finally = lambda: events.append('release')
+    loop = SimpleNamespace(migration_event=None, start=lambda _: None, wait_tasks=AsyncMock(),
+                           stop=lambda: events.append('stop'))
+    monkeypatch.setattr(engine_loop, 'build_engine_loop', lambda _: loop)
+    asyncio.run(engine.async_loop())
+    assert events == (['stop', 'drain', 'release'] if drain else ['stop', 'release'])
+
+
 @pytest.mark.parametrize('started', [False, True])
 def test_release_clears_compact_resources_without_stop_registration(monkeypatch, started):
     agent = BaseModelAgent.__new__(BaseModelAgent)

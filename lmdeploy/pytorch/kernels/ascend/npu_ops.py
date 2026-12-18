@@ -817,6 +817,7 @@ def fused_moe_w8a8(
     topk: int,
     renormalize: bool,
     moe_metadata: MoeMetadata,
+    act_func=None,
 ) -> Tensor:
     """Dynamic W8A8 MoE using only public torch_npu operators."""
     topk_ids = topk_ids.to(torch.int32)
@@ -854,6 +855,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
     elif moe_metadata.moe_comm_type == MoECommType.ALLTOALL:
         moe_output = moe.fused_moe_all2all(
@@ -870,6 +872,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
     else:
         moe_output = moe.fused_moe_naive(
@@ -883,6 +886,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
 
     return moe.moe_finalize(

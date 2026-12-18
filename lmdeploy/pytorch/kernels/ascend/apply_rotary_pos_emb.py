@@ -3,8 +3,6 @@
 import torch
 from torch import Tensor
 
-from . import ops as ext_ops
-
 
 def apply_rotary_pos_emb(
     query_states: Tensor,
@@ -14,6 +12,7 @@ def apply_rotary_pos_emb(
     q_embed: Tensor | None,
     k_embed: Tensor | None,
 ) -> tuple[Tensor, Tensor]:
+    from . import ops as ext_ops
     query_states_embed, key_states_embed = ext_ops.apply_rotary_pos_emb(query_states, key_states, cos, sin)
     if q_embed is None:
         q_embed = query_states_embed.view(query_states.shape)
@@ -43,6 +42,7 @@ def apply_rotary_pos_emb_interleaved(
         when false, restore adjacent pairs for the public helper contract.
     """
 
+    from . import ops as ext_ops
     rope_dim = query_states.size(-1)
     num_tokens = query_states.size(1)
     q_heads = query_states.size(-2)

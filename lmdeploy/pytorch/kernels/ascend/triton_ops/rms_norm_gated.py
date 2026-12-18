@@ -11,7 +11,23 @@ import torch
 import triton
 import triton.language as tl
 
+from lmdeploy.pytorch import envs
+
 MAX_CORES = 65535
+
+
+@triton.jit
+def _sigmoid_rms_norm_tile(x, gate, weight, out, stride_x, stride_gate, stride_out,
+                           num_rows, eps, ROWS: tl.constexpr, DIM: tl.constexpr):
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, DIM)
+    mask = rows[:, None] < num_rows
+    values = tl.load(x + rows[:, None] * stride_x + cols[None, :], mask=mask, other=0.).to(tl.float32)
+    z = tl.load(gate + rows[:, None] * stride_gate + cols[None, :], mask=mask, other=0.).to(tl.float32)
+    w = tl.load(weight + cols).to(tl.float32)
+    rstd = 1.0 / tl.sqrt(tl.sum(values * values, axis=1) / DIM + eps)
+    y = values * rstd[:, None] * w[None, :] * tl.sigmoid(z)
+    tl.store(out + rows[:, None] * stride_out + cols[None, :], y, mask=mask)
 
 
 @triton.heuristics(
@@ -119,6 +135,18 @@ def rmsnorm_fn(x, weight, bias, z=None, eps=1e-6, group_size=None, norm_before_g
     ngroups = N // group_size
 
     out = torch.empty_like(x)
+    # GLM KDA normalizes one 128-channel head per row. A tiled reduction can
+    # round differently from the single-row kernel, so keep an explicit opt-out.
+    if (envs.ascend_kda_tiled_norm and M >= 256 and N == group_size == 128
+            and x.dtype == torch.bfloat16 and activation == 'sigmoid' and norm_before_gate
+            and z is not None and weight is not None and bias is None):
+        rows = 16
+        with torch.npu.device(x.device.index):
+            _sigmoid_rms_norm_tile[(triton.cdiv(M, rows),)](
+                x, z, weight, out, x.stride(0), z.stride(0), out.stride(0), M, eps,
+                ROWS=rows, DIM=N, num_warps=1)
+        return out.reshape(x_shape_og)
+
     rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
 
     MAX_FUSED_SIZE = 65536 // x.element_size()
