@@ -7,10 +7,12 @@ from lmdeploy.serve.parsers.tool_parser import ToolParserManager
 from .helpers import first_stream_delta
 
 
-def _build_parser():
+def _build_parser(with_tools=True):
     cls = ResponseParserManager.get('default')
     cls.reasoning_parser_cls = None
     cls.tool_parser_cls = ToolParserManager.get('llama3')
+    if not with_tools:
+        return cls(request=ChatCompletionRequest(model='meta-llama/Llama-3.1-8B-Instruct', messages=[], stream=True))
     request = ChatCompletionRequest(
         model='meta-llama/Llama-3.1-8B-Instruct',
         messages=[],
@@ -138,3 +140,61 @@ def test_llama3_preserves_post_tool_whitespace_across_chunk_boundaries():
     single_content = ''.join(delta.content or '' for delta, _ in single_chunk)
     split_content = ''.join(delta.content or '' for delta, _ in split_chunks)
     assert single_content == split_content == ' Done.'
+
+
+# The Llama 3.1/3.2/3.3 chat templates render custom tool calls as bare JSON,
+# without <|python_tag|>, so the model emits them that way too.
+UNTAGGED_CALL = ('{"name": "find_user_id_by_name_zip", "parameters": {"first_name": "Chen", '
+                 '"last_name": "Johnson", "zip": 77004}}')
+
+
+def _tool_call_events(deltas):
+    names = [c.function.name for d, _ in deltas for c in (d.tool_calls or []) if c.function and c.function.name]
+    args = ''.join(c.function.arguments or '' for d, _ in deltas for c in (d.tool_calls or []) if c.function)
+    content = ''.join(d.content or '' for d, _ in deltas)
+    return names, args, content
+
+
+def test_llama3_parse_complete_untagged_json_call():
+    content, tool_calls, _ = _build_parser().parse_complete(UNTAGGED_CALL)
+
+    assert content is None
+    assert tool_calls is not None and len(tool_calls) == 1
+    assert tool_calls[0].function.name == 'find_user_id_by_name_zip'
+    assert json.loads(tool_calls[0].function.arguments) == {'first_name': 'Chen', 'last_name': 'Johnson', 'zip': 77004}
+
+
+def test_llama3_streaming_untagged_json_call_split_across_chunks():
+    parser = _build_parser()
+    chunks = ['\n', '{"', 'na', 'me": "find_user_id_by_name_zip", "parameters": {"first_name": "Chen", ',
+              '"last_name": "Johnson", "zip": 77004}}']
+    deltas = []
+    for i, chunk in enumerate(chunks):
+        deltas.extend(parser.stream_chunk(chunk, [], final=i == len(chunks) - 1))
+
+    names, args, content = _tool_call_events(deltas)
+    assert names == ['find_user_id_by_name_zip']
+    assert json.loads(args) == {'first_name': 'Chen', 'last_name': 'Johnson', 'zip': 77004}
+    assert content == ''
+
+
+def test_llama3_plain_text_and_json_content_are_not_tool_calls():
+    content, tool_calls, _ = _build_parser().parse_complete('Hello! How can I help?')
+    assert content == 'Hello! How can I help?'
+    assert tool_calls is None
+
+    content, tool_calls, _ = _build_parser().parse_complete('{"answer": 42}')
+    assert content == '{"answer": 42}'
+    assert tool_calls is None
+
+    # Without tools in the request, a JSON answer is content.
+    content, tool_calls, _ = _build_parser(with_tools=False).parse_complete(UNTAGGED_CALL)
+    assert content == UNTAGGED_CALL
+    assert tool_calls is None
+
+
+def test_llama3_plain_text_streams_without_waiting_for_more_input():
+    parser = _build_parser()
+    names, _, content = _tool_call_events(parser.stream_chunk('Sure', []))
+    assert names == []
+    assert content == 'Sure'
