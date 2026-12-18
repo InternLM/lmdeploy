@@ -16,14 +16,13 @@ def test_glm5_kpool_dcp_config(monkeypatch, draft, dcp):
 
     monkeypatch.setattr('lmdeploy.pytorch.configurations.deepseek_v2.flash_mla_available', lambda: True)
     hf = Glm5NextConfig(architectures=['Glm5NextForConditionalGeneration'])
-    kwargs = dict(dist_config=DistConfig(tp=4, dcp=dcp), is_draft_model=draft,
-                  spec_method='deepseek_mtp' if draft else None)
-    if dcp == 1:
-        cfg = ModelConfig.from_hf_config(hf, **kwargs)
-        assert cfg.use_flash_mla
-    else:
-        with pytest.raises(ValueError, match='KPool.*dcp=1'):
-            ModelConfig.from_hf_config(hf, **kwargs)
+    cfg = ModelConfig.from_hf_config(hf, dist_config=DistConfig(tp=4, dcp=dcp), is_draft_model=draft,
+                                     spec_method='deepseek_mtp' if draft else None)
+    assert cfg.use_flash_mla
+    assert cfg.dcp_interleave == 4
+    assert cfg.kpool_topk == 2048
+    assert cfg.mla_index_topk is None
+    assert cfg.hf_config.architectures == ['Glm5NextMTPModel' if draft else 'Glm5NextForConditionalGeneration']
 
 
 @pytest.mark.parametrize('dcp', [1, 2])

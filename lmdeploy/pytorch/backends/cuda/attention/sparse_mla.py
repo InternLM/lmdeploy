@@ -6,6 +6,7 @@ import inspect
 import torch
 
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.backends.attention import use_sparse_mla_prefill
 from lmdeploy.utils import get_logger
 
 from .default import TritonAttentionMetadata
@@ -370,7 +371,7 @@ class FlashMLASparseImpl(FlashMLAImpl):
 
             dcp_world_rank = self.dcp_world_size, self.dcp_rank
             local_indices, local_counts = filter_and_compact_dcp_indices(
-                nsa_indices, dcp_world_rank=dcp_world_rank)
+                nsa_indices, dcp_world_rank=dcp_world_rank, interleave=attn_metadata.dcp_interleave)
             query = self.dcp_manager.gather_query(query)
             local_output, local_lse = self._decoding_sparse(
                 query, k_cache, local_indices, attn_metadata,
@@ -388,7 +389,7 @@ class FlashMLASparseImpl(FlashMLAImpl):
                          v_scales_zeros: torch.Tensor = None,
                          current_key: torch.Tensor = None) -> torch.Tensor:
         """Forward pass for sparse MLA prefill."""
-        if not envs.mla_disable_dense_prefill and attn_metadata.max_kv_seqlen <= self.mla_index_topk:
+        if not use_sparse_mla_prefill(attn_metadata.max_kv_seqlen, self.mla_index_topk):
             # Top-k contains every valid key, so dense attention is equivalent
             # and avoids sparse index mapping and kernel overhead.
             return super()._forward_prefill(query,
@@ -503,8 +504,6 @@ class TileLangSparseMLAImpl(FlashMLASparseImpl):
 
 def build_sparse_decode_impl(**kwargs):
     """Build a FlashMLA-compatible sparse decode implementation."""
-    from lmdeploy.pytorch import envs
-
     if envs.sparse_mla_backend == 'flashinfer':
         from .flashinfer_sparse import FlashInferSparseMLAImpl
         return FlashInferSparseMLAImpl(**kwargs)

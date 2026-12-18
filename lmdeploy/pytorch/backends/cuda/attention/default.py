@@ -62,6 +62,8 @@ class TritonAttentionMetadata(AttentionMetadata):
     dcp_prefix_chunks: tuple[DCPPrefixChunk, ...] = ()
     dcp_prefill_request_ids: torch.Tensor = None
     kernel_metadata: tuple[Any, ...] = ()
+    dcp_interleave: int = 1
+    dcp_full_kv_chunks: tuple[DCPPrefixChunk, ...] = ()
 
 
 def build_triton_attention_metadata(attn_meta_cls, step_context,
@@ -308,6 +310,7 @@ class TritonAttentionImpl(AttentionImpl[TritonAttentionMetadata]):
             quant_policy=quant_policy,
             dcp_size=self.dcp_world_size,
             dcp_rank=self.dcp_rank,
+            dcp_interleave=attn_metadata.dcp_interleave,
         )
 
     def _forward_decoding(
