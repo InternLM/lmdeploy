@@ -378,6 +378,57 @@ def _make_ssm_scheduler_for_long_context_chunks(num_gpu_blocks: int = 2):
     return scheduler, block_size
 
 
+def test_ssm_capacity_visits_later_candidates_when_blocks_are_satisfied_without_runtime_state():
+    """Freeing blocks from one candidate must not end the search before a later candidate frees a state slot."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.paging.eviction_helper.recompute_eviction_helper import RecomputeEvictionHelper
+
+    free_blocks = 0
+    state_available = False
+
+    def release_blocks():
+        nonlocal free_blocks
+        free_blocks += 1
+
+    def release_state():
+        nonlocal state_available
+        state_available = True
+
+    def make_seq(on_release):
+        return SimpleNamespace(num_blocks=1,
+                               logical_state=0,
+                               prefix_cache=SimpleNamespace(suppress_match_stats=False),
+                               prefill_trace=None,
+                               state=SimpleNamespace(release_paging_resources=on_release))
+
+    block_manager = SimpleNamespace(
+        num_required_blocks=lambda seq, prealloc_size: 1,
+        get_num_free_gpu_blocks=lambda: free_blocks,
+    )
+    state_checkpoints = SimpleNamespace(make_runtime_state_available=lambda: state_available)
+    block_trie = SimpleNamespace(enabled=False, state_checkpoints=state_checkpoints, evict=lambda num: None)
+    state_manager = SimpleNamespace(is_allocated=lambda seq: False)
+    load_coordinator = SimpleNamespace(is_remote_ready=lambda seq: False,
+                                       connector=None,
+                                       release_tracking=lambda seq: None)
+    helper = RecomputeEvictionHelper(block_manager=block_manager,
+                                     block_trie=block_trie,
+                                     state_manager=state_manager,
+                                     load_coordinator=load_coordinator,
+                                     is_ssm=True)
+
+    # The first candidate frees the block the request needs but no state slot;
+    # the second frees the runtime state slot the request also needs.
+    blocks_only = make_seq(release_blocks)
+    state_only = make_seq(release_state)
+    request = SimpleNamespace(num_blocks=1, logical_state=0)
+
+    assert helper.try_make_capacity_for(request, [blocks_only, state_only], 0)
+    assert free_blocks == 1
+    assert state_available
+
+
 def test_schedule_prefill_reapplies_chunk_limit_after_ssm_state_rollback(
     monkeypatch,
 ):
