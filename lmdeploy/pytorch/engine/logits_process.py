@@ -52,11 +52,13 @@ def _process_bad_words_(scores: torch.Tensor,
     if is_ascend():
         from lmdeploy.pytorch.backends.ascend.logits import _process_bad_words_ as ascend_bad_words
         return ascend_bad_words(scores, bad_words, mask, filter_value)
-    # invalid badwords might be negative
-    valid_bad_words = bad_words.where(mask, 0)
-    filtered_scores = scores.gather(1, valid_bad_words)
-    filtered_scores[mask] = filter_value
-    scores.scatter_(1, valid_bad_words, filtered_scores)
+    indices = bad_words.where(mask, 0)
+    is_zero = indices == 0
+    # Padding also writes to token 0, so every write there must use the same value.
+    ban_zero = (is_zero & mask).any(dim=1, keepdim=True)
+    zero_scores = scores[:, :1].masked_fill(ban_zero, filter_value)
+    updates = torch.where(is_zero, zero_scores, filter_value)
+    scores.scatter_(1, indices, updates)
     return scores
 
 
