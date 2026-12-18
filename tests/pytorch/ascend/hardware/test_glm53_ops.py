@@ -111,3 +111,36 @@ def test_glm_kpool_expand():
     torch.testing.assert_close(actual.cpu(), expected)
     dense = expand_indices(None, lengths[:7].npu(), 2048, 4)
     torch.testing.assert_close(dense.cpu(), expected[:7])
+
+
+@pytest.mark.parametrize('drafts', [0, 3])
+def test_glm_kda_packed_prefill_conv(monkeypatch, drafts):
+    from lmdeploy.pytorch.backends.ascend.causal_conv1d import AscendCausalConv1dImpl
+
+    torch.manual_seed(17)
+    channels = 3 * 128
+    x = torch.randn(1, 21, channels, device='npu', dtype=torch.bfloat16)
+    weight = torch.randn(channels, 1, 4, device='npu')
+    # One- and two-token continuations need the previous state for the write as well.
+    state = torch.randn(5, 2, 4 + drafts, channels, device='npu', dtype=x.dtype)
+    cu = torch.tensor([0, 1, 3, 6, 21], device='npu', dtype=torch.int32)
+    history = torch.tensor([6, 13, 0, 8], device='npu')
+    offsets = None
+    if drafts:
+        end = history + cu[1:] - cu[:-1]
+        slots = torch.arange(-4, 0, device='npu')
+        offsets = ((history[:, None] + slots[1:]) % 7, (end[:, None] + slots) % 7)
+    meta = SimpleNamespace(is_decoding=False, is_multi_token_decoding=False, cu_seqlens=cu,
+                           conv_state_indices=torch.tensor([3, 2, 4, 1], device='npu', dtype=torch.int32),
+                           has_initial_state=history > 0, spec_conv_offsets=offsets)
+    conv = AscendCausalConv1dImpl(use_kda=True)
+
+    def run(enabled):
+        monkeypatch.setattr(envs, 'ascend_kda_prefill_conv', enabled)
+        pool = state.clone()
+        return conv.forward(x, weight, None, pool[:, 1], meta, 'silu'), pool
+
+    expected, states = run(False)
+    actual, updated = run(True)
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(updated, states, rtol=0, atol=0)
