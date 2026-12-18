@@ -244,13 +244,12 @@ class MPExecutor(ExecutorBase):
 
     @classmethod
     def setup_master_addr(cls):
-        """Setup master addr."""
-        port = find_available_port()
-        os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
-        os.environ.setdefault('MASTER_PORT', str(port))
-        addr = os.environ['MASTER_ADDR']
-        port = os.environ['MASTER_PORT']
-        setup_master_addr(addr, port)
+        """Setup master addr with a fresh port unless explicitly pinned."""
+        from lmdeploy.pytorch import envs as _envs
+
+        addr = _envs.dist_master_addr or os.environ.get('MASTER_ADDR') or '127.0.0.1'
+        port = _envs.dist_master_port if _envs.dist_master_port is not None else find_available_port()
+        setup_master_addr(addr, str(port))
 
     def __init__(self,
                  model_path: str,
@@ -560,10 +559,18 @@ class ExecutorProc:
             return
         self._proc.terminate()
 
-    def join(self):
+    def join(self, timeout: float | None = None):
         if self._proc is None:
             return
-        self._proc.join()
+        if timeout is None:
+            timeout = float(os.environ.get('LMDEPLOY_MP_JOIN_TIMEOUT', '10.0'))
+        self._proc.join(timeout=timeout)
+        if self._proc.is_alive():
+            logger.warning(f'Proc[{self.proc_id}] did not exit within {timeout:.1f}s after SIGTERM; sending SIGKILL.')
+            self._proc.kill()
+            self._proc.join(timeout=2.0)
+            if self._proc.is_alive():
+                logger.error(f'Proc[{self.proc_id}] is still alive after SIGKILL.')
 
     def _main_loop(
         self,

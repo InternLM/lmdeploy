@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import sys
 from collections.abc import Sequence
 from logging import Logger
 
@@ -16,7 +17,7 @@ from lmdeploy.pytorch.config import (
     SSMStateCapacity,
 )
 from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.utils import get_logger
+from lmdeploy.utils import get_logger, get_runai_model_uri
 
 from .base import ExecutorBase
 
@@ -66,7 +67,71 @@ def _finalize_sparse_mla_cache_policy(model_configs: Sequence[ModelConfig], cach
     cache_config.quant_policy = QuantPolicy.NONE
 
 
-def get_distributed_executor_backend(world_size: int, dp: int, device_type: str, logger: Logger = None):
+def _is_remote_runai_path(path: str | None) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    return path.startswith(('s3://', 'gs://')) or get_runai_model_uri(path) is not None
+
+
+def _can_default_to_mp(
+    model_path: str,
+    dist_config: DistConfig,
+    cache_config: CacheConfig,
+    backend_config: BackendConfig,
+    misc_config: MiscConfig,
+    device_type: str,
+    specdecode_config: SpecDecodeConfig = None,
+    logger: Logger = None,
+) -> bool:
+    """Return True when single-node ``MPExecutor`` safely covers this config."""
+    def _reject(reason: str) -> bool:
+        if logger is not None:
+            logger.debug('Keeping Ray executor default: %s', reason)
+        return False
+
+    if device_type != 'cuda':
+        return _reject(f'device_type={device_type}')
+    if dist_config.dp > 1 or dist_config.ep > 1 or dist_config.dcp > 1:
+        return _reject(f'dp={dist_config.dp}, ep={dist_config.ep}, dcp={dist_config.dcp}')
+    if dist_config.enable_microbatch:
+        return _reject('enable_microbatch=True')
+    # SharedBuffer.send / collective_rpc default receiver_mask=0xff only
+    # targets ranks 0..7 (the packed header mask itself is 32 bits).
+    if dist_config.world_size > 8:
+        return _reject(f'world_size={dist_config.world_size} > 8')
+    if cache_config.compact_state_capacity is not None:
+        return _reject('compact_state_capacity is enabled')
+    if cache_config.enable_replayssm:
+        return _reject('enable_replayssm=True')
+    if cache_config.role != EngineRole.Hybrid:
+        return _reject(f'role={cache_config.role}')
+    transfer_config = cache_config.kv_transfer_config
+    if transfer_config is not None and transfer_config.is_kv_transfer_instance:
+        return _reject(f'kv_transfer_config={transfer_config.kv_connector}')
+    if misc_config.empty_init:
+        return _reject('empty_init=True')
+    if misc_config.memdecode_config is not None:
+        return _reject('memdecode_config is set')
+    if _is_remote_runai_path(model_path) or (
+            specdecode_config is not None and _is_remote_runai_path(specdecode_config.model)):
+        return _reject('Run:ai remote model URI')
+    if envs.ray_external_pg_bundles or envs.ray_nsys_enable or envs.ray_timeline_enable:
+        return _reject('Ray-specific env flag is set')
+    ray_mod = sys.modules.get('ray')
+    if ray_mod is not None and ray_mod.is_initialized():
+        return _reject('Ray is already initialized')
+    from lmdeploy.pytorch.backends.cuda.comm.policy import requires_cuda_peer_visibility
+    if requires_cuda_peer_visibility(dist_config, backend_config.moe_backend):
+        return _reject('CUDA peer visibility / symmetric memory required')
+    return True
+
+
+def get_distributed_executor_backend(world_size: int,
+                                     dp: int,
+                                     device_type: str,
+                                     logger: Logger = None,
+                                     *,
+                                     allow_mp: bool = False):
     """Get distributed executor backend."""
     from lmdeploy.pytorch.backends import get_backend
 
@@ -94,20 +159,17 @@ def get_distributed_executor_backend(world_size: int, dp: int, device_type: str,
     backend = get_backend(device_type)
     if not backend.support_ray():
         return _log_and_set_backend(f'device={device_type} does not support ray.', 'mp')
-    else:
-        return 'ray'
 
-    # TODO: fix mp hanging, do not delete the comment.
-    # device_count = backend.device_count()
-    # if device_count is None:
-    #     return _log_and_set_backend(f'device={device_type} can not get device_count.', 'mp')
+    if allow_mp:
+        device_count = backend.device_count()
+        if device_count is not None and device_count >= world_size:
+            return _log_and_set_backend(
+                f'local device_count({device_count})>=world_size({world_size})', 'mp')
+        if logger is not None:
+            logger.debug('Keeping Ray executor default: local device_count=%s < world_size=%s.',
+                         device_count, world_size)
 
-    # if device_count < world_size:
-    #     executor_backend = 'ray'
-    #     return _log_and_set_backend(f'local device_count({device_count})<world_size({world_size}),', 'ray')
-    # else:
-    #     executor_backend = 'mp'
-    #     return _log_and_set_backend(f'local device_count({device_count})>=world_size({world_size}),', 'mp')
+    return 'ray'
 
 
 def build_executor(
@@ -182,7 +244,18 @@ def build_executor(
         logger.info('Enable unified compact state: %s', cache_config.compact_state_capacity)
 
     if distributed_executor_backend is None:
-        distributed_executor_backend = get_distributed_executor_backend(world_size, dp, device_type, logger)
+        allow_mp = _can_default_to_mp(
+            model_path,
+            dist_config,
+            cache_config,
+            backend_config,
+            misc_config,
+            device_type,
+            specdecode_config=specdecode_config,
+            logger=logger,
+        )
+        distributed_executor_backend = get_distributed_executor_backend(
+            world_size, dp, device_type, logger, allow_mp=allow_mp)
 
     if dp > 1:
         assert distributed_executor_backend == 'ray', (

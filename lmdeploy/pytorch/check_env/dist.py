@@ -20,10 +20,15 @@ class DistChecker(BaseChecker):
         config = self.dist_config
         distributed_executor_backend = self.distributed_executor_backend
 
+        allow_mp_hint = (distributed_executor_backend is None and self.device_type == 'cuda' and config.dp == 1
+                         and config.ep == 1 and config.dcp == 1 and 1 < config.world_size <= 8
+                         and not config.enable_microbatch)
         if distributed_executor_backend is None:
             from lmdeploy.pytorch.engine.executor import get_distributed_executor_backend
-            distributed_executor_backend = get_distributed_executor_backend(config.world_size, config.dp,
-                                                                            self.device_type)
+            distributed_executor_backend = get_distributed_executor_backend(config.world_size,
+                                                                            config.dp,
+                                                                            self.device_type,
+                                                                            allow_mp=allow_mp_hint)
 
         if distributed_executor_backend not in [None, 'uni', 'mp', 'ray']:
             self.log_and_exit(mod_name='Dist',
