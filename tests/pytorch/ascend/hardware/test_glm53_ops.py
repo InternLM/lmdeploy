@@ -144,3 +144,17 @@ def test_glm_kda_packed_prefill_conv(monkeypatch, drafts):
     actual, updated = run(True)
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-3)
     torch.testing.assert_close(updated, states, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('rows', [257, 1024])
+def test_glm_kda_tiled_norm(monkeypatch, rows):
+    from lmdeploy.pytorch.kernels.ascend.triton_ops.rms_norm_gated import rmsnorm_fn
+
+    torch.manual_seed(19)
+    x, gate = torch.randn(rows, 256, device='npu', dtype=torch.bfloat16).chunk(2, dim=1)
+    weight = torch.randn(128, device='npu', dtype=torch.bfloat16)
+    monkeypatch.setattr(envs, 'ascend_kda_tiled_norm', False)
+    reference = rmsnorm_fn(x, weight, None, z=gate, activation='sigmoid')
+    monkeypatch.setattr(envs, 'ascend_kda_tiled_norm', True)
+    tiled = rmsnorm_fn(x, weight, None, z=gate, activation='sigmoid')
+    torch.testing.assert_close(tiled, reference, rtol=1e-2, atol=1e-3)
