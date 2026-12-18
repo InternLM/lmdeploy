@@ -193,6 +193,17 @@ def get_tm_config(model_path,
         elif quant_method == 'gptq':
             assert not quant_config.get('desc_act', False) and quant_config.get(
                 'sym', True), f'unsupported quant config: {quant_config}'
+            # gptq_v2 stores the raw zero point (8) where this engine's AWQ
+            # repack assumes v1 semantics (stored = zero_point - 1): serving a
+            # v2 checkpoint here would shift every zero point by one, silently.
+            # The PyTorch engine and gptq_repack.convert_checkpoint handle v2.
+            fmt = (quant_config.get('checkpoint_format') or quant_config.get('format')
+                   or quant_config.get('quant_method'))
+            if fmt == 'gptq_v2':
+                raise ValueError(
+                    'gptq_v2 checkpoints are not supported by the TurboMind engine: '
+                    'its repack assumes gptq v1 zero-point semantics and would serve '
+                    'wrong weights. Use the PyTorch engine or re-quantize without v2.')
         elif quant_method == 'fp8':
             pass
         elif quant_method == 'mxfp4':
