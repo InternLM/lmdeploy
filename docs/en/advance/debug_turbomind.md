@@ -6,6 +6,14 @@ Turbomind is implemented in C++, which is not as easy to debug as Python. This d
 
 First, complete the local compilation according to the commands in [Install from source](../get_started/installation.md).
 
+## Profile TurboMind with NVTX
+
+Build with the CMake option `USE_NVTX=ON` (the default). Set `FT_NVTX=ON` when launching the inference process to include TurboMind ranges such as `ffn` in an NVIDIA Nsight Systems trace.
+
+```bash
+FT_NVTX=ON nsys profile --trace=cuda,nvtx lmdeploy chat /path/to/model --backend turbomind
+```
+
 ## Configure Python debug environment
 
 Since many large companies currently use Centos 7 for online production environments, we will use Centos 7 as an example to illustrate the process.

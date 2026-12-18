@@ -194,7 +194,7 @@ set(CUSPARSELT_PATH "" CACHE STRING "cuSPARSELt path")
 list(APPEND CMAKE_MODULE_PATH ${CUDA_PATH}/lib64)
 
 # profiling
-option(USE_NVTX "Whether or not to use nvtx" ON)
+option(USE_NVTX "Build TurboMind with NVTX ranges (set FT_NVTX=ON at runtime to enable them)" ON)
 if(USE_NVTX)
   message(STATUS "NVTX is enabled.")
   add_definitions("-DUSE_NVTX")
