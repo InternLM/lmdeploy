@@ -1,10 +1,74 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import contextlib
 from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
 import torch.distributed as dist
+
+
+async def wait_dist_work(work, timeout: float = 0.001) -> None:
+    """Await a torch.distributed async Work without timer polling when possible."""
+    is_completed = getattr(work, 'is_completed', None)
+    if callable(is_completed) and is_completed():
+        work.wait()
+        return
+
+    get_future = getattr(work, 'get_future', None)
+    torch_fut = None
+    if callable(get_future):
+        try:
+            torch_fut = get_future()
+        except (NotImplementedError, RuntimeError):
+            torch_fut = None
+
+    if torch_fut is not None:
+        if not torch_fut.done():
+            add_cb = getattr(torch_fut, 'add_done_callback', None)
+            if callable(add_cb):
+                loop = asyncio.get_running_loop()
+                aio_fut = loop.create_future()
+
+                def _on_done(fut):
+                    def _resolve():
+                        if aio_fut.done():
+                            return
+                        try:
+                            if hasattr(fut, 'value'):
+                                fut.value()
+                            elif hasattr(fut, 'result'):
+                                fut.result()
+                        except BaseException as exc:
+                            aio_fut.set_exception(exc)
+                        else:
+                            aio_fut.set_result(None)
+
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_resolve)
+
+                add_cb(_on_done)
+                await aio_fut
+            else:
+                while not torch_fut.done():
+                    await asyncio.sleep(0)
+        # ProcessGroupNCCL completes its future at enqueue time rather than op
+        # completion; only skip polling once is_completed() confirms readiness.
+        if not (callable(is_completed) and not is_completed()):
+            work_wait = getattr(work, 'wait', None)
+            if callable(work_wait):
+                work_wait()
+            elif callable(getattr(torch_fut, 'wait', None)):
+                torch_fut.wait()
+            return
+
+    if not callable(is_completed):
+        work.wait()
+        return
+
+    while not is_completed():
+        await asyncio.sleep(timeout)
+    work.wait()
 
 
 class DistGatherScalar:
@@ -22,9 +86,7 @@ class DistGatherScalar:
                                                   async_op=True)
 
     async def async_wait(self, timeout: float = 0.001):
-        while not self.worker.is_completed():
-            await asyncio.sleep(timeout)
-        self.worker.wait()
+        await wait_dist_work(self.worker, timeout=timeout)
         return self.all_vals
 
 

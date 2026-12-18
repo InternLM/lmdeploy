@@ -1,11 +1,15 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
-from typing import TYPE_CHECKING
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 
 from lmdeploy.pytorch.disagg.config import EngineRole
+
+from .dp_utils import wait_dist_work
 
 if TYPE_CHECKING:
     from .agent import BaseModelAgent
@@ -36,6 +40,10 @@ class DefaultForwardInputsMaker:
         # No-op for default maker
         pass
 
+    def close(self):
+        """Release any resources owned by this maker."""
+        pass
+
 
 class DPForwardInputsMaker:
     """DP forward inputs maker.
@@ -60,8 +68,11 @@ class DPForwardInputsMaker:
         self._in_que = model_agent._in_que
 
         # maker metas
-        self._ready_event = torch.cuda.Event()
+        self._ready_event = torch.cuda.Event(blocking=True)
         self._ready_event.record()
+        self._ready_event_executor: ThreadPoolExecutor | None = None
+        self._ready_event_future: tuple[Any, asyncio.Future] | None = None
+        self._use_ready_event_executor = True
 
     def _make_dummy_forward_inputs(self):
         """Make dummy forward inputs."""
@@ -97,14 +108,72 @@ class DPForwardInputsMaker:
             return False
         return self._in_que.qsize() > 0 or self._pre_in_que.qsize() > 0
 
+    def _get_input_wake_event(self) -> asyncio.Event | None:
+        event = getattr(self.model_agent, '_input_wake_event', None)
+        return event if isinstance(event, asyncio.Event) else None
+
+    @staticmethod
+    def _consume_superseded_future(fut: asyncio.Future) -> None:
+        if fut.done() and not fut.cancelled():
+            with contextlib.suppress(BaseException):
+                fut.exception()
+
+    def _clear_ready_event_future(self) -> None:
+        cached = getattr(self, '_ready_event_future', None)
+        if cached is None:
+            return
+        self._ready_event_future = None
+        _, fut = cached
+        if fut.done():
+            self._consume_superseded_future(fut)
+        else:
+            fut.add_done_callback(self._consume_superseded_future)
+
+    def _get_ready_event_future(self, loop: asyncio.AbstractEventLoop) -> asyncio.Future | None:
+        if not getattr(self, '_use_ready_event_executor', False):
+            return None
+        event = self._ready_event
+        synchronize = getattr(event, 'synchronize', None)
+        if not callable(synchronize):
+            return None
+        cached = getattr(self, '_ready_event_future', None)
+        if cached is not None:
+            cached_event, cached_fut = cached
+            if cached_event is event and not cached_fut.cancelled():
+                return cached_fut
+            self._clear_ready_event_future()
+        executor = getattr(self, '_ready_event_executor', None)
+        if executor is None:
+            initializer = None
+            event_cls = torch.cuda.Event
+            if isinstance(event_cls, type) and isinstance(event, event_cls) and torch.cuda.is_available():
+                device_idx = torch.cuda.current_device()
+                initializer = lambda d=device_idx: torch.cuda.set_device(d)  # noqa: E731
+            executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix='dp_ready_event',
+                initializer=initializer,
+            )
+            self._ready_event_executor = executor
+        fut = loop.run_in_executor(executor, synchronize)
+        self._ready_event_future = (event, fut)
+        return fut
+
     async def _wait_preprocessed_real_inputs(self):
         """Wait until queued real inputs are ready for forward.
 
         Keep checking the sleep state while waiting so sleep/wakeup can ignore stale queued inputs and let the normal
         dummy/sleep metadata path run.
         """
+        wake_event = self._get_input_wake_event()
         while not self._is_sleeping() and self._in_que.qsize() == 0 and self._pre_in_que.qsize() > 0:
-            await asyncio.sleep(_PREPROCESS_POLL_INTERVAL)
+            if wake_event is None:
+                await asyncio.sleep(_PREPROCESS_POLL_INTERVAL)
+                continue
+            wake_event.clear()
+            if self._is_sleeping() or self._in_que.qsize() > 0 or self._pre_in_que.qsize() == 0:
+                break
+            await wake_event.wait()
 
     async def _yield_to_forward_rpc(self):
         """Let scheduled worker RPCs enqueue inputs before dummy fallback.
@@ -136,10 +205,7 @@ class DPForwardInputsMaker:
         group = attn_tp_group.cpu_group
         state = torch.tensor((int(has_inputs), int(is_sleeping)))
         handle = dist.all_reduce(state, op=dist.ReduceOp.SUM, group=group, async_op=True)
-        future = handle.get_future()
-        while not future.done():
-            await asyncio.sleep(0)
-        future.wait()
+        await wait_dist_work(handle)
         return bool(state[0]), bool(state[1])
 
     async def _get_inputs(self):
@@ -162,11 +228,36 @@ class DPForwardInputsMaker:
 
         return forward_inputs
 
+    async def _wait_for_inputs_or_ready_event(self):
+        """Wait until real inputs arrive, the worker sleeps, or the previous GPU step completes."""
+        wake_event = self._get_input_wake_event()
+        while not self._is_sleeping() and not self._has_pending_real_inputs() and not self._ready_event.query():
+            if wake_event is None:
+                await asyncio.sleep(_PREPROCESS_POLL_INTERVAL)
+                continue
+            loop = asyncio.get_running_loop()
+            ready_fut = self._get_ready_event_future(loop)
+            if ready_fut is None:
+                await asyncio.sleep(_PREPROCESS_POLL_INTERVAL)
+                continue
+            wake_event.clear()
+            if self._is_sleeping() or self._has_pending_real_inputs() or self._ready_event.query():
+                break
+            wake_task = loop.create_task(wake_event.wait())
+            try:
+                done, _ = await asyncio.wait((wake_task, ready_fut), return_when=asyncio.FIRST_COMPLETED)
+                if ready_fut in done:
+                    ready_fut.result()
+                    break
+            finally:
+                if not wake_task.done():
+                    wake_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await wake_task
+
     async def get(self):
         """get."""
-        # # wait until has inputs or prev forward finish
-        while not self._has_pending_real_inputs() and not self._ready_event.query():
-            await asyncio.sleep(_PREPROCESS_POLL_INTERVAL)
+        await self._wait_for_inputs_or_ready_event()
 
         await self._yield_to_forward_rpc()
 
@@ -185,9 +276,19 @@ class DPForwardInputsMaker:
 
     def step(self):
         """step."""
+        self._clear_ready_event_future()
         self._ready_event.wait()
-        self._ready_event = torch.cuda.Event()
+        self._ready_event = torch.cuda.Event(blocking=True)
         self._ready_event.record()
+
+    def close(self):
+        """Shut down the background event-synchronization executor if created."""
+        self._clear_ready_event_future()
+        self._use_ready_event_executor = False
+        executor = getattr(self, '_ready_event_executor', None)
+        if executor is not None:
+            self._ready_event_executor = None
+            executor.shutdown(wait=False, cancel_futures=True)
 
 
 def build_inputs_maker(model_agent: 'BaseModelAgent'):
