@@ -195,7 +195,11 @@ def smooth_ln_fcs(ln: torch.nn.Module,
         w_scales_pow = w_scales_pow.clamp(min=1e-4)
     scales = (act_scales.pow(alpha) / w_scales_pow).clamp(min=1e-4).to(device).to(dtype)
 
-    scales = scales / (scales[nonzero_positions].max() * scales[nonzero_positions].min()).sqrt()
+    # As in smooth_fc_fcs, the product can overflow or underflow in FP16.
+    if dtype == torch.float16:
+        scales = scales.float()
+    active_scales = scales[nonzero_positions]
+    scales = (scales / (active_scales.max() * active_scales.min()).sqrt()).to(dtype=dtype)
 
     scales[zero_positions] = 1
 
