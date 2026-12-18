@@ -665,6 +665,7 @@ class ExecutorBase:
 
         spec_cache_config, spec_model_config = self._get_spec_configs()
         cache_block_sizes = self._prepare_worker_cache_plans(self.cache_config, spec_cache_config)
+        self._resolve_host_checkpoint_budget(cache_block_sizes)
 
         free_mems = self._get_free_gpu_mems()
         free_mems = self._reserve_state_cache_mem(free_mems, cache_block_sizes)
@@ -673,6 +674,53 @@ class ExecutorBase:
 
         self.set_cache_config(self.cache_config, spec_cache_config)
         self.set_model_config(self.model_config, spec_model_config)
+
+    @staticmethod
+    def _read_host_mem_available_bytes() -> int | None:
+        """Read MemAvailable in bytes from /proc/meminfo when present."""
+        try:
+            with open('/proc/meminfo', encoding='utf-8') as f:
+                for line in f:
+                    if line.startswith('MemAvailable:'):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            return int(parts[1]) * 1024
+        except OSError:
+            return None
+        return None
+
+    def _resolve_host_checkpoint_budget(self, cache_block_sizes: list[_WorkerCachePlanSizes]) -> None:
+        """Resolve and RAM-cap the compact host checkpoint slot budget."""
+        capacity = self.cache_config.compact_state_capacity
+        if (capacity is None or not self.cache_config.enable_prefix_caching or self.device_type != 'cuda'
+                or not getattr(self.cache_config, 'states_shapes', None)):
+            if self.cache_config.host_checkpoint_budget:
+                logger.warning('Clearing host_checkpoint_budget=%s because compact CUDA state pool is unavailable.',
+                               self.cache_config.host_checkpoint_budget)
+            self.cache_config.host_checkpoint_budget = 0
+            return
+        if self.cache_config.host_checkpoint_budget is not None:
+            self.cache_config.host_checkpoint_budget = max(0, int(self.cache_config.host_checkpoint_budget))
+            return
+        desired = _envs.host_state_cache_slots
+        if desired <= 0:
+            self.cache_config.host_checkpoint_budget = 0
+            return
+        max_compact_bytes = max((plan.compact_state or 0) for plan in cache_block_sizes) if cache_block_sizes else 0
+        unit_nbytes = max_compact_bytes // max(1, capacity.num_units)
+        avail_bytes = self._read_host_mem_available_bytes()
+        if avail_bytes is not None and unit_nbytes > 0:
+            num_ranks = max(1, len(cache_block_sizes))
+            # Cap auto-sized host tier to at most 25% of MemAvailable across all ranks.
+            max_slots_by_ram = (avail_bytes // 4) // (unit_nbytes * num_ranks)
+            if max_slots_by_ram < desired:
+                logger.info(
+                    'Capping auto-sized host checkpoint budget from %d to %d slots '
+                    '(avail_ram=%d MiB, unit=%d MiB, ranks=%d).',
+                    desired, max_slots_by_ram, avail_bytes >> 20, unit_nbytes >> 20, num_ranks,
+                )
+                desired = max(0, max_slots_by_ram)
+        self.cache_config.host_checkpoint_budget = desired
 
     def _log_kv_cache_capacity(self) -> None:
         """Log usable token capacity across DCP shards, excluding reserved

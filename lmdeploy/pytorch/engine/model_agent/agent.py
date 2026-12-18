@@ -7,7 +7,7 @@ import time
 from collections import deque
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from functools import partial
 from multiprocessing.reduction import ForkingPickler
 from os import getenv
@@ -147,16 +147,45 @@ class BatchedOutputs:
 
     def to_cpu(self):
         """To cpu."""
-        out = dict()
-        for f in fields(self):
-            k = f.name
-            v = getattr(self, k)
+        packed = None
+        if (isinstance(self.next_token_ids, torch.Tensor) and self.next_token_ids.is_cuda
+                and self.next_token_ids.ndim == 1
+                and isinstance(self.stopped, torch.Tensor) and self.stopped.is_cuda
+                and self.stopped.shape == self.next_token_ids.shape):
+            tensors = [self.next_token_ids, self.stopped.to(self.next_token_ids.dtype)]
+            has_stop_pos = (isinstance(self.stop_pos, torch.Tensor) and self.stop_pos.is_cuda
+                            and self.stop_pos.shape == self.next_token_ids.shape
+                            and self.stop_pos.dtype == self.next_token_ids.dtype)
+            if has_stop_pos:
+                tensors.append(self.stop_pos)
+            packed = torch.stack(tensors, dim=0).cpu()
+
+        def _cpu(v):
+            if v is None:
+                return None
             if isinstance(v, torch.Tensor):
-                v = v.cpu().detach()
-            elif hasattr(v, 'to_cpu'):
-                v = v.to_cpu()
-            out[k] = v
-        return BatchedOutputs(**out)
+                return v.detach() if v.device.type == 'cpu' else v.cpu().detach()
+            if hasattr(v, 'to_cpu'):
+                return v.to_cpu()
+            return v
+
+        return BatchedOutputs(
+            next_token_ids=packed[0] if packed is not None else _cpu(self.next_token_ids),
+            stopped=packed[1].to(torch.bool) if packed is not None else _cpu(self.stopped),
+            stop_pos=packed[2] if (packed is not None and packed.size(0) == 3) else _cpu(self.stop_pos),
+            logits=_cpu(self.logits),
+            model_metas=self.model_metas,
+            logprobs=_cpu(self.logprobs),
+            new_token_timestamp=self.new_token_timestamp,
+            extra_outputs=_cpu(self.extra_outputs),
+            all_routed_experts=_cpu(self.all_routed_experts),
+            ce_loss=_cpu(self.ce_loss),
+            kv_connector_output=_cpu(self.kv_connector_output),
+            decode_checkpoint_mask=_cpu(self.decode_checkpoint_mask),
+            ssm_state_access_id=self.ssm_state_access_id,
+            pd_state_ids=_cpu(self.pd_state_ids),
+            dp_schedule_round=self.dp_schedule_round,
+        )
 
     def to_numpy(self):
         """To numpy."""
@@ -260,6 +289,12 @@ def model_forward(
     with torch.cuda.stream(stream), step_ctx_manager(model.ctx_mgr):
         # forward
         ctx_mgr = model.ctx_mgr
+        can_defer_meta = (
+            getattr(model, 'supports_deferred_step_meta', False)
+            and inputs.is_decoding and inputs.max_q_seqlen == 1
+            and not inputs.is_dummy and inputs.vision_inputs is None
+            and inputs.dp_meta is None and not inputs.enable_microbatch
+        )
         context = ctx_mgr.build_context(
             inputs=inputs,
             model_config=model_config,
@@ -267,6 +302,7 @@ def model_forward(
             kv_caches=cache_engine.gpu_cache,
             state_caches=state_cache_engine.state_caches,
             kv_quant_policy=cache_engine.cache_config.quant_policy,
+            skip_meta_prepare=can_defer_meta,
         )
 
         # Attach operator-owned block caches and configured state caches.
@@ -428,7 +464,10 @@ class BaseModelAgent:
         # cuda stream
         self.stream = torch.cuda.Stream()
         self.out_stream = torch.cuda.Stream()
+        self._d2h_stream = torch.cuda.Stream()
         self.cache_stream = torch.cuda.Stream()
+        self._d2h_free_buffers: deque[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = deque()
+        self._d2h_slots: dict[int, tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], int]] = {}
 
         self.dist_ctx = dist_ctx
         self._dp_schedule_round = 0
@@ -651,7 +690,7 @@ class BaseModelAgent:
                     inputs.build_dp_meta([num_tokens] * world_size)
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
-                for overrides in self.patched_model.get_decode_warmup_variants():
+                for overrides in self.patched_model.get_decode_warmup_variants(num_tokens):
                     self._forward_impl(inputs, decode_warmup_kwargs=overrides)
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
@@ -695,6 +734,9 @@ class BaseModelAgent:
         inputs: ModelInputs,
         return_logits: bool,
         cache_inputs: CacheCheckpointInputs | None = None,
+        *,
+        greedy_tokens_only: bool = False,
+        greedy_sampling_inputs: SamplingInputs | None = None,
     ):
         """Model forward."""
         memdecode_agent = getattr(self, 'memdecode_agent', None)
@@ -723,6 +765,39 @@ class BaseModelAgent:
             )
 
         hidden_states, ret = self.spec_agent.update_main_model_outputs(ret, inputs)
+
+        if greedy_tokens_only:
+            patched_model = getattr(self, 'patched_model', None)
+            model = patched_model.get_model() if hasattr(patched_model, 'get_model') else patched_model
+            get_greedy = getattr(model, 'get_greedy_tokens', None)
+            if get_greedy is not None:
+                if greedy_sampling_inputs is not None:
+                    need_stop = (
+                        greedy_sampling_inputs.stop_words is not None
+                        and greedy_sampling_inputs.has_ignore_eos
+                        and (greedy_sampling_inputs.max_ignore_eos is None
+                             or greedy_sampling_inputs.max_ignore_eos > 0)
+                    )
+                    need_bad = greedy_sampling_inputs.bad_words is not None
+                    if ((need_stop and not getattr(model, 'supports_greedy_stop_words', False))
+                            or (need_bad and not getattr(model, 'supports_greedy_bad_words', False))):
+                        greedy_tokens = None
+                    else:
+                        greedy_kwargs = {}
+                        if need_stop:
+                            greedy_kwargs['stop_words'] = greedy_sampling_inputs.stop_words
+                            greedy_kwargs['stop_mask'] = greedy_sampling_inputs.stop_mask
+                            greedy_kwargs['num_ignore_eos'] = greedy_sampling_inputs.num_ignore_eos
+                        if need_bad:
+                            greedy_kwargs['bad_words'] = greedy_sampling_inputs.bad_words
+                            greedy_kwargs['bad_mask'] = greedy_sampling_inputs.bad_mask
+                        greedy_tokens = get_greedy(hidden_states, **greedy_kwargs)
+                else:
+                    greedy_tokens = get_greedy(hidden_states)
+                if greedy_tokens is not None:
+                    ret['logits'] = None
+                    ret['next_token_ids'] = greedy_tokens
+                    return ret
 
         logits = self.get_logits(hidden_states)
         ret['logits'] = logits
@@ -785,9 +860,14 @@ class BaseModelAgent:
             logprobs=input_logprobs,
         )
 
-    async def async_sampling_logits(self, logits: torch.Tensor, inputs: ModelInputs,
-                                    extra_inputs: ExtraInputs, sampling_inputs: SamplingInputs):
+    async def async_sampling_logits(self, logits: torch.Tensor | None, inputs: ModelInputs,
+                                    extra_inputs: ExtraInputs, sampling_inputs: SamplingInputs,
+                                    *, precomputed_next_token_ids: torch.Tensor | None = None):
         """Sampling logits."""
+        if precomputed_next_token_ids is not None:
+            next_token_ids, extra_inputs = self.agent_strategy.post_sampling(
+                inputs, logits, precomputed_next_token_ids, extra_inputs)
+            return next_token_ids, None, next_token_ids, extra_inputs
         if self.spec_agent.is_enabled():
             target_logits = getattr(extra_inputs, 'target_logits', None)
             if target_logits is not None and target_logits.device.type == 'npu':
@@ -799,29 +879,50 @@ class BaseModelAgent:
         with record_function('sampling_logits'):
             if logits.device.type == 'npu':
                 logits = logits.to(torch.float32)
-            logits_processor = FusedLogitsProcessor(
-                sampling_inputs,
-                logprobs_mode=self.misc_config.logprobs_mode,
-                guided_decoding_manager=self.guided_decoding_manager,
-            )
-            emits_token = not inputs.is_chunk or inputs.is_last_chunk
-            logits, raw_logprobs = await logits_processor(logits, apply_custom_processors=emits_token)
-            next_token_ids = logits_processor.sampling(logits)
-            # A non-final prefill chunk generates nothing: committing its sampled
-            # token would advance the guided-decoding grammar and constrain the
-            # real last chunk. Compact-state paths never sample a mid chunk.
-            if emits_token:
-                await logits_processor.accept_guided_tokens(next_token_ids)
-            logprobs = logits_processor.compute_logprobs(raw_logprobs, next_token_ids)
-            if logprobs is not None:
-                logprobs = BatchedLogProbs(
-                    vals=logprobs[0],
-                    indices=logprobs[1],
+            guided_mgr = getattr(self, 'guided_decoding_manager', None)
+            guided_active = (
+                guided_mgr is not None
+                and any(
+                    isinstance(_fmt, dict) and _fmt.get('type', 'text') != 'text'
+                    for _fmt in (sampling_inputs.response_formats or ())
                 )
+            )
+            if not guided_active and getattr(sampling_inputs, 'is_pure_greedy', lambda: False)():
+                next_token_ids = logits.argmax(-1)
+                logprobs = None
+            else:
+                logits_processor = FusedLogitsProcessor(
+                    sampling_inputs,
+                    logprobs_mode=self.misc_config.logprobs_mode,
+                    guided_decoding_manager=guided_mgr,
+                )
+                emits_token = not inputs.is_chunk or inputs.is_last_chunk
+                logits, raw_logprobs = await logits_processor(logits, apply_custom_processors=emits_token)
+                next_token_ids = logits_processor.sampling(logits)
+                # A non-final prefill chunk generates nothing: committing its sampled
+                # token would advance the guided-decoding grammar and constrain the
+                # real last chunk. Compact-state paths never sample a mid chunk.
+                if emits_token:
+                    await logits_processor.accept_guided_tokens(next_token_ids)
+                logprobs = logits_processor.compute_logprobs(raw_logprobs, next_token_ids)
+                if logprobs is not None:
+                    logprobs = BatchedLogProbs(
+                        vals=logprobs[0],
+                        indices=logprobs[1],
+                    )
         # post sampling
         next_token_ids, extra_inputs = self.agent_strategy.post_sampling(inputs, logits, next_token_ids,
                                                                              extra_inputs)
         return next_token_ids, logprobs, next_token_ids, extra_inputs
+
+    def _alloc_d2h_buffer(self, cap: int = 256):
+        if self._d2h_free_buffers:
+            return self._d2h_free_buffers.popleft()
+        return (
+            torch.empty(cap, dtype=torch.int64, pin_memory=True),
+            torch.empty(cap, dtype=torch.bool, pin_memory=True),
+            torch.empty(cap, dtype=torch.int64, pin_memory=True),
+        )
 
     def _push_output(self, output: BatchedOutputs):
         """Push output."""
@@ -831,6 +932,38 @@ class BaseModelAgent:
             output.dp_schedule_round = self._dp_schedule_round
         event = torch.cuda.Event()
         event.record()
+        if (getattr(self, '_d2h_stream', None) is not None
+                and output.next_token_ids is not None and output.next_token_ids.is_cuda
+                and output.next_token_ids.ndim == 1
+                and output.next_token_ids.dtype == torch.int64
+                and output.stopped is not None and output.stopped.is_cuda
+                and output.stopped.dtype == torch.bool
+                and output.stop_pos is not None and output.stop_pos.is_cuda
+                and output.stop_pos.dtype == torch.int64
+                and output.logits is None and output.logprobs is None
+                and output.all_routed_experts is None and output.ce_loss is None
+                and output.decode_checkpoint_mask is None
+                and output.pd_state_ids is None
+                and (output.extra_outputs is None
+                     or (is_dataclass(output.extra_outputs) and not fields(output.extra_outputs)))
+                and output.model_metas is None and output.kv_connector_output is None):
+            bs = output.next_token_ids.numel()
+            if 0 < bs <= 256:
+                buf_tok, buf_stopped, buf_pos = self._alloc_d2h_buffer()
+                with torch.cuda.stream(self._d2h_stream), torch.inference_mode():
+                    self._d2h_stream.wait_event(event)
+                    buf_tok[:bs].copy_(output.next_token_ids, non_blocking=True)
+                    buf_stopped[:bs].copy_(output.stopped, non_blocking=True)
+                    buf_pos[:bs].copy_(output.stop_pos, non_blocking=True)
+                    d2h_event = torch.cuda.Event()
+                    d2h_event.record()
+                # Keep GPU tensors alive until _d2h_stream finishes copying.
+                output.next_token_ids.record_stream(self._d2h_stream)
+                output.stopped.record_stream(self._d2h_stream)
+                output.stop_pos.record_stream(self._d2h_stream)
+                self._d2h_slots[id(output)] = ((buf_tok, buf_stopped, buf_pos), bs)
+                self._out_que.put_nowait((output, d2h_event))
+                return
         self._out_que.put_nowait((output, event))
 
     @contextmanager
@@ -961,6 +1094,18 @@ class BaseModelAgent:
         inputs = self.step_inputs.model_inputs
         extra_inputs = self.step_inputs.extra_inputs
         stopping_criteria = self.step_inputs.stopping_criteria
+        if getattr(sampling_inputs, 'reuse_static', False):
+            cached = getattr(self.step_inputs, '_cached_sampling_inputs', None)
+            if cached is None:
+                raise RuntimeError('Static SamplingInputs reuse requested without cached CUDA sampling inputs.')
+            req_epoch = getattr(sampling_inputs, 'static_cache_epoch', 0)
+            cached_epoch = getattr(cached, 'static_cache_epoch', 0)
+            if req_epoch != cached_epoch:
+                raise RuntimeError(
+                    f'Static SamplingInputs epoch mismatch: expected {cached_epoch}, got {req_epoch}.')
+            sampling_inputs = cached
+        elif sampling_inputs is not None:
+            self.step_inputs._cached_sampling_inputs = sampling_inputs
         sampling_inputs.update_delta(self.step_inputs.sampling_delta)
         return inputs, extra_inputs, stopping_criteria, sampling_inputs
 
@@ -1017,7 +1162,8 @@ class BaseModelAgent:
                                             return_ce_loss: bool = False,
                                             seq_length: torch.Tensor = None,
                                             all_routed_experts: Any = None,
-                                            extra_inputs: ExtraInputs = None):
+                                            extra_inputs: ExtraInputs = None,
+                                            precomputed_next_token_ids: torch.Tensor | None = None):
         """Step postprocess with output."""
         rank = self.rank
         logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
@@ -1030,7 +1176,8 @@ class BaseModelAgent:
                 self._prev_chunk_last_logit = None if inputs.is_last_chunk else logits[-1:].clone()
 
         (next_token_ids, logprobs, output_token_ids, extra_inputs) = await self.async_sampling_logits(
-            last_logits, inputs, extra_inputs, sampling_inputs)
+            last_logits, inputs, extra_inputs, sampling_inputs,
+            precomputed_next_token_ids=precomputed_next_token_ids)
         with self._broadcast_next_token(next_token_ids, extra_inputs, enable=need_broadcast_next):
             logger.debug(f'<ForwardTask> rank[{rank}]: synchronize token ids')
 
@@ -1260,11 +1407,67 @@ class BaseModelAgent:
             mtp_cache_engine = self.spec_agent.cache_engine
             if mtp_cache_engine is not None and cache_inputs.kv_restore_plan is not None:
                 mtp_cache_engine.copy_logical_blocks(cache_inputs.kv_restore_plan)
-        output = await self._async_model_forward(
-            inputs,
-            return_logits=return_logits or return_ce_loss,
-            cache_inputs=cache_inputs,
+        pure_greedy = (
+            sampling_inputs is not None
+            and getattr(sampling_inputs, 'is_pure_greedy', lambda: False)()
         )
+        stop_words_greedy = (
+            not pure_greedy
+            and sampling_inputs is not None
+            and getattr(
+                sampling_inputs,
+                'is_greedy_with_token_filters',
+                getattr(sampling_inputs, 'is_greedy_with_stop_words', lambda: False),
+            )()
+        )
+        spec_agent = getattr(self, 'spec_agent', None)
+        greedy_tokens_only = False
+        if (pure_greedy or stop_words_greedy) and not return_logits and not return_ce_loss:
+            guided_active = (
+                getattr(self, 'guided_decoding_manager', None) is not None
+                and sampling_inputs is not None
+                and any(
+                    isinstance(_fmt, dict) and _fmt.get('type', 'text') != 'text'
+                    for _fmt in (sampling_inputs.response_formats or ())
+                )
+            )
+            misc_config = getattr(self, 'misc_config', None)
+            dllm_config = getattr(misc_config, 'dllm_config', None)
+            model_paradigm = getattr(getattr(self, 'model_config', None), 'model_paradigm', 'ar')
+            greedy_tokens_only = (
+                bool(getattr(self, 'need_output', False))
+                and getattr(self, 'memdecode_agent', None) is None
+                and not getattr(spec_agent, 'is_enabled', lambda: False)()
+                and not guided_active
+                and (dllm_config is None
+                     or (model_paradigm != 'dllm'
+                         and getattr(dllm_config, 'block_length', None) is None))
+                and not prefill_input_logprobs
+                and not inputs.is_dummy
+                and not (inputs.is_chunk and not inputs.is_last_chunk)
+            )
+        state_cache_engine = getattr(self, 'state_cache_engine', None)
+        if not inputs.is_dummy and state_cache_engine is not None:
+            forward_stream = getattr(self, 'stream', None)
+            if cache_inputs is not None and cache_inputs.ssm_host_restore_pairs:
+                state_cache_engine.restore_host_checkpoints(cache_inputs.ssm_host_restore_pairs,
+                                                            stream=forward_stream)
+            if getattr(state_cache_engine, 'has_pending_unit_d2h', False):
+                state_cache_engine.wait_pending_unit_d2h(forward_stream)
+        if greedy_tokens_only:
+            output = await self._async_model_forward(
+                inputs,
+                return_logits=return_logits or return_ce_loss,
+                cache_inputs=cache_inputs,
+                greedy_tokens_only=True,
+                greedy_sampling_inputs=sampling_inputs if stop_words_greedy else None,
+            )
+        else:
+            output = await self._async_model_forward(
+                inputs,
+                return_logits=return_logits or return_ce_loss,
+                cache_inputs=cache_inputs,
+            )
 
         if inputs.is_dummy and not self.spec_agent.is_enabled():
             # skip dummy forward output
@@ -1275,6 +1478,12 @@ class BaseModelAgent:
             if connector_output is not None:
                 self._push_output(BatchedOutputs.connector_only(connector_output))
             return
+
+        if (cache_inputs is not None and cache_inputs.ssm_host_save_pairs
+                and not inputs.is_dummy and not inputs.is_decoding
+                and state_cache_engine is not None):
+            state_cache_engine.save_host_checkpoints(cache_inputs.ssm_host_save_pairs,
+                                                     stream=getattr(self, 'stream', None))
 
         all_routed_experts = output.get('all_routed_experts') if self.need_output and return_routed_experts else None
 
@@ -1314,9 +1523,14 @@ class BaseModelAgent:
 
             return
 
-        logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
         seq_length = output.get('seq_length', inputs.seq_length)
-        last_logits = self._slice_outs(logits, seq_length)
+        greedy_next_token_ids = output.get('next_token_ids')
+        if greedy_next_token_ids is not None:
+            logits = None
+            last_logits = None
+        else:
+            logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
+            last_logits = self._slice_outs(logits, seq_length)  # [bs, 1, prob] -> [bs, prob]
         extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
         model_metas = output.get('model_metas')
 
@@ -1344,6 +1558,7 @@ class BaseModelAgent:
                     seq_length=seq_length,
                     all_routed_experts=all_routed_experts,
                     extra_inputs=extra_inputs,
+                    precomputed_next_token_ids=greedy_next_token_ids,
                 ))
         else:
             batched_output = None
@@ -1368,6 +1583,12 @@ class BaseModelAgent:
         # Copy the MTP rows only after its prefill writes have completed.
         if mtp_cache_engine is not None and cache_inputs.kv_save_plan is not None:
             mtp_cache_engine.copy_logical_blocks(cache_inputs.kv_save_plan)
+
+        if (cache_inputs is not None and cache_inputs.ssm_host_save_pairs
+                and not inputs.is_dummy and inputs.is_decoding
+                and state_cache_engine is not None):
+            state_cache_engine.save_host_checkpoints(cache_inputs.ssm_host_save_pairs,
+                                                     stream=getattr(self, 'stream', None))
 
         # The speculative model writes the MTP cache during postprocess.  The
         # readiness event must be recorded only after that work has been
@@ -1599,6 +1820,10 @@ class BaseModelAgent:
                     break
                 if isinstance(item, dict):
                     self._keep_h2d_transfer(item.pop(_H2D_TRANSFER_KEY, None))
+                elif isinstance(item, tuple) and len(item) == 2:
+                    d2h_slots = getattr(self, '_d2h_slots', None)
+                    if d2h_slots is not None:
+                        d2h_slots.pop(id(item[0]), None)
 
     async def get_output_async(self):
         """Async get output."""
@@ -1611,10 +1836,21 @@ class BaseModelAgent:
         if not event.query():
             # Avoid timer-based polling while keeping the event loop responsive.
             await asyncio.to_thread(event.synchronize)
-        with torch.cuda.stream(self.out_stream), torch.inference_mode(), record_function('outputs_D2H'):
-            event.wait()
-            out = out.to_cpu()
+        d2h_slots = getattr(self, '_d2h_slots', None)
+        d2h_slot = d2h_slots.pop(id(out), None) if d2h_slots is not None else None
+        if d2h_slot is not None:
+            bufs, bs = d2h_slot
+            buf_tok, buf_stopped, buf_pos = bufs
+            out.next_token_ids = buf_tok[:bs].clone()
+            out.stopped = buf_stopped[:bs].clone()
+            out.stop_pos = buf_pos[:bs].clone()
+            self._d2h_free_buffers.append(bufs)
             out.new_token_timestamp = time.time()
+        else:
+            with torch.cuda.stream(self.out_stream), torch.inference_mode(), record_function('outputs_D2H'):
+                event.wait()
+                out = out.to_cpu()
+                out.new_token_timestamp = time.time()
         self._release_completed_h2d_transfers()
         return out
 

@@ -7,8 +7,9 @@ coordinator that chooses prefill/chunk/decode work, attaches per-forward
 metadata, dispatches it to the executor, and updates local running state.
 """
 import logging
+import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,7 @@ from torch.profiler import record_function
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.long_context import (
     get_long_context_chunk_capacity,
     get_long_context_chunk_limit,
@@ -142,6 +144,7 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     enable_replayssm: bool = False
+    prefill_checkpoint_planner: Callable | None = None
     interleaved_prefill_tokens: int = 0
     dp_prefill_period: int = 0
 
@@ -174,6 +177,7 @@ class InputsMakerConfig:
             dp_prefill_period=max(0, _envs.dp_prefill_period),
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
+            prefill_checkpoint_planner=getattr(cache_config, 'prefill_checkpoint_planner', None),
             **kwargs,
         )
 
@@ -505,8 +509,12 @@ class _ForwardInputsTask:
         if maker.long_context_chunker.is_last_chunk():
             if len(maker.running_seqs) == 0:
                 return False
+            if getattr(maker, '_should_pace_decode', lambda: False)():
+                return True
             return not self.state.prefill
-        return maker.protect_decode_turn() or getattr(maker, '_last_forward_kind', None) == 'long_context_chunk'
+        if maker.protect_decode_turn() or getattr(maker, '_should_pace_decode', lambda: False)():
+            return True
+        return getattr(maker, '_last_forward_kind', None) == 'long_context_chunk'
 
     def _should_try_short_prefill_first(self):
         """Allow short/normal prefill quota before an active non-final
@@ -725,10 +733,47 @@ class _ForwardInputsTask:
         result = self.result
         has_model_work = result.inputs is not None or result.delta is not None
         if has_model_work:
-            sampling_inputs = maker.sampling_strategy.make_sampling_inputs(result.running)
+            maker_cfg = getattr(maker, 'config', None)
+            can_reuse_sampling = (
+                result.inputs is None
+                and result.delta is not None
+                and not getattr(maker, 'spec_decoding', False)
+                and getattr(maker_cfg, 'dp', 1) == 1
+                and not getattr(maker.sampling_strategy, 'session_to_cleanup', None)
+                and all(
+                    (getattr(seq.sampling_param, 'min_new_tokens', 0) == 0
+                     or getattr(seq, 'num_new_tokens', 0) >= getattr(seq.sampling_param, 'min_new_tokens', 0))
+                    for seq in result.running
+                )
+            )
+            sampling_sig = (
+                tuple(getattr(seq, 'seq_id', id(seq)) for seq in result.running)
+                if can_reuse_sampling else None
+            )
+            if can_reuse_sampling and sampling_sig == getattr(maker, '_last_sampling_sig', None):
+                sampling_inputs = SamplingInputs(
+                    reuse_static=True,
+                    batch_size=len(result.running),
+                    static_cache_epoch=getattr(maker, '_sampling_epoch', 0),
+                )
+            else:
+                sampling_inputs = maker.sampling_strategy.make_sampling_inputs(result.running)
+                if (can_reuse_sampling
+                        and sampling_inputs is not None
+                        and getattr(sampling_inputs, 'generated_ids_cpu', None) is None
+                        and not any(getattr(sampling_inputs, 'logits_processors', None) or ())
+                        and not getattr(sampling_inputs, 'session_to_cleanup', None)
+                        and not any(getattr(sampling_inputs, 'response_formats', None) or ())):
+                    maker._sampling_epoch = getattr(maker, '_sampling_epoch', 0) + 1
+                    sampling_inputs.static_cache_epoch = maker._sampling_epoch
+                    maker._last_sampling_sig = sampling_sig
+                else:
+                    maker._last_sampling_sig = None
         else:
             sampling_inputs = None
+            maker._last_sampling_sig = None
         if result.inputs is not None:
+            maker._last_decode_block_sig = None
             stopping_criteria = maker.model_agent_strategy.make_stopping_criteria(result.running)
         else:
             stopping_criteria = None
@@ -828,14 +873,24 @@ class InputsMakerAsync:
         self._short_prefill_turns_per_long_chunk = max(1, _envs.opt_ttft_short_turns)
         self._init_runtime_state()
 
+    _last_sampling_sig = None
+    _last_decode_block_sig = None
+    _sampling_epoch = 0
+
     def _init_runtime_state(self):
         """Initialize request-local scheduling state."""
         self._decode_count = 0
+        self._decode_steps_remaining = 0
+        self._decode_burst_start = 0.0
+        self._tpot_decode_pacing = _envs.tpot_decode_pacing
         self._decode_turn_pending = False
         self._next_dp_round = None
         self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
         self._last_compact_decode_banks = None
+        self._last_sampling_sig = None
+        self._last_decode_block_sig = None
+        self._sampling_epoch = 0
         self._short_prefill_turns_since_long_chunk = 0
         self.next_is_prefill = True
         self.forward_inputs = None
@@ -847,11 +902,17 @@ class InputsMakerAsync:
         """Discard request-local scheduling state after sleep cancels
         sessions."""
         self._decode_count = 0
+        self._decode_steps_remaining = 0
+        self._decode_burst_start = 0.0
+        self._tpot_decode_pacing = _envs.tpot_decode_pacing
         self._decode_turn_pending = False
         self._next_dp_round = None
         self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
         self._last_compact_decode_banks = None
+        self._last_sampling_sig = None
+        self._last_decode_block_sig = None
+        self._sampling_epoch = 0
         self._short_prefill_turns_since_long_chunk = 0
         self.next_is_prefill = True
         self.forward_inputs = None
@@ -1064,6 +1125,8 @@ class InputsMakerAsync:
                     torch.tensor(submitted_banks, dtype=torch.int64))
         state = None
         prefill = None
+        prefill_options = {}
+        indexed_checkpoint = False
         if inputs is not None:
             if inputs.ssm_state_meta is not None:
                 raise ValueError('Fresh compact packets must be unbound.')
@@ -1088,6 +1151,13 @@ class InputsMakerAsync:
                         checkpoint = restore.node.state_checkpoint
                         if checkpoint is None or checkpoint.step != history:
                             raise ValueError('Compact source boundary must equal the prefill history length.')
+                planner = self.config.prefill_checkpoint_planner
+                if planner is not None:
+                    restores = [seq.prefix_cache.restore for seq in running]
+                    indexed_restores = tuple(restore.is_selected and restore.node.state_checkpoint.indexed_gdn
+                                             for restore in restores)
+                    steps, prefill_options, indexed_checkpoint = planner(
+                        lengths, histories, steps, is_chunk=inputs.is_chunk, indexed_restores=indexed_restores)
             offsets = None if steps is None else [step - history if step else 0
                                                   for step, history in zip(steps, histories)]
             # Validate every export BEFORE reserving units, binding sources or
@@ -1098,7 +1168,10 @@ class InputsMakerAsync:
                     checkpoint_offsets=offsets)
             if prefill is not None and prefill.cu_seqlens.numel() != len(banks) + 1:
                 raise ValueError('Compact prefill lengths must match admitted request count.')
-        elif delta.block_offsets.shape[0] != len(banks) or delta.ssm_state_ids is not None:
+        elif (
+            (delta.block_offsets is not None and delta.block_offsets.shape[0] != len(banks))
+            or delta.ssm_state_ids is not None
+        ):
             raise ValueError('Compact decode delta must match admitted request count and be unbound.')
         if inputs is None and steps is not None:
             if self.spec_decoding or delta.max_q_seqlen != 1 or owner.capacity.max_update_tokens != 1:
@@ -1110,6 +1183,10 @@ class InputsMakerAsync:
         bound, checkpoints, decode_reservations = [], (), ()
         store_only = []
         store_skipped = []
+        host_restore_pairs = []
+        h2d_bound = []
+        host_save_pairs = ()
+        chunk_saves = ()
         metadata = None
         access = None
         try:
@@ -1140,10 +1217,31 @@ class InputsMakerAsync:
                         continue
                     checkpoint, was_pinned = restore.node.state_checkpoint, restore.pinned
                     sources.append(self.state_checkpoints.bind_restore(seq))
+                    if getattr(checkpoint, 'pending_h2d', False) and checkpoint.host_slot >= 0:
+                        host_restore_pairs.append((checkpoint.host_slot, checkpoint.slot))
+                        checkpoint.pending_h2d = False
+                        h2d_bound.append(checkpoint)
                     bound.append((bank, restore, checkpoint, was_pinned))
                 restore_pairs, save_pairs = self.state_checkpoints.prepare_prefill(running, steps)
-                checkpoints = tuple(seq.prefix_cache.pending_save.node.state_checkpoint.state_reference
-                                    if seq.prefix_cache.pending_save.is_pending else None for seq in running)
+                checkpoints = []
+                chunk_save_list = []
+                for row, seq in enumerate(running):
+                    pending = seq.prefix_cache.pending_save
+                    if not pending.is_pending:
+                        checkpoints.append(None)
+                        if (inputs.is_chunk and not inputs.is_last_chunk
+                                and getattr(self.state_checkpoints, 'host_offload_enabled', False)
+                                and len(banks[row].unit_ids) == 1):
+                            step = histories[row] + lengths[row]
+                            chunk_save_list.append((seq, step, banks[row].unit_ids[0]))
+                        continue
+                    checkpoint = pending.node.state_checkpoint
+                    reference = checkpoint.state_reference
+                    if indexed_checkpoint and reference.phase == 'reserved':
+                        checkpoint.indexed_gdn = True
+                    checkpoints.append(reference)
+                checkpoints = tuple(checkpoints)
+                chunk_saves = tuple(chunk_save_list)
                 if connector_token_lens is not None:
                     store_steps = self.scheduler.kv_connector.plan_compact_save_steps(
                         running, connector_token_lens, steps, skipped=store_skipped)
@@ -1158,7 +1256,7 @@ class InputsMakerAsync:
                             store_only.append(reference)
                     checkpoints = tuple(checkpoints)
                 ids = [reference.unit_id if reference is not None else -1 for reference in checkpoints]
-                prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64))
+                prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64), **prefill_options)
                 source_ids = torch.tensor(sources, dtype=torch.int64)
                 carrier = replace(carrier,
                                   kv_restore_plan=(self._make_kv_prefix_cache_copy_plan(restore_pairs)
@@ -1196,6 +1294,8 @@ class InputsMakerAsync:
             if decode_reservations:
                 self.state_checkpoints.attach_forward(access, running, final_checkpoints=checkpoints,
                                                       decode_reservations=decode_reservations)
+                if getattr(self.state_checkpoints, 'host_offload_enabled', False):
+                    host_save_pairs = self.state_checkpoints.attach_host_transfers(access.access_id)
             elif steps is not None and inputs is not None:
                 # c=e uses one immutable producer as BOTH checkpoint and
                 # final, never exposing it in the next writable bank. Capture
@@ -1204,6 +1304,9 @@ class InputsMakerAsync:
                                           for reference, step, history, length in zip(
                                               checkpoints, steps, histories, lengths))
                 self.state_checkpoints.attach_forward(access, running, final_checkpoints=final_checkpoints)
+                if getattr(self.state_checkpoints, 'host_offload_enabled', False):
+                    host_save_pairs = self.state_checkpoints.attach_host_transfers(
+                        access.access_id, chunk_saves=chunk_saves)
         except Exception:
             # This is a local preparation rollback, NOT RPC failure completion.
             if metadata is not None:
@@ -1215,11 +1318,17 @@ class InputsMakerAsync:
                     owner.cancel_checkpoint(reference)
                 else:
                     owner.release_reference(reference)
+            for checkpoint in h2d_bound:
+                checkpoint.pending_h2d = True
             for bank, restore, checkpoint, was_pinned in reversed(bound):
                 owner.clear_input(bank)
                 if not was_pinned:
                     checkpoint.pin_count -= 1
                     restore.pinned = False
+                    if (checkpoint.pin_count == 0 and getattr(checkpoint, 'pending_h2d', False)
+                            and checkpoint.host_slot >= 0 and restore.node is not None):
+                        self.state_checkpoints._demote_to_host(restore.node)
+                        restore.slot = -1
             self.state_checkpoints.discard_decode(decode_reservations)
             if steps is not None and inputs is not None:
                 for seq in running:
@@ -1242,6 +1351,12 @@ class InputsMakerAsync:
         else:
             delta.ssm_state_ids = bank_ids
             delta.ssm_checkpoint_state_ids = decode_ids
+        if host_restore_pairs or host_save_pairs:
+            carrier = replace(
+                carrier,
+                ssm_host_restore_pairs=tuple(host_restore_pairs) or None,
+                ssm_host_save_pairs=tuple(host_save_pairs) or None,
+            )
         payload['cache_inputs'] = carrier
         if inputs is None and steps is None:
             # This is the submitted snapshot, not bank.unit_ids after a later
@@ -1499,21 +1614,45 @@ class InputsMakerAsync:
                                                      num_required_tokens=num_required_tokens,
                                                      prealloc_size=prealloc_size)
 
-        valid_mask = np.array(valid_mask)
-        indices_cpu = np.arange(0, batch_size)[valid_mask]
-        valid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in indices_cpu]
-        invalid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in range(batch_size) if not valid_mask[i]]
-        if len(valid_seqs) == 0:
-            return None, valid_seqs, invalid_seqs
+        is_ar_identity = all(valid_mask) and type(self.engine_strategy).__name__ == 'AREngineStrategy'
+        if is_ar_identity:
+            indices_cpu = np.empty(0, dtype=np.int64)
+            valid_seqs = list(self.running_seqs)
+            invalid_seqs = []
+        else:
+            valid_mask = np.array(valid_mask)
+            indices_cpu = np.arange(0, batch_size)[valid_mask]
+            valid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in indices_cpu]
+            invalid_seqs: list[SchedulerSequence] = [
+                self.running_seqs[i] for i in range(batch_size) if not valid_mask[i]
+            ]
+            if len(valid_seqs) == 0:
+                return None, valid_seqs, invalid_seqs
 
         # block offsets
-        block_offsets = self.scheduler.get_block_tables(valid_seqs)
-        block_offsets = _tensorlize_block_offsets(block_offsets, dtype=self.torch_int_dtype)
-        block_offsets = self._map_to_kernel_block_offsets(block_offsets)
+        if is_ar_identity:
+            block_sig = tuple(
+                (seq.seq_id, seq.logical_blocks._uid, seq.logical_blocks.version)
+                if getattr(seq, 'logical_blocks', None) is not None
+                else (seq.seq_id, seq.num_blocks)
+                for seq in valid_seqs
+            )
+        else:
+            block_sig = None
+        if (is_ar_identity and getattr(self, '_last_forward_kind', None) == 'decode'
+                and getattr(self, '_last_decode_block_sig', None) == block_sig):
+            block_offsets = None
+        else:
+            block_offsets = self.scheduler.get_block_tables(valid_seqs)
+            block_offsets = _tensorlize_block_offsets(block_offsets, dtype=self.torch_int_dtype)
+            block_offsets = self._map_to_kernel_block_offsets(block_offsets)
+            self._last_decode_block_sig = block_sig
 
         # sliding window
         if self.config.window_size > 0:
             num_ignored_history = torch.tensor([msg.num_ignored_history for msg in valid_seqs])
+        elif is_ar_identity:
+            num_ignored_history = None
         else:
             num_ignored_history = torch.zeros(len(valid_seqs), dtype=torch.long)
 
@@ -1535,6 +1674,8 @@ class InputsMakerAsync:
             max_kv_seqlen=max_kv_seqlen,
             sum_kv_seqlen=sum_kv_seqlen,
             num_ignored_history=num_ignored_history,
+            is_identity=is_ar_identity,
+            batch_size=len(valid_seqs),
         )
         return output, valid_seqs, invalid_seqs
 
@@ -1575,6 +1716,7 @@ class InputsMakerAsync:
             max_kv_seqlen=max_kv_seqlen,
             sum_kv_seqlen=sum_kv_seqlen,
             num_ignored_history=None,
+            batch_size=len(valid_seqs),
         )
 
         return output, valid_seqs, invalid_seqs
@@ -1604,6 +1746,8 @@ class InputsMakerAsync:
         to_evict_seqs = self.to_evict_seqs
         if len(to_evict_seqs) == 0:
             return
+        self._last_sampling_sig = None
+        self._last_decode_block_sig = None
         # A prefill fallback can already have readmitted a rejected decode or
         # moved it to media/remote I/O in this same prefetch turn. Its new owner
         # must not be evicted by the old decode rejection list.
@@ -1657,6 +1801,34 @@ class InputsMakerAsync:
     def do_prefill_pnode(self):
         return True
 
+    def _should_pace_decode(self) -> bool:
+        """Yield prefills briefly for decode TPOT pacing without starving queued TTFT."""
+        if not getattr(self, '_tpot_decode_pacing', False):
+            return False
+        if getattr(self, 'compact_state_manager', None) is None:
+            return False
+        if not self._ssm_prefix_cache_enabled():
+            return False
+        if getattr(self, '_decode_steps_remaining', 0) <= 0:
+            return False
+        if len(getattr(self, 'running_seqs', ())) == 0:
+            return False
+        waiting = self.scheduler.waiting
+        if len(waiting) >= 4:
+            return False
+        now = time.perf_counter()
+        burst_start = getattr(self, '_decode_burst_start', 0.0)
+        if burst_start > 0.0 and (now - burst_start) >= 0.030:
+            self._decode_steps_remaining = 0
+            return False
+        chunk_seq = self.long_context_chunker.seq
+        if chunk_seq is not None and chunk_seq.arrive_time > 0 and (now - chunk_seq.arrive_time) > 0.50:
+            return False
+        for seq in waiting:
+            if seq.arrive_time > 0 and (now - seq.arrive_time) > 0.35:
+                return False
+        return True
+
     def do_prefill_default(self):
         # decoding if no waiting
         scheduler = self.scheduler
@@ -1667,6 +1839,10 @@ class InputsMakerAsync:
             self._decode_count = 0
             return False
         if self.protect_decode_turn():
+            return False
+        if self._should_pace_decode():
+            if not self._interleaved_prefill_enabled():
+                self._decode_count += 1
             return False
         if pending_last_chunk:
             return True
@@ -1732,11 +1908,24 @@ class InputsMakerAsync:
             # Failed/cancelled dispatch cannot establish a retained table.
             # Its physical holds still require the existing worker drain.
             self._last_compact_decode_banks = None
+            self._last_decode_block_sig = None
+            self._last_sampling_sig = None
             discard_prefill(trace_batch, 'submit', type(exc).__name__)
             raise
         self._last_forward_kind = self._forward_kind(inputs, forward_inputs['delta'])
         if self._interleaved_prefill_enabled():
             self._record_interleaved_dispatch(inputs)
+        if getattr(self, '_tpot_decode_pacing', False) and self._ssm_prefix_cache_enabled():
+            if inputs is not None and not inputs.is_decoding and not inputs.is_dummy and len(self.running_seqs) > 0:
+                prefill_tokens = int(inputs.seq_length.sum())
+                if prefill_tokens >= 4096:
+                    self._decode_steps_remaining = min(5, max(3, prefill_tokens // 1600))
+                    self._decode_burst_start = time.perf_counter()
+                else:
+                    self._decode_steps_remaining = 0
+                    self._decode_burst_start = 0.0
+            elif inputs is None and forward_inputs['delta'] is not None:
+                self._decode_steps_remaining = max(0, getattr(self, '_decode_steps_remaining', 0) - 1)
         self.scheduler.tick()
         self.forward_inputs = forward_inputs
         if trace_batch is not None:

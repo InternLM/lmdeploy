@@ -14,7 +14,7 @@ from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 from tests.pytorch.compact_state_reference import checkpoint_ready
 
 
-def _environment(width=4, checkpoint_budget=8, request_slots=5):
+def _environment(width=4, checkpoint_budget=8, request_slots=5, *, exact_kv=False):
     # Use the scheduler for sequence/KV fixtures; the separate trie below
     # explicitly owns compact checkpoint references.
     scheduler = Scheduler(SchedulerConfig(max_batches=4, max_session_len=4096),
@@ -23,7 +23,7 @@ def _environment(width=4, checkpoint_budget=8, request_slots=5):
                           seq_meta=SequenceMeta(64, strategy=ARSequenceStrategy()))
     owner = SSMStateManager(SSMStateCapacity(request_slots, width, checkpoint_budget))
     trie = BlockTrie(allocator=scheduler.block_manager.allocator, block_size=64, enabled=True,
-                     checkpoint_state_manager=owner)
+                     checkpoint_state_manager=owner, exact_kv=exact_kv)
     assert isinstance(trie.state_checkpoints, SSMStateCheckpointLifecycle)
     return scheduler, owner, trie
 
@@ -42,6 +42,72 @@ def _submit(owner, seq):
     reference = seq.prefix_cache.pending_save.node.state_checkpoint.state_reference
     access = owner.submit_prefill((owner.bank_for(seq),), checkpoints=(reference,))
     return reference, access
+
+
+def test_exact_kv_never_publishes_a_checkpoint_with_another_request_pages():
+    scheduler, owner, trie = _environment(exact_kv=True)
+    lifecycle = trie.state_checkpoints
+    tokens = list(range(192))
+    producer = _sequence(scheduler, owner, trie, tokens)
+    assert lifecycle.reserve_save(producer, 128) > 0
+    _, access = _submit(owner, producer)
+    lifecycle.publish_save(producer)
+    owner.acknowledge(access.access_id)
+    producer_node = producer.prefix_cache.trie_cursor
+
+    # The branch matches the first page's IDs but has no state at that boundary.
+    branch_tokens = tokens[:64] + [3] * 100
+    branch = _sequence(scheduler, owner, trie, branch_tokens, match=True)
+    assert branch.num_history_ids == 0
+    assert branch.prefix_cache.trie_cursor.prefix_len == 0
+    assert lifecycle.reserve_save(branch, 128) == -1
+    assert branch.logical_blocks[0] != producer.logical_blocks[0]
+    scheduler.block_manager.free(producer)
+    owner.free(producer)
+
+    # An idle path with a reusable checkpoint still owns its prefix pages.
+    trie.allocate(branch)
+    assert branch.prefix_cache.trie_cursor.prefix_len == 0
+    assert lifecycle.evict(1) == 1
+    assert producer_node.is_attached()
+    retry = scheduler.add_session(2).add_sequence(tokens)
+    trie.match(retry)
+    assert retry.num_history_ids == 0 and retry.num_blocks == 0
+    assert not retry.prefix_cache.restore.is_selected
+
+    trie.allocate(branch)
+    node = branch.prefix_cache.trie_cursor
+    assert node.prefix_len == 128 and node.block_id == branch.logical_blocks[1]
+    assert trie.num_evicted_blocks == 3
+    assert lifecycle.reserve_save(branch, 128) > 0
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_exact_kv_waits_for_successful_completion_before_reuse(cancel):
+    scheduler, owner, trie = _environment(width=1, exact_kv=True)
+    lifecycle = trie.state_checkpoints
+    tokens = list(range(129))
+    producer = _sequence(scheduler, owner, trie, tokens)
+    producer._seq_meta.prefix_cache_checkpoint_block_size = 64
+    assert lifecycle.reserve_save(producer, 65) == -1
+    assert lifecycle.reserve_save(producer, 128) > 0
+    _, access = _submit(owner, producer)
+    lifecycle.attach_forward(access, [producer])
+    lifecycle.publish_forward(access.access_id)
+    concurrent = _sequence(scheduler, owner, trie, tokens, match=True)
+    assert concurrent.num_history_ids == 0
+    assert concurrent.logical_blocks[0] != producer.logical_blocks[0]
+    if cancel:
+        producer.state.stop()
+    owner.acknowledge(access.access_id)
+    lifecycle.complete_forward(access.access_id)
+    reader = _sequence(scheduler, owner, trie, tokens, match=True)
+    assert reader.num_history_ids == (0 if cancel else 128)
+    if not cancel:
+        assert reader.num_token_ids == 1
+        assert reader.logical_blocks[0] == producer.logical_blocks[0]
+        assert reader.logical_blocks[1] == producer.logical_blocks[1]
+        assert reader.logical_blocks[2] != producer.logical_blocks[2]
 
 
 @pytest.mark.parametrize('width', [1, 4, 6])

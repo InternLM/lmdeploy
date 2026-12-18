@@ -50,6 +50,7 @@ def _quant_fp8_kernel(
     stride_sm,
     stride_sg,
     ROUND_SCALE: tl.constexpr,
+    UE8M0_MIN_SCALE: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     NUM_STAGES: tl.constexpr,
     USE_PDL: tl.constexpr,
@@ -87,13 +88,18 @@ def _quant_fp8_kernel(
         a = tl.load(a_ptrs, mask=mask_n & (m_id < M), other=0)
         a = a.reshape(num_groups_per_cta, GROUP_SIZE)
         a_max = tl.max(tl.abs(a), axis=1)
-        a_max = tl.maximum(a_max, 1e-6).to(tl.float32)
-        if ROUND_SCALE == 1:
-            scale = fast_round_scale(a_max, rfp8_max)
+        if UE8M0_MIN_SCALE is not None:
+            raw_scale = tl.maximum(a_max.to(tl.float32) * rfp8_max, UE8M0_MIN_SCALE)
+            scale = fast_round_scale(raw_scale, 1.0)
             rscale = 1 / scale
         else:
-            scale = a_max * rfp8_max
-            rscale = fp8_max / a_max  # triton does not support rcp
+            a_max = tl.maximum(a_max, 1e-6).to(tl.float32)
+            if ROUND_SCALE == 1:
+                scale = fast_round_scale(a_max, rfp8_max)
+                rscale = 1 / scale
+            else:
+                scale = a_max * rfp8_max
+                rscale = fp8_max / a_max  # triton does not support rcp
         out = a.to(tl.float32) * rscale[:, None]
 
         out = tl.clamp(out, fp8_min, fp8_max)
@@ -112,9 +118,12 @@ def _quant_fp8_launcher(A: Tensor,
                         out: Tensor,
                         scales: Tensor,
                         scale_fmt: str | None = None,
-                        launch_pdl: bool = False):
+                        launch_pdl: bool = False,
+                        *,
+                        ue8m0_min_scale: float | None = None):
     """Quant online."""
     assert scale_fmt in (None, 'ue8m0')
+    assert ue8m0_min_scale is None or scale_fmt == 'ue8m0'
     round_scale = 1 if scale_fmt == 'ue8m0' else 0
     M, K = A.shape
     M_out = out.size(0)
@@ -158,6 +167,7 @@ def _quant_fp8_launcher(A: Tensor,
         stride_sm=scales.stride(0),
         stride_sg=scales.stride(1),
         ROUND_SCALE=round_scale,
+        UE8M0_MIN_SCALE=ue8m0_min_scale,
         GROUP_SIZE=group_size,
         NUM_STAGES=num_stages,
         USE_PDL=use_pdl,
@@ -174,8 +184,10 @@ def quant_fp8(A: Tensor,
               dtype: torch.dtype = torch.float8_e4m3fn,
               trans_scale: bool = False,
               scale_fmt: str | None = None,
-              launch_pdl: bool = False):
-    """Quant fp8."""
+              launch_pdl: bool = False,
+              *,
+              ue8m0_min_scale: float | None = None):
+    """Quantize FP8 groups, with an optional floor before UE8M0 rounding."""
     assert A.dim() == 2
     M, K = A.shape
     assert K % group_size == 0
@@ -189,7 +201,8 @@ def quant_fp8(A: Tensor,
         scales = torch.empty_strided((M, num_groups), (1, aligned_m), dtype=torch.float32, device=A.device)
     else:
         scales = A.new_empty(M, num_groups, dtype=torch.float32)
-    return _quant_fp8_launcher(A, group_size, out, scales, scale_fmt=scale_fmt, launch_pdl=launch_pdl)
+    return _quant_fp8_launcher(A, group_size, out, scales, scale_fmt=scale_fmt, launch_pdl=launch_pdl,
+                               ue8m0_min_scale=ue8m0_min_scale)
 
 
 def per_token_group_quant_fp8(A: Tensor,

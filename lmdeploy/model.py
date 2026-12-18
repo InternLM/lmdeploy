@@ -766,6 +766,8 @@ class HFChatTemplate(BaseChatTemplate):
     It MUST be at the end of @MODELS registry
     """
 
+    uses_qwen4_encoder = False
+
     def __init__(self, model_path: str = '', trust_remote_code: bool = False, **kwargs):
         self.model_path = model_path
         try:
@@ -791,6 +793,7 @@ class HFChatTemplate(BaseChatTemplate):
             if hasattr(self.tokenizer, 'eot_token') and self.tokenizer.eot_token is not None:
                 self.stop_words.append(self.tokenizer.eot_token)
             arch, _ = get_model_arch(model_path)
+            self.uses_qwen4_encoder = arch in ('Qwen4MoeForConditionalGeneration', 'Qwen4MoeForCausalLM')
             self.is_gpt_oss = arch == 'GptOssForCausalLM'
             # GLM-5.3-Flash's multimodal architecture, not the text-only GLM-5.3.
             self.is_glm5_next = arch == 'Glm5NextForConditionalGeneration'
@@ -798,6 +801,36 @@ class HFChatTemplate(BaseChatTemplate):
                 self.stop_words.append('<|call|>')
         except Exception as e:
             raise ValueError(f'Try apply_chat_template failed: {e}')
+
+    def encode_qwen4_messages(self, messages, **kwargs):
+        """Keep data and protocol segments distinct in the Qwen4 tokenizer."""
+        if isinstance(messages, str):
+            messages = [dict(role='user', content=messages)]
+        if not messages:
+            raise ValueError('Qwen4 chat encoding requires at least one message.')
+        continue_assistant = messages[-1]['role'] == 'assistant'
+        if kwargs.get('chat_template') is not None:
+            # The checkpoint's Python encoder ignores Jinja overrides. Dispatch
+            # explicit templates to the Transformers Jinja implementation.
+            from transformers import PreTrainedTokenizerBase
+            return PreTrainedTokenizerBase.apply_chat_template(self.tokenizer,
+                                                               messages,
+                                                               tokenize=True,
+                                                               return_dict=False,
+                                                               continue_final_message=continue_assistant,
+                                                               add_generation_prompt=not continue_assistant,
+                                                               **kwargs)
+        ids = self.tokenizer.apply_chat_template(messages,
+                                                 tokenize=True,
+                                                 add_generation_prompt=not continue_assistant,
+                                                 **kwargs)
+        if continue_assistant:
+            # Qwen4 terminates each historical assistant turn with IM_END and a newline.
+            suffix = self.tokenizer.encode('<|im_end|>\n')
+            if not suffix or ids[-len(suffix):] != suffix:
+                raise ValueError('Unexpected Qwen4 assistant turn terminator.')
+            ids = ids[:-len(suffix)]
+        return ids
 
     def prepare_multimodal_messages(self, messages: list[dict]) -> list[dict]:
         """Match GLM-5.3-Flash tool rendering order before collecting media.

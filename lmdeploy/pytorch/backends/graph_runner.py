@@ -72,7 +72,7 @@ class GraphRunner:
         """Call graph runner forward."""
         return self.model(**kwargs)
 
-    def get_decode_warmup_variants(self) -> tuple[dict, ...]:
+    def get_decode_warmup_variants(self, batch_size: int | None = None) -> tuple[dict, ...]:
         """Model input overrides for each decode warmup bucket."""
         return ({},)
 

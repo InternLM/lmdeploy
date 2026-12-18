@@ -652,9 +652,10 @@ class EngineLoop:
         cache_inputs = forward_inputs['cache_inputs']
         ssm_state_access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
         has_compact_checkpoints = (
-            (delta is not None and delta.ssm_checkpoint_state_ids is not None) or
-            (model_inputs is not None and model_inputs.ssm_prefill_meta is not None
-             and model_inputs.ssm_prefill_meta.checkpoint_ids is not None))
+            (delta is not None and delta.ssm_checkpoint_state_ids is not None)
+            or (model_inputs is not None and model_inputs.ssm_prefill_meta is not None
+                and model_inputs.ssm_prefill_meta.checkpoint_ids is not None)
+            or (cache_inputs is not None and bool(cache_inputs.ssm_host_save_pairs)))
         # Connector-only work shares the executor queue to preserve ordering,
         # but owns neither model sequence state nor checkpoint pin transitions.
         has_model_work = model_inputs is not None or delta is not None
@@ -676,15 +677,36 @@ class EngineLoop:
             )
         if has_compact_checkpoints:
             self.state_checkpoints.publish_forward(ssm_state_access_id)
+        prefetched_inputs = None
+        scheduler = getattr(self, 'scheduler', None)
+        has_waiting_fn = getattr(scheduler, 'has_waiting', None)
+        chunker = getattr(getattr(self, 'inputs_maker', None), 'long_context_chunker', None)
+        skip_prefetch = (
+            model_inputs is not None and not getattr(model_inputs, 'is_decoding', True)
+            and callable(has_waiting_fn) and not has_waiting_fn()
+            and bool(running)
+            and all(
+                getattr(seq, 'pd_prompt_tokens', None) is None
+                and getattr(seq, 'sampling_param', None) is not None
+                and getattr(seq.sampling_param, 'max_new_tokens', 2) <= getattr(seq, 'num_new_tokens', 0) + 1
+                for seq in running
+            )
+            and not getattr(chunker, 'enabled', lambda: False)()
+        )
         try:
-            forward_inputs, next_running = await self._prefetch_next_inputs()
-            out = await self.executor.get_output_async()
+            if skip_prefetch:
+                forward_inputs, next_running = None, None
+                out = await self.executor.get_output_async()
+            else:
+                prefetched_inputs, next_running = await self._prefetch_next_inputs()
+                forward_inputs = prefetched_inputs
+                out = await self.executor.get_output_async()
         except BaseException as exc:
             discard_prefill(trace_batch, 'output', type(exc).__name__)
             # A successful prefetch may also have queued a forward that will
             # not be consumed after this failure/cancellation.
-            if forward_inputs is not None:
-                discard_prefill(forward_inputs.get('prefill_trace'), 'output', type(exc).__name__)
+            if prefetched_inputs is not None:
+                discard_prefill(prefetched_inputs.get('prefill_trace'), 'output', type(exc).__name__)
             raise
         if trace_batch is not None:
             if out is None:
@@ -724,6 +746,15 @@ class EngineLoop:
         elif has_model_work:
             self.state_checkpoints.unpin_saves(running)
         step_outputs = self._finish_forward_output(out, running, model_inputs, delta)
+        compact_state_manager = getattr(self, 'compact_state_manager', None)
+        if (next_running and forward_inputs is not None and forward_inputs['delta'] is not None
+                and compact_state_manager is not None
+                and compact_state_manager.capacity.bank_width == 1):
+            for seq in next_running:
+                if seq.status == MessageStatus.STOPPED:
+                    # The queued decode can advance the single native state
+                    # unit past the prefix retained by the stopped sequence.
+                    seq._recompute_compact_on_resume = True
         if step_outputs and out.pd_state_ids is not None:
             for index, seq in enumerate(running):
                 response = step_outputs.get(seq.session_id)

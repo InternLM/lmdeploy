@@ -60,6 +60,13 @@ class StreamMailbox:
     pending: bool = False
     done: bool = False
     error: StreamError | None = None
+    _waiter: Any = None
+
+    def _notify_waiter(self):
+        waiter = self._waiter
+        if waiter is not None:
+            self._waiter = None
+            waiter()
 
     def publish(self, output: Any):
         """Publish or replace the pending coalesced output."""
@@ -68,17 +75,20 @@ class StreamMailbox:
         self.output = output
         self.pending = True
         self.event.set()
+        self._notify_waiter()
 
     def finish(self):
         """Mark the producer complete without touching pending output."""
         self.done = True
         self.event.set()
+        self._notify_waiter()
 
     def fail(self, error: BaseException):
         """Record a producer failure without overwriting pending output."""
         self.error = StreamError.from_exception(error)
         self.done = True
         self.event.set()
+        self._notify_waiter()
 
     def drain(self):
         """Atomically transfer pending output and terminal state."""

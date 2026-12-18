@@ -1,0 +1,1 @@
+flashinfer-python>=0.7.6; sys_platform == "linux"
