@@ -1,4 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from dataclasses import replace
+
+import torch
 from torch import LongTensor, Tensor, nn
 from torch.profiler import record_function
 
@@ -22,8 +25,18 @@ class RejectionSampler(nn.Module):
         draft_token_ids: LongTensor,
         expanded_sampling_inputs: SamplingInputs,
         draft_probs: Tensor | None = None,
+        layout=None,
     ):
         """Route processed draft-plus-bonus logits through verification."""
+        if layout is not None and expanded_sampling_inputs.max_top_k == 1:
+            target = target_logits.argmax(dim=-1)
+            if target.ndim == 1:
+                target = target[layout.restore]
+            # Force a mismatch at the first unverified column so the target
+            # prediction there becomes the bonus, including for V=0.
+            steps = torch.arange(draft_token_ids.size(1), device=target.device)
+            valid_drafts = draft_token_ids.masked_fill(steps >= layout.verified[:, None], -1)
+            return self._impl.forward_greedy(target, valid_drafts)
         assert target_logits.ndim == 3
         assert draft_token_ids.ndim == 2
         batch_size, num_tokens = target_logits.shape[:2]
@@ -44,6 +57,12 @@ class RejectionSampler(nn.Module):
         bonus_sampling_inputs = expanded_sampling_inputs.select_sampling_rows(
             slice(num_tokens - 1, None, num_tokens))
         bonus_logits = target_logits[:, -1]
+        if layout is not None:
+            # Use the RNG position and target distribution at V. A suffix
+            # rejected by AV is never a p-q recovery event.
+            bonus_logits = target_logits[torch.arange(batch_size, device=target_logits.device), layout.verified]
+            offsets = expanded_sampling_inputs.random_offsets[::num_tokens]
+            bonus_sampling_inputs.random_offsets = offsets + layout.verified
         bonus_token_ids = FusedLogitsProcessor(
             bonus_sampling_inputs).sampling(bonus_logits)
         # Bonus sampling above consumes the original logits and applies its
@@ -68,7 +87,7 @@ class RejectionSampler(nn.Module):
             target_draft_logits = target_logits[:, :-1].where(
                 is_greedy[:, None, None], target_draft_logits)
 
-        return self._impl.forward(
+        result = self._impl.forward(
             target_draft_logits.contiguous(),
             draft_token_ids,
             bonus_token_ids,
@@ -77,3 +96,57 @@ class RejectionSampler(nn.Module):
             random_offsets=expanded_sampling_inputs.random_offsets[::num_tokens],
             draft_probs=draft_probs,
         )
+        if layout is None:
+            return result
+        return self._truncate(result, layout.verified, bonus_token_ids)
+
+    @record_function('rejection_sample_packed')
+    def forward_packed(self, logits, draft_ids, sampling_inputs, draft_probs=None, *, layout, request_inputs):
+        """Process only live logits until the rejection backend needs a dense
+        buffer."""
+        batch, num_drafts = draft_ids.shape
+        assert request_inputs.batch_size == batch and layout.restore.shape == (batch, num_drafts + 1)
+        assert logits.ndim == 2 and logits.size(0) == layout.rows.numel() == sampling_inputs.batch_size
+        if draft_probs is not None:
+            assert draft_probs.shape == (batch, num_drafts, logits.size(-1))
+
+        # The final real query supplies the independent bonus at offset V.
+        offsets = request_inputs.random_offsets
+        bonus_inputs = replace(request_inputs, random_offsets=offsets + layout.verified)
+        bonus_logits = logits.index_select(0, layout.offsets[1:] - 1)
+        bonus = FusedLogitsProcessor(bonus_inputs).sampling(bonus_logits)
+        filtered = FusedLogitsProcessor(sampling_inputs).filter_logits(logits)
+
+        is_greedy = None
+        if request_inputs.has_greedy:
+            assert request_inputs.top_k is not None
+            is_greedy = request_inputs.top_k == 1
+            # Keep argmax tie-breaking for greedy rows in a mixed batch.
+            filtered = logits.where(sampling_inputs.top_k[:, None] == 1, filtered)
+
+        indices = layout.restore[:, :-1].flatten()
+        draft_logits = filtered.index_select(0, indices).view(batch, num_drafts, -1)
+        result = self._impl.forward(
+            draft_logits,
+            draft_ids,
+            bonus,
+            is_greedy=is_greedy,
+            random_seeds=request_inputs.random_seeds,
+            random_offsets=offsets,
+            draft_probs=draft_probs,
+        )
+        return self._truncate(result, layout.verified, bonus)
+
+    @staticmethod
+    def _truncate(result, verified, bonus):
+        """Keep an earlier real rejection, or commit exactly V drafts and a
+        fresh bonus."""
+        output, rejected, last = result
+        accepted = output.size(1) - 1 - rejected
+        use_bonus = accepted >= verified
+        last = torch.where(use_bonus, bonus, last)
+        accepted = torch.minimum(accepted, verified)
+        positions = torch.arange(output.size(1), device=output.device)
+        output.masked_fill_(positions > accepted[:, None], -1)
+        output.scatter_(1, accepted[:, None], last[:, None])
+        return output, output.size(1) - 1 - accepted, last

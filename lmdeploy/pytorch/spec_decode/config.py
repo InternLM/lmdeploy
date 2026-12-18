@@ -36,6 +36,17 @@ def build_specdecode_config(target_model,
 
     specdecode_config = None
     if speculative_config is not None:
+        if speculative_config.enable_adaptive_verification:
+            from .dflash_utils import supports_distributed_dflash2_av
+            distributed = dist_config.dp != 1 or dist_config.ep != 1
+            if (engine_config.device_type != 'cuda' or dist_config.dcp != 1
+                    or (distributed and not supports_distributed_dflash2_av(dist_config))
+                    or engine_config.enable_microbatch or engine_config.enable_return_routed_experts
+                    or engine_config.enable_replayssm or cache_config.kv_transfer_config is not None
+                    or cache_config.role != EngineRole.Hybrid):
+                raise ValueError('DFlash2 adaptive verification requires CUDA, DCP=1, replica-local dense MLP TP '
+                                 'and a single EP group for distributed inference. Microbatch, routed-expert '
+                                 'output, ReplaySSM and KV transfer are unsupported.')
         if speculative_config.method == 'dspark':
             if engine_config.empty_init:
                 raise ValueError('DSpark requires checkpoint-loaded draft weights; empty_init is not supported.')
@@ -86,7 +97,13 @@ def build_specdecode_config(target_model,
                 raise ValueError('DFlash-family DP/EP does not support KV transfer or PD.')
     if specdecode_config is not None and speculative_config.method == 'dflash':
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
-        if is_dflash2(specdecode_config.model_config.hf_config):
+        draft_hf = specdecode_config.model_config.hf_config
+        adaptive = speculative_config.enable_adaptive_verification
+        if adaptive and not is_dflash2(draft_hf):
+            raise ValueError('Adaptive verification requires a DFlash2DraftModel checkpoint.')
+        if is_dflash2(draft_hf):
+            specdecode_config.enable_adaptive_verification = adaptive
+            draft_hf.adaptive_verification = adaptive
             if engine_config.empty_init:
                 raise ValueError('DFlash2 does not support empty_init: live weight loading is not supported.')
             from lmdeploy.pytorch.backends.cuda.attention import _enable_fa3

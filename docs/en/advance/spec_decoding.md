@@ -240,6 +240,34 @@ Choose the matching target/draft pair; the two GLM-5.3 variants are not intercha
 | `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                   | Not supported                                |
 | `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2 or DP4/EP4/TP1 | Local and Mooncake Store prefill checkpoints |
 
+#### Sage2.1-Flash with DFlash2 step 4400
+
+Adaptive verification (AV) is opt-in. DFlash2 proposes seven tokens on each
+round. The target verifies the anchor and a separate prefix of zero to seven
+draft tokens per request. Warmup measures draft and target costs. An online
+acceptance estimator and these costs determine how many positions to verify.
+The target packs the selected prefixes while the draft keeps its full width.
+
+This eight-GPU example assumes a running LMDeploy proxy on port 8800. Use
+the inference directory containing the DFlash2 config and checkpoint.
+
+```shell
+lmdeploy serve api_server /path/to/Sage2.1-Flash \
+  --backend pytorch --dp 4 --tp 2 --ep 8 \
+  --distributed-executor-backend ray --proxy-url http://127.0.0.1:8800 \
+  --session-len 131072 --max-batch-size 64 --max-prefill-token-num 8192 \
+  --enable-prefix-caching --prefix-cache-state-budget 16 --prefill-save-alignment 1024 \
+  --speculative-algorithm dflash --speculative-draft-model /path/to/drafts/step4400 \
+  --speculative-num-draft-tokens 7 --enable-adaptive-verification
+```
+
+Omit `--enable-adaptive-verification` for fixed K=7. The Python equivalent
+is `SpeculativeConfig(..., enable_adaptive_verification=True)`. AV requires
+CUDA, warmup, an indexed `glm5_next` target and a `DFlash2DraftModel`.
+Use DCP=1 and replica-local dense MLP tensor parallelism. Local prefix
+caching and CUDA Graph replay are supported. Microbatch overlap, ReplaySSM,
+KV transfer and routed-expert output are unsupported.
+
 #### GLM-5.3
 
 Use **zai-org/GLM-5.3** revision
