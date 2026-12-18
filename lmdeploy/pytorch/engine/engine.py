@@ -894,8 +894,16 @@ class Engine(EngineBase):
                     finally:
                         if engine_loop is not None:
                             engine_loop.stop()
-                    if needs_drain:
+                    # The last MTP result can reach the caller while other TP
+                    # ranks are still receiving the draft token broadcast.
+                    # Drain all ranks before MP release tears down HCCL.
+                    spec = getattr(self, 'specdecode_config', None)
+                    drain_mtp = (spec is not None and spec.method == 'deepseek_mtp'
+                                 and self.executor.device_type == 'ascend'
+                                 and self.executor.dist_config.attn_tp > 1)
+                    if needs_drain or drain_mtp:
                         await self.executor.drain_for_shutdown()
+                    if needs_drain:
                         self.scheduler.finish_kv_transfers_after_worker_drain()
                 except BaseException:
                     # A failed drain is not proof that scheduler leases can
