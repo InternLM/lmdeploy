@@ -65,6 +65,11 @@ class TorchWeightSpill:
             param.data.copy_(copy)
         self._spills.clear()
 
+    def clear(self):
+        """Release every CPU spill without restoring device storages."""
+        self._spills.clear()
+        self._armed.clear()
+
     @property
     def resident_bytes(self) -> int:
         """Bytes currently held in CPU copies."""
