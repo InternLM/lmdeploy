@@ -152,8 +152,8 @@ def _correct_dcp_attention_output_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    head = tl.program_id(1)
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
     rank_offsets = tl.arange(0, BLOCK_N)
     rank_mask = rank_offsets < DCP_SIZE
     lse_offsets = (rank_offsets * stride_ln + row * stride_lb +
@@ -208,8 +208,8 @@ def _merge_attention_states_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    head = tl.program_id(1)
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
     prefix_lse = tl.load(PrefixLse + row * stride_plb +
                          head * stride_plh).to(tl.float32)
     suffix_lse = tl.load(SuffixLse + row * stride_slb +
