@@ -26,9 +26,8 @@ This feature is independent of prefill/decode disaggregation. See
   GPU blocks over RDMA without a host copy, and prefill computes only the
   unmatched suffix.
 - **Asynchronous publication.** Prefill publishes completed blocks in the
-  background. Decode publishes only at configured decode checkpoints
-  (`prefix_cache_decode_save_first` and `prefix_cache_decode_state_interval`,
-  hybrid models only); with their defaults, generated tokens are not published.
+  background. Hybrid models can publish at decode checkpoints or at the
+  end of generation. By default, generated tokens are not published.
   Saves do not block inference; when the store or its transfer credits are slower
   than the engine, the save is skipped and can be retried by a later checkpoint.
 - **Hybrid attention.** Models with linear-attention layers need more than
@@ -162,6 +161,45 @@ independent of the store and may be omitted when MTP is not used.
 | `kv_consumer` | Load matched blocks; do not publish          |
 | `kv_both`     | Publish and load; use this for a shared pool |
 
+**State publication consistency.** Store readers default to
+`LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=0`. For a matching prefix,
+the state and the full-attention KV block at its boundary can come from
+different writes. For example, another request can supply the missing state
+for an existing KV block. Set the variable to `1` to require matching
+publication IDs and recompute on a mismatch. Both modes validate read sizes,
+check KV and R3 publication IDs when routing data is present, and check
+publication consistency across TP ranks. LMDeploy forwards this setting to
+Ray workers. Switching modes preserves the Store keys and data format.
+
+**Selective state leases** are off by default. Set
+`LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1` on a Store consumer. LMDeploy forwards
+the setting to Ray workers. For hybrid models the client and master must support
+`batch_probe_key` with `LastHitOnly` (available in Mooncake v0.3.14).
+
+1. One `batch_is_exist` call checks candidate FA blocks and optional expert
+   routes. It renews all existing keys in the batch, including GPU hits and
+   blocks beyond a gap in the prefix.
+2. The worker limits state checkpoints to the contiguous FA prefix after MTP
+   rewind and route checks. If any candidates remain, it orders them by
+   increasing prefix length and places each checkpoint's shard keys together
+   in TP rank order. It passes the entire list to `batch_probe_key` in one
+   call with `policy='LastHitOnly'` and `candidate_size=TP`.
+3. The master probes all keys for readability, then scans the list backwards
+   in groups of TP consecutive keys. For each group with all shards readable,
+   it rechecks and leases each shard. It stops when an entire group succeeds
+   or it runs out of groups. The worker uses the per-key results to choose
+   the resume boundary and determine coverage at earlier checkpoints.
+
+For example, with TP=2, the worker sends checkpoints at 1024, 2048 and 3072
+tokens in that order in one batch. If the probe returns `[1, 1, 1, 1, 1, 0]`,
+the master skips 3072 because one shard is unreadable. It renews both leases
+at 2048, the deepest complete checkpoint. The lookup reports both shards at
+1024 as hits without renewing their leases.
+
+The default single `batch_is_exist` call renews every candidate hit. Enabling
+this option takes up to two Store calls for hybrid lookups. FA-only models
+and save-side deduplication keep their existing behavior.
+
 `kv_connector_extra_config` accepts:
 
 | Key                       | Meaning                                                                    |
@@ -200,7 +238,26 @@ For linear-attention models, checkpoints are saved at `prefill_save_alignment`
 saves only the last safe boundary of each input turn, reducing copies and store
 submissions for append-only conversations. Decode checkpoints are controlled by
 `prefix_cache_decode_save_first` and `prefix_cache_decode_state_interval`, and
-are shared by the local cache and the store.
+by default the Store attempts a save at each successful boundary.
+
+To publish once at normal completion, use these options on the decode worker.
+The prefill policy is unchanged.
+
+```bash
+--enable-prefix-caching --prefix-cache-decode-save-first \
+  --prefix-cache-decode-state-interval 1024 --prefix-cache-decode-store-last-only
+```
+
+The GPU still updates its checkpoint at the first safe boundary and at the
+configured interval. GPU eviction gives active requests’ latest unsaved
+checkpoints priority. They remain evictable if no other candidates are left.
+At the end of the turn the worker queues the latest
+available state and all outstanding complete FA blocks, including those after
+the checkpoint. With 64-token blocks, a checkpoint at 2240 and 2495 accepted,
+computed tokens, FA can extend to 2432. A later lookup can resume at most at
+2240 with that state. If local prefix caching is disabled, the snapshot is
+missing or evicted, or compact state credits are exhausted, the worker can
+still save FA alone. Cancellation skips the final save.
 
 `--mooncake-state-save-slots` (default 8) reserves temporary state snapshots for
 asynchronous hybrid Store saves and increases state-cache memory. When all slots

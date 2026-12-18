@@ -4,6 +4,7 @@ publication."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from weakref import ref
 
 import numpy as np
 import torch
@@ -46,12 +47,13 @@ class DecodeCheckpointCoordinator:
 
     def __init__(self, *, block_manager: 'BaseBlockManager', block_trie: 'BlockTrie',
                  state_manager: 'StateManager', connector: 'KVConnectorBase | None',
-                 save_coordinator: 'KVSaveCoordinator'):
+                 save_coordinator: 'KVSaveCoordinator', store_last_only: bool = False):
         self.block_manager = block_manager
         self.block_trie = block_trie
         self.state_manager = state_manager
         self.connector = connector
         self.save_coordinator = save_coordinator
+        self.store_last_only = store_last_only
         self._next_id = 0
         self._batches: dict[int, list[_Snapshot]] = {}
 
@@ -89,7 +91,7 @@ class DecodeCheckpointCoordinator:
                 continue
             pending = seq.prefix_cache.pending_save
             # Embedding-only inputs do not yet have a Store content identity.
-            store = self.connector is not None and not seq.history_embeddings
+            store = self.connector is not None and not self.store_last_only and not seq.history_embeddings
             if compact:
                 owner = self.state_manager
                 if (owner.capacity.max_update_tokens == 1 and not seq._seq_meta.prefix_cache_decode_save_first
@@ -156,21 +158,38 @@ class DecodeCheckpointCoordinator:
                             # Publication transferred the reservation to the trie. Store acquires its independent
                             # reader from that immutable unit before any later dispatch can change the node.
                             reference = seq.prefix_cache.decode_checkpoint_node.state_checkpoint.state_reference
-                    if snapshot.store_slot >= 0:
-                        metadata = self.connector.queue_decode_save(KVConnectorStepInput(
-                            running=[seq], connector_token_lens=(step,),
-                            connector_state_ids=(snapshot.store_slot,) if reference is None else (),
-                            connector_snapshot_ids=(snapshot.store_slot,) if reference is None else (),
-                            compact_state_references=(reference,) if reference is not None else (),
-                            connector_block_ids=(tuple(int(x) for x in self.block_manager.get_block_table(seq)),),
-                            connector_logical_block_ids=(tuple(int(x) for x in seq.logical_blocks.get_real_blocks()),),
-                            is_decode_checkpoint=True))
-                        if metadata is not None:
-                            self.save_coordinator.acquire(metadata)
-                            snapshot.store_slot = -1
+                        if self.store_last_only and seq.prefix_cache.last_decode_save_step == step:
+                            node = seq.prefix_cache.decode_checkpoint_node
+                            if node is not None and node.state_checkpoint is not None:
+                                node.state_checkpoint.deferred_store_owner = ref(seq)
+                    if snapshot.store_slot >= 0 and self._queue_save(seq, step, snapshot.store_slot, reference):
+                        snapshot.store_slot = -1
         finally:
             for snapshot in snapshots:
                 self._release(snapshot)
+
+    def save_last(self, seq: SchedulerSequence) -> None:
+        """Queue the completed turn after publishing its last accepted
+        snapshot."""
+        if (not self.store_last_only or self.connector is None or seq.history_embeddings
+                or seq.logprob_start_pos >= 0 or seq.num_history_ids <= seq.input_end_pos):
+            return
+        self._queue_save(seq, seq.num_history_ids)
+
+    def _queue_save(self, seq: SchedulerSequence, end: int, slot: int | None = None,
+                    reference: StateReference | None = None) -> bool:
+        slots = (slot,) if slot is not None and reference is None else ()
+        metadata = self.connector.queue_decode_save(KVConnectorStepInput(
+            running=[seq], connector_token_lens=(end,),
+            connector_state_ids=slots, connector_snapshot_ids=slots,
+            compact_state_references=(reference,) if reference is not None else (),
+            connector_block_ids=(tuple(int(x) for x in self.block_manager.get_block_table(seq)),),
+            connector_logical_block_ids=(tuple(int(x) for x in seq.logical_blocks.get_real_blocks()),),
+            is_decode_checkpoint=True))
+        if metadata is None:
+            return False
+        self.save_coordinator.acquire(metadata)
+        return True
 
     def clear(self) -> None:
         """Release abandoned reservations only after worker queues have

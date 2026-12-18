@@ -191,6 +191,7 @@ class CacheConfig:
     prefix_cache_state_budget: int = 0
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
+    prefix_cache_decode_store_last_only: bool = False
     prefill_save_alignment: int = 1024
     prefill_save_last_only: bool = False
     mooncake_state_save_slots: int = 8
@@ -270,6 +271,13 @@ class CacheConfig:
             raise ValueError('Store checkpoint interval must align to both the compact stride (64) '
                              'and prefill saves')
         return interval
+
+    @property
+    def defer_decode_store_save(self) -> bool:
+        """Only hybrid Store producers with a decode phase can defer
+        publication."""
+        return bool(self.prefix_cache_decode_store_last_only and self.num_store_state_caches
+                    and self.role != EngineRole.Prefill)
 
     @property
     def enable_decode_checkpoints(self) -> bool:

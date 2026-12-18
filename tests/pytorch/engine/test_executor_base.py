@@ -63,6 +63,7 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     ArgumentHelper.prefill_save_alignment(parser)
     ArgumentHelper.prefill_save_last_only(parser)
     ArgumentHelper.prefix_cache_decode_save_first(parser)
+    ArgumentHelper.prefix_cache_decode_store_last_only(parser)
     ArgumentHelper.prefix_cache_decode_state_interval(parser)
     ArgumentHelper.mooncake_state_save_slots(parser)
     defaults = parser.parse_args([])
@@ -71,9 +72,10 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     assert defaults.mooncake_state_save_slots == 8
     assert not defaults.prefill_save_last_only
     assert not defaults.prefix_cache_decode_save_first
+    assert not defaults.prefix_cache_decode_store_last_only
     args = parser.parse_args(['--mooncake-state-save-slots', str(slots), '--prefill-save-alignment', '4096',
                               '--prefill-save-last-only', '--prefix-cache-decode-save-first',
-                              '--prefix-cache-decode-state-interval', '1024'])
+                              '--prefix-cache-decode-state-interval', '1024', '--prefix-cache-decode-store-last-only'])
     config = ConfigBuilder.build_cache_config(PytorchEngineConfig(
         max_batch_size=2, prefix_cache_state_budget=1,
         kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_producer'),
@@ -85,6 +87,7 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     assert config.prefill_save_alignment == 4096
     assert config.prefill_save_last_only
     assert config.prefix_cache_decode_save_first
+    assert config.prefix_cache_decode_store_last_only
     assert config.enable_decode_checkpoints
     assert config.state_lookup_alignment == 1024
     assert config.num_state_caches == 5 + slots

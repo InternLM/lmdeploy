@@ -62,6 +62,8 @@ export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
 
 decode 阶段由已有的 `--prefix-cache-decode-save-first` 和 `--prefix-cache-decode-state-interval` 选择保存位置，已启用的本地前缀缓存与可写的 Mooncake Store 均可使用这些位置。两个 CLI 选项都取默认值（关、0）时，decode 不额外保存 checkpoint。Store 对象由 Mooncake 原生容量淘汰管理。
 
+启用 [`--prefix-cache-decode-store-last-only`](./mooncake_store.md#hybrid-attention-的-checkpoint-策略) 后，GPU 仍按上述位置更新快照，Store 在本轮正常结束时只保存最新的可用 State 和全部待写入的完整 FA 块。
+
 ## GLM-5.3-Flash
 
 GLM-5.3-Flash 的普通自回归解码和 [`deepseek_mtp`](./spec_decoding.md#deepseek-mtp) 都可以启用

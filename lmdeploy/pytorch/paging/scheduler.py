@@ -186,7 +186,8 @@ class Scheduler:
         self._num_failed_kv_saves = 0
         self.decode_checkpoints = DecodeCheckpointCoordinator(
             block_manager=self.block_manager, block_trie=self.block_trie, state_manager=self.state_manager,
-            connector=kv_connector, save_coordinator=self.kv_save_coordinator)
+            connector=kv_connector, save_coordinator=self.kv_save_coordinator,
+            store_last_only=cache_config.defer_decode_store_save)
 
         self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager)
         self.scheduler_tick = 0

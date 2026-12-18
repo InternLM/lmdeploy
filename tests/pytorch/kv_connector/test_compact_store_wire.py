@@ -460,12 +460,14 @@ def test_compact_worker_publication_mode_does_not_depend_on_local_r3_pool(tmp_pa
 
 
 @pytest.mark.parametrize('mixed_state', [False, True])
-def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed_state):
+@pytest.mark.parametrize('strict', [False, True])
+def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed_state, strict):
     from lmdeploy.pytorch import envs
     from lmdeploy.pytorch.messages import InputEmbeddings
     from lmdeploy.pytorch.multimodal.data_type import MultiModalData
     from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _maker
 
+    monkeypatch.setattr(envs, 'mooncake_store_strict_state_publication', strict)
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
     monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     monkeypatch.setattr(worker_module.torch.cuda, 'Event', FakeCudaEvent)
@@ -558,8 +560,9 @@ def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed
                 assert (dst[load.state_unit_id, 256:280] == expected // 64 + 1).all()
                 assert torch.equal(target_kv[list(load.block_ids)], source_kv[list(published_kv[:expected // 64])])
                 packet = consumer._make_forward_inputs(True)
-                assert packet['inputs'].history_lengths.tolist() == [0 if mixed_state else expected]
-                if not mixed_state:
+                rejected = strict and mixed_state
+                assert packet['inputs'].history_lengths.tolist() == [0 if rejected else expected]
+                if not rejected:
                     assert packet['inputs'].ssm_source_state_ids.tolist() == [load.state_unit_id]
                 ticket = packet['cache_inputs'].ssm_state_access_id
                 consumer.compact_state_manager.acknowledge(ticket)
