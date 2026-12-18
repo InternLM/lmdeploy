@@ -59,3 +59,37 @@ def update_pools(key, score, tail_k, tail_s, ids, history, cache, table, ape, st
         tail_k.stride(0), stride, cache.stride(0), table.stride(0),
         RING=ring, STEPS=steps, ENTRIES=cache.size(1), D=128)
     return True
+
+
+@triton.jit
+def _expand_indices(groups, lengths, output, TOPK: tl.constexpr, POOL: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    width = TOPK + POOL - 1
+    budget = TOPK // POOL
+    length = tl.load(lengths + row).to(tl.int32)
+    closed = length // POOL
+    rank = cols // POOL
+    lane = cols % POOL
+    if groups is None:
+        group = rank
+    else:
+        picked = tl.load(groups + row * budget + rank, mask=rank < budget, other=-1).to(tl.int32)
+        # Preserve Top-K order only for rows whose closed pools do not all fit.
+        group = tl.where(closed > budget, picked, rank)
+    history = tl.minimum(closed, budget)
+    valid = (rank < history) & (group >= 0) & (group < closed)
+    tail = (rank == history) & (lane < length % POOL)
+    token = tl.where(valid, group * POOL + lane, tl.where(tail, closed * POOL + lane, -1))
+    tl.store(output + row * width + cols, token, mask=cols < width)
+
+
+def expand_indices(groups: torch.Tensor | None, lengths: torch.Tensor, topk: int, pool_size: int):
+    """Expand complete pools and append only the visible part of the current
+    pool."""
+    width = topk + pool_size - 1
+    out = lengths.new_empty((lengths.numel(), width), dtype=torch.int32)
+    block = 1024
+    _expand_indices[(lengths.numel(), triton.cdiv(width, block))](
+        groups, lengths.contiguous(), out, TOPK=topk, POOL=pool_size, BLOCK=block)
+    return out
