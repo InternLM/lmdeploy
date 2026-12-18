@@ -201,16 +201,20 @@ class RequestManager:
         self._blocked_request_types: set[RequestType] = set()
 
     async def prepare_send(self):
-        if self._condition is None:
+        cond = self._condition
+        event = self._send_event
+        if cond is None or event is None:
             return
 
         self._send_count += 1
-        self._send_event.set()
-        async with self._condition:
-            await self._condition.wait()
-        self._send_count -= 1
-        if self._send_count == 0:
-            self._send_event.clear()
+        event.set()
+        try:
+            async with cond:
+                await cond.wait()
+        finally:
+            self._send_count = max(0, self._send_count - 1)
+            if self._send_count == 0 and self._send_event is not None:
+                self._send_event.clear()
 
     async def sender_wait_loop(self):
         """Wait for loop to be created."""
