@@ -211,3 +211,19 @@ class TestGemmFP8:
         from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import blocked_gemm_fp8
         C = blocked_gemm_fp8(quant_A, scale_A, quant_B, scale_B, out_dtype=out_dtype)
         torch.testing.assert_close(C, gt, atol=0.5, rtol=1e-4)
+
+    @pytest.mark.parametrize('use_tma', [False, True])
+    def test_zero_scales(self, use_tma, quant_dtype):
+        from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import blocked_gemm_fp8
+
+        # Three K blocks exercise zero scales before, between and after nonzero contributions.
+        a = torch.ones((4, 384), device='cuda').to(quant_dtype)
+        b = torch.ones((256, 384), device='cuda').to(quant_dtype).t()
+        if not use_tma:
+            b = b.contiguous()
+        scale_a = torch.tensor([[0., 2., 3.], [1., 0., 3.], [1., 2., 0.], [0., 0., 0.]], device='cuda')
+        scale_b = torch.tensor([[1., 0.], [0., 2.], [4., 3.]], device='cuda')
+
+        result = blocked_gemm_fp8(a, scale_a, b, scale_b, out_dtype=torch.float32)
+        expected = (128 * (scale_a @ scale_b)).repeat_interleave(128, dim=1)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
