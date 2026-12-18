@@ -21,9 +21,9 @@ and are rejected loudly.
 from itertools import product
 
 import torch
-import torch.distributed
 from torch import nn
 
+import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.cuda.tm_moe_modules import FusedMoETmW4A16BuildSpec, turbomind_moe_support_reason
 from lmdeploy.pytorch.backends.tm_moe_modules import FusedMoETmW4A16Impl
@@ -55,7 +55,7 @@ class TmMoeWeights(nn.Module):
         device = torch.device(device) if not isinstance(device, torch.device) else device
         if device.type != 'meta':
             device = torch.device('cpu')
-        self.cpu_resident = True
+        self.cpu_resident = device.type != 'meta'
         if weight_type not in ('gate_up', 'down'):
             raise ValueError(f'Unknown weight type: {weight_type!r}')
         self.weight_type = weight_type
@@ -95,15 +95,45 @@ class TmMoeWeights(nn.Module):
             self.register_parameter(name, parameter)
 
     def _apply(self, fn, recurse=True):
-        """Exclude the CPU-resident expert bytes from module moves.
+        """Exclude materialized CPU-resident expert bytes from module moves.
 
         Engine flows move the whole model: the post-load ``Module.to(cuda)``,
         sleep's ``to(cpu/meta)`` and wakeup's ``to(cuda)``. Re-uploading
-        these parameters would defeat the CPU-direct packing.
+        these parameters would defeat the CPU-direct packing. Meta parameters
+        (from meta-device init or level-2 sleep) are still passed through so
+        ``to_empty()`` can materialize them; any CUDA target is redirected to
+        CPU so the parameters stay CPU-resident, and ``weight_loader`` is
+        preserved across parameter replacement.
         """
-        if self.cpu_resident:
-            return self
-        return super()._apply(fn, recurse=recurse)
+        had_meta = any(param is not None and param.is_meta for param in self._parameters.values())
+        if not had_meta:
+            if self.cpu_resident:
+                return self
+            return super()._apply(fn, recurse=recurse)
+
+        def _redirect_meta(tensor):
+            if not tensor.is_meta:
+                return tensor
+            # Probe with a zero-element meta tensor so ``to_empty(device='cuda')``
+            # does not allocate a full GPU buffer before redirecting to CPU.
+            probe = fn(torch.empty(0, dtype=tensor.dtype, device='meta'))
+            if probe.device.type == 'cuda':
+                return torch.empty_like(tensor, dtype=probe.dtype, device='cpu')
+            return fn(tensor)
+
+        loaders = {
+            name: getattr(param, 'weight_loader', None)
+            for name, param in self._parameters.items()
+            if param is not None
+        }
+        result = super()._apply(_redirect_meta, recurse=recurse)
+        for name, param in self._parameters.items():
+            loader = loaders.get(name)
+            if param is not None and loader is not None and not hasattr(param, 'weight_loader'):
+                param.weight_loader = loader
+        if all(param is None or not param.is_meta for param in self._parameters.values()):
+            self.cpu_resident = True
+        return result
 
     def _expected_shards(self) -> tuple[str, ...]:
         if self.weight_type == 'gate_up':
@@ -283,6 +313,7 @@ class FusedMoETmW4A16(FusedMoEBase):
                 group_size=group_size,
                 output_dtype=dtype,
                 prefix=f'layer_{layer_idx}',
+                ep=self.ep,
             ),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
@@ -313,9 +344,9 @@ class FusedMoETmW4A16(FusedMoEBase):
         hot update; a partial re-feed fails loudly at ``validate_complete``
         during the finalize walk. There is no per-expert partial update.
         """
-        if self.gate_up.qweight.numel() == 0:
-            # A dummy/skipped module has empty storages; packing would read
-            # them pointlessly.
+        if self.gate_up.qweight.is_meta or self.gate_up.qweight.numel() == 0:
+            # A meta/dummy/skipped module has empty storages; packing would read
+            # them pointlessly or fail on meta tensors.
             return
         self.gate_up.validate_complete()
         self.down.validate_complete()
@@ -328,19 +359,50 @@ class FusedMoETmW4A16(FusedMoEBase):
             self.down.qzeros.data,
         )
 
-    def sleep_release(self, level: int = 1):
+    def _release_source_params(self, *, require_cpu_resident: bool) -> bool:
+        """Replace non-meta source parameters with meta placeholders while
+        preserving ``weight_loader``."""
+        released = False
+        for weights in (self.gate_up, self.down):
+            if require_cpu_resident and not weights.cpu_resident:
+                continue
+            for name, param in tuple(weights._parameters.items()):
+                if param is not None and not param.is_meta:
+                    meta_param = nn.Parameter(torch.empty_like(param, device='meta'), requires_grad=False)
+                    weight_loader = getattr(param, 'weight_loader', None)
+                    if weight_loader is not None:
+                        meta_param.weight_loader = weight_loader
+                    weights._parameters[name] = meta_param
+                    released = True
+            weights._loaded_parts.clear()
+            weights.cpu_resident = False
+        return released
+
+    @property
+    def cpu_resident(self) -> bool:
+        """Whether either source weight holder retains CPU-resident tensors."""
+        return bool(self.gate_up.cpu_resident or self.down.cpu_resident)
+
+    def release_cpu_weights(self) -> bool:
+        """Release CPU-resident source parameters after packing.
+
+        Replaces materialized host parameters with ``meta`` placeholders while
+        preserving ``weight_loader``. No-op if the parameters are not
+        CPU-resident or are already ``meta``.
+        """
+        if not self.gate_up.cpu_resident and not self.down.cpu_resident:
+            return False
+        return self._release_source_params(require_cpu_resident=True)
+
+    def sleep_release(self, level: int = 1, retire_sync: bool = True):
         """Release packed handles and sleep-level-specific source buffers.
 
         Packed handles bypass module moves. Level 1 retains the CPU-direct source bytes for re-packing; level 2 releases
         them before rebuild.
         """
-        self.impl.sleep_release()
+        self.impl.sleep_release(retire_sync=retire_sync)
         if level == 2:
-            for weights in (self.gate_up, self.down):
-                for name, param in tuple(weights._parameters.items()):
-                    if param is not None:
-                        weights._parameters[name] = nn.Parameter(torch.empty_like(param, device='meta'),
-                                                                 requires_grad=False)
+            self._release_source_params(require_cpu_resident=False)
 
     def sleep_wakeup(self):
         """Re-pack from the CPU-resident parameters.
@@ -350,9 +412,11 @@ class FusedMoETmW4A16(FusedMoEBase):
         CPU-resident parameters skip via ``_apply`` — and only the pack
         step runs.
         """
-        if self.gate_up.qweight.numel() == 0:
-            raise RuntimeError('TurboMind W4A16 MoE weights were never loaded; '
-                               'wakeup cannot re-pack an empty module.')
+        if self.gate_up.qweight.is_meta or self.gate_up.qweight.numel() == 0:
+            raise RuntimeError(
+                'TurboMind W4A16 MoE weights were never loaded or were released; '
+                'wakeup cannot re-pack an empty or meta module. '
+                'Set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 to retain CPU-resident source weights for sleep/wakeup.')
         self.gate_up.validate_complete()
         self.down.validate_complete()
         self.impl.update_weights(
@@ -417,7 +481,14 @@ class FusedMoETmW4A16(FusedMoEBase):
             # ep_routed_reduce_required() — see the CONTRACT comment in
             # kimi_k2_language.KimiK2MoE.__init__.
             if self.all_reduce:
-                torch.distributed.all_reduce(state['hidden_states'], group=self.ep_group)
+                hidden_states = state['hidden_states']
+                output_dtype = hidden_states.dtype
+                if self.tp_reduce_dtype is not None and output_dtype != self.tp_reduce_dtype:
+                    hidden_states = hidden_states.to(self.tp_reduce_dtype)
+                dist.all_reduce(hidden_states, group=self.ep_group)
+                if hidden_states.dtype != output_dtype:
+                    hidden_states = hidden_states.to(output_dtype)
+                state['hidden_states'] = hidden_states
             return {'hidden_states': state['hidden_states'], 'moe_type': moe_type}
         if self.all_reduce:
             state['hidden_states'] = moe_reduce(

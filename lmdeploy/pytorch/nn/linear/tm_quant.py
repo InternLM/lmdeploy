@@ -12,10 +12,10 @@ Two lanes served by one implementation family:
   (per-channel ``weight_scale`` ``[N, 1]`` or 128-blocked). Compute dtype
   is bf16; the kernel quantizes activations dynamically.
 
-Merged projections (gate/up, QKV) keep one packed handle per shard:
-NVFP4 carries a per-tensor global scale per checkpoint module, so shard
-outputs are computed separately and concatenated before the module-level
-activation.
+Merged projections (gate/up, QKV) pack compatible shards into a single handle
+when their global scales match and scale blocks align; otherwise each shard
+keeps its own packed handle and forward concatenates the shard outputs before
+the module-level activation.
 
 CPU-direct packing: the checkpoint-layout quant parameters
 (``weight_packed``/``weight_scale``/``weight_global_scale``/``weight``)
@@ -211,6 +211,8 @@ class TmQuantLinearMixin:
     def _update_all_out_features(self, all_out_features: list[int]):
         """TP-distribute each fused section, keeping kernel N alignment."""
         world_size, rank = self.get_tp_world_rank()
+        if world_size == 1:
+            return list(all_out_features)
         align = 8  # the channel's dense families align N to 8 on both lanes
         return [get_distribute_size(out_feat, world_size, rank, align) for out_feat in all_out_features]
 
@@ -299,9 +301,33 @@ class TmQuantLinearMixin:
                     'off by the global scale)')
         self.impl.update_weights(weights, scales, global_scales, biases)
 
-    def sleep_release(self, level: int = 1):
+    def release_cpu_weights(self) -> bool:
+        """Replace CPU-resident quant source params with ``meta`` tensors.
+
+        Keeps ``bias`` untouched and preserves ``weight_loader`` metadata on
+        each replaced parameter. Returns ``False`` when the module is not
+        CPU-resident or its source parameters are already on ``meta``.
+        """
+        if not getattr(self, 'cpu_resident', False):
+            return False
+        released = False
+        for name, param in tuple(self._parameters.items()):
+            if name == 'bias' or param is None or param.is_meta or param.device.type != 'cpu':
+                continue
+            meta_param = nn.Parameter(torch.empty_like(param, device='meta'), requires_grad=False)
+            for attr in ('weight_loader', 'weight_spliter', '_weight_type', '_tm_scale_block_out'):
+                value = getattr(param, attr, None)
+                if value is not None:
+                    setattr(meta_param, attr, value)
+            self._parameters[name] = meta_param
+            released = True
+        if released:
+            self.cpu_resident = False
+        return released
+
+    def sleep_release(self, level: int = 1, retire_sync: bool = True):
         """Release packed handles and level-two checkpoint storages."""
-        self.impl._release()
+        self.impl.sleep_release(retire_sync=retire_sync)
         if level == 2 and self.cpu_resident:
             for name, param in tuple(self._parameters.items()):
                 if name != 'bias' and param is not None:
@@ -310,6 +336,15 @@ class TmQuantLinearMixin:
 
     def sleep_wakeup(self):
         """Re-pack from the unchanged host params after wakeup."""
+        source_names = (('weight_packed', 'weight_scale', 'weight_global_scale')
+                        if self.lane == 'nvfp4' else ('weight', 'weight_scale'))
+        for name in source_names:
+            param = getattr(self, name, None)
+            if param is None or param.is_meta or param.numel() == 0:
+                raise RuntimeError(
+                    f'TurboMind {self.lane} parameter {name!r} was never loaded or was released; '
+                    'wakeup cannot re-pack an empty or meta module. '
+                    'Set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 to retain host source weights for sleep/wakeup.')
         self.update_weights()
 
     def _forward_default(self, x, all_reduce, tp_sizes):
@@ -352,12 +387,10 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
         self.tm_prefix = prefix
         self.bias_flag = bias
         self.cpu_resident = cpu_resident
-        if fp8_blocked and is_tp:
-            # Builders coerce is_tp down before construction, so a module
-            # asked for TP sharding genuinely has tp > 1.
+        self.init_tp_args(is_tp, all_reduce, colwise, layer_type)
+        if fp8_blocked and self.tp > 1:
             raise NotImplementedError('Blocked CT FP8 TP sharding is not implemented; '
                                       'serve blocked float-quantized checkpoints with tp=1.')
-        self.init_tp_args(is_tp, all_reduce, colwise, layer_type)
         self.num_shards = getattr(self, 'num_shards', 1)
         if self.is_tp and not out_features_local:
             world_size, rank = self.get_tp_world_rank()
@@ -456,8 +489,9 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
 class MergedTmQuantLinear(TmQuantLinear):
     """Fused-output float-quantized linear (gate/up style).
 
-    Checkpoint modules keep per-shard global scales; the packed channel holds one handle per shard and forward
-    concatenates the outputs.
+    Compatible shards merge into a single packed handle; shards with distinct
+    global scales or unaligned blocked scales keep one handle per shard and
+    forward concatenates the outputs.
     """
 
     def __init__(
@@ -552,6 +586,9 @@ class MergedTmQuantLinear(TmQuantLinear):
         """Weight loader splitting the fused parameter rows by shard."""
         idx = self.out_names_map[shard_id]
         param_w = self._target_shard(param, idx)
+        if self.tp == 1:
+            param_w.copy_(loaded_weight)
+            return
         align = 1 if param._weight_type == 'weight_scale' and self._fp8_block_out != 1 else 8
         weight = chunk_aligned(loaded_weight, self.tp, 0, align)[self.tp_rank]
         param_w.copy_(weight)
@@ -638,6 +675,14 @@ class QKVTmQuantLinear(MergedTmQuantLinear, QKVMixin):
             align = self.head_size_v if shard_id == 'v' else self.head_size
         weight = chunk_aligned(loaded_weight, chunk_size, 0, align)[chunk_idx]
         param_w.copy_(weight)
+
+    def blocked_scale_spliter(self, loaded_weight: torch.Tensor, layout: str = 'default'):
+        """Split a physical fused QKV checkpoint's blocked scales."""
+        check_qkv_split_layout(layout)
+        if layout != 'default':
+            raise NotImplementedError(
+                f'Blocked CT FP8 QKV scale splitting only supports layout="default", got {layout!r}.')
+        return super().blocked_scale_spliter(loaded_weight)
 
     def weight_spliter(self, loaded_weight: torch.Tensor, layout: str = 'default'):
         """Split fused QKV checkpoint tensors in source layout."""

@@ -217,3 +217,50 @@ def test_shared_state_clones_staged_tensors():
     staged = state['staged']['x.']['weight_packed']
     buffer.fill_(12345)
     assert not torch.equal(staged, buffer)
+
+
+def test_ct_suffix_matching_requires_dot_boundary():
+    """Keys ending with CT suffixes without a dot boundary pass through."""
+    passthrough = [
+        ('model.layers.0.kv_weight_scale', torch.ones(4)),
+        ('model.layers.0.aux_weight_packed', torch.zeros(4, dtype=torch.int32)),
+        ('model.layers.0.aux_weight_zero_point', torch.ones(4, dtype=torch.int8)),
+        ('model.layers.0.aux_weight_shape', torch.tensor([1, 2])),
+    ]
+    out = list(normalize_ct_weights(iter(passthrough)))
+    assert len(out) == len(passthrough)
+    for (got_name, got_t), (exp_name, exp_t) in zip(out, passthrough):
+        assert got_name == exp_name and got_t is exp_t
+
+    # Bare suffix names (no leading dot) still match.
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    bare = dict(normalize_ct_weights(iter([('weight_packed', packed), ('weight_scale', scale)])))
+    assert set(bare) == {'qweight', 'scales', 'qzeros'}
+
+
+def test_ct_late_packed_int32_zero_point():
+    """A trailing packed int32 weight_zero_point is accepted iff all 0x88888888."""
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    sym_packed = torch.full((4, 1), ct_repack.AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32)
+    out = dict(normalize_ct_weights(iter([
+        ('x.weight_packed', packed),
+        ('x.weight_scale', scale),
+        ('x.weight_zero_point', sym_packed),
+    ])))
+    assert set(out) == {'x.qweight', 'x.scales', 'x.qzeros'}
+
+    bad_packed = torch.full((4, 1), 8, dtype=torch.int32)
+    with pytest.raises(ValueError, match='Duplicate compressed-tensors'):
+        list(normalize_ct_weights(iter([
+            ('x.weight_packed', packed),
+            ('x.weight_scale', scale),
+            ('x.weight_zero_point', bad_packed),
+        ])))
+
+
+def test_shared_state_clone_staged_false_avoids_copy():
+    """Disk shard loading opts out of cloning staged tensors via clone_staged=False."""
+    packed, _, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    state = new_ct_normalize_state()
+    list(normalize_ct_weights(iter([('x.weight_packed', packed)]), state, clone_staged=False))
+    assert state['staged']['x.']['weight_packed'] is packed

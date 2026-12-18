@@ -32,6 +32,7 @@ logger = get_logger('lmdeploy')
 # First-fallback reasons already warned at WARNING level (see
 # _build_linear_tm_gemm); repeats log at debug to avoid per-layer spam.
 _fallback_reasons_warned: set[str] = set()
+_MAX_EXEC_PLAN_CACHE_SIZE = 2048
 
 if TYPE_CHECKING:
     from lmdeploy.turbomind.linear import Linear, Weight
@@ -76,18 +77,52 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         self._linear: Linear | None = None
         self._weight: Weight | None = None
         self._plan = None
+        self._compute_dtype: torch.dtype | None = None
         self._published = False
         self._ready_event: torch.cuda.Event | None = None
-        self._ready_waited = False
+        self._ready_waited_streams: set[int] = set()
+        self._exec_plan_cache: dict[tuple[int, torch.dtype, int], object] = {}
+        self._weight_version: int = 0
 
-    def _release(self):
+    def clear_exec_plan_cache(self) -> None:
+        """Clear cached execution plans (e.g. after autotuning)."""
+        self._exec_plan_cache.clear()
+
+    def tm_tune_targets(self) -> list[dict]:
+        """Return the packed dense GEMM target for startup autotuning."""
+        if self._weight is None or self._linear is None:
+            return []
+        dtype = self._compute_dtype or torch.float16
+        return [{
+            'kind': 'dense',
+            'linear': self._linear,
+            'weight': self._weight,
+            'k': int(self.in_features),
+            'n': int(self.out_features),
+            'dtype': dtype,
+            'key': (
+                'dense',
+                'w4a16',
+                int(self.in_features),
+                int(self.out_features),
+                int(self.group_size),
+                self.fusion_type,
+                str(dtype),
+            ),
+        }]
+
+    def _release(self, retire_sync: bool = True):
         weight, self._weight = self._weight, None
+        self._ready_event = None
+        self._ready_waited_streams.clear()
+        self._exec_plan_cache.clear()
         if weight is None:
             self._linear = None
             return
         # Forward is asynchronous and may use any engine stream. Release the
         # prepared weight only after all device work completes.
-        torch.cuda.synchronize()
+        if retire_sync:
+            torch.cuda.synchronize()
         weight.close()
         self._linear = None
 
@@ -101,7 +136,7 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         except Exception:
             pass
 
-    def sleep_release(self):
+    def sleep_release(self, retire_sync: bool = True):
         """Free the packed handle so sleep actually releases GPU memory.
 
         ``ModelAgent.sleep`` moves registered torch Parameters to CPU/meta,
@@ -109,7 +144,8 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         otherwise stay allocated. The plan is cached, so wakeup re-packs
         from the restored torch weights without another registry walk.
         """
-        self._release()
+        self._release(retire_sync=retire_sync)
+        self._published = False
 
     def sleep_wakeup(self, qweight, scales, qzeros, bias=None):
         """Re-pack the restored torch weights after wakeup."""
@@ -146,14 +182,16 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         self._release()
 
         linear = get_linear()
+        scale_dtype = scales[0].dtype if self.fusion_type == 'silu' else scales.dtype
         if self._plan is None:
             # The registry query is deterministic for a fixed format and
             # dtype. Cache it so hot updates skip the family walk.
             self._plan = linear.get_weight_plan(
                 weight_format=AWQFormat(block_in=self.group_size),
-                dtype=scales[0].dtype if self.fusion_type == 'silu' else scales.dtype,
+                dtype=scale_dtype,
                 fusion_type=self.fusion_type,
             )
+        compute_dtype = getattr(self._plan, '_dtype', scale_dtype)
 
         if self.fusion_type == 'silu':
             weight = linear.fuse_weight(
@@ -169,19 +207,27 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
             # Hot update: a concurrent forward may execute on any engine
             # stream. Publish only after packing completes.
             torch.cuda.current_stream().synchronize()
+            self._ready_event = None
+            self._ready_waited_streams.clear()
         else:
-            # Initial load: no forward is in flight while weights load, so
-            # the per-module sync is dropped. The transient peak stays pinned
-            # to the single-layer staging upper bound. Record the packing
-            # completion as an event instead; the consuming stream waits on
-            # it exactly once before its first use of the handle.
-            self._ready_event = torch.cuda.Event()
-            self._ready_event.record(torch.cuda.current_stream())
-            self._ready_waited = False
+            # Initial load / wakeup: no forward is in flight while weights
+            # load, so the per-module sync is dropped. The transient peak stays
+            # pinned to the single-layer staging upper bound. Record packing
+            # completion as an event instead; each consuming stream waits on it
+            # once before its first use of the handle (the recording stream is
+            # already ordered after packing in FIFO order).
+            stream = torch.cuda.current_stream()
+            event = torch.cuda.Event()
+            event.record(stream)
+            self._ready_event = event
+            self._ready_waited_streams = {stream.cuda_stream}
             self._published = True
 
         self._linear = linear
         self._weight = weight
+        self._compute_dtype = compute_dtype
+        self._weight_version += 1
+        self._exec_plan_cache.clear()
         return qweight, scales, qzeros, bias
 
     def forward(
@@ -201,27 +247,48 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         if weight is None:
             raise RuntimeError('update_weights() must run before forward (TM packed weight missing)')
 
-        # Initial load publishes the packed handle while its packing kernels
-        # may still run on the loading stream. Wait on the recorded readiness
-        # event exactly once, before any kernel consumes qweight/scales/qzeros.
-        if self._ready_event is not None and not self._ready_waited:
-            self._ready_event.wait(torch.cuda.current_stream())
-            self._ready_waited = True
+        # Initial load / wakeup publishes the packed handle while its packing
+        # kernels may still run on the loading stream. Wait once per consuming
+        # stream until the event completes, then drop it.
+        ready_event = self._ready_event
+        if ready_event is not None:
+            if ready_event.query():
+                self._ready_event = None
+                self._ready_waited_streams.clear()
+            else:
+                stream = torch.cuda.current_stream()
+                stream_id = stream.cuda_stream
+                if stream_id not in self._ready_waited_streams:
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            'TurboMind W4A16 weight packing is still in flight '
+                            'during CUDA graph capture; run an eager warmup or '
+                            'synchronize before capturing.'
+                        )
+                    ready_event.wait(stream)
+                    self._ready_waited_streams.add(stream_id)
 
-        # The channel consumes a [m, k] row-major contiguous fp16 view. DLPack
-        # exports without strides, so a non-contiguous input would be read
-        # with silent layout corruption. Non-fp16 callers keep the AWQ
-        # Triton contract: convert in, restore the output dtype on the way
-        # out.
+        # The channel consumes a [m, k] row-major contiguous view in the packed
+        # plan's compute dtype. DLPack exports without strides, so a
+        # non-contiguous input would be read with silent layout corruption.
+        # Callers passing another dtype keep the AWQ Triton contract: convert
+        # in and restore the caller dtype on the way out.
         in_shape = x.shape
         input_dtype = x.dtype
+        compute_dtype = self._compute_dtype or torch.float16
         x = x.flatten(0, -2)
-        if input_dtype != torch.float16:
-            x = x.half()
+        if input_dtype != compute_dtype:
+            x = x.to(dtype=compute_dtype)
         if not x.is_contiguous():
             x = x.contiguous()
 
-        exec_plan = linear.get_exec_plan(x, weight)
+        cache_key = (x.shape[0], x.dtype, self._weight_version)
+        exec_plan = self._exec_plan_cache.get(cache_key)
+        if exec_plan is None:
+            if len(self._exec_plan_cache) >= _MAX_EXEC_PLAN_CACHE_SIZE:
+                self._exec_plan_cache.clear()
+            exec_plan = linear.get_exec_plan(x, weight)
+            self._exec_plan_cache[cache_key] = exec_plan
         out, _ = linear(x, weight, exec_plan=exec_plan)
 
         # The kernel has no epilogue bias. Add it per layer in python.
@@ -231,7 +298,7 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         out = out.reshape(in_shape[:-1] + (self.out_features,))
         if out.ndim == 2:
             out = out.unsqueeze(0)
-        if input_dtype != torch.float16:
+        if out.dtype != input_dtype:
             out = out.to(dtype=input_dtype)
 
         if all_reduce:
@@ -264,8 +331,9 @@ def _build_linear_tm_gemm(spec: LinearTmGemmBuildSpec) -> LinearW4A16Impl:
     label = spec.prefix or 'w4a16_linear'
     shapes = f'{spec.in_features}x{spec.out_features}'
     if provider in ('auto', 'turbomind'):
+        probe_kwargs = {'fusion_type': spec.fusion_type} if spec.fusion_type is not None else {}
         reason = turbomind_support_reason(
-            spec.in_features, spec.out_features, spec.w_bit, spec.group_size, spec.output_dtype
+            spec.in_features, spec.out_features, spec.w_bit, spec.group_size, spec.output_dtype, **probe_kwargs
         )
         if reason is None:
             loaded, err = _load_turbomind_channel()
@@ -289,6 +357,10 @@ def _build_linear_tm_gemm(spec: LinearTmGemmBuildSpec) -> LinearW4A16Impl:
     else:
         # Any value other than auto/turbomind keeps the historical Triton path.
         detail = f'backend={provider}'
+    if spec.fusion_type is not None:
+        raise RuntimeError(
+            f'AWQ Triton W4A16 linear does not support fusion_type={spec.fusion_type!r} ({detail}).'
+        )
     if detail.startswith('fallback:'):
         # Auto routing silently downgrading a production layer deserves
         # visibility; warn once per distinct reason, debug afterwards.

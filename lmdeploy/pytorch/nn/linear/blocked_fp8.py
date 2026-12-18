@@ -62,6 +62,12 @@ class BlockedF8Linear(LinearBase):
 
         self.in_features = in_features
         self.out_features = out_features
+        # Expose sleep hooks only when backed by a TurboMind-packed impl so
+        # non-TM blocked-FP8 modules (SM89/SM90+) are never collected by the
+        # agent's TurboMind sleep/tune/graph-invalidation scans.
+        if getattr(self.impl, '_is_tm_packed', False):
+            self.sleep_release = self._tm_sleep_release
+            self.sleep_wakeup = self._tm_sleep_wakeup
 
     def setup_loaders(self):
         """Setup weight loaders."""
@@ -154,8 +160,36 @@ class BlockedF8Linear(LinearBase):
 
     def update_weights(self):
         """Update weights."""
-        weight, weight_scale_inv, bias = self.impl.update_weights(self.weight, self.weight_scale_inv, self.bias)
+        if getattr(self.impl, '_is_tm_packed', False):
+            weight, weight_scale_inv, bias = self.impl.update_weights(
+                self.weight,
+                self.weight_scale_inv,
+                self.bias,
+                shard_outs=getattr(self, 'all_out_features', None),
+            )
+        else:
+            weight, weight_scale_inv, bias = self.impl.update_weights(self.weight, self.weight_scale_inv, self.bias)
         self.register_all_parameters(weight, weight_scale_inv, bias)
+
+    def _tm_sleep_release(self, level: int = 1, retire_sync: bool = True):
+        if level == 1 and (self.weight.is_meta or self.weight_scale_inv.is_meta):
+            raise RuntimeError(
+                'Level-1 sleep requires CPU-resident BlockedF8Linear source weights; '
+                'set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 before loading.')
+        self.impl.sleep_release(retire_sync=retire_sync)
+        if level == 2 and not self.weight.is_meta:
+            self.register_all_parameters(
+                torch.empty_like(self.weight, device='meta'),
+                torch.empty_like(self.weight_scale_inv, device='meta'),
+                self.bias,
+            )
+
+    def _tm_sleep_wakeup(self):
+        if self.weight.is_meta or self.weight_scale_inv.is_meta:
+            raise RuntimeError(
+                'BlockedF8Linear raw source weights were released after TurboMind packing; '
+                'set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 to retain host source weights for sleep/wakeup.')
+        self.update_weights()
 
     def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
         """Return the local dequantized weight."""

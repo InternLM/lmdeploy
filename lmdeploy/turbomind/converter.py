@@ -226,18 +226,12 @@ def get_tm_config(model_path,
         _fmt = engine_config.model_format
         _ct_group = None
         _ct_format = None
+        _ct_group_size = None
         if quant_method == 'compressed-tensors':
+            _, _ct_group_size, _, _ct_format = _parse_compressed_tensors_config(quant_config)
             groups = quant_config['config_groups']
-            _ct_group = groups.get('group_0') or groups.get(sorted(groups)[0])
-            _ct_format = _ct_group.get('format') or quant_config.get('format')
-            if _ct_format is None:
-                raise ValueError(
-                    'compressed-tensors quant_config is missing `format`: '
-                    f'expected in config_groups entries or at the top level, got {quant_config}')
+            _ct_group = groups.get('group_0') or groups[sorted(groups)[0]]
         _validate_model_format_request(_fmt, quant_method, _ct_format)
-        if group_size and group_size != _group_size:
-            raise ValueError(f'mismatched quant group size: user input "{group_size}" '
-                             f'vs model quant_config "{_group_size}"')
 
         _model_format = quant_method
         if quant_method == 'awq':
@@ -262,11 +256,8 @@ def get_tm_config(model_path,
         elif quant_method == 'mxfp4':
             _group_size = 32
         elif quant_method == 'compressed-tensors':
-            _, validated_group_size, _, validated_format = _parse_compressed_tensors_config(quant_config)
-            if validated_format != _ct_format:
-                raise ValueError(f'compressed-tensors format mismatch: {validated_format!r} vs {_ct_format!r}')
-            if validated_group_size is not None:
-                _group_size = validated_group_size
+            if _ct_group_size is not None:
+                _group_size = _ct_group_size
             # Group keys differ across tools: 'group_0' (compressed-tensors
             # reference) vs 'config_group_0' (e.g. Ornith).
             _first = _ct_group
@@ -320,6 +311,10 @@ def get_tm_config(model_path,
                     f'nvfp4-pack-quantized / float-quantized format, but got {_format}')
         else:
             raise ValueError(f'unsupported quant_config: {quant_config}')
+
+        if group_size and group_size != _group_size:
+            raise ValueError(f'mismatched quant group size: user input "{group_size}" '
+                             f'vs model quant_config "{_group_size}"')
 
         engine_config.model_format = _model_format
         group_size = _group_size

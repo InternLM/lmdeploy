@@ -18,9 +18,9 @@ EP+DP and EP+TP are rejected loudly.
 from itertools import product
 
 import torch
-import torch.distributed
 from torch import nn
 
+from lmdeploy.pytorch import distributed as dist
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.cuda.tm_moe_modules import FusedMoETmMXFP4BuildSpec, turbomind_mxfp4_support_reason
 from lmdeploy.pytorch.backends.tm_moe_modules import FusedMoETmMXFP4Impl
@@ -55,8 +55,9 @@ class TmMoeMXFP4Weights(nn.Module):
         # the other MoE weight holders; these parameters always live on the
         # host and the channel's prepare_weight performs the H2D copy.
         # Meta-init flows keep deferred allocation instead of host buffers.
+        device = torch.device(device) if not isinstance(device, torch.device) else device
         device = device if device.type == 'meta' else torch.device('cpu')
-        self.cpu_resident = True
+        self.cpu_resident = device.type != 'meta'
         if weight_type not in ('gate_up', 'down'):
             raise ValueError(f'Unknown weight type: {weight_type!r}')
         self.weight_type = weight_type
@@ -95,6 +96,8 @@ class TmMoeMXFP4Weights(nn.Module):
         }
         if bias:
             shapes['bias'] = (num_local_experts, out_features)
+        else:
+            self.register_parameter('bias', None)
         self._loaded_parts: set[tuple[int, str, str]] = set()
         for name, shape in shapes.items():
             dtype_ = dtype if name == 'bias' else torch.uint8
@@ -110,16 +113,50 @@ class TmMoeMXFP4Weights(nn.Module):
             self.register_parameter(name, parameter)
 
     def _apply(self, fn, recurse=True):
-        """Exclude the CPU-resident expert bytes from module moves.
+        """Exclude materialized CPU-resident expert bytes from module moves.
 
         Engine flows move the whole model: the post-load ``Module.to(cuda)``,
         sleep's ``to(cpu/meta)`` and wakeup's ``to(cuda)``. Re-uploading
         these parameters would defeat the CPU-direct packing and re-create
-        the double occupancy the spill used to clean up.
+        the double occupancy the spill used to clean up. Meta parameters
+        (from meta-device init or level-2 sleep) are still passed through so
+        ``to_empty()`` can materialize them; any CUDA target is redirected to
+        CPU so the parameters stay CPU-resident, and ``weight_loader`` is
+        preserved across parameter replacement.
         """
-        if self.cpu_resident:
-            return self
-        return super()._apply(fn, recurse=recurse)
+        had_meta = any(param is not None and param.is_meta for param in self._parameters.values())
+        if not had_meta:
+            if self.cpu_resident:
+                return self
+            return super()._apply(fn, recurse=recurse)
+
+        def _redirect_meta(tensor):
+            if not tensor.is_meta:
+                return tensor
+            # Probe with a zero-element meta tensor so ``to_empty(device='cuda')``
+            # does not allocate a full GPU buffer before redirecting to CPU.
+            probe = fn(torch.empty(0, dtype=tensor.dtype, device='meta'))
+            if probe.device.type == 'cuda':
+                return torch.empty_like(tensor, dtype=probe.dtype, device='cpu')
+            return fn(tensor)
+
+        loaders = {
+            name: getattr(param, 'weight_loader', None)
+            for name, param in self._parameters.items()
+            if param is not None
+        }
+        bias_was_meta = (self._parameters.get('bias') is not None and self._parameters['bias'].is_meta)
+        result = super()._apply(_redirect_meta, recurse=recurse)
+        for name, param in self._parameters.items():
+            loader = loaders.get(name)
+            if param is not None and loader is not None and not hasattr(param, 'weight_loader'):
+                param.weight_loader = loader
+        if (bias_was_meta and self.weight_type == 'down' and self.with_bias and not self.moe_tp_lead
+                and self._parameters.get('bias') is not None and not self._parameters['bias'].is_meta):
+            self._parameters['bias'].data.zero_()
+        if all(param is None or not param.is_meta for param in self._parameters.values()):
+            self.cpu_resident = True
+        return result
 
     def _expected_shards(self) -> tuple[str, ...]:
         if self.weight_type == 'gate_up':
@@ -269,6 +306,8 @@ class FusedMoETmMXFP4(FusedMoEBase):
             raise RuntimeError('TurboMind MXFP4 MoE does not support EPLB.')
         if dist_config.enable_microbatch:
             raise RuntimeError('TurboMind MXFP4 MoE does not support microbatch execution.')
+        if top_k < 1 or num_experts < 1:
+            raise ValueError(f'Expected top_k >= 1 and num_experts >= 1, got {top_k} and {num_experts}')
         if num_experts % self.ep != 0:
             raise RuntimeError(f'TurboMind MXFP4 MoE requires num_experts={num_experts} to be divisible by '
                                f'EP={self.ep}.')
@@ -285,6 +324,10 @@ class FusedMoETmMXFP4(FusedMoEBase):
             # outside this route.
             raise RuntimeError('TurboMind MXFP4 MoE EP requires dp=1: every rank must see the full token '
                                'batch, but DP attention partitions tokens per rank.')
+        if self.ep > 1 and self.tp > 1:
+            raise ValueError(
+                f'TurboMind MXFP4 MoE does not support combining EP={self.ep} and moe_tp={self.tp}: '
+                'expert parallelism requires moe_tp=1.')
         if self.ep > 1:
             # init_dist_args disables the outer reduce at moe_tp==1; expert
             # parallelism re-enables exactly one group-wide sum of the
@@ -320,6 +363,7 @@ class FusedMoETmMXFP4(FusedMoEBase):
                 output_dtype=dtype,
                 act_func=act_func,
                 prefix=f'layer_{layer_idx}',
+                ep=self.ep,
             ),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
@@ -346,7 +390,7 @@ class FusedMoETmMXFP4(FusedMoEBase):
             self.gate_up.bias.data if self.gate_up.bias is not None else None,
             self.down.blocks.data,
             self.down.scales.data,
-            self.down.bias.data if self.down.bias is not None else None,
+            self.down.bias.data if self.down.bias is not None and self.down.moe_tp_lead else None,
         )
 
     def update_weights(self):
@@ -358,25 +402,56 @@ class FusedMoETmMXFP4(FusedMoEBase):
         CPU parameters are the steady-state source of truth across loads,
         hot updates and sleep/wakeup cycles alike.
         """
-        if self.gate_up.blocks.numel() == 0:
-            # A dummy/skipped module has empty storages; packing would read
-            # them pointlessly.
+        if self.gate_up.blocks.is_meta or self.gate_up.blocks.numel() == 0:
+            # A meta/dummy/skipped module has empty storages; packing would read
+            # them pointlessly or fail on meta tensors.
             return
         self._pack()
 
-    def sleep_release(self, level: int = 1):
+    def _release_source_params(self, *, require_cpu_resident: bool) -> bool:
+        """Replace non-meta source parameters with meta placeholders while
+        preserving ``weight_loader``."""
+        released = False
+        for weights in (self.gate_up, self.down):
+            if require_cpu_resident and not weights.cpu_resident:
+                continue
+            for name, param in tuple(weights._parameters.items()):
+                if param is not None and not param.is_meta:
+                    meta_param = nn.Parameter(torch.empty_like(param, device='meta'), requires_grad=False)
+                    weight_loader = getattr(param, 'weight_loader', None)
+                    if weight_loader is not None:
+                        meta_param.weight_loader = weight_loader
+                    weights._parameters[name] = meta_param
+                    released = True
+            weights._loaded_parts.clear()
+            weights.cpu_resident = False
+        return released
+
+    @property
+    def cpu_resident(self) -> bool:
+        """Whether either source weight holder retains CPU-resident tensors."""
+        return bool(self.gate_up.cpu_resident or self.down.cpu_resident)
+
+    def release_cpu_weights(self) -> bool:
+        """Release CPU-resident source parameters after packing.
+
+        Replaces materialized host parameters with ``meta`` placeholders while
+        preserving ``weight_loader``. No-op if the parameters are not
+        CPU-resident or are already ``meta``.
+        """
+        if not self.gate_up.cpu_resident and not self.down.cpu_resident:
+            return False
+        return self._release_source_params(require_cpu_resident=True)
+
+    def sleep_release(self, level: int = 1, retire_sync: bool = True):
         """Free packed handles and level-two CPU-direct source bytes.
 
         Level 1 retains the host weights for re-packing. Level 2 rebuilds the model and releases them before allocating
         the replacement checkpoint.
         """
-        self.impl.sleep_release()
+        self.impl.sleep_release(retire_sync=retire_sync)
         if level == 2:
-            for weights in (self.gate_up, self.down):
-                for name, param in tuple(weights._parameters.items()):
-                    if param is not None:
-                        weights._parameters[name] = nn.Parameter(torch.empty_like(param, device='meta'),
-                                                                 requires_grad=False)
+            self._release_source_params(require_cpu_resident=False)
 
     def sleep_wakeup(self):
         """Re-pack from the CPU-resident parameters.
@@ -386,9 +461,11 @@ class FusedMoETmMXFP4(FusedMoEBase):
         CPU-resident parameters skip via ``_apply`` — and only the pack
         step runs.
         """
-        if self.gate_up.blocks.numel() == 0:
-            raise RuntimeError('TurboMind MXFP4 MoE weights were never loaded; '
-                               'wakeup cannot re-pack an empty module.')
+        if self.gate_up.blocks.is_meta or self.gate_up.blocks.numel() == 0:
+            raise RuntimeError(
+                'TurboMind MXFP4 MoE weights were never loaded or were released; '
+                'wakeup cannot re-pack an empty or meta module. '
+                'Set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 to retain CPU-resident source weights for sleep/wakeup.')
         self._pack()
 
     def dispatch(self, state: dict):
@@ -445,7 +522,14 @@ class FusedMoETmMXFP4(FusedMoEBase):
             # expert-reduction contract lives inside the impl; this is the
             # single outer reduction. DeepEP combine is out of scope.
             if self.all_reduce:
-                torch.distributed.all_reduce(state['hidden_states'], group=self.ep_group)
+                hidden_states = state['hidden_states']
+                output_dtype = hidden_states.dtype
+                if self.tp_reduce_dtype is not None and output_dtype != self.tp_reduce_dtype:
+                    hidden_states = hidden_states.to(self.tp_reduce_dtype)
+                dist.all_reduce(hidden_states, group=self.ep_group)
+                if hidden_states.dtype != output_dtype:
+                    hidden_states = hidden_states.to(output_dtype)
+                state['hidden_states'] = hidden_states
             return {'hidden_states': state['hidden_states'], 'moe_type': moe_type}
         if self.all_reduce:
             state['hidden_states'] = moe_reduce(

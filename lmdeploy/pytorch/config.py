@@ -74,9 +74,10 @@ def _parse_compressed_tensors_config(quant_config: Mapping[str, Any]):
     ``nvfp4-pack-quantized`` and ``float-quantized`` branches validate the
     weight-only float layouts served through the TurboMind channel.
     """
-    ct_format = quant_config.get('format')
-    if ct_format not in ('pack-quantized', 'nvfp4-pack-quantized', 'float-quantized'):
-        raise ValueError(f'Unsupported compressed-tensors `format`: {ct_format!r}. '
+    supported_formats = ('pack-quantized', 'nvfp4-pack-quantized', 'float-quantized')
+    top_format = quant_config.get('format')
+    if top_format is not None and top_format not in supported_formats:
+        raise ValueError(f'Unsupported compressed-tensors `format`: {top_format!r}. '
                          'Supported formats: pack-quantized, nvfp4-pack-quantized, float-quantized.')
     if quant_config.get('quantization_status') != 'compressed':
         raise ValueError('Compressed-tensors checkpoint must have `compressed` status.')
@@ -90,6 +91,18 @@ def _parse_compressed_tensors_config(quant_config: Mapping[str, Any]):
     group = config_groups.get('group_0') or config_groups[sorted(config_groups)[0]]
     if not isinstance(group, Mapping) or group.get('targets') != ['Linear']:
         raise ValueError('Compressed-tensors `group_0` must target `Linear`.')
+
+    group_format = group.get('format')
+    if group_format is not None and group_format not in supported_formats:
+        raise ValueError(f'Unsupported compressed-tensors `format`: {group_format!r}. '
+                         'Supported formats: pack-quantized, nvfp4-pack-quantized, float-quantized.')
+    if group_format is not None and top_format is not None and group_format != top_format:
+        raise ValueError(
+            f'Conflicting compressed-tensors `format`: top-level {top_format!r} vs group {group_format!r}.')
+    ct_format = group_format or top_format
+    if ct_format is None:
+        raise ValueError(f'Unsupported compressed-tensors `format`: {ct_format!r}. '
+                         'Supported formats: pack-quantized, nvfp4-pack-quantized, float-quantized.')
 
     ignored_layers = quant_config.get('ignore', [])
     if not isinstance(ignored_layers, list) or not all(isinstance(rule, str) for rule in ignored_layers):
@@ -108,10 +121,23 @@ def _parse_compressed_tensors_config(quant_config: Mapping[str, Any]):
     # static input scheme or any output scheme has no serving path.
     input_activations = group.get('input_activations')
     if input_activations is not None:
+        if not isinstance(input_activations, Mapping):
+            raise ValueError('Compressed-tensors `input_activations` must be an object.')
         if input_activations.get('dynamic') is not True:
             raise ValueError('Compressed-tensors float formats support only dynamic (per-token) input '
                              'activation quantization; static per-tensor W8A8 input scales are '
                              'unsupported and rejected here.')
+        act_type = input_activations.get('type')
+        act_bits = input_activations.get('num_bits')
+        act_strategy = input_activations.get('strategy')
+        if act_type != 'float' or act_bits != 8:
+            raise ValueError(
+                'Unsupported compressed-tensors `input_activations`: expected 8-bit float, '
+                f'got type={act_type!r}, num_bits={act_bits!r}.')
+        if act_strategy not in ('token', 'group'):
+            raise ValueError(
+                'Unsupported compressed-tensors `input_activations` strategy: '
+                f'expected token or group, got {act_strategy!r}.')
     if group.get('output_activations') is not None:
         raise ValueError('Compressed-tensors output activation quantization is not supported.')
 
@@ -239,14 +265,19 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
         config_groups = quantization_config.get('config_groups')
         # Same only-entry selection as _parse_compressed_tensors_config:
         # Ornith-style checkpoints name the group `config_group_0`.
+        group = None
         ct_weights = None
         if isinstance(config_groups, Mapping) and config_groups:
             group = config_groups.get('group_0') or config_groups[sorted(config_groups)[0]]
             ct_weights = group.get('weights') if isinstance(group, Mapping) else None
-        if isinstance(ct_weights, Mapping) and ct_weights.get('group_size') == 128:
-            # Group-128 dense linears normalize into the fp16 AWQ family at
-            # load time. Group-32 checkpoints keep their dtype: the packed
-            # ct MoE path supports bf16 activations (DeepEP requires them).
+        group_format = group.get('format') if isinstance(group, Mapping) else None
+        ct_format = group_format or quantization_config.get('format')
+        if (ct_format in (None, 'pack-quantized')
+                and isinstance(ct_weights, Mapping) and ct_weights.get('group_size') == 128):
+            # Group-128 pack-quantized dense linears normalize into the fp16 AWQ
+            # family at load time. Float-quantized and group-32 checkpoints keep
+            # their dtype: the packed ct MoE path supports bf16 activations
+            # (DeepEP requires them), and float-quantized FP8 computes in bf16.
             logger.debug('set torch_dtype to float16 for compressed-tensors group-128.')
             config.hf_config.torch_dtype = 'float16'
             config.dtype = torch.float16
@@ -269,14 +300,12 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
         torch_dtype = str(torch_dtype).split('.')[1]
 
     if torch_dtype is None:
-        # Mirror the TurboMind converter's auto resolution (converter.py):
-        # no publisher dtype at all means capability-based fallback —
-        # bfloat16 when the device supports it, else float16, so both
-        # engines resolve a dtype-less checkpoint identically. A present
-        # non-16-bit publisher dtype still resolves differently (TM
-        # capability-falls, PT honors it) — that path is pre-existing and
-        # out of scope here.
-        _dtype = ('bfloat16' if dtype == 'auto' and _bf16_supported() else
+        # Keep the historical float16 default for dtype-less checkpoints so
+        # legacy non-quantized models do not silently switch to bfloat16 on
+        # SM80+. Only mxfp4 (which omits torch_dtype in gpt-oss checkpoints
+        # and executes natively in bf16 on SM80+/SM90) selects bfloat16 when
+        # the device supports it.
+        _dtype = ('bfloat16' if dtype == 'auto' and quant_method == 'mxfp4' and _bf16_supported() else
                   'float16' if dtype == 'auto' else dtype)
         logger.warning('Model config does not have `torch_dtype`,'
                        f' use: {_dtype}')
@@ -1404,14 +1433,16 @@ class QuantizationConfig:
         elif quant_method == 'compressed-tensors':
             bits, group_size, ignored_layers, ct_format = _parse_compressed_tensors_config(quant_config)
             if ct_format == 'float-quantized':
-                _ct_weights = quant_config['config_groups']
-                _ct_weights = _ct_weights.get('group_0') or _ct_weights[sorted(_ct_weights)[0]]
-                _, _, ct_fp8_blocked, _ = _resolve_ct_fp8_layout(_ct_weights['weights'])
+                _ct_groups = quant_config['config_groups']
+                _ct_group = _ct_groups.get('group_0') or _ct_groups[sorted(_ct_groups)[0]]
+                _, _, ct_fp8_blocked, _ = _resolve_ct_fp8_layout(_ct_group['weights'])
                 # The canonical blocked checkpoints carry a null group_size;
                 # surface blocked-ness through weight_block_size so the PT
                 # dispatch does not misroute them to the per-channel lane.
                 if ct_fp8_blocked and weight_block_size is None:
                     weight_block_size = (128, 128)
+                if activation_scheme is None and _ct_group.get('input_activations') is not None:
+                    activation_scheme = 'dynamic'
         elif quant_method == 'gptq':
             # GPTQ dense linears load through the AWQ family: the load-time
             # repack absorbs pack axis, nibble order, and zero point offset
@@ -1420,6 +1451,8 @@ class QuantizationConfig:
             group_size = quant_config.get('group_size', 128)
             if bits != 4:
                 raise ValueError(f'Unsupported gptq `bits`: expected 4, got {bits!r}.')
+            if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size <= 0:
+                raise ValueError(f'Unsupported gptq `group_size`: expected a positive integer, got {group_size!r}.')
             if quant_config.get('desc_act'):
                 raise ValueError('Unsupported gptq `desc_act`: act-order reorders groups '
                                  'and the load-time repack assumes identity group order.')
@@ -1454,7 +1487,7 @@ class QuantizationConfig:
                 # HF GPTQ (and compressed-tensors) spell exclusion `ignore`.
                 ignored_layers = quant_config.get('ignore', [])
             if not ignored_layers:
-                ignored_layers = quant_config.get('modules_to_not_convert', [])
+                ignored_layers = quant_config.get('modules_to_not_convert') or []
 
         return cls(
             quant_method=quant_method,

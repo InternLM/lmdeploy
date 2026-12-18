@@ -106,3 +106,20 @@ def test_hot_update_finalizes_each_destinations_checkpoint_format(monkeypatch):
     agent._finalize_updated_weights()
 
     assert formats == [('gptq', True), ('gptq_v2', True)]
+
+
+def test_hot_update_ct_skips_gptq_normalizer_and_clones():
+    from lmdeploy.turbomind import ct_repack
+
+    agent = _agent()
+    agent.model_config.quant_config.quant_method = 'compressed-tensors'
+    target = _Target()
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(32, 128))
+    buf = packed.clone()
+    assert agent._renamed_update_weights([('x.weight_packed', buf)], target, 'main') == []
+    assert agent._gptq_normalize_state is None
+    buf.fill_(0)
+    out = dict(agent._renamed_update_weights([('x.weight_scale', scale)], target, 'main'))
+    ref_qw, _, _ = ct_repack.ct_to_awq(packed, scale)
+    assert torch.equal(out['x.qweight'], ref_qw)
+    assert agent._gptq_normalize_state is None

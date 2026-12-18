@@ -94,6 +94,35 @@ class TmGemmLinearMixin:
         return (self.cpu_resident_requested
                 and isinstance(getattr(self, 'impl', None), TurbomindGemmW4A16Impl))
 
+    @cpu_resident.setter
+    def cpu_resident(self, value: bool) -> None:
+        self.cpu_resident_requested = bool(value)
+
+    def release_cpu_weights(self) -> bool:
+        """Replace CPU-resident quant storages with meta tensors after packing.
+
+        Preserves loader metadata (including ``weight_loader``) and leaves
+        ``bias`` untouched. Returns ``True`` when at least one CPU parameter
+        was released; no-op returning ``False`` when not CPU-resident or
+        already on ``meta``.
+        """
+        if not getattr(self, 'cpu_resident', False):
+            return False
+        released = False
+        for name in ('qweight', 'scales', 'qzeros'):
+            param = self._parameters.get(name)
+            if param is None or param.is_meta or param.device.type != 'cpu':
+                continue
+            meta_param = torch.nn.Parameter(torch.empty_like(param, device='meta'), requires_grad=False)
+            for attr in ('weight_loader', 'weight_spliter', '_weight_type'):
+                if hasattr(param, attr):
+                    setattr(meta_param, attr, getattr(param, attr))
+            self._parameters[name] = meta_param
+            released = True
+        if released:
+            self.cpu_resident = False
+        return released
+
     def register_all_parameters(self, qweight: torch.Tensor, scales: torch.Tensor, qzeros: torch.Tensor,
                                 bias: torch.Tensor | None = None):
         """Register the packed storages as parameters.
@@ -145,7 +174,7 @@ class TmGemmLinearMixin:
         qweight, scales, qzeros, bias = self.impl.update_weights(self.qweight, self.scales, self.qzeros, self.bias)
         self.register_all_parameters(qweight, scales, qzeros, bias)
 
-    def sleep_release(self, level: int = 1):
+    def sleep_release(self, level: int = 1, retire_sync: bool = True):
         """Release native and, for level 2, host packing storages.
 
         Level-1 wakeup re-packs from the CPU-direct storages. Level 2 rebuilds the model, so retaining those storages
@@ -153,7 +182,7 @@ class TmGemmLinearMixin:
         """
         if not isinstance(self.impl, TurbomindGemmW4A16Impl):
             return
-        self.impl.sleep_release()
+        self.impl.sleep_release(retire_sync=retire_sync)
         if level == 2 and self.cpu_resident:
             for name in ('qweight', 'scales', 'qzeros'):
                 param = self._parameters.get(name)
@@ -169,9 +198,11 @@ class TmGemmLinearMixin:
         """
         if not isinstance(self.impl, TurbomindGemmW4A16Impl):
             return
-        if self.qweight.numel() == 0:
-            raise RuntimeError('TurboMind W4A16 weights were never loaded; '
-                               'wakeup cannot re-pack an empty module.')
+        if self.qweight.is_meta or self.qweight.numel() == 0:
+            raise RuntimeError(
+                'TurboMind W4A16 weights are empty or meta (never loaded or released from CPU after packing); '
+                'wakeup cannot re-pack them. Set LMDEPLOY_TM_KEEP_CPU_WEIGHTS=1 to retain CPU-resident '
+                'source weights for level-1 sleep/wakeup.')
         self.impl.sleep_wakeup(self.qweight, self.scales, self.qzeros, self.bias)
 
 
