@@ -54,21 +54,6 @@ class TmQuantLinearMixin:
     lane: str
     cpu_resident = True
 
-    def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
-        """The unquantized identity runs through the native channel.
-
-        The default CPU-direct packing keeps the packed weights on the host,
-        so the eye activation would reach the device GEMM from the host.
-        MLA absorption is served by the ``cpu_resident=False`` modules
-        instead; refuse the host-resident ones loudly.
-        """
-        if self.cpu_resident:
-            raise NotImplementedError(
-                'CPU-resident TurboMind float-quantized linears cannot serve '
-                'get_unquantized_weight: the packed weights live on the host '
-                'while the native GEMM channel runs on the device.')
-        return super().get_unquantized_weight(out_dtype)
-
     @property
     def _fp8_block_out(self):
         """ct_fp8 scale layout: 1 = per-channel, 128 = blocked."""
@@ -110,6 +95,31 @@ class TmQuantLinearMixin:
                         list(out_features_list), boundary, block)
         return [(n + block - 1) // block for n in out_features_list]
 
+    def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
+        """Return the local dequantized weight in ``[out_features,
+        in_features]`` layout."""
+        if self.cpu_resident:
+            # The raw quant storages are host-resident: this identity probe
+            # would reach the device GEMM from the host. MLA absorption is
+            # served by the ``cpu_resident=False`` modules instead; refuse
+            # the host-resident ones loudly.
+            raise NotImplementedError(
+                'CPU-resident TurboMind float-quantized linears cannot serve '
+                'get_unquantized_weight: the packed weights live on the host '
+                'while the native GEMM channel runs on the device.')
+        param = next(self.parameters())
+        inputs = torch.eye(self.in_features, dtype=out_dtype, device=param.device)
+        outputs = self._forward_default(inputs, all_reduce=False, tp_sizes=None)
+        bias = getattr(self, 'bias', None)
+        if bias is not None:
+            outputs = outputs - bias
+        # The packed forward returns one [K, N] plane per input row.
+        if outputs.dim() == 3:
+            assert outputs.size(0) == 1, 'expected a single [K, N] plane from the packed forward'
+            outputs = outputs.squeeze(0)
+        assert outputs.dim() == 2, f'unexpected forward output rank {outputs.dim()}, expected [1, K, N] or [K, N]'
+        return outputs.T.to(out_dtype)
+
     def _apply(self, fn, recurse=True):
         """Keep the host-resident quant params out of module moves.
 
@@ -126,17 +136,21 @@ class TmQuantLinearMixin:
             for name, param in pinned:
                 self._parameters[name] = param
 
-    def _create_lane_weights(self, in_features: int, out_features: int, bias: bool, device: torch.device):
+    def _create_lane_weights(self, in_features: int, out_features: int, bias: bool, device: torch.device,
+                             cpu_resident: bool = True):
         """Allocate the checkpoint-layout parameters of one lane.
 
-        CPU-direct packing: the quantized checkpoint-layout tensors are the
-        host source of truth (single occupancy -- there is no device-side
-        raw copy), and the channel's ``prepare_weight`` performs the H2D
-        transform. Bias stays on the module device: forward adds it
-        python-side against device-resident activations. Meta-init flows
-        keep deferred allocation instead of forcing host buffers.
+        CPU-direct packing (``cpu_resident=True``): the quantized
+        checkpoint-layout tensors are the host source of truth (single
+        occupancy -- there is no device-side raw copy), and the channel's
+        ``prepare_weight`` performs the H2D transform. With
+        ``cpu_resident=False`` (device-coherent consumers such as MLA
+        absorption) the tensors are allocated on the module device. Bias
+        stays on the module device either way: forward adds it python-side
+        against device-resident activations. Meta-init flows keep deferred
+        allocation instead of forcing host buffers.
         """
-        pack_device = device if device.type == 'meta' else torch.device('cpu')
+        pack_device = torch.device('cpu') if cpu_resident and device.type != 'meta' else device
         compute_dtype = _LANE_COMPUTE_DTYPE[self.lane]
         params: dict[str, torch.Tensor | None] = {}
         if self.lane == 'nvfp4':
@@ -191,6 +205,8 @@ class TmQuantLinearMixin:
             else:
                 tensor.weight_loader = self.weight_loader
                 tensor._weight_type = name
+            if name == 'weight_scale':
+                tensor._tm_scale_block_out = self._fp8_block_out
 
     def _update_all_out_features(self, all_out_features: list[int]):
         """TP-distribute each fused section, keeping kernel N alignment."""
@@ -329,11 +345,13 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
         out_features_local: bool = False,
         layer_type: str = 'attn',
         prefix: str = '',
+        cpu_resident: bool = True,
     ):
         self.lane = lane
         self.fp8_blocked = fp8_blocked
         self.tm_prefix = prefix
         self.bias_flag = bias
+        self.cpu_resident = cpu_resident
         if fp8_blocked and is_tp:
             # Builders coerce is_tp down before construction, so a module
             # asked for TP sharding genuinely has tp > 1.
@@ -359,7 +377,8 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
         # Callers may pass a device string; normalize before any .type read.
         device = torch.device(device) if device is not None and not isinstance(device, torch.device) else \
             (device or torch.device('cpu'))
-        params = self._create_lane_weights(in_features, out_features, bias, device)
+        params = self._create_lane_weights(in_features, out_features, bias, device,
+                                           cpu_resident=self.cpu_resident)
         LinearBase.__init__(
             self,
             dtype=_LANE_COMPUTE_DTYPE[lane],
@@ -453,6 +472,7 @@ class MergedTmQuantLinear(TmQuantLinear):
         out_names: list[Any] | None = None,
         layer_type: str = 'attn',
         prefix: str = '',
+        cpu_resident: bool = True,
     ):
         self.init_tp_args(is_tp, all_reduce=False, colwise=True, layer_type=layer_type)
         self.split_section = list(all_out_features)
@@ -474,6 +494,7 @@ class MergedTmQuantLinear(TmQuantLinear):
             out_features_local=True,
             layer_type=layer_type,
             prefix=prefix,
+            cpu_resident=cpu_resident,
         )
         self.shard_sections = list(self.all_out_features)
         self.setup_loaders()
@@ -553,6 +574,7 @@ class QKVTmQuantLinear(MergedTmQuantLinear, QKVMixin):
         is_tp: bool = True,
         num_replicate_kv_heads: int = 1,
         prefix: str = '',
+        cpu_resident: bool = True,
     ):
         self.init_tp_args(is_tp, all_reduce=False, colwise=True, layer_type='attn')
         QKVMixin.__init__(
@@ -577,6 +599,7 @@ class QKVTmQuantLinear(MergedTmQuantLinear, QKVMixin):
             out_names=('q', 'k', 'v'),
             layer_type='attn',
             prefix=prefix,
+            cpu_resident=cpu_resident,
         )
 
     def _update_all_out_features(self, all_out_features: list[int]):

@@ -16,6 +16,7 @@ from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
 from lmdeploy.pytorch.configurations.deepseek_v4 import get_v4_compress_ratios
 from lmdeploy.pytorch.distributed import get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
+from lmdeploy.pytorch.models.patch import add_prefix
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm, SiluAndMul, rms_scale
 from lmdeploy.pytorch.nn import V4Attention as NativeV4Attention
 from lmdeploy.pytorch.nn import V4Compressor as NativeV4Compressor
@@ -142,7 +143,8 @@ class Compressor(nn.Module):
                  head_dim: int,
                  dtype: torch.dtype,
                  device: torch.device | str | None,
-                 rotate: bool = False):
+                 rotate: bool = False,
+                 prefix: str = ''):
         super().__init__()
         self.layer_id = layer_id
         self.dim = args.dim
@@ -154,8 +156,18 @@ class Compressor(nn.Module):
         coff = 1 + self.overlap
         self.ape = nn.Parameter(torch.empty(compress_ratio, coff * self.head_dim, dtype=torch.float32, device=device),
                                 requires_grad=False)
-        self.wkv = build_colwise_linear(self.dim, coff * self.head_dim, False, dtype=dtype, device=device)
-        self.wgate = build_colwise_linear(self.dim, coff * self.head_dim, False, dtype=dtype, device=device)
+        self.wkv = build_colwise_linear(self.dim,
+                                        coff * self.head_dim,
+                                        False,
+                                        dtype=dtype,
+                                        device=device,
+                                        prefix=add_prefix('wkv', prefix))
+        self.wgate = build_colwise_linear(self.dim,
+                                          coff * self.head_dim,
+                                          False,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=add_prefix('wgate', prefix))
         self.norm = RMSNorm(self.head_dim, args.norm_eps, dtype=dtype, device=device)
         self.apply_rotary = ApplyRotaryEmb()
         self.compressor_impl = NativeV4Compressor(
@@ -241,7 +253,8 @@ class Indexer(nn.Module):
                  layer_id: int,
                  compress_ratio: int,
                  dtype: torch.dtype,
-                 device: torch.device | str | None):
+                 device: torch.device | str | None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_id = layer_id
         self.n_heads = args.index_n_heads
@@ -258,7 +271,8 @@ class Indexer(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=False,
-            quant_config=quantization_config
+            quant_config=quantization_config,
+            prefix=add_prefix('wq_b', prefix),
         )
         self.weights_proj = build_colwise_linear(
             args.dim,
@@ -267,9 +281,16 @@ class Indexer(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=False,
+            prefix=add_prefix('weights_proj', prefix),
         )
-        self.compressor = Compressor(args, layer_id, compress_ratio, self.head_dim,
-                                     dtype=dtype, device=device, rotate=True)
+        self.compressor = Compressor(args,
+                                     layer_id,
+                                     compress_ratio,
+                                     self.head_dim,
+                                     dtype=dtype,
+                                     device=device,
+                                     rotate=True,
+                                     prefix=add_prefix('compressor', prefix))
         self.indexer_fwd = NativeV4Indexer(
             index_topk=self.index_topk,
             compress_ratio=self.compress_ratio,
@@ -345,7 +366,8 @@ class Attention(nn.Module):
                  layer_id: int,
                  args: V4Args,
                  dtype: torch.dtype,
-                 device: torch.device | str | None):
+                 device: torch.device | str | None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         world_size, _ = get_tp_world_rank('attn')
@@ -372,6 +394,7 @@ class Attention(nn.Module):
             device=device,
             is_tp=False,
             quant_config=quantization_config,
+            prefix=add_prefix('wq_a', prefix),
             )
         self.q_norm = RMSNorm(args.q_lora_rank, self.eps, device=device)
         self.wq_b = build_colwise_linear(
@@ -383,6 +406,7 @@ class Attention(nn.Module):
             is_tp=True,
             quant_config=quantization_config,
             dp_disable_tp=True,
+            prefix=add_prefix('wq_b', prefix),
         )
         self.wkv = build_colwise_linear(
             args.dim, self.head_dim,
@@ -391,6 +415,7 @@ class Attention(nn.Module):
             device=device,
             is_tp=False,
             quant_config=quantization_config,
+            prefix=add_prefix('wkv', prefix),
         )
         self.kv_norm = RMSNorm(args.head_dim, self.eps, device=device)
         self.wo_a = DeepseekV4BMM(
@@ -407,6 +432,7 @@ class Attention(nn.Module):
             device=device,
             is_tp=True,
             quant_config=quantization_config,
+            prefix=add_prefix('wo_b', prefix),
         )
         self.softmax_scale = self.head_dim**-0.5
         self.attn_fwd = NativeV4Attention(head_size=self.head_dim,
@@ -417,12 +443,17 @@ class Attention(nn.Module):
         self.indexer = None
         self.apply_rotary = ApplyRotaryEmb()
         if self.compress_ratio:
-            self.compressor = Compressor(args, self.layer_id, self.compress_ratio, self.head_dim,
-                                         dtype=dtype, device=device)
+            self.compressor = Compressor(args,
+                                         self.layer_id,
+                                         self.compress_ratio,
+                                         self.head_dim,
+                                         dtype=dtype,
+                                         device=device,
+                                         prefix=add_prefix('compressor', prefix))
             if self.compress_ratio == 4:
                 world_size, _ = get_tp_world_rank('attn')
                 self.indexer = Indexer(config, args, self.layer_id, self.compress_ratio,
-                                       dtype=dtype, device=device)
+                                       dtype=dtype, device=device, prefix=add_prefix('indexer', prefix))
 
     def _attn_sink_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         _load_vector_shard(param, loaded_weight)
@@ -544,14 +575,17 @@ def _v4_swiglu_impl(intermediate: torch.Tensor, swiglu_limit: float) -> torch.Te
 
 class Expert(nn.Module):
 
-    def __init__(self, config, dim: int, inter_dim: int, swiglu_limit=None, dtype=None, device=None):
+    def __init__(self, config, dim: int, inter_dim: int, swiglu_limit=None, dtype=None, device=None, prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         self.w13 = build_gateup_linear(dim, [inter_dim, inter_dim], bias=False, dtype=dtype, device=device,
                                       quant_config=quantization_config,
-                                      is_tp=False)
+                                      is_tp=False,
+                                      prefix=add_prefix('w13', prefix),
+                                      source_suffixes=['w1', 'w3'])
         self.w2 = build_down_linear(inter_dim, dim, bias=False, quant_config=quantization_config,
-                                      is_tp=False, dtype=dtype, device=device)
+                                      is_tp=False, dtype=dtype, device=device,
+                                      prefix=add_prefix('w2', prefix))
         self.act_fn = SiluAndMul(inplace=True)
         self.swiglu_limit = swiglu_limit
 
@@ -571,7 +605,8 @@ class MoE(nn.Module):
                  layer_id: int,
                  args: V4Args,
                  dtype: torch.dtype,
-                 device: torch.device | str | None):
+                 device: torch.device | str | None,
+                 prefix: str = ''):
         super().__init__()
         self.dim = args.dim
         self.gate = Gate(layer_id, args, device=device)
@@ -587,7 +622,8 @@ class MoE(nn.Module):
             args.moe_inter_dim,
             swiglu_limit=args.swiglu_limit,
             dtype=dtype,
-            device=device)
+            device=device,
+            prefix=add_prefix('shared_experts', prefix))
 
     def forward(self, x: torch.Tensor, input_ids: torch.Tensor):
         shape = x.shape
@@ -609,8 +645,13 @@ class Block(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.is_last_layer = layer_id + 1 == args.n_layers
-        self.attn = Attention(config, layer_id, args, dtype=dtype, device=device)
-        self.ffn = MoE(config, layer_id, args, dtype=dtype, device=device)
+        self.attn = Attention(config,
+                              layer_id,
+                              args,
+                              dtype=dtype,
+                              device=device,
+                              prefix=f'layers.{layer_id}.attn')
+        self.ffn = MoE(config, layer_id, args, dtype=dtype, device=device, prefix=f'layers.{layer_id}.ffn')
         self.attn_norm = RMSNorm(args.dim, args.norm_eps, dtype=dtype, device=device)
         self.ffn_norm = RMSNorm(args.dim, args.norm_eps, dtype=dtype, device=device)
         self.hc_mult = args.hc_mult
@@ -739,7 +780,8 @@ class DeepseekV4ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                             config.vocab_size,
                             bias=False,
                             dtype=dtype,
-                            device=self.device)
+                            device=self.device,
+                            prefix=add_prefix('lm_head', ''))
         hc_dim = config.hc_mult * config.hidden_size
         with _set_default_dtype(torch.float32):
             self.hc_head_fn = nn.Parameter(torch.empty(config.hc_mult, hc_dim, device=self.device),
