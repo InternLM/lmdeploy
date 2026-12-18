@@ -264,3 +264,38 @@ def test_shared_state_clone_staged_false_avoids_copy():
     state = new_ct_normalize_state()
     list(normalize_ct_weights(iter([('x.weight_packed', packed)]), state, clone_staged=False))
     assert state['staged']['x.']['weight_packed'] is packed
+
+
+def test_ct_asymmetric_g32_waits_for_zero_point_across_shards():
+    """Asymmetric CT g=32 stages until weight_zero_point arrives and rejects duplicates."""
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import finalize_ct_weights
+
+    torch.manual_seed(9)
+    n, k = 32, 128
+    g = k // 32
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(n, k), group=32)
+    zp_raw = torch.randint(0, 16, (n, g), dtype=torch.int32)
+    zp_packed = torch.zeros(n // 8, g, dtype=torch.int32)
+    for j in range(8):
+        zp_packed |= zp_raw.view(n // 8, 8, g)[:, j, :] << (4 * j)
+
+    state = new_ct_normalize_state()
+    out1 = list(normalize_ct_weights(iter([
+        ('x.weight_packed', packed),
+        ('x.weight_scale', scale.to(torch.bfloat16)),
+    ]), state, symmetric=False))
+    assert out1 == []
+    with pytest.raises(ValueError, match='Incomplete'):
+        finalize_ct_weights(state)
+
+    out2 = dict(normalize_ct_weights(iter([('x.weight_zero_point', zp_packed)]), state, symmetric=False))
+    finalize_ct_weights(state)
+    ref_qw, ref_sc, ref_qz = ct_repack.ct_to_awq(packed, scale.to(torch.bfloat16), zp_packed, symmetric=False)
+    assert torch.equal(out2['x.qweight'], ref_qw)
+    assert torch.equal(out2['x.scales'], ref_sc)
+    assert torch.equal(out2['x.qzeros'], ref_qz)
+
+    # Even an all-8 trailing zero point is a duplicate for asymmetric checkpoints.
+    sym_packed = torch.full((n // 8, g), ct_repack.AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32)
+    with pytest.raises(ValueError, match='Duplicate compressed-tensors'):
+        list(normalize_ct_weights(iter([('x.weight_zero_point', sym_packed)]), state, symmetric=False))

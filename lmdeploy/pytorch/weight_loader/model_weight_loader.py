@@ -115,7 +115,11 @@ def _validate_weight_shape(prefix: str, shape_tensor: torch.Tensor, packed: torc
     _validate_weight_shape_expected(prefix, shape_tensor, (out_features, words * 8))
 
 
-def normalize_ct_weights(iterator, state: dict | None = None, clone_staged: bool | None = None):
+def normalize_ct_weights(iterator,
+                         state: dict | None = None,
+                         clone_staged: bool | None = None,
+                         *,
+                         symmetric: bool = True):
     """Normalize compressed-tensors W4A16 tensors to the canonical AWQ layout.
 
     Detection works on checkpoint key suffixes, so checkpoints that carry no
@@ -172,9 +176,9 @@ def normalize_ct_weights(iterator, state: dict | None = None, clone_staged: bool
             continue
         prefix = name[:-len(suffix)]
         if prefix in converted:
-            # The module already converted. The symmetric constant zero
-            # point carries no extra information, so it may still arrive.
-            if suffix == 'weight_zero_point' and ct_repack.is_symmetric_zero_point(tensor):
+            # The module already converted. For symmetric checkpoints, a
+            # trailing constant zero point carries no extra information.
+            if symmetric and suffix == 'weight_zero_point' and ct_repack.is_symmetric_zero_point(tensor):
                 continue
             raise ValueError(f'Duplicate compressed-tensors key {name!r} after {prefix} converted.')
         shard = staged.setdefault(prefix, {})
@@ -190,9 +194,11 @@ def normalize_ct_weights(iterator, state: dict | None = None, clone_staged: bool
         shard[suffix] = tensor
         if 'weight_packed' not in shard or 'weight_scale' not in shard:
             continue
+        if not symmetric and 'weight_zero_point' not in shard:
+            continue
 
         shard.pop('weight_shape', None)
-        out_shard, _ = ct_repack.convert_shard(shard)
+        out_shard, _ = ct_repack.convert_shard(shard, symmetric=symmetric)
         staged.pop(prefix)
         out_features, words = shard['weight_packed'].shape
         converted[prefix] = (out_features, words * 8)
@@ -641,7 +647,15 @@ class ModelWeightLoader:
         for path in tqdm(paths, desc='Loading weights from safetensors', disable=disable_tqdm):
             weights_iterator = self._get_weights_iterator(path)
             if run_ct:
-                weights_iterator = normalize_ct_weights(weights_iterator, ct_state, clone_staged=False)
+                # Omit the ``symmetric`` kwarg on the default symmetric path so
+                # narrow ``normalize_ct_weights`` test doubles keep matching.
+                if sym:
+                    weights_iterator = normalize_ct_weights(weights_iterator, ct_state, clone_staged=False)
+                else:
+                    weights_iterator = normalize_ct_weights(weights_iterator,
+                                                            ct_state,
+                                                            clone_staged=False,
+                                                            symmetric=False)
             elif run_gptq:
                 weights_iterator = normalize_gptq_weights(
                     weights_iterator,

@@ -254,3 +254,51 @@ def test_packed_int32_symmetric_zero_point_accepted_and_asymmetric_rejected():
     bad_word[0, 0] = 0x77777777
     with pytest.raises(ValueError, match='zero point'):
         ct_repack.ct_to_awq(packed, scale, bad_word)
+
+
+@pytest.mark.parametrize('group_size', [32, 128])
+def test_group32_and_asymmetric_packed_int32_roundtrip(group_size):
+    """ct_to_awq supports g=32/128, BF16 scales, and asymmetric packed/unpacked zero points."""
+    torch.manual_seed(17 + group_size)
+    n, k = 64, 256
+    g = k // group_size
+    codes = torch.randint(0, 16, (n, k), dtype=torch.int32)
+    packed = torch.zeros(n, k // 8, dtype=torch.int32)
+    for j in range(8):
+        packed |= codes.view(n, k // 8, 8)[..., j] << (4 * j)
+    scale_bf16 = (torch.rand(n, g, dtype=torch.bfloat16) * 0.5 + 0.05)
+
+    # Symmetric with BF16 scale -> FP16.
+    qw, sc, qz = ct_repack.ct_to_awq(packed, scale_bf16)
+    assert sc.dtype == torch.float16
+    assert sc.shape == (g, n)
+    assert torch.equal(ct_repack.ct_dequant(packed, scale_bf16.half()), ct_repack.awq_dequant(qw, sc, qz))
+
+    # Asymmetric packed int32 [N // 8, G] (LSB-first along dim 0, matching CompressedTensorFormat).
+    zp_raw = torch.randint(0, 16, (n, g), dtype=torch.int32)
+    zp_packed = torch.zeros(n // 8, g, dtype=torch.int32)
+    for j in range(8):
+        zp_packed |= zp_raw.view(n // 8, 8, g)[:, j, :] << (4 * j)
+    qw_a, sc_a, qz_a = ct_repack.ct_to_awq(packed, scale_bf16, zp_packed, symmetric=False)
+    ref_a = ct_repack.ct_dequant(packed, scale_bf16.half(), zp_packed)
+    assert torch.equal(ref_a, ct_repack.awq_dequant(qw_a, sc_a, qz_a))
+    # Verify exact formula matches (codes - zp_raw) * scale_fp16 directly.
+    manual = (codes.float() - zp_raw.float().repeat_interleave(group_size, dim=1)) * (
+        scale_bf16.half().float().repeat_interleave(group_size, dim=1))
+    assert torch.equal(manual, ct_repack.awq_dequant(qw_a, sc_a, qz_a))
+
+    # convert_shard(verify=True, symmetric=False) succeeds with zero error (after FP16 scale cast).
+    shard_out, err = ct_repack.convert_shard(
+        {'weight_packed': packed, 'weight_scale': scale_bf16, 'weight_zero_point': zp_packed},
+        verify=True,
+        symmetric=False,
+    )
+    assert err == 0.0 and torch.equal(shard_out['qzeros'], qz_a)
+
+    # Error cases: missing zp, unpacked asymmetric int8 zp (ambiguous offset), bad group size.
+    with pytest.raises(ValueError, match='requires weight_zero_point'):
+        ct_repack.ct_to_awq(packed, scale_bf16, None, symmetric=False)
+    with pytest.raises(ValueError, match='packed int32'):
+        ct_repack.ct_to_awq(packed, scale_bf16, zp_raw.to(torch.int8), symmetric=False)
+    with pytest.raises(ValueError, match='group_size'):
+        ct_repack.ct_to_awq(packed, torch.ones(n, k // 64, dtype=torch.float16))

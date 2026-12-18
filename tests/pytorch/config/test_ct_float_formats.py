@@ -382,6 +382,55 @@ class TestDispatch:
         assert qc.ct_format == 'pack-quantized'
         assert qc.get_quant_method('model.layers.0.mlp.down_proj') == 'awq'
 
+    @pytest.mark.parametrize('symmetric', [True, False])
+    def test_group32_dense_routes_to_awq_and_normalizes(self, symmetric, monkeypatch):
+        monkeypatch.setattr(pytorch_config, 'is_bf16_supported', lambda device_type='auto': True)
+        qcfg = {
+            'quant_method': 'compressed-tensors',
+            'format': 'pack-quantized',
+            'quantization_status': 'compressed',
+            'config_groups': {
+                'group_0': {
+                    'targets': ['Linear'],
+                    'weights': {
+                        'num_bits': 4,
+                        'group_size': 32,
+                        'strategy': 'group',
+                        'symmetric': symmetric,
+                        'dynamic': False,
+                        'type': 'int',
+                    },
+                },
+            },
+        }
+        dense_hf = SimpleNamespace(quantization_config=qcfg, torch_dtype='bfloat16')
+        qc = QuantizationConfig.from_config(dense_hf)
+        assert qc.group_size == 32
+        assert qc.ct_symmetric is symmetric
+        assert qc.ct_is_moe is False
+        assert qc.get_quant_method('model.layers.0.mlp.down_proj', module_kind='linear') == 'awq'
+        assert qc.load_normalize() is True
+        cfg = SimpleNamespace(hf_config=SimpleNamespace(quantization_config=qcfg, torch_dtype='bfloat16'),
+                              dtype=torch.bfloat16)
+        assert _update_torch_dtype(cfg, 'auto').dtype == torch.float16
+
+        for moe_hf in (
+            SimpleNamespace(text_config=SimpleNamespace(num_experts=64), quantization_config=qcfg,
+                            torch_dtype='bfloat16'),
+            SimpleNamespace(thinker_config={'text_config': {'n_routed_experts': 32}}, quantization_config=qcfg,
+                            torch_dtype='bfloat16'),
+        ):
+            if symmetric:
+                qc_moe = QuantizationConfig.from_config(moe_hf)
+                assert qc_moe.ct_is_moe is True
+                assert qc_moe.get_quant_method('model.layers.0.mlp.experts', module_kind='moe') == 'compressed-tensors'
+                assert qc_moe.load_normalize() is False
+                assert _update_torch_dtype(SimpleNamespace(hf_config=moe_hf, dtype=torch.bfloat16),
+                                           'auto').dtype == torch.bfloat16
+            else:
+                with pytest.raises(ValueError, match='group-32 MoE'):
+                    QuantizationConfig.from_config(moe_hf)
+
 
 class TestLoadNormalize:
 

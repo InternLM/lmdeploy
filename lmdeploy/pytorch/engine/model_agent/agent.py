@@ -2093,9 +2093,13 @@ class BaseModelAgent:
         return quant_config.checkpoint_format
 
     def _gptq_is_symmetric(self, tag: str = 'main') -> bool:
-        """Whether missing GPTQ zero points are valid for the destination."""
+        """Whether missing GPTQ/CT zero points are valid for the destination."""
         quant_config = self._update_quant_config(tag)
-        return quant_config is None or bool(quant_config.get('sym', True))
+        if quant_config is None:
+            return True
+        if getattr(quant_config, 'quant_method', None) == 'compressed-tensors':
+            return bool(getattr(quant_config, 'ct_symmetric', True))
+        return bool(quant_config.get('sym', True))
 
     def _abandon_update_staging(self):
         """Discard staged ct/gptq state from a failed update transaction.
@@ -2120,7 +2124,10 @@ class BaseModelAgent:
                 if self._ct_normalize_state is None:
                     self._ct_normalize_state = {}
                 ct_state = self._ct_normalize_state.setdefault(tag, new_ct_normalize_state())
-                renamed = normalize_ct_weights(weights, ct_state, clone_staged=True)
+                if self._gptq_is_symmetric(tag):
+                    renamed = normalize_ct_weights(weights, ct_state, clone_staged=True)
+                else:
+                    renamed = normalize_ct_weights(weights, ct_state, clone_staged=True, symmetric=False)
             else:
                 if self._gptq_normalize_state is None:
                     self._gptq_normalize_state = {}

@@ -190,6 +190,11 @@ def _validate_pack_quantized_group(group: Mapping[str, Any], weights: Mapping[st
                 raise ValueError(f'Unsupported compressed-tensors `{key}`: expected 32 or 128, '
                                  f'got {weights.get(key)!r}.')
             continue
+        if key == 'symmetric':
+            if not isinstance(weights.get(key), bool):
+                raise ValueError(
+                    f'Unsupported compressed-tensors `{key}`: expected bool, got {weights.get(key)!r}.')
+            continue
         if weights.get(key) != expected:
             raise ValueError(
                 f'Unsupported compressed-tensors `{key}`: expected {expected!r}, got {weights.get(key)!r}.')
@@ -239,6 +244,27 @@ def _iter_quantization_sources(hf_config: Any) -> list[tuple[str, Any]]:
     return sources
 
 
+def _is_moe_hf_config(hf_config: Any) -> bool:
+    """Return True when ``hf_config`` (or a nested text/llm sub-config) is MoE."""
+    queue = [hf_config]
+    seen: set[int] = set()
+    while queue:
+        obj = queue.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        getter = obj.get if isinstance(obj, Mapping) else lambda k, o=obj: getattr(o, k, None)
+        for attr in ('num_experts', 'num_local_experts', 'n_routed_experts'):
+            val = getter(attr)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 1:
+                return True
+        for child_name in ('text_config', 'llm_config', 'language_config', 'thinker_config'):
+            child = getter(child_name)
+            if child is not None and not isinstance(child, (str, bytes, int, float, bool)):
+                queue.append(child)
+    return False
+
+
 def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'auto'):
     """Update the torch dtype from the model config.
 
@@ -272,13 +298,15 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
             ct_weights = group.get('weights') if isinstance(group, Mapping) else None
         group_format = group.get('format') if isinstance(group, Mapping) else None
         ct_format = group_format or quantization_config.get('format')
+        ct_gs = ct_weights.get('group_size') if isinstance(ct_weights, Mapping) else None
         if (ct_format in (None, 'pack-quantized')
-                and isinstance(ct_weights, Mapping) and ct_weights.get('group_size') == 128):
-            # Group-128 pack-quantized dense linears normalize into the fp16 AWQ
-            # family at load time. Float-quantized and group-32 checkpoints keep
-            # their dtype: the packed ct MoE path supports bf16 activations
-            # (DeepEP requires them), and float-quantized FP8 computes in bf16.
-            logger.debug('set torch_dtype to float16 for compressed-tensors group-128.')
+                and (ct_gs == 128 or (ct_gs == 32 and not _is_moe_hf_config(config.hf_config)))):
+            # Group-128 pack-quantized checkpoints and group-32 dense-only
+            # checkpoints normalize into the fp16 AWQ family at load time.
+            # Float-quantized and group-32 MoE checkpoints keep their dtype:
+            # the packed ct MoE path supports bf16 activations (DeepEP requires
+            # them), and float-quantized FP8 computes in bf16.
+            logger.debug('set torch_dtype to float16 for compressed-tensors group-%s.', ct_gs)
             config.hf_config.torch_dtype = 'float16'
             config.dtype = torch.float16
             return config
@@ -1371,6 +1399,8 @@ class QuantizationConfig:
     fp8_quant_scope: str | None = None
     checkpoint_format: str = 'gptq'
     ct_format: str | None = None
+    ct_symmetric: bool = True
+    ct_is_moe: bool = False
     hf_quant_config: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
@@ -1412,6 +1442,8 @@ class QuantizationConfig:
         group_size = None
         ignored_layers = None
         ct_format = None
+        ct_symmetric = True
+        ct_is_moe = _is_moe_hf_config(hf_config)
 
         if quant_method == 'awq':
             bits = quant_config.get('bits', 4)
@@ -1432,9 +1464,15 @@ class QuantizationConfig:
                 raise TypeError(f'Unsupported fp8 fmt: {fmt}')
         elif quant_method == 'compressed-tensors':
             bits, group_size, ignored_layers, ct_format = _parse_compressed_tensors_config(quant_config)
+            _ct_groups = quant_config['config_groups']
+            _ct_group = _ct_groups.get('group_0') or _ct_groups[sorted(_ct_groups)[0]]
+            if ct_format in (None, 'pack-quantized'):
+                ct_symmetric = bool(_ct_group['weights'].get('symmetric', True))
+                if ct_is_moe and group_size == 32 and not ct_symmetric:
+                    raise ValueError(
+                        'Unsupported compressed-tensors `symmetric`: expected True for group-32 MoE checkpoints, '
+                        'got False.')
             if ct_format == 'float-quantized':
-                _ct_groups = quant_config['config_groups']
-                _ct_group = _ct_groups.get('group_0') or _ct_groups[sorted(_ct_groups)[0]]
                 _, _, ct_fp8_blocked, _ = _resolve_ct_fp8_layout(_ct_group['weights'])
                 # The canonical blocked checkpoints carry a null group_size;
                 # surface blocked-ness through weight_block_size so the PT
@@ -1501,6 +1539,8 @@ class QuantizationConfig:
             fp8_quant_scope=fp8_quant_scope,
             checkpoint_format=checkpoint_format if quant_method == 'gptq' else 'gptq',
             ct_format=ct_format,
+            ct_symmetric=ct_symmetric,
+            ct_is_moe=ct_is_moe,
             hf_quant_config=quant_config,
         )
 
@@ -1551,7 +1591,7 @@ class QuantizationConfig:
                     return 'nvfp4'
                 if self.ct_format == 'float-quantized':
                     return 'ct_fp8'
-                if self.group_size == 128:
+                if self.group_size == 128 or (self.group_size == 32 and not self.ct_is_moe):
                     return 'awq'
                 return self.quant_method
             if module_kind == 'moe' and self.ct_format in ('nvfp4-pack-quantized', 'float-quantized'):
@@ -1586,8 +1626,9 @@ class QuantizationConfig:
         """
         if self.quant_method == 'gptq':
             return True
-        return (self.quant_method == 'compressed-tensors' and self.group_size == 128
-                and self.ct_format in (None, 'pack-quantized'))
+        return (self.quant_method == 'compressed-tensors'
+                and self.ct_format in (None, 'pack-quantized')
+                and (self.group_size == 128 or (self.group_size == 32 and not self.ct_is_moe)))
 
     def get(self, key, default=None):
         """Get extra key from hf quant config."""

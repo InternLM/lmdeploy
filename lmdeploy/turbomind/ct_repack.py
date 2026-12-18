@@ -84,6 +84,7 @@ CT_SYMMETRIC_ZERO = 8
 AWQ_SYMMETRIC_QZEROS_WORD = int(torch.full((), 0x88888888, dtype=torch.int64).to(torch.int32).item())
 
 GROUP_SIZE = 128
+SUPPORTED_GROUP_SIZES = frozenset({32, 128})
 BITS = 4
 WEIGHT_DTYPE = torch.float16
 
@@ -108,14 +109,14 @@ def _unpack_awq_gemm(x):
     ys = [xs[i] for i in (0, 4, 1, 5, 2, 6, 3, 7)]
     return torch.stack(ys, dim=-1).view(*x.shape[:-1], -1)
 
-def validate_ct_geometry(lines) -> None:
-    """Reject linear shapes that break the W4A16 g128 conversion constraints.
+def validate_ct_geometry(lines, group_size: int = GROUP_SIZE) -> None:
+    """Reject linear shapes that break the W4A16 conversion constraints.
 
     ``lines`` is an iterable of ``(name, out_features, in_features)``.
     """
     for name, n, k in lines:
-        if k % GROUP_SIZE != 0:
-            raise ValueError(f'{name}: in_features {k} is not a multiple of the group size {GROUP_SIZE}')
+        if k % group_size != 0:
+            raise ValueError(f'{name}: in_features {k} is not a multiple of the group size {group_size}')
         if n % 8 != 0:
             raise ValueError(f'{name}: out_features {n} is not a multiple of 8 (AWQ packs 8 channels per int32)')
 
@@ -149,13 +150,48 @@ def unpack_u4_lsb(packed: torch.Tensor) -> torch.Tensor:
     return ((packed[..., None] >> shifts) & 15).to(torch.uint8)
 
 
-def ct_dequant(weight_packed: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+def pack_awq_u4(codes: torch.Tensor) -> torch.Tensor:
+    """Pack uint8 codes ``[rows, n]`` into AutoAWQ int32 ``[rows, n // 8]``."""
+    rows, n = codes.shape
+    view = codes.contiguous().view(rows, n // 8, 8)
+    packed = torch.zeros(rows, n // 8, dtype=torch.int32, device=codes.device)
+    for seq_j in range(8):
+        # sequential channel seq_j lands at nibble position AWQ_NIBBLE_ORDER[seq_j]
+        nibble_pos = AWQ_NIBBLE_ORDER[seq_j]
+        packed |= view[..., seq_j].to(torch.int32) << (4 * nibble_pos)
+    return packed
+
+
+def unpack_ct_zero_point(weight_zero_point: torch.Tensor, n: int, g: int) -> torch.Tensor:
+    """Unpack a packed ct ``weight_zero_point`` into uint8 ``[g, n]`` codes.
+
+    Accepts packed ``int32`` ``[n // 8, g]`` (eight 4-bit codes per word,
+    LSB-first along dim 0, matching ``CompressedTensorFormat.normalize``).
+    Unpacked asymmetric zero points are rejected because historical exporters
+    differ on signed ``[-8, 7]`` vs shifted ``[0, 15]`` offsets.
+    """
+    if weight_zero_point.dtype == torch.int32 and tuple(weight_zero_point.shape) == (n // 8, g):
+        return unpack_u4_lsb(weight_zero_point.t().contiguous()).reshape(g, n)
+    raise ValueError(
+        f'unsupported asymmetric weight_zero_point shape/dtype '
+        f'{tuple(weight_zero_point.shape)}/{weight_zero_point.dtype}; expected packed int32 {(n // 8, g)}')
+
+
+def ct_dequant(weight_packed: torch.Tensor,
+               weight_scale: torch.Tensor,
+               weight_zero_point: torch.Tensor | None = None) -> torch.Tensor:
     """Reference dequant of a ct shard to float32 [N, K]."""
     n, k8 = weight_packed.shape
     k = k8 * 8
-    codes = unpack_u4_lsb(weight_packed).reshape(n, k).float() - CT_SYMMETRIC_ZERO
-    scale = weight_scale.float().repeat_interleave(k // weight_scale.shape[1], dim=1)
-    return codes * scale
+    g = weight_scale.shape[1]
+    group = k // g
+    codes = unpack_u4_lsb(weight_packed).reshape(n, k).float()
+    if weight_zero_point is None:
+        zeros = float(CT_SYMMETRIC_ZERO)
+    else:
+        zeros = unpack_ct_zero_point(weight_zero_point, n, g).t().float().repeat_interleave(group, dim=1)
+    scale = weight_scale.float().repeat_interleave(group, dim=1)
+    return (codes - zeros) * scale
 
 
 def is_symmetric_zero_point(weight_zero_point: torch.Tensor) -> bool:
@@ -172,8 +208,15 @@ def is_symmetric_zero_point(weight_zero_point: torch.Tensor) -> bool:
 
 def ct_to_awq(weight_packed: torch.Tensor,
               weight_scale: torch.Tensor,
-              weight_zero_point: torch.Tensor | None = None):
+              weight_zero_point: torch.Tensor | None = None,
+              *,
+              group_size: int | None = None,
+              symmetric: bool = True):
     """Convert the ct tensors of one linear to the AutoAWQ layout.
+
+    Supports ``group_size`` in ``{32, 128}`` (inferred from ``weight_packed``
+    and ``weight_scale`` unless passed explicitly), plus symmetric (default)
+    and asymmetric (``symmetric=False``) 4-bit zero points.
 
     Returns ``(qweight int32 [K, N // 8], scales float16 [G, N], qzeros
     int32 [G, N // 8])``.
@@ -185,23 +228,37 @@ def ct_to_awq(weight_packed: torch.Tensor,
         raise ValueError(
             f'ct_to_awq requires weight_packed rows n divisible by 8, got n={n} '
             f'(weight_packed shape {tuple(weight_packed.shape)})')
-    if weight_scale.shape[0] != n or k != g * GROUP_SIZE:
+    if weight_scale.shape[0] != n or g <= 0 or k % g != 0:
         raise ValueError(
             f'shape mismatch: weight_packed {tuple(weight_packed.shape)}, weight_scale {tuple(weight_scale.shape)}')
-    if weight_zero_point is not None and not is_symmetric_zero_point(weight_zero_point):
-        raise ValueError('ct symmetric zero point must be 8 everywhere')
+    inferred_group_size = k // g
+    if group_size is not None:
+        if inferred_group_size != group_size:
+            raise ValueError(
+                f'group_size mismatch: expected {group_size}, got {inferred_group_size} '
+                f'(weight_packed {tuple(weight_packed.shape)}, weight_scale {tuple(weight_scale.shape)})')
+    elif inferred_group_size not in SUPPORTED_GROUP_SIZES:
+        raise ValueError(
+            f'shape mismatch: weight_packed {tuple(weight_packed.shape)}, weight_scale {tuple(weight_scale.shape)} '
+            f'(inferred group_size={inferred_group_size}, supported={sorted(SUPPORTED_GROUP_SIZES)})')
+
+    if symmetric:
+        if weight_zero_point is not None and not is_symmetric_zero_point(weight_zero_point):
+            raise ValueError('ct symmetric zero point must be 8 everywhere')
+        qzeros = torch.full((g, n // 8), AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32, device=weight_packed.device)
+    else:
+        if weight_zero_point is None:
+            raise ValueError('asymmetric ct checkpoint requires weight_zero_point')
+        zp_gn = unpack_ct_zero_point(weight_zero_point, n, g)
+        qzeros = pack_awq_u4(zp_gn)
 
     codes = unpack_u4_lsb(weight_packed).reshape(n, k)
     codes_t = codes.t().contiguous()
     del codes
-    view = codes_t.view(k, n // 8, 8)
-    qweight = torch.zeros(k, n // 8, dtype=torch.int32, device=weight_packed.device)
-    for seq_j in range(8):
-        # sequential channel seq_j lands at nibble position AWQ_NIBBLE_ORDER[seq_j]
-        nibble_pos = AWQ_NIBBLE_ORDER[seq_j]
-        qweight |= view[..., seq_j].to(torch.int32) << (4 * nibble_pos)
+    qweight = pack_awq_u4(codes_t)
     scales = weight_scale.t().contiguous()
-    qzeros = torch.full((g, n // 8), AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32, device=weight_packed.device)
+    if scales.dtype != WEIGHT_DTYPE:
+        scales = scales.to(WEIGHT_DTYPE)
     return qweight, scales, qzeros
 
 
@@ -220,21 +277,32 @@ def awq_dequant(qweight: torch.Tensor, scales: torch.Tensor, qzeros: torch.Tenso
     return ((w.float() - zero[:, None]) * scales.float()[:, None]).reshape(-1, n).t()
 
 
-def convert_shard(ct_shard: dict, verify: bool = False):
+def convert_shard(ct_shard: dict,
+                  verify: bool = False,
+                  *,
+                  group_size: int | None = None,
+                  symmetric: bool = True):
     """Convert one ct shard dict to the AutoAWQ shard dict.
 
     With ``verify``, run the exact roundtrip and raise on any nonzero
     error. Returns ``(shard_dict, err)``. ``err`` is ``None`` without
     ``verify``.
     """
-    qweight, scales, qzeros = ct_to_awq(ct_shard['weight_packed'], ct_shard['weight_scale'],
-                                        ct_shard.get('weight_zero_point'))
+    zp = ct_shard.get('weight_zero_point')
+    qweight, scales, qzeros = ct_to_awq(ct_shard['weight_packed'],
+                                        ct_shard['weight_scale'],
+                                        zp,
+                                        group_size=group_size,
+                                        symmetric=symmetric)
     out = {'qweight': qweight, 'scales': scales, 'qzeros': qzeros}
     if 'bias' in ct_shard:
         out['bias'] = ct_shard['bias']
     err = None
     if verify:
-        err = (ct_dequant(ct_shard['weight_packed'], ct_shard['weight_scale'])
+        ref_scale = ct_shard['weight_scale']
+        if ref_scale.dtype != WEIGHT_DTYPE:
+            ref_scale = ref_scale.to(WEIGHT_DTYPE)
+        err = (ct_dequant(ct_shard['weight_packed'], ref_scale, None if symmetric else zp)
                - awq_dequant(qweight, scales, qzeros)).abs().max().item()
         if err != 0.0:
             raise AssertionError(f'roundtrip mismatch: max abs err {err}')
