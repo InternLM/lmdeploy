@@ -18,10 +18,10 @@ outputs are computed separately and concatenated before the module-level
 activation.
 
 CPU-direct packing: the checkpoint-layout quant parameters
-(``weight_packed``/``weight_scale``/``weight_global_scale``) are
-CPU-resident and are the single source of truth -- the TurboMind channel
-packs from the host (its pack API is device-agnostic, proven by the
-CPU-source parity gates in the lane suites). Bias stays on the module
+(``weight_packed``/``weight_scale``/``weight_global_scale``/``weight``)
+are CPU-resident and are the single source of truth -- the TurboMind
+channel packs from the host (its pack API is device-agnostic, proven by
+the CPU-source parity gates in the lane suites). Bias stays on the module
 device because forward adds it python-side. Sleep/wakeup re-pack from the
 unchanged host params; there is no device copy to spill.
 """
@@ -36,10 +36,13 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.tm_quant_modules import LinearTmQuantBuildSpec
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
+from lmdeploy.utils import get_logger
 
 from ..utils import chunk_aligned, get_distribute_size
 from .base import LinearBase
 from .utils import QKVMixin, check_qkv_split_layout
+
+logger = get_logger('lmdeploy')
 
 _LANE_COMPUTE_DTYPE = {'nvfp4': torch.float16, 'ct_fp8': torch.bfloat16}
 _FP8_DTYPE = torch.float8_e4m3fn
@@ -51,10 +54,61 @@ class TmQuantLinearMixin:
     lane: str
     cpu_resident = True
 
+    def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
+        """The unquantized identity runs through the native channel.
+
+        The default CPU-direct packing keeps the packed weights on the host,
+        so the eye activation would reach the device GEMM from the host.
+        MLA absorption is served by the ``cpu_resident=False`` modules
+        instead; refuse the host-resident ones loudly.
+        """
+        if self.cpu_resident:
+            raise NotImplementedError(
+                'CPU-resident TurboMind float-quantized linears cannot serve '
+                'get_unquantized_weight: the packed weights live on the host '
+                'while the native GEMM channel runs on the device.')
+        return super().get_unquantized_weight(out_dtype)
+
     @property
     def _fp8_block_out(self):
         """ct_fp8 scale layout: 1 = per-channel, 128 = blocked."""
         return 128 if getattr(self, 'fp8_blocked', False) else 1
+
+    @property
+    def block_size(self):
+        """Output-channel block factor of the scale layout.
+
+        The qwen3_5 fused-QKV loader divides section sizes by it when a 2-D tensor arrives with its dim0 already shrunk
+        (blocked scales).
+        """
+        return self._fp8_block_out
+
+    def _blocked_scale_sections(self, out_features_list):
+        """Per-section scale row counts: ceil(N_i / block_out).
+
+        Only valid for quantize-then-concatenate checkpoints: each
+        projection was quantized independently, so its scale rows are
+        ``ceil(N_i / 128)``. A checkpoint quantized after physical fusion
+        carries rows covering fused channels — when a section boundary is
+        not a multiple of the block, blocks straddle the boundary and this
+        per-section split silently applies the wrong scales. The two cases
+        are indistinguishable by shape alone (row totals can coincide), so
+        the ambiguous regime warns loudly instead of refusing.
+        """
+        block = self._fp8_block_out
+        if len(out_features_list) > 1:
+            boundary = 0
+            for n in out_features_list[:-1]:
+                boundary += n
+                if boundary % block != 0:
+                    logger.warning(
+                        'blocked scale sections %s have a fused boundary at row %d that is not '
+                        'a multiple of the block size %d. Per-section scale rows are only '
+                        'correct for quantize-then-concatenate checkpoints; a checkpoint '
+                        'quantized after physical fusion would be silently mis-scaled. If '
+                        'in doubt, quantize each projection separately.',
+                        list(out_features_list), boundary, block)
+        return [(n + block - 1) // block for n in out_features_list]
 
     def _apply(self, fn, recurse=True):
         """Keep the host-resident quant params out of module moves.
@@ -101,9 +155,24 @@ class TmQuantLinearMixin:
                 raise ValueError(f'CT FP8 requires in_features % 128 == 0, got {in_features}')
             if out_features % 2 != 0:
                 raise ValueError(f'CT FP8 requires out_features % 2 == 0, got {out_features}')
-            params['weight'] = torch.empty((out_features, in_features), dtype=_FP8_DTYPE, device=device)
-            scale_cols = 1 if self._fp8_block_out == 1 else in_features // 128
-            params['weight_scale'] = torch.empty((out_features, scale_cols), dtype=compute_dtype, device=device)
+            params['weight'] = torch.empty((out_features, in_features), dtype=_FP8_DTYPE, device=pack_device)
+            if self._fp8_block_out == 1:
+                # Per-channel checkpoint scales: [N, 1] (FP8Format(block_out=1)
+                # expands them to the kernel's [K//128, N] layout in
+                # finalize).
+                scale_shape = (out_features, 1)
+            else:
+                # 128-blocked checkpoint scales follow the format's accepts
+                # convention: [ceil(N/128), ceil(K/128)] (one scale per
+                # output block per input group). Merged projections keep
+                # per-projection sections of ceil(N_i/128) rows: a section
+                # ending inside a block must not share its block row.
+                if hasattr(self, 'all_out_features'):
+                    scale_rows = sum(self._blocked_scale_sections(self.all_out_features))
+                else:
+                    scale_rows = (out_features + 127) // 128
+                scale_shape = (scale_rows, (in_features + 127) // 128)
+            params['weight_scale'] = torch.empty(scale_shape, dtype=compute_dtype, device=pack_device)
         params['bias'] = torch.empty((out_features, ), dtype=compute_dtype, device=device) if bias else None
         return params
 
@@ -139,6 +208,16 @@ class TmQuantLinearMixin:
         starts = [0] + ends[:-1]
         return list(zip(starts, ends, strict=True))
 
+    def _section_slices(self, sections):
+        """Row ranges of each section inside a parameter."""
+        ends = []
+        total = 0
+        for size in sections:
+            total += size
+            ends.append(total)
+        starts = [0] + ends[:-1]
+        return list(zip(starts, ends, strict=True))
+
     def _lane_shards(self):
         """Per-shard views of the fused parameters for packing."""
         slices = self._shard_slices()
@@ -146,11 +225,20 @@ class TmQuantLinearMixin:
             weight_key, scale_key = 'weight_packed', 'weight_scale'
             gs = getattr(self, 'weight_global_scale')
             global_scales = [gs[i:i + 1] for i in range(self.num_shards)]
+            scale_slices = slices
         else:
             weight_key, scale_key = 'weight', 'weight_scale'
             global_scales = None
+            if self._fp8_block_out == 1:
+                scale_slices = slices
+            else:
+                # Blocked scales hold one row per output block and each
+                # fused section keeps its own ceil(N_i/128) rows (a section
+                # may end inside a block), so slices come from the
+                # per-section counts, not the contiguous row boundaries.
+                scale_slices = self._section_slices(self._blocked_scale_sections(self.shard_sections))
         weights = [getattr(self, weight_key)[start:end] for start, end in slices]
-        scales = [getattr(self, scale_key)[start:end] for start, end in slices]
+        scales = [getattr(self, scale_key)[start:end] for start, end in scale_slices]
         biases = ([getattr(self, 'bias')[start:end] for start, end in slices]
                   if getattr(self, 'bias', None) is not None else None)
         return weights, scales, global_scales, biases
@@ -246,11 +334,19 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
         self.fp8_blocked = fp8_blocked
         self.tm_prefix = prefix
         self.bias_flag = bias
+        if fp8_blocked and is_tp:
+            # Builders coerce is_tp down before construction, so a module
+            # asked for TP sharding genuinely has tp > 1.
+            raise NotImplementedError('Blocked CT FP8 TP sharding is not implemented; '
+                                      'serve blocked float-quantized checkpoints with tp=1.')
         self.init_tp_args(is_tp, all_reduce, colwise, layer_type)
         self.num_shards = getattr(self, 'num_shards', 1)
         if self.is_tp and not out_features_local:
             world_size, rank = self.get_tp_world_rank()
             if colwise:
+                if out_features % 8 != 0:
+                    raise ValueError('Float-quantized lanes shard the output dim with '
+                                     f'alignment 8; out_features % 8 must be 0, got {out_features}')
                 out_features = get_distribute_size(out_features, world_size, rank, align=8)
             else:
                 in_features = get_distribute_size(in_features,
@@ -319,7 +415,17 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
             weight = chunk_aligned(loaded_weight, world_size, -1, 8)[rank]
             return default_weight_loader(param, weight)
         if weight_type == 'weight_scale':
-            weight = chunk_aligned(loaded_weight, world_size, -1, 1)[rank]
+            # The allocation distributes the input dim through
+            # get_distribute_size (align=16 for nvfp4 groups; the scale
+            # columns inherit that distribution). A plain torch.chunk splits
+            # by ceil-counts instead and disagrees whenever the group count
+            # does not divide the TP degree -- it can even emit fewer chunks
+            # than world_size, leaving the top ranks without a shard.
+            sections = [
+                get_distribute_size(loaded_weight.size(-1), world_size, r, 1)
+                for r in range(world_size)
+            ]
+            weight = loaded_weight.split(sections, dim=-1)[rank]
             return default_weight_loader(param, weight)
         if weight_type == 'weight':
             # fp8 weight: [N, K], split K with the kernel's 128 alignment
@@ -378,8 +484,12 @@ class MergedTmQuantLinear(TmQuantLinear):
         for name, param in self.named_parameters(recurse=False):
             if param is None:
                 continue
-            param.weight_spliter = (self.global_scale_spliter
-                                    if name == 'weight_global_scale' else self.weight_spliter)
+            if name == 'weight_global_scale':
+                param.weight_spliter = self.global_scale_spliter
+            elif name == 'weight_scale' and self._fp8_block_out != 1:
+                param.weight_spliter = self.blocked_scale_spliter
+            else:
+                param.weight_spliter = self.weight_spliter
 
     def weight_spliter(self, loaded_weight: torch.Tensor):
         """Split a fused checkpoint tensor at its original output sections."""
@@ -390,11 +500,19 @@ class MergedTmQuantLinear(TmQuantLinear):
         projection."""
         return (loaded_weight, ) * self.num_shards
 
+    def blocked_scale_spliter(self, loaded_weight: torch.Tensor):
+        """Split a physical fused checkpoint by blocked scale-row counts."""
+        sections = self._blocked_scale_sections(self.split_section)
+        return loaded_weight.split(sections, dim=0)
+
     def _target_shard(self, param: torch.nn.Parameter, idx: int):
         """View one rank-local target section independently of source
         chunks."""
-        start = sum(self.all_out_features[:idx])
-        return param.data.narrow(0, start, self.all_out_features[idx])
+        sections = self.all_out_features
+        if param._weight_type == 'weight_scale' and self._fp8_block_out != 1:
+            sections = self._blocked_scale_sections(sections)
+        start = sum(sections[:idx])
+        return param.data.narrow(0, start, sections[idx])
 
     def global_scale_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any | None = None):
         """Load one shard's per-tensor global scale.
@@ -413,10 +531,8 @@ class MergedTmQuantLinear(TmQuantLinear):
         """Weight loader splitting the fused parameter rows by shard."""
         idx = self.out_names_map[shard_id]
         param_w = self._target_shard(param, idx)
-        if param._weight_type == 'bias':
-            weight = chunk_aligned(loaded_weight, self.tp, 0, 8)[self.tp_rank]
-        else:
-            weight = chunk_aligned(loaded_weight, self.tp, 0, 8)[self.tp_rank]
+        align = 1 if param._weight_type == 'weight_scale' and self._fp8_block_out != 1 else 8
+        weight = chunk_aligned(loaded_weight, self.tp, 0, align)[self.tp_rank]
         param_w.copy_(weight)
 
 
@@ -479,10 +595,25 @@ class QKVTmQuantLinear(MergedTmQuantLinear, QKVMixin):
             chunk_idx = rank // self.num_replicate_kv_heads
 
         param_w = self._target_shard(param, idx)
-        if param._weight_type == 'bias':
-            weight = chunk_aligned(loaded_weight, chunk_size, 0, 8)[chunk_idx]
+        # Chunk at head granularity like the dense QKV loader, expressed in
+        # the param's row units: packed weights, fp8 weights, per-channel
+        # scales and nvfp4 weight scales carry one row per channel
+        # (head_size rows per head). A flat alignment splits by ceil-counts
+        # and disagrees with the front-heavy head distribution whenever
+        # heads per rank are uneven. Blocked scales never shard (tp > 1 is
+        # refused at construction).
+        if param._weight_type == 'weight_scale':
+            if self._fp8_block_out != 1:
+                align = 1
+            else:
+                rows_per_head = self.head_size_v if shard_id == 'v' else self.head_size
+                # nvfp4 weight_scale dim0 is one row per output channel, the
+                # same row semantics as fp8 per-channel scales: head-granular
+                # alignment, not channels/16.
+                align = rows_per_head
         else:
-            weight = chunk_aligned(loaded_weight, chunk_size, 0, 8)[chunk_idx]
+            align = self.head_size_v if shard_id == 'v' else self.head_size
+        weight = chunk_aligned(loaded_weight, chunk_size, 0, align)[chunk_idx]
         param_w.copy_(weight)
 
     def weight_spliter(self, loaded_weight: torch.Tensor, layout: str = 'default'):
