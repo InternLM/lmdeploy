@@ -410,3 +410,56 @@ def test_ray_executor_failed_sleep_keeps_epoch():
         asyncio.run(ex.sleep(1))
     ipc.bump_epoch.assert_not_called()
     assert len(ex._output_steps) == 1
+
+
+def test_ray_worker_wrapper_sleep_resumes_local_ipc_on_early_failure():
+    pytest.importorskip('ray')
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from lmdeploy.pytorch.engine.executor.ray_executor import RayWorkerWrapper
+
+    wrapper = RayWorkerWrapper.__new__(RayWorkerWrapper)
+    ipc = SimpleNamespace(epoch=4, pause=AsyncMock(), resume=AsyncMock())
+    wrapper._local_ipc = ipc
+    wrapper.model_agent = SimpleNamespace(
+        state=SimpleNamespace(is_sleeping=False),
+        sleep=AsyncMock(side_effect=NotImplementedError('memdecode unsupported')),
+    )
+
+    with pytest.raises(NotImplementedError, match='memdecode unsupported'):
+        asyncio.run(wrapper.sleep(1))
+    ipc.pause.assert_awaited_once_with()
+    ipc.resume.assert_awaited_once_with(4)
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_send_all_propagates_cross_loop_error():
+    server = LocalIPCServer(1)
+    loop1 = asyncio.new_event_loop()
+    try:
+        server.ensure_loop(loop1)
+
+        async def _send_on_other_loop():
+            server.send_all('hello')
+
+        with pytest.raises(RuntimeError, match='cannot be moved across event loops'):
+            asyncio.run(_send_on_other_loop())
+    finally:
+        server.close()
+        loop1.close()
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_prepare_listen_handles_long_tmpdir(monkeypatch):
+    import tempfile
+
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: '/tmp/' + 'a' * 120)
+    server = LocalIPCServer(1)
+    try:
+        sock_path, token = server.prepare_listen()
+        assert len(sock_path.encode('utf-8')) < 104
+        assert len(token) == 16
+        assert os.path.exists(sock_path)
+    finally:
+        server.close()

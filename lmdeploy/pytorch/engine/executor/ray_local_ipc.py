@@ -56,7 +56,9 @@ _KIND_SHM_FD = 1
 _KIND_ERROR = 2
 
 _MSG_NOSIGNAL = getattr(socket, 'MSG_NOSIGNAL', 0)
+_MSG_CMSG_CLOEXEC = getattr(socket, 'MSG_CMSG_CLOEXEC', 0)
 _SHM_DIR = '/dev/shm'
+_SUN_PATH_SAFE_MAX = 104
 
 _ERR_SENTINEL = object()
 
@@ -130,6 +132,19 @@ class _FastPickler(pickle.Pickler):
         return NotImplemented
 
 
+def _fast_dumps_buffer(obj: Any) -> tuple[bytes | memoryview, io.BytesIO | None]:
+    """Serialize ``obj`` returning a buffer view to avoid an extra copy for SHM frames."""
+    buf = io.BytesIO()
+    try:
+        _FastPickler(buf, protocol=pickle.HIGHEST_PROTOCOL).dump(obj)
+        return buf.getbuffer(), buf
+    except (pickle.PicklingError, TypeError, AttributeError, RuntimeError):
+        buf.close()
+        import cloudpickle
+
+        return cloudpickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL), None
+
+
 def fast_dumps(obj: Any) -> bytes:
     """Serialize ``obj`` using fast tensor reduction with cloudpickle fallback."""
     buf = io.BytesIO()
@@ -147,14 +162,32 @@ def fast_loads(data: bytes | bytearray | memoryview | mmap.mmap) -> Any:
     return pickle.loads(data)
 
 
-def _encode_frame(epoch: int, raw: bytes, kind: int = _KIND_INLINE, inline_max: int = _INLINE_MAX_BYTES):
+def _select_socket_base_dir() -> str | None:
+    """Return a temp base directory short enough for Linux AF_UNIX sun_path (108 bytes)."""
+    default_dir = tempfile.gettempdir()
+    sample = os.path.join(default_dir, 'lmdeploy_ipc_12345678', 's').encode('utf-8')
+    if len(sample) < _SUN_PATH_SAFE_MAX:
+        return None
+    for fallback in ('/tmp', _SHM_DIR):
+        if os.path.isdir(fallback) and os.access(fallback, os.W_OK | os.X_OK):
+            return fallback
+    return None
+
+
+def _encode_frame(epoch: int,
+                  raw: bytes | bytearray | memoryview,
+                  kind: int = _KIND_INLINE,
+                  inline_max: int = _INLINE_MAX_BYTES):
     """Encode ``raw`` into ``(datagram_bytes, optional_shm_file)``."""
     size = len(raw)
     if kind == _KIND_ERROR or size <= inline_max:
         if kind == _KIND_ERROR and size > inline_max:
             raw = raw[:inline_max]
             size = len(raw)
-        return _HEADER_STRUCT.pack(kind, epoch, size) + raw, None
+        header = _HEADER_STRUCT.pack(kind, epoch, size)
+        if isinstance(raw, bytes):
+            return header + raw, None
+        return b''.join((header, raw)), None
     shm_file = tempfile.TemporaryFile(dir=_SHM_DIR)
     try:
         shm_file.write(raw)
@@ -179,7 +212,7 @@ def _recv_frame_nowait(sock: socket.socket) -> tuple[int, int, Any] | None:
     Returns ``None`` on EOF, raises ``BlockingIOError`` when no frame is ready,
     and otherwise returns ``(kind, epoch, decoded_payload)``.
     """
-    msg, fds, flags, _ = socket.recv_fds(sock, _RECV_BUF_SIZE, 1)
+    msg, fds, flags, _ = socket.recv_fds(sock, _RECV_BUF_SIZE, 1, _MSG_CMSG_CLOEXEC)
     try:
         if not msg:
             return None
@@ -376,7 +409,7 @@ class LocalIPCServer:
 
     def prepare_listen(self) -> tuple[str, bytes]:
         """Create a private listening socket and return ``(sock_path, auth_token)``."""
-        tmpdir = tempfile.mkdtemp(prefix='lmdeploy_ipc_')
+        tmpdir = tempfile.mkdtemp(prefix='lmdeploy_ipc_', dir=_select_socket_base_dir())
         os.chmod(tmpdir, 0o700)
         sock_path = os.path.join(tmpdir, 's')
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -489,8 +522,12 @@ class LocalIPCServer:
 
         # Attach eagerly if called from inside a running event loop so early
         # worker output pushes are drained before the first get_output_async.
-        with contextlib.suppress(RuntimeError):
-            self.ensure_loop(asyncio.get_running_loop())
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            self.ensure_loop(loop)
 
     def _close_listener(self) -> None:
         if self._listen_sock is not None:
@@ -555,10 +592,20 @@ class LocalIPCServer:
             raise self._error
         if self._closed:
             raise RuntimeError('Local IPC server is closed.')
-        with contextlib.suppress(RuntimeError):
-            self.ensure_loop(asyncio.get_running_loop())
-        raw = fast_dumps(payload)
-        data, shm_file = _encode_frame(self.epoch, raw, _KIND_INLINE, self._inline_max)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            self.ensure_loop(loop)
+        raw, buf = _fast_dumps_buffer(payload)
+        try:
+            data, shm_file = _encode_frame(self.epoch, raw, _KIND_INLINE, self._inline_max)
+        finally:
+            if isinstance(raw, memoryview):
+                raw.release()
+            if buf is not None:
+                buf.close()
         shm_ref = _SharedFileRef(shm_file, self.num_workers) if shm_file is not None else None
         dispatched = 0
         try:
@@ -655,6 +702,11 @@ class LocalIPCWorker:
         self._channel.attach_loop(loop)
         self._start_output_loop(loop)
 
+    @property
+    def epoch(self) -> int:
+        """Current synchronization epoch."""
+        return self._epoch
+
     def _start_output_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         if self._closed or self._paused:
             return
@@ -692,8 +744,14 @@ class LocalIPCWorker:
                 output = await self._get_output()
                 if self._closed or self._paused:
                     break
-                raw = fast_dumps(output)
-                data, shm_file = _encode_frame(self._epoch, raw, _KIND_INLINE, self._inline_max)
+                raw, buf = _fast_dumps_buffer(output)
+                try:
+                    data, shm_file = _encode_frame(self._epoch, raw, _KIND_INLINE, self._inline_max)
+                finally:
+                    if isinstance(raw, memoryview):
+                        raw.release()
+                    if buf is not None:
+                        buf.close()
                 shm_ref = _SharedFileRef(shm_file, 1) if shm_file is not None else None
                 self._channel.send_nowait(data, shm_ref)
         except asyncio.CancelledError:
