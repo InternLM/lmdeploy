@@ -239,7 +239,8 @@ def test_ct_suffix_matching_requires_dot_boundary():
 
 
 def test_ct_late_packed_int32_zero_point():
-    """A trailing packed int32 weight_zero_point is accepted iff all 0x88888888."""
+    """A trailing packed int32 weight_zero_point is accepted iff all
+    0x88888888."""
     packed, scale, _ = ct_repack.quantize_ct(torch.randn(32, 128))
     sym_packed = torch.full((4, 1), ct_repack.AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32)
     out = dict(normalize_ct_weights(iter([
@@ -259,7 +260,8 @@ def test_ct_late_packed_int32_zero_point():
 
 
 def test_shared_state_clone_staged_false_avoids_copy():
-    """Disk shard loading opts out of cloning staged tensors via clone_staged=False."""
+    """Disk shard loading opts out of cloning staged tensors via
+    clone_staged=False."""
     packed, _, _ = ct_repack.quantize_ct(torch.randn(32, 128))
     state = new_ct_normalize_state()
     list(normalize_ct_weights(iter([('x.weight_packed', packed)]), state, clone_staged=False))
