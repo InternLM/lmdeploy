@@ -245,14 +245,14 @@ class TorchCodecVideoLoader(VideoLoader):
         from torchcodec.decoders import VideoDecoder
 
         torch_codec_num_threads = 8
-        decoder = VideoDecoder(str(filepath), num_ffmpeg_threads=torch_codec_num_threads)
+        decoder = VideoDecoder(str(filepath), dimension_order='NHWC', num_ffmpeg_threads=torch_codec_num_threads)
         total_frames_num = decoder.metadata.num_frames
         original_fps = decoder.metadata.average_fps
         duration = total_frames_num / original_fps if original_fps > 0 else 0
 
         num_frames_to_sample, frame_idx = self.smart_nframes(total_frames_num, num_frames, fps, duration)
 
-        video = decoder.get_frames_at(frame_idx).data
+        video = decoder.get_frames_at(frame_idx).data.cpu().numpy()
         metadata = {
             'total_num_frames': total_frames_num,
             'fps': original_fps,
@@ -308,7 +308,7 @@ class TorchVisionVideoLoader(VideoLoader):
 
         num_frames_to_sample, frame_idx = self.smart_nframes(total_frames_num, num_frames, fps, duration)
 
-        video = video[frame_idx]
+        video = video[frame_idx].cpu().numpy()
         metadata = {
             'total_num_frames': total_frames_num,
             'fps': original_fps,
