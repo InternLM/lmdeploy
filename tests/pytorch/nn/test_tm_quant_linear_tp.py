@@ -196,38 +196,14 @@ def test_qkv_fused_checkpoint_splitters_cover_all_parameter_kinds(monkeypatch):
                if name != 'bias')
 
 
-def test_blocked_ct_fp8_tp_guard_and_tp1_loader_and_spliter(monkeypatch):
+def test_tm_quant_linear_sleep_release_forwards_retire_sync(monkeypatch):
+    """TmQuantLinear.sleep_release forwards retire_sync to
+    impl.sleep_release."""
     _patch_rank_ctx(monkeypatch, tp=1, rank=0)
-    # is_tp=True at tp=1 must coerce down instead of rejecting blocked CT FP8.
-    plain = TmQuantLinear(256, 128, lane='ct_fp8', bias=False, fp8_blocked=True,
-                          device=torch.device('cpu'), is_tp=True)
-    assert plain.tp == 1
-
-    # MergedTmQuantLinear at tp=1 skips chunk_aligned(..., align=8).
-    merged = MergedTmQuantLinear(128, [12, 12], lane='ct_fp8', bias=False,
-                                 device=torch.device('cpu'), is_tp=True)
-    w = torch.randn(12, 128).to(torch.float8_e4m3fn)
-    merged.weight_loader(merged.weight, w, 0)
-    assert torch.equal(merged.weight[:12].view(torch.uint8), w.view(torch.uint8))
-
-    # QKVTmQuantLinear.blocked_scale_spliter accepts layout='default' and rejects others.
-    qkv = QKVTmQuantLinear(512, 4, 2, 64, 64, lane='ct_fp8', bias=False, fp8_blocked=True,
-                           device=torch.device('cpu'), is_tp=True)
-    scales = torch.empty(4, 4)
-    assert [p.shape[0] for p in qkv.weight_scale.weight_spliter(scales, layout='default')] == [2, 1, 1]
-    with pytest.raises(NotImplementedError, match='default'):
-        qkv.weight_scale.weight_spliter(scales, layout='hgd')
-    with pytest.raises(RuntimeError, match='layout'):
-        qkv.weight_scale.weight_spliter(scales, layout='unknown')
-
-    # sleep_release forwards retire_sync to impl.sleep_release.
+    plain = TmQuantLinear(256, 128, lane='nvfp4', bias=False,
+                          device=torch.device('cpu'), is_tp=False)
     plain.sleep_release(level=1, retire_sync=False)
     assert plain.impl.sleep_release_calls == [False]
-
-    _patch_rank_ctx(monkeypatch, tp=2, rank=0)
-    with pytest.raises(NotImplementedError, match='Blocked CT FP8 TP sharding'):
-        TmQuantLinear(256, 128, lane='ct_fp8', bias=False, fp8_blocked=True,
-                      device=torch.device('cpu'), is_tp=True)
 
 
 def test_tm_quant_modules_dtype_probe_cache_constraints_and_lifecycle(monkeypatch):

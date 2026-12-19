@@ -94,7 +94,8 @@ _PER_TENSOR_RTOL = 1e-5
 
 
 def _per_tensor_equal(a: Tensor, b: Tensor) -> bool:
-    """Compare two per-tensor scalars with the same tolerance as w1/w3 fusion."""
+    """Compare two per-tensor scalars with the same tolerance as w1/w3
+    fusion."""
     if a.numel() == 1 and b.numel() == 1:
         af = a.float().reshape(1)
         bf = b.float().reshape(1).to(af.device)
