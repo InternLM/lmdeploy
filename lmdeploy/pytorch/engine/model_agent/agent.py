@@ -6,7 +6,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, fields
 from functools import partial
 from multiprocessing.reduction import ForkingPickler
@@ -1604,7 +1604,8 @@ class BaseModelAgent:
                 running = None
             if running is not loop:
                 if not loop.is_closed():
-                    loop.call_soon_threadsafe(event.set)
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(event.set)
                 return
         event.set()
 

@@ -24,6 +24,21 @@ _PREPROCESS_POLL_INTERVAL = 0.001
 # inputs so just-scheduled real inputs can reach _pre_in_que.
 _FORWARD_RPC_YIELD_TURNS = 2
 
+# After a real step that could not be 1-step prefetched (e.g., chunked prefill,
+# prefill-to-decode, or back-to-back P-pool prefills), _ready_event completes at
+# the same instant as get_output_async. Waiting briefly on wake_event lets
+# engine_loop finish its round-trip instead of slipping into a spurious dummy
+# step that can lock DP ranks into anti-phase waves.
+_FOLLOWUP_INPUT_GRACE_INTERVAL = 0.003
+
+
+def _create_ready_event():
+    """Create a blocking CUDA event, falling back when unsupported by backend."""
+    try:
+        return torch.cuda.Event(blocking=True)
+    except TypeError:
+        return torch.cuda.Event()
+
 
 class DefaultForwardInputsMaker:
     """Default forward inputs maker."""
@@ -68,11 +83,12 @@ class DPForwardInputsMaker:
         self._in_que = model_agent._in_que
 
         # maker metas
-        self._ready_event = torch.cuda.Event(blocking=True)
+        self._ready_event = _create_ready_event()
         self._ready_event.record()
         self._ready_event_executor: ThreadPoolExecutor | None = None
         self._ready_event_future: tuple[Any, asyncio.Future] | None = None
         self._use_ready_event_executor = True
+        self._prev_step_real = False
 
     def _make_dummy_forward_inputs(self):
         """Make dummy forward inputs."""
@@ -255,9 +271,32 @@ class DPForwardInputsMaker:
                     with contextlib.suppress(asyncio.CancelledError):
                         await wake_task
 
+    async def _wait_for_followup_real_input(self):
+        """Give engine_loop a brief event-driven grace window after a real step."""
+        if not getattr(self, '_prev_step_real', False):
+            return
+        if self._is_sleeping() or self._has_pending_real_inputs():
+            return
+        wake_event = self._get_input_wake_event()
+        if wake_event is None or _FOLLOWUP_INPUT_GRACE_INTERVAL <= 0:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _FOLLOWUP_INPUT_GRACE_INTERVAL
+        while not self._is_sleeping() and not self._has_pending_real_inputs():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            wake_event.clear()
+            if self._is_sleeping() or self._has_pending_real_inputs():
+                break
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(wake_event.wait(), timeout=remaining)
+
     async def get(self):
         """get."""
         await self._wait_for_inputs_or_ready_event()
+
+        await self._wait_for_followup_real_input()
 
         await self._yield_to_forward_rpc()
 
@@ -267,10 +306,15 @@ class DPForwardInputsMaker:
         # Make dummy inputs. Connector-only steps must still join the global
         # DP forward rendezvous while preserving their connector metadata.
         if forward_inputs is None:
+            self._prev_step_real = False
             forward_inputs = self._make_dummy_forward_inputs()
         elif forward_inputs['inputs'] is None and forward_inputs['delta'] is None:
             assert forward_inputs['kv_connector_metadata'] is not None
+            self._prev_step_real = False
             forward_inputs.update(self._make_dummy_forward_inputs())
+        else:
+            inputs = forward_inputs.get('inputs')
+            self._prev_step_real = not (inputs is not None and getattr(inputs, 'is_dummy', False))
 
         return forward_inputs
 
@@ -278,7 +322,7 @@ class DPForwardInputsMaker:
         """step."""
         self._clear_ready_event_future()
         self._ready_event.wait()
-        self._ready_event = torch.cuda.Event(blocking=True)
+        self._ready_event = _create_ready_event()
         self._ready_event.record()
 
     def close(self):

@@ -394,3 +394,86 @@ def test_dp_maker_ignores_non_event_wake_and_exits_after_sync():
             maker.close()
 
     asyncio.run(_run())
+
+
+def test_create_ready_event_falls_back_when_blocking_unsupported(monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent.inputs_maker import _create_ready_event
+
+    sentinel = object()
+    calls = []
+
+    def _fake_event(*args, **kwargs):
+        calls.append((args, kwargs))
+        if 'blocking' in kwargs:
+            raise TypeError('blocking not supported')
+        return sentinel
+
+    monkeypatch.setattr(torch.cuda, 'Event', _fake_event)
+    assert _create_ready_event() is sentinel
+    assert calls == [((), {'blocking': True}), ((), {})]
+
+
+def test_notify_input_ready_suppresses_closed_loop_race():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    class _ClosingLoop:
+
+        def is_closed(self):
+            return False
+
+        def call_soon_threadsafe(self, _cb):
+            raise RuntimeError('Event loop is closed')
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent._input_wake_event = asyncio.Event()
+    agent._input_wake_loop = _ClosingLoop()
+    # Must not raise when the loop closes between is_closed() and call_soon_threadsafe().
+    agent._notify_input_ready()
+
+
+def test_dp_maker_followup_real_input_grace_catches_late_input(monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent import inputs_maker as mod
+
+    monkeypatch.setattr(mod, '_FOLLOWUP_INPUT_GRACE_INTERVAL', 0.2)
+
+    async def _run():
+        ev1 = _BlockingCudaEvent()
+        ev1.trigger()
+        maker, agent, wake = _make_dp_maker(ev1)
+        try:
+            # Step 1: real input sets _prev_step_real = True.
+            real1 = {'inputs': 'real1'}
+            agent._in_que.put_nowait(real1)
+            assert await asyncio.wait_for(maker.get(), timeout=0.5) is real1
+            assert maker._prev_step_real is True
+
+            # Step 2: _ready_event is already done, follow-up arrives 10 ms later.
+            real2 = {'inputs': 'real2'}
+
+            async def _deliver_late():
+                await asyncio.sleep(0.01)
+                agent._in_que.put_nowait(real2)
+                wake.set()
+
+            sender = asyncio.create_task(_deliver_late())
+            res2 = await asyncio.wait_for(maker.get(), timeout=0.5)
+            await sender
+            assert res2 is real2
+            assert maker._prev_step_real is True
+
+            # Step 3: no follow-up arrives -> falls back to dummy after grace and resets _prev_step_real.
+            monkeypatch.setattr(mod, '_FOLLOWUP_INPUT_GRACE_INTERVAL', 0.015)
+            res3 = await asyncio.wait_for(maker.get(), timeout=0.5)
+            assert res3 == {'inputs': 'dummy'}
+            assert maker._prev_step_real is False
+
+            # Step 4: after dummy step, grace is skipped immediately even with a huge grace interval.
+            monkeypatch.setattr(mod, '_FOLLOWUP_INPUT_GRACE_INTERVAL', 5.0)
+            t0 = time.monotonic()
+            res4 = await asyncio.wait_for(maker.get(), timeout=0.5)
+            assert res4 == {'inputs': 'dummy'}
+            assert time.monotonic() - t0 < 0.2
+        finally:
+            maker.close()
+
+    asyncio.run(_run())
