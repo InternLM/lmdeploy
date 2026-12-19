@@ -477,3 +477,72 @@ def test_dp_maker_followup_real_input_grace_catches_late_input(monkeypatch):
             maker.close()
 
     asyncio.run(_run())
+
+
+def test_wait_dist_work_watchdog_recovers_missed_future_callback(monkeypatch, caplog):
+    from lmdeploy.pytorch.engine.model_agent import dp_utils as mod
+
+    monkeypatch.setattr(mod, '_FUTURE_CALLBACK_CHECK_INTERVAL', 0.005)
+    monkeypatch.setattr(mod, '_FUTURE_STALL_WARN_INTERVAL', 5.0)
+
+    class _DroppedCallbackFuture(_FakeTorchFuture):
+
+        def add_done_callback(self, _cb):
+            # Simulate a lost C++ Future callback.
+            pass
+
+    # Case 1: future completes cleanly without firing callback.
+    fut = _DroppedCallbackFuture()
+    work = _FakeWork(completed=False, future=fut)
+
+    async def _run_ok():
+        task = asyncio.create_task(wait_dist_work(work, timeout=1.0))
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        work._completed = True
+        fut._done = True
+        await asyncio.wait_for(task, timeout=0.5)
+
+    with caplog.at_level('WARNING'):
+        asyncio.run(_run_ok())
+    assert work.wait_calls == 1
+    assert 'completed without invoking callback' in caplog.text
+
+    # Case 2: future completes with error without firing callback -> exception still propagates.
+    err_fut = _DroppedCallbackFuture()
+    err_work = _FakeWork(completed=False, future=err_fut)
+
+    async def _run_err():
+        task = asyncio.create_task(wait_dist_work(err_work, timeout=1.0))
+        await asyncio.sleep(0.01)
+        err_fut._error = RuntimeError('dropped error')
+        err_fut._done = True
+        with pytest.raises(RuntimeError, match='dropped error'):
+            await asyncio.wait_for(task, timeout=0.5)
+
+    asyncio.run(_run_err())
+    assert err_work.wait_calls == 0
+
+
+def test_wait_dist_work_watchdog_recovers_work_completed_and_warns_on_stall(monkeypatch, caplog):
+    from lmdeploy.pytorch.engine.model_agent import dp_utils as mod
+
+    monkeypatch.setattr(mod, '_FUTURE_CALLBACK_CHECK_INTERVAL', 0.005)
+    monkeypatch.setattr(mod, '_FUTURE_STALL_WARN_INTERVAL', 0.015)
+
+    fut = _FakeTorchFuture()
+    work = _FakeWork(completed=False, future=fut)
+
+    async def _run():
+        task = asyncio.create_task(wait_dist_work(work, timeout=1.0))
+        await asyncio.sleep(0.03)
+        assert not task.done()
+        # Complete work without ever marking torch_fut done.
+        work._completed = True
+        await asyncio.wait_for(task, timeout=0.5)
+
+    with caplog.at_level('WARNING'):
+        asyncio.run(_run())
+    assert work.wait_calls == 1
+    assert 'still waiting on dist work' in caplog.text
+    assert 'is_completed() became True' in caplog.text

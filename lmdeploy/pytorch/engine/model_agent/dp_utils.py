@@ -7,6 +7,16 @@ from typing import ClassVar
 import torch
 import torch.distributed as dist
 
+from lmdeploy.utils import get_logger
+
+logger = get_logger('lmdeploy')
+
+# Safety watchdog for future-callback waits: normal collectives finish in <1 ms
+# and cancel the timer without firing, while a dropped C++ Future callback is
+# caught within this interval instead of silently hanging forever.
+_FUTURE_CALLBACK_CHECK_INTERVAL = 0.5
+_FUTURE_STALL_WARN_INTERVAL = 30.0
+
 
 async def wait_dist_work(work, timeout: float = 0.001) -> None:
     """Await a torch.distributed async Work without timer polling when possible."""
@@ -29,26 +39,72 @@ async def wait_dist_work(work, timeout: float = 0.001) -> None:
             if callable(add_cb):
                 loop = asyncio.get_running_loop()
                 aio_fut = loop.create_future()
+                watchdog_handle = None
+                wait_start = loop.time()
+                next_warn_at = wait_start + _FUTURE_STALL_WARN_INTERVAL
+
+                def _resolve(fut):
+                    if aio_fut.done():
+                        return
+                    try:
+                        if hasattr(fut, 'value'):
+                            fut.value()
+                        elif hasattr(fut, 'result'):
+                            fut.result()
+                    except BaseException as exc:
+                        aio_fut.set_exception(exc)
+                    else:
+                        aio_fut.set_result(None)
 
                 def _on_done(fut):
-                    def _resolve():
-                        if aio_fut.done():
-                            return
-                        try:
-                            if hasattr(fut, 'value'):
-                                fut.value()
-                            elif hasattr(fut, 'result'):
-                                fut.result()
-                        except BaseException as exc:
-                            aio_fut.set_exception(exc)
-                        else:
-                            aio_fut.set_result(None)
-
                     with contextlib.suppress(RuntimeError):
-                        loop.call_soon_threadsafe(_resolve)
+                        loop.call_soon_threadsafe(_resolve, fut)
+
+                def _watchdog():
+                    nonlocal watchdog_handle, next_warn_at
+                    watchdog_handle = None
+                    if aio_fut.done():
+                        return
+                    try:
+                        fut_done = torch_fut.done()
+                    except BaseException as exc:
+                        aio_fut.set_exception(exc)
+                        return
+                    if fut_done:
+                        logger.warning(
+                            'wait_dist_work: torch future completed without invoking callback; recovering.'
+                        )
+                        _resolve(torch_fut)
+                        return
+                    try:
+                        work_done = callable(is_completed) and is_completed()
+                    except BaseException as exc:
+                        aio_fut.set_exception(exc)
+                        return
+                    if work_done:
+                        logger.warning(
+                            'wait_dist_work: dist work is_completed() became True while future stayed pending; '
+                            'recovering.'
+                        )
+                        aio_fut.set_result(None)
+                        return
+                    now = loop.time()
+                    if _FUTURE_STALL_WARN_INTERVAL > 0 and now >= next_warn_at:
+                        logger.warning(
+                            'wait_dist_work: still waiting on dist work after %.1fs.',
+                            now - wait_start,
+                        )
+                        next_warn_at = now + _FUTURE_STALL_WARN_INTERVAL
+                    watchdog_handle = loop.call_later(_FUTURE_CALLBACK_CHECK_INTERVAL, _watchdog)
 
                 add_cb(_on_done)
-                await aio_fut
+                if _FUTURE_CALLBACK_CHECK_INTERVAL > 0 and not aio_fut.done():
+                    watchdog_handle = loop.call_later(_FUTURE_CALLBACK_CHECK_INTERVAL, _watchdog)
+                try:
+                    await aio_fut
+                finally:
+                    if watchdog_handle is not None:
+                        watchdog_handle.cancel()
             else:
                 while not torch_fut.done():
                     await asyncio.sleep(0)
