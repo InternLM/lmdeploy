@@ -395,5 +395,3 @@ def test_from_dlpack_rejects_mismatched_cuda_device():
     tensor = SimpleNamespace(device=torch.device('cuda', 1))
     with pytest.raises(ValueError, match='Expected CUDA tensor'):
         _from_dlpack(tensor, torch.device('cuda', 0))
-
-
