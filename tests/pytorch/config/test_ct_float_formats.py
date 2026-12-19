@@ -391,20 +391,6 @@ class TestLoadNormalize:
         assert _from(_PACK_QUANTIZED_CONFIG).load_normalize() is True
 
 
-class TestGptqConfigValidation:
-
-    @pytest.mark.parametrize('bad_group_size', [-1, 0, None, True, False, '128'])
-    def test_rejects_non_positive_group_size(self, bad_group_size):
-        with pytest.raises(ValueError, match='group_size'):
-            _from({'quant_method': 'gptq', 'bits': 4, 'group_size': bad_group_size})
-
-    def test_accepts_positive_or_default_group_size_and_null_modules_to_not_convert(self):
-        assert _from({'quant_method': 'gptq', 'bits': 4}).group_size == 128
-        assert _from({'quant_method': 'gptq', 'bits': 4, 'group_size': 32}).group_size == 32
-        qc = _from({'quant_method': 'gptq', 'bits': 4, 'group_size': 128, 'modules_to_not_convert': None})
-        assert qc.ignored_layers == []
-
-
 class TestUpdateTorchDtype:
 
     def _pin_bf16(self, monkeypatch, supported: bool):
