@@ -379,4 +379,192 @@ def test_cpu_resident_sleep_wakeup_roundtrip():
     layer.sleep_release(level=2)
     assert all(param.device.type == 'meta'
                for weights in (layer.gate_up, layer.down) for param in weights.parameters())
+    assert all(getattr(param, 'weight_loader', None) == weights.weight_loader
+               for weights in (layer.gate_up, layer.down) for param in weights.parameters())
+    assert layer.gate_up._loaded_parts == set() and layer.down._loaded_parts == set()
     torch.cuda.empty_cache()
+
+
+def test_mxfp4_support_reason_cached_per_device(monkeypatch):
+    """T-C9-2: turbomind_mxfp4_support_reason caches registry constraints by
+    (probe_dtype, device) while checking each shape."""
+    from types import SimpleNamespace
+
+    import lmdeploy.pytorch.backends.cuda.tm_moe_modules as tm_mod
+    import lmdeploy.turbomind.linear as tm_linear
+    from lmdeploy import turbomind
+
+    monkeypatch.setattr(tm_mod, '_MXFP4_PLAN_CONSTRAINTS_CACHE', {})
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    dev = {'idx': 0}
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: dev['idx'])
+    monkeypatch.setattr(turbomind, 'is_available', lambda: True)
+
+    calls = []
+
+    class FakeLinear:
+
+        def get_weight_plan(self, **kwargs):
+            calls.append((kwargs['dtype'], dev['idx']))
+            return SimpleNamespace(shape_constraints=((32, 32), (32, 32)))
+
+    monkeypatch.setattr(tm_linear, 'get_linear', lambda: FakeLinear())
+
+    assert tm_mod.turbomind_mxfp4_support_reason(256, 256, torch.bfloat16) is None
+    assert tm_mod.turbomind_mxfp4_support_reason(256, 30, torch.bfloat16) is not None
+    assert len(calls) == 1
+
+    dev['idx'] = 1
+    assert tm_mod.turbomind_mxfp4_support_reason(256, 256, torch.bfloat16) is None
+    assert len(calls) == 2
+
+    assert tm_mod.turbomind_mxfp4_support_reason(256, 256, torch.float16) is None
+    assert len(calls) == 3
+
+
+@torch.inference_mode()
+def test_mxfp4_skips_slot_experts_without_bias(monkeypatch):
+    """T-C9-2: forward skips _slot_experts when both gate_up and down biases
+    are None."""
+    device = torch.device('cuda')
+    gate = _Mxfp4ExpertSet(FFN, HIDDEN, device, 500)
+    up = _Mxfp4ExpertSet(FFN, HIDDEN, device, 501)
+    down = _Mxfp4ExpertSet(HIDDEN, FFN, device, 502)
+    impl = _build_impl(gate, up, down, None, None, device)
+    try:
+        def _fail(*args, **kwargs):
+            raise AssertionError('_slot_experts must not run when both biases are None')
+
+        monkeypatch.setattr(impl, '_slot_experts', _fail)
+        x = torch.randn(4, HIDDEN, dtype=torch.bfloat16, device=device)
+        topk_weights, topk_ids = _routing(4, sentinels=0, device=device, seed=55)
+        out = impl.forward(x, topk_weights, topk_ids)
+        assert out.shape == (4, HIDDEN)
+    finally:
+        impl._release()
+        torch.cuda.empty_cache()
+
+
+def test_mxfp4_validation_empty_3d_and_ready_event(monkeypatch):
+    """T-C9-2: impl rejects top_k/num_experts < 1, returns 2D (0, hidden_dim)
+    for 3D empty inputs, tracks _ready_event per stream, skips during capture,
+    and respects retire_sync on sleep_release."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda.tm_moe_modules import TurbomindMoeMXFP4Impl
+
+    with pytest.raises(ValueError, match='top_k >= 1'):
+        TurbomindMoeMXFP4Impl(top_k=0, num_experts=4, hidden_dim=64, ffn_dim=64, group_size=32)
+    with pytest.raises(ValueError, match='num_experts >= 1'):
+        TurbomindMoeMXFP4Impl(top_k=1, num_experts=0, hidden_dim=64, ffn_dim=64, group_size=32)
+
+    class FakeEvent:
+
+        def __init__(self):
+            self.ready = False
+            self.waited = []
+
+        def query(self):
+            return self.ready
+
+        def wait(self, stream):
+            self.waited.append(stream.cuda_stream)
+
+    class FakeHandle:
+
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    impl = TurbomindMoeMXFP4Impl(top_k=1, num_experts=2, hidden_dim=64, ffn_dim=64, group_size=32)
+    impl._w13 = FakeHandle()
+    impl._w_down = FakeHandle()
+    impl._linear = SimpleNamespace()
+    impl._published = True
+    event = FakeEvent()
+    impl._ready_event = event
+
+    state = {'stream': SimpleNamespace(cuda_stream=11), 'capturing': False}
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda *a, **k: state['stream'])
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: state['capturing'])
+
+    x3d = torch.zeros(2, 0, 64, dtype=torch.bfloat16)
+    w = torch.zeros(0, 1, dtype=torch.float32)
+    ids = torch.zeros(0, 1, dtype=torch.long)
+
+    assert impl.forward(x3d, w, ids).shape == (0, 64)
+    assert impl.forward(x3d, w, ids).shape == (0, 64)
+    assert event.waited == [11]
+
+    state['stream'] = SimpleNamespace(cuda_stream=22)
+    impl.forward(x3d, w, ids)
+    assert event.waited == [11, 22]
+
+    state['stream'] = SimpleNamespace(cuda_stream=33)
+    state['capturing'] = True
+    with pytest.raises(RuntimeError, match='CUDA graph capture'):
+        impl.forward(x3d, w, ids)
+    assert event.waited == [11, 22]
+
+    state['capturing'] = False
+    event.ready = True
+    impl.forward(x3d, w, ids)
+    assert impl._ready_event is None and impl._ready_waited_streams == set()
+
+    sync_calls = []
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda *a, **k: sync_calls.append(True))
+    h13, hdown = impl._w13, impl._w_down
+    impl.sleep_release(retire_sync=False)
+    assert sync_calls == []
+    assert h13.closed and hdown.closed and impl._published is False
+
+
+def test_mxfp4_update_weights_closes_partial_handles_on_failure(monkeypatch):
+    """T-C9-2: mid-pack failures close already-created MXFP4 handles."""
+    from types import SimpleNamespace
+
+    import lmdeploy.pytorch.backends.cuda.tm_moe_modules as tm_mod
+
+    class FakeHandle:
+
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    created = []
+
+    class FakeLinear:
+        device = torch.device('cuda', 0)
+
+        def get_weight_plan(self, **kwargs):
+            return SimpleNamespace(shape_constraints=((32, 32), (32, 32)))
+
+        def prepare_weight(self, *args, **kwargs):
+            if len(created) == 2:
+                raise RuntimeError('down pack oom')
+            h = FakeHandle()
+            created.append(h)
+            return h
+
+    monkeypatch.setattr(
+        tm_mod,
+        '_load_turbomind_channel',
+        lambda: ((lambda: FakeLinear(), lambda **kw: None, lambda **kw: None, FakeHandle), None),
+    )
+    impl = tm_mod.TurbomindMoeMXFP4Impl(top_k=1, num_experts=2, hidden_dim=64, ffn_dim=64, group_size=32,
+                                        act_func=_silu_mul)
+    with pytest.raises(RuntimeError, match='down pack oom'):
+        impl.update_weights(
+            torch.zeros(2, 128, 32, dtype=torch.uint8),
+            torch.zeros(2, 128, 2, dtype=torch.uint8),
+            None,
+            torch.zeros(2, 64, 32, dtype=torch.uint8),
+            torch.zeros(2, 64, 2, dtype=torch.uint8),
+            None,
+        )
+    assert len(created) == 2 and all(h.closed for h in created)
+    assert impl._w_gate is None and impl._w_up is None and impl._w_down is None and impl._published is False
