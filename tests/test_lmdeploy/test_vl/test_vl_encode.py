@@ -70,6 +70,44 @@ def test_video_encode_decode():
     assert meta1['frames_indices'] == gt_meta['frames_indices']
 
 
+@pytest.mark.parametrize('backend', ['torchcodec', 'torchvision'])
+def test_tensor_video_backends_return_numpy_frames(monkeypatch, backend):
+    import sys
+    from types import SimpleNamespace
+
+    import torch
+
+    frames = torch.arange(3 * 4 * 6 * 3, dtype=torch.uint8).reshape(3, 4, 6, 3)
+    if backend == 'torchcodec':
+        class VideoDecoder:
+            def __init__(self, path, *, dimension_order='NCHW', **kwargs):
+                self.metadata = SimpleNamespace(num_frames=3, average_fps=2)
+                self.frames = frames if dimension_order == 'NHWC' else frames.permute(0, 3, 1, 2)
+
+            def get_frames_at(self, indices):
+                return SimpleNamespace(data=self.frames[indices])
+
+        decoders = SimpleNamespace(VideoDecoder=VideoDecoder)
+        monkeypatch.setitem(sys.modules, 'torchcodec', SimpleNamespace(decoders=decoders))
+        monkeypatch.setitem(sys.modules, 'torchcodec.decoders', decoders)
+    else:
+        def read_video(path, *, pts_unit, output_format):
+            assert output_format == 'THWC'
+            return frames, None, {'video_fps': 2}
+
+        monkeypatch.setitem(sys.modules, 'torchvision', SimpleNamespace(io=SimpleNamespace(read_video=read_video)))
+
+    monkeypatch.setenv('LMDEPLOY_VIDEO_BACKEND', backend)
+    url = 'file:///video.mp4'
+    video, metadata = load_video(url, num_frames=2)
+    assert isinstance(video, np.ndarray)
+    assert video.dtype == np.uint8
+    np.testing.assert_array_equal(video, frames[::2].numpy())
+    assert metadata['frames_indices'] == [0, 2]
+    assert metadata['video_backend'] == backend
+    assert len(encode_video_base64(url, num_frames=2).split(',')) == 2
+
+
 def test_time_series_encode_decode():
     # url = "https://huggingface.co/internlm/Intern-S1-Pro/raw/main/0092638_seism.npy"
     url = 'https://raw.githubusercontent.com/CUHKSZzxy/Online-Data/main/0092638_seism.npy'

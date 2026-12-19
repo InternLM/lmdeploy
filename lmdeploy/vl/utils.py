@@ -18,7 +18,10 @@ def load_image(image_url: str, **kwargs) -> Image.Image:
 
 
 def load_video(video_url: str, **kwargs) -> tuple[npt.NDArray, dict[str, Any]]:
-    """Fetch and decode video frames from a URL, path, or base64 string."""
+    """Fetch and decode video frames from a URL, path, or base64 string.
+
+    Returns a NumPy array of RGB frames (T, H, W, C) and video metadata.
+    """
     image_io = ImageMediaIO()
     video_io = VideoMediaIO(image_io=image_io, **kwargs)
     return load_from_url(video_url, video_io)
