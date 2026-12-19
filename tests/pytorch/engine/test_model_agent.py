@@ -2992,7 +2992,7 @@ def test_update_params_finalizes_weights_only_on_finished_bucket(weight_update_a
 
 
 def test_sleep_runs_in_inference_mode(monkeypatch):
-    """sleep() retains @torch.inference_mode() and enables it while running."""
+    """Sleep() retains @torch.inference_mode() and enables it while running."""
     from lmdeploy.pytorch.engine.model_agent.agent import SleepWakeupState
 
     assert hasattr(BaseModelAgent.sleep, '__wrapped__')
@@ -3038,7 +3038,8 @@ def test_sleep_runs_in_inference_mode(monkeypatch):
 
 @pytest.mark.parametrize('tm_location', [None, 'main', 'spec'])
 def test_update_params_rebuilds_graph_only_for_tm_models(weight_update_agent, monkeypatch, tm_location):
-    """update_params(finished=True) skips graph reset/warmup without TM modules."""
+    """update_params(finished=True) skips graph reset/warmup without TM
+    modules."""
     from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 
     events = []
@@ -3111,7 +3112,8 @@ def test_advance_version_and_warmup_skips_warmup_on_local_error(local_error, exp
 
 
 def test_update_params_clears_ipc_handles_when_finalize_raises(weight_update_agent, monkeypatch):
-    """IPC event and tensor are cleared even if _finalize_updated_weights raises."""
+    """IPC event and tensor are cleared even if _finalize_updated_weights
+    raises."""
     agent = weight_update_agent
     agent.all_context = nullcontext
     agent.patched_model = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: iter(())))
@@ -3130,7 +3132,8 @@ def test_update_params_clears_ipc_handles_when_finalize_raises(weight_update_age
 
 
 def test_tm_sleep_release_syncs_once_and_passes_retire_sync(monkeypatch):
-    """_tm_sleep_release syncs once for published modules and supports legacy hooks."""
+    """_tm_sleep_release syncs once for published modules and supports legacy
+    hooks."""
     events = []
 
     class _RetireSyncLayer:

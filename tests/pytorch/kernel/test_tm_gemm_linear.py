@@ -730,7 +730,7 @@ def _make_fake_tm_runtime(monkeypatch, *, ready=False, capturing=False, scale_dt
 
 
 def test_forward_uses_recorded_compute_dtype(monkeypatch):
-    """forward() converts inputs to the packed plan dtype instead of fp16."""
+    """Forward() converts inputs to the packed plan dtype instead of fp16."""
     state, qw, scales, qz = _make_fake_tm_runtime(monkeypatch, ready=True, scale_dtype=torch.bfloat16)
     impl = TurbomindGemmW4A16Impl(16, 16, 16)
     impl.update_weights(qw, scales, qz)
@@ -744,7 +744,8 @@ def test_forward_uses_recorded_compute_dtype(monkeypatch):
 
 
 def test_ready_event_waits_per_stream_clears_and_guards_capture(monkeypatch):
-    """_ready_event waits once per stream, guards capture, and drops once ready."""
+    """_ready_event waits once per stream, guards capture, and drops once
+    ready."""
     state, qw, scales, qz = _make_fake_tm_runtime(monkeypatch, ready=False, scale_dtype=torch.float16)
     impl = TurbomindGemmW4A16Impl(16, 16, 16)
     x = torch.randn(2, 16, dtype=torch.float16)
