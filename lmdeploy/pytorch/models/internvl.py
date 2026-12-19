@@ -427,7 +427,7 @@ class InternVisionEncoder(nn.Module):
         super().__init__()
         self.config = config
         self.layers = nn.ModuleList([
-            InternVisionEncoderLayer(config, dtype=dtype, device=device, prefix=f'{prefix}.layers.{idx}')
+            InternVisionEncoderLayer(config, dtype=dtype, device=device, prefix=add_prefix(f'layers.{idx}', prefix))
             for idx in range(config.num_hidden_layers)
         ])
 
