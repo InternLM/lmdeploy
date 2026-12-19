@@ -846,7 +846,8 @@ def test_normalizer_accepts_consistent_g_idx_run_length():
 
 
 def test_gptq_to_awq_direct_int32_matches_reference_all_nibbles():
-    """Direct int32 packing matches naive unpack+permute on full-range int32."""
+    """Direct int32 packing matches naive unpack+permute on full-range
+    int32."""
     k8, n = 16, 40
     k = k8 * 8
     gen = torch.Generator().manual_seed(123)
@@ -874,7 +875,8 @@ def test_gptq_to_awq_direct_int32_matches_reference_all_nibbles():
 
 def test_multi_shard_sym_gptq_without_qzeros_flushes_early_and_streams(tmp_path, monkeypatch):
     """Multi-shard symmetric GPTQ without qzeros keeps staged peak <= 1, skips
-    cloning on disk loads, and streams finalize without list materialization."""
+    cloning on disk loads, and streams finalize without list
+    materialization."""
     import json
     from collections.abc import Iterator
     from types import SimpleNamespace
@@ -971,8 +973,9 @@ def test_multi_shard_sym_gptq_without_qzeros_flushes_early_and_streams(tmp_path,
 
 
 def test_normalizer_known_qzeros_present_late_and_asymmetric():
-    """Modules listed in known_qzeros_prefixes wait for all 3; unlisted symmetric
-    modules flush early and validate a single late symmetric qzeros."""
+    """Modules listed in known_qzeros_prefixes wait for all 3; unlisted
+    symmetric modules flush early and validate a single late symmetric
+    qzeros."""
     from lmdeploy.pytorch.weight_loader.model_weight_loader import (
         finalize_gptq_weights,
         new_gptq_normalize_state,
@@ -1026,7 +1029,8 @@ def test_normalizer_known_qzeros_present_late_and_asymmetric():
 
 
 def test_normalizer_duplicate_qzeros_after_full_triple_raises():
-    """A duplicate qzeros after all 3 parts were collected raises explicitly."""
+    """A duplicate qzeros after all 3 parts were collected raises
+    explicitly."""
     from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
 
     full = _gptq_shard('a.', seed=6)
@@ -1035,7 +1039,8 @@ def test_normalizer_duplicate_qzeros_after_full_triple_raises():
 
 
 def test_normalizer_suffix_matching_requires_dot_boundary():
-    """Non-dot-boundary suffixes like k_scales/input_scales pass through untouched."""
+    """Non-dot-boundary suffixes like k_scales/input_scales pass through
+    untouched."""
     from lmdeploy.pytorch.weight_loader.model_weight_loader import normalize_gptq_weights
 
     extras = [
@@ -1077,7 +1082,8 @@ def test_normalizer_rejects_g_idx_wrong_numel_and_non_divisible_run_len():
 
 
 def test_loader_dispatches_ct_and_gptq_exclusively(monkeypatch):
-    """normalize_ct runs only CT (even with normalize_quant=True); normalize_quant alone runs only GPTQ."""
+    """normalize_ct runs only CT (even with normalize_quant=True);
+    normalize_quant alone runs only GPTQ."""
     from types import SimpleNamespace
 
     import lmdeploy.pytorch.weight_loader.model_weight_loader as mwl
@@ -1204,3 +1210,26 @@ def test_convert_checkpoint_streaming_and_hardening(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match=match):
             gptq_repack.convert_checkpoint(str(bad_src), str(bad_dst))
         assert not bad_dst.exists()
+
+
+class TestGptqConfigValidation:
+    """Validate GPTQ group_size and null modules_to_not_convert parsing."""
+
+    @staticmethod
+    def _from(qcfg: dict):
+        from types import SimpleNamespace
+
+        from lmdeploy.pytorch.config import QuantizationConfig
+
+        return QuantizationConfig.from_config(SimpleNamespace(quantization_config=qcfg))
+
+    @pytest.mark.parametrize('bad_group_size', [-1, 0, None, True, False, '128'])
+    def test_rejects_non_positive_group_size(self, bad_group_size):
+        with pytest.raises(ValueError, match='group_size'):
+            self._from({'quant_method': 'gptq', 'bits': 4, 'group_size': bad_group_size})
+
+    def test_accepts_positive_or_default_group_size_and_null_modules_to_not_convert(self):
+        assert self._from({'quant_method': 'gptq', 'bits': 4}).group_size == 128
+        assert self._from({'quant_method': 'gptq', 'bits': 4, 'group_size': 32}).group_size == 32
+        qc = self._from({'quant_method': 'gptq', 'bits': 4, 'group_size': 128, 'modules_to_not_convert': None})
+        assert qc.ignored_layers == []
