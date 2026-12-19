@@ -392,6 +392,7 @@ def test_mxfp4_support_reason_cached_per_device(monkeypatch):
 
     import lmdeploy.pytorch.backends.cuda.tm_moe_modules as tm_mod
     import lmdeploy.turbomind.linear as tm_linear
+    from lmdeploy import turbomind
 
     monkeypatch.setattr(tm_mod, '_MXFP4_PLAN_CONSTRAINTS_CACHE', {})
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
