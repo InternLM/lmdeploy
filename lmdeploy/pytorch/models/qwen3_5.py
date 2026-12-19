@@ -476,7 +476,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.allow_fused_prefill = bool(
             dtype == torch.bfloat16
             and device is not None and torch.device(device).type == 'cuda'
-            and torch.cuda.get_device_capability(device)[0] >= 8
+            and torch.version.cuda is not None
+            and (torch.cuda.get_device_capability(device) or (0, ))[0] >= 8
             and not get_build_model_context().enable_deterministic and self.conv1d.tp == 1
             and getattr(self.gated_delta.impl, 'indexed_state', False)
             and self.gated_delta.use_qk_l2norm_in_kernel and self.conv_kernel_size == 4
