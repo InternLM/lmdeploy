@@ -8,6 +8,7 @@ context and a stubbed native backend.
 """
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 import lmdeploy.pytorch.nn.linear.base as linear_base
@@ -25,12 +26,13 @@ class _StubImpl:
 
     def __init__(self, spec):
         self.spec = spec
+        self.sleep_release_calls: list[bool] = []
 
     def update_weights(self, *args, **kwargs):
         pass
 
-    def _release(self):
-        pass
+    def sleep_release(self, retire_sync: bool = True):
+        self.sleep_release_calls.append(retire_sync)
 
 
 class _FakeBackend:
@@ -192,3 +194,127 @@ def test_qkv_fused_checkpoint_splitters_cover_all_parameter_kinds(monkeypatch):
     assert all(param.device.type == 'meta'
                for name, param in module.named_parameters(recurse=False)
                if name != 'bias')
+
+
+def test_tm_quant_linear_sleep_release_forwards_retire_sync(monkeypatch):
+    """TmQuantLinear.sleep_release forwards retire_sync to
+    impl.sleep_release."""
+    _patch_rank_ctx(monkeypatch, tp=1, rank=0)
+    plain = TmQuantLinear(256, 128, lane='nvfp4', bias=False,
+                          device=torch.device('cpu'), is_tp=False)
+    plain.sleep_release(level=1, retire_sync=False)
+    assert plain.impl.sleep_release_calls == [False]
+
+
+def test_tm_quant_modules_dtype_probe_cache_constraints_and_lifecycle(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+
+    import lmdeploy.pytorch.backends.cuda.tm_quant_modules as tqm
+    from lmdeploy.pytorch.backends.tm_quant_modules import LinearTmQuantBuildSpec
+
+    monkeypatch.setattr(tqm, '_quant_route_reason_cache', {})
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    current_dev = {'id': 0}
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: current_dev['id'])
+
+    seen_queries = []
+
+    class _FakeLinear:
+        device = torch.device('cpu')
+
+        def __init__(self, supported_dtypes, constraints):
+            self._supported = supported_dtypes
+            self._constraints = constraints
+
+        def get_weight_plan(self, *, weight_format, dtype, input_dtype=None):
+            seen_queries.append((current_dev['id'], dtype, input_dtype))
+            if dtype not in self._supported:
+                raise NotImplementedError(f'unsupported {dtype}')
+            return SimpleNamespace(shape_constraints=self._constraints, _dtype=dtype)
+
+        def _activate(self):
+            return nullcontext()
+
+        def get_exec_plan(self, x, weight):
+            return None
+
+        def __call__(self, x, weight, exec_plan=None):
+            return x.new_zeros((x.shape[0], 64)), None
+
+    dev_linears = {
+        0: _FakeLinear({torch.float16}, ((1, 1), (16, 8))),
+        1: _FakeLinear({torch.bfloat16}, ((128, 1), (64, 64))),
+        2: _FakeLinear({torch.float16, torch.bfloat16}, ((128, 1), (64, 64))),
+    }
+    monkeypatch.setitem(sys.modules, 'lmdeploy.turbomind.linear',
+                        SimpleNamespace(get_linear=lambda: dev_linears[current_dev['id']]))
+    monkeypatch.setitem(sys.modules, 'lmdeploy.turbomind.weight_format',
+                        SimpleNamespace(NVFP4Format=lambda **kw: kw, FP8Format=lambda **kw: kw))
+
+    # Device 0 (SM80-like): picks float16; device 1 (SM90-like): picks bfloat16 & enforces shape_constraints.
+    current_dev['id'] = 0
+    impl0 = tqm._build_linear_tm_quant(LinearTmQuantBuildSpec(64, 32, 'nvfp4', False))
+    assert impl0.preferred_dtype == torch.float16
+
+    current_dev['id'] = 1
+    with pytest.raises(RuntimeError, match='multiple of 64'):
+        tqm._build_linear_tm_quant(LinearTmQuantBuildSpec(128, 32, 'nvfp4', False))
+    with pytest.raises(RuntimeError, match='at least 128'):
+        tqm._build_linear_tm_quant(LinearTmQuantBuildSpec(64, 64, 'nvfp4', False))
+    impl1 = tqm._build_linear_tm_quant(LinearTmQuantBuildSpec(128, 64, 'nvfp4', False))
+    assert impl1.preferred_dtype == torch.bfloat16
+
+    # Device 2 (both supported): prefers caller's dtype, else float16 then bfloat16.
+    current_dev['id'] = 2
+    assert tqm._probe_lane_plan('nvfp4', None, preferred_dtype=torch.bfloat16)[1] == torch.bfloat16
+    assert tqm._probe_lane_plan('nvfp4', None)[1] == torch.float16
+
+    # ct_fp8 input_dtype: None for weight-only, float8_e4m3fn for dynamic activations.
+    seen_queries.clear()
+    current_dev['id'] = 1
+    assert tqm._quant_route_reason('ct_fp8', 1, 128, 64, dynamic_input=False) is None
+    assert tqm._quant_route_reason('ct_fp8', 1, 128, 64, dynamic_input=True) is None
+    assert [q[2] for q in seen_queries] == [None, torch.float8_e4m3fn]
+
+    # sleep_release resets _published and respects retire_sync; _ready_event waits once per stream.
+    sync_calls = []
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: sync_calls.append(1))
+    closed = []
+    fake_weight = SimpleNamespace(close=lambda: closed.append(1))
+    impl = tqm.TurbomindQuantLinearImpl(128, 64, 'nvfp4')
+    impl._linear = dev_linears[1]
+    impl._weights = [fake_weight]
+    impl._compute_dtype = torch.bfloat16
+    impl._published = True
+
+    class _FakeEvent:
+
+        def __init__(self):
+            self.waited: list[int] = []
+            self.done = False
+
+        def query(self):
+            return self.done
+
+        def wait(self, stream):
+            self.waited.append(stream.cuda_stream)
+
+    ev = _FakeEvent()
+    impl._ready_event = ev
+    s1, s2 = SimpleNamespace(cuda_stream=101), SimpleNamespace(cuda_stream=202)
+    x = torch.zeros((2, 128), dtype=torch.bfloat16)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: s1)
+    impl.forward(x)
+    impl.forward(x)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: s2)
+    impl.forward(x)
+    assert ev.waited == [101, 202]
+    ev.done = True
+    impl.forward(x)
+    assert impl._ready_event is None
+
+    impl.sleep_release(retire_sync=False)
+    assert closed == [1]
+    assert sync_calls == []
+    assert impl._published is False

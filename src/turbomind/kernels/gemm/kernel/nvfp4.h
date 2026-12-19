@@ -46,6 +46,7 @@ void pack_nvfp4(LinearWeight& linear, cudaStream_t stream)
     // Every NVFP4 family arrives with raw e4m3 scales exact-widened to half;
     // `global_scale`, when present, is untouched by packing and consumed by
     // the epilogue.
+    TM_CHECK_EQ(linear.scales.dtype(), kHalf);
     PackWeight(linear, GetImpl<Arch, WeightOrder, WeightPack, uint16_t, uint4_t>(), stream);
     PackQParams(
         linear, GetImpl<Arch, QParamOrder, QParamPack, uint16_t, uint16_t>(), QuantDesc{QuantType::kK, 16}, stream);

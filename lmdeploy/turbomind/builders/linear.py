@@ -87,6 +87,24 @@ def _dequant_linear(linear: Linear, *, dtype: torch.dtype) -> Linear:
     return Linear(tensors=new_tensors, weight_format=trivial)
 
 
+# Kinds carrying one scalar for the whole linear (the GEMM epilogue's global
+# scale): no output/input dimension, so dimension transforms must bypass them.
+_PER_TENSOR_KINDS = frozenset({'global_scale'})
+_PER_TENSOR_RTOL = 1e-5
+
+
+def _per_tensor_equal(a: Tensor, b: Tensor) -> bool:
+    """Compare two per-tensor scalars with the same tolerance as w1/w3
+    fusion."""
+    if a.numel() == 1 and b.numel() == 1:
+        af = a.float().reshape(1)
+        bf = b.float().reshape(1).to(af.device)
+        return bool(torch.allclose(af, bf, rtol=_PER_TENSOR_RTOL, atol=0))
+    if a.shape != b.shape or a.device != b.device:
+        return False
+    return bool(torch.allclose(a.float(), b.float(), rtol=_PER_TENSOR_RTOL, atol=0))
+
+
 def dequant_mixed(*linears: Linear | None, dtype: torch.dtype) -> tuple[Linear | None, ...]:
     """Dequantize linears when formats or per-tensor values differ.
 
@@ -102,7 +120,7 @@ def dequant_mixed(*linears: Linear | None, dtype: torch.dtype) -> tuple[Linear |
         if len(non_null_values) != len(values):
             scalars_match = not non_null_values
         elif non_null_values:
-            scalars_match = all(torch.equal(non_null_values[0], value) for value in non_null_values[1:])
+            scalars_match = all(_per_tensor_equal(non_null_values[0], value) for value in non_null_values[1:])
         if not scalars_match:
             break
     if len(formats) <= 1 and scalars_match:
@@ -116,10 +134,6 @@ def dequant_mixed(*linears: Linear | None, dtype: torch.dtype) -> tuple[Linear |
 # ---------------------------------------------------------------------------
 # Linear-level transform decorators
 # ---------------------------------------------------------------------------
-
-# Kinds carrying one scalar for the whole linear (the GEMM epilogue's global
-# scale): no output/input dimension, so dimension transforms must bypass them.
-_PER_TENSOR_KINDS = frozenset({'global_scale'})
 
 
 def transform_output_dim(fn):
@@ -140,9 +154,22 @@ def transform_output_dim(fn):
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
 
-        first = next(
-            v for v in bound.arguments.values() if isinstance(v, Linear)
-        )
+        linears = [v for v in bound.arguments.values() if isinstance(v, Linear)]
+        first = linears[0]
+        if len(linears) > 1:
+            for kind in _PER_TENSOR_KINDS:
+                values = [lin.tensors.get(kind) for lin in linears]
+                present = [v for v in values if v is not None]
+                if not present:
+                    continue
+                if len(present) != len(values):
+                    raise ValueError(
+                        f'{fn.__name__}: inconsistent per-tensor {kind!r} presence across Linear inputs; '
+                        'call dequant_mixed() or align global scales before combining.')
+                if not all(_per_tensor_equal(present[0], v) for v in present[1:]):
+                    raise ValueError(
+                        f'{fn.__name__}: mismatched per-tensor {kind!r} values across Linear inputs; '
+                        'call dequant_mixed() or align global scales before combining.')
         out_buckets = None
         deferred_scalar: list[str] = []
 
@@ -171,8 +198,10 @@ def transform_output_dim(fn):
             for i, item in enumerate(result):
                 out_buckets[i][kind] = item.squeeze(0) if was_1d else item
 
+        if out_buckets is None:
+            out_buckets = [{}]
         for kind in deferred_scalar:
-            for bucket in out_buckets or [{}]:
+            for bucket in out_buckets:
                 bucket[kind] = first.tensors[kind]
 
         outputs = tuple(
