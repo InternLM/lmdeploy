@@ -81,6 +81,15 @@ def test_chat_completions_accepts_null_n_as_unspecified():
     assert check_request(_request(n=None), _server_context()) == ''
 
 
+@pytest.mark.parametrize('tools, expected', [
+    (None, 'none'), ([], 'none'), ([{'type': 'function', 'function': {'name': 'lookup'}}], 'auto'),
+])
+def test_tool_choice_default_follows_request_tools(tools, expected):
+    assert _request(tools=tools).tool_choice == expected
+    for choice in ('auto', 'none', 'required'):
+        assert _request(tools=tools, tool_choice=choice).tool_choice == choice
+
+
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('names,parser_name', [
     (None, 'glm47'), ([], 'glm47'), (['other'], 'glm47'),

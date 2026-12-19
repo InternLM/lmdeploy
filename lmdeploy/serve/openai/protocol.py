@@ -5,7 +5,7 @@ import time
 from typing import Any, Literal
 
 import shortuuid
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, model_validator
 
 
 class ErrorResponse(BaseModel):
@@ -177,7 +177,8 @@ class ChatCompletionRequest(BaseModel):
     top_p: float | None = None
     tools: list[Tool] | None = Field(default=None, examples=[None])
     tool_choice: ToolChoice | AllowedToolChoice | Literal[
-        'auto', 'required', 'none'] = Field(default='auto', examples=['none'])
+        'auto', 'required', 'none'] = Field(default='none', examples=['none'],
+                                           description='Defaults to auto when tools are present, otherwise none.')
     parallel_tool_calls: bool | None = True
     logprobs: bool | None = False
     top_logprobs: int | None = None
@@ -278,6 +279,15 @@ class ChatCompletionRequest(BaseModel):
         validation_alias=AliasChoices('routed_experts_start_len', AliasPath('extra_body', 'routed_experts_start_len')),
         description='Absolute start position of returned routing rows; does not limit prefix caching.',
     )
+
+    @model_validator(mode='before')
+    @classmethod
+    def default_tool_choice(cls, data: Any) -> Any:
+        # A server-side parser does not imply the client registered tools.
+        # Preserve explicit choices, including auto with an empty allowlist.
+        if isinstance(data, dict) and data.get('tools') and 'tool_choice' not in data:
+            return {**data, 'tool_choice': 'auto'}
+        return data
 
 
 class FunctionCall(BaseModel):
