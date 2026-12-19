@@ -289,3 +289,109 @@ def test_piecewise_prepare_warmup_orders_caller_stream_inputs():
     manager.prepare('descriptor', {'input': input})
     torch.cuda.synchronize()
     assert torch.equal(runtime.warmup_copy, torch.ones_like(input))
+def test_all_sentinel_capture_replays_real_routing():
+    """T-C6-1: capture on all-sentinel routing (every route ``-1``), verify
+    zeros on sentinel replay, then replay real routing bitwise equal to eager."""
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    impl = _packed_impl(seed=29)
+    try:
+        stream = torch.cuda.Stream()
+        real_x = torch.randn(6, HIDDEN, dtype=torch.float16, device='cuda')
+        real_weights, real_ids = _routing(6, sentinel=False)
+        real = (real_x, real_weights, real_ids)
+
+        sentinel_ids = real_ids.clone()
+        sentinel_ids.fill_(-1)
+        dummy = (real_x, torch.zeros_like(real_weights), sentinel_ids)
+
+        _warm_on_stream(impl, stream, real)
+        graph, static_inputs, captured = _capture(impl, dummy, stream)
+        torch.cuda.synchronize()
+
+        for static, value in zip(static_inputs, dummy):
+            static.copy_(value)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert bool((captured == 0).all()), 'all-sentinel replay must produce zeros'
+
+        for static, value in zip(static_inputs, real):
+            static.copy_(value)
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = impl.forward(*(value.clone() for value in real))
+        assert captured.abs().sum() > 0, 'routed experts received no tokens on replay'
+        assert torch.equal(captured, eager)
+    finally:
+        impl._release()
+        torch.cuda.empty_cache()
+
+
+def test_piecewise_prepare_waits_warmup_on_caller_stream_and_passes_device(monkeypatch):
+    """T-C6-1: prepare() queries current_stream(stream.device) and orders
+    caller_stream after stream following warmup."""
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import PiecewiseGraphBuild, PiecewiseGraphManager
+
+    events = []
+    target_device = torch.device('cuda', 1)
+
+    class FakeStream:
+
+        def __init__(self, name):
+            self.name = name
+            self.device = target_device
+
+        def wait_stream(self, other):
+            events.append((self.name, 'wait', other.name))
+
+    capture = FakeStream('capture')
+    caller = FakeStream('caller')
+
+    def fake_current_stream(device=None):
+        events.append(('current_stream', device))
+        assert device == target_device
+        return caller
+
+    monkeypatch.setattr(torch.cuda, 'current_stream', fake_current_stream)
+    monkeypatch.setattr(torch.cuda, 'stream', lambda s: nullcontext())
+
+    class StubRuntime:
+
+        def get_capture_token_sizes(self):
+            return []
+
+        def get_piecewise_graph_descriptor(self, context, kwargs):
+            return 'desc'
+
+        def warmup(self, descriptor, kwargs):
+            events.append(('warmup', descriptor))
+
+        def build(self, descriptor, kwargs, bridge_pool, stream):
+            events.append(('build', stream.name))
+            return PiecewiseGraphBuild(plan='plan', output='out')
+
+        def replay(self, plan, kwargs):
+            return None
+
+    manager = PiecewiseGraphManager(StubRuntime(), stream=capture)
+    assert manager.prepare('desc', {}) == 'out'
+    assert events == [
+        ('current_stream', target_device),
+        ('capture', 'wait', 'caller'),
+        ('warmup', 'desc'),
+        ('caller', 'wait', 'capture'),
+        ('build', 'capture'),
+    ]
+
+
+def test_from_dlpack_rejects_mismatched_cuda_device():
+    """T-C6-1: _from_dlpack rejects a CUDA tensor on a different device."""
+    from types import SimpleNamespace
+
+    from lmdeploy.turbomind.linear import _from_dlpack
+
+    tensor = SimpleNamespace(device=torch.device('cuda', 1))
+    with pytest.raises(ValueError, match='Expected CUDA tensor'):
+        _from_dlpack(tensor, torch.device('cuda', 0))
