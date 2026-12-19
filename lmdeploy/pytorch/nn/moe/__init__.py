@@ -10,8 +10,8 @@ from .v4_fp4 import FusedMoEV4FP4  # noqa: F401
 
 
 def _can_skip_moe_source_scan(quant_config, prefix: str, source_prefixes: list[str]) -> bool:
-    """Return True only when no source_prefix can differ from ``prefix``'s
-    non-None quant decision."""
+    """Return True only when no source_prefix can differ from ``prefix``'s non-
+    None quant decision."""
     from lmdeploy.pytorch.config import QuantizationConfig
 
     if not prefix or type(quant_config).get_quant_method is not QuantizationConfig.get_quant_method:
