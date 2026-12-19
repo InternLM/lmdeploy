@@ -77,7 +77,8 @@ def _has_suffix(name: str, suffix: str) -> bool:
 
 
 def validate_g_idx_grouping(label: str, g_idx_run: int, g_idx_numel: int | None, k: int, g: int) -> None:
-    """Reject a sequential ``g_idx`` whose length or grouping disagrees with ``[k, g]``."""
+    """Reject a sequential ``g_idx`` whose length or grouping disagrees with
+    ``[k, g]``."""
     if g_idx_numel is not None and g_idx_numel != k:
         raise ValueError(f'{label}: g_idx length {g_idx_numel} does not match in_features {k}; '
                          'the checkpoint grouping is inconsistent.')

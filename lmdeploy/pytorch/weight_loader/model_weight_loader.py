@@ -571,7 +571,8 @@ class ModelWeightLoader:
             yield new_name, param
 
     def _get_qzeros_prefixes(self, paths) -> frozenset[str] | None:
-        """Return module prefixes known to ship a ``qzeros`` tensor, or None."""
+        """Return module prefixes known to ship a ``qzeros`` tensor, or
+        None."""
         prefix = self._prefix or ''
         weight_map = getattr(self, '_weight_map', None)
         if weight_map is not None:
@@ -635,10 +636,16 @@ class ModelWeightLoader:
         ct_state = new_ct_normalize_state() if run_ct else None
         gptq_state = new_gptq_normalize_state() if run_gptq else None
         known_qzeros_prefixes = self._get_qzeros_prefixes(paths) if (run_gptq and sym) else None
+        ct_kwargs = {}
+        if run_ct:
+            import inspect
+
+            if 'clone_staged' in inspect.signature(normalize_ct_weights).parameters:
+                ct_kwargs['clone_staged'] = False
         for path in tqdm(paths, desc='Loading weights from safetensors', disable=disable_tqdm):
             weights_iterator = self._get_weights_iterator(path)
             if run_ct:
-                weights_iterator = normalize_ct_weights(weights_iterator, ct_state, clone_staged=False)
+                weights_iterator = normalize_ct_weights(weights_iterator, ct_state, **ct_kwargs)
             elif run_gptq:
                 weights_iterator = normalize_gptq_weights(
                     weights_iterator,

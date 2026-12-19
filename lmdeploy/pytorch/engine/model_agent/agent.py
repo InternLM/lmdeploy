@@ -2105,15 +2105,16 @@ class BaseModelAgent:
             # One staging state per destination spans the whole update
             # transaction: a module may arrive split across buckets, and each
             # destination must only see its own stream. Hot-update buckets may
-            # alias reused IPC buffers, so clone_staged=True ensures staged
-            # tensors own their storage. _finalize_updated_weights validates
-            # the leftovers and resets the states when the update finishes.
+            # alias reused IPC buffers, so shared-state normalization clones
+            # staged tensors by default (explicitly via clone_staged=True for
+            # GPTQ). _finalize_updated_weights validates the leftovers and
+            # resets the states when the update finishes.
             quant_config = self._update_quant_config(tag)
             if getattr(quant_config, 'quant_method', None) == 'compressed-tensors':
                 if self._ct_normalize_state is None:
                     self._ct_normalize_state = {}
                 ct_state = self._ct_normalize_state.setdefault(tag, new_ct_normalize_state())
-                renamed = normalize_ct_weights(weights, ct_state, clone_staged=True)
+                renamed = normalize_ct_weights(weights, ct_state)
             else:
                 if self._gptq_normalize_state is None:
                     self._gptq_normalize_state = {}
