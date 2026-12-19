@@ -1,0 +1,465 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
+import multiprocessing as mp
+import os
+import signal
+import warnings
+from collections import deque
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+import torch
+
+from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+from lmdeploy.pytorch.engine.executor.ray_local_ipc import (
+    LocalIPCServer,
+    LocalIPCWorker,
+    fast_dumps,
+    fast_loads,
+    is_local_ipc_supported,
+)
+from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
+from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
+
+
+def test_fast_dumps_loads_tensors_and_edge_cases():
+    payload = {
+        'f32': torch.randn(3, 4),
+        'f16': torch.randn(2, 5, dtype=torch.float16),
+        'bf16': torch.randn(2, 6, dtype=torch.bfloat16),
+        'i64': torch.tensor([10, 20, 30], dtype=torch.int64),
+        'i32': torch.arange(16, dtype=torch.int32).reshape(1, 16),
+        'bool': torch.tensor([True, False]),
+        'scalar': torch.tensor(42),
+        'empty': torch.empty(0, dtype=torch.bfloat16),
+        'non_contig': torch.arange(12).reshape(3, 4).t(),
+        'view': torch.arange(10)[2:6],
+        'grad': torch.randn(2, requires_grad=True),
+        'np': np.array([1, 2, 3], dtype=np.int32),
+        'out': BatchedOutputs(
+            next_token_ids=torch.tensor([7]),
+            stopped=torch.tensor([False]),
+            logits=torch.randn(1, 8, dtype=torch.bfloat16),
+            ssm_state_access_id=9,
+        ),
+    }
+    raw = fast_dumps(payload)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        restored = fast_loads(raw)
+    non_writable = [w for w in caught if 'not writable' in str(w.message)]
+    assert not non_writable
+
+    for key in ('f32', 'f16', 'bf16', 'i64', 'i32', 'bool', 'scalar', 'empty', 'non_contig', 'view'):
+        assert isinstance(restored[key], torch.Tensor)
+        assert restored[key].dtype == payload[key].dtype
+        assert restored[key].shape == payload[key].shape
+        assert torch.equal(restored[key], payload[key])
+    assert restored['grad'].requires_grad
+    assert torch.equal(restored['grad'].detach(), payload['grad'].detach())
+    assert np.array_equal(restored['np'], payload['np'])
+    assert restored['out'].ssm_state_access_id == 9
+    assert torch.equal(restored['out'].logits, payload['out'].logits)
+
+
+def test_fast_dumps_cloudpickle_fallback_for_lambda():
+    pytest.importorskip('cloudpickle')
+    fn = lambda x: x + 3  # noqa: E731
+    restored = fast_loads(fast_dumps({'fn': fn, 't': torch.tensor([1, 2])}))
+    assert restored['fn'](4) == 7
+    assert restored['t'].tolist() == [1, 2]
+
+
+def test_fast_dumps_cloudpickle_fallback_for_main_and_conj_neg():
+    pytest.importorskip('cloudpickle')
+
+    class _MainCallable:
+        def __call__(self, x):
+            return x * 2
+
+    _MainCallable.__module__ = '__main__'
+    obj = _MainCallable()
+    raw = fast_dumps({'fn': obj, 'conj': torch.tensor([1 + 2j]).conj(), 'neg': torch.tensor([1.0, -2.0]).neg()})
+    restored = fast_loads(raw)
+    assert restored['fn'](5) == 10
+    assert torch.equal(restored['conj'], torch.tensor([1 - 2j]))
+    assert torch.equal(restored['neg'], torch.tensor([-1.0, 2.0]))
+
+
+def _echo_worker_proc(sock_path, rank, token, epoch, ready_q, mode='echo'):
+    async def _run():
+        in_q: asyncio.Queue = asyncio.Queue()
+
+        def on_input(payload):
+            in_q.put_nowait(payload)
+
+        async def get_output():
+            item = await in_q.get()
+            if mode == 'fail':
+                raise ValueError('boom from worker')
+            if item.get('leader_only') and rank != 0:
+                await asyncio.sleep(10)
+            return {
+                'rank': rank,
+                'seq': item['seq'],
+                'tensor': item.get('tensor'),
+            }
+
+        worker = LocalIPCWorker(sock_path, rank, token, epoch, on_input=on_input, get_output=get_output)
+        ready_q.put((rank, os.getpid()))
+        try:
+            while not worker._closed:
+                await asyncio.sleep(0.05)
+        finally:
+            await worker.close()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_inline_large_shm_and_no_leak():
+    ctx = mp.get_context('spawn')
+    tp = 2
+    server = LocalIPCServer(tp)
+    sock_path, token = server.prepare_listen()
+    sock_dir = os.path.dirname(sock_path)
+    ready_q = ctx.Queue()
+    shm_before = {name for name in os.listdir('/dev/shm') if not name.startswith('sem.mp-')}
+    procs = [
+        ctx.Process(target=_echo_worker_proc, args=(sock_path, r, token, server.epoch, ready_q)) for r in range(tp)
+    ]
+    for p in procs:
+        p.start()
+    try:
+        server.accept_all(token, lambda: [ready_q.get(timeout=10) for _ in range(tp)], timeout=10.0)
+        # Listening socket directory is removed immediately after accept.
+        assert not os.path.exists(sock_dir)
+
+        async def _run():
+            # Small inline payload (<= 64 KiB)
+            small_t = torch.tensor([1, 2, 3], dtype=torch.int64)
+            server.send_all({'seq': 1, 'tensor': small_t})
+            outs = await asyncio.gather(*[asyncio.wait_for(server.get(r), timeout=5.0) for r in range(tp)])
+            for r, out in enumerate(outs):
+                assert out['rank'] == r and out['seq'] == 1
+                assert torch.equal(out['tensor'], small_t)
+
+            # Large payload (> 64 KiB) -> SCM_RIGHTS anonymous SHM file shared across workers
+            big_t = torch.randn(512, 512, dtype=torch.bfloat16)  # 512 KiB
+            server.send_all({'seq': 2, 'tensor': big_t})
+            outs = await asyncio.gather(*[asyncio.wait_for(server.get(r), timeout=5.0) for r in range(tp)])
+            for r, out in enumerate(outs):
+                assert out['rank'] == r and out['seq'] == 2
+                assert out['tensor'].dtype == torch.bfloat16
+                assert torch.equal(out['tensor'], big_t)
+
+            # Epoch bump drops stale outputs buffered before sleep/wakeup
+            server.send_all({'seq': 3, 'tensor': small_t})
+            await asyncio.sleep(0.05)
+            new_epoch = server.bump_epoch()
+            assert new_epoch == 2
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(server.get(0), timeout=0.05)
+
+        asyncio.run(_run())
+    finally:
+        server.close()
+        for p in procs:
+            p.join(timeout=5)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=2)
+
+    shm_after = {name for name in os.listdir('/dev/shm') if not name.startswith('sem.mp-')}
+    assert shm_after == shm_before
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_worker_sigkill_and_error_fail_waiters():
+    ctx = mp.get_context('spawn')
+
+    # Case 1: worker killed while driver waits in get()
+    server = LocalIPCServer(1)
+    sock_path, token = server.prepare_listen()
+    ready_q = ctx.Queue()
+    p = ctx.Process(target=_echo_worker_proc, args=(sock_path, 0, token, server.epoch, ready_q))
+    p.start()
+    try:
+        pids = []
+        server.accept_all(token, lambda: pids.append(ready_q.get(timeout=10)[1]), timeout=10.0)
+
+        async def _run_kill():
+            task = asyncio.create_task(server.get(0))
+            await asyncio.sleep(0.02)
+            os.kill(pids[0], signal.SIGKILL)
+            with pytest.raises(RuntimeError, match='disconnected|closed'):
+                await asyncio.wait_for(task, timeout=2.0)
+
+        asyncio.run(_run_kill())
+    finally:
+        server.close()
+        p.join(timeout=5)
+
+    # Case 2: worker raises inside get_output()
+    server2 = LocalIPCServer(1)
+    sock_path2, token2 = server2.prepare_listen()
+    ready_q2 = ctx.Queue()
+    p2 = ctx.Process(target=_echo_worker_proc, args=(sock_path2, 0, token2, server2.epoch, ready_q2, 'fail'))
+    p2.start()
+    try:
+        server2.accept_all(token2, lambda: ready_q2.get(timeout=10), timeout=10.0)
+
+        async def _run_err():
+            server2.send_all({'seq': 1})
+            with pytest.raises(RuntimeError, match='boom from worker'):
+                await asyncio.wait_for(server2.get(0), timeout=2.0)
+
+        asyncio.run(_run_err())
+    finally:
+        server2.close()
+        p2.join(timeout=5)
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_connect_failure_and_ray_executor_fallback(monkeypatch):
+    pytest.importorskip('ray')
+    from lmdeploy.pytorch.engine.executor import ray_executor as mod
+
+    # 1. Disabled via env
+    ex = mod.RayExecutor.__new__(mod.RayExecutor)
+    ex.workers = [Mock()]
+    ex._local_ipc = None
+    monkeypatch.setattr(mod._envs, 'ray_local_ipc', False)
+    ex._try_start_local_ipc()
+    assert ex._local_ipc is None
+
+    # 2. Multi-node workers
+    monkeypatch.setattr(mod._envs, 'ray_local_ipc', True)
+    monkeypatch.setattr(mod.ray.util, 'get_node_ip_address', lambda: '10.0.0.1')
+    monkeypatch.setattr(mod.ray, 'get', lambda refs, timeout=None: ['10.0.0.1', '10.0.0.2'])
+    ex.workers = [Mock(), Mock()]
+    ex._try_start_local_ipc()
+    assert ex._local_ipc is None
+
+    # 3. Same-node IP but attach_local_ipc fails (e.g. separate /tmp mount namespace)
+    calls = {'n': 0}
+
+    def _ray_get(refs, timeout=None):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return ['10.0.0.1', '10.0.0.1']
+        if calls['n'] == 2:
+            raise OSError('No such file or directory')
+        return [None, None]
+
+    monkeypatch.setattr(mod.ray, 'get', _ray_get)
+    ex._try_start_local_ipc()
+    assert ex._local_ipc is None
+    assert calls['n'] == 3  # detach_local_ipc called for cleanup
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_ray_executor_local_ipc_compact_and_leader_paths():
+    pytest.importorskip('ray')
+    from lmdeploy.pytorch.engine.executor.ray_executor import RayExecutor
+
+    class _FakeIPC:
+
+        def __init__(self, outputs_per_rank):
+            self.sent = []
+            self.queues = [deque(outs) for outs in outputs_per_rank]
+            self.gets = [0] * len(outputs_per_rank)
+
+        def send_all(self, payload):
+            self.sent.append(payload)
+
+        async def get(self, rank):
+            self.gets[rank] += 1
+            return self.queues[rank].popleft()
+
+    ex = RayExecutor.__new__(RayExecutor)
+    ex.workers = [object(), object()]
+    ex._output_steps = deque()
+    ex._kv_output_aggregator = KVConnectorOutputAggregator(2)
+    ex._local_ipc = _FakeIPC([
+        [
+            BatchedOutputs(torch.tensor([11]), torch.tensor([False]), ssm_state_access_id=None),
+            BatchedOutputs(torch.tensor([22]), torch.tensor([False]), ssm_state_access_id=5),
+        ],
+        [
+            BatchedOutputs(None, None, ssm_state_access_id=5),
+        ],
+    ])
+
+    async def _run():
+        # Legacy step -> leader only
+        await ex.forward_async({'inputs': None})
+        out1 = await ex.get_output_async()
+        assert out1.next_token_ids.tolist() == [11]
+        assert ex._local_ipc.gets == [1, 0]
+
+        # Compact step -> all ranks
+        await ex.forward_async({'inputs': None, 'cache_inputs': CacheCheckpointInputs(ssm_state_access_id=5)})
+        out2 = await ex.get_output_async()
+        assert out2.next_token_ids.tolist() == [22]
+        assert out2.ssm_state_access_id == 5
+        assert ex._local_ipc.gets == [2, 1]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_worker_pause_and_resume_epoch():
+    async def _run():
+        server = LocalIPCServer(1)
+        sock_path, token = server.prepare_listen()
+        received = []
+        out_q: asyncio.Queue = asyncio.Queue()
+        worker_holder = {}
+
+        def _connect():
+            pass
+
+        async def _setup():
+            # Use a separate thread to run server.accept_all while worker connects on loop
+            loop = asyncio.get_running_loop()
+            fut = loop.run_in_executor(None, server.accept_all, token, _connect, 5.0)
+            await asyncio.sleep(0.02)
+            worker_holder['w'] = LocalIPCWorker(
+                sock_path, 0, token, 1,
+                on_input=received.append,
+                get_output=out_q.get,
+            )
+            await fut
+
+        await _setup()
+        w = worker_holder['w']
+        try:
+            server.send_all('msg1')
+            out_q.put_nowait('out1')
+            assert await asyncio.wait_for(server.get(0), timeout=2.0) == 'out1'
+            assert received == ['msg1']
+
+            # Simulate sleep
+            new_epoch = server.bump_epoch()
+            await w.pause()
+            # Late message sent under epoch 2 while paused must be ignored
+            server.send_all('ignored_while_paused')
+            await asyncio.sleep(0.03)
+            assert received == ['msg1']
+
+            # Resume under new epoch
+            await w.resume(new_epoch)
+            server.send_all('msg2')
+            out_q.put_nowait('out2')
+            assert await asyncio.wait_for(server.get(0), timeout=2.0) == 'out2'
+            assert received == ['msg1', 'msg2']
+        finally:
+            await w.close()
+            server.close()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_on_input_error_and_stale_epoch_error():
+    async def _run():
+        server = LocalIPCServer(1)
+        sock_path, token = server.prepare_listen()
+        out_q: asyncio.Queue = asyncio.Queue()
+        worker_holder = {}
+
+        def _bad_input(payload):
+            raise RuntimeError(f'bad input: {payload}')
+
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(None, server.accept_all, token, lambda: None, 5.0)
+        await asyncio.sleep(0.02)
+        worker_holder['w'] = LocalIPCWorker(sock_path, 0, token, 1, on_input=_bad_input, get_output=out_q.get)
+        await fut
+        w = worker_holder['w']
+        try:
+            # Error frame from epoch 1 must still surface even if driver bumps to epoch 2 right after.
+            server.send_all('poison')
+            server.bump_epoch()
+            with pytest.raises(RuntimeError, match='bad input: poison'):
+                await asyncio.wait_for(server.get(0), timeout=2.0)
+        finally:
+            await w.close()
+            server.close()
+
+    asyncio.run(_run())
+
+
+def test_ray_executor_failed_sleep_keeps_epoch():
+    pytest.importorskip('ray')
+    from lmdeploy.pytorch.engine.executor.ray_executor import RayExecutor
+
+    ex = RayExecutor.__new__(RayExecutor)
+    ex._output_steps = deque([(False, None)])
+    ex._kv_output_aggregator = KVConnectorOutputAggregator(1)
+    ipc = Mock(epoch=3)
+    ex._local_ipc = ipc
+
+    async def _fail_sleep(method, args):
+        raise RuntimeError('sleep failed')
+
+    ex.collective_rpc_async = _fail_sleep
+    with pytest.raises(RuntimeError, match='sleep failed'):
+        asyncio.run(ex.sleep(1))
+    ipc.bump_epoch.assert_not_called()
+    assert len(ex._output_steps) == 1
+
+
+def test_ray_worker_wrapper_sleep_resumes_local_ipc_on_early_failure():
+    pytest.importorskip('ray')
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from lmdeploy.pytorch.engine.executor.ray_executor import RayWorkerWrapper
+
+    wrapper = RayWorkerWrapper.__new__(RayWorkerWrapper)
+    ipc = SimpleNamespace(epoch=4, pause=AsyncMock(), resume=AsyncMock())
+    wrapper._local_ipc = ipc
+    wrapper.model_agent = SimpleNamespace(
+        state=SimpleNamespace(is_sleeping=False),
+        sleep=AsyncMock(side_effect=NotImplementedError('memdecode unsupported')),
+    )
+
+    with pytest.raises(NotImplementedError, match='memdecode unsupported'):
+        asyncio.run(wrapper.sleep(1))
+    ipc.pause.assert_awaited_once_with()
+    ipc.resume.assert_awaited_once_with(4)
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_send_all_propagates_cross_loop_error():
+    server = LocalIPCServer(1)
+    loop1 = asyncio.new_event_loop()
+    try:
+        server.ensure_loop(loop1)
+
+        async def _send_on_other_loop():
+            server.send_all('hello')
+
+        with pytest.raises(RuntimeError, match='cannot be moved across event loops'):
+            asyncio.run(_send_on_other_loop())
+    finally:
+        server.close()
+        loop1.close()
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_prepare_listen_handles_long_tmpdir(monkeypatch):
+    import tempfile
+
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: '/tmp/' + 'a' * 120)
+    server = LocalIPCServer(1)
+    try:
+        sock_path, token = server.prepare_listen()
+        assert len(sock_path.encode('utf-8')) < 104
+        assert len(token) == 16
+        assert os.path.exists(sock_path)
+    finally:
+        server.close()

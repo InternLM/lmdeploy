@@ -26,6 +26,7 @@ from lmdeploy.utils import get_logger, get_model, get_runai_model_uri, try_impor
 from .base import ExecutorBase, _WorkerCachePlanSizes
 from .base_worker import WorkerWrapperBase
 from .dist_utils import find_available_port
+from .ray_local_ipc import LocalIPCServer, LocalIPCWorker, is_local_ipc_supported
 
 logger = get_logger('lmdeploy')
 
@@ -187,6 +188,7 @@ class RayWorkerWrapper(WorkerWrapperBase):
         )
         self.node_ip = ray.util.get_node_ip_address()
         self._remote_logger = RemoteLogger()
+        self._local_ipc: LocalIPCWorker | None = None
 
     def common_prefill_budget(self, local_budget: int) -> int:
         # Ray DP frontends calibrate their workers independently. All EP ranks
@@ -263,8 +265,61 @@ class RayWorkerWrapper(WorkerWrapperBase):
         """Remote log end."""
         return self._remote_logger.end(handle)
 
+    async def attach_local_ipc(self, sock_path: str, rank: int, token: bytes, epoch: int):
+        """Attach the worker to the driver's same-node AF_UNIX data plane."""
+        await self.detach_local_ipc()
+        self._local_ipc = LocalIPCWorker(
+            sock_path=sock_path,
+            rank=rank,
+            token=token,
+            epoch=epoch,
+            on_input=self.model_agent.set_forward_inputs,
+            get_output=self.model_agent.get_output_async,
+        )
+
+    async def resume_local_ipc(self, epoch: int):
+        """Resume local IPC input handling and output push after wakeup."""
+        if self._local_ipc is not None:
+            await self._local_ipc.resume(epoch)
+
+    async def detach_local_ipc(self):
+        """Detach and close the worker's local IPC endpoint."""
+        local_ipc = self._local_ipc
+        if local_ipc is not None:
+            self._local_ipc = None
+            await local_ipc.close()
+
+    async def sleep(self, level: int = 1):
+        """Pause local IPC output push before putting the model agent to sleep."""
+        local_ipc = self._local_ipc
+        if local_ipc is not None:
+            await local_ipc.pause()
+        try:
+            await super().sleep(level)
+        except BaseException:
+            state = getattr(self.model_agent, 'state', None)
+            if local_ipc is not None and self._local_ipc is local_ipc and not getattr(state, 'is_sleeping', False):
+                with contextlib.suppress(BaseException):
+                    await local_ipc.resume(local_ipc.epoch)
+            raise
+
+    async def stop_async(self):
+        """Close local IPC before cancelling model agent tasks."""
+        await self.detach_local_ipc()
+        await super().stop_async()
+
+    def release(self):
+        """Close local IPC and release model agent resources."""
+        if self._local_ipc is not None:
+            self._local_ipc.close_nowait()
+            self._local_ipc = None
+        super().release()
+
     def exit(self):
         """Exit actor."""
+        if self._local_ipc is not None:
+            self._local_ipc.close_nowait()
+            self._local_ipc = None
         ray.actor.exit_actor()
 
 
@@ -357,6 +412,7 @@ class RayExecutor(ExecutorBase):
             logger.info('Init ray workers.')
             self.workers = self._init_workers_ray(placement_group, worker_kwargs)
             self.dag = None
+            self._local_ipc: LocalIPCServer | None = None
             self._prefetch_task: asyncio.Task = None
             self.remote_outs: asyncio.Queue = None
             # Forwards and outputs are consumed in FIFO order. Remember which
@@ -389,6 +445,7 @@ class RayExecutor(ExecutorBase):
                 with contextlib.suppress(Exception):
                     ray.kill(worker)
             with contextlib.suppress(Exception):
+                self._close_local_ipc()
                 self.ray_ctx.shutdown()
             raise
 
@@ -494,16 +551,24 @@ class RayExecutor(ExecutorBase):
     async def sleep(self, level: int = 1):
         """Sleep."""
         await self.collective_rpc_async('sleep', (level, ))
-        # Workers drain their queues while sleeping, so their driver-side step
-        # markers and partially aggregated completions are stale as well.
+        # Workers pause their IPC push loops and drain their queues while
+        # sleeping. Advance the epoch only after sleep succeeds so a failed RPC
+        # cannot desynchronize driver and worker epochs, and drop any stale
+        # frames already buffered on the driver socket.
         self._output_steps.clear()
         self._kv_output_aggregator.clear()
+        local_ipc = getattr(self, '_local_ipc', None)
+        if local_ipc is not None:
+            local_ipc.bump_epoch()
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
         if tags is None or 'kv_cache' in tags:
             self.update_configs()
         self.collective_rpc('wakeup', (tags, ))
+        local_ipc = getattr(self, '_local_ipc', None)
+        if local_ipc is not None and (tags is None or 'kv_cache' in tags):
+            self.collective_rpc('resume_local_ipc', (local_ipc.epoch, ))
 
     def get_input_processor(self):
         """Build cache engine."""
@@ -519,13 +584,55 @@ class RayExecutor(ExecutorBase):
         except BaseException:
             logger.debug(f'{task.get_name()} task failed.')
 
+    def _try_start_local_ipc(self):
+        """Attach a same-node AF_UNIX data plane when all workers share the driver host."""
+        self._close_local_ipc()
+        if not _envs.ray_local_ipc or not is_local_ipc_supported() or not self.workers:
+            return
+        try:
+            driver_ip = ray.util.get_node_ip_address()
+            worker_ips = ray.get([worker.get_node_ip.remote() for worker in self.workers], timeout=10.0)
+        except Exception as exc:
+            logger.debug('Skipping Ray local IPC (could not query node IPs): %s', exc)
+            return
+        if any(ip != driver_ip for ip in worker_ips):
+            logger.info('Ray workers span multiple nodes; keeping Ray RPC data plane.')
+            return
+        server = LocalIPCServer(len(self.workers))
+        try:
+            sock_path, token = server.prepare_listen()
+            server.accept_all(
+                token,
+                lambda: ray.get([
+                    worker.attach_local_ipc.remote(sock_path, rank, token, server.epoch)
+                    for rank, worker in enumerate(self.workers)
+                ], timeout=10.0),
+            )
+        except Exception as exc:
+            logger.warning('Failed to establish Ray local IPC (%s); falling back to Ray RPC.', exc)
+            server.close()
+            with contextlib.suppress(Exception):
+                ray.get([worker.detach_local_ipc.remote() for worker in self.workers], timeout=5.0)
+            return
+        self._local_ipc = server
+        logger.info('Enabled RayExecutor local AF_UNIX IPC for %d local worker(s).', len(self.workers))
+
+    def _close_local_ipc(self):
+        """Close the driver-side local IPC server if active."""
+        local_ipc = getattr(self, '_local_ipc', None)
+        if local_ipc is not None:
+            self._local_ipc = None
+            local_ipc.close()
+
     def start(self, forward_event: asyncio.Event):
         """Start engine loop."""
         self.forward_event = forward_event
         self.collective_rpc('start')
+        self._try_start_local_ipc()
 
         self.remote_outs = asyncio.Queue()
-        logger.info('Starting async task RayPrefetchOutput loop.')
+        if getattr(self, '_local_ipc', None) is None:
+            logger.info('Starting async task RayPrefetchOutput loop.')
 
     async def wait_tasks(self):
         """Wait tasks."""
@@ -573,6 +680,9 @@ class RayExecutor(ExecutorBase):
         # coordinated shutdown across multiple dp ranks is non-trivial, especially
         # when some ranks may have already failed. The explicit stop_async RPC is
         # therefore only issued when dp == 1.
+        local_ipc = getattr(self, '_local_ipc', None)
+        if local_ipc is not None:
+            local_ipc.mark_closing()
         if self.dp == 1:
             try:
                 # add timeout might disable dump profile
@@ -581,6 +691,7 @@ class RayExecutor(ExecutorBase):
             except ray.exceptions.ActorDiedError:
                 logger.info('RayExecutor worker has been killed before finish stop_async.')
             logger.debug('RayExecutor workers stopped.')
+        self._close_local_ipc()
         if self._prefetch_task is not None:
             self._prefetch_task.cancel()
 
@@ -594,6 +705,9 @@ class RayExecutor(ExecutorBase):
         if _envs.ray_timeline_enable:
             ray.timeline(_envs.ray_timeline_output_path)
 
+        local_ipc = getattr(self, '_local_ipc', None)
+        if local_ipc is not None:
+            local_ipc.mark_closing()
         if self.dp == 1:
             release_timeout = self._get_worker_release_timeout(self.cache_config)
             try:
@@ -621,6 +735,7 @@ class RayExecutor(ExecutorBase):
                     )
             [ray.kill(worker) for worker in self.workers]
 
+        self._close_local_ipc()
         self.ray_ctx.shutdown()
 
     def terminate(self):
@@ -628,6 +743,7 @@ class RayExecutor(ExecutorBase):
         established."""
         for worker in self.workers:
             ray.kill(worker, no_restart=True)
+        self._close_local_ipc()
         self.ray_ctx.shutdown()
 
     def _compile_dag(self):
@@ -642,33 +758,36 @@ class RayExecutor(ExecutorBase):
 
     async def forward_async(self, inputs):
         """Start forward."""
+        local_ipc = getattr(self, '_local_ipc', None)
+        if local_ipc is not None:
+            local_ipc.send_all(inputs)
+        else:
+            if self.dag is None:
+                self.dag = self._compile_dag()
+                self._prev_inputs = None
+                self._prev_out = None
 
-        if self.dag is None:
-            self.dag = self._compile_dag()
-            self._prev_inputs = None
-            self._prev_out = None
-
-        if self._prev_out is not None:
-            try:
-                # Await (instead of blocking ray.get) so the engine event loop is yielded while the
-                # previous forward runs. Blocking here stalls the whole loop, starving co-located
-                # async tasks such as the health probe.
-                await asyncio.gather(*self._prev_out)
-            except (SystemExit, ray.exceptions.RayActorError):
-                logger.error('Ray worker exited.')
-                raise
-            finally:
-                # free ray.put inputs
+            if self._prev_out is not None:
                 try:
-                    ray.internal.free(self._prev_inputs, local_only=False)
-                except Exception as e:
-                    logger.warning(f'Free input ref failed: {e}')
+                    # Await (instead of blocking ray.get) so the engine event loop is yielded while the
+                    # previous forward runs. Blocking here stalls the whole loop, starving co-located
+                    # async tasks such as the health probe.
+                    await asyncio.gather(*self._prev_out)
+                except (SystemExit, ray.exceptions.RayActorError):
+                    logger.error('Ray worker exited.')
+                    raise
+                finally:
+                    # free ray.put inputs
+                    try:
+                        ray.internal.free(self._prev_inputs, local_only=False)
+                    except Exception as e:
+                        logger.warning(f'Free input ref failed: {e}')
 
-        self._prev_inputs = ray.put(inputs)
-        # non-compiled dag would add input object ref, and the ref can not be released in python
-        self._prev_out = [
-            worker.forward_async.remote(self._prev_inputs) for worker in self.workers
-        ]
+            self._prev_inputs = ray.put(inputs)
+            # non-compiled dag would add input object ref, and the ref can not be released in python
+            self._prev_out = [
+                worker.forward_async.remote(self._prev_inputs) for worker in self.workers
+            ]
         cache_inputs = inputs.get('cache_inputs')
         access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
         collect_ranks = inputs.get('kv_connector_metadata') is not None or (cache_inputs is not None
@@ -677,18 +796,25 @@ class RayExecutor(ExecutorBase):
 
     async def get_output_async(self):
         """Get output async."""
+        local_ipc = getattr(self, '_local_ipc', None)
         connector_step, access_id = self._output_steps.popleft()
         if not connector_step and access_id is None:
-            ret = await self.workers[0].get_outputs.remote()
+            if local_ipc is not None:
+                ret = await local_ipc.get(0)
+            else:
+                ret = (await self.workers[0].get_outputs.remote()).to_tensor()
             if ret.ssm_state_access_id is not None:
                 raise RuntimeError('Unexpected compact completion on a legacy worker step.')
-            return ret.to_tensor()
+            return ret
 
-        outputs = await asyncio.gather(*[
-            worker.get_outputs.remote()
-            for worker in self.workers
-        ])
-        outputs = [output.to_tensor() for output in outputs]
+        if local_ipc is not None:
+            outputs = list(await asyncio.gather(*[local_ipc.get(rank) for rank in range(len(self.workers))]))
+        else:
+            outputs = await asyncio.gather(*[
+                worker.get_outputs.remote()
+                for worker in self.workers
+            ])
+            outputs = [output.to_tensor() for output in outputs]
         if any(output.ssm_state_access_id != access_id for output in outputs):
             raise RuntimeError('Compact access completion identity mismatch across workers.')
         # Each worker get_outputs has crossed its own CUDA event. Return the
