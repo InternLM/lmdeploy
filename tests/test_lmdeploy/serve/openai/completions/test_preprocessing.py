@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from fastapi import APIRouter
 
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
-from lmdeploy.serve.openai.endpoints.completions import register
+from lmdeploy.serve.openai.endpoints.completions import check_request, register
 from lmdeploy.serve.openai.protocol import CompletionRequest
 
 
@@ -34,6 +34,23 @@ class _RawRequest:
 
     async def is_disconnected(self):
         return False
+
+
+def test_streaming_logprobs_are_rejected_before_generation():
+    context = SimpleNamespace(engine_config=SimpleNamespace(logprobs_mode='raw_logprobs'),
+                              session_manager=_SessionManager(),
+                              async_engine=SimpleNamespace(model_name='fake-model'))
+    request = CompletionRequest(model='fake-model', prompt='hi', stream=True, logprobs=1)
+    router = APIRouter()
+    register(router, context)
+    response = asyncio.run(router.routes[0].endpoint(request, _RawRequest()))
+    assert response.status_code == 400
+    assert 'not supported' in response.body.decode()
+    request.logprobs = None
+    assert check_request(request, context) == ''
+    request.stream = False
+    request.logprobs = 1
+    assert check_request(request, context) == ''
 
 
 def test_multi_prompt_preprocessing_is_concurrent_and_fails_as_one_request():

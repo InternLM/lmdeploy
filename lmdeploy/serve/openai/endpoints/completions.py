@@ -161,6 +161,9 @@ def check_request(request: CompletionRequest, server_context) -> str:
     except AttributeError:
         pass
 
+    if request.stream and (request.logprobs or 0) > 0:
+        return 'Streaming completions with logprobs are not supported.'
+
     if session_manager.has(request.session_id):
         return f'The session_id {request.session_id!r} is occupied.'
 
