@@ -1172,3 +1172,71 @@ class TestPagedAttentionFP16vsQuant42(TestPagedAttentionBase):
         # Note: SNR is low due to scale differences between FP16 and quant42
         # (quant42 outputs in original domain after inverse rotation, but with different scale)
         # The important thing is that cosine similarity is high
+
+
+class TestPagedAttentionReduceEdgeCases:
+
+    @staticmethod
+    def _run_reduce(acc, out, sinks=None, lse=None, seqlens=None, hadamard=False):
+        from lmdeploy.pytorch.kernels.cuda.pagedattention import _fused_reduce_hadamard_kernel, _reduce_split_kernel
+        b, h, k, d = acc.shape[0], acc.shape[1], acc.shape[2], out.shape[-1]
+        pdl = torch.cuda.get_device_capability()[0] >= 9
+        st = (acc.stride(2), acc.stride(0), acc.stride(1), acc.stride(3), *out.stride())
+        if hadamard:
+            _fused_reduce_hadamard_kernel[(h, b)](acc, out, sinks, *st, d, k, d, int(math.log2(d)), pdl, num_warps=2)
+        else:
+            _reduce_split_kernel[(h, b)](acc, out, sinks, lse, seqlens, *st, d, k, d, pdl, h, 1, num_warps=2)
+
+    def test_reduce_all_masked_splits_no_nan(self):
+        acc = torch.zeros((1, 2, 4, 130), device='cuda', dtype=torch.float32)
+        acc[..., 128] = -float('inf')
+        out, lse = torch.ones((1, 2, 128), device='cuda', dtype=torch.float16), torch.zeros((1, 2), device='cuda')
+        seqlens = torch.tensor([4], device='cuda', dtype=torch.int32)
+        for lse_arg, hadamard in ((None, False), (lse, False), (None, True)):
+            out.fill_(1.0)
+            self._run_reduce(acc, out, lse=lse_arg, seqlens=seqlens, hadamard=hadamard)
+            assert not out.isnan().any() and (out == 0).all()
+        assert (lse == -float('inf')).all()
+
+    def test_empty_cache_seqlens_zero_output(self):
+        from lmdeploy.pytorch.kernels.cuda.pagedattention import _get_split_k, flash_attn_with_kvcache
+        acc, out = torch.full((1, 2, 4, 66), 5.0).cuda(), torch.ones((1, 2, 64), dtype=torch.half).cuda()
+        empty = torch.zeros((1, ), device='cuda', dtype=torch.int32)
+        self._run_reduce(acc, out, seqlens=empty)
+        assert (out == 0).all()
+        dirty = torch.full((1, 2, _get_split_k(torch.cuda.current_device(), 2, 1, 4), 130), 5.0, device='cuda')
+        del dirty
+        out_tq = flash_attn_with_kvcache(
+            torch.ones((1, 2, 128), device='cuda', dtype=torch.half),
+            torch.zeros((1, 16, 2, 64), device='cuda', dtype=torch.uint8),
+            torch.zeros((1, 16, 2, 32), device='cuda', dtype=torch.uint8),
+            cache_seqlens=empty, page_table=torch.zeros((1, 1), device='cuda', dtype=torch.int32),
+            k_scales_zeros=torch.ones((1, 16, 2, 2), device='cuda', dtype=torch.half),
+            v_scales_zeros=torch.ones((1, 16, 2, 1), device='cuda', dtype=torch.half),
+            quant_policy=QuantPolicy.TURBO_QUANT)
+        assert not out_tq.isnan().any() and (out_tq == 0).all()
+
+    def test_sink_extreme_score_gap_no_overflow(self):
+        from lmdeploy.pytorch.kernels.cuda.pagedattention import flash_attn_with_kvcache
+        sinks = torch.tensor([0.0, 0.0, 1.5], device='cuda')
+        seqlens = torch.tensor([4], device='cuda', dtype=torch.int32)
+        out, lse = flash_attn_with_kvcache(
+            torch.full((1, 3, 64), -20.0, device='cuda', dtype=torch.half),
+            torch.full((1, 16, 3, 64), 20.0, device='cuda', dtype=torch.half),
+            torch.ones((1, 16, 3, 64), device='cuda', dtype=torch.half), cache_seqlens=seqlens,
+            page_table=torch.zeros((1, 1), device='cuda', dtype=torch.int32), sinks=sinks, return_lse=True)
+        torch.testing.assert_close(lse[0], sinks, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(out.float(), torch.zeros_like(out.float()), atol=1e-4, rtol=1e-4)
+        acc = torch.zeros((1, 3, 4, 130), device='cuda', dtype=torch.float32)
+        acc[..., 128] = -float('inf')
+        acc[0, 0, :2, :128], acc[0, 0, :2, 128], acc[0, 0, :2, 129] = 2.0e38, -130.0, 1.0
+        acc[0, 1, :2, :128], acc[0, 1, :2, 128], acc[0, 1, :2, 129] = 2.0e38, -125.0, 1.0
+        out_r, lse_r = torch.empty((1, 3, 128), device='cuda'), torch.empty((1, 3), device='cuda')
+        self._run_reduce(acc, out_r, sinks=sinks, lse=lse_r, seqlens=seqlens)
+        exp, z = 2.0 * (2.0**-125) * 2.0e38, torch.zeros(128, device='cuda')
+        torch.testing.assert_close(out_r[0], torch.stack([z, torch.full_like(z, exp), z]), atol=1e-3, rtol=1e-4)
+        torch.testing.assert_close(lse_r[0], sinks, atol=1e-5, rtol=1e-5)
+        out_tq = torch.empty((1, 3, 128), device='cuda')
+        self._run_reduce(acc, out_tq, sinks=sinks, hadamard=True)
+        assert not out_tq.isnan().any() and abs(out_tq[0, 0, 0].item()) < 1e-6
+        assert abs(out_tq[0, 1, 0].item() - exp * math.sqrt(128)) < 1e-2
