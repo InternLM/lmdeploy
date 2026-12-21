@@ -615,11 +615,20 @@ class BaseModelAgent:
     def _warmup_prefill(self) -> None:
         """Warm the prefill shapes requested by the active graph runner."""
         token_sizes = sorted(self.patched_model.get_prefill_warmup_token_sizes(), reverse=True)
+        dflash2_piecewise = getattr(self.cache_config, 'dflash2_piecewise', False)
+        if dflash2_piecewise:
+            # A capture runs extra eager MoE calls. Mismatched plans would
+            # strand other EP ranks in a collective before the first request.
+            plans = [None] * self.dist_config.world_size
+            dist.all_gather_object(plans, token_sizes, group=self.dist_ctx.cpu_group)
+            if not token_sizes or any(sizes != token_sizes for sizes in plans):
+                raise RuntimeError(f'DFlash2 piecewise warmup requires identical nonempty plans, got {plans}.')
         if token_sizes:
             with prefill_preparation_scope():
                 for num_tokens in tqdm(token_sizes, desc='Warming up prefill', disable=self.rank != 0):
                     inputs = self._make_prefill_warmup_inputs(1, num_tokens)
-                    if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+                    if self.dist_config.dp > 1 and (dflash2_piecewise
+                                                   or self.backend_config.moe_backend == 'deepgemm_mega_moe'):
                         inputs.build_dp_meta([inputs.input_ids.numel()] * self.dist_config.world_size)
                     start = time.perf_counter()
                     logger.debug('Warmup prefill num_tokens=%d start.', num_tokens)
@@ -968,6 +977,9 @@ class BaseModelAgent:
 
         # update dp meta
         inputs.build_dp_meta(all_num_tokens)
+        if _envs.piecewise_graph_trace and not global_is_decoding:
+            inputs.dp_meta.has_active_decode = bool((gathered_meta.is_decoding.bool()
+                                                    & ~gathered_meta.is_dummy.bool()).any())
         inputs.dp_meta.dp_batches = all_batch_sizes
         inputs.dp_meta.dp_is_decoding = global_is_decoding
         inputs.dp_meta.max_kv_seqlen = int(gathered_meta.max_kv_seqlen.max())

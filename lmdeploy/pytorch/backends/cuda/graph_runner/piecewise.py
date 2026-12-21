@@ -495,6 +495,8 @@ class PiecewiseGraphPlan:
         self._static_inputs = tuple(static_inputs)
         self.output = output
         self.steps = tuple(steps)
+        self._eager_slots = tuple(step.output for step in self.steps
+                                  if isinstance(step, EagerStep) and isinstance(step.output, _EagerValueSlot))
         self._stream = stream
         self._device = next(value.device for value in self._static_inputs if value.device.type == 'cuda')
 
@@ -523,14 +525,20 @@ class PiecewiseGraphPlan:
         plan."""
         frame_inputs = {} if frame_inputs is None else frame_inputs
         caller_stream = torch.cuda.current_stream(self._device)
-        if self._stream is not caller_stream:
+        if self._stream != caller_stream:
             self._stream.wait_stream(caller_stream)
-        with torch.cuda.stream(self._stream), torch.inference_mode():
-            bind(self._static_inputs)
-            for step in self.steps:
-                step.run(frame_inputs)
-        if self._stream is not caller_stream:
-            caller_stream.wait_stream(self._stream)
+        try:
+            with torch.cuda.stream(self._stream), torch.inference_mode():
+                bind(self._static_inputs)
+                for step in self.steps:
+                    step.run(frame_inputs)
+        finally:
+            # Do not pin the last request's KPool page tables, KDA state
+            # IDs and checkpoint metadata in every prepared bucket.
+            for slot in self._eager_slots:
+                slot.current = None
+            if self._stream != caller_stream:
+                caller_stream.wait_stream(self._stream)
         return self.output
 
 
@@ -781,14 +789,30 @@ class PiecewiseGraphManager:
         """Return a supported descriptor without changing runtime state."""
         return self._runtime.get_piecewise_graph_descriptor(context, kwargs)
 
+    @property
+    def plan_count(self) -> int:
+        return len(self._plans)
+
     def has_plan(self, descriptor: Hashable) -> bool:
         """Return whether startup published this exact plan."""
         return descriptor in self._plans
 
     def prepare(self, descriptor: Hashable, kwargs: Mapping[str, Any]) -> Any:
         """Warm up and publish one plan; any failure aborts engine warmup."""
-        self._runtime.warmup(descriptor, kwargs)
-        stream = self._stream if self._stream is not None else torch.cuda.current_stream()
+        if self._stream is None:
+            stream = torch.cuda.current_stream()
+            self._runtime.warmup(descriptor, kwargs)
+        else:
+            stream = self._stream
+            caller = torch.cuda.current_stream(stream.device)
+            if stream != caller:
+                stream.wait_stream(caller)
+            try:
+                with torch.cuda.stream(stream):
+                    self._runtime.warmup(descriptor, kwargs)
+            finally:
+                if stream != caller:
+                    caller.wait_stream(stream)
         build = self._runtime.build(descriptor, kwargs, self._bridge_pool, stream)
         self._plans[descriptor] = build.plan
         return build.output

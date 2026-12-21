@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +16,7 @@ from torch import nn
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import build_sparse_decode_impl
+from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import eager_boundary
 from lmdeploy.pytorch.backends.cuda.kpool import (
     CudaKPoolAttention,
     kpool_decode_metadata_cuda,
@@ -889,6 +891,17 @@ class Glm5NextLinearAttention(nn.Module):
         return self.o_proj(core_output)
 
 
+@dataclass(frozen=True)
+class _KPoolFrame:
+    """Unique eager result even when dense prefill needs no metadata.
+
+    Eager slots are bound by identity. Returning None directly would also bind unrelated optional arguments to the same
+    slot.
+    """
+
+    metadata: Any
+
+
 class Glm5NextSparseAttention(DeepseekV32Attention):
     """GLM MLA without RoPE and with a pageable KPool-4 indexer."""
 
@@ -1364,6 +1377,9 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         (unabsorbed_query, key_states, value_states,
          q_lora) = self._qkv_proj_unabsorbed(
              hidden_states, num_heads=num_heads)
+        # Unwrap only inside the live attention boundary.
+        if isinstance(kpool_metadata, _KPoolFrame):
+            kpool_metadata = kpool_metadata.metadata
         attn_output = self.kpool_attention.forward(
             hidden_states, q_lora, unabsorbed_query, key_states, value_states,
             past_key_value=past_key_value, attn_metadata=attn_metadata,
@@ -1634,6 +1650,26 @@ class Glm5NextModel(nn.Module):
                             dtype=dtype,
                             device=device)
 
+    @eager_boundary(eager_only_output=True)
+    def _prepare_kpool(self, attn_metadata, rows: int, kpool_all_fit: bool) -> _KPoolFrame:
+        """Rebuild lengths, page tables and score schedules once per live
+        forward."""
+        kpool_metadata = None
+        if attn_metadata.is_decoding or attn_metadata.max_kv_seqlen > self.config.index_topk:
+            first_full_layer = next(layer for layer in self.layers if not layer.is_linear_attention)
+            page_size = first_full_layer.self_attn.indexer.get_block_cache().size(1)
+            if attn_metadata.is_decoding:
+                kpool_metadata = kpool_decode_metadata_cuda(
+                    attn_metadata, rows, self.config.index_kpool,
+                    not kpool_all_fit and get_tp_world_rank('attn')[1] == 0, page_size=page_size,
+                    dense_topk=self.config.index_topk if kpool_all_fit else None)
+            else:
+                kpool_metadata = kpool_prefill_metadata_cuda(
+                    attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
+                    attn_metadata.block_offsets, rows,
+                    self.config.index_kpool, page_size=page_size)
+        return _KPoolFrame(kpool_metadata)
+
     def forward(
         self,
         input_ids: torch.LongTensor,
@@ -1651,6 +1687,9 @@ class Glm5NextModel(nn.Module):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        kpool_metadata = None
+        if inputs_embeds.is_cuda:
+            kpool_metadata = self._prepare_kpool(attn_metadata, inputs_embeds.size(1), kpool_all_fit)
         hidden_states = inputs_embeds.unsqueeze(2).repeat(
             1, 1, self.config.hc_mult, 1)
         kda_metadata = self.gated_delta_meta_builder(hidden_states.size(1),
@@ -1660,21 +1699,6 @@ class Glm5NextModel(nn.Module):
             raise RuntimeError(
                 f'GLM-5.3 expects {len(self.layers)} layer caches, got {len(past_key_values)}.'
             )
-        kpool_metadata = None
-        if hidden_states.is_cuda and (attn_metadata.is_decoding
-                                      or attn_metadata.max_kv_seqlen > self.config.index_topk):
-            first_full_layer = next(layer for layer in self.layers if not layer.is_linear_attention)
-            page_size = first_full_layer.self_attn.indexer.get_block_cache().size(1)
-            if attn_metadata.is_decoding:
-                kpool_metadata = kpool_decode_metadata_cuda(
-                    attn_metadata, hidden_states.size(1), self.config.index_kpool,
-                    not kpool_all_fit and get_tp_world_rank('attn')[1] == 0, page_size=page_size,
-                    dense_topk=self.config.index_topk if kpool_all_fit else None)
-            else:
-                kpool_metadata = kpool_prefill_metadata_cuda(
-                    attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-                    attn_metadata.block_offsets, hidden_states.size(1),
-                    self.config.index_kpool, page_size=page_size)
         hc_state = None
         num_tokens = hidden_states.size(0) * hidden_states.size(1)
         small_cuda_batch = hidden_states.is_cuda and num_tokens <= 32

@@ -90,17 +90,17 @@ class StandardDecoderPiecewiseGraphRuntime:
         if context.local_adapter_ids is not None and not context.is_dummy:
             return None
 
-        forward_constants = self._get_forward_constants(kwargs)
-        if forward_constants is None:
-            return None
-
+        # Reject unmatched exact lengths before sorting the model's extra arguments.
         raw_tokens = kwargs['input_ids'].size(1)
-        graph_input_names = tuple(name for name in _GRAPH_TOKEN_INPUT_AXES if kwargs.get(name) is not None)
         token_bucket = self._round_up_token_bucket(raw_tokens)
         if token_bucket is None:
             return None
         if raw_tokens != token_bucket and not getattr(self.model, 'piecewise_cuda_graph_token_padding', True):
             return None
+        forward_constants = self._get_forward_constants(kwargs)
+        if forward_constants is None:
+            return None
+        graph_input_names = tuple(name for name in _GRAPH_TOKEN_INPUT_AXES if kwargs.get(name) is not None)
         return _StandardGraphDescriptor(token_bucket, graph_input_names, forward_constants)
 
     def warmup(
@@ -217,7 +217,7 @@ class StandardDecoderPiecewiseGraphRuntime:
             value = inputs[name]
             shape = list(value.shape)
             shape[_GRAPH_TOKEN_INPUT_AXES[name]] = descriptor.token_bucket
-            bucket_inputs.append(value.new_zeros(shape))
+            bucket_inputs.append(value.new_empty(shape))
         bucket_inputs = tuple(bucket_inputs)
         cls._fill_bucket_inputs(bucket_inputs, inputs, descriptor)
         return bucket_inputs
@@ -232,8 +232,12 @@ class StandardDecoderPiecewiseGraphRuntime:
         for bucket_input, name in zip(bucket_inputs, descriptor.graph_input_names, strict=True):
             value = inputs[name]
             token_axis = _GRAPH_TOKEN_INPUT_AXES[name]
-            bucket_input.zero_()
-            bucket_input.narrow(token_axis, 0, value.size(token_axis)).copy_(value)
+            length = value.size(token_axis)
+            if length == bucket_input.size(token_axis):
+                bucket_input.copy_(value)
+            else:
+                bucket_input.narrow(token_axis, 0, length).copy_(value)
+                bucket_input.narrow(token_axis, length, bucket_input.size(token_axis) - length).zero_()
 
     def _forward_bucket(
         self,

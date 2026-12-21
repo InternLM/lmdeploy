@@ -101,10 +101,19 @@ def build_specdecode_config(target_model,
                     or cache_config.enable_prefix_caching or cache_config.use_mooncake_store):
                 # Model/topology compatibility was checked with the resolved
                 # target in from_config. These are serving-mode constraints.
-                if engine_config.piecewise_cudagraph_max_tokens is not None:
-                    raise ValueError('DFlash2 DP/EP or prefix/Store does not support piecewise CUDA Graph.')
                 if engine_config.enable_microbatch:
                     raise ValueError('DFlash2 DP/EP or prefix/Store does not support microbatch overlap.')
                 if engine_config.enable_replayssm or cache_config.num_cpu_blocks:
                     raise ValueError('DFlash2 DP/EP does not support ReplaySSM or CPU KV paging.')
+                if engine_config.piecewise_cudagraph_max_tokens is not None:
+                    if (engine_config.device_type != 'cuda' or engine_config.eager_mode
+                            or engine_config.enable_return_routed_experts or engine_config.moe_backend != 'default'
+                            or not cache_config.enable_prefix_caching or transfer is not None
+                            or (dist_config.dp, dist_config.attn_tp, dist_config.ep) != (4, 2, 8)
+                            or dist_config.dcp != 1 or dist_config.moe_tp != 1
+                            or speculative_config.num_speculative_tokens != 7):
+                        raise ValueError('DFlash2 piecewise CUDA Graph requires CUDA graph mode, DP4/TP2/EP8, '
+                                         'DCP1, MoE TP1, default MoE, K=7 and local prefix caching without '
+                                         'KV transfer or routed-expert output.')
+                    cache_config.dflash2_piecewise = True
     return specdecode_config

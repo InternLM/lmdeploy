@@ -158,11 +158,13 @@ class CudaStepMetaPlan:
         """Install eager boundaries when every collected operator supports
         PCG."""
         if not self.is_supported or not self.implementations:
+            logger.warning('Piecewise CUDA graph unavailable: %s', self.fallback_reason or 'no registered operators')
             return False
 
         installers = []
         for impl in self.implementations:
             if not isinstance(impl, CudaPiecewiseGraphImpl) or not impl.supports_piecewise_cuda_graph():
+                logger.warning('Piecewise CUDA graph rejected by %s.%s', type(impl).__module__, type(impl).__qualname__)
                 return False
             installers.append(impl.enable_piecewise_cuda_graph)
 

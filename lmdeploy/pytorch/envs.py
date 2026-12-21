@@ -276,6 +276,7 @@ with set_envs():
     # cudagraph
     # fake capture flag for debug cudagraph padding behavior
     fake_capture = env_to_bool('LMDEPLOY_FAKE_CUDA_GRAPH_CAPTURE', False)
+    piecewise_graph_trace = env_to_bool('LMDEPLOY_PIECEWISE_GRAPH_TRACE', False)
     enable_decode_torch_compile = env_to_bool('LMDEPLOY_ENABLE_DECODE_TORCH_COMPILE', False)
 
     # cuda communicator
