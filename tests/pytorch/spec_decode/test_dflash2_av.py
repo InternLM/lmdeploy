@@ -157,7 +157,9 @@ def test_av_only_adds_confidence_to_fixed_selector(monkeypatch, policy, device):
         torch.testing.assert_close(actual[3], expected_features, rtol=1e-5, atol=1e-6)
 
 
-def test_output_owner_stages_remaining_budget_before_drafting():
+@pytest.mark.parametrize('decode,chunk,last', [(True, False, False), (False, False, False),
+                                              (False, True, True), (False, True, False)])
+def test_output_owner_stages_remaining_budget_before_drafting(decode, chunk, last):
     import asyncio
     from contextlib import nullcontext
     from unittest.mock import AsyncMock
@@ -167,27 +169,34 @@ def test_output_owner_stages_remaining_budget_before_drafting():
 
     # An anchor-only row and a row stopped by EOS in an accepted prefix.
     ids = torch.tensor([[3, -1, -1], [4, 5, 6]])
-    extra = ARSpecExtraInputs(output_token_ids=ids, num_rejected_tokens=torch.tensor([2, 0]))
+    if not decode:
+        ids = torch.tensor([[3], [5]])
+    rejected = torch.tensor([2, 0]) if decode else torch.zeros(2, dtype=torch.long)
+    extra = ARSpecExtraInputs(output_token_ids=ids, num_rejected_tokens=rejected)
     staged = []
+    should_stage = decode or not chunk or last
 
     async def draft(*args):
-        assert len(staged) == 1
-        assert staged[0].num_appendable_ids.tolist() == [4, 0]
+        assert len(staged) == int(should_stage)
+        if should_stage:
+            assert staged[0].num_appendable_ids.tolist() == [4, 0]
         return extra
 
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.rank, agent.dist_ctx = 0, None
-    agent.async_sampling_logits = AsyncMock(return_value=(torch.tensor([3, 6]), None, ids, extra))
+    agent.async_sampling_logits = AsyncMock(return_value=(torch.tensor([3, 6 if decode else 5]), None, ids, extra))
     agent._broadcast_next_token = lambda *args, **kwargs: nullcontext()
     agent._commit_mtp_replayssm = lambda *args: None
     agent.agent_strategy = SimpleNamespace(make_extra_outputs=lambda _: None)
     agent.spec_agent = SimpleNamespace(async_model_forward=draft, post_broadcast=lambda *args: nullcontext(),
                                        is_enabled=lambda: True)
     result = asyncio.run(agent._step_postprocess_with_output(
-        last_logits=None, logits=None, inputs=SimpleNamespace(is_decoding=True, is_dummy=False),
+        last_logits=None, logits=None,
+        inputs=SimpleNamespace(is_decoding=decode, is_dummy=False, is_chunk=chunk, is_last_chunk=last),
         sampling_inputs=SimpleNamespace(stop_words=torch.tensor([[5], [5]])),
         stopping_criteria=ARSpecStoppingCriteria(num_appendable_ids=torch.tensor([5, 5])),
         model_metas=None, need_broadcast_next=False, extra_inputs=extra,
         verification=SimpleNamespace(stage_budget=staged.append)))
-    assert result[2] is staged[0]
-    assert result[-1].stop_pos.tolist() == [-1, 1]
+    if should_stage:
+        assert result[2] is staged[0]
+    assert result[-1].stop_pos.tolist() == [-1, 1 if decode else 0]

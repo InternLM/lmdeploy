@@ -258,6 +258,25 @@ def test_confidence_history_and_merged_request_order():
 
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_first_budget_is_independent_of_first_draft(device):
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('requires CUDA')
+    policy = PackedVerification(8)
+    policy.estimator = AcceptanceEstimator(7, device)
+    plan = PackedBatch(policy, SimpleNamespace(is_dummy=False, is_chunk=False), None, 0, 0, None)
+    stop = SimpleNamespace(num_appendable_ids=torch.tensor([1, 5, 80], device=device))
+    plan.stage_budget(stop)
+    extra = SimpleNamespace(draft_features=torch.randn(3, 7, device=device))
+    plan.complete(extra, None, stop)
+    snapshot = extra.draft_confidence
+    assert snapshot.host is plan.staged_budget[0]
+    stale, caps = snapshot.budget_inputs(policy.step)
+    np.testing.assert_array_equal(stale, np.ones((3, 7)))
+    np.testing.assert_array_equal(caps, [0, 4, 7])
+    torch.testing.assert_close(snapshot.current, policy.estimator.predict(extra.draft_features))
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
 def test_staged_budget_reuses_prior_but_keeps_fresh_limits(device):
     if device == 'cuda' and not torch.cuda.is_available():
         pytest.skip('requires CUDA')

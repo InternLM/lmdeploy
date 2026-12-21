@@ -174,11 +174,13 @@ class CUDAGraphRunner(GraphRunner):
         assert False, f'Unsupported batch_size={batch_size}'
 
     def _packed_shape(self, context, tokens):
-        from lmdeploy.pytorch.spec_decode.packed_verification import packed_graph_shape
+        from lmdeploy.pytorch.spec_decode.packed_verification import packed_graph_shape, packed_request_sizes
         width = context.ssm_state_meta.output_state_ids.shape[1]
         batches = context.dp_meta.dp_batches if context.dp_meta is not None else None
         batch = max(batches) if batches else context.packed_q_lengths.numel()
-        return packed_graph_shape(self.get_capture_batch_sizes(), batch, tokens, width)
+        custom = self.cache_config.cudagraph_capture_batch_sizes is not None
+        grid = packed_request_sizes(tuple(self.get_capture_batch_sizes()), width, custom)
+        return packed_graph_shape(grid, batch, tokens, width)
 
     def get_graph_key(self, input_ids: torch.Tensor, position_ids: torch.Tensor, past_key_values: list,
                       attn_metadata: TritonAttentionMetadata, inputs_embeds: torch.Tensor, **kwargs):

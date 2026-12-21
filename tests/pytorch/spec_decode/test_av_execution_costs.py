@@ -11,8 +11,10 @@ from lmdeploy.pytorch.spec_decode.packed_verification import (
     PackedBatch,
     PackedVerification,
     _budget_pair,
+    _mixed_budget,
     capture_sizes,
     packed_graph_shape,
+    packed_request_sizes,
     packed_token_sizes,
 )
 from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
@@ -30,6 +32,29 @@ def test_packed_queries_preserve_native_request_buckets(grid):
     assert packed_token_sizes(12, 7) == tuple(range(12, 85, 12))
     assert packed_token_sizes(12, 8) == (12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96)
     assert packed_graph_shape(grid, 16, 50, 8) == (16, 56)
+
+
+def test_packed_midpoints_do_not_change_native_or_custom_graphs():
+    from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
+
+    runner = CUDAGraphRunner.__new__(CUDAGraphRunner)
+    runner.cache_config = SimpleNamespace(cudagraph_capture_batch_sizes=None, max_batches=16)
+    native = (1, 2, 4, 8, 16)
+    assert packed_request_sizes(native, 7, False) == native
+    assert packed_request_sizes(native, 8, True) == native
+    grid = packed_request_sizes(native, 8, False)
+    assert grid == (1, 2, 4, 6, 8, 12, 16)
+    bank = SimpleNamespace(output_state_ids=torch.empty(3, 8))
+    for batch in range(3, 17):
+        context = SimpleNamespace(ssm_state_meta=bank, dp_meta=SimpleNamespace(dp_batches=[batch, 3]))
+        tokens = batch * 5
+        assert runner._packed_shape(context, tokens) == packed_graph_shape(grid, batch, tokens, 8)
+    assert tuple(runner.get_capture_batch_sizes()) == native
+    assert runner._get_capture_tokens(6) == 8
+    assert runner._get_capture_tokens(12) == 16
+    runner.cache_config.cudagraph_capture_batch_sizes = list(native)
+    context.dp_meta.dp_batches = [11, 3]
+    assert runner._packed_shape(context, 52) == (16, 56)
 
 
 def test_mixed_cost_observes_only_preceding_shared_prefill_rounds():
@@ -57,6 +82,48 @@ def test_shared_prefill_cost_amortizes_useful_drafts_without_forcing_full_k():
     # A suffix with no expected gain still must not be admitted by the policy.
     expected[-1] = expected[-2]
     assert _budget_pair(expected, 1, draft, target, overhead_ms=400.)[0] == 2
+
+
+def test_mixed_budget_charges_native_only_at_full_width():
+    expected = np.array([1., 1.6, 1.8, 1.85])
+    draft = np.ones(2)
+    target = np.array([0., 1., 2., 3., 4.])
+    assert _mixed_budget(expected, 1, draft, target, 0., None) == 1
+    assert _mixed_budget(expected, 1, draft, target, 0., 2.) == 3
+    assert _mixed_budget(expected, 1, draft, target, 400., 90.) == 2
+    assert target.tolist() == [0., 1., 2., 3., 4.]
+
+
+def test_mixed_replicas_can_keep_native_and_packed_queries_in_one_round():
+    votes = torch.zeros(8, 9, dtype=torch.long)
+    votes[:, 0] = torch.arange(8) // 2 * 2
+    votes[0, 1] = votes[0, 8] = 14
+    votes[2, 1] = votes[2, 8] = 11
+    for rank in range(8):
+        replica = rank // 2
+        meta = SimpleNamespace(global_is_decoding=False,
+                               is_decoding=torch.tensor([1, 1, 0, 1]).repeat_interleave(2),
+                               is_dummy=torch.tensor([0, 0, 0, 1]).repeat_interleave(2),
+                               batch_size=torch.tensor([2, 2, 1, 1]).repeat_interleave(2),
+                               num_tokens=torch.tensor([16, 16, 8, 8]).repeat_interleave(2))
+        inputs = make_dummy_inputs(2 if replica < 2 else 1, 8, replica != 2)
+        inputs.is_dummy = replica == 3
+        extra = SimpleNamespace()
+        plan = PackedBatch(PackedVerification(8), inputs, extra, rank, rank // 2 * 2, None)
+        if replica == 1:
+            # The staged ordering includes a capped request. Both TP peers
+            # see exactly the same permutation from the owner.
+            plan.prefix_ranks = torch.tensor([[0, 2, 4, 6, 11, 12, 13], [1, 3, 5, 7, 8, 9, 10]])
+        prepared = plan.resolve(inputs, meta, votes)
+        assert meta.num_tokens.tolist() == [16, 16, 13, 13, 8, 8, 1, 1]
+        assert meta.draft_num_tokens.tolist() == [16, 16, 16, 16, 8, 8, 8, 8]
+        assert prepared.input_ids.numel() == meta.num_tokens[rank]
+        assert plan.full_block is (replica == 0)
+        assert (prepared is inputs) is (replica in (0, 2))
+        if replica < 2:
+            assert plan.layout.verified.tolist() == ([7, 7] if replica == 0 else [4, 7])
+            plan.restore(prepared)
+            assert (extra.verification_layout is None) is (replica == 0)
 
 
 @pytest.mark.parametrize('capped', [False, True])
@@ -168,6 +235,103 @@ def test_packed_costs_remove_shared_wait_and_follow_physical_buckets(common):
     assert len(timing.packed_samples[key][64]) == 10
 
 
+def test_native_probe_uses_stale_gain_and_only_missing_route_observations():
+    timing = DecodeTiming()
+    key = False, 16
+    expected = np.array([1., 1.9, 2.])
+    args = expected, 1, 4., 25., 28.
+    assert not timing.probe_native(key, *args)
+    for i in range(8):
+        timing.update(key, 29., i * .031, tokens=64)
+    assert timing.probe_native(key, *args)
+    assert not timing.probe_native((True, 16), *args)
+    assert not timing.probe_native(key, expected, 1, 4., 25., 30.)
+    assert timing.route_costs(key) == (0., 0.)
+    for i in range(8):
+        timing.update(key, 32., .248 + i * .033, native=True)
+    assert not timing.probe_native(key, *args)
+    assert timing.route_costs(key) == pytest.approx((1., 0.))
+
+
+def test_stale_native_price_can_be_remeasured_without_charging_prefill():
+    timing = DecodeTiming()
+    key = False, 16
+    args = key, np.array([1., 1.9, 2.]), 1, 4., 25., 28.
+    for i in range(8):
+        timing.update(key, 32., i * .037, native=True)
+    for i in range(timing.MAX_ABSENCE):
+        timing.update(key, 29., .296 + i * .031, tokens=64)
+    assert timing.route_costs(key) == pytest.approx((0., 3.))
+    assert not timing.probe_native(*args)
+    timing.previous = None
+    timing.update(key, 29., 100., tokens=64)
+    assert not timing.probe_native(*args)
+    timing.update(key, 29., 100.031, tokens=64)
+    assert timing.route_costs(key) == (0., 0.)
+    assert timing.probe_native(*args)
+    assert not timing.probe_native(*args[:-1], 35.)
+    for i in range(8):
+        timing.update(key, 32., 100.062 + i * .033, native=True)
+    assert timing.route_costs(key) == pytest.approx((1., 0.))
+
+
+def test_continuous_native_replay_retires_only_matching_packed_prices():
+    timing = DecodeTiming()
+    key = False, 16
+    peer = True, 16
+    for shape in (key, peer):
+        for i in range(8):
+            timing.update(shape, 29., i * .031, tokens=64)
+    for i in range(timing.MAX_ABSENCE + 1):
+        timing.update(key, 32., 1. + i * .033, native=True)
+    assert key not in timing.packed_overheads and key not in timing.packed_samples
+    assert (key, False) not in timing.mode_samples
+    assert timing.overhead(key, True) == pytest.approx(1.)
+    assert timing.packed_overheads[peer][64] == pytest.approx(2.)
+
+
+def test_native_probe_is_bounded_even_if_all_native_intervals_are_interrupted():
+    timing = DecodeTiming()
+    key = False, 8
+    for i in range(8):
+        timing.update(key, 20., i * .024)
+    args = key, np.array([1., 2., 2.1]), 1, 3., 17., 19.
+    assert timing.probe_native(*args)
+    for _ in range(timing.MIN_SAMPLES * 2):
+        timing.previous = None
+        timing.update(key, 22., 1., native=True)
+    assert not timing.probe_native(*args)
+    assert timing.route_costs(key) == (0., 0.)
+
+
+@pytest.mark.parametrize('peer_limit', [6, 7])
+def test_native_probe_does_not_override_a_capped_peer(peer_limit):
+    policy = PackedVerification(8)
+    policy.batches = (1, 2)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.draft = np.ones(3)
+    policy.target[False, 2] = np.array([1.] * 15 + [5.] * 2)
+    policy.native[False, 2] = 1.5
+    policy.timing = DecodeTiming()
+    for i in range(8):
+        policy.timing.update((False, 2), 2., i * .003, tokens=14)
+    inputs = make_dummy_inputs(2, 8, True)
+    inputs.is_dummy = False
+    agent = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(attn_tp=1, dp=2))
+    prior = np.full((2, 7), .8)
+    confidence = SimpleNamespace(budget_inputs=lambda _: (prior, np.array([7, 7])),
+                                 current=torch.ones(2, 7))
+    extra = SimpleNamespace(draft_confidence=confidence, draft_features=confidence.current)
+    plan = policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=torch.tensor([8, 8])))
+    assert (plan.budget, plan.native_budget) == (12, 14)
+    votes = torch.tensor([plan.values(), [1, peer_limit, 0, 0, 0, 0, 0, 0, 0]])
+    meta = SimpleNamespace(global_is_decoding=True, is_decoding=torch.ones(2), is_dummy=torch.zeros(2),
+                           batch_size=torch.tensor([2, 1]), num_tokens=torch.tensor([16, 8]))
+    plan.resolve(inputs, meta, votes)
+    assert plan.full_block == (peer_limit == 7)
+    assert meta.num_tokens.tolist() == [16 if peer_limit == 7 else 14, peer_limit + 1]
+
+
 def test_native_cost_includes_its_own_observed_launch_overhead():
     expected = np.array([1., 1.4, 1.5])
     draft, target = np.ones(2), np.array([0., 1., 2., 3.])
@@ -223,11 +387,14 @@ def test_execution_choice_matches_exhaustive_expected_throughput(capacity):
             assert rate(actual) >= max(map(rate, range(len(expected)))) - 1e-10
 
 
-def test_native_live_profiles_existing_graphs_with_real_occupancy(monkeypatch):
+@pytest.mark.parametrize('extra_packed', [False, True])
+def test_native_live_profiles_existing_graphs_with_real_occupancy(monkeypatch, extra_packed):
     policy = PackedVerification(8)
     policy.batches, policy.graphs = (1, 2, 4), (8, 16, 32)
     policy.native = {(fit, n): n + int(fit)*.1 for fit in (False, True) for n in policy.batches}
     before = policy.native.copy()
+    if extra_packed:
+        policy.batches = (1, 2, 3, 4)
     seen = []
 
     def dummy(batch, **kwargs):

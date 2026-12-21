@@ -965,7 +965,10 @@ class BaseModelAgent:
             device=device,
             group=group,
         )
-        gathered = (await gathered_meta.async_wait()).cpu()
+        if verification is not None and is_decoding:
+            gathered = await verification.stage_and_collect(gathered_meta)
+        else:
+            gathered = (await gathered_meta.async_wait()).cpu()
         gathered_meta = GatheredDPForwardMeta.from_values(
             gathered[:, :len(fields)],
             is_spec_enabled=is_spec_enabled,
@@ -1114,10 +1117,11 @@ class BaseModelAgent:
         with self._broadcast_next_token(next_token_ids, extra_inputs, enable=need_broadcast_next):
             logger.debug(f'<ForwardTask> rank[{rank}]: synchronize token ids')
 
-        # DFlash2 rejection already finalized the output tokens and length.
-        # Stage the next budget before enqueueing the independent draft work.
+        # Both rejection and the final prefill bonus finalize output length
+        # before DFlash2 materializes context and drafts the next window.
         stop = None
-        if verification is not None and inputs.is_decoding and not inputs.is_dummy:
+        if (verification is not None and not inputs.is_dummy
+                and (inputs.is_decoding or not inputs.is_chunk or inputs.is_last_chunk)):
             stop = stopping_criteria.step(next_token_ids, sampling_inputs.stop_words, inputs=inputs,
                                           extra_inputs=extra_inputs)
             verification.stage_budget(stop[2])
@@ -1309,6 +1313,12 @@ class BaseModelAgent:
 
         plan = None
         if getattr(self, 'packed_verification', None) is not None:
+            # Finish the host-side reindex after queuing the device updates.
+            # A prefill can also carry a delta for the retained decode batch.
+            if delta is not None:
+                confidence = getattr(self.step_inputs.extra_inputs, 'draft_confidence', None)
+                if confidence is not None:
+                    await confidence.wait_ready()
             plan = self.packed_verification.prepare(self, inputs, extra_inputs, stopping_criteria)
             if dp == 1:
                 inputs = plan.pack(inputs, local=True)

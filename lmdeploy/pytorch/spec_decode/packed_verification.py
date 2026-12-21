@@ -4,6 +4,7 @@
 The host chooses the *number* of slots using delayed predictions. Device predictions from the current drafts decide
 which prefixes fill those slots. See vllm-project/vllm@d1fcf9bb, v1/worker/gpu/spec_decode.
 """
+import asyncio
 import time
 from collections import deque
 from dataclasses import dataclass, replace
@@ -12,6 +13,17 @@ from statistics import median
 
 import numpy as np
 import torch
+
+
+@lru_cache
+def packed_request_sizes(batches, width, custom):
+    """Use smaller recurrent banks only for packed DFlash2 targets."""
+    if width != 8 or custom:
+        return batches
+    # Split the two gaps that otherwise pad 5-6 and 9-12 real rows to
+    # 8 and 16 banks. Do not change draft or full-block graph capture.
+    mids = [n + n // 2 for n in (4, 8) if n in batches and 2 * n in batches]
+    return tuple(sorted(set(batches).union(mids)))
 
 
 @lru_cache
@@ -217,6 +229,8 @@ class DraftConfidence:
     current: torch.Tensor
     host: torch.Tensor
     ready: object = None
+    _pending: tuple[tuple[torch.Tensor, object], ...] = ()
+    _selection: np.ndarray | None = None
 
     @staticmethod
     def stage(prior, remaining, step):
@@ -244,10 +258,35 @@ class DraftConfidence:
             staged = cls.stage(prior, remaining, step)
         return cls(predicted, *staged)
 
+    def _join(self):
+        if self._pending:
+            rows = [self.host.numpy(), *(host.numpy() for host, _ in self._pending)]
+            self.host = torch.from_numpy(np.concatenate(rows))
+            self._pending = ()
+        if self._selection is not None:
+            self.host = torch.from_numpy(self.host.numpy()[self._selection])
+            self._selection = None
+        self.ready = None
+
+    async def wait_ready(self):
+        """Let the model loop deliver completed outputs while AV copies
+        finish."""
+        if self.ready is not None and not self.ready.query():
+            await asyncio.to_thread(self.ready.synchronize)
+        for _, event in self._pending:
+            if event is not None and not event.query():
+                await asyncio.to_thread(event.synchronize)
+        self._join()
+
     def read(self):
-        if self.ready is not None:
-            self.ready.synchronize()
-            self.ready = None
+        # Direct callers can still consume a packet without an async model loop.
+        if self.ready is not None or self._pending or self._selection is not None:
+            if self.ready is not None:
+                self.ready.synchronize()
+            for _, event in self._pending:
+                if event is not None:
+                    event.synchronize()
+            self._join()
         return self.host.numpy()
 
     def budget_inputs(self, step):
@@ -260,14 +299,29 @@ class DraftConfidence:
     def select(self, indices, cpu_indices=None):
         if indices is Ellipsis:
             return self
+        if cpu_indices is not None and (self.ready is not None or self._pending):
+            # Dispatch the GPU gather immediately. The scheduler owns the
+            # original index array, so retain an independent CPU selection.
+            rows = np.asarray(cpu_indices)
+            if rows.ndim == 1 and rows.dtype.kind in 'iu':
+                order = rows.copy() if self._selection is None else self._selection[rows]
+                return DraftConfidence(self.current[indices], self.host, self.ready, self._pending, order)
         if cpu_indices is None:
             cpu_indices = indices.cpu().numpy() if isinstance(indices, torch.Tensor) else indices
         host = self.read()[cpu_indices]
         return DraftConfidence(self.current[indices], torch.from_numpy(host))
 
     def merge(self, other):
-        host = np.concatenate((self.read(), other.read()))
-        return DraftConfidence(torch.cat((self.current, other.current)), torch.from_numpy(host))
+        # Prefill only appends requests. Keep the pinned sources and their
+        # individual fences alive until a reindex or budget actually needs
+        # the host rows. Never retain a previous proposal's device tensors.
+        # Direct callers may not have resolved a preceding delta yet.
+        if self._selection is not None:
+            self.read()
+        if other._selection is not None:
+            other.read()
+        pending = self._pending + ((other.host, other.ready),) + other._pending
+        return DraftConfidence(torch.cat((self.current, other.current)), self.host, self.ready, pending)
 
 
 def cost_table(samples, limit, graph_limit, minimum=1e-6):
@@ -330,6 +384,30 @@ def choose_budget(stale, available, draft_ms, verify_ms):
     return _budget_pair(_expected_tokens(stale, available), len(stale), draft_ms, verify_ms)[0]
 
 
+def _mixed_budget(expected, batch, draft_ms, verify_ms, overhead_ms, native_ms):
+    """Price one local decode in a mixed prefill/decode round.
+
+    Mixed rounds have no shared decode graph or EP refill. Only an actual full block can use the native layout. Use the
+    warmup timings as estimates for both layouts and keep the measured shared prefill time.
+    """
+    common = draft_ms[batch] + overhead_ms
+    costs = common + verify_ms[batch:batch + expected.size]
+    if native_ms is not None:
+        costs[-1] = common + native_ms
+    return int((expected / costs).argmax())
+
+
+def _prefix_ranks(current, available):
+    """Order eligible positions independently of the delayed budget."""
+    batch, width = current.shape
+    valid = torch.arange(width, device=current.device) < available[:, None]
+    survival = current.float().cumprod(-1).masked_fill(~valid, -1.)
+    order = survival.flatten().argsort(descending=True, stable=True)
+    ranks = torch.empty_like(order)
+    ranks.scatter_(0, order, torch.arange(order.numel(), device=current.device))
+    return ranks.view(batch, width)
+
+
 def allocate_prefixes(current, available, budget):
     """Admit the globally best survival scores.
 
@@ -341,14 +419,9 @@ def allocate_prefixes(current, available, budget):
         return available.new_zeros(batch)
     if budget == batch * width:
         return available
-    valid = torch.arange(width, device=current.device) < available[:, None]
-    survival = current.float().cumprod(-1).masked_fill(~valid, -1.)
     # A stable sort also orders ties within a request by position. Since
     # survival cannot increase, the admitted positions form a prefix.
-    order = survival.flatten().argsort(descending=True, stable=True)
-    admitted = torch.zeros_like(order)
-    admitted.scatter_(0, order[:budget], 1)
-    return admitted.view(batch, width).sum(-1)
+    return (_prefix_ranks(current, available) < budget).sum(-1)
 
 
 @dataclass
@@ -506,6 +579,10 @@ class DecodeTiming:
     Never subtract time from the measured device cost or time a gap across a prefill.
     """
 
+    MIN_SAMPLES = 7
+    WINDOW = 31
+    MAX_ABSENCE = WINDOW * MIN_SAMPLES
+
     def __init__(self):
         self.previous = None
         self.samples = {}
@@ -514,6 +591,8 @@ class DecodeTiming:
         self.previous_tokens = None
         self.packed_samples = {}
         self.packed_overheads = {}
+        self.native_replays = {}
+        self.route_streak = {}
         self.mixed_previous = None
         self.mixed_samples = deque(maxlen=31)
 
@@ -533,25 +612,47 @@ class DecodeTiming:
             return 0.
         return max(0., median(self.mixed_samples))
 
+    def _observe_route(self, key, native):
+        """Retire a missing layout's stale quote after sustained use of its
+        peer.
+
+        Count measured intervals of this capacity, never wall time or interrupted probes. Keep the active layout's
+        median. A fresh native probe still requires a competitive device price and is bounded independently.
+        """
+        previous, count = self.route_streak.get(key, (native, 0))
+        count = count + 1 if previous == native else 1
+        if count == self.MAX_ABSENCE:
+            self.mode_samples.pop((key, not native), None)
+            if native:
+                self.packed_samples.pop(key, None)
+                self.packed_overheads.pop(key, None)
+            else:
+                self.native_replays.pop(key, None)
+            count = 0
+        self.route_streak[key] = native, count
+
     def update(self, key, device_ms, now, *, native=False, tokens=None):
         if self.previous is not None:
             last_key, last_cost, start = self.previous
             if last_key == key:
                 samples = self.samples.get(key)
                 if samples is None:
-                    samples = self.samples[key] = deque(maxlen=31)
+                    samples = self.samples[key] = deque(maxlen=self.WINDOW)
                 residual = (now - start) * 1000 - last_cost
                 samples.append(residual)
                 # This interval measured the preceding round. The current
                 # route has not run yet; requiring it to match discards
                 # isolated native replays and biases their cost estimate.
-                self.mode_samples.setdefault((key, self.previous_native), deque(maxlen=31)).append(residual)
+                self._observe_route(key, self.previous_native)
+                self.mode_samples.setdefault((key, self.previous_native), deque(maxlen=self.WINDOW)).append(residual)
                 if self.previous_tokens is not None:
                     shapes = self.packed_samples.setdefault(key, {})
-                    window = shapes.setdefault(self.previous_tokens, deque(maxlen=31))
+                    window = shapes.setdefault(self.previous_tokens, deque(maxlen=self.WINDOW))
                     window.append(residual)
-                    if len(window) >= 7:
+                    if len(window) >= self.MIN_SAMPLES:
                         self.packed_overheads.setdefault(key, {})[self.previous_tokens] = max(0., median(window))
+        if native:
+            self.native_replays[key] = self.native_replays.get(key, 0) + 1
         self.previous = key, device_ms, now
         self.previous_native = native
         self.previous_tokens = None if native else tokens
@@ -576,18 +677,33 @@ class DecodeTiming:
 
     def overhead(self, key, native=None):
         samples = self.mode_samples.get((key, native)) if native is not None else None
-        if not samples or len(samples) < 7:
+        if not samples or len(samples) < self.MIN_SAMPLES:
             samples = self.samples.get(key)
-        if not samples or len(samples) < 7:
+        if not samples or len(samples) < self.MIN_SAMPLES:
             return 0.
         return max(0., median(samples))
+
+    def probe_native(self, key, expected, budget, draft_ms, packed_ms, native_ms):
+        """Collect missing native timings only when the packed advantage is
+        uncertain.
+
+        An isolated device profile excludes host packing, TP broadcast and EP waits. Once packed timings are stable, the
+        observed residual bounds the possible saving from avoiding that layout. Never add this bound to the steady-state
+        cost curve. Limit replays even when prefill or a shape change invalidates the interval.
+        """
+        if (self.native_replays.get(key, 0) >= 2 * self.MIN_SAMPLES
+                or len(self.mode_samples.get((key, True), ())) >= self.MIN_SAMPLES
+                or len(self.mode_samples.get((key, False), ())) < self.MIN_SAMPLES):
+            return False
+        residual = self.overhead(key, False)
+        return expected[-1] * (draft_ms + packed_ms + residual) >= expected[budget] * (draft_ms + native_ms)
 
     def route_costs(self, key):
         """Price only the incremental work of choosing a different replay."""
         # vLLM uses device forward and draft times. EP waits shared by both
         # routes must not increase every replica's local verification budget.
         # Preserve the measured difference between LMDeploy's two layouts.
-        if any(len(self.mode_samples.get((key, native), ())) < 7 for native in (False, True)):
+        if any(len(self.mode_samples.get((key, native), ())) < self.MIN_SAMPLES for native in (False, True)):
             return 0., 0.
         # Each observed shape already pays its difference from the fastest
         # packed overhead. Do not charge that difference a second time.
@@ -708,7 +824,8 @@ class PackedVerification:
         if agent.patched_model.backend_config.eager_mode:
             shapes = [(t, (t + self.width - 1) // self.width) for t in capture_sizes(batches, self.width)]
         else:
-            self.batches = tuple(sorted(batches))
+            custom = agent.cache_config.cudagraph_capture_batch_sizes is not None
+            self.batches = packed_request_sizes(tuple(sorted(batches)), self.width, custom)
             shapes = [(t, b) for b in self.batches for t in packed_token_sizes(b, self.width)]
             self.graphs = sorted({tokens for tokens, _ in shapes})
         costs = {}
@@ -754,7 +871,9 @@ class PackedVerification:
         if not self.graphs:
             return
         for batch in range(1, limit + 1):
-            if batch in self.batches:
+            # A packed-only midpoint has no native capture. Profile the
+            # existing larger native graph with this actual occupancy.
+            if (False, batch) in self.native or (True, batch) in self.native:
                 for fit in (False, True):
                     if (fit, batch) in self.native:
                         self.native_live[fit, batch] = self.native[fit, batch]
@@ -814,14 +933,21 @@ class PackedVerification:
                 full_tokens = batch * self.width
                 faster = (measured_native is not None
                           and measured_native + native_overhead <= target[full_tokens] + overhead)
+                # Only change the native-eligible vote. An EP peer with a capped
+                # request still requires the unmodified packed optimum.
+                if (self.timing is not None and native is not None and faster and pair[1] < plan.limit
+                        and self.timing.probe_native(key, expected, pair[1], self.draft[batch],
+                                                     target[batch + pair[1]], native)):
+                    pair = pair[0], plan.limit
                 return pair, faster
 
             if self.timing is not None:
                 # The current gather will determine whether another replica
                 # prefills. Publish that alternative with the ordinary vote;
                 # do not add a collective or inspect current draft draws.
-                plan.mixed_budget = _budget_pair(expected, batch, self.draft, self.target[False, capacity],
-                                                  overhead_ms=self.timing.mixed_overhead())[0]
+                native = self.native_live.get((False, batch)) if can_fill else None
+                plan.mixed_budget = _mixed_budget(expected, batch, self.draft, self.target[False, capacity],
+                                                   self.timing.mixed_overhead(), native)
             else:
                 plan.mixed_budget = 0
 
@@ -860,6 +986,44 @@ class PackedBatch:
     fit_budgets: tuple[int, int] = (0, 0)
     faster_native: tuple[bool, bool] = (False, False)
     mixed_budget: int = 0
+    prefix_ranks: torch.Tensor | None = None
+
+    async def stage_and_collect(self, votes):
+        """Join the AV budget exchange and device prefix preparation.
+
+        The CPU vote carries only delayed estimates. Wait for its completion while the owner launches the current prefix
+        ranking and its TP copy. Only the model thread may submit device work. Single-request and idle decoding replicas
+        skip ranking but still join the same vote without a polling delay on the EP critical path.
+        """
+        if not self.original.is_decoding:
+            return await votes.async_wait()
+        if votes.worker.is_completed():
+            self.stage_prefixes()
+            return await votes.async_wait()
+        completion = asyncio.get_running_loop().run_in_executor(None, votes.worker.wait)
+        try:
+            self.stage_prefixes()
+        finally:
+            await completion
+        return votes.all_vals
+
+    def stage_prefixes(self):
+        """Overlap request ranking and the TP copy with the CPU vote gather.
+
+        Current conditional scores can determine the ordering but never the number of slots. The proposal owner sends
+        one permutation to its peers so every rank can apply the same final budget after EP refill.
+        """
+        inputs = self.original
+        batch = inputs.seq_length.numel()
+        if inputs.is_dummy or not inputs.is_decoding or batch == 1:
+            return
+        if self.rank == self.leader:
+            self.prefix_ranks = _prefix_ranks(self.extra.draft_confidence.current, self.available)
+        else:
+            self.prefix_ranks = inputs.seq_length.new_empty((batch, self.policy.width - 1), dtype=torch.long)
+        if self.group is not None:
+            import torch.distributed as dist
+            dist.broadcast(self.prefix_ranks, src=self.leader, group=self.group.gpu_group)
 
     def values(self):
         """Publish only the local winners, independent of the maximum batch
@@ -918,7 +1082,7 @@ class PackedBatch:
                     tokens = full
             if self.policy.timing is not None:
                 key = fit, capacity
-                target = (self.policy.native_live.get((fit, largest), self.policy.native[key])
+                target = (self.policy.native_live.get((fit, largest), self.policy.native.get(key))
                           if self.full_block else self.policy.target[key][physical])
                 self.policy.timing.update(key, self.policy.draft[capacity] + target, time.perf_counter(),
                                           native=self.full_block, tokens=physical)
@@ -938,10 +1102,15 @@ class PackedBatch:
                 largest = int(batches[active].max())
                 capacity = padded_tokens(self.policy.batches, largest)
                 physical = int(tokens[active].max())
-                target = (self.policy.native_live.get((False, largest), self.policy.native[False, capacity])
+                target = (self.policy.native_live.get((False, largest), self.policy.native.get((False, capacity)))
                           if self.full_block else self.policy.target[False, capacity][physical])
                 cost = self.policy.draft[largest] + target
             self.policy.timing.observe_mixed(mixed, cost, time.perf_counter())
+        if not global_decode and active[self.rank]:
+            # In eager mixed execution each TP group owns its query layout.
+            # Preserve the agreed EP counts even if a peer has a shorter
+            # prefix. A local full block already has the right token order.
+            self.full_block = bool(tokens[self.rank] == full[self.rank] == original_tokens[self.rank])
         meta.num_tokens = torch.from_numpy(tokens)
         meta.draft_num_tokens = torch.from_numpy(np.where(decoding, full, tokens))
         self.budget = int(budgets[self.rank])
@@ -967,7 +1136,9 @@ class PackedBatch:
             return inputs
         if self.layout is not None:
             return self.layout.pack(inputs)
-        if self.rank == self.leader:
+        if self.prefix_ranks is not None:
+            verified = (self.prefix_ranks < self.budget).sum(-1)
+        elif self.rank == self.leader:
             if self.budget == self.limit:
                 # All available drafts fit, including request-specific EOS
                 # and length caps. Keep broadcasting to the other TP ranks.
@@ -977,7 +1148,7 @@ class PackedBatch:
                 verified = allocate_prefixes(probs, self.available, self.budget)
         else:
             verified = inputs.seq_length.new_empty(batch)
-        if self.group is not None:
+        if self.prefix_ranks is None and self.group is not None:
             dist.broadcast(verified, src=self.leader, group=self.group.gpu_group)
         self.layout = VerificationLayout.build(verified, self.policy.width, batch + self.budget)
         return self.layout.pack(inputs)
@@ -998,8 +1169,14 @@ class PackedBatch:
     def stage_budget(self, stopping):
         """Overlap the one-step delayed D2H transfer with this round's
         draft."""
-        self.staged_budget = DraftConfidence.stage(self.extra.draft_confidence.current, stopping.num_appendable_ids,
-                                                   self.policy.step)
+        remaining = stopping.num_appendable_ids
+        if self.layout is None:
+            # New requests have no prior draft. Queue the neutral prior and
+            # the real post-bonus limits before first-draft materialization.
+            prior = remaining.new_ones((remaining.numel(), self.policy.width - 1), dtype=torch.float32)
+        else:
+            prior = self.extra.draft_confidence.current
+        self.staged_budget = DraftConfidence.stage(prior, remaining, self.policy.step)
 
     def complete(self, extra, output, stopping):
         if self.rank != self.leader or self.original.is_dummy:
