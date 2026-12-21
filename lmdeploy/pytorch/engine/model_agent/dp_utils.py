@@ -15,6 +15,7 @@ logger = get_logger('lmdeploy')
 # and cancel the timer without firing, while a dropped C++ Future callback is
 # caught within this interval instead of silently hanging forever.
 _FUTURE_CALLBACK_CHECK_INTERVAL = 0.5
+_FUTURE_CALLBACK_CONFIRM_INTERVAL = 0.01
 _FUTURE_STALL_WARN_INTERVAL = 30.0
 
 
@@ -40,6 +41,9 @@ async def wait_dist_work(work, timeout: float = 0.001) -> None:
                 loop = asyncio.get_running_loop()
                 aio_fut = loop.create_future()
                 watchdog_handle = None
+                callback_invoked = False
+                seen_done_without_cb = False
+                seen_work_done_pending_fut = False
                 wait_start = loop.time()
                 next_warn_at = wait_start + _FUTURE_STALL_WARN_INTERVAL
 
@@ -57,11 +61,14 @@ async def wait_dist_work(work, timeout: float = 0.001) -> None:
                         aio_fut.set_result(None)
 
                 def _on_done(fut):
+                    nonlocal callback_invoked
+                    callback_invoked = True
                     with contextlib.suppress(RuntimeError):
                         loop.call_soon_threadsafe(_resolve, fut)
 
                 def _watchdog():
                     nonlocal watchdog_handle, next_warn_at
+                    nonlocal seen_done_without_cb, seen_work_done_pending_fut
                     watchdog_handle = None
                     if aio_fut.done():
                         return
@@ -71,6 +78,17 @@ async def wait_dist_work(work, timeout: float = 0.001) -> None:
                         aio_fut.set_exception(exc)
                         return
                     if fut_done:
+                        if callback_invoked:
+                            # Callback already fired and queued _resolve; resolve
+                            # silently without emitting a false-positive warning.
+                            _resolve(torch_fut)
+                            return
+                        if not seen_done_without_cb and _FUTURE_CALLBACK_CONFIRM_INTERVAL > 0:
+                            # Release the GIL briefly in case the C++ thread just
+                            # flipped done() and is waiting on the GIL to run _on_done.
+                            seen_done_without_cb = True
+                            watchdog_handle = loop.call_later(_FUTURE_CALLBACK_CONFIRM_INTERVAL, _watchdog)
+                            return
                         logger.warning(
                             'wait_dist_work: torch future completed without invoking callback; recovering.'
                         )
@@ -82,6 +100,10 @@ async def wait_dist_work(work, timeout: float = 0.001) -> None:
                         aio_fut.set_exception(exc)
                         return
                     if work_done:
+                        if not seen_work_done_pending_fut and _FUTURE_CALLBACK_CONFIRM_INTERVAL > 0:
+                            seen_work_done_pending_fut = True
+                            watchdog_handle = loop.call_later(_FUTURE_CALLBACK_CONFIRM_INTERVAL, _watchdog)
+                            return
                         logger.warning(
                             'wait_dist_work: dist work is_completed() became True while future stayed pending; '
                             'recovering.'

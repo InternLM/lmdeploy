@@ -546,3 +546,63 @@ def test_wait_dist_work_watchdog_recovers_work_completed_and_warns_on_stall(monk
     assert work.wait_calls == 1
     assert 'still waiting on dist work' in caplog.text
     assert 'is_completed() became True' in caplog.text
+
+
+def test_wait_dist_work_watchdog_suppresses_benign_callback_race_warning(monkeypatch, caplog):
+    from lmdeploy.pytorch.engine.model_agent import dp_utils as mod
+
+    monkeypatch.setattr(mod, '_FUTURE_CALLBACK_CHECK_INTERVAL', 0.005)
+    monkeypatch.setattr(mod, '_FUTURE_CALLBACK_CONFIRM_INTERVAL', 0.02)
+    monkeypatch.setattr(mod, '_FUTURE_STALL_WARN_INTERVAL', 5.0)
+
+    # Case 1: _on_done ran right before _watchdog popped from loop._ready -> no warning.
+    fut1 = _FakeTorchFuture()
+    work1 = _FakeWork(completed=False, future=fut1)
+
+    async def _run_queued_race():
+        loop = asyncio.get_running_loop()
+        orig_call_later = loop.call_later
+        captured = []
+
+        def _capture_call_later(delay, cb, *args):
+            handle = orig_call_later(delay, cb, *args)
+            captured.append(cb)
+            return handle
+
+        monkeypatch.setattr(loop, 'call_later', _capture_call_later)
+        task = asyncio.create_task(wait_dist_work(work1, timeout=1.0))
+        await asyncio.sleep(0)
+        assert captured
+        work1._completed = True
+        fut1.set_done()
+        # Simulate _watchdog executing before the queued call_soon_threadsafe(_resolve).
+        captured[0]()
+        await asyncio.wait_for(task, timeout=0.5)
+
+    with caplog.at_level('WARNING'):
+        asyncio.run(_run_queued_race())
+    assert work1.wait_calls == 1
+    assert 'wait_dist_work:' not in caplog.text
+
+    # Case 2: done() flips just before _watchdog checks, then _on_done fires within confirm window -> no warning.
+    fut2 = _FakeTorchFuture()
+    work2 = _FakeWork(completed=False, future=fut2)
+
+    async def _run_gil_handoff_race():
+        task = asyncio.create_task(wait_dist_work(work2, timeout=1.0))
+        await asyncio.sleep(0.001)
+        # Flip _done without invoking callbacks yet, mimicking C++ before GIL acquire.
+        work2._completed = True
+        fut2._done = True
+        await asyncio.sleep(0.008)
+        # Now _on_done acquires the GIL and fires within the 20 ms confirm window.
+        for cb in list(fut2._callbacks):
+            cb(fut2)
+        fut2._callbacks.clear()
+        await asyncio.wait_for(task, timeout=0.5)
+
+    caplog.clear()
+    with caplog.at_level('WARNING'):
+        asyncio.run(_run_gil_handoff_race())
+    assert work2.wait_calls == 1
+    assert 'wait_dist_work:' not in caplog.text
