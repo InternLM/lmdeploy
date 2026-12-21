@@ -354,6 +354,27 @@ def test_inference_requests_are_not_audited(context, caplog):
 # ---------------------------------------------------------------------------
 
 
+def test_sigterm_capture_exits_cleanly():
+    """Uvicorn >= 0.30 replays captured signals after graceful shutdown (exit
+    143 by design); the API server overrides this so a requested stop ends with
+    exit code 0."""
+    import signal
+
+    import uvicorn
+
+    from lmdeploy.serve.openai.api_server import APIServer
+
+    server = APIServer(uvicorn.Config(app=FastAPI(), host='127.0.0.1', port=0, log_config=None),
+                       draining=threading.Event())
+    original = signal.getsignal(signal.SIGTERM)
+    handler = server.handle_exit
+    with server.capture_signals():
+        assert signal.getsignal(signal.SIGTERM) == handler
+        server.handle_exit(signal.SIGTERM, None)
+    assert signal.getsignal(signal.SIGTERM) is original
+    assert not getattr(server, '_captured_signals', [])
+
+
 def test_management_server_thread_lifecycle(context):
     management_app = create_management_app(context, management_keys=[MGMT_KEY])
 
