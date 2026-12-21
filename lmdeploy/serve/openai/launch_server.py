@@ -134,6 +134,9 @@ def launch_server(num_nodes: int,
     assert tp > 1 or ep > 1, f'only support tp > 1 or ep > 1, but given tp={tp} ep={ep}'
     needs_cuda_peers = False
     if isinstance(backend_config, PytorchEngineConfig):
+        if backend_config.moe_backend == 'deepgemm_mega_moe' and num_nodes != 1:
+            raise ValueError('SM90 MegaMoE requires all EP ranks on a single node.')
+
         from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
         dist_config = ConfigBuilder.build_dist_config(backend_config)
         tp_per_dp = dist_config.attn_tp

@@ -5,7 +5,7 @@ from tools.common_case_config import (
     PYTORCH_PR_TEST_LLM_GPU1,
     PYTORCH_PR_TEST_LLM_GPU2,
 )
-from utils.config_utils import get_workerid
+from utils.config_utils import get_pr_workerid
 from utils.pytest_layout_utils import (
     BASE_TP_LAYOUTS,
     LOCAL_TP_LAYOUTS,
@@ -58,7 +58,7 @@ def test_hf_pytorch_base(config, run_config, cli_case_config, worker_id):
 @layout_mark({'tp': 2})
 @pytest.mark.parametrize('run_config', PYTORCH_PR_TEST_LLM_GPU2)
 def test_hf_pytorch_chat_pr_tp2(config, run_config, cli_case_config, worker_id):
-    worker_id = 'gw' + str(3 + get_workerid(worker_id))
+    worker_id = get_pr_workerid(worker_id, tp=2)
     run_tests(config, 'chat_testcase', cli_case_config, run_config, worker_id)
 
 
@@ -67,7 +67,7 @@ def test_hf_pytorch_chat_pr_tp2(config, run_config, cli_case_config, worker_id):
 @layout_mark({'tp': 1})
 @pytest.mark.parametrize('run_config', PYTORCH_PR_TEST_LLM_GPU1)
 def test_hf_pytorch_chat_pr_tp1(config, run_config, cli_case_config, worker_id):
-    worker_id = 'gw' + str(6 + get_workerid(worker_id))
+    worker_id = get_pr_workerid(worker_id, tp=1)
     run_tests(config, 'chat_testcase', cli_case_config, run_config, worker_id)
 
 
