@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import importlib
+import itertools
 import json
 import logging
 import time
@@ -1682,14 +1683,15 @@ class BaseModelAgent:
         logger.debug(msg_with_rank(rank, 'loading weights.'))
         if not self.misc_config.empty_init:
             quant_config = self.model_config.quant_config
-            normalize_ct = (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
-                            and getattr(quant_config, 'group_size', None) == 128)
+            normalize_quant = self._load_normalize()
+            normalize_ct = (normalize_quant
+                            and getattr(quant_config, 'quant_method', None) == 'compressed-tensors')
             load_model_weights(patched_model,
                                model_path,
                                device=device,
                                runai_config=self.backend_config.model_loader_extra_config,
                                normalize_ct=normalize_ct,
-                               normalize_quant=self._load_normalize(),
+                               normalize_quant=normalize_quant and not normalize_ct,
                                checkpoint_format=self._gptq_checkpoint_format(),
                                sym=self._gptq_is_symmetric())
         if adapters is not None:
@@ -2116,24 +2118,29 @@ class BaseModelAgent:
     def _renamed_update_weights(self, weights, target, tag: str):
         """Rename one update stream for ``target``, repacking quant keys."""
         if self._load_normalize(tag):
-            # One staging state per normalizer AND per destination spans the
-            # whole update transaction: a module may arrive split across
-            # buckets, and each destination must only see its own stream.
-            # Tensors handed to the normalizers own their storage, so reused
-            # IPC buffers cannot corrupt staged data. _finalize_updated_weights
-            # validates the leftovers and resets the states when the update
-            # finishes.
-            if self._ct_normalize_state is None:
-                self._ct_normalize_state = {}
-            if self._gptq_normalize_state is None:
-                self._gptq_normalize_state = {}
-            ct_state = self._ct_normalize_state.setdefault(tag, new_ct_normalize_state())
-            gptq_state = self._gptq_normalize_state.setdefault(tag, new_gptq_normalize_state())
-            renamed = normalize_gptq_weights(
-                normalize_ct_weights(weights, ct_state),
-                gptq_state,
-                self._gptq_checkpoint_format(tag),
-                self._gptq_is_symmetric(tag))
+            # One staging state per destination spans the whole update
+            # transaction: a module may arrive split across buckets, and each
+            # destination must only see its own stream. Hot-update buckets may
+            # alias reused IPC buffers, so shared-state normalization clones
+            # staged tensors by default (explicitly via clone_staged=True for
+            # GPTQ). _finalize_updated_weights validates the leftovers and
+            # resets the states when the update finishes.
+            quant_config = self._update_quant_config(tag)
+            if getattr(quant_config, 'quant_method', None) == 'compressed-tensors':
+                if self._ct_normalize_state is None:
+                    self._ct_normalize_state = {}
+                ct_state = self._ct_normalize_state.setdefault(tag, new_ct_normalize_state())
+                renamed = normalize_ct_weights(weights, ct_state)
+            else:
+                if self._gptq_normalize_state is None:
+                    self._gptq_normalize_state = {}
+                gptq_state = self._gptq_normalize_state.setdefault(tag, new_gptq_normalize_state())
+                renamed = normalize_gptq_weights(
+                    weights,
+                    gptq_state,
+                    self._gptq_checkpoint_format(tag),
+                    self._gptq_is_symmetric(tag),
+                    clone_staged=True)
             renamed = ModelWeightLoader._rename_weights_iterator(renamed, target)
         else:
             renamed = ModelWeightLoader._rename_weights_iterator(weights, target)
@@ -2172,29 +2179,30 @@ class BaseModelAgent:
                     finalize_ct_weights(state)
                 self._ct_normalize_state = None
             if self._gptq_normalize_state is not None:
-                # Flushed leftovers still carry data; feed them through the same
-                # load path the shard streams used. Staging happens before the
-                # rename pass (normalize-then-rename), so leftovers carry
-                # checkpoint names: translate them per destination exactly like
-                # the bucket path, and flush each destination's leftovers only
-                # into its own model.
-                leftover = {
-                    tag: list(finalize_gptq_weights(state,
-                                                    checkpoint_format=self._gptq_checkpoint_format(tag),
-                                                    sym=self._gptq_is_symmetric(tag)))
-                    for tag, state in self._gptq_normalize_state.items()
-                }
+                # Stream flushed leftovers through the per-destination rename
+                # pass instead of materializing a full list across the model.
+                states = self._gptq_normalize_state
                 self._gptq_normalize_state = None
                 model = self.patched_model.get_model() if self.patched_model is not None else None
                 spec_model = self.spec_agent.get_model()
                 targets = {'main': model, 'draft': spec_model}
-                for tag, tensors in leftover.items():
+                for tag, state in states.items():
+                    leftover = finalize_gptq_weights(
+                        state,
+                        checkpoint_format=self._gptq_checkpoint_format(tag),
+                        sym=self._gptq_is_symmetric(tag))
                     target = targets[tag]
-                    if target is None or not tensors:
+                    if target is None:
+                        for _ in leftover:
+                            pass
                         continue
-                    renamed = ModelWeightLoader._rename_weights_iterator(tensors, target)
+                    first = next(leftover, None)
+                    if first is None:
+                        continue
+                    renamed = ModelWeightLoader._rename_weights_iterator(
+                        itertools.chain((first, ), leftover), target)
                     with torch.inference_mode():
-                        target.load_weights(iter(renamed))
+                        target.load_weights(renamed)
         except Exception:
             # A finalize failure must not leave the staging armed: the next
             # transaction would reuse the stale state (setdefault) and fail
