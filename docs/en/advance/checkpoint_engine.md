@@ -6,6 +6,12 @@ through CUDA IPC. The receiver is shared by checkpoint-engine's Broadcast and
 P2P update modes; the difference is how the ParameterServer fills the GPU
 buffer before exporting it to LMDeploy.
 
+:::{note}
+checkpoint-engine talks to the api_server over `127.0.0.1`, which the
+[management endpoint gate](../llm/api_server.md#management-endpoint-security)
+allows without any extra configuration.
+:::
+
 ## Supported configuration
 
 | Item        | Support                                                        |

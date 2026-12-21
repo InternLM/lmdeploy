@@ -70,6 +70,71 @@ but never hold that lock during formatting or output I/O.
 share the Uvicorn handlers. These guarantees apply to these Python handlers;
 third-party and native backend logging have their own output policies.
 
+## Management endpoint security
+
+Besides the public inference endpoints (`/v1/*`, `/generate`, `/health`, ...),
+the api_server also exposes **management endpoints**: weight updates
+(`/update_weights`, `/init_weights_update_group`, `/update_weights_from_ipc`,
+`/update_weights_from_distributed`, `/destroy_weights_update_group`), engine
+lifecycle (`/sleep`, `/wakeup`, `/is_sleeping`, `/abort_request`,
+`/terminate`) and the PD control plane (`/distserve/*`). These endpoints can
+replace model weights, offload the engine or terminate the process, so they
+must not be reachable by untrusted clients.
+
+By default the management plane is **gated, not disabled**. Each management
+request is checked in order:
+
+1. The source is the **loopback interface** (`127.0.0.1` / `::1`) — allowed.
+   Same-host RL loops (XTuner, checkpoint-engine) keep working with zero
+   configuration.
+2. The request carries a valid `Authorization: Bearer <key>` for
+   `--management-key` **or** `--api-keys` — allowed.
+3. `--allow-insecure-management` was given — allowed, with a warning logged
+   (this restores the exact legacy behavior).
+4. Otherwise the request gets `403` with remediation steps in the body:
+
+```json
+{
+  "error": "management endpoint requires authentication for non-loopback clients",
+  "remediation": [
+    "add --management-key <key> and send 'Authorization: Bearer <key>'",
+    "or start with --allow-insecure-management to restore legacy behavior",
+    "or use --management-api-mode=separate-port for hard isolation"
+  ]
+}
+```
+
+Every management request is audited at INFO level
+(`management <method> <path> from <client host>`), and startup logs a warning
+when management endpoints are remotely reachable without any key.
+
+### Placement modes
+
+| `--management-api-mode` | Behavior                                                                               |
+| ----------------------- | -------------------------------------------------------------------------------------- |
+| `auto` (default)        | Management endpoints stay on the main port behind the gate above.                      |
+| `separate-port`         | Management endpoints move to a dedicated listener; the main port answers 404 for them. |
+| `off`                   | Management endpoints are not mounted at all.                                           |
+
+With `separate-port`, choose the listener with `--management-api-port`
+(required, must differ from `--server-port` and `--monitoring-port`) and
+`--management-api-host` (default `127.0.0.1`: same-host RL clients work out of
+the box; cross-node PD control planes should set an intranet IP instead). In
+DP mode, each replica gets its own management port (`port`, `port + 1`, ...),
+like `--monitoring-port`.
+
+```shell
+lmdeploy serve api_server <model> \
+    --management-api-mode separate-port \
+    --management-api-port 23334 \
+    --management-key <key>
+
+curl -s -X POST -H 'Authorization: Bearer <key>' localhost:23334/sleep
+```
+
+`/terminate` keeps its own `--allow-terminate-by-client` switch on top of this
+gate: both must allow the request.
+
 ## RESTful API
 
 LMDeploy's RESTful API is compatible with the following three OpenAI interfaces:

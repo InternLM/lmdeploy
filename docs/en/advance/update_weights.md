@@ -5,6 +5,14 @@ LMDeploy supports update model weights online for scenes such as RL training. He
 For checkpoint-engine Broadcast and Mooncake P2P updates, see
 [Updating PyTorch weights with checkpoint-engine](./checkpoint_engine.md).
 
+:::{note}
+The weight-update and lifecycle endpoints (`/sleep`, `/wakeup`, `/update_weights*`) are
+management endpoints. Loopback callers are allowed without configuration; remote callers
+must send a `--management-key` / `--api-keys` bearer token, or the request gets a `403`
+with remediation steps. See
+[Management endpoint security](../llm/api_server.md#management-endpoint-security).
+:::
+
 ## Step 1: Launch server
 
 For pytorch backend you have to add `--distributed-executor-backend ray`.

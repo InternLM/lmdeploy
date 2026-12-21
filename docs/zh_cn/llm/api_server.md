@@ -83,6 +83,63 @@ logger 初始化不会等待文件打开或错误提示输出。
 API 端口和独立 monitoring 端口共用 Uvicorn 日志处理器。
 上述保证适用于这些 Python 日志处理器；第三方库和原生后端日志使用各自的输出策略。
 
+## 管理端点安全
+
+除公开的推理端点（`/v1/*`、`/generate`、`/health` 等）之外，api_server 还暴露一组**管理端点**：
+权重更新（`/update_weights`、`/init_weights_update_group`、`/update_weights_from_ipc`、
+`/update_weights_from_distributed`、`/destroy_weights_update_group`）、引擎生命周期
+（`/sleep`、`/wakeup`、`/is_sleeping`、`/abort_request`、`/terminate`）以及 PD 控制面
+（`/distserve/*`）。这些端点可以替换模型权重、卸载引擎甚至终止进程，绝不能暴露给不可信的客户端。
+
+默认配置下，管理面是**加门禁，而不是关掉**。每个管理请求按顺序判定：
+
+1. 源地址是**回环接口**（`127.0.0.1` / `::1`）——放行。同机 RL 回路（XTuner、
+   checkpoint-engine）零配置、零感知。
+2. 请求携带有效的 `Authorization: Bearer <key>`（匹配 `--management-key` **或**
+   `--api-keys`）——放行。
+3. 启动时设置了 `--allow-insecure-management`——放行并记录 WARNING
+   （精确恢复旧行为的逃生门）。
+4. 否则返回 `403`，响应体内附带修复指引：
+
+```json
+{
+  "error": "management endpoint requires authentication for non-loopback clients",
+  "remediation": [
+    "add --management-key <key> and send 'Authorization: Bearer <key>'",
+    "or start with --allow-insecure-management to restore legacy behavior",
+    "or use --management-api-mode=separate-port for hard isolation"
+  ]
+}
+```
+
+每个管理请求都会输出一条 INFO 审计日志
+（`management <method> <path> from <client host>`）；当管理端点在无任何 key 的情况下
+可被远程访问时，启动日志会给出 WARNING。
+
+### 挂载模式
+
+| `--management-api-mode` | 行为                                                   |
+| ----------------------- | ------------------------------------------------------ |
+| `auto`（默认）          | 管理端点留在主端口，按上述门禁矩阵鉴权。               |
+| `separate-port`         | 管理端点迁移到独立监听端口；主端口对这些路径返回 404。 |
+| `off`                   | 完全不挂载管理端点。                                   |
+
+使用 `separate-port` 时，通过 `--management-api-port`（必填，不能与 `--server-port`、
+`--monitoring-port` 冲突）和 `--management-api-host`（默认 `127.0.0.1`：同机 RL 开箱即用；
+跨节点 PD 控制面请改为内网 IP）指定监听。DP 模式下每个副本各占一个管理端口
+（`port`、`port + 1`、…），与 `--monitoring-port` 的规则一致。
+
+```shell
+lmdeploy serve api_server <model> \
+    --management-api-mode separate-port \
+    --management-api-port 23334 \
+    --management-key <key>
+
+curl -s -X POST -H 'Authorization: Bearer <key>' localhost:23334/sleep
+```
+
+`/terminate` 在此门禁之外还保留自己的 `--allow-terminate-by-client` 开关：两者都允许时请求才会执行。
+
 ## RESTful API
 
 LMDeploy 的 RESTful API 兼容了 OpenAI 以下 3 个接口：

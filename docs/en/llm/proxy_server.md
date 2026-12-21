@@ -74,6 +74,15 @@ LMDeploy Router also supports `/nodes/add` and `/nodes/remove`. See its [LMDeplo
 
 The old `/nodes/terminate_all` endpoint is no longer available. To stop API servers, terminate the processes you own or, if they were started with `--allow-terminate-by-client`, send `GET /terminate` directly to each API server. Use `POST /nodes/remove` to unregister their URLs from the router; unregistering a worker does not terminate its process.
 
+:::{note}
+`GET /terminate` sits behind the
+[management endpoint gate](api_server.md#management-endpoint-security): the router
+and api_servers must share a `--management-key` / `--api-keys` token for remote
+terminations, run on the same host, or set `--allow-insecure-management`.
+The api_server also sends its registered bearer automatically when `--api-keys`
+is configured.
+:::
+
 ## Prefill/Decode Disaggregation
 
 For PD disaggregation, start the router with the LMDeploy-specific mode:
