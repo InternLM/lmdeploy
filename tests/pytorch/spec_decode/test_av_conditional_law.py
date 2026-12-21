@@ -4,14 +4,23 @@
 Integrate every binary proposal path and rejection/recovery outcome. The reference is two requests' joint autoregressive
 two-token law.
 """
+import asyncio
 from itertools import product
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor
+from lmdeploy.pytorch.kernels.default.random import rejection_uniform
+from lmdeploy.pytorch.messages import SamplingParam
+from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
 from lmdeploy.pytorch.spec_decode.packed_verification import AcceptanceEstimator, allocate_prefixes, choose_budget
-from lmdeploy.pytorch.spec_decode.proposers.dflash import _av_proposal_seeds
+from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent, _expand_sampling_inputs
+from lmdeploy.pytorch.strategies.ar.step_inputs import step_sampling_delta
+from lmdeploy.pytorch.strategies.ar_spec import ARSpecStrategyFactory
+from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 
 Q0 = np.array([[.8, .2], [.7, .3]])
 Q1 = np.array([[[.95, .05], [.6, .4]], [[.51, .49], [.02, .98]]])
@@ -61,15 +70,43 @@ def test_conditional_prefix_allocation_preserves_joint_target_law(budget):
     assert enumerate_law(budget) < 1e-14
 
 
-def test_shared_user_seed_does_not_leak_a_draw_through_another_prefix():
+def _sampling(ids=(0, 73), lengths=(16, 17), rank=0, adaptive=True, top_k=0):
+    spec = SimpleNamespace(num_speculative_tokens=7, enable_adaptive_verification=adaptive,
+                           dist_config=SimpleNamespace(dp=4, dp_rank=rank))
+    strategy = ARSpecStrategyFactory(SimpleNamespace(bos_token_id=0), spec).build_sampling_strategy()
+    seqs = [SimpleNamespace(seq_id=i, num_valid_ids=n, num_new_tokens=0, session=SimpleNamespace(session_id=i),
+                            sampling_param=SamplingParam(top_k=top_k, random_seed=42)) for i, n in zip(ids, lengths)]
+    return strategy.make_sampling_inputs(seqs)
+
+
+def test_av_keys_follow_requests_across_batches_and_replicas():
+    keys = _sampling().random_seeds
+    torch.testing.assert_close(_sampling(ids=(73, 0)).random_seeds, keys.flip(0))
+    torch.testing.assert_close(_sampling(ids=(73,), lengths=(91,)).random_seeds, keys[1:])
+    assert torch.cat([_sampling(rank=i).random_seeds for i in range(4)]).unique().numel() == 8
+    assert (keys & 0xffffffff).tolist() == [42, 42]
+    assert _sampling(adaptive=False).random_seeds.tolist() == [42, 42]
+    assert _sampling(top_k=1).random_seeds is None
+    expanded = _expand_sampling_inputs(_sampling(), 8)
+    torch.testing.assert_close(expanded.random_seeds[::8], keys)
+    positions = torch.full_like(keys, 17)
+    draws = [rejection_uniform(keys, positions, torch.zeros_like(keys), stream) for stream in (1, 2)]
+    assert torch.cat(draws).unique().numel() == 4
+
+
+@pytest.mark.parametrize('draw', ['proposal', 'bonus'])
+def test_shared_user_seed_does_not_leak_a_draw_through_another_prefix(monkeypatch, draw):
     # A's first draft matches its target distribution. With two slots,
-    # B's second conditional score decides whether A receives a slot.
+    # B's prefill or first draft determines whether A receives a slot.
+    bonus = draw == 'bonus'
     estimator = AcceptanceEstimator(2, 'cpu')
     admitted = []
-    for suffix in (.99, .5):
-        scores = torch.tensor([[.55, .5], [.8, suffix]])
+    for confidence_b in (.99, .5):
+        row_b = [confidence_b, .99] if bonus else [.8, confidence_b]
+        scores = torch.tensor([[.55, .5], row_b])
         confidence = estimator.predict(scores.logit())
-        admitted.append(int(allocate_prefixes(confidence, torch.tensor([2, 2]), 2)[0]))
+        caps = torch.tensor([1 if bonus else 2, 2])
+        admitted.append(int(allocate_prefixes(confidence, caps, 2)[0]))
     assert admitted == [0, 1]
 
     def first_token_probability(keys):
@@ -80,16 +117,31 @@ def test_shared_user_seed_does_not_leak_a_draw_through_another_prefix():
         probability = 0.
         for a, mass in intervals:
             for b, weight in ([(a, 1.)] if shared else intervals):
-                probability += mass * weight * (float(a < .55) if admitted[int(b > .8)] else .55)
+                slots = admitted[int(b > .8)]
+                use_draw = slots == 0 if bonus else slots == 1
+                probability += mass * weight * (float(a < .55) if use_draw else .55)
         return probability
 
-    seeds = torch.tensor([42, 42])
-    ids = torch.tensor([0, 73])
-    keys = _av_proposal_seeds(seeds, ids)
-    assert first_token_probability(seeds) == pytest.approx(.44)
+    if bonus:
+        # B's prefill output at offset 17 sets its first confidence. A's
+        # anchor-only bonus uses that same offset one round later.
+        sampling = _sampling()
+        agent = SpecModelAgent.__new__(SpecModelAgent)
+        agent.adaptive_verification = True
+        agent.guided_helper = GuidedSpecHelper()
+        agent.misc_config = SimpleNamespace(logprobs_mode=None)
+        inputs = SimpleNamespace(is_dummy=False, is_decoding=False, is_chunk=False, seq_length=torch.tensor([16, 17]))
+        extra = ARSpecExtraInputs(target_logits=torch.tensor([[.7, .3], [.8, .2]]).log())
+        monkeypatch.setattr(FusedLogitsProcessor, 'sampling', lambda proc, _: proc.sampling_inputs.random_seeds)
+        prefill = asyncio.run(agent._rejection_sampling(inputs, extra, sampling)).next_token_ids
+        sampling.update_delta(step_sampling_delta(sampling.get_delta(), torch.zeros(2, dtype=torch.long)))
+        assert sampling.random_offsets[0] == inputs.seq_length[1] == 17
+        assert torch.cat([prefill, sampling.random_seeds, sampling.random_seeds ^ 0xDFA52]).unique().numel() == 6
+        keys = sampling.random_seeds[0], prefill[1]
+    else:
+        keys = _sampling(lengths=(16, 16)).random_seeds
+    assert first_token_probability([42, 42]) == pytest.approx(.66 if bonus else .44)
     assert first_token_probability(keys) == pytest.approx(.55)
-    torch.testing.assert_close(_av_proposal_seeds(seeds, ids.flip(0)), keys.flip(0))
-    torch.testing.assert_close(keys & 0xffffffff, seeds)
 
 
 def test_current_conditional_total_is_biased_and_must_remain_stale():

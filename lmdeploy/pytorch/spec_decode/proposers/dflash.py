@@ -26,14 +26,6 @@ from .base import (
 logger = get_logger('lmdeploy')
 
 
-def _av_proposal_seeds(seeds, sequence_ids):
-    """Separate competing draft draws without changing the target's RNG."""
-    # AR sampling stores a 32-bit user seed. Triton's Philox uses both words
-    # of the int64 key. Reserve high word zero for ordinary sampling and key
-    # the other streams by sequence identity, independent of batch order.
-    return seeds | ((sequence_ids + 1) << 32)
-
-
 @SPEC_PROPOSERS.register_module(name='dflash')
 class DFlash(BaseSpecProposer):
     """DFlash proposer with one-shot block drafting."""
@@ -422,15 +414,10 @@ class DFlash(BaseSpecProposer):
                 greedy = torch.zeros(batch_size, device=logits.device, dtype=torch.bool)
             with record_function('dflash2_selector'):
                 adaptive = getattr(self, 'adaptive_verification', False)
-                seeds = sampling_inputs.random_seeds
-                if adaptive and seeds is not None:
-                    # Another row's suffix confidence can reveal a shared
-                    # draw before this row wins its first verification slot.
-                    seeds = _av_proposal_seeds(seeds, sampling_inputs.sequence_ids)
                 selected = draft_model.select_proposal(
                     mask_hidden_states, logits,
                     extra_inputs.next_token_ids, temperature, greedy,
-                    seeds, sampling_inputs.random_offsets)
+                    sampling_inputs.random_seeds, sampling_inputs.random_offsets)
                 draft_token_ids, candidates, probs = selected[:3]
                 if adaptive:
                     # Like vLLM, score each conditional distribution before

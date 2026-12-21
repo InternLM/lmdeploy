@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -448,16 +449,21 @@ class SpecModelAgent(BaseSpecModelAgent):
             # the decode path) to keep accept_token in asyncio.to_thread and
             # avoid the double-accept bug that occurs when
             # FusedLogitsProcessor.sampling() also calls accept_token.
-            logits_processor = FusedLogitsProcessor(
-                expanded_sampling_inputs,
-                logprobs_mode=self.misc_config.logprobs_mode,
-            )
             if model_inputs.is_chunk and not model_inputs.is_last_chunk:
                 # dummy output, no need to sampling or compute logprobs for non-last chunk
                 next_token_ids = num_rejected_tokens
                 output_token_ids = num_rejected_tokens.unsqueeze(-1)
                 raw_logprobs = None
             else:
+                if sampling_inputs.random_seeds is not None and getattr(self, 'adaptive_verification', False):
+                    # Keep prefill distinct from the decode bonus and DFlash2
+                    # selector (0xDFA52). The proposer still needs the base key.
+                    expanded_sampling_inputs = replace(
+                        sampling_inputs, random_seeds=sampling_inputs.random_seeds ^ 0x505246)
+                logits_processor = FusedLogitsProcessor(
+                    expanded_sampling_inputs,
+                    logprobs_mode=self.misc_config.logprobs_mode,
+                )
                 bonus_logits, raw_logprobs = await logits_processor(target_logits)
                 # Apply guided bitmask (no fork needed — single position)
                 guided_bitmask = await guided_helper.prepare_bitmask(bonus_logits, guided_processors)

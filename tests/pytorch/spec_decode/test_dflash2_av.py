@@ -42,7 +42,9 @@ def _selector(adaptive, device='cpu'):
 def test_sampling_proposer_isolates_av_streams_and_retains_features(monkeypatch, adaptive):
     import asyncio
 
+    from lmdeploy.pytorch.messages import SamplingParam
     from lmdeploy.pytorch.spec_decode.proposers import dflash
+    from lmdeploy.pytorch.strategies.ar_spec import ARSpecStrategyFactory
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 
     monkeypatch.setattr(dflash, 'get_tp_world_rank', lambda _: (1, 0))
@@ -71,12 +73,18 @@ def test_sampling_proposer_isolates_av_streams_and_retains_features(monkeypatch,
     proposer._project_masks = lambda *args: (torch.zeros(2, 3, 8), torch.zeros(2, 3, 16))
     inputs = SimpleNamespace(is_dummy=False, is_chunk=False, seq_length=query.seq_length)
     extra = ARSpecExtraInputs(next_token_ids=torch.zeros(2, dtype=torch.long))
-    sampling = SimpleNamespace(temperature=torch.ones(2), max_top_k=0, has_greedy=False,
-                               random_seeds=torch.full((2,), 42), random_offsets=torch.full((2,), 7),
-                               sequence_ids=torch.arange(2))
+    config.enable_adaptive_verification = adaptive
+    config.dist_config = SimpleNamespace(dp=1, dp_rank=0)
+    strategy = ARSpecStrategyFactory(SimpleNamespace(bos_token_id=0), config).build_sampling_strategy()
+    seqs = [SimpleNamespace(seq_id=i, num_valid_ids=7, num_new_tokens=0, session=SimpleNamespace(session_id=i),
+                            sampling_param=SamplingParam(top_k=0, random_seed=42)) for i in range(2)]
+    sampling = strategy.make_sampling_inputs(seqs)
+    before = sampling.random_seeds.clone()
     asyncio.run(proposer.propose_block(inputs, extra, object(), sampling_inputs=sampling))
     assert extra.draft_features is (features if adaptive else None)
-    assert sampling.random_seeds.tolist() == [42, 42]
+    torch.testing.assert_close(sampling.random_seeds, before)
+    if not adaptive:
+        assert before.tolist() == [42, 42]
 
 
 def test_conditional_confidence_temperature_ties_and_invalid():
