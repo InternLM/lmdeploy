@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..config import DistConfig
 
+# Common local K=7 verifier row counts, independent of full and draft graphs.
+DFLASH2_PIECEWISE_EXACT_TOKENS = (96, 112, 120, 128)
+
 
 def _parse_layer_ids(value: Any) -> tuple[int, ...] | None:
     """Parse target layer ids."""

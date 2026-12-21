@@ -78,13 +78,14 @@ def test_four_gpu_pair_still_rejects_piecewise(config):
         spec_config.build_specdecode_config(**config)
 
 
-def _runner(monkeypatch, cap=8192):
+def _runner(monkeypatch, cap=8192, prefill=8192):
     obj = object.__new__(runner.CUDAGraphRunner)
     model = glm5_next.Glm5NextForConditionalGeneration.__new__(glm5_next.Glm5NextForConditionalGeneration)
     torch.nn.Module.__init__(model)
     op = SimpleNamespace(supports_piecewise_cuda_graph=lambda: True, enable_piecewise_cuda_graph=lambda: None)
     model.ctx_mgr = SimpleNamespace(backend_step_meta_plan=CudaStepMetaPlan((), (), implementations=(op,)))
     obj.cache_config = _cache()
+    obj.cache_config.max_prefill_token_num = prefill
     obj.cache_config.dflash2_piecewise = True
     obj._piecewise_graph_manager = runner._make_piecewise_graph_manager(
         model, SimpleNamespace(dist_config=_dist()), obj.cache_config,
@@ -94,7 +95,8 @@ def _runner(monkeypatch, cap=8192):
     obj._forward_eager = lambda **kw: 'eager'
     monkeypatch.setattr(runner, '_update_deepep_mode', lambda context: None)
     context = SimpleNamespace(is_decoding=False, global_is_decoding=lambda: False, is_dummy=False,
-                              enable_microbatch=False, local_adapter_ids=None, dp_meta=None)
+                              enable_microbatch=False, local_adapter_ids=None, dp_meta=None,
+                              q_seqlens=torch.tensor([96]))
     obj.ctx_mgr = SimpleNamespace(current_context=lambda: context)
     return obj, context
 
@@ -118,6 +120,7 @@ def test_mixed_round_and_full_graph_ownership(monkeypatch):
     monkeypatch.setattr(runtime, 'replay', lambda key, kw: ('replay', key.token_bucket))
     monkeypatch.setattr(torch.cuda, 'current_stream', lambda: object())
     monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda device: 0)
+    monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda device: 0)
     monkeypatch.setattr(torch.distributed, 'get_rank', lambda: 0)
     obj.device = 'cpu'
     assert obj(**_inputs(128)) == 'eager'
@@ -168,6 +171,62 @@ def test_cap_and_tiny_decode_guard(monkeypatch):
     assert obj._get_piecewise_graph_descriptor(context, _inputs(16)) is not None
     context.is_decoding = True
     assert obj._get_piecewise_graph_descriptor(context, _inputs(16)) is None
+
+
+def _executor(cap, prefill):
+    from lmdeploy.pytorch.engine.executor.base import ExecutorBase
+
+    executor = object.__new__(ExecutorBase)
+    executor.cache_config = _cache()
+    executor.cache_config.num_gpu_blocks = 0
+    executor.cache_config.dflash2_piecewise = True
+    executor.cache_config.max_prefill_token_num = prefill
+    executor.backend_config = BackendConfig(piecewise_cudagraph_max_tokens=cap)
+    executor.model_config = SimpleNamespace(
+        hidden_size=4096, vocab_size=128000, enable_replayssm=False,
+        hf_config=SimpleNamespace(text_config=SimpleNamespace(hc_mult=4)))
+    executor.specdecode_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=['DFlash2DraftModel'])),
+        target_layer_ids=[1, 3, 5], num_speculative_tokens=7)
+    return executor
+
+
+@pytest.mark.parametrize('cap,prefill', [(16384, 16384), (8192, 16384), (16384, 8192), (119, 8192), (128, 8192)])
+def test_retained_pools_match_runner_buckets(monkeypatch, cap, prefill):
+    obj, _ = _runner(monkeypatch, cap, prefill)
+    sizes = obj.get_prefill_warmup_token_sizes()
+    if cap == prefill == 16384:
+        assert len(sizes) == 36 and sum(sizes) == 270792
+    executor = _executor(cap, prefill)
+    reserved = executor._get_dflash2_runtime_size(prefill)
+    executor.cache_config.dflash2_piecewise = False
+    transient = executor._get_dflash2_runtime_size(prefill)
+    assert transient == 2 * prefill * 3 * 4096 * 2 + 16 * 7 * 128000 * 8
+    # All four residual streams, FP32 conversion, intermediates, embeddings,
+    # outputs and three feature taps with concatenation. Round per pool.
+    segment = 2 << 20
+    expected = sum(((n * (4096 * 48 + 16) + segment - 1) // segment) * segment for n in sizes)
+    assert reserved - transient == expected
+    executor.specdecode_config.model_config.hf_config.architectures = ['OtherDraft']
+    assert executor._get_dflash2_runtime_size(prefill) == 0
+
+
+def test_piecewise_memory_reserved_before_cache_sizing():
+    from lmdeploy.pytorch.engine.executor.base import _WorkerCachePlanSizes
+
+    executor = _executor(16384, 16384)
+    cache = executor.cache_config
+    plans = [_WorkerCachePlanSizes(target=2 << 20, spec=1 << 20)] * 2
+    free = [80 << 30, 32 << 30]
+    remaining = executor._reserve_runtime_mem(free, plans, None)
+    assert cache.max_prefill_token_num == 8192
+    expected = executor._get_dflash2_runtime_size(8192) + (8192 + 32) * 128000 * 2
+    assert remaining == [value - expected for value in free]
+    executor._update_num_gpu_blocks(remaining, plans, None)
+    assert cache.num_gpu_blocks == int(min(remaining) * cache.cache_max_entry_count) // (3 << 20)
+    cache.num_gpu_blocks = min(remaining) // (3 << 20) + 1
+    with pytest.raises(RuntimeError, match='Explicit KV'):
+        executor._update_num_gpu_blocks(remaining, plans, None)
 
 
 def test_explicit_warmup_stream_orders_caller_and_capture(monkeypatch):

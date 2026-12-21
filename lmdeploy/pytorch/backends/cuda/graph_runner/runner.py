@@ -84,9 +84,8 @@ def _make_piecewise_graph_manager(model: torch.nn.Module, model_config: ModelCon
 
     exact_capture_tokens = ()
     if cache_config.dflash2_piecewise:
-        # Common local K=7 verifier row counts, including 15 x 8.
-        # These are prefill plans, independent of full and draft graphs.
-        exact_capture_tokens = (96, 112, 120, 128)
+        from lmdeploy.pytorch.spec_decode.dflash_utils import DFLASH2_PIECEWISE_EXACT_TOKENS
+        exact_capture_tokens = DFLASH2_PIECEWISE_EXACT_TOKENS
     elif backend_config.moe_backend == 'deepgemm_mega_moe':
         # Mixed DP steps include decode ranks with exact logical token extents.
         exact_capture_tokens = tuple(cache_config.cudagraph_capture_batch_sizes or
@@ -341,9 +340,11 @@ class CUDAGraphRunner(GraphRunner):
                 started = time.perf_counter()
                 output = manager.prepare(descriptor, kwargs)
                 get_logger('lmdeploy').info(
-                    'Piecewise captured rank=%d tokens=%d plans=%d elapsed_ms=%.3f allocated_bytes=%d',
+                    'Piecewise captured rank=%d tokens=%d plans=%d elapsed_ms=%.3f '
+                    'allocated_bytes=%d reserved_bytes=%d',
                     torch.distributed.get_rank(), kwargs['input_ids'].size(1), manager.plan_count,
-                    (time.perf_counter() - started) * 1000, torch.cuda.memory_allocated(self.device))
+                    (time.perf_counter() - started) * 1000, torch.cuda.memory_allocated(self.device),
+                    torch.cuda.memory_reserved(self.device))
                 return output
 
         # Serving never captures. Choose eager before any piece can mutate state.
