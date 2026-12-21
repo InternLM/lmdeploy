@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
-from lmdeploy.pytorch.backends.cuda import attention
+from lmdeploy.pytorch.backends.cuda import attention, kpool
 from lmdeploy.pytorch.backends.cuda.graph_runner import piecewise, runner
 from lmdeploy.pytorch.backends.cuda.graph_runner.standard import StandardDecoderPiecewiseGraphRuntime
 from lmdeploy.pytorch.backends.cuda.step_metadata import CudaStepMetaPlan
@@ -338,14 +338,9 @@ def test_rebind_dense_sparse_and_decode_metadata(monkeypatch):
     from lmdeploy.pytorch.backends.cuda import gated_delta_rule
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 
-    model = object.__new__(glm5_next.Glm5NextModel)
-    torch.nn.Module.__init__(model)
-    model.config = SimpleNamespace(index_topk=2048, index_kpool=4)
-    indexer = SimpleNamespace(get_block_cache=lambda: torch.empty(1, 64))
-    model.layers = [SimpleNamespace(is_linear_attention=False, self_attn=SimpleNamespace(indexer=indexer))]
-    monkeypatch.setattr(glm5_next, 'get_tp_world_rank', lambda layer: (2, 0))
-    monkeypatch.setattr(glm5_next, 'kpool_prefill_metadata_cuda', lambda q, kv, blocks, *a, **kw: ('pre', blocks, kv))
-    monkeypatch.setattr(glm5_next, 'kpool_decode_metadata_cuda',
+    monkeypatch.setattr(kpool, 'get_tp_world_rank', lambda layer: (2, 0))
+    monkeypatch.setattr(kpool, 'kpool_prefill_metadata_cuda', lambda q, kv, blocks, *a, **kw: ('pre', blocks, kv))
+    monkeypatch.setattr(kpool, 'kpool_decode_metadata_cuda',
                         lambda meta, *a, **kw: ('dec', meta.block_offsets, meta.kv_seqlens))
 
     context = SimpleNamespace()
@@ -368,18 +363,30 @@ def test_rebind_dense_sparse_and_decode_metadata(monkeypatch):
 
     seen = []
 
-    @piecewise.eager_boundary(eager_only_output=True)
-    def consume(pool, kda, ids, optional):
+    def consume(hidden, q_lora, query, key, value, *, kpool_metadata, kda, ids, optional):
         assert optional is None
-        seen.append((pool.metadata, kda, ids))
-        return object()
+        seen.append((kpool_metadata, kda, ids))
+        return query + 1
 
     first = request([96], 0, [2])
+    registered = []
+    monkeypatch.setattr('lmdeploy.pytorch.backends.cuda.step_metadata.register_piecewise_graph_impl', registered.append)
+    producer = kpool.CudaKPoolMetadata(4, 2048)
+    consumer = kpool.CudaKPoolAttention(consume)
+    assert registered == [producer, consumer]
+    assert not CudaStepMetaPlan((), (), implementations=(*registered, object())).enable_piecewise_cuda_graph()
+    assert producer._piecewise_forward is consumer._piecewise_forward is None
+    metadata_plan = CudaStepMetaPlan((), (), implementations=tuple(registered))
+    assert metadata_plan.enable_piecewise_cuda_graph()
+    assert metadata_plan.enable_piecewise_cuda_graph()
+    assert producer.forward(first['attn_metadata'], 96, 16, False) is None
+    tokens = torch.arange(96)
 
     def forward():
-        pool = model._prepare_kpool(first['attn_metadata'], 96, False)
+        pool = producer.forward(first['attn_metadata'], 96, 16, False)
         kda = meta.forward(96, 4, first['state_ids'], first['attn_metadata'])
-        consume(pool, kda, first['state_ids'], None)
+        return consumer.forward(tokens[None], tokens[None], tokens, tokens, tokens,
+                                kpool_metadata=pool, kda=kda, ids=first['state_ids'], optional=None)
 
     builder = piecewise._CaptureBuilder(graph_pool=(0, 0), stream=None, bridge_pool=piecewise.ReusableBridgePool(),
                                         frame_inputs=first)
@@ -409,6 +416,62 @@ def test_rebind_dense_sparse_and_decode_metadata(monkeypatch):
                 assert pool[2] is frame['attn_metadata'].kv_seqlens
             else:
                 assert pool is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires real CUDA capture')
+def test_cuda_kpool_replay_matches_eager_ring_and_output(monkeypatch):
+    """Compare live KPool metadata and raw ring writes across one 96-row
+    plan."""
+    from lmdeploy.pytorch.kernels.cuda.kpool import update_raw_kpool, write_raw_ring
+
+    monkeypatch.setattr(kpool, 'get_tp_world_rank', lambda layer: (2, 0))
+    producer = kpool.CudaKPoolMetadata(4, 2048)
+    inputs = torch.arange(96 * 8, device='cuda').view(96, 8).to(torch.bfloat16)
+    rings = torch.zeros(2, 16, 12, 8, dtype=inputs.dtype, device='cuda')
+    reference = rings.clone()
+
+    def frame(lengths, history, ids, decoding=False):
+        q = torch.tensor(lengths, device='cuda', dtype=torch.int32)
+        starts = torch.nn.functional.pad(q.cumsum(0, dtype=q.dtype), (1, 0))
+        slots = torch.tensor(ids, device='cuda')
+        blocks = slots.int()[:, None] * 66 + torch.arange(66, dtype=q.dtype, device='cuda')
+        attn = SimpleNamespace(is_decoding=decoding, q_seqlens=q, kv_seqlens=q + history,
+                               cu_seqlens_q=starts, max_kv_seqlen=history + max(lengths), block_offsets=blocks)
+        return dict(attn_metadata=attn, state_ids=slots)
+
+    def apply(hidden, q_lora, query, key, value, *, attn_metadata, state_ids, kpool_metadata):
+        m = attn_metadata
+        if m.is_decoding:
+            update_raw_kpool(key, value, *rings, state_ids, m.q_seqlens, m.kv_seqlens, m.cu_seqlens_q, 4)
+        else:
+            write_raw_ring(*rings, key, value, state_ids, m.kv_seqlens - m.q_seqlens, m.q_seqlens, m.cu_seqlens_q)
+        if kpool_metadata is None:
+            return query
+        return query + kpool_metadata.seq_lens[:, None].to(query.dtype)
+
+    consumer = kpool.CudaKPoolAttention(apply)
+    assert CudaStepMetaPlan((), (), implementations=(producer, consumer)).enable_piecewise_cuda_graph()
+    dummy = frame([96], 0, [15])
+
+    def forward(tokens, request=dummy):
+        key, value = tokens + 1, tokens + 2
+        metadata = producer.forward(request['attn_metadata'], 96, 16, False)
+        return consumer.forward(tokens[None], tokens[None], tokens, key, value, **request, kpool_metadata=metadata) + 3
+
+    with piecewise.piecewise_graph_execution(96, 96):
+        plan = piecewise.trace_piecewise_cuda_graph(forward, (inputs,), frame_inputs=dummy)
+    rings.zero_()
+    for step, live in enumerate((frame([34, 62], 4096, [4, 3]), frame([8] * 12, 4097, list(range(12)), True),
+                                 frame([62, 34], 4098, [3, 4]), frame([96], 0, [1]))):
+        tokens = inputs + step * 16
+        with piecewise.piecewise_graph_execution(96, 96):
+            output = plan.replay_with_input_binder(lambda buffers: buffers[0].copy_(tokens), live).clone()
+        actual = rings.clone()
+        rings.copy_(reference)
+        expected = forward(tokens, live)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual, rings, rtol=0, atol=0)
+        reference.copy_(rings)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires real CUDA capture')
