@@ -8,10 +8,12 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.spec_decode.packed_verification import (
+    DecodeTiming,
     DraftConfidence,
     PackedBatch,
     PackedVerification,
     capture_sizes,
+    packed_token_sizes,
 )
 from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
 
@@ -49,6 +51,45 @@ def test_dp_preserves_the_largest_local_optimum():
         assert plan.full_block and prepared is plan.original
         assert plan.budget == int(counts[plan.rank]) * 2
         assert meta.num_tokens.tolist() == (counts * 3).tolist()
+
+
+@pytest.mark.parametrize('fit', [False, True])
+@pytest.mark.parametrize('native_votes,physical', [([35, 18], 24), ([19, 18], 24), ([35, 42], 48)])
+def test_shared_graph_prices_only_the_executable_route(fit, native_votes, physical):
+    # Five and six requests share a six-row graph. A five-row native
+    # vote can reach 40 tokens but native replay requires all 48.
+    policy = PackedVerification(8)
+    policy.batches = (1, 2, 4, 6, 8)
+    policy.graphs = packed_token_sizes(6, 8)
+    policy.all_fit_limit = 128
+    policy.draft = np.ones(9)
+    policy.target[fit, 6] = np.where(np.arange(49) <= 24, 1., 2.)
+    policy.native[fit, 6] = 1.3
+    counts = torch.tensor([5, 6, 5, 6]).repeat_interleave(2)
+    votes = torch.zeros((8, 9), dtype=torch.long)
+    votes[:, 0] = torch.arange(0, 8, 2).repeat_interleave(2)
+    votes[::2, 1] = counts[::2] * 7
+    column = 4 if fit else 2
+    votes[::2, column] = torch.tensor([19, 18] * 2)
+    votes[::2, column + 1] = torch.tensor(native_votes * 2)
+    votes[::2, 6 + int(fit)] = 1
+    for rank, n in enumerate(counts.tolist()):
+        policy.timing = DecodeTiming()
+        meta = SimpleNamespace(global_is_decoding=True, batch_size=counts, num_tokens=counts * 8,
+                               max_kv_seqlen=torch.full_like(counts, 128 if fit else 129),
+                               is_dummy=torch.zeros_like(counts), is_decoding=torch.ones_like(counts))
+        inputs = make_dummy_inputs(n, 8, True)
+        inputs.is_dummy = False
+        plan = PackedBatch(policy, inputs, None, rank, rank // 2 * 2, None,
+                           prefix_ranks=torch.arange(7 * n).reshape(7, n).T)
+        result = plan.resolve(inputs, meta, votes)
+        assert plan.full_block == (physical == 48)
+        assert meta.num_tokens.tolist() == [min(physical, b * 8) for b in counts.tolist()]
+        assert torch.equal(meta.draft_num_tokens, counts * 8)
+        assert result.input_ids.numel() == n + plan.budget == meta.num_tokens[rank]
+        assert plan.layout.verified.sum() == plan.budget
+        assert policy.timing.previous_tokens == (None if plan.full_block else 24)
+        assert policy.timing.previous[1] == pytest.approx(2.3 if plan.full_block else 2.)
 
 
 @pytest.mark.parametrize('tp', [1, 2])

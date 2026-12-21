@@ -1093,13 +1093,19 @@ class PackedBatch:
             # physical graph but not the same logical verification count.
             capacity, physical = packed_graph_shape(self.policy.batches, largest, int(tokens.max()),
                                                     self.policy.width)
-            budgets = np.minimum(votes[:, 1], physical - batches)
-            tokens = batches + budgets
             fastest = (votes[:, 6 + int(fit)] != 0) & (batches == largest) & ~idle
             if physical == capacity * self.policy.width or fastest.any():
-                self.full_block = bool((((tokens == full) | idle) & (original_tokens == full)).all())
-                if self.full_block:
-                    tokens = full
+                can_fill = (batches + votes[:, 1] == full) & (full <= physical)
+                self.full_block = bool(((can_fill | idle) & (original_tokens == full)).all())
+            # A smaller replica can vote for native replay in the same
+            # request bucket without admitting all drafts on the largest
+            # replica. Size a packed replay from packed prices only.
+            packed = votes[:, 4 if fit else 2]
+            if not self.full_block and (budgets != packed).any():
+                _, physical = packed_graph_shape(self.policy.batches, largest, int((batches + packed).max()),
+                                                  self.policy.width)
+            budgets = np.minimum(votes[:, 1], physical - batches)
+            tokens = full if self.full_block else batches + budgets
             if self.policy.timing is not None:
                 key = fit, capacity
                 target = (self.policy.native_live.get((fit, largest), self.policy.native.get(key))
