@@ -12,7 +12,7 @@ from ...model_inputs import ModelInputs, step_ctx_manager
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ..block_parallel import context_inputs as prepare_context_inputs
 from ..block_parallel import prepare_query
-from ..packed_verification import median_latency
+from ..packed_verification import PackedVerification, median_latency
 from ..proposal import CandidateProposal
 from .base import (
     SPEC_PROPOSERS,
@@ -24,6 +24,14 @@ from .base import (
 )
 
 logger = get_logger('lmdeploy')
+
+
+def _av_proposal_seeds(seeds, sequence_ids):
+    """Separate competing draft draws without changing the target's RNG."""
+    # AR sampling stores a 32-bit user seed. Triton's Philox uses both words
+    # of the int64 key. Reserve high word zero for ordinary sampling and key
+    # the other streams by sequence identity, independent of batch order.
+    return seeds | ((sequence_ids + 1) << 32)
 
 
 @SPEC_PROPOSERS.register_module(name='dflash')
@@ -119,6 +127,11 @@ class DFlash(BaseSpecProposer):
             return None
         query_inputs = self._build_query_inputs(inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_start_positions)
+        if getattr(self, 'adaptive_verification', False):
+            # Apply the history to the final query, before DP discards dummy
+            # rows. Its width already includes the anchor.
+            query_inputs = PackedVerification.profile_kv(query_inputs, cache_engine.cache_config,
+                                                         self.specdecode_config.model_config)
         return prepare_query(self, query_inputs, cache_engine)
 
     def _draft_model(self):
@@ -408,12 +421,18 @@ class DFlash(BaseSpecProposer):
             else:
                 greedy = torch.zeros(batch_size, device=logits.device, dtype=torch.bool)
             with record_function('dflash2_selector'):
+                adaptive = getattr(self, 'adaptive_verification', False)
+                seeds = sampling_inputs.random_seeds
+                if adaptive and seeds is not None:
+                    # Another row's suffix confidence can reveal a shared
+                    # draw before this row wins its first verification slot.
+                    seeds = _av_proposal_seeds(seeds, sampling_inputs.sequence_ids)
                 selected = draft_model.select_proposal(
                     mask_hidden_states, logits,
                     extra_inputs.next_token_ids, temperature, greedy,
-                    sampling_inputs.random_seeds, sampling_inputs.random_offsets)
+                    seeds, sampling_inputs.random_offsets)
                 draft_token_ids, candidates, probs = selected[:3]
-                if getattr(self, 'adaptive_verification', False):
+                if adaptive:
                     # Like vLLM, score each conditional distribution before
                     # that position's draw. Prefix allocation may use these
                     # current scores; the host total uses only stale scores.

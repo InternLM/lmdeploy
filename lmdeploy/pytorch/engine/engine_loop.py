@@ -471,11 +471,12 @@ class EngineLoop:
             if self.config.num_speculative_tokens is not None and model_inputs is None and self.config.enable_metrics:
                 tokens = batched_outputs.next_token_ids[idx]
                 verified_lengths = getattr(batched_outputs, 'verified_lengths', None)
-                verified = (int(verified_lengths[idx]) if verified_lengths is not None
-                            else self.config.num_speculative_tokens)
-                # An anchor-only round still counts as one decode step.
-                accepted = (tokens > -1).sum().item() - 1 if verified else 0
-                spec_info = dict(num_draft_tokens=verified, num_accepted_tokens=accepted)
+                # AV trims verification after the full proposal has been drawn.
+                proposed = self.config.num_speculative_tokens
+                accepted = max(0, (tokens > -1).sum().item() - 1)
+                spec_info = dict(num_draft_tokens=proposed, num_accepted_tokens=accepted)
+                if verified_lengths is not None:
+                    spec_info['num_verified_tokens'] = int(verified_lengths[idx])
             if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
                 msg.resp.first_token_timestamp = new_token_timestamp
             cached_tokens = msg.cached_tokens

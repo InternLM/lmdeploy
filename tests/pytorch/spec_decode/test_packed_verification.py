@@ -592,6 +592,71 @@ def test_underfilled_native_graph_uses_shared_cost_vote(fast, fit, cap, expected
         assert plan.layout.verified.tolist() == limits.tolist()
 
 
+@pytest.mark.parametrize('verified', [None, 0, 2])
+def test_engine_reports_full_proposal_and_optional_verified_prefix(verified):
+    from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+    from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
+    from lmdeploy.pytorch.messages import MessageStatus
+
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.seq_strategy = SimpleNamespace(update_running=lambda **kwargs: None)
+    loop.scheduler = SimpleNamespace(cache_routed_experts=lambda running: None)
+    loop.config = SimpleNamespace(num_speculative_tokens=7, enable_metrics=True)
+    response = SimpleNamespace(_input_logprobs=None, data=None, first_token_timestamp=None)
+    msg = SimpleNamespace(session_id=1, status=MessageStatus.RUNNING, num_token_ids=8, generated_ids=[1],
+                          resp=response, resp_cache=False, sampling_param=SimpleNamespace(num_logprobs=0),
+                          cached_tokens=0, remote_prefill_cached_tokens=None, prefill_trace=None, engine_events=[],
+                          routed_experts=None, return_ce_loss=False, return_logits=False)
+    tokens = torch.full((1, 8), -1)
+    accepted = 2 if verified is None else verified
+    tokens[:, :accepted + 1] = 1
+    output = BatchedOutputs(next_token_ids=tokens, stopped=torch.tensor([False]),
+                            verified_lengths=None if verified is None else torch.tensor([verified]))
+    info = loop._make_infer_outputs(output, [msg], None, None)[1].req_metrics.spec_info
+    assert info['num_draft_tokens'] == 7 and info['num_accepted_tokens'] == accepted
+    assert info.get('num_verified_tokens') == verified
+
+
+@pytest.mark.parametrize('tp', [1, 2])
+@pytest.mark.parametrize('native_ms,native', [(.5, True), (3., False)])
+def test_local_underfilled_replay_follows_owner_cost_vote(monkeypatch, tp, native_ms, native):
+    policy = PackedVerification(8)
+    policy.batches = (1, 2, 4)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.draft = np.ones(5)
+    policy.target[False, 4] = np.ones(33)
+    if native:
+        # Without the native price the best packed graph stops at 20 tokens.
+        policy.target[False, 4][21:] = 4.
+    policy.native_live[False, 3] = native_ms
+    inputs = make_dummy_inputs(3, 8, True)
+    inputs.is_dummy = False
+    stop = SimpleNamespace(num_appendable_ids=torch.full((3,), 8))
+    scores = torch.ones(3, 7)
+    extra = SimpleNamespace(draft_features=scores, draft_confidence=DraftConfidence.publish(
+        scores, stop.num_appendable_ids, 0))
+    group = SimpleNamespace(cpu_group=object())
+    messages = []
+
+    def broadcast(tensor, src, group):
+        assert src == 0 and group is agent.dist_ctx.attn_tp_group.cpu_group
+        if agent.rank == 0:
+            messages.append(tensor.clone())
+        else:
+            tensor.copy_(messages.pop())
+
+    monkeypatch.setattr(torch.distributed, 'broadcast', broadcast)
+    for rank in range(tp):
+        agent = SimpleNamespace(rank=rank, need_output=rank == 0, dist_config=SimpleNamespace(attn_tp=tp, dp=1),
+                                dist_ctx=SimpleNamespace(attn_tp_group=group))
+        plan = policy.prepare(agent, inputs, extra if rank == 0 else None, stop)
+        result = plan.pack(inputs, local=True)
+        assert plan.budget == 21
+        assert plan.full_block is native and (result is inputs) == native
+        assert plan.layout.verified.tolist() == [7, 7, 7]
+    assert not messages
+
+
 @pytest.mark.parametrize('batch,native', [(1, True), (3, False), (4, True)])
 def test_local_full_block_preserves_feedback(batch, native):
     policy = PackedVerification(8)

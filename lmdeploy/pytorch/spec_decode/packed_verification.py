@@ -722,6 +722,10 @@ class PackedVerification:
 
     def __init__(self, width):
         self.width = width
+        self.reset()
+
+    def reset(self):
+        """Drop estimator graphs, device layouts and costs before offload."""
         self.step = 0
         self.estimator = None
         self.graphs = ()
@@ -746,37 +750,54 @@ class PackedVerification:
         return self._static_layouts[key]
 
     @staticmethod
-    def profile_inputs(agent, inputs, overrides=None):
-        """Profile real cache reads and private state writes before serving.
-
-        Like vLLM's AV profile, use a synthetic history rather than an empty prompt. Cache pages and state units are
-        disjoint across requests. This is only called during AV startup, while every cache slot is free.
-        """
+    def profile_kv(inputs, config, model_config, kv_limit=None):
+        """Give each startup query a bounded history on disjoint cache
+        pages."""
         from lmdeploy.pytorch import envs
         if not inputs.is_dummy:
             raise ValueError('AV cost profiling requires startup dummy inputs.')
         batch = inputs.seq_length.numel()
         width = inputs.max_q_seqlen
-        config = agent.cache_config
         requested = envs.adaptive_verification_profile_context_len
         if requested < 0:
             raise ValueError('AV profile context length must be non-negative.')
         # Keep page zero reserved and retain space for the whole query block.
         pages_per_row = (config.num_gpu_blocks - 1) // batch
-        max_position = getattr(agent.model_config.hf_config, 'max_position_embeddings', requested + width)
+        max_position = getattr(model_config.hf_config, 'max_position_embeddings', None) or requested + width
         limit = min(max_position, pages_per_row * config.block_size) - width
-        if (overrides or {}).get('kpool_all_fit'):
-            from lmdeploy.pytorch.configurations.glm5_next import kpool_all_fit_limit
-            limit = min(limit, kpool_all_fit_limit(agent.patched_model.get_model().config) - width)
+        if kv_limit is not None:
+            limit = min(limit, kv_limit - width)
         if limit < 0:
             raise ValueError('Insufficient cache for the AV startup profile.')
         history = min(requested, limit)
         pages = (history + width + config.block_size - 1) // config.block_size
         device = inputs.input_ids.device
-        blocks = torch.arange(1, 1 + batch * pages, device=device).view(batch, pages)
+        # Match the scheduler's expansion of logical pages to kernel pages.
+        ratio = config.block_size // getattr(config, 'kernel_block_size', config.block_size)
+        blocks = torch.arange(ratio, (1 + batch * pages) * ratio, device=device).view(batch, -1)
+        positions = inputs.target_position_ids
+        if positions is not None:
+            positions = torch.arange(history, history + width, device=device).repeat(1, batch)
+        # Real rows survive DP query preparation and execute expert routes.
+        return inputs.clone(is_dummy=False, history_lengths=torch.full_like(inputs.history_lengths, history),
+                            block_offsets=blocks, max_kv_seqlen=history + width,
+                            sum_kv_seqlen=batch * (history + width), target_position_ids=positions)
+
+    @staticmethod
+    def profile_inputs(agent, inputs, overrides=None):
+        """Add private recurrent state banks to the target's startup
+        profile."""
+        kv_limit = None
+        if (overrides or {}).get('kpool_all_fit'):
+            from lmdeploy.pytorch.configurations.glm5_next import kpool_all_fit_limit
+            kv_limit = kpool_all_fit_limit(agent.patched_model.get_model().config)
+        config = agent.cache_config
+        inputs = PackedVerification.profile_kv(inputs, config, agent.model_config, kv_limit)
         state = inputs.ssm_state_meta
-        state_offsets = inputs.state_offsets
         if state is not None and not state.runtime_is_auxiliary:
+            batch = inputs.seq_length.numel()
+            width = inputs.max_q_seqlen
+            device = inputs.input_ids.device
             bank_width = state.state_ids.size(1)
             capacity = config.compact_state_capacity
             if batch > capacity.request_capacity or width > bank_width:
@@ -784,13 +805,9 @@ class PackedVerification:
             bank = torch.arange(1, 1 + batch * bank_width, device=device).view(batch, bank_width)
             state = replace(state, state_ids=bank, input_state_ids=bank[:, -1].contiguous(),
                             output_state_ids=bank[:, :width].contiguous())
-            state_offsets = torch.arange(1, batch + 1, device=device)
-        # These synthetic requests execute real MoE work. Leaving the capture
-        # dummy flag set masks every expert route, underestimating AV costs.
-        return inputs.clone(is_dummy=False, history_lengths=torch.full_like(inputs.history_lengths, history),
-                            block_offsets=blocks, max_kv_seqlen=history + width,
-                            sum_kv_seqlen=batch * (history + width), ssm_state_meta=state,
-                            state_offsets=state_offsets)
+            inputs.ssm_state_meta = state
+            inputs.state_offsets = torch.arange(1, batch + 1, device=device)
+        return inputs
 
     @staticmethod
     def _initialize_profile_states(agent):
@@ -962,7 +979,10 @@ class PackedVerification:
                 if self.timing is None:
                     plan.mixed_budget = plan.budget
             else:
-                (_, plan.budget), _ = budgets(0 < inputs.max_kv_seqlen <= self.all_fit_limit)
+                (_, plan.budget), faster = budgets(0 < inputs.max_kv_seqlen <= self.all_fit_limit)
+                # An underfilled batch can admit all drafts in a smaller
+                # packed bucket, yet prefer native replay at this occupancy.
+                plan.full_block = can_fill and plan.budget == plan.limit and bool(faster)
         return plan
 
 
@@ -1122,10 +1142,11 @@ class PackedBatch:
         import torch.distributed as dist
         batch = inputs.seq_length.numel()
         if local and self.group is not None:
-            scalar = torch.tensor([self.budget], dtype=torch.long)
-            dist.broadcast(scalar, src=self.leader, group=self.group.cpu_group)
-            self.budget = int(scalar[0])
-        if local and self.budget == batch * (self.policy.width - 1):
+            decision = torch.tensor([self.budget, self.full_block], dtype=torch.long)
+            dist.broadcast(decision, src=self.leader, group=self.group.cpu_group)
+            self.budget, native = decision.tolist()
+            self.full_block = bool(native)
+        if local and not self.full_block and self.budget == batch * (self.policy.width - 1):
             self.full_block = not self.policy.graphs
             if self.policy.graphs:
                 capacity, physical = packed_graph_shape(self.policy.batches, batch, batch + self.budget,

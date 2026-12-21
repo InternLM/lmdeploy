@@ -334,16 +334,18 @@ class SpeculativeDecodingStats:
         """Update from engine output."""
         spec_info = getattr(outputs.req_metrics, 'spec_info', None)
         if spec_info:
-            self.update_per_draft(spec_info['num_draft_tokens'], spec_info['num_accepted_tokens'])
+            self.update_per_draft(spec_info['num_draft_tokens'], spec_info['num_accepted_tokens'],
+                                  spec_info.get('num_verified_tokens'))
 
-    def update_per_draft(self, num_draft_tokens: int, num_accepted_tokens: int):
-        """Count each decode step, including steps that only emit the
-        anchor."""
+    def update_per_draft(self, num_draft_tokens: int, num_accepted_tokens: int, num_verified_tokens: int | None = None):
+        """Count proposals globally and verified prefixes per position."""
+        if num_verified_tokens is None:
+            num_verified_tokens = num_draft_tokens
         self.num_drafts += 1
         if num_draft_tokens > 0:
             self.num_draft_tokens += num_draft_tokens
             self.num_accepted_tokens += num_accepted_tokens
-            self.num_draft_tokens_per_pos[:num_draft_tokens] += 1
+            self.num_draft_tokens_per_pos[:num_verified_tokens] += 1
             self.num_accepted_tokens_per_pos[:num_accepted_tokens] += 1
 
     def __repr__(self):

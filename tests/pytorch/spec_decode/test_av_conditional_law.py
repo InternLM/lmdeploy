@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 import torch
 
-from lmdeploy.pytorch.spec_decode.packed_verification import allocate_prefixes, choose_budget
+from lmdeploy.pytorch.spec_decode.packed_verification import AcceptanceEstimator, allocate_prefixes, choose_budget
+from lmdeploy.pytorch.spec_decode.proposers.dflash import _av_proposal_seeds
 
 Q0 = np.array([[.8, .2], [.7, .3]])
 Q1 = np.array([[[.95, .05], [.6, .4]], [[.51, .49], [.02, .98]]])
@@ -58,6 +59,37 @@ def enumerate_law(budget):
 @pytest.mark.parametrize('budget', range(5))
 def test_conditional_prefix_allocation_preserves_joint_target_law(budget):
     assert enumerate_law(budget) < 1e-14
+
+
+def test_shared_user_seed_does_not_leak_a_draw_through_another_prefix():
+    # A's first draft matches its target distribution. With two slots,
+    # B's second conditional score decides whether A receives a slot.
+    estimator = AcceptanceEstimator(2, 'cpu')
+    admitted = []
+    for suffix in (.99, .5):
+        scores = torch.tensor([[.55, .5], [.8, suffix]])
+        confidence = estimator.predict(scores.logit())
+        admitted.append(int(allocate_prefixes(confidence, torch.tensor([2, 2]), 2)[0]))
+    assert admitted == [0, 1]
+
+    def first_token_probability(keys):
+        # Integrate the uniform CDF exactly at both first-token thresholds.
+        # Equal keys at the same offset consume the same uniform.
+        shared = keys[0] == keys[1]
+        intervals = [(.25, .55), (.7, .25), (.9, .20)]
+        probability = 0.
+        for a, mass in intervals:
+            for b, weight in ([(a, 1.)] if shared else intervals):
+                probability += mass * weight * (float(a < .55) if admitted[int(b > .8)] else .55)
+        return probability
+
+    seeds = torch.tensor([42, 42])
+    ids = torch.tensor([0, 73])
+    keys = _av_proposal_seeds(seeds, ids)
+    assert first_token_probability(seeds) == pytest.approx(.44)
+    assert first_token_probability(keys) == pytest.approx(.55)
+    torch.testing.assert_close(_av_proposal_seeds(seeds, ids.flip(0)), keys.flip(0))
+    torch.testing.assert_close(keys & 0xffffffff, seeds)
 
 
 def test_current_conditional_total_is_biased_and_must_remain_stale():

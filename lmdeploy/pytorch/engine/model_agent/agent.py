@@ -2106,6 +2106,8 @@ class BaseModelAgent:
         with self.all_context():
             self._prev_chunk_output = None
             self._prev_chunk_last_logit = None
+            if getattr(self, 'packed_verification', None) is not None:
+                self.packed_verification.reset()
             if hasattr(self.patched_model, 'reset'):
                 self.patched_model.reset()
 

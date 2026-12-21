@@ -37,8 +37,9 @@ def _selector(adaptive, device='cpu'):
     return selector
 
 
+@pytest.mark.parametrize('adaptive', [False, True])
 @torch.inference_mode()
-def test_sampling_proposer_retains_each_conditional_feature(monkeypatch):
+def test_sampling_proposer_isolates_av_streams_and_retains_features(monkeypatch, adaptive):
     import asyncio
 
     from lmdeploy.pytorch.spec_decode.proposers import dflash
@@ -48,12 +49,19 @@ def test_sampling_proposer_retains_each_conditional_feature(monkeypatch):
     config = SimpleNamespace(num_speculative_tokens=3, mask_token_id=10,
                              target_layer_ids=(0,), model_config=None)
     proposer = dflash.DFlash(config, device='cpu')
-    proposer.adaptive_verification = True
+    proposer.adaptive_verification = adaptive
     features = torch.tensor([[2., -4., 1.], [2., 5., -9.]])
     tokens = torch.zeros(2, 3, dtype=torch.long)
     candidates = torch.zeros(2, 3, 2, dtype=torch.long)
     probs = torch.full((2, 3, 2), .5)
-    proposer.model = SimpleNamespace(select_proposal=lambda *args: (tokens, candidates, probs, features))
+
+    def select(*args):
+        seeds, offsets = args[-2:]
+        assert (seeds[0] != seeds[1]).item() == adaptive
+        assert offsets.tolist() == [7, 7]
+        return (tokens, candidates, probs, features) if adaptive else (tokens, candidates, probs)
+
+    proposer.model = SimpleNamespace(select_proposal=select)
     query = SimpleNamespace(seq_length=torch.full((2,), 4), history_lengths=torch.full((2,), 7),
                             dp_meta=None, ssm_state_meta=None)
     proposer._prepare_context_materialization = lambda *args: (None, None, None, None)
@@ -64,10 +72,11 @@ def test_sampling_proposer_retains_each_conditional_feature(monkeypatch):
     inputs = SimpleNamespace(is_dummy=False, is_chunk=False, seq_length=query.seq_length)
     extra = ARSpecExtraInputs(next_token_ids=torch.zeros(2, dtype=torch.long))
     sampling = SimpleNamespace(temperature=torch.ones(2), max_top_k=0, has_greedy=False,
-                               random_seeds=torch.arange(2), random_offsets=torch.full((2,), 7),
+                               random_seeds=torch.full((2,), 42), random_offsets=torch.full((2,), 7),
                                sequence_ids=torch.arange(2))
     asyncio.run(proposer.propose_block(inputs, extra, object(), sampling_inputs=sampling))
-    assert extra.draft_features is features
+    assert extra.draft_features is (features if adaptive else None)
+    assert sampling.random_seeds.tolist() == [42, 42]
 
 
 def test_conditional_confidence_temperature_ties_and_invalid():

@@ -13,6 +13,34 @@ def test_cpu_estimator_capture_is_a_noop():
     assert not fit._feedback_graphs
 
 
+def test_agent_reset_releases_av_graphs_and_cached_device_layouts():
+    import weakref
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.spec_decode.packed_verification import PackedVerification
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.all_context = nullcontext
+    agent.patched_model = agent.memdecode_agent = None
+    agent.spec_agent = SimpleNamespace(reset_graph_runner=lambda: None)
+    policy = agent.packed_verification = PackedVerification(8)
+    policy.estimator = AcceptanceEstimator(7, 'cpu')
+    policy.estimator._update_graphs[1] = torch.ones(1)
+    policy.estimator._feedback_graphs[1, False] = torch.ones(1)
+    policy.step = 42
+    refs = [weakref.ref(policy.estimator._update_graphs[1]),
+            weakref.ref(policy.estimator._feedback_graphs[1, False]),
+            weakref.ref(policy.static_layout(torch.tensor([8]), 7).verified)]
+    assert all(ref() is not None for ref in refs)
+    agent.reset_graph_runner()
+    agent.reset_graph_runner()
+    assert all(ref() is None for ref in refs)
+    assert policy.estimator is None and not policy._static_layouts and policy.step == 0
+    assert policy.static_layout(torch.tensor([8]), 7).verified.tolist() == [7]
+
+
 def test_feedback_preserves_stopping_censorship_and_refit_cadence():
     torch.manual_seed(93)
     expected, actual = (AcceptanceEstimator(7, 'cpu') for _ in range(2))

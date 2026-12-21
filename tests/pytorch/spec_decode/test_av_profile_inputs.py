@@ -24,6 +24,44 @@ def _inputs(batch=4):
     return make_dummy_inputs(batch, 8, True, meta=MakeDummyMeta(use_ssm=True, compact_bank_width=8))
 
 
+@pytest.mark.parametrize('blocks,position,expected', [(4097, 131072, 8192), (7, 131072, 120), (4097, 128, 120)])
+def test_distributed_draft_profile_survives_query_padding(monkeypatch, blocks, position, expected):
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.model_inputs import DPMeta
+    from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
+    from lmdeploy.pytorch.strategies.ar_spec.model_inputs import ARSpecModelInputsStrategy
+
+    monkeypatch.setattr(envs, 'adaptive_verification_profile_context_len', 8192)
+    monkeypatch.setattr(DPMeta, 'build', staticmethod(
+        lambda n, counts: DPMeta(tp_sizes=list(counts), moe_tp_sizes=list(counts))))
+    agent = _agent(blocks, position)
+    agent.cache_config.kernel_block_size = 32
+    proposer = DFlash(SimpleNamespace(mask_token_id=9, num_speculative_tokens=7,
+                                      model_config=agent.model_config), device='cpu')
+    proposer.model = SimpleNamespace(backend_config=SimpleNamespace(eager_mode=False),
+                                     _get_capture_tokens=lambda n: 4, get_meta=SimpleNamespace,
+                                     update_inputs=lambda x: x)
+    proposer._materialize_context = lambda *args: None
+    inputs = ARSpecModelInputsStrategy(7).make_dummy(3, True, max_q_seqlen=8, target_hidden_size=4)
+    inputs.dp_meta = DPMeta(tp_sizes=[24]*8, moe_tp_sizes=[24]*8, dp_batches=[3]*8, dp_is_decoding=True)
+    for adaptive in (False, True):
+        proposer.adaptive_verification = adaptive
+        query = proposer.prepare_warmup_forward(inputs, agent)
+        assert inputs.is_dummy and not inputs.history_lengths.any() and not inputs.block_offsets.any()
+        assert query.dp_meta.dp_batches == [4] * 8
+        if not adaptive:
+            assert query.is_dummy and not query.history_lengths.any() and not query.block_offsets.any()
+            continue
+        assert not query.is_dummy and query.history_lengths.tolist() == [expected]*3 + [0]
+        assert query.max_kv_seqlen == expected + 8 and query.sum_kv_seqlen == 3*expected + 32
+        positions = query.target_position_ids.view(4, 8)
+        assert torch.equal(positions, query.history_lengths[:, None] + torch.arange(8))
+        pages = query.block_offsets[:3]
+        assert pages.size(1) * 32 >= expected + 8
+        assert pages.unique().numel() == pages.numel() and pages.min() >= 2 and pages.max() < blocks * 2
+        assert not query.block_offsets[-1].any()
+
+
 def test_profile_has_disjoint_pages_and_valid_private_states(monkeypatch):
     from lmdeploy.pytorch import envs
     monkeypatch.setattr(envs, 'adaptive_verification_profile_context_len', 8192)

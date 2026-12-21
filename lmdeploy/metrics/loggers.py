@@ -295,7 +295,7 @@ class PrometheusStatLogger(StatLoggerBase):
 
         self.counter_spec_decode_num_draft_tokens = prometheus_client.Counter(
             name='lmdeploy:spec_decode_num_draft_tokens_total',
-            documentation='Number of speculative decoding draft tokens.',
+            documentation='Number of proposed draft tokens, including positions skipped by verification.',
             labelnames=labelnames).labels(*labelvalues)
 
         self.counter_spec_decode_num_accepted_tokens = prometheus_client.Counter(
