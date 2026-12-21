@@ -87,8 +87,6 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         q_seqlens = attn_metadata.q_seqlens
         cu_seqlens_q = attn_metadata.cu_seqlens_q
         kv_seqlens = attn_metadata.kv_seqlens
-        cu_seqlens_q_cpu = attn_metadata.cu_seqlens_q_cpu
-        kv_seqlens_cpu = attn_metadata.kv_seqlens_cpu
         is_decoding = attn_metadata.is_decoding
         kv_start_indices = attn_metadata.kv_start_indices
         block_size = attn_metadata.block_size
@@ -150,6 +148,13 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 attn_output=attn_output,
             )
 
+        # A model can decline graph capture after step metadata was built.
+        # Materialize deferred lengths once for all paged layers in that step.
+        if attn_metadata.cu_seqlens_q_cpu is None:
+            attn_metadata.cu_seqlens_q_cpu = cu_seqlens_q.cpu()
+        if attn_metadata.kv_seqlens_cpu is None:
+            attn_metadata.kv_seqlens_cpu = kv_seqlens.cpu()
+
         attn_output = self.paged_attention_fwd(
             query,
             key,
@@ -174,8 +179,8 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             kv_zeros=kv_zeros,
             quant_bits=quant_bits,
             cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_q_cpu=cu_seqlens_q_cpu,
-            kv_seqlens_cpu=kv_seqlens_cpu,
+            cu_seqlens_q_cpu=attn_metadata.cu_seqlens_q_cpu,
+            kv_seqlens_cpu=attn_metadata.kv_seqlens_cpu,
         )
 
         return attn_output

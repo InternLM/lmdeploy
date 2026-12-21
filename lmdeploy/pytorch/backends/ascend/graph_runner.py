@@ -53,6 +53,8 @@ def make_buffers_cudagraph(self, graph_meta: CudaGraphMeta, *args, **kwargs) -> 
     max_tokens = graph_meta.max_tokens
     num_blocks = graph_meta.num_blocks
     device = graph_meta.device
+    # Paged graphs need host buffers even when the step defers both copies.
+    requires_cpu_seqlens = not _is_sparse_attention(graph_meta)
     input_buffers: BuffType = dict()
     input_buffers['input_ids'] = torch.zeros((1, max_tokens), dtype=torch.int32, device=device)
 
@@ -61,14 +63,14 @@ def make_buffers_cudagraph(self, graph_meta: CudaGraphMeta, *args, **kwargs) -> 
     input_buffers['block_offsets'] = torch.zeros((max_batches, num_blocks), dtype=torch.int32, device=device)
 
     input_buffers['kv_seqlens'] = torch.ones(max_batches, dtype=torch.int32, device=device)
-    if not _is_sparse_attention(graph_meta):
+    if requires_cpu_seqlens:
         input_buffers['kv_seqlens_cpu'] = torch.ones(max_batches, dtype=torch.int32)
 
     input_buffers['kv_start_indices'] = -torch.ones((max_tokens), dtype=torch.int32, device=device)
 
     input_buffers['x_active_mask'] = torch.zeros((max_tokens), dtype=torch.bool, device=device)
 
-    if not _is_sparse_attention(graph_meta):
+    if requires_cpu_seqlens:
         input_buffers['attention_mask'] = torch.triu(
             torch.ones(2048, 2048, dtype=torch.bool, device=device),
             diagonal=1,
@@ -85,7 +87,7 @@ def make_buffers_cudagraph(self, graph_meta: CudaGraphMeta, *args, **kwargs) -> 
     query_len = max_tokens // max_batches
     input_buffers['q_seqlens'] = torch.full((max_batches,), query_len, dtype=torch.int32, device=device)
     input_buffers['cu_seqlens_q'] = torch.arange(max_batches + 1, dtype=torch.int32, device=device) * query_len
-    if not _is_sparse_attention(graph_meta):
+    if requires_cpu_seqlens:
         input_buffers['cu_seqlens_q_cpu'] = torch.arange(max_batches + 1, dtype=torch.int32) * query_len
     # Keep q_start_loc as a compatibility view with its actual [B] start-offset
     # semantics.  Attention kernels consume cu_seqlens_q directly.
@@ -96,6 +98,16 @@ def make_buffers_cudagraph(self, graph_meta: CudaGraphMeta, *args, **kwargs) -> 
         input_buffers['mrope_position_ids'] = torch.zeros(3, max_tokens, dtype=torch.int64, device=device)
 
     return input_buffers
+
+
+def _fill_kv_seqlens_cpu(host_lengths: Tensor, attn_metadata: Any):
+    """Reuse the FIA host buffer for capture and each graph update."""
+    source = attn_metadata.kv_seqlens_cpu
+    if source is None:
+        source = attn_metadata.kv_seqlens
+    batch_size = source.size(0)
+    host_lengths[:batch_size].copy_(source)
+    host_lengths[batch_size:].zero_()
 
 
 def fill_buffers_cudagraph(
@@ -123,6 +135,11 @@ def fill_buffers_cudagraph(
     batch_size, num_blocks = block_offsets.size()
     num_tokens = input_ids.size(-1)
 
+    if 'kv_seqlens_cpu' in input_buffers:
+        # Query lengths are fixed at capture. Copy dynamic KV lengths straight
+        # into the host buffer used by FIA and graph.update before queuing padding.
+        _fill_kv_seqlens_cpu(input_buffers['kv_seqlens_cpu'], attn_metadata)
+
     # fill buffer
     max_num_tokens = input_buffers['input_ids'].size(-1)
     if num_tokens < max_num_tokens:
@@ -137,12 +154,6 @@ def fill_buffers_cudagraph(
 
     input_buffers['kv_seqlens'].fill_(0)
     input_buffers['kv_seqlens'][:batch_size] = kv_seqlens
-    if not _is_sparse_attention(graph_meta):
-        kv_seqlens_cpu: Tensor = attn_metadata.kv_seqlens_cpu
-        if kv_seqlens_cpu is None:
-            raise RuntimeError('Ascend paged-attention graph requires kv_seqlens_cpu')
-        input_buffers['kv_seqlens_cpu'].fill_(0)
-        input_buffers['kv_seqlens_cpu'][:batch_size] = kv_seqlens_cpu
     input_buffers['kv_start_indices'].fill_(-1)
     input_buffers['kv_start_indices'][: kv_start_indices.size(0)] = kv_start_indices
     if x_active_mask is not None:
@@ -166,7 +177,7 @@ def fill_buffers_cudagraph(
 
             attn_metadata.cache_seqlens = input_buffers['cache_seqlens']
 
-    if is_multi_token_decoding and not _is_sparse_attention(graph_meta):
+    if is_multi_token_decoding and 'attention_mask' in input_buffers:
         attn_metadata.attention_mask = [input_buffers['attention_mask']]
 
     if inputs_embeds is not None:
@@ -388,7 +399,7 @@ class AscendSingleGraphRunner:
         context = self.ctx_mgr.current_context()
         self.model.update_context_cudagraph(self.meta, context)
         self._graph.replay()
-        if not _is_sparse_attention(self.meta):
+        if 'kv_seqlens_cpu' in self.meta.input_buffers:
             if self.is_mla:
                 cpu_update_input = [{'actual_seq_kvlen': self.meta.input_buffers['kv_seqlens_cpu']}]
             else:
