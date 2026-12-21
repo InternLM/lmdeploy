@@ -93,6 +93,16 @@ def make_buffers_cudagraph(self, graph_meta: CudaGraphMeta, *args, **kwargs) -> 
     return input_buffers
 
 
+def _fill_kv_seqlens_cpu(host_lengths: Tensor, attn_metadata: Any):
+    """Reuse the FIA host buffer for capture and each graph update."""
+    source = attn_metadata.kv_seqlens_cpu
+    if source is None:
+        source = attn_metadata.kv_seqlens
+    batch_size = source.size(0)
+    host_lengths[:batch_size].copy_(source)
+    host_lengths[batch_size:].zero_()
+
+
 def fill_buffers_cudagraph(
     self,
     graph_meta: CudaGraphMeta,
@@ -118,6 +128,11 @@ def fill_buffers_cudagraph(
     batch_size, num_blocks = block_offsets.size()
     num_tokens = input_ids.size(-1)
 
+    if not _is_sparse_attention(graph_meta):
+        # Query lengths are fixed at capture. Copy dynamic KV lengths straight
+        # into the host buffer used by FIA and graph.update before queuing padding.
+        _fill_kv_seqlens_cpu(input_buffers['kv_seqlens_cpu'], attn_metadata)
+
     # fill buffer
     max_num_tokens = input_buffers['input_ids'].size(-1)
     if num_tokens < max_num_tokens:
@@ -132,12 +147,6 @@ def fill_buffers_cudagraph(
 
     input_buffers['kv_seqlens'].fill_(0)
     input_buffers['kv_seqlens'][:batch_size] = kv_seqlens
-    if not _is_sparse_attention(graph_meta):
-        kv_seqlens_cpu: Tensor = attn_metadata.kv_seqlens_cpu
-        if kv_seqlens_cpu is None:
-            raise RuntimeError('Ascend paged-attention graph requires kv_seqlens_cpu')
-        input_buffers['kv_seqlens_cpu'].fill_(0)
-        input_buffers['kv_seqlens_cpu'][:batch_size] = kv_seqlens_cpu
     input_buffers['kv_start_indices'].fill_(-1)
     input_buffers['kv_start_indices'][: kv_start_indices.size(0)] = kv_start_indices
     if x_active_mask is not None:
