@@ -158,6 +158,18 @@ def ct_dequant(weight_packed: torch.Tensor, weight_scale: torch.Tensor) -> torch
     return codes * scale
 
 
+def is_symmetric_zero_point(weight_zero_point: torch.Tensor) -> bool:
+    """Return whether a ct ``weight_zero_point`` holds the symmetric constant.
+
+    Unpacked zero points (e.g. int8 ``[N, G]``) store literal ``8``. Packed
+    ``int32`` zero points store eight ``8`` nibbles per word (``0x88888888``,
+    signed ``-2004318072`` — compared via ``AWQ_SYMMETRIC_QZEROS_WORD`` to
+    avoid unsigned/signed int32 mismatch in PyTorch).
+    """
+    expected = AWQ_SYMMETRIC_QZEROS_WORD if weight_zero_point.dtype == torch.int32 else CT_SYMMETRIC_ZERO
+    return bool((weight_zero_point == expected).all())
+
+
 def ct_to_awq(weight_packed: torch.Tensor,
               weight_scale: torch.Tensor,
               weight_zero_point: torch.Tensor | None = None):
@@ -176,7 +188,7 @@ def ct_to_awq(weight_packed: torch.Tensor,
     if weight_scale.shape[0] != n or k != g * GROUP_SIZE:
         raise ValueError(
             f'shape mismatch: weight_packed {tuple(weight_packed.shape)}, weight_scale {tuple(weight_scale.shape)}')
-    if weight_zero_point is not None and not bool((weight_zero_point == CT_SYMMETRIC_ZERO).all()):
+    if weight_zero_point is not None and not is_symmetric_zero_point(weight_zero_point):
         raise ValueError('ct symmetric zero point must be 8 everywhere')
 
     codes = unpack_u4_lsb(weight_packed).reshape(n, k)

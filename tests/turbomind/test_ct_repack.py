@@ -231,3 +231,26 @@ def test_generator_is_deterministic(tmp_path):
 def test_generator_rejects_unknown_names(tmp_path):
     with pytest.raises(ValueError, match='unknown linear names'):
         tiny_ct.gen_tiny_ct(str(tmp_path), preset='glm4_9b', only=['nope'])
+
+
+def test_packed_int32_symmetric_zero_point_accepted_and_asymmetric_rejected():
+    """Packed int32 zero points are valid iff every word is 0x88888888."""
+    torch.manual_seed(3)
+    n, k = 64, 256
+    packed, scale, _ = ct_repack.quantize_ct(torch.randn(n, k))
+    g = scale.shape[1]
+    sym_packed = torch.full((n // 8, g), 0x88888888, dtype=torch.int64).to(torch.int32)
+    qweight, scales, qzeros = ct_repack.ct_to_awq(packed, scale, sym_packed)
+    assert qweight.shape == (k, n // 8)
+    assert scales.shape == (g, n)
+    assert torch.all(qzeros == ct_repack.AWQ_SYMMETRIC_QZEROS_WORD)
+
+    # Literal 8 in int32 is 0x00000008 when packed, not eight symmetric nibbles.
+    bad_literal = torch.full((n // 8, g), 8, dtype=torch.int32)
+    with pytest.raises(ValueError, match='zero point'):
+        ct_repack.ct_to_awq(packed, scale, bad_literal)
+
+    bad_word = sym_packed.clone()
+    bad_word[0, 0] = 0x77777777
+    with pytest.raises(ValueError, match='zero point'):
+        ct_repack.ct_to_awq(packed, scale, bad_word)
