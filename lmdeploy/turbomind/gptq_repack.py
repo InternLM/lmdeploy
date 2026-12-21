@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 
 import torch
 
@@ -68,6 +69,22 @@ def sequential_g_idx_run_len(tensor: torch.Tensor) -> int | None:
 def _is_sequential_g_idx(tensor: torch.Tensor) -> bool:
     """Whether a ``g_idx`` buffer maps groups in identity order."""
     return sequential_g_idx_run_len(tensor) is not None
+
+
+def _has_suffix(name: str, suffix: str) -> bool:
+    """Return whether ``name`` equals ``suffix`` or ends with ``.<suffix>``."""
+    return name == suffix or name.endswith(f'.{suffix}')
+
+
+def validate_g_idx_grouping(label: str, g_idx_run: int, g_idx_numel: int | None, k: int, g: int) -> None:
+    """Reject a sequential ``g_idx`` whose length or grouping disagrees with
+    ``[k, g]``."""
+    if g_idx_numel is not None and g_idx_numel != k:
+        raise ValueError(f'{label}: g_idx length {g_idx_numel} does not match in_features {k}; '
+                         'the checkpoint grouping is inconsistent.')
+    if k != g * g_idx_run:
+        raise ValueError(f'{label}: g_idx run length {g_idx_run} does not divide in_features {k} '
+                         f'into {g} scale groups; the checkpoint grouping is inconsistent.')
 
 
 V2_SYMMETRIC_QZEROS_WORD = -2004318072  # 0x88888888 as a signed int32
@@ -200,19 +217,26 @@ def gptq_to_awq(qweight: torch.Tensor,
     k = k8 * 8
     g, _ = scales.shape
 
-    codes = unpack_u4_lsb(qweight).permute(1, 0, 2).reshape(n, k)
-    codes_t = codes.t().contiguous()
-    del codes
-    view = codes_t.view(k, n // 8, 8)
-    # Hot-update IPC tensors arrive on the device; allocating here would mix
-    # CPU and CUDA operands in the first in-place OR.
+    # Pack directly in int32 without materializing intermediate [K, N] uint8
+    # or [K // 8, N, 8] int32 buffers; peak scratch is one [K // 8, N // 8]
+    # int32 slice. Hot-update IPC tensors arrive on the device, so allocate on
+    # qweight.device to avoid mixing CPU and CUDA operands.
     device = qweight.device
-    awq_qweight = torch.zeros(k, n // 8, dtype=torch.int32, device=device)
-    for seq_j in range(8):
-        # Sequential GPTQ channel seq_j lands at nibble position
-        # AWQ_NIBBLE_ORDER[seq_j].
-        nibble_pos = AWQ_NIBBLE_ORDER[seq_j]
-        awq_qweight |= view[..., seq_j].to(torch.int32) << (4 * nibble_pos)
+    qw = qweight.reshape(k8, n // 8, 8)
+    awq_qweight = torch.zeros(k8, 8, n // 8, dtype=torch.int32, device=device)
+    for ki in range(8):
+        shift_k = 4 * ki
+        dst = awq_qweight[:, ki, :]
+        for seq_j, nibble_pos in enumerate(AWQ_NIBBLE_ORDER):
+            # Sequential GPTQ channel seq_j lands at nibble position
+            # AWQ_NIBBLE_ORDER[seq_j]. Masking with 15 discards sign bits from
+            # arithmetic right-shift on negative int32 words.
+            col = qw[:, :, seq_j]
+            nibble = col.bitwise_right_shift(shift_k).bitwise_and_(15) if shift_k else col.bitwise_and(15)
+            if nibble_pos:
+                nibble.bitwise_left_shift_(4 * nibble_pos)
+            dst.bitwise_or_(nibble)
+    awq_qweight = awq_qweight.view(k, n // 8)
 
     if qzeros is None:
         awq_qzeros = torch.full((g, n // 8), AWQ_SYMMETRIC_QZEROS_WORD, dtype=torch.int32, device=device)
@@ -273,6 +297,8 @@ def convert_shard(gptq_shard: dict,
                            checkpoint_format=checkpoint_format)
         got = awq_dequant(out['qweight'], out['scales'], out['qzeros'])
         err = (ref - got).abs().max().item()
+        if err > 1e-3:
+            raise ValueError(f'GPTQ to AWQ conversion verification failed: max abs err {err:.3e}')
     return out, err
 
 
@@ -290,87 +316,231 @@ def _quant_config_location(config: dict) -> tuple[str | None, dict | None]:
     return None, None
 
 
-def _rewrite_quant_config(config: dict) -> dict:
-    """Rewrite GPTQ quantization metadata to the emitted AWQ layout."""
-    rewritten = dict(config)
-    location, quant_config = _quant_config_location(rewritten)
-    if quant_config is None or quant_config.get('quant_method') != 'gptq':
-        return rewritten
-    parent = rewritten
-    if location is not None:
-        parent = dict(rewritten[location])
-        rewritten[location] = parent
-    quant_config = dict(quant_config)
-    quant_config['quant_method'] = 'awq'
-    quant_config['version'] = 'gemm'
-    quant_config.pop('desc_act', None)
-    quant_config.pop('checkpoint_format', None)
-    quant_config.pop('format', None)
-    parent['quantization_config'] = quant_config
+def _iter_quant_configs(obj):
+    """Yield every dict stored under a ``quantization_config`` key."""
+    if isinstance(obj, dict):
+        qc = obj.get('quantization_config')
+        if isinstance(qc, dict):
+            yield qc
+        for key, value in obj.items():
+            if key != 'quantization_config':
+                yield from _iter_quant_configs(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_quant_configs(item)
+
+
+def _rewrite_one_quant_config(quant_config: dict) -> dict:
+    """Rewrite a single GPTQ quantization_config dict to AutoAWQ."""
+    if quant_config.get('quant_method') != 'gptq':
+        return quant_config
+    rewritten = dict(quant_config)
+    rewritten['quant_method'] = 'awq'
+    rewritten['version'] = 'gemm'
+    rewritten['zero_point'] = True
+    rewritten.pop('desc_act', None)
+    rewritten.pop('checkpoint_format', None)
+    rewritten.pop('format', None)
     return rewritten
+
+
+def _rewrite_quant_config(config: dict) -> dict:
+    """Rewrite all GPTQ quantization metadata occurrences to the AWQ layout."""
+
+    def _walk(obj):
+        if isinstance(obj, dict):
+            return {
+                key: _rewrite_one_quant_config(value) if key == 'quantization_config' and isinstance(value, dict)
+                else _walk(value)
+                for key, value in obj.items()
+            }
+        if isinstance(obj, list):
+            return [_walk(item) for item in obj]
+        return obj
+
+    return _walk(config)
 
 
 def convert_checkpoint(src: str, dst: str, verify: bool = False):
     """Convert a GPTQ checkpoint directory to the AutoAWQ layout.
 
-    Gathers quant components across all safetensors shards before
-    converting, so sharded checkpoints cannot flush partial modules. The
-    result is written as a single ``model.safetensors`` (the shard index of
-    a sharded source would go stale); the quantization config is rewritten
-    to AWQ, sequential ``g_idx`` buffers are dropped, and every other file
-    passes through byte for byte. Returns ``(num_modules, max_abs_err)``.
+    Streams input safetensors files shard by shard so peak host memory stays
+    bounded by one shard plus any cross-shard staged partial modules (instead
+    of holding the entire model in RAM). A single emitted shard is written to
+    ``model.safetensors``; multiple emitted shards are written as
+    ``model-<i>-of-<n>.safetensors`` with a ``model.safetensors.index.json``
+    weight map. All GPTQ ``quantization_config`` occurrences are rewritten to
+    AWQ (with ``zero_point: True``), sequential ``g_idx`` buffers are validated
+    and dropped, subdirectories are skipped, and every other regular file is
+    copied verbatim. Returns ``(num_modules, max_abs_err)``.
     """
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import safe_open, save_file
 
-    os.makedirs(dst, exist_ok=True)
-    err = 0.0
-    names = []
-    staged: dict[str, dict[str, torch.Tensor]] = {}
-    passthrough: dict[str, torch.Tensor] = {}
+    entries = [fname for fname in sorted(os.listdir(src)) if os.path.isfile(os.path.join(src, fname))]
+    shard_files = [fname for fname in entries if fname.endswith('.safetensors')]
+
     checkpoint_format = 'gptq'
     sym = True
-    for fname in sorted(os.listdir(src)):
-        spath = os.path.join(src, fname)
-        if fname.endswith('.safetensors'):
-            for name, tensor in load_file(spath).items():
-                if name.endswith('g_idx'):
-                    if not _is_sequential_g_idx(tensor):
-                        raise ValueError(f'{name}: desc_act (act-order) GPTQ checkpoints are '
-                                         'not supported; re-quantize without desc_act.')
-                    continue
-                suffix = next((s for s in ('qweight', 'scales', 'qzeros') if name.endswith(s)), None)
-                if suffix is None:
-                    passthrough[name] = tensor
-                    continue
-                staged.setdefault(name[:-len(suffix)], {})[suffix] = tensor
-        elif fname == 'config.json':
-            with open(spath) as f:
-                config = json.load(f)
-            _, quant_config = _quant_config_location(config)
-            if isinstance(quant_config, dict):
-                from lmdeploy.pytorch.config import _resolve_gptq_checkpoint_format
-                checkpoint_format = _resolve_gptq_checkpoint_format(quant_config)
-                sym = bool(quant_config.get('sym', True))
-            with open(os.path.join(dst, fname), 'w') as f:
-                json.dump(_rewrite_quant_config(config), f)
-        elif fname.endswith('model.safetensors.index.json'):
-            # The gathered output is a single file; the stale index is dropped.
-            continue
-        else:
-            with open(spath, 'rb') as f, open(os.path.join(dst, fname), 'wb') as g:
-                g.write(f.read())
+    config = None
+    if 'config.json' in entries:
+        with open(os.path.join(src, 'config.json'), encoding='utf-8') as f:
+            config = json.load(f)
+        for qc in _iter_quant_configs(config):
+            if qc.get('quant_method') != 'gptq':
+                continue
+            bits = qc.get('bits', 4)
+            if bits != 4:
+                raise ValueError(f'Unsupported gptq `bits`: expected 4, got {bits!r}.')
+            if qc.get('desc_act'):
+                raise ValueError('Unsupported gptq `desc_act`: act-order reorders groups '
+                                 'and the conversion assumes identity group order.')
+        _, quant_config = _quant_config_location(config)
+        if quant_config is None or quant_config.get('quant_method') != 'gptq':
+            quant_config = next(
+                (qc for qc in _iter_quant_configs(config) if qc.get('quant_method') == 'gptq'),
+                quant_config,
+            )
+        if isinstance(quant_config, dict):
+            from lmdeploy.pytorch.config import _resolve_gptq_checkpoint_format
+            checkpoint_format = _resolve_gptq_checkpoint_format(quant_config)
+            sym = bool(quant_config.get('sym', True))
 
-    out: dict[str, torch.Tensor] = dict(passthrough)
-    for prefix, shard in staged.items():
+    os.makedirs(dst, exist_ok=True)
+    if config is not None:
+        with open(os.path.join(dst, 'config.json'), 'w', encoding='utf-8') as f:
+            json.dump(_rewrite_quant_config(config), f)
+    for fname in entries:
+        if fname.endswith('.safetensors') or fname in ('config.json', 'model.safetensors.index.json'):
+            continue
+        shutil.copyfile(os.path.join(src, fname), os.path.join(dst, fname))
+
+    # Pre-scan safetensors headers (no tensor data loaded) so symmetric modules
+    # without qzeros flush immediately upon receiving qweight + scales instead
+    # of staying staged until EOF.
+    known_qzeros_prefixes: set[str] | None = None
+    if sym and shard_files:
+        known_qzeros_prefixes = set()
+        for fname in shard_files:
+            with safe_open(os.path.join(src, fname), framework='pt') as f:
+                for key in f.keys():
+                    if _has_suffix(key, 'qzeros'):
+                        known_qzeros_prefixes.add(key[:-len('qzeros')])
+
+    err = 0.0
+    num_modules = 0
+    total_size = 0
+    staged: dict[str, dict[str, torch.Tensor]] = {}
+    converted: set[str] = set()
+    converted_with_qzeros: set[str] = set()
+    g_idx_info: dict[str, tuple[int, int]] = {}
+    group_counts: dict[str, tuple[int, int]] = {}
+    emitted_shards: list[tuple[str, list[str]]] = []
+
+    def _flush_module(prefix: str, shard: dict[str, torch.Tensor], out: dict[str, torch.Tensor]):
+        nonlocal err, num_modules
+        missing = [key for key in ('qweight', 'scales') if key not in shard]
+        if missing:
+            raise ValueError(f'Quant shard for {prefix!r} is missing {", ".join(missing)}; '
+                             'check the checkpoint integrity.')
+        k = shard['qweight'].shape[0] * 8
+        g = shard['scales'].shape[0]
+        g_entry = g_idx_info.pop(prefix, None)
+        if g_entry is not None:
+            validate_g_idx_grouping(prefix, g_entry[0], g_entry[1], k, g)
+        converted.add(prefix)
+        if 'qzeros' in shard:
+            converted_with_qzeros.add(prefix)
+        group_counts[prefix] = (k, g)
         out_shard, shard_err = convert_shard(shard,
                                              verify=verify,
                                              checkpoint_format=checkpoint_format,
                                              sym=sym)
         err = max(err, shard_err)
-        names.append(prefix)
+        num_modules += 1
         for suffix, tensor in out_shard.items():
             out[f'{prefix}{suffix}'] = tensor
-    if out:
-        save_file(out, os.path.join(dst, 'model.safetensors'))
 
-    return len(names), err
+    def _write_shard(out: dict[str, torch.Tensor]):
+        nonlocal total_size
+        if not out:
+            return
+        tmp_name = f'.tmp-convert-{len(emitted_shards) + 1:05d}.safetensors'
+        save_file(out, os.path.join(dst, tmp_name))
+        total_size += sum(t.numel() * t.element_size() for t in out.values())
+        emitted_shards.append((tmp_name, list(out.keys())))
+        out.clear()
+
+    try:
+        for fname in shard_files:
+            out: dict[str, torch.Tensor] = {}
+            with safe_open(os.path.join(src, fname), framework='pt') as f:
+                for name in f.keys():
+                    tensor = f.get_tensor(name)
+                    if _has_suffix(name, 'g_idx'):
+                        run_len = sequential_g_idx_run_len(tensor)
+                        if run_len is None:
+                            raise ValueError(f'{name}: desc_act (act-order) GPTQ checkpoints are '
+                                             'not supported; re-quantize without desc_act.')
+                        prefix = name[:-len('g_idx')]
+                        recorded = group_counts.get(prefix)
+                        if recorded is not None:
+                            validate_g_idx_grouping(name, run_len, tensor.numel(), recorded[0], recorded[1])
+                        else:
+                            g_idx_info[prefix] = (run_len, tensor.numel())
+                        continue
+                    suffix = next((s for s in ('qweight', 'scales', 'qzeros') if _has_suffix(name, s)), None)
+                    if suffix is None:
+                        out[name] = tensor
+                        continue
+                    prefix = name[:-len(suffix)]
+                    if prefix in converted:
+                        tolerance = 8 if checkpoint_format == 'gptq_v2' else 7
+                        if (suffix == 'qzeros' and prefix not in converted_with_qzeros and sym
+                                and bool((unpack_u4_lsb(tensor) == tolerance).all())):
+                            converted_with_qzeros.add(prefix)
+                            continue
+                        raise ValueError(f'Duplicate quant key {name!r} after {prefix} converted.')
+                    shard = staged.setdefault(prefix, {})
+                    if suffix in shard:
+                        raise ValueError(f'Duplicate quant key {name!r} staged for {prefix!r}.')
+                    shard[suffix] = tensor
+                    expect_qzeros = (not sym or known_qzeros_prefixes is None or prefix in known_qzeros_prefixes)
+                    ready = (len(shard) == 3 if expect_qzeros else ('qweight' in shard and 'scales' in shard))
+                    if ready:
+                        staged.pop(prefix)
+                        _flush_module(prefix, shard, out)
+                        del shard
+            _write_shard(out)
+
+        leftover_out: dict[str, torch.Tensor] = {}
+        for prefix, shard in list(staged.items()):
+            staged.pop(prefix)
+            _flush_module(prefix, shard, leftover_out)
+        if g_idx_info:
+            orphan = ', '.join(sorted(g_idx_info))
+            raise ValueError(f'g_idx tensors for modules that never shipped quant tensors: {orphan}; '
+                             'check the checkpoint integrity.')
+        _write_shard(leftover_out)
+
+        if len(emitted_shards) == 1:
+            tmp_name, _ = emitted_shards[0]
+            os.replace(os.path.join(dst, tmp_name), os.path.join(dst, 'model.safetensors'))
+        elif len(emitted_shards) > 1:
+            total = len(emitted_shards)
+            weight_map: dict[str, str] = {}
+            for idx, (tmp_name, keys) in enumerate(emitted_shards, start=1):
+                final_name = f'model-{idx:05d}-of-{total:05d}.safetensors'
+                os.replace(os.path.join(dst, tmp_name), os.path.join(dst, final_name))
+                for key in keys:
+                    weight_map[key] = final_name
+            index = {'metadata': {'total_size': total_size}, 'weight_map': weight_map}
+            with open(os.path.join(dst, 'model.safetensors.index.json'), 'w', encoding='utf-8') as f:
+                json.dump(index, f, indent=2)
+    except Exception:
+        for tmp_name, _ in emitted_shards:
+            tmp_path = os.path.join(dst, tmp_name)
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        raise
+
+    return num_modules, err
