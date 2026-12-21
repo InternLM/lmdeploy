@@ -36,13 +36,15 @@ from lmdeploy.serve.core.generation_config import (
     resolve_default_gen_config,
 )
 from lmdeploy.serve.monitoring import monitoring_server, mount_metrics
-from lmdeploy.serve.openai.endpoints import create_openai_router
+from lmdeploy.serve.openai.endpoints import MANAGEMENT_API_MODES, create_openai_router
+from lmdeploy.serve.openai.endpoints.management_app import create_management_app, management_server
 from lmdeploy.serve.openai.responses import create_responses_router
 from lmdeploy.serve.openai.utils import get_model_list
 from lmdeploy.serve.utils.server_utils import (
     AuthenticationMiddleware,
     DecisionOnlyMiddleware,
     EngineSleepingMiddleware,
+    ManagementGuardMiddleware,
     protocol_error_response,
 )
 from lmdeploy.utils import get_logger, get_model
@@ -74,6 +76,7 @@ class ServerContext:
         self.draining = Event()
         self.proxy_url: str | None = None
         self.api_server_url: str | None = None
+        self.api_keys: list[str] | None = None
         self.allow_terminate_by_client = False
         self.enable_abort_handling = False
         self.response_parser_cls: type[ResponseParser] | None = None
@@ -166,6 +169,9 @@ def register_to_proxy(context: ServerContext):
             'accept': 'application/json',
             'Content-Type': 'application/json'
         }
+        if context.api_keys:
+            # Keep the worker reachable when the API server runs with --api-keys.
+            headers['Authorization'] = f'Bearer {context.api_keys[0]}'
         response = requests.post(url, headers=headers, json=data)
 
         if response.status_code != 200:
@@ -222,11 +228,74 @@ def set_parsers(context: ServerContext,
     context.response_parser_cls = cls
 
 
+def _normalize_keys(keys: str | list[str] | None) -> list[str] | None:
+    """Accept a single comma-separated string, space-separated CLI values, or
+    an already-split list."""
+    if keys is None:
+        return None
+    items = [keys] if isinstance(keys, str) else list(keys)
+    normalized = [key.strip() for item in items for key in str(item).split(',') if key.strip()]
+    return normalized or None
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Whether a configured bind host only exposes the machine itself."""
+    return host in ('127.0.0.1', '::1', 'localhost')
+
+
+def validate_management_options(*,
+                                server_port: int,
+                                monitoring_port: int | None,
+                                management_api_mode: str,
+                                management_api_port: int | None) -> None:
+    """Validate the management-plane placement options at startup."""
+    if management_api_mode not in MANAGEMENT_API_MODES:
+        raise ValueError(f'Unknown management-api-mode: {management_api_mode!r}. '
+                         f'Expected one of {MANAGEMENT_API_MODES}.')
+    if management_api_mode != 'separate-port':
+        return
+    if management_api_port is None:
+        raise ValueError('--management-api-port is required when --management-api-mode=separate-port')
+    if not 1 <= management_api_port <= 65535:
+        raise ValueError('management_api_port must be between 1 and 65535')
+    if management_api_port == server_port:
+        raise ValueError('management_api_port must differ from server_port')
+    if monitoring_port is not None and management_api_port == monitoring_port:
+        raise ValueError('management_api_port must differ from monitoring_port')
+
+
+def warn_management_exposure(*,
+                             server_name: str,
+                             management_api_mode: str,
+                             management_api_host: str,
+                             has_keys: bool,
+                             allow_insecure_management: bool) -> None:
+    """Startup visibility for management reachability.
+
+    Log-only, never blocks.
+    """
+    if management_api_mode == 'off':
+        return
+    bind_host = management_api_host if management_api_mode == 'separate-port' else server_name
+    if allow_insecure_management:
+        logger.warning(
+            '--allow-insecure-management restores legacy unauthenticated remote access to '
+            'management endpoints; anyone who can reach %s can update weights or sleep the '
+            'engine.', bind_host)
+        return
+    if not has_keys and not _is_loopback_host(bind_host):
+        logger.warning(
+            'management endpoints are remotely reachable without authentication; this was '
+            'the legacy default. Set --management-key, --allow-insecure-management, or '
+            '--management-api-mode=off.')
+
+
 def create_lifespan_handler(backend_config: PytorchEngineConfig
                             | TurbomindEngineConfig | None,
                             async_engine: AsyncEngine,
                             context: ServerContext,
-                            monitoring_config: dict | None = None):
+                            monitoring_config: dict | None = None,
+                            management_config: dict | None = None):
     """Factory function to create a lifespan handler."""
     enable_metrics = backend_config is not None and backend_config.enable_metrics
 
@@ -262,6 +331,20 @@ def create_lifespan_handler(backend_config: PytorchEngineConfig
                         draining=context.draining,
                         enable_metrics=enable_metrics,
                         **monitoring_config))
+                if management_config is not None:
+                    # Engine and health monitor are live by now; the hard-isolated
+                    # management app shares this context (T4 ordering).
+                    management_app = create_management_app(
+                        context,
+                        management_keys=management_config['management_keys'],
+                        api_keys=management_config['api_keys'],
+                        allow_insecure_management=management_config['allow_insecure_management'])
+                    await stack.enter_async_context(management_server(
+                        management_app,
+                        host=management_config['host'],
+                        port=management_config['port'],
+                        ssl_keyfile=management_config['ssl_keyfile'],
+                        ssl_certfile=management_config['ssl_certfile']))
                 health_monitor.start()
                 register_to_proxy(context)
                 yield
@@ -307,6 +390,11 @@ def serve(model_path: str,
           task: str | None = None,
           decision_temperature: float | None = None,
           monitoring_port: int | None = None,
+          management_api_mode: str = 'auto',
+          management_key: str | list[str] | None = None,
+          management_api_host: str = '127.0.0.1',
+          management_api_port: int | None = None,
+          allow_insecure_management: bool = False,
           **kwargs):
     """An example to perform model inference through the command line
     interface.
@@ -367,6 +455,19 @@ def serve(model_path: str,
         decision_temperature (float | None): Explicit decision calibration,
             overriding checkpoint metadata and known model-path temperatures.
             Must be finite and positive. Unknown models without calibration fail startup.
+        management_api_mode (str): ``auto`` keeps management endpoints on the
+            main port behind the loopback/bearer gate; ``separate-port`` moves
+            them to a dedicated listener; ``off`` does not mount them (404).
+        management_key (str | list[str] | None): Bearer tokens for management
+            endpoints, required for non-loopback clients in addition to
+            ``api_keys``. Accepts a comma-separated string or a list.
+        management_api_host (str): Bind host of the management listener
+            (``separate-port`` mode only). Loopback default keeps same-host
+            RL clients working out of the box.
+        management_api_port (int): Port of the management listener; required
+            for ``separate-port`` mode and must differ from the other ports.
+        allow_insecure_management (bool): Restore legacy behavior where
+            remote clients may reach management endpoints unauthenticated.
     """
     if os.getenv('TM_LOG_LEVEL') is None:
         os.environ['TM_LOG_LEVEL'] = log_level
@@ -379,6 +480,12 @@ def serve(model_path: str,
             raise ValueError('monitoring_port must differ from server_port')
     if isinstance(api_keys, str):
         api_keys = [api_keys]
+    management_key = _normalize_keys(management_key)
+    # Fail before any engine/download work so misconfiguration is cheap to spot.
+    validate_management_options(server_port=server_port,
+                                monitoring_port=monitoring_port,
+                                management_api_mode=management_api_mode,
+                                management_api_port=management_api_port)
 
     if task not in (None, 'intern-decision'):
         raise ValueError(f'Unknown task: {task!r}. Use task="intern-decision".')
@@ -464,6 +571,8 @@ def serve(model_path: str,
             server_context.async_engine.close()
             raise
 
+    server_context.api_keys = api_keys
+
     # create FastAPI lifespan events
     lifespan = create_lifespan_handler(backend_config,
                                        server_context.async_engine,
@@ -473,7 +582,15 @@ def serve(model_path: str,
                                                                api_keys=api_keys,
                                                                ssl_keyfile=ssl_keyfile,
                                                                ssl_certfile=ssl_certfile)
-                                                          if monitoring_port is not None else None))
+                                                          if monitoring_port is not None else None),
+                                       management_config=(dict(management_keys=management_key,
+                                                               api_keys=api_keys,
+                                                               allow_insecure_management=allow_insecure_management,
+                                                               host=management_api_host,
+                                                               port=management_api_port,
+                                                               ssl_keyfile=ssl_keyfile,
+                                                               ssl_certfile=ssl_certfile)
+                                                          if management_api_mode == 'separate-port' else None))
 
     app_class = _TracingFastAPI if trace_enabled else FastAPI
     if disable_fastapi_docs:
@@ -486,7 +603,7 @@ def serve(model_path: str,
 
     from lmdeploy.serve.observability.request_trace import HEADER
 
-    router = create_openai_router(server_context)
+    router = create_openai_router(server_context, management_api_mode)
     app.include_router(router)
     app.include_router(create_anthropic_router(server_context))
     app.include_router(create_responses_router(server_context))
@@ -521,6 +638,19 @@ def serve(model_path: str,
     if max_concurrent_requests is not None:
         app.add_middleware(ConcurrencyLimitMiddleware,
                            max_concurrent_requests=max_concurrent_requests)
+
+    if management_api_mode != 'off':
+        # Added last so the gate sits outermost: management requests are
+        # audited and gated before concurrency limits or engine availability
+        # middlewares see them.
+        app.add_middleware(ManagementGuardMiddleware,
+                           tokens=[*(management_key or []), *(api_keys or [])],
+                           allow_insecure_management=allow_insecure_management)
+    warn_management_exposure(server_name=server_name,
+                             management_api_mode=management_api_mode,
+                             management_api_host=management_api_host,
+                             has_keys=bool(management_key or api_keys),
+                             allow_insecure_management=allow_insecure_management)
 
     if proxy_url is not None:
         server_context.proxy_url = proxy_url
