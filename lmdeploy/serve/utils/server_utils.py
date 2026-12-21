@@ -3,6 +3,7 @@
 import hashlib
 import secrets
 from collections.abc import Awaitable, Callable
+from http import HTTPStatus
 
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
@@ -11,6 +12,40 @@ from starlette.datastructures import URL, Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
+from lmdeploy.utils import get_logger
+
+logger = get_logger('lmdeploy')
+
+# Raw peer addresses are numeric; 'localhost' never appears in scope['client'].
+_LOOPBACK_HOSTS = frozenset({'127.0.0.1', '::1'})
+
+MANAGEMENT_ENDPOINTS = frozenset({
+    '/terminate',
+    '/sleep',
+    '/wakeup',
+    '/is_sleeping',
+    '/abort_request',
+    '/update_weights',
+    '/update_weights_from_ipc',
+    '/update_weights_from_distributed',
+    '/init_weights_update_group',
+    '/destroy_weights_update_group',
+})
+MANAGEMENT_PATH_PREFIXES = ('/distserve',)
+
+MANAGEMENT_UNAUTHENTICATED_BODY = {
+    'error': 'management endpoint requires authentication for non-loopback clients',
+    'remediation': [
+        "add --management-key <key> and send 'Authorization: Bearer <key>'",
+        'or start with --allow-insecure-management to restore legacy behavior',
+        'or use --management-api-mode=separate-port for hard isolation',
+    ],
+}
+
+
+def is_management_path(path: str) -> bool:
+    """Whether an HTTP path belongs to the management plane."""
+    return path in MANAGEMENT_ENDPOINTS or path.startswith(MANAGEMENT_PATH_PREFIXES)
 
 
 def protocol_error_response(path: str, error: RequestError) -> JSONResponse:
@@ -111,29 +146,14 @@ class EngineSleepingMiddleware:
         return self.app(scope, receive, send)
 
 
-class AuthenticationMiddleware:
-    """Pure ASGI middleware that authenticates each request by checking if the
-    Authorization Bearer token exists and equals anyof "{api_key}".
+class BearerVerifier:
+    """Constant-time check that a request carries one of the accepted Bearer
+    tokens."""
 
-    Notes
-    -----
-    There are two cases in which authentication is skipped:
-        1. The HTTP method is OPTIONS.
-        2. The request path doesn't start with /v1 (e.g. /health).
-    """
-
-    def __init__(self, app: ASGIApp, tokens: list[str]) -> None:
-        self.app = app
+    def __init__(self, tokens: list[str]) -> None:
         self.api_tokens = [hashlib.sha256(t.encode('utf-8')).digest() for t in tokens]
-        # Path prefixes that bypass authentication
-        self.skip_prefixes = [
-            '/health',  # Health check endpoints
-            '/docs',  # Swagger UI documentation
-            '/redoc',  # ReDoc documentation
-            '/nodes',  # Endpoints about node operation between proxy and api_server
-        ]
 
-    def verify_token(self, headers: Headers) -> bool:
+    def verify(self, headers: Headers) -> bool:
         authorization_header_value = headers.get('Authorization')
         if not authorization_header_value:
             return False
@@ -150,6 +170,28 @@ class AuthenticationMiddleware:
 
         return token_match
 
+
+class AuthenticationMiddleware:
+    """Pure ASGI middleware that authenticates each request by checking if the
+    Authorization Bearer token exists and equals anyof "{api_key}".
+
+    Notes
+    -----
+    There are two cases in which authentication is skipped:
+        1. The HTTP method is OPTIONS.
+        2. The request path doesn't start with /v1 (e.g. /health).
+    """
+
+    def __init__(self, app: ASGIApp, tokens: list[str]) -> None:
+        self.app = app
+        self.verifier = BearerVerifier(tokens)
+        # Path prefixes that bypass authentication
+        self.skip_prefixes = [
+            '/health',  # Health check endpoints
+            '/docs',  # Swagger UI documentation
+            '/redoc',  # ReDoc documentation
+        ]
+
     def __call__(self, scope: Scope, receive: Receive, send: Send) -> Awaitable[None]:
         if scope['type'] not in ('http', 'websocket'):
             # scope["type"] can be "lifespan" or "startup" for example,
@@ -161,8 +203,58 @@ class AuthenticationMiddleware:
         root_path = scope.get('root_path', '')
         url_path = URL(scope=scope).path.removeprefix(root_path)
         headers = Headers(scope=scope)
-        if not any(url_path.startswith(path) for path in self.skip_prefixes) and not self.verify_token(headers):
+        if not any(url_path.startswith(path) for path in self.skip_prefixes) and not self.verifier.verify(headers):
             response = protocol_error_response(
                 url_path, RequestError(ErrorCode.UNAUTHORIZED))
             return response(scope, receive, send)
         return self.app(scope, receive, send)
+
+
+class ManagementGuardMiddleware:
+    """Audit and gate every management-plane request.
+
+    Gate matrix, evaluated in order for each management request:
+
+    1. Loopback source (same-host RL clients such as checkpoint-engine and
+       XTuner) -> allowed.
+    2. Valid Bearer token (--management-key or --api-keys) -> allowed.
+    3. ``allow_insecure_management`` set -> allowed, with a WARNING per request.
+    4. Otherwise -> 403 with a self-explanatory remediation body.
+
+    ``tokens`` is the union of management and inference API keys; both are
+    accepted on management endpoints.
+    """
+
+    def __init__(self,
+                 app: ASGIApp,
+                 tokens: list[str] | None = None,
+                 allow_insecure_management: bool = False) -> None:
+        self.app = app
+        self.verifier = BearerVerifier([token for token in (tokens or []) if token])
+        self.allow_insecure_management = allow_insecure_management
+
+    def __call__(self, scope: Scope, receive: Receive, send: Send) -> Awaitable[None]:
+        if scope['type'] != 'http' or scope['method'] == 'OPTIONS':
+            return self.app(scope, receive, send)
+        root_path = scope.get('root_path', '')
+        url_path = URL(scope=scope).path.removeprefix(root_path)
+        if not is_management_path(url_path):
+            return self.app(scope, receive, send)
+        client = scope.get('client')
+        client_host = client[0] if client else ''
+        # Audit log: one INFO line per management request, allowed or not.
+        logger.info('management %s %s from %s', scope['method'], url_path,
+                    client_host or 'unknown')
+        if client_host in _LOOPBACK_HOSTS:
+            return self.app(scope, receive, send)
+        if self.verifier.verify(Headers(scope=scope)):
+            return self.app(scope, receive, send)
+        if self.allow_insecure_management:
+            logger.warning(
+                'Unauthenticated management request %s %s from %s is allowed by '
+                '--allow-insecure-management.', scope['method'], url_path,
+                client_host or 'unknown')
+            return self.app(scope, receive, send)
+        response = JSONResponse(MANAGEMENT_UNAUTHENTICATED_BODY,
+                                status_code=HTTPStatus.FORBIDDEN)
+        return response(scope, receive, send)
