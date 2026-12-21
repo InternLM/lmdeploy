@@ -557,21 +557,22 @@ def kpool_select_paged_cuda(query_fp8: Tensor, query_weight: Tensor, packed_cach
         raise ValueError(f'One KPool score row needs {score_stride * 4} bytes, exceeding the '
                          f'{budget}-byte score budget. Check LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB.')
     max_rows = _get_max_score_rows(score_stride, budget)
+
+    def select_rows(q, weights, lengths, block_offsets, decode_metadata=None):
+        logits = kpool_score_paged_cuda(q, weights, packed_cache, lengths, block_offsets,
+                                       page_size=page_size, metadata=decode_metadata)
+        return kpool_select_groups_cuda(logits, lengths, group_topk=group_topk, dcp_manager=dcp_manager)
+
     if not score_stride or rows <= max_rows:
-        logits = kpool_score_paged_cuda(query_fp8, query_weight, packed_cache, group_lengths,
-                                       pooled_block_offsets, page_size=page_size, metadata=metadata)
-        return kpool_select_groups_cuda(logits, group_lengths, group_topk=group_topk, dcp_manager=dcp_manager)
+        return select_rows(query_fp8, query_weight, group_lengths, pooled_block_offsets, metadata)
 
     selected = torch.empty((rows, group_topk), device=query_fp8.device, dtype=torch.int32)
     pooled_block_offsets = pooled_block_offsets.expand(rows, -1)
     for start in range(0, rows, max_rows):
-        rs = slice(start, start + max_rows)
+        chunk = slice(start, start + max_rows)
         # A DeepGEMM schedule prepared for the full batch cannot be reused for a slice.
-        logits = kpool_score_paged_cuda(query_fp8[rs], query_weight[rs], packed_cache,
-                                       group_lengths[rs], pooled_block_offsets[rs], page_size=page_size)
-        selected[rs] = kpool_select_groups_cuda(logits, group_lengths[rs],
-                                               group_topk=group_topk, dcp_manager=dcp_manager)
-        del logits
+        selected[chunk] = select_rows(query_fp8[chunk], query_weight[chunk], group_lengths[chunk],
+                                      pooled_block_offsets[chunk])
     return selected
 
 

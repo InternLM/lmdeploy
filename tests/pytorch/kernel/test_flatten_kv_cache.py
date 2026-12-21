@@ -21,14 +21,15 @@ def test_flatten_kpool_large_start(monkeypatch):
     storage[:, :16].fill_(7)
     storage[:, -17:].fill_(7)
     keys = torch.full((1, 16, 1, 128), 42, device='cuda', dtype=torch.uint8)
-    scales = torch.ones(1, 16, 1, 4, device='cuda', dtype=torch.uint8)
+    scales = torch.arange(64, device='cuda', dtype=torch.uint8).view(1, 16, 1, 4)
     # Place the output after a guard so a wrapped write stays inside the allocation.
     monkeypatch.setattr(keys, 'new_empty', lambda *args, **kwargs: storage[:, boundary:])
     table = torch.zeros(1, 1, device='cuda', dtype=torch.int32)
-    flat, _ = flatten_kv_cache(keys, scales, table.new_tensor([2]), table,
-                               start_loc=table.new_tensor([boundary - 1]), out_size=boundary + 16)
-    torch.testing.assert_close(flat[0, boundary - 1:boundary + 1], keys[0, :2, 0])
-    assert (flat[0, boundary + 1:] == 0).all()
+    flat_keys, flat_scales = flatten_kv_cache(keys, scales, table.new_tensor([2]), table,
+                                              start_loc=table.new_tensor([boundary - 1]), out_size=boundary + 16)
+    for flat, source in ((flat_keys, keys), (flat_scales, scales)):
+        torch.testing.assert_close(flat[0, boundary - 1:boundary + 1], source[0, :2, 0])
+        assert (flat[0, boundary + 1:] == 0).all()
     assert (storage[:, :16] == 7).all()
 
 
