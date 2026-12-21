@@ -103,10 +103,8 @@ def test_selector_replay_matches_padded_selection_on_cpu(monkeypatch, adaptive, 
         graph.outputs = graph._run()
 
     graph.graph = SimpleNamespace(replay=replay)
-    if adaptive:
-        assert graph.logits is None
-        assert graph.candidates.shape == graph.unary.shape == (4, steps, top_k)
-        addresses = graph.candidates.data_ptr(), graph.unary.data_ptr()
+    assert graph.logits.shape == (4, steps, 16)
+    address = graph.logits.data_ptr()
     previous = None
     for n in (4, 1, 3, 2):
         rows = torch.arange(n)
@@ -116,11 +114,47 @@ def test_selector_replay_matches_padded_selection_on_cpu(monkeypatch, adaptive, 
         actual = graph.replay(*args)
         expected = selector.select(args[0], logits.bfloat16(), *args[2:])
         torch.testing.assert_close(actual, expected)
-        if adaptive:
-            assert addresses == (graph.candidates.data_ptr(), graph.unary.data_ptr())
+        assert address == graph.logits.data_ptr()
         if previous is not None:
             torch.testing.assert_close(*previous, atol=0, rtol=0)
         previous = actual, tuple(value.clone() for value in actual)
+
+
+@pytest.mark.parametrize('policy', ['greedy', 'sampled', 'mixed'])
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='CUDA graph replay requires CUDA'))])
+@torch.inference_mode()
+def test_av_only_adds_confidence_to_fixed_selector(monkeypatch, policy, device):
+    import lmdeploy.pytorch.nn.multinomial_sampling as sampling
+
+    if device == 'cpu':
+        def sample(scores, seeds, offsets, order):
+            index = (seeds + offsets) % scores.size(-1)
+            return order.gather(-1, index[:, None]).squeeze(-1)
+        monkeypatch.setattr(sampling, 'multinomial_sampling', sample)
+
+    torch.manual_seed(51)
+    fixed, adaptive = _selector(False, device), _selector(True, device)
+    adaptive.load_state_dict(fixed.state_dict())
+    graphs = [DFlash2SelectorGraph(sel, 4, 7, 8, 16, torch.float32, torch.float32, device)
+              for sel in (fixed, adaptive)]
+    for graph in graphs:
+        if device == 'cuda':
+            graph.capture()
+        else:
+            graph.graph = SimpleNamespace(replay=lambda g=graph: setattr(g, 'outputs', g._run()))
+    for n in (4, 1, 3, 2):
+        rows = torch.arange(n, device=device)
+        mask = rows % 2 == 0 if policy == 'mixed' else torch.full_like(rows, policy == 'greedy', dtype=torch.bool)
+        logits = torch.randn(n, 7, 16, device=device)
+        logits[:, :, :2] = 4.
+        args = (torch.randn(n, 7, 8, device=device), logits, rows, rows.float() * .25 + .5,
+                mask, rows + 9, rows + 17)
+        reference, actual = (graph.replay(*args) for graph in graphs)
+        assert len(reference) == 3 and len(actual) == 4
+        torch.testing.assert_close(actual[:3], reference, rtol=0, atol=0)
+        expected_features = adaptive.select(*args)[3]
+        torch.testing.assert_close(actual[3], expected_features, rtol=1e-5, atol=1e-6)
 
 
 def test_output_owner_stages_remaining_budget_before_drafting():

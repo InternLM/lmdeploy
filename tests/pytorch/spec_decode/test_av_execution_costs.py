@@ -12,8 +12,24 @@ from lmdeploy.pytorch.spec_decode.packed_verification import (
     PackedVerification,
     _budget_pair,
     capture_sizes,
+    packed_graph_shape,
+    packed_token_sizes,
 )
 from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
+
+
+@pytest.mark.parametrize('grid', [[1, 2, 4, 8, 16], [1, 2, 4, 6, 8, 12, 16]])
+def test_packed_queries_preserve_native_request_buckets(grid):
+    for batch in range(1, 17):
+        original = next(n for n in grid if n >= batch)
+        for tokens in range(batch, batch * 8 + 1):
+            cap, physical = packed_graph_shape(grid, batch, tokens, 8)
+            assert cap == original
+            assert tokens <= physical <= cap * 8
+            assert packed_graph_shape(grid, batch, min(batch*8, physical), 8) == (cap, physical)
+    assert packed_token_sizes(12, 7) == tuple(range(12, 85, 12))
+    assert packed_token_sizes(12, 8) == (12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96)
+    assert packed_graph_shape(grid, 16, 50, 8) == (16, 56)
 
 
 def test_mixed_cost_observes_only_preceding_shared_prefill_rounds():
@@ -102,6 +118,7 @@ def test_decode_overhead_separates_routes_and_has_no_unmeasured_discount():
             now += (20. + overhead) / 1000
     assert timing.overhead(key, False) == pytest.approx(8.)
     assert timing.overhead(key, True) == pytest.approx(2.)
+    assert timing.route_costs(key) == pytest.approx((6., 0.))
     assert timing.overhead((True, 16), False) == 0.
     timing.previous = None
     timing.update(key, 20., now + 1000, native=True)
@@ -110,6 +127,45 @@ def test_decode_overhead_separates_routes_and_has_no_unmeasured_discount():
     for step in range(10):
         unknown.update(key, 20., step * .027)
     assert unknown.overhead(key, True) == unknown.overhead(key) == pytest.approx(7.)
+    assert unknown.route_costs(key) == (0., 0.)
+
+
+@pytest.mark.parametrize('shared', [0., 10., 50.])
+def test_common_dp_wait_never_increases_local_pure_decode_budget(shared):
+    timing = DecodeTiming()
+    key = True, 8
+    now = 0.
+    for i in range(20):
+        native = bool(i % 2)
+        timing.update(key, 15., now, native=native)
+        now += (15. + shared + native * 3.) / 1000
+    assert timing.route_costs(key) == pytest.approx((0., 3.))
+    assert timing.route_costs((False, 8)) == (0., 0.)
+    assert timing.mixed_overhead() == 0.
+
+
+@pytest.mark.parametrize('common', [0., 12.])
+def test_packed_costs_remove_shared_wait_and_follow_physical_buckets(common):
+    timing = DecodeTiming()
+    key = False, 16
+    sizes = np.array(packed_token_sizes(16, 8))
+    curve = sizes[np.searchsorted(sizes, np.arange(129))].astype(float)
+    now = 0.
+    for tokens, penalty in [(64, 1.), (80, 0.), (128, 7.)]:
+        for _ in range(10):
+            timing.update(key, 20., now, native=tokens == 128, tokens=tokens)
+            now += (20. + common + penalty) / 1000
+        if tokens == 64:
+            assert timing.packed_costs(key, curve, 8) is curve
+    expected = curve.copy()
+    expected[57:65] += 1.
+    np.testing.assert_allclose(timing.packed_costs(key, curve, 8), expected)
+    assert timing.route_costs(key) == pytest.approx((0., 7.))
+    assert timing.packed_costs((True, 16), curve, 8) is curve
+    assert curve[64] == 64 and 128 not in timing.packed_samples[key]
+    timing.previous = None
+    timing.update(key, 20., now + 1000., tokens=64)
+    assert len(timing.packed_samples[key][64]) == 10
 
 
 def test_native_cost_includes_its_own_observed_launch_overhead():
@@ -140,21 +196,22 @@ def test_alternating_routes_charge_the_preceding_execution():
     assert len(timing.mode_samples[key, False]) == 10
 
 
-@pytest.mark.parametrize('capacity', [1, 2, 4, 8, 16])
+@pytest.mark.parametrize('capacity', [1, 2, 4, 6, 8, 12, 16])
 def test_execution_choice_matches_exhaustive_expected_throughput(capacity):
     rng = np.random.default_rng(721 + capacity)
     for batch in range(1, capacity + 1):
         for _ in range(100):
             expected = batch + np.r_[0., np.cumsum(np.sort(rng.random(batch*7))[::-1])]
-            buckets = np.maximum.accumulate(rng.uniform(1., 20., 8))
-            target = buckets[np.maximum(0, (np.arange(capacity*8 + 1) - 1) // capacity)]
+            sizes = packed_token_sizes(capacity, 8)
+            buckets = np.maximum.accumulate(rng.uniform(1., 20., len(sizes)))
+            target = buckets[np.searchsorted(sizes, np.arange(capacity*8 + 1))]
             native, packed_overhead, native_overhead = rng.uniform(.1, 20., 3)
             draft = np.ones(capacity + 1)
             _, actual = _budget_pair(expected, batch, draft, target, native,
                                      packed_overhead, native_overhead)
 
             def rate(budget):
-                physical = (batch + budget + capacity - 1) // capacity * capacity
+                physical = next(t for t in sizes if t >= batch + budget)
                 packed_cost = packed_overhead + target[batch + budget]
                 native_cost = native_overhead + native
                 if physical == capacity*8:
@@ -213,10 +270,10 @@ def test_underfilled_native_budget_only_reuses_the_dp_agreed_capacity(buckets):
         votes[:, 3] = counts*7
         inputs = SimpleNamespace()
         plan = PackedBatch(policy, inputs, None, 0, 0, None)
-        result = plan._select_budgets(meta, votes, False)
+        result = plan._select_budgets(meta, votes.numpy(), False)
         expected = [int(n)*7 if next(b for b in buckets if b >= int(n)) == capacity else int(n)
                     for n in counts]
         assert result.tolist() == expected
         # A naturally capped live request disables native counterfactuals.
         votes[1, 1] -= 1
-        torch.testing.assert_close(plan._select_budgets(meta, votes, False), votes[:, 2])
+        np.testing.assert_array_equal(plan._select_budgets(meta, votes.numpy(), False), votes[:, 2].numpy())

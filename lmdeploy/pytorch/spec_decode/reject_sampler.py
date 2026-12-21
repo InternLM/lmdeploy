@@ -8,7 +8,6 @@ from torch.profiler import record_function
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.rejection_sampling import RejectionSamplingBuildSpec
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
-from lmdeploy.pytorch.nn.multinomial_sampling import multinomial_sampling
 
 
 class RejectionSampler(nn.Module):
@@ -20,25 +19,12 @@ class RejectionSampler(nn.Module):
         self._impl = backend.build_op(RejectionSamplingBuildSpec())
 
     @staticmethod
-    def _sample_bonus(logits, inputs, block_sort=False):
-        # Sort probability blocks rather than the entire vocabulary. The
-        # existing sampler scans blocks, so putting large masses first keeps
-        # its early exit effective without changing the categorical law.
-        unrestricted = (inputs.max_top_k <= 0 and inputs.top_k is None
-                        and inputs.top_p is None and inputs.min_p is None and not inputs.has_greedy)
-        if block_sort and unrestricted:
-            batch, vocab = logits.shape
-            width = 1024
-            probs = logits.softmax(1, dtype=torch.float32)
-            padding = (-vocab) % width
-            if padding:
-                probs = torch.nn.functional.pad(probs, (0, padding))
-            probs = probs.view(batch, -1, width)
-            order = probs.sum(-1).argsort(dim=-1, descending=True, stable=True)
-            probs = probs.gather(1, order[:, :, None].expand(-1, -1, width)).flatten(1)
-            indices = (order[:, :, None] * width + torch.arange(width, device=logits.device)).flatten(1)
-            return multinomial_sampling(probs, inputs.random_seeds, inputs.random_offsets, indices)
-        return FusedLogitsProcessor(inputs).sampling(logits)
+    def _anchors(drafts, bonus):
+        """Emit one direct target draw and mark every draft unverified."""
+        batch, width = drafts.shape
+        output = drafts.new_full((batch, width + 1), -1)
+        output[:, 0] = bonus
+        return output, drafts.new_full((batch,), width), bonus.to(drafts.dtype)
 
     @record_function('rejection_sample')
     def forward(
@@ -48,12 +34,13 @@ class RejectionSampler(nn.Module):
         expanded_sampling_inputs: SamplingInputs,
         draft_probs: Tensor | None = None,
         layout=None,
-        sort_bonus_blocks: bool = False,
     ):
         """Route processed draft-plus-bonus logits through verification."""
         if layout is not None and expanded_sampling_inputs.max_top_k == 1:
             target = target_logits.argmax(dim=-1)
             if target.ndim == 1:
+                if layout.anchors_only:
+                    return self._anchors(draft_token_ids, target)
                 target = target[layout.restore]
             # Force a mismatch at the first unverified column so the target
             # prediction there becomes the bonus, including for V=0.
@@ -86,7 +73,8 @@ class RejectionSampler(nn.Module):
             bonus_logits = target_logits[torch.arange(batch_size, device=target_logits.device), layout.verified]
             offsets = expanded_sampling_inputs.random_offsets[::num_tokens]
             bonus_sampling_inputs.random_offsets = offsets + layout.verified
-        bonus_token_ids = self._sample_bonus(bonus_logits, bonus_sampling_inputs, sort_bonus_blocks)
+        bonus_token_ids = FusedLogitsProcessor(
+            bonus_sampling_inputs).sampling(bonus_logits)
         # Bonus sampling above consumes the original logits and applies its
         # policy once. Verification must use that same filtered target p, not
         # softmax over the unfiltered vocabulary. Filter expanded rows together
@@ -123,8 +111,7 @@ class RejectionSampler(nn.Module):
         return self._truncate(result, layout.verified, bonus_token_ids)
 
     @record_function('rejection_sample_packed')
-    def forward_packed(self, logits, draft_ids, sampling_inputs, draft_probs=None, *, layout, request_inputs,
-                       sort_bonus_blocks: bool = False):
+    def forward_packed(self, logits, draft_ids, sampling_inputs, draft_probs=None, *, layout, request_inputs):
         """Process only live logits until the rejection backend needs a dense
         buffer."""
         batch, num_drafts = draft_ids.shape
@@ -133,11 +120,15 @@ class RejectionSampler(nn.Module):
         if draft_probs is not None:
             assert draft_probs.shape == (batch, num_drafts, logits.size(-1))
 
+        if layout.anchors_only:
+            # All V=0. Draw from each target row at the unmodified request offset.
+            return self._anchors(draft_ids, FusedLogitsProcessor(request_inputs).sampling(logits))
+
         # The final real query supplies the independent bonus at offset V.
         offsets = request_inputs.random_offsets
         bonus_inputs = replace(request_inputs, random_offsets=offsets + layout.verified)
         bonus_logits = logits.index_select(0, layout.offsets[1:] - 1)
-        bonus = self._sample_bonus(bonus_logits, bonus_inputs, sort_bonus_blocks)
+        bonus = FusedLogitsProcessor(bonus_inputs).sampling(bonus_logits)
         filtered = FusedLogitsProcessor(sampling_inputs).filter_logits(logits)
 
         is_greedy = None

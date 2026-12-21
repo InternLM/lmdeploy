@@ -61,7 +61,7 @@ def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int, la
     Returns:
         New SamplingInputs with batch_size * num_tokens elements.
     """
-    if num_tokens == 1:
+    if num_tokens == 1 or (layout is not None and layout.anchors_only):
         return sampling_inputs
 
     from dataclasses import fields
@@ -402,9 +402,6 @@ class SpecModelAgent(BaseSpecModelAgent):
                 processed_logits, raw_logprobs = await logits_processor(target_logits)
 
             sampler_kwargs = {}
-            if (extra_inputs.draft_confidence is not None and sampling_inputs.max_top_k != 1
-                    and batch_size >= 4):
-                sampler_kwargs['sort_bonus_blocks'] = True
             sampler = self.rejection_sampler
             if not packed:
                 processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
@@ -419,7 +416,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 extra_inputs.proposal.validate(extra_inputs.output_draft_token_ids,
                                               model_inputs.input_ids.reshape(batch_size, -1),
                                               model_inputs.history_lengths, sampling_inputs.sequence_ids)
-                if expanded_sampling_inputs.max_top_k != 1:
+                if expanded_sampling_inputs.max_top_k != 1 and not (packed and layout.anchors_only):
                     sampler_kwargs['draft_probs'] = extra_inputs.proposal.dense(
                         processed_logits.size(-1), getattr(self, '_draft_probs_scratch', None))
             else:

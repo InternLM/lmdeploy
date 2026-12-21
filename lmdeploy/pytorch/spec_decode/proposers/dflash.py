@@ -6,7 +6,7 @@ from torch.profiler import record_function
 from lmdeploy.utils import get_logger
 
 from ...config import CacheConfig, ModelConfig
-from ...distributed import get_dist_group, get_tp_world_rank
+from ...distributed import get_tp_world_rank
 from ...engine.cache_engine import CacheEngine
 from ...model_inputs import ModelInputs, step_ctx_manager
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
@@ -31,20 +31,6 @@ class DFlash(BaseSpecProposer):
     """DFlash proposer with one-shot block drafting."""
 
     proposal_method = ProposalMethod.DIFFUSION
-    local_draft_head = False
-
-    def _has_local_dflash2_head(self):
-        """Only trim logits when all ranks of the shared head own the same
-        rows."""
-        from ...nn.embedding import ParallelLMHead
-
-        cfg = getattr(self.specdecode_config, 'dist_config', None)
-        head = self.target_model.lm_head
-        # Keep the projection optimization on its qualified two-rank head layout.
-        return (cfg is not None and (cfg.dp, cfg.ep, cfg.attn_tp) == (4, 8, 2)
-                and not hasattr(self.model, 'get_logits')
-                and isinstance(head, ParallelLMHead) and head.tp == cfg.attn_tp
-                and head.tp_group is get_dist_group('attn').gpu_group)
 
     def build_model(self, empty_init: bool, target_model: torch.nn.Module = None, build_model_ctx=None):
         if target_model is None:
@@ -57,8 +43,6 @@ class DFlash(BaseSpecProposer):
         if self.model.get_input_embeddings() is None:
             raise RuntimeError('DFlash target input embeddings are not available.')
         if hasattr(self.model, 'select_proposal'):
-            self.local_draft_head = self._has_local_dflash2_head()
-            logger.info('DFlash2 replica-local draft projection: %s', self.local_draft_head)
             # Qualification uses runtime TP-sharded tensors, not checkpoint size.
             unique = {id(t): t for model in (target_model, self.model)
                       for t in (*model.parameters(), *model.buffers())}
@@ -393,17 +377,8 @@ class DFlash(BaseSpecProposer):
             outputs = self._forward(query_inputs, cache_engine=cache_engine)
         batch_size = query_inputs.seq_length.numel()
         length = self.num_speculative_tokens
-        query_len = length + 1
-        hidden = outputs['hidden_states']
-        if self.local_draft_head:
-            # The transformer uses common EP padding. Only the two ranks
-            # of this replica share the vocabulary projection, outside the
-            # graph. Keep a single row on idle replicas for the collective.
-            rows = local_batch if active else 1
-            if rows < batch_size:
-                hidden = hidden.reshape(batch_size, query_len, -1)[:rows]
-                batch_size = rows
-        mask_hidden_states, logits = self._project_masks(hidden, batch_size, length)
+        # Both policies project the same EP-padded rows before discarding padding.
+        mask_hidden_states, logits = self._project_masks(outputs['hidden_states'], batch_size, length)
         # Inactive ranks never consume sampling policies or publish q.
         if not active:
             return extra_inputs.next_token_ids.new_zeros(local_batch, length)

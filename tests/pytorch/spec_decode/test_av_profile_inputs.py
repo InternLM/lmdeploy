@@ -29,6 +29,7 @@ def test_profile_has_disjoint_pages_and_valid_private_states(monkeypatch):
     monkeypatch.setattr(envs, 'adaptive_verification_profile_context_len', 8192)
     original = _inputs()
     profile = PackedVerification.profile_inputs(_agent(), original)
+    assert not profile.is_dummy and original.is_dummy
     assert profile.max_kv_seqlen == 8200 and profile.sum_kv_seqlen == 32800
     assert profile.history_lengths.tolist() == [8192] * 4
     assert profile.block_offsets.shape == (4, 129)
@@ -47,8 +48,31 @@ def test_profile_has_disjoint_pages_and_valid_private_states(monkeypatch):
     verified = torch.tensor([7, 0, 3, 5])
     layout = VerificationLayout.build(verified, 8, int((verified + 1).sum()))
     packed = layout.pack(profile)
+    assert not packed.is_dummy
     torch.testing.assert_close(packed.history_lengths, 8192 + layout.columns)
     torch.testing.assert_close(packed.block_offsets, profile.block_offsets[layout.rows])
+
+
+@pytest.mark.parametrize('packed', [False, True])
+def test_profile_executes_expert_routes_without_changing_capture_dummies(monkeypatch, packed):
+    from lmdeploy.pytorch import model_inputs
+    from lmdeploy.pytorch.backends.cuda.moe.ep_utils import mask_invalid_tokens
+
+    original = _inputs()
+    profile = PackedVerification.profile_inputs(_agent(), original)
+    if packed:
+        layout = VerificationLayout.build(torch.tensor([7, 0, 3, 5]), 8, 19)
+        profile = layout.pack(profile)
+    context = SimpleNamespace(is_dummy=profile.is_dummy, moe_valid_token_count=None)
+    monkeypatch.setattr(model_inputs, 'get_step_ctx_manager',
+                        lambda: SimpleNamespace(current_context=lambda: context))
+    routes = torch.arange(profile.input_ids.numel() * 2).view(-1, 2)
+    expected = routes.clone()
+    mask_invalid_tokens(routes)
+    torch.testing.assert_close(routes, expected)
+    context.is_dummy = original.is_dummy
+    mask_invalid_tokens(routes)
+    assert routes.eq(-1).all()
 
 
 @pytest.mark.parametrize('blocks,max_position,expected', [(17, 131072, 248), (4097, 128, 120)])

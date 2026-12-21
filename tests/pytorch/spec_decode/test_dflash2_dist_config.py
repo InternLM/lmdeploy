@@ -87,7 +87,7 @@ def test_standalone_av_uses_replica_local_sharding(monkeypatch, tmp_path, dp, ep
         target, draft = pair()
         validate_dflash2_dist_config(target, draft, kwargs['dist_config'])
         draft.hf_config.head_dim = 128
-        return SimpleNamespace(model_config=draft)
+        return SimpleNamespace(model_config=draft, cache_config=CacheConfig(32, 64, 0, 8))
 
     monkeypatch.setattr(module.SpecDecodeConfig, 'from_config', load)
     monkeypatch.setattr(attention, '_enable_fa3', lambda *args: True)
@@ -99,6 +99,22 @@ def test_standalone_av_uses_replica_local_sharding(monkeypatch, tmp_path, dp, ep
                                            DistConfig(dp=dp, ep=ep, tp=tp, mlp_tp=tp))
     assert result.enable_adaptive_verification
     assert result.model_config.hf_config.adaptive_verification
+    assert cache.cudagraph_capture_batch_sizes is None
+    assert result.cache_config.cudagraph_capture_batch_sizes == cache.cudagraph_capture_batch_sizes
+
+    # Explicit capture sizes, eager execution and fixed K keep the caller's configuration.
+    dist = DistConfig(dp=dp, ep=ep, tp=tp, mlp_tp=tp)
+    cache.cudagraph_capture_batch_sizes = [1, 8, 32]
+    module.build_specdecode_config('target', spec, engine, cache, dist)
+    assert cache.cudagraph_capture_batch_sizes == [1, 8, 32]
+    cache.cudagraph_capture_batch_sizes = None
+    engine.eager_mode = True
+    module.build_specdecode_config('target', spec, engine, cache, dist)
+    assert cache.cudagraph_capture_batch_sizes is None
+    engine.eager_mode = False
+    fixed = SpeculativeConfig(method='dflash', model=str(tmp_path), num_speculative_tokens=7)
+    module.build_specdecode_config('target', fixed, engine, cache, dist)
+    assert cache.cudagraph_capture_batch_sizes is None
 
     crossing = DistConfig(dp=dp, ep=ep, tp=tp, mlp_tp=ep)
     with pytest.raises(ValueError, match='replica-local dense MLP TP'):

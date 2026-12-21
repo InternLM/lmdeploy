@@ -330,11 +330,11 @@ def _standalone_av_dp_worker(rank, rendezvous, tp):
             policy.graphs = capture_sizes(policy.batches, policy.width)
             policy.draft = torch.ones(5).numpy()
             policy.target = {(False, n): torch.ones(8*n+1).numpy() for n in policy.batches}
-            for faster in (False, True):
+            for faster, idle_peer in ((False, True), (True, True), (True, False)):
                 policy.native = {(False, n): (.5 if faster else 2.) for n in policy.batches}
                 batch = (3, 2, 1, 1)[replica]
                 inputs = make_dummy_inputs(batch, 8, True)
-                inputs.is_dummy = replica == 3
+                inputs.is_dummy = idle_peer and replica == 3
                 available = torch.full((batch,), 7)
                 extra = SimpleNamespace(draft_confidence=None, draft_features=None)
                 if not inputs.is_dummy and agent.need_output:
@@ -345,7 +345,7 @@ def _standalone_av_dp_worker(rank, rendezvous, tp):
                 prepared, _ = asyncio.run(agent._prepare_dp_v1(inputs, plan))
                 assert plan.full_block == faster
                 assert runner.padding_batch_size == (3 if faster else 24)
-                expected = [n*8 if faster or r != 3 else 1
+                expected = [n*8 if faster or not idle_peer or r != 3 else 1
                             for r, n in enumerate((3, 2, 1, 1)) for _ in range(tp)]
                 assert prepared.dp_meta.dp_token_counts == tuple(expected)
                 assert prepared.input_ids.numel() == expected[rank]

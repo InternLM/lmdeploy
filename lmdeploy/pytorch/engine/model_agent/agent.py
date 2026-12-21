@@ -965,10 +965,7 @@ class BaseModelAgent:
             device=device,
             group=group,
         )
-        if verification is not None and is_decoding:
-            gathered = await gathered_meta.async_wait(timeout=None)
-        else:
-            gathered = (await gathered_meta.async_wait()).cpu()
+        gathered = (await gathered_meta.async_wait()).cpu()
         gathered_meta = GatheredDPForwardMeta.from_values(
             gathered[:, :len(fields)],
             is_spec_enabled=is_spec_enabled,

@@ -132,7 +132,11 @@ def test_capture_state_capacity_and_refill(buckets):
             # drafts) must select the same graph on every rank.
             assert packed_graph_shape(buckets, batch, min(batch*8, padded), 8) == (capacity, padded)
             shapes.add((capacity, padded))
-    assert shapes == {(b, b*q) for b in buckets for q in range(1, 9)}
+    reference = (4, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128)
+    for b in buckets:
+        expected = ({n for n in reference if b <= n <= b*8} if b in (4, 8, 16)
+                    else set(range(b, b*8+1, b)))
+        assert {t for cap, t in shapes if cap == b} == expected
     with pytest.raises(ValueError):
         packed_graph_shape(buckets, 1, 9, 8)
 
@@ -399,8 +403,9 @@ def test_target_warmup_isolates_transient_cost_spikes(monkeypatch, spike):
     inputs = object()
     cost = PackedVerification._measure_target(agent, inputs, {'kpool_all_fit': False})
     assert cost == (12. if spike < 2 else 11.)
-    assert agent.get_logits.call_count == 16
-    assert agent.spec_agent.update_main_model_outputs.call_count == 16
+    assert agent.get_logits.call_count == 1
+    assert agent.spec_agent.update_main_model_outputs.call_count == 1
+    assert agent._forward_impl.call_count == 16
     agent._forward_impl.assert_called_with(inputs, decode_warmup_kwargs={'kpool_all_fit': False})
 
 
@@ -591,22 +596,6 @@ def test_local_full_block_preserves_feedback(batch, native):
     assert policy.estimator.stats[-1].tolist() == [batch]*3 + [0]*4
 
 
-def test_av_cpu_gather_waits_once_off_loop():
-    import asyncio
-    import threading
-
-    from lmdeploy.pytorch.engine.model_agent.dp_utils import DistGatherScalar
-
-    owner = threading.get_ident()
-    seen = []
-    gather = DistGatherScalar.__new__(DistGatherScalar)
-    gather.device = 'cpu'
-    gather.all_vals = torch.tensor([1, 2])
-    gather.worker = SimpleNamespace(is_completed=lambda: False, wait=lambda: seen.append(threading.get_ident()))
-    assert asyncio.run(gather.async_wait(timeout=None)) is gather.all_vals
-    assert len(seen) == 1 and seen[0] != owner
-
-
 @pytest.mark.parametrize('budget', [0, 5])
 def test_context_reuses_current_packed_tokens(budget, monkeypatch):
     from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
@@ -657,6 +646,49 @@ def test_tp_static_layout_reuses_indices_only(batch, budget, monkeypatch):
         inputs.input_ids = inputs.input_ids + 100
         inputs.target_position_ids = inputs.input_ids + 42
     assert layouts[0] is layouts[1]
+
+
+@pytest.mark.parametrize('batch', [1, 4])
+@pytest.mark.parametrize('policy', ['greedy', 'sampling', 'mixed'])
+def test_zero_verification_uses_one_direct_target_decision(batch, policy, monkeypatch):
+    layout = VerificationLayout.build(torch.zeros(batch, dtype=torch.long), 8, batch)
+    assert layout.anchors_only
+    inputs = make_dummy_inputs(batch, 8, True)
+    inputs.input_ids = torch.arange(8 * batch)[None]
+    inputs.history_lengths = torch.arange(batch, dtype=torch.int32) + 42
+    inputs.target_position_ids = None
+    packed = layout.pack(inputs)
+    assert torch.equal(packed.input_ids, inputs.input_ids[:, ::8])
+    assert torch.equal(packed.target_position_ids, inputs.history_lengths[None])
+    assert packed.history_lengths.dtype == torch.long
+    assert packed.block_offsets.data_ptr() == inputs.block_offsets.data_ptr()
+    assert torch.equal(packed.packed_q_lengths, torch.ones(batch))
+    drafts = torch.arange(7 * batch).view(batch, 7)
+    cfg = SamplingInputs(batch_size=batch, max_top_k=1 if policy == 'greedy' else 0,
+                         has_greedy=policy == 'mixed',
+                         top_k=torch.arange(batch) % 2 if policy == 'mixed' else None,
+                         random_seeds=torch.arange(batch) + 9, random_offsets=torch.arange(batch) + 24)
+    assert _expand_sampling_inputs(cfg, 8, layout) is cfg
+    sampler = RejectionSampler.__new__(RejectionSampler)
+    torch.nn.Module.__init__(sampler)
+    logits = torch.ones(batch, 29)
+    if policy == 'greedy':
+        expected = logits.argmax(-1)
+        result = sampler(logits, drafts, cfg, layout=layout)
+    else:
+        expected = torch.arange(batch) + 5
+
+        def sample(proc, values):
+            assert proc.sampling_inputs is cfg
+            assert torch.equal(values, logits)
+            return expected
+
+        monkeypatch.setattr(FusedLogitsProcessor, 'sampling', sample)
+        result = sampler.forward_packed(logits, drafts, cfg, layout=layout, request_inputs=cfg)
+    output, rejected, last = result
+    assert torch.equal(last, expected)
+    assert torch.equal(output[:, 0], expected)
+    assert (output[:, 1:] == -1).all() and (rejected == 7).all()
 
 
 @pytest.mark.parametrize('mixed', [False, True])

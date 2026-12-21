@@ -10,6 +10,28 @@ def test_cpu_estimator_capture_is_a_noop():
     fit = AcceptanceEstimator(7, 'cpu')
     fit.capture_updates(16)
     assert not fit._update_graphs and fit.steps == 0 and not fit.stats.any()
+    assert not fit._feedback_graphs
+
+
+def test_feedback_preserves_stopping_censorship_and_refit_cadence():
+    torch.manual_seed(93)
+    expected, actual = (AcceptanceEstimator(7, 'cpu') for _ in range(2))
+    for step in range(211):
+        batch = 1 + step % 5
+        features = torch.randn(batch, 7)
+        following = torch.randn_like(features)
+        verified = torch.arange(batch).remainder(8)
+        accepted = torch.minimum((torch.arange(batch) * 3).remainder(8), verified)
+        stopped = torch.arange(batch).remainder(2).bool()
+        stop_pos = torch.arange(batch).remainder(3) - 1
+        admitted = torch.where(stopped, torch.minimum(verified, stop_pos+1), verified)
+        expected.step(features, expected.predict(features), admitted, accepted)
+        prediction = actual.feedback(features, actual.predict(features), verified, 7-accepted,
+                                     stopped, stop_pos, following)
+        assert actual.steps == expected.steps
+        for field in ('stats', 'slope', 'bias'):
+            torch.testing.assert_close(getattr(actual, field), getattr(expected, field), rtol=0, atol=0)
+        torch.testing.assert_close(prediction, expected.predict(following), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA graphs require a GPU')
@@ -41,3 +63,40 @@ def test_av_estimator_graph_matches_eager_reordering_and_refits():
         graph.step()
     for field in ('stats', 'slope', 'bias'):
         torch.testing.assert_close(getattr(graph, field), getattr(eager, field), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA graphs require a GPU')
+@torch.inference_mode()
+def test_av_feedback_graph_matches_eager_and_owns_request_predictions():
+    torch.manual_seed(2937)
+    eager, graph = (AcceptanceEstimator(7, 'cuda') for _ in range(2))
+    graph.capture_updates(16)
+    assert set(graph._feedback_graphs) == {(batch, refit) for batch in range(1,17) for refit in (False, True)}
+    for field in ('stats', 'slope', 'bias'):
+        torch.testing.assert_close(getattr(graph, field), getattr(eager, field), rtol=0, atol=0)
+    saved = {}
+    for step in range(221):
+        if step == 99:
+            # The first refit is crossed by prefill; the second by feedback.
+            eager.step()
+            graph.step()
+            assert eager.steps == graph.steps == 0
+        batch = (1, 3, 7, 16, 5)[step % 5]
+        features = torch.randn(batch, 7, device='cuda') * 2
+        features[0, step % 7] = float('nan')
+        following = torch.randn_like(features)
+        verified = torch.arange(batch, device='cuda').remainder(8)
+        accepted = torch.minimum((torch.arange(batch, device='cuda') * 3).remainder(8), verified)
+        stopped = torch.arange(batch, device='cuda').remainder(3) == 0
+        stop_pos = torch.arange(batch, device='cuda').remainder(4) - 1
+        admitted = torch.where(stopped, torch.minimum(verified, stop_pos+1), verified)
+        a, b = eager.predict(features), graph.predict(features)
+        eager.step(features, a, admitted, accepted)
+        result = graph.feedback(features, b, verified, 7-accepted, stopped, stop_pos, following)
+        assert eager.steps == graph.steps
+        for field in ('stats', 'slope', 'bias'):
+            torch.testing.assert_close(getattr(graph, field), getattr(eager, field), rtol=0, atol=0)
+        torch.testing.assert_close(result, eager.predict(following), rtol=0, atol=0)
+        for previous, snapshot in saved.values():
+            torch.testing.assert_close(previous, snapshot, rtol=0, atol=0)
+        saved.setdefault(batch, (result, result.clone()))

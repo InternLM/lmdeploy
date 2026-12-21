@@ -46,18 +46,19 @@ def test_get_proposal_method_without_rank_local_dependency(monkeypatch, method, 
     assert agent.get_proposal_method() == expected
 
 
-@pytest.mark.parametrize('policy', ['greedy', 'sampled', 'mixed'])
+@pytest.mark.parametrize('policy', ['greedy', 'sampled', 'mixed', 'unrestricted'])
 @pytest.mark.parametrize('proposal_mode', ['legacy', 'valid', 'missing', 'stale'])
-def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode, policy):
+@pytest.mark.parametrize('adaptive', [False, True])
+def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode, policy, adaptive):
     """The agent delegates routing and bonus sampling to RejectionSampler."""
-    batch_size = 2
+    batch_size = 4 if adaptive else 2
     num_spec_tokens = 2
     num_positions = num_spec_tokens + 1
     vocab_size = 16
     expected_target_ids = torch.tensor([
         [3, 4, 5],
         [6, 7, 8],
-    ])
+    ]).repeat(batch_size // 2, 1)
     target_logits = torch.full(
         (batch_size * num_positions, vocab_size),
         -100.0,
@@ -137,11 +138,14 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode
     extra_inputs = ARSpecExtraInputs(
         target_logits=target_logits,
         output_draft_token_ids=draft_token_ids,
+        draft_confidence=SimpleNamespace() if adaptive else None,
     )
     sampling_inputs = SamplingInputs(max_top_k=1 if policy == 'greedy' else 4, batch_size=batch_size,
                                      top_k=torch.tensor([1 if policy != 'sampled' else 4,
-                                                         1 if policy == 'greedy' else 4]),
+                                                         1 if policy == 'greedy' else 4]).repeat(batch_size // 2),
                                      has_greedy=policy != 'sampled')
+    if policy == 'unrestricted':
+        sampling_inputs = SamplingInputs(max_top_k=0, batch_size=batch_size)
     if proposal_mode != 'legacy':
         from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
         agent.specdecode_config.model_config = SimpleNamespace(hf_config=SimpleNamespace(
