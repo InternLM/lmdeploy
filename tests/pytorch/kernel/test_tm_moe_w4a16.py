@@ -845,6 +845,7 @@ def test_global_top_k_invariant_rejects_build():
 
 def test_ep_combine_sums_partials_over_ep_group(monkeypatch):
     """The EP combine performs exactly one all-reduce over the EP group."""
+    import lmdeploy.pytorch.distributed as dist
     from lmdeploy.pytorch.nn.moe.base import MoeType
     from lmdeploy.pytorch.nn.moe.tm_w4a16 import FusedMoETmW4A16
 
@@ -860,7 +861,7 @@ def test_ep_combine_sums_partials_over_ep_group(monkeypatch):
         calls.append(group)
         tensor.add_(1.0)
 
-    monkeypatch.setattr(torch.distributed, 'all_reduce', fake_all_reduce)
+    monkeypatch.setattr(dist, 'all_reduce', fake_all_reduce)
     hidden = torch.zeros(4, 8)
     out = layer.combine({'hidden_states': hidden, 'moe_type': MoeType.Default})
     assert out['hidden_states'] is hidden and bool((hidden == 1).all())
@@ -929,6 +930,7 @@ def test_combine_ep_reduce_contract(monkeypatch):
     only shared (Kimi-style) depend on exactly this; blocks that reduce
     routed+shared at block level keep the flag off, so a regression here
     either double-reduces or silently returns per-rank partials."""
+    import lmdeploy.pytorch.distributed as dist
     import lmdeploy.pytorch.nn.moe.tm_w4a16 as tm_w4a16
 
     FusedMoETmW4A16 = tm_w4a16.FusedMoETmW4A16
@@ -943,8 +945,7 @@ def test_combine_ep_reduce_contract(monkeypatch):
     route.tp_mode = 'DEFAULT'
 
     seen = []
-    monkeypatch.setattr(torch.distributed, 'all_reduce',
-                        lambda tensor, group=None: seen.append((tensor, group)))
+    monkeypatch.setattr(dist, 'all_reduce', lambda tensor, group=None: seen.append((tensor, group)))
 
     state = {'hidden_states': torch.ones((2, 3)), 'moe_type': MoeType.Default}
 
