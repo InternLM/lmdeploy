@@ -527,14 +527,14 @@ def _score_pages(Q, W, Cache, Lengths, Table, Out,
     # The launcher derives this bound from the actual (possibly padded) page table.
     tl.assume(WIDTH > 0)
     tl.assume(WIDTH <= WIDTH_BOUND)
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     heads = tl.arange(0, H)
     ds = tl.arange(0, D)
     length = tl.minimum(tl.load(Lengths + row), WIDTH)
     for tile in range(tl.program_id(1), tl.cdiv(length, TILE), tl.num_programs(1)):
         groups = tile * TILE + tl.arange(0, TILE)
         valid = groups < length
-        pages = tl.load(Table + row * TS0 + groups // PAGE, valid, 0)
+        pages = tl.load(Table + row * TS0 + groups // PAGE, valid, 0).to(tl.int64)
         slots = groups % PAGE
         if BF16:
             ptr = (Cache + pages[None, :] * PAGE_STRIDE).to(tl.pointer_type(tl.bfloat16))
@@ -593,7 +593,7 @@ def _gather_token_tail_kernel(Cache, Blocks, Q, KV, Keys, Scores, StateIds,
     owner, position = dcp_local_position(history - tail + slot, SIZE, POOL)
     page = position // PAGE_SIZE
     valid = (owner == RANK) & (slot < tail) & (position >= 0) & (page < PAGES)
-    block = tl.load(Blocks + request * stride_bb + page * stride_bp, valid, other=0)
+    block = tl.load(Blocks + request * stride_bb + page * stride_bp, valid, other=0).to(tl.int64)
     dim = tl.arange(0, BLOCK_D)
     ptr = Cache + block[:, None] * stride_cb + (position % PAGE_SIZE)[:, None] * stride_ct
     ptr += dim[None, :] * stride_cd
@@ -638,7 +638,7 @@ def _write_token_cache_kernel(Cache, Blocks, Q, KV, Starts, Keys, Scores,
     owner, position = dcp_local_position(history + row - tl.load(Starts + request), SIZE, POOL)
     page = position // PAGE_SIZE
     valid = (owner == RANK) & (position >= 0) & (page < PAGES)
-    block = tl.load(Blocks + request * stride_bb + page * stride_bp, valid, other=0)
+    block = tl.load(Blocks + request * stride_bb + page * stride_bp, valid, other=0).to(tl.int64)
     dim = tl.arange(0, BLOCK_D)
     keys = tl.load(Keys + row * stride_kt + dim * stride_kd, dim < WIDTH, other=0)
     scores = tl.load(Scores + row * stride_st + dim * stride_sd, dim < WIDTH, other=0)

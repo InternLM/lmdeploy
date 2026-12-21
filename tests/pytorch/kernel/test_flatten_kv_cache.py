@@ -9,6 +9,29 @@ from .turboquant_utils import (
 )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+def test_flatten_kpool_large_start(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda.flatten_kv_cache import flatten_kv_cache
+
+    # Shared prefixes can put a 128-byte key beyond 2 GiB even with a small physical cache.
+    boundary = (1 << 31) // 128
+    if torch.cuda.mem_get_info()[0] < 5 << 30:
+        pytest.skip('requires 4 GiB for the flattened keys and guard')
+    storage = torch.empty(1, 2 * boundary + 16, 128, device='cuda', dtype=torch.uint8)
+    storage[:, :16].fill_(7)
+    storage[:, -17:].fill_(7)
+    keys = torch.full((1, 16, 1, 128), 42, device='cuda', dtype=torch.uint8)
+    scales = torch.ones(1, 16, 1, 4, device='cuda', dtype=torch.uint8)
+    # Place the output after a guard so a wrapped write stays inside the allocation.
+    monkeypatch.setattr(keys, 'new_empty', lambda *args, **kwargs: storage[:, boundary:])
+    table = torch.zeros(1, 1, device='cuda', dtype=torch.int32)
+    flat, _ = flatten_kv_cache(keys, scales, table.new_tensor([2]), table,
+                               start_loc=table.new_tensor([boundary - 1]), out_size=boundary + 16)
+    torch.testing.assert_close(flat[0, boundary - 1:boundary + 1], keys[0, :2, 0])
+    assert (flat[0, boundary + 1:] == 0).all()
+    assert (storage[:, :16] == 7).all()
+
+
 class TestFlattenKVCache:
 
     @pytest.fixture

@@ -53,7 +53,12 @@ class FlashMLAIndexMapper:
         block_ids = block_ids.clamp_min(0)
         block_ids = block_offsets.gather(1, block_ids)
         block_remain = indices % block_size
+        # A BF16 element offset can exceed INT32 even when the FlashMLA index fits.
+        if index_stride != 1:
+            block_ids = block_ids.to(torch.int64)
+            block_remain = block_remain.to(torch.int64)
         mapped_indices = (block_ids * block_stride + block_remain * token_stride) // index_stride
+        mapped_indices = mapped_indices.to(torch.promote_types(indices.dtype, block_offsets.dtype))
         mapped_indices[indices < 0] = -1
         return mapped_indices.unflatten(0, (batch_size, query_len))
 

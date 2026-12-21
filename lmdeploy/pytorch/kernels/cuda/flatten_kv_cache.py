@@ -57,7 +57,7 @@ def _flatten_kv_cache(
 
     if batch_id == tail_batch:
         last_batch = tail_batch - 1
-        last_start = tl.load(start_loc_ptr + last_batch)
+        last_start = tl.load(start_loc_ptr + last_batch).to(tl.int64)
         last_seqlen = tl.load(seqlens_ptr + last_batch)
         start_loc = last_start + last_seqlen
         seqlen = OUT_SIZE - start_loc
@@ -86,7 +86,7 @@ def _flatten_kv_cache(
     if page_id * BLOCK_BS >= seqlen:
         return
 
-    start_loc = tl.load(start_loc_ptr + batch_id)
+    start_loc = tl.load(start_loc_ptr + batch_id).to(tl.int64)
     b_off = tl.load(block_offsets_ptr + batch_id * stride_boff + page_id)
     b_off = b_off.to(tl.int64)
     offs_bs = tl.arange(0, BLOCK_BS)

@@ -73,6 +73,28 @@ def test_decode_metadata_graph_replay(pages, strided):
                 torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
+def test_dcp_draft_cache_large_page_ids():
+    # Leave addressable guard space before the cache so an INT32 wrap fails an assertion.
+    boundary = (1 << 31) // (64 * 2 * 128)
+    if torch.cuda.mem_get_info()[0] < 9 << 30:
+        pytest.skip('requires 8 GiB for the BF16 cache and guard')
+    storage = torch.empty(2 * boundary + 1, 64, 2, 128, device='cuda', dtype=torch.bfloat16)
+    storage[0].zero_()
+    cache = storage[boundary:]
+    table = torch.tensor([[boundary - 1], [boundary]], device='cuda', dtype=torch.int32)
+    q = table.new_tensor([3, 3])
+    starts = table.new_tensor([0, 3, 6])
+    keys = torch.arange(1, 7, device='cuda', dtype=cache.dtype)[:, None].expand(-1, 128).contiguous()
+    write_kpool_token_cache(cache, keys, -keys, table, q, q, starts, dcp_world_rank=(2, 0))
+    expected = keys.view(2, 3, 128)
+    torch.testing.assert_close(cache[-2:, :3, 0], expected)
+    torch.testing.assert_close(cache[-2:, :3, 1], -expected)
+    torch.testing.assert_close(storage[0], torch.zeros_like(storage[0]))
+    tail_k, tail_s, _ = gather_kpool_token_tail(cache, table, torch.ones_like(q), q + 1, 4, dcp_world_rank=(2, 0))
+    torch.testing.assert_close(tail_k[:, :3], expected)
+    torch.testing.assert_close(tail_s[:, :3], -expected)
+
+
 @pytest.mark.parametrize('pages', [1, 16, 17, 513, 529, 545])
 @pytest.mark.parametrize('strided', [False, True])
 def test_token_cache_bounds(pages, strided):
