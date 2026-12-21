@@ -2331,10 +2331,11 @@ class BaseModelAgent:
                     self._update_params_ipc_event.record()
 
             if request.finished:
-                for m in filter(None, [model, spec_model]):
-                    process_weights_after_loading(m)
-
-                    torch.cuda.synchronize()
+                try:
+                    for m in filter(None, [model, spec_model]):
+                        process_weights_after_loading(m)
+                        torch.cuda.synchronize()
+                finally:
                     self._update_params_ipc_event = None
                     self._update_params_ipc_tensor = None
 
@@ -2479,7 +2480,6 @@ class BaseModelAgent:
         extra = self.cache_config.kv_transfer_config.kv_connector_extra_config
         return bool(weight_version) and extra.get('weight_version') == weight_version
 
-    @torch.inference_mode()
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         if self.memdecode_agent is not None:
@@ -2493,39 +2493,41 @@ class BaseModelAgent:
         self.state.is_sleeping = True
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()
-        device = 'cpu' if level == 1 else 'meta'
-        # Stop producers of GPU work and wait for queued work before closing the
-        # connector threads that still reference registered cache addresses.
-        self.shutdown_kv_connector()
-        self._close_pd_runtime()
-        if weight_version is None:
-            self._advance_rl_store_weight_version(reason='sleep')
-        self.cache_engine = None
-        self.pd_runtime = None
-        self.state_cache_engine = None
-        self.reset_graph_runner()
-        model = self.patched_model.get_model()
-        spec_model = self.spec_agent.get_model()
-        # Nonblocking D2H uses pinned host allocations. Their power-of-two
-        # rounding can exceed host capacity for the full GLM DFlash2 pair even
-        # when exact parameter bytes fit. This delivery uses pageable offload;
-        # the existing path for other models and level-2 meta moves is unchanged.
-        non_blocking = not (level == 1 and getattr(spec_model, 'prefer_pageable_cpu_offload', False))
-        model.to(device=device, non_blocking=non_blocking)
-        if spec_model is not None:
-            self.spec_agent.cache_engine = None
-            spec_model.to(device=device, non_blocking=non_blocking)
+        # Inference mode is thread-local, so enter it only after the last await.
+        with torch.inference_mode():
+            device = 'cpu' if level == 1 else 'meta'
+            # Stop producers of GPU work and wait for queued work before closing the
+            # connector threads that still reference registered cache addresses.
+            self.shutdown_kv_connector()
+            self._close_pd_runtime()
+            if weight_version is None:
+                self._advance_rl_store_weight_version(reason='sleep')
+            self.cache_engine = None
+            self.pd_runtime = None
+            self.state_cache_engine = None
+            self.reset_graph_runner()
+            model = self.patched_model.get_model()
+            spec_model = self.spec_agent.get_model()
+            # Nonblocking D2H uses pinned host allocations. Their power-of-two
+            # rounding can exceed host capacity for the full GLM DFlash2 pair even
+            # when exact parameter bytes fit. This delivery uses pageable offload;
+            # the existing path for other models and level-2 meta moves is unchanged.
+            non_blocking = not (level == 1 and getattr(spec_model, 'prefer_pageable_cpu_offload', False))
+            model.to(device=device, non_blocking=non_blocking)
+            if spec_model is not None:
+                self.spec_agent.cache_engine = None
+                spec_model.to(device=device, non_blocking=non_blocking)
 
-        torch.cuda.synchronize()
-        mega_moe = getattr(model, 'mega_moe', None)
-        if mega_moe is not None:
-            mega_moe.release_workspaces()
-        self.reset_runtime_state()
-        # force clean _update_params_ipc tensor and event after all gpu jobs done
-        self._update_params_ipc_tensor = None
-        self._update_params_ipc_event = None
-        torch.cuda.empty_cache()
-        self.state.to_sleep.clear()
+            torch.cuda.synchronize()
+            mega_moe = getattr(model, 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.release_workspaces()
+            self.reset_runtime_state()
+            # force clean _update_params_ipc tensor and event after all gpu jobs done
+            self._update_params_ipc_tensor = None
+            self._update_params_ipc_event = None
+            torch.cuda.empty_cache()
+            self.state.to_sleep.clear()
 
     def _rebuild_models_after_level2_sleep(self):
         """Rebuild models, cache bindings, and graph runners in that order."""
