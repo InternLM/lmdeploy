@@ -263,38 +263,52 @@ def test_bucket_bind_overwrites_only_live_rows_and_clears_tail():
             assert not buffer[:, n:].any()
 
 
-@pytest.mark.parametrize('peer_sizes', [[], [96], [96, 128], [128, 96]])
-def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, peer_sizes):
+@pytest.mark.parametrize('enabled,sizes,peer,valid', [
+    (True, [96, 128], (True, []), False),
+    (True, [96, 128], (True, [96]), False),
+    (True, [96, 128], (True, [96, 128]), False),
+    (True, [96, 128], (True, [128, 96]), True),
+    (True, [], (True, []), False),
+    (True, [96, 128], (False, []), False),
+    (False, [], (True, [128, 96]), False),
+    (False, [], (True, []), False),
+    (False, [], (False, []), True),
+])
+def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, enabled, sizes, peer, valid):
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     agent = object.__new__(BaseModelAgent)
     agent.rank = 1
     agent.cache_config = _cache()
-    agent.cache_config.dflash2_piecewise = True
+    agent.cache_config.dflash2_piecewise = enabled
+    agent.spec_agent = SimpleNamespace(method='dflash', model_config=SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=['DFlash2DraftModel'])))
+    agent.backend_config = BackendConfig()
     agent.dist_config = _dist()
     agent.dist_ctx = SimpleNamespace(cpu_group=object())
-    agent.patched_model = SimpleNamespace(get_prefill_warmup_token_sizes=lambda: [96, 128])
+    agent.patched_model = SimpleNamespace(get_prefill_warmup_token_sizes=lambda: sizes)
 
-    def gather(plans, sizes, group):
+    def gather(plans, local, group):
         assert group is agent.dist_ctx.cpu_group and len(plans) == 8
-        plans[:] = [sizes] * 7 + [peer_sizes]
+        assert local == (enabled, sorted(sizes, reverse=True))
+        plans[:] = [local] * 7 + [peer]
 
-    def dummy(batch, rows):
-        assert batch == 1
-        return SimpleNamespace(input_ids=torch.empty(1, rows), build_dp_meta=seen.append)
+    def dummy(batch, rows=1):
+        assert batch == (1 if enabled else 16)
+        return SimpleNamespace(input_ids=torch.empty(batch, rows), build_dp_meta=seen.append, dp_meta=SimpleNamespace())
 
     monkeypatch.setattr(torch.distributed, 'all_gather_object', gather)
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
     seen = []
     agent._make_prefill_warmup_inputs = dummy
     agent._forward_impl = lambda inputs: None
-    if peer_sizes != [128, 96]:
-        with pytest.raises(RuntimeError, match='identical nonempty'):
+    if not valid:
+        with pytest.raises(RuntimeError, match='identical piecewise'):
             agent._warmup_prefill()
         assert not seen
     else:
         agent._warmup_prefill()
-        assert seen == [[128] * 8, [96] * 8]
+        assert seen == ([[128] * 8, [96] * 8] if enabled else [[16] * 8])
 
 
 def test_rebind_dense_sparse_and_decode_metadata(monkeypatch):

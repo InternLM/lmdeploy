@@ -614,15 +614,22 @@ class BaseModelAgent:
 
     def _warmup_prefill(self) -> None:
         """Warm the prefill shapes requested by the active graph runner."""
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+
         token_sizes = sorted(self.patched_model.get_prefill_warmup_token_sizes(), reverse=True)
         dflash2_piecewise = getattr(self.cache_config, 'dflash2_piecewise', False)
-        if dflash2_piecewise:
-            # A capture runs extra eager MoE calls. Mismatched plans would
-            # strand other EP ranks in a collective before the first request.
-            plans = [None] * self.dist_config.world_size
-            dist.all_gather_object(plans, token_sizes, group=self.dist_ctx.cpu_group)
-            if not token_sizes or any(sizes != token_sizes for sizes in plans):
-                raise RuntimeError(f'DFlash2 piecewise warmup requires identical nonempty plans, got {plans}.')
+        cfg = self.dist_config
+        # The validated eight-rank DFlash2 topology is DP4/TP2/EP8.
+        if (cfg.dp == 4 and cfg.world_size == 8 and self.spec_agent.method == 'dflash'
+                and is_dflash2(self.spec_agent.model_config.hf_config)):
+            # Independent DP frontends may disagree about opt-in. Even an
+            # eager rank must join before any rank starts expert traffic.
+            local = (dflash2_piecewise, token_sizes)
+            plans = [None] * cfg.world_size
+            dist.all_gather_object(plans, local, group=self.dist_ctx.cpu_group)
+            if any(plan != local for plan in plans) or (dflash2_piecewise and not token_sizes):
+                raise RuntimeError('DFlash2 warmup requires identical piecewise settings and nonempty plans '
+                                   f'when enabled, got {plans}.')
         if token_sizes:
             with prefill_preparation_scope():
                 for num_tokens in tqdm(token_sizes, desc='Warming up prefill', disable=self.rank != 0):
