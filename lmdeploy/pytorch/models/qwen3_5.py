@@ -43,34 +43,9 @@ from .patch import add_prefix, get_build_model_context
 from .qwen2_5_vl import Qwen2_5_VisionRotaryEmbedding as Qwen3_5VisionRotaryEmbedding
 from .qwen2_5_vl import Qwen2_5_VLVisionAttention as Qwen3_5VisionAttention
 from .qwen3_vl import Qwen3VLInputProcessor as Qwen3_5InputProcessor
+from .qwen3_vl import Qwen3VLVisionPatchEmbed as Qwen3_5VisionPatchEmbed
 from .utils.cudagraph import PiecewiseCudaGraphMixin
 from .utils.model import DeployModelMixinV1, vlm_model
-
-
-class Qwen3_5VisionPatchEmbed(nn.Module):
-
-    def __init__(self, config, dtype: torch.dtype | None = None, device: torch.device | None = None) -> None:
-        super().__init__()
-        self.patch_size = config.patch_size
-        self.temporal_patch_size = config.temporal_patch_size
-        self.in_channels = config.in_channels
-        self.embed_dim = config.hidden_size
-
-        kernel_size = (self.temporal_patch_size, self.patch_size, self.patch_size)
-        self.proj = nn.Conv3d(self.in_channels,
-                              self.embed_dim,
-                              kernel_size=kernel_size,
-                              stride=kernel_size,
-                              bias=True,
-                              dtype=dtype,
-                              device=device)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        target_dtype = self.proj.weight.dtype
-        hidden_states = hidden_states.view(-1, self.in_channels, self.temporal_patch_size, self.patch_size,
-                                           self.patch_size)
-        hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
-        return hidden_states
 
 
 class Qwen3_5VisionMLP(nn.Module):
