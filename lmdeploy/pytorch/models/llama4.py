@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from copy import copy
 from typing import Any
 
 import torch
@@ -7,6 +8,7 @@ from torch import nn
 from transformers.models.llama4 import Llama4Config, Llama4TextConfig, Llama4VisionConfig
 
 import lmdeploy.pytorch.distributed as dist
+from lmdeploy.pytorch.config import QuantizationConfig
 from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor, PreprocessInputResult
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
@@ -21,8 +23,26 @@ from lmdeploy.pytorch.nn.moe import build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.nn.rotary_embedding import get_rope_theta
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
-from .patch import add_prefix
+from .patch import add_prefix, build_model_context, get_build_model_context
 from .utils.cudagraph import CudaGraphMixin
+
+
+def _is_smooth_quant(quant_config: Any) -> bool:
+    if quant_config is None:
+        return False
+    if isinstance(quant_config, Mapping):
+        return quant_config.get('quant_method') == 'smooth_quant'
+    return getattr(quant_config, 'quant_method', None) == 'smooth_quant'
+
+
+def _is_ct_float_quantized(quant_config: Any) -> bool:
+    if quant_config is None:
+        return False
+    if isinstance(quant_config, Mapping):
+        return (quant_config.get('quant_method') == 'compressed-tensors'
+                and quant_config.get('format') == 'float-quantized')
+    return (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
+            and getattr(quant_config, 'ct_format', None) == 'float-quantized')
 
 
 class Llama4TextAttention(nn.Module):
@@ -235,11 +255,14 @@ class Llama4TextMoe(nn.Module):
             prefix=experts_prefix,
             source_prefixes=source_prefixes,
         )
-        self.shared_expert = Llama4TextMLP(config, prefix=add_prefix('shared_expert', prefix),
+        shared_quant_config = None if _is_smooth_quant(quantization_config) else quantization_config
+        self.shared_expert = Llama4TextMLP(config,
+                                           prefix=add_prefix('shared_expert', prefix),
                                            dtype=dtype,
                                            device=device,
                                            is_tp=True,
-                                           all_reduce=False)
+                                           all_reduce=False,
+                                           quant_config=shared_quant_config)
 
         dist_config = dist.get_dist_manager().current_config()
         self.tp = dist_config.tp
@@ -294,12 +317,13 @@ class Llama4TextDecoderLayer(nn.Module):
         self.config = config
         self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
+        dense_quant_config = None if _is_smooth_quant(quant_config) else quant_config
         self.self_attn = Llama4TextAttention(config,
                                              layer_idx,
                                              prefix=add_prefix('self_attn', prefix),
                                              dtype=dtype,
                                              device=device,
-                                             quant_config=quant_config)
+                                             quant_config=dense_quant_config)
         self.use_chunked_attention = int((layer_idx + 1) % 4 != 0)  # <=> use rope
         self.is_moe_layer = layer_idx in config.moe_layers
         if self.is_moe_layer:  # the 128E model interleaves dense / sparse
@@ -312,7 +336,7 @@ class Llama4TextDecoderLayer(nn.Module):
                                               prefix=add_prefix('feed_forward', prefix),
                                               dtype=dtype,
                                               device=device,
-                                              quant_config=quant_config)
+                                              quant_config=dense_quant_config)
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device)
@@ -426,17 +450,18 @@ class Llama4ForCausalLM(nn.Module):
                  config: Llama4TextConfig,
                  ctx_mgr: StepContextManager,
                  dtype: torch.dtype = None,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.config = config
         self.ctx_mgr = ctx_mgr
-        # The VLM checkpoint roots the text tower at `language_model.` (the
-        # inner model already contributes `model.layers.N`); the bare-text
-        # spelling stays the default for any standalone use.
+        # The VLM checkpoint roots the text tower at `language_model.` (passed
+        # by Llama4ForConditionalGeneration); standalone Llama4ForCausalLM
+        # keeps the bare-text default (`model.layers.N`, `lm_head`).
         self.model = Llama4TextModel(config,
                                      dtype=dtype,
                                      device=device,
-                                     prefix='language_model',
+                                     prefix=prefix,
                                      quant_config=getattr(config, 'quantization_config', None))
         self.vocab_size = config.vocab_size
         self.lm_head = build_rowwise_linear(config.hidden_size,
@@ -444,7 +469,7 @@ class Llama4ForCausalLM(nn.Module):
                                             bias=False,
                                             device=device,
                                             dtype=dtype,
-                                            prefix=add_prefix('lm_head', 'language_model'))
+                                            prefix=add_prefix('lm_head', prefix))
 
     def forward(
         self,
@@ -900,10 +925,36 @@ class Llama4ForConditionalGeneration(nn.Module, CudaGraphMixin):
         self.multi_modal_projector = Llama4MultiModalProjector(config, dtype=dtype, device=device)
 
         self._update_quant_config(config)
-        self.language_model = Llama4ForCausalLM(config.text_config, ctx_mgr, dtype=dtype, device=device)
+        bm_ctx = get_build_model_context()
+        bm_quant_config = getattr(bm_ctx, 'quant_config', None)
+        if _is_ct_float_quantized(bm_quant_config):
+            updated_ctx = copy(bm_ctx)
+            updated_ctx.quant_config = self.update_quant_config(bm_quant_config)
+            with build_model_context(updated_ctx):
+                self.language_model = Llama4ForCausalLM(config.text_config,
+                                                        ctx_mgr,
+                                                        dtype=dtype,
+                                                        device=device,
+                                                        prefix='language_model')
+        else:
+            self.language_model = Llama4ForCausalLM(config.text_config,
+                                                    ctx_mgr,
+                                                    dtype=dtype,
+                                                    device=device,
+                                                    prefix='language_model')
         self.vocab_size = config.text_config.vocab_size
 
         self.input_processor = Llama4InputProcessor(config, dtype)
+
+    @classmethod
+    def update_quant_config(cls, quant_config: QuantizationConfig | None):
+        """Rewrite compressed-tensors float-quantized FP8 to smooth_quant."""
+        if _is_ct_float_quantized(quant_config):
+            return QuantizationConfig(
+                quant_method='smooth_quant',
+                quant_dtype=torch.float8_e4m3fn,
+            )
+        return quant_config
 
     @staticmethod
     def _update_quant_config(config: Llama4Config):
@@ -912,10 +963,19 @@ class Llama4ForConditionalGeneration(nn.Module, CudaGraphMixin):
 
         if quant_config is None:
             return config
-        if quant_config.get('quant_method') not in (None, 'smooth_quant'):
-            # A real quantized checkpoint (ct/gptq/...): the text tower keeps
-            # it -- both the ignore rules and the quant dispatch read this
-            # config. Only the smooth-quant publisher path is rewritten.
+        if isinstance(quant_config, Mapping):
+            quant_method = quant_config.get('quant_method')
+            ct_format = quant_config.get('format')
+        else:
+            quant_method = getattr(quant_config, 'quant_method', None)
+            ct_format = getattr(quant_config, 'ct_format', None)
+        if (quant_method in ('gptq', 'awq')
+                or (quant_method == 'compressed-tensors'
+                    and ct_format in ('pack-quantized', 'nvfp4-pack-quantized'))):
+            # Keep packed CT/GPTQ/AWQ checkpoints so the text tower preserves
+            # both the ignore rules and the quant dispatch. Float-quantized CT
+            # FP8 checkpoints (e.g. official Llama-4-Maverick-FP8) keep the
+            # smooth_quant rewrite below.
             text_config = config.text_config
             setattr(text_config, 'quantization_config', quant_config)
             return config

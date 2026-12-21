@@ -300,26 +300,29 @@ class Qwen2MoeDecoderLayer(nn.Module):
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
+        layer_prefix = prefix or f'model.layers.{layer_idx}'
+
         # build attention layer
         self.self_attn = Qwen2MoeAttention(config,
                                            dtype=dtype,
                                            device=device,
-                                           prefix=f'model.layers.{layer_idx}.self_attn')
+                                           prefix=add_prefix('self_attn', layer_prefix))
 
         # build MLP
+        mlp_prefix = add_prefix('mlp', layer_prefix)
         if (layer_idx not in config.mlp_only_layers) and (config.num_experts
                                                           > 0) and ((layer_idx + 1) % config.decoder_sparse_step == 0):
             self.mlp = Qwen2MoeSparseMoeBlock(config,
                                               layer_idx=layer_idx,
                                               dtype=dtype,
                                               device=device,
-                                              prefix=f'model.layers.{layer_idx}.mlp')
+                                              prefix=mlp_prefix)
         else:
             self.mlp = Qwen2MoeMLP(config,
                                    intermediate_size=config.intermediate_size,
                                    dtype=dtype,
                                    device=device,
-                                   prefix=f'model.layers.{layer_idx}.mlp')
+                                   prefix=mlp_prefix)
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,

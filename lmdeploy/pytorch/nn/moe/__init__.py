@@ -9,6 +9,38 @@ from .base import MoeType, SoftmaxTopK, ep_routed_reduce_required  # noqa: F401
 from .v4_fp4 import FusedMoEV4FP4  # noqa: F401
 
 
+def _can_skip_moe_source_scan(quant_config, prefix: str, source_prefixes: list[str]) -> bool:
+    """Return True only when no source_prefix can differ from ``prefix``'s non-
+    None quant decision."""
+    from lmdeploy.pytorch.config import QuantizationConfig
+
+    if not prefix or type(quant_config).get_quant_method is not QuantizationConfig.get_quant_method:
+        return False
+    q_method = quant_config.quant_method
+    if q_method == 'modelslim':
+        return False
+    if q_method == 'mxfp4':
+        return True
+    ignored = quant_config.ignored_layers
+    if not ignored:
+        return True
+    child_prefix = f'{prefix}.'
+    if not all(source == prefix or source.startswith(child_prefix) for source in source_prefixes):
+        return False
+    if q_method == 'gptq':
+        # Exact/ancestor matching: since ``prefix`` itself is not ignored, only
+        # a rule nested beneath ``prefix.`` can ignore a descendant source.
+        return not any(rule.startswith(child_prefix) for rule in ignored)
+    if q_method == 'compressed-tensors':
+        # Exact or ``re:`` matching: literal rules outside ``prefix.`` cannot
+        # match any descendant source; ``re:`` rules may match arbitrarily.
+        return not any(rule.startswith('re:') or rule.startswith(child_prefix) for rule in ignored)
+    # Generic substring branch (fp8 / awq / smooth_quant): ``prefix`` is not
+    # ignored, so ``prefix in rule`` is False for every rule; any descendant
+    # containing ``prefix`` cannot be a substring of any rule either.
+    return True
+
+
 def build_fused_moe(
     hidden_dim: int,
     ffn_dim: int,
@@ -33,13 +65,19 @@ def build_fused_moe(
     quant_method = None
     if quant_config is not None:
         quant_config = get_build_model_context().quant_config
-        if source_prefixes is None:
+        if not source_prefixes:
             quant_method = quant_config.get_quant_method(prefix, module_kind='moe')
         else:
-            decisions = [quant_config.get_quant_method(source, module_kind='moe') for source in source_prefixes]
-            if any(decision != decisions[0] for decision in decisions[1:]):
-                raise ValueError(f'fused MoE {prefix!r} mixes excluded and quantized expert sources')
-            quant_method = decisions[0]
+            prefix_method = quant_config.get_quant_method(prefix, module_kind='moe') if prefix else None
+            if prefix and prefix_method is None:
+                quant_method = None
+            elif _can_skip_moe_source_scan(quant_config, prefix, source_prefixes):
+                quant_method = prefix_method
+            else:
+                decisions = [quant_config.get_quant_method(source, module_kind='moe') for source in source_prefixes]
+                if any(decision != decisions[0] for decision in decisions[1:]):
+                    raise ValueError(f'fused MoE {prefix!r} mixes excluded and quantized expert sources')
+                quant_method = decisions[0]
 
     if quant_method is None:
         from .default import FusedMoE

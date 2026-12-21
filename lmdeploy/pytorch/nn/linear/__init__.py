@@ -370,6 +370,7 @@ def build_merged_colwise_linear(
             out_names=out_names,
             layer_type=layer_type,
             prefix=prefix,
+            cpu_resident=cpu_resident,
         )
     if quant_method == 'smooth_quant':
         return MergedW8A8Linear(in_features=in_features,
@@ -422,7 +423,9 @@ def _fused_source_decisions(quant_config, prefix: str, fused_suffix: str,
     """
     if quant_config is None or not getattr(quant_config, 'ignored_layers', None):
         return None
-    if not prefix.endswith(fused_suffix):
+    if not prefix or not fused_suffix:
+        return None
+    if prefix != fused_suffix and not prefix.endswith(f'.{fused_suffix}'):
         return None
     stem = prefix[:-len(fused_suffix)]
     decisions = [quant_config.get_quant_method(stem + suffix, module_kind='linear')
@@ -518,6 +521,7 @@ def build_qkv_proj(in_features: int,
                 is_tp=is_tp,
                 num_replicate_kv_heads=num_replicate_kv_heads,
                 prefix=prefix,
+                cpu_resident=cpu_resident,
             ),
         )
     if quant_method == 'smooth_quant':
@@ -617,7 +621,7 @@ def build_gateup_linear(
     is_tp = is_tp if tp > 1 else False
     dp_gather = dp_gather if is_tp and tp_mode == TPMode.DP_TP else False
 
-    if quant_config is not None and not fused_source:
+    if quant_config is not None and not fused_source and prefix:
         quant_config_obj = get_build_model_context().quant_config
         source_suffixes = source_suffixes or ['gate_proj', 'up_proj']
         source_decisions = _fused_source_decisions(quant_config_obj, prefix, prefix.rsplit('.', 1)[-1], source_suffixes)
