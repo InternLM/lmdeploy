@@ -3114,7 +3114,8 @@ def test_ct_draft_normalizes_with_its_own_config(weight_update_agent):
     received raw ``weight_packed``/``weight_scale``)."""
     agent = weight_update_agent
     agent.spec_agent.model_config.quant_config = SimpleNamespace(quant_method='compressed-tensors',
-                                                                 group_size=128)
+                                                                 group_size=128,
+                                                                 load_normalize=lambda: True)
     main = [('model.layers.0.weight', torch.zeros(1))]
     draft = [('model.layers.0.self_attn.o_proj.weight_packed', torch.zeros(8, 1))]
     target = SimpleNamespace(rename_weight=lambda n: n)
