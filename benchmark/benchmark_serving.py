@@ -196,10 +196,16 @@ def get_launching_server_cmd(model_path, backend, server_config):
         cmd = ['vllm', 'serve', model_path]
     else:
         raise ValueError(f'unknown backend: {backend}')
+    # Flag-style options take no value; everything else becomes --key value.
+    flag_style_keys = {'allow-insecure-management', 'disable-warmup'}
     for key, value in server_config.items():
         # Convert snake_case to kebab-case for command line args
         key = key.replace('_', '-')
         cmd.append(f'--{key}')
+        if key in flag_style_keys:
+            if not value:
+                cmd.pop()
+            continue
         if str(value):
             cmd.append(str(value))
     # Special handling for proxy server case
@@ -296,8 +302,18 @@ def get_client_cmd(backend: str, server_ip: str, server_port: int, client_config
     return cmd
 
 
+def _management_auth_headers() -> dict:
+    """Bearer for gated management endpoints of router-registered workers.
+
+    Workers are started outside this benchmark (the router owns them), so the key can only come from the environment.
+    """
+    key = os.environ.get('LMDEPLOY_MANAGEMENT_KEY') or os.environ.get('LMDEPLOY_API_KEY')
+    return {'Authorization': f'Bearer {key}'} if key else {}
+
+
 def _cleanup_router_workers(router_url: str) -> None:
     """Terminate and unregister workers without aborting benchmark cleanup."""
+    headers = _management_auth_headers()
     try:
         workers_response = requests.get(f'{router_url}/list_workers', timeout=10)
         workers_response.raise_for_status()
@@ -311,7 +327,7 @@ def _cleanup_router_workers(router_url: str) -> None:
 
     for node_url in node_urls:
         try:
-            requests.get(f'{node_url}/terminate', timeout=10)
+            requests.get(f'{node_url}/terminate', timeout=10, headers=headers)
         except requests.RequestException:
             pass  # The server may close the connection while terminating.
         try:
