@@ -229,6 +229,28 @@ def test_piecewise_memory_reserved_before_cache_sizing():
         executor._update_num_gpu_blocks(remaining, plans, None)
 
 
+@pytest.mark.parametrize('lengths,decode,mixed,phase,packed', [
+    ([96], False, False, 'prefill', 0),
+    ([34, 62], False, False, 'prefill', 1),
+    ([34, 62], False, True, 'mixed_prefill', 1),
+    ([8] * 12, True, True, 'mixed_decode', 0),
+])
+def test_trace_packed_prefill(monkeypatch, lengths, decode, mixed, phase, packed):
+    from lmdeploy.pytorch import distributed
+
+    obj, context = _runner(monkeypatch)
+    context.q_seqlens = torch.tensor(lengths)
+    context.is_decoding = decode
+    context.dp_meta = SimpleNamespace(has_active_decode=mixed)
+    monkeypatch.setattr(distributed, 'get_tp_world_rank', lambda layer: (2, 0))
+    monkeypatch.setattr(distributed, 'get_dp_world_rank', lambda: (4, 1))
+    lines = []
+    logger = SimpleNamespace(info=lambda fmt, *args: lines.append(fmt % args))
+    monkeypatch.setattr(runner, 'get_logger', lambda name: logger)
+    obj._trace_piecewise(context, _inputs(96), 'replay')
+    assert f'dp=1 phase={phase} tokens=96 packed={packed} outcome=replay' in lines[0]
+
+
 def test_explicit_warmup_stream_orders_caller_and_capture(monkeypatch):
     from contextlib import nullcontext
 

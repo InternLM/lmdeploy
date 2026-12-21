@@ -313,7 +313,7 @@ class CUDAGraphRunner(GraphRunner):
         get_logger('lmdeploy').info(
             'Piecewise step ns=%d dp=%d phase=%s tokens=%d packed=%d outcome=%s',
             time.time_ns(), get_dp_world_rank()[1], phase, inputs['input_ids'].size(1),
-            getattr(context, 'packed_q_lengths', None) is not None, outcome)
+            not context.is_decoding and context.q_seqlens.numel() > 1, outcome)
 
     def __call__(self, **kwargs):
         """Run one model forward through the selected execution path."""
