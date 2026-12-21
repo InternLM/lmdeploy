@@ -630,7 +630,7 @@ class MoE(nn.Module):
         x = x.view(-1, self.dim)
         weights, indices = self.gate(x, input_ids.flatten())
         y = self.experts(x, weights, indices)
-        y += self.shared_experts(x)
+        y += self.shared_experts(x).reshape(y.shape)
         return y.view(shape)
 
 
@@ -781,7 +781,7 @@ class DeepseekV4ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                             bias=False,
                             dtype=dtype,
                             device=self.device,
-                            prefix=add_prefix('lm_head', ''))
+                            prefix=add_prefix('head', ''))
         hc_dim = config.hc_mult * config.hidden_size
         with _set_default_dtype(torch.float32):
             self.hc_head_fn = nn.Parameter(torch.empty(config.hc_mult, hc_dim, device=self.device),

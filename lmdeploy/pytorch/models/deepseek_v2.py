@@ -34,19 +34,22 @@ from lmdeploy.pytorch.nn.moe import MoeType, SoftmaxTopK, build_fused_moe, ep_ro
 from lmdeploy.pytorch.nn.moe.route import RouterGemm
 from lmdeploy.pytorch.nn.rotary_embedding import get_rope_parameters, get_rope_theta
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
-from lmdeploy.turbomind.ct_repack import AWQ_NIBBLE_ORDER
 
 from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
-_AWQ_NIBBLE_INVERSE = tuple(AWQ_NIBBLE_ORDER.index(index) for index in range(8))
+# Keep the nibble table inline so importing this module never pulls in
+# lmdeploy.turbomind (and its native _turbomind extension). Matches
+# lmdeploy.turbomind.ct_repack.AWQ_NIBBLE_ORDER.
+_AWQ_NIBBLE_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
+_AWQ_NIBBLE_INVERSE = tuple(_AWQ_NIBBLE_ORDER.index(index) for index in range(8))
 
 
 def _permute_mla_rotary_weight(name: str, weight: torch.Tensor, head_dim: int,
                                pe_dim_offset: int, device: torch.device,
                                scale_block_out: int = 1) -> torch.Tensor:
     """Permute MLA rotary output channels across dense and packed layouts."""
-    if (name.endswith(('.weight_scale_inv', '.weight_global_scale'))
+    if (name.endswith(('.weight_scale_inv', '.weight_global_scale', '.weight_shape', '.input_scale'))
             or name.endswith('.weight_scale') and scale_block_out != 1):
         return weight
 
@@ -63,7 +66,7 @@ def _permute_mla_rotary_weight(name: str, weight: torch.Tensor, head_dim: int,
     if name.endswith(('.qweight', '.qzeros')) and not weight.is_floating_point():
         shifts = torch.arange(8, dtype=torch.int64, device=device) * 4
         physical = (weight.to(torch.int64).unsqueeze(-1) >> shifts) & 0xF
-        values = physical[..., AWQ_NIBBLE_ORDER].flatten(-2)
+        values = physical[..., _AWQ_NIBBLE_ORDER].flatten(-2)
         values = values.index_select(-1, output_indices(values.shape[-1]))
         logical = values.reshape(*values.shape[:-1], -1, 8)
         physical = logical[..., _AWQ_NIBBLE_INVERSE]
@@ -942,30 +945,37 @@ class DeepseekV2MLP(nn.Module):
 class DeepseekV2DecoderLayer(nn.Module):
     """Deepseekv2 decoder layer."""
 
-    def __init__(self, config: Any, layer_idx: int, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: Any,
+                 layer_idx: int,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = None
+        layer_prefix = prefix or f'model.layers.{layer_idx}'
 
         # build attention layer
         if getattr(config, 'use_mla', True):
             self.self_attn = DeepseekV2Attention(config,
                                                  dtype=dtype,
                                                  device=device,
-                                                 prefix=f'model.layers.{layer_idx}.self_attn')
+                                                 prefix=add_prefix('self_attn', layer_prefix))
         else:
             # deepseek-vl2-tiny uses MHA LlamaAttention structure
             from lmdeploy.pytorch.models.llama import LlamaAttention
             self.self_attn = LlamaAttention(config,
                                             dtype=dtype,
                                             device=device,
-                                            prefix=f'model.layers.{layer_idx}.self_attn')
+                                            prefix=add_prefix('self_attn', layer_prefix))
 
         # mlp
-        self.mlp = (DeepseekV2MoE(config, layer_idx, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}.mlp')
+        mlp_prefix = add_prefix('mlp', layer_prefix)
+        self.mlp = (DeepseekV2MoE(config, layer_idx, dtype=dtype, device=device, prefix=mlp_prefix)
                     if (config.n_routed_experts is not None and layer_idx >= config.first_k_dense_replace
                         and layer_idx % config.moe_layer_freq == 0) else
-                    DeepseekV2MLP(config, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}.mlp'))
+                    DeepseekV2MLP(config, dtype=dtype, device=device, prefix=mlp_prefix))
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -1080,10 +1090,10 @@ class DeepseekV2DecoderLayer(nn.Module):
         yield
         out_hidden_states = out_state['hidden_states'].view(hidden_shape)
         if shared_states is not None:
-            out_hidden_states += shared_states
+            out_hidden_states += shared_states.reshape(out_hidden_states.shape)
         elif self.mlp.shared_experts is not None:
             shared_states = self.mlp.shared_experts(hidden_states)
-            out_hidden_states += shared_states
+            out_hidden_states += shared_states.reshape(out_hidden_states.shape)
         else:
             pass
         out_hidden_states = out_hidden_states.reshape(batch_size, sequence_length, -1)

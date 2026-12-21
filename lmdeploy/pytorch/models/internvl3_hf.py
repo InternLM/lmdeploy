@@ -379,7 +379,7 @@ class InternVLVisionEncoder(nn.Module):
         super().__init__()
         self.config = config
         self.layer = nn.ModuleList([
-            InternVLVisionLayer(config, dtype=dtype, device=device, prefix=f'{prefix}.layer.{idx}')
+            InternVLVisionLayer(config, dtype=dtype, device=device, prefix=add_prefix(f'layer.{idx}', prefix))
             for idx in range(config.num_hidden_layers)
         ])
 

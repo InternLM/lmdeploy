@@ -164,14 +164,16 @@ class Qwen2DecoderLayer(nn.Module):
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
 
+        layer_prefix = prefix or f'model.layers.{layer_idx}'
+
         # build attention layer
         self.self_attn = Qwen2Attention(config,
                                         dtype=dtype,
                                         device=device,
-                                        prefix=f'model.layers.{layer_idx}.self_attn')
+                                        prefix=add_prefix('self_attn', layer_prefix))
 
         # build MLP
-        self.mlp = Qwen2MLP(config, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}.mlp')
+        self.mlp = Qwen2MLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', layer_prefix))
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,

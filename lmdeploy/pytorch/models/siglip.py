@@ -246,7 +246,7 @@ class SiglipEncoder(nn.Module):
 
         self.layers = nn.ModuleList([
             SiglipEncoderLayer(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device,
-                               prefix=f'{prefix}.layers.{layer_idx}')
+                               prefix=add_prefix(f'layers.{layer_idx}', prefix))
             for layer_idx in range(num_hidden_layers)
         ])
 
