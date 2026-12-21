@@ -58,6 +58,11 @@ def default_weight_loader(param: torch.nn.Parameter, loaded_weight: torch.Tensor
         param.data.copy_(loaded_weight)
 
 
+def _has_suffix(name: str, suffix: str) -> bool:
+    """Return whether ``name`` equals ``suffix`` or ends with ``.<suffix>``."""
+    return name == suffix or name.endswith(f'.{suffix}')
+
+
 # compressed-tensors pack-quantized checkpoint suffixes mapped to the
 # canonical AutoAWQ names the AWQ linear family consumes.
 _CT_TO_AWQ_SUFFIX = {
@@ -109,7 +114,7 @@ def _validate_weight_shape(prefix: str, shape_tensor: torch.Tensor, packed: torc
     _validate_weight_shape_expected(prefix, shape_tensor, (out_features, words * 8))
 
 
-def normalize_ct_weights(iterator, state: dict | None = None):
+def normalize_ct_weights(iterator, state: dict | None = None, clone_staged: bool | None = None):
     """Normalize compressed-tensors W4A16 tensors to the canonical AWQ layout.
 
     Detection works on checkpoint key suffixes, so checkpoints that carry no
@@ -127,14 +132,17 @@ def normalize_ct_weights(iterator, state: dict | None = None):
     corrupt checkpoint and raise — with a locally owned state. Pass a shared
     ``state`` (see ``new_ct_normalize_state``) to keep staging alive across
     calls; the caller then owns validation through ``finalize_ct_weights``.
-    Staged tensors always own their storage: hot-update buckets may deliver
-    views into reused IPC buffers.
+    Set ``clone_staged=False`` when staged tensors already own their storage
+    (e.g. disk safetensors shards) to avoid redundant copies; leave ``None``
+    or pass ``True`` for shared-state IPC hot-update buckets that may alias
+    reused buffers.
     """
     if state is None:
         state = new_ct_normalize_state()
         owns_state = True
     else:
         owns_state = False
+    should_clone = (not owns_state) if clone_staged is None else clone_staged
     staged = state['staged']
     converted = state['converted']
     # Import stays local: this module loads early during engine startup, and
@@ -142,16 +150,16 @@ def normalize_ct_weights(iterator, state: dict | None = None):
     from lmdeploy.turbomind import ct_repack
 
     for name, tensor in iterator:
-        suffix = next((s for s in _CT_TO_AWQ_SUFFIX if name.endswith(s)), None)
+        suffix = next((s for s in _CT_TO_AWQ_SUFFIX if _has_suffix(name, s)), None)
         if suffix is None:
-            if name.endswith('weight_shape'):
+            if _has_suffix(name, 'weight_shape'):
                 prefix = name[:-len('weight_shape')]
                 if prefix in converted:
                     # Metadata trailing a converted module must still match
                     # the geometry recorded at conversion time.
                     _validate_weight_shape_expected(prefix, tensor, converted[prefix])
                     continue
-                if not owns_state:
+                if should_clone:
                     tensor = tensor.clone()
                 shard = staged.setdefault(prefix, {})
                 packed = shard.get('weight_packed')
@@ -165,12 +173,17 @@ def normalize_ct_weights(iterator, state: dict | None = None):
         if prefix in converted:
             # The module already converted. The symmetric constant zero
             # point carries no extra information, so it may still arrive.
-            if suffix == 'weight_zero_point' and bool((tensor == ct_repack.CT_SYMMETRIC_ZERO).all()):
+            if suffix == 'weight_zero_point' and ct_repack.is_symmetric_zero_point(tensor):
                 continue
             raise ValueError(f'Duplicate compressed-tensors key {name!r} after {prefix} converted.')
-        if not owns_state:
-            tensor = tensor.clone()
         shard = staged.setdefault(prefix, {})
+        if suffix in shard:
+            # A well-formed checkpoint delivers each quant key once; a
+            # repeated key means a corrupt weight index — refuse instead of
+            # silently letting the last writer win.
+            raise ValueError(f'Duplicate compressed-tensors key {name!r} staged for {prefix!r}.')
+        if should_clone:
+            tensor = tensor.clone()
         if suffix == 'weight_packed' and 'weight_shape' in shard:
             _validate_weight_shape(prefix, shard['weight_shape'], tensor)
         shard[suffix] = tensor
