@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from contextlib import AsyncExitStack, asynccontextmanager
+import signal
+import threading
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
 from threading import Event
 from typing import TYPE_CHECKING, Literal
@@ -119,7 +121,8 @@ class ServerContext:
 
 
 class APIServer(uvicorn.Server):
-    """Publish frontend shutdown before Uvicorn stops accepting connections."""
+    """Publish frontend shutdown before Uvicorn stops accepting connections,
+    and terminate with a clean exit code on SIGINT/SIGTERM."""
 
     def __init__(self, config: uvicorn.Config, draining: Event):
         super().__init__(config)
@@ -128,6 +131,28 @@ class APIServer(uvicorn.Server):
     async def shutdown(self, sockets=None):
         self.draining.set()
         await super().shutdown(sockets=sockets)
+
+    @contextmanager
+    def capture_signals(self):
+        """Capture SIGINT/SIGTERM like Uvicorn, but never replay them.
+
+        Uvicorn >= 0.30 re-raises captured signals after graceful shutdown so shells observe a 128+signum death (143 for
+        SIGTERM). Deployment tooling tells a requested stop from a crash by the exit code, so restore the previous
+        handlers and return once shutdown completed.
+        """
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        handled = (signal.SIGINT, signal.SIGTERM)
+        original_handlers = {sig: signal.signal(sig, self.handle_exit) for sig in handled}
+        try:
+            yield
+        finally:
+            for sig, handler in original_handlers.items():
+                signal.signal(sig, handler)
+            captured = getattr(self, '_captured_signals', None)
+            if captured:
+                captured.clear()
 
 
 def handle_torchrun():
