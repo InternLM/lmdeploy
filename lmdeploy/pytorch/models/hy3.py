@@ -155,7 +155,7 @@ class Hy3MoE(nn.Module):
         source_prefixes = [
             add_prefix(f'{expert_id}.{projection}', experts_prefix)
             for expert_id in range(config.num_experts)
-            for projection in ('gate_up_proj', 'down_proj')
+            for projection in ('gate_proj', 'up_proj', 'down_proj')
         ]
         self.experts = build_fused_moe(
             config.hidden_size,

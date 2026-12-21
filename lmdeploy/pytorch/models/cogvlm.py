@@ -475,7 +475,10 @@ class EVA2CLIPTransformer(nn.Module):
                  prefix: str = ''):
         super().__init__()
         self.layers = nn.ModuleList([
-            EVA2CLIPTransformerLayer(config, dtype=dtype, device=device, prefix=f'{prefix}.layers.{layer_idx}')
+            EVA2CLIPTransformerLayer(config,
+                                     dtype=dtype,
+                                     device=device,
+                                     prefix=add_prefix(f'layers.{layer_idx}', prefix))
             for layer_idx in range(config.num_hidden_layers)
         ])
 
