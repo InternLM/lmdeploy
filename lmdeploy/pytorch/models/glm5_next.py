@@ -32,6 +32,7 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_select_groups_cuda,
     kpool_select_prefill_cuda,
     kpool_write_token_cache_cuda,
+    register_kpool_warmup,
 )
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
@@ -950,6 +951,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             causal=True,
         )
         self.kpool_attention = CudaKPoolAttention(self._forward_attention)
+        register_kpool_warmup(self.index_kpool, self.index_topk)
         dense_mla_impl = self.attn_fwd.impl
         self.decode_attn_fwd = build_sparse_decode_impl(
             mla_index_topk=self.index_topk,

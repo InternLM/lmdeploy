@@ -8,6 +8,7 @@ import torch
 from lmdeploy.pytorch import envs
 from lmdeploy.utils import get_logger
 
+from ..warmup_manager import WarmupMeta, get_warmup_manager
 from .default import TritonAttentionMetadata
 from .mla import FlashMLAAttentionMetaBuilder, FlashMLAImpl
 
@@ -101,6 +102,10 @@ class FlashMLAIndexMapper:
     def map_flat_prefill(self, indices: torch.Tensor, q_seqlens: torch.Tensor,
                          cu_seqlens_k: torch.Tensor, index_alignment: int = 1):
         """Map request-local prefill indices into the flattened KV buffer."""
+        if q_seqlens.dtype != torch.int64:
+            q_seqlens = q_seqlens.to(torch.int64)
+        if cu_seqlens_k.dtype != torch.int32:
+            cu_seqlens_k = cu_seqlens_k.to(torch.int32)
         if self._map_prefill_func is None:
             self._map_prefill_func = _try_dynamic_compile(self._map_flat_prefill_impl,
                                                           indices, q_seqlens, cu_seqlens_k, index_alignment)
@@ -111,6 +116,45 @@ class FlashMLAIndexMapper:
     def build():
         """Return the process-local mapper shared by all DSA layers."""
         return FlashMLAIndexMapper()
+
+
+class _FlashMLAPrefillIndexMapperWarmup:
+    """Pre-compile sparse prefill index remapping across 0/1 and batched shapes.
+
+    ``FlashMLAIndexMapper._map_flat_prefill_impl`` branches on
+    ``q_seqlens.numel() == 1`` and Dynamo ``dynamic=True`` additionally
+    specializes ``num_tokens == 1``. Warming all three shape regimes during
+    startup avoids late single-rank recompilation during DP/EP serving.
+    """
+
+    def __init__(self, index_width: int, index_alignment: int) -> None:
+        self.index_width = index_width
+        self.index_alignment = index_alignment
+
+    @torch.inference_mode()
+    def warmup(self, warmup_meta: WarmupMeta, *, device: torch.device | str | None = None) -> None:
+        del warmup_meta
+        if device is None:
+            if not torch.cuda.is_available():
+                return
+            device = torch.device('cuda', torch.cuda.current_device())
+        mapper = FlashMLAIndexMapper.build()
+        # Match production int64 q_seqlens from CudaSequenceMetadata. Keep
+        # cu_seqlens_k at storage_offset=0 so Dynamo duck-sizing does not lock
+        # storage_offset == size(0); this serves both sliced production
+        # cu_seqlens_k (offset=B+1) and fresh tensors with zero recompiles.
+        # Distinct dims in the multi-request case (rows=5, batch=2, cu_len=3)
+        # prevent accidental cross-tensor equality guards.
+        regimes = (
+            (1, (1, ), (0, 4)),
+            (4, (4, ), (0, 8)),
+            (5, (2, 3), (0, 4, 9)),
+        )
+        for rows, q_lens, cu_k in regimes:
+            indices = torch.zeros((rows, self.index_width), device=device, dtype=torch.int32)
+            q_seqlens = torch.tensor(q_lens, device=device, dtype=torch.int64)
+            cu_seqlens_k = torch.tensor(cu_k, device=device, dtype=torch.int32)
+            mapper.map_flat_prefill(indices, q_seqlens, cu_seqlens_k, index_alignment=self.index_alignment)
 
 
 class FlashMLASparseImpl(FlashMLAImpl):
@@ -125,6 +169,7 @@ class FlashMLASparseImpl(FlashMLAImpl):
 
     _MLA_HEAD_ALIGNMENT = 64
     _MLA_INDEX_ALIGNMENT = 128
+    _PREFILL_INDEX_ALIGNMENT = _MLA_INDEX_ALIGNMENT
     _BF16_CACHE_INDEX_STRIDE = 64
 
     def __init__(self, mla_index_topk: int, mla_index_tail: int = 0, **kwargs):
@@ -133,6 +178,17 @@ class FlashMLASparseImpl(FlashMLAImpl):
         self.mla_index_tail = mla_index_tail
         self.flash_mla_sparse_fwd = None
         self.index_mapper = FlashMLAIndexMapper.build()
+        self._register_prefill_warmup()
+
+    def _register_prefill_warmup(self) -> None:
+        index_width = self.mla_index_topk + self.mla_index_tail
+        if index_width <= 0:
+            return
+        alignment = self._PREFILL_INDEX_ALIGNMENT
+        warmup_mgr = get_warmup_manager()
+        key = f'flashmla_index_mapper_prefill_{index_width}_{alignment}'
+        if key not in warmup_mgr:
+            warmup_mgr[key] = _FlashMLAPrefillIndexMapperWarmup(index_width, alignment).warmup
 
     def get_step_metadata_provider(self):
         """Describe metadata required by sparse FlashMLA."""
@@ -429,6 +485,8 @@ class FlashMLASparseImpl(FlashMLAImpl):
 
 class TileLangSparseMLAImpl(FlashMLASparseImpl):
     """XTuner-compatible TileLang SparseMLA for prefill and BF16 decode."""
+
+    _PREFILL_INDEX_ALIGNMENT = 1
 
     def __init__(self, mla_index_topk: int, **kwargs):
         super().__init__(mla_index_topk=mla_index_topk, **kwargs)

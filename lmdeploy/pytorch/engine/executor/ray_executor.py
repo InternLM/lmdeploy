@@ -18,6 +18,7 @@ from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, Misc
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
+from lmdeploy.pytorch.engine.compile_utils import get_distributed_inductor_runtime_envs
 from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
 from lmdeploy.pytorch.ray import WORKER_CUDA_PEERS, RayContext, get_device_str
 from lmdeploy.pytorch.utils import wait_for_async_tasks
@@ -819,6 +820,11 @@ class RayExecutor(ExecutorBase):
             if device_str == 'GPU':
                 runtime_env = dict()
                 runtime_env = _update_runtime_envs(runtime_env, include_runai=include_runai)
+                for key, value in get_distributed_inductor_runtime_envs(
+                    self.dist_config,
+                    worker_kwargs.get('device_type', 'cuda'),
+                ).items():
+                    runtime_env['env_vars'].setdefault(key, value)
                 if self._needs_symm_mem_device_setup:
                     # Symmetric-memory IPC needs peer GPUs to stay visible.
                     # Keep the inherited visibility and bind each actor below.

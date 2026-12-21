@@ -9,6 +9,7 @@ from lmdeploy.pytorch.devices import DeviceContext
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.distributed import DistContext
+from lmdeploy.pytorch.engine.compile_utils import configure_distributed_inductor_compile_threads
 from lmdeploy.pytorch.engine.model_agent import build_model_agent
 from lmdeploy.utils import get_logger
 
@@ -55,6 +56,7 @@ class WorkerWrapperBase:
         # frequently gc would cause latency spike
         # default threshold (700, 10, 10)
         gc.set_threshold(10000, 100, 100)
+        configure_distributed_inductor_compile_threads(self.dist_config, self.device_type)
 
     def init_process_group(self, rank: int, master_addr: str = None, master_port: str = None):
         """Initialize process group."""

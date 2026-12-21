@@ -38,6 +38,7 @@ from lmdeploy.pytorch.nn.kpool import (
 )
 
 from .nsa import _get_max_score_rows
+from .warmup_manager import WarmupMeta, get_warmup_manager
 
 # Fuse the existing integer index expansion instead of materializing its
 # [tokens, topk] masks and int64 temporaries separately during prefill or decode.
@@ -45,6 +46,49 @@ kpool_expand_groups_cuda = torch.compile(kpool_expand_selected_groups, dynamic=T
 kpool_rotate_query_cuda = rotate_kpool_query
 kpool_gather_token_tail_cuda = gather_kpool_token_tail
 kpool_write_token_cache_cuda = write_kpool_token_cache
+
+
+class _KPoolExpandWarmup:
+    """Pre-compile KPool prefill index expansion for both rows=1 and rows>1.
+
+    Dynamo ``dynamic=True`` specializes size-1 dimensions separately from
+    symbolic ``>= 2`` dimensions. Without explicit prefill warmup, the first
+    single-token prefill chunk on any DP/EP rank triggers a late runtime
+    compilation while peer ranks wait in GPU collectives.
+    """
+
+    def __init__(self, pool_size: int, topk: int) -> None:
+        self.pool_size = pool_size
+        self.topk = topk
+
+    @torch.inference_mode()
+    def warmup(self, warmup_meta: WarmupMeta, *, device: torch.device | str | None = None) -> None:
+        del warmup_meta
+        if device is None:
+            if not torch.cuda.is_available():
+                return
+            device = torch.device('cuda', torch.cuda.current_device())
+        group_budget = self.topk // self.pool_size
+        groups = torch.arange(group_budget, device=device, dtype=torch.int32)
+        for rows in (1, 4):
+            selected = torch.zeros((rows, group_budget), device=device, dtype=torch.int32)
+            lengths = torch.ones((rows, ), device=device, dtype=torch.int32)
+            seq_lens = torch.full((rows, ), self.pool_size, device=device, dtype=torch.int32)
+            # Prefill paths use int32 lengths/seq_lens (contiguous, plus stride-(0, 1) broadcast for rows > 1).
+            kpool_expand_groups_cuda(selected, lengths, self.pool_size, self.topk, seq_lens=seq_lens)
+            if rows > 1:
+                kpool_expand_groups_cuda(groups.expand(rows, -1), lengths, self.pool_size, self.topk, seq_lens=seq_lens)
+            # Decode metadata uses int64 lengths/seq_lens; warm it for eager/skip-capture decode too.
+            kpool_expand_groups_cuda(selected, lengths.to(torch.int64), self.pool_size, self.topk,
+                                     seq_lens=seq_lens.to(torch.int64))
+
+
+def register_kpool_warmup(pool_size: int, topk: int) -> None:
+    """Register process-local warmup for ``kpool_expand_groups_cuda``."""
+    warmup_mgr = get_warmup_manager()
+    key = f'kpool_expand_groups_{pool_size}_{topk}'
+    if key not in warmup_mgr:
+        warmup_mgr[key] = _KPoolExpandWarmup(pool_size, topk).warmup
 
 
 @dataclass(frozen=True)

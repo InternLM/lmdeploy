@@ -201,6 +201,12 @@ with set_envs():
 
     # model agent
     skip_warmup = env_to_bool('LMDEPLOY_SKIP_WARMUP', False)
+    # Register Inductor/Dynamo DP safety env vars in _ENVS so Ray propagates
+    # user overrides to workers; compile_utils reads the LMDeploy flags live.
+    os.getenv('TORCHINDUCTOR_COMPILE_THREADS', None)
+    os.getenv('TORCH_WARM_POOL', None)
+    dp_inductor_single_thread = env_to_bool('LMDEPLOY_DP_INDUCTOR_SINGLE_THREAD', True)
+    dp_eager_on_recompile = env_to_bool('LMDEPLOY_DP_EAGER_ON_RECOMPILE', False)
 
     # kernel optimizations
     fused_mhc_decode = env_to_bool('LMDEPLOY_FUSED_MHC_DECODE', False)
