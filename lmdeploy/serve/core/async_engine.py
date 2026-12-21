@@ -816,14 +816,14 @@ class AsyncEngine:
             finish_reason = None
             cached_tokens = 0
 
-            def decode_batch(batch: EngineOutput, rows: slice | None = None) -> GenOut:
+            def decode_batch(batch: EngineOutput, rows: slice | None = None, final: bool = False) -> GenOut:
                 nonlocal state, response, gen_len
                 ids_offset = state.ids_offset
                 token_ids.extend(batch.token_ids if rows is None else batch.token_ids[rows])
                 gen_len = len(token_ids) - input_len
                 response, state = self.tokenizer.detokenize_incrementally(
                     token_ids, state, skip_special_tokens=gen_config.skip_special_tokens,
-                    spaces_between_special_tokens=gen_config.spaces_between_special_tokens)
+                    spaces_between_special_tokens=gen_config.spaces_between_special_tokens, final=final)
                 response_chunks.append(response)
                 out = GenOut(response, input_len, gen_len, token_ids=token_ids[ids_offset:],
                              logprob_token_ids=logprob_token_ids, logprobs=batch.logprobs, logits=batch.logits,
@@ -876,8 +876,20 @@ class AsyncEngine:
                         if is_error(outputs.status):
                             break
                         if hit_stop_token or not outputs.token_ids:
+                            if (not hit_stop_token and outputs.status != ResponseType.SUCCESS and content_stop is None
+                                    and state.prev_tokens is not None and state.read_offset < len(state.prev_tokens)):
+                                # The last ids arrived in an earlier batch; release the text still held back for them.
+                                response, state = self.tokenizer.detokenize_incrementally(
+                                    token_ids, state, skip_special_tokens=gen_config.skip_special_tokens,
+                                    spaces_between_special_tokens=gen_config.spaces_between_special_tokens, final=True)
+                                if response:
+                                    response_chunks.append(response)
+                                    yield GenOut(response, input_len, gen_len, token_ids=[],
+                                                 logprob_token_ids=logprob_token_ids, cached_tokens=cached_tokens)
                             continue
                         hit_stop_token = outputs.token_ids[-1] in stop_ids
+                        # No visible id follows this batch, so a held-back UTF-8 tail can no longer complete.
+                        final = content_stop is None and (hit_stop_token or outputs.status != ResponseType.SUCCESS)
                         visible_len = len(outputs.token_ids) - hit_stop_token
                         before_batch = gen_len
                         if (content_stop is not None and visible_len > 1
@@ -887,7 +899,7 @@ class AsyncEngine:
                         else:
                             steps = (slice(None, -1) if hit_stop_token else None,)
                         for rows in steps:
-                            out = decode_batch(outputs, rows)
+                            out = decode_batch(outputs, rows, final)
                             if (resolve_separator is not None and read_ahead is not None and out.response
                                     and not out.response.strip('\n') and content_stop.can_match_separator()):
                                 offset = gen_len - before_batch
