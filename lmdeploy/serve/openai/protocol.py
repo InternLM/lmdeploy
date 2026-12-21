@@ -565,12 +565,13 @@ class UpdateParamsRequest(BaseModel):
     serialized_named_tensors: str | list[str] | dict
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False
-    weight_version: str | None = None
+    weight_version: str | None = Field(default=None, min_length=1)
 
 
 class UpdateWeightsFromIPCRequest(BaseModel):
     """Receive checkpoint-engine CUDA IPC handles keyed by device UUID."""
     zmq_handles: dict[str, str]
+    weight_version: str | None = Field(default=None, min_length=1)
 
 
 class UpdateWeightsFromIPCStatus(BaseModel):
@@ -606,6 +607,9 @@ class UpdateWeightsFromDistributedRequest(BaseModel):
     group_name: str
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False  # trigger mod.update_weights() finalization when True
+
+    # The trainer can already be broadcasting. Validate after receiving the bucket.
+    weight_version: str | None = None
 
 
 class DestroyWeightsUpdateGroupRequest(BaseModel):
