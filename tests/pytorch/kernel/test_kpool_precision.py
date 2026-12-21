@@ -217,6 +217,34 @@ def test_paged_scores_match_independent_reference(dtype: torch.dtype, page_size:
     assert (actual - reference).square().sum() <= 5e-6 * (actual.square() + reference.square()).sum()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+                    reason='requires Hopper DeepGEMM')
+def test_paged_fp8_selection_respects_padded_score_stride(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import kpool
+
+    # 13 logical rows fit in 1 MiB. The 256-element alignment only leaves room for 12.
+    table = torch.zeros(1, 313, device='cuda', dtype=torch.int32)
+    lengths = torch.arange(13, device='cuda', dtype=torch.int32) * 71
+    query = torch.ones(13, 32, 128, device='cuda', dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    weights = torch.ones(13, 32, device='cuda')
+    packed = torch.zeros(1, 64, 1, 132, device='cuda', dtype=torch.uint8)
+    score = kpool.kpool_score_paged_cuda
+
+    def bounded_score(*args, **kwargs):
+        logits = score(*args, **kwargs)
+        assert logits.untyped_storage().nbytes() <= 1 << 20
+        return logits
+
+    monkeypatch.setattr(kpool._envs, 'dsa_indexer_max_logits_mb', 1)
+    monkeypatch.setattr(kpool, 'kpool_score_paged_cuda', bounded_score)
+    selected = kpool.kpool_select_paged_cuda(query, weights, packed, lengths, table, group_topk=512)
+    ids = torch.arange(512, device='cuda', dtype=torch.int32)
+    torch.testing.assert_close(selected, torch.where(ids < lengths[:, None], ids, -1))
+    with pytest.raises(ValueError, match='One KPool score row'):
+        kpool.kpool_select_paged_cuda(query[:1], weights[:1], packed, lengths[:1],
+                                     table.new_zeros(1, 4097), group_topk=512)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @pytest.mark.parametrize('dtype', [torch.float8_e4m3fn, torch.bfloat16])
 def test_decode_compresses_into_destination_cache(dtype: torch.dtype) -> None:

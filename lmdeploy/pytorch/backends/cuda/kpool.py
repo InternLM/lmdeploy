@@ -282,16 +282,8 @@ def kpool_select_prefill_cuda(query_fp8, query_weight, packed_cache,
     local_lengths = metadata.local_group_lengths
     if query_fp8.dtype == torch.bfloat16:
         tables = metadata.block_table.repeat_interleave(q_seqlens.long(), dim=0, output_size=rows)
-        max_rows = _get_max_score_rows(tables.size(1) * keys.size(1),
-                                       _envs.dsa_indexer_max_logits_mb * (1 << 20), num_heads=query_fp8.size(1))
-        selected = torch.empty((rows, topk // pool_size), device=query_fp8.device, dtype=torch.int32)
-        for start in range(0, rows, max_rows):
-            rs = slice(start, min(start + max_rows, rows))
-            logits = kpool_score_paged_cuda(query_fp8[rs], query_weight[rs], packed_cache,
-                                           local_lengths[rs], tables[rs], page_size=keys.size(1))
-            selected[rs] = kpool_select_groups_cuda(logits, local_lengths[rs],
-                                                   group_topk=topk // pool_size, dcp_manager=dcp_manager)
-            del logits
+        selected = kpool_select_paged_cuda(query_fp8, query_weight, packed_cache, local_lengths, tables,
+                                           group_topk=topk // pool_size, dcp_manager=dcp_manager)
         if return_groups:
             return selected
         return kpool_expand_groups_cuda(selected, metadata.group_lengths, pool_size, topk,
@@ -545,6 +537,42 @@ def kpool_score_paged_cuda(
         block_table.size(1) * page_size,
         clean_logits=False,
     )
+
+
+def kpool_select_paged_cuda(query_fp8: Tensor, query_weight: Tensor, packed_cache: Tensor,
+                            group_lengths: Tensor, pooled_block_offsets: Tensor, *, group_topk: int,
+                            metadata: KPoolDecodeMetadata | None = None, dcp_manager=None) -> Tensor:
+    """Bound paged logits through local selection and the DCP candidate
+    gather."""
+    rows = query_fp8.size(0)
+    page_size = packed_cache.size(1)
+    # The graph table width is common to all ranks. Local lengths can differ on every replay.
+    score_stride = pooled_block_offsets.size(1) * page_size
+    if page_size == 64 and query_fp8.dtype == torch.float8_e4m3fn:
+        # DeepGEMM pads each paged FP32 score row to 256 elements.
+        score_stride = (score_stride + 255) // 256 * 256
+    # The local Top-K kernel uses signed INT32 element offsets.
+    budget = min(_envs.dsa_indexer_max_logits_mb << 20, (1 << 31) * 4)
+    if rows and score_stride * 4 > budget:
+        raise ValueError(f'One KPool score row needs {score_stride * 4} bytes, exceeding the '
+                         f'{budget}-byte score budget. Check LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB.')
+    max_rows = _get_max_score_rows(score_stride, budget)
+    if not score_stride or rows <= max_rows:
+        logits = kpool_score_paged_cuda(query_fp8, query_weight, packed_cache, group_lengths,
+                                       pooled_block_offsets, page_size=page_size, metadata=metadata)
+        return kpool_select_groups_cuda(logits, group_lengths, group_topk=group_topk, dcp_manager=dcp_manager)
+
+    selected = torch.empty((rows, group_topk), device=query_fp8.device, dtype=torch.int32)
+    pooled_block_offsets = pooled_block_offsets.expand(rows, -1)
+    for start in range(0, rows, max_rows):
+        rs = slice(start, start + max_rows)
+        # A DeepGEMM schedule prepared for the full batch cannot be reused for a slice.
+        logits = kpool_score_paged_cuda(query_fp8[rs], query_weight[rs], packed_cache,
+                                       group_lengths[rs], pooled_block_offsets[rs], page_size=page_size)
+        selected[rs] = kpool_select_groups_cuda(logits, group_lengths[rs],
+                                               group_topk=group_topk, dcp_manager=dcp_manager)
+        del logits
+    return selected
 
 
 class CudaKPoolAttention:

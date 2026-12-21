@@ -100,6 +100,52 @@ def _check_cache(rank):
 
 
 
+def _check_chunked_decode(rank):
+    from lmdeploy.pytorch.backends.cuda import kpool
+    from lmdeploy.pytorch.backends.cuda.attention.cp import get_dcp_manager
+    from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
+
+    kpool.prepare_kpool_selection(512, torch.device('cuda', rank))
+    # A 1 MiB budget splits three MTP3 requests across chunks, including a short final chunk.
+    rows = 12
+    table = torch.zeros(rows, 3072, device='cuda', dtype=torch.int32)
+    packed = torch.zeros(1, 16, 1, 260, device='cuda', dtype=torch.uint8)
+    keys, scales = kpool_packed_cache_views(packed, 128)
+    keys.fill_(1)
+    scales.fill_(1)
+    query = torch.ones(rows, 32, 128, device='cuda', dtype=torch.bfloat16)
+    weights = torch.ones(rows, 32, device='cuda')
+    groups = torch.tensor([0, 1, 2, 3, 511, 512, 513, 1025, 17, 18, 19, 20], device='cuda', dtype=torch.int32)
+    lengths = (groups + 1 - rank) // 2
+
+    def select():
+        return kpool.kpool_select_paged_cuda(query, weights, packed, lengths, table, group_topk=512,
+                                             dcp_manager=get_dcp_manager())
+
+    score = kpool.kpool_score_paged_cuda
+
+    def bounded_score(*args, **kwargs):
+        logits = score(*args, **kwargs)
+        assert logits.nbytes <= 1 << 20
+        return logits
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kpool._envs, 'dsa_indexer_max_logits_mb', 1)
+        patch.setattr(kpool, 'kpool_score_paged_cuda', bounded_score)
+        select()
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = select()
+    # Equal scores select the lowest global pool IDs. Replay changes padding and shard lengths.
+    ids = torch.arange(512, device='cuda', dtype=torch.int32)
+    for counts in (groups, groups.flip(0)):
+        lengths.copy_((counts + 1 - rank) // 2)
+        graph.replay()
+        torch.testing.assert_close(actual, torch.where(ids < counts[:, None], ids, -1))
+
+
 def _check_prefill_selection(rank):
     from lmdeploy.pytorch.backends.cuda.attention.cp import get_dcp_manager
     from lmdeploy.pytorch.backends.cuda.kpool import (
@@ -460,6 +506,7 @@ def _worker(rank, rendezvous, case, tp=2, dcp=2):
                       'topk_8192': lambda rank: _check_selection(rank, 8192), 'prefill_topk': _check_prefill_selection,
                       'prefix': _check_prefix, 'prefix_override': lambda rank: _check_prefix(rank, 8192),
                       'draft': _check_draft, 'pool_writes': _check_pool_writes,
+                      'chunked_decode': _check_chunked_decode,
                       'graph': _check_graph, 'fp8_graph': lambda rank: _check_graph(rank, fp8=True),
                       'mtp3_graph': lambda rank: _check_graph(rank, q_len=4),
                       'mtp3_fp8_graph': lambda rank: _check_graph(rank, fp8=True, q_len=4),
@@ -485,7 +532,7 @@ def test_cuda_kpool_rejects_unsupported_selection_width():
                     reason='requires two Hopper CUDA devices')
 @pytest.mark.parametrize('case', ['cache', 'topk', 'topk_8192', 'prefill_topk', 'prefix', 'prefix_override',
                                   'draft', 'pool_writes',
-                                  'graph', 'fp8_graph', 'mtp3_graph', 'mtp3_fp8_graph',
+                                  'chunked_decode', 'graph', 'fp8_graph', 'mtp3_graph', 'mtp3_fp8_graph',
                                   'sparse_prefill', 'fp8_sparse_prefill'])
 def test_kpool_dcp_against_unsharded_reference(tmp_path, case):
     mp.spawn(_worker, args=((tmp_path / 'rendezvous').as_uri(), case), nprocs=2)

@@ -28,8 +28,8 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_raw_decode_update_cuda,
     kpool_rotate_query_cuda,
     kpool_score_contiguous_cuda,
-    kpool_score_paged_cuda,
     kpool_select_groups_cuda,
+    kpool_select_paged_cuda,
     kpool_select_prefill_cuda,
     kpool_should_score,
     kpool_write_token_cache_cuda,
@@ -1159,21 +1159,16 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                                             attn_metadata.block_offsets.repeat_interleave(steps, dim=0),
                                             self.index_kpool, page_size=indexer_k_cache.size(1)))
                 local_lengths = kpool_metadata.context_lens.flatten() if dcp_manager is not None else group_lengths
-                logits = kpool_score_paged_cuda(
+                logical_indices = kpool_select_paged_cuda(
                     query_fp8,
                     query_weight,
                     indexer_k_cache,
                     local_lengths,
                     pooled_block_offsets,
-                    page_size=indexer_k_cache.size(1),
+                    group_topk=self.index_topk // self.index_kpool,
                     metadata=kpool_metadata,
+                    dcp_manager=dcp_manager,
                 )
-                selected_groups = kpool_select_groups_cuda(
-                    logits,
-                    local_lengths,
-                    group_topk=self.index_topk // self.index_kpool, dcp_manager=dcp_manager,
-                )
-                logical_indices = selected_groups
             else:
                 logical_indices = self._select_kpool_indices_prefill(
                     query_fp8,
