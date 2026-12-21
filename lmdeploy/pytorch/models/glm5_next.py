@@ -1342,24 +1342,33 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             v_scales_zeros=v_scales_zeros,
         )
         flatten_latent = flatten_latent[..., :self.kv_lora_rank].flatten(0, 1)
-        kv_states = self.kv_b_proj(flatten_latent)
-        kv_states = kv_states.view(-1, num_heads,
-                                   self.qk_nope_head_dim + self.v_head_dim)
-        key, value = kv_states.split([self.qk_nope_head_dim, self.v_head_dim],
-                                     dim=-1)
-        attn_output = self.prefill_attn_fwd(
-            query,
-            key,
-            value,
-            q_start_loc=attn_metadata.cu_seqlens_q[:-1],
-            q_seqlens=(attn_metadata.cu_seqlens_q[1:]
-                       - attn_metadata.cu_seqlens_q[:-1]),
-            kv_start_loc=attn_metadata.cu_seqlens_k[:-1],
-            kv_seqlens=(attn_metadata.cu_seqlens_k[1:]
-                        - attn_metadata.cu_seqlens_k[:-1]),
-            max_q_seqlen=attn_metadata.max_q_seqlen,
-        )
-        return attn_output
+        cu_q, cu_k = attn_metadata.cu_seqlens_q, attn_metadata.cu_seqlens_k
+        q_lens, kv_lens = cu_q[1:] - cu_q[:-1], cu_k[1:] - cu_k[:-1]
+        width = self.qk_nope_head_dim + self.v_head_dim
+
+        def attend(q, kv):
+            # A head slice retains the full Q stride. Pack only if Triton's INT32 offsets would overflow.
+            if q.size(0) * q.stride(0) > 1 << 31:
+                q = q.contiguous()
+            key, value = kv.view(-1, q.size(1), width).split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+            return self.prefill_attn_fwd(q, key, value, q_start_loc=cu_q[:-1], q_seqlens=q_lens,
+                                         kv_start_loc=cu_k[:-1], kv_seqlens=kv_lens,
+                                         max_q_seqlen=attn_metadata.max_q_seqlen)
+
+        chunk = attn_metadata.dcp_mha_heads_per_chunk
+        if chunk is None or chunk >= num_heads:
+            return attend(query, self.kv_b_proj(flatten_latent))
+
+        # KV-B is a bias-free, column-parallel BF16 projection. Each group
+        # reads the same complete histories and writes disjoint output heads.
+        output = query.new_empty(query.size(0), num_heads, self.v_head_dim)
+        for start in range(0, num_heads, chunk):
+            end = min(start + chunk, num_heads)
+            weight = self.kv_b_proj.weight[start * width:end * width]
+            kv = self.kv_b_proj.impl.forward(flatten_latent, weight)
+            output[:, start:end].copy_(attend(query[:, start:end], kv))
+            del kv
+        return output
 
     def forward(
         self,
@@ -2091,16 +2100,19 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return None if match is None else int(match.group(1))
 
     def load_lora_weights(self, weights: Iterable[tuple[str, torch.Tensor]], adapter_id: int):
-        """Load adapters after checking compatibility with shared-expert
-        fusion."""
+        """Validate GLM adapter targets before copying any weights."""
         from lmdeploy.pytorch.adapter.adapter import load_lora_weights
 
-        if self.mega_moe is not None:
+        dcp = get_dcp_world_rank()[0] > 1
+        if dcp or self.mega_moe is not None:
             # Validate the checkpoint before copying any tensors. Every EP rank
             # sees the same keys, including split gate/up names before packing.
             weights = list(weights)
             for name, _ in weights:
-                if '.mlp.shared_experts.' in name:
+                # Restored KV rows do not follow the adapter's packed query offsets.
+                if dcp and '.kv_b_proj.' in name:
+                    raise ValueError('GLM-5.3 DCP does not support LoRA on kv_b_proj.')
+                if self.mega_moe is not None and '.mlp.shared_experts.' in name:
                     raise ValueError(f'SM90 MegaMoE cannot fuse shared-expert LoRA weight {name!r}. '
                                      'Use --moe-backend default for this adapter.')
         load_lora_weights(self, weights, adapter_id)

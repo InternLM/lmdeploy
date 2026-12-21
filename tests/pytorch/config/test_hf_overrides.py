@@ -129,6 +129,10 @@ def test_glm5_rejects_unsupported_kpool_overrides(glm5_checkpoint, field, value)
 
 
 def test_glm5_text_config_replacement(glm5_checkpoint):
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextSparseAttention
     from lmdeploy.pytorch.transformers import config_from_pretrained
 
     text_config = config_from_pretrained(glm5_checkpoint).text_config
@@ -136,10 +140,24 @@ def test_glm5_text_config_replacement(glm5_checkpoint):
     text_config.eos_token_id = [123]
     text_config.index_topk = 8192
     overrides = {'text_config': text_config}
-    config = ModelConfig.from_pretrained(glm5_checkpoint, dtype='bfloat16', hf_overrides=overrides)
+    dist = DistConfig(tp=2, dcp=2)
+    config = ModelConfig.from_pretrained(glm5_checkpoint, dtype='bfloat16', dist_config=dist, hf_overrides=overrides)
     assert config.hf_config.text_config is text_config
     assert config.kpool_topk == config.hf_config.text_config.index_topk == config.llm_config.index_topk == 8192
     assert config.eos_token_id == config.llm_config.eos_token_id == expected_eos
+    assert text_config.eos_token_id == [123]
+    assert text_config.num_key_value_heads == text_config.num_replicate_key_value_heads == 2
+    assert text_config.use_flash_mla
+    # Meta construction does not need the collective buffers allocated by a live DCP group.
+    context = DistContext(dist_config=dist, tp_group=DistGroup(), attn_tp_group=DistGroup(),
+                          dcp_group=DistGroup(), dcp_manager=Mock())
+    with get_dist_manager().context(context):
+        attn = Glm5NextSparseAttention(text_config, layer_idx=3, dtype=torch.bfloat16, device=torch.device('meta'))
+    assert attn.index_topk == config.kpool_topk
+
+    text_config.kv_lora_rank *= 2
+    with pytest.raises(ValueError, match='attention cache layout'):
+        ModelConfig.from_pretrained(glm5_checkpoint, dtype='bfloat16', dist_config=dist, hf_overrides=overrides)
 
 
 def test_glm5_preflight_allows_correcting_index_topk(glm5_checkpoint):

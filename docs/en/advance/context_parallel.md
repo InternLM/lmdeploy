@@ -106,6 +106,10 @@ Qwen3-235B-A22B has four KV heads. At `--tp 8 --dp 2`, `attn_tp=4` and each KV h
   With `--quant-policy fp8`, sparse prefill under DCP uses BF16 KV for the
   current chunk and dequantizes the cached prefix. Dense prefill and
   non-DCP prefill read both from the FP8 cache.
+  With DCP, GLM-5.3-Flash does not support LoRA on `kv_b_proj`. Local decode
+  checkpoints must fall on a multiple of `64 × dcp` tokens. This applies to
+  `prefill_save_alignment` when `prefix_cache_decode_save_first` is enabled
+  and to any nonzero `prefix_cache_decode_state_interval`.
 - GQA prefill retains local query heads and gathers cached K/V in bounded
   chunks. Decode gathers query heads within each replicated-KV group and
   merges shard outputs using their softmax normalization factors.

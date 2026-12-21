@@ -49,8 +49,14 @@ def update_cache_config(cache_config):
     cache_config.block_size = 64
     cache_config.kernel_block_size = 64
     cache_config.prefix_cache_block_aligned = True
-    if cache_config.prefix_cache_decode_state_interval % 64:
-        raise ValueError('GLM-5.3 prefix_cache_decode_state_interval must be a multiple of 64.')
+    # BlockTrie can publish a decode checkpoint only at a complete logical page.
+    page_size = cache_config.block_size * (cache_config.dcp if cache_config.enable_prefix_caching else 1)
+    if (cache_config.enable_prefix_caching and cache_config.prefix_cache_decode_save_first
+            and cache_config.prefill_save_alignment % page_size):
+        raise ValueError(f'GLM-5.3 prefill_save_alignment must be a multiple of {page_size} '
+                         'when prefix_cache_decode_save_first is enabled.')
+    if cache_config.prefix_cache_decode_state_interval % page_size:
+        raise ValueError(f'GLM-5.3 prefix_cache_decode_state_interval must be a multiple of {page_size}.')
 
 
 def is_glm5_kda_layer(text_config, layer_idx: int) -> bool:
@@ -286,7 +292,19 @@ def _finalize_kpool_layout(config: ModelConfig) -> None:
         raise ValueError(f'GLM-5.3 index_topk must be a positive multiple of {width}, got {topk!r}.')
     config.kpool_topk = topk
     if config.llm_config is not text:
-        # A whole-text override replaces the HF child but keeps the engine's llm_config object.
+        # The replacement bypassed the builder. Restore the MLA and KDA layout
+        # used to size the caches, without overriding unrelated HF settings.
+        linear, _, _ = _resolve_glm5_linear_config(text)
+        layout = ('num_attention_heads', 'kv_lora_rank', 'qk_rope_head_dim', 'qk_nope_head_dim', 'v_head_dim',
+                  'index_head_dim')
+        if linear != config.llm_config.linear_attn_config or any(
+                getattr(text, field) != getattr(config.llm_config, field) for field in layout):
+            raise ValueError('GLM-5.3 text_config override must preserve the attention cache layout.')
+        text.num_key_value_heads = config.num_key_value_heads
+        text.num_replicate_key_value_heads = config.num_replicate_key_value_heads
+        text.use_flash_mla = config.use_flash_mla
+        if getattr(config.hf_config, 'quantization_config', None) is not None:
+            text.quantization_config = config.hf_config.quantization_config
         config.llm_config.index_topk = topk
 
 

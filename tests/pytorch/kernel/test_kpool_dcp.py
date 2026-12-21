@@ -139,6 +139,30 @@ def _check_prefill_selection(rank):
         torch.testing.assert_close(ids, torch.stack(expected), rtol=0, atol=0)
 
 
+def _check_dense_mha(impl, meta, key, pages, latent):
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextSparseAttention
+    from lmdeploy.pytorch.nn.attention import FlashAttention
+    from lmdeploy.pytorch.nn.linear import build_colwise_linear
+
+    proj = build_colwise_linear(512, 64 * 512, bias=False, dtype=key.dtype, device=key.device, is_tp=True)
+    proj.weight.normal_(std=0.02)
+    heads = proj.weight.size(0) // 512
+    query = torch.randn(len(key), heads, 256, dtype=key.dtype, device=key.device)
+    flash = FlashAttention(64, 256, causal=True)
+    layer = SimpleNamespace(attn_fwd=impl, prefill_attn_fwd=flash, kv_b_proj=proj, kv_lora_rank=512,
+                            qk_nope_head_dim=256, v_head_dim=256)
+    # The reference projects all heads from the unsharded cache in one call.
+    k, v = proj(latent.flatten(0, 1)).view(-1, heads, 512).chunk(2, -1)
+    expected = flash(query, k, v, meta.q_start_loc, meta.q_seqlens, meta.kv_start_loc, meta.kv_seqlens)
+    assert 0 < meta.dcp_mha_heads_per_chunk < heads
+    groups = []
+    flash.register_forward_pre_hook(lambda _, args: groups.append(args[0].size(1)))
+    actual = Glm5NextSparseAttention._forward_prefill_mha(layer, query, key, (pages, pages), meta, heads)
+    assert sum(groups) == heads and max(groups) <= meta.dcp_mha_heads_per_chunk
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
 def _check_prefix(rank, override_topk=None):
     from pathlib import Path
     from tempfile import TemporaryDirectory
@@ -162,7 +186,7 @@ def _check_prefix(rank, override_topk=None):
                                              dist_config=get_dist_manager().current_context().dist_config,
                                              hf_overrides={'text_config': {'index_topk': override_topk}}
                                              if override_topk is not None else None)
-    chunks = [(7, 3), (129, 65), (132, 127), (2048, 128)]
+    chunks = [(7, 3), (129, 65), (132, 127), (2047, 127), (2048, 128)]
     if override_topk is not None:
         # The override keeps this prefix on the dense path past the checkpoint's original cutoff.
         chunks.append((2050, 130))
@@ -183,14 +207,16 @@ def _check_prefix(rank, override_topk=None):
                                            cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_kv_seqlen=max(end))
             torch.manual_seed(sum(end))
             key = torch.randn(sum(end) - sum(start), 1, 512, device='cuda', dtype=torch.bfloat16)
-            step = SimpleNamespace(input_ids=key[:, 0, 0], model_config=config,
-                                   cache_config=SimpleNamespace(block_size=64))
+            cache = SimpleNamespace(block_size=64, max_batches=2, max_prefill_token_num=max(64, len(key)))
+            step = SimpleNamespace(input_ids=key[:, 0, 0], model_config=config, cache_config=cache)
             with get_dist_manager().context(DefaultContext):
                 update_dcp_metadata(meta, step)
                 expected = single.fill_and_flatten_latent_kv_cache(key, reference, meta)
             update_dcp_metadata(meta, step)
             actual = distributed.fill_and_flatten_latent_kv_cache(key, pages, meta)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            if end == (2048, 128) and override_topk is None:
+                _check_dense_mha(distributed, meta, key, pages, expected)
             start = end
 
 

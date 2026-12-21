@@ -23,8 +23,8 @@ from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
 
 def _scheduler(local=True, store=False, *, speculative=True, alignment=128, interval=64,
                save_first=True, last_only=True, compact=False, num_gpu_blocks=32,
-               state_budget=8, num_state_caches=16):
-    cache = CacheConfig(max_batches=2, block_size=64, num_cpu_blocks=0, num_gpu_blocks=num_gpu_blocks,
+               state_budget=8, num_state_caches=16, dcp=1):
+    cache = CacheConfig(max_batches=2, block_size=64, dcp=dcp, num_cpu_blocks=0, num_gpu_blocks=num_gpu_blocks,
                         num_state_caches=num_state_caches, states_shapes=[((2,), torch.float32)],
                         enable_prefix_caching=local, prefix_cache_state_budget=state_budget,
                         prefix_cache_token_lookahead=int(speculative), prefix_cache_block_aligned=True,
@@ -341,10 +341,11 @@ def test_decode_save_position_resets_only_for_new_input_turn(speculative):
     assert get_decode_save_step(seq, 510, 514) == 512
 
 
-@pytest.mark.parametrize(('local', 'store'), [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize(('local', 'store', 'dcp'), [(True, False, 1), (False, True, 1), (True, True, 1),
+                                                  (True, False, 2)])
 @pytest.mark.parametrize('last_only', [False, True])
-def test_prefetched_mtp_checkpoints_use_accepted_tokens_and_frozen_slots(local, store, last_only):
-    scheduler = _scheduler(local, store, last_only=last_only)
+def test_prefetched_mtp_checkpoints_use_accepted_tokens_and_frozen_slots(local, store, dcp, last_only):
+    scheduler = _scheduler(local, store, last_only=last_only, dcp=dcp, interval=64 * dcp)
     seq = scheduler.add_session(0).add_sequence(list(range(254)))
     scheduler.block_manager.allocate(seq, prealloc_size=8)
     scheduler.state_manager.allocate(seq)

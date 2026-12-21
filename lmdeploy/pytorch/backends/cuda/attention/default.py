@@ -40,6 +40,7 @@ class TritonAttentionMetadata(AttentionMetadata):
         max_q_seqlen: Maximum query sequence length in the batch.
         dcp_local_kv_seqlens: Rank-local KV sequence lengths under DCP.
         dcp_prefill_request_ids: Request index per query row for mapping top-k indices into packed prefill KV.
+        dcp_mha_heads_per_chunk: Local heads projected together for dense KPool prefill under DCP.
     """
     is_decoding: bool
     block_offsets: torch.Tensor
@@ -64,6 +65,7 @@ class TritonAttentionMetadata(AttentionMetadata):
     kernel_metadata: tuple[Any, ...] = ()
     dcp_interleave: int = 1
     dcp_full_kv_chunks: tuple[DCPPrefixChunk, ...] = ()
+    dcp_mha_heads_per_chunk: int | None = None
 
 
 def build_triton_attention_metadata(attn_meta_cls, step_context,

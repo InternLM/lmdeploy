@@ -78,26 +78,77 @@ def test_prefill_route_and_required_indices(forward, monkeypatch, disable_dense,
     assert owner.topk_buffer is buffer
 
 
+@pytest.fixture
+def kpool_config(monkeypatch):
+    from lmdeploy.hf_configs.configuration_glm5_next import Glm5NextConfig
+    from lmdeploy.pytorch.config import DistConfig, ModelConfig
+
+    monkeypatch.setattr('lmdeploy.pytorch.configurations.deepseek_v2.flash_mla_available', lambda: True)
+    hf = Glm5NextConfig(architectures=['Glm5NextForConditionalGeneration'])
+    return ModelConfig.from_hf_config(hf, dtype='bfloat16', dist_config=DistConfig(tp=2, dcp=2))
+
+
 @pytest.mark.parametrize('length,disable_dense,sparse', [(2048, False, False), (2048, True, True), (2049, False, True)])
-def test_dcp_prefill_plans_only_the_selected_path(monkeypatch, length, disable_dense, sparse):
+def test_dcp_prefill_plans_only_the_selected_path(monkeypatch, kpool_config, length, disable_dense, sparse):
     from lmdeploy.pytorch import distributed
     from lmdeploy.pytorch.backends.cp_utils import update_dcp_metadata
 
     monkeypatch.setattr(distributed, 'get_dcp_world_rank', lambda: (2, 0))
     monkeypatch.setattr(envs, 'mla_disable_dense_prefill', disable_dense)
-    model = SimpleNamespace(use_flash_mla=True, head_dim=512, kpool_topk=2048, dcp_interleave=4, mla_index_topk=None)
-    step = SimpleNamespace(model_config=model, cache_config=SimpleNamespace(block_size=64), input_ids=torch.empty(3))
+    cache = SimpleNamespace(block_size=64, max_prefill_token_num=8192, max_batches=2)
+    step = SimpleNamespace(model_config=kpool_config, cache_config=cache, input_ids=torch.empty(3))
     meta = SimpleNamespace(is_decoding=False, max_kv_seqlen=length, kv_flatten_size=length + 7, dcp_full_kv_chunks=(),
                            kv_seqlens=torch.tensor([length, 7]), q_seqlens=torch.tensor([2, 1]))
     update_dcp_metadata(meta, step)
     if sparse:
+        assert meta.dcp_mha_heads_per_chunk is None
         assert not meta.dcp_full_kv_chunks
         assert meta.dcp_prefix_chunks[0].kv_seqlens.tolist() == [length - 2, 6]
         assert meta.dcp_prefill_request_ids.tolist() == [0, 0, 1]
     else:
+        assert meta.dcp_mha_heads_per_chunk == 32
         assert meta.dcp_full_kv_chunks[0].kv_seqlens.tolist() == [length, 7]
         assert not meta.dcp_prefix_chunks
         assert meta.dcp_prefill_request_ids is None
+
+
+def test_dcp_dense_prefill_workspace(monkeypatch, kpool_config):
+    from lmdeploy.pytorch.backends.cp_utils import _dcp_mha_heads_per_chunk
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.engine.executor.base import ExecutorBase
+
+    monkeypatch.setattr(envs, 'mla_disable_dense_prefill', False)
+    cache = CacheConfig(max_batches=256, block_size=64, dcp=2, num_cpu_blocks=0, num_gpu_blocks=0)
+    executor = ExecutorBase('', kpool_config, cache, None, kpool_config.dist_config, None)
+    # At 256 prefix hits the complete projection would exceed 8 GiB on each TP2 rank.
+    assert _dcp_mha_heads_per_chunk(kpool_config, cache, 256, 256 * 1025) == 4
+    budget = executor._get_dcp_workspace_size(8192)
+    assert 256 * 1025 * (512 + 4 * 512) * 2 < budget < 256 * 1025 * 32 * 512 * 2
+
+    # Reducing the prefill limit must still leave room for latent KV and one complete head.
+    cache.max_prefill_token_num = 256
+    assert _dcp_mha_heads_per_chunk(kpool_config, cache, 256, 256 * 2048) == 1
+    assert executor._get_dcp_workspace_size(256) >= 256 * 2048 * (512 + 512) * 2
+
+    # The same reserved space fits all local heads for a small batch of cache hits.
+    assert _dcp_mha_heads_per_chunk(kpool_config, cache, 16, 16 * 1025) == 32
+
+
+@pytest.mark.parametrize('batch,heads', [(128, 32), (129, 16)])
+def test_cold_dcp_prefill_bounds_kv_offsets_without_gather(monkeypatch, kpool_config, batch, heads):
+    from lmdeploy.pytorch import distributed
+    from lmdeploy.pytorch.backends.cp_utils import update_dcp_metadata
+
+    monkeypatch.setattr(distributed, 'get_dcp_world_rank', lambda: (2, 0))
+    monkeypatch.setattr(envs, 'mla_disable_dense_prefill', False)
+    size = batch * 1024
+    cache = SimpleNamespace(max_prefill_token_num=size, max_batches=batch, block_size=64)
+    step = SimpleNamespace(model_config=kpool_config, cache_config=cache, input_ids=torch.empty(size))
+    meta = SimpleNamespace(is_decoding=False, max_kv_seqlen=1024, kv_flatten_size=size,
+                           kv_seqlens=torch.full((batch,), 1024))
+    update_dcp_metadata(meta, step)
+    assert not meta.dcp_full_kv_chunks
+    assert meta.dcp_mha_heads_per_chunk == heads
 
 
 @pytest.mark.parametrize('disable_dense', [False, True])
