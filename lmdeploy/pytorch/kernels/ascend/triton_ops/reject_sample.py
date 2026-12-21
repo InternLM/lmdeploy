@@ -197,7 +197,7 @@ if _TRITON_AVAILABLE:
                 for pos in range(count):
                     if rejected_pos < 0:
                         draft_id = tl.load(draft_token_ids_ptr + start + pos)
-                        prob_offset = (start + pos) * vocab_size + draft_id
+                        prob_offset = tl.cast(start + pos, tl.int64) * vocab_size + draft_id
                         if NO_DRAFT_PROBS:
                             draft_prob = 1.0
                         else:
@@ -236,21 +236,22 @@ if _TRITON_AVAILABLE:
         if NO_DRAFT_PROBS:
             draft_id = tl.load(draft_token_ids_ptr + token_idx)
 
+        prob_base = tl.cast(token_idx, tl.int64) * vocab_size
+        inv_exponential_row = inv_exponential_ptr + req_idx.to(tl.int64) * vocab_size
         global_id = -1
         global_score = -1.0
         for tile in range(tl.cdiv(vocab_size, SUB_BLOCK)):
             vocab_start = tile * SUB_BLOCK
             vocab_ids = vocab_start + tl.arange(0, SUB_BLOCK)
             valid = vocab_ids < vocab_size
-            offset = token_idx * vocab_size + vocab_ids
+            offset = prob_base + vocab_ids
             target_prob = tl.load(target_probs_ptr + offset, valid, other=0.0)
             if NO_DRAFT_PROBS:
                 prob = tl.where(vocab_ids == draft_id, 0.0, target_prob)
             else:
                 draft_prob = tl.load(draft_probs_ptr + offset, valid, other=0.0)
                 prob = tl.maximum(target_prob - draft_prob, 0.0)
-            inv_exponential = tl.load(inv_exponential_ptr + req_idx * vocab_size + vocab_ids,
-                                      valid, other=0.0)
+            inv_exponential = tl.load(inv_exponential_row + vocab_ids, valid, other=0.0)
             score = tl.where(valid, prob * inv_exponential, float('-inf'))
             local_id = tl.argmax(score, axis=-1)
             local_score = get_element(score, (local_id,))
