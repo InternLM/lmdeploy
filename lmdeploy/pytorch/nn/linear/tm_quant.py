@@ -126,6 +126,8 @@ class TmQuantLinearMixin:
     def _update_all_out_features(self, all_out_features: list[int]):
         """TP-distribute each fused section, keeping kernel N alignment."""
         world_size, rank = self.get_tp_world_rank()
+        if world_size == 1:
+            return list(all_out_features)
         align = 8  # the channel's dense families align N to 8 on both lanes
         return [get_distribute_size(out_feat, world_size, rank, align) for out_feat in all_out_features]
 
