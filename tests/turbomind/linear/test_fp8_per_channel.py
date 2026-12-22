@@ -21,8 +21,6 @@ if not turbomind.is_available():
 from lmdeploy.turbomind.converter import _build_quantized_formats  # noqa: E402
 from lmdeploy.turbomind.weight_format import FP8Format  # noqa: E402
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA not available')
-
 
 def test_per_channel_accepts_weight_scale():
     fmt = FP8Format(block_out=1)
@@ -177,6 +175,42 @@ def _linear_plan(fmt, dtype):
     from lmdeploy.turbomind.linear import get_linear
 
     return get_linear().get_weight_plan(weight_format=fmt, dtype=dtype, grouped=False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_sm90_per_column_scale_bridge():
+    """Check every output column, including the final half of an N128 tile."""
+    from lmdeploy.turbomind import _tm
+    from lmdeploy.turbomind.linear import get_linear
+
+    gemm = _tm.Gemm()
+    dtype = _tm.DataType
+
+    def supports(block_k, block_n):
+        fmt = _tm.DataFormat(dtype.TYPE_FP8_E4M3, [block_k, block_n], dtype.TYPE_FP32)
+        return dtype.TYPE_BF16 in gemm.data_types(fmt)
+
+    # Only the SM90 mixed family accepts K64/N128. Other families can
+    # accept K128/N1, so checking the numerical result alone is insufficient.
+    if not supports(64, 128):
+        pytest.skip('SM90 mixed FP8 family unavailable')
+    assert supports(64, 1) and supports(128, 256)
+    for blocks in ((0, 1), (-64, 128), (128, 0), (128, -128), (96, 1), (128, 64)):
+        assert not supports(*blocks), blocks
+
+    linear = get_linear()
+    plan = linear.get_weight_plan(weight_format=FP8Format(block_out=1), dtype=torch.bfloat16,
+                                  input_dtype=torch.float8_e4m3fn)
+    assert plan._impl.bridge == (2, 1, dtype.TYPE_FP32, dtype.TYPE_INVALID)
+
+    # Identity selects each K position independently. All products are
+    # exactly representable in BF16, with a distinct scale for each column.
+    k, n = 256, 192
+    scales = torch.arange(1, n + 1, dtype=torch.bfloat16).view(n, 1)
+    w = torch.randint(-2, 3, (n, k), generator=torch.Generator().manual_seed(0)).to(torch.float8_e4m3fn)
+    weight = linear.prepare_weight(w, plan=plan, scales=scales)
+    _, out, _ = linear.tune(torch.eye(k, device='cuda', dtype=torch.bfloat16), weight)
+    assert torch.equal(out.cpu(), (w.bfloat16() * scales).t())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')

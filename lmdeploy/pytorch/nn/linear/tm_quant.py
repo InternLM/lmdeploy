@@ -336,12 +336,10 @@ class TmQuantLinear(TmQuantLinearMixin, LinearBase):
         self.fp8_blocked = fp8_blocked
         self.tm_prefix = prefix
         self.bias_flag = bias
-        if fp8_blocked and is_tp:
-            # Builders coerce is_tp down before construction, so a module
-            # asked for TP sharding genuinely has tp > 1.
+        self.init_tp_args(is_tp, all_reduce, colwise, layer_type)
+        if fp8_blocked and self.tp > 1:
             raise NotImplementedError('Blocked CT FP8 TP sharding is not implemented; '
                                       'serve blocked float-quantized checkpoints with tp=1.')
-        self.init_tp_args(is_tp, all_reduce, colwise, layer_type)
         self.num_shards = getattr(self, 'num_shards', 1)
         if self.is_tp and not out_features_local:
             world_size, rank = self.get_tp_world_rank()
@@ -533,6 +531,9 @@ class MergedTmQuantLinear(TmQuantLinear):
         """Weight loader splitting the fused parameter rows by shard."""
         idx = self.out_names_map[shard_id]
         param_w = self._target_shard(param, idx)
+        if self.tp == 1:
+            param_w.copy_(loaded_weight)
+            return
         align = 1 if param._weight_type == 'weight_scale' and self._fp8_block_out != 1 else 8
         weight = chunk_aligned(loaded_weight, self.tp, 0, align)[self.tp_rank]
         param_w.copy_(weight)
@@ -617,6 +618,14 @@ class QKVTmQuantLinear(MergedTmQuantLinear, QKVMixin):
             align = self.head_size_v if shard_id == 'v' else self.head_size
         weight = chunk_aligned(loaded_weight, chunk_size, 0, align)[chunk_idx]
         param_w.copy_(weight)
+
+    def blocked_scale_spliter(self, loaded_weight: torch.Tensor, layout: str = 'default'):
+        """Split a physical fused QKV checkpoint's blocked scales."""
+        check_qkv_split_layout(layout)
+        if layout != 'default':
+            raise NotImplementedError(
+                f'Blocked CT FP8 QKV scale splitting only supports layout="default", got {layout!r}.')
+        return super().blocked_scale_spliter(loaded_weight)
 
     def weight_spliter(self, loaded_weight: torch.Tensor, layout: str = 'default'):
         """Split fused QKV checkpoint tensors in source layout."""

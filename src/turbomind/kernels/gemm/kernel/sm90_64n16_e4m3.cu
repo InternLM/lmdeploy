@@ -17,24 +17,25 @@ namespace {
 using config::Shape;
 using namespace config::geometry;
 
-// The kernel scales one K64 group per TILE_K and one scale per output column,
-// so checkpoint blocking is expanded by the weight bridge instead of being
-// handled by the packing kernels.  Replication covers whole N128 blocks, so a
-// narrower source block would leave the last tile row short of its columns.
+// The packer consumes one scale per K64 group and output column. The bridge
+// expands K groups and N128 blocks, leaving per-column scales intact along N.
 std::optional<WeightBridge> supports(const DataFormat& format, bool)
 {
     if (format.dtype != kFloat8_e4m3 || format.block_sizes.size() != 2) {
         return std::nullopt;
     }
-    if (format.block_sizes[1] % kSm90MixedTileN || format.block_sizes[0] % Sm90Fp8E4M3Format::kGroupSize) {
+    const int block_k = format.block_sizes[0];
+    const int block_n = format.block_sizes[1];
+    if (block_k <= 0 || block_n <= 0 || block_k % Sm90Fp8E4M3Format::kGroupSize
+        || (block_n != Sm90Fp8E4M3Format::kScaleGroupN && block_n % kSm90MixedTileN)) {
         return std::nullopt;
     }
     if (!IsFloatFormatType(format.scales.dtype) || format.zeros.present()) {
         return std::nullopt;
     }
     WeightBridge bridge;
-    bridge.replicate_scales.x = format.block_sizes[0] / Sm90Fp8E4M3Format::kGroupSize;
-    bridge.replicate_scales.y = format.block_sizes[1] / Sm90Fp8E4M3Format::kScaleGroupN;
+    bridge.replicate_scales.x = block_k / Sm90Fp8E4M3Format::kGroupSize;
+    bridge.replicate_scales.y = block_n / Sm90Fp8E4M3Format::kScaleGroupN;
     bridge.convert_scales     = kFloat;
     return bridge;
 }
