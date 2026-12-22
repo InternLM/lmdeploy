@@ -16,6 +16,18 @@ from .fixture import LinearFixture
 cuda_required = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 
 
+@cuda_required
+def test_from_dlpack_cuda_device():
+    from lmdeploy.turbomind.linear import _from_dlpack
+
+    tensor = torch.empty(1, device='cuda')
+    assert _from_dlpack(tensor, torch.device('cuda')) is not None
+
+    other = torch.device('cuda', tensor.device.index + 1)
+    with pytest.raises(ValueError, match=f'Expected CUDA tensor on {other}, but got {tensor.device}'):
+        _from_dlpack(tensor, other)
+
+
 def test_weight_format_dtype_contract():
     from lmdeploy.turbomind.builders.linear import _build_linear
     from lmdeploy.turbomind.weight_format import (
