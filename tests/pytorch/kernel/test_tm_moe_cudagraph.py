@@ -169,6 +169,35 @@ def test_dummy_capture_replays_real_routing():
     assert torch.equal(captured, eager)
 
 
+def test_all_sentinel_capture_replays_real_routing():
+    """Capture all -1 routes and replay both skipped and real experts."""
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    impl = _packed_impl(seed=29)
+    try:
+        stream = torch.cuda.Stream()
+        x = torch.randn(6, HIDDEN, dtype=torch.float16, device='cuda')
+        weights, ids = _routing(6, sentinel=False)
+        dummy = (x, torch.zeros_like(weights), torch.full_like(ids, -1))
+        _warm_on_stream(impl, stream, (x, weights, ids))
+        graph, (_, static_weights, static_ids), captured = _capture(impl, dummy, stream)
+
+        # Nonzero weights ensure only the sentinel IDs can suppress the output.
+        static_weights.copy_(weights)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.count_nonzero(captured) == 0
+
+        static_ids.copy_(ids)
+        graph.replay()
+        eager = impl.forward(x, weights, ids)
+        torch.cuda.synchronize()
+        assert torch.count_nonzero(eager) > 0
+        assert torch.equal(captured, eager)
+    finally:
+        impl._release()
+
+
 def test_cold_capture_without_stream_warmup_aborts():
     """Pin the H2 hazard: the first TM call on an unwarmed capture stream
     constructs its workspace inside the capture, and the construction
