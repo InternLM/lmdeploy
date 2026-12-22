@@ -82,21 +82,21 @@ def _make_piecewise_graph_manager(model: torch.nn.Module, model_config: ModelCon
     from .piecewise import PiecewiseGraphManager
     from .standard import StandardDecoderPiecewiseGraphRuntime
 
-    exact_capture_tokens = ()
-    if cache_config.dflash2_piecewise:
-        from lmdeploy.pytorch.spec_decode.dflash_utils import DFLASH2_PIECEWISE_EXACT_TOKENS
-        exact_capture_tokens = DFLASH2_PIECEWISE_EXACT_TOKENS
-    elif backend_config.moe_backend == 'deepgemm_mega_moe':
-        # Mixed DP steps include decode ranks with exact logical token extents.
-        exact_capture_tokens = tuple(cache_config.cudagraph_capture_batch_sizes or
-                                     _get_capture_batch_size_impl(cache_config.max_batches))
-    runtime = StandardDecoderPiecewiseGraphRuntime(
-        model,
-        min(max_capture_tokens, cache_config.max_prefill_token_num),
-        exact_capture_tokens=exact_capture_tokens,
-    )
-    if not runtime.get_capture_token_sizes():
+    cap = min(max_capture_tokens, cache_config.max_prefill_token_num)
+    if cap <= 0:
         return None
+    if cache_config.dflash2_piecewise:
+        from lmdeploy.pytorch.spec_decode.dflash_utils import get_dflash2_piecewise_token_sizes
+        # A stride equal to the cap adds no implicit intermediate buckets.
+        runtime = StandardDecoderPiecewiseGraphRuntime(
+            model, cap, token_stride=cap, exact_capture_tokens=get_dflash2_piecewise_token_sizes(cap))
+    else:
+        exact_capture_tokens = ()
+        if backend_config.moe_backend == 'deepgemm_mega_moe':
+            # Mixed DP steps include decode ranks with exact logical token extents.
+            exact_capture_tokens = tuple(cache_config.cudagraph_capture_batch_sizes or
+                                         _get_capture_batch_size_impl(cache_config.max_batches))
+        runtime = StandardDecoderPiecewiseGraphRuntime(model, cap, exact_capture_tokens=exact_capture_tokens)
 
     step_meta_plan = model.ctx_mgr.backend_step_meta_plan
     if not step_meta_plan.enable_piecewise_cuda_graph():

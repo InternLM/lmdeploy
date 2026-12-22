@@ -397,11 +397,10 @@ class ExecutorBase:
         rank."""
         if not self._will_capture_dflash2_piecewise():
             return 0
-        from lmdeploy.pytorch.backends.cuda.graph_runner.standard import get_capture_token_sizes
-        from lmdeploy.pytorch.spec_decode.dflash_utils import DFLASH2_PIECEWISE_EXACT_TOKENS
+        from lmdeploy.pytorch.spec_decode.dflash_utils import get_dflash2_piecewise_token_sizes
 
         cap = min(num_tokens, self.backend_config.piecewise_cudagraph_max_tokens)
-        sizes = get_capture_token_sizes(cap, DFLASH2_PIECEWISE_EXACT_TOKENS)
+        sizes = get_dflash2_piecewise_token_sizes(cap)
         # Each bucket owns its pool even while another bucket is replayed.
         # Budget BF16 residuals, their FP32 conversion and a second BF16
         # stream set. Also count embeddings, projection, normalization,

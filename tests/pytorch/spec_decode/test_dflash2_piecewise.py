@@ -127,7 +127,7 @@ def _inputs(rows):
 def test_mixed_round_and_full_graph_ownership(monkeypatch):
     obj, context = _runner(monkeypatch)
     sizes = obj.get_prefill_warmup_token_sizes()
-    assert sizes == [96, 112, 120, 128, *range(512, 8193, 512)]
+    assert sizes == [96, 112, 120, 128, 512, 1024, 2048, 4096, 8192]
     assert obj.get_capture_batch_sizes() == [1, 8, 16]
     manager = obj._piecewise_graph_manager
     runtime = manager._runtime
@@ -150,6 +150,8 @@ def test_mixed_round_and_full_graph_ownership(monkeypatch):
     context.is_dummy = False
     assert obj(**_inputs(8192)) == ('replay', 8192)
     assert obj(**_inputs(8191)) == 'eager'
+    assert obj(**_inputs(7680)) == 'eager'
+    assert obj(**_inputs(4096)) == ('replay', 4096)
     context.is_chunk_multimodal = True
     assert obj(**_inputs(8192)) == 'eager'
     context.is_chunk_multimodal = False
@@ -179,6 +181,15 @@ def test_mixed_round_and_full_graph_ownership(monkeypatch):
     with prefill_preparation_scope(), pytest.raises(RuntimeError, match='state written'):
         obj(**_inputs(128))
     assert manager.plan_count == 0
+
+
+def test_exact_non_power_of_two_cap(monkeypatch):
+    obj, context = _runner(monkeypatch, 5632)
+    sizes = obj.get_prefill_warmup_token_sizes()
+    assert sizes == [96, 112, 120, 128, 512, 1024, 2048, 4096, 5632]
+    for rows in (*sizes, 1536, 5631, 5633):
+        desc = obj._get_piecewise_graph_descriptor(context, _inputs(rows))
+        assert (desc.token_bucket if desc else None) == (rows if rows in sizes else None)
 
 
 def test_cap_and_tiny_decode_guard(monkeypatch):
@@ -213,7 +224,7 @@ def test_retained_pools_match_runner_buckets(monkeypatch, cap, prefill):
     obj, _ = _runner(monkeypatch, cap, prefill)
     sizes = obj.get_prefill_warmup_token_sizes()
     if cap == prefill == 16384:
-        assert len(sizes) == 36 and sum(sizes) == 270792
+        assert sizes == [96, 112, 120, 128, 512, 1024, 2048, 4096, 8192, 16384]
     executor = _executor(cap, prefill)
     reserved = executor._get_dflash2_runtime_size(prefill)
     executor.cache_config.dflash2_piecewise = False
@@ -230,13 +241,16 @@ def test_retained_pools_match_runner_buckets(monkeypatch, cap, prefill):
     assert executor._get_dflash2_runtime_size(prefill) == 0
 
 
-@pytest.mark.parametrize('cap,pool_mib,bridge_mib', [(8192, 16466, 192), (16384, 63798, 384)])
+@pytest.mark.parametrize('cap,pool_mib,bridge_mib', [(8192, 3840, 192), (16384, 7706, 384)])
 def test_five_tap_glm_graph_budget_covers_h200_pools(monkeypatch, cap, pool_mib, bridge_mib):
     monkeypatch.setattr(envs, 'skip_warmup', False)
     executor = _executor(cap, cap)
     executor.specdecode_config.target_layer_ids = [1, 3, 5, 7, 9]
-    # Private allocator segments and shared bridges exclude driver overhead.
-    assert executor._get_dflash2_piecewise_size(cap) >= (pool_mib + bridge_mib) << 20
+    # Sum the corresponding H200 private segments from the dense sweep,
+    # shared bridges and an allowance for driver overhead per plan.
+    obj, _ = _runner(monkeypatch, cap, cap)
+    plan_count = len(obj.get_prefill_warmup_token_sizes())
+    assert executor._get_dflash2_piecewise_size(cap) >= (pool_mib + bridge_mib + 20 * plan_count) << 20
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -263,7 +277,7 @@ def test_piecewise_memory_reserved_before_cache_sizing():
     executor = _executor(16384, 16384)
     cache = executor.cache_config
     plans = [_WorkerCachePlanSizes(target=2 << 20, spec=1 << 20)] * 2
-    free = [80 << 30, 32 << 30]
+    free = [80 << 30, 10 << 30]
     remaining = executor._reserve_runtime_mem(free, plans, None)
     assert cache.max_prefill_token_num == 8192
     expected = executor._get_dflash2_runtime_size(8192) + (8192 + 32) * 128000 * 2
@@ -310,7 +324,7 @@ def test_compact_state_preserves_prefill_when_reducing_graph_cap(monkeypatch):
     cache = executor.cache_config
     cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 8)
     plans = [_WorkerCachePlanSizes(target=2 << 20, spec=1 << 20)] * 2
-    free = [80 << 30, 32 << 30]
+    free = [80 << 30, 10 << 30]
     with pytest.raises(RuntimeError, match='Compact state.*piecewise_cudagraph_max_tokens'):
         executor._reserve_runtime_mem(free, plans, None)
     assert cache.max_prefill_token_num == 16384
@@ -319,7 +333,23 @@ def test_compact_state_preserves_prefill_when_reducing_graph_cap(monkeypatch):
     remaining = executor._reserve_runtime_mem(free, plans, None)
     executor._update_num_gpu_blocks(remaining, plans, None)
     assert cache.max_prefill_token_num == 16384
-    assert cache.num_gpu_blocks == 3441
+    assert cache.num_gpu_blocks == 422
+
+
+@pytest.mark.parametrize('cap,expected_blocks', [(8192, 6929), (16384, 5347)])
+def test_sparse_plans_fit_compact_state(monkeypatch, cap, expected_blocks):
+    from lmdeploy.pytorch.engine.executor.base import _WorkerCachePlanSizes
+
+    monkeypatch.setattr(envs, 'skip_warmup', False)
+    executor = _executor(cap, cap)
+    cache = executor.cache_config
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 8)
+    plans = [_WorkerCachePlanSizes(target=2 << 20, spec=1 << 20, compact_state=512 << 20)] * 2
+    free = executor._reserve_state_cache_mem([32 << 30] * 2, plans)
+    remaining = executor._reserve_runtime_mem(free, plans, None)
+    executor._update_num_gpu_blocks(remaining, plans, None)
+    assert cache.max_prefill_token_num == cap
+    assert cache.num_gpu_blocks == expected_blocks
 
 
 @pytest.mark.parametrize('lengths,decode,mixed,phase,packed', [

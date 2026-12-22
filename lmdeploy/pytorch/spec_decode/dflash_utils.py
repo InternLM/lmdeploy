@@ -6,8 +6,22 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..config import DistConfig
 
-# Common local K=7 verifier row counts, independent of full and draft graphs.
-DFLASH2_PIECEWISE_EXACT_TOKENS = (96, 112, 120, 128)
+
+def get_dflash2_piecewise_token_sizes(cap: int) -> tuple[int, ...]:
+    """Keep common K=7 verification sizes, power-of-two chunks and the exact
+    cap.
+
+    GLM cannot pad these projections. Capturing every 512-token multiple retains a private pool for each rarely matched
+    prefill remainder.
+    """
+    if cap <= 0:
+        return ()
+    sizes = [size for size in (96, 112, 120, 128) if size < cap]
+    chunk = 512
+    while chunk < cap:
+        sizes.append(chunk)
+        chunk *= 2
+    return (*sizes, cap)
 
 
 def _parse_layer_ids(value: Any) -> tuple[int, ...] | None:
