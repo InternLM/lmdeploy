@@ -357,6 +357,16 @@ def _rejection_sample_impl(
         BLOCK_SIZE=block_size,
     )
 
+    # Stream 1 and the decision to reject remain unchanged. The fused
+    # implementation handles only stream 2 for the no-draft-probs policy.
+    if (draft_probs is None and all_random and os.getenv('LMDEPLOY_ASCEND_FUSED_RECOVERY', '0') == '1'
+            and os.getenv('LMDEPLOY_ASCEND_PHILOX', '0') == '1'):
+        from lmdeploy.pytorch.kernels.ascend.ascendc.fused_recovery import try_recover
+
+        if try_recover(target_probs, draft_token_ids, rejected_positions, random_seeds, random_offsets,
+                       output_token_ids):
+            return output_token_ids
+
     recovery_positions = random_offsets + rejected_positions.clamp_min(0)
     uniform = rejection_uniform(random_seeds[:, None], recovery_positions[:, None],
                                 torch.arange(vocab_size, device=device), 2, dtype=torch.float32)
