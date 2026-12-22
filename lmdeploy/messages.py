@@ -481,8 +481,9 @@ class TurbomindEngineConfig:
 def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str | None, *,
                                     moe_tp_size: int | None) -> None:
     """Validate the requested or resolved SM90 MegaMoE topology."""
-    if device_type != 'cuda' or (dp, ep, tp) not in ((4, 4, 1), (8, 8, 1)):
-        raise ValueError('SM90 MegaMoE requires CUDA and either DP4 + EP4 + TP1 or DP8 + EP8 + TP1.')
+    if device_type != 'cuda' or (dp, ep, tp) not in ((4, 4, 1), (8, 8, 1), (4, 8, 2)):
+        raise ValueError('SM90 MegaMoE requires CUDA and either DP4 + EP4 + TP1 or DP8 + EP8 + TP1 '
+                         'or DP4 + EP8 + TP2.')
     # EP partitions whole routed experts. Their FP8 scales cannot be TP-sharded.
     if moe_tp_size not in (None, 1):
         raise ValueError('SM90 MegaMoE requires moe_tp_size=1 for unsharded routed experts.')
@@ -586,7 +587,8 @@ class PytorchEngineConfig:
         enable_microbatch: enable microbatch for specified model
         enable_eplb: enable eplb for specified model
         moe_backend: Routed MoE backend for GLM-5.3-Flash on SM90.
-            DeepGEMM MegaMoE supports TP1 with DP4 + EP4 or DP8 + EP8 on one node.
+            DeepGEMM MegaMoE supports DP4 + EP4 + TP1, DP8 + EP8 + TP1,
+            or DP4 + EP8 + TP2 on one node.
             Keep moe_tp_size unset or set it to 1. All participating GPUs need
             mutual CUDA peer access. DP4 was tested on four H200 GPUs (141 GB each).
             It places 72 routed experts per GPU, twice as many as DP8. Size the KV
