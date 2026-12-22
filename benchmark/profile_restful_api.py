@@ -23,6 +23,7 @@ import traceback
 import warnings
 from argparse import ArgumentParser
 from collections.abc import AsyncGenerator
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -1013,6 +1014,7 @@ async def benchmark(
     request_rate: float,
     disable_tqdm: bool,
     extra_request_body: dict[str, Any],
+    max_concurrency: int | None = None,
 ):
     if backend in ASYNC_REQUEST_FUNCS:
         request_func = ASYNC_REQUEST_FUNCS[backend]
@@ -1044,6 +1046,14 @@ async def benchmark(
 
     pbar = None if disable_tqdm else tqdm(total=len(input_requests))
 
+    # Request timers start after a slot is acquired, so the reported latencies
+    # exclude the time a request waits here on the client side
+    limiter = asyncio.Semaphore(max_concurrency) if max_concurrency else nullcontext()
+
+    async def limited_request_func(request_func_input: RequestFuncInput) -> RequestFuncOutput:
+        async with limiter:
+            return await request_func(request_func_input=request_func_input, pbar=pbar)
+
     benchmark_start_time = time.perf_counter()
     tasks: list[asyncio.Task] = []
     async for request in get_request(input_requests, request_rate):
@@ -1056,7 +1066,7 @@ async def benchmark(
             image_data=request.image_data,
             extra_request_body=extra_request_body,
         )
-        tasks.append(asyncio.create_task(request_func(request_func_input=request_func_input, pbar=pbar)))
+        tasks.append(asyncio.create_task(limited_request_func(request_func_input)))
     outputs: list[RequestFuncOutput] = await asyncio.gather(*tasks)
 
     if pbar is not None:
@@ -1075,6 +1085,7 @@ async def benchmark(
     print('\n{s:{c}^{n}}'.format(s=' Serving Benchmark Result ', n=50, c='='))
     print('{:<40} {:<10}'.format('Backend:', backend))
     print('{:<40} {:<10}'.format('Traffic request rate:', request_rate))
+    print('{:<40} {:<10}'.format('Max request concurrency:', max_concurrency or 'unlimited'))
     print('{:<40} {:<10}'.format('Successful requests:', metrics.completed))
     print('{:<40} {:<10.2f}'.format('Benchmark duration (s):', benchmark_duration))
     print('{:<40} {:<10}'.format('Total input tokens:', metrics.total_input))
@@ -1108,7 +1119,7 @@ async def benchmark(
             'backend', 'dataset_name', 'sharegpt_output_len', 'random_input_len', 'random_output_len',
             'random_range_ratio', 'request_rate', 'completed', 'total_input_tokens', 'total_output_tokens', 'duration',
             'request_throughput', 'input_throughput', 'output_throughput', 'mean_e2e_latency_ms', 'mean_ttft_ms',
-            'mean_tpot_ms', 'mean_itl_ms'
+            'mean_tpot_ms', 'mean_itl_ms', 'max_concurrency'
         ]
         result = {
             'backend': args.backend,
@@ -1129,6 +1140,7 @@ async def benchmark(
             'mean_ttft_ms': metrics.mean_ttft_ms,
             'mean_tpot_ms': metrics.mean_tpot_ms,
             'mean_itl_ms': metrics.mean_itl_ms,
+            'max_concurrency': max_concurrency,
         }
     else:
         print(f'Error running benchmark for request rate: {request_rate}')
@@ -1146,8 +1158,12 @@ async def benchmark(
 
     # Append results to a CSV file
     file_exists = os.path.isfile(output_file_name)
+    if file_exists:
+        # Follow the header of the existing file to keep its columns aligned
+        with open(output_file_name, newline='') as f:
+            FIELD_NAMES = next(csv.reader(f), FIELD_NAMES)
     with open(output_file_name, mode='a', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=FIELD_NAMES)
+        writer = csv.DictWriter(f, fieldnames=FIELD_NAMES, extrasaction='ignore')
         if not file_exists:
             writer.writeheader()
         writer.writerow(result)
@@ -1183,6 +1199,13 @@ async def benchmark(
         'median_e2e_latency_ms': metrics.median_e2e_latency_ms,
     }
     return result
+
+
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f'{value} is not a positive integer')
+    return number
 
 
 def parse_request_rate_range(request_rate_range):
@@ -1339,6 +1362,7 @@ def run_benchmark(args_: argparse.Namespace):
                 request_rate=args.request_rate,
                 disable_tqdm=args.disable_tqdm,
                 extra_request_body=extra_request_body,
+                max_concurrency=args.max_concurrency,
             ))
     else:
         # Benchmark multiple rps.
@@ -1356,6 +1380,7 @@ def run_benchmark(args_: argparse.Namespace):
                     request_rate=rate,
                     disable_tqdm=args.disable_tqdm,
                     extra_request_body=extra_request_body,
+                    max_concurrency=args.max_concurrency,
                 ))
 
 
@@ -1484,6 +1509,16 @@ if __name__ == '__main__':
         help='Number of requests per second. If this is inf, then all the '
         'requests are sent at time 0. Otherwise, we use Poisson process to '
         'synthesize the request arrival times. Default is inf.',
+    )
+    parser.add_argument(
+        '--max-concurrency',
+        type=positive_int,
+        default=None,
+        help='Maximum number of requests in flight at the same time. Requests '
+        'over the limit wait on the client side, and the wait is not included '
+        'in the reported latencies. It can be combined with --request-rate, '
+        'in which case the actual rate may be lower than requested. Default '
+        'is no limit.',
     )
     parser.add_argument('--seed', type=int, default=1, help='The random seed.')
     parser.add_argument(
