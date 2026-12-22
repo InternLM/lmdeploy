@@ -222,6 +222,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         self._loaded_weight_names = set()
         if missing := expected - seen:
             raise ValueError(f'DFlash2 missing required weights: {sorted(missing)}')
+        super().process_weights_after_loading()
 
 
 class DFlash2SelectorGraph:

@@ -22,11 +22,11 @@ def test_sm90_mega_moe_backend_is_passed_to_the_model_builder(backend, size):
 
 
 @pytest.mark.parametrize('change', [
-    dict(dp=1), dict(dp=4), dict(ep=4), dict(dp=2, ep=2), dict(tp=2), dict(dp=4, ep=4, tp=2), dict(device_type='maca'),
+    dict(dp=1), dict(dp=4), dict(ep=4), dict(tp=2), dict(dp=4, ep=4, tp=2), dict(device_type='maca'),
 ])
 def test_sm90_mega_moe_rejects_an_incompatible_topology(change):
     config = dict(dp=8, ep=8, tp=1, moe_backend='deepgemm_mega_moe') | change
-    with pytest.raises(ValueError, match=r'DP4 \+ EP4 \+ TP1 or DP8 \+ EP8 \+ TP1'):
+    with pytest.raises(ValueError, match='CUDA BF16' if 'device_type' in change else r'DP \* TP = EP'):
         PytorchEngineConfig(**config)
 
 
@@ -379,7 +379,7 @@ def test_model_workspace_build_uses_configured_limits(monkeypatch, size, prefill
         return runner
 
     monkeypatch.setattr(mega_moe, 'Sm90MegaMoE', allocate)
-    runner = mega_moe.build_sm90_mega_moe(model, torch.bfloat16, torch.device('cuda'), build)
+    runner = mega_moe.build_sm90_mega_moe(model, torch.bfloat16, torch.device('cuda'), build, layout='block_fp8')
     assert allocated == capacities
     assert build.max_prefill_token_num == prefill_limit
     if prefill_limit > capacities[-1]:

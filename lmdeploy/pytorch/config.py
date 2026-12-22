@@ -210,6 +210,9 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    # Per-request logical capacity. CUDA graphs need this separately from the
+    # global GPU-block pool when sizing fixed V4 speculative workspaces.
+    max_session_len: int | None = None
 
     def __post_init__(self):
         """Post init."""
@@ -636,6 +639,10 @@ class ModelConfig:
     use_flash_mla: bool = False
     mla_kv_cache_dtype: str | None = None
     mla_index_topk: int | None = None
+    # DeepSeek-V4 separates the model-visible local window from the physical
+    # ring capacity reserved for an in-flight speculative verify block.
+    v4_ring_storage_capacity: int | None = None
+
     # Custom indexers (e.g. GLM KPool) can use the packed MLA cache without NSA.
     supports_mla_fp8_cache: bool = False
     # Custom sparse indexers also need score memory without selecting NSA.
@@ -985,6 +992,7 @@ class DSparkConfig:
     draft_vocab_size: int
     markov_rank: int
     markov_head_type: str
+    bundled_draft: bool
     enable_confidence_head: bool
     confidence_head_with_markov: bool
     dynamic_verify_policy: str = 'fixed'
@@ -1016,10 +1024,11 @@ class SpecDecodeConfig:
         hf_overrides: dict[str, Any] = None,
         dist_config: DistConfig = None,
     ):
-        if method == 'dspark' and not model:
-            raise ValueError('DSpark requires an explicit external draft model; bundled drafts are not supported.')
+        if method == 'dspark' and not model and not target_model:
+            raise ValueError('DSpark requires an explicit external draft model or a bundled DeepSeek-V4 target.')
         block_draft_archs = {'dflash': (['DFlashDraftModel'], ['DFlash2DraftModel']),
-                             'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'])}.get(method)
+                             'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'],
+                                        ['DeepseekV4ForCausalLMDSpark'])}.get(method)
         if block_draft_archs is not None:
             if target_cache_cfg.device_type != 'cuda':
                 raise ValueError(f'{method} requires CUDA for draft context KV materialization; '
@@ -1036,11 +1045,14 @@ class SpecDecodeConfig:
                                                    dist_config=dist_config,
                                                    is_draft_model=True,
                                                    spec_method=method,
+                                                   num_spec_tokens=num_speculative_tokens,
                                                    block_size=target_cache_cfg.block_size,
                                                    model_format=None if method == 'dflash' else model_format,
                                                    hf_overrides=None if method == 'dflash' else hf_overrides,
                                                    device_type=target_cache_cfg.device_type,
                                                    )
+        if method == 'dspark' and not model and model_config.hf_config.architectures != ['DeepseekV4ForCausalLMDSpark']:
+            raise ValueError('DSpark requires an explicit external draft model for non-bundled targets.')
         if block_draft_archs is not None and model_config.hf_config.architectures not in block_draft_archs:
             raise ValueError(f'{method} requires draft architecture {block_draft_archs}; '
                              f'got {model_config.hf_config.architectures!r}.')
@@ -1145,6 +1157,7 @@ class SpecDecodeConfig:
             cache_config = CacheConfig(max_batches=target_cache_cfg.max_batches,
                                        dcp=dist_config.dcp,
                                        block_size=target_cache_cfg.block_size,
+                                       max_session_len=target_cache_cfg.max_session_len,
                                        kernel_block_size=target_cache_cfg.kernel_block_size,
                                        num_cpu_blocks=target_cache_cfg.num_cpu_blocks,
                                        num_gpu_blocks=target_cache_cfg.num_gpu_blocks,
@@ -1154,6 +1167,19 @@ class SpecDecodeConfig:
                                        device_type=target_cache_cfg.device_type,
                                        quant_policy=target_cache_cfg.quant_policy,
                                        migration_backend=target_cache_cfg.migration_backend)
+            if dspark_config is not None and dspark_config.bundled_draft and (
+                    target_cache_cfg.enable_prefix_caching or target_cache_cfg.use_mooncake_store):
+                # Target checkpoint IDs also address the bundled draft's state
+                # snapshots. The target trie remains the sole slot owner.
+                cache_config.num_state_caches = target_cache_cfg.num_state_caches
+                cache_config.prefix_cache_state_budget = target_cache_cfg.prefix_cache_state_budget
+                if target_cache_cfg.use_mooncake_store and cache_config.num_state_caches is None:
+                    # Draft has no connector of its own, but its slot namespace
+                    # must include the target producer's reserved snapshot tail.
+                    transfer = target_cache_cfg.kv_transfer_config
+                    tail = target_cache_cfg.mooncake_state_save_slots if transfer.is_kv_producer else 0
+                    cache_config.num_state_caches = (target_cache_cfg.max_batches + 2
+                                                     + target_cache_cfg.prefix_cache_state_budget + tail)
         obj = cls(
             model=draft_model,
             method=method,

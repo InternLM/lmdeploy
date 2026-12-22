@@ -591,6 +591,8 @@ class BuildModelContext:
     spec_model_ctx: SpecModelBuildContext = field(default_factory=SpecModelBuildContext)
     replayssm_buffer_len: int = 16
     moe_backend: str = 'default'
+    # dataclasses.replace preserves the same runner for the bundled draft.
+    mega_moe: Any = field(default=None, repr=False, compare=False)
     max_prefill_token_num: int = 0
 
     @property

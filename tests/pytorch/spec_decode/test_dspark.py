@@ -380,7 +380,7 @@ def test_validate_native_dspark_target_contract(target_config, match):
         vocab_size=100 if target_config.vocab_size != 99 else None,
         num_target_layers=4,
     )
-    resolved = SimpleNamespace(mask_token_id=99)
+    resolved = SimpleNamespace(mask_token_id=99, bundled_draft=False)
     with pytest.raises(ValueError, match=match):
         validate_dspark_target_config(draft, target_config, resolved)
 
@@ -692,19 +692,7 @@ def test_dspark_without_external_draft_fails_before_model_config(monkeypatch, mo
 
     monkeypatch.setattr(ModelConfig, 'from_pretrained', unexpected_model_config)
     with pytest.raises(ValueError, match='explicit external draft model'):
-        SpecDecodeConfig.from_config('dspark', 3, model, None, target_model='target')
-
-
-@pytest.mark.parametrize('schema', [
-    dict(model_type='deepseek_v4', dspark_block_size=8),
-    dict(model_type='deepseek_v4', dspark_config={'block_size': 8}),
-])
-def test_dspark_rejects_v4_draft_and_target(schema):
-    v4 = SimpleNamespace(**schema)
-    with pytest.raises(ValueError, match='does not support DeepSeek-V4 or bundled drafts'):
-        prepare_dspark_hf_config(v4)
-    with pytest.raises(ValueError, match='does not support DeepSeek-V4 or bundled drafts'):
-        validate_dspark_target_config(_raw_config(), v4, None)
+        SpecDecodeConfig.from_config('dspark', 3, model, None, target_model=None)
 
 
 @pytest.mark.parametrize('field,value', [

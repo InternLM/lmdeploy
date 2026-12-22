@@ -581,12 +581,9 @@ class PytorchEngineConfig:
             it to True if you want to update weights after create the pipeline
         enable_microbatch: enable microbatch for specified model
         enable_eplb: enable eplb for specified model
-        moe_backend: Routed MoE backend for GLM-5.3-Flash on SM90.
-            DeepGEMM MegaMoE supports TP1 with DP4 + EP4 or DP8 + EP8 on one node.
-            Keep moe_tp_size unset or set it to 1. All participating GPUs need
-            mutual CUDA peer access. DP4 was tested on four H200 GPUs (141 GB each).
-            It places 72 routed experts per GPU, twice as many as DP8. Size the KV
-            cache for the available memory.
+        moe_backend: Routed MoE backend for compatible block-FP8 or packed-FP4 experts on SM90.
+            Block-FP8 uses DP4 or DP8 with TP1; packed-FP4 requires DP * TP = EP.
+            Keep routed experts unsharded and provide mutual GPU peer access.
         enable_metrics: enable metrics system
         role: role of engin, options: ['Hybrid', 'Prefill',
             'Decode']. Default to `EngineRole.Hybrid`.
@@ -683,9 +680,17 @@ class PytorchEngineConfig:
         """Check input validation."""
         if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
             raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
-        if self.moe_backend != 'default':
-            validate_sm90_mega_moe_topology(self.dp, self.ep, self.tp, self.device_type,
-                                            moe_tp_size=self.moe_tp_size)
+        if self.moe_backend == 'deepgemm_mega_moe':
+            if self.ep <= 1:
+                raise ValueError('SM90 MegaMoE requires EP > 1.')
+            if self.dp < 1 or self.dp * self.tp != self.ep:
+                raise ValueError('SM90 MegaMoE requires DP * TP = EP.')
+            if self.device_type != 'cuda' or self.dtype == 'float16':
+                raise ValueError('SM90 MegaMoE requires CUDA BF16.')
+            if self.dcp != 1 or self.enable_eplb or self.enable_microbatch:
+                raise ValueError('SM90 MegaMoE requires DCP1 without EPLB or microbatch overlap.')
+            if self.moe_tp_size not in (None, 1):
+                raise ValueError('SM90 MegaMoE requires moe_tp_size=1 for unsharded routed experts.')
         if self.kernel_block_size == -1:
             self.kernel_block_size = self.block_size
         assert self.dtype in ['auto', 'float16', 'bfloat16']

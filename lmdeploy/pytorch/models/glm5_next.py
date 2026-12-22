@@ -1623,7 +1623,8 @@ class Glm5NextModel(nn.Module):
         if build_ctx.moe_backend != 'default':
             from lmdeploy.pytorch.backends.cuda.moe.mega_moe import build_sm90_mega_moe
 
-            self.mega_moe = build_sm90_mega_moe(config, dtype, device, build_ctx)
+            self.mega_moe = build_sm90_mega_moe(config, dtype, device, build_ctx, layout='block_fp8')
+            build_ctx.mega_moe = self.mega_moe
         self.layers = nn.ModuleList([
             Glm5NextDecoderLayer(config, layer_idx, dtype=dtype, device=device, mega_moe=self.mega_moe)
             for layer_idx in range(config.num_hidden_layers)

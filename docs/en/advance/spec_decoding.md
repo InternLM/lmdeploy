@@ -226,6 +226,29 @@ the producer and consumer `kv_connector_extra_config`, for example `{"model_name
 not the HTTP model name; its default is the basename of the resolved target path. Change the prefix when either
 checkpoint changes. The target/draft configurations and cache layouts must also match.
 
+### DeepSeek-V4 bundled draft
+
+The bundled V4 draft supports local GPU prefix caching only. Mooncake Store is rejected at initialization, even if local prefix caching is disabled.
+
+DeepSeek-V4-Flash-0731 includes DSpark draft weights under `mtp.*`. Omit the draft model argument to use
+the same checkpoint. Local aligned prefix caching supports both TP4 and DP/EP with attention TP=1.
+
+```shell
+lmdeploy serve api_server deepseek-ai/DeepSeek-V4-Flash-0731 \
+  --backend pytorch --tp 4 \
+  --speculative-algorithm dspark --speculative-num-draft-tokens 3 \
+  --enable-prefix-caching
+```
+
+Optional V4 Flash routed experts: add `--ep 4 --moe-backend deepgemm_mega_moe` to the TP4 example
+above, or replace `--tp 4` with `--tp 1 --dp 4 --ep 4 --moe-backend deepgemm_mega_moe`.
+Use one SM90 node, BF16 activations, native FP4 experts, and a compatible `deep_gemm_mega`
+SM90 FP8×FP4 build with its JIT toolchain (tested with NVCC 13.2 and CCCL). The backend
+requires EP > 1, DP × TP = EP, and 256 experts evenly divisible by EP.
+All ranks must share a peer-accessible node. TP shards attention, not individual experts.
+DCP, EPLB and microbatch overlap are unsupported. The shared expert stays on the native path.
+Omit the flag to retain Triton. The same backend selects a fused shared expert for supported block-FP8 layouts.
+
 ### DFlash2 (PyTorch, experimental)
 
 DFlash2 uses the same `method='dflash'` / `--speculative-algorithm dflash`
