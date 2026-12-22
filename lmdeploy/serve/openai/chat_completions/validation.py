@@ -14,6 +14,8 @@ def check_request(request: ChatCompletionRequest,
                   server_context,
                   json_request: dict | None = None) -> str:
     """Validate chat-completion options and fan-out compatibility."""
+    if request.image_tokens_expanded and (request.messages or not request.input_ids or not request.image_data):
+        return 'image_tokens_expanded requires non-empty input_ids and image_data only'
     engine_config = server_context.engine_config
     session_manager = server_context.session_manager
     try:
