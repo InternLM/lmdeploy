@@ -15,16 +15,28 @@ from lmdeploy.pytorch.nn.moe.blocked_fp8 import LinearWeightsBlockedF8
 
 
 @pytest.mark.parametrize('backend', ['default', 'deepgemm_mega_moe'])
-def test_sm90_mega_moe_backend_is_passed_to_the_model_builder(backend):
-    cfg = PytorchEngineConfig(dp=8, ep=8, tp=1, moe_backend=backend)
+@pytest.mark.parametrize('size', [4, 8])
+def test_sm90_mega_moe_backend_is_passed_to_the_model_builder(backend, size):
+    cfg = PytorchEngineConfig(dp=size, ep=size, tp=1, moe_backend=backend)
     assert ConfigBuilder.build_backend_config(cfg).moe_backend == backend
 
 
-@pytest.mark.parametrize('change', [dict(dp=1), dict(ep=4), dict(tp=2), dict(device_type='maca')])
+@pytest.mark.parametrize('change', [
+    dict(dp=1), dict(dp=4), dict(ep=4), dict(dp=2, ep=2), dict(tp=2), dict(dp=4, ep=4, tp=2), dict(device_type='maca'),
+])
 def test_sm90_mega_moe_rejects_an_incompatible_topology(change):
     config = dict(dp=8, ep=8, tp=1, moe_backend='deepgemm_mega_moe') | change
-    with pytest.raises(ValueError, match=r'DP8 \+ EP8 \+ TP1'):
+    with pytest.raises(ValueError, match=r'DP4 \+ EP4 \+ TP1 or DP8 \+ EP8 \+ TP1'):
         PytorchEngineConfig(**config)
+
+
+@pytest.mark.parametrize('size', [4, 8])
+def test_sm90_mega_moe_requires_unsharded_routed_experts(size):
+    with pytest.raises(ValueError, match='moe_tp_size=1'):
+        PytorchEngineConfig(dp=size, ep=size, tp=1, moe_tp_size=2, moe_backend='deepgemm_mega_moe')
+    cfg = PytorchEngineConfig(dp=size, ep=size, tp=1, mlp_tp_size=size, moe_tp_size=1,
+                              moe_backend='deepgemm_mega_moe')
+    assert ConfigBuilder.build_dist_config(cfg).mlp_tp == size
 
 
 @pytest.mark.parametrize('backend', ['flashinfer_mega_moe', 'unknown'])
@@ -60,17 +72,19 @@ def test_interleaved_gate_up_loads_only_the_updated_expert_shard():
     assert scales.tolist() == [[[0.], [0.]], [[5.], [7.]]]
 
 
-@pytest.mark.parametrize(('decoding', 'counts', 'budget', 'expected'), [
-    (True, (8,) * 8, 8192, 32),
-    (True, (32,) * 8, 16, 32),  # verify capacity is independent of prefill
-    (False, (0,) * 7 + (32,), 8192, 32),
-    (False, (4,) * 7 + (33,), 8192, 8192),
-    (False, (8192,) * 8, 8192, 8192),
-    (False, (4,) * 7 + (4097,), 4096, None),  # reduced after workspace allocation
-    (False, (4,) * 7 + (17,), 16, None),
-    (False, None, 8192, None),
+@pytest.mark.parametrize('size', [4, 8])
+@pytest.mark.parametrize(('decoding', 'rows', 'last', 'budget', 'expected'), [
+    (True, 8, 8, 8192, 32),
+    (True, 32, 32, 16, 32),  # verify capacity is independent of prefill
+    (False, 0, 32, 8192, 32),
+    (False, 4, 33, 8192, 8192),
+    (False, 8192, 8192, 8192, 8192),
+    (False, 4, 4097, 4096, None),  # reduced after workspace allocation
+    (False, 4, 17, 16, None),
+    (False, None, None, 8192, None),
 ])
-def test_common_workspace_selection(decoding, counts, budget, expected):
+def test_common_workspace_selection(size, decoding, rows, last, budget, expected):
+    counts = None if rows is None else (rows,) * (size - 1) + (last,)
     runner = object.__new__(Sm90MegaMoE)
     runner.capacity = 32
     runner.prefill_runner = SimpleNamespace(capacity=8192)
@@ -321,17 +335,31 @@ def test_symmetric_workspaces_release_all_views_and_restore_in_order(monkeypatch
     assert decode.workspace is not None and prefill.workspace is not None
 
 
-@pytest.mark.parametrize(('prefill_limit', 'capacities'), [
-    (8193, [144, 8193]), (64, [144]), (261120, [144, 261120]), (262144, [144, 261120]),
+@pytest.mark.parametrize(('size', 'device', 'moe_tp'), [
+    (2, 'cuda', 1), (4, None, 1), (4, 'cpu', 1), (4, 'cuda', 4),
 ])
-def test_model_workspace_build_uses_configured_limits(monkeypatch, prefill_limit, capacities):
+def test_model_builder_rejects_invalid_topology_before_cuda(monkeypatch, size, device, moe_tp):
+    from lmdeploy.pytorch.backends.cuda.moe import mega_moe
+
+    ctx = SimpleNamespace(dist_config=SimpleNamespace(dp=size, ep=size, tp=1, moe_tp=moe_tp))
+    monkeypatch.setattr(mega_moe, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda *_: pytest.fail('unexpected CUDA query'))
+    with pytest.raises(ValueError, match='SM90 MegaMoE requires'):
+        mega_moe.build_sm90_mega_moe(None, torch.bfloat16, device, None)
+
+
+@pytest.mark.parametrize(('size', 'prefill_limit', 'capacities'), [
+    (4, 8193, [160, 8193]), (4, 64, [160]), (4, 262144, [160, 261120]),
+    (8, 8193, [144, 8193]), (8, 64, [144]), (8, 261120, [144, 261120]), (8, 262144, [144, 261120]),
+])
+def test_model_workspace_build_uses_configured_limits(monkeypatch, size, prefill_limit, capacities):
     from lmdeploy.pytorch import model_inputs
     from lmdeploy.pytorch.backends.cuda.moe import mega_moe
 
-    dist_config = SimpleNamespace(dp=8, ep=8, tp=1)
+    dist_config = SimpleNamespace(dp=size, ep=size, tp=1, moe_tp=1)
     ctx = SimpleNamespace(dist_config=dist_config, ep_gpu_group=object())
     monkeypatch.setattr(mega_moe, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
-    monkeypatch.setattr(model_inputs.dist, 'get_ep_world_rank', lambda: (8, 0))
+    monkeypatch.setattr(model_inputs.dist, 'get_ep_world_rank', lambda: (size, 0))
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (9, 0))
     model = SimpleNamespace(hidden_size=4096, moe_intermediate_size=2048, n_routed_experts=288,
                             num_experts_per_tok=8, n_shared_experts=1)
@@ -355,10 +383,10 @@ def test_model_workspace_build_uses_configured_limits(monkeypatch, prefill_limit
     assert allocated == capacities
     assert build.max_prefill_token_num == prefill_limit
     if prefill_limit > capacities[-1]:
-        # Rotate the single large prefill among eight EP ranks. Even a local
+        # Rotate the single large prefill among EP ranks. Even a local
         # decode/dummy rank must select the same collective as its peers.
-        for large_rank in range(8):
-            counts = [4] * 8
+        for large_rank in range(size):
+            counts = [4] * size
             ctx = SimpleNamespace(global_is_decoding=lambda: False, dp_meta=DPMeta(dp_token_counts=counts),
                                   cache_config=SimpleNamespace(max_prefill_token_num=prefill_limit))
             counts[large_rank] = capacities[-1]
@@ -388,7 +416,8 @@ def test_piecewise_expert_boundary_uses_logical_rows(monkeypatch):
             torch.testing.assert_close(raw, padded[:n])
 
 
-def test_eager_warmup_uses_calibrated_prefill_budget(monkeypatch):
+@pytest.mark.parametrize('size', [4, 8])
+def test_eager_warmup_uses_calibrated_prefill_budget(monkeypatch, size):
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     counts = []
@@ -399,8 +428,8 @@ def test_eager_warmup_uses_calibrated_prefill_budget(monkeypatch):
     agent = SimpleNamespace(patched_model=SimpleNamespace(get_prefill_warmup_token_sizes=lambda: []),
                             cache_config=SimpleNamespace(max_batches=32, max_prefill_token_num=16),
                             backend_config=SimpleNamespace(moe_backend='deepgemm_mega_moe'),
-                            dist_config=SimpleNamespace(dp=8, world_size=8),
+                            dist_config=SimpleNamespace(dp=size, world_size=size),
                             _make_prefill_warmup_inputs=make_inputs, _forward_impl=lambda inputs: None)
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
     BaseModelAgent._warmup_prefill(agent)
-    assert counts == [[16] * 8]
+    assert counts == [[16] * size]

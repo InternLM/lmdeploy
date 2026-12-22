@@ -1,0 +1,3 @@
+# Official Linux x86-64 release wheel.
+lmdeploy-router @ https://github.com/DeepLink-org/router/releases/download/v0.1.2/lmdeploy_router-0.1.2-py3-none-linux_x86_64.whl \
+    --hash=sha256:504e7c1e891178afced73c27ba17194f27b95598a12978dd67dcdbffe52ebc7c

@@ -203,6 +203,10 @@ class AsyncEngine:
             raise ValueError(f'unsupported backend {backend}')
         self.backend_config = self.engine.engine_config
         self.speculative_config = speculative_config
+        # Empty init blocks inference but still builds the model on device.
+        # Only a completed sleep can be retried without offloading again.
+        self._initial_offload_pending = backend_config.empty_init
+        self._sleep_request: tuple[int, str | None] | None = None
         self.is_sleeping = backend_config.empty_init
         self.sleeping_tags: set[str] = set() if not backend_config.empty_init else {'weights', 'kv_cache'}
         logger.info(f'updated backend_config={self.backend_config}')
@@ -397,22 +401,42 @@ class AsyncEngine:
         await self.session_mgr.async_abort_all()
         logger.info('stopped all sessions')
 
-    async def sleep(self, level: int = 1):
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep the model.
 
         Args:
             level (int): The sleep level. Level 1 sleep will offload the model
                 weights and discard the kv cache. Level 2 sleep will
                 discard both the model weights and the kv cache.
+            weight_version (str): Expected committed Store version to retain at level 1.
         """
+        if weight_version is not None:
+            if level != 1 or not weight_version:
+                raise RequestError(ErrorCode.INVALID_REQUEST, 'weight_version requires level 1 and a non-empty value.')
+            if self.backend != 'pytorch' or not await self.engine.can_reuse_weight_version(weight_version):
+                raise RequestError(ErrorCode.REQUEST_CONFLICT,
+                                   'Expected weight version is not committed on every worker.')
         if self.backend == 'pytorch':
             if error := await self.engine.get_sleep_error(level):
                 raise RequestError(ErrorCode.UNSUPPORTED_FEATURE, error)
+            # DP workers wait for wakeup after a successful sleep. A retry
+            # must not wait for a second sleep signal under the lifecycle lock.
+            if self.sleeping_tags == {'weights', 'kv_cache'} and not self._initial_offload_pending:
+                if self._sleep_request == (level, weight_version):
+                    return
+                raise RequestError(ErrorCode.REQUEST_CONFLICT, 'Wake up before changing the sleep request.')
+            if self.sleeping_tags == {'kv_cache'} and self.backend_config.dp > 1:
+                raise RequestError(ErrorCode.REQUEST_CONFLICT, 'Wake up the DP KV cache before sleeping again.')
+        self._initial_offload_pending = False
         self.is_sleeping = True
         self.sleeping_tags = {'weights', 'kv_cache'}
         try:
             await self.stop_all_session()
-            await self.engine.sleep(level)
+            if weight_version is None:
+                await self.engine.sleep(level)
+            else:
+                await self.engine.sleep(level, weight_version=weight_version)
+            self._sleep_request = (level, weight_version)
         except BaseException:
             # RPC errors do not preserve the backend exception type. Only its
             # authoritative state can distinguish a rejected drain from partial sleep.
@@ -440,6 +464,7 @@ class AsyncEngine:
             logger.warning(f'some tag in {tags} not in sleeping tags {self.sleeping_tags}')
             return
         self.engine.wakeup(tags)
+        self._sleep_request = None
         # for TM backend, sleep/wakeup will reset gateway, therefore we need to rebuild instances
         if self.backend == 'turbomind' and 'kv_cache' in tags:
             self.session_mgr.build_request_handle_pool(self.engine, self.backend_config.max_batch_size)
