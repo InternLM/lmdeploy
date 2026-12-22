@@ -234,7 +234,11 @@ class AsyncEngine:
 
     def close(self):
         self.session_mgr.clear()
-        self.engine.close()
+        try:
+            self.engine.close()
+        finally:
+            if isinstance(getattr(self, 'prompt_processor', None), MultimodalProcessor):
+                self.prompt_processor.close()
 
     def __enter__(self):
         return self
