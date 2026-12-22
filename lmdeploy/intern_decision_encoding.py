@@ -22,6 +22,7 @@ from typing import Any, NamedTuple
 logger = logging.getLogger('lmdeploy')
 
 DECISION_TOKEN = '<decision>'
+OPTION_TOKEN = '<decision_option>'
 ANSWER_SYMBOLS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 SYSTEM_PROMPT = ('You are a careful decision assistant. Use the state and decision schema in '
                  'the user message to make the requested decisions. For every field, choose '
@@ -62,7 +63,8 @@ def validate_noncausal_backend(config, *, device_type: str, dcp: int) -> None:
     sequence scoring."""
     if device_type != 'cuda' or dcp != 1:
         raise ValueError('noncausal_full_attention requires CUDA and dcp=1')
-    if config.enable_prefix_caching or config.kv_transfer_config is not None:
+    transfer = config.kv_transfer_config
+    if config.enable_prefix_caching or (transfer is not None and transfer.is_kv_transfer_instance):
         raise ValueError('noncausal_full_attention requires enable_prefix_caching=False and no KV connector')
 
 
@@ -143,7 +145,8 @@ def answer_options(question: Mapping[str, Any]) -> list[AnswerOption]:
     raise ValueError(f"unsupported question type: {kind!r}")
 
 
-def compile_row(row: Mapping[str, Any], *, answer_symbols: tuple[str, ...] | str | None = None) -> CompiledExample:
+def compile_row(row: Mapping[str, Any], *, answer_symbols: tuple[str, ...] | str | None = None,
+                reserve_option_token: bool = False) -> CompiledExample:
     active_symbols = ANSWER_SYMBOLS if answer_symbols is None else answer_symbols
     questions = row.get('questions')
     if not isinstance(questions, Mapping) or not questions:
@@ -174,7 +177,7 @@ def compile_row(row: Mapping[str, Any], *, answer_symbols: tuple[str, ...] | str
                  '## State\n'
                  f"{state}\n"
                  '## Decision schema\n' + '\n'.join(schema_lines))
-    if DECISION_TOKEN in user_text or any(DECISION_TOKEN in field for field in fields):
+    if DECISION_TOKEN in user_text or (reserve_option_token and OPTION_TOKEN in user_text):
         raise ReservedDecisionMarkerError('Reserved decision marker appears in input evidence')
     skeleton = json.dumps(dict.fromkeys(fields, DECISION_TOKEN), ensure_ascii=False, indent=4)
     images = row.get('images', [])

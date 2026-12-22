@@ -93,15 +93,15 @@ def prepare_decision_images(image_inputs, *, allowed_media_domains=None):
                 else:
                     images[url] = load_from_url(url, loader, allowed_media_domains=allowed_media_domains,
                                                 max_download_bytes=loader.max_bytes)
-            except (ValueError, RequestException) as exc:
+                image = images[url]
+                images[url] = resize_image(image, len(image_inputs))
+                if images[url] is not image:
+                    image.close()
+            except (ValueError, RequestException, AssetError) as exc:
                 if isinstance(exc, RequestException):
                     exc = ValueError('Could not download image.')
                 raise ValidationError.from_exception_data('DecisionInputImage', [dict(
                     type='value_error', loc=location, ctx={'error': exc})]) from exc
-        for url, image in images.items():
-            images[url] = resized = resize_image(image, len(image_inputs))
-            if resized is not image:
-                image.close()
     except BaseException:
         for image in images.values():
             image.close()

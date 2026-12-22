@@ -22,6 +22,7 @@ Use [Sage-Decision-1.5-9B](https://huggingface.co/internlm/Sage-Decision-1.5-9B)
 `intern_decision_attention` key support `noncausal_full_attention`. Only full attention becomes bidirectional.
 GDN stays causal. Checkpoints without either key keep v1 behavior. Keep the checkpoint's `inference.py` or set `--decision-temperature 1.13924391` for the 9B model.
 
+Bidirectional scoring requires the checkpoint's HF chat template. Leave `--chat-template` unset.
 Disable prefix caching and external KV connectors for bidirectional checkpoints. The entire prompt after image
 expansion must fit in one prefill. To accept up to 32,768 input tokens, use
 `--session-len 32769 --max-prefill-token-num 32768`. The server requires the input length to be strictly less

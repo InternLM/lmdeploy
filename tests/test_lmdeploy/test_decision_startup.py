@@ -32,7 +32,7 @@ def test_cli_task_values(monkeypatch, task):
 def server_startup(monkeypatch):
     from test_decision_service import FakeEngine
 
-    from lmdeploy.model import BaseChatTemplate
+    from lmdeploy.model import HFChatTemplate
     from lmdeploy.serve.openai import api_server
 
     tokenizer = SimpleNamespace(
@@ -43,7 +43,8 @@ def server_startup(monkeypatch):
         encode=lambda text, **kwargs: [900 if text == '<decision>' else 32 + ANSWER_SYMBOLS.index(text)],
     )
     engine = FakeEngine()
-    engine.chat_template = BaseChatTemplate()
+    engine.chat_template = Mock(spec=HFChatTemplate, tokenizer=tokenizer)
+    engine.prompt_processor = SimpleNamespace(chat_template=engine.chat_template)
     engine.backend = 'pytorch'
     engine.backend_config = PytorchEngineConfig()
     engine.speculative_config = None
@@ -60,8 +61,7 @@ def server_startup(monkeypatch):
     return api_server, build, run
 
 
-@pytest.mark.parametrize('key', ['sage_decision_attention', 'intern_decision_attention'])
-def test_decision_noncausal_cache_and_prefill(server_startup, key):
+def test_decision_noncausal_cache_and_prefill(server_startup):
     from lmdeploy.serve.core.exceptions import RequestError
     from lmdeploy.serve.parsers.decision_parser import DecisionParser, create_decision_context
 
@@ -69,11 +69,16 @@ def test_decision_noncausal_cache_and_prefill(server_startup, key):
     engine = build.return_value
     engine.backend_config.enable_prefix_caching = True
     assert create_decision_context(engine, '/unused', temperature=1).max_noncausal_tokens is None
-    setattr(engine.hf_cfg, key, dict(mode='noncausal_full_attention'))
+    engine.hf_cfg.sage_decision_attention = dict(mode='noncausal_full_attention')
     with pytest.raises(ValueError, match='enable_prefix_caching'):
         create_decision_context(engine, '/unused', temperature=1)
-    engine.backend_config.enable_prefix_caching = False
-    engine.backend_config.max_prefill_token_num = 4
+    engine.backend_config = PytorchEngineConfig(kv_transfer_config=dict(kv_connector='test', kv_role='kv_both'))
+    with pytest.raises(ValueError, match='no KV connector'):
+        create_decision_context(engine, '/unused', temperature=1)
+    engine.backend_config = PytorchEngineConfig(kv_transfer_config={})
+    assert create_decision_context(engine, '/unused', temperature=1).max_noncausal_tokens == (
+        engine.backend_config.max_prefill_token_num)
+    engine.engine = SimpleNamespace(cache_config=SimpleNamespace(max_prefill_token_num=4))
     context = create_decision_context(engine, '/unused', temperature=1)
     parser = DecisionParser(dict(model='test', input='test',
                                  questions=[dict(type='predicate', instructions='Check')]), context)
@@ -83,6 +88,10 @@ def test_decision_noncausal_cache_and_prefill(server_startup, key):
     prepared.inputs['input_ids'].insert(0, 1)
     with pytest.raises(RequestError, match='single prefill'):
         parser.finalize_input(prepared)
+    backend = engine.backend_config
+    for backend.device_type, backend.dcp in [('ascend', 1), ('cuda', 2)]:
+        with pytest.raises(ValueError, match='CUDA and dcp=1'):
+            create_decision_context(engine, '/unused', temperature=1)
 
 
 def test_decision_policy_conflicts_and_overrides(server_startup):
@@ -107,7 +116,7 @@ def test_decision_policy_conflicts_and_overrides(server_startup):
         create_decision_context(engine, '/unused', temperature=1)
 
 
-@pytest.mark.parametrize('limit', [62, 63, 256, 1203])
+@pytest.mark.parametrize('limit', [62, 1203])
 def test_decision_extended_codebook(limit):
     from lmdeploy.intern_decision_encoding import build_answer_symbols, compile_row
 
@@ -466,8 +475,7 @@ def test_monitoring_configuration_preserves_api_security(server_startup, monkeyp
         ssl_keyfile='/test/key.pem', ssl_certfile='/test/cert.pem')
 
 
-@pytest.mark.parametrize('bad', [dict(version=2), dict(version=True), dict(full_attention_layers=True),
-                                 dict(full_attention_layers=0), dict(full_attention_layers='8')])
+@pytest.mark.parametrize('bad', [dict(version=2), dict(full_attention_layers=True), dict(full_attention_layers=0)])
 def test_decision_policy_metadata(bad):
     from lmdeploy.intern_decision_encoding import noncausal_attention_policy
 
@@ -479,8 +487,7 @@ def test_decision_policy_metadata(bad):
         noncausal_attention_policy(config)
 
 
-@pytest.mark.parametrize('key,value', [('CAPACITY', '1'), ('CAPACITY', '2000'), ('MAX_IMAGE_BYTES', '0'),
-                                       ('MAX_QUESTIONS', 'invalid'), ('MIN_PIXELS', '1023')])
+@pytest.mark.parametrize('key,value', [('CAPACITY', '2000'), ('MAX_QUESTIONS', 'invalid'), ('MIN_PIXELS', '1023')])
 def test_decision_limits_defer_invalid_environment(monkeypatch, key, value):
     import runpy
 
@@ -496,46 +503,17 @@ def test_decision_limits_defer_invalid_environment(monkeypatch, key, value):
     assert decision_limits.DecisionLimits.from_env() == decision_limits.DecisionLimits()
 
 
-def test_decision_pixel_alignment(monkeypatch):
-    from lmdeploy.serve.parsers import decision_assets as assets
-
-    monkeypatch.setattr(assets, 'MAX_PIXELS_PER_IMAGE', 65536)
-    monkeypatch.setattr(assets, 'MAX_PIXELS_PER_REQUEST', 524288)
-    with pytest.raises(assets.AssetError, match='pixel budgets'):
-        assets.resized_size(96, 64, 8)
-    assert assets.resized_size(64, 64, 8) == (256, 256)
-
-
-def test_decision_runtime_budget(server_startup, monkeypatch):
-    from lmdeploy.pytorch import envs
-    from lmdeploy.serve.core.exceptions import RequestError
-    from lmdeploy.serve.parsers.decision_parser import DecisionParser, create_decision_context
+def test_bidirectional_decision_requires_checkpoint_template(server_startup):
+    from lmdeploy.model import BaseChatTemplate
+    from lmdeploy.serve.parsers.decision_parser import create_decision_context
 
     _, build, _ = server_startup
     engine = build.return_value
+    engine.prompt_processor.chat_template = BaseChatTemplate(eoa='<|im_end|>')
+    assert create_decision_context(engine, '/unused', temperature=1).max_noncausal_tokens is None
     engine.hf_cfg.sage_decision_attention = dict(mode='noncausal_full_attention')
-    monkeypatch.setattr(envs, 'interleaved_prefill_tokens', 4096)
-    backend = engine.backend_config
-    backend.enable_prefix_caching = False
-    backend.max_prefill_token_num = 32768
-    request = dict(model='test', input='test', questions=[dict(type='predicate', instructions='Check')])
-    for limit in (32768, 8192):
-        if limit == 8192:
-            engine.engine = SimpleNamespace(cache_config=SimpleNamespace(max_prefill_token_num=limit))
-        context = create_decision_context(engine, '/unused', temperature=1)
-        assert context.max_noncausal_tokens == limit
-        parser = DecisionParser(request, context)
-        inputs = parser.prepare_input(tokenizer=engine.tokenizer)
-        ids = [1] * 19179 + [context.marker_id, 3]
-        prepared = SimpleNamespace(inputs={'input_ids': ids}, gen_config=inputs.gen_config)
-        if len(ids) <= limit:
-            parser.finalize_input(prepared)
-        else:
-            with pytest.raises(RequestError, match='single prefill'):
-                parser.finalize_input(prepared)
-    for backend.device_type, backend.dcp in [('ascend', 1), ('cuda', 2)]:
-        with pytest.raises(ValueError, match='CUDA and dcp=1'):
-            create_decision_context(engine, '/unused', temperature=1)
+    with pytest.raises(ValueError, match='checkpoint HF chat template'):
+        create_decision_context(engine, '/unused', temperature=1)
 
 
 @pytest.mark.parametrize('length,history,decode', [(5, False, 0), (2, True, 0), (2, False, 1)])

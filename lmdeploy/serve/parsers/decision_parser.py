@@ -13,6 +13,7 @@ from typing import Any
 from lmdeploy.intern_decision_encoding import (
     ANSWER_SYMBOLS,
     DECISION_TOKEN,
+    OPTION_TOKEN,
     DecisionOutputError,
     build_answer_symbols,
     compile_row,
@@ -22,6 +23,7 @@ from lmdeploy.intern_decision_encoding import (
     validate_noncausal_backend,
 )
 from lmdeploy.messages import GenerationConfig, PytorchEngineConfig
+from lmdeploy.model import HFChatTemplate
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
 from lmdeploy.serve.openai.decision_protocol import (
@@ -84,6 +86,7 @@ class DecisionContext:
     image_token: str | None = None
     symbols: tuple[str, ...] = tuple(ANSWER_SYMBOLS)
     max_noncausal_tokens: int | None = None
+    reserve_option_token: bool = False
 
 
 def validate_decision_config(backend_config, speculative_config=None) -> None:
@@ -128,7 +131,8 @@ def create_decision_context(engine, model_path: str, *, temperature: float | Non
     validate_decision_config(engine.backend_config, engine.speculative_config)
 
     tokenizer = engine.tokenizer.model.model
-    if DECISION_TOKEN not in tokenizer.get_added_vocab():
+    added_vocab = tokenizer.get_added_vocab()
+    if DECISION_TOKEN not in added_vocab:
         raise ValueError('Checkpoint must include its trained decision tokenizer')
     if not tokenizer.chat_template:
         raise ValueError('Decision checkpoint must supply its trained chat template')
@@ -138,6 +142,10 @@ def create_decision_context(engine, model_path: str, *, temperature: float | Non
         raise ValueError('Decision marker must encode to exactly one registered token')
 
     max_noncausal_tokens = _noncausal_token_limit(engine)
+    if max_noncausal_tokens is not None:
+        template = engine.prompt_processor.chat_template
+        if not isinstance(template, HFChatTemplate) or template.tokenizer.chat_template != tokenizer.chat_template:
+            raise ValueError('Bidirectional Decision requires the checkpoint HF chat template. Remove --chat-template.')
     active_symbols = build_answer_symbols(tokenizer, MAX_CHOICES)
     symbol_ids = {}
     for symbol in active_symbols:
@@ -175,6 +183,7 @@ def create_decision_context(engine, model_path: str, *, temperature: float | Non
         image_token=image_token,
         symbols=active_symbols,
         max_noncausal_tokens=max_noncausal_tokens,
+        reserve_option_token=OPTION_TOKEN in added_vocab,
     )
 
 
@@ -343,7 +352,8 @@ class DecisionParser:
                         if question['type'] != 'noul' or value is not None}
         else:
             row, sentinels = self._prepare_instructions(row)
-        self.compiled = compile_row(row, answer_symbols=self.context.symbols)
+        self.compiled = compile_row(row, answer_symbols=self.context.symbols,
+                                    reserve_option_token=self.context.reserve_option_token)
         # Inspect user text before legitimate image placeholders are inserted by the processor.
         content = self.compiled.messages[1]['content']
         text_parts = [content] if isinstance(content, str) else [part['text'] for part in content

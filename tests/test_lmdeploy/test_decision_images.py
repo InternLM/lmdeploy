@@ -52,6 +52,19 @@ def test_invalid_image_returns_field_error_before_engine(http_service, data):
     assert not context.session_manager.sessions
 
 
+def test_resize_budget_error_points_to_offending_image(http_service, monkeypatch):
+    from lmdeploy.serve.parsers import decision_assets
+
+    monkeypatch.setattr(decision_assets, 'MAX_PIXELS_PER_IMAGE', 65536)
+    body = body_with_images(image_bytes((64, 64)))
+    body['input'].extend(body_with_images(image_bytes((96, 64)))['input'])
+    client, context = http_service
+    response = client.post('/v1/decisions', json=body)
+    assert response.status_code == 422
+    assert response.json()['error']['details'][0]['field'] == 'input.1.content.0.image_url'
+    assert not context.async_engine.requests
+
+
 def test_byte_limit():
     raw = image_bytes()
     boundary = raw + b'\0' * (10 * 1024**2 - len(raw))

@@ -19,6 +19,7 @@ Parser 将 OpenAI 请求转换成私有 `_DecisionRow`，只保存 `state`、`qu
 此时仅全注意力层双向，GDN 仍按因果顺序递推。两种字段都缺省时沿用旧版单向计算。
 9B 模型可从权重目录的 `inference.py` 读取校准温度，也可显式指定 `--decision-temperature 1.13924391`。
 
+双向评分要求使用检查点自带的 HF 模板，启动时请省略 `--chat-template`。
 双向模式下关闭前缀缓存和外部 KV 连接器。图片展开后的完整请求必须能一次预填充完。
 要接收最多 32,768 个输入 token，请使用 `--session-len 32769 --max-prefill-token-num 32768`。
 服务要求输入长度严格小于会话上限，并会拒绝超过有效预填充预算的请求。
