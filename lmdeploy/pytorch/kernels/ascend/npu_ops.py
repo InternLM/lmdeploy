@@ -1,5 +1,6 @@
 # Copyright (c) 2024, DeepLink. All rights reserved.
 import math
+import os
 
 import torch
 import torch_npu
@@ -817,6 +818,9 @@ def fused_moe_w8a8(
     topk: int,
     renormalize: bool,
     moe_metadata: MoeMetadata,
+    act_func=None,
+    fused_scales=None,
+    swiglu_limit: float = 0.0,
 ) -> Tensor:
     """Dynamic W8A8 MoE using only public torch_npu operators."""
     topk_ids = topk_ids.to(torch.int32)
@@ -837,23 +841,69 @@ def fused_moe_w8a8(
         moe_metadata.moe_comm_type,
         topk_ids,
         topk_weights,
+        fused=fused_scales is not None,
     )
 
-    if moe_metadata.moe_comm_type == MoECommType.MC2:
-        moe_output = moe.fused_moe_mc2(
+    # Prefill already uses the same padding, active-mask, and weight layout as MC2.
+    # Select DFC only when its receive buffer can hold every possible route.
+    route_slots = max(moe_metadata.ep_size, moe_metadata.tp_size) * hidden_states.shape[0] * topk_ids.shape[1]
+    prefill_dfc = (moe_metadata.moe_comm_type == MoECommType.MEGA
+                   and os.getenv('LMDEPLOY_ASCEND_PREFILL_DFC') == '1')
+    eligible = (fused_scales is not None and x_active_mask is not None
+                and hidden_states.shape[0] <= 512 and route_slots <= 65536)
+    if moe_metadata.moe_comm_type == MoECommType.MC2 or (prefill_dfc and eligible):
+        if eligible:
+            gate_up_scales, down_scales = fused_scales
+            moe_output = moe.fused_moe_mc2_w8a8(
+                hidden_states,
+                gate_up_weights,
+                gate_up_scales,
+                down_weights,
+                down_scales,
+                topk_weights,
+                topk_ids,
+                moe_metadata.ep_size,
+                moe_metadata.ep_rank,
+                moe_metadata.moe_group_name,
+                x_active_mask,
+                max_output_size=max(512, route_slots),
+                swiglu_limit=swiglu_limit,
+            )
+            if prefill_dfc:
+                # DFC only guarantees values for active rows.
+                moe_output.masked_fill_(~x_active_mask[:, None], 0)
+        else:
+            moe_output = moe.fused_moe_mc2(
+                hidden_states,
+                gate_up_weights,
+                down_weights,
+                topk_weights,
+                topk_ids,
+                renormalize,
+                moe_metadata.ep_size,
+                moe_metadata.ep_rank,
+                moe_metadata.moe_group_name,
+                x_active_mask,
+                None,
+                gate_up_scales,
+                down_scales,
+                act_func=act_func,
+            )
+    elif moe_metadata.moe_comm_type == MoECommType.MEGA:
+        gate_up_scales, down_scales = fused_scales
+        moe_output = moe.fused_moe_mega_w8a8(
             hidden_states,
             gate_up_weights,
+            gate_up_scales,
             down_weights,
+            down_scales,
             topk_weights,
             topk_ids,
-            renormalize,
             moe_metadata.ep_size,
-            moe_metadata.ep_rank,
-            moe_metadata.moe_group_name,
+            moe_metadata.ep_group,
+            topk_ids.shape[1],
             x_active_mask,
-            None,
-            gate_up_scales,
-            down_scales,
+            swiglu_limit=swiglu_limit,
         )
     elif moe_metadata.moe_comm_type == MoECommType.ALLTOALL:
         moe_output = moe.fused_moe_all2all(
@@ -870,6 +920,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
     else:
         moe_output = moe.fused_moe_naive(
@@ -883,6 +934,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
 
     return moe.moe_finalize(

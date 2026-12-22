@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import torch
 from torch import Tensor
 
 from . import ops as ext_ops
@@ -42,6 +43,9 @@ def fused_moe_w8a8(
     topk: int,
     renormalize: bool,
     moe_metadata: AscendMoeMetadata,
+    act_func=None,
+    fused_scales=None,
+    swiglu_limit: float = 0.0,
 ):
     """Ascend dynamic W8A8 MoE using the Ascend public-op fallback."""
     return ext_ops.fused_moe_w8a8(
@@ -55,4 +59,28 @@ def fused_moe_w8a8(
         topk,
         renormalize,
         moe_metadata,
+        act_func=act_func,
+        fused_scales=fused_scales,
+        swiglu_limit=swiglu_limit,
     )
+
+
+def pack_w8a8_scales(gate_up_scales: Tensor, down_scales: Tensor):
+    """Pack W8A8 activation scales for the Ascend dispatch_ffn_combine path.
+
+    The fused operator consumes the IEEE-754 bit pattern in int64 form.
+    """
+
+    def pack_scale(scale: Tensor):
+        scale = scale.reshape(scale.shape[0], -1).to(torch.float32).contiguous()
+        return scale.view(torch.int32).to(torch.int64)
+
+    return pack_scale(gate_up_scales), pack_scale(down_scales)
+
+
+def weights_in_fused_layout(weights: Tensor) -> bool:
+    """True when the expert weights were converted to the fused NZ layout."""
+    if weights.device.type != 'npu':
+        return False
+    import torch_npu
+    return torch_npu.get_npu_format(weights) == 29

@@ -10,18 +10,24 @@ def get_modelslim_quant_method(self, prefix, module_kind):
     if not description:
         raise ValueError('ModelSlim quantization requires quant_description metadata.')
 
-    proj_name = prefix.rsplit('.', 1)[-1]
+    parent, _, proj_name = prefix.rpartition('.')
     if module_kind == 'moe':
         suffixes = ('0.gate_proj.weight', '0.up_proj.weight', '0.down_proj.weight')
-        keys = [f"{prefix}.{suffix}" for suffix in suffixes]
     elif proj_name == 'gate_up_proj':
-        parent = prefix.rsplit('.', 1)[0]
-        keys = [f"{parent}.gate_proj.weight", f"{parent}.up_proj.weight"]
+        prefix = parent
+        suffixes = ('gate_proj.weight', 'up_proj.weight')
     else:
-        keys = [f"{prefix}.weight"]
+        suffixes = ('weight',)
 
-    missing = [key for key in keys if key not in description]
-    if missing:
+    # GLM multimodal exports retain the language tower prefix in the description.
+    prefixes = [prefix]
+    if prefix.startswith('model.') and not prefix.startswith(('model.language_model.', 'model.visual.')):
+        prefixes.append('model.language_model.' + prefix.removeprefix('model.'))
+    for candidate in prefixes:
+        keys = [f'{candidate}.{suffix}' for suffix in suffixes]
+        if all(key in description for key in keys):
+            break
+    else:
         return None
     quant_types = {description[key] for key in keys}
     if len(quant_types) != 1:
@@ -39,9 +45,16 @@ def get_modelslim_quant_method(self, prefix, module_kind):
     raise ValueError(f"Unsupported ModelSlim quant type {quant_type!r} for {prefix}.")
 
 
-def map_modelslim_param_name(config, name, params_dict):
+def is_modelslim_config(config):
+    """ModelSlim checkpoints; GLM-5.3 W8A8_DYNAMIC is normalized to
+    smooth_quant."""
     quantization_config = getattr(config, 'quantization_config', None) or {}
-    if quantization_config.get('quant_method') != 'modelslim':
+    method = quantization_config.get('quant_method')
+    return method == 'modelslim' or (method == 'smooth_quant' and bool(quantization_config.get('quant_description')))
+
+
+def map_modelslim_param_name(config, name, params_dict):
+    if not is_modelslim_config(config):
         return name
     if name.endswith('.weight_offset'):
         return None
@@ -52,8 +65,7 @@ def map_modelslim_param_name(config, name, params_dict):
 
 
 def convert_modelslim_weights(self, weights):
-    quantization_config = getattr(self.config, 'quantization_config', None) or {}
-    if quantization_config.get('quant_method') != 'modelslim':
+    if not is_modelslim_config(self.config):
         return weights
 
     params_dict = dict(self.named_parameters())

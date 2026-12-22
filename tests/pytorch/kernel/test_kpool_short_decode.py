@@ -11,7 +11,7 @@ from lmdeploy.pytorch.models.glm5_next import Glm5NextForConditionalGeneration
 @pytest.mark.parametrize('local,global_bound,expected', [(2047, 2051, True), (2051, 2052, False), (1, None, False)])
 def test_short_graph_selection_uses_all_dp_ranks(local, global_bound, expected):
     model = SimpleNamespace(config=SimpleNamespace(index_kpool=4, index_topk=2048))
-    ctx = SimpleNamespace(is_decoding=True, input_ids=SimpleNamespace(is_cuda=True), max_kv_seqlen=local,
+    ctx = SimpleNamespace(is_decoding=True, input_ids=SimpleNamespace(device=torch.device('cuda')), max_kv_seqlen=local,
                           dp_meta=SimpleNamespace(dp_is_decoding=True, max_kv_seqlen=global_bound))
     selected = Glm5NextForConditionalGeneration._kpool_all_fit(model, ctx)
     assert Glm5NextForConditionalGeneration.get_cudagraph_extra_key(model, selected) == (expected,)

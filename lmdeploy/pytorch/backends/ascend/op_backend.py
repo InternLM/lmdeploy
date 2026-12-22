@@ -169,6 +169,8 @@ class AscendOpsBackend(DefaultOpsBackend):
             GatedDeltaMetaBuildSpec,
             GatedDeltaRuleBuildSpec,
         )
+        from ..hc_prepost import HCPrePostBuildSpec
+        from ..kda import KdaBuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
 
         if isinstance(spec, RejectionSamplingBuildSpec):
@@ -208,11 +210,9 @@ class AscendOpsBackend(DefaultOpsBackend):
 
             return cast(ImplT, AscendSiluAndMulImpl())
         if isinstance(spec, ApplyRotaryEmbBuildSpec):
-            if spec.enable_fp32_compute:
-                raise NotImplementedError('Ascend ApplyRotaryEmb does not support enable_fp32_compute=True.')
             from .apply_rotary_emb import AscendApplyRotaryEmbImpl
 
-            return cast(ImplT, AscendApplyRotaryEmbImpl())
+            return cast(ImplT, AscendApplyRotaryEmbImpl(enable_fp32_compute=spec.enable_fp32_compute))
         if isinstance(spec, RMSNormBuildSpec):
             from .norm import AscendRMSNormImpl
 
@@ -307,6 +307,12 @@ class AscendOpsBackend(DefaultOpsBackend):
             from .nsa import _build_nsa_index_fp8
 
             return cast(ImplT, _build_nsa_index_fp8(spec))
+        if isinstance(spec, KdaBuildSpec):
+            from .kda import AscendKdaImpl
+            return AscendKdaImpl()
+        if isinstance(spec, HCPrePostBuildSpec):
+            from .hc_prepost import AscendHCPrePostImpl
+            return AscendHCPrePostImpl(spec.hc_mult, spec.sinkhorn_iters, spec.eps)
         return super().build_op(spec, enable_deterministic=enable_deterministic)
 
     @classmethod
@@ -522,8 +528,20 @@ class AscendOpsBackend(DefaultOpsBackend):
             elif SocVersion.is_A3():
                 if max_tokens_across_dp <= mc2_token_capacity and global_is_decoding:
                     return AscendMoECommType.MC2
-                else:
-                    return AscendMoECommType.ALLTOALL
+                hf_config = getattr(step_context.model_config, 'hf_config', None)
+                if (not global_is_decoding and dp_size == 1 and tp_size == ep_size
+                        and getattr(hf_config, 'model_type', None) == 'glm5_next'):
+                    rows = math.ceil(max_tokens_across_dp / tp_size)
+                    if rows <= 512 and os.getenv('LMDEPLOY_ASCEND_PREFILL_MC2') == '1':
+                        return AscendMoECommType.MC2
+                    if (ep_size == 8 and rows <= 1024 and os.getenv('LMDEPLOY_ASCEND_FUSED_MOE') == '1'
+                            and os.getenv('LMDEPLOY_ASCEND_MEGA_MOE') in ('cann', 'ascendc')):
+                        try:
+                            from cann_ops_transformer.ops import get_symm_buffer_for_mega_moe, mega_moe  # noqa: F401
+                        except ImportError:
+                            return AscendMoECommType.ALLTOALL
+                        return AscendMoECommType.MEGA
+                return AscendMoECommType.ALLTOALL
             else:
                 raise ValueError(f'Unsupported soc_version: {SocVersion.soc_version()}')
 
@@ -531,7 +549,7 @@ class AscendOpsBackend(DefaultOpsBackend):
             actual_tokens_current_rank, padded_tokens_current_rank, max_tokens_across_dp, tp_size, moe_comm_type
         ):
             x_active_mask = None
-            if moe_comm_type == AscendMoECommType.MC2:
+            if moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA):
                 padded_size = math.ceil(max_tokens_across_dp / tp_size) * tp_size
                 pad_size = padded_size - padded_tokens_current_rank
                 x_active_mask = torch.ones(
@@ -604,8 +622,8 @@ class AscendOpsBackend(DefaultOpsBackend):
             states_shapes = step_context.model_config.states_shapes
             if not is_decoding and not is_multi_token_decoding and len(states_shapes) > 0:
                 has_initial_state = ~(q_seqlens == kv_seqlens)
-                # # Conv ring buffer: conv_state_len = conv_kernel_size + num_spec_tokens.
-                conv_state_len = states_shapes[0][0][0]
+                # Ascend convolution states are [..., tokens, channels].
+                conv_state_len = states_shapes[0][0][-2]
                 conv_kernel_size = conv_state_len - num_spec_tokens
 
                 if num_spec_tokens > 0:

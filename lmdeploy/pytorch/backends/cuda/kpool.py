@@ -24,10 +24,6 @@ from lmdeploy.pytorch.kernels.cuda.kpool import (
     update_raw_kpool,
     write_kpool_token_cache,
 )
-from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import (
-    is_sparse_index_topk_supported,
-    sparse_index_topk,
-)
 from lmdeploy.pytorch.nn.kpool import (
     KPOOL_PAGE_SIZE,
     kpool_compress,
@@ -315,6 +311,8 @@ def kpool_select_groups_cuda(
 ) -> Tensor:
     """Select pooled groups with LMDeploy's shared sparse-index Top-K
     kernel."""
+    from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import is_sparse_index_topk_supported, sparse_index_topk
+
     if not is_sparse_index_topk_supported(group_topk):
         raise ValueError(
             'The GLM-5.3 KPool selector only supports group_topk=512 or 2048, '

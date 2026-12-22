@@ -83,7 +83,9 @@ class FusedMoEW8A8(FusedMoEBase):
                  dtype: torch.dtype | None = None,
                  quant_dtype: torch.dtype | None = torch.int8,
                  device: torch.device | None = None,
-                 all_reduce: bool = True):
+                 all_reduce: bool = True,
+                 act_func=None,
+                 output_scale: float = 1.0):
 
         device = device or torch.device('cpu')
         dtype = dtype or torch.float16
@@ -108,6 +110,8 @@ class FusedMoEW8A8(FusedMoEBase):
                 quant_dtype=quant_dtype,
                 ep_size=self.ep_size,
                 ep_group=dist_ctx.ep_gpu_group,
+                act_func=act_func,
+                output_scale=output_scale,
             ),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
@@ -168,14 +172,29 @@ class FusedMoEW8A8(FusedMoEBase):
             raise NotImplementedError(f'Not supported moe type: {moe_type}')
         return recv_state
 
-    def gemm(self, state: dict):
+    def forward_sequence_parallel(self, hidden_states, topk_weights, topk_ids, valid_tokens, *, active_mask=None):
+        """Run experts on an already-sharded token batch and retain its
+        layout."""
+        return self.gemm({
+            'hidden_states': hidden_states,
+            'topk_weights': topk_weights,
+            'topk_idx': topk_ids,
+            'moe_type': MoeType.Default,
+        }, sp_valid_tokens=valid_tokens, sp_active_mask=active_mask)['hidden_states']
+
+    def gemm(self, state: dict, *, sp_valid_tokens: int | None = None, sp_active_mask=None):
         """gemm."""
         hidden_states = state['hidden_states']
         topk_weights = state['topk_weights']
         topk_ids = state['topk_idx']
-
+        if sp_valid_tokens is not None:
+            topk_weights = topk_weights.to(hidden_states.dtype)
+        kwargs = {} if sp_valid_tokens is None else {
+            'sp_valid_tokens': sp_valid_tokens,
+            'sp_active_mask': sp_active_mask,
+        }
         ret = self.impl.forward(hidden_states, topk_weights, topk_ids, self.gate_up.weight, self.gate_up.scale,
-                                self.down.weight, self.down.scale, self.expert_list)
+                                self.down.weight, self.down.scale, self.expert_list, **kwargs)
         return dict(hidden_states=ret, moe_type=state['moe_type'])
 
     def combine(self, state: dict):

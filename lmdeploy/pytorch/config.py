@@ -209,6 +209,7 @@ class CacheConfig:
     role: EngineRole = EngineRole.Hybrid
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
+    max_session_len: int | None = None
 
     def __post_init__(self):
         """Post init."""

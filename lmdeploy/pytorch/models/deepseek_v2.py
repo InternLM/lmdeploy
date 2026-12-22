@@ -782,7 +782,7 @@ class DeepseekV2MoE(nn.Module):
             layer_idx=layer_idx,
             act_func=type(self).fused_moe_act_func,
             output_scale=type(self).fused_moe_output_scale,
-            fp32_acc=type(self).fused_moe_fp32_acc,
+            fp32_acc=self.fused_moe_fp32_acc,
             prefix=add_prefix('experts', prefix),
         )
         self.shared_experts = None
@@ -841,7 +841,9 @@ class DeepseekV2MLP(nn.Module):
                  device: torch.device = None,
                  is_shared_expert: bool = False,
                  all_reduce: bool = True,
-                 prefix: str = ''):
+                 prefix: str = '',
+                 *,
+                 tp_override: bool | None = None):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         if is_shared_expert:
@@ -852,6 +854,10 @@ class DeepseekV2MLP(nn.Module):
             all_reduce = all_reduce and is_tp and dist_config.ep > 1
         else:
             is_tp = True
+
+        if tp_override is not None:
+            is_tp = tp_override
+            all_reduce = all_reduce and is_tp
 
         # gate up
         if intermediate_size is None:
@@ -1260,10 +1266,9 @@ class DeepseekV2ForCausalLM(nn.Module, CudaGraphMixin):
         )
 
     def _map_modelslim_param_name(self, name, params_dict):
-        quant_config = getattr(self.config, 'quantization_config', None) or {}
-        if quant_config.get('quant_method') != 'modelslim':
+        from lmdeploy.pytorch.backends.ascend.modelslim import is_modelslim_config, map_modelslim_param_name
+        if not is_modelslim_config(self.config):
             return name
-        from lmdeploy.pytorch.backends.ascend.modelslim import map_modelslim_param_name
         return map_modelslim_param_name(self.config, name, params_dict)
 
     def _load_weight_experts(self, name: str, loaded_weight: torch.Tensor, params_dict: dict[str, nn.Parameter],
@@ -1292,8 +1297,8 @@ class DeepseekV2ForCausalLM(nn.Module, CudaGraphMixin):
         name = self._map_modelslim_param_name(name, params_dict)
         if name is None:
             return
-        quant_config = getattr(self.config, 'quantization_config', None) or {}
-        if quant_config.get('quant_method') == 'modelslim' and name.endswith(('.input_scale', '.input_offset')):
+        from lmdeploy.pytorch.backends.ascend.modelslim import is_modelslim_config
+        if is_modelslim_config(self.config) and name.endswith(('.input_scale', '.input_offset')):
             load_weight(params_dict[name], loaded_weight)
             return
         device = next(iter(params_dict.values())).device
