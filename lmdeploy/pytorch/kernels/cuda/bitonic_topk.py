@@ -41,8 +41,12 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr):
     y = _flip_along_middle(x, n_dims, i)
     ids_y = _flip_along_middle(ids, n_dims, i)
 
-    # conditional swap:
-    mask = (x > y) != (flip ^ is_right)
+    # Compare the same ordered pair on both sides so tied lanes keep their IDs.
+    take_max = (flip ^ is_right) != 0
+    lo = core.where(take_max, y, x)
+    hi = core.where(take_max, x, y)
+    # Match torch.topk: NaNs rank above numbers and tie with one another.
+    mask = ~(lo <= hi) & (hi == hi)
     ret_x = core.where(mask, y, x)
     ret_ids = core.where(mask, ids_y, ids)
     return ret_x, ret_ids

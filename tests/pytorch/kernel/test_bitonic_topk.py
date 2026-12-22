@@ -65,3 +65,23 @@ class TestBitonicTopk:
         gt_score = torch.gather(scores, 1, gt.to(torch.int64))
         out_score = torch.gather(scores, 1, out.to(torch.int64))
         torch.testing.assert_close(gt_score, out_score)
+
+    @pytest.mark.parametrize('values', [
+        [2., 2., 2., 2.],
+        [-3., -2., -1., 0., -3., -2., -1., 0.],
+        [1., 5., 3., float('nan'), 4., 2., 0., -3.],
+        [1., float('nan'), 3., 2., float('nan'), float('inf'), -1., 0.],
+    ])
+    def test_distinct_indices(self, device, values):
+        from lmdeploy.pytorch.kernels.cuda.bitonic_topk import bitonic_topk
+
+        scores = torch.tensor([values], device=device)
+        q_seqlens = torch.tensor([1], dtype=torch.int32, device=device)
+        kv_seqlens = torch.tensor([len(values)], dtype=torch.int32, device=device)
+        k = 4
+        ids = bitonic_topk(scores, q_seqlens, kv_seqlens, k)
+
+        # Ties allow different orders, but each position must be selected at most once.
+        assert ids.unique().numel() == k
+        selected = scores.gather(1, ids.long())
+        torch.testing.assert_close(selected, scores.topk(k).values, equal_nan=True)
