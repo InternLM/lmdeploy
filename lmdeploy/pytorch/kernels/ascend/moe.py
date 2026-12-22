@@ -175,7 +175,7 @@ def fused_moe_mega_w8a8(
         l1_weights_sf=l1s, l2_weights_sf=l2s,
         x_active_mask=x_active_mask.to(torch.int8),  # bool is rejected (EZ0020)
         weight1_type=258, weight2_type=258,          # ACL_INT8
-        activation="swiglu",
+        activation='swiglu',
         activation_clamp=float(swiglu_limit) or None,
     )
     return out
