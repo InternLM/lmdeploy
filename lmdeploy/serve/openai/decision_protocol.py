@@ -1,7 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Systemone and OpenAI Decisions HTTP request/response schemas."""
 import json
-import os
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
@@ -16,28 +15,11 @@ from pydantic import (
     model_validator,
 )
 
-from lmdeploy.intern_decision_encoding import ANSWER_SYMBOLS
 from lmdeploy.serve.parsers.decision_assets import ImageAsset
+from lmdeploy.serve.parsers.decision_limits import LIMITS
 
-
-def _choice_limit() -> int:
-    """Use one limit for both schemas and prompt encoding, including legacy
-    deployments."""
-    capacity = os.getenv('INTERN_DECISION_CAPACITY')
-    default = capacity if capacity is not None else str(len(ANSWER_SYMBOLS))
-    limit = int(os.getenv('INTERN_DECISION_MAX_CHOICES', default))
-    if not 2 <= limit <= 1203:
-        raise ValueError('INTERN_DECISION_MAX_CHOICES must be between 2 and 1203')
-    if capacity is not None and limit > int(capacity):
-        raise ValueError('INTERN_DECISION_MAX_CHOICES cannot exceed INTERN_DECISION_CAPACITY')
-    return limit
-
-
-# Pydantic freezes these limits at class definition, so the parser uses the same snapshot.
-MAX_QUESTIONS = int(os.environ.get('INTERN_DECISION_MAX_QUESTIONS', '32'))
-if MAX_QUESTIONS < 1:
-    raise ValueError('INTERN_DECISION_MAX_QUESTIONS must be positive')
-MAX_CHOICES = _choice_limit()
+MAX_QUESTIONS = LIMITS.questions
+MAX_CHOICES = LIMITS.choices
 
 
 def _validate_unicode(value):

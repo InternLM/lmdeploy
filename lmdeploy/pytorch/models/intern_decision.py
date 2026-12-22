@@ -1,7 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Dense Qwen3.5 with FP32 zero-centered norm scales for Intern-Decision."""
 from collections.abc import Iterable
-from copy import copy
 
 import torch
 from transformers import PretrainedConfig
@@ -29,12 +28,7 @@ class InternDecisionForConditionalGeneration(Qwen3_5ForConditionalGeneration):
                 or get_build_model_context().quant_config.quant_method is not None):
             raise ValueError('Intern-Decision FP32 norms require an unquantized dense Qwen3.5 model.')
         policy = noncausal_attention_policy(config)
-        if policy is not None:
-            # Set the flag on a private text config, never on a shared checkpoint.
-            config = copy(config)
-            config.text_config = copy(config.text_config)
-            config.text_config._intern_decision_causal = False
-        super().__init__(config, ctx_mgr, dtype=dtype, device=device, prefix=prefix)
+        super().__init__(config, ctx_mgr, dtype=dtype, device=device, prefix=prefix, causal=policy is None)
 
         # Gated norms use direct scales and are not RMSNorm instances. Restrict
         # this policy to the text model so vision norms keep their original dtype.

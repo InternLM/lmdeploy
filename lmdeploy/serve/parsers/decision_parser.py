@@ -19,6 +19,7 @@ from lmdeploy.intern_decision_encoding import (
     decode_answers,
     noncausal_attention_policy,
     resolve_temperature,
+    validate_noncausal_backend,
 )
 from lmdeploy.messages import GenerationConfig, PytorchEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
@@ -40,6 +41,7 @@ from lmdeploy.serve.parsers.decision_assets import (
     prepare_decision_images,
     prepare_evidence,
 )
+from lmdeploy.serve.parsers.decision_limits import validate_limits
 
 TASK_NAME = 'intern-decision'
 
@@ -86,6 +88,7 @@ class DecisionContext:
 
 def validate_decision_config(backend_config, speculative_config=None) -> None:
     """Reject unsupported task settings before loading model resources."""
+    validate_limits()
     if not isinstance(backend_config, PytorchEngineConfig):
         raise ValueError(f'{TASK_NAME} requires the PyTorch backend')
     if speculative_config is not None:
@@ -112,14 +115,8 @@ def _noncausal_token_limit(engine) -> int | None:
         override_hf_config(config, overrides)
     if noncausal_attention_policy(config) is None:
         return None
-    if backend.enable_prefix_caching or backend.kv_transfer_config is not None:
-        raise ValueError('noncausal_full_attention requires enable_prefix_caching=False and no KV connector')
-    from lmdeploy.pytorch import envs
-    limit = getattr(runtime, 'cache_config', backend).max_prefill_token_num
-    # A shared engine can also have active decode requests which lower the budget.
-    if envs.interleaved_prefill_tokens > 0:
-        limit = min(limit, envs.interleaved_prefill_tokens)
-    return limit
+    validate_noncausal_backend(backend, device_type=backend.device_type, dcp=backend.dcp)
+    return getattr(runtime, 'cache_config', backend).max_prefill_token_num
 
 
 def create_decision_context(engine, model_path: str, *, temperature: float | None = None,
@@ -366,16 +363,20 @@ class DecisionParser:
         self.candidate_ids = tuple(
             tuple(self.context.symbol_ids[symbol] for symbol in self.compiled.symbols[field])
             for field in self.compiled.fields)
+        template = dict(enable_thinking=False, add_vision_id=True)
+        if self.context.max_noncausal_tokens is not None:
+            # Bidirectional scoring sees the entire assistant turn, including its terminator.
+            template['preserve_assistant_end'] = True
+        preprocess = dict(do_preprocess=True, chat_template_kwargs=template)
+        if self.has_images:
+            # The Decision image policy already resized and aligned each occurrence.
+            preprocess['mm_processor_kwargs'] = dict(image=dict(do_resize=False))
+        candidates = sorted({token for ids in self.candidate_ids for token in ids})
         return DecisionInput(
             messages=self.compiled.messages,
-            # The candidate set comes from the checkpoint, so every decision
-            # request on this engine names the same ids. Within decision-only
-            # batches the engine's union of requested ids therefore equals this
-            # set and no per-request column projection happens.
             gen_config=GenerationConfig(max_new_tokens=0, logprobs=0, logprob_start_len=0,
-                                        logprob_extra_token_ids=sorted(set(self.context.symbol_ids.values()))),
-            preprocess_kwargs=dict(do_preprocess=True,
-                                   chat_template_kwargs=dict(enable_thinking=False, add_vision_id=True)),
+                                        logprob_extra_token_ids=candidates),
+            preprocess_kwargs=preprocess,
         )
 
     def finalize_input(self, prepared) -> None:

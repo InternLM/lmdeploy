@@ -148,7 +148,7 @@ def test_decision_protocol_choice_boundaries():
 
 
 def test_decision_choice_limit_alias(monkeypatch):
-    from lmdeploy.serve.openai.decision_protocol import _choice_limit
+    from lmdeploy.serve.parsers.decision_limits import _choice_limit
 
     monkeypatch.delenv('INTERN_DECISION_CAPACITY', raising=False)
     monkeypatch.delenv('INTERN_DECISION_MAX_CHOICES', raising=False)
@@ -464,3 +464,99 @@ def test_monitoring_configuration_preserves_api_security(server_startup, monkeyp
     assert lifespan.call_args.kwargs['monitoring_config'] == dict(
         host='127.0.0.1', port=9300, api_keys=['secret'],
         ssl_keyfile='/test/key.pem', ssl_certfile='/test/cert.pem')
+
+
+@pytest.mark.parametrize('bad', [dict(version=2), dict(version=True), dict(full_attention_layers=True),
+                                 dict(full_attention_layers=0), dict(full_attention_layers='8')])
+def test_decision_policy_metadata(bad):
+    from lmdeploy.intern_decision_encoding import noncausal_attention_policy
+
+    entry = dict(mode='noncausal_full_attention', full_attention_layers=None)
+    config = SimpleNamespace(sage_decision_attention=entry)
+    assert noncausal_attention_policy(config) == dict(mode=entry['mode'])
+    entry.update(bad)
+    with pytest.raises(ValueError):
+        noncausal_attention_policy(config)
+
+
+@pytest.mark.parametrize('key,value', [('CAPACITY', '1'), ('CAPACITY', '2000'), ('MAX_IMAGE_BYTES', '0'),
+                                       ('MAX_QUESTIONS', 'invalid'), ('MIN_PIXELS', '1023')])
+def test_decision_limits_defer_invalid_environment(monkeypatch, key, value):
+    import runpy
+
+    from lmdeploy.serve.parsers import decision_limits
+
+    monkeypatch.setenv('INTERN_DECISION_MAX_CHOICES', '256')
+    monkeypatch.setenv('INTERN_DECISION_' + key, value)
+    snapshot = runpy.run_path(decision_limits.__file__)
+    with pytest.raises(ValueError, match='INTERN_DECISION_' + key):
+        snapshot['validate_limits']()
+    monkeypatch.setenv('INTERN_DECISION_' + key, ' ')
+    monkeypatch.setenv('INTERN_DECISION_MAX_CHOICES', '')
+    assert decision_limits.DecisionLimits.from_env() == decision_limits.DecisionLimits()
+
+
+def test_decision_pixel_alignment(monkeypatch):
+    from lmdeploy.serve.parsers import decision_assets as assets
+
+    monkeypatch.setattr(assets, 'MAX_PIXELS_PER_IMAGE', 65536)
+    monkeypatch.setattr(assets, 'MAX_PIXELS_PER_REQUEST', 524288)
+    with pytest.raises(assets.AssetError, match='pixel budgets'):
+        assets.resized_size(96, 64, 8)
+    assert assets.resized_size(64, 64, 8) == (256, 256)
+
+
+def test_decision_runtime_budget(server_startup, monkeypatch):
+    from lmdeploy.pytorch import envs
+    from lmdeploy.serve.core.exceptions import RequestError
+    from lmdeploy.serve.parsers.decision_parser import DecisionParser, create_decision_context
+
+    _, build, _ = server_startup
+    engine = build.return_value
+    engine.hf_cfg.sage_decision_attention = dict(mode='noncausal_full_attention')
+    monkeypatch.setattr(envs, 'interleaved_prefill_tokens', 4096)
+    backend = engine.backend_config
+    backend.enable_prefix_caching = False
+    backend.max_prefill_token_num = 32768
+    request = dict(model='test', input='test', questions=[dict(type='predicate', instructions='Check')])
+    for limit in (32768, 8192):
+        if limit == 8192:
+            engine.engine = SimpleNamespace(cache_config=SimpleNamespace(max_prefill_token_num=limit))
+        context = create_decision_context(engine, '/unused', temperature=1)
+        assert context.max_noncausal_tokens == limit
+        parser = DecisionParser(request, context)
+        inputs = parser.prepare_input(tokenizer=engine.tokenizer)
+        ids = [1] * 19179 + [context.marker_id, 3]
+        prepared = SimpleNamespace(inputs={'input_ids': ids}, gen_config=inputs.gen_config)
+        if len(ids) <= limit:
+            parser.finalize_input(prepared)
+        else:
+            with pytest.raises(RequestError, match='single prefill'):
+                parser.finalize_input(prepared)
+    for backend.device_type, backend.dcp in [('ascend', 1), ('cuda', 2)]:
+        with pytest.raises(ValueError, match='CUDA and dcp=1'):
+            create_decision_context(engine, '/unused', temperature=1)
+
+
+@pytest.mark.parametrize('length,history,decode', [(5, False, 0), (2, True, 0), (2, False, 1)])
+def test_decision_direct_engine_rejects_partial_scoring(length, history, decode):
+    from lmdeploy.messages import ResponseType
+    from lmdeploy.pytorch.engine.engine import Engine
+
+    engine = Mock(cache_config=SimpleNamespace(requires_single_prefill=True, max_prefill_token_num=4))
+    engine.scheduler.get_session.return_value = SimpleNamespace(sequences={1: object()} if history else {})
+    data = dict(session_id=1, token_ids=[1] * length, sampling_param=SimpleNamespace(max_new_tokens=decode))
+    req = SimpleNamespace(data=data, resp=object())
+    Engine._add_message(engine, [req])
+    assert engine._response.call_args.args == (req.resp, ResponseType.NOT_SUPPORTED)
+
+
+@pytest.mark.parametrize('chunk,history', [(None, 1), (8, 0)])
+def test_decision_scheduler_rejects_partial_prefill(chunk, history):
+    from lmdeploy.pytorch.engine.inputs_maker import _ForwardInputsTask
+
+    task = Mock(budget_args={})
+    task.maker.config.requires_single_prefill = True
+    task.scheduler.schedule.return_value.running = [SimpleNamespace(kv_token_limit=chunk, num_history_ids=history)]
+    with pytest.raises(RuntimeError, match='chunks or reuse history'):
+        _ForwardInputsTask._schedule_prefill(task)

@@ -1,7 +1,7 @@
 # Intern-Decision
 
-Intern-Decision 系列（0.8B、2B、4B）通过**打分**而不是生成来回答结构化问题。一个 Systemone 请求包含
-`state`、最多 32 个 `questions` 和可选图片 `assets`。模型读取一个以 JSON 骨架结尾的提示，骨架中每个问题对应一个 `<decision>`
+Intern-Decision 和 Sage-Decision-1.5 通过**打分**回答结构化问题。一个 Systemone 请求包含
+`state`、默认最多 32 个 `questions` 和可选图片 `assets`。模型读取一个以 JSON 骨架结尾的提示，骨架中每个问题对应一个 `<decision>`
 标记；取每个标记前一位置的 logits，并限定在该问题的答案符号（`A`、`B`……）上，即得到答案分布。
 
 LMDeploy 在 PyTorch 引擎上以 `intern-decision` 任务提供该模型。模型检查点本身是普通的 Qwen3.5 视觉语言模型，任务只是在其上增加协议层。
@@ -17,7 +17,7 @@ Parser 将 OpenAI 请求转换成私有 `_DecisionRow`，只保存 `state`、`qu
 使用 PyTorch 和 `--task intern-decision`。[Sage-Decision-1.5-9B](https://huggingface.co/internlm/Sage-Decision-1.5-9B)
 的 `sage_decision_attention` 与早期的 `intern_decision_attention` 都可声明 `noncausal_full_attention`。
 此时仅全注意力层双向，GDN 仍按因果顺序递推。两种字段都缺省时沿用旧版单向计算。
-保留权重目录的 `inference.py` 即可自动读取校准温度。
+9B 模型可从权重目录的 `inference.py` 读取校准温度，也可显式指定 `--decision-temperature 1.13924391`。
 
 双向模式下关闭前缀缓存和外部 KV 连接器。图片展开后的完整请求必须能一次预填充完。
 要接收最多 32,768 个输入 token，请使用 `--session-len 32769 --max-prefill-token-num 32768`。
@@ -29,7 +29,8 @@ Parser 将 OpenAI 请求转换成私有 `_DecisionRow`，只保存 `state`、`qu
   可设为 256 或最多 1203。前 62 个符号保持原顺序，后续使用词表中已有的单 token 汉字。
   兼容旧补丁的 `INTERN_DECISION_CAPACITY`，同时配置时选项上限不能超过码表容量。
 - `INTERN_DECISION_MIN_PIXELS`、`INTERN_DECISION_MAX_PIXELS_PER_IMAGE`、`INTERN_DECISION_MAX_PIXELS_PER_REQUEST`
-  分别控制最小像素、单图上限与请求总上限。调整单图上限不会自动增加总预算。
+  默认分别为 65,536、1,048,576 和 4,194,304 像素。对齐后仍须满足单图和请求总预算。
+  `/v1/systemone` 在缩放前检查原始宽高，两边均须在 280–1568 像素之间。
 - `INTERN_DECISION_MAX_IMAGE_BYTES` 仅调整 `/v1/decisions` 的单图字节上限，默认为 10 MiB。
   Systemone 仍限制单文件 16 MiB、请求体 32 MiB。
 
@@ -40,8 +41,9 @@ Parser 将 OpenAI 请求转换成私有 `_DecisionRow`，只保存 `state`、`qu
 | [Intern-Decision-0.8B](https://huggingface.co/internlm/Intern-Decision-0.8B) | 2.747760550703 | PyTorch | OpenAI Decisions 子集 / Systemone |
 | [Intern-Decision-2B](https://huggingface.co/internlm/Intern-Decision-2B)     | 2.100509348278 | PyTorch | OpenAI Decisions 子集 / Systemone |
 | [Intern-Decision-4B](https://huggingface.co/internlm/Intern-Decision-4B)     |     1.99241824 | PyTorch | OpenAI Decisions 子集 / Systemone |
+| [Sage-Decision-1.5-9B](https://huggingface.co/internlm/Sage-Decision-1.5-9B) |     1.13924391 | PyTorch | OpenAI Decisions 子集 / Systemone |
 
-三种模型共用解析器和评分实现。本地 checkpoint 元数据、tokenizer 和 processor 检查覆盖三种规模；
+各模型共用解析器和评分实现。以下元数据、tokenizer 和 processor 检查覆盖 v1 的三种规模。
 这些 CPU 检查不加载模型权重。三种模型均已在 A100 上完成完整权重的文本评测（七套件，每模型 10,751 条请求、
 12,351 个决策字段）；这些结果不代表与发布参考逐值等价。4B 另有 H200 完整权重的文本与图片结果，见下文 H200 评测。
 GPU 已测精度为 BF16，量化决策评分尚未验证；
@@ -160,7 +162,7 @@ lmdeploy serve api_server /path/to/Intern-Decision-0.8B --task intern-decision -
 ```
 
 `--task intern-decision` 只启用决策评分并选择 PyTorch 后端，不再接受旧的模型检查点名称作为任务名。
-其余 PyTorch 参数（批大小、TP、前缀缓存等）照常可用，决策请求只做输入评分，不生成 token。
+批大小、TP 等参数照常可用。仅因果模型支持前缀缓存。决策请求只做输入评分，不生成 token。
 
 该任务为未量化的 dense Qwen3.5 检查点选择 Intern-Decision 专用模型子类，文本 zero-centered RMSNorm
 scale 按 FP32 保存，checkpoint offset 按 `offset.float() + 1` 折叠。Gated norm 和视觉 norm 保持配置的
@@ -183,7 +185,7 @@ dtype；普通 Qwen3.5 生成使用原模型实现及其 norm dtype。本次实�
 
 1. 显式 `--decision-temperature`，对应 Python `serve(..., decision_temperature=...)`。
 2. 已解析 checkpoint 的 `inference.py` 中有限且为正的 `DEFAULT_TEMPERATURE` 常量；用 AST 读取，不执行文件。
-3. 根据原始 `model_path` 的最后一级目录或仓库名匹配上表的温度，不区分大小写；仅精确匹配
+3. 仅对 v1，根据原始 `model_path` 的最后一级目录或仓库名匹配上表的温度，不区分大小写；仅精确匹配
    `Intern-Decision-0.8B`、`Intern-Decision-2B` 和 `Intern-Decision-4B`，不使用 `--model-name` 服务别名判断。
 
 显式值非法时立即拒绝启动。checkpoint 常量缺失、读取/解析失败或数值非法时，尝试按路径匹配，采用该值时记录警告。
@@ -237,7 +239,7 @@ multipart 的 JSON `request` 部分同样适用。带引号的 `"NaN"` 等字符
 图片资源通过 `part` 引用各自独立的文件部分。文件内容优先于 `data_base64`；省略 `format` 时根据文件内容推断格式。
 
 图片处理沿用参考服务的策略：转换为 RGB，不应用 EXIF 旋转，缩放尺寸按 32 像素对齐，
-单图视觉 token 预算为 1024，整组图片预算为 4096。图片内容或引用无效时返回 400，请求结构校验失败返回 422，
+默认单图视觉 token 预算为 1024，整组图片预算为 4096。图片内容或引用无效时返回 400，请求结构校验失败返回 422，
 超过大小限制返回 413。该端点不接受旧的 `images` 字段。
 
 响应包含 `model`、`answers` 和 `usage`；评分答案的 `legend` 保留原始 JSON 值和图片引用。
@@ -285,20 +287,20 @@ Score 衡量概率相对最可能等级的加权距离。均匀分布的 confide
 图片引用接受 HTTP(S) URL 和内联 `data:image/...;base64,...` URL，遵循公共媒体加载器的 URL 限制和域名白名单，
 不接受服务器本地文件路径。图片的 `detail` 可以省略、设为 `null` 或 `"auto"`；其他值会被拒绝。
 每个请求最多 8 次图片出现，重复引用也计入。内联和下载后的图片均须为静态 PNG、JPEG、WEBP 或 GIF，
-图片文件解码后不超过 10 MiB、2000 万像素、单边 20000 像素，宽高比不超过 200:1。图片内容非法时返回带原字段位置的 422。
-HTTP 下载在流式读取时执行 10 MiB 上限，`Content-Length` 声明超限时不读取响应体，实际读取超限时关闭响应。
+图片文件解码后的字节上限默认为 10 MiB，图片不得超过 2000 万像素、单边 20000 像素，宽高比不超过 200:1。图片内容非法时返回带原字段位置的 422。
+HTTP 下载在流式读取时执行 配置的字节上限，`Content-Length` 声明超限时不读取响应体，实际读取超限时关闭响应。
 重定向响应体直接丢弃，每一跳仍执行 URL 限制检查。下载发送 `Accept-Encoding: identity`；
 响应使用其他 `Content-Encoding` 时返回 422，避免 HTTP 自动解压产生无界内存分配。
 此预算限制下载的图片文件字节，不代表进程总内存或解码后像素内存上限；公共加载器未设置预算的调用方仍支持原有压缩传输。
 图片转为 RGB，并按 32 像素对齐尺寸，
-沿用 a8fe089 的单图 1024、整组 4096 视觉 token 预算；整组预算按图片出现次数分配。
+默认单图预算为 1024 个视觉 token，整组预算为 4096 个，按图片出现次数分配。
 
 解析器按图片在所有消息中的出现顺序收集图片，并在内部状态中写入从 1 开始的 `image_index` 引用。
 重复引用占据独立的位置。编译器会将 input 中的实际图片统一放在状态与问题定义文本之前，因此保留的是文本引用关系，
 并不保持图文 token 的交错位置。仅含一条字符串内容消息时，提示与直接传入字符串相同，响应映射规则也相同。
 
-当前子集支持 1–32 个问题、字符串或内容块数组形式的题目说明、2–62 个不重复的字符串或布尔选项，以及 2–62 个评分等级。
-62 个评分等级是对齐参考部署仓库的本地扩展，OpenAI 官方当前文档的上限仍为 10。
+默认配置支持 1–32 个问题、字符串或内容块数组形式的题目说明、2–62 个不重复的字符串或布尔选项，以及 2–62 个评分等级。
+默认支持的 62 个评分等级是对齐参考部署仓库的本地扩展，OpenAI 官方当前文档的上限仍为 10。
 答案按请求顺序以数组返回。题目名称可以省略或为 `null`；显式提供的名称必须非空白且不重复。
 未命名时响应中的名称为 `null`。字符串选项值不能为空白，顶层字符串 `input` 不能为空字符串。
 校验不会裁剪名称、选项值或输入文本中的空白。
@@ -308,7 +310,7 @@ HTTP 下载在流式读取时执行 10 MiB 上限，`Content-Length` 声明超�
 
 题目的 `instructions` 支持字符串或非空的 `input_text`、`input_image`、`input_json` 内容块数组。
 题目图片在 instructions 中原位展开；input 图片仍沿用前述前置方式。两处图片共享请求内解码/缩放缓存，
-8 次图片出现上限和 4096 token 对应的像素预算按 input 加所有 questions 合并计算，重复图片分别计数。
+8 次图片出现上限和 配置的请求总像素预算按 input 加所有 questions 合并计算，重复图片分别计数。
 仅题目含图的请求也在线程池中准备图片。
 
 相邻指令文本块按顺序拼接；`input_json.data` 渲染成紧凑 JSON 文本，其中的字符串不会被识别为图片引用。
@@ -370,17 +372,17 @@ choice/score 的选项 description 仍是字符串。例如：
    OpenAI 图片采用独立校验限制，远程 URL 使用公共加载器下载，再按相同策略 resize 并转换成 `image_data`。
    启动时只使用引擎已有的分词器校验标记及候选 token，保存少量共享元数据，不再加载第二套分词器或处理器。
 2. 解析器设置 `do_preprocess=True`、`enable_thinking=False` 和 `add_vision_id=True`，
-   使用服务配置的模板，复用普通聊天预处理。请使用模型检查点自带的 HF 模板；该模板会去掉末尾的 assistant 结束符。
-   图片通过已加载的处理器进行分词并展开视觉 token。
+   复用检查点自带的 HF 模板。双向评分保留末尾的 assistant 结束符，旧版因果评分仍去掉该结束符。
+   已加载的处理器展开视觉 token，跳过对已处理图片的二次缩放。
 3. 预处理完成后，解析器在最终输入 token ID 中定位 `<decision>`，把 `logprob_start_len` 设置为首个标记前一位置，
    并保存各问题的评分行索引和预期评分行数，无须提前计算图片展开后的 token 数。
 4. `GenerationConfig(max_new_tokens=0, logprobs=0, logprob_extra_token_ids=...)` 请求输入评分。引擎对所选后缀计算 LM head，
-   返回指定的 62 个候选分数，候选不受 top-k 排名限制。这里缩减的是返回的分数，不是 LM head 投影的词表维度。
+   只返回本请求用到的候选符号分数，候选不受 top-k 排名限制。LM head 仍对整个词表做投影。
 5. 解析器校验返回的评分行数，按保存的行索引取各问题的分数，按各问题的候选集合归一化、应用温度校准并构造响应。
-   引擎返回原始 logits 或原始对数概率时，均支持这一步候选归一化。
+   引擎提供原始 logits 用于候选归一化。
 
-整个请求只执行预填充，必要时分块处理，不进入自回归解码。调度、会话释放与取消复用
-`ServerContext.create_session` 和公共的请求清理函数；前缀缓存复用在需要评分的位置之前停止，保证这些分数重新计算。
+评分只执行预填充。旧版因果模型允许分块，并可复用评分位置之前的前缀。双向模型必须一次处理完整输入。
+两条路径都通过 `ServerContext.create_session` 和公共清理函数管理会话和取消请求。
 
 两个决策入口的图片准备均在工作线程中执行，图片由请求持有，重复引用复用解码和缩放结果。
 准备过程部分失败时关闭已准备的图片。公共预处理消费携带 PIL 图片的内容块并展开视觉 token，不再重复下载或解码。
@@ -393,7 +395,8 @@ choice/score 的选项 description 仍是字符串。例如：
   此限制不影响普通生成服务。
 - 图片展开后必须小于引擎会话长度（即模型自身的上下文长度，除非用 `--session-len` 覆盖）；
   超限输入会被拒绝，不会截断。
-- Systemone 请求包含 1–32 个问题，每个 `choice` 或 `score` 问题有 1–62 个选项，按请求顺序分配答案符号，
+- 双向评分要求 CUDA 和 `dcp=1`，须关闭前缀缓存与外部 KV 连接器，且整条请求必须一次完成预填充。
+- 默认情况下，Systemone 请求包含 1–32 个问题，每个 `choice` 或 `score` 问题有 1–62 个选项，按请求顺序分配答案符号，
   响应中恢复原始选项名称。
 - Systemone 的 `model` 可以省略或为空字符串，也可填写服务模型名、`InternLM/<服务模型名>` 或
   `internlm/<转为小写的服务模型名>`。如需使用简短名称，请显式设置 `--model-name`。

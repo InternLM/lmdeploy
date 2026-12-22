@@ -43,12 +43,27 @@ def noncausal_attention_policy(config: Any) -> dict | None:
             continue
         if not isinstance(entry, Mapping) or entry.get('mode') not in ('causal', 'noncausal_full_attention'):
             raise ValueError(f'Invalid or unsupported {key} mode')
+        version = entry.get('version', 1)
+        if type(version) is not int or version != 1:
+            raise ValueError(f'Unsupported {key} version: {version!r}')
+        layers = entry.get('full_attention_layers')
+        if layers is not None and (type(layers) is not int or layers < 1):
+            raise ValueError(f'{key}.full_attention_layers must be a positive integer')
         for field in ('mode', 'full_attention_layers'):
-            if field in entry:
+            if entry.get(field) is not None:
                 if field in policy and entry[field] != policy[field]:
                     raise ValueError(f'Conflicting Decision attention policies for {field}')
                 policy[field] = entry[field]
     return policy if policy.get('mode') == 'noncausal_full_attention' else None
+
+
+def validate_noncausal_backend(config, *, device_type: str, dcp: int) -> None:
+    """Require an attention backend and cache policy compatible with full-
+    sequence scoring."""
+    if device_type != 'cuda' or dcp != 1:
+        raise ValueError('noncausal_full_attention requires CUDA and dcp=1')
+    if config.enable_prefix_caching or config.kv_transfer_config is not None:
+        raise ValueError('noncausal_full_attention requires enable_prefix_caching=False and no KV connector')
 
 
 def build_answer_symbols(tokenizer: Any, capacity: int = len(ANSWER_SYMBOLS)) -> tuple[str, ...]:

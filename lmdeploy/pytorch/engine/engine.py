@@ -252,6 +252,7 @@ class Engine(EngineBase):
         self.max_session_len = self._get_max_session_len()
         self.engine_config.num_cpu_blocks = self.cache_config.num_cpu_blocks
         self.engine_config.num_gpu_blocks = self.cache_config.num_gpu_blocks
+        self.engine_config.max_prefill_token_num = self.cache_config.max_prefill_token_num
 
         self.req_manager = self._bind_request_manager()
         # Empty init deliberately omits weights and KV cache readiness. Keep
@@ -566,6 +567,15 @@ class Engine(EngineBase):
                 continue
             # TODO: support 1 session n sequence
             sampling_param = req.data['sampling_param']
+            # Check the expanded prompt before allocating a sequence, including for direct Engine callers.
+            if self.cache_config.requires_single_prefill and (
+                    sess.sequences or sampling_param.max_new_tokens != 0
+                    or len(req.data['token_ids']) > self.cache_config.max_prefill_token_num
+                    or req.data.get('migration_request') is not None or req.data.get('preserve_cache')
+                    or req.data.get('with_cache')):
+                self._response(req.resp, ResponseType.NOT_SUPPORTED,
+                               err_msg='Noncausal Decision requires a single prefill without history or decoding.')
+                continue
             if len(sess.sequences) == 0:
                 migration_request = req.data.get('migration_request')
                 assert len(req.data['token_ids']) > 0, ('Empty input is not allowed.')

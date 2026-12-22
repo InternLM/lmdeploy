@@ -43,7 +43,8 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         causal: bool = True,
         **kwargs,
     ):
-        assert causal
+        if not causal:
+            raise NotImplementedError('Noncausal attention is not supported by ascend')
         super().__init__(
             num_heads,
             head_size,

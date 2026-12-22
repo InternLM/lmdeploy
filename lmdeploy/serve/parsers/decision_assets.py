@@ -7,7 +7,6 @@ import base64
 import binascii
 import json
 import math
-import os
 import re
 from collections import Counter
 from email import policy
@@ -20,6 +19,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from requests import RequestException
 
+from lmdeploy.serve.parsers.decision_limits import FACTOR, LIMITS, MAX_OCCURRENCES
 from lmdeploy.vl.media.connection import load_from_url
 from lmdeploy.vl.media.image import ImageMediaIO
 
@@ -27,22 +27,10 @@ from lmdeploy.vl.media.image import ImageMediaIO
 MAX_FILE_BYTES = 16 * 1024**2
 # Systemone byte limit for HTTP bodies, processed PNG totals, and expanded image-plus-text content.
 MAX_TOTAL_BYTES = 32 * 1024**2
-# Maximum image occurrences per request, counting repeated references separately.
-MAX_OCCURRENCES = 8
-# Resize alignment in pixels: patch_size (16) times merge_size (2), one visual token per grid cell.
-FACTOR = 32
-# Minimum resize target per image in pixels, corresponding to 64 visual tokens.
-MIN_PIXELS = int(os.environ.get('INTERN_DECISION_MIN_PIXELS', str(64 * FACTOR**2)))
-# Maximum resize budget per image in pixels, defaulting to 1024 visual tokens.
-MAX_PIXELS_PER_IMAGE = int(os.environ.get('INTERN_DECISION_MAX_PIXELS_PER_IMAGE', str(1024 * FACTOR**2)))
-# The total budget is independent of the per-image override.
-MAX_PIXELS_PER_REQUEST = int(os.environ.get('INTERN_DECISION_MAX_PIXELS_PER_REQUEST', str(4096 * FACTOR**2)))
-MAX_IMAGE_BYTES = int(os.environ.get('INTERN_DECISION_MAX_IMAGE_BYTES', str(10 * 1024**2)))
-if MAX_IMAGE_BYTES < 1:
-    raise ValueError('INTERN_DECISION_MAX_IMAGE_BYTES must be positive')
-_per_image_budget = MAX_PIXELS_PER_REQUEST // MAX_OCCURRENCES // FACTOR**2 * FACTOR**2
-if not FACTOR**2 <= MIN_PIXELS <= min(MAX_PIXELS_PER_IMAGE, _per_image_budget):
-    raise ValueError('Decision pixel budgets must fit the minimum size per image for up to 8 images')
+MIN_PIXELS = LIMITS.min_pixels
+MAX_PIXELS_PER_IMAGE = LIMITS.image_pixels
+MAX_PIXELS_PER_REQUEST = LIMITS.request_pixels
+MAX_IMAGE_BYTES = LIMITS.image_bytes
 
 
 class DecisionImageIO(ImageMediaIO):
@@ -369,7 +357,7 @@ def unpack_multipart(raw, content_type):
 
 
 def resized_size(width, height, image_count):
-    if image_count < 1 or image_count > 8:
+    if image_count < 1 or image_count > MAX_OCCURRENCES:
         raise ValueError('Expected 1 to 8 images')
     budget = min(MAX_PIXELS_PER_IMAGE, (MAX_PIXELS_PER_REQUEST // image_count // FACTOR**2) * FACTOR**2)
     w = max(FACTOR, round(width / FACTOR) * FACTOR)
@@ -382,6 +370,8 @@ def resized_size(width, height, image_count):
         scale = math.sqrt(MIN_PIXELS / (width * height))
         w = math.ceil(width * scale / FACTOR) * FACTOR
         h = math.ceil(height * scale / FACTOR) * FACTOR
+    if not MIN_PIXELS <= w * h <= budget:
+        raise AssetError('Aligned image dimensions cannot satisfy the configured pixel budgets.')
     return w, h
 
 
