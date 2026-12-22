@@ -4,6 +4,7 @@
 Tests that need the Ascend backend module self-skip when torch_npu is
 unavailable (see ``test_ascend_gating_and_compact_attention_metadata``).
 """
+
 from types import SimpleNamespace
 
 import pytest

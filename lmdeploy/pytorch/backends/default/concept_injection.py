@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Device-independent NCP concept injection implementation."""
+
 import torch
 
 from ..concept_injection import ConceptInjectionImpl

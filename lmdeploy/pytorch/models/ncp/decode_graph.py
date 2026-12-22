@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Shape selection and state bindings for whole-model NCP decode graphs."""
+
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache
@@ -122,6 +123,7 @@ class NCPDecodeGraphInputs:
 
     Only the request records cross from host to GPU.
     """
+
     step: tuple
     records: torch.Tensor
     schedulers: tuple[Callable | None, ...]

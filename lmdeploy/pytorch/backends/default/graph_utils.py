@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Capture-mode detection helpers shared by Default*Impl graph-safe paths."""
+
 import torch
 
 from lmdeploy.pytorch import envs as _envs
@@ -8,10 +9,9 @@ from lmdeploy.pytorch import envs as _envs
 def stream_capturing(tensor: torch.Tensor | None) -> bool:
     """Return True when the current NPU stream is capturing a graph.
 
-    Host-sync operations (``tolist``/``item``/boolean-mask indexing, which
-    trigger nonzero + D2H) are illegal inside NPUGraph capture. Default*Impl
-    branches use this flag to select static-shape, device-side equivalents;
-    the eager path stays untouched.
+    Host-sync operations (``tolist``/``item``/boolean-mask indexing, which trigger nonzero + D2H) are illegal inside
+    NPUGraph capture. Default*Impl branches use this flag to select static-shape, device-side equivalents; the eager
+    path stays untouched.
     """
     if tensor is None or tensor.device.type != 'npu':
         return False

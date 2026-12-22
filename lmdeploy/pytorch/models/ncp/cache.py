@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NCP cache declarations, using framework-owned state slots and KV pages."""
+
 import torch
 
 from lmdeploy.messages import QuantPolicy
@@ -13,6 +14,7 @@ GDN_STATE_NAMES = ('gdn_conv', 'gdn_recurrent')
 class NCPPrefillChunkPolicy:
     """Size an isolated prefill against free memory after weights, state and
     KV."""
+
     chunk_sizes = (4096, 8192, 16384)
     shared_rows = chunk_sizes[0]
     max_rows = chunk_sizes[-1]

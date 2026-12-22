@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Device-independent NCP residual MLP and input normalization."""
+
 import torch
 from torch.nn import functional as F
 
@@ -18,8 +19,8 @@ class DefaultResidualMLPImpl(ResidualMLPImpl):
         self._ones_cache = {}
 
     def _ones(self, width, device):
-        """Cached fp32 ones weight so fused_rms_norm computes a bare
-        x * inv_rms without materializing a new ones tensor per call."""
+        """Cached fp32 ones weight so fused_rms_norm computes a bare x *
+        inv_rms without materializing a new ones tensor per call."""
         key = (width, device)
         ones = self._ones_cache.get(key)
         if ones is None:

@@ -1,10 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Device-independent NCP whole-layer GDN implementation.
 
-The reference implementation uses an explicit per-token recurrence with the
-same BF16/FP32 materialization boundaries as the CUDA chunked/recurrent
-kernels.
+The reference implementation uses an explicit per-token recurrence with the same BF16/FP32 materialization boundaries as
+the CUDA chunked/recurrent kernels.
 """
+
 import torch
 from torch.nn import functional as F
 
@@ -39,9 +39,8 @@ def _unit_l2(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 def _unit_lower_inv(A: torch.Tensor) -> torch.Tensor:
     """Inverse of ``I + A`` for batched strictly-lower-triangular ``A``.
 
-    ``A``: [N, L, L] fp32 with L a power of two. Block-doubling (pure matmul,
-    no LU/triangular-solve dispatch): merging ``[[P, 0], [R, Q]]`` gives
-    ``[[P^-1, 0], [-Q^-1 R P^-1, Q^-1]]`` for unit lower triangular blocks.
+    ``A``: [N, L, L] fp32 with L a power of two. Block-doubling (pure matmul, no LU/triangular-solve dispatch): merging
+    ``[[P, 0], [R, Q]]`` gives ``[[P^-1, 0], [-Q^-1 R P^-1, Q^-1]]`` for unit lower triangular blocks.
     """
     *lead, L, _ = A.shape    # 1x1 unit lower blocks are the identity.
     N = A.numel() // (L * L)
@@ -104,16 +103,13 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
     def _chunked_recurrent(self, query, key, value, beta, g, s0, query_scale, out_dtype):
         """Chunked (BT=64) delta rule over one request, pure torch fp32 math.
 
-        Mirrors kernels/ascend/triton_ops/fla/prefill/chunk.py semantics:
-        chunk-local cumsum -> scaled_dot_kkt -> unit-lower inverse ->
-        recompute w/u -> chunked h recurrence -> chunk_fwd_o. Kept fully in
-        fp32 (closer to the eager per-token fp32 accumulation than the bf16
-        Triton tile path). Declared non-bit-exact: fp32 accumulation order is
+        Mirrors kernels/ascend/triton_ops/fla/prefill/chunk.py semantics: chunk-local cumsum -> scaled_dot_kkt -> unit-
+        lower inverse -> recompute w/u -> chunked h recurrence -> chunk_fwd_o. Kept fully in fp32 (closer to the eager
+        per-token fp32 accumulation than the bf16 Triton tile path). Declared non-bit-exact: fp32 accumulation order is
         reordered vs the per-token reference.
 
-        query/key: [T, H, K], value: [T, H, V], beta/g: [T, H] (g is the log
-        decay, i.e. ``decay_g``), s0: [H, V, K] fp32 or None.
-        Returns (core [T, H, V] out_dtype, final state [H, V, K] fp32).
+        query/key: [T, H, K], value: [T, H, V], beta/g: [T, H] (g is the log decay, i.e. ``decay_g``), s0: [H, V, K]
+        fp32 or None. Returns (core [T, H, V] out_dtype, final state [H, V, K] fp32).
         """
         BT = 64
         T, H, K = key.shape
@@ -194,12 +190,12 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
     def _prefill_chunked(self, raw, beta, decay_g, conv_weight, conv_state,
                          recurrent_state, slot, start, offset, count,
                          core_rows, out_dtype):
-        """Batched conv + chunked recurrent for one prefill (count > 1) request.
+        """Batched conv + chunked recurrent for one prefill (count > 1)
+        request.
 
-        The depthwise conv reproduces the eager per-token fp32 accumulation
-        order elementwise (h0*w0 + h1*w1 + h2*w2 + raw*w3, left to right), so
-        it is bit-exact vs the eager branch; only the recurrent part reorders
-        fp32 accumulation (declared non-bit-exact).
+        The depthwise conv reproduces the eager per-token fp32 accumulation order elementwise (h0*w0 + h1*w1 + h2*w2 +
+        raw*w3, left to right), so it is bit-exact vs the eager branch; only the recurrent part reorders fp32
+        accumulation (declared non-bit-exact).
         """
         spec = self.spec
         nk = spec.num_key_heads
@@ -248,12 +244,10 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
                           metadata, conv_state, recurrent_state, workspace):
         """Whole-graph decode branch: batched, static-shape, host-sync free.
 
-        Reproduces the per-row ``fused_decode`` math (count == 1) exactly:
-        identical elementwise op order per row, ``expand+reshape`` head
-        replication, fp32 accumulation boundaries and dtype casts. Dummy
-        rows (slot == 0) compute garbage but write their gathered slot-0
-        originals back, leaving the protected slot untouched. ``workspace``
-        is part of the operator interface and unused by this implementation.
+        Reproduces the per-row ``fused_decode`` math (count == 1) exactly: identical elementwise op order per row,
+        ``expand+reshape`` head replication, fp32 accumulation boundaries and dtype casts. Dummy rows (slot == 0)
+        compute garbage but write their gathered slot-0 originals back, leaving the protected slot untouched.
+        ``workspace`` is part of the operator interface and unused by this implementation.
         """
         spec = self.spec
         num_tokens = len(q)

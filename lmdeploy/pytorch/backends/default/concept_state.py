@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Device-independent NCP concept pooling and state publication."""
+
 import torch
 
 from ..concept_state import ConceptState, ConceptStateImpl, ConceptStateMetadata

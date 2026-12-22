@@ -343,7 +343,6 @@ class AscendOpsBackend(DefaultOpsBackend):
     @classmethod
     def update_step_context(cls, step_context):
         """Update step context."""
-
         if not step_context.kv_caches:
             # Models that own their KV/state caches (e.g. NCP) register no
             # standard KV caches, so paged-attention metadata cannot be built

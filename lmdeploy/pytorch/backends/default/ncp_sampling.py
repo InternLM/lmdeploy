@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Device-independent NCP V2 sampling primitives."""
+
 import torch
 from torch import Tensor
 

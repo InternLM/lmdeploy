@@ -361,7 +361,7 @@ class AscendSingleGraphRunner:
 
     @record_function('forward_cudagraph')
     def forward(self, **kwargs):
-        """forward."""
+        """Forward."""
         assert self._graph is not None
         self.model.fill_buffers_cudagraph(self.meta, **kwargs)
         context = self.ctx_mgr.current_context()
@@ -437,14 +437,11 @@ class AscendGraphRunner(GraphRunner):
         """No-arg sample wrapper for ModelAgent warmup, mirroring the CUDA
         runner.
 
-        Runs stateful-model warmup samples (e.g. NCP prefill/decode buckets)
-        through the real forward so decode graphs capture while the worker is
-        quiescent. Without this the post-cache warmup skipped the
-        ``warmup_stateful_graphs`` branch entirely and every decode bucket was
-        lazily captured at first serving use, leaking dirty static-buffer
-        sampler outputs into the response stream. Ascend has no piecewise
-        prefill graphs, so the prefill sample cap is always 0 (decode buckets
-        only).
+        Runs stateful-model warmup samples (e.g. NCP prefill/decode buckets) through the real forward so decode graphs
+        capture while the worker is quiescent. Without this the post-cache warmup skipped the ``warmup_stateful_graphs``
+        branch entirely and every decode bucket was lazily captured at first serving use, leaking dirty static-buffer
+        sampler outputs into the response stream. Ascend has no piecewise prefill graphs, so the prefill sample cap is
+        always 0 (decode buckets only).
         """
         samples = getattr(self.model, 'get_stateful_graph_samples', None)
         if samples is None or self.backend_config.eager_mode:
@@ -504,7 +501,7 @@ class AscendGraphRunner(GraphRunner):
         return (new_num_tokens, is_decoding, enable_microbatch, 1)
 
     def __call__(self, **kwargs):
-        """call."""
+        """Call."""
         # Graph capture/replay holds the MoE EP collective; gate on the DP-global
         # decode state so every DP rank enters or skips the graph together.
         context = get_step_ctx_manager().current_context()

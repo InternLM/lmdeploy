@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Device-independent Self-MUDD and Cross-MUDD routing."""
+
 import torch
 
 from ..mudd import (
@@ -17,8 +18,8 @@ _CROSS_ROLES = 4
 def _tensor_version(tensor):
     """Return tensor version counter, or ``None`` for inference tensors.
 
-    PyTorch inference-mode tensors (used during golden replay / inference) do
-    not track a version counter and raise on ``tensor._version`` access.
+    PyTorch inference-mode tensors (used during golden replay / inference) do not track a version counter and raise on
+    ``tensor._version`` access.
     """
     try:
         return tensor._version
@@ -27,8 +28,8 @@ def _tensor_version(tensor):
 
 
 def _cached_float(tensor, cache):
-    """Return a cached fp32 copy of ``tensor`` (aclnn cast dispatch saved);
-    the cache is invalidated whenever shape/dtype/device/version changes."""
+    """Return a cached fp32 copy of ``tensor`` (aclnn cast dispatch saved); the
+    cache is invalidated whenever shape/dtype/device/version changes."""
     if (cache is not None and cache.shape == tensor.shape and cache.dtype == torch.float32
             and cache.device == tensor.device
             and _tensor_version(cache) == _tensor_version(tensor)):

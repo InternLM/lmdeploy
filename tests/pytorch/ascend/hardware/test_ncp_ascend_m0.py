@@ -1,6 +1,7 @@
 # ruff: noqa: E402
 # Copyright (c) OpenMMLab. All rights reserved.
 """M0 NCP smoke validation on a real Ascend NPU using the Default backend."""
+
 from functools import partial
 
 import pytest

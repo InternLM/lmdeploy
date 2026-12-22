@@ -27,6 +27,7 @@ Performance notes (numerics-preserving unless stated):
   requests stay on the eager path via the ``support_cuda_graph`` host
   guard.
 """
+
 import torch
 from torch.nn import functional as F
 
@@ -79,9 +80,11 @@ def _idx_cache_verify() -> bool:
 
 
 def _idx_cache_min_window() -> int:
-    """Optional lower bound for the cold-built cache width (tokens). Set
-    ``NCP_IDX_MIN_WINDOW`` >= the graph read window before capture to make
-    the eager-built cache wide enough for the capture branch to adopt."""
+    """Optional lower bound for the cold-built cache width (tokens).
+
+    Set ``NCP_IDX_MIN_WINDOW`` >= the graph read window before capture to make the eager-built cache wide enough for the
+    capture branch to adopt.
+    """
     return max(0, _envs.ncp_idx_min_window)
 
 
@@ -141,9 +144,10 @@ _IDX_STATE_REGISTRY: dict = {}
 
 def _prefill_vect_enabled() -> bool:
     """Batched MLA prefill attention (append, non-decode_all branch).
-    Default on after accuracy acceptance with near-tie margin review;
-    ``NCP_MLA_PREFILL_VECT=0`` opts out. Decode paths
-    (``_attend_compact_decode*``) and graph capture are never routed here."""
+
+    Default on after accuracy acceptance with near-tie margin review; ``NCP_MLA_PREFILL_VECT=0`` opts out. Decode paths
+    (``_attend_compact_decode*``) and graph capture are never routed here.
+    """
     return _envs.ncp_mla_prefill_vect
 
 
@@ -167,10 +171,12 @@ def _batched_flat_record_index(blocks, positions, page_size):
 
 
 def _cold_record_index(blocks, page_size, rows, width, device):
-    """Full (rows, width) flat-index table from the live block table; also
-    the reference the verify mode compares warm columns against. All width
-    columns are filled, so gathered indices are always in-bounds even for
-    positions past a row's current kv_len (stale rows are masked out)."""
+    """Full (rows, width) flat-index table from the live block table; also the
+    reference the verify mode compares warm columns against.
+
+    All width columns are filled, so gathered indices are always in-bounds even for positions past a row's current
+    kv_len (stale rows are masked out).
+    """
     pos = torch.arange(width, device=device, dtype=torch.long).expand(rows, width)
     page_cols = torch.div(pos, page_size, rounding_mode='floor')
     in_page = pos % page_size
@@ -195,7 +201,8 @@ def _decode_idx_state(blocks, positions, page_size, history_lengths, metadata, c
     Exactly-once per step: the first layer that sees a fresh ``metadata``
     object performs the update; later layers of the same step (same metadata
     identity) reuse the buffer. The batched extension costs ~6 dispatches
-    per step instead of ~5 per row per layer per step."""
+    per step instead of ~5 per row per layer per step.
+    """
     rows = len(history_lengths)
     if (_idx_cache_disabled() or rows == 0 or blocks.dim() != 2 or len(blocks) < rows
             or len(positions) != rows or positions.dtype != torch.long):
@@ -275,7 +282,7 @@ def _pos_deinterleave(raw: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 def _rope_cos_sin(positions: torch.Tensor, inv_freq: torch.Tensor, device) -> tuple:
-    """cos/sin over the duplicated angle vector; identical to computing
+    """Cos/sin over the duplicated angle vector; identical to computing
     cat(angles, angles) first, since every element is the same fp32 product."""
     freq = inv_freq.to(device, torch.float32)
     freq = torch.cat((freq, freq))
@@ -571,8 +578,9 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
                                content_key_weight, heads, qk_dim, v_dim, rank, dtype, device, total_dim,
                                page_size, *, capturing=False, kv_seqlens=None, idx=None, pages_flat=None,
                                scales_flat=None):
-        """Decode fast path: every request attends with count == 1. Per-request
-        ops keep the original sequence exactly (bit-exact); only loop-invariant
+        """Decode fast path: every request attends with count == 1.
+
+        Per-request ops keep the original sequence exactly (bit-exact); only loop-invariant
         views are hoisted and output rows are stacked once instead of being
         copied into a zeros buffer row-by-row.
 
@@ -587,7 +595,8 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
         Inside graph capture the eager per-request window ``arange(history + 1)``
         would bake the capture-time history into the graph, so capture
         dispatches to the static-window masked read path instead; replay
-        runs the captured graph and never executes Python."""
+        runs the captured graph and never executes Python.
+        """
         if capturing and kv_seqlens is not None:
             return self._attend_compact_decode_graph(q_all, blocks, pages, scales, kv_seqlens, weights,
                                                      content_key_weight, heads, qk_dim, v_dim, rank, dtype,
@@ -663,7 +672,8 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
         match the eager ``total <= 0`` branch — a plain masked softmax would
         return uniform weights and average stale cache rows. Residual fp32
         reduction-order drift vs eager is bounded by the graph-mode precision
-        policy (free-run token alignment + margin analysis, not bit-exact)."""
+        policy (free-run token alignment + margin analysis, not bit-exact).
+        """
         gain_row = weights.k_content_norm.unsqueeze(0)
         value_weight_t = weights.kv_up.view(heads, qk_dim + v_dim, rank)[:, qk_dim:].transpose(1, 2)
         key_weight = content_key_weight

@@ -26,8 +26,7 @@ def is_npu_tensor(x: torch.Tensor) -> bool:
 def fused_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Single-kernel RMSNorm on NPU; weight dtype must match x dtype.
 
-    Returns a new tensor; inputs are not mutated. ``x.contiguous()`` matches
-    the aclnn op's last-dim-contiguous requirement and also matches the
-    eager path's behaviour of producing contiguous outputs.
+    Returns a new tensor; inputs are not mutated. ``x.contiguous()`` matches the aclnn op's last-dim-contiguous
+    requirement and also matches the eager path's behaviour of producing contiguous outputs.
     """
     return torch.ops.npu.npu_rms_norm(x.contiguous(), weight, eps)[0]

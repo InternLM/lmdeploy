@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NCP attention, normalization and MLP layers."""
+
 import sys
 from dataclasses import dataclass, replace
 from functools import cache
@@ -159,6 +160,7 @@ class NCPGatedDeltaNet(nn.Module):
 @dataclass(frozen=True)
 class NCPMLAMetadata:
     """Paged attention and rotary positions for one NCP clock."""
+
     attention: AttentionMetadata
     positions: torch.Tensor
     inv_freq: torch.Tensor
