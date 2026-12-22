@@ -298,3 +298,12 @@ def test_zero_token_prefill_finishes_without_committing_inert_token(
         np.testing.assert_array_equal(seq.routed_experts, routes[:-1].numpy())
     else:
         assert seq.routed_experts is None
+
+
+def test_removed_request_does_not_shift_other_logprob_rows():
+    live = SimpleNamespace(resp=SimpleNamespace(_input_logprobs=None))
+    inputs = SimpleNamespace(is_decoding=False, logits_indices=torch.tensor([0, 1]),
+                             seq_logit_length=torch.tensor([1, 1]))
+    EngineLoop._append_input_logprobs(SimpleNamespace(logprobs=_compact([7, 9])),
+                                      [SimpleNamespace(resp=None), live], inputs)
+    assert live.resp._input_logprobs == [([-9.0], [9])]

@@ -190,6 +190,8 @@ def test_gather_registration_and_native_fallback(monkeypatch):
     input = torch.ones(3, 3)
     torch.testing.assert_close(communicator.all_gather(input, workspace=logits), torch.cat((input, input + 10), dim=-1))
     torch.testing.assert_close(communicator.all_gather(input, dim=0), torch.cat((input, input + 10), dim=0))
+    # At the last prompt position scoring selects zero rows, even under TP.
+    assert communicator.all_gather(input[:0]).shape == (0, 6)
 
 
 def test_gather_preparation_and_weight_transition(monkeypatch):

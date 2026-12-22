@@ -15,11 +15,11 @@ from pydantic import (
     model_validator,
 )
 
-from lmdeploy.intern_decision_encoding import ANSWER_SYMBOLS
 from lmdeploy.serve.parsers.decision_assets import ImageAsset
+from lmdeploy.serve.parsers.decision_limits import LIMITS
 
-# Keep multi-question requests bounded while allowing larger batches.
-MAX_QUESTIONS = 32
+MAX_QUESTIONS = LIMITS.questions
+MAX_CHOICES = LIMITS.choices
 
 
 def _validate_unicode(value):
@@ -65,12 +65,12 @@ class _SystemoneQuestion(BaseModel):
 
 class SystemoneChoiceQuestion(_SystemoneQuestion):
     type: Literal['choice']
-    criteria: dict[_SystemoneName, _SystemoneContent | None] = Field(min_length=1, max_length=62)
+    criteria: dict[_SystemoneName, _SystemoneContent | None] = Field(min_length=1, max_length=MAX_CHOICES)
 
 
 class SystemoneScoreQuestion(_SystemoneQuestion):
     type: Literal['score']
-    criteria: list[_SystemoneContent] = Field(min_length=1, max_length=62)
+    criteria: list[_SystemoneContent] = Field(min_length=1, max_length=MAX_CHOICES)
 
 
 class SystemoneNoulQuestion(_SystemoneQuestion):
@@ -229,7 +229,7 @@ class DecisionChoiceOption(_OpenAIDecisionSchema):
 
 class DecisionChoiceQuestion(DecisionQuestionBase):
     type: Literal['choice']
-    choices: list[DecisionChoiceOption] = Field(min_length=2, max_length=len(ANSWER_SYMBOLS))
+    choices: list[DecisionChoiceOption] = Field(min_length=2, max_length=MAX_CHOICES)
 
     @field_validator('choices')
     @classmethod
@@ -247,7 +247,7 @@ class DecisionScoreLevel(_OpenAIDecisionSchema):
 
 class DecisionScoreQuestion(DecisionQuestionBase):
     type: Literal['score']
-    levels: list[DecisionScoreLevel] = Field(min_length=2, max_length=len(ANSWER_SYMBOLS))
+    levels: list[DecisionScoreLevel] = Field(min_length=2, max_length=MAX_CHOICES)
 
 
 class DecisionInputMessage(_OpenAIDecisionSchema):

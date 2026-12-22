@@ -22,6 +22,7 @@ from typing import Any, NamedTuple
 logger = logging.getLogger('lmdeploy')
 
 DECISION_TOKEN = '<decision>'
+OPTION_TOKEN = '<decision_option>'
 ANSWER_SYMBOLS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 SYSTEM_PROMPT = ('You are a careful decision assistant. Use the state and decision schema in '
                  'the user message to make the requested decisions. For every field, choose '
@@ -29,6 +30,61 @@ SYSTEM_PROMPT = ('You are a careful decision assistant. Use the state and decisi
                  'return one valid JSON object mapping each field name to its chosen symbol. '
                  'Use the field names and symbols exactly as given. Do not include '
                  'explanations, Markdown, or extra text.')
+
+
+def noncausal_attention_policy(config: Any) -> dict | None:
+    """Resolve the published and legacy checkpoint keys.
+
+    V1 has neither.
+    """
+    policy = {}
+    for key in ('sage_decision_attention', 'intern_decision_attention'):
+        entry = getattr(config, key, None)
+        if entry is None:
+            continue
+        if not isinstance(entry, Mapping) or entry.get('mode') not in ('causal', 'noncausal_full_attention'):
+            raise ValueError(f'Invalid or unsupported {key} mode')
+        version = entry.get('version', 1)
+        if type(version) is not int or version != 1:
+            raise ValueError(f'Unsupported {key} version: {version!r}')
+        layers = entry.get('full_attention_layers')
+        if layers is not None and (type(layers) is not int or layers < 1):
+            raise ValueError(f'{key}.full_attention_layers must be a positive integer')
+        for field in ('mode', 'full_attention_layers'):
+            if entry.get(field) is not None:
+                if field in policy and entry[field] != policy[field]:
+                    raise ValueError(f'Conflicting Decision attention policies for {field}')
+                policy[field] = entry[field]
+    return policy if policy.get('mode') == 'noncausal_full_attention' else None
+
+
+def validate_noncausal_backend(config, *, device_type: str, dcp: int) -> None:
+    """Require an attention backend and cache policy compatible with full-
+    sequence scoring."""
+    if device_type != 'cuda' or dcp != 1:
+        raise ValueError('noncausal_full_attention requires CUDA and dcp=1')
+    transfer = config.kv_transfer_config
+    if config.enable_prefix_caching or (transfer is not None and transfer.is_kv_transfer_instance):
+        raise ValueError('noncausal_full_attention requires enable_prefix_caching=False and no KV connector')
+
+
+def build_answer_symbols(tokenizer: Any, capacity: int = len(ANSWER_SYMBOLS)) -> tuple[str, ...]:
+    """Keep v1 symbol order and append existing single-token CJK symbols in
+    code point order."""
+    if capacity < 2:
+        raise ValueError('Decision requires at least two answer symbols')
+    symbols = list(ANSWER_SYMBOLS)
+    if capacity <= len(symbols):
+        return tuple(symbols[:capacity])
+    for code in range(0x4E00, 0xA000):
+        if len(symbols) >= capacity:
+            break
+        symbol = chr(code)
+        if len(tokenizer.encode(symbol, add_special_tokens=False)) == 1:
+            symbols.append(symbol)
+    if len(symbols) < capacity:
+        raise ValueError(f'Insufficient single-token answer symbols ({len(symbols)} < {capacity})')
+    return tuple(symbols)
 
 
 @dataclass(frozen=True)
@@ -89,7 +145,9 @@ def answer_options(question: Mapping[str, Any]) -> list[AnswerOption]:
     raise ValueError(f"unsupported question type: {kind!r}")
 
 
-def compile_row(row: Mapping[str, Any]) -> CompiledExample:
+def compile_row(row: Mapping[str, Any], *, answer_symbols: tuple[str, ...] | str | None = None,
+                reserve_option_token: bool = False) -> CompiledExample:
+    active_symbols = ANSWER_SYMBOLS if answer_symbols is None else answer_symbols
     questions = row.get('questions')
     if not isinstance(questions, Mapping) or not questions:
         raise ValueError(f"{row.get('id', '<missing id>')}: questions must be a non-empty object")
@@ -103,11 +161,11 @@ def compile_row(row: Mapping[str, Any]) -> CompiledExample:
         options = answer_options(question)
         if not options:
             raise ValueError(f"{row.get('id', '<missing id>')}: question {field!r} has no options")
-        if len(options) > len(ANSWER_SYMBOLS):
-            raise ValueError(f"At most {len(ANSWER_SYMBOLS)} single-token answer symbols are supported")
+        if len(options) > len(active_symbols):
+            raise ValueError(f"At most {len(active_symbols)} single-token answer symbols are supported")
         field_name = str(field)
         fields.append(field_name)
-        field_symbols = tuple(ANSWER_SYMBOLS[:len(options)])
+        field_symbols = tuple(active_symbols[:len(options)])
         symbols[field_name] = field_symbols
         instructions = question.get('instructions', '')
         schema_lines.append(f'{field_name}: {instructions}')
@@ -119,7 +177,7 @@ def compile_row(row: Mapping[str, Any]) -> CompiledExample:
                  '## State\n'
                  f"{state}\n"
                  '## Decision schema\n' + '\n'.join(schema_lines))
-    if DECISION_TOKEN in user_text or any(DECISION_TOKEN in field for field in fields):
+    if DECISION_TOKEN in user_text or (reserve_option_token and OPTION_TOKEN in user_text):
         raise ReservedDecisionMarkerError('Reserved decision marker appears in input evidence')
     skeleton = json.dumps(dict.fromkeys(fields, DECISION_TOKEN), ensure_ascii=False, indent=4)
     images = row.get('images', [])

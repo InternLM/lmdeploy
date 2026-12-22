@@ -210,6 +210,7 @@ class CacheConfig:
     role: EngineRole = EngineRole.Hybrid
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
+    requires_single_prefill: bool = False
 
     def __post_init__(self):
         """Post init."""

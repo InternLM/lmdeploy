@@ -143,12 +143,14 @@ class InputsMakerConfig:
     prefill_interval: int = 16
     enable_replayssm: bool = False
     interleaved_prefill_tokens: int = 0
+    requires_single_prefill: bool = False
     dp_prefill_period: int = 0
 
     @staticmethod
     def from_engine(engine: 'Engine'):
         cache_config = engine.cache_config
         model_config = engine.model_config
+        single_prefill = getattr(cache_config, 'requires_single_prefill', False)
         prefill_interval = engine.engine_config.prefill_interval
         kwargs = dict()
         if prefill_interval is not None:
@@ -170,7 +172,8 @@ class InputsMakerConfig:
             enable_decode_checkpoints=cache_config.enable_decode_checkpoints,
             dp=engine.dist_config.dp,
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
-            interleaved_prefill_tokens=max(0, _envs.interleaved_prefill_tokens),
+            requires_single_prefill=single_prefill,
+            interleaved_prefill_tokens=0 if single_prefill else max(0, _envs.interleaved_prefill_tokens),
             dp_prefill_period=max(0, _envs.dp_prefill_period),
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
@@ -628,6 +631,11 @@ class _ForwardInputsTask:
         result = _ForwardInputsResult(running=running,
                                       swap_in_map=scheduler_output.swap_in_map,
                                       swap_out_map=scheduler_output.swap_out_map)
+
+        # Check scheduler metadata on the host before constructing any partial model input.
+        if getattr(maker.config, 'requires_single_prefill', False) and any(
+                seq.kv_token_limit is not None or seq.num_history_ids for seq in running):
+            raise RuntimeError('Noncausal Decision cannot prefill chunks or reuse history')
 
         # Only a non-final KV reservation starts a chunk chain. A final
         # prefix-hit tail must leave the active request in the chunker.

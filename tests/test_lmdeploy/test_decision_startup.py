@@ -32,7 +32,7 @@ def test_cli_task_values(monkeypatch, task):
 def server_startup(monkeypatch):
     from test_decision_service import FakeEngine
 
-    from lmdeploy.model import BaseChatTemplate
+    from lmdeploy.model import HFChatTemplate
     from lmdeploy.serve.openai import api_server
 
     tokenizer = SimpleNamespace(
@@ -43,7 +43,8 @@ def server_startup(monkeypatch):
         encode=lambda text, **kwargs: [900 if text == '<decision>' else 32 + ANSWER_SYMBOLS.index(text)],
     )
     engine = FakeEngine()
-    engine.chat_template = BaseChatTemplate()
+    engine.chat_template = Mock(spec=HFChatTemplate, tokenizer=tokenizer)
+    engine.prompt_processor = SimpleNamespace(chat_template=engine.chat_template)
     engine.backend = 'pytorch'
     engine.backend_config = PytorchEngineConfig()
     engine.speculative_config = None
@@ -58,6 +59,118 @@ def server_startup(monkeypatch):
     monkeypatch.setattr(api_server, 'APIServer', lambda config, draining: SimpleNamespace(
         started=True, run=lambda: run(app=config.app)))
     return api_server, build, run
+
+
+def test_decision_noncausal_cache_and_prefill(server_startup):
+    from lmdeploy.serve.core.exceptions import RequestError
+    from lmdeploy.serve.parsers.decision_parser import DecisionParser, create_decision_context
+
+    _, build, _ = server_startup
+    engine = build.return_value
+    engine.backend_config.enable_prefix_caching = True
+    assert create_decision_context(engine, '/unused', temperature=1).max_noncausal_tokens is None
+    engine.hf_cfg.sage_decision_attention = dict(mode='noncausal_full_attention')
+    with pytest.raises(ValueError, match='enable_prefix_caching'):
+        create_decision_context(engine, '/unused', temperature=1)
+    engine.backend_config = PytorchEngineConfig(kv_transfer_config=dict(kv_connector='test', kv_role='kv_both'))
+    with pytest.raises(ValueError, match='no KV connector'):
+        create_decision_context(engine, '/unused', temperature=1)
+    engine.backend_config = PytorchEngineConfig(kv_transfer_config={})
+    assert create_decision_context(engine, '/unused', temperature=1).max_noncausal_tokens == (
+        engine.backend_config.max_prefill_token_num)
+    engine.engine = SimpleNamespace(cache_config=SimpleNamespace(max_prefill_token_num=4))
+    context = create_decision_context(engine, '/unused', temperature=1)
+    parser = DecisionParser(dict(model='test', input='test',
+                                 questions=[dict(type='predicate', instructions='Check')]), context)
+    inputs = parser.prepare_input(tokenizer=engine.tokenizer)
+    prepared = SimpleNamespace(inputs={'input_ids': [1, 2, 900, 3]}, gen_config=inputs.gen_config)
+    parser.finalize_input(prepared)
+    prepared.inputs['input_ids'].insert(0, 1)
+    with pytest.raises(RequestError, match='single prefill'):
+        parser.finalize_input(prepared)
+    backend = engine.backend_config
+    for backend.device_type, backend.dcp in [('ascend', 1), ('cuda', 2)]:
+        with pytest.raises(ValueError, match='CUDA and dcp=1'):
+            create_decision_context(engine, '/unused', temperature=1)
+
+
+def test_decision_policy_conflicts_and_overrides(server_startup):
+    from lmdeploy.intern_decision_encoding import noncausal_attention_policy
+    from lmdeploy.serve.parsers.decision_parser import create_decision_context
+
+    policy = dict(mode='noncausal_full_attention')
+    config = SimpleNamespace(sage_decision_attention=policy, intern_decision_attention=policy)
+    assert noncausal_attention_policy(config) == policy
+    config.intern_decision_attention = dict(mode='causal')
+    with pytest.raises(ValueError, match='Conflicting'):
+        noncausal_attention_policy(config)
+    config.sage_decision_attention = dict(mode='unknown')
+    with pytest.raises(ValueError, match='unsupported'):
+        noncausal_attention_policy(config)
+    _, build, _ = server_startup
+    engine = build.return_value
+    engine.backend_config.enable_prefix_caching = True
+    engine.engine = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(
+        sage_decision_attention=policy)))
+    with pytest.raises(ValueError, match='enable_prefix_caching'):
+        create_decision_context(engine, '/unused', temperature=1)
+
+
+@pytest.mark.parametrize('limit', [62, 1203])
+def test_decision_extended_codebook(limit):
+    from lmdeploy.intern_decision_encoding import build_answer_symbols, compile_row
+
+    # Skip the first CJK character to exercise the single-token filter.
+    tokenizer = SimpleNamespace(encode=lambda s, **kwargs: [1, 2] if s == '一' else [ord(s)])
+    symbols = build_answer_symbols(tokenizer, limit)
+    assert ''.join(symbols[:62]) == ANSWER_SYMBOLS
+    assert len(symbols) == limit
+    if limit > 62:
+        assert symbols[62] == chr(0x4E01)
+    row = dict(state='s', questions={'q': dict(type='score', criteria=list(range(limit)))})
+    assert compile_row(row, answer_symbols=symbols).symbols['q'] == symbols
+    if limit == 62:
+        assert compile_row(row) == compile_row(row, answer_symbols=symbols)
+    else:
+        with pytest.raises(ValueError, match='At most 62'):
+            compile_row(row)
+
+
+def test_decision_protocol_choice_boundaries():
+    from pydantic import ValidationError
+
+    from lmdeploy.serve.openai.decision_protocol import (
+        MAX_CHOICES,
+        DecisionChoiceQuestion,
+        SystemoneChoiceQuestion,
+    )
+
+    values = [str(i) for i in range(MAX_CHOICES)]
+    choices = [dict(value=value) for value in values]
+    criteria = dict.fromkeys(values, '')
+    DecisionChoiceQuestion(type='choice', instructions='Pick', choices=choices)
+    SystemoneChoiceQuestion(type='choice', criteria=criteria)
+    with pytest.raises(ValidationError):
+        DecisionChoiceQuestion(type='choice', instructions='Pick', choices=[*choices, dict(value='extra')])
+    with pytest.raises(ValidationError):
+        SystemoneChoiceQuestion(type='choice', criteria={**criteria, 'extra': ''})
+
+
+def test_decision_choice_limit_alias(monkeypatch):
+    from lmdeploy.serve.parsers.decision_limits import _choice_limit
+
+    monkeypatch.delenv('INTERN_DECISION_CAPACITY', raising=False)
+    monkeypatch.delenv('INTERN_DECISION_MAX_CHOICES', raising=False)
+    assert _choice_limit() == 62
+    monkeypatch.setenv('INTERN_DECISION_CAPACITY', '256')
+    assert _choice_limit() == 256
+    monkeypatch.setenv('INTERN_DECISION_MAX_CHOICES', '63')
+    assert _choice_limit() == 63
+    monkeypatch.setenv('INTERN_DECISION_CAPACITY', '62')
+    with pytest.raises(ValueError, match='cannot exceed'):
+        _choice_limit()
+    monkeypatch.delenv('INTERN_DECISION_CAPACITY')
+    assert _choice_limit() == 63
 
 
 @pytest.mark.parametrize('task', ['Intern-Decision-4B', 'unknown'])
@@ -360,3 +473,68 @@ def test_monitoring_configuration_preserves_api_security(server_startup, monkeyp
     assert lifespan.call_args.kwargs['monitoring_config'] == dict(
         host='127.0.0.1', port=9300, api_keys=['secret'],
         ssl_keyfile='/test/key.pem', ssl_certfile='/test/cert.pem')
+
+
+@pytest.mark.parametrize('bad', [dict(version=2), dict(full_attention_layers=True), dict(full_attention_layers=0)])
+def test_decision_policy_metadata(bad):
+    from lmdeploy.intern_decision_encoding import noncausal_attention_policy
+
+    entry = dict(mode='noncausal_full_attention', full_attention_layers=None)
+    config = SimpleNamespace(sage_decision_attention=entry)
+    assert noncausal_attention_policy(config) == dict(mode=entry['mode'])
+    entry.update(bad)
+    with pytest.raises(ValueError):
+        noncausal_attention_policy(config)
+
+
+@pytest.mark.parametrize('key,value', [('CAPACITY', '2000'), ('MAX_QUESTIONS', 'invalid'), ('MIN_PIXELS', '1023')])
+def test_decision_limits_defer_invalid_environment(monkeypatch, key, value):
+    import runpy
+
+    from lmdeploy.serve.parsers import decision_limits
+
+    monkeypatch.setenv('INTERN_DECISION_MAX_CHOICES', '256')
+    monkeypatch.setenv('INTERN_DECISION_' + key, value)
+    snapshot = runpy.run_path(decision_limits.__file__)
+    with pytest.raises(ValueError, match='INTERN_DECISION_' + key):
+        snapshot['validate_limits']()
+    monkeypatch.setenv('INTERN_DECISION_' + key, ' ')
+    monkeypatch.setenv('INTERN_DECISION_MAX_CHOICES', '')
+    assert decision_limits.DecisionLimits.from_env() == decision_limits.DecisionLimits()
+
+
+def test_bidirectional_decision_requires_checkpoint_template(server_startup):
+    from lmdeploy.model import BaseChatTemplate
+    from lmdeploy.serve.parsers.decision_parser import create_decision_context
+
+    _, build, _ = server_startup
+    engine = build.return_value
+    engine.prompt_processor.chat_template = BaseChatTemplate(eoa='<|im_end|>')
+    assert create_decision_context(engine, '/unused', temperature=1).max_noncausal_tokens is None
+    engine.hf_cfg.sage_decision_attention = dict(mode='noncausal_full_attention')
+    with pytest.raises(ValueError, match='checkpoint HF chat template'):
+        create_decision_context(engine, '/unused', temperature=1)
+
+
+@pytest.mark.parametrize('length,history,decode', [(5, False, 0), (2, True, 0), (2, False, 1)])
+def test_decision_direct_engine_rejects_partial_scoring(length, history, decode):
+    from lmdeploy.messages import ResponseType
+    from lmdeploy.pytorch.engine.engine import Engine
+
+    engine = Mock(cache_config=SimpleNamespace(requires_single_prefill=True, max_prefill_token_num=4))
+    engine.scheduler.get_session.return_value = SimpleNamespace(sequences={1: object()} if history else {})
+    data = dict(session_id=1, token_ids=[1] * length, sampling_param=SimpleNamespace(max_new_tokens=decode))
+    req = SimpleNamespace(data=data, resp=object())
+    Engine._add_message(engine, [req])
+    assert engine._response.call_args.args == (req.resp, ResponseType.NOT_SUPPORTED)
+
+
+@pytest.mark.parametrize('chunk,history', [(None, 1), (8, 0)])
+def test_decision_scheduler_rejects_partial_prefill(chunk, history):
+    from lmdeploy.pytorch.engine.inputs_maker import _ForwardInputsTask
+
+    task = Mock(budget_args={})
+    task.maker.config.requires_single_prefill = True
+    task.scheduler.schedule.return_value.running = [SimpleNamespace(kv_token_limit=chunk, num_history_ids=history)]
+    with pytest.raises(RuntimeError, match='chunks or reuse history'):
+        _ForwardInputsTask._schedule_prefill(task)

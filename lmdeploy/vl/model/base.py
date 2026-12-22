@@ -13,6 +13,7 @@ from lmdeploy.archs import get_model_arch
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 from lmdeploy.vl.model.preprocess_utils import (
+    expanded_image_offsets,
     get_expanded_input_ids,
     get_expanded_mm_items,
     get_mm_items_offset,
@@ -29,6 +30,7 @@ class VisionModel(ABC):
     _arch: str | list[str] = None
     _turbomind_native_vision = False
     supports_image_cache = False
+    supports_expanded_image_tokens = False
 
     # mapping from processor output attribute names to modality types
     ATTR_NAME_TO_MODALITY = {
@@ -126,12 +128,20 @@ class VisionModel(ABC):
     def preprocess(self,
                    messages: list[dict],
                    input_prompt: str | list[int],
-                   mm_processor_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+                   mm_processor_kwargs: dict[str, Any] | None = None,
+                   *, image_tokens_expanded: bool = False) -> dict[str, Any]:
         """Preprocess multimodal data and return a dict with ``input_ids`` and
         multimodal features.
 
         New-style models inherit this implementation. Legacy models override with `def preprocess(self, messages)`.
         """
+
+        if image_tokens_expanded:
+            # The HF processor sees synthetic image placeholders, not these submitted IDs.
+            for modality in (Modality.VIDEO, Modality.AUDIO, Modality.TIME_SERIES):
+                token = self.mm_tokens.get_token_id_by_modality(modality)
+                if token is not None and token != self.mm_tokens.image_token_id and token in input_prompt:
+                    raise ValueError(f'Expanded image-only input_ids contain a {modality.value} token.')
 
         mm_items = self.collect_multimodal_items(messages)
 
@@ -221,16 +231,24 @@ class VisionModel(ABC):
 
                 collected_mm_items[current_modality][attr_name] = value
 
-        # get input_ids, expand multimodal tokens only when we receive input ids from /generate endpoint
+        # Text uses processor IDs. For raw IDs, validate expanded image spans or expand placeholders.
         if isinstance(input_prompt, str):
             input_ids = processor_outputs['input_ids'].flatten()
+        elif image_tokens_expanded:
+            input_ids = torch.tensor(input_prompt, dtype=torch.long)
+            if set(collected_mm_items) != {Modality.IMAGE}:
+                raise ValueError('image_tokens_expanded requires image-only processor output')
+            image = collected_mm_items[Modality.IMAGE]
+            image['offset'] = expanded_image_offsets(input_ids, self.mm_tokens.image_token_id,
+                                                     image.get('image_grid_thw', ()),
+                                                     self.processor.image_processor.merge_size, len(raw_images))
         else:
             input_ids = get_expanded_input_ids(input_prompt, collected_mm_items, self.processor, self.mm_tokens)
 
-        # compute offsets for all items
-        for modality, item in collected_mm_items.items():
-            mm_token_id = self.mm_tokens.get_token_id_by_modality(modality)
-            item['offset'] = get_mm_items_offset(input_ids=input_ids, mm_token_id=mm_token_id)
+        if not image_tokens_expanded:
+            for modality, item in collected_mm_items.items():
+                mm_token_id = self.mm_tokens.get_token_id_by_modality(modality)
+                item['offset'] = get_mm_items_offset(input_ids=input_ids, mm_token_id=mm_token_id)
 
         # expand bundled hf processor outputs into per-image/video entry for lmdeploy to consume
         expanded_mm_items = get_expanded_mm_items(collected_mm_items, self.mm_tokens)
@@ -244,8 +262,7 @@ class VisionModel(ABC):
 
         This is True when the first (and only) user message content is a list
         whose first item carries a ``text`` field that is itself a list of
-        token ids (i.e. the output of the ``/generate`` endpoint rather than a
-        plain text prompt).
+        token IDs rather than a plain-text prompt.
 
         Args:
             messages (list[dict]): a list of message, which is supposed to be
@@ -268,8 +285,7 @@ class VisionModel(ABC):
                          chat_template_kwargs: dict | None = None) -> str | list[int]:
         """Return the input prompt for the preprocessor.
 
-        When the messages already carry embedded token ids (from the
-        ``/generate`` endpoint), extract and return them directly.
+        When the messages carry raw token IDs, return those IDs directly.
         Otherwise, render the messages through *chat_template* to produce a
         plain-text prompt string.
 
