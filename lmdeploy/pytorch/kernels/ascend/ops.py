@@ -554,6 +554,8 @@ def fused_moe_w8a8(
     renormalize: bool,
     moe_metadata: MoeMetadata,
     act_func=None,
+    fused_scales=None,
+    swiglu_limit: float = 0.0,
 ) -> Tensor:
     """Run dynamic W8A8 MoE through the vendor's non-fused fallback.
 
@@ -574,6 +576,8 @@ def fused_moe_w8a8(
         renormalize,
         moe_metadata,
         act_func=act_func,
+        fused_scales=fused_scales,
+        swiglu_limit=swiglu_limit,
     )
 
 

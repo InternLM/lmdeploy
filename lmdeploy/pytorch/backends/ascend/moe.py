@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import os
 from collections.abc import Callable
+from dataclasses import replace
 
 import torch
 
@@ -8,6 +10,8 @@ from lmdeploy.pytorch.kernels.ascend.fused_moe import (
     AscendMoeMetadata,  # noqa: F401
     fused_moe,
     fused_moe_w8a8,
+    pack_w8a8_scales,
+    weights_in_fused_layout,
 )
 from lmdeploy.pytorch.kernels.ascend.moe_gating_topk_softmax import moe_gating_topk_softmax
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
@@ -161,6 +165,27 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         self.quant_dtype = quant_dtype
         self.act_func = act_func
         self.output_scale = output_scale
+        self._fused_scales = None
+        self._limit = getattr(act_func, 'keywords', {}).get('swiglu_limit')
+
+    def _can_pack(self, weight):
+        # Custom activations must keep their original implementation.
+        if (os.getenv('LMDEPLOY_ASCEND_FUSED_MOE') != '1' or weight.device.type != 'npu'
+                or self.ep_size <= 1 or self.out_dtype != torch.bfloat16
+                or self.renormalize or (self.act_func is not None and self._limit is None)):
+            return False
+        import torch_npu
+
+        return (torch_npu.npu.config.allow_internal_format
+                and hasattr(torch.ops._C_ascend, 'dispatch_ffn_combine'))
+
+    @staticmethod
+    def _to_nz(weight):
+        if weights_in_fused_layout(weight):
+            return weight
+        import torch_npu
+
+        return torch_npu.npu_format_cast(weight.detach().transpose(1, 2).contiguous(), 29)
 
     def update_weights(
         self,
@@ -169,7 +194,12 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         gate_up_scale: torch.Tensor,
         down_scale: torch.Tensor,
     ):
-        """Keep OI weights and satisfy Ascend quant-GMM scale dtype rules."""
+        """Keep the ND layout unless the entire fused operator contract is
+        available."""
+        self._fused_scales = None
+        if self._can_pack(gate_up_weights):
+            gate_up_weights, down_weights = self._to_nz(gate_up_weights), self._to_nz(down_weights)
+            self._fused_scales = pack_w8a8_scales(gate_up_scale, down_scale)
         scale_dtype = torch.bfloat16 if self.out_dtype == torch.bfloat16 else torch.float32
         gate_up_scale = gate_up_scale.to(scale_dtype)
         down_scale = down_scale.to(scale_dtype)
@@ -185,12 +215,37 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         down_weights: torch.Tensor,
         down_scale: torch.Tensor,
         expert_list: list[int] = None,
+        *,
+        sp_valid_tokens: int | None = None,
+        sp_active_mask: torch.Tensor | None = None,
     ):
         """Forward through LMDeploy's public-op W8A8 fallback."""
         step_context = get_step_ctx_manager().current_context()
         moe_metadata = getattr(step_context, 'moe_metadata', None)
         if moe_metadata is None:
             raise RuntimeError('Ascend W8A8 MoE requires moe_metadata in the current step context.')
+        if moe_metadata.moe_comm_type == AscendMoECommType.MEGA and self._fused_scales is None:
+            if sp_valid_tokens is not None:
+                raise RuntimeError('Sequence-parallel MegaMoE requires packed weights on every rank')
+            moe_metadata = replace(moe_metadata, moe_comm_type=AscendMoECommType.ALLTOALL, x_active_mask=None)
+        if sp_valid_tokens is not None:
+            # The EP kernel still exchanges tokens with every expert rank.
+            # Only the redundant TP split and output gather are disabled.
+            mc2_like = moe_metadata.moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA)
+            active_mask = sp_active_mask
+            if mc2_like and active_mask is None:
+                if self._fused_scales is not None and sp_valid_tokens == 1 and hidden_states.size(0) > 1:
+                    # Match moe_prepare's singleton workaround. The duplicate
+                    # occupies a padding row which the model drops.
+                    hidden_states = hidden_states.clone()
+                    topk_ids = topk_ids.clone()
+                    topk_weights = topk_weights.clone()
+                    hidden_states[1] = hidden_states[0]
+                    topk_ids[1] = topk_ids[0]
+                    topk_weights[1] = topk_weights[0]
+                    sp_valid_tokens = 2
+                active_mask = torch.arange(hidden_states.size(0), device=hidden_states.device) < sp_valid_tokens
+            moe_metadata = replace(moe_metadata, tp_size=1, tp_rank=0, pad_size=0, x_active_mask=active_mask)
         moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
         output = fused_moe_w8a8(
             hidden_states,
@@ -204,6 +259,8 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
             self.renormalize,
             moe_metadata,
             act_func=self.act_func,
+            fused_scales=self._fused_scales,
+            swiglu_limit=self._limit or 0.0,
         )
         return output * self.output_scale if self.output_scale != 1.0 else output
 

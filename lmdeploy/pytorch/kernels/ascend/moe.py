@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import os
+from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -75,6 +76,125 @@ def zero_chunked_moe_weight_padding(
         chunk_idx += 1
 
 
+def fused_moe_mc2_w8a8(
+    hidden_states: torch.Tensor,
+    gate_up_weights: torch.Tensor,
+    gate_up_scales: torch.Tensor,
+    down_weights: torch.Tensor,
+    down_scales: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    ep_size: int,
+    ep_rank: int,
+    moe_group_name: str,
+    x_active_mask: torch.Tensor,
+    max_output_size: int = 512,
+    swiglu_limit: float = 0.0,
+):
+    """Run the prebuilt Ascend W8A8 dispatch/MLP/combine operator."""
+    expert_token_nums = hidden_states.new_zeros(gate_up_weights.size(0), dtype=torch.int32)
+    # The operator accepts a list so that dynamic-EPLB can provide one tensor
+    # per weight shard. GLM-5.2 uses one local shard per rank.
+    empty_bias = torch.empty((0,), dtype=torch.float32)
+    out = torch.empty_like(hidden_states)
+    result, _ = torch.ops._C_ascend.dispatch_ffn_combine(
+        x=hidden_states,
+        weight1=[gate_up_weights],
+        weight2=[down_weights],
+        expert_idx=topk_ids.to(torch.int32),
+        scale1=[gate_up_scales],
+        scale2=[down_scales],
+        bias1=[empty_bias],
+        bias2=[empty_bias],
+        probs=topk_weights.to(torch.float32),
+        group=moe_group_name,
+        max_output_size=int(max_output_size),
+        swiglu_limit=float(swiglu_limit),
+        world_size=int(ep_size),
+        x_active_mask=x_active_mask,
+        out=out,
+        expert_token_nums=expert_token_nums,
+    )
+    return result
+
+
+@cache
+def _mega_buffer(ep_group, device, num_experts, hidden, intermediate_hidden, topk, need):
+    # The symmetric buffer is tied to its HCCL group, device and shape.
+    from cann_ops_transformer.ops import get_symm_buffer_for_mega_moe
+    ep_world = torch.distributed.get_world_size(ep_group)
+    sym = get_symm_buffer_for_mega_moe(
+        ep_group, num_experts, need, topk,
+        hidden=hidden, intermediate_hidden=intermediate_hidden,
+        max_recv_token_num=min(65536, need * ep_world * min(topk, num_experts // ep_world)),
+        dispatch_quant_mode=2,        # CANN_MEGA_MOE_QUANT_MODE_INT8
+        dispatch_quant_out_dtype=258,  # CANN_ACL_INT8
+    )
+    return sym
+
+
+def _mega_expert_lists(gate_up_weights, down_weights, gate_up_scales, down_scales):
+    # Do not keep stale weight views across hot updates.
+    experts = gate_up_weights.size(0)
+    return (list(gate_up_weights.unbind()), list(down_weights.unbind()),
+            list(gate_up_scales.view(experts, -1).unbind()), list(down_scales.view(experts, -1).unbind()))
+
+
+def fused_moe_mega_w8a8(
+    hidden_states: torch.Tensor,
+    gate_up_weights: torch.Tensor,
+    gate_up_scales: torch.Tensor,
+    down_weights: torch.Tensor,
+    down_scales: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    ep_size: int,
+    ep_group: torch.distributed.ProcessGroup,
+    topk: int,
+    x_active_mask: torch.Tensor,
+    swiglu_limit: float = 0.0,
+):
+    """Combine BF16 token batches using the packed expert scales."""
+    from cann_ops_transformer.ops import mega_moe
+    if ep_size == 8 and os.getenv('LMDEPLOY_ASCEND_MEGA_MOE') == 'ascendc':
+        try:
+            from ascendc_megamoe import mega_moe
+        except ImportError:
+            pass
+    if hidden_states.dtype != torch.bfloat16:  # mega always outputs bf16
+        raise ValueError(f"MEGA MoE requires bf16 hidden states, got {hidden_states.dtype}")
+    num_experts = ep_size * gate_up_weights.shape[0]
+    capacity = max(1, 1 << (hidden_states.size(0) - 1).bit_length())
+    sym = _mega_buffer(ep_group, hidden_states.device, num_experts, hidden_states.size(1),
+                       gate_up_weights.size(-1), topk, capacity)
+    l1, l2, l1s, l2s = _mega_expert_lists(gate_up_weights, down_weights,
+                                          gate_up_scales, down_scales)
+    out, _ = mega_moe(
+        hidden_states, topk_ids, topk_weights.to(torch.float32),
+        l1, l2, sym,
+        l1_weights_sf=l1s, l2_weights_sf=l2s,
+        x_active_mask=x_active_mask.to(torch.int8),  # bool is rejected (EZ0020)
+        weight1_type=258, weight2_type=258,          # ACL_INT8
+        activation="swiglu",
+        activation_clamp=float(swiglu_limit) or None,
+    )
+    return out
+
+
+def _gmm_w8a8_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Return the (E, in, out) view of an expert weight for grouped matmul.
+
+    ND weights are stored OI (E, out, in) and need a transpose; NZ weights (acl format 29, the dispatch_ffn_combine
+    contract) are already IO. GLM-5.3's gate_up is square (2*2048 == hidden == 4096), so the layout must be read from
+    the tensor format, not from the shape.
+    """
+    from .fused_moe import weights_in_fused_layout
+
+    if weights_in_fused_layout(weight):
+        return weight
+    return weight.transpose(1, 2)
+
+
 def _grouped_mlp(
     hidden_states: torch.Tensor,
     gate_up_weights: torch.Tensor,
@@ -116,6 +236,8 @@ def _grouped_mlp_w8a8(
     group_list: torch.Tensor,
     group_list_type: int,
     act_func=None,
+    input_scale=None,
+    model_dtype=None,
 ):
     """Public-op W8A8 MoE fallback: quant GMM1, SwiGLU, quant GMM2.
 
@@ -123,31 +245,35 @@ def _grouped_mlp_w8a8(
     output is dequantized to the model dtype, then requantized per token after
     SwiGLU, matching vllm-ascend's non-fused fallback.
     """
-    quantized, input_scale = torch.ops.npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
+    if input_scale is None:
+        quantized, input_scale = torch.ops.npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
+        model_dtype = hidden_states.dtype
+    else:
+        quantized = hidden_states
     gate_up = torch.ops.npu.npu_grouped_matmul(
         [quantized],
-        [gate_up_weights.transpose(1, 2)],
+        [_gmm_w8a8_weight(gate_up_weights)],
         scale=[gate_up_scales.squeeze(-1)],
         per_token_scale=[input_scale],
         group_list=group_list,
         split_item=2,
         group_type=0,
         group_list_type=group_list_type,
-        output_dtype=hidden_states.dtype,
+        output_dtype=model_dtype,
     )[0]
 
     activated = torch.ops.npu.npu_swiglu(gate_up, -1) if act_func is None else act_func(gate_up)
     activated_quant, activated_scale = torch.ops.npu.npu_dynamic_quant(activated, dst_type=torch.int8)
     return torch.ops.npu.npu_grouped_matmul(
         [activated_quant],
-        [down_weights.transpose(1, 2)],
+        [_gmm_w8a8_weight(down_weights)],
         scale=[down_scales.squeeze(-1)],
         per_token_scale=[activated_scale],
         group_list=group_list,
         split_item=2,
         group_type=0,
         group_list_type=group_list_type,
-        output_dtype=hidden_states.dtype,
+        output_dtype=model_dtype,
     )[0]
 
 
@@ -160,6 +286,8 @@ def apply_mlp_w8a8(
     group_list: torch.Tensor,
     group_list_type: int,
     act_func=None,
+    input_scale=None,
+    model_dtype=None,
 ):
     """Apply GLM-5.2 W8A8 experts through the non-fused public-op path."""
     if gate_up_weights.size(0) > MAX_GROUP_LIST_SIZE:
@@ -173,6 +301,8 @@ def apply_mlp_w8a8(
         group_list,
         group_list_type,
         act_func=act_func,
+        input_scale=input_scale,
+        model_dtype=model_dtype,
     )
 
 
@@ -338,9 +468,12 @@ def moe_prepare(
     moe_comm_type: MoECommType,
     topk_ids: torch.Tensor = None,
     topk_weights: torch.Tensor = None,
+    fused: bool = False,
 ):
     if ep_size <= 1:
         return hidden_states, None, None, None, topk_ids, topk_weights
+    # MEGA (cann mega_moe) shares MC2's pad/mask/TP-split contract
+    mc2_like = moe_comm_type in (MoECommType.MC2, MoECommType.MEGA)
     num_tokens = hidden_states.size(0)
     # When tp_size > 1, topk_ids may need TP-splitting. Models using
     # moe_gating_topk_softmax already split there; detect by comparing
@@ -349,23 +482,45 @@ def moe_prepare(
     need_topk_split = need_topk_pad and tp_size > 1
     # pad hidden_states (and topk tensors if needed)
     if pad_size > 0:
-        if moe_comm_type == MoECommType.MC2:
+        if mc2_like:
             x_active_mask = torch.nn.functional.pad(x_active_mask, (0, pad_size), value=False)
         hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
         if need_topk_pad:
             topk_ids = torch.nn.functional.pad(topk_ids, (0, 0, 0, pad_size))
             topk_weights = torch.nn.functional.pad(topk_weights, (0, 0, 0, pad_size))
+    if fused and mc2_like and need_topk_pad:
+        # Fused dispatch needs space to duplicate singleton shards into padding.
+        if hidden_states.size(0) < 2 * tp_size:
+            extra = 2 * tp_size - hidden_states.size(0)
+            hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, extra))
+            topk_ids = torch.nn.functional.pad(topk_ids, (0, 0, 0, extra))
+            topk_weights = torch.nn.functional.pad(topk_weights, (0, 0, 0, extra))
+            if x_active_mask is not None:
+                x_active_mask = torch.nn.functional.pad(
+                    x_active_mask, (0, extra), value=False
+                )
     # split hidden_states, x_active_mask, and topk tensors if tp_size > 1
     paded_num_tokens = hidden_states.size(0)
     if tp_size > 1:
         split_hidden_states = torch.tensor_split(hidden_states, tp_size, dim=0)
         hidden_states = split_hidden_states[tp_rank]
-        if moe_comm_type == MoECommType.MC2:
+        if mc2_like:
             split_x_active_mask = torch.tensor_split(x_active_mask, tp_size, dim=0)
             x_active_mask = split_x_active_mask[tp_rank]
         if need_topk_split:
             topk_ids = torch.tensor_split(topk_ids, tp_size, dim=0)[tp_rank]
             topk_weights = torch.tensor_split(topk_weights, tp_size, dim=0)[tp_rank]
+        if fused and mc2_like and need_topk_pad:
+            chunk = paded_num_tokens // tp_size
+            if chunk >= 2 and x_active_mask is not None:
+                # The live mask changes across replays of the same graph.
+                rows = torch.arange(chunk, device=hidden_states.device)
+                duplicate = (rows == 1) & x_active_mask[0] & ~x_active_mask[1]
+                source = rows.masked_fill(duplicate, 0)
+                hidden_states = hidden_states.index_select(0, source)
+                topk_ids = topk_ids.index_select(0, source)
+                topk_weights = topk_weights.index_select(0, source)
+                x_active_mask = x_active_mask | duplicate
     return (
         hidden_states,
         num_tokens,
@@ -588,6 +743,18 @@ def fused_moe_mc2(
     return moe_output
 
 
+def _pack_quantized_rows(tokens, scales):
+    # Carry each row's FP32 scale through the exact same exchange and permutation.
+    scale_bytes = scales.float().contiguous().view(torch.int8).view(tokens.size(0), 4)
+    return torch.cat((tokens, scale_bytes), dim=1)
+
+
+def _unpack_quantized_rows(packed):
+    tokens = packed[:, :-4].contiguous()
+    scales = packed[:, -4:].contiguous().view(torch.float32).flatten()
+    return tokens, scales
+
+
 def fused_moe_all2all(
     hidden_states: torch.Tensor,
     gate_up_weights: torch.Tensor,
@@ -645,6 +812,11 @@ def fused_moe_all2all(
             num_out_tokens=num_out_tokens,
         )
 
+        prequant = gate_up_scales is not None and os.getenv('LMDEPLOY_ASCEND_A2A_PREQUANT') == '1'
+        if prequant:
+            tokens, scale = torch.ops.npu.npu_dynamic_quant(permutated_local_input_tokens, dst_type=torch.int8)
+            permutated_local_input_tokens = _pack_quantized_rows(tokens, scale)
+
         # dispatch
         global_input_tokens = permutated_local_input_tokens.new_empty(
             size=[sum(output_splits)] + list(permutated_local_input_tokens.size()[1:]),
@@ -664,12 +836,14 @@ def fused_moe_all2all(
         del permutated_local_input_tokens
 
         # dispatch post-process
-        if num_local_experts <= 1:
-            return global_input_tokens, None
-
-        global_input_tokens, reversed_global_input_permutation_mapping = torch.ops.npu.npu_moe_token_permute(
-            global_input_tokens, global_input_tokens_local_experts_indices
-        )
+        reversed_global_input_permutation_mapping = None
+        if num_local_experts > 1:
+            global_input_tokens, reversed_global_input_permutation_mapping = torch.ops.npu.npu_moe_token_permute(
+                global_input_tokens, global_input_tokens_local_experts_indices
+            )
+        dynamic_scale = None
+        if prequant:
+            global_input_tokens, dynamic_scale = _unpack_quantized_rows(global_input_tokens)
 
         context_metadata = {
             'hidden_shape_before_permute': hidden_shape_before_permute,
@@ -681,7 +855,7 @@ def fused_moe_all2all(
 
         return {
             'hidden_states': global_input_tokens,
-            'dynamic_scale': None,
+            'dynamic_scale': dynamic_scale,
             'group_list': num_tokens_per_local_expert,
             'group_list_type': 1,
             'context_metadata': context_metadata,
@@ -763,6 +937,8 @@ def fused_moe_all2all(
                 down_scales,
                 group_list,
                 dispatched_outputs['group_list_type'],
+                input_scale=dispatched_outputs['dynamic_scale'],
+                model_dtype=hidden_states.dtype,
                 act_func=act_func,
             )
 
