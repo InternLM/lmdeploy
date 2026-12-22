@@ -11,7 +11,7 @@ from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_proj, build_rowwise_linear
-from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
+from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .utils.cudagraph import CudaGraphMixin
@@ -206,8 +206,7 @@ class Glm4MoE(nn.Module):
 
         dist_config = get_dist_manager().current_config()
         dp = dist_config.dp
-        world_size = dist_config.world_size
-        moe_all_reduce = dp > 1 and dist_config.tp > 1
+        moe_all_reduce = (dp > 1 and dist_config.tp > 1) or ep_routed_reduce_required()
 
         # build gate
         # refers to https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/glm4_moe.py
@@ -250,11 +249,9 @@ class Glm4MoE(nn.Module):
             is_shared_expert=True,
         )
 
-        # get all reduce
-        if dp == 1 and world_size > 1:
-            self._all_reduce = True
-        else:
-            self._all_reduce = False
+        # The shared expert is replicated under DP.
+        self._all_reduce = dp == 1 and dist_config.tp > 1
+        self._reduce_shared_only = dist_config.ep > 1
 
     def forward(self, hidden_states: torch.Tensor):
         batch_size, sequence_length, hidden_dim = hidden_states.shape
@@ -274,11 +271,13 @@ class Glm4MoE(nn.Module):
 
         # shared experts
         shared_states = self.shared_experts(hidden_states)
+        if self._all_reduce and self._reduce_shared_only:
+            dist.all_reduce(shared_states)
 
         out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch_size, sequence_length, -1)
 
-        if self._all_reduce:
+        if self._all_reduce and not self._reduce_shared_only:
             dist.all_reduce(out_states)
         return out_states
 
