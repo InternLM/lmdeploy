@@ -195,12 +195,18 @@ prefill chunk sizes can change logits and generated tokens even with matching
 IDs. LMDeploy forwards this setting to Ray workers. Switching modes preserves
 the store keys and data format.
 
-**Selective state leases** are off by default. Set
-`LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1` on a Store consumer. LMDeploy forwards
-the setting to Ray workers. For hybrid models the client and master must support
-`batch_probe_key` with `LastHitOnly` (available in Mooncake v0.3.14).
-If an older client exposes the method but rejects the policy arguments,
-the worker warns once and uses `batch_is_exist` for all candidates.
+**Selective state leases** are enabled by default for hybrid attention models
+(`LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1`). Each lookup renews the lease only
+on the complete state checkpoint that can restore the longest prefix. To renew
+leases on all matching state candidates, set the variable to `0` on the reader.
+LMDeploy forwards this setting to Ray workers.
+
+Selective leases require a Mooncake client and master that support
+`batch_probe_key` with `LastHitOnly` (available in Mooncake v0.3.14). If the
+client lacks `batch_probe_key`, the reader fails at startup. Upgrade Mooncake
+or disable selective leases. If an older client exposes the method but rejects
+the policy arguments, the worker warns once and uses `batch_is_exist` to renew
+leases on all matching state candidates.
 
 1. One `batch_is_exist` call checks candidate FA blocks and optional expert
    routes. It renews all existing keys in the batch, including GPU hits and
@@ -222,9 +228,9 @@ the master skips 3072 because one shard is unreadable. It renews both leases
 at 2048, the deepest complete checkpoint. The lookup reports both shards at
 1024 as hits without renewing their leases.
 
-The default single `batch_is_exist` call renews every candidate hit. Enabling
-this option takes up to two Store calls for hybrid lookups. FA-only models
-and save-side deduplication keep their existing behavior.
+By default, each hybrid lookup makes up to two store calls. With selective
+leases disabled, a single `batch_is_exist` call renews every candidate hit.
+The setting does not affect FA-only models or save-side deduplication.
 
 `kv_connector_extra_config` accepts:
 

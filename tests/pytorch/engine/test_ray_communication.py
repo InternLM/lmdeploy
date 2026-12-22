@@ -36,8 +36,10 @@ def test_mooncake_env_reaches_ray_workers(monkeypatch, name, value):
         assert name not in runtime_env['env_vars']
     else:
         assert runtime_env['env_vars'][name] == value
-    if name.startswith('LMDEPLOY_MOONCAKE_STORE_'):
-        assert config[name.removeprefix('LMDEPLOY_').lower()] == (value == '1')
+    if name == 'LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE':
+        assert config['mooncake_store_selective_lease'] is (value is None or value == '1')
+    elif name == 'LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION':
+        assert config['mooncake_store_strict_state_publication'] is (value == '1')
 
 
 @pytest.mark.parametrize('backend,flag,expected', [

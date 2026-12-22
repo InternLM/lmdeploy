@@ -181,7 +181,8 @@ class MooncakeStoreWorker:
         self.store: Any | None = self._create_store(factory)
         if (_envs.mooncake_store_selective_lease and cache_config.states_shapes and kv_transfer_config.is_kv_consumer
                 and not callable(getattr(self.store, 'batch_probe_key', None))):
-            raise RuntimeError('Selective state leases require MooncakeDistributedStore.batch_probe_key')
+            raise RuntimeError('Selective state leases require MooncakeDistributedStore.batch_probe_key. '
+                               'Upgrade Mooncake or set LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=0.')
         self._setup_store(self.store, local_hostname)
         # Put placement is left to the master (or a caller-supplied policy).
         # Cross-segment transfers are handled natively by fabric-mem mode

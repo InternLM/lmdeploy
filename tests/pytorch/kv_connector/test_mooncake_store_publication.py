@@ -37,6 +37,10 @@ class ByteStore:
     def batch_is_exist(self, keys):
         return [int(key in self.data) for key in keys]
 
+    def batch_probe_key(self, keys, *, policy, candidate_size):
+        assert policy == 'LastHitOnly' and len(keys) % candidate_size == 0
+        return self.batch_is_exist(keys)
+
     def batch_put_from_multi_buffers(self, keys, addresses, sizes, replicate_config):
         for key, ptrs, lengths in zip(keys, addresses, sizes, strict=True):
             self.data.setdefault(key, b''.join(ctypes.string_at(p, n) for p, n in zip(ptrs, lengths, strict=True)))

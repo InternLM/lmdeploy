@@ -172,10 +172,15 @@ A 写入的 KV 块和 B 补写的 State 有不同的写入 ID。
 即使 ID 相同，prefill 切块方式不同也可能影响 logits 和生成结果。
 LMDeploy 会将此变量传给 Ray Worker。切换模式不会改变 Store 的键和数据格式。
 
-**按需续租 State**。在读取端设置 `LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1`
-即可启用，默认关闭。LMDeploy 会将此变量传给 Ray worker。Hybrid 模型要求
-Mooncake 客户端和 Master 支持 `batch_probe_key` 的 `LastHitOnly` 策略（例如 v0.3.14）。
-若旧版客户端提供了该方法但不支持策略参数，Worker 会告警一次，并改用 `batch_is_exist` 检查所有候选。
+**按需续租 State**。Hybrid attention 模型默认开启按需续租
+（`LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1`）。查询时，Worker 只为能恢复最长前缀的
+完整 State 检查点续租。若要为所有命中的候选检查点续租，请在读取端将该变量设为 `0`。
+LMDeploy 会将此变量传给 Ray Worker。
+
+按需续租要求 Mooncake 客户端和 Master 支持 `batch_probe_key` 的 `LastHitOnly` 策略
+（例如 v0.3.14）。若客户端没有 `batch_probe_key` 方法，读取端会在启动时报错，
+请升级 Mooncake 或关闭按需续租。若旧版客户端提供了该方法但不支持策略参数，
+Worker 会告警一次，并改用 `batch_is_exist` 为所有命中的候选检查点续租。
 
 1. Worker 用一次 `batch_is_exist` 检查候选 FA 块和可选的专家路由，同时给已有
    key 续租，包括 GPU 已命中的块，以及前缀缺口之后仍存在的块。
@@ -191,8 +196,8 @@ Mooncake 客户端和 Master 支持 `batch_probe_key` 的 `LastHitOnly` 策略�
 若探测结果为 `[1, 1, 1, 1, 1, 0]`，Master 会跳过缺少一个可读分片的 3072 组，
 为最深的完整检查点（2048）续租。1024 处的两个分片仍报告命中，本次查询不会为它们续租。
 
-默认查询在一次 `batch_is_exist` 中给全部已命中的候选 key 续租。开启后 hybrid
-查询最多调用两次 Store 接口。纯 FA 模型和写入前的去重查询保持原样。
+默认情况下，每次 Hybrid 查询最多调用两次 Store 接口。关闭按需续租后，Worker
+只调用一次 `batch_is_exist`，为所有命中的候选 key 续租。此开关不影响纯 FA 模型和写入前的去重查询。
 
 `kv_connector_extra_config` 支持以下键：
 
