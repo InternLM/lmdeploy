@@ -426,13 +426,12 @@ struct Epilogue_ {
         // opt-in scaling
         // Scale(scale_SC{}, mode_SC{}, delta_cs, tmp_C, param.scale_S, param.scale_C, tile_offset.w, cs0, pred);
 
-        param.combine_mat((Tc*)0, constant<kMode>{}, tmp_C, cs0, tile_offset.w, delta_cs, pred);
-
+        // Scale the fully reduced product once. The beta * C term is already in output units.
         if (param.global_scale.ptr) {
-            const MatrixData g            = resolve<float, kMode>(param.global_scale, tile_offset.w);
-            float            global_scale = 0.f;
+            float global_scale = 0.f;
             if (threadIdx.x % WARP_SIZE == 0) {
-                global_scale = __ldg((const float*)g.ptr.ptr);
+                const MatrixData g = resolve<float, kMode>(param.global_scale, tile_offset.w);
+                global_scale       = __ldg((const float*)g.ptr.ptr);
             }
             global_scale = __shfl_sync(0xffffffffu, global_scale, 0);
             PRAGMA_UNROLL
@@ -444,6 +443,8 @@ struct Epilogue_ {
                 }
             }
         }
+
+        param.combine_mat((Tc*)0, constant<kMode>{}, tmp_C, cs0, tile_offset.w, delta_cs, pred);
 
         const MatrixData c = resolve<Tc, kMode>(param.c, tile_offset.w);
 

@@ -51,11 +51,11 @@ constexpr auto nvfp4_packer =
 
 // Dense NVFP4: E2M1 weights (B) + per-group-16 half scales (V, exact-widened
 // raw e4m3), flat layout; the per-tensor global scale reaches the epilogue.
-const Family nvfp4{13, 190, kHalf, kHalf, 16, 8, 1, 1, true, false, supports_nvfp4, nvfp4_packer};
+const Family nvfp4{41, 190, kHalf, kHalf, 16, 8, 1, 1, true, false, supports_nvfp4, nvfp4_packer};
 
 // Grouped NVFP4 (MoE experts): blocked A (group_axis = 0), same E2M1 packed-B +
 // per-group-16 half scales. Reuses the dense NVFP4 packer (row-major B).
-const Family nvfp4_g{14, 189, kHalf, kHalf, 16, 8, 1, 1, true, true, supports_nvfp4, nvfp4_packer};
+const Family nvfp4_g{42, 189, kHalf, kHalf, 16, 8, 1, 1, true, true, supports_nvfp4, nvfp4_packer};
 
 // NVCC requires defaults on the template-template parameter.
 template<template<class Config_,
