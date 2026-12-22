@@ -503,10 +503,12 @@ def test_openapi_declares_json_and_multipart_without_changing_decisions(service)
         '$ref': '#/components/schemas/OpenAIDecisionRequest'}
 
 
-def test_reference_resize_budget_matches_original_policy():
+def test_reference_resize_budget_matches_original_policy(monkeypatch):
     assert assets.resized_size(1568, 1568, 1) == (1024, 1024)
     assert assets.resized_size(1024, 1024, 8) == (704, 704)
     assert assets.resized_size(280, 280, 1) == (288, 288)
+    monkeypatch.setattr(assets, 'MAX_PIXELS_PER_IMAGE', 73728)
+    assert assets.resized_size(572, 286, 1) == (384, 192)
 
 
 def test_systemone_is_rejected_while_engine_sleeps():

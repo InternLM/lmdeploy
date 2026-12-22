@@ -5,9 +5,11 @@ from collections.abc import Iterable
 import torch
 from transformers import PretrainedConfig
 
+from lmdeploy.intern_decision_encoding import noncausal_attention_policy
 from lmdeploy.pytorch.config import QuantizationConfig
 from lmdeploy.pytorch.model_inputs import StepContextManager
 from lmdeploy.pytorch.nn import RMSNorm
+from lmdeploy.utils import get_logger
 
 from .patch import get_build_model_context
 from .qwen3_5 import Qwen3_5ForConditionalGeneration
@@ -25,7 +27,8 @@ class InternDecisionForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         if (QuantizationConfig.from_config(config).quant_method is not None
                 or get_build_model_context().quant_config.quant_method is not None):
             raise ValueError('Intern-Decision FP32 norms require an unquantized dense Qwen3.5 model.')
-        super().__init__(config, ctx_mgr, dtype=dtype, device=device, prefix=prefix)
+        policy = noncausal_attention_policy(config)
+        super().__init__(config, ctx_mgr, dtype=dtype, device=device, prefix=prefix, causal=policy is None)
 
         # Gated norms use direct scales and are not RMSNorm instances. Restrict
         # this policy to the text model so vision norms keep their original dtype.
@@ -34,6 +37,15 @@ class InternDecisionForConditionalGeneration(Qwen3_5ForConditionalGeneration):
             if isinstance(module, RMSNorm):
                 module.float()
                 self._fp32_norm_weights.add(f'model.language_model.{name}.weight')
+
+        if policy is not None:
+            backends = [layer.self_attn.attn_fwd.impl for layer in self.model.language_model.layers
+                        if layer.layer_type == 'full_attention']
+            expected = policy.get('full_attention_layers', len(backends))
+            count = sum(getattr(impl, 'causal', None) is False for impl in backends)
+            if not backends or count != len(backends) or count != expected:
+                raise RuntimeError(f'Expected {expected} noncausal full_attention layers, got {count}/{len(backends)}')
+            get_logger('lmdeploy').info(f'Decision noncausal full_attention layers: {count}/{len(backends)}')
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         """Cast offsets before the parent loader folds +1 and copies

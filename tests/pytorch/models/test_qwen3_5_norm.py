@@ -85,6 +85,22 @@ def test_offset_weight_norm_loading(model_path, dtype, checkpoint_dtype):
         torch.testing.assert_close(norm.weight, torch.full_like(norm.weight, 0.25), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize('key', [None, 'sage_decision_attention', 'intern_decision_attention'])
+def test_decision_full_attention_policy(key):
+    config = _tiny_config()
+    config.text_config._intern_decision_causal = key is not None
+    if key:
+        setattr(config, key, dict(mode='noncausal_full_attention', full_attention_layers=1))
+    context = BuildModelContext(language_model_only=True)
+    with build_model_context(context):
+        model = InternDecisionForConditionalGeneration(config, StepContextManager(context),
+                                                      dtype=torch.bfloat16, device='cpu')
+    linear, full = model.model.language_model.layers
+    assert linear.layer_type == 'linear_attention'
+    assert full.self_attn.attn_fwd.impl.causal is (key is None)
+    assert config.text_config._intern_decision_causal is (key is not None)
+
+
 def test_ascend_qwen3_5_norms_keep_model_dtype(monkeypatch):
     if 'torch_npu' not in sys.modules:
         monkeypatch.setitem(sys.modules, 'torch_npu', ModuleType('torch_npu'))

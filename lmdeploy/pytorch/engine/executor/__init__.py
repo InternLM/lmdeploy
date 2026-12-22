@@ -145,6 +145,15 @@ def build_executor(
         replayssm_buffer_len=cache_config.replayssm_buffer_len,
     )
 
+    hf_config = getattr(model_config, 'hf_config', None)
+    if getattr(hf_config, '_lmdeploy_task', None) == 'intern-decision':
+        from lmdeploy.intern_decision_encoding import noncausal_attention_policy, validate_noncausal_backend
+        if noncausal_attention_policy(hf_config) is not None:
+            validate_noncausal_backend(cache_config, device_type=device_type, dcp=dist_config.dcp)
+            if cache_config.role != EngineRole.Hybrid or specdecode_config is not None:
+                raise ValueError('Noncausal Decision requires a hybrid engine without speculative decoding')
+            cache_config.requires_single_prefill = True
+
     if envs.interleaved_prefill_tokens > 0 and model_config.model_paradigm == 'dllm':
         raise ValueError('LMDEPLOY_INTERLEAVED_PREFILL_TOKENS enables AR-only scheduling. '
                          'For dLLM, unset it or set it to 0.')
