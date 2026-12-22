@@ -115,6 +115,46 @@ def test_w1w3_merge_rejects_mismatched_global_scales():
     _check_w1w3_global_scales(bare, Linear(tensors={}, weight_format=one_sided.weight_format))
 
 
+def test_fuse_qkv_requires_consistent_global_scales():
+    from lmdeploy.turbomind.builders.attention import fuse_qkv
+    from lmdeploy.turbomind.builders.linear import Linear, dequant_mixed
+
+    fmt = NVFP4Format()
+
+    def projection(scale):
+        tensors = {
+            'weight': torch.ones(16, 8, dtype=torch.uint8),
+            'scales': torch.ones(1, 8, dtype=torch.float8_e4m3fn),
+        }
+        if scale is not None:
+            tensors['global_scale'] = torch.tensor([scale])
+            tensors = fmt.finalize(tensors)
+        return Linear(tensors, weight_format=fmt)
+
+    q, k, bare = projection(2.0), projection(2.0 * (1 + 1e-6)), projection(None)
+    with pytest.raises(ValueError, match='inconsistent per-tensor.*global_scale'):
+        fuse_qkv(bare, k, q, tp=1)
+    with pytest.raises(ValueError, match='inconsistent per-tensor.*global_scale'):
+        fuse_qkv(q, k, bare, tp=1)
+    with pytest.raises(ValueError, match='mismatched per-tensor.*global_scale'):
+        fuse_qkv(q, k, q, gate=projection(4.0), tp=1)
+
+    # The tolerance for keeping a quantized bundle must agree with fusion.
+    q, k, v = dequant_mixed(q, k, q, dtype=torch.float16)
+    fused = fuse_qkv(q, k, v, tp=1)
+    assert fused.tensors['weight'].shape == (16, 24)
+    torch.testing.assert_close(fused.tensors['global_scale'], torch.tensor([0.5]))
+
+
+def test_output_transform_preserves_scalar_only_bundle():
+    from lmdeploy.turbomind.builders.linear import Linear, pad_output_groups
+
+    scale = torch.tensor([0.25])
+    linear = Linear({'global_scale': scale}, weight_format=NVFP4Format())
+    result = pad_output_groups(linear, src_groups=1, dst_groups=2)
+    assert result.tensors['global_scale'] is scale
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_nvfp4_native_forward_matches_reference():
     """End-to-end: raw NVFP4 checkpoint -> native GEMM vs first-principles

@@ -2,25 +2,19 @@
 """Float-quantized linear implementations driven by the TurboMind Linear API
 (NVFP4 and compressed-tensors FP8 lanes).
 
-Both lanes are weight-only float formats with no native fallback: the
+Both lanes use float-quantized weights with no native fallback. The
 TurboMind channel is the only serving path, so a declined route is a loud
 error. Merged projections (gate/up, QKV) keep one packed handle per shard
 because NVFP4 carries a per-tensor global scale per checkpoint module;
 forward concatenates the shard outputs before the module-level activation.
 
-Serving queries (registry-verified on SM86):
-
-- ``nvfp4``: NVFP4Format, fp16 compute; inputs are widened/narrowed to
-  half in python like the W4A16 route.
-- ``ct_fp8``: FP8Format, bf16 compute. The checkpoint's calibrated
-  per-token activation quantization is a function of the serving GPU:
-  on SM90 the quantized-input families run the e4m3 dynamic quant;
-  on SM75/80/86 the only families declare bf16 activations, so
-  bf16 inputs pass through **unquantized** (weights-only W8A16
-  serving). Callers relying on the calibrated W8A8 numerics should
-  verify against their serving arch.
+- ``nvfp4`` uses fp16 on SM75/SM80 and bf16 on SM90.
+- ``ct_fp8`` uses bf16 compute. Dynamic activation quantization requests
+  an e4m3 input family. The registry can fall back to unquantized bf16
+  inputs when no such family is available.
 """
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 import torch
@@ -51,12 +45,69 @@ def _load_turbomind_channel(lane: str):
     return (get_linear, fmt), None
 
 
-def _lane_plan_kwargs(lane: str, fp8_block_out: int | None):
-    """Registry query parameters and the python-side activation dtype of one
+def _lane_plan_kwargs(lane: str, fp8_block_out: int | None, dynamic_input: bool = False):
+    """Registry query parameters and the default activation dtype of one
     lane."""
     if lane == 'nvfp4':
         return dict(block_in=16), None, torch.float16
-    return dict(block_out=fp8_block_out if fp8_block_out is not None else 1), torch.float8_e4m3fn, torch.bfloat16
+    input_dtype = torch.float8_e4m3fn if dynamic_input else None
+    return dict(block_out=fp8_block_out if fp8_block_out is not None else 1), input_dtype, torch.bfloat16
+
+
+def _lane_candidate_dtypes(lane: str, preferred_dtype: torch.dtype | None = None) -> tuple[torch.dtype, ...]:
+    """Try the preferred compute dtype first when the lane supports it."""
+    if lane != 'nvfp4':
+        return (torch.bfloat16, )
+    if preferred_dtype == torch.bfloat16:
+        return torch.bfloat16, torch.float16
+    return torch.float16, torch.bfloat16
+
+
+def _ct_fp8_dynamic_input(quant_config) -> bool:
+    """Whether the active checkpoint configures dynamic FP8 activations."""
+    if getattr(quant_config, 'activation_scheme', None) == 'dynamic':
+        return True
+    hf_cfg = getattr(quant_config, 'hf_quant_config', None)
+    if not isinstance(hf_cfg, Mapping) or hf_cfg.get('quant_method') != 'compressed-tensors':
+        return False
+    groups = hf_cfg.get('config_groups')
+    if not isinstance(groups, Mapping) or not groups:
+        return False
+    group = groups.get('group_0') or groups[min(groups)]
+    if not isinstance(group, Mapping):
+        return False
+    act = group.get('input_activations')
+    return (isinstance(act, Mapping) and act.get('dynamic') is True
+            and act.get('type') == 'float' and act.get('num_bits') == 8)
+
+
+def _resolve_lane_plan(
+    linear,
+    fmt_cls,
+    lane: str,
+    fp8_block_out: int | None,
+    *,
+    dynamic_input: bool = False,
+    preferred_dtype: torch.dtype | None = None,
+):
+    """Query the registry for the first supported ``(plan, compute_dtype)``."""
+    fmt_kwargs, input_dtype, _ = _lane_plan_kwargs(lane, fp8_block_out, dynamic_input=dynamic_input)
+    weight_format = fmt_cls(**fmt_kwargs)
+    candidates = _lane_candidate_dtypes(lane, preferred_dtype)
+    last_err: NotImplementedError | None = None
+    for compute_dtype in candidates:
+        try:
+            plan = linear.get_weight_plan(
+                weight_format=weight_format,
+                dtype=compute_dtype,
+                input_dtype=input_dtype,
+            )
+            return plan, compute_dtype
+        except NotImplementedError as e:
+            last_err = e
+    raise NotImplementedError(
+        f'no GEMM family accepts the {lane} plan for dtypes {candidates}: {last_err}'
+    ) from last_err
 
 
 class TurbomindQuantLinearImpl(LinearW4A16Impl):
@@ -66,16 +117,28 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
     # projections on their per-projection fallback.
     supports_batched = False
 
-    def __init__(self, in_features: int, out_features: int, lane: str, fp8_block_out: int | None = None):
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        lane: str,
+        fp8_block_out: int | None = None,
+        *,
+        dynamic_input: bool = False,
+        preferred_dtype: torch.dtype | None = None,
+    ):
         if lane not in ('nvfp4', 'ct_fp8'):
             raise ValueError(f'Unknown TurboMind quant lane: {lane!r}')
         self.in_features = in_features
         self.out_features = out_features
         self.lane = lane
         self.fp8_block_out = fp8_block_out
+        self.dynamic_input = dynamic_input
+        self.preferred_dtype = preferred_dtype
         self._linear: Linear | None = None
         self._weights: list[Weight] = []
         self._plan = None
+        self._compute_dtype: torch.dtype | None = None
         self._published = False
         self._ready_event: torch.cuda.Event | None = None
         self._ready_waited = False
@@ -138,12 +201,22 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
         if self._plan is None:
             # The registry query is deterministic for a fixed format and
             # dtype. Cache it so hot updates skip the family walk.
-            fmt_kwargs, input_dtype, compute_dtype = _lane_plan_kwargs(self.lane, self.fp8_block_out)
-            self._plan = linear.get_weight_plan(
-                weight_format=fmt_cls(**fmt_kwargs),
-                dtype=compute_dtype,
-                input_dtype=input_dtype,
+            self._plan, self._compute_dtype = _resolve_lane_plan(
+                linear,
+                fmt_cls,
+                self.lane,
+                self.fp8_block_out,
+                dynamic_input=self.dynamic_input,
+                preferred_dtype=self.preferred_dtype,
             )
+
+        # Each merged projection is packed independently. Its total width can
+        # satisfy the plan even when an individual shard is misaligned.
+        if len(weights) > 1:
+            for i, weight in enumerate(weights):
+                reason = _check_shape_constraints(self.in_features, weight.shape[0], self._plan.shape_constraints)
+                if reason:
+                    raise RuntimeError(f'{self.lane} shard {i}: {reason}')
 
         if global_scales is None:
             global_scales = [None] * len(weights)
@@ -200,7 +273,7 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
 
         in_shape = x.shape
         input_dtype = x.dtype
-        _fmt, _in, activation_dtype = _lane_plan_kwargs(self.lane, self.fp8_block_out)
+        activation_dtype = self._compute_dtype
         x = x.flatten(0, -2)
         if input_dtype != activation_dtype:
             if input_dtype == torch.bfloat16 and activation_dtype == torch.float16 and not self._bf16_warned:
@@ -233,6 +306,8 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
             for shard_out, shard_bias in zip(outs, biases):
                 if shard_bias is None:
                     slices.append(shard_out.new_zeros(shard_out.shape[-1]))
+                elif shard_bias.dtype != shard_out.dtype:
+                    slices.append(shard_bias.to(shard_out.dtype))
                 else:
                     slices.append(shard_bias)
             bias = torch.cat(slices)
@@ -260,18 +335,43 @@ class TurbomindQuantLinearImpl(LinearW4A16Impl):
         )
 
 
-_quant_route_reason_cache: dict[tuple[str, int | None], str | None] = {}
+_ShapeConstraints = tuple[tuple[int, int], tuple[int, int]]
+_PlanProbe = str | tuple[_ShapeConstraints, torch.dtype]
+_quant_route_reason_cache: dict[tuple[str, int | None, bool, torch.dtype | None, int], _PlanProbe] = {}
 
 
-def _quant_route_reason(lane: str, fp8_block_out: int | None) -> str | None:
-    """Why the registry declines this lane's plan, or None when accepted.
+def _check_shape_constraints(
+    in_features: int,
+    out_features: int,
+    constraints: _ShapeConstraints,
+) -> str | None:
+    """Validate ``(K, N)`` against ``plan.shape_constraints``."""
+    (min_k, min_n), (align_k, align_n) = constraints
+    if in_features % align_k != 0:
+        return f'K must be a multiple of {align_k}, but got {in_features}'
+    if out_features % align_n != 0:
+        return f'N must be a multiple of {align_n}, but got {out_features}'
+    if in_features < min_k:
+        return f'K must be at least {min_k}, but got {in_features}'
+    if out_features < min_n:
+        return f'N must be at least {min_n}, but got {out_features}'
+    return None
 
-    Memoized per (lane, fp8_block_out): the registry verdict is device-
-    deterministic, but each uncached query constructs and destroys a
-    Linear executor (device-wide sync in ``close``) — O(#linears) startup
-    syncs without the cache.
+
+def _probe_lane_plan(
+    lane: str,
+    fp8_block_out: int | None,
+    *,
+    dynamic_input: bool = False,
+    preferred_dtype: torch.dtype | None = None,
+) -> _PlanProbe:
+    """Return ``(shape_constraints, compute_dtype)`` or a rejection reason.
+
+    Cache constraints per device. Check shapes per layer.
     """
-    key = (lane, fp8_block_out)
+    if not torch.cuda.is_available():
+        return 'CUDA is unavailable'
+    key = (lane, fp8_block_out, dynamic_input, preferred_dtype, torch.cuda.current_device())
     if key in _quant_route_reason_cache:
         return _quant_route_reason_cache[key]
     try:
@@ -281,19 +381,46 @@ def _quant_route_reason(lane: str, fp8_block_out: int | None) -> str | None:
         reason = f'TurboMind linear channel failed to import: {e}'
         _quant_route_reason_cache[key] = reason
         return reason
-    fmt_kwargs, input_dtype, compute_dtype = _lane_plan_kwargs(lane, fp8_block_out)
     fmt_cls = NVFP4Format if lane == 'nvfp4' else FP8Format
     try:
-        get_linear().get_weight_plan(
-            weight_format=fmt_cls(**fmt_kwargs),
-            dtype=compute_dtype,
-            input_dtype=input_dtype,
+        plan, compute_dtype = _resolve_lane_plan(
+            get_linear(),
+            fmt_cls,
+            lane,
+            fp8_block_out,
+            dynamic_input=dynamic_input,
+            preferred_dtype=preferred_dtype,
         )
     except NotImplementedError as e:
-        reason = f'no GEMM family accepts the {lane} plan: {e}'
+        reason = str(e)
         _quant_route_reason_cache[key] = reason
         return reason
-    _quant_route_reason_cache[key] = None
+    entry = (plan.shape_constraints, compute_dtype)
+    _quant_route_reason_cache[key] = entry
+    return entry
+
+
+def _quant_route_reason(
+    lane: str,
+    fp8_block_out: int | None,
+    in_features: int | None = None,
+    out_features: int | None = None,
+    *,
+    dynamic_input: bool = False,
+    preferred_dtype: torch.dtype | None = None,
+) -> str | None:
+    """Why the registry declines this lane's plan or shape, or None."""
+    entry = _probe_lane_plan(
+        lane,
+        fp8_block_out,
+        dynamic_input=dynamic_input,
+        preferred_dtype=preferred_dtype,
+    )
+    if isinstance(entry, str):
+        return entry
+    constraints, _ = entry
+    if in_features is not None and out_features is not None:
+        return _check_shape_constraints(in_features, out_features, constraints)
     return None
 
 
@@ -314,10 +441,38 @@ def _build_linear_tm_quant(spec: LinearTmQuantBuildSpec):
             f'{lane} route is disabled by LMDEPLOY_TM_KERNELS={lane}=off; there is no native fallback '
             'for this checkpoint format. Dequantize the checkpoint offline (weight-only float '
             'formats have no Triton path) or clear the switch.')
-    reason = _quant_route_reason(lane, spec.fp8_block_out)
+    dynamic_input = False
+    if lane == 'ct_fp8':
+        spec_dynamic = getattr(spec, 'dynamic_input', None)
+        if spec_dynamic is None:
+            from lmdeploy.pytorch.models.patch import get_build_model_context
+
+            dynamic_input = _ct_fp8_dynamic_input(get_build_model_context().quant_config)
+        else:
+            dynamic_input = bool(spec_dynamic)
+    preferred_dtype = getattr(spec, 'dtype', None) or getattr(spec, 'preferred_dtype', None)
+    entry = _probe_lane_plan(
+        lane,
+        spec.fp8_block_out,
+        dynamic_input=dynamic_input,
+        preferred_dtype=preferred_dtype,
+    )
+    compute_dtype: torch.dtype | None = None
+    if isinstance(entry, str):
+        reason: str | None = entry
+    else:
+        constraints, compute_dtype = entry
+        reason = _check_shape_constraints(spec.in_features, spec.out_features, constraints)
     if reason is not None:
         raise RuntimeError(
             f'{lane} route is unavailable on this device: {reason}. '
             'The TurboMind kernel family is the only serving path for this format.')
     logger.info(f'Quant GEMM routing: {label} [{shapes}] -> turbomind {lane} (state={state}).')
-    return TurbomindQuantLinearImpl(spec.in_features, spec.out_features, lane, spec.fp8_block_out)
+    return TurbomindQuantLinearImpl(
+        spec.in_features,
+        spec.out_features,
+        lane,
+        spec.fp8_block_out,
+        dynamic_input=dynamic_input,
+        preferred_dtype=compute_dtype,
+    )
