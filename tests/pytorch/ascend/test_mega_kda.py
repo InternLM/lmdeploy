@@ -18,3 +18,17 @@ def test_mega_kda_ring_keeps_accepted_prefix():
     assert table.tolist() == [[16, 17, 18, 19], [34, 35, 36, 32]]
     assert reads.tolist() == [20, 33]
     assert not (table == reads[:, None]).any()
+
+
+def test_native_mhc_requires_both_ops(monkeypatch):
+    from lmdeploy.pytorch.backends.ascend.hc_prepost import AscendHCPrePostImpl
+    impl = AscendHCPrePostImpl(4, 20, 1e-6)
+    x = SimpleNamespace(device=SimpleNamespace(type='npu'), dtype=torch.bfloat16)
+    monkeypatch.setenv('LMDEPLOY_ASCEND_NATIVE_MHC', '1')
+    ops = SimpleNamespace(npu_hc_pre_v2=object())
+    monkeypatch.setattr(torch.ops, '_C_ascend', ops)
+    assert not impl.native_available(x)
+    ops.npu_hc_post = object()
+    assert impl.native_available(x)
+    monkeypatch.delenv('LMDEPLOY_ASCEND_NATIVE_MHC')
+    assert not impl.native_available(x)

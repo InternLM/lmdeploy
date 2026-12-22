@@ -71,6 +71,9 @@ class HcPrePost(nn.Module):
         projection_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from lmdeploy.pytorch.nn.norm import rms_scale
+        if x.device.type == 'npu' and x_fp32 is None and hasattr(self.impl, 'pre_native'):
+            if self.impl.native_available(x):
+                return self.impl.pre_native(x, hc_fn, hc_scale, hc_base, x.dtype, norm_weight, norm_eps)
         hidden_states, dtype = x, x.dtype
         if x_fp32 is not None:
             assert x_fp32.shape == x.shape and x_fp32.dtype == torch.float32

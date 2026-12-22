@@ -118,6 +118,10 @@ def _glm_swiglu_impl(intermediate: torch.Tensor,
                      masked_m: torch.Tensor | None = None) -> torch.Tensor:
     """GLM/DeepSeek-V4 clamped SwiGLU used by dense and routed experts."""
     if intermediate.device.type == 'npu':
+        if os.getenv('LMDEPLOY_ASCEND_FUSED_SWIGLU') == '1' and intermediate.numel():
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.swiglu import swiglu_clamp
+
+            return swiglu_clamp(intermediate, swiglu_limit)
         gate, up = intermediate.chunk(2, dim=-1)
         gate = gate.float().clamp_max(swiglu_limit)
         up = up.float().clamp(min=-swiglu_limit, max=swiglu_limit)
@@ -518,6 +522,13 @@ class Glm5NextNoauxTCRouter(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return normalized weights and expert ids."""
         if router_logits.device.type == 'npu':
+            if (os.getenv('LMDEPLOY_ASCEND_FUSED_ROUTER') == '1' and router_logits.ndim == 2
+                    and router_logits.dtype == torch.float32 and hasattr(torch.ops.npu, 'npu_moe_gating_top_k')):
+                weights, ids, _ = torch.ops.npu.npu_moe_gating_top_k(
+                    router_logits, k=self.top_k, bias=correction_bias.to(router_logits.dtype),
+                    k_group=self.topk_group, group_count=self.n_group, group_select_mode=1,
+                    renorm=0, norm_type=1, out_flag=False, routed_scaling_factor=1.0, eps=1e-20)
+                return weights, ids
             # The correction bias affects selection only. Scale the combined experts once.
             scores = torch.sigmoid(router_logits.float())
             ids = torch.topk(scores + correction_bias.float().view(1, -1), self.top_k, dim=-1).indices
