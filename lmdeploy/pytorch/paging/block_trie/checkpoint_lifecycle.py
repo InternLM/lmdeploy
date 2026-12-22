@@ -474,8 +474,8 @@ class StateCheckpointLifecycle:
                 or node.state_checkpoint.step != step):
             return
         if expected_generation is not None:
-            # A replay reuses the prefill reservation. Never adopt a new
-            # publication that took its place while the forward was running.
+            # An aligned first step or a replay reuses the exact prefill
+            # reservation that was submitted with this forward.
             checkpoint = node.state_checkpoint
             if checkpoint.generation is not expected_generation:
                 return
@@ -491,7 +491,7 @@ class StateCheckpointLifecycle:
             prefix.last_decode_save_step = step
         checkpoint = node.state_checkpoint
         if expected_generation is not None:
-            # The replay reservation represents an accepted decode boundary.
+            # The prefill reservation represents an accepted decode boundary.
             checkpoint.replaceable_decode = True
         owners = tuple(ref(other) for other in self._deferred_owners(node) if other is not seq)
         checkpoint.deferred_store_owners = (*owners, ref(seq))

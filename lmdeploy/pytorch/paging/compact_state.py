@@ -5,6 +5,7 @@ Private banks belong to requests. Checkpoints remove write permission before pub
 accesses independently delay recycling. The caller reports *actual* forward/I/O completion, not dispatch completion.
 """
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -159,6 +160,9 @@ class SSMStateManager:
         self.allocator = StateAllocator(max(0, capacity.num_units - 1), offset=1)
         self._units: dict[int, _Unit] = {}
         self._banks: dict[int, StateBank] = {}
+        # A split Store publication can outlive its writer. Capture its tag
+        # when the producer publishes a local checkpoint, before any sharing.
+        self.checkpoint_publication_id: Callable[[SchedulerSequence], bytes | None] | None = None
         self._store_refs = 0
         self._next_access_id = 1
         self._accesses: dict[int, StateAccess] = {}

@@ -91,9 +91,16 @@ owns one instance:
 When turns share a checkpoint, `NodeStateCheckpoint.replaceable_decode`
 determines what happens after the last turn advances. A decode checkpoint
 can be released immediately. An ordinary prefill checkpoint stays available
-for prefix hits until normal eviction. In compact mode, `trie_kv_producer`
-identifies the writer when the state and the trie's boundary KV page were
-produced together. This pairing survives a runtime bank change on restore.
+for prefix hits until normal eviction. An aligned prefill that supplies the
+first decode state registers its producer just like a copied snapshot.
+Cancellation detaches the turn immediately. In-flight Store saves hold
+independent references until the workers finish.
+
+In compact mode the checkpoint retains its original Store publication ID.
+A borrower can reuse that ID for KV only when `paired_trie_kv` is set and
+it still uses the same boundary page. A private KV page keeps its own ID.
+Only a successful all-rank save of the same state key and publication can
+suppress an aligned state at completion. New full KV blocks are still saved.
 
 ## Tentative Match Transaction
 

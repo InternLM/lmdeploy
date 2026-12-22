@@ -44,6 +44,9 @@ class SequenceLifecycle:
     def remove_sequence(self, seq: SchedulerSequence) -> None:
         """Release local ownership without a terminal connector event."""
         assert seq.seq_id in seq.session.sequences
+        # Cancellation can leave the sequence reachable long after removal.
+        # Recompute also releases paging resources, but still owns its turn.
+        seq.prefix_cache.reset_decode_turn()
         self.release_paging_resources(seq)
         seq.session.sequences.pop(seq.seq_id)
         self._seq_manager.unregister_sequence(seq)
@@ -138,6 +141,9 @@ class StateBase:
 
     def stop(self):
         """Stop the state."""
+        # Explicit cancellation can keep the session open. Normal finish()
+        # still needs the checkpoint until the engine queues its final save.
+        self.seq.prefix_cache.decode_checkpoint_node = None
         self.to_state(StoppedState)
 
     def release_paging_resources(self):

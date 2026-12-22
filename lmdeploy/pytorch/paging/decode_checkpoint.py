@@ -38,7 +38,7 @@ class _Snapshot:
 
 
 @dataclass(frozen=True)
-class _ReplayCheckpoint:
+class _PrefillCheckpoint:
     """An existing prefill save awaiting acceptance, with no extra GPU copy."""
     seq: SchedulerSequence
     input_end_pos: int
@@ -47,21 +47,23 @@ class _ReplayCheckpoint:
     generation: object
 
 
-def _replay_checkpoint(seq: SchedulerSequence) -> _ReplayCheckpoint | None:
-    """Reuse a prefill checkpoint in the recomputed decode suffix."""
+def _deferred_prefill_checkpoint(seq: SchedulerSequence) -> _PrefillCheckpoint | None:
+    """Confirm a first aligned checkpoint or a replay without copying it."""
     pending = seq.prefix_cache.pending_save
-    if not pending.is_pending or pending.step <= seq.input_end_pos:
+    if not pending.is_pending or pending.step < seq.input_end_pos:
         return None
     step = pending.step
+    if step == seq.input_end_pos and not seq._seq_meta.prefix_cache_decode_save_first:
+        return None
     # Eviction leaves the last accepted step intact. Reconfirming that same
     # boundary does not have to wait for the next decode interval.
     if step != seq.prefix_cache.last_decode_save_step and get_decode_save_step(seq, step, step) != step:
         return None
-    return _ReplayCheckpoint(seq, seq.input_end_pos, step, int(seq.logical_state),
-                             pending.node.state_checkpoint.generation)
+    return _PrefillCheckpoint(seq, seq.input_end_pos, step, int(seq.logical_state),
+                              pending.node.state_checkpoint.generation)
 
 
-def _is_accepted(candidate: _Snapshot | _ReplayCheckpoint) -> bool:
+def _is_accepted(candidate: _Snapshot | _PrefillCheckpoint) -> bool:
     """Check the original input turn and the accepted tokens after forward."""
     seq = candidate.seq
     return (seq.input_end_pos == candidate.input_end_pos and seq.logical_state == candidate.source
@@ -86,7 +88,7 @@ class DecodeCheckpointCoordinator:
         self.save_coordinator = save_coordinator
         self.store_last_only = store_last_only
         self._next_id = 0
-        self._batches: dict[int, tuple[list[_Snapshot], list[_ReplayCheckpoint]]] = {}
+        self._batches: dict[int, tuple[list[_Snapshot], list[_PrefillCheckpoint]]] = {}
 
     def prepare(
         self,
@@ -104,7 +106,7 @@ class DecodeCheckpointCoordinator:
         elif delta is None:
             return None
         snapshots = []
-        replays = []
+        prefills = []
         copies = []
         checkpoints = self.block_trie.state_checkpoints
         compact = isinstance(self.state_manager, SSMStateManager)
@@ -114,9 +116,9 @@ class DecodeCheckpointCoordinator:
             pending = seq.prefix_cache.pending_save
             if inputs is not None and not inputs.is_decoding:
                 if self.store_last_only:
-                    replay = _replay_checkpoint(seq)
-                    if replay is not None:
-                        replays.append(replay)
+                    checkpoint = _deferred_prefill_checkpoint(seq)
+                    if checkpoint is not None:
+                        prefills.append(checkpoint)
                 if inputs.is_chunk and not inputs.is_last_chunk:
                     continue
             if inputs is not None and inputs.is_decoding:
@@ -172,24 +174,25 @@ class DecodeCheckpointCoordinator:
             for slot in (local_slot, store_slot):
                 if slot >= 0:
                     copies.append((row, step, source, slot))
-        if not copies and not replays:
+        if not copies and not prefills:
             return None
         batch_id = self._next_id
         self._next_id += 1
-        self._batches[batch_id] = snapshots, replays
+        self._batches[batch_id] = snapshots, prefills
         plan = torch.tensor(copies, dtype=torch.int64).T.contiguous() if copies else None
         return batch_id, plan
 
     def finish(self, batch_id: int, copied: torch.Tensor | None) -> None:
         """Publish confirmed snapshots and transfer Store ownership without
         waiting for I/O."""
-        snapshots, replays = self._batches.pop(batch_id)
+        snapshots, prefills = self._batches.pop(batch_id)
         mask = copied.tolist() if copied is not None else ()
         checkpoints = self.block_trie.state_checkpoints
         try:
-            for replay in replays:
-                if _is_accepted(replay):
-                    checkpoints.track_deferred_decode(replay.seq, replay.step, expected_generation=replay.generation)
+            for checkpoint in prefills:
+                if _is_accepted(checkpoint):
+                    checkpoints.track_deferred_decode(checkpoint.seq, checkpoint.step,
+                                                       expected_generation=checkpoint.generation)
             for snapshot in snapshots:
                 if mask and mask[snapshot.copy_index] and _is_accepted(snapshot):
                     self._publish_snapshot(snapshot)

@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from lmdeploy.messages import EngineEvent, EventType
@@ -67,6 +67,19 @@ class _LookupPlan:
 
     remote_token_len: int
     block_hashes: tuple[bytes, ...]
+
+
+@dataclass
+class _CompactPublication:
+    """One writer in one input turn.
+
+    FA progress alone never confirms State.
+    """
+
+    producer: object
+    input_end_pos: int
+    tag: bytes = field(default_factory=lambda: os.urandom(PUBLICATION_ID_BYTES))
+    confirmed_state_hash: bytes | None = None
 
 
 @dataclass
@@ -136,7 +149,7 @@ class MooncakeStoreScheduler:
         # create several in-flight saves for one request, each with its own ID.
         self._next_save_id = 0
         # FA and state can be published separately by the same bank in one turn.
-        self._compact_publications: dict[RequestId, tuple[object, int, bytes]] = {}
+        self._compact_publications: dict[RequestId, _CompactPublication] = {}
         # Prefill advances this frontier on dispatch to avoid resending each
         # chunk. Failure rewinds it; decode also covers unfinished earlier saves.
         self._next_save_block: dict[RequestId, int] = {}
@@ -160,6 +173,8 @@ class MooncakeStoreScheduler:
                 or self._inflight_loads or self._inflight_saves):
             raise ValueError('Compact Store owner must be bound exactly once before admission.')
         self._compact_owner = owner
+        if self._kv_transfer_config.is_kv_producer:
+            owner.checkpoint_publication_id = self._checkpoint_publication_id
 
     def _lookup_options(self, request: SchedulerSequence, recompute_blocks: int) -> dict[str, int]:
         """Ask for a coverage predecessor when the prompt has internal
@@ -669,33 +684,38 @@ class MooncakeStoreScheduler:
                 return None
             return MooncakeStoreStateSave(checkpoint.slot, checkpoint.slot, boundary)
 
-        if owner.get_num_free_store_saves() == 0:
-            self.record_compact_save_skips([(int(seq.seq_id), boundary, 'credit')])
-            return None
         ref = checkpoint.state_reference
         if ref is None or not ref.active or ref.phase != 'ready' or ref.boundary != boundary:
             return None
 
         boundary_hash = hashes[boundary // self._cache_config.block_size - 1]
+        publication = self._compact_publications.get(int(seq.seq_id))
+        if (publication is not None and publication.tag == checkpoint.publication_id
+                and publication.confirmed_state_hash == boundary_hash):
+            return None
+        if owner.get_num_free_store_saves() == 0:
+            self.record_compact_save_skips([(int(seq.seq_id), boundary, 'credit')])
+            return None
         return MooncakeStoreCompactStateSave(ref.unit_id, boundary, end, boundary_hash)
 
     def _final_publication_ids(self, seq: SchedulerSequence, checkpoint: NodeStateCheckpoint | None,
                                logical_blocks: tuple[int, ...]) -> tuple[bytes, bytes | None]:
-        """Use the original writer when both halves of a trie checkpoint
-        survived preemption."""
+        """A shared state keeps its writer's tag, even after that writer
+        exits."""
         if self._compact_owner is None:
             return os.urandom(PUBLICATION_ID_BYTES), None
-        bank = self._compact_owner.bank_for(seq)
-        if checkpoint is None or checkpoint.state_reference.produced_by(bank):
-            return self._compact_publication_id(seq), None
+        kv_id = self._compact_publication_id(seq)
+        if checkpoint is None or checkpoint.publication_id == kv_id:
+            return kv_id, None
 
-        # Matching token hashes alone cannot distinguish a private recompute
-        # from the original boundary page that the trie kept alive.
+        # A restored trie page and state can share a tag. A private page
+        # produced for the same tokens must keep its own writer's tag.
+        state_id = checkpoint.publication_id
         index = checkpoint.step // self._cache_config.block_size - 1
         node = seq.prefix_cache.decode_checkpoint_node
-        if checkpoint.trie_kv_producer is not None and logical_blocks[index] == node.block_id:
-            return self._compact_publication_id(seq, producer=checkpoint.trie_kv_producer), None
-        return self._compact_publication_id(seq), os.urandom(PUBLICATION_ID_BYTES)
+        if state_id is not None and checkpoint.paired_trie_kv and logical_blocks[index] == node.block_id:
+            return state_id, None
+        return kv_id, state_id or os.urandom(PUBLICATION_ID_BYTES)
 
     def _decode_save_start(self, request_id: int) -> int:
         """Include unconfirmed earlier writes so their failure cannot leave an
@@ -797,20 +817,23 @@ class MooncakeStoreScheduler:
             logger.info('Mooncake state save skipped: request_id=%s boundary=%d reason=%s skipped=%d',
                         request_id, boundary, reason, self._num_skipped_state_saves)
 
-    def _compact_publication_id(self, seq: SchedulerSequence, *, producer: object | None = None) -> bytes:
+    def _checkpoint_publication_id(self, seq: SchedulerSequence) -> bytes | None:
+        return self._compact_publication_id(seq) if self._cache_config.defer_decode_store_save else None
+
+    def _compact_publication_id(self, seq: SchedulerSequence) -> bytes:
         """Keep the same tag when either FA or state is deferred to a later
         save."""
         if not (self._cache_config.store_checkpoint_interval or self._cache_config.enable_decode_checkpoints):
             return os.urandom(PUBLICATION_ID_BYTES)
         request_id = int(seq.seq_id)
         # Recompute can reuse a slot and a new turn can reuse the bank.
-        if producer is None:
-            producer = self._compact_owner.bank_for(seq).identity
-        previous = self._compact_publications.get(request_id)
-        if previous is None or previous[0] is not producer or previous[1] != seq.input_end_pos:
-            previous = (producer, seq.input_end_pos, os.urandom(PUBLICATION_ID_BYTES))
-            self._compact_publications[request_id] = previous
-        return previous[2]
+        producer = self._compact_owner.bank_for(seq).identity
+        publication = self._compact_publications.get(request_id)
+        if (publication is None or publication.producer is not producer
+                or publication.input_end_pos != seq.input_end_pos):
+            publication = _CompactPublication(producer, seq.input_end_pos)
+            self._compact_publications[request_id] = publication
+        return publication.tag
 
     def _build_compact_save_requests(self, step_input):
         """Atomically retain direct producer outputs and build c-keyed
@@ -1099,6 +1122,7 @@ class MooncakeStoreScheduler:
             if operation.lease is not None:
                 # Keep the operation if completion validation fails: early rank results cannot release its reader.
                 self._compact_owner.complete(operation.lease, success=confirmed and not operation.failed)
+                operation.failed |= operation.lease.failed
                 self._compact_owner.release_reference(operation.lease._store_reference)
             elif operation.pinned_checkpoint is not None:
                 operation.pinned_checkpoint.pin_count -= 1
@@ -1118,7 +1142,14 @@ class MooncakeStoreScheduler:
             if not success and save.block_ids:
                 self._next_save_block[save.request_id] = min(
                     self._next_save_block[save.request_id], save.start_block)
-            elif success and current_turn and save.state is not None:
+            if success and isinstance(save.state, MooncakeStoreCompactStateSave):
+                # Only the aligned prompt end can be both a prefill state
+                # and the final decode checkpoint. Ignore stale completions.
+                publication = self._compact_publications.get(save.request_id)
+                if (publication is not None and publication.tag == (save.state_publication_id or save.publication_id)
+                        and save.state.boundary_tokens == publication.input_end_pos):
+                    publication.confirmed_state_hash = save.state.boundary_hash
+            if success and current_turn and save.state is not None:
                 request.prefix_cache.last_decode_save_step = max(
                     request.prefix_cache.last_decode_save_step, save.state.boundary_tokens)
 
@@ -1126,6 +1157,8 @@ class MooncakeStoreScheduler:
         """Cancel pending lookups and release the scheduler client."""
         if self._compact_loads or (self._compact_owner is not None and self._inflight_saves):
             raise RuntimeError('Compact Store shutdown requires actual I/O completion or worker drain.')
+        if self._compact_owner is not None:
+            self._compact_owner.checkpoint_publication_id = None
         if self.client is not None:
             self.client.close()
         self._request_hash_trackers.clear()

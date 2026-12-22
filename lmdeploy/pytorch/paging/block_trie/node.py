@@ -45,8 +45,10 @@ class NodeStateCheckpoint:
     generation: object = field(default_factory=object, init=False, repr=False, compare=False)
     # Only a decode checkpoint can be retired by its last advancing user.
     replaceable_decode: bool = False
-    # Original writer of a compact state paired with this node's own FA block.
-    trie_kv_producer: object | None = field(default=None, repr=False, compare=False)
+    # A borrower inherits the original state tag. Only an exact trie page
+    # produced alongside this state may also inherit the tag for its KV.
+    publication_id: bytes | None = field(default=None, repr=False, compare=False)
+    paired_trie_kv: bool = False
     # Identical active turns can depend on one publication. Do not keep them alive.
     deferred_store_owners: tuple[ReferenceType[SchedulerSequence], ...] = ()
 

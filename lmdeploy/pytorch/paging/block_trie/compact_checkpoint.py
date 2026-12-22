@@ -534,13 +534,12 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         if checkpoint.published:
             return super()._publish_checkpoint(node, seq)
         owner = self._state_manager
-        # A private overlap can index an existing trie path. Only the actual
-        # trie-owned boundary page survives preemption with this checkpoint.
-        if (checkpoint.step == node.prefix_len and node.block_id >= 0
-                and seq.logical_blocks[checkpoint.step // self._block_size - 1] == node.block_id):
-            bank = owner.bank_for(seq)
-            if reference.produced_by(bank):
-                checkpoint.trie_kv_producer = bank.identity
+        if owner.checkpoint_publication_id is not None and reference.produced_by(owner.bank_for(seq)):
+            checkpoint.publication_id = owner.checkpoint_publication_id(seq)
+            # Private recompute pages can share a token path with another writer.
+            index = checkpoint.step // self._block_size - 1
+            checkpoint.paired_trie_kv = (checkpoint.step == node.prefix_len and node.block_id >= 0
+                                         and seq.logical_blocks[index] == node.block_id)
         trie_reference = owner.retain(reference, 'trie')
         try:
             super()._publish_checkpoint(node, seq)
