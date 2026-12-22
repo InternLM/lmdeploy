@@ -1,0 +1,235 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""CPU regressions for GLM-5.3 Ascend checkpoint and state handling."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from lmdeploy.pytorch.backends.ascend.apply_rotary_emb import AscendApplyRotaryEmbImpl
+from lmdeploy.pytorch.backends.ascend.kda import AscendKdaImpl
+from lmdeploy.pytorch.backends.ascend.kpool import _select, kpool_score_bf16, update_cache
+from lmdeploy.pytorch.backends.ascend.model_config import load_modelslim_config
+from lmdeploy.pytorch.config import QuantizationConfig
+from lmdeploy.pytorch.weight_loader.model_weight_loader import ModelWeightLoader
+
+
+@pytest.mark.parametrize('sharded', [False, True])
+def test_modelslim_loader(tmp_path, sharded):
+    filename = 'quant_model_weights.safetensors'
+    if sharded:
+        shard = 'quant_model_weights-00001-of-00001.safetensors'
+        (tmp_path / (filename + '.index.json')).write_text(json.dumps({'weight_map': {'w': shard}}))
+        filename = shard
+    (tmp_path / filename).touch()
+    assert ModelWeightLoader(str(tmp_path))._shard_paths == (str(tmp_path / filename),)
+    standard = tmp_path / 'model.safetensors'
+    standard.touch()
+    assert ModelWeightLoader(str(tmp_path))._shard_paths == (str(standard),)
+
+
+def test_mixed_language_tower(tmp_path):
+    prefix = 'model.language_model.layers.3.'
+    description = {
+        prefix + 'mlp.experts.0.' + proj + '.weight': 'W8A8_DYNAMIC' for proj in ('gate_proj', 'up_proj', 'down_proj')
+    }
+    for proj in ('gate_proj', 'up_proj'):
+        description[prefix + 'mlp.shared_experts.' + proj + '.weight'] = 'FLOAT'
+    (tmp_path / 'quant_model_description.json').write_text(json.dumps(description))
+    hf = SimpleNamespace()
+    load_modelslim_config(hf, tmp_path)
+    cfg = QuantizationConfig.from_config(hf)
+    assert cfg.get_quant_method('model.layers.3.mlp.experts', 'moe') == 'smooth_quant'
+    fused = 'model.layers.3.mlp.shared_experts.gate_up_proj'
+    assert cfg.get_quant_method(fused) is None
+    cfg.hf_quant_config['quant_description'][prefix + 'mlp.shared_experts.gate_proj.weight'] = 'W8A8_DYNAMIC'
+    with pytest.raises(ValueError, match='mixes quant types'):
+        cfg.get_quant_method(fused)
+
+
+@pytest.mark.parametrize('history', [False, True])
+def test_kda_prefill_conv(history):
+    pytest.importorskip('triton')
+    from lmdeploy.pytorch.kernels.ascend.triton_ops.causal_conv1d import causal_conv1d_ref
+
+    x = torch.arange(8, dtype=torch.float32).reshape(1, 4, 2)
+    w = torch.arange(16, dtype=x.dtype).reshape(4, 4)
+    initial = torch.ones(1, 4, 3) if history else None
+    args = (x, w, torch.arange(4, dtype=x.dtype), initial, True)
+    torch.testing.assert_close(causal_conv1d_ref(*args, use_unfold=True), causal_conv1d_ref(*args))
+
+
+def test_fp32_vision_rope():
+    q = torch.arange(24).reshape(3, 2, 4).bfloat16()
+    k = q[:, :1].clone()
+    angles = torch.arange(12).reshape(3, 4).float()
+    cos, sin = angles.cos(), angles.sin()
+    op = AscendApplyRotaryEmbImpl(enable_fp32_compute=True)
+    for x, out in zip((q, k), op.forward(q, k, cos, sin, inplace=False)):
+        a, b = x.float().chunk(2, dim=-1)
+        expected = x.float() * cos[:, None] + torch.cat([-b, a], -1) * sin[:, None]
+        torch.testing.assert_close(out, expected.bfloat16(), atol=0, rtol=0)
+        assert out.data_ptr() != x.data_ptr()
+
+
+def test_kpool_relu_before_reduction_and_tail():
+    q = torch.tensor([[[1.0], [-1.0]]])
+    gates = torch.tensor([[1.0, 2.0]])
+    keys = torch.tensor([[3.0], [-2.0]], dtype=torch.bfloat16)
+    torch.testing.assert_close(kpool_score_bf16(q, gates, keys), torch.tensor([[3.0, 4.0]]))
+    cache = keys.view(2, 1, 1, 1)
+    indices = _select(q, gates, cache, torch.tensor([[0, 1]]), torch.tensor([9]), 4, 4, 2, 1.0)
+    assert indices.tolist() == [[4, 5, 6, 7, 8, -1, -1]]
+
+
+def test_kpool_rollback_across_pool_boundary():
+    cache = torch.zeros(2, 2, 1, 2, dtype=torch.bfloat16)
+    indexer = SimpleNamespace(
+        index_kpool=4,
+        head_dim=2,
+        index_kpool_compress_ape=torch.zeros(4, 2),
+        get_block_cache=lambda: cache,
+    )
+    states = (torch.zeros(2, 4, 4, 2, dtype=torch.bfloat16), torch.zeros(2, 4, 4, 2, dtype=torch.bfloat16))
+
+    def run(history, values):
+        inputs = torch.tensor(values, dtype=torch.bfloat16)[None, :, None].expand(-1, -1, 2)
+        meta = SimpleNamespace(
+            q_seqlens=torch.tensor([len(values)]),
+            kv_seqlens=torch.tensor([history + len(values)]),
+            is_decoding=False,
+            is_multi_token_decoding=history > 0,
+            block_offsets=torch.tensor([[1]]),
+        )
+        update_cache(indexer, (inputs[0], torch.zeros_like(inputs[0])), states, torch.tensor([1]), meta)
+
+    run(0, [1, 2])
+    run(2, [3, 9, 10, 11])
+    # Only the first draft token survived. Rewrite the pool from that exact boundary.
+    run(3, [4])
+    assert cache[1, 0, 0].tolist() == [2.5, 2.5]
+    assert not cache[0].any()
+
+
+def test_kda_prefill_state_slots():
+    states = torch.zeros(3, 4, 1, 1, 1)
+    ids = torch.tensor([2, 1])
+    meta = SimpleNamespace(spec_state_offsets=(torch.tensor([1, 2]), torch.tensor([3, 0])))
+    initial, ring, slots = AscendKdaImpl._select_state(states, ids, meta)
+    AscendKdaImpl._write_state(states, ids, initial + 1, meta, ring, slots, prefill=True)
+    assert states[2, 3].item() == states[1, 0].item() == 1
+    assert states.sum() == 2
+
+
+def test_kda_window_respects_layer_stride_and_wraparound():
+    from lmdeploy.pytorch.backends.ascend.kda import _flat_state, _window_slots
+
+    pool = torch.arange(3 * 2 * 4 * 9).view(3, 2, 4, 1, 3, 3)
+    flat, stride = _flat_state(pool[:, 1])
+    assert stride == 8
+    table, src, dst = _window_slots(torch.tensor([2, 1]), torch.tensor([3, 6]), stride, 4, 4)
+    assert table.tolist() == [[16, 17, 18, 19], [11, 8, 9, 10]]
+    assert src.tolist() == [19, 10] and dst.tolist() == [16, 11]
+    assert torch.equal(flat[table[1, 0]], pool[1, 1, 3])
+    assert _flat_state(pool[:, 1].transpose(-2, -1)) == (None, 0)
+
+
+def test_kpool_vectorized_compression():
+    from lmdeploy.pytorch.backends.ascend.kpool import kpool_compress_bf16
+    from lmdeploy.pytorch.nn.kpool import kpool_compress_two_pass
+
+    generator = torch.Generator().manual_seed(7)
+    keys = torch.randn(16, 4, 128, generator=generator).bfloat16()
+    scores = torch.randn(16, 4, 128, generator=generator).bfloat16() * 100
+    ape = torch.randn(4, 128, generator=generator)
+    expected = kpool_compress_two_pass(keys, scores, ape, rotate=False)
+    torch.testing.assert_close(kpool_compress_bf16(keys, scores, ape), expected)
+
+
+def test_mhc_normalization_and_residual():
+    from lmdeploy.pytorch.backends.ascend.hc_prepost import AscendHCPrePostImpl
+
+    op = AscendHCPrePostImpl(4, 20, 1e-6)
+    x = torch.arange(32).view(1, 2, 4, 4).float()
+    reduced, post, comb = op.pre(x, torch.zeros(1, 2, 24), torch.ones(3), torch.zeros(24), torch.float32)
+    torch.testing.assert_close(reduced, x.sum(-2) * (0.5 + 1e-6))
+    torch.testing.assert_close(post, torch.ones_like(post))
+    torch.testing.assert_close(comb, torch.full_like(comb, 0.25))
+    out = op.post_expand(reduced, x, post, comb)
+    expected = reduced.unsqueeze(-2) + x.mean(-2, keepdim=True)
+    torch.testing.assert_close(out, expected.expand_as(x))
+
+
+def test_w8a8_activation_between_grouped_matmuls(monkeypatch):
+    from lmdeploy.pytorch.kernels.ascend.moe import apply_mlp_w8a8
+
+    gate_up = torch.tensor([[20.0, -20.0, 20.0, -20.0]])
+    calls = []
+
+    def grouped(inputs, *args, **kwargs):
+        calls.append(inputs[0])
+        return [gate_up if len(calls) == 1 else inputs[0]]
+
+    ops = SimpleNamespace(
+        npu_dynamic_quant=lambda x, **kwargs: (x, None), npu_grouped_matmul=grouped, npu_swiglu=lambda x, dim: x
+    )
+    monkeypatch.setattr(torch.ops, 'npu', ops)
+    weights = torch.empty(1, 2, 2)
+    scales = torch.ones(1, 2, 1)
+    args = (torch.zeros(1, 2), weights, scales, weights, scales, torch.ones(1), 0)
+    result = apply_mlp_w8a8(*args, act_func=lambda x: x.clamp(-10, 10))
+    torch.testing.assert_close(result, gate_up.clamp(-10, 10))
+    calls.clear()
+    torch.testing.assert_close(apply_mlp_w8a8(*args), gate_up)
+
+
+@pytest.mark.parametrize('route', ['naive', 'mc2', 'all2all'])
+def test_w8a8_dispatch_preserves_activation(monkeypatch, route):
+    pytest.importorskip('torch_npu')
+    from lmdeploy.pytorch.kernels.ascend import npu_ops
+    from lmdeploy.pytorch.kernels.ascend.types import MoECommType, MoeMetadata
+
+    def dispatch(x, *args, act_func):
+        return act_func(x)
+
+    monkeypatch.setattr(npu_ops.moe, f"fused_moe_{route}", dispatch)
+    comm = MoECommType.ALLTOALL if route == 'all2all' else MoECommType[route.upper()]
+    meta = MoeMetadata(moe_comm_type=comm)
+    x = torch.tensor([[11.0]])
+    output = npu_ops.fused_moe_w8a8(
+        x, x, x, x, x, torch.ones_like(x), torch.zeros_like(x).long(), 1, False, meta,
+        act_func=lambda t: t.clamp_max(10),
+    )
+    assert output.item() == 10
+
+
+def test_glm_pool_key_prefill_metadata():
+    from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import PoolKeyMetadata
+
+    meta = SimpleNamespace(q_seqlens=torch.tensor([2, 3], dtype=torch.int32),
+                           kv_seqlens=torch.tensor([2051, 7], dtype=torch.int32),
+                           block_offsets=torch.arange(66).reshape(2, 33))
+    selection = PoolKeyMetadata.for_prefill(meta, 5, 4, 2048)
+    assert selection.query_ends.tolist() == [2, 5]
+    assert selection.pool_counts.tolist() == [512, 1]
+    assert selection.tails.tolist() == [3, 3]
+    assert selection.visible.tolist() == [2050, 2051, 5, 6, 7]
+    assert PoolKeyMetadata.for_prefill(meta, 4, 4, 2048) is None
+    meta.kv_seqlens[1] = 3
+    assert PoolKeyMetadata.for_prefill(meta, 5, 4, 2048) is None
+
+
+def test_glm_pool_key_decode_padding():
+    from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import PoolKeyMetadata
+
+    table = torch.arange(1, 100, dtype=torch.int32).reshape(3, 33)
+    meta = SimpleNamespace(kv_seqlens=torch.tensor([0, 2, 2063]), block_offsets=table.clone())
+    selection = PoolKeyMetadata.for_decode(meta, 4, 4)
+    assert selection.query_ends.tolist() == [4, 8, 12]
+    assert selection.pool_counts.tolist() == [1, 1, 515]
+    assert selection.tails.tolist() == [0, 0, 3]
+    assert selection.visible.tolist() == [0, 0, 0, 0, 0, 0, 1, 2, 2060, 2061, 2062, 2063]
+    assert not selection.block_table[:2].any()
+    assert torch.equal(selection.block_table[2], table[2])
+    assert torch.equal(meta.block_offsets, table)

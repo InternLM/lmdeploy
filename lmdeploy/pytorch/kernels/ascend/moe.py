@@ -115,6 +115,7 @@ def _grouped_mlp_w8a8(
     down_scales: torch.Tensor,
     group_list: torch.Tensor,
     group_list_type: int,
+    act_func=None,
 ):
     """Public-op W8A8 MoE fallback: quant GMM1, SwiGLU, quant GMM2.
 
@@ -135,7 +136,7 @@ def _grouped_mlp_w8a8(
         output_dtype=hidden_states.dtype,
     )[0]
 
-    activated = torch.ops.npu.npu_swiglu(gate_up, -1)
+    activated = torch.ops.npu.npu_swiglu(gate_up, -1) if act_func is None else act_func(gate_up)
     activated_quant, activated_scale = torch.ops.npu.npu_dynamic_quant(activated, dst_type=torch.int8)
     return torch.ops.npu.npu_grouped_matmul(
         [activated_quant],
@@ -158,6 +159,7 @@ def apply_mlp_w8a8(
     down_scales: torch.Tensor,
     group_list: torch.Tensor,
     group_list_type: int,
+    act_func=None,
 ):
     """Apply GLM-5.2 W8A8 experts through the non-fused public-op path."""
     if gate_up_weights.size(0) > MAX_GROUP_LIST_SIZE:
@@ -170,6 +172,7 @@ def apply_mlp_w8a8(
         down_scales,
         group_list,
         group_list_type,
+        act_func=act_func,
     )
 
 
@@ -405,6 +408,7 @@ def fused_moe_naive(
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
+    act_func=None,
 ):
     num_experts = chunked_moe_layout.num_experts if chunked_moe_layout is not None else gate_up_weights.size(0)
     active_num = hidden_states.size(0) * topk
@@ -447,6 +451,7 @@ def fused_moe_naive(
             down_scales,
             expert_tokens,
             group_list_type,
+            act_func=act_func,
         )
 
     # distribute combine
@@ -472,6 +477,7 @@ def fused_moe_mc2(
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
+    act_func=None,
 ):
     # do renormalize
     if renormalize:
@@ -543,6 +549,7 @@ def fused_moe_mc2(
             down_scales,
             expert_tokens,
             group_list_type,
+            act_func=act_func,
         )
 
     # distribute combine
@@ -595,6 +602,7 @@ def fused_moe_all2all(
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
+    act_func=None,
 ):
     num_local_experts = chunked_moe_layout.num_experts if chunked_moe_layout is not None else gate_up_weights.size(0)
     num_experts = num_local_experts * ep_size
@@ -755,6 +763,7 @@ def fused_moe_all2all(
                 down_scales,
                 group_list,
                 dispatched_outputs['group_list_type'],
+                act_func=act_func,
             )
 
         # distribute combine
