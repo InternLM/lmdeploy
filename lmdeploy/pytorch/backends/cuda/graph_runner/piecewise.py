@@ -142,13 +142,15 @@ class PaddedTensorOutputAdapter:
     def copy(self, destination: Any, source: Any) -> None:
         execution = _ACTIVE_EXECUTION.get()
         token_axis = self.token_axis % destination.ndim
+        if execution.raw_tokens == execution.token_bucket:
+            if source is not destination:
+                destination.copy_(source)
+            return
         destination.narrow(token_axis, 0, execution.raw_tokens).copy_(source)
-        if execution.raw_tokens < execution.token_bucket:
-            destination.narrow(token_axis, execution.raw_tokens,
-                               execution.token_bucket - execution.raw_tokens).zero_()
+        destination.narrow(token_axis, execution.raw_tokens, execution.token_bucket - execution.raw_tokens).zero_()
 
 
-class ViewTolerantPaddedAdapter:
+class ViewTolerantPaddedAdapter(PaddedTensorOutputAdapter):
     """Bind a raw-token eager result into bucket-shaped stable storage.
 
     Like :class:`PaddedTensorOutputAdapter`, but accepts view or aliased eager
@@ -156,9 +158,6 @@ class ViewTolerantPaddedAdapter:
     data into a fresh bucket-shaped bridge. Operators whose eager results are
     views rather than owned storages use this adapter instead.
     """
-
-    def __init__(self, token_axis: int = 0) -> None:
-        self.token_axis = token_axis
 
     def allocate(
         self,
@@ -185,14 +184,6 @@ class ViewTolerantPaddedAdapter:
             return output.new_empty(tuple(shape))
         return bridge_pool.allocate_padded_tensor(output, shape, token_axis)
 
-    def copy(self, destination: Any, source: Any) -> None:
-        execution = _ACTIVE_EXECUTION.get()
-        token_axis = self.token_axis % destination.ndim
-        destination.narrow(token_axis, 0, execution.raw_tokens).copy_(source)
-        if execution.raw_tokens < execution.token_bucket:
-            destination.narrow(token_axis, execution.raw_tokens,
-                               execution.token_bucket - execution.raw_tokens).zero_()
-
 
 @dataclass(frozen=True)
 class BoundaryDeclaration:
@@ -201,6 +192,7 @@ class BoundaryDeclaration:
     func: Callable[..., Any]
     adapter_factory: Callable[[], BoundaryAdapter] | None
     reuse_bridge_after_next_step: bool
+    replay_out_kwarg: str | None = None
 
 
 class _Builder(Protocol):
@@ -228,6 +220,7 @@ def eager_boundary(
     adapter_factory: Callable[[], BoundaryAdapter] | None = None,
     reuse_bridge_after_next_step: bool = False,
     eager_only_output: bool = False,
+    replay_out_kwarg: str | None = None,
 ) -> Callable[[_CallableT], _CallableT]:
     ...
 
@@ -238,6 +231,7 @@ def eager_boundary(
     adapter_factory: Callable[[], BoundaryAdapter] | None = None,
     reuse_bridge_after_next_step: bool = False,
     eager_only_output: bool = False,
+    replay_out_kwarg: str | None = None,
 ) -> _CallableT | Callable[[_CallableT], _CallableT]:
     """Declare a function that must execute eagerly between graph pieces.
 
@@ -245,6 +239,8 @@ def eager_boundary(
     eager boundary.
     ``eager_only_output`` keeps a dynamic Python result for later eager steps;
     that result must never be consumed by a captured graph piece.
+    ``replay_out_kwarg`` lets an operator write a tensor result directly to its
+    bridge during replay. The operator may decline and return a fresh tensor.
     """
 
     if func is None:
@@ -253,15 +249,18 @@ def eager_boundary(
             adapter_factory=adapter_factory,
             reuse_bridge_after_next_step=reuse_bridge_after_next_step,
             eager_only_output=eager_only_output,
+            replay_out_kwarg=replay_out_kwarg,
         )
 
-    if eager_only_output and (adapter_factory is not None or reuse_bridge_after_next_step):
+    if eager_only_output and (adapter_factory is not None or reuse_bridge_after_next_step
+                              or replay_out_kwarg is not None):
         raise ValueError('an eager-only output cannot also use a graph bridge')
 
     declaration = BoundaryDeclaration(
         func=func,
         adapter_factory=None if eager_only_output else adapter_factory or FixedOutputAdapter,
         reuse_bridge_after_next_step=reuse_bridge_after_next_step,
+        replay_out_kwarg=replay_out_kwarg,
     )
 
     @wraps(func)
@@ -450,8 +449,7 @@ class GraphStep:
         return f'graph:{self.index}'
 
     def run(self, _frame_inputs: Mapping[str, Any] | None = None) -> None:
-        with record_function(f'piecewise::{self.label}'):
-            self.graph.replay()
+        self.graph.replay()
 
 
 @dataclass(frozen=True)
@@ -469,10 +467,9 @@ class EagerStep:
 
     def run(self, frame_inputs: Mapping[str, Any] | None = None) -> None:
         frame_inputs = {} if frame_inputs is None else frame_inputs
-        with record_function(f'piecewise::{self.label}'):
-            args = tuple(_resolve_eager_argument(value, frame_inputs) for value in self.args)
-            kwargs = {name: _resolve_eager_argument(value, frame_inputs) for name, value in self.kwargs.items()}
-            self.output.bind(self.declaration.func(*args, **kwargs))
+        args = tuple(_resolve_eager_argument(value, frame_inputs) for value in self.args)
+        kwargs = {name: _resolve_eager_argument(value, frame_inputs) for name, value in self.kwargs.items()}
+        self.output.bind(self.declaration.func(*args, **kwargs))
 
 
 PlanStep = GraphStep | EagerStep
@@ -530,8 +527,15 @@ class PiecewiseGraphPlan:
         try:
             with torch.cuda.stream(self._stream), torch.inference_mode():
                 bind(self._static_inputs)
-                for step in self.steps:
-                    step.run(frame_inputs)
+                # Profiling can start after capture. Check once per forward,
+                # not once per layer or when publishing the plan.
+                if torch.autograd._profiler_enabled():
+                    for step in self.steps:
+                        with record_function(f'piecewise::{step.label}'):
+                            step.run(frame_inputs)
+                else:
+                    for step in self.steps:
+                        step.run(frame_inputs)
         finally:
             # Do not pin the last request's KPool page tables, KDA state
             # IDs and checkpoint metadata in every prepared bucket.
@@ -605,6 +609,14 @@ class _CaptureBuilder:
         replay_args = tuple(self._bind_eager_argument(value) for value in args)
         replay_kwargs = {name: self._bind_eager_argument(value) for name, value in kwargs.items()}
         result, output_binding = self._bind_eager_output(declaration, output, args, kwargs)
+        out_kwarg = declaration.replay_out_kwarg
+        if out_kwarg is not None:
+            if out_kwarg in kwargs or not isinstance(result, torch.Tensor):
+                raise UnsupportedBoundaryError('direct replay requires a free keyword and a tensor bridge')
+            # A reusable slot can still be an input to this boundary. In that
+            # case the ordinary copy must happen after the operator returns.
+            if result.untyped_storage().data_ptr() not in _tensor_storage_pointers((args, kwargs)):
+                replay_kwargs[out_kwarg] = result
         self._steps.append(EagerStep(declaration, replay_args, replay_kwargs, output_binding))
         if declaration.reuse_bridge_after_next_step:
             self._previous_reusable_bridge = result

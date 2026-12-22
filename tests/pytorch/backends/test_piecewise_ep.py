@@ -1,0 +1,97 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Exercise the CUDA boundary protocol on CPU without loading DeepEP."""
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from lmdeploy.pytorch.backends.cuda.graph_runner import piecewise as pcg
+from lmdeploy.pytorch.backends.cuda.moe import blocked_fp8, ep_utils
+
+
+def _trace(monkeypatch, forward):
+    builder = pcg._CaptureBuilder(graph_pool=(0, 0), stream=None, bridge_pool=pcg.ReusableBridgePool(), frame_inputs={})
+    monkeypatch.setattr(builder, '_begin_piece', lambda: None)
+    monkeypatch.setattr(builder, '_finish_piece_and_replay', lambda: None)
+    monkeypatch.setattr(pcg, 'PiecewiseGraphPlan', SimpleNamespace)
+    return builder.build(forward, ())
+
+
+@pytest.mark.parametrize('rows,bucket,direct', [(8, 8, True), (7, 7, False), (6, 8, False), (1, 1, False)])
+def test_fp8_moe_gathers_into_exact_bridge(monkeypatch, rows, bucket, direct):
+    ctx = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=2), attn_tp_group=SimpleNamespace(rank=0, gpu_group=1),
+                          global_is_decoding=lambda: False)
+    manager = SimpleNamespace(current_context=lambda: ctx)
+    monkeypatch.setattr(ep_utils, 'get_dist_manager', lambda: manager)
+    monkeypatch.setattr(blocked_fp8, 'get_step_ctx_manager', lambda: manager)
+    impl = object.__new__(blocked_fp8.FusedDeepEpMoEBlockedF8Impl)
+    impl._piecewise_forward = None
+    impl.renormalize = False
+    impl.fusedmoe_build = lambda mode: SimpleNamespace(forward=lambda x, *args, **kw: x + 1)
+    impl.enable_piecewise_cuda_graph()
+    x = torch.arange(bucket * 4).view(bucket, 4).float()
+    routes = torch.zeros((bucket, 2), dtype=torch.long)
+    weights = torch.ones_like(routes, dtype=torch.float32)
+    calls = []
+
+    def gather(outputs, local, group):
+        assert group == 1
+        calls.append('list')
+        outputs[0].copy_(local)
+        outputs[1].copy_(x[len(local):rows] + 1)
+
+    def gather_into(out, local, group):
+        assert group == 1
+        calls.append(out.data_ptr())
+        out[:len(local)].copy_(local)
+        out[len(local):].copy_(x[len(local):rows] + 1)
+
+    monkeypatch.setattr(ep_utils.dist, 'all_gather', gather)
+    monkeypatch.setattr(ep_utils.dist, 'all_gather_into_tensor', gather_into)
+    with pcg.piecewise_graph_execution(rows, bucket):
+        plan = _trace(monkeypatch, lambda: impl.forward(x, weights, routes, None, None, None, None))
+        assert calls == (['list'] if rows > 1 else [])
+        for _ in range(2):
+            calls.clear()
+            plan.output.fill_(-1)
+            x.add_(10)
+            plan.steps[0].run()
+            assert calls == ([plan.output.data_ptr()] if direct else ['list'] if rows > 1 else [])
+            torch.testing.assert_close(plan.output[:rows], x[:rows] + 1)
+            assert not plan.output[rows:].count_nonzero()
+
+
+def test_reused_input_bridge_cannot_be_a_direct_output(monkeypatch):
+    seen = []
+
+    @pcg.eager_boundary(adapter_factory=pcg.ViewTolerantPaddedAdapter, reuse_bridge_after_next_step=True,
+                        replay_out_kwarg='out')
+    def add(x, out=None):
+        seen.append(out)
+        return torch.add(x, 1, out=out)
+
+    x = torch.arange(8)
+    with pcg.piecewise_graph_execution(8, 8):
+        plan = _trace(monkeypatch, lambda: add(add(x)))
+        seen.clear()
+        x.add_(10)
+        for step in plan.steps:
+            step.run()
+        assert seen[0].data_ptr() == plan.output.data_ptr() and seen[1] is None
+        torch.testing.assert_close(plan.output, x + 2)
+
+
+@pytest.mark.parametrize('active', [False, True])
+def test_step_profiling_is_selected_at_replay(monkeypatch, active):
+    plan = object.__new__(pcg.PiecewiseGraphPlan)
+    plan._device = plan._stream = plan.output = None
+    plan._static_inputs = plan._eager_slots = ()
+    seen = []
+    plan.steps = (pcg.GraphStep(0, SimpleNamespace(replay=lambda: seen.append('run'))),)
+    monkeypatch.setattr(torch.cuda, 'stream', lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda _: None)
+    monkeypatch.setattr(torch.autograd, '_profiler_enabled', lambda: active)
+    monkeypatch.setattr(pcg, 'record_function', lambda name: seen.append(name) or nullcontext())
+    plan.replay()
+    assert seen == (['piecewise::graph:0', 'run'] if active else ['run'])
