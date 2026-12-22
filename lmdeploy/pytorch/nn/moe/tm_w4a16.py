@@ -21,9 +21,9 @@ and are rejected loudly.
 from itertools import product
 
 import torch
-import torch.distributed
 from torch import nn
 
+import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.cuda.tm_moe_modules import FusedMoETmW4A16BuildSpec, turbomind_moe_support_reason
 from lmdeploy.pytorch.backends.tm_moe_modules import FusedMoETmW4A16Impl
@@ -417,7 +417,12 @@ class FusedMoETmW4A16(FusedMoEBase):
             # ep_routed_reduce_required() — see the CONTRACT comment in
             # kimi_k2_language.KimiK2MoE.__init__.
             if self.all_reduce:
-                torch.distributed.all_reduce(state['hidden_states'], group=self.ep_group)
+                hidden_states = state['hidden_states']
+                output_dtype = hidden_states.dtype
+                if self.tp_reduce_dtype is not None:
+                    hidden_states = hidden_states.to(self.tp_reduce_dtype)
+                dist.all_reduce(hidden_states, group=self.ep_group)
+                state['hidden_states'] = hidden_states.to(output_dtype)
             return {'hidden_states': state['hidden_states'], 'moe_type': moe_type}
         if self.all_reduce:
             state['hidden_states'] = moe_reduce(
