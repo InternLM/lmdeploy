@@ -1,3 +1,4 @@
+# Copyright (c) OpenMMLab. All rights reserved.
 """Direct stream launch for the 910C Ascend C KDA recurrence."""
 
 import ctypes

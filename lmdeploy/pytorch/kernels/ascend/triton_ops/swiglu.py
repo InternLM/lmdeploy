@@ -1,3 +1,4 @@
+# Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Clamped SwiGLU (GLM/DeepSeek-V4 style) fused Triton kernel for Ascend NPU.
 
