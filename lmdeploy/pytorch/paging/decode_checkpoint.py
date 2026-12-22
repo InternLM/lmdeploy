@@ -37,6 +37,16 @@ class _Snapshot:
     reference: StateReference | None = None
 
 
+@dataclass(frozen=True)
+class _ReplayCheckpoint:
+    """An existing prefill save awaiting acceptance, with no extra GPU copy."""
+    seq: SchedulerSequence
+    input_end_pos: int
+    step: int
+    source: int
+    generation: object
+
+
 class DecodeCheckpointCoordinator:
     """Reserve before dispatch; attach identity only after accepted output.
 
@@ -54,24 +64,44 @@ class DecodeCheckpointCoordinator:
         self.save_coordinator = save_coordinator
         self.store_last_only = store_last_only
         self._next_id = 0
-        self._batches: dict[int, list[_Snapshot]] = {}
+        self._batches: dict[int, tuple[list[_Snapshot], list[_ReplayCheckpoint]]] = {}
 
-    def prepare(self, running: list[SchedulerSequence], inputs: 'ModelInputs | None',
-                delta: 'ModelInputsDelta | None', *, access_id: int | None = None) -> tuple[int, torch.Tensor] | None:
+    def prepare(
+        self,
+        running: list[SchedulerSequence],
+        inputs: 'ModelInputs | None',
+        delta: 'ModelInputsDelta | None',
+        *,
+        access_id: int | None = None,
+    ) -> tuple[int, torch.Tensor | None] | None:
         """Reserve candidates using a conservative range for one-step-stale CPU
         progress."""
         if inputs is not None:
-            if inputs.is_dummy or (inputs.is_chunk and not inputs.is_last_chunk):
+            if inputs.is_dummy:
                 return None
         elif delta is None:
             return None
         snapshots = []
+        replays = []
         copies = []
         checkpoints = self.block_trie.state_checkpoints
         compact = isinstance(self.state_manager, SSMStateManager)
         for row, seq in enumerate(running):
             if seq.logical_state <= 0:
                 continue
+            pending = seq.prefix_cache.pending_save
+            if inputs is not None and not inputs.is_decoding:
+                # Recompute can export an internal checkpoint or the end of a
+                # chunk. Keep its exact identity until the forward completes.
+                # The old unit can be evicted without rolling back the last
+                # accepted step. Reconfirming that step needs no new interval.
+                if (self.store_last_only and pending.is_pending and pending.step > seq.input_end_pos
+                        and (pending.step == seq.prefix_cache.last_decode_save_step
+                             or get_decode_save_step(seq, pending.step, pending.step) == pending.step)):
+                    replays.append(_ReplayCheckpoint(seq, seq.input_end_pos, pending.step, int(seq.logical_state),
+                                                     pending.node.state_checkpoint.generation))
+                if inputs.is_chunk and not inputs.is_last_chunk:
+                    continue
             if inputs is not None and inputs.is_decoding:
                 minimum = seq.num_history_ids + 1
                 maximum = seq.num_all_ids
@@ -88,7 +118,6 @@ class DecodeCheckpointCoordinator:
             step = get_decode_save_step(seq, minimum, maximum)
             if step is None:
                 continue
-            pending = seq.prefix_cache.pending_save
             # Embedding-only inputs do not yet have a Store content identity.
             store = self.connector is not None and not self.store_last_only and not seq.history_embeddings
             if compact:
@@ -126,20 +155,27 @@ class DecodeCheckpointCoordinator:
             for slot in (local_slot, store_slot):
                 if slot >= 0:
                     copies.append((row, step, source, slot))
-        if not copies:
+        if not copies and not replays:
             return None
         batch_id = self._next_id
         self._next_id += 1
-        self._batches[batch_id] = snapshots
-        return batch_id, torch.tensor(copies, dtype=torch.int64).T.contiguous()
+        self._batches[batch_id] = snapshots, replays
+        plan = torch.tensor(copies, dtype=torch.int64).T.contiguous() if copies else None
+        return batch_id, plan
 
     def finish(self, batch_id: int, copied: torch.Tensor | None) -> None:
         """Publish confirmed snapshots and transfer Store ownership without
         waiting for I/O."""
-        snapshots = self._batches.pop(batch_id)
+        snapshots, replays = self._batches.pop(batch_id)
         mask = copied.tolist() if copied is not None else ()
         checkpoints = self.block_trie.state_checkpoints
         try:
+            for replay in replays:
+                seq, step = replay.seq, replay.step
+                if (seq.input_end_pos == replay.input_end_pos and seq.logical_state == replay.source
+                        and step <= seq.num_history_ids
+                        and step + seq._seq_meta.prefix_cache_token_lookahead <= seq.num_valid_ids):
+                    checkpoints.track_deferred_decode(seq, step, expected_generation=replay.generation)
             for snapshot in snapshots:
                 seq, step = snapshot.seq, snapshot.step
                 accepted = (bool(mask) and mask[snapshot.copy_index]
@@ -197,7 +233,7 @@ class DecodeCheckpointCoordinator:
     def clear(self) -> None:
         """Release abandoned reservations only after worker queues have
         drained."""
-        for snapshots in self._batches.values():
+        for snapshots, _ in self._batches.values():
             for snapshot in snapshots:
                 self._release(snapshot)
         self._batches.clear()

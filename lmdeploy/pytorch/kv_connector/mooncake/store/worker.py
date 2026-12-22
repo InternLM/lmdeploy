@@ -271,7 +271,7 @@ class MooncakeStoreWorker:
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
             completion_callback=self._mark_load_finished,
-            publication_buffer=self._publication_buffer[1:] if self._publication_buffer is not None else None,
+            publication_buffer=self._publication_buffer[2:] if self._publication_buffer is not None else None,
             state_registrations=self._registered_state_regions,
             routed_experts_cache=self._routed_experts_cache,
         )
@@ -299,7 +299,7 @@ class MooncakeStoreWorker:
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
             completion_callback=self._mark_save_finished,
-            publication_buffer=self._publication_buffer[0] if self._publication_buffer is not None else None,
+            publication_buffer=self._publication_buffer[:2] if self._publication_buffer is not None else None,
             replicate_config=self._replicate_config,
             state_registrations=self._registered_state_regions,
             routed_experts_cache=self._routed_experts_cache,
@@ -565,9 +565,10 @@ class MooncakeStoreWorker:
         publication_registration = ()
         if compact:
             # Registered host tags avoid GPU copies/synchronization in the I/O threads.
-            # Sender and receiver use disjoint rows; GET needs one extra row for state.
+            # PUT may need distinct FA/R3 and state tags in one batch. GET
+            # uses disjoint rows, including one final row for state.
             load_rows = self._cache_config.num_gpu_blocks * (2 if route_shape else 1) + 1
-            rows = 1 + (load_rows if self.kv_role != 'kv_producer' else 0)
+            rows = 2 + (load_rows if self.kv_role != 'kv_producer' else 0)
             buf = np.empty((rows, PUBLICATION_ID_BYTES), dtype=np.uint8)
             self._publication_buffer = buf
             publication_registration = (MooncakeStoreRegistration('publication_ids', buf.ctypes.data, buf.nbytes),)

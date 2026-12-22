@@ -602,6 +602,7 @@ class MooncakeStoreScheduler:
         node = prefix.decode_checkpoint_node
         checkpoint = node.state_checkpoint if node is not None else None
         state = lease = pinned = pin_credit = None
+        state_publication_id = None
         boundary = prefix.last_decode_save_step
         # A compact prefill may have written FA through the prompt end
         # but exported an earlier state. Its FA frontier says nothing about
@@ -630,6 +631,11 @@ class MooncakeStoreScheduler:
                 self.record_compact_save_skips([(request_id, boundary, 'credit')])
             elif ref is not None and ref.active and ref.phase == 'ready' and ref.boundary == boundary:
                 state = MooncakeStoreCompactStateSave(ref.unit_id, boundary, end, hashes[boundary // block_size - 1])
+                # Exact prefix matching permits sharing another row's state,
+                # while prefetched forwards retain the row's private KV pages.
+                # Tag the two writes separately, before fan-out to TP workers.
+                if not ref.produced_by(self._compact_owner.bank_for(seq)):
+                    state_publication_id = os.urandom(PUBLICATION_ID_BYTES)
                 lease = self._retain_compact_save(ref)
         if full_blocks == first_block and state is None:
             return ()
@@ -639,7 +645,7 @@ class MooncakeStoreScheduler:
                           else os.urandom(PUBLICATION_ID_BYTES))
         save = MooncakeStoreSaveRequest(self._next_save_id, request_id, first_block, ids[first_block:full_blocks],
                                         logical[first_block:full_blocks], hashes[first_block:full_blocks], state,
-                                        publication_id=publication_id)
+                                        publication_id=publication_id, state_publication_id=state_publication_id)
         self._inflight_saves[save.save_id] = _SaveOperation(save, seq, seq.input_end_pos, lease=lease,
                                                           pinned_checkpoint=pinned, pin_credit=pin_credit)
         self._next_save_id += 1

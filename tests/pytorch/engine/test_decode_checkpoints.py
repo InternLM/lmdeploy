@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1056,6 +1057,84 @@ def test_last_only_shares_exact_checkpoint_until_both_turns_move_on(compact, cas
     scheduler.shutdown()
 
 
+def _check_final_readback(monkeypatch, save, *, pages, units, expected, mixed):
+    """Read the actual scheduled sources through the tagged worker protocol."""
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.kv_connector.mooncake.store.data import MooncakeStoreLoadRequest
+    from lmdeploy.pytorch.kv_connector.mooncake.store.worker_threads import (
+        KVCacheStoreRecvingThread,
+        KVCacheStoreSendingThread,
+        _SaveTask,
+    )
+    from tests.pytorch.kv_connector.test_mooncake_store_publication import CompactWire, Fence
+
+    wire = CompactWire(tp=1)
+    wire.lookup._cache_config.state_lookup_alignment = 64
+    src, kwargs = wire.buffers(0, 0, state_slots=16)
+    for block, marker in pages.items():
+        src[0][block] = marker
+    for unit, marker in units.items():
+        src[2][unit] = marker
+    sender = KVCacheStoreSendingThread(**kwargs, publication_buffer=src[-1][:2], replicate_config=object())
+    assert sender._save(_SaveTask(save, Fence(), time.perf_counter()))
+    step = save.state.boundary_tokens
+    assert wire.lookup.lookup(step + 1, save.block_hashes) == step
+    blocks = step // 64
+    load = MooncakeStoreLoadRequest(17, tuple(range(blocks)), save.block_hashes[:blocks], blocks, state_unit_id=2)
+    for strict in (False, True):
+        monkeypatch.setattr(envs, 'mooncake_store_strict_state_publication', strict)
+        dst, kwargs = wire.buffers(0, 0)
+        reader = KVCacheStoreRecvingThread(**kwargs, publication_buffer=dst[-1])
+        assert reader._load(load) == (not strict or not mixed)
+        assert reader.state_publication_mismatch == (strict and mixed)
+        assert (int(dst[0][blocks - 1]), int(dst[2][2])) == expected
+
+
+@pytest.mark.parametrize('finish_first', ['a', 'b', 'cancel_a'])
+def test_last_only_shared_state_preserves_producer_tags(monkeypatch, finish_first):
+    scheduler = _scheduler(store=True, compact=True, speculative=False, alignment=64, store_last_only=True)
+    owner = scheduler.state_manager
+    coordinator = scheduler.decode_checkpoints
+    a, b = [scheduler.add_session(i).add_sequence(list(range(n))) for i, n in enumerate((191, 190))]
+    pages, units = {}, {}
+    for seq, marker in ((a, 11), (b, 22)):
+        owner.allocate(seq)
+        assert owner.promote_to_decode(owner.bank_for(seq))
+        seq.update_token_ids([seq.input_end_pos], mode=UpdateTokenMode.PREFILL)
+        scheduler.block_manager.allocate(seq, prealloc_size=8)
+        seq.activate()
+        seq.activate()
+        if seq is b:
+            seq.update_token_ids([191], mode=UpdateTokenMode.DECODE)
+        # Separate forwards produce different buffers for the same 192 tokens.
+        access = owner.submit_decode((owner.bank_for(seq),))
+        batch, plan = coordinator.prepare([seq], None, SimpleNamespace(max_q_seqlen=1), access_id=access.access_id)
+        pages[int(scheduler.block_manager.get_block_table(seq)[2])] = marker
+        units[plan[3, 0].item()] = marker
+        seq.update_token_ids([192], mode=UpdateTokenMode.DECODE)
+        owner.acknowledge(access.access_id)
+        coordinator.finish(batch, torch.tensor([True]))
+    assert len(pages) == len(units) == 2
+    assert a.prefix_cache.decode_checkpoint_node is b.prefix_cache.decode_checkpoint_node
+    if finish_first == 'cancel_a':
+        scheduler.end_session(a.session_id)
+    order = {'a': (a, b), 'b': (b, a), 'cancel_a': (b,)}[finish_first]
+    for seq in order:
+        seq.finish()
+        coordinator.save_last(seq)
+        (save,) = scheduler.build_connector_meta([]).save_requests
+        assert save.state.boundary_tokens == 192
+        if seq is b:
+            assert save.state_publication_id is not None and save.state_publication_id != save.publication_id
+        else:
+            assert save.state_publication_id is None
+        if seq is order[0]:
+            _check_final_readback(monkeypatch, save, pages=pages, units=units,
+                                  expected=(22 if seq is b else 11, 11), mixed=seq is b)
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    scheduler.shutdown()
+
+
 @pytest.mark.parametrize(('speculative', 'num_new', 'last_only', 'expected_fa'), [
     (False, 2, True, 0), (False, 65, True, 1), (False, 2, False, 0), (True, 1, True, 1),
 ])
@@ -1106,14 +1185,20 @@ def test_prompt_state_can_follow_acknowledged_fa(speculative, num_new, last_only
     _finish_store_maker(maker)
 
 
-@pytest.mark.parametrize('compact', [False, True])
-@pytest.mark.parametrize('defer', [False, True])
-def test_replayed_prefill_cannot_publish_generated_suffix_early(compact, defer):
+@pytest.mark.parametrize('compact, previous, replay_end, final_step', [
+    (compact, 256, 320, final_step) for compact in (False, True) for final_step in (None, 320, 384)
+] + [
+    # With ten KV blocks the old 320 checkpoint can be evicted, while
+    # last_decode_save_step survives. Recompute exports 320 inside 321.
+    (True, 320, 321, 320),
+])
+def test_replayed_prefill_cannot_publish_generated_suffix_early(monkeypatch, compact, previous, replay_end, final_step):
     from tests.pytorch.engine.test_compact_inputs_maker import _maker
 
     maker = _maker(width=1, requests=1, prefix=True, block_size=64, checkpoint_budget=4,
                    store_role='kv_producer', store_credits=4, budget=4096, compact=compact)
     scheduler = maker.scheduler
+    defer = final_step is not None
     for cfg in (scheduler.cache_config, scheduler.seq_meta):
         cfg.prefix_cache_decode_save_first = True
         cfg.prefix_cache_decode_state_interval = 64
@@ -1123,42 +1208,98 @@ def test_replayed_prefill_cannot_publish_generated_suffix_early(compact, defer):
     coordinator.store_last_only = defer
     seq = scheduler.add_session(1).add_sequence(list(range(190)))
     seq.update_token_ids([55], mode=UpdateTokenMode.PREFILL)
-    seq.update_token_ids([56] * 129, mode=UpdateTokenMode.DECODE)
+    seq.update_token_ids([56] * (replay_end - 191), mode=UpdateTokenMode.DECODE)
+    seq.prefix_cache.last_decode_save_step = previous
     seq.set_step(128)
     packet = maker._make_forward_inputs(True)
-    assert seq.input_end_pos == 190 and packet['inputs'].seq_length.item() == 192
+    assert seq.input_end_pos == 190 and packet['inputs'].seq_length.item() == replay_end - 128
     meta = packet['kv_connector_metadata']
     states = [save.state.boundary_tokens for save in meta.save_requests] if meta else []
     assert states == ([] if defer else [320])
     if defer:
         owner = scheduler.state_manager
+        ticket = packet['cache_inputs'].ssm_state_access_id
+        replay = seq.prefix_cache.pending_save.node
+        batch, plan = coordinator.prepare([seq], packet['inputs'], None, access_id=ticket)
+        assert plan is None  # prefill already owns the copy
         scheduler.activate_seqs([seq])
         maker.update_running_seqs([seq], packet['inputs'])
         if compact:
-            ticket = packet['cache_inputs'].ssm_state_access_id
             scheduler.state_checkpoints.publish_forward(ticket)
             owner.acknowledge(ticket)
             scheduler.state_checkpoints.complete_forward(ticket)
             assert owner.promote_to_decode(owner.bank_for(seq))
+        else:
+            scheduler.state_checkpoints.finish_forward_dispatch([seq], has_save_plan=True)
+            scheduler.state_checkpoints.unpin_saves([seq])
+        assert seq.prefix_cache.last_decode_save_step == previous
         seq.update_token_ids([57], mode=UpdateTokenMode.PREFILL)
-        seq.update_token_ids([58] * 63, mode=UpdateTokenMode.DECODE)
+        coordinator.finish(batch, None)
+        assert seq.prefix_cache.decode_checkpoint_node is replay and seq.prefix_cache.last_decode_save_step == 320
+        assert not scheduler.kv_save_coordinator.has_pending()
+        if final_step == 384:
+            seq.update_token_ids([58] * 63, mode=UpdateTokenMode.DECODE)
+            scheduler.block_manager.allocate(seq, prealloc_size=8)
+            access = owner.submit_decode((owner.bank_for(seq),)) if compact else None
+            batch, plan = coordinator.prepare([seq], None, SimpleNamespace(max_q_seqlen=1),
+                                              access_id=access.access_id if access else None)
+            seq.update_token_ids([59], mode=UpdateTokenMode.DECODE)
+            if access:
+                owner.acknowledge(access.access_id)
+            coordinator.finish(batch, torch.ones(plan.size(1), dtype=torch.bool))
+        seq.update_token_ids([60] * (final_step + 16 - seq.num_all_ids), mode=UpdateTokenMode.DECODE)
         scheduler.block_manager.allocate(seq, prealloc_size=8)
-        access = owner.submit_decode((owner.bank_for(seq),)) if compact else None
-        batch, plan = coordinator.prepare([seq], None, SimpleNamespace(max_q_seqlen=1),
-                                          access_id=access.access_id if access else None)
-        seq.update_token_ids([59], mode=UpdateTokenMode.DECODE)
-        if access:
-            owner.acknowledge(access.access_id)
-        coordinator.finish(batch, torch.ones(plan.size(1), dtype=torch.bool))
-        seq.update_token_ids([60] * 6, mode=UpdateTokenMode.DECODE)
         seq.finish()
         coordinator.save_last(seq)
         (save,) = scheduler.build_connector_meta([]).save_requests
         states.append(save.state.boundary_tokens)
-        assert states == [384]
+        assert states == [final_step]
+        if compact and final_step == 320:
+            assert save.state.unit_id == replay.state_checkpoint.slot
+            _check_final_readback(monkeypatch, save, pages={save.block_ids[-1]: 31},
+                                  units={replay.state_checkpoint.slot: 32}, expected=(31, 32), mixed=False)
         scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
     scheduler.end_session(1)
     scheduler.reset_cache_after_worker_drain()
+    scheduler.shutdown()
+
+
+@pytest.mark.parametrize('case', ['evicted', 'replaced', 'new_turn', 'cancelled', 'off_interval'])
+def test_replay_confirmation_requires_the_original_eligible_checkpoint(case):
+    scheduler = _scheduler(store=True, store_last_only=True, compact=False, speculative=False,
+                           last_only=False, alignment=64, interval=128 if case == 'off_interval' else 64)
+    seq = scheduler.add_session(0).add_sequence(list(range(190)))
+    seq.update_token_ids([55] * 130, mode=UpdateTokenMode.PREFILL)
+    seq.set_step(128)
+    seq.prefix_cache.last_decode_save_step = 256
+    scheduler.state_manager.allocate(seq)
+    scheduler.block_manager.allocate(seq)
+    scheduler.block_trie.allocate(seq)
+    checkpoints = scheduler.state_checkpoints
+    assert checkpoints.reserve_save(seq, 320) >= 0
+    node = seq.prefix_cache.pending_save.node
+    inputs = SimpleNamespace(is_dummy=False, is_chunk=False, is_decoding=False)
+    candidate = scheduler.decode_checkpoints.prepare([seq], inputs, None)
+    assert checkpoints.publish_save(seq)
+    seq.update_token_ids([57], mode=UpdateTokenMode.PREFILL)
+    if case == 'off_interval':
+        assert candidate is None
+    else:
+        batch, plan = candidate
+        assert plan is None
+        if case in ('replaced', 'evicted'):
+            checkpoints.release_checkpoint(node)
+            if case == 'replaced':
+                assert checkpoints.reserve_save(seq, 320) >= 0
+                assert seq.prefix_cache.pending_save.node is node
+                assert checkpoints.publish_save(seq)
+        elif case == 'new_turn':
+            seq.update_token_ids([77], mode=UpdateTokenMode.INPUTS)
+        else:
+            scheduler.end_session(seq.session_id)
+        scheduler.decode_checkpoints.finish(batch, None)
+    assert seq.prefix_cache.decode_checkpoint_node is None
+    assert not scheduler.kv_save_coordinator.has_pending()
     scheduler.shutdown()
 
 

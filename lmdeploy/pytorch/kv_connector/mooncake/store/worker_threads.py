@@ -161,7 +161,7 @@ class KVCacheStoreSendingThread(threading.Thread):
 
         if key_metadata.tagged_shards and (publication_buffer is None or publication_buffer.dtype != np.uint8
                                           or not publication_buffer.flags.c_contiguous
-                                          or publication_buffer.shape[-1] != PUBLICATION_ID_BYTES):
+                                          or publication_buffer.shape != (2, PUBLICATION_ID_BYTES)):
             raise ValueError('Tagged Store shards require registered publication scratch buffers.')
         self.publication_buffer = publication_buffer
         self.store = store
@@ -327,7 +327,13 @@ class KVCacheStoreSendingThread(threading.Thread):
         if self.key_metadata.tagged_shards:
             if len(request.publication_id) != PUBLICATION_ID_BYTES:
                 raise ValueError('Invalid Store publication ID length.')
-            self.publication_buffer[:] = np.frombuffer(request.publication_id, dtype=np.uint8)
+            self.publication_buffer[0] = np.frombuffer(request.publication_id, dtype=np.uint8)
+            kv_tag = state_tag = self.publication_buffer.ctypes.data
+            if request.state_publication_id is not None:
+                if len(request.state_publication_id) != PUBLICATION_ID_BYTES:
+                    raise ValueError('Invalid Store state publication ID length.')
+                self.publication_buffer[1] = np.frombuffer(request.state_publication_id, dtype=np.uint8)
+                state_tag = self.publication_buffer[1].ctypes.data
         missing_entries = [entries[index] for index in missing]
         missing_keys = [entry.key for entry in missing_entries]
         addresses = []
@@ -343,7 +349,7 @@ class KVCacheStoreSendingThread(threading.Thread):
                 block_addresses, block_sizes = _scatter_state(
                     self.state_rows, self.num_state_slots, entry.source_index)
             if self.key_metadata.tagged_shards:
-                block_addresses.append(self.publication_buffer.ctypes.data)
+                block_addresses.append(state_tag if entry.cache_kind == 'linear_attention' else kv_tag)
                 block_sizes.append(PUBLICATION_ID_BYTES)
             addresses.append(block_addresses)
             sizes.append(block_sizes)

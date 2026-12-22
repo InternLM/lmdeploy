@@ -459,7 +459,7 @@ class StateCheckpointLifecycle:
                     and seq.prefix_cache.last_decode_save_step == checkpoint.step):
                 yield seq
 
-    def track_deferred_decode(self, seq: SchedulerSequence, step: int):
+    def track_deferred_decode(self, seq: SchedulerSequence, step: int, *, expected_generation: object | None = None):
         """Share an exact publication when another row won the same trie node.
 
         The duplicate producer still owns its unused snapshot and releases it in finish(). Only the verified trie
@@ -472,6 +472,14 @@ class StateCheckpointLifecycle:
         if (node is None or not self._node_has_slot(node) or not node.state_checkpoint.published
                 or node.state_checkpoint.step != step):
             return
+        if expected_generation is not None:
+            # A replay reuses the prefill reservation. Never adopt a new
+            # publication that took its place while the forward was running.
+            checkpoint = node.state_checkpoint
+            if checkpoint.generation is not expected_generation:
+                return
+            if checkpoint.state_reference is not None and checkpoint.state_reference.phase != 'ready':
+                return
         if prefix.decode_checkpoint_node is not node or prefix.last_decode_save_step != step:
             key = self._index.make_request_key(seq, step)
             if self._index.verify_candidate(seq, node, key).status != StateCheckpointVerifyStatus.HIT:
