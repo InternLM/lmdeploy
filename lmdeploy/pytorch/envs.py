@@ -127,6 +127,10 @@ with set_envs():
     # ascend
     ascend_set_rt_visable_devices_by_ray = env_to_bool('ASCEND_SET_RT_VISIBLE_DEVICES_BY_RAY', False)
 
+    # sampling
+    ascend_vocab_restore = env_to_choice('LMDEPLOY_ASCEND_VOCAB_RESTORE', 'auto', {'auto', 'sort', 'ascendc'})
+    ascend_vocab_mask_sort = env_to_bool('LMDEPLOY_ASCEND_VOCAB_MASK_SORT', False)
+
     # dp
     dp_master_addr = os.getenv('LMDEPLOY_DP_MASTER_ADDR', None)
     dp_master_port = os.getenv('LMDEPLOY_DP_MASTER_PORT', None)
