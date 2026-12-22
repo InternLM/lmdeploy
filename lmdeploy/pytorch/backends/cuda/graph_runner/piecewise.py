@@ -794,13 +794,20 @@ class PiecewiseGraphManager:
         capture it would invalidate the graph, so every stream the capture may
         select must have seen one warmup call before capture begins.
         """
-        stream = self._stream if self._stream is not None else torch.cuda.current_stream()
-        caller_stream = torch.cuda.current_stream()
-        if stream != caller_stream:
-            stream.wait_stream(caller_stream)
-        with torch.cuda.stream(stream):
-            self._runtime.warmup(descriptor, kwargs)
-        build = self._runtime.build(descriptor, kwargs, self._bridge_pool, stream)
+        if self._stream is not None:
+            stream = self._stream
+            caller_stream = torch.cuda.current_stream(stream.device)
+        else:
+            stream = caller_stream = torch.cuda.current_stream()
+        with torch.cuda.device(stream.device):
+            if stream != caller_stream:
+                stream.wait_stream(caller_stream)
+            with torch.cuda.stream(stream):
+                self._runtime.warmup(descriptor, kwargs)
+            if stream != caller_stream:
+                # Build prepares bucket inputs on the caller stream before tracing.
+                caller_stream.wait_stream(stream)
+            build = self._runtime.build(descriptor, kwargs, self._bridge_pool, stream)
         self._plans[descriptor] = build.plan
         return build.output
 
