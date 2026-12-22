@@ -83,7 +83,9 @@ class FusedMoEW8A8(FusedMoEBase):
                  dtype: torch.dtype | None = None,
                  quant_dtype: torch.dtype | None = torch.int8,
                  device: torch.device | None = None,
-                 all_reduce: bool = True):
+                 all_reduce: bool = True,
+                 act_func=None,
+                 output_scale: float = 1.0):
 
         device = device or torch.device('cpu')
         dtype = dtype or torch.float16
@@ -108,6 +110,8 @@ class FusedMoEW8A8(FusedMoEBase):
                 quant_dtype=quant_dtype,
                 ep_size=self.ep_size,
                 ep_group=dist_ctx.ep_gpu_group,
+                act_func=act_func,
+                output_scale=output_scale,
             ),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )

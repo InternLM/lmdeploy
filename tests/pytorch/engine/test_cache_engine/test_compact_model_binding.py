@@ -247,7 +247,16 @@ def test_indexed_contract_does_not_migrate_other_consumers(monkeypatch, family, 
                 _qwen(5, device=device, family='qwen3_5' if family == 'qwen' else family))
     indexed = device == 'cuda' and family != 'intern_s2_preview'
     assert model.state_cache_is_indexed == indexed
-    if device == 'ascend' and family != 'glm':
+    if device == 'ascend' and family == 'glm':
+        # GLM groups layers, stores convolution history before channels and
+        # keeps a KDA state and both KPool tails for every speculative slot.
+        assert model.states_shapes == [
+            ((2, 9, 1536), torch.bfloat16),
+            ((2, 6, 4, 128, 128), torch.float32),
+            ((2, 6, 4, 128), torch.bfloat16),
+            ((2, 6, 4, 128), torch.bfloat16),
+        ]
+    elif device == 'ascend':
         # Ascend keeps one convolution/recurrent tensor per delta layer.
         # Its convolution history is the first dimension, and recurrent state
         # includes the speculative ring but no shared layer dimension.

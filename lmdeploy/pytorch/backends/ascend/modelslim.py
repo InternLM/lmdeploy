@@ -10,18 +10,24 @@ def get_modelslim_quant_method(self, prefix, module_kind):
     if not description:
         raise ValueError('ModelSlim quantization requires quant_description metadata.')
 
-    proj_name = prefix.rsplit('.', 1)[-1]
+    parent, _, proj_name = prefix.rpartition('.')
     if module_kind == 'moe':
         suffixes = ('0.gate_proj.weight', '0.up_proj.weight', '0.down_proj.weight')
-        keys = [f"{prefix}.{suffix}" for suffix in suffixes]
     elif proj_name == 'gate_up_proj':
-        parent = prefix.rsplit('.', 1)[0]
-        keys = [f"{parent}.gate_proj.weight", f"{parent}.up_proj.weight"]
+        prefix = parent
+        suffixes = ('gate_proj.weight', 'up_proj.weight')
     else:
-        keys = [f"{prefix}.weight"]
+        suffixes = ('weight',)
 
-    missing = [key for key in keys if key not in description]
-    if missing:
+    # GLM multimodal exports retain the language tower prefix in the description.
+    prefixes = [prefix]
+    if prefix.startswith('model.') and not prefix.startswith(('model.language_model.', 'model.visual.')):
+        prefixes.append('model.language_model.' + prefix.removeprefix('model.'))
+    for candidate in prefixes:
+        keys = [f'{candidate}.{suffix}' for suffix in suffixes]
+        if all(key in description for key in keys):
+            break
+    else:
         return None
     quant_types = {description[key] for key in keys}
     if len(quant_types) != 1:

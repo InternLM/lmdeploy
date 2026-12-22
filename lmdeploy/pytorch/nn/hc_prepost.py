@@ -71,6 +71,9 @@ class HcPrePost(nn.Module):
         projection_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from lmdeploy.pytorch.nn.norm import rms_scale
+        if x.device.type == 'npu' and x_fp32 is None and hasattr(self.impl, 'pre_native'):
+            if self.impl.native_available(x):
+                return self.impl.pre_native(x, hc_fn, hc_scale, hc_base, x.dtype, norm_weight, norm_eps)
         hidden_states, dtype = x, x.dtype
         if x_fp32 is not None:
             assert x_fp32.shape == x.shape and x_fp32.dtype == torch.float32
@@ -79,7 +82,8 @@ class HcPrePost(nn.Module):
         if x_fp32 is not None:
             x = x_fp32.flatten(2)
         else:
-            x = _cast_fp32(x) if x.is_contiguous() and x.size(0) * x.size(1) >= 8192 else x.float()
+            use_compiled = x.device.type == 'cuda' and x.is_contiguous() and x.size(0) * x.size(1) >= 8192
+            x = _cast_fp32(x) if use_compiled else x.float()
         single_token = x.size(0) == 1 and x.size(1) == 1
         mixes = None
         if projection_weight is not None and (not single_token or self.avoid_gemv):
@@ -92,7 +96,13 @@ class HcPrePost(nn.Module):
             else:
                 mixes = F.linear(x, hc_fn)
         scaled_mixes = self.impl.try_scale_mixes(mixes, x, norm_eps)
-        mixes = scaled_mixes if scaled_mixes is not None else rms_scale(mixes, x, eps=norm_eps)
+        if scaled_mixes is not None:
+            mixes = scaled_mixes
+        elif x.device.type == 'npu':
+            # Avoid tracing the CUDA-compiled helper during NPU graph capture.
+            mixes = mixes * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
+        else:
+            mixes = rms_scale(mixes, x, eps=norm_eps)
         return self.impl.pre(hidden_states, mixes, hc_scale, hc_base, dtype,
                              norm_weight=norm_weight, norm_eps=norm_eps)
 
