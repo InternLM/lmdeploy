@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -516,28 +517,32 @@ class CudaKPoolMetadata:
     """Build live KPool lengths, page tables and score schedules once per
     step."""
 
-    def __init__(self, pool_size: int, topk: int):
+    def __init__(self, pool_size: int, topk: int, get_block_cache: Callable[[], Tensor]):
         from .step_metadata import register_piecewise_graph_impl
         self.pool_size = pool_size
         self.topk = topk
+        self._get_block_cache = get_block_cache
         self._piecewise_forward = None
         register_piecewise_graph_impl(self)
 
-    def _build(self, attn_metadata, rows: int, page_size: int, all_fit: bool):
+    def _build(self, attn_metadata, rows: int, all_fit: bool):
+        # Re-evaluate this inside the eager boundary: a dense capture can
+        # replay with long history or decode requests on the same token plan.
+        if not attn_metadata.is_decoding and attn_metadata.max_kv_seqlen <= self.topk:
+            return None
+        page_size = self._get_block_cache().size(1)
         if attn_metadata.is_decoding:
             return kpool_decode_metadata_cuda(
                 attn_metadata, rows, self.pool_size, not all_fit and get_tp_world_rank('attn')[1] == 0,
                 page_size=page_size, dense_topk=self.topk if all_fit else None)
-        if attn_metadata.max_kv_seqlen > self.topk:
-            return kpool_prefill_metadata_cuda(
-                attn_metadata.q_seqlens, attn_metadata.kv_seqlens, attn_metadata.block_offsets,
-                rows, self.pool_size, page_size=page_size)
-        return None
+        return kpool_prefill_metadata_cuda(
+            attn_metadata.q_seqlens, attn_metadata.kv_seqlens, attn_metadata.block_offsets,
+            rows, self.pool_size, page_size=page_size)
 
-    def forward(self, attn_metadata, rows: int, page_size: int, all_fit: bool):
+    def forward(self, attn_metadata, rows: int, all_fit: bool):
         if self._piecewise_forward is None:
-            return self._build(attn_metadata, rows, page_size, all_fit)
-        return self._piecewise_forward(attn_metadata, rows, page_size, all_fit)
+            return self._build(attn_metadata, rows, all_fit)
+        return self._piecewise_forward(attn_metadata, rows, all_fit)
 
     def supports_piecewise_cuda_graph(self) -> bool:
         return True
@@ -548,14 +553,14 @@ class CudaKPoolMetadata:
         from .graph_runner.piecewise import eager_boundary, get_piecewise_graph_execution
 
         @eager_boundary(eager_only_output=True)
-        def build_eager(attn_metadata, page_size, all_fit):
+        def build_eager(attn_metadata, all_fit):
             rows = get_piecewise_graph_execution().raw_tokens
-            return _KPoolFrame(self._build(attn_metadata, rows, page_size, all_fit))
+            return _KPoolFrame(self._build(attn_metadata, rows, all_fit))
 
-        def forward(attn_metadata, rows, page_size, all_fit):
+        def forward(attn_metadata, rows, all_fit):
             if get_piecewise_graph_execution() is None:
-                return self._build(attn_metadata, rows, page_size, all_fit)
-            return build_eager(attn_metadata, page_size, all_fit)
+                return self._build(attn_metadata, rows, all_fit)
+            return build_eager(attn_metadata, all_fit)
 
         self._piecewise_forward = forward
 

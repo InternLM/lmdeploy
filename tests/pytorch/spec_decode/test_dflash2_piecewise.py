@@ -1,17 +1,20 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """DFlash2 target-only piecewise graph admission and request rebinding."""
+from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.cuda import attention, kpool
 from lmdeploy.pytorch.backends.cuda.graph_runner import piecewise, runner
 from lmdeploy.pytorch.backends.cuda.graph_runner.standard import StandardDecoderPiecewiseGraphRuntime
 from lmdeploy.pytorch.backends.cuda.step_metadata import CudaStepMetaPlan
 from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
-from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig
+from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, SSMStateCapacity
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.models import glm5_next
 from lmdeploy.pytorch.spec_decode import config as spec_config
@@ -229,6 +232,53 @@ def test_piecewise_memory_reserved_before_cache_sizing():
         executor._update_num_gpu_blocks(remaining, plans, None)
 
 
+@pytest.mark.parametrize('prefill,blocks', [(8192, 7934), (16384, 7298)])
+def test_skip_warmup_keeps_only_transient_budget(monkeypatch, prefill, blocks):
+    from lmdeploy.pytorch.engine.executor.base import _WorkerCachePlanSizes
+
+    executor = _executor(prefill, prefill)
+    cache = executor.cache_config
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 8)
+    plans = [_WorkerCachePlanSizes(target=2 << 20, spec=1 << 20, compact_state=512 << 20)] * 2
+    free = executor._reserve_state_cache_mem([32 << 30] * 2, plans)
+    cache.dflash2_piecewise = False
+    expected = executor._reserve_runtime_mem(free, plans, None)
+    executor._update_num_gpu_blocks(expected, plans, None)
+    baseline = cache.num_gpu_blocks
+    assert baseline == blocks
+
+    cache.dflash2_piecewise = True
+    cache.num_gpu_blocks = 0
+    monkeypatch.setattr(envs, 'skip_warmup', True)
+    assert executor._get_dflash2_piecewise_size(prefill) == 0
+    assert executor._get_dflash2_runtime_size(prefill) > 0
+    remaining = executor._reserve_runtime_mem(free, plans, None)
+    executor._update_num_gpu_blocks(remaining, plans, None)
+    assert remaining == expected
+    assert cache.num_gpu_blocks == baseline
+    assert cache.max_prefill_token_num == prefill
+
+
+def test_compact_state_preserves_prefill_when_reducing_graph_cap(monkeypatch):
+    from lmdeploy.pytorch.engine.executor.base import _WorkerCachePlanSizes
+
+    monkeypatch.setattr(envs, 'skip_warmup', False)
+    executor = _executor(16384, 16384)
+    cache = executor.cache_config
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 8)
+    plans = [_WorkerCachePlanSizes(target=2 << 20, spec=1 << 20)] * 2
+    free = [80 << 30, 32 << 30]
+    with pytest.raises(RuntimeError, match='Compact state.*piecewise_cudagraph_max_tokens'):
+        executor._reserve_runtime_mem(free, plans, None)
+    assert cache.max_prefill_token_num == 16384
+
+    executor.backend_config.piecewise_cudagraph_max_tokens = 8192
+    remaining = executor._reserve_runtime_mem(free, plans, None)
+    executor._update_num_gpu_blocks(remaining, plans, None)
+    assert cache.max_prefill_token_num == 16384
+    assert cache.num_gpu_blocks == 3920
+
+
 @pytest.mark.parametrize('lengths,decode,mixed,phase,packed', [
     ([96], False, False, 'prefill', 0),
     ([34, 62], False, False, 'prefill', 1),
@@ -285,52 +335,99 @@ def test_bucket_bind_overwrites_only_live_rows_and_clears_tail():
             assert not buffer[:, n:].any()
 
 
-@pytest.mark.parametrize('enabled,sizes,peer,valid', [
-    (True, [96, 128], (True, []), False),
-    (True, [96, 128], (True, [96]), False),
-    (True, [96, 128], (True, [96, 128]), False),
-    (True, [96, 128], (True, [128, 96]), True),
-    (True, [], (True, []), False),
-    (True, [96, 128], (False, []), False),
-    (False, [], (True, [128, 96]), False),
-    (False, [], (True, []), False),
-    (False, [], (False, []), True),
+@pytest.mark.parametrize('enabled,skip,conflict', [
+    (True, False, 'piecewise'),
+    (False, False, 'piecewise'),
+    (True, False, 'empty'),
+    (True, False, 'prefill_sizes'),
+    (True, False, 'decode_sizes'),
+    (True, False, 'decode_variants'),
+    (True, False, 'draft'),
+    (True, False, 'invalid_sizes'),
+    (True, False, 'skip'),
+    (True, True, 'skip'),
+    (True, True, None),
+    (False, False, None),
+    (True, False, None),
 ])
-def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, enabled, sizes, peer, valid):
+def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, enabled, skip, conflict):
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     agent = object.__new__(BaseModelAgent)
     agent.rank = 1
-    agent.cache_config = _cache()
-    agent.cache_config.dflash2_piecewise = enabled
-    agent.spec_agent = SimpleNamespace(method='dflash', model_config=SimpleNamespace(
-        hf_config=SimpleNamespace(architectures=['DFlash2DraftModel'])))
     agent.backend_config = BackendConfig()
     agent.dist_config = _dist()
     agent.dist_ctx = SimpleNamespace(cpu_group=object())
-    agent.patched_model = SimpleNamespace(get_prefill_warmup_token_sizes=lambda: sizes)
+    model, _ = _runner(monkeypatch, cap=128)
+    agent.patched_model = model
+    agent.cache_config = model.cache_config
+    agent.cache_config.dflash2_piecewise = enabled
+    if not enabled or conflict == 'empty':
+        model._piecewise_graph_manager = None
+    agent.cache_config.cudagraph_capture_batch_sizes = [] if conflict == 'invalid_sizes' else [8, 1, 8, 32]
+    variants = ({'kpool_all_fit': False}, {'kpool_all_fit': True})
+    model.get_decode_warmup_variants = lambda: variants
+    agent.model_config = SimpleNamespace(vocab_size=128000)
+    draft = ([16, 8, 1], None)
+    events = []
+    agent.spec_agent = SimpleNamespace(
+        method='dflash', model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=['DFlash2DraftModel'])),
+        get_warmup_plan=lambda *args: draft, warmup=lambda *args: events.append(args[-1]))
+    agent.stream = agent.make_dummy_meta = None
+    agent.all_context = nullcontext
 
     def gather(plans, local, group):
         assert group is agent.dist_ctx.cpu_group and len(plans) == 8
-        assert local == (enabled, sorted(sizes, reverse=True))
-        plans[:] = [local] * 7 + [peer]
+        assert not events
+        events.append('agreement')
+        peer = local
+        if conflict == 'skip':
+            peer = 'active' if skip else None
+        elif conflict == 'invalid_sizes':
+            assert isinstance(local, str)
+        elif not skip:
+            assert local.decode_sizes == [16, 8, 1]
+            assert local.decode_variants == variants
+            assert local.draft is draft
+            if conflict == 'piecewise':
+                peer = replace(local, piecewise=not enabled)
+            elif conflict == 'prefill_sizes':
+                peer = replace(local, prefill_sizes=[128])
+            elif conflict == 'decode_sizes':
+                peer = replace(local, decode_sizes=[16, 1])
+            elif conflict == 'decode_variants':
+                peer = replace(local, decode_variants=variants[::-1])
+            elif conflict == 'draft':
+                peer = replace(local, draft=([16, 1], None))
+        plans[:] = [local] * 6 + [peer] * 2
 
-    def dummy(batch, rows=1):
-        assert batch == (1 if enabled else 16)
-        return SimpleNamespace(input_ids=torch.empty(batch, rows), build_dp_meta=seen.append, dp_meta=SimpleNamespace())
+    def dummy(batch, rows=1, **kwargs):
+        return SimpleNamespace(input_ids=torch.empty(batch, rows), build_dp_meta=lambda counts: None,
+                               dp_meta=SimpleNamespace())
 
+    monkeypatch.setattr(envs, 'skip_warmup', skip)
     monkeypatch.setattr(torch.distributed, 'all_gather_object', gather)
+    monkeypatch.setattr(torch.distributed, 'barrier', lambda group: events.append('barrier'))
+    monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
-    seen = []
     agent._make_prefill_warmup_inputs = dummy
-    agent._forward_impl = lambda inputs: None
-    if not valid:
-        with pytest.raises(RuntimeError, match='identical piecewise'):
-            agent._warmup_prefill()
-        assert not seen
-    else:
-        agent._warmup_prefill()
-        assert seen == ([[128] * 8, [96] * 8] if enabled else [[16] * 8])
+    agent.inputs_strategy = SimpleNamespace(make_dummy=lambda batch, **kw: dummy(batch, 8))
+    agent._forward_impl = lambda inputs, decode_warmup_kwargs=None: events.append(
+        (inputs.input_ids.numel(), decode_warmup_kwargs))
+    if conflict:
+        with pytest.raises(RuntimeError, match='identical warmup|nonempty prefill'):
+            agent.warmup()
+        assert events == ['agreement']
+        return
+
+    agent.warmup()
+    expected = ['agreement']
+    if not skip:
+        expected.append('barrier')
+        expected.extend((n, None) for n in ([128, 120, 112, 96] if enabled else [16]))
+        expected.extend((n, variant) for n in [128, 64, 8] for variant in variants)
+        expected.append(draft)
+    assert events == expected
 
 
 def test_rebind_dense_sparse_and_decode_metadata(monkeypatch):
@@ -371,7 +468,13 @@ def test_rebind_dense_sparse_and_decode_metadata(monkeypatch):
     first = request([96], 0, [2])
     registered = []
     monkeypatch.setattr('lmdeploy.pytorch.backends.cuda.step_metadata.register_piecewise_graph_impl', registered.append)
-    producer = kpool.CudaKPoolMetadata(4, 2048)
+    cache_reads = []
+
+    def get_block_cache():
+        cache_reads.append(True)
+        return torch.empty(0, 16)
+
+    producer = kpool.CudaKPoolMetadata(4, 2048, get_block_cache)
     consumer = kpool.CudaKPoolAttention(consume)
     assert registered == [producer, consumer]
     assert not CudaStepMetaPlan((), (), implementations=(*registered, object())).enable_piecewise_cuda_graph()
@@ -379,11 +482,11 @@ def test_rebind_dense_sparse_and_decode_metadata(monkeypatch):
     metadata_plan = CudaStepMetaPlan((), (), implementations=tuple(registered))
     assert metadata_plan.enable_piecewise_cuda_graph()
     assert metadata_plan.enable_piecewise_cuda_graph()
-    assert producer.forward(first['attn_metadata'], 96, 16, False) is None
+    assert producer.forward(first['attn_metadata'], 96, False) is None
     tokens = torch.arange(96)
 
     def forward():
-        pool = producer.forward(first['attn_metadata'], 96, 16, False)
+        pool = producer.forward(first['attn_metadata'], 96, False)
         kda = meta.forward(96, 4, first['state_ids'], first['attn_metadata'])
         return consumer.forward(tokens[None], tokens[None], tokens, tokens, tokens,
                                 kpool_metadata=pool, kda=kda, ids=first['state_ids'], optional=None)
@@ -396,6 +499,7 @@ def test_rebind_dense_sparse_and_decode_metadata(monkeypatch):
     with piecewise.piecewise_graph_execution(96, 96):
         plan = builder.build(forward, ())
         assert len(plan.steps) == 3 and seen.pop()[0] is None
+        assert not cache_reads
         for lengths, history, ids, decode in [
             ([34, 62], 16384, [4, 3], False),
             ([8] * 12, 4096, list(reversed(range(12))), True),
@@ -416,6 +520,7 @@ def test_rebind_dense_sparse_and_decode_metadata(monkeypatch):
                 assert pool[2] is frame['attn_metadata'].kv_seqlens
             else:
                 assert pool is None
+        assert len(cache_reads) == 3
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires real CUDA capture')
@@ -425,8 +530,8 @@ def test_cuda_kpool_replay_matches_eager_ring_and_output(monkeypatch):
     from lmdeploy.pytorch.kernels.cuda.kpool import update_raw_kpool, write_raw_ring
 
     monkeypatch.setattr(kpool, 'get_tp_world_rank', lambda layer: (2, 0))
-    producer = kpool.CudaKPoolMetadata(4, 2048)
     inputs = torch.arange(96 * 8, device='cuda').view(96, 8).to(torch.bfloat16)
+    producer = kpool.CudaKPoolMetadata(4, 2048, lambda: inputs.view(-1, 16))
     rings = torch.zeros(2, 16, 12, 8, dtype=inputs.dtype, device='cuda')
     reference = rings.clone()
 
@@ -455,7 +560,7 @@ def test_cuda_kpool_replay_matches_eager_ring_and_output(monkeypatch):
 
     def forward(tokens, request=dummy):
         key, value = tokens + 1, tokens + 2
-        metadata = producer.forward(request['attn_metadata'], 96, 16, False)
+        metadata = producer.forward(request['attn_metadata'], 96, False)
         return consumer.forward(tokens[None], tokens[None], tokens, key, value, **request, kpool_metadata=metadata) + 3
 
     with piecewise.piecewise_graph_execution(96, 96):

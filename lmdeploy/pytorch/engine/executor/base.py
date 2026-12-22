@@ -388,10 +388,14 @@ class ExecutorBase:
             kv_width=get_dcp_kv_width(model),
         )
 
+    def _will_capture_dflash2_piecewise(self) -> bool:
+        # Serving falls back to eager for missing plans and never captures.
+        return getattr(self.cache_config, 'dflash2_piecewise', False) and not _envs.skip_warmup
+
     def _get_dflash2_piecewise_size(self, num_tokens: int) -> int:
         """Estimate private graph pools retained by all target plans on one
         rank."""
-        if not getattr(self.cache_config, 'dflash2_piecewise', False):
+        if not self._will_capture_dflash2_piecewise():
             return 0
         from lmdeploy.pytorch.backends.cuda.graph_runner.standard import get_capture_token_sizes
         from lmdeploy.pytorch.spec_decode.dflash_utils import DFLASH2_PIECEWISE_EXACT_TOKENS
@@ -454,7 +458,7 @@ class ExecutorBase:
             # If not possible, reduce the prefill token budget and try again.
             # The initial private pools can exceed free memory. Let the
             # prefill search retry before the block-count check would raise.
-            if getattr(self.cache_config, 'dflash2_piecewise', False):
+            if self._will_capture_dflash2_piecewise():
                 if all(mem >= 16 * size for mem, size in zip(available_mems, rank_cache_block_sizes, strict=True)):
                     break
             elif self._get_min_num_gpu_blocks(available_mems, rank_cache_block_sizes) >= 16:
@@ -664,6 +668,9 @@ class ExecutorBase:
                                                                     self.model_config.vocab_size)
         if self.cache_config.max_prefill_token_num != max_prefill_token_num:
             if self.cache_config.compact_state_capacity is not None:
+                if self._will_capture_dflash2_piecewise():
+                    raise RuntimeError('Compact state cannot preserve the configured prefill budget. '
+                                       'Reduce piecewise_cudagraph_max_tokens to retain the current state layout.')
                 raise RuntimeError('Compact state cannot preserve the configured prefill budget.')
             if max_prefill_token_num <= 0:
                 raise RuntimeError('No enough gpu memory for runtime.')
@@ -686,7 +693,7 @@ class ExecutorBase:
         if self.cache_config.num_gpu_blocks != 0:
             # User supplied an explicit block count. Do not resize it from the
             # current free-memory snapshot.
-            piecewise = getattr(self.cache_config, 'dflash2_piecewise', False)
+            piecewise = self._will_capture_dflash2_piecewise()
             if self.cache_config.compact_state_capacity is not None or piecewise:
                 sizes = self._get_rank_cache_block_sizes(cache_block_sizes)
                 if any(free < size * self.cache_config.num_gpu_blocks for free, size in zip(free_mems, sizes)):

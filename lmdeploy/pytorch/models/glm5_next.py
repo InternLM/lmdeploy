@@ -1603,6 +1603,8 @@ class Glm5NextDecoderLayer(nn.Module):
 class Glm5NextModel(nn.Module):
     """GLM-5.3 hybrid backbone shared by text and multimodal generation."""
 
+    kpool_meta_builder: CudaKPoolMetadata | None = None
+
     def __init__(self,
                  config: Any,
                  dtype: torch.dtype | None = None,
@@ -1612,7 +1614,6 @@ class Glm5NextModel(nn.Module):
         spec_ctx = get_build_model_context().spec_model_ctx
         self.aux_hidden_state_layers = frozenset(spec_ctx.target_aux_hidden_state_layers)
         self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
-        self.kpool_meta_builder = CudaKPoolMetadata(config.index_kpool, config.index_topk)
         self.embed_tokens = build_embedding(config.vocab_size,
                                             config.hidden_size,
                                             config.pad_token_id,
@@ -1629,6 +1630,10 @@ class Glm5NextModel(nn.Module):
             Glm5NextDecoderLayer(config, layer_idx, dtype=dtype, device=device, mega_moe=self.mega_moe)
             for layer_idx in range(config.num_hidden_layers)
         ])
+        first_full_layer = next((layer for layer in self.layers if not layer.is_linear_attention), None)
+        if first_full_layer is not None:
+            self.kpool_meta_builder = CudaKPoolMetadata(config.index_kpool, config.index_topk,
+                                                        first_full_layer.self_attn.indexer.get_block_cache)
         self.norm = RMSNorm(config.hidden_size,
                             config.rms_norm_eps,
                             quant_config=None,
@@ -1653,11 +1658,8 @@ class Glm5NextModel(nn.Module):
             inputs_embeds = self.embed_tokens(input_ids)
 
         kpool_metadata = None
-        if inputs_embeds.is_cuda:
-            first_full_layer = next(layer for layer in self.layers if not layer.is_linear_attention)
-            page_size = first_full_layer.self_attn.indexer.get_block_cache().size(1)
-            kpool_metadata = self.kpool_meta_builder.forward(
-                attn_metadata, inputs_embeds.size(1), page_size, kpool_all_fit)
+        if inputs_embeds.is_cuda and self.kpool_meta_builder is not None:
+            kpool_metadata = self.kpool_meta_builder.forward(attn_metadata, inputs_embeds.size(1), kpool_all_fit)
         hidden_states = inputs_embeds.unsqueeze(2).repeat(
             1, 1, self.config.hc_mult, 1)
         kda_metadata = self.gated_delta_meta_builder(hidden_states.size(1),

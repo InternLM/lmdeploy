@@ -29,6 +29,7 @@ from .guided_spec_helper import GuidedSpecHelper
 from .proposers.base import (
     ProposalContext,
     ProposalMethod,
+    ProposalWarmupPlan,
     build_specdecode_proposer,
 )
 from .reject_sampler import RejectionSampler
@@ -635,7 +636,17 @@ class SpecModelAgent(BaseSpecModelAgent):
             inputs.dp_meta.dp_batches = [batch_size] * draft_dist_config.world_size
             inputs.dp_meta.dp_is_decoding = inputs.is_decoding
 
-    def warmup(self, max_batches: int, target_model_config: ModelConfig):
+    def get_warmup_plan(self, max_batches: int,
+                        target_model_config: ModelConfig) -> tuple[list[int], ProposalWarmupPlan | None]:
+        """Resolve draft shapes without executing any model or collective."""
+        with self.draft_context():
+            sizes = sorted(self.proposer.model.get_capture_batch_sizes(), reverse=True)
+            get_plan = getattr(self.proposer, 'get_warmup_plan', None)
+            cache_engine = getattr(self, 'cache_engine', None)
+            cache = cache_engine.cache_config if cache_engine is not None else None
+            return sizes, get_plan(max_batches, target_model_config, sizes, cache) if get_plan else None
+
+    def warmup(self, max_batches: int, target_model_config: ModelConfig, plan=None):
         """warmup."""
 
         with self.draft_context():
@@ -643,8 +654,9 @@ class SpecModelAgent(BaseSpecModelAgent):
             if dist_config.dp > 1:
                 dist.barrier(group=self.draft_dist_ctx.cpu_group)
 
-            capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
-            capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
+            if plan is None:
+                plan = self.get_warmup_plan(max_batches, target_model_config)
+            capture_batch_sizes, warmup_plan = plan
 
             def _make_dummy(batch_size: int,
                             is_decoding: bool,
@@ -660,13 +672,6 @@ class SpecModelAgent(BaseSpecModelAgent):
                                                        meta=self.make_dummy_meta)
 
             cache_engine = getattr(self, 'cache_engine', None)
-            get_warmup_plan = getattr(self.proposer, 'get_warmup_plan', None)
-            warmup_plan = None
-            if get_warmup_plan is not None:
-                warmup_plan = get_warmup_plan(max_batches,
-                                              target_model_config,
-                                              capture_batch_sizes,
-                                              cache_engine.cache_config if cache_engine is not None else None)
             if warmup_plan is not None:
                 draft_model = self.proposer._draft_model() if hasattr(self.proposer, '_draft_model') else None
                 selector_graphs = getattr(draft_model, 'selector_graphs', {})
