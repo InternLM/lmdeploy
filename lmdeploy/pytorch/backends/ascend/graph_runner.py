@@ -8,13 +8,17 @@ import torch
 from torch import Tensor
 from torch.profiler import record_function
 
-from lmdeploy.pytorch.backends.graph_runner import GraphRunner
+from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.backends.graph_runner import GraphRunner, is_preparing_prefill
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
+
+# Verbose graph-key logging for capture/replay diagnosis (off by default).
+_GRAPH_DEBUG = _envs.ncp_graph_debug
 BuffType = dict[str, Tensor]
 
 
@@ -363,7 +367,11 @@ class AscendSingleGraphRunner:
         context = self.ctx_mgr.current_context()
         self.model.update_context_cudagraph(self.meta, context)
         self._graph.replay()
-        if not _is_sparse_attention(self.meta):
+        # The ACL graph update refreshes host-side seq lengths consumed by
+        # standard paged attention. Model-owned buffer protocols (e.g. NCP)
+        # produce no kv_seqlens_cpu buffer and need no update.
+        if ('kv_seqlens_cpu' in self.meta.input_buffers
+                and not _is_sparse_attention(self.meta)):
             if self.is_mla:
                 cpu_update_input = [{'actual_seq_kvlen': self.meta.input_buffers['kv_seqlens_cpu']}]
             else:
@@ -425,6 +433,26 @@ class AscendGraphRunner(GraphRunner):
 
         return getattr(self.model, 'support_cuda_graph', _false)
 
+    def get_stateful_graph_samples(self):
+        """No-arg sample wrapper for ModelAgent warmup, mirroring the CUDA
+        runner.
+
+        Runs stateful-model warmup samples (e.g. NCP prefill/decode buckets)
+        through the real forward so decode graphs capture while the worker is
+        quiescent. Without this the post-cache warmup skipped the
+        ``warmup_stateful_graphs`` branch entirely and every decode bucket was
+        lazily captured at first serving use, leaking dirty static-buffer
+        sampler outputs into the response stream. Ascend has no piecewise
+        prefill graphs, so the prefill sample cap is always 0 (decode buckets
+        only).
+        """
+        samples = getattr(self.model, 'get_stateful_graph_samples', None)
+        if samples is None or self.backend_config.eager_mode:
+            return ()
+        if hasattr(self.model, 'get_default_decode_capture_sizes'):
+            return samples(self.cache_config.max_batches, 0, self.get_capture_batch_sizes())
+        return samples(self.cache_config.max_batches, 0)
+
     def _get_capture_tokens(self, batch_size: int):
         """Get capture tokens."""
         cap_sizes = self.get_capture_batch_sizes()
@@ -444,7 +472,12 @@ class AscendGraphRunner(GraphRunner):
         # Keep the graph key consistent across DP ranks (the captured graph holds the
         # MoE EP collective), mirroring the global gate used in support_cuda_graph.
         is_decoding = context.global_is_decoding()
-        is_multi_token_decoding = attn_metadata.is_multi_token_decoding
+        # Models that own their metadata (e.g. NCP) run without standard KV
+        # cache metadata, so attn_metadata is None on every step. Their
+        # support_cuda_graph gate only admits single-token decode batches,
+        # hence multi-token decoding is impossible on this path.
+        is_multi_token_decoding = (
+            attn_metadata is not None and attn_metadata.is_multi_token_decoding)
         meta = self.get_meta()
         enable_microbatch = context.enable_microbatch
 
@@ -482,8 +515,14 @@ class AscendGraphRunner(GraphRunner):
                 ret = self.model(**kwargs)
                 return self.model.make_output_buffers(ret)
 
-        graph_key = self.get_graph_key(**kwargs) + self.model.get_cudagraph_extra_key(**kwargs)
+        graph_key = self.get_graph_key(**kwargs)
         max_batches = graph_key[0]
+        # Mirror the CUDA runner: derive the reserved page-table capacity from
+        # the captured batch so the key matches what make_buffers_cudagraph
+        # allocates for models with model-owned page tables (e.g. NCP).
+        pages_per_request = (self.num_blocks + max_batches - 1) // max_batches
+        graph_key = graph_key + self.model.get_cudagraph_extra_key(
+            pages_per_request=pages_per_request, **kwargs)
         is_decoding_or_multi_token_decoding = graph_key[1]
         max_q_seq_len = graph_key[3]
         max_tokens = max_batches * max_q_seq_len
@@ -499,10 +538,15 @@ class AscendGraphRunner(GraphRunner):
                 device=self.device,
                 is_mla=self.is_mla,
             )
+            is_warmup = is_preparing_prefill()
             runner.capture(**kwargs)
             self._runner_map[graph_key] = runner
+            if _GRAPH_DEBUG:
+                logger.info(f'AscendGraphRunner capture key={graph_key} warmup_phase={is_warmup}')
         else:
             runner = self._runner_map[graph_key]
+        if _GRAPH_DEBUG:
+            logger.info(f'AscendGraphRunner forward key={graph_key}')
         output = runner.forward(**kwargs)
         return output
 

@@ -474,6 +474,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.gated_delta = GatedDelta()
         self.allow_fused_prefill = bool(
             _envs.fused_gdn_prefill and dtype == torch.bfloat16
+            # Exclude Ascend: the ascend runtime initializes
+            # torch_npu.contrib.transfer_to_npu, which keeps the engine's
+            # CUDA-shaped device API — so `device` here can still be
+            # CUDA-typed on an NPU, while the shimmed
+            # torch.cuda.get_device_capability returns None and the
+            # subscript below crashes.
+            and not is_ascend()
             and device is not None and torch.device(device).type == 'cuda'
             and torch.cuda.get_device_capability(device)[0] >= 8 and quantization_config is None
             and not get_build_model_context().enable_deterministic and self.conv1d.tp == 1

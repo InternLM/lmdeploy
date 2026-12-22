@@ -344,6 +344,13 @@ class AscendOpsBackend(DefaultOpsBackend):
     def update_step_context(cls, step_context):
         """Update step context."""
 
+        if not step_context.kv_caches:
+            # Models that own their KV/state caches (e.g. NCP) register no
+            # standard KV caches, so paged-attention metadata cannot be built
+            # from an empty cache list; downstream consumers handle the None
+            # metadata.
+            step_context.attn_metadata = None
+            return step_context
         block_num, block_size, *_ = step_context.kv_caches[0][0].shape
         num_spec_tokens = get_step_ctx_manager().build_ctx.num_spec_tokens
 

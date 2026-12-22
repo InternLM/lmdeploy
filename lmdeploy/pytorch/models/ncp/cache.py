@@ -59,8 +59,8 @@ def build_state_specs(config):
 
 def validate_cache_config(cache_config):
     """Keep text/concept page geometry and unsupported reuse paths explicit."""
-    if cache_config.device_type != 'cuda':
-        raise ValueError('NCP cache execution currently requires CUDA.')
+    if cache_config.device_type not in ('cuda', 'ascend', 'npu'):
+        raise ValueError('NCP cache execution requires a CUDA or Ascend device.')
     if cache_config.kernel_block_size not in NCPPrefillChunkPolicy.supported_kernel_block_sizes:
         raise ValueError('NCP requires text kernel pages of 64, 128 or 256 tokens (concept pages are one quarter).')
     if cache_config.block_size % cache_config.kernel_block_size:

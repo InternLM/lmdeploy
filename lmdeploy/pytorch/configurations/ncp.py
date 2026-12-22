@@ -117,7 +117,7 @@ def validate_ncp_geometry(config):
                     encoder_layers=8, predictor_layers=16, decoder_layers=8, concept_route_epsilon=1e-5)
     for name, value in expected.items():
         if getattr(config, name, None) != value:
-            raise ValueError(f'NCP CUDA execution requires {name}={value!r}.')
+            raise ValueError(f'NCP execution requires {name}={value!r}.')
     rotary_width = config.qk_pos_emb_head_dim * getattr(config, 'mla_rotary_percent', 1.0)
     if (not math.isfinite(rotary_width) or rotary_width != int(rotary_width) or rotary_width <= 0
             or rotary_width > config.qk_pos_emb_head_dim or int(rotary_width) % 2):
@@ -178,8 +178,17 @@ def _check_cuda_ncp_runtime(device):
             )
 
 
+def _check_ascend_ncp_runtime(device):
+    """Check dependencies used by NCP's native Ascend execution path."""
+    if not _has_module_spec('torch_npu'):
+        raise ImportError('NCP Ascend execution requires torch_npu.')
+    if _has_module_spec('dlinfer'):
+        raise ImportError('NCP Ascend execution uses the native backend and does not support dlinfer.')
+
+
 _DEVICE_RUNTIME_CHECKS = {
     'cuda': _check_cuda_ncp_runtime,
+    'ascend': _check_ascend_ncp_runtime,
 }
 
 
