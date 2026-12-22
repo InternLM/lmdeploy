@@ -6,6 +6,7 @@ import math
 from typing import Any, NamedTuple
 
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.config import (
     BackendConfig,
     CacheConfig,
@@ -158,6 +159,21 @@ class ExecutorBase:
         expected = SSMStateCapacity.from_cache_config(cache, width, runtime_is_auxiliary=model.enable_replayssm)
         if capacity != expected:
             raise ValueError('Compact state capacity must preserve configured M/B/S and the target update width.')
+
+    def _validate_decode_snapshot_backend(self):
+        """Check snapshot support before planning worker caches."""
+        cache = self.cache_config
+        if not cache.enable_decode_checkpoints:
+            return
+        # Save-first can snapshot an aligned prompt on the final prefill forward.
+        # Interval-only checkpoints start strictly after the prompt.
+        if cache.role == EngineRole.Prefill and not cache.prefix_cache_decode_save_first:
+            return
+        backend = get_backend(self.device_type).get_cache_backend()
+        if not backend.supports_decode_snapshots:
+            raise NotImplementedError(
+                f'{backend.__name__} does not support decode state checkpoints. Use the CUDA cache backend '
+                'or disable --prefix-cache-decode-save-first and set --prefix-cache-decode-state-interval 0.')
 
     def _has_cache_update_hook(self):
         """Return whether the model may normalize cache config later."""
@@ -661,6 +677,7 @@ class ExecutorBase:
         self._validate_memdecode_configs()
         self.cache_config.states_shapes = self.model_config.states_shapes
         self._validate_compact_state_config()
+        self._validate_decode_snapshot_backend()
         if (self.cache_config.states_shapes and self.cache_config.needs_prefix_cache_identity
                 and self.cache_config.prefill_save_alignment % self.cache_config.block_size != 0):
             raise ValueError('prefill_save_alignment must be a multiple of block_size')
