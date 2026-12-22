@@ -362,14 +362,15 @@ def resized_size(width, height, image_count):
     budget = min(MAX_PIXELS_PER_IMAGE, (MAX_PIXELS_PER_REQUEST // image_count // FACTOR**2) * FACTOR**2)
     w = max(FACTOR, round(width / FACTOR) * FACTOR)
     h = max(FACTOR, round(height / FACTOR) * FACTOR)
+    # At a fixed area, scaled_width**2 = area * width / height. Round in grid
+    # units with integer arithmetic so exact multiples never lose a cell.
     if w * h > budget:
-        scale = math.sqrt(width * height / budget)
-        w = max(FACTOR, math.floor(width / scale / FACTOR) * FACTOR)
-        h = max(FACTOR, math.floor(height / scale / FACTOR) * FACTOR)
+        w = max(1, math.isqrt(budget * width // (height * FACTOR**2))) * FACTOR
+        h = max(1, math.isqrt(budget * height // (width * FACTOR**2))) * FACTOR
     elif w * h < MIN_PIXELS:
-        scale = math.sqrt(MIN_PIXELS / (width * height))
-        w = math.ceil(width * scale / FACTOR) * FACTOR
-        h = math.ceil(height * scale / FACTOR) * FACTOR
+        # For positive integers, ceil(sqrt(a / b)) = isqrt((a - 1) // b) + 1.
+        w = (math.isqrt((MIN_PIXELS * width - 1) // (height * FACTOR**2)) + 1) * FACTOR
+        h = (math.isqrt((MIN_PIXELS * height - 1) // (width * FACTOR**2)) + 1) * FACTOR
     if not MIN_PIXELS <= w * h <= budget:
         raise AssetError('Aligned image dimensions cannot satisfy the configured pixel budgets.')
     return w, h
