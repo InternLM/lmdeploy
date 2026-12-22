@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable, Sequence
 from functools import partial
@@ -1073,13 +1074,21 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         key_states[..., :nope_size] = value_states
         return key_states, value_states, k_pe
 
-    def _update_kpool_cache(self, hidden_states, tail_state, state_ids, attn_metadata):
+    def _update_kpool_cache(self, hidden_states, tail_state, state_ids, attn_metadata, update=None):
         """Target owns the raw ring; pool assembly only consumes a scratch
         tail."""
         if tail_state is None or len(tail_state) != 2 or state_ids is None:
             raise RuntimeError('GLM-5.3 KPool requires raw key/score rings and stable state ids.')
         if self.indexer.paged_bf16_cache:
             from lmdeploy.pytorch.backends.ascend.kpool import update_cache
+            if update is not None:
+                cache = self.indexer.get_block_cache()
+                if update.write_fresh_cann(cache, hidden_states[0], self.indexer, *tail_state):
+                    return cache
+                update.write(cache, self.indexer.project_key(hidden_states)[0],
+                             self.indexer.project_compress_score(hidden_states)[0], *tail_state,
+                             self.indexer.index_kpool_compress_ape)
+                return cache
             projections = (self.indexer.project_key(hidden_states)[0],
                            self.indexer.project_compress_score(hidden_states)[0])
             return update_cache(self.indexer, projections, tail_state, state_ids, attn_metadata)
@@ -1317,8 +1326,14 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         skip_topk: bool = False,
         kpool_metadata: Any = None,
     ) -> torch.Tensor | None:
-        indexer_k_cache = self._update_kpool_cache(
-            hidden_states, tail_state, state_ids, attn_metadata)
+        update = getattr(kpool_metadata, 'update', None) if self.indexer.paged_bf16_cache else None
+        if update is None:
+            indexer_k_cache = self._update_kpool_cache(hidden_states, tail_state, state_ids, attn_metadata)
+        else:
+            indexer_k_cache = self._update_kpool_cache(
+                hidden_states, tail_state, state_ids, attn_metadata, update=update)
+        if self.indexer.paged_bf16_cache:
+            kpool_metadata = getattr(kpool_metadata, 'selection', kpool_metadata)
         if topk_indices_buffer is not None and skip_topk:
             return (topk_indices_buffer.read(hidden_states.size(1), hidden_states.device)
                     if return_indices else None)
@@ -1400,12 +1415,42 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
          q_lora) = self._qkv_proj_unabsorbed(
              hidden_states, num_heads=num_heads)
         if self.indexer.paged_bf16_cache:
+            dense = getattr(kpool_metadata, 'dense', None)
+            cache = past_key_value[0]
+            if (cache.ndim != 4 or len(past_key_value) != 2 or cache.dtype != torch.bfloat16
+                    or cache.dtype != unabsorbed_query.dtype or attn_metadata.quant_meta is not None):
+                dense = None
             indices = self._kpool_indices(hidden_states, q_lora, kpool_tail_state, state_ids, attn_metadata,
-                                          True, topk_indices_buffer, skip_topk, kpool_metadata)
+                                          dense is None, topk_indices_buffer, skip_topk, kpool_metadata)
+            if dense is not None:
+                from lmdeploy.pytorch.kernels.ascend.dense_prefill import fused_dense_prefill
+
+                # Even a fresh short prompt must initialize the latent cache for decode.
+                current = key_states[..., :self.kv_lora_rank]
+                cache, _ = self.attn_fwd.impl.fill_kv_cache(
+                    key_states, current, cache, cache[..., :self.kv_lora_rank], attn_metadata.kv_start_indices,
+                    k_scales_zeros=[], v_scales_zeros=[], quant_bits=attn_metadata.quant_policy)
+                flat = dense.flatten_latent(current, cache)
+                kv = self.kv_b_proj(flat).view(-1, num_heads, self.qk_nope_head_dim + self.v_head_dim)
+                key, value = kv.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+                output = fused_dense_prefill(unabsorbed_query, key, value, dense, self.softmax_scale)
+                return self.o_proj(output.flatten(-2, -1)[None])
+
+            block_size = 1
+            if (os.getenv('LMDEPLOY_ASCEND_PREFILL_SFA_POOL') == '1' and not skip_topk
+                    and not attn_metadata.is_decoding and not attn_metadata.is_multi_token_decoding
+                    and getattr(kpool_metadata, 'selection', kpool_metadata) is not None
+                    and hidden_states.size(1) >= 256 and cache.dtype == torch.bfloat16 and len(past_key_value) == 2
+                    and self.index_kpool == 4 and attn_metadata.block_size % self.index_kpool == 0):
+                from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import pack_pool_indices
+
+                # Keep the shared MTP buffer in token units.
+                indices = pack_pool_indices(indices, self.index_kpool)
+                block_size = self.index_kpool
             query = self._absorbed_query(unabsorbed_query, num_heads)
             latent = self.attn_fwd(query, key_states, key_states[..., :self.kv_lora_rank],
-                                   past_key_value[0], past_key_value[0][..., :self.kv_lora_rank],
-                                   attn_metadata, nsa_indices=indices)
+                                   cache, cache[..., :self.kv_lora_rank], attn_metadata, nsa_indices=indices,
+                                   nsa_sparse_block_size=block_size)
             output = latent.new_empty(query.size(0), num_heads, self.v_head_dim)
             self.vc(latent, output)
             return self.o_proj(output.flatten(-2, -1)[None])
@@ -1712,6 +1757,26 @@ class Glm5NextModel(nn.Module):
 
             kpool_metadata = build_pool_key_metadata(
                 attn_metadata, hidden_states.size(1), self.config.index_kpool, self.config.index_topk)
+            if not attn_metadata.is_decoding and not getattr(attn_metadata, 'is_multi_token_decoding', False):
+                from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import PrefillPlan
+
+                update = dense = None
+                tokens = hidden_states.size(1)
+                if os.getenv('LMDEPLOY_ASCEND_PREFILL_KPOOL_UPDATE') == '1':
+                    from lmdeploy.pytorch.kernels.ascend.kpool_update import PrefillKPoolUpdate
+
+                    first = next(layer.self_attn for layer in self.layers if not layer.is_linear_attention)
+                    page_size = first.indexer.get_block_cache().size(1)
+                    update = PrefillKPoolUpdate.build(
+                        attn_metadata, state_ids, tokens, self.config.index_kpool, page_size)
+                if (os.getenv('LMDEPLOY_ASCEND_DENSE_PREFILL') == '1'
+                        and 0 < attn_metadata.max_kv_seq_len <= min(2048, self.config.index_topk)
+                        and self.config.qk_nope_head_dim == self.config.v_head_dim == 256):
+                    from lmdeploy.pytorch.kernels.ascend.dense_prefill import DensePrefill
+
+                    dense = DensePrefill.build(attn_metadata, tokens)
+                if update is not None or dense is not None:
+                    kpool_metadata = PrefillPlan(kpool_metadata, update, dense)
         elif hidden_states.device.type == 'cuda' and (attn_metadata.is_decoding
                                                      or attn_metadata.max_kv_seqlen > self.config.index_topk):
             first_full_layer = next(layer for layer in self.layers if not layer.is_linear_attention)

@@ -140,6 +140,8 @@ class Attention(nn.Module):
         s_aux: torch.Tensor = None,
         nsa_indices: torch.Tensor = None,
         inplace: bool = True,
+        *,
+        nsa_sparse_block_size: int = 1,
     ) -> torch.Tensor:
         """forward."""
         self._lazy_init(query.device)
@@ -157,6 +159,8 @@ class Attention(nn.Module):
         kwargs = dict()
         if nsa_indices is not None:
             kwargs['nsa_indices'] = nsa_indices
+            if nsa_sparse_block_size != 1:
+                kwargs['nsa_sparse_block_size'] = nsa_sparse_block_size
         if s_aux is not None:
             kwargs['learnable_sink'] = s_aux
         return self.impl.forward(

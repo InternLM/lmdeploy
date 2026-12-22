@@ -87,3 +87,18 @@ def select_pool_keys(query, gate, cache, metadata, topk, pool_size, softmax_scal
         block_table=metadata.block_table, layout_q='TND', layout_k='PA_BBND',
         topk=topk, pool_size=pool_size, mask_mode=3)
     return append_causal_tail(indices, metadata.visible, topk, pool_size)
+
+
+@dataclass(frozen=True)
+class PrefillPlan:
+    """Per-step metadata shared by all Ascend GLM attention layers."""
+
+    selection: PoolKeyMetadata | None
+    update: object | None
+    dense: object | None
+
+
+def pack_pool_indices(indices, pool_size):
+    """Retain one index per complete group and one for a partial causal
+    tail."""
+    return torch.div(indices[:, ::pool_size], pool_size, rounding_mode='floor').contiguous()
