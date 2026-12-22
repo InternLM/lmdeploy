@@ -61,10 +61,16 @@ def get_modelslim_quant_method(self, prefix, module_kind, num_experts=None):
     raise ValueError(f"Unsupported ModelSlim quant type {quant_type!r} for {prefix}.")
 
 
+def is_modelslim_config(config):
+    """Recognize ModelSlim exports including normalized smooth_quant."""
+    quantization_config = getattr(config, 'quantization_config', None) or {}
+    method = quantization_config.get('quant_method')
+    return method == 'modelslim' or (method == 'smooth_quant' and bool(quantization_config.get('quant_description')))
+
+
 def map_modelslim_param_name(config, name, params_dict):
     """Map a ModelSlim scale to its parameter and omit unused offsets."""
-    quantization_config = getattr(config, 'quantization_config', None) or {}
-    if quantization_config.get('quant_method') != 'modelslim':
+    if not is_modelslim_config(config):
         return name
     if name.endswith('.weight_offset'):
         return None
@@ -77,8 +83,7 @@ def map_modelslim_param_name(config, name, params_dict):
 def convert_modelslim_weights(self, weights):
     """Adapt ModelSlim projection scales before the model loads fused
     weights."""
-    quantization_config = getattr(self.config, 'quantization_config', None) or {}
-    if quantization_config.get('quant_method') != 'modelslim':
+    if not is_modelslim_config(self.config):
         return weights
 
     params_dict = dict(self.named_parameters())
