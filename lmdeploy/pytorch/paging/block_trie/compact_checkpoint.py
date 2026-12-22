@@ -285,7 +285,8 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             return False
         if not self._release_replaceable_decode_checkpoint(seq, step):
             return False
-        node.state_checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=step, state_reference=reference)
+        node.state_checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=step, state_reference=reference,
+                                                    replaceable_decode=True)
         try:
             self._publish_checkpoint(node, seq)
         except Exception:
@@ -330,7 +331,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             if node is None or node.state_checkpoint is not None:
                 return  # Existing identical publication wins without being overwritten.
             checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=reference.boundary,
-                                             frozen_block_id=-1, state_reference=reference)
+                                             state_reference=reference, replaceable_decode=True)
             node.state_checkpoint = checkpoint
             try:
                 self._publish_checkpoint(node, seq)
@@ -533,6 +534,13 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         if checkpoint.published:
             return super()._publish_checkpoint(node, seq)
         owner = self._state_manager
+        # A private overlap can index an existing trie path. Only the actual
+        # trie-owned boundary page survives preemption with this checkpoint.
+        if (checkpoint.step == node.prefix_len and node.block_id >= 0
+                and seq.logical_blocks[checkpoint.step // self._block_size - 1] == node.block_id):
+            bank = owner.bank_for(seq)
+            if reference.produced_by(bank):
+                checkpoint.trie_kv_producer = bank.identity
         trie_reference = owner.retain(reference, 'trie')
         try:
             super()._publish_checkpoint(node, seq)

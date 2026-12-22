@@ -84,10 +84,16 @@ owns one instance:
 | `pending_save`                             | Unpublished checkpoint slot reserved for a forward result                   |
 | `producer_save_pin`                        | Published save destination protected until its producer forward is safe     |
 | `decode_checkpoint_node`                   | Latest confirmed decode checkpoint tracked by the sequence                  |
-| `decode_checkpoint_borrowed`               | Advancing the sequence only detaches its reference to a borrowed checkpoint |
 | `match_start_step`                         | Step before a tentative match, used by chunking and cached-token accounting |
 | `recompute_overlap`                        | Cached suffix deliberately recomputed into fresh sequence-owned KV          |
 | `suppress_match_stats`                     | Excludes replay work from user-visible hit-rate statistics                  |
+
+When turns share a checkpoint, `NodeStateCheckpoint.replaceable_decode`
+determines what happens after the last turn advances. A decode checkpoint
+can be released immediately. An ordinary prefill checkpoint stays available
+for prefix hits until normal eviction. In compact mode, `trie_kv_producer`
+identifies the writer when the state and the trie's boundary KV page were
+produced together. This pairing survives a runtime bank change on restore.
 
 ## Tentative Match Transaction
 

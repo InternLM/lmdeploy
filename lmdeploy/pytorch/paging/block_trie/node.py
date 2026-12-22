@@ -43,6 +43,10 @@ class NodeStateCheckpoint:
     # A trie node and a physical slot may both be recycled. This token
     # identifies one publication without retaining its data after eviction.
     generation: object = field(default_factory=object, init=False, repr=False, compare=False)
+    # Only a decode checkpoint can be retired by its last advancing user.
+    replaceable_decode: bool = False
+    # Original writer of a compact state paired with this node's own FA block.
+    trie_kv_producer: object | None = field(default=None, repr=False, compare=False)
     # Identical active turns can depend on one publication. Do not keep them alive.
     deferred_store_owners: tuple[ReferenceType[SchedulerSequence], ...] = ()
 
