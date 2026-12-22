@@ -151,7 +151,7 @@ def test_decode_refills_captured_rows_and_pages(compact, active_concepts, reserv
                 assert torch.equal(clock.attention.scheduler_metadata, reference.attention.scheduler_metadata)
 
 
-def test_support_cuda_graph_returns_false_for_non_cuda_backend(monkeypatch):
+def test_support_cuda_graph_allows_cuda_and_ascend_backends(monkeypatch):
     from types import SimpleNamespace
 
     from lmdeploy.pytorch.models.ncp import decode_graph
@@ -163,6 +163,8 @@ def test_support_cuda_graph_returns_false_for_non_cuda_backend(monkeypatch):
     )
     kwargs = dict(input_ids=torch.tensor([[1]]), ncp_metadata=meta, is_dummy=False, inputs_embeds=None)
     monkeypatch.setattr(decode_graph, 'get_backend', lambda: SimpleNamespace(get_name=lambda: 'ascend'))
-    assert mixin.support_cuda_graph(**kwargs) is False
+    assert mixin.support_cuda_graph(**kwargs) is True
     monkeypatch.setattr(decode_graph, 'get_backend', lambda: SimpleNamespace(get_name=lambda: 'cuda'))
     assert mixin.support_cuda_graph(**kwargs) is True
+    monkeypatch.setattr(decode_graph, 'get_backend', lambda: SimpleNamespace(get_name=lambda: 'other'))
+    assert mixin.support_cuda_graph(**kwargs) is False
