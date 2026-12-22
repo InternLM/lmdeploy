@@ -208,7 +208,7 @@ class TestCtFp8Linear:
     def test_blocked_lane_matches_reference(self):
         torch.manual_seed(0)
         K, N = 512, 256
-        module = TmQuantLinear(K, N, lane='ct_fp8', fp8_blocked=True, bias=False,
+        module = TmQuantLinear(K, N, lane='ct_fp8', fp8_blocked=True, bias=False, is_tp=True,
                                device=torch.device('cuda')).cuda()
         assert module.weight_scale.shape == (2, 4)  # [N/128, K/128]
         w = (torch.randn(N, K) * 0.05).to(torch.float8_e4m3fn).cuda()
@@ -233,11 +233,6 @@ class TestCtFp8Linear:
         assert names['weight'].dtype == torch.float8_e4m3fn
         assert names['weight_scale'].shape == (64, 1)
         assert names['weight_scale'].dtype == torch.bfloat16
-
-    def test_blocked_tp_is_rejected(self):
-        with pytest.raises(NotImplementedError, match='Blocked CT FP8 TP sharding'):
-            TmQuantLinear(256, 64, lane='ct_fp8', fp8_blocked=True, bias=False, device=torch.device('cuda'),
-                          is_tp=True)
 
 
 class TestEnvGates:

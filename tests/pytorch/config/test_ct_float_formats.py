@@ -5,9 +5,18 @@ Covers the two new formats (`nvfp4-pack-quantized`, `float-quantized`) plus the 
 behavior, the quant-method dispatch matrix, and the load-time normalization guard (float lanes keep their raw checkpoint
 suffixes).
 """
-import pytest
+from types import SimpleNamespace
 
-from lmdeploy.pytorch.config import QuantizationConfig, _parse_compressed_tensors_config, _resolve_ct_fp8_layout
+import pytest
+import torch
+
+import lmdeploy.pytorch.config as pytorch_config
+from lmdeploy.pytorch.config import (
+    QuantizationConfig,
+    _parse_compressed_tensors_config,
+    _resolve_ct_fp8_layout,
+    _update_torch_dtype,
+)
 
 _NVFP4_CONFIG = {
     'quant_method': 'compressed-tensors',
@@ -137,6 +146,11 @@ _PACK_QUANTIZED_CONFIG = {
 }
 
 
+def _with_input_activations(config, activations):
+    group = dict(config['config_groups']['group_0'], input_activations=activations)
+    return dict(config, config_groups={'group_0': group})
+
+
 def _from(quant_config):
     """Build a QuantizationConfig the way ModelConfig does."""
 
@@ -193,10 +207,22 @@ class TestResolveCtFp8Layout:
 
 class TestParse:
 
-    def test_nvfp4(self):
+    def test_nvfp4_weight_only(self):
         bits, group_size, ignored, ct_format = _parse_compressed_tensors_config(_NVFP4_CONFIG)
         assert (bits, group_size, ct_format) == (4, 16, 'nvfp4-pack-quantized')
         assert ignored == ['lm_head', 're:.*visual.*']
+        assert _from(_NVFP4_CONFIG).activation_scheme is None
+
+    @pytest.mark.parametrize('activations', [
+        dict(num_bits=4, type='float', strategy='tensor_group', group_size=16, dynamic='local'),
+        dict(num_bits=4, type='float', strategy='tensor_group', group_size=16, dynamic=True),
+        _FP8_PER_CHANNEL_CONFIG['config_groups']['group_0']['input_activations'],
+        {},
+    ])
+    def test_nvfp4_rejects_input_activations(self, activations):
+        config = _with_input_activations(_NVFP4_CONFIG, activations)
+        with pytest.raises(ValueError, match='NVFP4 lane is weight-only.*activation quantization is unsupported'):
+            _parse_compressed_tensors_config(config)
 
     def test_fp8_blocked_canonical(self):
         """The canonical llm-compressor blocked output (null group_size,
@@ -207,6 +233,7 @@ class TestParse:
         assert ignored == ['lm_head']
         quant = _from(_FP8_BLOCK_CONFIG)
         assert quant.weight_block_size == (128, 128)
+        assert quant.activation_scheme == 'dynamic'
         assert quant.get_quant_method('model.layers.0.mlp.gate_proj') == 'ct_fp8'
 
     def test_config_group_0_fallback(self):
@@ -274,19 +301,20 @@ class TestParse:
         with pytest.raises(ValueError, match='group_size'):
             _parse_compressed_tensors_config(config)
 
-    def test_float_rejects_static_input_activations(self):
-        config = dict(_FP8_PER_CHANNEL_CONFIG)
-        config['config_groups'] = {
-            'group_0': dict(_FP8_PER_CHANNEL_CONFIG['config_groups']['group_0'],
-                            input_activations={
-                                'num_bits': 8,
-                                'type': 'float',
-                                'strategy': 'tensor',
-                                'dynamic': False,
-                            })
-        }
-        with pytest.raises(ValueError, match='static per-tensor W8A8 input scales are unsupported'):
+    @pytest.mark.parametrize('dynamic, error', [
+        (False, 'static per-tensor W8A8 input scales are unsupported'),
+        (True, "expected token or group, got 'tensor'"),
+    ])
+    def test_fp8_rejects_per_tensor_input_activations(self, dynamic, error):
+        activations = dict(num_bits=8, type='float', strategy='tensor', dynamic=dynamic)
+        config = _with_input_activations(_FP8_PER_CHANNEL_CONFIG, activations)
+        with pytest.raises(ValueError, match=error):
             _parse_compressed_tensors_config(config)
+
+    def test_fp8_rejects_local_group_activations(self):
+        activations = dict(_FP8_BLOCK_CONFIG['config_groups']['group_0']['input_activations'], dynamic='local')
+        with pytest.raises(ValueError, match="dynamic=True.*'local'"):
+            _from(_with_input_activations(_FP8_BLOCK_CONFIG, activations))
 
     def test_float_rejects_int_weights(self):
         config = dict(_FP8_PER_CHANNEL_CONFIG)
@@ -303,6 +331,44 @@ class TestParse:
         # must not disturb the parse.
         config = dict(_FP8_PER_CHANNEL_CONFIG, unexpected_key={'a': 1})
         assert _parse_compressed_tensors_config(config)[2] == ['lm_head']
+
+    def test_accepts_group_level_only_format(self):
+        config = dict(_FP8_PER_CHANNEL_CONFIG)
+        config.pop('format')
+        bits, group_size, _, ct_format = _parse_compressed_tensors_config(config)
+        assert (bits, group_size, ct_format) == (8, None, 'float-quantized')
+
+    @pytest.mark.parametrize('group_format', [None, 'unknown'])
+    def test_rejects_missing_or_invalid_format(self, group_format):
+        group = dict(_FP8_PER_CHANNEL_CONFIG['config_groups']['group_0'], format=group_format)
+        config = dict(_FP8_PER_CHANNEL_CONFIG, config_groups={'group_0': group})
+        if group_format is None:
+            config.pop('format')
+        with pytest.raises(ValueError, match='Unsupported compressed-tensors `format`'):
+            _parse_compressed_tensors_config(config)
+
+    def test_rejects_conflicting_top_and_group_format(self):
+        config = dict(_FP8_PER_CHANNEL_CONFIG, format='pack-quantized')
+        with pytest.raises(ValueError, match='Conflicting compressed-tensors `format`'):
+            _parse_compressed_tensors_config(config)
+
+    @pytest.mark.parametrize('bad_act', [
+        'dynamic',
+        {'dynamic': 1, 'type': 'float', 'num_bits': 8, 'strategy': 'token'},
+        {'dynamic': True, 'type': 'int', 'num_bits': 8, 'strategy': 'token'},
+        {'dynamic': True, 'type': 'float', 'num_bits': 4, 'strategy': 'token'},
+        {'dynamic': 'local', 'type': 'float', 'num_bits': 8, 'strategy': 'token'},
+    ])
+    def test_rejects_invalid_dynamic_input_activations(self, bad_act):
+        config = _with_input_activations(_FP8_PER_CHANNEL_CONFIG, bad_act)
+        with pytest.raises(ValueError, match='input_activations'):
+            _parse_compressed_tensors_config(config)
+
+    def test_ct_fp8_activation_scheme_reflects_input_activations(self):
+        assert _from(_FP8_PER_CHANNEL_CONFIG).activation_scheme == 'dynamic'
+        assert _from(dict(_FP8_PER_CHANNEL_CONFIG, activation_scheme='static')).activation_scheme == 'dynamic'
+        weight_only = _with_input_activations(_FP8_PER_CHANNEL_CONFIG, None)
+        assert _from(weight_only).activation_scheme is None
 
 
 class TestDispatch:
@@ -346,3 +412,21 @@ class TestLoadNormalize:
         assert _from(_NVFP4_CONFIG).load_normalize() is False
         assert _from(_FP8_PER_CHANNEL_CONFIG).load_normalize() is False
         assert _from(_PACK_QUANTIZED_CONFIG).load_normalize() is True
+
+
+@pytest.mark.parametrize('top_format, group_format, expected', [
+    ('float-quantized', None, torch.bfloat16),
+    (None, 'float-quantized', torch.bfloat16),
+    ('pack-quantized', None, torch.float16),
+])
+def test_group_128_dtype(monkeypatch, top_format, group_format, expected):
+    monkeypatch.setattr(pytorch_config, 'is_bf16_supported', lambda device_type: True)
+    quant_config = {
+        'quant_method': 'compressed-tensors',
+        'format': top_format,
+        'config_groups': {'config_group_0': {'format': group_format, 'weights': {'group_size': 128}}},
+    }
+    hf_config = SimpleNamespace(quantization_config=quant_config, torch_dtype='bfloat16')
+    cfg = _update_torch_dtype(SimpleNamespace(hf_config=hf_config), 'auto')
+    assert cfg.dtype == expected
+    assert hf_config.torch_dtype == ('float16' if expected == torch.float16 else 'bfloat16')

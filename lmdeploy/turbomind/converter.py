@@ -218,30 +218,17 @@ def get_tm_config(model_path,
     fp8_block_out = None
     if quant_config:
         quant_method = quant_config.get('quant_method')
-        # `or 0` instead of a default: a top-level `group_size: null` would
-        # otherwise crash int() with a TypeError instead of the validated
-        # missing-group-size error downstream.
-        _group_size = int(quant_config.get('group_size') or 0)
-        version = quant_config.get('version')
-        _fmt = engine_config.model_format
-        _ct_group = None
         _ct_format = None
         if quant_method == 'compressed-tensors':
-            groups = quant_config['config_groups']
-            _ct_group = groups.get('group_0') or groups.get(sorted(groups)[0])
-            _ct_format = _ct_group.get('format') or quant_config.get('format')
-            if _ct_format is None:
-                raise ValueError(
-                    'compressed-tensors quant_config is missing `format`: '
-                    f'expected in config_groups entries or at the top level, got {quant_config}')
-        _validate_model_format_request(_fmt, quant_method, _ct_format)
-        if group_size and group_size != _group_size:
-            raise ValueError(f'mismatched quant group size: user input "{group_size}" '
-                             f'vs model quant_config "{_group_size}"')
+            _, _group_size, _, _ct_format = _parse_compressed_tensors_config(quant_config)
+        else:
+            # A missing or null group size is resolved by the format below.
+            _group_size = int(quant_config.get('group_size') or 0)
+        _validate_model_format_request(engine_config.model_format, quant_method, _ct_format)
 
         _model_format = quant_method
         if quant_method == 'awq':
-            if version != 'gemm':
+            if quant_config.get('version') != 'gemm':
                 raise ValueError(f'unsupported quant config: {quant_config}')
         elif quant_method == 'gptq':
             if quant_config.get('desc_act', False) or not quant_config.get('sym', True):
@@ -262,17 +249,7 @@ def get_tm_config(model_path,
         elif quant_method == 'mxfp4':
             _group_size = 32
         elif quant_method == 'compressed-tensors':
-            _, validated_group_size, _, validated_format = _parse_compressed_tensors_config(quant_config)
-            if validated_format != _ct_format:
-                raise ValueError(f'compressed-tensors format mismatch: {validated_format!r} vs {_ct_format!r}')
-            if validated_group_size is not None:
-                _group_size = validated_group_size
-            # Group keys differ across tools: 'group_0' (compressed-tensors
-            # reference) vs 'config_group_0' (e.g. Ornith).
-            _first = _ct_group
-            _format = _ct_format
-            _weights = _first['weights']
-            if _format == 'float-quantized':
+            if _ct_format == 'float-quantized':
                 from lmdeploy.pytorch import envs as _pt_envs
 
                 if _pt_envs.tm_kernel_state('ct_fp8') == 'off':
@@ -281,45 +258,20 @@ def get_tm_config(model_path,
                         'TurboMind FP8 channel and LMDEPLOY_TM_KERNELS sets '
                         'the ct_fp8 class to off; dequantize the checkpoint '
                         'offline or re-enable the class.')
-                # FP8 float-quantized (W8A8): map onto the native FP8 path.
-                # Blocked-ness comes from the shared layout resolver, never
-                # from `group_size null => per-channel` (the canonical
-                # llm-compressor blocked output has a null group_size).
-                # block_out is the N-direction scale granularity:
-                # per-channel -> 1, blocked -> 128.
-                if not (_weights['num_bits'] == 8 and _weights['type'] == 'float'):
-                    raise ValueError(
-                        f'float-quantized expects 8-bit float weights, got '
-                        f'{_weights["num_bits"]}-bit {_weights["type"]}')
-                _, _layout_gs, _blocked, _ = _resolve_ct_fp8_layout(_weights)
-                _group_size = _layout_gs if _layout_gs else 128  # K-direction group (128)
+                # Both FP8 layouts can have a null group_size. The checkpoint
+                # strategy determines N blocking, while the K group is 128.
+                _ct_group = next(iter(quant_config['config_groups'].values()))
+                _, _, _blocked, _ = _resolve_ct_fp8_layout(_ct_group['weights'])
+                _group_size = 128
                 fp8_block_out = 128 if _blocked else 1
-            elif _format == 'pack-quantized':
-                _group_size = _weights['group_size']
-                _num_bits = _weights['num_bits']
-                _type = _weights['type']
-                if not (_num_bits == 4 and _type == 'int'):
-                    raise ValueError(
-                        'pack-quantized requires 4-bit int, '
-                        f'but got {_num_bits}-bit {_type}')
-            elif _format == 'nvfp4-pack-quantized':
-                _group_size = _weights['group_size']
-                _num_bits = _weights['num_bits']
-                _type = _weights['type']
-                if not (_num_bits == 4 and _type == 'float'):
-                    raise ValueError(
-                        'nvfp4-pack-quantized requires 4-bit float, '
-                        f'but got {_num_bits}-bit {_type}')
-                if _group_size != 16:
-                    raise ValueError(
-                        f'nvfp4-pack-quantized requires group_size 16, got {_group_size}')
+            elif _ct_format == 'nvfp4-pack-quantized':
                 _model_format = 'nvfp4'
-            else:
-                raise ValueError(
-                    'compressed-tensors only supports pack-quantized / '
-                    f'nvfp4-pack-quantized / float-quantized format, but got {_format}')
         else:
             raise ValueError(f'unsupported quant_config: {quant_config}')
+
+        if group_size and group_size != _group_size:
+            raise ValueError(f'mismatched quant group size: user input "{group_size}" '
+                             f'vs model quant_config "{_group_size}"')
 
         engine_config.model_format = _model_format
         group_size = _group_size
