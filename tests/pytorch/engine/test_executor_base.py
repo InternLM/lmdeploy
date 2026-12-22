@@ -54,6 +54,16 @@ def test_spec_config_selects_exact_mtp_cache_identity(monkeypatch, local_cache, 
     paging.shutdown()
 
 
+@pytest.mark.parametrize('config', [PytorchEngineConfig, CacheConfig])
+def test_decode_store_last_only_preserves_positional_config(config):
+    from inspect import Parameter, signature
+
+    params = signature(config).parameters
+    assert params['prefix_cache_decode_store_last_only'].kind is Parameter.KEYWORD_ONLY
+    positional = [name for name, param in params.items() if param.kind is Parameter.POSITIONAL_OR_KEYWORD]
+    assert positional[positional.index('prefill_save_alignment') - 1] == 'prefix_cache_decode_save_first'
+
+
 @pytest.mark.parametrize('slots', [1, 8, 16])
 def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     from argparse import ArgumentParser

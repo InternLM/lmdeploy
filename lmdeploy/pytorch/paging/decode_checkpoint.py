@@ -4,7 +4,6 @@ publication."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from weakref import ref
 
 import numpy as np
 import torch
@@ -158,10 +157,8 @@ class DecodeCheckpointCoordinator:
                             # Publication transferred the reservation to the trie. Store acquires its independent
                             # reader from that immutable unit before any later dispatch can change the node.
                             reference = seq.prefix_cache.decode_checkpoint_node.state_checkpoint.state_reference
-                        if self.store_last_only and seq.prefix_cache.last_decode_save_step == step:
-                            node = seq.prefix_cache.decode_checkpoint_node
-                            if node is not None and node.state_checkpoint is not None:
-                                node.state_checkpoint.deferred_store_owner = ref(seq)
+                        if self.store_last_only:
+                            checkpoints.track_deferred_decode(seq, step)
                     if snapshot.store_slot >= 0 and self._queue_save(seq, step, snapshot.store_slot, reference):
                         snapshot.store_slot = -1
         finally:
@@ -172,7 +169,13 @@ class DecodeCheckpointCoordinator:
         """Queue the completed turn after publishing its last accepted
         snapshot."""
         if (not self.store_last_only or self.connector is None or seq.history_embeddings
-                or seq.logprob_start_pos >= 0 or seq.num_history_ids <= seq.input_end_pos):
+                or seq.logprob_start_pos >= 0 or seq.num_history_ids < seq.input_end_pos):
+            return
+        # The first sampled token can confirm the prompt's final MTP row
+        # even though the computed history has not advanced past the prompt.
+        if seq.num_history_ids == seq.input_end_pos and (
+                seq.prefix_cache.last_decode_save_step != seq.input_end_pos
+                or seq.num_valid_ids < seq.input_end_pos + max(1, seq._seq_meta.prefix_cache_token_lookahead)):
             return
         self._queue_save(seq, seq.num_history_ids)
 

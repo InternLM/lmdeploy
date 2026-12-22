@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from weakref import ref
 
 import numpy as np
 
@@ -23,7 +24,7 @@ from lmdeploy.pytorch.long_context import get_last_prefill_save_step
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
 from lmdeploy.utils import get_logger
 
-from .checkpoint import StateCheckpointIndex, checkpoint_anchor_step
+from .checkpoint import StateCheckpointIndex, StateCheckpointVerifyStatus, checkpoint_anchor_step
 from .node import Node, NodeStateCheckpoint
 
 if TYPE_CHECKING:
@@ -449,6 +450,40 @@ class StateCheckpointLifecycle:
             return None
         return node
 
+    @staticmethod
+    def _deferred_owners(node: Node):
+        checkpoint = node.state_checkpoint
+        for owner in checkpoint.deferred_store_owners:
+            seq = owner()
+            if (seq is not None and seq.prefix_cache.decode_checkpoint_node is node
+                    and seq.prefix_cache.last_decode_save_step == checkpoint.step):
+                yield seq
+
+    def track_deferred_decode(self, seq: SchedulerSequence, step: int):
+        """Share an exact publication when another row won the same trie node.
+
+        The duplicate producer still owns its unused snapshot and releases it in finish(). Only the verified trie
+        checkpoint is shared.
+        """
+        prefix = seq.prefix_cache
+        if step < prefix.last_decode_save_step:
+            return
+        node = self._find_checkpoint_node(seq, step)
+        if (node is None or not self._node_has_slot(node) or not node.state_checkpoint.published
+                or node.state_checkpoint.step != step):
+            return
+        if prefix.decode_checkpoint_node is not node or prefix.last_decode_save_step != step:
+            key = self._index.make_request_key(seq, step)
+            if self._index.verify_candidate(seq, node, key).status != StateCheckpointVerifyStatus.HIT:
+                return
+            if prefix.decode_checkpoint_node is not node and not self._release_replaceable_decode_checkpoint(seq, step):
+                return
+            prefix.decode_checkpoint_node = node
+            prefix.last_decode_save_step = step
+        checkpoint = node.state_checkpoint
+        owners = tuple(ref(other) for other in self._deferred_owners(node) if other is not seq)
+        checkpoint.deferred_store_owners = (*owners, ref(seq))
+
     def _release_replaceable_decode_checkpoint(self, seq: SchedulerSequence, new_step: int):
         """Release the previous decode checkpoint when replacement is safe."""
         prefix_cache = seq.prefix_cache
@@ -462,6 +497,10 @@ class StateCheckpointLifecycle:
         if old_checkpoint.step == new_step and old_checkpoint.published:
             return False
 
+        if any(other is not seq for other in self._deferred_owners(old_node)):
+            # A sibling can still finish at this boundary after we advance.
+            prefix_cache.decode_checkpoint_node = None
+            return True
         if old_checkpoint.pin_count > 0:
             return False
         logger.debug('Release previous decode SSM prefix-cache checkpoint: session_id=%s seq_id=%s '
@@ -483,11 +522,8 @@ class StateCheckpointLifecycle:
             if not self._is_evictable_checkpoint(node):
                 continue
             checkpoint = node.state_checkpoint
-            owner = checkpoint.deferred_store_owner
-            seq = owner() if owner is not None else None
-            pending = (seq is not None and seq.status in (MessageStatus.RUNNING, MessageStatus.READY)
-                       and seq.prefix_cache.last_decode_save_step == checkpoint.step
-                       and seq.prefix_cache.decode_checkpoint_node is node)
+            pending = any(seq.status in (MessageStatus.RUNNING, MessageStatus.READY)
+                          for seq in self._deferred_owners(node))
             candidates.append((pending, checkpoint.last_access_time, id(node), node))
         heapq.heapify(candidates)
         evicted = 0

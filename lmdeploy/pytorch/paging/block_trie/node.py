@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -40,8 +40,11 @@ class NodeStateCheckpoint:
     last_access_time: float = 0.0
     # Unified mode owns a physical immutable unit, not a reusable snapshot slot.
     state_reference: StateReference | None = None
-    # A deferred Store write should not keep the sequence itself alive.
-    deferred_store_owner: ReferenceType[SchedulerSequence] | None = None
+    # A trie node and a physical slot may both be recycled. This token
+    # identifies one publication without retaining its data after eviction.
+    generation: object = field(default_factory=object, init=False, repr=False, compare=False)
+    # Identical active turns can depend on one publication. Do not keep them alive.
+    deferred_store_owners: tuple[ReferenceType[SchedulerSequence], ...] = ()
 
 
 class Node:

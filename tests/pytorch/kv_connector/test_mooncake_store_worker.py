@@ -299,6 +299,21 @@ def make_worker(tmp_path, store=None, *, role='kv_both', **worker_kwargs):
     return worker, store
 
 
+@pytest.mark.parametrize('role', ['kv_consumer', 'kv_both', 'kv_producer'])
+def test_strict_publication_requires_tags_only_for_state_readers(tmp_path, monkeypatch, role):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_strict_state_publication', True)
+    store = FakeStore()
+    config = make_cache_config(write_store_config(tmp_path), role=role)
+    hybrid = replace(config, states_shapes=[((2,), torch.float32)])
+    if role != 'kv_producer':
+        with pytest.raises(ValueError, match='requires tagged compact'):
+            MooncakeStoreWorker(hybrid, store_factory=lambda: store)
+        assert not store.setup_calls
+    else:
+        MooncakeStoreWorker(hybrid, store_factory=lambda: store).shutdown()
+    MooncakeStoreWorker(config, store_factory=FakeStore).shutdown()
+
+
 def test_selective_lookup_requires_probe_only_for_hybrid_consumers(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', True)
     store = FakeStore()
@@ -2174,3 +2189,20 @@ def test_replayssm_tp2_r3_lookup_uses_common_kv_state_schema(tmp_path, monkeypat
         assert workers[0].lookup(64, hashes) == 64
         store.existing_keys.remove(build_store_key(workers[1].key_metadata, 1, hashes[0], group_id=1))
         assert workers[0].lookup(64, hashes) == 0
+
+
+def test_legacy_probe_signature_degrades_to_all_leases_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', True)
+    config = replace(make_cache_config(write_store_config(tmp_path)),
+                     states_shapes=[((2,), torch.float32)], prefill_save_alignment=64)
+    store = FakeStore(existing_keys=set())
+    store.batch_probe_key = Mock(side_effect=lambda keys: [1] * len(keys))
+    worker = MooncakeStoreWorker(config, store_factory=lambda: store)
+    hashes = build_prefix_block_hashes(range(64), 64)
+    fa, state = [build_store_key(worker.key_metadata, 0, hashes[0], group_id=i) for i in range(2)]
+    store.existing_keys.update([fa, state])
+    for _ in range(2):
+        assert worker.lookup(64, hashes) == 64
+    assert store.batch_probe_key.call_count == 1
+    assert store.lookup_calls == [[fa], [state], [fa, state]]
+    worker.shutdown()

@@ -58,7 +58,6 @@ class CLI:
         ArgumentHelper.prefix_cache_decode_state_interval(pt_group)
         ArgumentHelper.communication_backend(pt_group)
         ArgumentHelper.prefix_cache_decode_save_first(pt_group)
-        ArgumentHelper.prefix_cache_decode_store_last_only(pt_group)
         ArgumentHelper.prefill_save_alignment(pt_group)
         ArgumentHelper.prefill_save_last_only(pt_group)
         ArgumentHelper.mooncake_state_save_slots(pt_group)

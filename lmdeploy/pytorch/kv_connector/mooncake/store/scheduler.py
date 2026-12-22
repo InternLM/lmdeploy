@@ -79,6 +79,7 @@ class _SaveOperation:
     failed: bool = False
     lease: StateAccess | None = None
     pinned_checkpoint: NodeStateCheckpoint | None = None
+    pin_credit: int | None = None
 
 
 class MooncakeStoreScheduler:
@@ -99,6 +100,9 @@ class MooncakeStoreScheduler:
         self._cache_config = cache_config
         self._kv_transfer_config = kv_transfer_config
         self._is_hybrid = bool(cache_config.states_shapes)
+        if cache_config.defer_decode_store_save and not cache_config.enable_prefix_caching:
+            raise ValueError('--prefix-cache-decode-store-last-only requires --enable-prefix-caching '
+                             'to retain local decode checkpoints.')
         if self._is_hybrid and cache_config.prefill_save_alignment % cache_config.block_size != 0:
             raise ValueError('prefill_save_alignment must be a multiple of block_size')
         num_snapshots = cache_config.num_store_state_caches
@@ -125,6 +129,9 @@ class MooncakeStoreScheduler:
         # terminal rollback and to avoid retrying Store for this sequence.
         # A later conversation turn has a new request ID.
         self._failed_load_requests: set[RequestId] = set()
+        self._state_publication_mismatches: set[RequestId] = set()
+        self._retry_limits: dict[RequestId, int] = {}
+        self.num_state_publication_mismatches = 0
         # Saves do not block request progress. Chunked prefill may therefore
         # create several in-flight saves for one request, each with its own ID.
         self._next_save_id = 0
@@ -218,6 +225,11 @@ class MooncakeStoreScheduler:
         recompute_tokens = recompute_blocks * block_size
         lookup_alignment = self._cache_config.state_lookup_alignment if self._is_hybrid else block_size
         max_hit_tokens = max(0, token_len - recompute_tokens) // lookup_alignment * lookup_alignment
+        retry_limit = self._retry_limits.get(int(request.seq_id))
+        if retry_limit is not None:
+            # Re-run normal lookup and lease the deepest reachable earlier
+            # candidate. The MTP rewind margin is added back below.
+            max_hit_tokens = min(max_hit_tokens, retry_limit)
         if max_hit_tokens == 0 or num_computed_tokens >= max_hit_tokens:
             return 0, 0
         # Check the rewind margin beyond the latest possible state boundary.
@@ -462,6 +474,9 @@ class MooncakeStoreScheduler:
                 break
             if len(request.history_embeddings) > 0:
                 continue
+            # Preemption can replay generated tokens through a prefill forward.
+            if self._cache_config.defer_decode_store_save and token_len > request.input_end_pos:
+                continue
 
             request_id = int(request.seq_id)
             full_blocks = int(token_len) // block_size
@@ -575,35 +590,49 @@ class MooncakeStoreScheduler:
         full_blocks = end // block_size
         request_id = int(seq.seq_id)
         first_block = self._decode_save_start(request_id)
-        if full_blocks <= first_block:
+        if full_blocks < first_block:
             return ()
         if full_blocks * block_size <= seq.input_end_pos and prefix.last_decode_save_step < seq.input_end_pos:
             return ()  # No new complete block or aligned first checkpoint.
         ids, logical = step_input.connector_block_ids[0], step_input.connector_logical_block_ids[0]
         if full_blocks > len(ids) or full_blocks > len(logical):
             raise ValueError('Final decode save exceeds allocated KV blocks.')
-        hashes = self._get_request_block_hashes(seq, request_id, full_blocks * block_size, block_size)
-
         # A reused session may still point at the previous turn's node. An
         # evicted or unconfirmed checkpoint must never name the current state.
         node = prefix.decode_checkpoint_node
         checkpoint = node.state_checkpoint if node is not None else None
-        state = lease = pinned = None
+        state = lease = pinned = pin_credit = None
         boundary = prefix.last_decode_save_step
-        if (checkpoint is not None and checkpoint.published and checkpoint.step == boundary
-                and seq.input_end_pos <= boundary <= end and first_block * block_size < boundary
-                and boundary % self._cache_config.state_lookup_alignment == 0
-                and seq.is_prefix_cache_boundary_safe(boundary)):
+        # A compact prefill may have written FA through the prompt end
+        # but exported an earlier state. Its FA frontier says nothing about
+        # the state at this boundary. Legacy states still need an in-range key.
+        eligible = (checkpoint is not None and checkpoint.published and checkpoint.step == boundary
+                    and seq.input_end_pos <= boundary <= end
+                    and (self._compact_owner is not None or first_block * block_size < boundary)
+                    and boundary % self._cache_config.state_lookup_alignment == 0
+                    and seq.is_prefix_cache_boundary_safe(boundary))
+        if not eligible and (full_blocks == first_block or end == seq.input_end_pos):
+            return ()
+        hashes = self._get_request_block_hashes(seq, request_id, full_blocks * block_size, block_size)
+        if eligible:
             ref = checkpoint.state_reference
             if self._compact_owner is None:
-                state = MooncakeStoreStateSave(checkpoint.slot, checkpoint.slot, boundary)
-                pinned = checkpoint
-                pinned.pin_count += 1
+                # Spend one ordinary Store slot as a credit while the sender
+                # reads the pinned local snapshot directly, without a copy.
+                if self._state_slots.get_num_free():
+                    pin_credit = int(self._state_slots.allocate())
+                    state = MooncakeStoreStateSave(checkpoint.slot, checkpoint.slot, boundary)
+                    pinned = checkpoint
+                    pinned.pin_count += 1
+                else:
+                    self._num_skipped_state_saves += 1
             elif self._compact_owner.get_num_free_store_saves() == 0:
                 self.record_compact_save_skips([(request_id, boundary, 'credit')])
             elif ref is not None and ref.active and ref.phase == 'ready' and ref.boundary == boundary:
                 state = MooncakeStoreCompactStateSave(ref.unit_id, boundary, end, hashes[boundary // block_size - 1])
                 lease = self._retain_compact_save(ref)
+        if full_blocks == first_block and state is None:
+            return ()
 
         # Final KV can complete a state-only interval published by this bank.
         publication_id = (self._compact_publication_id(seq) if self._compact_owner is not None
@@ -612,7 +641,7 @@ class MooncakeStoreScheduler:
                                         logical[first_block:full_blocks], hashes[first_block:full_blocks], state,
                                         publication_id=publication_id)
         self._inflight_saves[save.save_id] = _SaveOperation(save, seq, seq.input_end_pos, lease=lease,
-                                                          pinned_checkpoint=pinned)
+                                                          pinned_checkpoint=pinned, pin_credit=pin_credit)
         self._next_save_id += 1
         self._next_save_block[request_id] = full_blocks
         prefix.decode_store_save_pending = True
@@ -680,6 +709,7 @@ class MooncakeStoreScheduler:
             interval_save = self._is_interval_save(seq, boundary)
             pending = owner.bank_for(seq).pending_checkpoint
             eligible = ((pending is None or pending.phase == 'reserved')
+                        and (not self._cache_config.defer_decode_store_save or boundary <= seq.input_end_pos)
                         and 0 < boundary <= end and not seq.history_embeddings
                         and (interval_save or not self._cache_config.prefill_save_last_only
                              or boundary == get_last_prefill_save_step(seq))
@@ -761,6 +791,10 @@ class MooncakeStoreScheduler:
                     or seq.history_embeddings or not seq.is_prefix_cache_boundary_safe(boundary)):
                 raise ValueError('Compact Store save requires an exact, safe, ordered-readable producer.')
             lookahead = self._cache_config.prefix_cache_token_lookahead
+            if self._cache_config.defer_decode_store_save and not step_input.is_decode_checkpoint:
+                # Keep an internal prompt checkpoint, but never publish the
+                # replayed decode suffix before normal completion.
+                end = min(end, seq.input_end_pos)
             full_blocks = min(int(end), seq.num_valid_ids - lookahead) // block_size
             if boundary // block_size > full_blocks:
                 continue
@@ -774,7 +808,7 @@ class MooncakeStoreScheduler:
                 if seq.prefix_cache.decode_store_save_pending or owner.get_num_free_store_saves() <= len(sources):
                     continue
                 first_block = self._decode_save_start(request_id)
-            if full_blocks <= first_block:
+            if full_blocks < first_block or (full_blocks == first_block and not step_input.is_decode_checkpoint):
                 continue
             if full_blocks > len(ids) or full_blocks > len(logical_ids):
                 raise ValueError('Compact Store save KV extent exceeds allocated blocks.')
@@ -864,6 +898,8 @@ class MooncakeStoreScheduler:
         self._compact_publications.pop(req_id, None)
         self._lookup_plans.pop(req_id, None)
         self._failed_load_requests.discard(req_id)
+        self._state_publication_mismatches.discard(req_id)
+        self._retry_limits.pop(req_id, None)
         self._next_save_block.pop(req_id, None)
 
     def is_lookup_pending(self, request_id: int) -> bool:
@@ -917,6 +953,8 @@ class MooncakeStoreScheduler:
             request_id for request_id in connector_output.failed_receiving
             if request_id in self._inflight_loads
         )
+        self._state_publication_mismatches.update(
+            connector_output.state_publication_mismatches & self._inflight_loads.keys())
         completed = connector_output.finished_receiving or set()
         results = []
         for req_id in sorted(completed):
@@ -928,6 +966,20 @@ class MooncakeStoreScheduler:
             if access is not None:
                 self._compact_owner.complete(access, success=not failed)
                 failed = failed or access.failed
+            if req_id in self._state_publication_mismatches:
+                self._state_publication_mismatches.discard(req_id)
+                self.num_state_publication_mismatches += 1
+                # Paging must roll back the failed destination on every rank
+                # first. Only the next admission may try a shorter prefix.
+                boundary = request.remote_block_count * self._cache_config.block_size
+                limit = boundary - self._cache_config.state_lookup_alignment
+                if failed and limit > 0 and req_id not in self._retry_limits:
+                    self._retry_limits[req_id] = limit
+                    self._failed_load_requests.discard(req_id)
+                else:
+                    limit = 0
+                logger.warning('Mooncake state publication mismatch: request_id=%s boundary=%d retry_limit=%d '
+                               'total=%d', req_id, boundary, limit, self.num_state_publication_mismatches)
             if failed:
                 if self._kv_transfer_config.is_kv_producer:
                     # Hybrid runtime state may be partially overwritten. Paging
@@ -956,6 +1008,8 @@ class MooncakeStoreScheduler:
         req_id = int(request.seq_id)
 
         self.cancel_lookup(req_id)
+        self._retry_limits.pop(req_id, None)
+        self._state_publication_mismatches.discard(req_id)
         self._request_hash_trackers.pop(req_id, None)
         self._compact_publications.pop(req_id, None)
         self._lookup_plans.pop(req_id, None)
@@ -983,6 +1037,8 @@ class MooncakeStoreScheduler:
             self.client.discard_all()
         self._pending_loads.clear()
         self._inflight_loads.clear()
+        self._retry_limits.clear()
+        self._state_publication_mismatches.clear()
         self._ready_decode_saves.clear()
         self._finish_saves(tuple(self._inflight_saves), confirmed=False)
 
@@ -997,6 +1053,7 @@ class MooncakeStoreScheduler:
                 self._compact_owner.release_reference(operation.lease._store_reference)
             elif operation.pinned_checkpoint is not None:
                 operation.pinned_checkpoint.pin_count -= 1
+                self._state_slots.free(operation.pin_credit)
             elif save.state is not None:
                 self._state_slots.free(save.state.snapshot_slot)
             del self._inflight_saves[save_id]
@@ -1006,13 +1063,13 @@ class MooncakeStoreScheduler:
                 request.prefix_cache.decode_store_save_pending = False
             # Ended requests still own I/O slots, but cannot recreate planning
             # state or advance a later request when their completions arrive.
-            if not save.block_ids or save.request_id not in self._next_save_block:
+            if save.request_id not in self._next_save_block:
                 continue
             success = confirmed and not operation.failed
-            if not success:
+            if not success and save.block_ids:
                 self._next_save_block[save.request_id] = min(
                     self._next_save_block[save.request_id], save.start_block)
-            elif current_turn and save.state is not None:
+            elif success and current_turn and save.state is not None:
                 request.prefix_cache.last_decode_save_step = max(
                     request.prefix_cache.last_decode_save_step, save.state.boundary_tokens)
 
@@ -1028,6 +1085,8 @@ class MooncakeStoreScheduler:
         self._pending_loads.clear()
         self._inflight_loads.clear()
         self._failed_load_requests.clear()
+        self._retry_limits.clear()
+        self._state_publication_mismatches.clear()
         self._next_save_block.clear()
         self._ready_decode_saves.clear()
         self._finish_saves(tuple(self._inflight_saves), confirmed=False)

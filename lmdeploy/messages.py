@@ -642,7 +642,7 @@ class PytorchEngineConfig:
     prefix_cache_state_budget: int = 0
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
-    prefix_cache_decode_store_last_only: bool = False
+    prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
     prefill_save_alignment: int = 1024
     prefill_save_last_only: bool = False
     mooncake_state_save_slots: int = 8

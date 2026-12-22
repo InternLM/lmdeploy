@@ -621,6 +621,7 @@ class KVCacheStoreRecvingThread(threading.Thread):
 
     def _load(self, request: MooncakeStoreLoadRequest, ready_event: Any = None) -> bool:
         self.publication_digest = None
+        self.state_publication_mismatch = False
         ready_wait_ms = 0.0
         try:
             keys, addresses, sizes = self._load_entries(request)
@@ -706,8 +707,10 @@ class KVCacheStoreRecvingThread(threading.Thread):
             common_tags = kv_tags.tobytes()
             if request.state_destination is not None:
                 # A shared prefix can acquire its state after the boundary KV was written.
-                if not num_blocks or (_envs.mooncake_store_strict_state_publication
-                                      and not np.array_equal(tags[-1], kv_tags[-1])):
+                if not num_blocks:
+                    return False
+                if _envs.mooncake_store_strict_state_publication and not np.array_equal(tags[-1], kv_tags[-1]):
+                    self.state_publication_mismatch = True
                     logger.warning('Rejecting mixed Store KV/state publications: request_id=%s tp_rank=%d',
                                    request.request_id, self.tp_rank)
                     return False
@@ -779,6 +782,8 @@ class KVCacheStoreRecvingThread(threading.Thread):
                     if self.publication_digest is not None:
                         kwargs['publication_digest'] = self.publication_digest
                     self.completion_callback(*args, **kwargs)
+                elif self.state_publication_mismatch:
+                    self.completion_callback(request.request_id, False, state_publication_mismatch=True)
                 else:
                     self.completion_callback(request.request_id, success)
                 logger.info(

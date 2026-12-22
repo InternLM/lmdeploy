@@ -146,15 +146,23 @@ Full-attention 模型可去掉 `--prefill-save-alignment`、
 | `kv_consumer` | 只加载命中的块，不写入           |
 | `kv_both`     | 既写入也加载；共享缓存池使用该值 |
 
-**State 发布一致性**。读取端默认使用 `LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=0`。
+**State 发布一致性**。发布 ID 校验仅适用于 Compact 布局中带标签的分片。
+使用无标签旧布局的混合注意力读取端（`kv_consumer` 或 `kv_both`）若开启严格校验，会在初始化时报错。
+纯 FA 模型和只写入的 Worker 不要求 State 发布 ID。
+
+读取端默认使用 `LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=0`。
 对于同一前缀，允许加载不同批次写入的 State 和边界处的全注意力 KV 块。例如，另一个请求可以为已有的 KV 块补写 State。
-若要求两者的发布 ID 相同，请设为 `1`。此时 ID 不一致会触发回退重算。
+若要求两者的发布 ID 相同，请设为 `1`。校验不通过时，读取端撤销本次加载，
+在被拒绝的边界之前重新查询一次。开启按需续租时，这次查询会给更早的候选重新续租。
+重试仍未命中或加载失败时，回退到本地匹配和重算。调度器单独记录 State 发布 ID 不一致的次数。
+即使发布 ID 相同，Prefill 切块方式不同也可能影响 logits 和生成结果。
 两种模式都会校验读取长度、KV 与 R3 路由数据的发布 ID（若启用 R3），并检查各 TP rank 的发布 ID 是否一致。
 LMDeploy 会将此变量传给 Ray worker。切换模式不会改变 Store 的键和数据格式。
 
 **按需续租 State**。在读取端设置 `LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1`
 即可启用，默认关闭。LMDeploy 会将此变量传给 Ray worker。Hybrid 模型要求
 Mooncake 客户端和 Master 支持 `batch_probe_key` 的 `LastHitOnly` 策略（例如 v0.3.14）。
+若旧版客户端提供了该方法但不支持策略参数，Worker 会告警一次，并改用 `batch_is_exist` 检查所有候选。
 
 1. Worker 用一次 `batch_is_exist` 检查候选 FA 块和可选的专家路由，同时给已有
    key 续租，包括 GPU 已命中的块，以及前缀缺口之后仍存在的块。
@@ -217,12 +225,15 @@ full-attention 模型的 key 只包含 KV-head rank，因此 TP 变化后 rank 0
   --prefix-cache-decode-state-interval 1024 --prefix-cache-decode-store-last-only
 ```
 
+Decode State checkpoint 目前需要 CUDA 缓存后端。仅在结束时写入 Store 需要启用本地前缀缓存，
+并至少启用一种 Decode checkpoint 策略。单独指定 Last Only 不会开启 Decode 保存。
+
 GPU 仍按首个安全位置和间隔更新 checkpoint。回收 GPU 状态空间时，引擎会
 优先保留运行中请求的最新待写快照。其他候选都用尽时，该快照也可能被淘汰。
 结束时异步提交本轮最新的可用 State 和尚需保存的完整 FA 块，包括该 State 之后的块。
 只写入已接受且完成计算的 token，末尾不足一块的部分不写入。例如块大小为 64，最新 State 位于 2240，
 已计算到 2495 时，FA 可写到 2432。下次命中仍受 State 边界限制，最多恢复到
-2240。若未启用本地缓存、尚未产生快照、快照已被淘汰或没有可用的 compact
+2240。若尚未产生快照、快照已被淘汰或替换，或没有可用的 Store
 State 写入额度，则只尝试保存 FA。取消请求不会触发最终保存。
 
 `--mooncake-state-save-slots`（默认 8）为 hybrid 模型的异步 Store 保存预留临时

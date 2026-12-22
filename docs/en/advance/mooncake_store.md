@@ -161,12 +161,23 @@ independent of the store and may be omitted when MTP is not used.
 | `kv_consumer` | Load matched blocks; do not publish          |
 | `kv_both`     | Publish and load; use this for a shared pool |
 
-**State publication consistency.** Store readers default to
+**State publication consistency.** Publication ID checks apply only to tagged
+shards in the compact layout. A hybrid reader (`kv_consumer` or `kv_both`)
+using untagged legacy shards fails at startup if strict checking is enabled.
+Pure FA models and write-only workers do not require state publication IDs.
+
+Store readers default to
 `LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=0`. For a matching prefix,
 the state and the full-attention KV block at its boundary can come from
 different writes. For example, another request can supply the missing state
 for an existing KV block. Set the variable to `1` to require matching
-publication IDs and recompute on a mismatch. Both modes validate read sizes,
+publication IDs. On a mismatch the reader rolls back the load and tries
+one fresh lookup below the rejected boundary. This renews the lease on
+the earlier candidate when selective leases are enabled. If that fails,
+the engine falls back to local matching and recomputation. The scheduler
+logs state publication mismatches separately from other load failures.
+Different prefill chunk sizes can change logits and generated tokens even
+with matching publication IDs. Both modes validate read sizes,
 check KV and R3 publication IDs when routing data is present, and check
 publication consistency across TP ranks. LMDeploy forwards this setting to
 Ray workers. Switching modes preserves the Store keys and data format.
@@ -175,6 +186,8 @@ Ray workers. Switching modes preserves the Store keys and data format.
 `LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1` on a Store consumer. LMDeploy forwards
 the setting to Ray workers. For hybrid models the client and master must support
 `batch_probe_key` with `LastHitOnly` (available in Mooncake v0.3.14).
+If an older client exposes the method but rejects the policy arguments,
+the worker warns once and uses `batch_is_exist` for all candidates.
 
 1. One `batch_is_exist` call checks candidate FA blocks and optional expert
    routes. It renews all existing keys in the batch, including GPU hits and
@@ -248,6 +261,10 @@ The prefill policy is unchanged.
   --prefix-cache-decode-state-interval 1024 --prefix-cache-decode-store-last-only
 ```
 
+Decode state checkpoints currently require the CUDA cache backend.
+Last-only export requires local prefix caching and at least one decode
+checkpoint policy. The flag alone does not enable decode saves.
+
 The GPU still updates its checkpoint at the first safe boundary and at the
 configured interval. GPU eviction gives active requests’ latest unsaved
 checkpoints priority. They remain evictable if no other candidates are left.
@@ -255,8 +272,8 @@ At the end of the turn the worker queues the latest
 available state and all outstanding complete FA blocks, including those after
 the checkpoint. With 64-token blocks, a checkpoint at 2240 and 2495 accepted,
 computed tokens, FA can extend to 2432. A later lookup can resume at most at
-2240 with that state. If local prefix caching is disabled, the snapshot is
-missing or evicted, or compact state credits are exhausted, the worker can
+2240 with that state. If the snapshot is missing, evicted, or replaced,
+or the Store has no free state save credits, the worker can
 still save FA alone. Cancellation skips the final save.
 
 `--mooncake-state-save-slots` (default 8) reserves temporary state snapshots for
