@@ -575,8 +575,7 @@ class MooncakeStoreScheduler:
         return MooncakeStoreConnectorMetadata(save_requests=saves)
 
     def _build_final_decode_save(self, step_input: KVConnectorStepInput) -> tuple[MooncakeStoreSaveRequest, ...]:
-        """Save complete accepted FA blocks, including those after the latest
-        local state."""
+        """Save outstanding FA blocks and the last confirmed state."""
         (seq,) = step_input.running
         prefix = seq.prefix_cache
         if prefix.decode_store_save_pending:
@@ -584,12 +583,13 @@ class MooncakeStoreScheduler:
         if len(self._inflight_saves) >= self._max_pending_saves:
             logger.info('Mooncake final decode save skipped: request_id=%s reason=pending_limit', seq.seq_id)
             return ()
+
+        request_id = int(seq.seq_id)
         block_size = self._cache_config.block_size
         lookahead = self._cache_config.prefix_cache_token_lookahead
         end = min(step_input.connector_token_lens[0], seq.num_valid_ids - lookahead)
-        full_blocks = end // block_size
-        request_id = int(seq.seq_id)
         first_block = self._decode_save_start(request_id)
+        full_blocks = end // block_size
         if full_blocks < first_block:
             return ()
         if full_blocks * block_size <= seq.input_end_pos and prefix.last_decode_save_step < seq.input_end_pos:
@@ -597,61 +597,85 @@ class MooncakeStoreScheduler:
         ids, logical = step_input.connector_block_ids[0], step_input.connector_logical_block_ids[0]
         if full_blocks > len(ids) or full_blocks > len(logical):
             raise ValueError('Final decode save exceeds allocated KV blocks.')
-        # A reused session may still point at the previous turn's node. An
-        # evicted or unconfirmed checkpoint must never name the current state.
-        node = prefix.decode_checkpoint_node
-        checkpoint = node.state_checkpoint if node is not None else None
-        state = lease = pinned = pin_credit = None
-        state_publication_id = None
-        boundary = prefix.last_decode_save_step
-        # A compact prefill may have written FA through the prompt end
-        # but exported an earlier state. Its FA frontier says nothing about
-        # the state at this boundary. Legacy states still need an in-range key.
-        eligible = (checkpoint is not None and checkpoint.published and checkpoint.step == boundary
-                    and seq.input_end_pos <= boundary <= end
-                    and (self._compact_owner is not None or first_block * block_size < boundary)
-                    and boundary % self._cache_config.state_lookup_alignment == 0
-                    and seq.is_prefix_cache_boundary_safe(boundary))
-        if not eligible and (full_blocks == first_block or end == seq.input_end_pos):
+
+        has_fa = first_block < full_blocks
+        checkpoint = self._final_checkpoint(seq, first_block, end)
+        if checkpoint is None and (not has_fa or end == seq.input_end_pos):
             return ()
         hashes = self._get_request_block_hashes(seq, request_id, full_blocks * block_size, block_size)
-        if eligible:
-            ref = checkpoint.state_reference
-            if self._compact_owner is None:
-                # Spend one ordinary Store slot as a credit while the sender
-                # reads the pinned local snapshot directly, without a copy.
-                if self._state_slots.get_num_free():
-                    pin_credit = int(self._state_slots.allocate())
-                    state = MooncakeStoreStateSave(checkpoint.slot, checkpoint.slot, boundary)
-                    pinned = checkpoint
-                    pinned.pin_count += 1
-                else:
-                    self._num_skipped_state_saves += 1
-            elif self._compact_owner.get_num_free_store_saves() == 0:
-                self.record_compact_save_skips([(request_id, boundary, 'credit')])
-            elif ref is not None and ref.active and ref.phase == 'ready' and ref.boundary == boundary:
-                state = MooncakeStoreCompactStateSave(ref.unit_id, boundary, end, hashes[boundary // block_size - 1])
-                # Exact prefix matching permits sharing another row's state,
-                # while prefetched forwards retain the row's private KV pages.
-                # Tag the two writes separately, before fan-out to TP workers.
-                if not ref.produced_by(self._compact_owner.bank_for(seq)):
-                    state_publication_id = os.urandom(PUBLICATION_ID_BYTES)
-                lease = self._retain_compact_save(ref)
-        if full_blocks == first_block and state is None:
-            return ()
+        state, state_publication_id = self._plan_final_state(seq, checkpoint, end, hashes)
+        if not has_fa and state is None:
+            return ()  # The checkpoint may be unavailable or out of Store credits.
 
         # Final KV can complete a state-only interval published by this bank.
         publication_id = (self._compact_publication_id(seq) if self._compact_owner is not None
                           else os.urandom(PUBLICATION_ID_BYTES))
-        save = MooncakeStoreSaveRequest(self._next_save_id, request_id, first_block, ids[first_block:full_blocks],
-                                        logical[first_block:full_blocks], hashes[first_block:full_blocks], state,
-                                        publication_id=publication_id, state_publication_id=state_publication_id)
-        self._inflight_saves[save.save_id] = _SaveOperation(save, seq, seq.input_end_pos, lease=lease,
-                                                          pinned_checkpoint=pinned, pin_credit=pin_credit)
+        suffix = slice(first_block, full_blocks)
+        save = MooncakeStoreSaveRequest(self._next_save_id, request_id, first_block, ids[suffix], logical[suffix],
+                                        hashes[suffix], state, publication_id=publication_id,
+                                        state_publication_id=state_publication_id)
+        operation = _SaveOperation(save, seq, seq.input_end_pos)
+        if isinstance(state, MooncakeStoreCompactStateSave):
+            operation.lease = self._retain_compact_save(checkpoint.state_reference)
+        elif state is not None:
+            # Charge a Store slot while the sender reads the pinned local snapshot directly.
+            operation.pin_credit = int(self._state_slots.allocate())
+            operation.pinned_checkpoint = checkpoint
+            checkpoint.pin_count += 1
+        self._inflight_saves[save.save_id] = operation
         self._next_save_id += 1
         self._next_save_block[request_id] = full_blocks
         prefix.decode_store_save_pending = True
         return (save,)
+
+    def _final_checkpoint(self, seq: SchedulerSequence, first_block: int, end: int) -> NodeStateCheckpoint | None:
+        """Check that this turn can publish the tracked checkpoint."""
+        prefix = seq.prefix_cache
+        node = prefix.decode_checkpoint_node  # Also checks the recorded generation.
+        checkpoint = node.state_checkpoint if node is not None else None
+        boundary = prefix.last_decode_save_step
+        if checkpoint is None or not checkpoint.published or checkpoint.step != boundary:
+            return None
+        if not seq.input_end_pos <= boundary <= end:
+            return None
+        # Legacy state needs a key in the FA suffix. Compact state has its own
+        # hash and can follow an already acknowledged FA block.
+        if self._compact_owner is None and boundary <= first_block * self._cache_config.block_size:
+            return None
+        if boundary % self._cache_config.state_lookup_alignment or not seq.is_prefix_cache_boundary_safe(boundary):
+            return None
+        return checkpoint
+
+    def _plan_final_state(
+        self,
+        seq: SchedulerSequence,
+        checkpoint: NodeStateCheckpoint | None,
+        end: int,
+        hashes: tuple[bytes, ...],
+    ) -> tuple[MooncakeStoreStateSave | MooncakeStoreCompactStateSave | None, bytes | None]:
+        """Plan the state and its publication ID before acquiring resources."""
+        if checkpoint is None:
+            return None, None
+        boundary = checkpoint.step
+        owner = self._compact_owner
+        if owner is None:
+            if not self._state_slots.get_num_free():
+                self._num_skipped_state_saves += 1
+                return None, None
+            return MooncakeStoreStateSave(checkpoint.slot, checkpoint.slot, boundary), None
+
+        if owner.get_num_free_store_saves() == 0:
+            self.record_compact_save_skips([(int(seq.seq_id), boundary, 'credit')])
+            return None, None
+        ref = checkpoint.state_reference
+        if ref is None or not ref.active or ref.phase != 'ready' or ref.boundary != boundary:
+            return None, None
+
+        boundary_hash = hashes[boundary // self._cache_config.block_size - 1]
+        state = MooncakeStoreCompactStateSave(ref.unit_id, boundary, end, boundary_hash)
+        # A shared state and this row's private FA pages can have different producers.
+        state_id = None if ref.produced_by(owner.bank_for(seq)) else os.urandom(PUBLICATION_ID_BYTES)
+        return state, state_id
 
     def _decode_save_start(self, request_id: int) -> int:
         """Include unconfirmed earlier writes so their failure cannot leave an

@@ -47,6 +47,28 @@ class _ReplayCheckpoint:
     generation: object
 
 
+def _replay_checkpoint(seq: SchedulerSequence) -> _ReplayCheckpoint | None:
+    """Reuse a prefill checkpoint in the recomputed decode suffix."""
+    pending = seq.prefix_cache.pending_save
+    if not pending.is_pending or pending.step <= seq.input_end_pos:
+        return None
+    step = pending.step
+    # Eviction leaves the last accepted step intact. Reconfirming that same
+    # boundary does not have to wait for the next decode interval.
+    if step != seq.prefix_cache.last_decode_save_step and get_decode_save_step(seq, step, step) != step:
+        return None
+    return _ReplayCheckpoint(seq, seq.input_end_pos, step, int(seq.logical_state),
+                             pending.node.state_checkpoint.generation)
+
+
+def _is_accepted(candidate: _Snapshot | _ReplayCheckpoint) -> bool:
+    """Check the original input turn and the accepted tokens after forward."""
+    seq = candidate.seq
+    return (seq.input_end_pos == candidate.input_end_pos and seq.logical_state == candidate.source
+            and candidate.step <= seq.num_history_ids
+            and candidate.step + seq._seq_meta.prefix_cache_token_lookahead <= seq.num_valid_ids)
+
+
 class DecodeCheckpointCoordinator:
     """Reserve before dispatch; attach identity only after accepted output.
 
@@ -91,15 +113,10 @@ class DecodeCheckpointCoordinator:
                 continue
             pending = seq.prefix_cache.pending_save
             if inputs is not None and not inputs.is_decoding:
-                # Recompute can export an internal checkpoint or the end of a
-                # chunk. Keep its exact identity until the forward completes.
-                # The old unit can be evicted without rolling back the last
-                # accepted step. Reconfirming that step needs no new interval.
-                if (self.store_last_only and pending.is_pending and pending.step > seq.input_end_pos
-                        and (pending.step == seq.prefix_cache.last_decode_save_step
-                             or get_decode_save_step(seq, pending.step, pending.step) == pending.step)):
-                    replays.append(_ReplayCheckpoint(seq, seq.input_end_pos, pending.step, int(seq.logical_state),
-                                                     pending.node.state_checkpoint.generation))
+                if self.store_last_only:
+                    replay = _replay_checkpoint(seq)
+                    if replay is not None:
+                        replays.append(replay)
                 if inputs.is_chunk and not inputs.is_last_chunk:
                     continue
             if inputs is not None and inputs.is_decoding:
@@ -171,35 +188,32 @@ class DecodeCheckpointCoordinator:
         checkpoints = self.block_trie.state_checkpoints
         try:
             for replay in replays:
-                seq, step = replay.seq, replay.step
-                if (seq.input_end_pos == replay.input_end_pos and seq.logical_state == replay.source
-                        and step <= seq.num_history_ids
-                        and step + seq._seq_meta.prefix_cache_token_lookahead <= seq.num_valid_ids):
-                    checkpoints.track_deferred_decode(seq, step, expected_generation=replay.generation)
+                if _is_accepted(replay):
+                    checkpoints.track_deferred_decode(replay.seq, replay.step, expected_generation=replay.generation)
             for snapshot in snapshots:
-                seq, step = snapshot.seq, snapshot.step
-                accepted = (bool(mask) and mask[snapshot.copy_index]
-                            and seq.input_end_pos == snapshot.input_end_pos and seq.logical_state == snapshot.source
-                            and step <= seq.num_history_ids
-                            and step + seq._seq_meta.prefix_cache_token_lookahead <= seq.num_valid_ids)
-                if accepted:
-                    reference = snapshot.reference
-                    if snapshot.local_slot >= 0:
-                        if reference is None:
-                            self.block_trie.allocate(seq, token_limit=step)
-                            if checkpoints.publish_decode_snapshot(seq, step, snapshot.local_slot):
-                                snapshot.local_slot = -1
-                        elif checkpoints.publish_decode_snapshot(seq, step, reference):
-                            # Publication transferred the reservation to the trie. Store acquires its independent
-                            # reader from that immutable unit before any later dispatch can change the node.
-                            reference = seq.prefix_cache.decode_checkpoint_node.state_checkpoint.state_reference
-                        if self.store_last_only:
-                            checkpoints.track_deferred_decode(seq, step)
-                    if snapshot.store_slot >= 0 and self._queue_save(seq, step, snapshot.store_slot, reference):
-                        snapshot.store_slot = -1
+                if mask and mask[snapshot.copy_index] and _is_accepted(snapshot):
+                    self._publish_snapshot(snapshot)
         finally:
             for snapshot in snapshots:
                 self._release(snapshot)
+
+    def _publish_snapshot(self, snapshot: _Snapshot) -> None:
+        """Transfer accepted slots to the trie and any immediate Store save."""
+        seq, step = snapshot.seq, snapshot.step
+        checkpoints = self.block_trie.state_checkpoints
+        reference = snapshot.reference
+        if snapshot.local_slot >= 0:
+            if reference is None:
+                self.block_trie.allocate(seq, token_limit=step)
+                if checkpoints.publish_decode_snapshot(seq, step, snapshot.local_slot):
+                    snapshot.local_slot = -1
+            elif checkpoints.publish_decode_snapshot(seq, step, reference):
+                # The trie now owns the compact unit. Store takes its own reader.
+                reference = seq.prefix_cache.decode_checkpoint_node.state_checkpoint.state_reference
+            if self.store_last_only:
+                checkpoints.track_deferred_decode(seq, step)
+        if snapshot.store_slot >= 0 and self._queue_save(seq, step, snapshot.store_slot, reference):
+            snapshot.store_slot = -1
 
     def save_last(self, seq: SchedulerSequence) -> None:
         """Queue the completed turn after publishing its last accepted
