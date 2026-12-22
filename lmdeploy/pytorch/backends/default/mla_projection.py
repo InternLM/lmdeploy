@@ -128,6 +128,16 @@ class _RecordIndexState:
     for (a)/(b), which serving never does to a live decode row. Set
     ``NCP_IDX_CACHE_VERIFY=1`` to assert warm columns against a from-scratch
     rebuild every step (host sync; tests/diagnosis only).
+
+    WARNING: this cache is **disabled by default** (``NCP_IDX_CACHE_DISABLE``
+    defaults to True). The active-row assumption is violated by NCP's
+    Predictor clock: the requests crossing a four-token pooling boundary can
+    change between decode steps while their per-row concept-history totals
+    still grow by exactly one (e.g. row 0 is request A at step 1 and request B
+    at step 2). Reuse then mixes A's cached slots with B's page table. Keep
+    this opt-in path off until request identity and page-table consistency
+    can be validated without host sync (and before enabling for graph
+    replay, where the captured scatter cannot re-validate rows either).
     """
 
     __slots__ = ('idx', 'last_totals', 'updated_meta', 'captured')

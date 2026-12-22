@@ -607,3 +607,52 @@ def test_record_index_cache_disable_and_rebuild_fallback(monkeypatch):
     _patch_idx_cache_envs(monkeypatch)
     assert _decode_idx_state(blocks, torch.tensor([7, 3], dtype=torch.int64), page_size,
                              [7], object(), False, 0) is None
+
+
+def test_mla_decode_index_cache_disabled_by_default_across_concept_steps(monkeypatch):
+    from lmdeploy.pytorch import envs as _envs
+    from lmdeploy.pytorch.backends.default import mla_projection as default_mla
+
+    # Regression for the Predictor/concept clock: active requests can change
+    # between decode steps while their per-row concept histories still grow by
+    # exactly one. Cross-step index reuse must be off by default, so step 2
+    # reads request B's page table instead of stale request A indices.
+    assert _envs.ncp_idx_cache_disable is True
+
+    g = torch.Generator().manual_seed(17)
+    heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora = 2, 4, 4, 4, 8, 16, 8
+    w = _mla_weights(g, heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora)
+    op = DefaultMLAProjectionImpl()
+    page_size, npages = 4, 8
+    pages0 = (torch.randn(npages, page_size, 1, rank + pos_dim, generator=g) * 0.1).bfloat16()
+    scales0 = torch.rand(npages, page_size, heads, generator=g)
+    key_weight = w.kv_up.view(heads, qk_dim + v_dim, rank)[:, :qk_dim].contiguous()
+    inv_freq = torch.rand(pos_dim // 2, generator=g)
+    factor = 1.346
+
+    def hrand(seed, *shape):
+        return (torch.randn(*shape, generator=torch.Generator().manual_seed(seed)) * 0.1).bfloat16()
+
+    q_a, k_a = hrand(101, 1, hidden), hrand(102, 1, hidden)
+    q_b, k_b = hrand(201, 1, hidden), hrand(202, 1, hidden)
+    blocks_a = torch.tensor([[0, 1]], dtype=torch.int32)
+    blocks_b = torch.tensor([[2, 3]], dtype=torch.int32)
+
+    def run_two_steps(cache_disabled):
+        default_mla._IDX_STATE_REGISTRY.clear()
+        monkeypatch.setattr(_envs, 'ncp_idx_cache_disable', cache_disabled, raising=False)
+        pages, scales = pages0.clone(), scales0.clone()
+        meta_a = SimpleNamespace(block_offsets=blocks_a, kv_seqlens=torch.tensor([2], dtype=torch.int32))
+        op.forward_compact(q_a, k_a, torch.tensor([1]), inv_freq, factor, w, key_weight,
+                           pages, scales, meta_a, (1,), (1,))
+        meta_b = SimpleNamespace(block_offsets=blocks_b, kv_seqlens=torch.tensor([3], dtype=torch.int32))
+        return op.forward_compact(q_b, k_b, torch.tensor([2]), inv_freq, factor, w, key_weight,
+                                  pages, scales, meta_b, (2,), (1,))
+
+    # Default configuration (cache disabled) and explicit disabled reference
+    # must read B's page-table slots in step 2.
+    default_out = run_two_steps(_envs.ncp_idx_cache_disable)
+    reference_out = run_two_steps(True)
+    torch.testing.assert_close(default_out, reference_out, rtol=0, atol=0)
+    monkeypatch.setattr(_envs, 'ncp_idx_cache_disable', True, raising=False)
+    default_mla._IDX_STATE_REGISTRY.clear()

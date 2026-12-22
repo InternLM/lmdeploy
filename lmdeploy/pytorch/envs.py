@@ -127,7 +127,10 @@ with set_envs():
     ncp_gdn_chunk_prefill = env_to_bool('NCP_GDN_CHUNK_PREFILL', True)
     ncp_mla_prefill_vect = env_to_bool('NCP_MLA_PREFILL_VECT', True)
     ncp_graph_window = env_to_int('NCP_GRAPH_WINDOW', 2048)
-    ncp_idx_cache_disable = env_to_bool('NCP_IDX_CACHE_DISABLE', False)
+    # Cross-step MLA record-index cache: disabled by default until request
+    # identity and page-table consistency can be validated (Predictor rows
+    # may switch active requests while per-row totals still grow by one).
+    ncp_idx_cache_disable = env_to_bool('NCP_IDX_CACHE_DISABLE', True)
     ncp_idx_cache_verify = env_to_bool('NCP_IDX_CACHE_VERIFY', False)
     ncp_idx_min_window = env_to_int('NCP_IDX_MIN_WINDOW', 0)
     ncp_graph_debug = env_to_bool('NCP_GRAPH_DEBUG', False)
