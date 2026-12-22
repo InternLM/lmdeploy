@@ -293,9 +293,14 @@ def test_tilelang_sparse_decode_uses_flat_bf16_cache_view(monkeypatch):
     args = impl._tilelang_sparse_mla_forward.call_args.args
     kernel_query, storage_k, indices, scale = args
     assert kernel_query is query
-    assert storage_k.shape == (96, 1, 576)
+    # Zero-copy page-major view: index_stride=64 aligned rows.
+    block_stride, token_stride = k_cache.stride()[:2]
+    last_token_offset = 2 * block_stride + 31 * token_stride
+    assert storage_k.shape == (last_token_offset // 64 + 1, 1, 576)
+    assert storage_k.stride() == (64, *k_cache.stride()[2:])
     assert storage_k.untyped_storage().data_ptr() == k_cache.untyped_storage().data_ptr()
-    expected = torch.tensor([[[32, 1, -1]], [[64, 65, 0]]])
+    # Page-major offsets in index_stride units: block row 288, token row 9.
+    expected = torch.tensor([[[288, 9, -1]], [[576, 585, 0]]])
     assert torch.equal(indices, expected)
     assert scale == impl.scale
     assert output.shape == (2, 8, 512)
