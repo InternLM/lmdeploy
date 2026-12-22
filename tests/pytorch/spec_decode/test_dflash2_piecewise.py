@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, SpeculativeConfig
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.cuda import attention, kpool
 from lmdeploy.pytorch.backends.cuda.graph_runner import piecewise, runner
@@ -16,6 +16,7 @@ from lmdeploy.pytorch.backends.cuda.step_metadata import CudaStepMetaPlan
 from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, SSMStateCapacity
 from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 from lmdeploy.pytorch.models import glm5_next
 from lmdeploy.pytorch.spec_decode import config as spec_config
 
@@ -52,6 +53,21 @@ def test_target_opt_in(config, enabled):
     assert config['cache_config'].cudagraph_capture_batch_sizes == result.cache_config.cudagraph_capture_batch_sizes
 
 
+@pytest.mark.parametrize('transfer,allowed', [
+    (None, True),
+    ({}, True),
+    (KVTransferConfig(), True),
+    ({'kv_connector': 'MooncakeStoreConnector', 'kv_role': 'kv_both'}, False),
+], ids=['none', 'empty-dict', 'empty-config', 'active-store'])
+def test_piecewise_kv_transfer(config, transfer, allowed):
+    engine = replace(config['engine_config'], enable_prefix_caching=True, kv_transfer_config=transfer)
+    config['engine_config'] = engine
+    config['cache_config'] = ConfigBuilder.build_cache_config(engine)
+    with nullcontext() if allowed else pytest.raises(ValueError, match='piecewise'):
+        spec_config.build_specdecode_config(**config)
+    assert config['cache_config'].dflash2_piecewise is allowed
+
+
 @pytest.mark.parametrize('owner,field,value,error', [
     ('engine', 'device_type', 'cpu', 'piecewise'),
     ('engine', 'eager_mode', True, 'piecewise'),
@@ -62,8 +78,6 @@ def test_target_opt_in(config, enabled):
     ('cache', 'enable_prefix_caching', False, 'piecewise'),
     ('cache', 'num_cpu_blocks', 1, 'paging'),
     ('cache', 'role', EngineRole.Prefill, 'PD'),
-    ('cache', 'kv_transfer_config', SimpleNamespace(is_kv_transfer_instance=True,
-                                                   kv_connector='MooncakeStoreConnector'), 'piecewise'),
     ('dist', 'moe_tp', 2, 'piecewise'),
     ('dist', 'dcp', 2, 'dcp'),
     ('speculative', 'num_speculative_tokens', 3, 'piecewise'),

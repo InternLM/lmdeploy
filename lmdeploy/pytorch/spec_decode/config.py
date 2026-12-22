@@ -94,7 +94,8 @@ def build_specdecode_config(target_model,
             if not _enable_fa3(False, False, 1, head_dim):
                 raise ValueError('DFlash2 requires verified draft FA3; target DSA is independent.')
             transfer = cache_config.kv_transfer_config
-            if (transfer is not None and transfer.is_kv_transfer_instance and not cache_config.use_mooncake_store
+            transfer_enabled = transfer is not None and transfer.is_kv_transfer_instance
+            if (transfer_enabled and not cache_config.use_mooncake_store
                     or cache_config.role != EngineRole.Hybrid):
                 raise ValueError('DFlash2 PD disaggregation is not supported.')
             if (dist_config.dp > 1 or dist_config.ep > 1
@@ -108,7 +109,7 @@ def build_specdecode_config(target_model,
                 if engine_config.piecewise_cudagraph_max_tokens is not None:
                     if (engine_config.device_type != 'cuda' or engine_config.eager_mode
                             or engine_config.enable_return_routed_experts or engine_config.moe_backend != 'default'
-                            or not cache_config.enable_prefix_caching or transfer is not None
+                            or not cache_config.enable_prefix_caching or transfer_enabled
                             or (dist_config.dp, dist_config.attn_tp, dist_config.ep) != (4, 2, 8)
                             or dist_config.dcp != 1 or dist_config.moe_tp != 1
                             or speculative_config.num_speculative_tokens != 7):
