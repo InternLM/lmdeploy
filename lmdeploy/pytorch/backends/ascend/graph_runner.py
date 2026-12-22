@@ -536,12 +536,16 @@ class AscendGraphRunner(GraphRunner):
                 is_mla=self.is_mla,
             )
             is_warmup = is_preparing_prefill()
-            runner.capture(**kwargs)
+            output = runner.capture(**kwargs)
             self._runner_map[graph_key] = runner
             if _GRAPH_DEBUG:
                 logger.info(f'AscendGraphRunner capture key={graph_key} warmup_phase={is_warmup}')
-        else:
-            runner = self._runner_map[graph_key]
+            # The capture warmup forward has already advanced stateful model
+            # state (e.g. NCP GDN recurrent state) once. Return its output
+            # directly so the first call does not replay the graph and apply
+            # the state update a second time (mirrors the CUDA runner).
+            return output
+        runner = self._runner_map[graph_key]
         if _GRAPH_DEBUG:
             logger.info(f'AscendGraphRunner forward key={graph_key}')
         output = runner.forward(**kwargs)
