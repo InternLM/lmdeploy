@@ -384,13 +384,13 @@ def choose_budget(stale, available, draft_ms, verify_ms):
     return _budget_pair(_expected_tokens(stale, available), len(stale), draft_ms, verify_ms)[0]
 
 
-def _mixed_budget(expected, batch, draft_ms, verify_ms, overhead_ms, native_ms):
+def _mixed_budget(expected, batch, draft_ms, verify_ms, native_ms):
     """Price one local decode in a mixed prefill/decode round.
 
     Mixed rounds have no shared decode graph or EP refill. Only an actual full block can use the native layout. Use the
-    warmup timings as estimates for both layouts and keep the measured shared prefill time.
+    warmup timings for both layouts without charging other replicas' prefill work to the decode budget.
     """
-    common = draft_ms[batch] + overhead_ms
+    common = draft_ms[batch]
     costs = common + verify_ms[batch:batch + expected.size]
     if native_ms is not None:
         costs[-1] = common + native_ms
@@ -593,24 +593,6 @@ class DecodeTiming:
         self.packed_overheads = {}
         self.native_replays = {}
         self.route_streak = {}
-        self.mixed_previous = None
-        self.mixed_samples = deque(maxlen=31)
-
-    def observe_mixed(self, mixed, device_ms, now):
-        """Charge a decoding replica the shared prefill work it waits for.
-
-        Observe the preceding round at the existing metadata gather. Pure prefill, idle polls and client think time are
-        never training samples. This is a separate cost from the pure-decode launch overhead.
-        """
-        if self.mixed_previous is not None:
-            start, cost = self.mixed_previous
-            self.mixed_samples.append((now-start)*1000-cost)
-        self.mixed_previous = (now, device_ms) if mixed else None
-
-    def mixed_overhead(self):
-        if len(self.mixed_samples) < 7:
-            return 0.
-        return max(0., median(self.mixed_samples))
 
     def _observe_route(self, key, native):
         """Retire a missing layout's stale quote after sustained use of its
@@ -963,8 +945,7 @@ class PackedVerification:
                 # prefills. Publish that alternative with the ordinary vote;
                 # do not add a collective or inspect current draft draws.
                 native = self.native_live.get((False, batch)) if can_fill else None
-                plan.mixed_budget = _mixed_budget(expected, batch, self.draft, self.target[False, capacity],
-                                                   self.timing.mixed_overhead(), native)
+                plan.mixed_budget = _mixed_budget(expected, batch, self.draft, self.target[False, capacity], native)
             else:
                 plan.mixed_budget = 0
 
@@ -1121,17 +1102,6 @@ class PackedBatch:
             self.full_block = bool(active.any() and ((tokens == full) | ~active).all())
             if self.full_block:
                 tokens = np.where(decoding, full, tokens)
-        if self.policy.timing is not None:
-            mixed = bool(active.any() and (~decoding & ~idle).any())
-            cost = 0.
-            if mixed:
-                largest = int(batches[active].max())
-                capacity = padded_tokens(self.policy.batches, largest)
-                physical = int(tokens[active].max())
-                target = (self.policy.native_live.get((False, largest), self.policy.native.get((False, capacity)))
-                          if self.full_block else self.policy.target[False, capacity][physical])
-                cost = self.policy.draft[largest] + target
-            self.policy.timing.observe_mixed(mixed, cost, time.perf_counter())
         if not global_decode and active[self.rank]:
             # In eager mixed execution each TP group owns its query layout.
             # Preserve the agreed EP counts even if a peer has a shorter

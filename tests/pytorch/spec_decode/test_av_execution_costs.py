@@ -57,24 +57,28 @@ def test_packed_midpoints_do_not_change_native_or_custom_graphs():
     assert runner._packed_shape(context, 52) == (16, 56)
 
 
-def test_mixed_cost_observes_only_preceding_shared_prefill_rounds():
-    timing = DecodeTiming()
-    now = 0.
-    for _ in range(7):
-        timing.observe_mixed(True, 20., now)
-        now += .42
-        timing.observe_mixed(False, 0., now)
-        now += 3.  # pure prefill, decode or client time is not charged
-    assert timing.mixed_overhead() == pytest.approx(400.)
-    assert timing.overhead((False, 16)) == 0.
-    # Idle polls reset the pending measurement rather than train on idle time.
-    timing.observe_mixed(True, 20., now)
-    timing.mixed_previous = None
-    timing.observe_mixed(False, 0., now+1000.)
-    assert timing.mixed_overhead() == pytest.approx(400.)
+def test_mixed_vote_uses_device_prices_even_after_large_dp_waits():
+    policy = PackedVerification(8)
+    policy.batches = (1,)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.draft = np.ones(2)
+    policy.target[False, 1] = np.arange(9, dtype=float)
+    policy.timing = DecodeTiming()
+    inputs = make_dummy_inputs(1, 8, True)
+    inputs.is_dummy = False
+    prior = np.full((1, 7), .6)
+    confidence = SimpleNamespace(budget_inputs=lambda _: (prior, np.array([7])))
+    extra = SimpleNamespace(draft_confidence=confidence, draft_features=torch.ones(1, 7))
+    agent = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(attn_tp=1, dp=2))
+    stop = SimpleNamespace(num_appendable_ids=torch.tensor([8]))
+    for i in range(16):
+        policy.timing.update((False, 1), 20., i * .42, tokens=2)
+        plan = policy.prepare(agent, inputs, extra, stop)
+        assert plan.mixed_budget == 1
+        assert plan.limit == 7
 
 
-def test_shared_prefill_cost_amortizes_useful_drafts_without_forcing_full_k():
+def test_local_budget_can_price_replay_overhead_without_forcing_full_k():
     expected = np.array([1., 1.6, 1.8, 1.85])
     draft, target = np.ones(2), np.array([0., 1., 2., 3., 4.])
     assert _budget_pair(expected, 1, draft, target)[0] == 1
@@ -88,9 +92,9 @@ def test_mixed_budget_charges_native_only_at_full_width():
     expected = np.array([1., 1.6, 1.8, 1.85])
     draft = np.ones(2)
     target = np.array([0., 1., 2., 3., 4.])
-    assert _mixed_budget(expected, 1, draft, target, 0., None) == 1
-    assert _mixed_budget(expected, 1, draft, target, 0., 2.) == 3
-    assert _mixed_budget(expected, 1, draft, target, 400., 90.) == 2
+    assert _mixed_budget(expected, 1, draft, target, None) == 1
+    assert _mixed_budget(expected, 1, draft, target, 2.) == 3
+    assert _mixed_budget(expected, 1, draft, target, 90.) == 1
     assert target.tolist() == [0., 1., 2., 3., 4.]
 
 
@@ -152,7 +156,7 @@ def test_mixed_vote_and_native_eager_layout_preserve_capped_requests(capped):
     assert (actual is inputs) is (not capped)
     assert meta.num_tokens.tolist() == [24-int(capped), 8192, 1 if capped else 8, 1 if capped else 8]
     assert plan.layout.verified.tolist() == caps.tolist()
-    assert policy.timing.mixed_previous is not None
+    assert policy.timing.previous is None
     restored = plan.restore(actual)
     assert (extra.verification_layout is None) is (not capped)
     assert restored.input_ids.shape == (1, 24)
@@ -208,7 +212,6 @@ def test_common_dp_wait_never_increases_local_pure_decode_budget(shared):
         now += (15. + shared + native * 3.) / 1000
     assert timing.route_costs(key) == pytest.approx((0., 3.))
     assert timing.route_costs((False, 8)) == (0., 0.)
-    assert timing.mixed_overhead() == 0.
 
 
 @pytest.mark.parametrize('common', [0., 12.])

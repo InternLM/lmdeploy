@@ -987,7 +987,6 @@ class BaseModelAgent:
         if is_all_dummy:
             if verification is not None and verification.policy.timing is not None:
                 verification.policy.timing.previous = None
-                verification.policy.timing.mixed_previous = None
             return None, is_all_sleeping
 
         if verification is not None:
