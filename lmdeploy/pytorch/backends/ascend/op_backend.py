@@ -536,13 +536,26 @@ class AscendOpsBackend(DefaultOpsBackend):
             is_graph = cls.enable_graph and global_is_decoding and (is_decoding or is_multi_token_decoding)
             if is_graph:
                 max_tokens_across_dp = math.ceil(max_tokens_across_dp / tp_size) * tp_size
+            hf_config = getattr(step_context.model_config, 'hf_config', None)
+            if (not global_is_decoding and dp_size == 1 and tp_size == ep_size and SocVersion.is_A3()
+                    and getattr(hf_config, 'model_type', None) == 'glm5_next'):
+                rows = math.ceil(max_tokens_across_dp / tp_size)
+                if rows <= 512 and os.getenv('LMDEPLOY_ASCEND_PREFILL_MC2') == '1':
+                    return AscendMoECommType.MC2
+                if (ep_size == 8 and rows <= 1024 and os.getenv('LMDEPLOY_ASCEND_FUSED_MOE') == '1'
+                        and os.getenv('LMDEPLOY_ASCEND_MEGA_MOE') in ('cann', 'ascendc')):
+                    try:
+                        from cann_ops_transformer.ops import get_symm_buffer_for_mega_moe, mega_moe  # noqa: F401
+                    except ImportError:
+                        return AscendMoECommType.ALLTOALL
+                    return AscendMoECommType.MEGA
             return _select_ep_dispatch(max_tokens_across_dp, mc2_token_capacity, dp_size * tp_size, global_is_decoding)
 
         def get_pad_info(
             actual_tokens_current_rank, padded_tokens_current_rank, max_tokens_across_dp, tp_size, moe_comm_type
         ):
             x_active_mask = None
-            if moe_comm_type == AscendMoECommType.MC2:
+            if moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA):
                 padded_size = math.ceil(max_tokens_across_dp / tp_size) * tp_size
                 pad_size = padded_size - padded_tokens_current_rank
                 x_active_mask = torch.ones(
