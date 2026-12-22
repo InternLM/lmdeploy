@@ -31,6 +31,7 @@ class AscendGatedDeltaMeta(GatedDeltaMeta):
         self.spec_state_offsets = getattr(attn_metadata, 'spec_state_offsets', None)
         self.cache_seqlens = getattr(attn_metadata, 'cache_seqlens', None)
         self.state_ids = state_ids.clamp(0)
+        self.kda_live_lengths = getattr(attn_metadata, 'kv_seqlens', None)
         self.conv_state_indices = self.state_ids.to(torch.int32)
 
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable, Sequence
 from functools import partial
@@ -902,9 +903,17 @@ class Glm5NextLinearAttention(nn.Module):
         norm_gate = norm_gate.unflatten(-1,
                                         (self.local_num_heads, self.head_dim))
         output_shape = core_output.shape
-        core_output = self.o_norm(core_output.reshape(-1, self.head_dim),
-                                  norm_gate.reshape(-1, self.head_dim))
-        core_output = core_output.view(output_shape).flatten(-2, -1)
+        normalized = None
+        if (core_output.device.type == 'npu'
+                and os.getenv('LMDEPLOY_ASCEND_KDA_GATED_PREFILL') == '1'
+                and not kda_metadata.is_decoding and not kda_metadata.is_multi_token_decoding):
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_gated_prefill import gated_rms_norm_prefill
+
+            normalized = gated_rms_norm_prefill(core_output, norm_gate, self.o_norm.weight, self.o_norm.eps)
+        if normalized is None:
+            normalized = self.o_norm(core_output.reshape(-1, self.head_dim),
+                                     norm_gate.reshape(-1, self.head_dim))
+        core_output = normalized.view(output_shape).flatten(-2, -1)
         return self.o_proj(core_output)
 
 

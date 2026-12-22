@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import os
 from typing import Any
 
 import torch
@@ -111,6 +112,82 @@ class AscendKdaImpl(KdaImpl):
                 return
         recurrent_state[state_ids, write_slots] = final_state
 
+    def _ascendc_conv_mtp(self, mixed_qkv, raw_gate, raw_beta, conv_weight, conv_bias,
+                          a_log, dt_bias, conv_state, recurrent_state, metadata,
+                          num_heads, head_dim, lower_bound):
+        if (not metadata.is_multi_token_decoding or mixed_qkv.device.type != 'npu'
+                or getattr(recurrent_state, 'ndim', None) != 5 or num_heads not in (8, 16, 32) or head_dim != 128
+                or lower_bound != -5.0 or conv_bias is not None
+                or not isinstance(recurrent_state, torch.Tensor)
+                or recurrent_state.dtype != torch.float32
+                or not isinstance(conv_state, torch.Tensor) or conv_state.ndim != 3
+                or conv_state.dtype != torch.bfloat16
+                or mixed_qkv.ndim != 3 or mixed_qkv.shape[0] != 1
+                or mixed_qkv.dtype != torch.bfloat16
+                or raw_gate.dtype != torch.bfloat16 or raw_beta.dtype != torch.bfloat16
+                or a_log.dtype != torch.float32 or dt_bias.dtype != torch.float32
+                or not all(t.is_contiguous() for t in (mixed_qkv, raw_gate, raw_beta,
+                                                        a_log, dt_bias))):
+            return None
+
+        history = metadata.cache_seqlens
+        live = getattr(metadata, 'kda_live_lengths', None)
+        cu = metadata.cu_seqlens
+        ids = metadata.conv_state_indices
+        if any(t is None or t.dtype != torch.int32 or not t.is_contiguous()
+               for t in (history, live, cu, ids)):
+            return None
+
+        flat, row_stride = _flat_state(recurrent_state)
+        requests = metadata.state_ids.numel()
+        tokens = mixed_qkv.size(1)
+        channels = num_heads * head_dim
+        if (flat is None or flat.shape[1:] != (num_heads, head_dim, head_dim)
+                or flat.stride()[1:] != (head_dim * head_dim, head_dim, 1)
+                or not requests or not tokens or tokens % requests
+                or mixed_qkv.size(-1) != 3 * channels
+                or raw_gate.numel() != tokens * channels or raw_beta.numel() != tokens * num_heads
+                or a_log.numel() != num_heads or dt_bias.numel() != channels
+                or cu.shape != (requests + 1,)
+                or any(t.shape != (requests,) for t in (history, live, ids))):
+            return None
+
+        steps = tokens // requests
+        ring = recurrent_state.size(1)
+        conv_stride, token_stride, channel_stride = conv_state.stride()
+        if (not 1 <= steps <= 4 or steps > ring or conv_state.size(1) < steps + 3
+                or conv_state.size(2) != 3 * channels or channel_stride != 1
+                or token_stride < 3 * channels or conv_stride < conv_state.size(1) * token_stride
+                or token_stride % 16 or conv_stride % 16 or conv_stride > 2**31 - 1
+                or conv_weight.dtype not in (torch.bfloat16, torch.float32)
+                or conv_weight.size(-1) != 4 or conv_weight.numel() != 3 * channels * 4):
+            return None
+
+        slots = getattr(metadata, 'kda_window_slots', None)
+        key = (row_stride, ring, steps)
+        if slots is None or slots[0] != key:
+            table = _window_slots(metadata.state_ids.long(), history, row_stride, ring, steps)
+            slots = metadata.kda_window_slots = (key, table)
+        writes, reads, _ = slots[1]
+        if (writes.shape != (requests, steps) or reads.shape != (requests,)
+                or writes.dtype != torch.int64 or reads.dtype != torch.int64
+                or not writes.is_contiguous() or not reads.is_contiguous()):
+            return None
+
+        from lmdeploy.pytorch.kernels.ascend.ascendc.mega_kda import recurrent_decode
+
+        weights = self.conv._weight_2d(conv_weight).t().contiguous()
+        try:
+            result = recurrent_decode(
+                mixed_qkv, raw_gate.view(1, tokens, num_heads, head_dim),
+                raw_beta.view(1, tokens, num_heads), a_log.view(num_heads), dt_bias.view(num_heads, head_dim),
+                cu, reads, writes, flat, lower_bound, tile_v=128, live_lengths=live,
+                conv=(weights, conv_state, ids, history))
+        except (OSError, AttributeError, ValueError):
+            # Library load, symbol and layout checks all precede launch.
+            return None
+        return result
+
     def forward(
         self,
         mixed_qkv,
@@ -127,6 +204,13 @@ class AscendKdaImpl(KdaImpl):
         head_dim,
         lower_bound,
     ):
+        if os.getenv('LMDEPLOY_ASCEND_MEGA_KDA') == '1':
+            result = self._ascendc_conv_mtp(
+                mixed_qkv, raw_gate, raw_beta, conv_weight, conv_bias,
+                a_log, dt_bias, conv_state, recurrent_state, metadata,
+                num_heads, head_dim, lower_bound)
+            if result is not None:
+                return result
         mixed_qkv = self.conv.forward(mixed_qkv, conv_weight, conv_bias, conv_state, metadata, activation='silu')
         q, k, v = mixed_qkv.split(num_heads * head_dim, dim=-1)
         q = self._heads(q, num_heads, head_dim)
