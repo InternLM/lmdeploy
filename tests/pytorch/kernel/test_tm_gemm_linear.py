@@ -1,26 +1,28 @@
 # Copyright (c) Shanghai AI Laboratory. All rights reserved.
 """Tests for the TurboMind GEMM W4A16 linear route.
 
-All cases run on tiny random weights; no real checkpoint is needed. The registry needs a CUDA device, so registry-backed
-cases skip without one.
+Only native kernel tests require CUDA and a TurboMind build.
 """
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from lmdeploy import turbomind
-
-if not turbomind.is_available():
-    pytest.skip('TurboMind is not built', allow_module_level=True)
-
 import lmdeploy.pytorch.envs as envs
+from lmdeploy import turbomind
 from lmdeploy.pytorch.backends.awq_modules import LinearW4A16BuildSpec
+from lmdeploy.pytorch.backends.cuda import tm_gemm_modules, tm_probe
 from lmdeploy.pytorch.backends.cuda.awq_modules import AwqLinearW4A16Impl
 from lmdeploy.pytorch.backends.cuda.tm_gemm_modules import TurbomindGemmW4A16Impl, _build_linear_tm_gemm
 from lmdeploy.pytorch.backends.tm_gemm_modules import LinearTmGemmBuildSpec
 
-cuda_required = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+cuda_required = pytest.mark.skipif(
+    not turbomind.is_available() or not torch.cuda.is_available(), reason='requires TurboMind and CUDA'
+)
 
 SUPPORTED = dict(in_features=512, out_features=256, w_bit=4, group_size=128)
 UNSUPPORTED = dict(in_features=512, out_features=254, w_bit=4, group_size=128)
@@ -47,9 +49,7 @@ def _softmax_kl(a, b):
 
 def _supported_on_device(k, n, group_size=128):
     """Whether the registry probe accepts the shape on this device."""
-    from lmdeploy.pytorch.backends.cuda.tm_probe import turbomind_support_reason
-
-    return turbomind_support_reason(k, n, 4, group_size, torch.float16) is None
+    return tm_probe.turbomind_support_reason(k, n, 4, group_size, torch.float16) is None
 
 
 def _fusion_available():
@@ -110,6 +110,75 @@ def test_s1_dual_path_matches_triton(k, n, m):
 # ---------------------------------------------------------------------------
 # gate/up fusion.
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def get_weight_plan(monkeypatch):
+    """Stub the native registry while exercising the real probe and cache."""
+    from lmdeploy.turbomind import linear
+
+    executor = Mock()
+    executor.get_weight_plan.return_value.shape_constraints = ((16, 16), (16, 8))
+    monkeypatch.setattr(tm_probe, '_PLAN_CONSTRAINTS_CACHE', {})
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(turbomind, '_tm', Mock())
+    monkeypatch.setattr(linear, 'get_linear', lambda: executor)
+    monkeypatch.setitem(sys.modules, 'lmdeploy.turbomind.weight_format', SimpleNamespace(AWQFormat=Mock()))
+    return executor.get_weight_plan
+
+
+def test_probe_silu_gate_up_alignment(get_weight_plan):
+    """Dense and fused probes cache separate constraints across widths."""
+    gate_up = get_weight_plan.return_value._impl.gate_up
+    gate_up.return_value = 16
+    assert tm_probe.turbomind_support_reason(512, 24, 4, 128) is None
+    gate_up.assert_not_called()
+
+    reason = tm_probe.turbomind_support_reason(512, 24, 4, 128, fusion_type='silu')
+    assert 'gate/up block 16' in reason
+    assert tm_probe.turbomind_support_reason(512, 32, 4, 128, fusion_type='silu') is None
+    assert get_weight_plan.call_count == 2
+    assert get_weight_plan.call_args.kwargs['fusion_type'] == 'silu'
+    gate_up.assert_called_once_with(turbomind._tm.ActivationType.kSilu, 0)
+
+
+@pytest.mark.parametrize('block', [0, None])
+def test_probe_rejects_unsupported_silu_block(get_weight_plan, block):
+    get_weight_plan.return_value._impl.gate_up.return_value = block
+    reason = tm_probe.turbomind_support_reason(**SUPPORTED, fusion_type='silu')
+    assert 'cannot represent SiLU fusion' in reason
+
+
+@pytest.mark.parametrize('error', [AttributeError, NotImplementedError])
+def test_probe_reports_silu_query_failure(get_weight_plan, error):
+    get_weight_plan.return_value._impl.gate_up.side_effect = error('gate_up unavailable')
+    reason = tm_probe.turbomind_support_reason(**SUPPORTED, fusion_type='silu')
+    assert 'cannot query SiLU gate/up support: gate_up unavailable' in reason
+
+
+def test_probe_reports_missing_silu_impl(get_weight_plan):
+    get_weight_plan.return_value = SimpleNamespace()
+    reason = tm_probe.turbomind_support_reason(**SUPPORTED, fusion_type='silu')
+    assert 'cannot query SiLU gate/up support' in reason
+    assert '_impl' in reason
+
+
+def test_probe_rejects_unsupported_fusion():
+    reason = tm_probe.turbomind_support_reason(**SUPPORTED, fusion_type='gelu')
+    assert 'unsupported fusion_type' in reason
+
+
+def test_probe_reports_plan_rejection(get_weight_plan):
+    get_weight_plan.side_effect = NotImplementedError
+    reason = tm_probe.turbomind_support_reason(**SUPPORTED, fusion_type='silu')
+    assert 'no GEMM family accepts' in reason
+
+
+def test_probe_propagates_plan_key_error(get_weight_plan):
+    get_weight_plan.side_effect = KeyError('dtype mapping')
+    with pytest.raises(KeyError, match='dtype mapping'):
+        tm_probe.turbomind_support_reason(**SUPPORTED, fusion_type='silu')
 
 
 @cuda_required
@@ -240,6 +309,34 @@ def test_hot_update_syncs_and_repacks():
     assert torch.equal(out_first, out_second)
 
 
+@pytest.mark.parametrize('input_dtype', [torch.float16, torch.bfloat16], ids=['fp16', 'bf16'])
+@pytest.mark.parametrize('plan, scale_dtype, compute_dtype', [
+    (SimpleNamespace(_dtype=torch.bfloat16), torch.float16, torch.bfloat16),
+    (SimpleNamespace(_dtype=torch.float16), torch.bfloat16, torch.float16),
+    (SimpleNamespace(), torch.bfloat16, torch.bfloat16),
+    (SimpleNamespace(_dtype=None), torch.bfloat16, torch.bfloat16),
+], ids=['bf16_plan', 'fp16_plan', 'missing_dtype', 'none_dtype'])
+def test_forward_uses_compute_dtype(monkeypatch, input_dtype, plan, scale_dtype, compute_dtype):
+    """Restore the input dtype before all-reduce and return."""
+    linear = Mock(side_effect=lambda x, weight, exec_plan: (x, None))
+    linear.get_weight_plan.return_value = plan
+    all_reduce = Mock()
+    monkeypatch.setattr(tm_gemm_modules.dist, 'all_reduce', all_reduce)
+    scales = torch.ones(1, 16, dtype=scale_dtype)
+    channel = (lambda: linear, Mock())
+    monkeypatch.setattr(tm_gemm_modules, '_load_turbomind_channel', lambda: (channel, None))
+    monkeypatch.setattr(torch.cuda, 'current_stream', Mock())
+    monkeypatch.setattr(torch.cuda, 'Event', Mock())
+
+    impl = TurbomindGemmW4A16Impl(16, 16, 16)
+    impl.update_weights(None, scales, None)
+    out = impl.forward(torch.ones(2, 16, dtype=input_dtype), None, scales, None, all_reduce=True)
+    assert linear.call_args.args[0].dtype == compute_dtype
+    all_reduce.assert_called_once()
+    assert all_reduce.call_args.args[0].dtype == input_dtype
+    assert out.dtype == input_dtype
+
+
 @cuda_required
 def test_forward_converts_non_fp16_activations():
     """Non-fp16 activations keep the AWQ Triton contract: fp16 compute in,
@@ -325,6 +422,20 @@ def test_builder_auto_falls_back_to_triton(monkeypatch):
     _set_backend(monkeypatch, 'auto')
     impl = _build_linear_tm_gemm(_tm_spec(**UNSUPPORTED))
     assert isinstance(impl, AwqLinearW4A16Impl)
+
+
+@pytest.mark.parametrize('backend', ['auto', 'triton'])
+def test_builder_rejects_silu_fallback(monkeypatch, get_weight_plan, backend):
+    """A family without SiLU support cannot fall back to unfused Triton."""
+    _set_backend(monkeypatch, backend)
+    get_weight_plan.return_value._impl.gate_up.return_value = 0
+    spec = _tm_spec(**SUPPORTED, fusion_type='silu')
+    with pytest.raises(RuntimeError, match="AWQ Triton.*fusion_type='silu'") as exc:
+        _build_linear_tm_gemm(spec)
+    if backend == 'auto':
+        assert 'SiLU fusion' in str(exc.value)
+    else:
+        get_weight_plan.assert_not_called()
 
 
 @cuda_required
@@ -663,4 +774,4 @@ def test_deepseek_mla_post_load_hook_matches_dense_reference():
 
 # The finding-9 fallback-accessor test moved to
 # tests/pytorch/kernel/test_awq_fallback_accessor.py: it must run on
-# PyTorch-only installs, which this TurboMind-gated file skips entirely.
+# PyTorch-only installs, which skip the native kernel tests here.

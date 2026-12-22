@@ -76,6 +76,7 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         self._linear: Linear | None = None
         self._weight: Weight | None = None
         self._plan = None
+        self._compute_dtype: torch.dtype | None = None
         self._published = False
         self._ready_event: torch.cuda.Event | None = None
         self._ready_waited = False
@@ -146,12 +147,13 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         self._release()
 
         linear = get_linear()
+        scale_dtype = scales[0].dtype if self.fusion_type == 'silu' else scales.dtype
         if self._plan is None:
             # The registry query is deterministic for a fixed format and
             # dtype. Cache it so hot updates skip the family walk.
             self._plan = linear.get_weight_plan(
                 weight_format=AWQFormat(block_in=self.group_size),
-                dtype=scales[0].dtype if self.fusion_type == 'silu' else scales.dtype,
+                dtype=scale_dtype,
                 fusion_type=self.fusion_type,
             )
 
@@ -181,6 +183,7 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
             self._published = True
 
         self._linear = linear
+        self._compute_dtype = getattr(self._plan, '_dtype', None) or scale_dtype
         self._weight = weight
         return qweight, scales, qzeros, bias
 
@@ -208,16 +211,15 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
             self._ready_event.wait(torch.cuda.current_stream())
             self._ready_waited = True
 
-        # The channel consumes a [m, k] row-major contiguous fp16 view. DLPack
-        # exports without strides, so a non-contiguous input would be read
-        # with silent layout corruption. Non-fp16 callers keep the AWQ
-        # Triton contract: convert in, restore the output dtype on the way
-        # out.
+        # The channel consumes a contiguous [m, k] view in the plan's dtype.
+        # DLPack exports without strides, so a non-contiguous input would
+        # be read with silent layout corruption.
         in_shape = x.shape
         input_dtype = x.dtype
+        compute_dtype = self._compute_dtype
         x = x.flatten(0, -2)
-        if input_dtype != torch.float16:
-            x = x.half()
+        if input_dtype != compute_dtype:
+            x = x.to(dtype=compute_dtype)
         if not x.is_contiguous():
             x = x.contiguous()
 
@@ -231,7 +233,7 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
         out = out.reshape(in_shape[:-1] + (self.out_features,))
         if out.ndim == 2:
             out = out.unsqueeze(0)
-        if input_dtype != torch.float16:
+        if out.dtype != input_dtype:
             out = out.to(dtype=input_dtype)
 
         if all_reduce:
@@ -253,9 +255,7 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
 def _build_linear_tm_gemm(spec: LinearTmGemmBuildSpec) -> LinearW4A16Impl:
     """Build the W4A16 linear implementation, preferring TurboMind GEMM.
 
-    Reuses the shared registry probe and env semantics: ``auto`` falls
-    back to the AWQ Triton kernel, a forced ``turbomind`` raises on an
-    unsupported layer, any other value keeps the Triton kernel.
+    Only unfused layers can fall back to AWQ Triton.
     """
     if spec.fusion_type == 'silu' and spec.bias:
         raise ValueError('fused gate/up projections reject bias: the epilogue '
@@ -264,8 +264,9 @@ def _build_linear_tm_gemm(spec: LinearTmGemmBuildSpec) -> LinearW4A16Impl:
     label = spec.prefix or 'w4a16_linear'
     shapes = f'{spec.in_features}x{spec.out_features}'
     if provider in ('auto', 'turbomind'):
+        probe_kwargs = {'fusion_type': spec.fusion_type} if spec.fusion_type is not None else {}
         reason = turbomind_support_reason(
-            spec.in_features, spec.out_features, spec.w_bit, spec.group_size, spec.output_dtype
+            spec.in_features, spec.out_features, spec.w_bit, spec.group_size, spec.output_dtype, **probe_kwargs
         )
         if reason is None:
             loaded, err = _load_turbomind_channel()
@@ -289,6 +290,10 @@ def _build_linear_tm_gemm(spec: LinearTmGemmBuildSpec) -> LinearW4A16Impl:
     else:
         # Any value other than auto/turbomind keeps the historical Triton path.
         detail = f'backend={provider}'
+    if spec.fusion_type is not None:
+        raise RuntimeError(
+            f'AWQ Triton W4A16 linear does not support fusion_type={spec.fusion_type!r} ({detail}).'
+        )
     if detail.startswith('fallback:'):
         # Auto routing silently downgrading a production layer deserves
         # visibility; warn once per distinct reason, debug afterwards.
