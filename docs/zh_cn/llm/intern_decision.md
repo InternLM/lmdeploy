@@ -289,7 +289,7 @@ Score 衡量概率相对最可能等级的加权距离。均匀分布的 confide
 不接受服务器本地文件路径。图片的 `detail` 可以省略、设为 `null` 或 `"auto"`；其他值会被拒绝。
 每个请求最多 8 次图片出现，重复引用也计入。内联和下载后的图片均须为静态 PNG、JPEG、WEBP 或 GIF，
 图片文件解码后的字节上限默认为 10 MiB，图片不得超过 2000 万像素、单边 20000 像素，宽高比不超过 200:1。图片内容非法时返回带原字段位置的 422。
-HTTP 下载在流式读取时执行 配置的字节上限，`Content-Length` 声明超限时不读取响应体，实际读取超限时关闭响应。
+HTTP 下载时，若 `Content-Length` 超过配置的字节上限，服务不读取响应体。若流式读取的字节数超限，服务关闭响应。
 重定向响应体直接丢弃，每一跳仍执行 URL 限制检查。下载发送 `Accept-Encoding: identity`；
 响应使用其他 `Content-Encoding` 时返回 422，避免 HTTP 自动解压产生无界内存分配。
 此预算限制下载的图片文件字节，不代表进程总内存或解码后像素内存上限；公共加载器未设置预算的调用方仍支持原有压缩传输。
@@ -311,7 +311,7 @@ HTTP 下载在流式读取时执行 配置的字节上限，`Content-Length` 声
 
 题目的 `instructions` 支持字符串或非空的 `input_text`、`input_image`、`input_json` 内容块数组。
 题目图片在 instructions 中原位展开；input 图片仍沿用前述前置方式。两处图片共享请求内解码/缩放缓存，
-8 次图片出现上限和 配置的请求总像素预算按 input 加所有 questions 合并计算，重复图片分别计数。
+`input` 和所有 `questions` 共用 8 次图片引用上限和配置的请求总像素预算，重复引用分别计数。
 仅题目含图的请求也在线程池中准备图片。
 
 相邻指令文本块按顺序拼接；`input_json.data` 渲染成紧凑 JSON 文本，其中的字符串不会被识别为图片引用。
@@ -358,7 +358,7 @@ choice/score 的选项 description 仍是字符串。例如：
 
 响应仅包含 `model`、`answers` 和 `usage`。choice 和 score 答案包含 `probabilities`、`confidence`，
 以及对应的 `choice` 或 `score`/`legend` 字段。noul 答案仅包含 `type` 和 `noul`（P(yes)）。
-候选 softmax 与温度校准沿用模型检查点的 `inference.py`，三种模型的温度见上表。
+候选 softmax 与温度校准沿用模型检查点的 `inference.py`，各模型的校准温度见上表。
 响应不返回温度和耗时元数据。
 不同推理内核与浮点精度可能使结果与官方 `DecisionEngine` 存在小幅数值差异。
 `usage.output_tokens` 统计包含决策标记的 assistant 答案骨架分词后的 token 数，实际不生成 token。
