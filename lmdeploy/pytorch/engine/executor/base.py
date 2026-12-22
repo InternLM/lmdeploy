@@ -403,18 +403,27 @@ class ExecutorBase:
         cap = min(num_tokens, self.backend_config.piecewise_cudagraph_max_tokens)
         sizes = get_capture_token_sizes(cap, DFLASH2_PIECEWISE_EXACT_TOKENS)
         # Each bucket owns its pool even while another bucket is replayed.
-        # Budget BF16 residual streams and their FP32 conversion, a second
-        # BF16 stream set for layer intermediates, embeddings and final output,
-        # plus the BF16 feature snapshots and their concatenation. These
-        # activations are replicated across attention TP ranks.
+        # Budget BF16 residuals, their FP32 conversion and a second BF16
+        # stream set. Also count embeddings, projection, normalization,
+        # output and both the feature snapshots and their concatenation.
         streams = self.model_config.hf_config.text_config.hc_mult
         features = len(self.specdecode_config.target_layer_ids)
-        hidden_bytes = streams * (2 + 4 + 2) + 2 * (2 + 2 * features)
+        hidden_bytes = streams * (2 + 4 + 2) + 2 * (4 + 2 * features)
         # Static input and position IDs are int64. Round each independent
         # estimate to a CUDA large-allocation segment.
         row_bytes = self.model_config.hidden_size * hidden_bytes + 2 * 8
         segment = 2 << 20
-        return sum((rows * row_bytes + segment - 1) // segment * segment for rows in sizes)
+        # On H200 even the 96-row private pool uses 30 MiB. Allow for
+        # executable graphs (~20 MiB/plan) and allocator rounding across
+        # multiple segments in addition to the row-dependent storage.
+        min_pool = 32 << 20
+        overhead = 24 << 20
+        pools = sum(max(min_pool, (rows * row_bytes + segment - 1) // segment * segment) + overhead
+                    for rows in sizes)
+        # The supported GLM TP2 layout shares BF16 KDA, KPool and MoE
+        # bridges across plans, totalling three hidden widths at peak.
+        bridges = max(sizes, default=0) * self.model_config.hidden_size * 3 * 2
+        return pools + bridges
 
     def _get_dflash2_runtime_size(self, num_tokens):
         """Estimate transient DFlash2 memory and retained graph pools in bytes.

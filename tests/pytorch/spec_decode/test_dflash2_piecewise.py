@@ -208,10 +208,39 @@ def test_retained_pools_match_runner_buckets(monkeypatch, cap, prefill):
     # All four residual streams, FP32 conversion, intermediates, embeddings,
     # outputs and three feature taps with concatenation. Round per pool.
     segment = 2 << 20
-    expected = sum(((n * (4096 * 48 + 16) + segment - 1) // segment) * segment for n in sizes)
+    expected = sum(max(32 << 20, ((n * (4096 * 52 + 16) + segment - 1) // segment) * segment) + (24 << 20)
+                   for n in sizes)
+    expected += max(sizes) * 4096 * 3 * 2  # Shared bridges are sized once.
     assert reserved - transient == expected
     executor.specdecode_config.model_config.hf_config.architectures = ['OtherDraft']
     assert executor._get_dflash2_runtime_size(prefill) == 0
+
+
+@pytest.mark.parametrize('cap,pool_mib,bridge_mib', [(8192, 16466, 192), (16384, 63798, 384)])
+def test_five_tap_glm_graph_budget_covers_h200_pools(monkeypatch, cap, pool_mib, bridge_mib):
+    monkeypatch.setattr(envs, 'skip_warmup', False)
+    executor = _executor(cap, cap)
+    executor.specdecode_config.target_layer_ids = [1, 3, 5, 7, 9]
+    # Private allocator segments and shared bridges exclude driver overhead.
+    assert executor._get_dflash2_piecewise_size(cap) >= (pool_mib + bridge_mib) << 20
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_dflash2_trims_idle_segments_between_synchronized_plans(monkeypatch, enabled):
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = object.__new__(BaseModelAgent)
+    agent.rank = 1
+    agent.dist_config = SimpleNamespace(dp=1)
+    agent.cache_config = SimpleNamespace(dflash2_piecewise=enabled)
+    agent._make_prefill_warmup_inputs = lambda batch, tokens: tokens
+    events = []
+    agent._forward_impl = events.append
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('sync'))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('trim'))
+    agent._warmup_prefill([16384, 12288, 8192, 7680, 4096])
+    expected = [16384, 'sync', 12288, 'sync', 'trim', 8192, 'sync', 7680, 'sync', 'trim', 4096, 'sync']
+    assert events == [event for event in expected if enabled or event != 'trim']
 
 
 def test_piecewise_memory_reserved_before_cache_sizing():
@@ -276,7 +305,7 @@ def test_compact_state_preserves_prefill_when_reducing_graph_cap(monkeypatch):
     remaining = executor._reserve_runtime_mem(free, plans, None)
     executor._update_num_gpu_blocks(remaining, plans, None)
     assert cache.max_prefill_token_num == 16384
-    assert cache.num_gpu_blocks == 3920
+    assert cache.num_gpu_blocks == 3441
 
 
 @pytest.mark.parametrize('lengths,decode,mixed,phase,packed', [

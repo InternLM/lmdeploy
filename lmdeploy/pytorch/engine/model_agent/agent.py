@@ -665,8 +665,15 @@ class BaseModelAgent:
             token_sizes = sorted(self.patched_model.get_prefill_warmup_token_sizes(), reverse=True)
         dflash2_piecewise = getattr(self.cache_config, 'dflash2_piecewise', False)
         if token_sizes:
+            # Large eager warmups leave cached segments that a new private
+            # pool cannot reclaim during capture. Trim between synchronized
+            # plans as the descending token budget halves.
+            trim_at = token_sizes[0] // 2
             with prefill_preparation_scope():
                 for num_tokens in tqdm(token_sizes, desc='Warming up prefill', disable=self.rank != 0):
+                    if dflash2_piecewise and num_tokens <= trim_at:
+                        torch.cuda.empty_cache()
+                        trim_at = num_tokens // 2
                     inputs = self._make_prefill_warmup_inputs(1, num_tokens)
                     if self.dist_config.dp > 1 and (dflash2_piecewise
                                                    or self.backend_config.moe_backend == 'deepgemm_mega_moe'):
