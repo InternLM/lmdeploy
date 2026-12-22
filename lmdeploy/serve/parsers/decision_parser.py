@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
@@ -13,14 +14,17 @@ from lmdeploy.intern_decision_encoding import (
     ANSWER_SYMBOLS,
     DECISION_TOKEN,
     DecisionOutputError,
+    build_answer_symbols,
     compile_row,
     decode_answers,
+    noncausal_attention_policy,
     resolve_temperature,
 )
 from lmdeploy.messages import GenerationConfig, PytorchEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
 from lmdeploy.serve.openai.decision_protocol import (
+    MAX_CHOICES,
     DecisionInputImage,
     DecisionInputJSON,
     DecisionInputMessage,
@@ -76,6 +80,8 @@ class DecisionContext:
     image_token_id: int | None
     temperature: float
     image_token: str | None = None
+    symbols: tuple[str, ...] = tuple(ANSWER_SYMBOLS)
+    max_noncausal_tokens: int | None = None
 
 
 def validate_decision_config(backend_config, speculative_config=None) -> None:
@@ -89,6 +95,31 @@ def validate_decision_config(backend_config, speculative_config=None) -> None:
     if backend_config.logprobs_mode not in (None, 'raw_logits'):
         raise ValueError(f'{TASK_NAME} requires logprobs_mode=None or "raw_logits"; '
                          'raw_logprobs can round away candidate score differences')
+
+
+def _noncausal_token_limit(engine) -> int | None:
+    """Apply the model's attention policy to the expanded prompt, including HF
+    overrides."""
+    runtime = getattr(engine, 'engine', None)
+    model = getattr(runtime, 'model_config', None)
+    config = model.hf_config if model is not None else engine.hf_cfg
+    backend = engine.backend_config
+    overrides = backend.hf_overrides or {}
+    # MP engine proxies do not expose the resolved model configuration.
+    if model is None and ('sage_decision_attention' in overrides or 'intern_decision_attention' in overrides):
+        from lmdeploy.pytorch.config import override_hf_config
+        config = deepcopy(config)
+        override_hf_config(config, overrides)
+    if noncausal_attention_policy(config) is None:
+        return None
+    if backend.enable_prefix_caching or backend.kv_transfer_config is not None:
+        raise ValueError('noncausal_full_attention requires enable_prefix_caching=False and no KV connector')
+    from lmdeploy.pytorch import envs
+    limit = getattr(runtime, 'cache_config', backend).max_prefill_token_num
+    # A shared engine can also have active decode requests which lower the budget.
+    if envs.interleaved_prefill_tokens > 0:
+        limit = min(limit, envs.interleaved_prefill_tokens)
+    return limit
 
 
 def create_decision_context(engine, model_path: str, *, temperature: float | None = None,
@@ -109,13 +140,15 @@ def create_decision_context(engine, model_path: str, *, temperature: float | Non
     if tokenizer.encode(DECISION_TOKEN, add_special_tokens=False) != [marker_id]:
         raise ValueError('Decision marker must encode to exactly one registered token')
 
+    max_noncausal_tokens = _noncausal_token_limit(engine)
+    active_symbols = build_answer_symbols(tokenizer, MAX_CHOICES)
     symbol_ids = {}
-    for symbol in ANSWER_SYMBOLS:
+    for symbol in active_symbols:
         ids = tokenizer.encode(symbol, add_special_tokens=False)
         if len(ids) != 1:
             raise ValueError(f'Answer symbol {symbol!r} must encode to exactly one token')
         symbol_ids[symbol] = ids[0]
-    if len(set(symbol_ids.values())) != len(ANSWER_SYMBOLS) or marker_id in symbol_ids.values():
+    if len(set(symbol_ids.values())) != len(active_symbols) or marker_id in symbol_ids.values():
         raise ValueError('Answer symbols must have distinct token IDs, separate from the decision marker')
 
     vocab_size = getattr(engine.hf_cfg, 'text_config', engine.hf_cfg).vocab_size
@@ -143,6 +176,8 @@ def create_decision_context(engine, model_path: str, *, temperature: float | Non
         image_token_id=tokenizer.convert_tokens_to_ids(image_token) if image_token else None,
         temperature=resolve_temperature(model_path, temperature=temperature, original_model_path=original_model_path),
         image_token=image_token,
+        symbols=active_symbols,
+        max_noncausal_tokens=max_noncausal_tokens,
     )
 
 
@@ -311,7 +346,7 @@ class DecisionParser:
                         if question['type'] != 'noul' or value is not None}
         else:
             row, sentinels = self._prepare_instructions(row)
-        self.compiled = compile_row(row)
+        self.compiled = compile_row(row, answer_symbols=self.context.symbols)
         # Inspect user text before legitimate image placeholders are inserted by the processor.
         content = self.compiled.messages[1]['content']
         text_parts = [content] if isinstance(content, str) else [part['text'] for part in content
@@ -345,6 +380,11 @@ class DecisionParser:
 
     def finalize_input(self, prepared) -> None:
         ids = prepared.inputs['input_ids']
+        limit = self.context.max_noncausal_tokens
+        if limit is not None and len(ids) > limit:
+            raise RequestError(ErrorCode.INVALID_REQUEST,
+                               f'Noncausal Decision requires a single prefill. Expanded input has {len(ids)} tokens, '
+                               f'exceeding max_prefill_token_num={limit}.')
         markers = [i for i, token in enumerate(ids) if token == self.context.marker_id]
         if len(markers) != len(self.compiled.fields) or markers[0] < 1:
             raise ValueError('Decision marker count or position mismatch')

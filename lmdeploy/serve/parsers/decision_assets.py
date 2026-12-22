@@ -7,6 +7,7 @@ import base64
 import binascii
 import json
 import math
+import os
 import re
 from collections import Counter
 from email import policy
@@ -31,23 +32,34 @@ MAX_OCCURRENCES = 8
 # Resize alignment in pixels: patch_size (16) times merge_size (2), one visual token per grid cell.
 FACTOR = 32
 # Minimum resize target per image in pixels, corresponding to 64 visual tokens.
-MIN_PIXELS = 64 * FACTOR**2
-# Maximum resize budget per image in pixels, corresponding to 1024 visual tokens.
-MAX_PIXELS_PER_IMAGE = 1024 * FACTOR**2
-# Total resize budget in pixels, corresponding to 4096 visual tokens shared across image occurrences.
-MAX_PIXELS_PER_REQUEST = 4096 * FACTOR**2
+MIN_PIXELS = int(os.environ.get('INTERN_DECISION_MIN_PIXELS', str(64 * FACTOR**2)))
+# Maximum resize budget per image in pixels, defaulting to 1024 visual tokens.
+MAX_PIXELS_PER_IMAGE = int(os.environ.get('INTERN_DECISION_MAX_PIXELS_PER_IMAGE', str(1024 * FACTOR**2)))
+# The total budget is independent of the per-image override.
+MAX_PIXELS_PER_REQUEST = int(os.environ.get('INTERN_DECISION_MAX_PIXELS_PER_REQUEST', str(4096 * FACTOR**2)))
+MAX_IMAGE_BYTES = int(os.environ.get('INTERN_DECISION_MAX_IMAGE_BYTES', str(10 * 1024**2)))
+if MAX_IMAGE_BYTES < 1:
+    raise ValueError('INTERN_DECISION_MAX_IMAGE_BYTES must be positive')
+_per_image_budget = MAX_PIXELS_PER_REQUEST // MAX_OCCURRENCES // FACTOR**2 * FACTOR**2
+if not FACTOR**2 <= MIN_PIXELS <= min(MAX_PIXELS_PER_IMAGE, _per_image_budget):
+    raise ValueError('Decision pixel budgets must fit the minimum size per image for up to 8 images')
+
 
 class DecisionImageIO(ImageMediaIO):
     """Decisions image policy from a8fe089, also applied to downloaded
     bytes."""
 
-    max_bytes = 10 * 1024**2
+    max_bytes = MAX_IMAGE_BYTES
+
+    def _size_error(self) -> ValueError:
+        limit = f'{self.max_bytes // 1024**2} MiB' if self.max_bytes % 1024**2 == 0 else f'{self.max_bytes} bytes'
+        return ValueError(f'Image exceeds the {limit} decoded-byte limit.')
 
     def load_base64(self, media_type, data):
         if not media_type.lower().startswith('image/'):
             raise ValueError('Image data URI must use an image MIME type.')
         if len(data) > 4 * ((self.max_bytes + 2) // 3):
-            raise ValueError('Image exceeds the 10 MiB decoded-byte limit.')
+            raise self._size_error()
         try:
             raw = base64.b64decode(data, validate=True)
         except (binascii.Error, ValueError, TypeError) as exc:
@@ -56,7 +68,7 @@ class DecisionImageIO(ImageMediaIO):
 
     def load_bytes(self, data):
         if len(data) > self.max_bytes:
-            raise ValueError('Image exceeds the 10 MiB decoded-byte limit.')
+            raise self._size_error()
         if not data:
             raise ValueError('Image payload must not be empty.')
         try:

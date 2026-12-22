@@ -60,6 +60,110 @@ def server_startup(monkeypatch):
     return api_server, build, run
 
 
+@pytest.mark.parametrize('key', ['sage_decision_attention', 'intern_decision_attention'])
+def test_decision_noncausal_cache_and_prefill(server_startup, key):
+    from lmdeploy.serve.core.exceptions import RequestError
+    from lmdeploy.serve.parsers.decision_parser import DecisionParser, create_decision_context
+
+    _, build, _ = server_startup
+    engine = build.return_value
+    engine.backend_config.enable_prefix_caching = True
+    assert create_decision_context(engine, '/unused', temperature=1).max_noncausal_tokens is None
+    setattr(engine.hf_cfg, key, dict(mode='noncausal_full_attention'))
+    with pytest.raises(ValueError, match='enable_prefix_caching'):
+        create_decision_context(engine, '/unused', temperature=1)
+    engine.backend_config.enable_prefix_caching = False
+    engine.backend_config.max_prefill_token_num = 4
+    context = create_decision_context(engine, '/unused', temperature=1)
+    parser = DecisionParser(dict(model='test', input='test',
+                                 questions=[dict(type='predicate', instructions='Check')]), context)
+    inputs = parser.prepare_input(tokenizer=engine.tokenizer)
+    prepared = SimpleNamespace(inputs={'input_ids': [1, 2, 900, 3]}, gen_config=inputs.gen_config)
+    parser.finalize_input(prepared)
+    prepared.inputs['input_ids'].insert(0, 1)
+    with pytest.raises(RequestError, match='single prefill'):
+        parser.finalize_input(prepared)
+
+
+def test_decision_policy_conflicts_and_overrides(server_startup):
+    from lmdeploy.intern_decision_encoding import noncausal_attention_policy
+    from lmdeploy.serve.parsers.decision_parser import create_decision_context
+
+    policy = dict(mode='noncausal_full_attention')
+    config = SimpleNamespace(sage_decision_attention=policy, intern_decision_attention=policy)
+    assert noncausal_attention_policy(config) == policy
+    config.intern_decision_attention = dict(mode='causal')
+    with pytest.raises(ValueError, match='Conflicting'):
+        noncausal_attention_policy(config)
+    config.sage_decision_attention = dict(mode='unknown')
+    with pytest.raises(ValueError, match='unsupported'):
+        noncausal_attention_policy(config)
+    _, build, _ = server_startup
+    engine = build.return_value
+    engine.backend_config.enable_prefix_caching = True
+    engine.engine = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(
+        sage_decision_attention=policy)))
+    with pytest.raises(ValueError, match='enable_prefix_caching'):
+        create_decision_context(engine, '/unused', temperature=1)
+
+
+@pytest.mark.parametrize('limit', [62, 63, 256, 1203])
+def test_decision_extended_codebook(limit):
+    from lmdeploy.intern_decision_encoding import build_answer_symbols, compile_row
+
+    # Skip the first CJK character to exercise the single-token filter.
+    tokenizer = SimpleNamespace(encode=lambda s, **kwargs: [1, 2] if s == '一' else [ord(s)])
+    symbols = build_answer_symbols(tokenizer, limit)
+    assert ''.join(symbols[:62]) == ANSWER_SYMBOLS
+    assert len(symbols) == limit
+    if limit > 62:
+        assert symbols[62] == chr(0x4E01)
+    row = dict(state='s', questions={'q': dict(type='score', criteria=list(range(limit)))})
+    assert compile_row(row, answer_symbols=symbols).symbols['q'] == symbols
+    if limit == 62:
+        assert compile_row(row) == compile_row(row, answer_symbols=symbols)
+    else:
+        with pytest.raises(ValueError, match='At most 62'):
+            compile_row(row)
+
+
+def test_decision_protocol_choice_boundaries():
+    from pydantic import ValidationError
+
+    from lmdeploy.serve.openai.decision_protocol import (
+        MAX_CHOICES,
+        DecisionChoiceQuestion,
+        SystemoneChoiceQuestion,
+    )
+
+    values = [str(i) for i in range(MAX_CHOICES)]
+    choices = [dict(value=value) for value in values]
+    criteria = dict.fromkeys(values, '')
+    DecisionChoiceQuestion(type='choice', instructions='Pick', choices=choices)
+    SystemoneChoiceQuestion(type='choice', criteria=criteria)
+    with pytest.raises(ValidationError):
+        DecisionChoiceQuestion(type='choice', instructions='Pick', choices=[*choices, dict(value='extra')])
+    with pytest.raises(ValidationError):
+        SystemoneChoiceQuestion(type='choice', criteria={**criteria, 'extra': ''})
+
+
+def test_decision_choice_limit_alias(monkeypatch):
+    from lmdeploy.serve.openai.decision_protocol import _choice_limit
+
+    monkeypatch.delenv('INTERN_DECISION_CAPACITY', raising=False)
+    monkeypatch.delenv('INTERN_DECISION_MAX_CHOICES', raising=False)
+    assert _choice_limit() == 62
+    monkeypatch.setenv('INTERN_DECISION_CAPACITY', '256')
+    assert _choice_limit() == 256
+    monkeypatch.setenv('INTERN_DECISION_MAX_CHOICES', '63')
+    assert _choice_limit() == 63
+    monkeypatch.setenv('INTERN_DECISION_CAPACITY', '62')
+    with pytest.raises(ValueError, match='cannot exceed'):
+        _choice_limit()
+    monkeypatch.delenv('INTERN_DECISION_CAPACITY')
+    assert _choice_limit() == 63
+
+
 @pytest.mark.parametrize('task', ['Intern-Decision-4B', 'unknown'])
 def test_python_rejects_unknown_task_before_building_engine(server_startup, task):
     api_server, build, run = server_startup

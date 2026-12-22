@@ -31,6 +31,45 @@ SYSTEM_PROMPT = ('You are a careful decision assistant. Use the state and decisi
                  'explanations, Markdown, or extra text.')
 
 
+def noncausal_attention_policy(config: Any) -> dict | None:
+    """Resolve the published and legacy checkpoint keys.
+
+    V1 has neither.
+    """
+    policy = {}
+    for key in ('sage_decision_attention', 'intern_decision_attention'):
+        entry = getattr(config, key, None)
+        if entry is None:
+            continue
+        if not isinstance(entry, Mapping) or entry.get('mode') not in ('causal', 'noncausal_full_attention'):
+            raise ValueError(f'Invalid or unsupported {key} mode')
+        for field in ('mode', 'full_attention_layers'):
+            if field in entry:
+                if field in policy and entry[field] != policy[field]:
+                    raise ValueError(f'Conflicting Decision attention policies for {field}')
+                policy[field] = entry[field]
+    return policy if policy.get('mode') == 'noncausal_full_attention' else None
+
+
+def build_answer_symbols(tokenizer: Any, capacity: int = len(ANSWER_SYMBOLS)) -> tuple[str, ...]:
+    """Keep v1 symbol order and append existing single-token CJK symbols in
+    code point order."""
+    if capacity < 2:
+        raise ValueError('Decision requires at least two answer symbols')
+    symbols = list(ANSWER_SYMBOLS)
+    if capacity <= len(symbols):
+        return tuple(symbols[:capacity])
+    for code in range(0x4E00, 0xA000):
+        if len(symbols) >= capacity:
+            break
+        symbol = chr(code)
+        if len(tokenizer.encode(symbol, add_special_tokens=False)) == 1:
+            symbols.append(symbol)
+    if len(symbols) < capacity:
+        raise ValueError(f'Insufficient single-token answer symbols ({len(symbols)} < {capacity})')
+    return tuple(symbols)
+
+
 @dataclass(frozen=True)
 class CompiledExample:
     messages: list[dict[str, Any]]
@@ -89,7 +128,8 @@ def answer_options(question: Mapping[str, Any]) -> list[AnswerOption]:
     raise ValueError(f"unsupported question type: {kind!r}")
 
 
-def compile_row(row: Mapping[str, Any]) -> CompiledExample:
+def compile_row(row: Mapping[str, Any], *, answer_symbols: tuple[str, ...] | str | None = None) -> CompiledExample:
+    active_symbols = ANSWER_SYMBOLS if answer_symbols is None else answer_symbols
     questions = row.get('questions')
     if not isinstance(questions, Mapping) or not questions:
         raise ValueError(f"{row.get('id', '<missing id>')}: questions must be a non-empty object")
@@ -103,11 +143,11 @@ def compile_row(row: Mapping[str, Any]) -> CompiledExample:
         options = answer_options(question)
         if not options:
             raise ValueError(f"{row.get('id', '<missing id>')}: question {field!r} has no options")
-        if len(options) > len(ANSWER_SYMBOLS):
-            raise ValueError(f"At most {len(ANSWER_SYMBOLS)} single-token answer symbols are supported")
+        if len(options) > len(active_symbols):
+            raise ValueError(f"At most {len(active_symbols)} single-token answer symbols are supported")
         field_name = str(field)
         fields.append(field_name)
-        field_symbols = tuple(ANSWER_SYMBOLS[:len(options)])
+        field_symbols = tuple(active_symbols[:len(options)])
         symbols[field_name] = field_symbols
         instructions = question.get('instructions', '')
         schema_lines.append(f'{field_name}: {instructions}')

@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Systemone and OpenAI Decisions HTTP request/response schemas."""
 import json
+import os
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
@@ -18,8 +19,25 @@ from pydantic import (
 from lmdeploy.intern_decision_encoding import ANSWER_SYMBOLS
 from lmdeploy.serve.parsers.decision_assets import ImageAsset
 
-# Keep multi-question requests bounded while allowing larger batches.
-MAX_QUESTIONS = 32
+
+def _choice_limit() -> int:
+    """Use one limit for both schemas and prompt encoding, including legacy
+    deployments."""
+    capacity = os.getenv('INTERN_DECISION_CAPACITY')
+    default = capacity if capacity is not None else str(len(ANSWER_SYMBOLS))
+    limit = int(os.getenv('INTERN_DECISION_MAX_CHOICES', default))
+    if not 2 <= limit <= 1203:
+        raise ValueError('INTERN_DECISION_MAX_CHOICES must be between 2 and 1203')
+    if capacity is not None and limit > int(capacity):
+        raise ValueError('INTERN_DECISION_MAX_CHOICES cannot exceed INTERN_DECISION_CAPACITY')
+    return limit
+
+
+# Pydantic freezes these limits at class definition, so the parser uses the same snapshot.
+MAX_QUESTIONS = int(os.environ.get('INTERN_DECISION_MAX_QUESTIONS', '32'))
+if MAX_QUESTIONS < 1:
+    raise ValueError('INTERN_DECISION_MAX_QUESTIONS must be positive')
+MAX_CHOICES = _choice_limit()
 
 
 def _validate_unicode(value):
@@ -65,12 +83,12 @@ class _SystemoneQuestion(BaseModel):
 
 class SystemoneChoiceQuestion(_SystemoneQuestion):
     type: Literal['choice']
-    criteria: dict[_SystemoneName, _SystemoneContent | None] = Field(min_length=1, max_length=62)
+    criteria: dict[_SystemoneName, _SystemoneContent | None] = Field(min_length=1, max_length=MAX_CHOICES)
 
 
 class SystemoneScoreQuestion(_SystemoneQuestion):
     type: Literal['score']
-    criteria: list[_SystemoneContent] = Field(min_length=1, max_length=62)
+    criteria: list[_SystemoneContent] = Field(min_length=1, max_length=MAX_CHOICES)
 
 
 class SystemoneNoulQuestion(_SystemoneQuestion):
@@ -229,7 +247,7 @@ class DecisionChoiceOption(_OpenAIDecisionSchema):
 
 class DecisionChoiceQuestion(DecisionQuestionBase):
     type: Literal['choice']
-    choices: list[DecisionChoiceOption] = Field(min_length=2, max_length=len(ANSWER_SYMBOLS))
+    choices: list[DecisionChoiceOption] = Field(min_length=2, max_length=MAX_CHOICES)
 
     @field_validator('choices')
     @classmethod
@@ -247,7 +265,7 @@ class DecisionScoreLevel(_OpenAIDecisionSchema):
 
 class DecisionScoreQuestion(DecisionQuestionBase):
     type: Literal['score']
-    levels: list[DecisionScoreLevel] = Field(min_length=2, max_length=len(ANSWER_SYMBOLS))
+    levels: list[DecisionScoreLevel] = Field(min_length=2, max_length=MAX_CHOICES)
 
 
 class DecisionInputMessage(_OpenAIDecisionSchema):

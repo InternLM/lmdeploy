@@ -15,6 +15,27 @@ Only `SystemoneRequest` / `SystemoneResponse` and `OpenAIDecisionRequest` / `Ope
 are wire schemas. The parser adapts OpenAI input into a private `_DecisionRow` containing `state`, `questions`
 and `images`; it does not accept the former native request format or emit its response envelope.
 
+## Sage-Decision-1.5
+
+Use PyTorch with `--task intern-decision`. Both the published `sage_decision_attention` key and the legacy
+`intern_decision_attention` key support `noncausal_full_attention`. Only full attention becomes bidirectional.
+GDN stays causal. Checkpoints without either key keep v1 behavior. Keep the checkpoint's `inference.py` for calibration.
+
+Disable prefix caching and external KV connectors for bidirectional checkpoints. The entire prompt after image
+expansion must fit in one prefill. To accept up to 32,768 input tokens, use
+`--session-len 32769 --max-prefill-token-num 32768`. The server requires the input length to be strictly less
+than the session limit and rejects requests that exceed the effective prefill budget.
+
+The limits below are defaults. Set these environment variables before starting the server to change them.
+
+- `INTERN_DECISION_MAX_QUESTIONS` defaults to 32. `INTERN_DECISION_MAX_CHOICES` defaults to 62 and supports up to
+  1203 choices. Existing single-token CJK characters extend the original 62 symbols in code point order.
+  The legacy `INTERN_DECISION_CAPACITY` sets the default and upper bound for the choice limit when supplied.
+- `INTERN_DECISION_MIN_PIXELS`, `INTERN_DECISION_MAX_PIXELS_PER_IMAGE` and `INTERN_DECISION_MAX_PIXELS_PER_REQUEST`
+  control the resize minimum and the independent per-image and per-request pixel limits.
+- `INTERN_DECISION_MAX_IMAGE_BYTES` applies only to `/v1/decisions` and defaults to 10 MiB.
+  Systemone retains its 16 MiB file and 32 MiB body limits.
+
 ## Supported checkpoints
 
 | Checkpoint weights                                                           | Calibration temperature | Backend | HTTP protocols                      |

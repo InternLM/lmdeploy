@@ -674,11 +674,13 @@ class Qwen3_5Attention(nn.Module):
         self.apply_rotary_pos_emb = ApplyRotaryEmb()
 
         # attention
+        causal = getattr(config, '_intern_decision_causal', True)
         self.attn_fwd = Attention(
             num_heads,
             head_dim,
             num_kv_heads=num_key_value_heads,
             v_head_size=head_dim,
+            causal=causal,
         )
 
         # o_proj

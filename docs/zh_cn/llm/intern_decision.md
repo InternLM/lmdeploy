@@ -12,6 +12,27 @@ LMDeploy 在 PyTorch 引擎上以 `intern-decision` 任务提供该模型。模�
 Parser 将 OpenAI 请求转换成私有 `_DecisionRow`，只保存 `state`、`questions` 和 `images`；
 不再接受旧原生请求格式或返回旧响应封装。
 
+## Sage-Decision-1.5
+
+使用 PyTorch 和 `--task intern-decision`。[Sage-Decision-1.5-9B](https://huggingface.co/internlm/Sage-Decision-1.5-9B)
+的 `sage_decision_attention` 与早期的 `intern_decision_attention` 都可声明 `noncausal_full_attention`。
+此时仅全注意力层双向，GDN 仍按因果顺序递推。两种字段都缺省时沿用旧版单向计算。
+保留权重目录的 `inference.py` 即可自动读取校准温度。
+
+双向模式下关闭前缀缓存和外部 KV 连接器。图片展开后的完整请求必须能一次预填充完。
+要接收最多 32,768 个输入 token，请使用 `--session-len 32769 --max-prefill-token-num 32768`。
+服务要求输入长度严格小于会话上限，并会拒绝超过有效预填充预算的请求。
+
+下文列出默认限制。需要扩容时，在启动服务前设置以下环境变量。
+
+- `INTERN_DECISION_MAX_QUESTIONS` 默认为 32。`INTERN_DECISION_MAX_CHOICES` 默认为 62，
+  可设为 256 或最多 1203。前 62 个符号保持原顺序，后续使用词表中已有的单 token 汉字。
+  兼容旧补丁的 `INTERN_DECISION_CAPACITY`，同时配置时选项上限不能超过码表容量。
+- `INTERN_DECISION_MIN_PIXELS`、`INTERN_DECISION_MAX_PIXELS_PER_IMAGE`、`INTERN_DECISION_MAX_PIXELS_PER_REQUEST`
+  分别控制最小像素、单图上限与请求总上限。调整单图上限不会自动增加总预算。
+- `INTERN_DECISION_MAX_IMAGE_BYTES` 仅调整 `/v1/decisions` 的单图字节上限，默认为 10 MiB。
+  Systemone 仍限制单文件 16 MiB、请求体 32 MiB。
+
 ## 支持的模型
 
 | 模型权重                                                                     |       校准温度 | 后端    | HTTP 协议                         |
