@@ -181,6 +181,7 @@ class CacheConfig:
     window_size: int = -1
     cache_max_entry_count: float = 0.8
     max_prefill_token_num: int = 8192
+    session_len: int | None = None
     cudagraph_capture_batch_sizes: list[int] | None = None
     enable_prefix_caching: bool = False
     quant_policy: QuantPolicy = QuantPolicy.NONE
@@ -189,6 +190,7 @@ class CacheConfig:
     # Internal geometry derived from the model/backend state layout at startup.
     compact_state_capacity: 'SSMStateCapacity | None' = None
     prefix_cache_state_budget: int = 0
+    host_checkpoint_budget: int | None = None
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
     prefill_save_alignment: int = 1024
@@ -196,6 +198,10 @@ class CacheConfig:
     mooncake_state_save_slots: int = 8
     # Model-owned checkpoint validity constraint, independent of prefill chunking.
     prefix_cache_block_aligned: bool = False
+    # Preserve the producer's physical KV path and wait for compact state completion.
+    prefix_cache_exact_kv: bool = False
+    # Model hook for checkpoint exports that observe the ordinary prefill plan.
+    prefill_checkpoint_planner: Callable | None = None
     prefix_cache_token_lookahead: int = 0
     # Requested feature flag; validated before allocating model/cache resources.
     enable_replayssm: bool = False
@@ -220,6 +226,8 @@ class CacheConfig:
                     and self.kv_transfer_config.kv_role != 'kv_producer'):
                 raise ValueError('Mooncake PD decode Store must use kv_producer.')
         assert self.prefix_cache_state_budget >= 0, 'invalid prefix_cache_state_budget'
+        assert self.host_checkpoint_budget is None or self.host_checkpoint_budget >= 0, (
+            'invalid host_checkpoint_budget')
         assert self.prefix_cache_decode_state_interval >= 0, 'invalid prefix_cache_decode_state_interval'
         assert self.prefill_save_alignment > 0, 'invalid prefill_save_alignment'
         assert self.mooncake_state_save_slots > 0, 'invalid mooncake_state_save_slots'
@@ -724,6 +732,7 @@ class ModelConfig:
         model_format: str = None,
         device_type: str = 'auto',
         block_size: int = 64,
+        language_model_only: bool = False,
     ):
         """Instantiate one of the configuration classes of the library from a
         pretrained model configuration.
@@ -736,6 +745,7 @@ class ModelConfig:
                 activations. Refer to `PyTorchEngineConfig` for details
             hf_overrides (dict[str, Any]): overrides for the HF config.
             model_format (str): the quantization format of the model.
+            language_model_only (bool): configure the model for text-only inputs.
         """
         from transformers import AutoConfig
 
@@ -769,6 +779,7 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
+            language_model_only=language_model_only,
         )
         fp32_lm_head = False
         if hf_overrides is not None:
@@ -810,6 +821,7 @@ class ModelConfig:
         num_spec_tokens: int = 0,
         enable_replayssm: bool = False,
         replayssm_buffer_len: int = 16,
+        language_model_only: bool = False,
     ):
         """From huggingface config."""
         from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
@@ -828,6 +840,7 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
+            language_model_only=language_model_only,
         )
 
         if model_config.k_head_dim is None:

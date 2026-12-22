@@ -98,6 +98,7 @@ from .kv_lifecycle import KVBlockLifecycle
 from .node import Node
 
 logger = get_logger('lmdeploy')
+_MAX_EXACT_KV_ALT_CHILDREN = 16
 
 
 @dataclass
@@ -148,11 +149,14 @@ class BlockTrie:
                  allocator: LogicalAllocator,
                  block_size: int,
                  enabled: bool,
-                 checkpoint_state_manager: StateManager | SSMStateManager | None = None):
+                 checkpoint_state_manager: StateManager | SSMStateManager | None = None,
+                 exact_kv: bool = False,
+                 host_checkpoint_budget: int = 0):
         self.allocator = allocator
         self.block_size = block_size
         self.enabled = enabled
         self._use_checkpoints = checkpoint_state_manager is not None
+        self._exact_kv = exact_kv
 
         # caches with different adapter should not be shared.
         self._roots: dict[str, Node] = dict()
@@ -171,7 +175,10 @@ class BlockTrie:
             state_manager=checkpoint_state_manager,
             index=self._checkpoint_index,
             snapshot_match_data=self._snapshot_checkpoint_match_data,
-            **({'attach_decode_checkpoint': self.attach_decode_checkpoint}
+            **({'attach_decode_checkpoint': self.attach_decode_checkpoint,
+                'attach_exact_kv_branch': self.attach_exact_kv_branch,
+                'exact_kv': exact_kv,
+                'host_checkpoint_budget': host_checkpoint_budget}
                if isinstance(checkpoint_state_manager, SSMStateManager) else {}),
         )
         self._kv_lifecycle = KVBlockLifecycle(self.allocator, self._state_checkpoints)
@@ -359,7 +366,8 @@ class BlockTrie:
         block_ids = seq.logical_blocks.get_real_blocks()[:num_full_blocks].copy()
         if len(block_ids) != num_full_blocks:
             raise RuntimeError(f'{mismatch}: logical block path is incomplete.')
-        seq.prefix_cache.recompute_overlap.apply_trie_blocks(block_ids)
+        if not self._exact_kv:
+            seq.prefix_cache.recompute_overlap.apply_trie_blocks(block_ids)
         if num_full_blocks > 0:
             owner_start = anchor_step - self.block_size
             block_extra_identity = seq.get_prefix_cache_extra_identity(owner_start, anchor_step)
@@ -460,6 +468,10 @@ class BlockTrie:
                 continue
             key = self._checkpoint_index.make_request_key(seq, step)
             for node in self._checkpoint_index.candidates(key):
+                checkpoint = node.state_checkpoint
+                if (self._exact_kv and checkpoint is not None and checkpoint.state_reference is not None
+                        and checkpoint.state_reference.producing):
+                    continue
                 verification = self._checkpoint_index.verify_candidate(seq, node, key)
                 if verification.status != StateCheckpointVerifyStatus.HIT:
                     self._reject_state_checkpoint_candidate(seq, node, key, verification)
@@ -642,7 +654,16 @@ class BlockTrie:
             if child is not None and not self._node_matches_block(child, token_ids, extra_identity):
                 break
 
-            if (child is not None and (preserve_blocks
+            if self._exact_kv and child is not None and child.block_id != block_id:
+                # A private recompute may have used different prefill geometry. Never
+                # publish its state or descendants against another forward's KV pages.
+                reclaimed = self._kv_lifecycle.evict_unreferenced_branch(child)
+                if not reclaimed:
+                    break
+                self._kv_evicted_blocks += reclaimed
+                child = None
+
+            if (not self._exact_kv and child is not None and (preserve_blocks
                     or (seq._seq_meta.prefix_cache_checkpoint_block_size and end > seq.num_history_ids))):
                 # Prefill may still write this private suffix. Decode
                 # publication runs after the next forward was prefetched, so
@@ -652,7 +673,7 @@ class BlockTrie:
                 node = child
                 continue
 
-            if fresh_block_range is not None and block_idx in fresh_block_range:
+            if not self._exact_kv and fresh_block_range is not None and block_idx in fresh_block_range:
                 # Traverse an existing identity path while retaining the fresh,
                 # writable sequence block. A missing child ends path extension:
                 # the private block must not become trie-owned before forward.
@@ -686,6 +707,86 @@ class BlockTrie:
 
         seq.prefix_cache.trie_cursor = node
         self._kv_lifecycle.commit_path_extension(node, ref_blocks=ref_blocks, free_blocks=free_blocks)
+
+    def attach_exact_kv_branch(self, seq: SchedulerSequence, anchor_step: int):
+        """Attach an exact-KV branch path for checkpoint saving when the
+        primary trie holds another request's checkpointed branch."""
+        if (not self.enabled or not self._exact_kv or anchor_step <= 0 or anchor_step % self.block_size
+                or anchor_step > seq.num_valid_ids
+                or anchor_step // self.block_size > len(seq.logical_blocks)):
+            return None
+        node = self._ensure_attached_allocation_cursor(seq)
+        num_complete_blocks = anchor_step // self.block_size
+        start_block_idx = node.prefix_len // self.block_size
+        if start_block_idx >= num_complete_blocks:
+            return node
+
+        block_size = self.block_size
+        logical_blocks = seq.logical_blocks
+        ref_blocks: list[int] = []
+        for block_idx in range(start_block_idx, num_complete_blocks):
+            start = block_idx * block_size
+            end = start + block_size
+            token_ids = seq.history_cache[start:end]
+            extra_identity = seq.get_prefix_cache_extra_identity(start, end)
+            block_id = logical_blocks[block_idx]
+            block_hash = self._hash_block(token_ids, extra_identity)
+
+            child = node.children.get(block_hash)
+            if child is not None and child.block_id == block_id and self._node_matches_block(
+                    child, token_ids, extra_identity):
+                node = child
+                continue
+
+            if child is None:
+                self._kv_lifecycle.begin_path_extension(node)
+                child = Node(block_hash=block_hash,
+                             block_id=block_id,
+                             token_ids=token_ids,
+                             prefix_len=end,
+                             extra_identity=extra_identity,
+                             routed_experts=self._get_routed_experts_for_range(seq, start, end),
+                             adapter_name=seq.adapter_name)
+                child.attach_to(node)
+                ref_blocks.append(block_id)
+                node = child
+                continue
+
+            matched_alt = None
+            for alt in node.alt_children:
+                if (alt.block_hash == block_hash and alt.block_id == block_id
+                        and self._node_matches_block(alt, token_ids, extra_identity)):
+                    matched_alt = alt
+                    break
+            if matched_alt is not None:
+                node = matched_alt
+                continue
+
+            if len(node.alt_children) >= _MAX_EXACT_KV_ALT_CHILDREN:
+                for alt in list(node.alt_children):
+                    reclaimed = self._kv_lifecycle.evict_unreferenced_branch(alt)
+                    if reclaimed:
+                        self._kv_evicted_blocks += reclaimed
+                        if len(node.alt_children) < _MAX_EXACT_KV_ALT_CHILDREN:
+                            break
+                if len(node.alt_children) >= _MAX_EXACT_KV_ALT_CHILDREN:
+                    break
+
+            self._kv_lifecycle.begin_path_extension(node)
+            alt = Node(block_hash=block_hash,
+                       block_id=block_id,
+                       token_ids=token_ids,
+                       prefix_len=end,
+                       extra_identity=extra_identity,
+                       routed_experts=self._get_routed_experts_for_range(seq, start, end),
+                       adapter_name=seq.adapter_name)
+            alt.attach_alt_to(node)
+            ref_blocks.append(block_id)
+            node = alt
+
+        seq.prefix_cache.trie_cursor = node
+        self._kv_lifecycle.commit_path_extension(node, ref_blocks=ref_blocks, free_blocks=[])
+        return node
 
     def attach_decode_checkpoint(self, seq: SchedulerSequence, step: int):
         """Attach known aligned token identity without changing queued KV
@@ -752,6 +853,7 @@ class BlockTrie:
         nodes = list(self._roots.values())
         for node in nodes:
             nodes.extend(node.children.values())
+            nodes.extend(node.alt_children)
         if any(self._state_checkpoints.is_pinned(node) for node in nodes):
             raise RuntimeError('Cannot clear pinned prefix-cache checkpoints.')
         blocks = np.array([node.block_id for node in nodes if node.block_id >= 0], dtype=np.int64)

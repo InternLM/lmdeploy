@@ -126,11 +126,12 @@ class ARSamplingStrategy(SamplingStrategy):
             """Get bad words."""
             max_bw_len = max(len(bw) for bw in bad_words)
             if max_bw_len == 0:
-                return None, None
+                return None, None, False
             if all(len(bw) == max_bw_len for bw in bad_words):
                 ret = torch.tensor(bad_words)
                 mask = torch.ones_like(ret, dtype=bool)
-                return ret, mask
+                all_valid = bool((ret >= 0).all().item())
+                return ret, mask, all_valid
             ret = torch.full((batch_size, max_bw_len), -1, dtype=torch.int64)
             for idx, bw in enumerate(bad_words):
                 bw_len = len(bw)
@@ -140,7 +141,7 @@ class ARSamplingStrategy(SamplingStrategy):
                 ret[idx, :bw_len] = bw
 
             mask = ret >= 0
-            return ret, mask
+            return ret, mask, False
 
         __gather_params()
 
@@ -149,13 +150,14 @@ class ARSamplingStrategy(SamplingStrategy):
         else:
             repetition_penalty = torch.tensor(repetition_penalty)
 
-        temperature = torch.tensor(temperature)
-        if (temperature == 1.0).all():
+        if all(t == 1.0 for t in temperature):
             # skip temperature processing if all temperature are 1.0
             temperature = None
+        else:
+            temperature = torch.tensor(temperature)
 
-        bad_words, bad_mask = __get_bad_words(bad_words)
-        stop_words, stop_mask = __get_bad_words(stop_words)
+        bad_words, bad_mask, bad_words_all_valid = __get_bad_words(bad_words)
+        stop_words, stop_mask, _ = __get_bad_words(stop_words)
 
         has_greedy = 1 in top_k
         max_top_k = max(top_k)
@@ -166,6 +168,7 @@ class ARSamplingStrategy(SamplingStrategy):
             top_p, min_top_p = None, 1.0
             min_p = None
             random_seeds = None
+            random_offsets = None
         else:
             top_k = torch.tensor(top_k)
             if (top_k == max_top_k).all():
@@ -175,7 +178,7 @@ class ARSamplingStrategy(SamplingStrategy):
             top_p, min_top_p = __get_topp(top_p)
             min_p = __get_minp(min_p)
             random_seeds = torch.tensor(random_seeds)
-        random_offsets = torch.tensor(random_offsets)
+            random_offsets = torch.tensor(random_offsets)
 
         max_num_logprobs = max(num_logprobs)
 
@@ -231,12 +234,16 @@ class ARSamplingStrategy(SamplingStrategy):
             repetition_ngram_size=repetition_ngram_sizes,
             repetition_ngram_threshold=repetition_ngram_thresholds,
             max_repetition_ngram_size=max_repetition_ngram_size,
+            bad_words_all_valid=bad_words_all_valid,
+            has_ignore_eos=any(seq.num_new_tokens < seq.sampling_param.min_new_tokens for seq in seqs),
         )
 
         pad_token_id = self.pad_token_id
         sampling_input.all_ids = _gather_all_ids(seqs, sampling_input)
         sampling_input.generated_ids_cpu = _gather_generated_ids(pad_token_id, seqs, sampling_input)
         sampling_input.num_ignore_eos = _get_num_ignore_eos(seqs)
+        sampling_input.max_ignore_eos = max(
+            (max(0, seq.sampling_param.min_new_tokens - seq.num_new_tokens) for seq in seqs), default=0)
         return sampling_input
 
     def on_session_end(self, session_id: int):

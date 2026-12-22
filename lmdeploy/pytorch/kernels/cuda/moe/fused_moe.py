@@ -1033,7 +1033,9 @@ def fused_moe(hidden_states: torch.Tensor,
               renormalize: bool = False,
               act_func: Callable = None,
               output_scale: float = 1.0,
-              fp32_acc: bool = False) -> torch.Tensor:
+              fp32_acc: bool = False,
+              *,
+              w1_up_gate_interleave: int = 0) -> torch.Tensor:
     """Fused moe."""
     M = hidden_states.size(0)
     E, N, _ = w1.shape
@@ -1098,7 +1100,8 @@ def fused_moe(hidden_states: torch.Tensor,
     intermediate_cache1 = intermediate_cache1.flatten(0, -2)
 
     if act_func is None:
-        gate_cache = silu_and_mul(intermediate_cache1)
+        gate_cache = silu_and_mul(intermediate_cache1, gate_up_interleave=w1_up_gate_interleave,
+                                 up_first=w1_up_gate_interleave > 0)
     else:
         gate_cache = act_func(intermediate_cache1)
     gate_cache = gate_cache.unflatten(0, unflat_size)

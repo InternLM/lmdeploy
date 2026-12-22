@@ -181,7 +181,7 @@ class StateCheckpointIndex:
                          index_key: StateCheckpointKey):
         """Prove that a sparse candidate is an exact attached prefix hit."""
         checkpoint = node.state_checkpoint
-        if checkpoint is None or checkpoint.slot < 0 or not checkpoint.published:
+        if checkpoint is None or (checkpoint.slot < 0 and checkpoint.host_slot < 0) or not checkpoint.published:
             return StateCheckpointVerifyResult(StateCheckpointVerifyStatus.STALE_CHECKPOINT,
                                                reason='checkpoint is not published')
 

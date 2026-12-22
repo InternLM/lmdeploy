@@ -70,6 +70,12 @@ class HuggingFaceTokenizer:
     Args:
         model_dir: the directory of the tokenizer model.
     """
+    _cached_added_len: int = -1
+    _cached_added_vocab: dict[str, int] = {}
+    _cached_special_tokens_set: set[str] = set()
+    _cached_special_ids_set: set[int] = set()
+    _cached_tok_bytes: dict[str, bytes] | None = None
+    _cached_utf8_tokens: dict[int, tuple[str, str]] | None = None
 
     def __init__(self, model_dir: str, trust_remote_code: bool = False):
         self._check_transformers_version(model_dir, trust_remote_code=trust_remote_code)
@@ -94,6 +100,11 @@ class HuggingFaceTokenizer:
         self._indexes_tokens_deque = deque(maxlen=10)
         self.max_indexes_num = 5
         self.token2id = {}
+        self._cached_added_len: int = -1
+        self._cached_added_vocab: dict[str, int] = {}
+        self._cached_special_tokens_set: set[str] = set()
+        self._cached_special_ids_set: set[int] = set()
+        self._cached_tok_bytes: dict[str, bytes] = {}
 
     def _check_transformers_version(self, model_dir: str, trust_remote_code: bool = False):
         import transformers
@@ -258,38 +269,119 @@ class HuggingFaceTokenizer:
             out_string = self._maybe_add_prefix_space(t, out_string)
         return out_string
 
+    def _get_special_and_added(self, tokenizer):
+        """Cache added_vocab and special token/id sets unless added_vocab changes."""
+        added_vocab = tokenizer.get_added_vocab()
+        n_added = len(added_vocab)
+        if n_added != self._cached_added_len:
+            self._cached_added_vocab = added_vocab
+            self._cached_special_tokens_set = set(tokenizer.all_special_tokens)
+            self._cached_special_ids_set = set(tokenizer.all_special_ids)
+            self._cached_added_len = n_added
+        return self._cached_added_vocab, self._cached_special_tokens_set, self._cached_special_ids_set
+
+    @staticmethod
+    def _convert_tokens_to_string_raw(tokenizer, tokens: list[str], tok_bytes_cache: dict[str, bytes]) -> str:
+        """Convert non-added tokens to string, fast-pathing ByteLevel byte_decoder."""
+        byte_decoder = getattr(tokenizer, 'byte_decoder', None)
+        if (byte_decoder is not None and not getattr(tokenizer, 'is_fast', True)
+                and hasattr(tokenizer, 'decoder')):
+            try:
+                if len(tokens) == 1:
+                    t = tokens[0]
+                    raw = tok_bytes_cache.get(t)
+                    if raw is None:
+                        raw = bytes(byte_decoder[c] for c in t)
+                        tok_bytes_cache[t] = raw
+                    return raw.decode('utf-8', 'replace')
+                parts = []
+                for t in tokens:
+                    raw = tok_bytes_cache.get(t)
+                    if raw is None:
+                        raw = bytes(byte_decoder[c] for c in t)
+                        tok_bytes_cache[t] = raw
+                    parts.append(raw)
+                return b''.join(parts).decode('utf-8', 'replace')
+            except KeyError:
+                pass
+        return tokenizer.convert_tokens_to_string(tokens)
+
     @staticmethod
     def _convert_tokens_to_string_with_added_encoders(
         tokenizer,
         output_tokens: list[str],
         skip_special_tokens: bool,
         spaces_between_special_tokens: bool,
+        added_vocab: dict[str, int] | None = None,
+        all_special_tokens: set[str] | None = None,
+        tok_bytes_cache: dict[str, bytes] | None = None,
     ) -> str:
-        if tokenizer.is_fast or not tokenizer.get_added_vocab():
+        if not output_tokens:
+            return ''
+        if added_vocab is None:
+            added_vocab = tokenizer.get_added_vocab()
+        if tokenizer.is_fast or not added_vocab:
+            return tokenizer.convert_tokens_to_string(output_tokens)
+        if all_special_tokens is None:
+            all_special_tokens = set(tokenizer.all_special_tokens)
+        # Fast path when no token in output_tokens is special or added (99.9% of decode tokens).
+        has_special_or_added = False
+        for token in output_tokens:
+            if token in added_vocab or (skip_special_tokens and token in all_special_tokens):
+                has_special_or_added = True
+                break
+        if not has_special_or_added:
+            if tok_bytes_cache is not None:
+                return HuggingFaceTokenizer._convert_tokens_to_string_raw(tokenizer, output_tokens, tok_bytes_cache)
             return tokenizer.convert_tokens_to_string(output_tokens)
         # Adapted from
         # https://github.com/vllm-project/vllm/blob/v0.2.7/vllm/transformers_utils/tokenizer.py#L68-L99
         sub_texts = []
         current_sub_text = []
-        all_special_tokens = set(tokenizer.all_special_tokens)
         for token in output_tokens:
             if skip_special_tokens and token in all_special_tokens:
                 continue
-            if token in tokenizer.get_added_vocab():
+            if token in added_vocab:
                 if current_sub_text:
-                    sub_text = tokenizer.convert_tokens_to_string(current_sub_text)
+                    sub_text = (HuggingFaceTokenizer._convert_tokens_to_string_raw(
+                        tokenizer, current_sub_text, tok_bytes_cache)
+                        if tok_bytes_cache is not None
+                        else tokenizer.convert_tokens_to_string(current_sub_text))
                     sub_texts.append(sub_text)
                     current_sub_text = []
                 sub_texts.append(token)
             else:
                 current_sub_text.append(token)
         if current_sub_text:
-            sub_text = tokenizer.convert_tokens_to_string(current_sub_text)
+            sub_text = (HuggingFaceTokenizer._convert_tokens_to_string_raw(
+                tokenizer, current_sub_text, tok_bytes_cache)
+                if tok_bytes_cache is not None
+                else tokenizer.convert_tokens_to_string(current_sub_text))
             sub_texts.append(sub_text)
         if spaces_between_special_tokens:
             return ' '.join(sub_texts)
         else:
             return ''.join(sub_texts)
+
+    def _ids_to_tokens_fast(self, tokenizer, token_ids: Sequence[int], skip_special_tokens: bool,
+                            special_ids_set: set[int]) -> list[str]:
+        n = len(token_ids)
+        if n == 0:
+            return []
+        if n == 1:
+            tid = token_ids[0]
+            if skip_special_tokens and tid in special_ids_set:
+                return []
+            decoder = getattr(tokenizer, 'decoder', None)
+            added_decoder = getattr(tokenizer, 'added_tokens_decoder', None)
+            if isinstance(decoder, dict) and (added_decoder is None or tid not in added_decoder):
+                tok = decoder.get(tid)
+                if tok is not None:
+                    return [tok]
+        tokens = tokenizer.convert_ids_to_tokens(token_ids, skip_special_tokens=skip_special_tokens)
+        if not tokens:
+            return []
+        return [x for x in tokens if x is not None] if None in tokens else tokens
 
     # Based on
     # https://github.com/vllm-project/vllm/blob/v0.2.7/vllm/transformers_utils/tokenizer.py#L105-L165
@@ -316,45 +408,108 @@ class HuggingFaceTokenizer:
         """
         tokenizer = self.model
         ids_offset, prev_tokens, prefix_offset, read_offset = state.as_tuple()
-        # This is the first iteration for this sequence
-        new_tokens = tokenizer.convert_ids_to_tokens(all_input_ids[ids_offset:],
-                                                     skip_special_tokens=skip_special_tokens)
-        # `convert_ids_to_tokens` returns None for out-of-range token_id
-        new_tokens = new_tokens or []
-        new_tokens = [x for x in new_tokens if x is not None] if None in new_tokens else new_tokens
+        added_vocab, special_tokens_set, special_ids_set = self._get_special_and_added(tokenizer)
+        emitted = state.emitted_prefix_chars
+        if (len(all_input_ids) == ids_offset + 1 and prev_tokens is not None
+                and read_offset == len(prev_tokens) and not emitted):
+            tid = all_input_ids[-1]
+            utf8_cache = self._cached_utf8_tokens
+            if utf8_cache is None:
+                utf8_cache = {}
+                self._cached_utf8_tokens = utf8_cache
+            entry = utf8_cache.get(tid)
+            if entry is None:
+                byte_decoder = getattr(tokenizer, 'byte_decoder', None)
+                decoder = getattr(tokenizer, 'decoder', None)
+                added_decoder = getattr(tokenizer, 'added_tokens_decoder', None)
+                if (byte_decoder is not None and not getattr(tokenizer, 'is_fast', True)
+                        and isinstance(decoder, dict)
+                        and (added_decoder is None or tid not in added_decoder)
+                        and tid not in special_ids_set):
+                    tok_str = decoder.get(tid)
+                    if (tok_str is not None and tok_str not in added_vocab
+                            and tok_str not in special_tokens_set):
+                        try:
+                            tok_bytes_cache = self._cached_tok_bytes
+                            if tok_bytes_cache is None:
+                                tok_bytes_cache = {}
+                                self._cached_tok_bytes = tok_bytes_cache
+                            raw = tok_bytes_cache.get(tok_str)
+                            if raw is None:
+                                raw = bytes(byte_decoder[c] for c in tok_str)
+                                tok_bytes_cache[tok_str] = raw
+                            if raw:
+                                utf8_str = raw.decode('utf-8', 'strict')
+                                if '�' not in utf8_str:
+                                    entry = (tok_str, utf8_str)
+                                    utf8_cache[tid] = entry
+                        except (KeyError, UnicodeDecodeError):
+                            pass
+            if (entry is not None
+                    and not (spaces_between_special_tokens and prev_tokens and prev_tokens[-1] in added_vocab)):
+                tok_str, utf8_str = entry
+                return utf8_str, DetokenizeState(ids_offset + 1, [tok_str], 0, 1, emitted)
+        new_tokens = self._ids_to_tokens_fast(tokenizer, all_input_ids[ids_offset:], skip_special_tokens,
+                                              special_ids_set)
         if prev_tokens is None:
-            # Please notice that in VLLM, indexes are detokenized one by one
-            # while in LMDeploy, every turn, the detokenized indexes length
-            # can be different.
-            prev_tokens = tokenizer.convert_ids_to_tokens(all_input_ids[:ids_offset],
-                                                          skip_special_tokens=skip_special_tokens)
-            # `convert_ids_to_tokens` returns None for out-of-range token_id
-            prev_tokens = prev_tokens or []
-            prev_tokens = [x for x in prev_tokens if x is not None] if None in prev_tokens else prev_tokens
+            # Keep only a small suffix of the prompt before ids_offset (enough for
+            # SentencePiece leading-space and multi-byte UTF-8 boundaries) instead of
+            # detokenizing thousands of prompt tokens on the first generated token.
+            if ids_offset <= 0:
+                prev_tokens = []
+            else:
+                tail_start = max(0, ids_offset - 8)
+                if skip_special_tokens and tail_start > 0:
+                    non_special = 0
+                    scan_limit = max(0, ids_offset - 64)
+                    for idx in range(ids_offset - 1, scan_limit - 1, -1):
+                        if all_input_ids[idx] not in special_ids_set:
+                            non_special += 1
+                            if non_special >= 2:
+                                tail_start = min(tail_start, idx)
+                                break
+                    else:
+                        tail_start = scan_limit
+                prev_tokens = self._ids_to_tokens_fast(tokenizer, all_input_ids[tail_start:ids_offset],
+                                                       skip_special_tokens, special_ids_set)
             read_offset = len(prev_tokens)
-            if skip_special_tokens and new_tokens and new_tokens[0] in tokenizer.all_special_ids:
-                read_offset = read_offset + 1  # skip special token
+            prefix_offset = 0
 
-        output_tokens = prev_tokens + new_tokens
-        prev_tokens += new_tokens
-        prefix_text = self._convert_tokens_to_string_with_added_encoders(
+        if prefix_offset > 0:
+            del prev_tokens[:prefix_offset]
+            read_offset -= prefix_offset
+            prefix_offset = 0
+        if new_tokens:
+            prev_tokens.extend(new_tokens)
+
+        tok_bytes_cache = self._cached_tok_bytes
+        prefix_text = (self._convert_tokens_to_string_with_added_encoders(
             tokenizer,
-            output_tokens[prefix_offset:read_offset],
+            prev_tokens[:read_offset],
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens,
-        )
-        new_text = self._convert_tokens_to_string_with_added_encoders(
-            tokenizer,
-            output_tokens[prefix_offset:],
-            skip_special_tokens=skip_special_tokens,
-            spaces_between_special_tokens=spaces_between_special_tokens,
-        )
+            added_vocab=added_vocab,
+            all_special_tokens=special_tokens_set,
+            tok_bytes_cache=tok_bytes_cache,
+        ) if read_offset > 0 else '')
+        if len(prev_tokens) == read_offset:
+            new_text = prefix_text
+        else:
+            new_text = self._convert_tokens_to_string_with_added_encoders(
+                tokenizer,
+                prev_tokens,
+                skip_special_tokens=skip_special_tokens,
+                spaces_between_special_tokens=spaces_between_special_tokens,
+                added_vocab=added_vocab,
+                all_special_tokens=special_tokens_set,
+                tok_bytes_cache=tok_bytes_cache,
+            )
 
         emitted = state.emitted_prefix_chars
         start = len(prefix_text) + (emitted or 0)
         withheld = int(new_text.endswith('\ufffd'))
         if withheld and emitted is not None:
-            withheld = _incomplete_utf8_chars(output_tokens)
+            withheld = _incomplete_utf8_chars(prev_tokens)
         if withheld and emitted is not None:
             # Release complete characters while leaving the undecided bytes for the next step.
             delta = new_text[start:-withheld]
@@ -362,11 +517,16 @@ class HuggingFaceTokenizer:
         elif not withheld and len(new_text) > len(prefix_text):
             delta = new_text[start:]
             prefix_offset = read_offset
-            read_offset = len(output_tokens)
+            read_offset = len(prev_tokens)
             if emitted is not None:
                 emitted = 0
         else:
             delta = ''
+
+        if prefix_offset > 0:
+            del prev_tokens[:prefix_offset]
+            read_offset -= prefix_offset
+            prefix_offset = 0
 
         return delta, DetokenizeState(len(all_input_ids), prev_tokens, prefix_offset, read_offset, emitted)
 

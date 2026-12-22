@@ -145,9 +145,9 @@ class RequestSender:
 
     async def async_recv(self, resp: Response, wait_main: bool = False) -> Response:
         """Receive response of given request id async."""
-        if wait_main:
-            await self.manager.prepare_send()
         event = resp.event
+        if wait_main and event.is_set():
+            await self.manager.prepare_send()
         while not event.is_set():
             try:
                 await asyncio.wait_for(event.wait(), 1)
@@ -191,46 +191,17 @@ class RequestManager:
         self._loop_coro: Callable = None
         self._next_sender_id = 0
 
-        # sender speed limiter
-        self._condition: asyncio.Condition = None
-        self._sender_wait_task: asyncio.Task = None
-        self._send_count = 0
-        self._send_event = None
         # Sleep uses this admission gate to reject new inference work while
         # still allowing cleanup requests such as STOP_SESSION/END_SESSION.
         self._blocked_request_types: set[RequestType] = set()
 
     async def prepare_send(self):
-        if self._condition is None:
+        if self._loop_task is None:
             return
 
-        self._send_count += 1
-        self._send_event.set()
-        async with self._condition:
-            await self._condition.wait()
-        self._send_count -= 1
-        if self._send_count == 0:
-            self._send_event.clear()
-
-    async def sender_wait_loop(self):
-        """Wait for loop to be created."""
-        self._condition = asyncio.Condition()
-        self._send_count = 0
-        self._send_event = asyncio.Event()
-
-        try:
-            while True:
-                await self._send_event.wait()
-                # notify one sender to control send speed
-                async with self._condition:
-                    self._condition.notify()
-                await asyncio.sleep(0.0001)
-        finally:
-            # notify all senders to exit
-            async with self._condition:
-                self._condition.notify_all()
-            self._condition = None
-            self._send_event = None
+        # Yield once to keep the engine loop responsive without serializing
+        # concurrent streaming receivers behind a timer sleep.
+        await asyncio.sleep(0)
 
     def create_loop_task(self):
         """Create coro task."""
@@ -242,12 +213,11 @@ class RequestManager:
         assert self._loop_coro is not None, ('Please set loop task with manager.start_loop')
         loop_unshielded = event_loop.create_task(self._loop_coro(), name='EngineMainLoop')
         self._loop_task = loop_unshielded
-        self._sender_wait_task = event_loop.create_task(self.sender_wait_loop(), name='SenderWaitLoop')
         self.requests = asyncio.Queue()
         return self._loop_task
 
     async def wait_tasks(self):
-        """Wait for loop task and sender wait task to finish."""
+        """Wait for loop task to finish."""
         if self._loop_task is None:
             return
 
@@ -256,13 +226,6 @@ class RequestManager:
         except asyncio.CancelledError:
             logger.info('Engine main loop task has been cancelled.')
             raise
-        finally:
-            if self._sender_wait_task is not None:
-                self._sender_wait_task.cancel()
-                try:
-                    await self._sender_wait_task
-                except Exception:
-                    logger.debug('Sender wait task has been cancelled.')
 
     @property
     def event_loop(self):
@@ -280,9 +243,6 @@ class RequestManager:
         if self.is_loop_alive():
             self._loop_task.cancel()
         self._loop_task = None
-        if self._sender_wait_task is not None:
-            self._sender_wait_task.cancel()
-            self._sender_wait_task = None
 
     def is_loop_alive(self):
         """Check if main loop is alive."""

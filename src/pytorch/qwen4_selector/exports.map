@@ -1,0 +1,6 @@
+{
+  global:
+    lmdeploy_qwen4_sampled_topk_abi;
+    lmdeploy_qwen4_sampled_topk;
+  local: *;
+};

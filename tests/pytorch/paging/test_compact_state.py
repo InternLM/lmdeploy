@@ -36,6 +36,7 @@ def test_only_one_allocator_and_atomic_full_bank_admission():
     a, b = owner.allocate_bank(), owner.allocate_bank()
     assert len(a.unit_ids) == len(b.unit_ids) == 4
     assert not set(a.unit_ids).intersection(b.unit_ids)
+    assert set(a.unit_ids + b.unit_ids) == set(range(1, owner.capacity.num_units))
     assert a.auxiliary_id != b.auxiliary_id
     assert owner.get_num_free() == 0
     with pytest.raises(RuntimeError, match='complete state bank'):

@@ -6,6 +6,15 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 
+@triton.jit
+def gated_delta_beta_decay(b, a, dt_bias, a_log_exp):
+    """Return FP32 beta and log decay before the caller's storage casts."""
+    beta = tl.sigmoid(b)
+    dt = a + dt_bias
+    softplus = tl.where(dt > 20.0, dt, libdevice.log1p(libdevice.exp(dt)))
+    return beta, a_log_exp * softplus
+
+
 @triton.jit(do_not_specialize=['NUM_TOKENS'])
 def _gated_delta_preprocess_kernel(
     q,
@@ -95,13 +104,12 @@ def _gated_delta_preprocess_kernel(
     dst_heads = src_head_id * KV_RATIO + reps
     mask_rep = reps < KV_RATIO
     mask_t_rep = mask_t[:, None] & mask_rep[None, :]
-    beta = tl.load(
+    b_val = tl.load(
         b + b_batch_offset + offs_t[:, None] * b_stride_t + src_head_id * b_stride_src_h
         + reps[None, :] * b_stride_rep,
         mask=mask_t_rep,
         other=0.0,
     ).to(tl.float32)
-    beta = tl.sigmoid(beta)
     a_val = tl.load(
         a + a_batch_offset + offs_t[:, None] * a_stride_t + src_head_id * a_stride_src_h
         + reps[None, :] * a_stride_rep,
@@ -111,9 +119,7 @@ def _gated_delta_preprocess_kernel(
     dt = tl.load(dt_bias + dst_heads, mask=mask_rep, other=0.0).to(tl.float32)
     a_scale = tl.load(a_log_exp + dst_heads, mask=mask_rep, other=0.0).to(tl.float32)
 
-    x = a_val + dt[None, :]
-    softplus = tl.where(x > 20.0, x, libdevice.log1p(libdevice.exp(x)))
-    g_val = a_scale[None, :] * softplus
+    beta, g_val = gated_delta_beta_decay(b_val, a_val, dt[None, :], a_scale[None, :])
     if USE_INIT_TOKEN_MASK:
         is_init_token = tl.load(init_token_mask + offs_t, mask=mask_t, other=0)
         g_val = tl.where(is_init_token[:, None], -1.0e6, g_val)

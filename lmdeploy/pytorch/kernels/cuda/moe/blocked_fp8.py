@@ -1,14 +1,23 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-# modify from: https://github.com/vllm-project/vllm
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Group-scaled arithmetic follows vLLM's fused_moe_kernel at f247de72b.
 from collections.abc import Callable
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from ..activation import silu_and_mul
-from ..blocked_gemm_fp8 import quant_fp8
-from .fused_moe import _get_sorted_idx, _get_sorted_idx_blocks, _make_intermediate, _renormalize, moe_reduce
+from ..blocked_gemm_fp8 import fast_round_scale, quant_fp8
+from .fused_moe import (
+    _get_sorted_idx,
+    _get_sorted_idx_blocks,
+    _make_intermediate,
+    _renormalize,
+    moe_reduce,
+)
 
 
 @triton.jit
@@ -256,6 +265,7 @@ def fused_moe_blocked_fp8_compact_kernel(
     B_scale,
     bias,
     C,
+    RoutedWeights,
     SortedIdx,
     ExpEnd,
     BlockEnd,
@@ -289,10 +299,16 @@ def fused_moe_blocked_fp8_compact_kernel(
     reindex_a: tl.constexpr,
     reindex_c: tl.constexpr,
     TRANSPOSE_MMA: tl.constexpr,
+    GROUP_SCALED_ACCUM: tl.constexpr,
+    GRID_SWAP: tl.constexpr = False,
 ):
     """Compact routed-block MoE kernel for blocked FP8 weights."""
-    block_id = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    if GRID_SWAP:
+        pid_n = tl.program_id(0)
+        block_id = tl.program_id(1)
+    else:
+        block_id = tl.program_id(0)
+        pid_n = tl.program_id(1)
     total_blocks = tl.load(BlockEnd + num_local_experts - 1)
     if block_id >= total_blocks:
         return
@@ -332,21 +348,25 @@ def fused_moe_blocked_fp8_compact_kernel(
     else:
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-    a_scale = tl.load(as_ptrs, mask=mask_sid, other=1.0)
-    b_scale = tl.load(bs_ptrs)
-    acc_scale0 = a_scale * b_scale
+    if not GROUP_SCALED_ACCUM:
+        a_scale = tl.load(as_ptrs, mask=mask_sid, other=1.0)
+        b_scale = tl.load(bs_ptrs)
+        acc_scale0 = a_scale * b_scale
 
-    k_start = BLOCK_SIZE_K
-    offs_ksa = k_start // group_ak
-    offs_ksb = k_start // group_bk
-    a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=mask_sid & (k_start < K), other=1.0)
-    b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
-    acc_scale1 = tl.maximum(a_scale * b_scale, 1e-12)
-    acc_ratio = acc_scale0 / acc_scale1
-    acc_scale = acc_scale1
+        k_start = BLOCK_SIZE_K
+        offs_ksa = k_start // group_ak
+        offs_ksb = k_start // group_bk
+        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=mask_sid & (k_start < K), other=1.0)
+        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
+        acc_scale1 = tl.maximum(a_scale * b_scale, 1e-12)
+        acc_ratio = acc_scale0 / acc_scale1
+        acc_scale = acc_scale1
 
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        k_start = (k + 2) * BLOCK_SIZE_K
+        if GROUP_SCALED_ACCUM:
+            k_start = k * BLOCK_SIZE_K
+        else:
+            k_start = (k + 2) * BLOCK_SIZE_K
         offs_ksa = k_start // group_ak
         offs_ksb = k_start // group_bk
         a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=mask_sid & (k_start < K), other=1.0)
@@ -357,32 +377,45 @@ def fused_moe_blocked_fp8_compact_kernel(
                         mask=(offs_k[:, None] < K - k * BLOCK_SIZE_K) & mask_sid[None, :],
                         other=0.0)
             b = tl.load(b_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
-            accumulator = tl.dot(b, a, acc=accumulator)
-            accumulator *= acc_ratio[None, :]
+            if GROUP_SCALED_ACCUM:
+                accumulator += tl.dot(b, a) * b_scale * a_scale[None, :]
+            else:
+                accumulator = tl.dot(b, a, acc=accumulator)
+                accumulator *= acc_ratio[None, :]
         else:
             a = tl.load(a_ptrs,
                         mask=mask_sid[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
                         other=0.0)
             b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
-            accumulator = tl.dot(a, b, acc=accumulator)
-            accumulator *= acc_ratio[:, None]
+            if GROUP_SCALED_ACCUM:
+                accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale
+            else:
+                accumulator = tl.dot(a, b, acc=accumulator)
+                accumulator *= acc_ratio[:, None]
 
-        new_acc_scale = tl.maximum(a_scale * b_scale, 1e-12)
-        acc_ratio = acc_scale / new_acc_scale
-        acc_scale = new_acc_scale
+        if not GROUP_SCALED_ACCUM:
+            new_acc_scale = tl.maximum(a_scale * b_scale, 1e-12)
+            acc_ratio = acc_scale / new_acc_scale
+            acc_scale = new_acc_scale
 
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
 
     if TRANSPOSE_MMA:
         accumulator = tl.trans(accumulator, (1, 0))
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
+    if GROUP_SCALED_ACCUM:
+        c = accumulator
+    else:
+        c = accumulator * (acc_ratio * acc_scale)[:, None]
 
     if bias is not None:
         bias_ptrs = bias + local_exp * stride_bie + offs_bn * stride_bin
         bias_val = tl.load(bias_ptrs).to(accumulator.dtype)
         c += bias_val[None]
 
+    if RoutedWeights is not None:
+        router_weight = tl.load(RoutedWeights + sid, mask=mask_sid, other=0)
+        c *= router_weight[:, None]
     c = c.to(C.dtype.element_ty)
 
     if reindex_c:
@@ -414,6 +447,10 @@ def fused_moe_blocked_fp8_compact_kernel_launcher(
     num_warps: int = 4,
     num_stages: int = 3,
     transpose_mma: bool = False,
+    *,
+    group_scaled_accum: bool = False,
+    routed_weights: torch.Tensor | None = None,
+    grid_swap: bool = False,
 ):
     """Launch compact routed-block MoE kernel for blocked FP8 weights."""
     E, N, K = B.shape
@@ -431,13 +468,15 @@ def fused_moe_blocked_fp8_compact_kernel_launcher(
     group_bk = K // B_scale.size(2)
     group_bn = N // B_scale.size(1)
     assert block_n <= group_bn and group_bn % block_n == 0
+    assert not group_scaled_accum or group_ak == group_bk
+    assert routed_weights is None or routed_weights.is_contiguous()
 
     A = A.flatten(0, -2)
     C = C.flatten(0, -2)
     enable_bias = bias is not None
     max_blocks = block_expert_ids.numel()
 
-    grid = (max_blocks, triton.cdiv(N, block_n))
+    grid = (triton.cdiv(N, block_n), max_blocks) if grid_swap else (max_blocks, triton.cdiv(N, block_n))
     fused_moe_blocked_fp8_compact_kernel[grid](
         A,
         A_scale,
@@ -445,6 +484,7 @@ def fused_moe_blocked_fp8_compact_kernel_launcher(
         B_scale,
         bias,
         C,
+        routed_weights,
         sorted_idx,
         exp_end,
         block_end,
@@ -475,6 +515,8 @@ def fused_moe_blocked_fp8_compact_kernel_launcher(
         reindex_a=reindex_a,
         reindex_c=reindex_c,
         TRANSPOSE_MMA=transpose_mma,
+        GROUP_SCALED_ACCUM=group_scaled_accum,
+        GRID_SWAP=grid_swap,
         BLOCK_SIZE_M=block_m,
         BLOCK_SIZE_N=block_n,
         BLOCK_SIZE_K=group_bk,
@@ -828,3 +870,318 @@ def fused_moe_blocked_fp8(input: torch.Tensor,
                      fp32_acc=fp32_acc,
                      output_scale=output_scale)
     return ret
+
+
+@triton.jit
+def _silu_and_mul_quant_fp8_ue8m0_kernel(
+    gateup_ptr,
+    out_ptr,
+    scale_ptr,
+    M,
+    K: tl.constexpr,
+    fp8_min: tl.constexpr,
+    fp8_max: tl.constexpr,
+    stride_gum,
+    stride_om,
+    stride_sm,
+    UE8M0_MIN_SCALE: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= M:
+        return
+    offs = tl.arange(0, K)
+    rfp8_max = 1.0 / fp8_max
+    gate = tl.load(gateup_ptr + row * stride_gum + offs).to(tl.float32)
+    up = tl.load(gateup_ptr + row * stride_gum + K + offs)
+    gate = tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
+    act = (gate.to(gateup_ptr.dtype.element_ty) * up).to(gateup_ptr.dtype.element_ty).to(tl.float32)
+    act_g = act.reshape(NUM_GROUPS, GROUP_SIZE)
+    amax = tl.max(tl.abs(act_g), axis=1)
+    raw_scale = tl.maximum(amax * rfp8_max, UE8M0_MIN_SCALE)
+    scale = fast_round_scale(raw_scale, 1.0)
+    rscale = 1.0 / scale
+    q = tl.clamp(act_g * rscale[:, None], fp8_min, fp8_max).to(out_ptr.dtype.element_ty).reshape(K)
+    tl.store(out_ptr + row * stride_om + offs, q)
+    offs_s = tl.arange(0, NUM_GROUPS)
+    tl.store(scale_ptr + row * stride_sm + offs_s, scale)
+
+
+@triton.jit
+def _silu_and_mul_quant_fp8_ue8m0_multirow_kernel(
+    gateup_ptr,
+    out_ptr,
+    scale_ptr,
+    M,
+    K: tl.constexpr,
+    fp8_min: tl.constexpr,
+    fp8_max: tl.constexpr,
+    stride_gum,
+    stride_om,
+    stride_sm,
+    UE8M0_MIN_SCALE: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    rows = row0 + tl.arange(0, ROWS)
+    rmask = rows < M
+    offs = tl.arange(0, K)
+    rfp8_max = 1.0 / fp8_max
+    gate = tl.load(
+        gateup_ptr + rows[:, None] * stride_gum + offs[None, :],
+        mask=rmask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    up = tl.load(
+        gateup_ptr + rows[:, None] * stride_gum + K + offs[None, :],
+        mask=rmask[:, None],
+        other=0.0,
+    )
+    gate = tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
+    act = (gate.to(gateup_ptr.dtype.element_ty) * up).to(gateup_ptr.dtype.element_ty).to(tl.float32)
+    act_g = act.reshape(ROWS, NUM_GROUPS, GROUP_SIZE)
+    amax = tl.max(tl.abs(act_g), axis=2)
+    raw_scale = tl.maximum(amax * rfp8_max, UE8M0_MIN_SCALE)
+    scale = fast_round_scale(raw_scale, 1.0)
+    rscale = 1.0 / scale
+    q = tl.clamp(act_g * rscale[:, :, None], fp8_min, fp8_max).to(out_ptr.dtype.element_ty).reshape(ROWS, K)
+    tl.store(out_ptr + rows[:, None] * stride_om + offs[None, :], q, mask=rmask[:, None])
+    offs_s = tl.arange(0, NUM_GROUPS)
+    tl.store(scale_ptr + rows[:, None] * stride_sm + offs_s[None, :], scale, mask=rmask[:, None])
+
+
+def silu_and_mul_quant_fp8_ue8m0(gate_up: torch.Tensor,
+                                 dtype: torch.dtype = torch.float8_e4m3fn,
+                                 ue8m0_min_scale: float = 1e-10) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused precise SiLU*mul + UE8M0 group FP8 quantization matching LMDeploy rounding."""
+    M = gate_up.size(0)
+    K = gate_up.size(1) // 2
+    group_size = 128
+    num_groups = K // group_size
+    out = gate_up.new_empty((M, K), dtype=dtype)
+    scales = gate_up.new_empty((M, num_groups), dtype=torch.float32)
+    if M:
+        finfo = torch.finfo(dtype)
+        if M >= 4096:
+            rows_per_cta = 4
+            _silu_and_mul_quant_fp8_ue8m0_multirow_kernel[(triton.cdiv(M, rows_per_cta),)](
+                gate_up,
+                out,
+                scales,
+                M,
+                K=K,
+                fp8_min=finfo.min,
+                fp8_max=finfo.max,
+                stride_gum=gate_up.stride(0),
+                stride_om=out.stride(0),
+                stride_sm=scales.stride(0),
+                UE8M0_MIN_SCALE=ue8m0_min_scale,
+                GROUP_SIZE=group_size,
+                NUM_GROUPS=num_groups,
+                ROWS=rows_per_cta,
+                num_warps=4,
+            )
+        else:
+            _silu_and_mul_quant_fp8_ue8m0_kernel[(M,)](
+                gate_up,
+                out,
+                scales,
+                M,
+                K=K,
+                fp8_min=finfo.min,
+                fp8_max=finfo.max,
+                stride_gum=gate_up.stride(0),
+                stride_om=out.stride(0),
+                stride_sm=scales.stride(0),
+                UE8M0_MIN_SCALE=ue8m0_min_scale,
+                GROUP_SIZE=group_size,
+                NUM_GROUPS=num_groups,
+                num_warps=4,
+            )
+    return out, scales
+
+
+@triton.jit
+def _sum_bf16_moe_routes(rows, output, width: tl.constexpr, top_k: tl.constexpr, block_n: tl.constexpr):
+    token = tl.program_id(0)
+    cols = tl.program_id(1) * block_n + tl.arange(0, block_n)
+    ptr = rows + token * top_k * width + cols
+    total = tl.full((block_n,), 0, tl.float32)
+    for slot in tl.static_range(top_k):
+        total += tl.load(ptr + slot * width, cols < width, 0).to(tl.float32)
+    tl.store(output + token * width + cols, total, cols < width)
+
+
+def sum_bf16_moe_routes(rows: torch.Tensor):
+    """Sum already weighted BF16 rows in router slot order."""
+    tokens, top_k, width = rows.shape
+    output = rows.new_empty((tokens, width))
+    block_n = 256
+    _sum_bf16_moe_routes[(tokens, triton.cdiv(width, block_n))](rows, output, width, top_k, block_n)
+    return output
+
+
+@triton.jit
+def _sum_and_shared_moe_combine(rows, shared_ptr, gate_ptr, out_ptr, width: tl.constexpr, top_k: tl.constexpr,
+                                gate_stride, block_n: tl.constexpr):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * block_n + tl.arange(0, block_n)
+    mask = cols < width
+    ptr = rows + token * top_k * width + cols
+    total = tl.full((block_n,), 0, tl.float32)
+    for slot in tl.static_range(top_k):
+        total += tl.load(ptr + slot * width, mask, 0).to(tl.float32)
+    routed = total.to(rows.dtype.element_ty).to(tl.float32)
+    g = tl.sigmoid(tl.load(gate_ptr + token * gate_stride).to(tl.float32))
+    s = tl.load(shared_ptr + token * width + cols, mask, 0).to(tl.float32)
+    tl.store(out_ptr + token * width + cols, tl.fma(g, s, routed), mask)
+
+
+def sum_and_shared_moe_combine(rows: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Sum weighted BF16 routes and combine with gated shared expert output in FP32."""
+    tokens, top_k, width = rows.shape
+    out = rows.new_empty((tokens, width), dtype=torch.float32)
+    if tokens:
+        block_n = 256
+        _sum_and_shared_moe_combine[(tokens, triton.cdiv(width, block_n))](
+            rows, shared, gate, out, width, top_k, gate.stride(0), block_n)
+    return out
+
+
+@triton.jit
+def _quant_fp8_and_silu_mul_ue8m0_kernel(
+    A_ptr,
+    out_q_ptr,
+    scale_ptr,
+    gu_ptr,
+    out_act_ptr,
+    M,
+    fp8_min,
+    fp8_max,
+    stride_am,
+    stride_om,
+    stride_sm,
+    stride_gum,
+    stride_actm,
+    UE8M0_MIN_SCALE: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    N_QG: tl.constexpr,
+    N_AB: tl.constexpr,
+):
+    m = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1)
+    if m >= M:
+        return
+    offs = tl.arange(0, GROUP_SIZE)
+    if blk < N_QG:
+        col = blk * GROUP_SIZE + offs
+        a = tl.load(A_ptr + m * stride_am + col).to(tl.float32)
+        amax = tl.max(tl.abs(a), axis=0)
+        raw_scale = tl.maximum(amax * (1.0 / fp8_max), UE8M0_MIN_SCALE)
+        scale = fast_round_scale(raw_scale, 1.0)
+        q = tl.clamp(a * (1.0 / scale), fp8_min, fp8_max).to(out_q_ptr.dtype.element_ty)
+        tl.store(out_q_ptr + m * stride_om + col, q)
+        tl.store(scale_ptr + m * stride_sm + blk, scale)
+    else:
+        col = (blk - N_QG) * GROUP_SIZE + offs
+        gate = tl.load(gu_ptr + m * stride_gum + col).to(tl.float32)
+        up = tl.load(gu_ptr + m * stride_gum + (N_AB * GROUP_SIZE) + col)
+        gate = gate / (1.0 + tl.math.exp(-gate))
+        tl.store(out_act_ptr + m * stride_actm + col, gate.to(up.dtype) * up)
+
+
+def quant_fp8_and_silu_mul_ue8m0(hidden_states: torch.Tensor,
+                                 shared_gate_up: torch.Tensor,
+                                 dtype: torch.dtype = torch.float8_e4m3fn,
+                                 ue8m0_min_scale: float = 1e-10) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused UE8M0 FP8 input quantization and shared-expert SiLU*mul."""
+    M, K = hidden_states.shape
+    act_k = shared_gate_up.shape[1] // 2
+    group_size = 128
+    n_qg = K // group_size
+    n_ab = act_k // group_size
+    out_q = torch.empty_like(hidden_states, dtype=dtype)
+    scales = hidden_states.new_empty((M, n_qg), dtype=torch.float32)
+    out_act = shared_gate_up.new_empty((M, act_k))
+    if M:
+        finfo = torch.finfo(dtype)
+        _quant_fp8_and_silu_mul_ue8m0_kernel[(M, n_qg + n_ab)](
+            hidden_states, out_q, scales, shared_gate_up, out_act, M,
+            finfo.min, finfo.max,
+            hidden_states.stride(0), out_q.stride(0), scales.stride(0),
+            shared_gate_up.stride(0), out_act.stride(0),
+            UE8M0_MIN_SCALE=ue8m0_min_scale, GROUP_SIZE=group_size, N_QG=n_qg, N_AB=n_ab,
+            num_warps=2,
+        )
+    return out_q, scales, out_act
+
+
+def fused_moe_blocked_fp8_ue8m0(hidden_states: torch.Tensor,
+                              w13: torch.Tensor,
+                              w13_scale: torch.Tensor,
+                              w2: torch.Tensor,
+                              w2_scale: torch.Tensor,
+                              topk_weights: torch.Tensor,
+                              topk_ids: torch.Tensor | None = None,
+                              *,
+                              return_routes: bool = False,
+                              prequantized_a1: tuple[torch.Tensor, torch.Tensor] | None = None,
+                              precomputed_routing: tuple[torch.Tensor, ...] | None = None):
+    """TP1 Qwen4 FP8 experts with 128-wide groups and SM90 arithmetic."""
+    tokens, width = hidden_states.shape
+    if not tokens:
+        return hidden_states.new_empty((0, topk_weights.shape[1], width) if return_routes else (0, width))
+    experts, gate_width, _ = w13.shape
+    top_k = topk_weights.shape[1]
+    # Use the measured W @ A layout for the smaller tiles. A 16-row minimum
+    # avoids the FP16 MMA lowering that Triton 3.7 uses for an eight-row tile.
+    block_m = 64 if tokens > 768 else 32 if tokens > 384 else 16
+    w13_block_n = 64 if tokens <= 64 else 128
+    w2_block_n = 64 if tokens <= 64 else 128
+    if 1 < tokens <= 16:
+        w13_stages = 3
+    elif 16 < tokens <= 64:
+        w13_stages = 5
+    elif tokens == 1 or block_m >= 32:
+        w13_stages = 4
+    else:
+        w13_stages = 3
+    w2_stages = 4 if tokens == 1 else 3
+    w13_grid_swap = (1 < tokens <= 64) or (384 <= tokens <= 1024)
+    w2_grid_swap = tokens > 768
+    w13_config = dict(block_m=block_m, block_n=w13_block_n, num_stages=w13_stages, transpose_mma=block_m < 64)
+    w2_config = dict(block_m=block_m, block_n=w2_block_n, num_stages=w2_stages, transpose_mma=block_m < 64)
+    if precomputed_routing is not None:
+        sorted_idx, exp_end, block_end, block_expert_ids, block_offsets = precomputed_routing
+    else:
+        sorted_idx, _, exp_end, block_end, block_expert_ids, block_offsets = _get_sorted_idx_blocks(
+            topk_ids, experts, experts, 0, block_m)
+    routing = dict(sorted_idx=sorted_idx, exp_end=exp_end, block_end=block_end, block_expert_ids=block_expert_ids,
+                   block_offsets=block_offsets)
+    quant = dict(group_size=128, dtype=w13.dtype, scale_fmt='ue8m0', ue8m0_min_scale=1e-10)
+
+    if prequantized_a1 is not None:
+        a1, a1_scale = prequantized_a1
+    else:
+        a1, a1_scale = quant_fp8(hidden_states, **quant)
+    gate_up = hidden_states.new_empty((tokens * top_k, gate_width))
+    fused_moe_blocked_fp8_compact_kernel_launcher(a1, a1_scale, w13, w13_scale, gate_up, **routing,
+                                                 top_k=top_k, reindex_a=True, reindex_c=False,
+                                                 group_scaled_accum=True, grid_swap=w13_grid_swap, **w13_config)
+    if gate_width == 1024:
+        a2, a2_scale = silu_and_mul_quant_fp8_ue8m0(gate_up, dtype=w13.dtype, ue8m0_min_scale=1e-10)
+    else:
+        activated = silu_and_mul(gate_up, precise_silu=True)
+        a2, a2_scale = quant_fp8(activated, **quant)
+
+    down = hidden_states.new_empty((tokens, top_k, width))
+    fused_moe_blocked_fp8_compact_kernel_launcher(a2, a2_scale, w2, w2_scale, down, **routing,
+                                                 reindex_a=False, reindex_c=True, group_scaled_accum=True,
+                                                 routed_weights=topk_weights.contiguous(), grid_swap=w2_grid_swap,
+                                                 **w2_config)
+    if return_routes:
+        return down
+    return sum_bf16_moe_routes(down)
