@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -102,6 +103,7 @@ class EngineLoopConfig:
     enable_metrics: bool = False
     enable_transfer_obj_ref: bool = False
     attn_tp: int = 1
+    overlap_prefill_reply: bool = False
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -113,6 +115,8 @@ class EngineLoopConfig:
 
         return EngineLoopConfig(
             role=engine.engine_config.role,
+            overlap_prefill_reply=(os.getenv('LMDEPLOY_ASCEND_PREFILL_REPLY_OVERLAP') == '1'
+                                   and engine.engine_config.device_type == 'ascend'),
             num_speculative_tokens=num_speculative_tokens,
             enable_metrics=engine.engine_config.enable_metrics,
             enable_transfer_obj_ref=engine.engine_config.enable_transfer_obj_ref,
@@ -677,10 +681,25 @@ class EngineLoop:
             )
         if has_compact_checkpoints:
             self.state_checkpoints.publish_forward(ssm_state_access_id)
+        overlap_reply = (
+            getattr(getattr(self, 'config', None), 'overlap_prefill_reply', False)
+            and model_inputs is not None and not model_inputs.is_decoding and not model_inputs.is_dummy
+            and (not model_inputs.is_chunk or model_inputs.is_last_chunk)
+            and ssm_state_access_id is None and not has_state_checkpoint_save
+            and forward_inputs.get('kv_connector_metadata') is None
+        )
+        pending = None
         try:
+            if overlap_reply:
+                # Queue the result request before the next forward on the same workers.
+                pending = asyncio.create_task(self.executor.get_output_async())
+                await asyncio.sleep(0)
             forward_inputs, next_running = await self._prefetch_next_inputs()
-            out = await self.executor.get_output_async()
+            out = await pending if pending is not None else await self.executor.get_output_async()
         except BaseException as exc:
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
             discard_prefill(trace_batch, 'output', type(exc).__name__)
             # A successful prefetch may also have queued a forward that will
             # not be consumed after this failure/cancellation.

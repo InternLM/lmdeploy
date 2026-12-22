@@ -82,15 +82,17 @@ def test_failed_dispatch_does_not_claim_completed_prefill(monkeypatch, error):
 
 
 @pytest.mark.parametrize('mode', ['tokenless', 'missing', 'output_error', 'prefetch_error'])
-def test_prefill_accounting_settles_without_generated_tokens(monkeypatch, mode):
+@pytest.mark.parametrize('overlap', [False, True])
+def test_prefill_accounting_settles_without_generated_tokens(monkeypatch, mode, overlap):
     monkeypatch.setattr('lmdeploy.pytorch.engine.engine_loop.TRACE_ENABLED', True)
     state = PrefillTrace()
     seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=0, prefill_trace=state)
     inputs = NS(seq_length=torch.tensor([96]), history_lengths=torch.tensor([0]),
-                is_decoding=False, ssm_prefill_meta=None)
+                is_decoding=False, is_dummy=False, is_chunk=False, ssm_prefill_meta=None)
     payload = dict(inputs=inputs, delta=None, cache_inputs=None,
                    prefill_trace=begin_prefill([seq], inputs))
     loop = EngineLoop.__new__(EngineLoop)
+    loop.config = NS(overlap_prefill_reply=overlap)
     loop.inputs_maker = NS(update_running_seqs=lambda *args: None)
     loop.state_checkpoints = Mock()
     loop.scheduler = NS(update_connector_output=lambda output: None)
