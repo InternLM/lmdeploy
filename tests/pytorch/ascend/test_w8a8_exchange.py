@@ -1,4 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -35,3 +37,10 @@ def test_singleton_padding_is_local_to_fused_dispatch():
         assert torch.equal(local, x[[2, 2 if fused else 3]])
         assert torch.equal(ids, local)
     assert not mask[-1]
+
+
+def test_shared_expert_falls_back_without_custom_op(monkeypatch):
+    from lmdeploy.pytorch.kernels.ascend.prefill_shared_expert import shared_expert_w8a8
+
+    monkeypatch.setattr(torch.ops, '_C_ascend', SimpleNamespace())
+    assert shared_expert_w8a8(None, None, None, None, None, 0.0) is None
