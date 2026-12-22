@@ -16,6 +16,7 @@ def _build_decode_window_sparse_indices_kernel(
     window_pos,
     disabled_indices,
     disabled_topk_length,
+    stride_padded_b,
     stride_i_b,
     stride_i_k,
     stride_di_b,
@@ -30,7 +31,7 @@ def _build_decode_window_sparse_indices_kernel(
 
     kv_len = tl.load(kv_seqlens + batch).to(tl.int32)
     seq_start = tl.load(start_pos + batch).to(tl.int32)
-    padded = tl.load(is_padded + batch)
+    padded = tl.load(is_padded + batch * stride_padded_b)
     window_len = tl.minimum(kv_len, WINDOW_SIZE)
     first_abs_pos = kv_len - window_len
     valid = offs < window_len
@@ -90,6 +91,7 @@ def build_decode_window_sparse_indices(
         window_pos,
         disabled_indices,
         disabled_topk_length,
+        stride_padded_b=is_padded.stride(0),
         stride_i_b=indices.stride(0),
         stride_i_k=indices.stride(2),
         stride_di_b=disabled_indices.stride(0),
