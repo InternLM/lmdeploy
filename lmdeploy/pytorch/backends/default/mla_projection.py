@@ -159,8 +159,11 @@ _PREFILL_VECT_CHUNK = 64
 
 
 def _batched_flat_record_index(blocks, positions, page_size):
-    """flat = blocks[r, pos // ps] * ps + pos % ps for every row, device-side
-    (integer math, exact). Returns a 2-D (rows, k) table."""
+    """Flat = blocks[r, pos // ps] * ps + pos % ps for every row, device-side
+    (integer math, exact).
+
+    Returns a 2-D (rows, k) table.
+    """
     pos = positions if positions.dim() == 2 else positions.unsqueeze(1)
     page_cols = torch.div(pos, page_size, rounding_mode='floor')
     in_page = pos % page_size
@@ -366,7 +369,7 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
 
     @staticmethod
     def _content_scale(key_raw: torch.Tensor) -> torch.Tensor:
-        """scale = rsqrt(mean(key_raw^2, -1) + eps).squeeze(-1); the fused rstd
+        """Scale = rsqrt(mean(key_raw^2, -1) + eps).squeeze(-1); the fused rstd
         output of npu_rms_norm is gamma-independent and bit-exact for the
         narrow (<=256) content rows."""
         kf = key_raw.float()
@@ -522,7 +525,8 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
         Non-bit-exact by declaration vs the per-token loop (batched fp32
         reduction order + padded softmax): target bf16 out max_rel <= 1e-2 and
         softmax max_abs <= 1e-3 against an fp64 oracle. Decode paths and graph
-        capture are never routed here (caller gates on ``use_vect``)."""
+        capture are never routed here (caller gates on ``use_vect``).
+        """
         heads = q_req.shape[1]
         v_dim = value_weight.shape[1]
         max_total = history + count
