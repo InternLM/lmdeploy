@@ -19,10 +19,12 @@ worker 和实例共享。因此，一个前缀只需计算一次，在本地缓�
   不会写入 Store。
 - **prefill 前查询。** 调度器对 prompt 前缀计算哈希并异步查询 Store。命中后，
   匹配的块通过 RDMA 直接装入 GPU 块，无需 host 中转；prefill 只计算未命中的后缀。
-- **异步写入。** prefill 完成后在后台发布已完成的块。Hybrid 模型可选择在
-  decode checkpoint 处或本轮生成结束时发布。默认不发布生成的 token。
-  保存不阻塞推理；当 Store 或传输额度落后于引擎时，
-  本次保存会被跳过，稍后的 checkpoint 可以重试。
+- **异步写入。** 引擎在后台将完整的 KV Cache 块写入 Mooncake Store，
+  无需等待写入完成即可继续推理。默认只保存 prefill 阶段的缓存。
+  Hybrid attention 模型启用 decode checkpoint 后，可以选择在每次生成
+  checkpoint 时写入 decode 阶段的缓存，或仅在本轮生成正常结束时写入一次。
+  如果正在写入的任务数达到并发上限，引擎会跳过本次保存。后续写入新的
+  checkpoint 时，引擎可以一并补写此前未保存的完整 KV 块。
 - **Hybrid attention。** 含线性注意力层的模型除了 full-attention KV 块，还需要
   恢复对应的 recurrent/convolution 状态。连接器在 checkpoint 边界把 KV 块与状态
   一起保存和加载，保证恢复出的前缀自洽。对齐与保留策略见
@@ -146,18 +148,29 @@ Full-attention 模型可去掉 `--prefill-save-alignment`、
 | `kv_consumer` | 只加载命中的块，不写入           |
 | `kv_both`     | 既写入也加载；共享缓存池使用该值 |
 
-**State 发布一致性**。发布 ID 校验仅适用于 Compact 布局中带标签的分片。
-使用无标签旧布局的混合注意力读取端（`kv_consumer` 或 `kv_both`）若开启严格校验，会在初始化时报错。
-纯 FA 模型和只写入的 Worker 不要求 State 发布 ID。
+**加载时能否复用其他请求补写的 State？** 默认可以。例如，请求 A 已将前 2048 个
+token 的全注意力（FA）KV 块写入 Store，请求 B 随后为同一前缀补写了 2048 处的
+State。LMDeploy 用写入 ID（`publication_id`）标识缓存数据的来源。在这个例子中，
+A 写入的 KV 块和 B 补写的 State 有不同的写入 ID。
 
-读取端默认使用 `LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=0`。
-对于同一前缀，允许加载不同批次写入的 State 和边界处的全注意力 KV 块。例如，另一个请求可以为已有的 KV 块补写 State。
-若要求两者的发布 ID 相同，请设为 `1`。校验不通过时，读取端撤销本次加载，
-在被拒绝的边界之前重新查询一次。开启按需续租时，这次查询会给更早的候选重新续租。
-重试仍未命中或加载失败时，回退到本地匹配和重算。调度器单独记录 State 发布 ID 不一致的次数。
-即使发布 ID 相同，Prefill 切块方式不同也可能影响 logits 和生成结果。
-两种模式都会校验读取长度、KV 与 R3 路由数据的发布 ID（若启用 R3），并检查各 TP rank 的发布 ID 是否一致。
-LMDeploy 会将此变量传给 Ray worker。切换模式不会改变 Store 的键和数据格式。
+对于 Hybrid attention 模型，在读取 Store 的 Worker（`kv_consumer` 或 `kv_both`）
+上设置 `LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION`，可决定如何处理这种情况。
+
+- `0`（默认）：允许组合使用 A 的 KV 和 B 的 State，从 2048 处恢复。
+- `1`（严格校验）：要求 State 与该前缀最后一个 KV 块的写入 ID 相同，
+  更早的 KV 块可以有不同的 ID。在上例中，引擎会撤销本次加载，重新查询一次更短的前缀。
+  若开启按需续租，引擎会为重新选中的 State 续租。若仍未命中或加载失败，
+  引擎会尝试匹配本地缓存，并重新计算未命中的部分。调度器会单独统计写入 ID 不匹配的次数。
+
+只有使用 Compact 状态缓存布局时，LMDeploy 才会将写入 ID 随 KV 和 State 一起存入 Store。
+旧版布局不记录写入 ID，因此读取 Hybrid attention 缓存的 Worker 使用旧版布局时，
+请保留默认值 `0`，否则 Worker 会在启动时报错。纯 FA 模型和只写入的 Worker
+（`kv_producer`）无需此项校验。
+
+两种模式都会检查读取的数据长度。对于带写入 ID 的数据，两种模式还会检查同一 KV 块或
+同一 State 的各个 TP 分片的 ID 是否一致，以及 R3 路由数据（若启用）与对应 KV 块的 ID 是否一致。
+即使 ID 相同，prefill 切块方式不同也可能影响 logits 和生成结果。
+LMDeploy 会将此变量传给 Ray Worker。切换模式不会改变 Store 的键和数据格式。
 
 **按需续租 State**。在读取端设置 `LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1`
 即可启用，默认关闭。LMDeploy 会将此变量传给 Ray worker。Hybrid 模型要求
@@ -214,9 +227,9 @@ full-attention 模型的 key 只包含 KV-head rank，因此 TP 变化后 rank 0
 
 线性注意力模型按 `prefill_save_alignment`（默认 1024，必须是块大小的正整数倍）
 保存 checkpoint。`prefill_save_last_only` 只保存每轮输入最后一个安全边界，
-减少追加式对话的拷贝和 Store 提交次数。decode checkpoint 由
-`prefix_cache_decode_save_first` 和 `prefix_cache_decode_state_interval` 控制，
-默认在每个成功的边界尝试写入 Store。
+减少追加式对话的拷贝和 Store 提交次数。decode checkpoint 默认关闭。
+通过 `prefix_cache_decode_save_first` 或 `prefix_cache_decode_state_interval`
+启用后，引擎默认在每次生成 checkpoint 时尝试写入 Store。
 
 若只想在本轮正常结束时写一次，在 Decode 端启用以下选项。Prefill 策略不变。
 
@@ -233,12 +246,12 @@ GPU 仍按首个安全位置和间隔更新 checkpoint。回收 GPU 状态空间
 结束时异步提交本轮最新的可用 State 和尚需保存的完整 FA 块，包括该 State 之后的块。
 只写入已接受且完成计算的 token，末尾不足一块的部分不写入。例如块大小为 64，最新 State 位于 2240，
 已计算到 2495 时，FA 可写到 2432。下次命中仍受 State 边界限制，最多恢复到
-2240。若尚未产生快照、快照已被淘汰或替换，或没有可用的 Store
-State 写入额度，则只尝试保存 FA。取消请求不会触发最终保存。
+2240。若尚未产生快照、快照已被淘汰或替换，或所有 State 写入槽位都在使用中，
+引擎仍会尝试单独保存 FA 块。取消请求不会触发最终保存。
 
-`--mooncake-state-save-slots`（默认 8）为 hybrid 模型的异步 Store 保存预留临时
-状态快照，并增加状态缓存显存占用。槽位全部占用时，本次保存会被跳过，不会阻塞
-推理；需要更多并发 checkpoint 写入时可适当调大。
+`--mooncake-state-save-slots`（默认 8）设置 Hybrid attention 模型可同时写入
+Store 的 State 快照数量上限。槽位全部占用时，引擎会跳过本次 State 写入，
+继续推理。调大该值可以让更多 State 快照并发写入，但会占用更多显存。
 
 仅作用于 Store 的尾部相对 checkpoint 网格通过环境变量配置：
 

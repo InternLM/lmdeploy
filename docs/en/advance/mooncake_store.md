@@ -25,11 +25,13 @@ This feature is independent of prefill/decode disaggregation. See
   the store asynchronously. On a hit, the matched blocks are loaded directly into
   GPU blocks over RDMA without a host copy, and prefill computes only the
   unmatched suffix.
-- **Asynchronous publication.** Prefill publishes completed blocks in the
-  background. Hybrid models can publish at decode checkpoints or at the
-  end of generation. By default, generated tokens are not published.
-  Saves do not block inference; when the store or its transfer credits are slower
-  than the engine, the save is skipped and can be retried by a later checkpoint.
+- **Asynchronous writes.** The engine writes complete KV cache blocks to
+  Mooncake Store in the background while inference continues. By default,
+  it saves only the prefill cache. For hybrid attention models with decode
+  checkpoints enabled, you can save the decode cache at each checkpoint or
+  once when the turn finishes normally. If the engine reaches its limit on
+  concurrent writes, it skips the current save. When saving a later checkpoint,
+  it can include complete KV blocks skipped earlier.
 - **Hybrid attention.** Models with linear-attention layers need more than
   full-attention KV blocks to resume a prefix. The connector stores the attention
   KV blocks together with the corresponding recurrent and convolution states at a
@@ -161,26 +163,37 @@ independent of the store and may be omitted when MTP is not used.
 | `kv_consumer` | Load matched blocks; do not publish          |
 | `kv_both`     | Publish and load; use this for a shared pool |
 
-**State publication consistency.** Publication ID checks apply only to tagged
-shards in the compact layout. A hybrid reader (`kv_consumer` or `kv_both`)
-using untagged legacy shards fails at startup if strict checking is enabled.
-Pure FA models and write-only workers do not require state publication IDs.
+**Can the engine reuse state added later by another request?** Yes, by default.
+Suppose request A saves the full-attention (FA) KV blocks for the first 2048
+tokens. Request B later saves the missing state at token 2048 for the same
+prefix. LMDeploy uses a publication ID (`publication_id`) to track the origin
+of cached data. In this example, A's KV blocks and B's state have different IDs.
 
-Store readers default to
-`LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=0`. For a matching prefix,
-the state and the full-attention KV block at its boundary can come from
-different writes. For example, another request can supply the missing state
-for an existing KV block. Set the variable to `1` to require matching
-publication IDs. On a mismatch the reader rolls back the load and tries
-one fresh lookup below the rejected boundary. This renews the lease on
-the earlier candidate when selective leases are enabled. If that fails,
-the engine falls back to local matching and recomputation. The scheduler
-logs state publication mismatches separately from other load failures.
-Different prefill chunk sizes can change logits and generated tokens even
-with matching publication IDs. Both modes validate read sizes,
-check KV and R3 publication IDs when routing data is present, and check
-publication consistency across TP ranks. LMDeploy forwards this setting to
-Ray workers. Switching modes preserves the Store keys and data format.
+For hybrid attention models, set `LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION`
+on workers that read from the store (`kv_consumer` or `kv_both`) to control this behavior.
+
+- `0` (default) allows the engine to combine A's KV blocks with B's state and
+  resume at token 2048.
+- `1` (strict) requires the state and the last KV block of the prefix to have
+  the same publication ID. Earlier KV blocks can have different IDs. In this
+  example, the engine rolls back the load and looks up a shorter prefix once.
+  If selective leases are enabled, this lookup renews the lease on the newly
+  selected state. If the lookup misses or the
+  load fails, the engine checks the local cache and recomputes the missing
+  tokens. The scheduler counts publication ID mismatches separately.
+
+LMDeploy stores publication IDs with the KV blocks and state only when using
+the compact state cache layout. The legacy layout omits these IDs. For hybrid
+readers using the legacy layout, keep the default value of `0`. Setting it to
+`1` causes the worker to fail at startup. Pure FA models and write-only workers
+(`kv_producer`) do not need this check.
+
+Both modes validate read sizes. When the data carries publication IDs, both
+modes also check that TP ranks agree on each object's ID and that R3 routing
+data, if enabled, matches the ID of the corresponding KV block. Different
+prefill chunk sizes can change logits and generated tokens even with matching
+IDs. LMDeploy forwards this setting to Ray workers. Switching modes preserves
+the store keys and data format.
 
 **Selective state leases** are off by default. Set
 `LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1` on a Store consumer. LMDeploy forwards
@@ -249,11 +262,12 @@ which removes cold-start prefill for common system prompts and few-shot prefixes
 For linear-attention models, checkpoints are saved at `prefill_save_alignment`
 (default 1024, a positive multiple of the block size). `prefill_save_last_only`
 saves only the last safe boundary of each input turn, reducing copies and store
-submissions for append-only conversations. Decode checkpoints are controlled by
-`prefix_cache_decode_save_first` and `prefix_cache_decode_state_interval`, and
-by default the Store attempts a save at each successful boundary.
+submissions for append-only conversations. Decode checkpoints are disabled by
+default. Once you enable them with `prefix_cache_decode_save_first` or
+`prefix_cache_decode_state_interval`, the engine attempts to write each
+checkpoint to the store by default.
 
-To publish once at normal completion, use these options on the decode worker.
+To save only once when the turn finishes normally, use these options on the decode worker.
 The prefill policy is unchanged.
 
 ```bash
@@ -273,13 +287,13 @@ available state and all outstanding complete FA blocks, including those after
 the checkpoint. With 64-token blocks, a checkpoint at 2240 and 2495 accepted,
 computed tokens, FA can extend to 2432. A later lookup can resume at most at
 2240 with that state. If the snapshot is missing, evicted, or replaced,
-or the Store has no free state save credits, the worker can
-still save FA alone. Cancellation skips the final save.
+or all state save slots are busy, the worker still tries to save the FA
+blocks alone. Cancellation skips the final save.
 
-`--mooncake-state-save-slots` (default 8) reserves temporary state snapshots for
-asynchronous hybrid Store saves and increases state-cache memory. When all slots
-are busy, the save is skipped without blocking inference; raise it if you need
-more concurrent checkpoint writes.
+`--mooncake-state-save-slots` (default 8) limits how many state snapshots a
+hybrid attention model can write to the store concurrently. When all slots
+are busy, the engine skips the current state write and continues inference.
+Increasing this limit allows more concurrent state writes and uses more GPU memory.
 
 The store-only tail-relative checkpoint grid is configured with:
 
