@@ -86,8 +86,10 @@ class Qwen3_5ModelConfigBuilder(AutoModelConfigBuilder):
             recurrent_state_shape = (num_delta_layers, num_v_heads, head_v_dim, head_k_dim)
         cfg.states_shapes = [(conv_state_shape, dtype), (recurrent_state_shape, ssm_dtype)]
         if cfg.state_cache_is_indexed:
-            cfg.state_cache_specs = [StateCacheSpec('state_0', conv_state_shape, dtype),
-                                     StateCacheSpec('state_1', recurrent_state_shape, ssm_dtype)]
+            cfg.state_cache_specs = [
+                StateCacheSpec('state_0', conv_state_shape, dtype, family='conv'),
+                StateCacheSpec('state_1', recurrent_state_shape, ssm_dtype, family='rec')
+            ]
         if device_type == 'ascend':
             from lmdeploy.pytorch.backends.ascend.model_config import configure_qwen3_5_states
             configure_qwen3_5_states(cfg, text_config, tp, num_spec_tokens, dtype)

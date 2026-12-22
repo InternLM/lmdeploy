@@ -82,6 +82,7 @@ from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity
 from lmdeploy.utils import get_logger
 
 from ..block_manager.base_block_manager import LogicalAllocator
+from ..block_pool.contracts import HOLDER_KIND_SEQ, HOLDER_KIND_TRIE, HolderRef
 from ..compact_state import SSMStateManager
 from ..state_manager import StateManager
 from .checkpoint import (
@@ -416,7 +417,7 @@ class BlockTrie:
         step = checkpoint.step
         new_blocks = matched_block_ids[initial_step // self.block_size:]
         self.allocator.update_access_time(new_blocks)
-        self.allocator.add_ref_count(new_blocks, 1)
+        self.allocator.add_ref_count(new_blocks, 1, holder=HolderRef(HOLDER_KIND_SEQ, seq.seq_id))
         seq.logical_blocks.append(new_blocks)
         seq.set_step(step)
         self._append_state_checkpoint_routed_experts(seq, node, initial_step)
@@ -534,7 +535,7 @@ class BlockTrie:
         if matched_nodes:
             matched_block_ids = np.array([matched_node.block_id for matched_node in matched_nodes])
             self.allocator.update_access_time(matched_block_ids)
-            self.allocator.add_ref_count(matched_block_ids, 1)
+            self.allocator.add_ref_count(matched_block_ids, 1, holder=HolderRef(HOLDER_KIND_SEQ, seq.seq_id))
             seq.logical_blocks.append(matched_block_ids)
             seq.set_step(matched_step)
             self._append_matched_routed_experts(seq, matched_nodes, initial_step)
@@ -625,7 +626,8 @@ class BlockTrie:
         recompute_overlap = seq.prefix_cache.recompute_overlap
         fresh_block_range = recompute_overlap.fresh_block_range
         trie_block_map = recompute_overlap.trie_block_map
-        ref_blocks: list[int] = []
+        trie_ref_blocks: list[int] = []
+        seq_ref_blocks: list[int] = []
         free_blocks: list[int] = []
 
         self._kv_lifecycle.begin_path_extension(node)
@@ -673,7 +675,7 @@ class BlockTrie:
                              routed_experts=routed_experts,
                              adapter_name=seq.adapter_name)
                 child.attach_to(node)
-                ref_blocks.append(child.block_id)
+                trie_ref_blocks.append(child.block_id)
             else:
                 # Another sequence inserted this path first. Substitute its
                 # shared trie block and release the sequence's duplicate block.
@@ -681,11 +683,15 @@ class BlockTrie:
                 if block_id != child.block_id:
                     free_blocks.append(block_id)
                     logical_blocks[block_idx] = child.block_id
-                    ref_blocks.append(child.block_id)
+                    seq_ref_blocks.append(child.block_id)
             node = child
 
         seq.prefix_cache.trie_cursor = node
-        self._kv_lifecycle.commit_path_extension(node, ref_blocks=ref_blocks, free_blocks=free_blocks)
+        self._kv_lifecycle.commit_path_extension(node,
+                                                 trie_ref_blocks=trie_ref_blocks,
+                                                 seq_ref_blocks=seq_ref_blocks,
+                                                 free_blocks=free_blocks,
+                                                 seq_id=seq.seq_id)
 
     def attach_decode_checkpoint(self, seq: SchedulerSequence, step: int):
         """Attach known aligned token identity without changing queued KV
@@ -762,7 +768,7 @@ class BlockTrie:
             self._state_checkpoints.release_checkpoint(node)
             node.detach_leaf()
         if len(blocks):
-            self.allocator.free(blocks)
+            self.allocator.free(blocks, holder=HolderRef(HOLDER_KIND_TRIE, 0))
         self._roots.clear()
         self._kv_lifecycle.leaves.clear()
 
