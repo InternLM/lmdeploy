@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from lmdeploy.pytorch.config import CacheConfig
     from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.paging.block_trie.node import NodeStateCheckpoint
-    from lmdeploy.pytorch.paging.compact_state import SSMStateManager, StateAccess, StateBank
+    from lmdeploy.pytorch.paging.compact_state import SSMStateManager, StateAccess
 
 
 @dataclass
@@ -135,8 +135,8 @@ class MooncakeStoreScheduler:
         # Saves do not block request progress. Chunked prefill may therefore
         # create several in-flight saves for one request, each with its own ID.
         self._next_save_id = 0
-        # Interval state and deferred KV share one uninterrupted producer bank.
-        self._compact_publications: dict[RequestId, tuple[StateBank, bytes]] = {}
+        # FA and state can be published separately by the same bank in one turn.
+        self._compact_publications: dict[RequestId, tuple[object, int, bytes]] = {}
         # Prefill advances this frontier on dispatch to avoid resending each
         # chunk. Failure rewinds it; decode also covers unfinished earlier saves.
         self._next_save_block: dict[RequestId, int] = {}
@@ -445,6 +445,11 @@ class MooncakeStoreScheduler:
         if load_access is not None:
             self._compact_loads[req_id] = load_access
 
+    def _prefill_save_limit(self, seq: SchedulerSequence) -> int:
+        """Last row whose key depends only on prompt tokens, even during
+        replay."""
+        return max(0, seq.input_end_pos - self._cache_config.prefix_cache_token_lookahead)
+
     def _build_save_requests(
         self,
         step_input: KVConnectorStepInput,
@@ -475,7 +480,7 @@ class MooncakeStoreScheduler:
             if len(request.history_embeddings) > 0:
                 continue
             # Preemption can replay generated tokens through a prefill forward.
-            if self._cache_config.defer_decode_store_save and token_len > request.input_end_pos:
+            if self._cache_config.defer_decode_store_save and token_len > self._prefill_save_limit(request):
                 continue
 
             request_id = int(request.seq_id)
@@ -592,7 +597,8 @@ class MooncakeStoreScheduler:
         full_blocks = end // block_size
         if full_blocks < first_block:
             return ()
-        if full_blocks * block_size <= seq.input_end_pos and prefix.last_decode_save_step < seq.input_end_pos:
+        prefill_limit = self._prefill_save_limit(seq)
+        if full_blocks * block_size <= prefill_limit and prefix.last_decode_save_step < seq.input_end_pos:
             return ()  # No new complete block or aligned first checkpoint.
         ids, logical = step_input.connector_block_ids[0], step_input.connector_logical_block_ids[0]
         if full_blocks > len(ids) or full_blocks > len(logical):
@@ -600,7 +606,7 @@ class MooncakeStoreScheduler:
 
         has_fa = first_block < full_blocks
         checkpoint = self._final_checkpoint(seq, first_block, end)
-        if checkpoint is None and (not has_fa or end == seq.input_end_pos):
+        if checkpoint is None and (not has_fa or end <= prefill_limit):
             return ()
         hashes = self._get_request_block_hashes(seq, request_id, full_blocks * block_size, block_size)
         state, state_publication_id = self._plan_final_state(seq, checkpoint, end, hashes)
@@ -738,8 +744,9 @@ class MooncakeStoreScheduler:
         for seq, end, boundary in zip(running, token_lens, checkpoint_steps):
             interval_save = self._is_interval_save(seq, boundary)
             pending = owner.bank_for(seq).pending_checkpoint
+            if self._cache_config.defer_decode_store_save:
+                end = min(end, self._prefill_save_limit(seq))
             eligible = ((pending is None or pending.phase == 'reserved')
-                        and (not self._cache_config.defer_decode_store_save or boundary <= seq.input_end_pos)
                         and 0 < boundary <= end and not seq.history_embeddings
                         and (interval_save or not self._cache_config.prefill_save_last_only
                              or boundary == get_last_prefill_save_step(seq))
@@ -777,21 +784,18 @@ class MooncakeStoreScheduler:
                         request_id, boundary, reason, self._num_skipped_state_saves)
 
     def _compact_publication_id(self, seq: SchedulerSequence) -> bytes:
-        """Bind interval states and their deferred KV to one producer lifetime.
-
-        Recompute releases the bank even when its numeric slot is reused. Keep the actual bank identity, not the
-        request/slot ID, so old state cannot authenticate newly computed KV. New turns also clear this binding. Ordinary
-        saves retain their independent publication IDs.
-        """
-        if not self._cache_config.store_checkpoint_interval:
+        """Keep the same tag when either FA or state is deferred to a later
+        save."""
+        if not (self._cache_config.store_checkpoint_interval or self._cache_config.defer_decode_store_save):
             return os.urandom(PUBLICATION_ID_BYTES)
         request_id = int(seq.seq_id)
-        bank = self._compact_owner.bank_for(seq)
+        # Recompute can reuse a slot and a new turn can reuse the bank.
+        producer = self._compact_owner.bank_for(seq).identity
         previous = self._compact_publications.get(request_id)
-        if previous is None or previous[0] is not bank:
-            previous = (bank, os.urandom(PUBLICATION_ID_BYTES))
+        if previous is None or previous[0] is not producer or previous[1] != seq.input_end_pos:
+            previous = (producer, seq.input_end_pos, os.urandom(PUBLICATION_ID_BYTES))
             self._compact_publications[request_id] = previous
-        return previous[1]
+        return previous[2]
 
     def _build_compact_save_requests(self, step_input):
         """Atomically retain direct producer outputs and build c-keyed
@@ -824,7 +828,7 @@ class MooncakeStoreScheduler:
             if self._cache_config.defer_decode_store_save and not step_input.is_decode_checkpoint:
                 # Keep an internal prompt checkpoint, but never publish the
                 # replayed decode suffix before normal completion.
-                end = min(end, seq.input_end_pos)
+                end = min(end, self._prefill_save_limit(seq))
             full_blocks = min(int(end), seq.num_valid_ids - lookahead) // block_size
             if boundary // block_size > full_blocks:
                 continue

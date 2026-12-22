@@ -221,11 +221,10 @@ class DecodeCheckpointCoordinator:
         if (not self.store_last_only or self.connector is None or seq.history_embeddings
                 or seq.logprob_start_pos >= 0 or seq.num_history_ids < seq.input_end_pos):
             return
-        # The first sampled token can confirm the prompt's final MTP row
-        # even though the computed history has not advanced past the prompt.
-        if seq.num_history_ids == seq.input_end_pos and (
-                seq.prefix_cache.last_decode_save_step != seq.input_end_pos
-                or seq.num_valid_ids < seq.input_end_pos + max(1, seq._seq_meta.prefix_cache_token_lookahead)):
+        # The first accepted token can complete an MTP FA block even when
+        # save-first is off. The connector decides whether a full block is due.
+        lookahead = seq._seq_meta.prefix_cache_token_lookahead
+        if seq.num_history_ids == seq.input_end_pos and seq.num_valid_ids < seq.input_end_pos + max(1, lookahead):
             return
         self._queue_save(seq, seq.num_history_ids)
 

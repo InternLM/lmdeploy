@@ -484,9 +484,13 @@ class StateCheckpointLifecycle:
             key = self._index.make_request_key(seq, step)
             if self._index.verify_candidate(seq, node, key).status != StateCheckpointVerifyStatus.HIT:
                 return
-            if prefix.decode_checkpoint_node is not node and not self._release_replaceable_decode_checkpoint(seq, step):
-                return
-            prefix.decode_checkpoint_node = node
+            if prefix.decode_checkpoint_node is not node:
+                if not self._release_replaceable_decode_checkpoint(seq, step):
+                    return
+                prefix.decode_checkpoint_node = node
+                # Only a confirmed replay owns its prefill reservation. A
+                # duplicate decode borrows the existing trie publication.
+                prefix.decode_checkpoint_borrowed = expected_generation is None
             prefix.last_decode_save_step = step
         checkpoint = node.state_checkpoint
         owners = tuple(ref(other) for other in self._deferred_owners(node) if other is not seq)
@@ -505,8 +509,10 @@ class StateCheckpointLifecycle:
         if old_checkpoint.step == new_step and old_checkpoint.published:
             return False
 
-        if any(other is not seq for other in self._deferred_owners(old_node)):
-            # A sibling can still finish at this boundary after we advance.
+        if prefix_cache.decode_checkpoint_borrowed or any(
+                other is not seq for other in self._deferred_owners(old_node)):
+            # Detaching a borrower or an owner with active siblings leaves
+            # the checkpoint available for normal trie reuse and eviction.
             prefix_cache.decode_checkpoint_node = None
             return True
         if old_checkpoint.pin_count > 0:
