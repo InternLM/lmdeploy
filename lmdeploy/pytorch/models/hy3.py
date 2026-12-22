@@ -8,7 +8,6 @@ from torch import nn
 
 import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch import envs as _envs
-from lmdeploy.pytorch.distributed import get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import (
     StepContext,
     StepContextManager,
@@ -17,7 +16,7 @@ from lmdeploy.pytorch.nn import (
     RMSNorm,
     build_rotary_embedding_from_config,
 )
-from lmdeploy.pytorch.nn.moe import build_fused_moe
+from lmdeploy.pytorch.nn.moe import build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.nn.moe.route import NoauxTCRouter
 from lmdeploy.pytorch.weight_loader.model_weight_loader import (
     load_weight,
@@ -161,7 +160,7 @@ class Hy3MoE(nn.Module):
             dtype=dtype,
             device=device,
             quant_config=quantization_config,
-            all_reduce=False,
+            all_reduce=ep_routed_reduce_required(),
             layer_idx=layer_idx,
             prefix=add_prefix('experts', prefix),
         )
@@ -181,8 +180,9 @@ class Hy3MoE(nn.Module):
             prefix=add_prefix('shared_mlp', prefix),
         )
 
-        world_size, _ = get_tp_world_rank()
-        self._all_reduce = world_size > 1
+        dist_config = dist.get_dist_manager().current_config()
+        self._all_reduce = dist_config.tp > 1
+        self._reduce_shared_only = dist_config.ep > 1
         self._enable_shared_expert_overlap = (
             _envs.hy3_shared_expert_overlap
         )
@@ -195,6 +195,8 @@ class Hy3MoE(nn.Module):
         output_dtype: torch.dtype,
     ):
         """Combine routed and shared experts in the original order."""
+        if self._all_reduce and self._reduce_shared_only:
+            dist.all_reduce(shared_output)
         if self.enable_moe_fp32_combine:
             return (
                 routed_output.float()
@@ -269,8 +271,6 @@ class Hy3MoE(nn.Module):
                 topk_ids,
             )
         else:
-            # Keep the original serial path unchanged when the feature is
-            # disabled.
             routed_output = self.experts(
                 hidden_states,
                 topk_weights,
@@ -278,17 +278,15 @@ class Hy3MoE(nn.Module):
             )
             shared_output = self.shared_mlp(hidden_states)
 
-            if self.enable_moe_fp32_combine:
-                output = (
-                    routed_output.float()
-                    + shared_output.float()
-                ).to(hidden_states.dtype)
-            else:
-                output = routed_output + shared_output
+            output = self._combine_expert_outputs(
+                routed_output,
+                shared_output,
+                hidden_states.dtype,
+            )
 
         output = output.reshape(original_shape)
 
-        if self._all_reduce:
+        if self._all_reduce and not self._reduce_shared_only:
             dist.all_reduce(output)
 
         return output

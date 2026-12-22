@@ -8,11 +8,10 @@ from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 
 import lmdeploy.pytorch.distributed as dist
-from lmdeploy.pytorch.distributed import get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, Attention, RMSNorm, SiluAndMul, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.linear import build_merged_colwise_linear, build_qkv_proj, build_rowwise_linear
-from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe
+from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe, ep_routed_reduce_required
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .utils.cudagraph import CudaGraphMixin
@@ -137,7 +136,7 @@ class DeepseekMoE(nn.Module):
             renormalize=self.renormalize,
             dtype=dtype,
             device=device,
-            all_reduce=False,
+            all_reduce=ep_routed_reduce_required(),
         )
 
         self.shared_experts = None
@@ -151,11 +150,10 @@ class DeepseekMoE(nn.Module):
                 is_tp=True,
                 all_reduce=False,
             )
-        world_size, _ = get_tp_world_rank()
-        if world_size > 1:
-            self._all_reduce = True
-        else:
-            self._all_reduce = False
+        dist_config = dist.get_dist_manager().current_config()
+        self._all_reduce = dist_config.tp > 1
+        # Both grouped EP and DeepEP return complete routed outputs.
+        self._reduce_shared_only = dist_config.ep > 1
 
     def forward(self, hidden_states: torch.Tensor):
         """forward."""
@@ -172,10 +170,12 @@ class DeepseekMoE(nn.Module):
 
         if self.shared_experts is not None:
             shared_states = self.shared_experts(hidden_states)
+            if self._all_reduce and self._reduce_shared_only:
+                dist.all_reduce(shared_states)
             out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch_size, sequence_length, -1)
 
-        if self._all_reduce:
+        if self._all_reduce and not self._reduce_shared_only:
             dist.all_reduce(out_states)
 
         return out_states
