@@ -1447,12 +1447,25 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 # Keep the shared MTP buffer in token units.
                 indices = pack_pool_indices(indices, self.index_kpool)
                 block_size = self.index_kpool
-            query = self._absorbed_query(unabsorbed_query, num_heads)
+            decode = attn_metadata.is_decoding or getattr(attn_metadata, 'is_multi_token_decoding', False)
+            project = None
+            if decode and os.getenv('LMDEPLOY_ASCEND_DECODE_DSA_CUBE') == '1':
+                from lmdeploy.pytorch.kernels.ascend.dsa_projection import decode_projection
+                project = decode_projection
+            elif not decode and os.getenv('LMDEPLOY_ASCEND_PREFILL_TRANSPOSE_BMM') == '1':
+                from lmdeploy.pytorch.kernels.ascend.prefill_projection import transpose_bmm
+                project = transpose_bmm
+
+            query = None if project is None else project(unabsorbed_query, self.kc.weight)
+            if query is None:
+                query = self._absorbed_query(unabsorbed_query, num_heads)
             latent = self.attn_fwd(query, key_states, key_states[..., :self.kv_lora_rank],
                                    cache, cache[..., :self.kv_lora_rank], attn_metadata, nsa_indices=indices,
                                    nsa_sparse_block_size=block_size)
-            output = latent.new_empty(query.size(0), num_heads, self.v_head_dim)
-            self.vc(latent, output)
+            output = None if project is None else project(latent, self.vc.weight)
+            if output is None:
+                output = latent.new_empty(query.size(0), num_heads, self.v_head_dim)
+                self.vc(latent, output)
             return self.o_proj(output.flatten(-2, -1)[None])
 
         attn_output = self.kpool_attention.forward(
