@@ -11,6 +11,7 @@ import torch
 
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateCursor, SSMStateMetadata
 from lmdeploy.pytorch.config import BackendConfig
+from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs, StepContextManager
@@ -37,7 +38,9 @@ def _inputs(batch=3, width=4, prefill=False, device='cuda', base=10):
         compact = plan_inputs(bank, torch.ones(batch, device=device, dtype=torch.long),
                                            1 if prefill else width)
     else:
-        compact = SSMStateMetadata(bank, torch.ones(batch, dtype=torch.long), bank[:, :1].contiguous())
+        compact = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), bank,
+                                             torch.ones(batch, dtype=torch.long),
+                                             bank[:, :1].contiguous())
     return ModelInputs(input_ids=torch.arange(batch * length, device=device)[None] % 16,
                        seq_length=torch.full((batch,), length, device=device),
                        history_lengths=torch.full((batch,), 2048, device=device),
@@ -197,11 +200,11 @@ def test_model_agent_consumes_one_forward_prefill_carrier(monkeypatch):
     assert model.calls == 1
     assert output['hidden_states'].shape == (1, 72, 128)
     assert output['seq_length'].tolist() == [72]
-    assert inputs.ssm_state_meta.output_state_ids.shape == (1, 1)
+    assert inputs.ssm_state_meta.family(0).output_state_ids.shape == (1, 1)
     assert inputs.ssm_prefill_meta is not None
     untouched = torch.ones(len(model.conv), device='cuda', dtype=torch.bool)
     untouched[100] = False
-    untouched[inputs.ssm_state_meta.output_state_ids.flatten()] = False
+    untouched[inputs.ssm_state_meta.family(0).output_state_ids.flatten()] = False
     for pool, initial in zip((model.conv, model.recurrent), before):
         torch.testing.assert_close(pool[untouched], initial[untouched], rtol=0, atol=0)
     # Independent shorter model-agent call verifies the exact exported boundary.
@@ -211,7 +214,8 @@ def test_model_agent_consumes_one_forward_prefill_carrier(monkeypatch):
     short = None
     model_forward(model, prefix, config, cache, state_cache, cache_inputs=short)
     for pool in (model.conv, model.recurrent):
-        torch.testing.assert_close(pool[100], pool[int(inputs.ssm_state_meta.output_state_ids[0, 0])], rtol=0, atol=0)
+        torch.testing.assert_close(pool[100], pool[int(inputs.ssm_state_meta.family(0).output_state_ids[0, 0])],
+                                   rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('width', [1, 4])
@@ -251,13 +255,13 @@ def test_real_full_graph_runner_stages_versions_and_masks_retired_rows(monkeypat
     protected = None
     for iteration, batch in enumerate([3, 1, 2, 3]):
         inputs = _inputs(batch=batch, width=width, base=10 + iteration * 20)
-        banks = inputs.ssm_state_meta.state_ids[:, :width].contiguous()
+        banks = inputs.ssm_state_meta.family(0).state_ids[:, :width].contiguous()
         inputs.ssm_state_meta = plan_inputs(banks, banks[:, 0].contiguous(), width)
         if protected is not None:
             # A frozen unit outside the replacement bank is now a shared input.
-            inputs.ssm_state_meta.input_state_ids[0] = protected[0]
+            inputs.ssm_state_meta.family(0).input_state_ids[0] = protected[0]
             inputs.ssm_state_meta = plan_inputs(
-                inputs.ssm_state_meta.state_ids, inputs.ssm_state_meta.input_state_ids, width)
+                inputs.ssm_state_meta.family(0).state_ids, inputs.ssm_state_meta.family(0).input_state_ids, width)
         snapshots = [t.clone() for t in (inputs.ssm_state_meta.state_ids,
                                          inputs.ssm_state_meta.input_state_ids, inputs.ssm_state_meta.output_state_ids)]
         before = model.conv.clone(), model.recurrent.clone()
@@ -278,17 +282,17 @@ def test_real_full_graph_runner_stages_versions_and_masks_retired_rows(monkeypat
                                                inputs.ssm_state_meta.output_state_ids), snapshots,
                                               (static.state_ids, static.input_state_ids, static.output_state_ids)):
             torch.testing.assert_close(original, snapshot, rtol=0, atol=0)
-            torch.testing.assert_close(staged[:batch], snapshot, rtol=0, atol=0)
-            assert (staged[batch:] == -1).all()
+            torch.testing.assert_close(staged[:, :batch], snapshot, rtol=0, atol=0)
+            assert (staged[:, batch:] == -1).all()
         untouched = torch.ones(len(model.conv), device='cuda', dtype=torch.bool)
-        untouched[inputs.ssm_state_meta.output_state_ids.flatten()] = False
+        untouched[inputs.ssm_state_meta.family(0).output_state_ids.flatten()] = False
         for pool, initial in zip((model.conv, model.recurrent), before):
             torch.testing.assert_close(pool[untouched], initial[untouched], rtol=0, atol=0)
         if protected is not None:
             for pool, saved in zip((model.conv, model.recurrent), protected[1:]):
                 torch.testing.assert_close(pool[protected[0]], saved, rtol=0, atol=0)
         else:
-            unit = int(inputs.ssm_state_meta.output_state_ids[0, -1])
+            unit = int(inputs.ssm_state_meta.family(0).output_state_ids[0, -1])
             protected = unit, model.conv[unit].clone(), model.recurrent[unit].clone()
 
 
@@ -361,7 +365,8 @@ def test_piecewise_manager_replays_live_prefill_checkpoint_ids(monkeypatch):
         # Clone graph outputs in the oracle only; eager cannot overwrite the
         # shared output bridge and thereby mask an incorrect replay result.
         actual = actual.clone()
-        written = torch.cat((inputs.ssm_state_meta.output_state_ids.flatten(), inputs.ssm_prefill_meta.checkpoint_ids))
+        written = torch.cat((inputs.ssm_state_meta.family(0).output_state_ids.flatten(),
+                             inputs.ssm_prefill_meta.family(0).checkpoint_ids))
         saved = [pool[written].clone() for pool in (model.conv, model.recurrent)]
         expected = model_forward(model, inputs, config, cache, state_cache, cache_inputs=carrier)['hidden_states']
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -512,13 +517,13 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
         if path == 'scoring':
             inputs.logits_indices = torch.arange(length, device='cuda')
             inputs.seq_logit_length = inputs.seq_length
-        expected_ids = plan_inputs(inputs.ssm_state_meta.state_ids, previous_final, 1)
+        expected_ids = plan_inputs(inputs.ssm_state_meta.family(0).state_ids, previous_final, 1)
         expected_inputs = inputs.clone(ssm_state_meta=expected_ids)
         plan = SSMPrefillMetadata.from_lengths([length], [history],
                                                 checkpoint_ids=[100 + index] if index < 2 else None,
                                                 checkpoint_offsets=[64] if index < 2 else None)
         inputs.ssm_prefill_meta = expected_inputs.ssm_prefill_meta = plan.to_device('cuda')
-        inputs.ssm_source_state_ids = torch.ones(1, device='cuda', dtype=torch.long) if index == 0 else None
+        inputs.ssm_source_state_ids = (previous_final[None].expand(2, -1).contiguous() if index == 0 else None)
         carrier = CacheCheckpointInputs(ssm_state_access_id=index + 1)
         snapshot = inputs.ssm_state_meta
         saved_ids = snapshot.input_state_ids.clone(), snapshot.output_state_ids.clone()
@@ -536,8 +541,8 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
         torch.testing.assert_close(saved_ids[0], snapshot.input_state_ids, rtol=0, atol=0)
         for original, saved in zip((snapshot.input_state_ids, snapshot.output_state_ids), saved_ids):
             torch.testing.assert_close(original, saved, rtol=0, atol=0)
-        previous_final = expected_ids.output_state_ids[:, 0].contiguous()
-        torch.testing.assert_close(agent.ssm_state_cursor.current_ids[inputs.state_offsets], previous_final,
+        previous_final = expected_ids.family(0).output_state_ids[:, 0].contiguous()
+        torch.testing.assert_close(agent.ssm_state_cursor.current_ids[0, inputs.state_offsets], previous_final,
                                    rtol=0, atol=0)
         if index < 2:
             carry = agent._prev_chunk_output
@@ -552,8 +557,9 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
             assert agent._prev_chunk_output is None
             if path != 'scoring':
                 assert len(merged) == 1
-                torch.testing.assert_close(merged[0].ssm_state_meta.input_state_ids, previous_final, rtol=0, atol=0)
-                assert merged[0].ssm_state_meta.output_state_ids.shape == (1, width)
+                torch.testing.assert_close(merged[0].ssm_state_meta.family(0).input_state_ids, previous_final,
+                                           rtol=0, atol=0)
+                assert merged[0].ssm_state_meta.family(0).output_state_ids.shape == (1, width)
         if index == 0:
             frozen = model.conv[100].clone(), model.recurrent[100].clone()
         else:
@@ -615,12 +621,12 @@ def test_resumed_and_recycled_requests_match_explicit_source_model_after_batch_d
             max_kv_seqlen=history + length, sum_kv_seqlen=history + length)
         source = (torch.ones(1, device='cuda', dtype=torch.long) if history == 2048 else
                   torch.zeros(1, device='cuda', dtype=torch.long) if history == 0 else current[slot])
-        expected_ids = plan_inputs(inputs.ssm_state_meta.state_ids, source, 1)
+        expected_ids = plan_inputs(inputs.ssm_state_meta.family(0).state_ids, source, 1)
         expected_inputs = inputs.clone(ssm_state_meta=expected_ids)
         original = inputs.ssm_state_meta
-        inputs.ssm_source_state_ids = source if history == 2048 else None
+        inputs.ssm_source_state_ids = (source[None].expand(2, -1).contiguous() if history == 2048 else None)
         inputs = agent._prepare_inputs_prefill(inputs, None)
-        torch.testing.assert_close(inputs.ssm_state_meta.input_state_ids, source, rtol=0, atol=0)
+        torch.testing.assert_close(inputs.ssm_state_meta.family(0).input_state_ids, source, rtol=0, atol=0)
         assert inputs.ssm_state_meta is not original
         inputs.ssm_prefill_meta = expected_inputs.ssm_prefill_meta = SSMPrefillMetadata.from_lengths(
             [length], [history]).to_device('cuda')
@@ -632,12 +638,13 @@ def test_resumed_and_recycled_requests_match_explicit_source_model_after_batch_d
             torch.testing.assert_close(pool, ref, rtol=0, atol=0)
         decoding = get_model_inputs_next_decoding(inputs, torch.zeros(1, device='cuda', dtype=torch.long), 1, None,
                                                   ssm_state_cursor=agent.ssm_state_cursor)
-        current[slot] = expected_ids.output_state_ids[:, 0].contiguous()
+        current[slot] = expected_ids.family(0).output_state_ids[:, 0].contiguous()
         dropped = index_select_model_inputs(decoding, torch.empty(0, device='cuda', dtype=torch.long))
-        assert dropped.ssm_state_meta.input_state_ids.numel() == 0
+        assert dropped.ssm_state_meta.family(0).input_state_ids.numel() == 0
         agent.step_inputs = SimpleNamespace(model_inputs=dropped)
         for request, unit_id in current.items():
-            torch.testing.assert_close(agent.ssm_state_cursor.current_ids[request:request + 1], unit_id, rtol=0, atol=0)
+            torch.testing.assert_close(agent.ssm_state_cursor.current_ids[0, request:request + 1], unit_id,
+                                       rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('continuation', [False, True])
@@ -702,7 +709,7 @@ def test_prefill_warmup_prepares_layout_before_forward(monkeypatch, sizes, bank_
             assert prefill.cu_seqlens.tolist() == [i * length for i in range(batch + 1)]
             assert prefill.is_init_token.nonzero().flatten().tolist() == [i * length for i in range(batch)]
             assert prefill.checkpoint_ids is None and prefill.checkpoint_offsets is None
-            assert inputs.ssm_state_meta.state_ids.shape == (batch, bank_width)
+            assert inputs.ssm_state_meta.family(0).state_ids.shape == (batch, bank_width)
         else:
             assert cache_inputs is None and inputs.ssm_state_meta is None
         if not sizes and dp > 1:

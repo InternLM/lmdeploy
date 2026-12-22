@@ -48,6 +48,8 @@ def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor,
         state_offsets=state_offsets,
         mrope_pos_ids=mrope_pos_ids,
         ssm_state_meta=ssm_state_meta,
+        ssm_aux_state_ids=(None if inputs.ssm_aux_state_ids is None else
+                           inputs.ssm_aux_state_ids.clone()),
     )
 
 
@@ -91,6 +93,10 @@ def merge_model_inputs(inputs: ModelInputs, other: ModelInputs) -> ModelInputs:
     state_offsets = None
     if inputs.state_offsets is not None:
         state_offsets = torch.cat([inputs.state_offsets, other.state_offsets], dim=0)
+    ssm_aux_state_ids = None
+    if inputs.ssm_aux_state_ids is not None:
+        assert other.ssm_aux_state_ids is not None
+        ssm_aux_state_ids = torch.cat([inputs.ssm_aux_state_ids, other.ssm_aux_state_ids], dim=0)
 
     # mrope
     mrope_pos_ids = None
@@ -117,6 +123,7 @@ def merge_model_inputs(inputs: ModelInputs, other: ModelInputs) -> ModelInputs:
         model_metas=model_metas,
         state_offsets=state_offsets,
         ssm_state_meta=ssm_state_meta,
+        ssm_aux_state_ids=ssm_aux_state_ids,
         mrope_pos_ids=mrope_pos_ids,
     )
 
@@ -183,7 +190,9 @@ def index_select_model_inputs(inputs: ModelInputs,
     state_offsets = inputs.state_offsets
     if state_offsets is not None:
         state_offsets = state_offsets[indices]
-
+    ssm_aux_state_ids = inputs.ssm_aux_state_ids
+    if ssm_aux_state_ids is not None:
+        ssm_aux_state_ids = ssm_aux_state_ids[indices]
     # spec decoding
     target_hidden_states = inputs.target_hidden_states
     if target_hidden_states is not None:
@@ -212,6 +221,7 @@ def index_select_model_inputs(inputs: ModelInputs,
         model_metas=model_metas,
         state_offsets=state_offsets,
         ssm_state_meta=(inputs.ssm_state_meta.index_select(indices) if inputs.ssm_state_meta is not None else None),
+        ssm_aux_state_ids=ssm_aux_state_ids,
         target_hidden_states=target_hidden_states,
         target_position_ids=target_position_ids,
         mrope_pos_ids=mrope_pos_ids,

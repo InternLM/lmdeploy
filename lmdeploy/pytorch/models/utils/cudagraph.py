@@ -196,14 +196,20 @@ class CudaGraphMixin:
             if not graph_meta.is_ssm or not context.is_decoding:
                 raise ValueError('Compact full-graph buffers require stateful decode.')
             graph_meta.ssm_state_id_buffers = SSMStateMetadata(
-                torch.full((max_batches, compact.state_ids.shape[1]), -1, dtype=torch.int64, device=device),
-                torch.full((max_batches,), -1, dtype=torch.int64, device=device),
-                torch.full((max_batches, decode_query_len), -1, dtype=torch.int64, device=device))
+                compact.families,
+                torch.full((len(compact.families), max_batches, compact.state_ids.shape[2]), -1,
+                           dtype=torch.int64, device=device),
+                torch.full((len(compact.families), max_batches), -1, dtype=torch.int64, device=device),
+                torch.full((len(compact.families), max_batches, decode_query_len), -1,
+                           dtype=torch.int64, device=device))
 
         # ssm
         if graph_meta.is_ssm:
             state_ids = torch.full((max_batches, ), -1, dtype=torch.int64, device=device)
             input_buffers['state_ids'] = state_ids
+            # Aux-family physical id buffer: kernels addressing aux pool
+            # slots read translated ids whose address stays fixed per frame.
+            input_buffers['aux_state_ids'] = torch.full((max_batches, ), -1, dtype=torch.int64, device=device)
             if graph_meta.needs_replayssm_force_flush:
                 # This buffer must exist even when dummy capture has no save
                 # plan. Its presence captures the force-flush kernel branch;
@@ -400,6 +406,12 @@ class CudaGraphMixin:
         # ssm
         if graph_meta.is_ssm:
             context.state_offsets = input_buffers['state_ids']
+            runtime_aux = getattr(context, 'aux_state_ids', None)
+            aux_buffer = input_buffers.get('aux_state_ids')
+            if aux_buffer is not None and runtime_aux is not None:
+                aux_buffer.fill_(-1)
+                aux_buffer[:runtime_aux.size(0)].copy_(runtime_aux)
+                context.aux_state_ids = aux_buffer
             if graph_meta.needs_replayssm_force_flush:
                 runtime_force_flush = context.replayssm_force_flush
                 force_flush = input_buffers['replayssm_force_flush']

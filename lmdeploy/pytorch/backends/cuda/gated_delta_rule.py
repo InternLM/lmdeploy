@@ -10,6 +10,7 @@ import triton.language as tl
 
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_REC
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.utils import get_logger
 
@@ -86,14 +87,15 @@ class CudaCompactGatedDeltaMeta(GatedDeltaMeta):
         self.ssm_state_meta = ssm_state_meta
         self.ssm_prefill_meta = ssm_prefill_meta
         self.is_init_token = None
-        batch, width = ssm_state_meta.output_state_ids.shape
+        batch, width = ssm_state_meta.batch, ssm_state_meta.width
         if is_decoding:
             if num_tokens != batch * width or ssm_prefill_meta is not None:
                 raise ValueError('Compact decode requires one destination per input token and no prefill plan.')
         else:
             if (width != 1 or ssm_prefill_meta is None or ssm_prefill_meta.cu_seqlens.numel() != batch + 1
                     or ssm_prefill_meta.seq_idx.numel() != num_tokens
-                    or ssm_prefill_meta.cu_seqlens.device != ssm_state_meta.input_state_ids.device):
+                    or ssm_prefill_meta.cu_seqlens.device != ssm_state_meta.family(
+                        FAMILY_STATE_UNIT_REC).input_state_ids.device):
                 raise ValueError('Compact prefill requires matching packed metadata and one final destination.')
             self.is_init_token = ssm_prefill_meta.is_init_token
 
@@ -696,7 +698,7 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
                 query, key, value, b, a, dt_bias, a_log_exp, recurrent_state,
                 gated_delta_meta, kv_ratio, use_qk_l2norm_in_kernel)
         meta = gated_delta_meta
-        ids = meta.ssm_state_meta
+        rec_ids = meta.ssm_state_meta.family(FAMILY_STATE_UNIT_REC)
         # Indexed requests without history read the immutable zero-state unit.
         # Keep their real gate: a -1e6 reset loses the smaller decays when FLA
         # forms FP32 cumulative sums in the first chunk.
@@ -705,12 +707,12 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, is_decoding=meta.is_decoding,
             init_token_mask=None)
         if meta.is_decoding:
-            batch, width = ids.output_state_ids.shape
+            batch, width = rec_ids.output_state_ids.shape
             q, k, v, g, beta = [x[0].unflatten(0, (batch, width)).contiguous()
                                 for x in (query, key, value, g, beta)]
             output, _ = self.recurrent_func(
                 q, k, v, g=g, beta=beta, initial_state=recurrent_state, output_final_state=True,
-                state_indices=ids.input_state_ids, output_state_indices=ids.output_state_ids,
+                state_indices=rec_ids.input_state_ids, output_state_indices=rec_ids.output_state_ids,
 
                 use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel and not normalized, transpose_state_layout=True)
             return output.flatten(0, 1).unsqueeze(0)
@@ -718,12 +720,12 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         if use_qk_l2norm_in_kernel and not normalized:
             query = torch.nn.functional.normalize(query, p=2, dim=-1)
             key = torch.nn.functional.normalize(key, p=2, dim=-1)
-        prefill = meta.ssm_prefill_meta
+        rec_prefill = meta.ssm_prefill_meta.family(FAMILY_STATE_UNIT_REC)
         return indexed_chunk_gated_delta_rule(
-            query, key, value, g, beta, recurrent_state, ids.input_state_ids, ids.output_state_ids[:, 0],
-            state_v_first=True, cu_seqlens=prefill.cu_seqlens, chunk_indices=prefill.chunk_indices,
-            chunk_offsets=prefill.chunk_offsets, checkpoint_ids=prefill.checkpoint_ids,
-            checkpoint_offsets=prefill.checkpoint_offsets)
+            query, key, value, g, beta, recurrent_state, rec_ids.input_state_ids, rec_ids.output_state_ids[:, 0],
+            state_v_first=True, cu_seqlens=rec_prefill.cu_seqlens, chunk_indices=rec_prefill.chunk_indices,
+            chunk_offsets=rec_prefill.chunk_offsets, checkpoint_ids=rec_prefill.checkpoint_ids,
+            checkpoint_offsets=rec_prefill.checkpoint_offsets)
 
     def prepare_inputs(
         self,
@@ -795,13 +797,13 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
 
         if replay_state.shared_checkpoint is not None:
             from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_gated_delta_rule
-            prefill = meta.ssm_prefill_meta
+            rec_prefill = meta.ssm_prefill_meta.family(FAMILY_STATE_UNIT_REC)
             return indexed_chunk_gated_delta_rule(
                 query, key, value, g, beta, replay_state.checkpoint,
                 meta.origin_state_ids, meta.origin_state_ids, state_v_first=True,
-                cu_seqlens=prefill.cu_seqlens, chunk_indices=prefill.chunk_indices,
-                chunk_offsets=prefill.chunk_offsets, checkpoint_ids=prefill.checkpoint_ids,
-                checkpoint_offsets=prefill.checkpoint_offsets, checkpoint_pool=replay_state.shared_checkpoint)
+                cu_seqlens=rec_prefill.cu_seqlens, chunk_indices=rec_prefill.chunk_indices,
+                chunk_offsets=rec_prefill.chunk_offsets, checkpoint_ids=rec_prefill.checkpoint_ids,
+                checkpoint_offsets=rec_prefill.checkpoint_offsets, checkpoint_pool=replay_state.shared_checkpoint)
         core_attn_out, _ = self.chunk_gated_delta_rule(
             query,
             key,

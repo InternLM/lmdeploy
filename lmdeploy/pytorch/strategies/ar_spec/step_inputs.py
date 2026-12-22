@@ -76,6 +76,10 @@ def _reindex_model_inputs_arspec(
         mrope_pos_ids = mrope_pos_ids.reshape(3, -1, num_spec_tokens + 1)
         mrope_pos_ids = mrope_pos_ids[:, indices].reshape(3, -1)
 
+    ssm_aux_state_ids = inputs.ssm_aux_state_ids
+    if ssm_aux_state_ids is not None:
+        ssm_aux_state_ids = ssm_aux_state_ids[indices]
+
     return ModelInputs(
         input_ids=input_ids,
         seq_length=seq_length,
@@ -90,6 +94,7 @@ def _reindex_model_inputs_arspec(
         model_metas=model_metas,
         state_offsets=state_offsets,
         ssm_state_meta=(inputs.ssm_state_meta.index_select(indices) if inputs.ssm_state_meta is not None else None),
+        ssm_aux_state_ids=ssm_aux_state_ids,
         mrope_pos_ids=mrope_pos_ids,
     )
 

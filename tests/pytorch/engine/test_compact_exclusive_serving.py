@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lmdeploy.pytorch.compact_state import SSMStateMetadata
+from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMStateMetadata
 from lmdeploy.pytorch.config import CacheConfig, SSMStateCapacity, StateCacheSpec
 from lmdeploy.pytorch.engine.cache_engine.state import SSMStatePlan, StateCacheEngine
 from lmdeploy.pytorch.paging.compact_state import SSMStateManager
@@ -117,13 +117,14 @@ def test_exclusive_dummy_and_metadata_preserve_fixed_capacity(width, decode):
     dummy = make_dummy_inputs(3, width if decode else 72, decode, device='cuda',
                               meta=MakeDummyMeta(use_ssm=True, compact_bank_width=width))
     compact = dummy.ssm_state_meta
-    assert compact.state_ids.shape == (3, width)
+    F = len(DEFAULT_UNIT_FAMILIES)
+    assert compact.state_ids.shape == (F, 3, width)
     selected = compact.index_select(torch.tensor([2, 0], device='cuda')).to_device('cpu')
     merged = selected.merge(selected)
-    assert merged.state_ids.shape == (4, width)
+    assert merged.state_ids.shape == (F, 4, width)
     assert (merged.state_ids == -1).all()
     if width > 1 and decode:
-        disjoint = SSMStateMetadata(compact.state_ids, compact.input_state_ids,
-                                    compact.output_state_ids[:, :1].contiguous())
+        disjoint = SSMStateMetadata(compact.families, compact.state_ids, compact.input_state_ids,
+                                    compact.output_state_ids[..., :1].contiguous())
         with pytest.raises(ValueError, match='Merging'):
             compact.merge(disjoint)

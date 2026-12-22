@@ -20,7 +20,9 @@ from ..disagg.config import EngineRole
 from ..kv_connector import KVConnectorStepInput
 from ..messages import MessageStatus, SchedulerSequence, SchedulerSession, SequenceManager, SequenceMeta
 from .block_manager import build_block_manager
+from .block_pool import BlockPool
 from .block_trie import BlockTrie
+from .block_trie.compact_checkpoint import SSMStateCheckpointLifecycle
 from .compact_state import SSMStateManager
 from .decode_checkpoint import DecodeCheckpointCoordinator
 from .eviction_helper import build_eviction_helper
@@ -121,12 +123,19 @@ class Scheduler:
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)
 
-        self.state_manager = build_state_manager(self.cache_config)
+        # PR-C1b: one shared BlockPool backs GPU pages and state slots in
+        # unified mode; off mode keeps today's per-manager pools untouched.
+        unified_pool = None
+        if (getattr(cache_config, 'unified_pool_enabled', False)
+                and getattr(cache_config, 'unified_pool_geometry', None) is not None):
+            unified_pool = BlockPool(cache_config.unified_pool_geometry,
+                                     num_gpu_reserved=cache_config.num_reserved_gpu_blocks)
+        self.state_manager = build_state_manager(self.cache_config, block_pool=unified_pool)
         if compact_capacity is not None and kv_connector is not None:
             # The connector is constructed first; paging owns the only unit
             # allocator. Bind before creating any admission/lifecycle consumer.
             kv_connector.bind_compact_state_manager(self.state_manager)
-        self.block_manager = build_block_manager(cache_config)
+        self.block_manager = build_block_manager(cache_config, block_pool=unified_pool)
         transfer_config = cache_config.kv_transfer_config
         # A producer-only connector still needs the save path below, but must
         # not issue lookups. Hybrid loads also acquire a runtime state slot
@@ -143,6 +152,20 @@ class Scheduler:
                                    block_size=scheduler_block_size,
                                    enabled=self.cache_config.enable_prefix_caching,
                                    checkpoint_state_manager=checkpoint_state_manager)
+        if unified_pool is not None and isinstance(self.state_manager, SSMStateManager):
+            # Five-condition gate queries plus I5 liveness hooks (DESIGN §3.4).
+            unified_pool.bind_state_queries(
+                access_query=self.state_manager.has_in_flight_access,
+                writer_query=self.state_manager.has_active_writer,
+                reserved_phase_query=self.state_manager.has_reserved_phase,
+                gated_blocks_query=self.state_manager.gated_blocks,
+            )
+            unified_pool.register_liveness_check(
+                lambda: unified_pool.reconcile_logical_allocator(self.block_manager.allocator))
+            unified_pool.register_liveness_check(self.state_manager.check_pool_liveness)
+            if isinstance(self.block_trie.state_checkpoints, SSMStateCheckpointLifecycle):
+                unified_pool.register_liveness_check(
+                    lambda: self.block_trie.state_checkpoints.check_frozen_tail_liveness(unified_pool))
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
             block_manager=self.block_manager,
@@ -194,6 +217,11 @@ class Scheduler:
     def tick(self):
         """Mark one scheduler progress step (once per forward dispatch)."""
         self.scheduler_tick += 1
+
+    @property
+    def block_pool(self) -> BlockPool:
+        """The occupancy pool backing GPU pages (shared in unified mode)."""
+        return self.block_manager.block_pool
 
     def shutdown(self) -> None:
         """Release scheduler-side connector resources exactly once.

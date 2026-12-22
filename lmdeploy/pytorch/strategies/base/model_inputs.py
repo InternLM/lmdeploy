@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 from torch.profiler import record_function
 
-from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.compact_state import DEFAULT_UNIT_FAMILIES, SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.config import ModelConfig
 from lmdeploy.pytorch.model_inputs import ModelInputs
 
@@ -55,7 +55,8 @@ def make_dummy_inputs(batch_size: int,
         if not meta.use_ssm:
             raise ValueError('Compact dummy metadata requires a stateful model.')
         width = max_q_seqlen if is_decoding else 1
-        compact = SSMStateMetadata(
+        compact = SSMStateMetadata.identical(
+            DEFAULT_UNIT_FAMILIES,
             torch.full((batch_size, meta.compact_bank_width), -1, dtype=torch.int64, device=device),
             torch.full((batch_size,), -1, dtype=torch.int64, device=device),
             torch.full((batch_size, width), -1, dtype=torch.int64, device=device))

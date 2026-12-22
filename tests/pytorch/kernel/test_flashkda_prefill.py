@@ -14,6 +14,7 @@ def test_indexed_flashkda_prefill(backend, checkpoint, state_dtype):
         pytest.skip('Requires SM90.')
     from lmdeploy.pytorch.backends.cuda.flashkda import load_fla_flashkda_prefill, load_flashkda_prefill
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_REC
     from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_kda
 
     if backend == 'fla':
@@ -40,7 +41,8 @@ def test_indexed_flashkda_prefill(backend, checkpoint, state_dtype):
     cp = [-1, 10, 11, 5, 0, 12, 13] if checkpoint else None
     offsets = [0, 64, 79, 67, 0, 32, 64] if checkpoint else None
     meta = SSMPrefillMetadata.from_lengths(
-        lengths, [0] * len(lengths), checkpoint_ids=cp, checkpoint_offsets=offsets).to_device('cuda')
+        lengths, [0] * len(lengths), checkpoint_ids=cp, checkpoint_offsets=offsets).to_device(
+            'cuda').family(FAMILY_STATE_UNIT_REC)
     backing = torch.randn(14, 2, heads, dim, dim, device='cuda', dtype=state_dtype) / 8
     backing[0].zero_()
     before = backing.clone()
@@ -173,11 +175,11 @@ def test_indexed_flashkda_dispatch(monkeypatch, fla, direct, checkpoint, expecte
         load = flashkda.load_flashkda_prefill
         monkeypatch.setattr(flashkda, 'load_flashkda_prefill', lambda path: track('direct', load(path)))
     run, meta, _, conv, rec, _, _ = _case(monkeypatch, 'kda', [1, 72, 137], [0, 2048, 128], 1, checkpoint)
-    before = rec[meta.ssm_state_meta.input_state_ids].clone()
+    before = rec[meta.ssm_state_meta.family(0).input_state_ids].clone()
     output = run(meta, conv, rec)
     assert calls == [expected]
     assert torch.isfinite(output).all()
-    assert torch.equal(before, rec[meta.ssm_state_meta.input_state_ids])
+    assert torch.equal(before, rec[meta.ssm_state_meta.family(0).input_state_ids])
 
 
 @pytest.mark.parametrize(('switch', 'path', 'old_switch', 'old_path', 'enabled', 'library'), [

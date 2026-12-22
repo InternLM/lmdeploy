@@ -24,8 +24,9 @@ class DefaultBlockManager(BaseBlockManager):
     """
 
     def __init__(self, num_gpu_blocks: int, num_cpu_blocks: int,
-                 num_gpu_reserved: int = 0, dcp: int = 1) -> None:
-        super().__init__(num_gpu_blocks, num_cpu_blocks, num_gpu_reserved)
+                 num_gpu_reserved: int = 0, dcp: int = 1,
+                 block_pool=None) -> None:
+        super().__init__(num_gpu_blocks, num_cpu_blocks, num_gpu_reserved, block_pool=block_pool)
         self.dcp = dcp
 
     def num_required_blocks(self, obj: SchedulerSequence, prealloc_size: int = 0):

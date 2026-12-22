@@ -15,6 +15,8 @@ def test_glm_compact_prefill_fp32_weight(lengths, alias, with_bias):
     from fla.modules.conv.triton.ops import causal_conv1d_fwd
 
     from lmdeploy.pytorch.backends.cuda.causal_conv1d import CausalConv1dTilelangImpl
+    from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 
     torch.manual_seed(2113)
     channels, width = 6144, 4  # GLM5.3 TP4 Q/K/V, not a synthetic smaller channel count.
@@ -29,8 +31,6 @@ def test_glm_compact_prefill_fp32_weight(lengths, alias, with_bias):
     cp = torch.tensor([6, 7], device='cuda')
     offsets = torch.tensor([min(n, 64) for n in lengths], device='cuda')
     cu = torch.tensor([0, *itertools.accumulate(lengths)], device='cuda')
-    seq = torch.repeat_interleave(torch.arange(2, device='cuda', dtype=torch.int32),
-                                 torch.tensor(lengths, device='cuda'))
     initial = torch.nn.functional.pad(pool[src].contiguous(), (1, 0))
     expected, _ = causal_conv1d_fwd(x, weight[:, 0], bias=bias, residual=None, initial_state=initial,
                                    output_final_state=True, activation='silu', cu_seqlens=cu)
@@ -39,10 +39,12 @@ def test_glm_compact_prefill_fp32_weight(lengths, alias, with_bias):
                                    initial_state=initial, output_final_state=True,
                                    activation='silu', cu_seqlens=cu)
     assert not torch.equal(expected, narrowed)
-    meta = SimpleNamespace(is_decoding=False,
-        ssm_state_meta=SimpleNamespace(input_state_ids=src, output_state_ids=dst[:, None]),
-        ssm_prefill_meta=SimpleNamespace(seq_idx=seq, cu_seqlens=cu,
-                                       checkpoint_ids=cp, checkpoint_offsets=offsets))
+    state_meta = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC),
+                                            dst[:, None].contiguous(), src,
+                                            dst[:, None].contiguous())
+    plan = SSMPrefillMetadata.from_lengths(list(lengths), [8, 8], checkpoint_ids=cp.tolist(),
+                                           checkpoint_offsets=offsets.tolist()).to_device('cuda')
+    meta = SimpleNamespace(is_decoding=False, ssm_state_meta=state_meta, ssm_prefill_meta=plan)
     actual = CausalConv1dTilelangImpl.forward_indexed(x, weight, bias, pool, meta, 'silu')
     # Independent FLA legacy math, FP32 accumulation / BF16 output. One output ULP
     # permits exp/FMA differences; history storage must remain bit-exact below.

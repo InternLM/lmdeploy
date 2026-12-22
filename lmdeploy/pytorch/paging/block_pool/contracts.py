@@ -10,6 +10,14 @@ from typing import NamedTuple, Protocol
 
 import numpy as np
 
+from lmdeploy.pytorch.consts import (
+    FAMILY_KV_PAGE,
+    FAMILY_STATE_AUX,
+    FAMILY_STATE_UNIT_CONV,
+    FAMILY_STATE_UNIT_REC,
+    SPEC_FAMILY_TO_POOL_FAMILY,
+)
+
 __all__ = [
     'FAMILY_KV_PAGE', 'FAMILY_STATE_UNIT_CONV', 'FAMILY_STATE_UNIT_REC', 'FAMILY_STATE_AUX',
     'SPEC_FAMILY_TO_POOL_FAMILY', 'HOLDER_KIND_SEQ', 'HOLDER_KIND_TRIE', 'HOLDER_KIND_CHECKPOINT',
@@ -19,18 +27,8 @@ __all__ = [
     'BlockPoolProtocol'
 ]
 
-# Pool family names (UnitFamily.name values).
-FAMILY_KV_PAGE = 'kv_page'
-FAMILY_STATE_UNIT_CONV = 'state_unit_conv'
-FAMILY_STATE_UNIT_REC = 'state_unit_rec'
-FAMILY_STATE_AUX = 'state_aux'
-
-# StateCacheSpec.family (spec side) -> pool family name (pool side).
-SPEC_FAMILY_TO_POOL_FAMILY = {
-    'conv': FAMILY_STATE_UNIT_CONV,
-    'rec': FAMILY_STATE_UNIT_REC,
-    'aux': FAMILY_STATE_AUX,
-}
+# Pool family names (UnitFamily.name values) are re-exported from
+# lmdeploy.pytorch.consts above.
 
 # Holder kinds (DESIGN §3.4). Adding a kind is a BlockPool module-level PR.
 HOLDER_KIND_SEQ = 'seq'

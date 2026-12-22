@@ -756,18 +756,21 @@ def test_dflash_block_proposer_builds_full_context_and_query_inputs():
 @pytest.mark.parametrize('is_decoding', [False, True])
 def test_dflash_draft_does_not_inherit_target_compact_state(is_decoding):
     from lmdeploy.pytorch.compact_state import SSMStateMetadata
+    from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC
 
     proposer = DFlash(SimpleNamespace(mask_token_id=99, target_layer_ids=(1,),
                                       num_speculative_tokens=3, model_config=None), device='cpu')
     banks = torch.tensor([[1, 2, 3, 4]])
-    state = SSMStateMetadata(banks, torch.tensor([1]), banks.clone())
+    state = SSMStateMetadata.identical((FAMILY_STATE_UNIT_CONV, FAMILY_STATE_UNIT_REC), banks,
+                                       torch.tensor([1]), banks.clone())
+    original_state_ids = state.state_ids.clone()
     inputs = ModelInputs(input_ids=torch.tensor([[10, 11, 12, 13]]), seq_length=torch.tensor([4]),
                          history_lengths=torch.tensor([8]), block_offsets=torch.zeros((1, 4), dtype=torch.int32),
                          is_decoding=is_decoding, num_ignored_history=torch.zeros(1, dtype=torch.long),
                          max_q_seqlen=4, max_kv_seqlen=12, sum_kv_seqlen=12,
                          state_offsets=torch.tensor([1]), ssm_state_meta=state,
                          ssm_prefill_meta=object() if not is_decoding else None,
-                         ssm_source_state_ids=torch.tensor([-1]))
+                         ssm_source_state_ids=torch.tensor([[-1], [-1]]))
     names = ('state_offsets', 'ssm_state_meta', 'ssm_prefill_meta', 'ssm_source_state_ids')
     original = {name: getattr(inputs, name) for name in names}
     extra = SimpleNamespace(num_rejected_tokens=torch.tensor([1]),
@@ -778,7 +781,7 @@ def test_dflash_draft_does_not_inherit_target_compact_state(is_decoding):
         assert all(getattr(draft_inputs, name) is None for name in names)
         assert draft_inputs.block_offsets is inputs.block_offsets
     assert all(getattr(inputs, name) is value for name, value in original.items())
-    assert torch.equal(state.state_ids, torch.tensor([[1, 2, 3, 4]]))
+    assert torch.equal(state.state_ids, original_state_ids)
     assert hidden is extra.target_hidden_states
 
 

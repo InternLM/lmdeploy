@@ -203,26 +203,27 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
     ) -> torch.Tensor:
         """Shared indexed Qwen/KDA convolution; inputs/outputs are unit
         views."""
+        from lmdeploy.pytorch.consts import FAMILY_STATE_UNIT_CONV
         from lmdeploy.pytorch.kernels.cuda.causal_conv1d import causal_conv1d_update, indexed_causal_conv1d_fwd
         if weight.ndim == 3:
             if weight.size(1) != 1:
                 raise ValueError('Depthwise convolution weight must have shape [C,1,K].')
             weight = weight[:, 0]
-        ssm_state_meta = metadata.ssm_state_meta
+        conv_ids = metadata.ssm_state_meta.family(FAMILY_STATE_UNIT_CONV)
         if metadata.is_decoding:
-            batch, width = ssm_state_meta.output_state_ids.shape
+            batch, width = conv_ids.output_state_ids.shape
             values = x[0].unflatten(0, (batch, width)).transpose(1, 2)
             output = causal_conv1d_update(values, conv_state, weight, bias=bias, activation=activation,
-                                         conv_state_indices=ssm_state_meta.input_state_ids,
-                                         output_state_indices=ssm_state_meta.output_state_ids)
+                                         conv_state_indices=conv_ids.input_state_ids,
+                                         output_state_indices=conv_ids.output_state_ids)
             return output.transpose(1, 2).flatten(0, 1).unsqueeze(0)
-        ssm_prefill_meta = metadata.ssm_prefill_meta
+        conv_prefill = metadata.ssm_prefill_meta.family(FAMILY_STATE_UNIT_CONV)
         output = indexed_causal_conv1d_fwd(
             x.transpose(1, 2), weight, conv_state,
-            ssm_state_meta.input_state_ids, ssm_state_meta.output_state_ids[:, 0],
-            seq_idx=ssm_prefill_meta.seq_idx, cu_seqlens=ssm_prefill_meta.cu_seqlens,
+            conv_ids.input_state_ids, conv_ids.output_state_ids[:, 0],
+            seq_idx=conv_prefill.seq_idx, cu_seqlens=conv_prefill.cu_seqlens,
             bias=bias, activation=activation,
-            checkpoint_ids=ssm_prefill_meta.checkpoint_ids, checkpoint_offsets=ssm_prefill_meta.checkpoint_offsets)
+            checkpoint_ids=conv_prefill.checkpoint_ids, checkpoint_offsets=conv_prefill.checkpoint_offsets)
         return output.transpose(1, 2)
 
     def supports_piecewise_cuda_graph(self) -> bool:

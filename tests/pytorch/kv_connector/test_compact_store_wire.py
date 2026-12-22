@@ -560,7 +560,12 @@ def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed
                 packet = consumer._make_forward_inputs(True)
                 assert packet['inputs'].history_lengths.tolist() == [0 if mixed_state else expected]
                 if not mixed_state:
-                    assert packet['inputs'].ssm_source_state_ids.tolist() == [load.state_unit_id]
+                    # Per-family channel: ssm_source_state_ids is (F, banks);
+                    # the translation table is an identity map in this
+                    # single-worker scenario, so every family row carries the
+                    # same unit id.
+                    num_families = len(packet['inputs'].ssm_state_meta.families)
+                    assert packet['inputs'].ssm_source_state_ids.tolist() == [[load.state_unit_id]] * num_families
                 ticket = packet['cache_inputs'].ssm_state_access_id
                 consumer.compact_state_manager.acknowledge(ticket)
                 consumer.state_checkpoints.complete_forward(ticket)

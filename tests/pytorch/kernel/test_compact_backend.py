@@ -120,12 +120,12 @@ def test_indexed_backend_decode_matches_legacy_and_preserves_inputs(monkeypatch,
     torch.testing.assert_close(actual, expected, rtol=0 if family == 'gdn' else .02,
                                atol=0 if family == 'gdn' else .02)
     for row, history in enumerate(histories):
-        for step, unit in enumerate(meta.ssm_state_meta.output_state_ids[row].tolist(), 1):
+        for step, unit in enumerate(meta.ssm_state_meta.family(0).output_state_ids[row].tolist(), 1):
             expected_state = old_rec[row + 1, (history + step) % width] if width > 1 else old_rec[row + 1]
             torch.testing.assert_close(rec[unit], expected_state, rtol=0 if family == 'gdn' else 1e-4,
                                        atol=0 if family == 'gdn' else 1e-4)
     untouched = torch.ones(len(conv), device='cuda', dtype=torch.bool)
-    untouched[meta.ssm_state_meta.output_state_ids.flatten()] = False
+    untouched[meta.ssm_state_meta.family(0).output_state_ids.flatten()] = False
     torch.testing.assert_close(conv[untouched], before_conv[untouched], rtol=0, atol=0)
     torch.testing.assert_close(rec[untouched], before_rec[untouched], rtol=0, atol=0)
 
@@ -142,7 +142,7 @@ def test_packed_backend_prefill_checkpoint_is_observational(monkeypatch, family,
     actual = run(meta, conv, rec)
     torch.testing.assert_close(actual, expected, rtol=0 if family == 'gdn' else .02,
                                atol=0 if family == 'gdn' else .02)
-    final_ids = meta.ssm_state_meta.output_state_ids[:, 0]
+    final_ids = meta.ssm_state_meta.family(0).output_state_ids[:, 0]
     for row, (history, length, unit) in enumerate(zip(histories, lengths, final_ids.tolist())):
         expected_state = old_rec[row + 1, (history + length) % width] if width > 1 else old_rec[row + 1]
         torch.testing.assert_close(rec[unit], expected_state, rtol=0 if family == 'gdn' else 1e-4,
@@ -160,7 +160,7 @@ def test_packed_backend_prefill_checkpoint_is_observational(monkeypatch, family,
         torch.testing.assert_close(pool[[50, 51, 52]], saved, rtol=0, atol=0)
         torch.testing.assert_close(pool[final_ids], final, rtol=0, atol=0)
     untouched = torch.ones(len(conv), device='cuda', dtype=torch.bool)
-    untouched[torch.cat((final_ids, meta.ssm_prefill_meta.checkpoint_ids))] = False
+    untouched[torch.cat((final_ids, meta.ssm_prefill_meta.family(0).checkpoint_ids))] = False
     torch.testing.assert_close(conv[untouched], before_conv[untouched], rtol=0, atol=0)
     torch.testing.assert_close(rec[untouched], before_rec[untouched], rtol=0, atol=0)
 
@@ -219,11 +219,11 @@ def test_compact_backend_decode_graph_replays_live_id_buffers(monkeypatch, famil
         # replays. This is not permission to modify owner-submitted snapshots.
         meta.ssm_state_meta.input_state_ids.copy_(torch.tensor(sources, device='cuda'))
         graph.replay()
-        saved = [pool[meta.ssm_state_meta.output_state_ids].clone() for pool in (conv, rec)]
+        saved = [pool[meta.ssm_state_meta.family(0).output_state_ids].clone() for pool in (conv, rec)]
         expected = run(meta, conv, rec)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         for pool, values in zip((conv, rec), saved):
-            torch.testing.assert_close(pool[meta.ssm_state_meta.output_state_ids], values, rtol=0, atol=0)
+            torch.testing.assert_close(pool[meta.ssm_state_meta.family(0).output_state_ids], values, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('family', ['gdn', 'kda'])
@@ -277,7 +277,7 @@ def test_exclusive_backend_dispatch_matches_disjoint_full_outputs(monkeypatch, f
     alias_meta = CudaCompactGatedDeltaMeta(sum(lengths), not prefill, ids, control.ssm_prefill_meta)
     alias_conv, alias_rec = conv.clone(), rec.clone()
     for pool, original in ((alias_conv, conv), (alias_rec, rec)):
-        pool[banks[:, 0]] = original[control.ssm_state_meta.input_state_ids]
+        pool[banks[:, 0]] = original[control.ssm_state_meta.family(0).input_state_ids]
     before = alias_conv.clone(), alias_rec.clone()
     expected = run(control, conv, rec)
     actual = run(alias_meta, alias_conv, alias_rec)
@@ -295,18 +295,18 @@ def test_exclusive_backend_dispatch_matches_disjoint_full_outputs(monkeypatch, f
         else:
             actual = run(alias_meta, alias_conv, alias_rec)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        writes = ids.output_state_ids.flatten()
+        writes = ids.family(0).output_state_ids.flatten()
         if prefill:
-            writes = torch.cat((writes, alias_meta.ssm_prefill_meta.checkpoint_ids))
+            writes = torch.cat((writes, alias_meta.ssm_prefill_meta.family(0).checkpoint_ids))
         untouched = torch.ones(len(conv), device='cuda', dtype=torch.bool)
         untouched[writes] = False
         for candidate, original, saved in ((alias_conv, conv, before[0]), (alias_rec, rec, before[1])):
-            torch.testing.assert_close(candidate[ids.output_state_ids],
-                                       original[control.ssm_state_meta.output_state_ids],
+            torch.testing.assert_close(candidate[ids.family(0).output_state_ids],
+                                       original[control.ssm_state_meta.family(0).output_state_ids],
                                        rtol=0, atol=0)
             torch.testing.assert_close(candidate[untouched], saved[untouched], rtol=0, atol=0)
             if prefill:
-                checkpoints = alias_meta.ssm_prefill_meta.checkpoint_ids
+                checkpoints = alias_meta.ssm_prefill_meta.family(0).checkpoint_ids
                 torch.testing.assert_close(candidate[checkpoints], original[checkpoints], rtol=0, atol=0)
 
 
