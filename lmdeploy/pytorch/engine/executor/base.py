@@ -349,7 +349,11 @@ class ExecutorBase:
         if self.cache_config.dcp <= 1:
             return 0
 
-        from lmdeploy.pytorch.backends.cp_utils import get_dcp_kv_width, get_dcp_workspace_size
+        from lmdeploy.pytorch.backends.cp_utils import (
+            get_dcp_kv_width,
+            get_dcp_workspace_size,
+            get_kpool_attention_state_bytes,
+        )
 
         config = self.cache_config
         model = self.model_config
@@ -357,6 +361,10 @@ class ExecutorBase:
         if self.specdecode_config is not None:
             # Verification includes draft tokens plus one target token.
             num_decode_tokens *= self.specdecode_config.num_speculative_tokens + 1
+        kpool_topk = getattr(model, 'kpool_topk', None)
+        kpool_state_bytes = None
+        if kpool_topk is not None and not _envs.mla_disable_dense_prefill:
+            kpool_state_bytes = get_kpool_attention_state_bytes(model, num_prefill_tokens, config.max_batches)
         return get_dcp_workspace_size(
             num_prefill_tokens=num_prefill_tokens,
             num_decode_tokens=num_decode_tokens,
@@ -366,7 +374,9 @@ class ExecutorBase:
             dtype=model.dtype,
             block_size=config.block_size,
             dcp_size=config.dcp,
-            topk=model.mla_index_topk,
+            topk=model.mla_index_topk if kpool_topk is None else kpool_topk + model.dcp_interleave - 1,
+            candidate_topk=None if kpool_topk is None else kpool_topk // model.dcp_interleave,
+            kpool_state_bytes=kpool_state_bytes,
             score_workspace_bytes=self._get_dsa_score_workspace_size(),
             kv_width=get_dcp_kv_width(model),
         )

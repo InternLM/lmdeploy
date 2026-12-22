@@ -375,6 +375,27 @@ def test_glm5_next_tail_checkpoint_policy_requires_closed_pool_boundary(monkeypa
         Glm5NextModelConfigBuilder.build(hf_config, num_spec_tokens=num_spec_tokens)
 
 
+@pytest.mark.parametrize('dcp', [2, 4])
+def test_glm5_decode_checkpoint_requires_full_dcp_pages(dcp):
+    from lmdeploy.pytorch.configurations.glm5_next import update_cache_config
+
+    page = 64 * dcp
+    cache = CacheConfig(max_batches=1, block_size=64, dcp=dcp, num_cpu_blocks=0, num_gpu_blocks=0,
+                        enable_prefix_caching=True, prefix_cache_decode_save_first=True, prefill_save_alignment=64)
+    with pytest.raises(ValueError, match=f'prefill_save_alignment.*{page}'):
+        update_cache_config(cache)
+    cache.prefill_save_alignment = page
+    update_cache_config(cache)
+    cache.prefix_cache_decode_save_first = False
+    cache.prefill_save_alignment = 64
+    cache.prefix_cache_decode_state_interval = page // 2
+    with pytest.raises(ValueError, match=f'prefix_cache_decode_state_interval.*{page}'):
+        update_cache_config(cache)
+    # Interval-only saves do not use the prefill boundary.
+    cache.prefix_cache_decode_state_interval = page
+    update_cache_config(cache)
+
+
 @pytest.mark.parametrize('full_type', ['deepseek_sparse_attention', 'indexed_attention', 'full_attention'])
 def test_glm5_next_full_attention_aliases_preserve_geometry(monkeypatch, full_type):
     from transformers import Glm5NextConfig

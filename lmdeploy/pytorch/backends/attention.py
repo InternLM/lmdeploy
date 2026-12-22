@@ -7,8 +7,14 @@ from typing import Generic, TypeVar
 import torch
 
 from lmdeploy.messages import QuantPolicy
+from lmdeploy.pytorch import envs
 
 from .base import BuildSpec
+
+
+def use_sparse_mla_prefill(max_kv_seqlen: int, index_topk: int) -> bool:
+    """Select the MLA prefill path for both metadata and attention."""
+    return envs.mla_disable_dense_prefill or max_kv_seqlen > index_topk
 
 
 @dataclass

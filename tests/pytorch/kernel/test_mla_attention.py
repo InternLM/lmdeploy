@@ -94,6 +94,18 @@ def test_flash_mla_decode_index_mapping(monkeypatch):
     assert torch.equal(output, torch.tensor([[[1600, 1617]], [[3232, -1]]]))
 
 
+def test_flash_mla_strided_decode_large_page_ids(monkeypatch):
+    _disable_dynamic_compile(monkeypatch)
+    # A 64 x 512 BF16 page crosses the signed INT32 element boundary at page 65536.
+    table = torch.tensor([[65535, 65536]], dtype=torch.int32)
+    indices = torch.tensor([[0, 63, -1], [64, 127, -1]], dtype=torch.int32)
+    output = FlashMLAIndexMapper().map_strided_decode(
+        indices, table, max_q_seqlen=2, block_size=64, block_stride=64 * 512, token_stride=512, index_stride=64)
+    expected = torch.tensor([[[65535 * 512, 65536 * 512 - 8, -1],
+                              [65536 * 512, 65537 * 512 - 8, -1]]], dtype=torch.int32)
+    torch.testing.assert_close(output, expected)
+
+
 def test_flash_mla_decode_index_mapping_caches_query_modes(monkeypatch):
     compile_func = Mock(side_effect=lambda func, *args, **kwargs: func)
     monkeypatch.setattr(sparse_mla_module, '_try_dynamic_compile', compile_func)
@@ -456,12 +468,14 @@ def test_dcp_sparse_prefill_maps_and_compacts_partition_indices(topk, strided, p
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
-@pytest.mark.parametrize(('sparse', 'fp8_cache', 'dcp_size', 'kv_length'), [
-    (False, False, 2, 513), (False, True, 4, 513),
-    (True, False, 2, 512), (True, True, 4, 512),
-    (True, False, 4, 513), (True, True, 2, 513),
+@pytest.mark.parametrize(('sparse', 'fp8_cache', 'dcp_size', 'kv_length', 'disable_dense'), [
+    (False, False, 2, 513, False), (False, True, 4, 513, False),
+    (True, False, 2, 512, False), (True, True, 4, 512, False),
+    (True, False, 4, 513, False), (True, True, 2, 513, False),
+    pytest.param(True, False, 2, 512, True, id='force-sparse-at-cutoff'),
 ])
-def test_dcp_cached_prefill_matches_reference_across_chunks(monkeypatch, sparse, fp8_cache, dcp_size, kv_length):
+def test_dcp_cached_prefill_matches_reference_across_chunks(monkeypatch, sparse, fp8_cache, dcp_size, kv_length,
+                                                           disable_dense):
     pytest.importorskip('flash_mla')
     if fp8_cache and torch.cuda.get_device_capability()[0] < 9:
         pytest.skip('FP8 MLA cache test requires SM90 or newer')
@@ -477,7 +491,8 @@ def test_dcp_cached_prefill_matches_reference_across_chunks(monkeypatch, sparse,
     torch.manual_seed(51)
     device = 'cuda'
     prefix_length = kv_length - 2
-    use_sparse = sparse and kv_length > 512
+    monkeypatch.setattr(sparse_mla_module.envs, 'mla_disable_dense_prefill', disable_dense)
+    use_sparse = sparse and (disable_dense or kv_length > 512)
     lengths = torch.tensor([kv_length, 3], dtype=torch.int32, device=device)
     q_lengths = torch.tensor([2, 3], dtype=torch.int32, device=device)
     keys = torch.randn(kv_length + 3, 1, 576, dtype=torch.bfloat16, device=device)

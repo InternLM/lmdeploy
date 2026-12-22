@@ -8,6 +8,7 @@ from torch import Tensor
 
 from lmdeploy.messages import QuantPolicy
 
+from .dcp import dcp_global_position, dcp_local_position
 from .turbo_quant import get_lloyd_max_codebook, hadamard_rotate
 
 # Triton-compatible quantization policy constants
@@ -25,7 +26,7 @@ Q_POLICY_TURBO = tl.constexpr(42)
 def _fill_indexed_key_cache_kernel(
     Keys, Scales, GroupIds, Valid, RequestIds, BlockOffsets, KeyCache, ScaleCache,
     BATCH: tl.constexpr, COLUMNS, PAGE: tl.constexpr,
-    PAGE_STEP: tl.constexpr, WIDTH: tl.constexpr,
+    PAGE_STEP: tl.constexpr, WIDTH: tl.constexpr, DCP_SIZE: tl.constexpr, DCP_RANK: tl.constexpr,
     stride_kr: tl.constexpr, stride_kd: tl.constexpr,
     stride_sr: tl.constexpr, stride_br, stride_bc: tl.constexpr,
     stride_kcb: tl.constexpr, stride_kcs: tl.constexpr, stride_kcd: tl.constexpr,
@@ -33,8 +34,9 @@ def _fill_indexed_key_cache_kernel(
     BLOCK_D: tl.constexpr, HAS_REQUEST_IDS: tl.constexpr,
 ):
     row = tl.program_id(0)
-    if tl.load(Valid + row):
-        group = tl.load(GroupIds + row).to(tl.int64)
+    group = tl.load(GroupIds + row).to(tl.int64)
+    if tl.load(Valid + row) & (group % DCP_SIZE == DCP_RANK):
+        group = group // DCP_SIZE
         column = tl.minimum(tl.maximum(group // PAGE * PAGE_STEP, 0), COLUMNS - 1)
         request = tl.load(RequestIds + row) if HAS_REQUEST_IDS else row % BATCH
         page = tl.load(BlockOffsets + request * stride_br + column * stride_bc).to(tl.int64)
@@ -49,7 +51,8 @@ def _fill_indexed_key_cache_kernel(
 def fill_indexed_key_cache(keys: Tensor, scales: Tensor, group_ids: Tensor,
                            valid: Tensor, block_offsets: Tensor,
                            key_cache: Tensor, scale_cache: Tensor,
-                           page_step: int = 1, request_ids: Tensor | None = None) -> None:
+                           page_step: int = 1, request_ids: Tensor | None = None,
+                           dcp_world_rank: tuple[int, int] = (1, 0)) -> None:
     """Scatter prequantized index keys and scales without reading the arena.
 
     Rows are step-major [steps * batch] unless request_ids is provided.
@@ -84,7 +87,7 @@ def fill_indexed_key_cache(keys: Tensor, scales: Tensor, group_ids: Tensor,
         keys, scales, group_ids.contiguous(), valid.contiguous(),
         request_ids.contiguous() if request_ids is not None else None,
         block_offsets, key_cache, scale_cache,
-        batch, columns, key_cache.size(1), page_step, width,
+        batch, columns, key_cache.size(1), page_step, width, *dcp_world_rank,
         *keys.stride(), scales.stride(0), *block_offsets.stride(),
         *key_cache.stride(), *scale_cache.stride()[:2],
         triton.next_power_of_2(width), request_ids is not None, num_warps=4)
@@ -144,6 +147,7 @@ def _fill_kv_cache_kernel(
     stride_boff,
     DCP_SIZE: tl.constexpr,
     DCP_RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
     BLOCK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_DV: tl.constexpr,
@@ -167,12 +171,13 @@ def _fill_kv_cache_kernel(
         return
 
     if is_decoding:
-        page_offs = tl.full((1, ), (history_seqlen // DCP_SIZE) % BLOCK, dtype=tl.int32)
-        kv_mask = tl.full((1, ), history_seqlen % DCP_SIZE == DCP_RANK, dtype=tl.int1)
+        owner, local = dcp_local_position(history_seqlen, DCP_SIZE, INTERLEAVE)
+        page_offs = tl.full((1, ), local % BLOCK, dtype=tl.int32)
+        kv_mask = tl.full((1, ), owner == DCP_RANK, dtype=tl.int1)
         q_offs = tl.full((1, ), q_startloc, dtype=tl.int32)
     else:
         page_offs = tl.arange(0, BLOCK)
-        kv_offs = (kv_block_id * BLOCK + page_offs) * DCP_SIZE + DCP_RANK
+        kv_offs = dcp_global_position(kv_block_id * BLOCK + page_offs, DCP_RANK, DCP_SIZE, INTERLEAVE)
         kv_mask = (kv_offs >= history_seqlen) & (kv_offs < kv_seqlen)
         q_offs = q_startloc + kv_offs - history_seqlen
 
@@ -241,6 +246,7 @@ def _fill_kv_cache_fp8_scalar_kernel(
     stride_boff,
     DCP_SIZE: tl.constexpr,
     DCP_RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
     BLOCK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_DV: tl.constexpr,
@@ -262,12 +268,13 @@ def _fill_kv_cache_fp8_scalar_kernel(
         return
 
     if is_decoding:
-        page_offs = tl.full((1, ), (history_seqlen // DCP_SIZE) % BLOCK, dtype=tl.int32)
-        kv_mask = tl.full((1, ), history_seqlen % DCP_SIZE == DCP_RANK, dtype=tl.int1)
+        owner, local = dcp_local_position(history_seqlen, DCP_SIZE, INTERLEAVE)
+        page_offs = tl.full((1, ), local % BLOCK, dtype=tl.int32)
+        kv_mask = tl.full((1, ), owner == DCP_RANK, dtype=tl.int1)
         q_offs = tl.full((1, ), q_startloc, dtype=tl.int32)
     else:
         page_offs = tl.arange(0, BLOCK)
-        kv_offs = (kv_block_id * BLOCK + page_offs) * DCP_SIZE + DCP_RANK
+        kv_offs = dcp_global_position(kv_block_id * BLOCK + page_offs, DCP_RANK, DCP_SIZE, INTERLEAVE)
         kv_mask = (kv_offs >= history_seqlen) & (kv_offs < kv_seqlen)
         q_offs = q_startloc + kv_offs - history_seqlen
 
@@ -871,7 +878,8 @@ def fill_kv_cache(k_states: Tensor,
                   quant_policy: QuantPolicy = QuantPolicy.NONE,
                   kv_layout: str = 'bshd',
                   dcp_size: int = 1,
-                  dcp_rank: int = 0):
+                  dcp_rank: int = 0,
+                  dcp_interleave: int = 1):
     """Fill key/value state to cache for paged attention.
 
     Args:
@@ -983,6 +991,7 @@ def fill_kv_cache(k_states: Tensor,
             stride_boff=block_offsets.stride(0),
             DCP_SIZE=dcp_size,
             DCP_RANK=dcp_rank,
+            INTERLEAVE=dcp_interleave,
             BLOCK=BLOCK,
             BLOCK_D=BLOCK_D,
             BLOCK_DV=BLOCK_DV,
@@ -1026,6 +1035,7 @@ def fill_kv_cache(k_states: Tensor,
             stride_boff=block_offsets.stride(0),
             DCP_SIZE=dcp_size,
             DCP_RANK=dcp_rank,
+            INTERLEAVE=dcp_interleave,
             BLOCK=BLOCK,
             BLOCK_D=BLOCK_D,
             BLOCK_DV=BLOCK_DV,
@@ -1177,6 +1187,7 @@ def _fill_kv_cache_blocked_fp8_kernel(
     GROUP_SIZE: tl.constexpr,
     DCP_SIZE: tl.constexpr,
     DCP_RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
     BLOCK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_DV: tl.constexpr,
@@ -1200,12 +1211,13 @@ def _fill_kv_cache_blocked_fp8_kernel(
         return
 
     if is_decoding:
-        page_offs = tl.full((1, ), (history_seqlen // DCP_SIZE) % BLOCK, dtype=tl.int32)
-        kv_mask = tl.full((1, ), history_seqlen % DCP_SIZE == DCP_RANK, dtype=tl.int1)
+        owner, local = dcp_local_position(history_seqlen, DCP_SIZE, INTERLEAVE)
+        page_offs = tl.full((1, ), local % BLOCK, dtype=tl.int32)
+        kv_mask = tl.full((1, ), owner == DCP_RANK, dtype=tl.int1)
         q_offs = tl.full((1, ), q_startloc, dtype=tl.int32)
     else:
         page_offs = tl.arange(0, BLOCK)
-        kv_offs = (kv_block_id * BLOCK + page_offs) * DCP_SIZE + DCP_RANK
+        kv_offs = dcp_global_position(kv_block_id * BLOCK + page_offs, DCP_RANK, DCP_SIZE, INTERLEAVE)
         kv_mask = (kv_offs >= history_seqlen) & (kv_offs < kv_seqlen)
         q_offs = q_startloc + kv_offs - history_seqlen
 
@@ -1275,7 +1287,8 @@ def fill_kv_cache_blocked_fp8(k_states: Tensor,
                               scale_fmt: str | None = None,
                               dcp_size: int = 1,
                               dcp_rank: int = 0,
-                              zero_fill_cache: Tensor | None = None):
+                              zero_fill_cache: Tensor | None = None,
+                              dcp_interleave: int = 1):
     """Fill key/value state to cache for paged attention with fp8 quantization.
 
     Args:
@@ -1404,6 +1417,7 @@ def fill_kv_cache_blocked_fp8(k_states: Tensor,
         GROUP_SIZE=group_size,
         DCP_SIZE=dcp_size,
         DCP_RANK=dcp_rank,
+        INTERLEAVE=dcp_interleave,
         BLOCK=BLOCK,
         BLOCK_D=BLOCK_D,
         BLOCK_DV=BLOCK_DV,

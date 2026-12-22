@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from torch import distributed as dist
 from torch import nn
 
-from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.backends.attention import use_sparse_mla_prefill
 from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import build_sparse_decode_impl
 from lmdeploy.pytorch.backends.cuda.kpool import (
     CudaKPoolAttention,
@@ -28,10 +28,12 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_raw_decode_update_cuda,
     kpool_rotate_query_cuda,
     kpool_score_contiguous_cuda,
-    kpool_score_paged_cuda,
     kpool_select_groups_cuda,
+    kpool_select_paged_cuda,
     kpool_select_prefill_cuda,
+    kpool_should_score,
     kpool_write_token_cache_cuda,
+    prepare_kpool_selection,
 )
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
@@ -42,7 +44,13 @@ from lmdeploy.pytorch.consts import (
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.distributed import all_reduce, get_dist_group, get_dist_manager, get_tp_world_rank
+from lmdeploy.pytorch.distributed import (
+    all_reduce,
+    get_dcp_world_rank,
+    get_dist_group,
+    get_dist_manager,
+    get_tp_world_rank,
+)
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheRequest
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul_masked_post_quant_fwd
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager, get_step_ctx_manager
@@ -900,6 +908,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
                  all_reduce: bool = True):
+        prepare_kpool_selection(config.index_topk // config.index_kpool, device)
         super().__init__(config,
                          layer_idx,
                          dtype=dtype,
@@ -1097,7 +1106,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         attn_metadata: Any,
         kpool_metadata: Any = None,
     ) -> torch.Tensor:
-        """Score/select on rank 0; expand decode group ids on each TP rank."""
+        """Select pools on attention TP rank zero or merge rank-local scores
+        across the DCP group."""
         if attn_metadata.is_decoding and kpool_metadata is not None and kpool_metadata.dense_indices is not None:
             return kpool_metadata.dense_indices
         if (hidden_states.is_cuda and not attn_metadata.is_decoding
@@ -1109,15 +1119,16 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 hidden_states.size(1), self.index_kpool, self.index_topk)
         dist_ctx = get_dist_manager().current_context()
         tp_group = dist_ctx.attn_tp_group
-        is_owner = tp_group.rank == 0
+        dcp_manager = dist_ctx.dcp_manager if get_dcp_world_rank()[0] > 1 else None
+        score_local_pools = kpool_should_score()
         total_rows = hidden_states.size(1)
         output_width = self.index_topk + self.index_kpool - 1
-        broadcast_groups = attn_metadata.is_decoding or (hidden_states.is_cuda and dist_ctx.dist_config.attn_tp > 1)
+        expand_pool_ids = attn_metadata.is_decoding or (hidden_states.is_cuda and dist_ctx.dist_config.attn_tp > 1)
         if attn_metadata.is_decoding:
             if hidden_states.is_cuda:
                 if kpool_metadata is None:
                     kpool_metadata = kpool_decode_metadata_cuda(
-                        attn_metadata, total_rows, self.index_kpool, is_owner,
+                        attn_metadata, total_rows, self.index_kpool, score_local_pools,
                         page_size=indexer_k_cache.size(1))
                 seq_lens = kpool_metadata.seq_lens
                 group_lengths = kpool_metadata.group_lengths
@@ -1129,7 +1140,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 seq_lens = (history[:, None] + step_ids).flatten().to(torch.int64)
                 group_lengths = torch.div(seq_lens, self.index_kpool, rounding_mode='floor')
 
-        if is_owner:
+        if score_local_pools:
             query = self.indexer.project_query(q_lora)[0]
             rotate = kpool_rotate_query_cuda if query.is_cuda else kpool_rotate_query
             if self.indexer.cache_dtype == torch.bfloat16:
@@ -1147,43 +1158,39 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                                         kpool_pooled_block_offsets(
                                             attn_metadata.block_offsets.repeat_interleave(steps, dim=0),
                                             self.index_kpool, page_size=indexer_k_cache.size(1)))
-                logits = kpool_score_paged_cuda(
+                local_lengths = kpool_metadata.context_lens.flatten() if dcp_manager is not None else group_lengths
+                logical_indices = kpool_select_paged_cuda(
                     query_fp8,
                     query_weight,
                     indexer_k_cache,
-                    group_lengths,
+                    local_lengths,
                     pooled_block_offsets,
-                    page_size=indexer_k_cache.size(1),
-                    metadata=kpool_metadata,
-                )
-                selected_groups = kpool_select_groups_cuda(
-                    logits,
-                    group_lengths,
                     group_topk=self.index_topk // self.index_kpool,
+                    metadata=kpool_metadata,
+                    dcp_manager=dcp_manager,
                 )
-                logical_indices = selected_groups
             else:
                 logical_indices = self._select_kpool_indices_prefill(
                     query_fp8,
                     query_weight,
                     indexer_k_cache,
                     attn_metadata,
-                    return_groups=broadcast_groups,
-                    kpool_metadata=kpool_metadata,
+                    return_groups=expand_pool_ids,
+                    kpool_metadata=kpool_metadata, dcp_manager=dcp_manager,
                 )
         else:
             logical_indices = torch.empty(
                 total_rows,
-                self.index_topk // self.index_kpool if broadcast_groups else output_width,
+                self.index_topk // self.index_kpool if expand_pool_ids else output_width,
                 dtype=torch.int32,
                 device=hidden_states.device,
             )
 
-        if dist_ctx.dist_config.attn_tp > 1:
+        if dcp_manager is None and dist_ctx.dist_config.attn_tp > 1:
             group = tp_group.gpu_group
             source_rank = dist_ctx.rank - tp_group.rank
             dist.broadcast(logical_indices, src=source_rank, group=group)
-        if broadcast_groups:
+        if expand_pool_ids:
             if not attn_metadata.is_decoding:
                 if kpool_metadata is not None:
                     seq_lens = kpool_metadata.seq_lens
@@ -1206,6 +1213,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         *,
         return_groups: bool = False,
         kpool_metadata: Any = None,
+        dcp_manager=None,
     ) -> torch.Tensor:
         """Select request-local pooled history for chunked prefill."""
         if query_fp8.is_cuda:
@@ -1213,7 +1221,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 query_fp8, query_weight, indexer_k_cache,
                 attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
                 attn_metadata.block_offsets, attn_metadata.kv_flatten_size,
-                self.index_kpool, self.index_topk, return_groups=return_groups, metadata=kpool_metadata)
+                self.index_kpool, self.index_topk, return_groups=return_groups, metadata=kpool_metadata,
+                dcp_manager=dcp_manager)
         q_seqlens = attn_metadata.q_seqlens.tolist()
         kv_seqlens = attn_metadata.kv_seqlens.tolist()
         logical_parts = []
@@ -1328,24 +1337,33 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             v_scales_zeros=v_scales_zeros,
         )
         flatten_latent = flatten_latent[..., :self.kv_lora_rank].flatten(0, 1)
-        kv_states = self.kv_b_proj(flatten_latent)
-        kv_states = kv_states.view(-1, num_heads,
-                                   self.qk_nope_head_dim + self.v_head_dim)
-        key, value = kv_states.split([self.qk_nope_head_dim, self.v_head_dim],
-                                     dim=-1)
-        attn_output = self.prefill_attn_fwd(
-            query,
-            key,
-            value,
-            q_start_loc=attn_metadata.cu_seqlens_q[:-1],
-            q_seqlens=(attn_metadata.cu_seqlens_q[1:]
-                       - attn_metadata.cu_seqlens_q[:-1]),
-            kv_start_loc=attn_metadata.cu_seqlens_k[:-1],
-            kv_seqlens=(attn_metadata.cu_seqlens_k[1:]
-                        - attn_metadata.cu_seqlens_k[:-1]),
-            max_q_seqlen=attn_metadata.max_q_seqlen,
-        )
-        return attn_output
+        cu_q, cu_k = attn_metadata.cu_seqlens_q, attn_metadata.cu_seqlens_k
+        q_lens, kv_lens = cu_q[1:] - cu_q[:-1], cu_k[1:] - cu_k[:-1]
+        width = self.qk_nope_head_dim + self.v_head_dim
+
+        def attend(q, kv):
+            # A head slice retains the full Q stride. Pack only if Triton's INT32 offsets would overflow.
+            if q.size(0) * q.stride(0) > 1 << 31:
+                q = q.contiguous()
+            key, value = kv.view(-1, q.size(1), width).split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+            return self.prefill_attn_fwd(q, key, value, q_start_loc=cu_q[:-1], q_seqlens=q_lens,
+                                         kv_start_loc=cu_k[:-1], kv_seqlens=kv_lens,
+                                         max_q_seqlen=attn_metadata.max_q_seqlen)
+
+        chunk = attn_metadata.dcp_mha_heads_per_chunk
+        if chunk is None or chunk >= num_heads:
+            return attend(query, self.kv_b_proj(flatten_latent))
+
+        # KV-B is a bias-free, column-parallel BF16 projection. Each group
+        # reads the same complete histories and writes disjoint output heads.
+        output = query.new_empty(query.size(0), num_heads, self.v_head_dim)
+        for start in range(0, num_heads, chunk):
+            end = min(start + chunk, num_heads)
+            weight = self.kv_b_proj.weight[start * width:end * width]
+            kv = self.kv_b_proj.impl.forward(flatten_latent, weight)
+            output[:, start:end].copy_(attend(query[:, start:end], kv))
+            del kv
+        return output
 
     def forward(
         self,
@@ -1381,8 +1399,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         nope_size = self.kv_lora_rank
         kpool_tail_state = None if tail_k is None else (tail_k, tail_score)
         if not attn_metadata.is_decoding:
-            use_sparse = (envs.mla_disable_dense_prefill
-                          or int(attn_metadata.max_kv_seqlen) > self.index_topk)
+            use_sparse = use_sparse_mla_prefill(int(attn_metadata.max_kv_seqlen), self.index_topk)
             logical_indices = self._kpool_indices(
                 hidden_states,
                 q_lora,
@@ -1668,7 +1685,8 @@ class Glm5NextModel(nn.Module):
             if attn_metadata.is_decoding:
                 kpool_metadata = kpool_decode_metadata_cuda(
                     attn_metadata, hidden_states.size(1), self.config.index_kpool,
-                    not kpool_all_fit and get_tp_world_rank('attn')[1] == 0, page_size=page_size,
+                    with_scores=not kpool_all_fit and kpool_should_score(),
+                    page_size=page_size,
                     dense_topk=self.config.index_topk if kpool_all_fit else None)
             else:
                 kpool_metadata = kpool_prefill_metadata_cuda(
@@ -2077,16 +2095,19 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return None if match is None else int(match.group(1))
 
     def load_lora_weights(self, weights: Iterable[tuple[str, torch.Tensor]], adapter_id: int):
-        """Load adapters after checking compatibility with shared-expert
-        fusion."""
+        """Validate GLM adapter targets before copying any weights."""
         from lmdeploy.pytorch.adapter.adapter import load_lora_weights
 
-        if self.mega_moe is not None:
+        dcp = get_dcp_world_rank()[0] > 1
+        if dcp or self.mega_moe is not None:
             # Validate the checkpoint before copying any tensors. Every EP rank
             # sees the same keys, including split gate/up names before packing.
             weights = list(weights)
             for name, _ in weights:
-                if '.mlp.shared_experts.' in name:
+                # Restored KV rows do not follow the adapter's packed query offsets.
+                if dcp and '.kv_b_proj.' in name:
+                    raise ValueError('GLM-5.3 DCP does not support LoRA on kv_b_proj.')
+                if self.mega_moe is not None and '.mlp.shared_experts.' in name:
                     raise ValueError(f'SM90 MegaMoE cannot fuse shared-expert LoRA weight {name!r}. '
                                      'Use --moe-backend default for this adapter.')
         load_lora_weights(self, weights, adapter_id)
@@ -2252,7 +2273,7 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
         kpool_write_token_cache_cuda(
             cache, key, score, attn_metadata.block_offsets,
             attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-            attn_metadata.cu_seqlens_q)
+            attn_metadata.cu_seqlens_q, pool_size=self.index_kpool)
         return result
 
 

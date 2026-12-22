@@ -45,6 +45,7 @@ def _fill_graph_common_inputs_kernel(
     BLOCK_BATCHES: tl.constexpr,
     DCP_SIZE: tl.constexpr,
     DCP_RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
 ):
     tl.static_assert(MAX_TOKENS > 0, 'MAX_TOKENS must be positive')
     tl.static_assert(MAX_BATCHES > 0, 'MAX_BATCHES must be positive')
@@ -94,7 +95,10 @@ def _fill_graph_common_inputs_kernel(
                  kv_len,
                  mask=valid)
         if DCP_SIZE > 1:
-            local_kv_len = tl.maximum((kv_len + DCP_SIZE - 1 - DCP_RANK) // DCP_SIZE, 0)
+            span = DCP_SIZE * INTERLEAVE
+            length = tl.maximum(kv_len, 0)
+            local_kv_len = length // span * INTERLEAVE + tl.minimum(
+                tl.maximum(length % span - DCP_RANK * INTERLEAVE, 0), INTERLEAVE)
             tl.store(dcp_local_kv_seqlens + q_offsets,
                      local_kv_len,
                      mask=valid)
@@ -167,7 +171,7 @@ def fill_graph_common_inputs(input_ids: torch.Tensor,
                              *,
                              dcp_local_kv_seqlens: torch.Tensor | None = None,
                              dcp_size: int = 1,
-                             dcp_rank: int = 0) -> None:
+                             dcp_rank: int = 0, dcp_interleave: int = 1) -> None:
     """Fill common token, block-table, and sequence graph buffers.
 
     The caller randomizes padded graph token IDs first. This operation only overwrites real token/position prefixes,
@@ -189,7 +193,8 @@ def fill_graph_common_inputs(input_ids: torch.Tensor,
         cu_seqlens[:, 0].zero_()
         cu_seqlens[:, 1:] = qkv_lens[1:].cumsum(1)
         if dcp_size > 1:
-            dcp_local_kv_seqlens.copy_(((qkv_lens[2] + dcp_size - 1 - dcp_rank) // dcp_size).clamp_min(0))
+            from lmdeploy.pytorch.backends.cp_utils import get_dcp_local_seq_lens
+            dcp_local_kv_seqlens.copy_(get_dcp_local_seq_lens(qkv_lens[2], (dcp_size, dcp_rank), dcp_interleave))
         return
 
     max_tokens = graph_input_ids.size(-1)
@@ -240,5 +245,6 @@ def fill_graph_common_inputs(input_ids: torch.Tensor,
         BLOCK_BATCHES=block_batches,
         DCP_SIZE=dcp_size,
         DCP_RANK=dcp_rank,
+        INTERLEAVE=dcp_interleave,
         num_warps=4,
     )

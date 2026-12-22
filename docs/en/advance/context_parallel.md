@@ -81,8 +81,7 @@ Qwen3-235B-A22B has four KV heads. At `--tp 8 --dp 2`, `attn_tp=4` and each KV h
   With DCP, these layers require matching attention and routed-expert TP widths to avoid counting the routed output more than once.
 - MLA requires NVIDIA Hopper/SM90 GPUs, FlashMLA, and BF16 activations.
   Sparse DSA also requires compatible DeepGEMM and TileLang top-k kernels
-  (top-k 512 or 2048). Use `--dcp 1` for GLM-5.3-Flash, whose KPool
-  attention reads an unsharded KV cache.
+  (top-k 512 or 2048).
 - GQA uses Triton for decode and FlashAttention-3, when available, for prefill,
   with a Triton prefill fallback. It supports BF16/FP16 activations and
   unquantized or per-tensor FP8 KV cache (`--quant-policy fp8` for E4M3,
@@ -97,6 +96,20 @@ Qwen3-235B-A22B has four KV heads. At `--tp 8 --dp 2`, `attn_tp=4` and each KV h
   with shared top-k indices.
 - Prefix caching and `deepseek_mtp` are supported for compatible MLA models,
   including DeepSeek V3/V3.1, DeepSeek V3.2, and GLM DSA.
+- GLM-5.3-Flash assigns each four-token KPool group and its MLA KV entries to
+  the same DCP rank. With TP8 and DCP2, one rank in each pair holds tokens
+  0–3, 8–11, … and the other holds tokens 4–7, 12–15, …. Each rank scores
+  its local pools. With the published model configuration, each query selects
+  up to 512 closed pools (2,048 tokens) across the group and attends to any
+  remaining tokens in the open pool. KDA layers retain their recurrent state.
+  The model selects this layout automatically.
+  With `--quant-policy fp8`, sparse prefill under DCP uses BF16 KV for the
+  current chunk and dequantizes the cached prefix. Dense prefill and
+  non-DCP prefill read both from the FP8 cache.
+  With DCP, GLM-5.3-Flash does not support LoRA on `kv_b_proj`. Local decode
+  checkpoints must fall on a multiple of `64 × dcp` tokens. This applies to
+  `prefill_save_alignment` when `prefix_cache_decode_save_first` is enabled
+  and to any nonzero `prefix_cache_decode_state_interval`.
 - GQA prefill retains local query heads and gathers cached K/V in bounded
   chunks. Decode gathers query heads within each replicated-KV group and
   merges shard outputs using their softmax normalization factors.
@@ -107,11 +120,10 @@ Qwen3-235B-A22B has four KV heads. At `--tp 8 --dp 2`, `attn_tp=4` and each KV h
 - GQA DCP rejects active sliding windows at the individual layer boundary,
   including mixed local/global models such as Gemma 3. Non-causal GQA attention
   and SDAR/dLLM block-sparse attention (`dllm_block_length > 1`) are also rejected.
-- DFlash with `dcp > 1` is unsupported: its draft cache writes and non-causal
-  block attention do not implement DCP. Llama EAGLE3 is rejected when its
-  unsharded draft cache would reuse the DCP target's incompatible page table.
-  These combinations must use `dcp=1`. Compatible speculative methods that
-  share the target's cache layout, such as `deepseek_mtp`, remain supported.
+- DFlash and DSpark require `dcp=1` for draft cache writes and non-causal
+  block attention. Llama EAGLE3 also requires `dcp=1` when its unsharded
+  draft reuses the target's page table. Speculative methods such as
+  `deepseek_mtp` can use DCP when the target and draft share a compatible cache layout.
 
 ### Communication policy and compatibility
 
