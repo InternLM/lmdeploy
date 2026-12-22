@@ -247,6 +247,8 @@ def sparse_flash_attention(
     kv_seqlens: Optional[Tensor],
     query_rope: Optional[Tensor],
     key_rope: Optional[Tensor],
+    *,
+    sparse_block_size: int = 1,
 ) -> Tensor:
     """BF16 sparse flash attention backed by the native torch-npu operator."""
     if query.dtype not in (torch.bfloat16, torch.float16):
@@ -263,7 +265,7 @@ def sparse_flash_attention(
         actual_seq_lengths_kv=kv_seqlens,
         query_rope=None if query_rope is None else query_rope.contiguous(),
         key_rope=key_rope,
-        sparse_block_size=1,
+        sparse_block_size=sparse_block_size,
         layout_query='TND',
         layout_kv='PA_BSND',
         sparse_mode=3,
@@ -817,6 +819,7 @@ def fused_moe_w8a8(
     topk: int,
     renormalize: bool,
     moe_metadata: MoeMetadata,
+    act_func=None,
 ) -> Tensor:
     """Dynamic W8A8 MoE using only public torch_npu operators."""
     topk_ids = topk_ids.to(torch.int32)
@@ -854,6 +857,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
     elif moe_metadata.moe_comm_type == MoECommType.ALLTOALL:
         moe_output = moe.fused_moe_all2all(
@@ -870,6 +874,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
     else:
         moe_output = moe.fused_moe_naive(
@@ -883,6 +888,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
 
     return moe.moe_finalize(

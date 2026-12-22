@@ -102,8 +102,10 @@ def sparse_flash_attention(
     kv_seqlens: Optional[Tensor] = None,
     query_rope: Optional[Tensor] = None,
     key_rope: Optional[Tensor] = None,
+    *,
+    sparse_block_size: int = 1,
 ) -> Tensor:
-    """Run sparse flash attention using logical token indices."""
+    """Run sparse flash attention using logical token or block indices."""
     return npu_ops.sparse_flash_attention(
         query,
         key,
@@ -115,6 +117,7 @@ def sparse_flash_attention(
         kv_seqlens,
         query_rope,
         key_rope,
+        sparse_block_size=sparse_block_size,
     )
 
 
@@ -553,6 +556,7 @@ def fused_moe_w8a8(
     topk: int,
     renormalize: bool,
     moe_metadata: MoeMetadata,
+    act_func=None,
 ) -> Tensor:
     """Run dynamic W8A8 MoE through the vendor's non-fused fallback.
 
@@ -572,6 +576,7 @@ def fused_moe_w8a8(
         topk,
         renormalize,
         moe_metadata,
+        act_func=act_func,
     )
 
 
