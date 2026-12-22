@@ -50,6 +50,11 @@ class SequenceLifecycle:
         # State/sequence cycles can outlive a request until cyclic GC runs.
         # Drop large inputs here, after terminal paging ownership is released.
         seq.history_multimodals.multimodals.clear()
+        # The sender/queued output owns the final response. Don't keep its
+        # R3 view alive through the sequence/state cycle or mutate its data.
+        data = getattr(getattr(seq, 'resp', None), 'data', None)
+        if isinstance(data, dict) and data.get('routed_experts') is not None:
+            seq.resp = None
 
     def end_sequence(self, seq: SchedulerSequence) -> None:
         """Notify the connector that the request ended, then remove it."""

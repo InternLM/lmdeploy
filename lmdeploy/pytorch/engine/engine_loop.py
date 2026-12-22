@@ -275,7 +275,8 @@ class EngineLoop:
         offset = 0
         for msg, row_count in zip(running, row_counts, strict=True):
             end = offset + row_count
-            if row_count > 0:
+            # A cancelled sequence may have been removed after this batch was submitted.
+            if row_count > 0 and msg.resp is not None:
                 if msg.resp._input_logprobs is None:
                     msg.resp._input_logprobs = []
                 vals = compact.vals[offset:end]
@@ -835,6 +836,8 @@ class EngineLoop:
         """Migration loop get outputs."""
         outputs: dict[int, InferOutput] = dict()
         for _, msg in enumerate(migration_ready):
+            if msg.resp is None:  # Session removed while awaiting migration.
+                continue
             session_id = msg.session_id
             msg.resp.type = ResponseType.SUCCESS
             token_ids = [msg.migration_request.remote_token_id]

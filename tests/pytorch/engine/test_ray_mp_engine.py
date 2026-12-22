@@ -46,41 +46,36 @@ def test_ray_mp_allocates_attention_workers(monkeypatch, settings, expected, ext
         assert len(ctx.get_placement_group().bundle_specs) == expected
 
 
-def test_shared_store_returns_a_consumable_ref_for_the_accepted_prefix(monkeypatch):
-    objects = {}
+@pytest.mark.parametrize('direct', [False, True])
+def test_shared_store_claims_once_and_only_truncates_metadata(monkeypatch, direct):
+    import numpy as np
 
-    def put(data):
-        ref = ray.ObjectRef.from_random()
-        objects[ref] = data
-        return ref
-
+    data = np.arange(3, dtype=np.uint16)
+    ref = ray.ObjectRef.from_random()
+    put = Mock(return_value=ref)
     monkeypatch.setattr(ray, 'put', put)
-    monkeypatch.setattr(ray, 'get', objects.__getitem__)
     store = SharedStore()
-    key = store.put([10, 20, 30])
-    assert store.truncate(key, 3) == key
-    prefix = store.truncate(key, 2)
-    assert objects[ray.ObjectRef(bytes.fromhex(prefix))] == [10, 20]
-    assert store.get(prefix) == [10, 20]
+    key = store.put_ref((ref, len(data)), nbytes=data.nbytes) if direct else store.put(data)
+    assert store.truncate(key, 2) == store.truncate(key, 3) == key
+    assert store.stats()['pending_bytes'] == data.nbytes
+    assert store.take_ref(key) == (ref, 2)
+    assert put.call_count == int(not direct)
     with pytest.raises(KeyError):
-        store.get(key)
+        store.take_ref(key)
 
 
-def test_trimming_a_legacy_store_does_not_lease_an_engine_instance(monkeypatch):
-    from types import SimpleNamespace
+def test_trimming_does_not_lease_an_engine_instance(monkeypatch):
     from unittest.mock import AsyncMock
 
     from lmdeploy.pytorch.engine import engine_instance
     from lmdeploy.pytorch.engine.mp_engine.base_worker import EngineWorkerBase
 
-    get = AsyncMock(return_value=[10, 20, 30])
-    put = AsyncMock(return_value='prefix')
-    store = SimpleNamespace(get=SimpleNamespace(remote=get), put=SimpleNamespace(remote=put))
+    truncate = AsyncMock(return_value='key')
+    store = SimpleNamespace(truncate=SimpleNamespace(remote=truncate))
     monkeypatch.setattr(engine_instance, '_SHARED_STORE', store)
     worker = EngineWorkerBase.__new__(EngineWorkerBase)
-    assert asyncio.run(worker.trim_routed_experts('full', 2)) == 'prefix'
-    get.assert_awaited_once_with('full')
-    put.assert_awaited_once_with([10, 20])
+    assert asyncio.run(worker.trim_routed_experts('key', 2)) == 'key'
+    truncate.assert_awaited_once_with('key', 2)
 
 
 def test_multimodal_resume_does_not_wait_for_a_free_streaming_instance():
@@ -302,5 +297,178 @@ def test_pd_stream_bypasses_exhausted_mp_instances_and_releases_its_slot(monkeyp
             assert not pool.pd_instances
             assert pool.pool.empty()
         assert pool.pool.qsize() == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('flag', [None, '0', '1'])
+def test_r3_direct_transfer_flag(monkeypatch, flag):
+    import runpy
+
+    from lmdeploy.pytorch import envs
+
+    name = 'LMDEPLOY_R3_DIRECT_TRANSFER'
+    if flag is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, flag)
+    assert runpy.run_path(envs.__file__)['r3_direct_transfer'] is (flag == '1')
+
+
+def test_shared_store_reregistration(monkeypatch):
+    import numpy as np
+
+    from lmdeploy.pytorch.engine import engine_instance
+
+    clock = Mock(return_value=0.)
+    monkeypatch.setattr(engine_instance, 'monotonic', clock)
+    store = SharedStore()
+    ref = ray.ObjectRef.from_random()
+    a = store.put_ref((ref, 5), nbytes=5)
+    clock.return_value = 1.
+    other = ray.ObjectRef.from_random()
+    monkeypatch.setattr(ray, 'put', lambda _: other)
+    store.put(np.zeros(6, dtype=np.uint8))
+    clock.return_value = 2.
+    assert store.put_ref((ref, 7), nbytes=7) == a
+    assert store.stats()['pending_bytes'] == 13
+    clock.return_value = 1. + store._TTL
+    assert store.stats()['expired'] == 1
+    assert store.stats()['pending_bytes'] == 7
+    assert store.take_ref(a) == (ref, 7)
+    assert store.stats()['pending_keys'] == 0
+
+
+def test_pending_bytes_and_expiry(monkeypatch):
+    import numpy as np
+
+    from lmdeploy.pytorch.engine import engine_instance
+
+    clock = Mock(return_value=10.)
+    monkeypatch.setattr(engine_instance, 'monotonic', clock)
+    store = SharedStore()
+    ref = ray.ObjectRef.from_random()
+    key = store.put_ref((ref, 10), nbytes=400)
+    clock.return_value += 0.5
+    assert store.truncate(key, 2) == key
+    assert store.stats()['pending_bytes'] == 400
+    clock.return_value += 1
+    monkeypatch.setattr(ray, 'put', lambda x: ray.ObjectRef.from_random())
+    other = store.put(np.zeros(20, dtype=np.uint16))
+    assert store.stats()['pending_bytes'] == 440
+    assert store.truncate(other, 2) == other
+    clock.return_value = 10 + 6 * 3600 - 1
+    assert store.stats()['pending_bytes'] == 440
+    clock.return_value += 1
+    with pytest.raises(KeyError):
+        store.take_ref(key)
+    assert store.stats()['expired'] == 1
+    assert store.stats()['pending_bytes'] == 40
+    assert store.take_ref(other)[1] == 2
+    assert store.stats()['pending_keys'] == 0
+    store.put_ref((ref, 10), nbytes=400)
+    store.clear()
+    assert store.stats()['pending_bytes'] == 0
+    assert store.stats()['peak_pending_bytes'] == 440
+
+
+def test_store_death_does_not_invalidate_new_handle(monkeypatch):
+    from lmdeploy.pytorch.engine import engine_instance as module
+
+    old, current = Mock(), Mock()
+    monkeypatch.setattr(module, '_SHARED_STORE', old)
+    with pytest.raises(ray.exceptions.ActorDiedError):
+        with module._shared_store():
+            module._SHARED_STORE = current
+            raise ray.exceptions.ActorDiedError()
+    assert module._SHARED_STORE is current
+    with pytest.raises(ray.exceptions.ActorDiedError):
+        with module._shared_store():
+            raise ray.exceptions.ActorDiedError()
+    assert module._SHARED_STORE is None
+
+
+def test_shared_store_reaps_without_reads(monkeypatch):
+    from threading import Event
+
+    store = SharedStore()
+    store._TTL = 0
+    store._SWEEP_INTERVAL = 0.01
+    finished = Event()
+    sweep = store._sweep
+
+    def run():
+        sweep()
+        finished.set()
+
+    monkeypatch.setattr(store, '_sweep', run)
+    key = store.put_ref((ray.ObjectRef.from_random(), 8), nbytes=80)
+    assert finished.wait(timeout=3)
+    # stats() would itself expire the key.
+    with store._lock:
+        assert key not in store._pending
+        assert store._expired == 1
+        assert store._pending_bytes == 0
+
+
+@pytest.mark.parametrize('polled', [False, True])
+def test_drop_discards_only_undelivered_routes(monkeypatch, polled):
+    from lmdeploy.pytorch.engine import engine_instance
+
+    store = Mock()
+    monkeypatch.setattr(engine_instance, '_SHARED_STORE', store)
+    worker = _make_worker()
+    mailbox = worker._stream_aiter[1] = StreamMailbox()
+    mailbox.publish(EngineOutput(ResponseType.CANCEL, [], routed_experts='key'))
+    mailbox.finish()
+
+    async def run():
+        if polled:
+            result = await worker.get_stream_task_result(1)
+            assert result.output.routed_experts == 'key'
+        await worker.drop_stream_task(1)
+
+    asyncio.run(run())
+    if polled:
+        store.discard.remote.assert_not_called()
+    else:
+        store.discard.remote.assert_called_once_with('key')
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_ray_poll_delivery_owns_routes(monkeypatch, cancel):
+    store = Mock()
+    monkeypatch.setattr(ray, 'get_actor', Mock(return_value=store))
+
+    async def run():
+        drained = asyncio.Event()
+        reply = asyncio.get_running_loop().create_future()
+        discarded = asyncio.Event()
+        store.discard.remote.side_effect = lambda key: discarded.set()
+
+        class PollRef:
+            def __await__(self):
+                # Like a Ray ObjectRef, cancellation affects only this waiter.
+                drained.set()
+                return asyncio.shield(reply).__await__()
+
+        worker = Mock()
+        worker.get_stream_task_result.remote.return_value = PollRef()
+        client = SimpleNamespace(worker=worker)
+        recv = asyncio.create_task(RayMPEngine._collective_rpc_async(client, 'get_stream_task_result', 1))
+        await asyncio.wait_for(drained.wait(), timeout=1)
+        if cancel:
+            recv.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await recv
+        output = EngineOutput(ResponseType.FINISH, [], routed_experts='key')
+        reply.set_result(StreamPollResult(output=output, has_output=True, done=True))
+        if cancel:
+            await asyncio.wait_for(discarded.wait(), timeout=2)
+            store.discard.remote.assert_called_once_with('key')
+        else:
+            assert (await recv).output is output
+            store.discard.remote.assert_not_called()
+        worker.get_stream_task_result.remote.assert_called_once_with(1)
 
     asyncio.run(run())
