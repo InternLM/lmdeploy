@@ -356,15 +356,8 @@ def _expected_tokens(stale, available):
     return batch + gain
 
 
-@lru_cache(maxsize=1024)
-def _refilled_budgets(batch, capacity, width, limit):
-    """Only bucket endpoints and the capped prefix survive DP refill."""
-    sizes = packed_token_sizes(capacity, width)
-    return np.asarray([n - batch for n in sizes if n < batch + limit] + [limit], dtype=np.int64)
-
-
 def _budget_pair(expected, batch, draft_ms, verify_ms, native_ms=None, overhead_ms=0., native_overhead_ms=None,
-                 *, local_ms=None, refill=None):
+                 *, local_ms=None):
     """Return the packed optimum and the optimum if native replay is
     possible."""
     common = draft_ms[batch] + overhead_ms
@@ -372,22 +365,12 @@ def _budget_pair(expected, batch, draft_ms, verify_ms, native_ms=None, overhead_
     if local_ms is not None:
         costs += local_ms[:expected.size]
     throughput = expected / costs
-    if refill is not None:
-        # DP fills unused slots, but materializing those extra KV rows is
-        # not free. Compare the work that will actually execute.
-        choices = _refilled_budgets(batch, *refill, expected.size - 1)
-        packed = int(choices[throughput[choices].argmax()])
-    else:
-        packed = int(throughput.argmax())
+    packed = int(throughput.argmax())
     if native_ms is None:
         return packed, packed
     best = packed
-    if refill is None:
-        # Local replay reserves the last bucket for the full block.
-        last = verify_ms.size - 1
-        width = (expected.size - 1) // batch + 1
-        partial = packed_token_sizes(last // width, width)[-2] - batch + 1
-        best = int(throughput[:partial].argmax())
+    # A local packed replay never refills. Even the last bucket can
+    # profitably stop short of its final KV write.
     native_common = common if native_overhead_ms is None else draft_ms[batch] + native_overhead_ms
     if local_ms is not None:
         native_common += local_ms[-1]
@@ -693,6 +676,58 @@ class DecodeTiming:
         return packed - common, native - common
 
 
+class _ReplayPrices:
+    """One row per request capacity, one column per physical packed graph.
+
+    The global capacity is not known until the DP gather. Score every possible capacity together and refresh just the
+    row observed at runtime. Only the largest owner can select native replay.
+    """
+
+    def __init__(self, policy, fit):
+        self.batches = tuple(policy.batches)
+        grids = [packed_token_sizes(c, policy.width) for c in self.batches]
+        size = max(map(len, grids))
+        self.tokens = np.array([g + (g[-1],) * (size - len(g)) for g in grids])
+        self.packed = np.full(self.tokens.shape, np.inf)
+        self.rows = np.arange(len(grids))
+        self.native_base = np.zeros(len(grids))
+        for capacity in policy.batches:
+            if (fit, capacity) in policy.target:
+                self.refresh(policy, (fit, capacity))
+
+    def refresh(self, policy, key):
+        _, capacity = key
+        index = policy.batches.index(capacity)
+        target = policy.target[key]
+        overhead = native_overhead = 0.
+        if policy.timing is not None:
+            target = policy.timing.packed_costs(key, target, policy.width)
+            overhead, native_overhead = policy.timing.route_costs(key)
+        query = policy.draft[capacity]
+        self.packed[index] = target[self.tokens[index]] + (query + overhead)
+        self.native_base[index] = query + native_overhead
+
+    def budgets(self, expected, batch, index, local, native):
+        # The graph refills every free slot up to the owner's cap. Only
+        # the selector and KV materialization pay local rather than DP costs.
+        limit = expected.size - 1
+        slots = np.clip(self.tokens - batch, 0, limit)
+        costs = self.packed if local is None else self.packed + local[slots]
+        rates = expected[slots] / costs
+        best = rates.argmax(axis=1)
+        votes = slots[self.rows, best].tolist()
+        route = 0
+        if native is not None:
+            full = self.tokens[index].searchsorted(batch + limit)
+            native_ms = self.native_base[index] + native
+            if native_ms <= self.packed[index, full]:
+                if local is not None:
+                    native_ms += local[limit]
+                optimal = expected[limit] / native_ms >= rates[index, best[index]]
+                route = PackedBatch.NATIVE_OPTIMAL if optimal else PackedBatch.NATIVE_AT_FULL
+        return votes, route
+
+
 class PackedVerification:
     """One policy per replica.
 
@@ -713,6 +748,7 @@ class PackedVerification:
         self.native = {}
         self.native_live = {}
         self.local_costs = {}
+        self.shared_prices = {}
         self.mixed_target = {}
         self.mixed_native = None
         self.mixed_draft = None
@@ -941,6 +977,7 @@ class PackedVerification:
                     agent, profile, overrides)
 
     def finish_warmup(self, agent):
+        self.shared_prices.clear()
         spec = agent.spec_agent
         limit = agent.cache_config.max_batches
 
@@ -948,16 +985,18 @@ class PackedVerification:
             samples = {b: cost + spec.projection_costs[b, w] for (b, w), cost in measured.items() if w == self.width}
             return cost_table(samples, limit, graph_limit, minimum=0.)
 
-        def local_costs(width):
-            samples = {b: spec.selector_costs[b, self.width] + cost
-                       for (b, w), cost in spec.context_costs.items() if w == width}
+        def context_costs(width):
+            samples = {b: cost for (b, w), cost in spec.context_costs.items() if w == width}
             return cost_table(samples, limit, 0, minimum=0.)
 
-        # Both modes project padded masks, then trim back to real requests.
-        # The selector sees a fixed K, while KV writes cover B + V rows.
-        self.draft = query_costs(spec.profile_costs, limit if self.graphs else 0)
-        anchors = local_costs(1)
-        full = np.maximum(anchors, local_costs(self.width))
+        # The selector replays its own local request bucket even in a
+        # mixed round. Only materialization scales with the B + V KV rows.
+        graph_limit = limit if self.graphs else 0
+        self.draft = query_costs(spec.profile_costs, graph_limit)
+        selector = cost_table({b: cost for (b, w), cost in spec.selector_costs.items() if w == self.width},
+                              limit, graph_limit, minimum=0.)
+        anchors = selector + context_costs(1)
+        full = np.maximum(anchors, selector + context_costs(self.width))
         for batch in range(1, limit + 1):
             self.local_costs[batch] = np.linspace(anchors[batch], full[batch], batch * (self.width - 1) + 1)
         if agent.dist_config.dp > 1:
@@ -975,12 +1014,23 @@ class PackedVerification:
         dist = agent.dist_config
         self.ep_refill = (dist.dp == 8 and dist.attn_tp == 1 and dist.ep == dist.dp)
 
+    def _graph_budgets(self, fit, expected, batch, capacity, native):
+        """Vote once per possible shared request bucket in the same DP
+        gather."""
+        prices = self.shared_prices.get(fit)
+        if prices is None or prices.batches != tuple(self.batches):
+            prices = self.shared_prices[fit] = _ReplayPrices(self, fit)
+        return prices.budgets(expected, batch, self.batches.index(capacity), self.local_costs.get(batch), native)
+
     def prepare(self, agent, inputs, extra, stopping):
         """Publish owner budgets through the existing CPU DP metadata
         gather."""
         tp = agent.dist_config.attn_tp
         group = agent.dist_ctx.attn_tp_group if tp > 1 else None
         plan = PackedBatch(self, inputs, extra, agent.rank, agent.rank // tp * tp, group)
+        distributed = agent.dist_config.dp > 1
+        if distributed and self.graphs:
+            plan.shared_budgets = [0] * ((len(self.batches) - 1) * (1 + bool(self.all_fit_limit)))
         if inputs.is_decoding and not inputs.is_dummy and agent.need_output:
             if extra.draft_confidence is None or extra.draft_features is None:
                 raise RuntimeError('Missing request-owned DFlash2 predictions.')
@@ -992,26 +1042,21 @@ class PackedVerification:
             expected = _expected_tokens(stale, available)
             can_fill = capacity is not None and plan.limit == batch * (self.width - 1)
 
-            distributed = agent.dist_config.dp > 1
-            refill = (capacity, self.width) if distributed and self.graphs else None
-
             def budgets(all_fit):
-                key = (all_fit, capacity)
-                measured_native = self.native_live.get((all_fit, batch), self.native.get(key))
-                native = measured_native if can_fill else None
-                overhead, native_overhead = self.timing.route_costs(key) if self.timing is not None else (0., 0.)
+                key = all_fit, capacity
+                native = self.native_live.get((all_fit, batch), self.native.get(key)) if can_fill else None
+                if distributed and self.graphs:
+                    votes, route = self._graph_budgets(all_fit, expected, batch, capacity, native)
+                    start = int(all_fit) * (len(self.batches) - 1)
+                    plan.shared_budgets[start:start + len(votes) - 1] = votes[1:]
+                    return votes[self.batches.index(capacity)], route
+
+                # Local replay and eager execution never refill.
                 target = self.target[key]
-                if self.timing is not None:
-                    target = self.timing.packed_costs(key, target, self.width)
-                packed, best = _budget_pair(expected, batch, self.draft, target, native, overhead, native_overhead,
-                                            local_ms=self.local_costs.get(batch), refill=refill)
-                # At full admission the local KV and selector costs cancel.
-                # The target table already rounds to the physical graph.
-                cheaper = native is not None and native + native_overhead <= target[batch * self.width] + overhead
-                route = 0
-                if cheaper:
-                    route = PackedBatch.NATIVE_OPTIMAL if best == plan.limit else PackedBatch.NATIVE_AT_FULL
-                return packed if distributed else best, route
+                _, best = _budget_pair(expected, batch, self.draft, target, native,
+                                       local_ms=self.local_costs.get(batch))
+                use_native = native is not None and best == plan.limit and native <= target[batch * self.width]
+                return best, PackedBatch.NATIVE_OPTIMAL if use_native else 0
 
             if distributed:
                 plan.budget, plan.native_mask = budgets(False)
@@ -1049,6 +1094,7 @@ class PackedBatch:
     full_block: bool = False
     fit_budget: int = 0
     mixed_budgets: list[int] | None = None
+    shared_budgets: list[int] | None = None
     native_mask: int = 0
     graph_shape: tuple[int, int] | None = None
 
@@ -1058,7 +1104,8 @@ class PackedBatch:
         if mixed is None:
             # Prefill, dummy and non-owner ranks use the same packet size.
             mixed = [0] * (len(self.policy.mixed_draft) - 1)
-        return [self.leader, self.limit, self.budget, self.fit_budget, self.native_mask, *mixed]
+        fields = [self.leader, self.limit, self.budget, self.fit_budget, self.native_mask]
+        return [*fields, *mixed, *(self.shared_budgets or ())]
 
     def resolve(self, inputs, meta, gathered):
         # DP scalar metadata already lives on the host. Use NumPy views for
@@ -1075,9 +1122,18 @@ class PackedBatch:
                    0 < int(meta.max_kv_seqlen.max()) <= self.policy.all_fit_limit)
         full = batches * self.policy.width
         largest = int(batches.max())
-        # The last columns hold mixed budgets for physical batches 1..max_batches.
-        mixed = votes[:, 5:]
-        budgets = votes[:, 2 + int(fit)] if global_decode else mixed[:, largest - 1]
+        if global_decode:
+            budgets = votes[:, 2 + int(fit)]
+            if self.shared_budgets:
+                sizes = self.policy.batches
+                index = sizes.index(padded_tokens(sizes, largest))
+                if index:
+                    # The smallest bucket always uses the local vote. The
+                    # remaining votes follow the mixed budgets, by KPool mode.
+                    shared = votes[:, -len(self.shared_budgets):]
+                    budgets = shared[:, int(fit) * (len(sizes) - 1) + index - 1]
+        else:
+            budgets = votes[:, 5 + largest - 1]
         if not global_decode and self.policy.ep_refill:
             # EP already waits for the largest prefill. When even the
             # combined maximum decode work fits inside one such peer,
@@ -1117,6 +1173,8 @@ class PackedBatch:
                 if local is not None and not idle[self.rank]:
                     device_ms += local[budgets[self.rank]]
                 self.policy.timing.update(key, device_ms, time.perf_counter(), native=self.full_block, tokens=physical)
+                if fit in self.policy.shared_prices:
+                    self.policy.shared_prices[fit].refresh(self.policy, key)
         elif self.policy.timing is not None:
             self.policy.timing.previous = None
         active = decoding & ~idle
@@ -1152,8 +1210,6 @@ class PackedBatch:
             if self.policy.graphs:
                 self.graph_shape = packed_graph_shape(self.policy.batches, batch, batch + self.budget,
                                                       self.policy.width)
-                capacity, physical = self.graph_shape
-                self.full_block = full and physical == capacity * self.policy.width
         self.layout = self.policy.static_layout(inputs.seq_length, self.budget)
         if self.full_block:
             return inputs

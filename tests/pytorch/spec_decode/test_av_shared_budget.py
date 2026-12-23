@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DP owners choose a local AV optimum before EP padding and free refill."""
+"""DP owners price admissible AV prefixes on each shared EP graph."""
 
 from types import SimpleNamespace
 
@@ -46,7 +46,7 @@ def test_dp_preserves_the_largest_local_optimum():
         plans.append(plan)
         votes.append(plan.values())
     assert votes[0][2] == 4
-    assert all(len(v) == 7 for v in votes)
+    assert all(len(v) == 8 for v in votes)
     for plan in plans:
         meta = SimpleNamespace(global_is_decoding=True, is_decoding=torch.ones(8, dtype=torch.bool),
                                is_dummy=torch.zeros(8, dtype=torch.bool), batch_size=counts, num_tokens=counts*3)
@@ -349,3 +349,67 @@ def test_native_repriced_after_dp_padding(monkeypatch, fit, native_ms, capped, u
         assert policy.timing.previous[1] == pytest.approx(1. + (native_ms if use_native else 1.8))
         assert meta.num_tokens.tolist() == [112, 112, 104, 104, 112, 112, 104-int(capped), 104-int(capped)]
     assert not channels
+
+
+def test_local_partial_budget_in_last_graph():
+    policy = PackedVerification(8)
+    policy.batches, policy.graphs = (1, 2), (8, 16)
+    policy.draft = np.ones(3)
+    policy.target[False, 2] = np.ones(17)
+    policy.native[False, 2] = 1.
+    policy.local_costs[2] = np.arange(15) * .1
+    inputs = make_dummy_inputs(2, 8, True)
+    inputs.is_dummy = False
+    prior = torch.ones(2, 7)
+    prior[1, -1] = .01
+    remaining = torch.full((2,), 8)
+    confidence = DraftConfidence(prior, *DraftConfidence.stage(prior, remaining, 1))
+    extra = SimpleNamespace(draft_confidence=confidence, draft_features=prior)
+    agent = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(attn_tp=1, dp=1))
+    plan = policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=remaining))
+    packed = plan.pack(inputs, local=True)
+    # Both V=13 and V=14 use a 16-token graph, but only the latter pays
+    # for the final, almost certainly rejected, context row.
+    assert plan.budget == 13 and not plan.full_block
+    assert plan.graph_shape == (2, 16)
+    assert packed.packed_q_lengths.tolist() == [8, 7]
+
+
+@pytest.mark.parametrize('fit', [False, True])
+@pytest.mark.parametrize('tp', [1, 2])
+def test_smaller_owner_uses_shared_graph_prices(monkeypatch, fit, tp):
+    policy = PackedVerification(8)
+    policy.batches, policy.graphs = (1, 2, 4), (8, 16, 32)
+    policy.all_fit_limit = 128
+    policy.draft = policy.mixed_draft = np.ones(5)
+    policy.mixed_native = np.ones(5)
+    for mode in (False, True):
+        policy.target[mode, 2] = np.where(np.arange(17) <= 6, 1., 40.)
+        # Only the shared capacity has a jump after 4 tokens. Selecting
+        # 6 locally and rounding up to 8 would pay for the wrong graph.
+        cutoff = 4 if mode == fit else 8
+        policy.target[mode, 4] = np.where(np.arange(33) <= cutoff, 1., 40.)
+    counts = torch.tensor([2, 4, 2, 4]).repeat_interleave(tp)
+    plans = []
+    for rank, batch in enumerate(counts.tolist()):
+        policy.mixed_target[batch] = policy.target[False, batch]
+        inputs = make_dummy_inputs(batch, 8, True)
+        inputs.is_dummy = False
+        agent = SimpleNamespace(rank=rank, need_output=rank % tp == 0,
+                                dist_ctx=SimpleNamespace(attn_tp_group=None),
+                                dist_config=SimpleNamespace(attn_tp=tp, dp=4))
+        prior = torch.full((batch, 7), .8)
+        remaining = torch.full((batch,), 8)
+        conf = DraftConfidence(prior, *DraftConfidence.stage(prior, remaining, 1))
+        extra = SimpleNamespace(draft_confidence=conf, draft_features=prior)
+        plans.append(policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=remaining)))
+    votes = torch.tensor([p.values() for p in plans])
+    monkeypatch.setattr(PackedBatch, 'pack', lambda self, inputs: inputs)
+    for plan in plans:
+        meta = SimpleNamespace(is_decoding=torch.ones_like(counts), is_dummy=torch.zeros_like(counts),
+                               batch_size=counts, num_tokens=counts * 8,
+                               max_kv_seqlen=torch.full_like(counts, 128 if fit else 129))
+        plan.resolve(plan.original, meta, votes)
+        assert plan.graph_shape == (4, 4)
+        assert plan.budget == 4 - counts[plan.rank]
+        assert meta.num_tokens.tolist() == [4] * len(plans)

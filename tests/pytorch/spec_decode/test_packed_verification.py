@@ -387,7 +387,7 @@ def test_dp_native_budget_global_admission(kv, cap, native_ms, expected):
     extra = SimpleNamespace(draft_features=features,
                             draft_confidence=DraftConfidence.publish(features, stop.num_appendable_ids, 0))
     plan = policy.prepare(agent, inputs, extra, stop)
-    votes = torch.tensor([plan.values(), [1, cap, 0, 0, 0, 0, 0]])
+    votes = torch.tensor([plan.values(), [1, cap] + [0] * (len(plan.values()) - 2)])
     meta = SimpleNamespace(is_dummy=torch.zeros(2, dtype=torch.bool), max_kv_seqlen=torch.tensor([1, kv]),
                            is_decoding=torch.ones(2), global_is_decoding=True, batch_size=torch.tensor([2, 1]),
                            num_tokens=torch.tensor([16, 8]))
@@ -461,10 +461,12 @@ def test_av_overhead_changes_break_even_not_gain():
 @pytest.mark.parametrize('native_ms,expected', [(1., 105), (10., 97)])
 def test_native_budget_non_power_of_two(native_ms, expected):
     # Fifteen requests fit in a 16-row graph. Its 112-token bucket still
-    # holds 97 drafts. The final 8 slots trigger full replay.
+    # holds 97 drafts. Price the final packed bucket separately.
     gains = np.arange(15, 121)
     curve = np.ones(129)
-    assert _budget_pair(gains, 15, np.ones(17), curve, native_ms) == (105, expected)
+    assert _budget_pair(gains, 15, np.ones(17), curve, native_ms) == (105, 105)
+    curve[113:] = 4.
+    assert _budget_pair(gains, 15, np.ones(17), curve, native_ms) == (97, expected)
 
 
 def test_full_capped_admission_skips_device_sort(monkeypatch):
@@ -652,7 +654,7 @@ def test_local_underfilled_replay_follows_owner_cost_vote(monkeypatch, tp, nativ
     assert not messages
 
 
-@pytest.mark.parametrize('batch,native', [(1, True), (3, False), (4, True)])
+@pytest.mark.parametrize('batch,native', [(1, True), (3, False), (4, True), (4, False)])
 def test_local_full_block_preserves_feedback(batch, native):
     policy = PackedVerification(8)
     policy.batches = (1, 2, 4)
@@ -664,7 +666,12 @@ def test_local_full_block_preserves_feedback(batch, native):
     features = torch.zeros(batch, 7)
     confidence = DraftConfidence.publish(policy.estimator.predict(features), caps + 1, 0)
     extra = SimpleNamespace(draft_features=features, draft_confidence=confidence)
-    plan = PackedBatch(policy, inputs, extra, 0, 0, None, budget=7*batch, available=caps)
+    capacity = next(n for n in policy.batches if n >= batch)
+    policy.draft = np.ones(5)
+    policy.target[False, capacity] = np.ones(8 * capacity + 1)
+    policy.native_live[False, batch] = .5 if native else 2.
+    owner = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(attn_tp=1, dp=1))
+    plan = policy.prepare(owner, inputs, extra, SimpleNamespace(num_appendable_ids=caps + 1))
     prepared = plan.pack(inputs, local=True)
     assert plan.full_block is native
     plan.restore(prepared)

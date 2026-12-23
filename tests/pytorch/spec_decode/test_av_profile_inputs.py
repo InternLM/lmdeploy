@@ -329,3 +329,25 @@ def test_decode_prices_only_materialized_kv_rows(dp, graphs):
         assert policy.timing.previous[1] == pytest.approx(4.)
     policy.reset()
     assert not policy.local_costs
+
+
+@pytest.mark.parametrize('graphs,selector', [(True, 4.), (False, 3.)])
+def test_selector_and_context_follow_different_execution_grids(monkeypatch, graphs, selector):
+    policy = PackedVerification(8)
+    if graphs:
+        policy.batches, policy.graphs = (2, 4), (16, 32)
+    policy.mixed_native = np.ones(5)
+    policy.mixed_target[3] = np.ones(25)
+    monkeypatch.setattr(policy, 'warmup_native_live', lambda *args: None)
+    query = {(2, 8): 1., (4, 8): 1.}
+    spec = SimpleNamespace(profile_costs=query, projection_costs=query, mixed_profile_costs=query,
+                           selector_costs={(2, 8): 2., (4, 8): 4.},
+                           context_costs={(b, w): b * w for b in (2, 4) for w in (1, 8)})
+    owner = SimpleNamespace(spec_agent=spec, cache_config=SimpleNamespace(max_batches=4), need_output=False,
+                            dist_config=SimpleNamespace(dp=4, attn_tp=2, ep=8))
+    policy.finish_warmup(owner)
+    # For B=3 the selector replays B=4 even in a global prefill round,
+    # while context materialization writes exactly 3 + V rows.
+    np.testing.assert_allclose(policy.local_costs[3], selector + np.arange(3, 25))
+    np.testing.assert_allclose(policy.mixed_target[3][3:], 1. + selector + np.arange(3, 25))
+    assert policy.mixed_native[3] == 1. + selector + 24

@@ -318,18 +318,16 @@ def test_execution_choice_matches_exhaustive_expected_throughput(capacity):
             target = buckets[np.searchsorted(sizes, np.arange(capacity*8 + 1))]
             native, packed_overhead, native_overhead = rng.uniform(.1, 20., 3)
             draft = np.ones(capacity + 1)
+            local = np.linspace(.25, rng.uniform(.25, 6.), expected.size)
             _, actual = _budget_pair(expected, batch, draft, target, native,
-                                     packed_overhead, native_overhead)
+                                     packed_overhead, native_overhead, local_ms=local)
 
             def rate(budget):
-                physical = next(t for t in sizes if t >= batch + budget)
                 packed_cost = packed_overhead + target[batch + budget]
                 native_cost = native_overhead + native
-                if physical == capacity*8:
-                    return expected[-1] / (1. + native_cost)
                 if budget == len(expected) - 1:
-                    return expected[-1] / (1. + min(packed_cost, native_cost))
-                return expected[budget] / (1. + packed_cost)
+                    return expected[-1] / (1. + local[-1] + min(packed_cost, native_cost))
+                return expected[budget] / (1. + local[budget] + packed_cost)
 
             assert rate(actual) >= max(map(rate, range(len(expected)))) - 1e-10
 
@@ -383,8 +381,13 @@ def test_refill_prices_only_reachable_prefixes(width):
                 curve = target[np.searchsorted(sizes, np.arange(capacity * width + 1))]
                 local = np.linspace(.2, rng.uniform(.3, 5.), full + 1)
                 native = rng.uniform(.1, 3.) if cap == full else None
-                packed, best = _budget_pair(expected, batch, np.ones(capacity + 1), curve, native,
-                                            local_ms=local, refill=(capacity, width))
+                policy = PackedVerification(width)
+                policy.batches = (capacity,)
+                policy.draft = np.ones(capacity + 1)
+                policy.target[False, capacity] = curve
+                policy.local_costs[batch] = local
+                (packed,), route = policy._graph_budgets(False, expected, batch, capacity, native)
+                best = full if route == PackedBatch.NATIVE_OPTIMAL else packed
                 scores = {}
                 for vote in range(cap + 1):
                     physical = next(n for n in sizes if n >= batch + vote)
@@ -394,3 +397,58 @@ def test_refill_prices_only_reachable_prefixes(width):
                 if native is not None:
                     scores[full] = max(scores[full], expected[full] / (1. + native + local[full]))
                 assert scores[best] == max(scores.values())
+
+
+@pytest.mark.parametrize('width,buckets', [(2, (1, 2, 4, 8)), (8, (1, 2, 4, 6, 8, 12, 16)), (8, (3, 5, 11))])
+def test_every_shared_vote_matches_exhaustive_refill(width, buckets):
+    rng = np.random.default_rng(232)
+    policy = PackedVerification(width)
+    policy.batches = buckets
+    policy.draft = np.arange(buckets[-1] + 1) * .25
+    for capacity in buckets:
+        grid = packed_token_sizes(capacity, width)
+        times = np.cumsum(rng.uniform(.01, .8, len(grid)))
+        policy.target[False, capacity] = times[np.searchsorted(grid, np.arange(grid[-1] + 1))]
+    for batch in range(1, buckets[-1] + 1):
+        full = batch * (width - 1)
+        local = policy.local_costs[batch] = np.linspace(.2, 3., full + 1)
+        first = next(c for c in buckets if c >= batch)
+        for limit in (0, full // 3, full - 1, full):
+            expected = batch + np.r_[0., np.cumsum(np.sort(rng.random(limit))[::-1])]
+            votes, _ = policy._graph_budgets(False, expected, batch, first, None)
+            for capacity, vote in zip(buckets, votes):
+                if capacity < batch:
+                    continue
+                grid = packed_token_sizes(capacity, width)
+                costs = policy.target[False, capacity] + policy.draft[capacity]
+                scores = {}
+                for proposed in range(limit + 1):
+                    physical = next(n for n in grid if n >= batch + proposed)
+                    admitted = min(limit, physical - batch)
+                    scores[admitted] = expected[admitted] / (costs[physical] + local[admitted])
+                assert scores[vote] == max(scores.values())
+    policy.reset()
+    assert not policy.shared_prices
+
+
+def test_refresh_shared_prices_after_observing_a_different_capacity(monkeypatch):
+    policy = PackedVerification(8)
+    policy.batches, policy.graphs = (1, 2, 4), (8, 16, 32)
+    policy.draft = np.ones(5)
+    policy.timing = DecodeTiming()
+    for b in policy.batches:
+        policy.target[False, b] = np.ones(8 * b + 1)
+    expected = np.arange(2, 17)
+    votes, _ = policy._graph_budgets(False, expected, 2, 2, None)
+    assert votes[1:] == [14, 14]
+    # Observed overhead makes graphs larger than eight tokens expensive
+    # only at shared capacity four.
+    policy.timing.packed_overheads[False, 4] = {8: 0., 10: 100.}
+    monkeypatch.setattr(PackedBatch, 'pack', lambda self, inputs: inputs)
+    plan = PackedBatch(policy, None, None, 0, 0, None)
+    counts = torch.tensor([2, 4])
+    meta = SimpleNamespace(is_decoding=torch.ones_like(counts), is_dummy=torch.zeros_like(counts),
+                           batch_size=counts, num_tokens=counts * 8)
+    plan.resolve(None, meta, torch.tensor([[0, 14, 14, 0, 0], [1, 28, 12, 0, 0]]))
+    votes, _ = policy._graph_budgets(False, expected, 2, 2, None)
+    assert votes[1:] == [14, 6]
