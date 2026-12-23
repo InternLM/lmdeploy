@@ -89,8 +89,10 @@ def test_decision_noncausal_cache_and_prefill(server_startup):
     with pytest.raises(RequestError, match='single prefill'):
         parser.finalize_input(prepared)
     backend = engine.backend_config
-    for backend.device_type, backend.dcp in [('ascend', 1), ('cuda', 2)]:
-        with pytest.raises(ValueError, match='CUDA and dcp=1'):
+    backend.device_type, backend.dcp = 'maca', 1
+    assert create_decision_context(engine, '/unused', temperature=1).max_noncausal_tokens == 4
+    for backend.device_type, backend.dcp in [('ascend', 1), ('cuda', 2), ('maca', 2)]:
+        with pytest.raises(ValueError, match='CUDA or MACA and dcp=1'):
             create_decision_context(engine, '/unused', temperature=1)
 
 
