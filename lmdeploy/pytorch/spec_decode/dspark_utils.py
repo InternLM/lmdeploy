@@ -337,7 +337,8 @@ def validate_dspark_prefix_config(model_config, cache_config, specdecode_config,
         store = getattr(transfer, 'kv_connector', None) == 'MooncakeStoreConnector' and cache_config.use_mooncake_store
         if (cache_config.role != EngineRole.Hybrid or (transfer is not None and not store)
                 or cache_config.num_cpu_blocks > 0):
-            raise ValueError('DeepSeek-V4 DSpark prefix caching requires GPU caches with local or Mooncake Hybrid checkpoints.')
+            raise ValueError('DeepSeek-V4 DSpark prefix caching requires GPU caches with local '
+                             'or Mooncake Hybrid checkpoints.')
         if store and model_config.num_replicate_key_value_heads != draft.num_replicate_key_value_heads:
             raise ValueError('DeepSeek-V4 Store requires matching target/draft KV replica counts.')
         return

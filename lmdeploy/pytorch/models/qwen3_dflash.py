@@ -135,7 +135,8 @@ class DFlashQwen3Attention(nn.Module):
         return self.qkv_proj.split_qkv(qkv_states)
 
     def _dense_context_rows(self):
-        """Return rank-local contiguous K/V rows for a plain dense projection."""
+        """Return rank-local contiguous K/V rows for a plain dense
+        projection."""
         proj = self.qkv_proj
         if (type(proj) is not QKVBaseLinear or proj.lora_adapters or proj.dp_gather or proj.all_reduce
                 or proj.weight.dtype not in (torch.bfloat16, torch.float16)):
@@ -425,7 +426,8 @@ class DFlashDraftModel(nn.Module, CudaGraphMixin):
 
     @torch.no_grad()
     def process_weights_after_loading(self):
-        """Pack finalized TP-local rows once, never on the query or replay path."""
+        """Pack finalized TP-local rows once, never on the query or replay
+        path."""
         self._context_weight = self._context_bias = None
         layers = getattr(self, 'layers', ())
         if not all(isinstance(getattr(layer, 'self_attn', None), DFlashQwen3Attention) for layer in layers):
