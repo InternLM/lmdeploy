@@ -129,6 +129,9 @@ class MooncakeStoreConnector(KVConnectorBase):
     def release_decode_snapshot(self, slot: int) -> None:
         self._require_scheduler().release_decode_snapshot(slot)
 
+    def get_next_save_block(self, request: SchedulerSequence) -> int:
+        return self._require_scheduler().get_next_save_block(request)
+
     def queue_decode_save(self, step_input: KVConnectorStepInput) -> MooncakeStoreConnectorMetadata | None:
         return self._require_scheduler().queue_decode_save(step_input)
 

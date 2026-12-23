@@ -592,10 +592,13 @@ class MooncakeStoreScheduler:
         self._ready_decode_saves.extend(saves)
         return MooncakeStoreConnectorMetadata(save_requests=saves)
 
+    def get_next_save_block(self, request: SchedulerSequence) -> int:
+        return self._next_save_block.get(int(request.seq_id), 0)
+
     def _decode_save_start(self, seq: SchedulerSequence) -> int:
         """Only newly computed pages belong to the final decode publication."""
         request_id = int(seq.seq_id)
-        start = self._next_save_block.get(request_id, 0)
+        start = self.get_next_save_block(seq)
         if self._cache_config.defer_decode_store_save:
             checkpoint = seq.prefix_cache.decode_checkpoint_node.state_checkpoint
             return max(start, checkpoint.deferred_start_block)

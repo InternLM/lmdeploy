@@ -53,12 +53,7 @@ class _PrefillCheckpoint:
 def _deferred_prefill_checkpoint(seq: SchedulerSequence) -> _PrefillCheckpoint | None:
     """Confirm the final prefill snapshot or a fresh recompute without another
     copy."""
-    prefix = seq.prefix_cache
-    if seq.num_valid_ids > seq.input_end_pos:
-        # A restore can change the FA pages. Only newly computed blocks
-        # belong to the new producer.
-        prefix.decode_replay_start = seq.num_history_ids
-    pending = prefix.pending_save
+    pending = seq.prefix_cache.pending_save
     if not pending.is_pending or pending.step < seq.input_end_pos:
         return None
     if pending.step == seq.input_end_pos and not seq._seq_meta.prefix_cache_decode_save_first:
@@ -99,6 +94,27 @@ class DecodeCheckpointCoordinator:
         self._next_id = 0
         self._batches: dict[int, tuple[list[_Snapshot], list[_PrefillCheckpoint]]] = {}
 
+    def _prefill_start_block(self, seq: SchedulerSequence, scheduled: int) -> int | None:
+        """Reuse a covered prefix or resume this turn's own unpublished
+        pages."""
+        prefix = seq.prefix_cache
+        block_size = self.block_trie.block_size
+        history = seq.num_history_ids
+        restored = (history + block_size - 1) // block_size
+        if restored <= scheduled or self.block_trie.state_checkpoints.has_scheduled_store_prefix(seq, history):
+            return restored
+        node = prefix.decode_checkpoint_node
+        if node is None:
+            return None
+        checkpoint = node.state_checkpoint
+        start = checkpoint.deferred_start_block
+        if (start is not None and checkpoint.step == history and checkpoint.decode_producer is not None
+                and checkpoint.decode_producer() is seq
+                and np.array_equal(checkpoint.exact_match_data.block_ids[start:],
+                                   seq.logical_blocks.get_real_blocks()[start:history // block_size])):
+            return start
+        return None
+
     def prepare(
         self,
         running: list[SchedulerSequence],
@@ -125,6 +141,11 @@ class DecodeCheckpointCoordinator:
             pending = seq.prefix_cache.pending_save
             if inputs is not None and not inputs.is_decoding:
                 if self.store_last_only:
+                    scheduled = self.connector.get_next_save_block(seq)
+                    if pending.is_pending and pending.step <= scheduled * self.block_trie.block_size:
+                        pending.node.state_checkpoint.store_prefix_scheduled = True
+                    if not inputs.is_chunk or inputs.is_first_chunk:
+                        seq.prefix_cache.decode_kv_start_block = self._prefill_start_block(seq, scheduled)
                     checkpoint = _deferred_prefill_checkpoint(seq)
                     if checkpoint is not None:
                         prefills.append(checkpoint)
@@ -248,11 +269,11 @@ class DecodeCheckpointCoordinator:
         prefix = seq.prefix_cache
         checkpoint = prefix.decode_checkpoint_node.state_checkpoint
         block_size = self.block_trie.block_size
-        meta = seq._seq_meta
-        prompt = seq.input_end_pos - meta.prefix_cache_token_lookahead
-        if meta.prefix_cache_decode_save_first and seq.input_end_pos % meta.prefill_save_alignment == 0:
-            prompt = min(prompt, seq.input_end_pos - 1)
-        start = max(prompt // block_size, (prefix.decode_replay_start + block_size - 1) // block_size, 0)
+        # A short prompt may have produced no Store save. Capture the
+        # producer's actual progress so a borrower uses the same range.
+        if prefix.decode_kv_start_block is None:
+            return
+        start = max(prefix.decode_kv_start_block, self.connector.get_next_save_block(seq))
         end = step // block_size
         if start < end and np.array_equal(checkpoint.exact_match_data.block_ids[start:end], blocks[start:end]):
             checkpoint.deferred_start_block = start
@@ -281,6 +302,7 @@ class DecodeCheckpointCoordinator:
         blocks = checkpoint.exact_match_data.block_ids
         if self._queue_save(seq, step, checkpoint.slot, reference, blocks):
             checkpoint.deferred_start_block = None
+            checkpoint.store_prefix_scheduled = True
 
     def _queue_save(self, seq: SchedulerSequence, end: int, slot: int,
                     reference: StateReference | None, blocks: np.ndarray | None = None) -> bool:

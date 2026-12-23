@@ -289,8 +289,9 @@ def test_decode_store_last_only_ends_at_checkpoint(compact, evicted):
         assert metadata is None
         return
     (save,) = metadata.save_requests
-    assert len(save.block_ids) == len(save.logical_block_ids) == len(save.block_hashes) == 33
-    assert save.start_block == 2
+    # This test never submitted a prefill save. Include both prompt blocks.
+    assert len(save.block_ids) == len(save.logical_block_ids) == len(save.block_hashes) == 35
+    assert save.start_block == 0
     assert metadata.get_state_save_copies() == ()
     assert save.state.boundary_tokens == 2240
     if compact:
@@ -1012,6 +1013,14 @@ def test_decode_publication_preserves_blocks_used_by_prefetched_forward():
     assert (refs > 0).all()
 
 
+def _resume_stored_prefix(scheduler, seq, step):
+    """Set both cursors when a synthetic replay starts from a Store hit."""
+    seq.set_step(step)
+    connector = scheduler.kv_connector
+    store = getattr(connector, 'connector_scheduler', connector)
+    store._next_save_block[seq.seq_id] = step // scheduler.block_trie.block_size
+
+
 def _prompt_pages(scheduler, seq, save):
     """Seed the prompt keys in tests that simulate an already computed
     prefix."""
@@ -1051,6 +1060,7 @@ def _check_final_readback(monkeypatch, save, *, pages, units, expected, mixed, p
         assert sender._save(_SaveTask(later, Fence(), time.perf_counter()))
     hashes += save.block_hashes
     step = save.state.boundary_tokens
+    assert len(hashes) == step // 64
     assert wire.lookup.lookup(step + 1, hashes) == step
     blocks = step // 64
     load = MooncakeStoreLoadRequest(17, tuple(range(blocks)), hashes[:blocks], blocks, state_unit_id=2)
@@ -1093,9 +1103,8 @@ def test_last_only_shared_state_preserves_producer_tags(monkeypatch, finish_firs
         scheduler.end_session(a.session_id)
     order = {'a': (a, b), 'b': (b, a), 'cancel_a': (b,)}[finish_first]
     (save,) = _finish_decode(scheduler, order[0])
-    assert save.state.boundary_tokens == 192 and len(save.block_ids) == 1
-    _check_final_readback(monkeypatch, save, pages=pages, units=units, expected=(11, 11), mixed=False,
-                          prefill=_prompt_pages(scheduler, order[0], save))
+    assert save.state.boundary_tokens == 192 and save.start_block == 0 and len(save.block_ids) == 3
+    _check_final_readback(monkeypatch, save, pages=pages, units=units, expected=(11, 11), mixed=False)
     scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
     if len(order) == 2:
         assert not _finish_decode(scheduler, order[1])
@@ -1286,6 +1295,116 @@ def _finish_decode(scheduler, seq):
     return meta.save_requests if meta else ()
 
 
+@pytest.mark.parametrize('last_only, queued', [(True, False), (True, True), (False, True)])
+def test_prefill_cannot_overwrite_a_decode_publication(monkeypatch, last_only, queued):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=False, requests=2, prefill_last_only=True, last_only=last_only)
+    scheduler = maker.scheduler
+    assert not scheduler.cache_config.prefix_cache_block_aligned
+    a, prefill = _start_decode(maker, 0, 62)
+    assert not prefill
+    _advance_to_checkpoint(scheduler, a, 64)
+    page = int(scheduler.block_manager.get_block_table(a)[0])
+    pages = {page: 11}
+    if queued:
+        # End the session while the sender still holds the pages.
+        (save,) = _finish_decode(scheduler, a)
+        scheduler.end_session(a.session_id)
+        maker.running_seqs = []
+
+    # B must compute all 64 rows, even though A's trie path matches.
+    scheduler.add_session(1).add_sequence(list(range(64)))
+    packet = maker._make_forward_inputs(True)
+    inputs = packet['inputs']
+    assert inputs.history_lengths.tolist() == [0] and inputs.seq_length.tolist() == [64]
+    pages[int(inputs.block_offsets[0, 0])] = 22
+    if not queued:
+        (save,) = _finish_decode(scheduler, a)
+    assert save.block_ids == (page,)
+    _check_final_readback(monkeypatch, save, pages=pages, units={save.state.unit_id: 11},
+                          expected=(11, 11), mixed=False)
+    scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('prompt', [190, 1024])
+def test_final_save_covers_cold_prompt_without_prefill_save(monkeypatch, speculative, prompt):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, prefill_last_only=True, interval=1024)
+    scheduler = maker.scheduler
+    seq, prefill = _start_decode(maker, 0, prompt)
+    assert not prefill
+    if prompt < 1024:
+        _advance_to_checkpoint(scheduler, seq, 1024)
+    (save,) = _finish_decode(scheduler, seq)
+    assert save.start_block == 0 and len(save.block_ids) == 16
+    assert save.state.boundary_tokens == 1024
+    _check_final_readback(monkeypatch, save, pages={save.block_ids[-1]: 11},
+                          units={save.state.unit_id: 12}, expected=(11, 12), mixed=False)
+    scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('replay', [False, True])
+@pytest.mark.parametrize('published', [False, True])
+def test_private_suffix_requires_store_coverage_of_borrowed_page(speculative, replay, published):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, requests=2, prefill_last_only=True)
+    scheduler = maker.scheduler
+    a, _ = _start_decode(maker, 0, 192)
+    if published:
+        (original,) = _finish_decode(scheduler, a)
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={original.save_id}))
+        maker.running_seqs = []
+    if replay:
+        b, _ = _start_decode(maker, 1, 190)
+        _advance_to_checkpoint(scheduler, b, 192)
+        _replay(maker, b, 208, [] if published else [a])
+        assert scheduler.state_manager.promote_to_decode(scheduler.state_manager.bank_for(b))
+    else:
+        b, _ = _start_decode(maker, 1, 210)
+        assert b.cached_tokens == 192
+    assert b.logical_blocks[2] == a.logical_blocks[2]
+    _advance_to_checkpoint(scheduler, b, 256)
+    # B can neither relabel A's third page nor leave a hole before its own.
+    final = _finish_decode(scheduler, b)
+    if published:
+        (save,) = final
+        assert save.start_block == 3 and len(save.block_ids) == 1
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    else:
+        assert not final
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+def test_final_save_covers_unpublished_pages_after_local_replay(monkeypatch, speculative):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, prefill_last_only=True)
+    scheduler = maker.scheduler
+    seq, (prefill,) = _start_decode(maker, 0, 190)
+    assert len(prefill.block_ids) == 2
+    _advance_to_checkpoint(scheduler, seq, 192)
+    page = int(scheduler.block_manager.get_block_table(seq)[2])
+    _replay(maker, seq, 208)
+    assert scheduler.state_manager.promote_to_decode(scheduler.state_manager.bank_for(seq))
+    assert scheduler.block_manager.get_block_table(seq)[2] == page
+    _advance_to_checkpoint(scheduler, seq, 256)
+    (save,) = _finish_decode(scheduler, seq)
+    assert save.start_block == 2 and len(save.block_ids) == 2
+    assert save.block_ids[0] == page and save.state.boundary_tokens == 256
+    _check_final_readback(monkeypatch, save, prefill=prefill, pages={page: 11, save.block_ids[1]: 21},
+                          units={save.state.unit_id: 22}, expected=(21, 22), mixed=False)
+    scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    _finish_store_maker(maker)
+
+
 @pytest.mark.parametrize('preempt', [False, True])
 @pytest.mark.parametrize('cancel_writer', [False, True])
 def test_borrowed_state_keeps_original_publication(monkeypatch, preempt, cancel_writer):
@@ -1447,7 +1566,10 @@ def test_mtp_replay_only_publishes_prompt_dependencies(prefill_last_only):
     seq = scheduler.add_session(0).add_sequence(list(range(192)))
     seq.update_token_ids([192], draft_token_ids=[], mode=UpdateTokenMode.PREFILL)
     seq.update_token_ids(list(range(193, 208)), draft_token_ids=[], mode=UpdateTokenMode.DECODE)
-    seq.set_step(64 if prefill_last_only else 128)
+    if prefill_last_only:
+        seq.set_step(64)  # Replay will publish the first 128 prompt tokens.
+    else:
+        _resume_stored_prefix(scheduler, seq, 128)
     replay = _complete_store_prefill(maker, seq, token=208)
     # The third FA block and state 192 depend on the first generated token.
     assert [(len(s.block_ids), s.state.boundary_tokens) for s in replay] == ([(2, 128)] if prefill_last_only else [])
@@ -1519,7 +1641,7 @@ def test_replayed_prefill_cannot_publish_generated_suffix_early(monkeypatch, com
     seq.update_token_ids([55], mode=UpdateTokenMode.PREFILL)
     seq.update_token_ids([56] * (replay_end - 191), mode=UpdateTokenMode.DECODE)
     seq.prefix_cache.last_decode_save_step = previous
-    seq.set_step(128)
+    _resume_stored_prefix(scheduler, seq, 128)
     packet = maker._make_forward_inputs(True)
     assert seq.input_end_pos == 190 and packet['inputs'].seq_length.item() == replay_end - 128
     meta = packet['kv_connector_metadata']
@@ -1562,7 +1684,7 @@ def test_replayed_prefill_cannot_publish_generated_suffix_early(monkeypatch, com
         coordinator.save_last(seq)
         (save,) = scheduler.build_connector_meta([]).save_requests
         states.append(save.state.boundary_tokens)
-        assert states == [final_step]
+        assert states == [final_step] and save.start_block == 2
         if compact and final_step == 320:
             assert save.state.unit_id == replay.state_checkpoint.slot
             _check_final_readback(monkeypatch, save, prefill=_prompt_pages(scheduler, seq, save),

@@ -449,6 +449,13 @@ class StateCheckpointLifecycle:
             return None
         return node
 
+    def has_scheduled_store_prefix(self, seq: SchedulerSequence, step: int) -> bool:
+        """Whether a local restore can build on an earlier Store save."""
+        node = self._find_checkpoint_node(seq, step)
+        checkpoint = node.state_checkpoint if node is not None else None
+        return (checkpoint is not None and checkpoint.published and checkpoint.step == step
+                and checkpoint.store_prefix_scheduled)
+
     def share_decode_snapshot(self, seq: SchedulerSequence, step: int):
         """Point at an exact, disposable decode pair.
 
@@ -577,6 +584,7 @@ class StateCheckpointLifecycle:
         checkpoint.exact_match_data = None
         checkpoint.last_access_time = 0.0
         checkpoint.deferred_start_block = None
+        checkpoint.store_prefix_scheduled = False
         checkpoint.decode_producer = None
         checkpoint.generation = object()
         return checkpoint.slot

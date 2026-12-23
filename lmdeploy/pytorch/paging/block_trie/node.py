@@ -43,6 +43,8 @@ class NodeStateCheckpoint:
     # A final Store save can use the immutable trie path from this block
     # through the checkpoint. None means ineligible or already submitted.
     deferred_start_block: int | None = None
+    # A local hit alone says nothing about whether its FA prefix was sent.
+    store_prefix_scheduled: bool = False
     # Only a copied decode snapshot is disposable on advancement. This is
     # an eviction hint, never an I/O hold or a list of dependent requests.
     decode_producer: ReferenceType[SchedulerSequence] | None = field(default=None, repr=False, compare=False)

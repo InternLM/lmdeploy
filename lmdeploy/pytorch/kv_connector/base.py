@@ -391,6 +391,10 @@ class KVConnectorBase(ABC):
         """Release an unused decode snapshot after its forward completes."""
         raise NotImplementedError
 
+    def get_next_save_block(self, request: 'SchedulerSequence') -> int:
+        """First FA block not already covered by a load or scheduled save."""
+        return 0
+
     def queue_decode_save(self, step_input: KVConnectorStepInput) -> KVConnectorMetadata | None:
         """Adopt frozen snapshots and queue their saves on the next normal
         step."""

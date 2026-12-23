@@ -142,6 +142,7 @@ class Scheduler:
         self.block_trie = BlockTrie(allocator=self.block_manager.allocator,
                                    block_size=scheduler_block_size,
                                    enabled=self.cache_config.enable_prefix_caching,
+                                   preserve_writable_blocks=bool(cache_config.num_store_state_caches),
                                    checkpoint_state_manager=checkpoint_state_manager)
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
