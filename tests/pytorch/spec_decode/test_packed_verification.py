@@ -363,7 +363,7 @@ def test_single_request_graph_keeps_packed_time_axis(device):
 
 @pytest.mark.parametrize('kv,cap,native_ms,expected', [
     (128, 7, .5, 14),   # All replicas can use the fast native graph.
-    (128, 6, .5, 14),   # Peer cap changes the layout, not this owner vote.
+    (128, 6, .5, 12),   # A capped peer rules out the cheap native graph.
     (129, 7, .5, 0),    # The longest context selects the normal KPool path.
     (128, 7, 10., 12),  # A slower native graph can lose to a shorter prefix.
 ])
@@ -387,7 +387,7 @@ def test_dp_native_budget_global_admission(kv, cap, native_ms, expected):
     extra = SimpleNamespace(draft_features=features,
                             draft_confidence=DraftConfidence.publish(features, stop.num_appendable_ids, 0))
     plan = policy.prepare(agent, inputs, extra, stop)
-    votes = torch.tensor([plan.values(), [1, cap, 0, 0, 0, 0]])
+    votes = torch.tensor([plan.values(), [1, cap, 0, 0, 0, 0, 0]])
     meta = SimpleNamespace(is_dummy=torch.zeros(2, dtype=torch.bool), max_kv_seqlen=torch.tensor([1, kv]),
                            is_decoding=torch.ones(2), global_is_decoding=True, batch_size=torch.tensor([2, 1]),
                            num_tokens=torch.tensor([16, 8]))
@@ -482,8 +482,8 @@ def _packed_votes(*owners):
     """One leader per TP pair, with identical costs for both KPool variants."""
     votes = []
     for rank, (budget, limit) in enumerate(owners):
-        votes.extend([[2*rank, limit, budget, budget, budget, 0],
-                      [2*rank, 0, 0, 0, 0, 0]])
+        votes.extend([[2*rank, limit, budget, budget, 0, budget, budget, budget],
+                      [2*rank, 0, 0, 0, 0, 0, 0, 0]])
     return torch.tensor(votes)
 
 
@@ -497,7 +497,8 @@ def test_dp4_tp2_ep8_one_gather_refills_only_full_graphs(mixed, eager):
     inputs.is_dummy = False
     extra = SimpleNamespace(draft_confidence=SimpleNamespace(current=torch.tensor([[.9]*7, [.8]*7, [.5]*7])))
     plan = PackedBatch(policy, inputs, extra, 2, 2, None, available=torch.tensor([7, 5, 3]))
-    assert len(plan.values()) == 6
+    policy.mixed_draft = np.ones(4)
+    assert len(plan.values()) == 8
     votes = _packed_votes((9, 14), (4, 15), (0, 0), (1, 7))
     meta = SimpleNamespace(is_dummy=torch.zeros(8, dtype=torch.bool),
                            is_decoding=torch.tensor([1]*6 + [int(not mixed)]*2),
@@ -533,6 +534,7 @@ def test_full_block_requires_global_admission_and_same_capacity(batch, limit, na
     counts = torch.tensor([batch, batch, 2, 2, 1, 1, 1, 1])
     idle = torch.arange(8) >= 4
     votes = _packed_votes((7*batch, 7*batch), (8, limit), (0, 0), (0, 0))
+    votes[0, 4] = int(batch == 4)  # Only the full bucket prefers native.
     for rank in (0, 2, 4, 6):
         n = int(counts[rank])
         meta = SimpleNamespace(global_is_decoding=True, is_decoding=torch.ones_like(idle), is_dummy=idle,
@@ -564,7 +566,7 @@ def test_underfilled_native_graph_requires_full_admission(fit, cap, expected):
     votes = _packed_votes((98, 98), (cap, cap), (28, 28), (7, 7))
     # Use the actual KPool mode. The other mode would select a smaller graph.
     votes[0, 2 + int(not fit)] = 0
-    votes[0, 5] = 1 << int(fit)
+    votes[0, 4] = 1 << int(fit)
     for rank in (0, 2, 4, 6):
         n = int(counts[rank])
         inputs = make_dummy_inputs(n, 8, True)

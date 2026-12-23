@@ -46,7 +46,7 @@ def test_dp_preserves_the_largest_local_optimum():
         plans.append(plan)
         votes.append(plan.values())
     assert votes[0][2] == 4
-    assert all(len(v) == 6 for v in votes)
+    assert all(len(v) == 7 for v in votes)
     for plan in plans:
         meta = SimpleNamespace(global_is_decoding=True, is_decoding=torch.ones(8, dtype=torch.bool),
                                is_dummy=torch.zeros(8, dtype=torch.bool), batch_size=counts, num_tokens=counts*3)
@@ -73,6 +73,7 @@ def test_shared_graph_prices_only_the_executable_route(fit, native_votes, physic
     votes[:, 0] = torch.arange(0, 8, 2).repeat_interleave(2)
     votes[::2, 1] = counts[::2] * 7
     votes[::2, 2 + int(fit)] = torch.tensor(native_votes * 2)
+    votes[2::4, 4] = int(native_votes[1] == 42) << int(fit)
     for rank, n in enumerate(counts.tolist()):
         policy.timing = DecodeTiming()
         meta = SimpleNamespace(global_is_decoding=True, batch_size=counts, num_tokens=counts * 8,
@@ -206,10 +207,10 @@ def test_mixed_ep_prefill_dominates_only_when_safe(monkeypatch, enabled, chunk, 
     policy = PackedVerification(8)
     policy.ep_refill = enabled
     monkeypatch.setattr(PackedBatch, 'pack', lambda self, inputs: inputs)
-    votes = torch.zeros((8, 6), dtype=torch.long)
+    votes = torch.zeros((8, 7), dtype=torch.long)
     votes[:, 0] = torch.arange(8)
     votes[:2, 1] = torch.tensor([7, 12])
-    votes[:2, 4] = torch.tensor([2, 4])
+    votes[:2, 6] = torch.tensor([2, 4])
     for rank in range(8):
         meta = SimpleNamespace(is_decoding=torch.tensor([1, 1, 0, 1, 1, 1, 1, 1]),
                                is_dummy=torch.tensor([0, 0, 0, 1, 1, 1, 1, 1]),
@@ -223,3 +224,72 @@ def test_mixed_ep_prefill_dominates_only_when_safe(monkeypatch, enabled, chunk, 
             assert not plan.full_block  # one active row is capped
         if rank == 0:
             assert plan.full_block == (expected[0] == 8)
+
+
+@pytest.mark.parametrize('tp', [1, 2])
+@pytest.mark.parametrize('bound,expected', [(1, 1), (8, 3)])
+def test_mixed_draft_uses_padded_batch_on_all_tp_peers(tp, bound, expected):
+    policy = PackedVerification(8)
+    policy.draft = np.ones(9)
+    policy.target[False, None] = np.arange(9, dtype=float)
+    policy.mixed_draft = np.arange(9, dtype=float)
+    policy.mixed_native = np.full(9, 8.)
+    policy.mixed_target[1] = np.arange(9, dtype=float)
+    batches = torch.tensor([1, bound, 1, 1]).repeat_interleave(tp)
+    decode = torch.tensor([True, False, True, True]).repeat_interleave(tp)
+    idle = torch.tensor([False, False, False, True]).repeat_interleave(tp)
+    plans = []
+    for rank, batch in enumerate(batches.tolist()):
+        agent = SimpleNamespace(rank=rank, need_output=rank % tp == 0,
+                                dist_config=SimpleNamespace(attn_tp=tp, dp=4),
+                                dist_ctx=SimpleNamespace(attn_tp_group=None))
+        inputs = make_dummy_inputs(batch, 8, bool(decode[rank]))
+        inputs.is_dummy = bool(idle[rank])
+        remaining = torch.tensor([8 if rank // tp == 0 else 2])
+        prior = torch.full((1, 7), .6)
+        conf = DraftConfidence(prior, *DraftConfidence.stage(prior, remaining, 1))
+        extra = SimpleNamespace(draft_confidence=conf, draft_features=prior)
+        plans.append(policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=remaining)))
+    votes = torch.tensor([plan.values() for plan in plans])
+    for plan in plans:
+        meta = SimpleNamespace(is_decoding=decode, is_dummy=idle, batch_size=batches, num_tokens=batches * 8)
+        plan.resolve(plan.original, meta, votes)
+        # The second decoder can only verify one token. Padding provides
+        # no additional slots for capped or idle rows.
+        assert meta.num_tokens.tolist() == [n for n in (1 + expected, bound * 8, 2, 1) for _ in range(tp)]
+        assert meta.draft_num_tokens.tolist() == (batches * 8).tolist()
+
+
+@pytest.mark.parametrize('fit', [False, True])
+@pytest.mark.parametrize('capped', [False, True])
+def test_dp8_native_preference_never_inflates_packed_fallback(fit, capped):
+    policy = PackedVerification(8)
+    policy.batches = (1, 2)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.all_fit_limit = 128
+    policy.draft = policy.mixed_draft = np.ones(3)
+    policy.target[False, 2] = policy.target[True, 2] = np.array([1.] * 9 + [10.] * 8)
+    policy.native_live[False, 2] = policy.native_live[True, 2] = .5
+    policy.mixed_native = np.ones(3)
+    policy.mixed_target[2] = policy.target[False, 2]
+    plans = []
+    for rank in range(8):
+        agent = SimpleNamespace(rank=rank, need_output=True, dist_config=SimpleNamespace(attn_tp=1, dp=8))
+        inputs = make_dummy_inputs(2, 8, True)
+        inputs.is_dummy = False
+        remaining = torch.tensor([8, 1 if capped and rank == 7 else 8])
+        prior = torch.full((2, 7), .42)
+        conf = DraftConfidence(prior, *DraftConfidence.stage(prior, remaining, 1))
+        extra = SimpleNamespace(draft_confidence=conf, draft_features=prior)
+        plans.append(policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=remaining)))
+    votes = torch.tensor([plan.values() for plan in plans])
+    assert votes[:, 2 + int(fit)].tolist() == [6] * 8
+    for plan in plans:
+        meta = SimpleNamespace(is_decoding=torch.ones(8), is_dummy=torch.zeros(8), batch_size=torch.full((8,), 2),
+                               num_tokens=torch.full((8,), 16), max_kv_seqlen=torch.full((8,), 128 if fit else 129))
+        plan.resolve(plan.original, meta, votes)
+        assert plan.full_block == (not capped)
+        assert plan.graph_shape == ((2, 8) if capped else None)
+        assert meta.num_tokens.tolist() == [8 if capped else 16] * 8
+        if capped and plan.rank == 7:
+            assert plan.layout.verified.tolist() == [6, 0]

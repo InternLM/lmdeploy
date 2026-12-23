@@ -2,6 +2,7 @@
 """AV cost measurements must exercise valid cache reads and state writes."""
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -156,17 +157,18 @@ def test_profile_initializes_owned_state_storage():
     assert all(t.eq(0).all() for t in tensors)
 
 
-def test_mixed_target_uses_global_prefill_and_local_decode_without_graph_padding(monkeypatch):
+@pytest.mark.parametrize('width', [2, 8])
+def test_mixed_target_uses_global_prefill_and_local_decode_without_graph_padding(monkeypatch, width):
     from lmdeploy.pytorch.model_inputs import DPMeta, ModelInputs
 
-    policy = PackedVerification(8)
+    policy = PackedVerification(width)
     agent = _agent()
     agent.cache_config.max_batches = 4
     agent.dist_config = SimpleNamespace(dp=4, world_size=8)
     agent.device = 'cpu'
     agent.make_dummy_meta = None
     agent.model_config.vocab_size = 128
-    agent.inputs_strategy = SimpleNamespace(make_dummy=lambda batch, **kw: _inputs(batch))
+    agent.inputs_strategy = SimpleNamespace(make_dummy=lambda batch, **kw: make_dummy_inputs(batch, width, True))
     seen = []
 
     def build_meta(inputs, counts):
@@ -180,17 +182,25 @@ def test_mixed_target_uses_global_prefill_and_local_decode_without_graph_padding
         assert query.dp_meta.dp_batches == [batch] * 8
         assert not query.is_dummy and not overrides
         assert query.packed_graph_shape is None
-        assert (query.packed_q_lengths is None) == (tokens == batch * 8)
+        assert (query.packed_q_lengths is None) == (tokens == batch * width)
         seen.append((batch, tokens))
         return float(tokens) if query.packed_q_lengths is not None else batch * 5.
 
     monkeypatch.setattr(ModelInputs, 'build_dp_meta', build_meta)
     monkeypatch.setattr(policy, '_measure_target', measure)
     policy._warmup_mixed_target(agent, [4, 2, 1])
-    assert (4, 4) in seen and (4, 32) in seen
-    # Three real requests, eleven tokens. Neither dimension may round up
-    # to the next capture bucket. The native route has a distinct cost.
-    assert policy.mixed_target[3][11] == pytest.approx(11.)
+    assert (4, 4) in seen and (4, 4 * width) in seen
+    # Neither dimension may round up to the next capture bucket.
+    if width == 2:
+        from lmdeploy.pytorch.spec_decode.packed_verification import _mixed_budgets
+        assert (4, 7) in seen
+        assert policy.mixed_target[4][4:8].tolist() == [4., 5., 6., 7.]
+        assert policy.mixed_target[3][3:6].tolist() == [3., 4., 5.]
+        # A flat packed curve would verify three near-useless drafts.
+        expected = 4 + .01 * np.arange(5)
+        assert _mixed_budgets(expected, 4, np.ones(5), policy.mixed_target[4], policy.mixed_native[4])[-1] == 0
+    else:
+        assert policy.mixed_target[3][11] == pytest.approx(11.)
     assert policy.mixed_native[3] == pytest.approx(15.)
     assert not policy.target and not policy.native_live
     policy.reset()
@@ -214,12 +224,16 @@ def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
     agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=True)
     agent.model_config = SimpleNamespace(vocab_size=4, dtype=torch.float32)
     agent.make_dummy_meta = None
-    agent.inputs_strategy = SimpleNamespace(make_dummy=lambda *a, **kw: query)
+
+    def make_dummy(batch, **kwargs):
+        return query if kwargs['max_q_seqlen'] == 8 else make_dummy_inputs(batch, 1, True)
+
+    agent.inputs_strategy = SimpleNamespace(make_dummy=make_dummy)
     agent.proposer = SimpleNamespace(
         model=SimpleNamespace(get_capture_batch_sizes=lambda: [2]),
         get_warmup_plan=lambda *a: SimpleNamespace(cases=[case]),
-        get_target_hidden_size=lambda _: 4, materialize_context=lambda *a: 2.,
-        prepare_warmup_forward=lambda *a: query, profile_head=lambda *a: 3.)
+        get_target_hidden_size=lambda _: 4, materialize_context=lambda inputs, *a: inputs.max_q_seqlen / 4,
+        prepare_warmup_forward=lambda *a: query, profile_head=lambda *a: (2., 1.))
     agent._build_warmup_dp_meta = lambda _: None
 
     def run(inputs):
@@ -239,7 +253,36 @@ def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
     policy = PackedVerification(8)
     owner = SimpleNamespace(spec_agent=agent, cache_config=SimpleNamespace(max_batches=2), need_output=False,
                             dist_config=SimpleNamespace(dp=4, attn_tp=2, ep=8))
+    policy.mixed_target[2] = torch.ones(17).numpy()
+    policy.mixed_native = torch.ones(3).numpy()
     policy.finish_warmup(owner)
     assert policy.draft[2] == 10.
-    assert policy.mixed_draft[2] == 14.
+    assert policy.mixed_draft[2] == 11.  # padded transformer + head
+    assert policy.mixed_target[2][2] == 2.25  # target + local selector + two KV rows
+    assert policy.mixed_target[2][8] == 3.  # eight KV rows
+    assert policy.mixed_native[2] == 4.
     assert not policy.ep_refill
+
+
+@pytest.mark.parametrize('rank', [0, 1])
+def test_draft_head_separates_padded_projection_and_owner_selection(monkeypatch, rank):
+    from lmdeploy.pytorch.spec_decode.proposers import dflash
+
+    seen = []
+    proposer = dflash.DFlash(SimpleNamespace(enable_adaptive_verification=True, num_speculative_tokens=7), device='cpu')
+    proposer._draft_model = lambda: SimpleNamespace(select_proposal=lambda *a, **kw: seen.append('select'))
+
+    def project(*args):
+        seen.append('project')
+        return torch.ones(2, 7, 4), torch.ones(2, 7, 8)
+
+    def measure(fn):
+        fn()
+        return 2. if seen[-1] == 'project' else 3.
+
+    proposer._project_masks = project
+    monkeypatch.setattr(dflash, 'get_tp_world_rank', lambda _: (2, rank))
+    monkeypatch.setattr(dflash, 'median_latency', measure)
+    costs = proposer.profile_head(torch.ones(1, 16, 4), 2, 7)
+    assert costs == (2., 3. if rank == 0 else 0.)
+    assert ('select' in seen) == (rank == 0)

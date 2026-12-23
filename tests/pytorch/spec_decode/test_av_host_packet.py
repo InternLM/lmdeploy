@@ -62,7 +62,7 @@ def test_merged_budget_synchronous_reader_and_ready_event():
 @pytest.mark.parametrize('ambient_device', ['cpu', 'meta'])
 def test_av_metadata_uses_regular_dp_collective(monkeypatch, ambient_device):
     plan = PackedBatch(None, None, None, rank=2, leader=2, group=None, limit=112, budget=40,
-                       fit_budget=32, mixed_budget=27)
+                       fit_budget=32, native_mask=1, mixed_budgets=[21, 27])
     base = [1, 128, 0, 16, 131072]
     values = base + plan.values()
 
@@ -75,4 +75,4 @@ def test_av_metadata_uses_regular_dp_collective(monkeypatch, ambient_device):
         operation = DistGatherScalar(values, 8, device='cpu')
     result = asyncio.run(operation.async_wait())
     assert result[:, :len(base)].tolist() == [base] * 8
-    assert result[:, len(base):].tolist() == [[2, 112, 40, 32, 27, 0]] * 8
+    assert result[:, len(base):].tolist() == [[2, 112, 40, 32, 1, 21, 27]] * 8

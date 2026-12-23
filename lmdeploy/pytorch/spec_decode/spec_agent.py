@@ -730,17 +730,21 @@ class SpecModelAgent(BaseSpecModelAgent):
                     from .packed_verification import median_latency
                     self.context_costs = {}
                     self.projection_costs = {}
+                    self.selector_costs = {}
                     self.profile_costs = {}
                     self.mixed_profile_costs = {}
                     hidden_size = self.proposer.get_target_hidden_size(target_model_config)
                     width = self.num_spec_tokens + 1
                     for batch in capture_batch_sizes:
-                        inputs = _make_dummy(batch, True, width, hidden_size)
-                        extra = ARSpecExtraInputs(next_token_ids=inputs.input_ids.new_zeros(batch),
-                                                  target_hidden_states=inputs.target_hidden_states)
-                        fn = partial(self.proposer.materialize_context, inputs, extra, cache_engine)
-                        fn()
-                        self.context_costs[batch, width] = median_latency(fn)
+                        # Context KV writes are local and scale with the
+                        # verified rows, unlike the padded draft query.
+                        for length in ((1, width) if dist_config.dp > 1 else (width,)):
+                            inputs = _make_dummy(batch, True, length, hidden_size)
+                            extra = ARSpecExtraInputs(next_token_ids=inputs.input_ids.new_zeros(batch),
+                                                      target_hidden_states=inputs.target_hidden_states)
+                            fn = partial(self.proposer.materialize_context, inputs, extra, cache_engine)
+                            fn()
+                            self.context_costs[batch, length] = median_latency(fn)
                 for case in warmup_plan.cases:
                     inputs = _make_dummy(case.batch_size,
                                          is_decoding=case.is_decoding,
@@ -753,7 +757,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                         if adaptive and case.is_decoding:
                             key = case.batch_size, case.max_q_seqlen
                             self.profile_costs[key] = median_latency(partial(self._forward_impl, forward_inputs))
-                            self.projection_costs[key] = self.proposer.profile_head(
+                            self.projection_costs[key], self.selector_costs[key] = self.proposer.profile_head(
                                 out['hidden_states'], case.batch_size, case.max_q_seqlen - 1)
                             if forward_inputs.dp_meta is not None:
                                 # A mixed round keeps the draft query local to

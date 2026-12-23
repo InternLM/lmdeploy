@@ -11,7 +11,7 @@ from lmdeploy.pytorch.spec_decode.packed_verification import (
     PackedBatch,
     PackedVerification,
     _budget_pair,
-    _mixed_budget,
+    _mixed_budgets,
     capture_sizes,
     packed_graph_shape,
     packed_request_sizes,
@@ -82,8 +82,8 @@ def test_mixed_vote_uses_separate_device_prices_even_after_large_dp_waits(graph_
     for i in range(16):
         policy.timing.update((False, 1), 20., i * .42, tokens=2)
         plan = policy.prepare(agent, inputs, extra, stop)
-        assert plan.budget == 7
-        assert plan.mixed_budget == expected
+        assert plan.native_mask == 1
+        assert plan.mixed_budgets == [expected]
         assert plan.limit == 7
 
 
@@ -101,17 +101,17 @@ def test_mixed_budget_charges_native_only_at_full_width():
     expected = np.array([1., 1.6, 1.8, 1.85])
     draft = np.ones(2)
     target = np.array([0., 1., 2., 3., 4.])
-    assert _mixed_budget(expected, 1, draft, target, None) == 1
-    assert _mixed_budget(expected, 1, draft, target, 2.) == 3
-    assert _mixed_budget(expected, 1, draft, target, 90.) == 1
+    assert _mixed_budgets(expected, 1, draft, target, None) == [1]
+    assert _mixed_budgets(expected, 1, draft, target, 2.) == [3]
+    assert _mixed_budgets(expected, 1, draft, target, 90.) == [1]
     assert target.tolist() == [0., 1., 2., 3., 4.]
 
 
 def test_mixed_replicas_can_keep_native_and_packed_queries_in_one_round():
-    votes = torch.zeros(8, 6, dtype=torch.long)
+    votes = torch.zeros(8, 7, dtype=torch.long)
     votes[:, 0] = torch.arange(8) // 2 * 2
-    votes[0, 1] = votes[0, 4] = 14
-    votes[2, 1] = votes[2, 4] = 11
+    votes[0, 1] = votes[0, 6] = 14
+    votes[2, 1] = votes[2, 6] = 11
     for rank in range(8):
         replica = rank // 2
         meta = SimpleNamespace(global_is_decoding=False,
@@ -150,9 +150,9 @@ def test_mixed_vote_and_native_eager_layout_preserve_capped_requests(capped):
     policy.native[False, 4] = 2.
     inputs = make_dummy_inputs(3, 8, True)
     inputs.is_dummy = False
-    votes = torch.zeros(4, 6, dtype=torch.long)
+    votes = torch.zeros(4, 8, dtype=torch.long)
     votes[:, 0] = torch.arange(4)
-    votes[0, 1] = votes[0, 4] = 21-int(capped)
+    votes[0, 1] = votes[0, 7] = 21-int(capped)
     votes[0, 2] = 3  # pure-decode choice is distinct from the mixed choice
     caps = torch.tensor([7, 7, 7-int(capped)])
     extra = SimpleNamespace(draft_confidence=SimpleNamespace(current=torch.full((3, 7), .8)))
@@ -181,7 +181,7 @@ def test_mixed_native_idle_rank_has_physical_ep_token_count():
                                num_tokens=torch.full((3,), 8))
         votes = torch.zeros(3, 6, dtype=torch.long)
         votes[:, 0] = torch.arange(3)
-        votes[0, 1] = votes[0, 4] = 7
+        votes[0, 1] = votes[0, 5] = 7
         plan = PackedBatch(policy, inputs, SimpleNamespace(), rank, rank, None)
         actual = plan.resolve(inputs, meta, votes)
         assert plan.full_block and actual is inputs

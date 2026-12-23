@@ -346,14 +346,23 @@ class DFlash(BaseSpecProposer):
 
         def project():
             # The projection contains TP collectives even on non-owner ranks.
-            masks, logits = self._project_masks(hidden_states, batch, length)
-            if owner:
-                self._draft_model().select_proposal(
-                    masks, logits, anchors, temperature, greedy, anchors, anchors,
-                    adaptive=self.specdecode_config.enable_adaptive_verification)
+            return self._project_masks(hidden_states, batch, length)
 
         project()
-        return median_latency(project)
+        projection = median_latency(project)
+        # Keep just one set of logits alive during selector profiling.
+        masks, logits = project()
+        if not owner:
+            return projection, 0.
+
+        # Selection runs after trimming the EP padding to the local batch.
+        def select():
+            self._draft_model().select_proposal(
+                masks, logits, anchors, temperature, greedy, anchors, anchors,
+                adaptive=self.specdecode_config.enable_adaptive_verification)
+
+        select()
+        return projection, median_latency(select)
 
     async def propose_block(
         self,
