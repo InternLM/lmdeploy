@@ -250,6 +250,16 @@ This eight-GPU example assumes a running LMDeploy proxy on port 8800. Use the in
 directory containing the DFlash2 config and weights. A block size of 8 gives K=7.
 Omit `--enable-adaptive-verification` to use fixed K.
 
+For DP8 × TP1 + EP8, replace `--dp 4 --tp 2 --ep 8` with `--dp 8 --tp 1 --ep 8`.
+In a mixed prefill/decode step, AV uses separate draft and target timings for the
+global prefill execution mode. Target timings include the output projection.
+On DP8 × TP1 + EP8, decoding replicas can verify all eligible prefixes when one
+prefill is at least as large as their combined full blocks.
+
+AV assigns independent random streams to overlapping sampled requests. For
+reproducible sampling, use the same seed and replica and end previous sessions
+before repeating the request. Concurrent scheduling can change the stream assignment.
+
 ```shell
 lmdeploy serve api_server /path/to/Sage2.1-Flash \
   --backend pytorch --dp 4 --tp 2 --ep 8 \

@@ -731,6 +731,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                     self.context_costs = {}
                     self.projection_costs = {}
                     self.profile_costs = {}
+                    self.mixed_profile_costs = {}
                     hidden_size = self.proposer.get_target_hidden_size(target_model_config)
                     width = self.num_spec_tokens + 1
                     for batch in capture_batch_sizes:
@@ -754,6 +755,14 @@ class SpecModelAgent(BaseSpecModelAgent):
                             self.profile_costs[key] = median_latency(partial(self._forward_impl, forward_inputs))
                             self.projection_costs[key] = self.proposer.profile_head(
                                 out['hidden_states'], case.batch_size, case.max_q_seqlen - 1)
+                            if forward_inputs.dp_meta is not None:
+                                # A mixed round keeps the draft query local to
+                                # decode but bypasses global decode replay.
+                                meta = replace(forward_inputs.dp_meta, dp_is_decoding=False)
+                                mixed = forward_inputs.clone(dp_meta=meta)
+                                run_mixed = partial(self._forward_impl, mixed)
+                                run_mixed()
+                                self.mixed_profile_costs[key] = median_latency(run_mixed)
                         del out
                     torch.cuda.synchronize()
                 return

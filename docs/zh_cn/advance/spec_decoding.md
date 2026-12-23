@@ -327,6 +327,14 @@ if __name__ == '__main__':
 草稿路径应指向包含 DFlash2 配置和权重的推理目录。块大小为 8 时，K 为 7。
 移除 `--enable-adaptive-verification` 即可使用固定 K。
 
+若使用 DP8 × TP1 + EP8，将 `--dp 4 --tp 2 --ep 8` 换为 `--dp 8 --tp 1 --ep 8`。
+在 Prefill 和 Decode 混合轮中，AV 使用全局 Prefill 模式下单独测量的草稿和主模型耗时。
+主模型计时包含输出投影。在 DP8 × TP1 + EP8 下，若单个 Prefill 副本的 token 数
+达到所有活跃解码副本的完整块 token 总数，解码副本可送验全部可用前缀。
+
+AV 为并发采样请求分配独立的随机数流。复现采样时，请使用同一随机种子和副本，
+并在重复请求前结束之前的会话。并发调度可能改变随机数流的分配。
+
 ```shell
 lmdeploy serve api_server /path/to/Sage2.1-Flash \
   --backend pytorch --dp 4 --tp 2 --ep 8 \

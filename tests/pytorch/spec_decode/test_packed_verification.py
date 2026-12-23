@@ -376,6 +376,9 @@ def test_dp_native_budget_global_admission(kv, cap, native_ms, expected):
     policy.target[True, 2] = np.array([1.]*15 + [10.]*2)
     policy.target[False, 2] = np.array([1.]*3 + [20.]*14)
     policy.native = {(True, 2): native_ms, (False, 2): 20.}
+    policy.mixed_draft = policy.draft
+    policy.mixed_native = np.full(3, 20.)
+    policy.mixed_target[2] = policy.target[False, 2]
     agent = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(attn_tp=1, dp=2))
     inputs = make_dummy_inputs(2, 8, True)
     inputs.is_dummy = False
@@ -419,8 +422,9 @@ def test_target_warmup_isolates_transient_cost_spikes(monkeypatch, spike):
     inputs = object()
     cost = PackedVerification._measure_target(agent, inputs, {'kpool_all_fit': False})
     assert cost == (12. if spike < 2 else 11.)
-    assert agent.get_logits.call_count == 1
-    assert agent.spec_agent.update_main_model_outputs.call_count == 1
+    assert agent.get_logits.call_count == 16
+    agent.get_logits.assert_called_with(hidden)
+    assert agent.spec_agent.update_main_model_outputs.call_count == 16
     assert agent._forward_impl.call_count == 16
     agent._forward_impl.assert_called_with(inputs, decode_warmup_kwargs={'kpool_all_fit': False})
 

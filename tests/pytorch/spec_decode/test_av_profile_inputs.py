@@ -154,3 +154,92 @@ def test_profile_initializes_owned_state_storage():
         allocation=SimpleNamespace(pools=[SimpleNamespace(tensor=t) for t in tensors])))
     PackedVerification._initialize_profile_states(agent)
     assert all(t.eq(0).all() for t in tensors)
+
+
+def test_mixed_target_uses_global_prefill_and_local_decode_without_graph_padding(monkeypatch):
+    from lmdeploy.pytorch.model_inputs import DPMeta, ModelInputs
+
+    policy = PackedVerification(8)
+    agent = _agent()
+    agent.cache_config.max_batches = 4
+    agent.dist_config = SimpleNamespace(dp=4, world_size=8)
+    agent.device = 'cpu'
+    agent.make_dummy_meta = None
+    agent.model_config.vocab_size = 128
+    agent.inputs_strategy = SimpleNamespace(make_dummy=lambda batch, **kw: _inputs(batch))
+    seen = []
+
+    def build_meta(inputs, counts):
+        inputs.dp_meta = DPMeta(dp_token_counts=tuple(counts))
+
+    def measure(agent, query, overrides):
+        batch = query.dp_meta.dp_batches[0]
+        tokens = query.input_ids.numel()
+        assert query.is_decoding and not query.global_is_decoding()
+        assert query.dp_meta.dp_token_counts == (tokens,) * 8
+        assert query.dp_meta.dp_batches == [batch] * 8
+        assert not query.is_dummy and not overrides
+        assert query.packed_graph_shape is None
+        assert (query.packed_q_lengths is None) == (tokens == batch * 8)
+        seen.append((batch, tokens))
+        return float(tokens) if query.packed_q_lengths is not None else batch * 5.
+
+    monkeypatch.setattr(ModelInputs, 'build_dp_meta', build_meta)
+    monkeypatch.setattr(policy, '_measure_target', measure)
+    policy._warmup_mixed_target(agent, [4, 2, 1])
+    assert (4, 4) in seen and (4, 32) in seen
+    # Three real requests, eleven tokens. Neither dimension may round up
+    # to the next capture bucket. The native route has a distinct cost.
+    assert policy.mixed_target[3][11] == pytest.approx(11.)
+    assert policy.mixed_native[3] == pytest.approx(15.)
+    assert not policy.target and not policy.native_live
+    policy.reset()
+    assert not policy.mixed_target and policy.mixed_native is None
+
+
+def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.model_inputs import DPMeta
+    from lmdeploy.pytorch.spec_decode import packed_verification
+    from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
+
+    query = _inputs(2)
+    query.dp_meta = DPMeta(dp_is_decoding=True, dp_batches=[2] * 8)
+    case = SimpleNamespace(batch_size=2, is_decoding=True, max_q_seqlen=8, target_hidden_size=4)
+    agent = SpecModelAgent.__new__(SpecModelAgent)
+    agent.num_spec_tokens = 7
+    agent.draft_context = nullcontext
+    agent.draft_dist_ctx = SimpleNamespace(dist_config=SimpleNamespace(dp=4), cpu_group=None)
+    agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=True)
+    agent.model_config = SimpleNamespace(vocab_size=4, dtype=torch.float32)
+    agent.make_dummy_meta = None
+    agent.inputs_strategy = SimpleNamespace(make_dummy=lambda *a, **kw: query)
+    agent.proposer = SimpleNamespace(
+        model=SimpleNamespace(get_capture_batch_sizes=lambda: [2]),
+        get_warmup_plan=lambda *a: SimpleNamespace(cases=[case]),
+        get_target_hidden_size=lambda _: 4, materialize_context=lambda *a: 2.,
+        prepare_warmup_forward=lambda *a: query, profile_head=lambda *a: 3.)
+    agent._build_warmup_dp_meta = lambda _: None
+
+    def run(inputs):
+        assert inputs.is_decoding and inputs.dp_meta.dp_batches == [2] * 8
+        return {'hidden_states': None, 'ms': 5. if inputs.global_is_decoding() else 9.}
+
+    def measure(fn):
+        out = fn()
+        return out['ms'] if isinstance(out, dict) else out
+
+    agent._forward_impl = run
+    monkeypatch.setattr(torch.distributed, 'barrier', lambda **kw: None)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(packed_verification, 'median_latency', measure)
+    agent.warmup(2, SimpleNamespace())
+    assert query.global_is_decoding()
+    policy = PackedVerification(8)
+    owner = SimpleNamespace(spec_agent=agent, cache_config=SimpleNamespace(max_batches=2), need_output=False,
+                            dist_config=SimpleNamespace(dp=4, attn_tp=2, ep=8))
+    policy.finish_warmup(owner)
+    assert policy.draft[2] == 10.
+    assert policy.mixed_draft[2] == 14.
+    assert not policy.ep_refill

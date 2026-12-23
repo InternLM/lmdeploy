@@ -279,6 +279,9 @@ def _standalone_av_dp_worker(rank, rendezvous, tp):
     policy.all_fit_limit = 0
     policy.draft = torch.ones(3).numpy()
     policy.target = {(False, n): torch.ones(8 * n + 1).numpy() for n in policy.batches}
+    policy.mixed_draft = torch.ones(5).numpy()
+    policy.mixed_native = torch.ones(5).numpy()
+    policy.mixed_target = {n: torch.ones(8 * n + 1).numpy() for n in range(1, 5)}
 
     try:
         with get_dist_manager().context(ctx), torch.inference_mode():

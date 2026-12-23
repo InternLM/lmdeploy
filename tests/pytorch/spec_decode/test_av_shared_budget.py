@@ -28,6 +28,9 @@ def test_dp_preserves_the_largest_local_optimum():
     policy.target = {(False, 2): np.array([2.8, 2.8, 2.8, 3., 3., 3.35, 3.35]),
                      (False, 1): np.array([2.8, 2.8, 3., 3.35])}
     policy.native = {(False, 1): 3.35, (False, 2): 3.35}
+    policy.mixed_draft = policy.draft
+    policy.mixed_native = np.full(3, 3.35)
+    policy.mixed_target = {n: policy.target[False, n] for n in policy.batches}
     plans, votes = [], []
     counts = torch.tensor([2, 2, 1, 1, 1, 1, 1, 1])
     for rank, batch in enumerate(counts.tolist()):
@@ -153,6 +156,9 @@ def test_plain_text_keeps_adaptive_budget(monkeypatch, mixed, response_format):
     policy.draft = np.ones(2)
     policy.target[False, 1] = np.arange(9, dtype=float)
     policy.native[False, 1] = 8.
+    policy.mixed_draft = policy.draft
+    policy.mixed_native = np.array([0., 8.])
+    policy.mixed_target[1] = policy.target[False, 1]
     policy.timing = DecodeTiming()
     spec = SpecModelAgent.__new__(SpecModelAgent)
     spec.packed_verification = policy

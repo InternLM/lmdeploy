@@ -59,12 +59,18 @@ def test_packed_midpoints_do_not_change_native_or_custom_graphs():
     assert synced == [56]
 
 
-def test_mixed_vote_uses_device_prices_even_after_large_dp_waits():
+@pytest.mark.parametrize('graph_ms', [1., 100.])
+@pytest.mark.parametrize('draft_ms,expected', [(1., 1), (100., 7)])
+def test_mixed_vote_uses_separate_device_prices_even_after_large_dp_waits(graph_ms, draft_ms, expected):
     policy = PackedVerification(8)
     policy.batches = (1,)
     policy.graphs = capture_sizes(policy.batches, 8)
     policy.draft = np.ones(2)
-    policy.target[False, 1] = np.arange(9, dtype=float)
+    policy.target[False, 1] = np.full(9, graph_ms)
+    policy.native_live[False, 1] = .1
+    policy.mixed_target[1] = np.arange(9, dtype=float)
+    policy.mixed_native = np.array([0., 8.])
+    policy.mixed_draft = np.full(2, draft_ms)
     policy.timing = DecodeTiming()
     inputs = make_dummy_inputs(1, 8, True)
     inputs.is_dummy = False
@@ -76,7 +82,8 @@ def test_mixed_vote_uses_device_prices_even_after_large_dp_waits():
     for i in range(16):
         policy.timing.update((False, 1), 20., i * .42, tokens=2)
         plan = policy.prepare(agent, inputs, extra, stop)
-        assert plan.mixed_budget == 1
+        assert plan.budget == 7
+        assert plan.mixed_budget == expected
         assert plan.limit == 7
 
 

@@ -385,8 +385,8 @@ def choose_budget(stale, available, draft_ms, verify_ms):
 def _mixed_budget(expected, batch, draft_ms, verify_ms, native_ms):
     """Price one local decode in a mixed prefill/decode round.
 
-    Mixed rounds have no shared decode graph or EP refill. Only an actual full block can use the native layout. Use the
-    warmup timings for both layouts without charging other replicas' prefill work to the decode budget.
+    Only a full block can use the native layout. The local cost excludes prefill work on other replicas. Resolve any EP
+    refill after gathering the actual prefill sizes.
     """
     common = draft_ms[batch]
     costs = common + verify_ms[batch:batch + expected.size]
@@ -692,6 +692,9 @@ class PackedVerification:
         self.target = {}
         self.native = {}
         self.native_live = {}
+        self.mixed_target = {}
+        self.mixed_native = None
+        self.mixed_draft = None
         self.all_fit_limit = 0
         self.draft = None
         self._static_layouts = {}
@@ -779,13 +782,13 @@ class PackedVerification:
     @staticmethod
     def _measure_target(agent, inputs, overrides):
         def run():
-            return agent._forward_impl(inputs, decode_warmup_kwargs=overrides)
+            output = agent._forward_impl(inputs, decode_warmup_kwargs=overrides)
+            # Project exactly the verified rows, including the TP collective
+            # on non-owner ranks. Sampling is outside the target interval.
+            hidden, _ = agent.spec_agent.update_main_model_outputs(output, inputs)
+            agent.get_logits(hidden)
 
-        # Warm the projection for every shape, but time only target forward
-        # as in vLLM's StepTimingCollector. Sampling follows this interval.
-        hidden, _ = agent.spec_agent.update_main_model_outputs(run(), inputs)
-        agent.get_logits(hidden)
-        del hidden
+        run()
         # Repeated warmed windows keep a transient stall from inflating
         # every larger bucket when the cost table enforces monotonicity.
         return median(median_latency(run) for _ in range(3))
@@ -840,6 +843,40 @@ class PackedVerification:
         else:
             self.all_fit_limit = 0
 
+        if agent.dist_config.dp > 1:
+            self._warmup_mixed_target(agent, batches)
+
+    def _warmup_mixed_target(self, agent, batches):
+        """Profile local decode with the global prefill dispatch on every rank.
+
+        Use equal synthetic work across ranks to avoid pricing a peer's prefill stall. Interpolate between real
+        occupancies and token counts, without rounding either to a decode graph bucket.
+        """
+        limit = agent.cache_config.max_batches
+        widths = sorted({1, self.width // 2, self.width - 1})
+        samples = {width: {} for width in [*widths, self.width]}
+        for batch in batches:
+            inputs = agent.inputs_strategy.make_dummy(batch, is_decoding=True, device=agent.device,
+                                                       vocab_size=agent.model_config.vocab_size,
+                                                       meta=agent.make_dummy_meta)
+            profile = self.profile_inputs(agent, inputs)
+            for width, curve in samples.items():
+                tokens = batch * width
+                query = profile
+                if width < self.width:
+                    verified = profile.seq_length.new_full((batch,), width - 1)
+                    query = VerificationLayout.build(verified, self.width, tokens).pack(profile)
+                query.build_dp_meta([tokens] * agent.dist_config.world_size)
+                query.dp_meta.dp_batches = [batch] * agent.dist_config.world_size
+                query.dp_meta.dp_is_decoding = False
+                curve[batch] = self._measure_target(agent, query, {})
+
+        self.mixed_native = cost_table(samples.pop(self.width), limit, 0)
+        curves = {width: cost_table(curve, limit, 0) for width, curve in samples.items()}
+        for batch in range(1, limit + 1):
+            prices = {width * batch: curve[batch] for width, curve in curves.items()}
+            self.mixed_target[batch] = cost_table(prices, batch * self.width, 0)
+
     def warmup_native_live(self, agent, limit):
         """Measure existing full graphs with each real request occupancy.
 
@@ -869,10 +906,16 @@ class PackedVerification:
 
     def finish_warmup(self, agent):
         spec = agent.spec_agent
-        samples = {b: cost + spec.projection_costs[b, w] + spec.context_costs[b, w]
-                   for (b, w), cost in spec.profile_costs.items() if w == self.width}
         limit = agent.cache_config.max_batches
-        self.draft = cost_table(samples, limit, limit if self.graphs else 0, minimum=0.)
+
+        def draft_costs(measured, graph_limit):
+            samples = {b: cost + spec.projection_costs[b, w] + spec.context_costs[b, w]
+                       for (b, w), cost in measured.items() if w == self.width}
+            return cost_table(samples, limit, graph_limit, minimum=0.)
+
+        self.draft = draft_costs(spec.profile_costs, limit if self.graphs else 0)
+        if agent.dist_config.dp > 1:
+            self.mixed_draft = draft_costs(spec.mixed_profile_costs, 0)
         self.warmup_native_live(agent, limit)
         if agent.need_output:
             self.estimator = AcceptanceEstimator(self.width - 1, agent.device)
@@ -915,15 +958,6 @@ class PackedVerification:
                           and measured_native + native_overhead <= target[full_tokens] + overhead)
                 return pair[1], faster
 
-            if self.timing is not None:
-                # The current gather will determine whether another replica
-                # prefills. Publish that alternative with the ordinary vote;
-                # do not add a collective or inspect current draft draws.
-                native = self.native_live.get((False, batch)) if can_fill else None
-                plan.mixed_budget = _mixed_budget(expected, batch, self.draft, self.target[False, capacity], native)
-            else:
-                plan.mixed_budget = 0
-
             # The KPool variant and native eligibility depend on every DP
             # replica. Piggyback the alternatives on the existing gather.
             if agent.dist_config.dp > 1:
@@ -932,8 +966,10 @@ class PackedVerification:
                 if self.all_fit_limit and inputs.max_kv_seqlen <= self.all_fit_limit:
                     plan.fit_budget, faster = budgets(True)
                     plan.native_mask |= int(faster) << 1
-                if self.timing is None:
-                    plan.mixed_budget = plan.budget
+                # The existing gather decides the global mode. Price the
+                # alternative using local decode under global prefill.
+                native = self.mixed_native[batch] if plan.limit == batch * (self.width - 1) else None
+                plan.mixed_budget = _mixed_budget(expected, batch, self.mixed_draft, self.mixed_target[batch], native)
             else:
                 plan.budget, faster = budgets(0 < inputs.max_kv_seqlen <= self.all_fit_limit)
                 # An underfilled batch can admit all drafts in a smaller
