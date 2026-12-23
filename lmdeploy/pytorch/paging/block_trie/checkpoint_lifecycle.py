@@ -21,6 +21,7 @@ import numpy as np
 
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix
 from lmdeploy.utils import get_logger
 
 from .checkpoint import StateCheckpointIndex, StateCheckpointVerifyStatus, checkpoint_anchor_step
@@ -449,12 +450,14 @@ class StateCheckpointLifecycle:
             return None
         return node
 
-    def has_scheduled_store_prefix(self, seq: SchedulerSequence, step: int) -> bool:
-        """Whether a local restore can build on an earlier Store save."""
+    def restored_store_prefix(self, seq: SchedulerSequence, step: int) -> StorePrefix:
+        """Keep the write outcome with the restore, even if the node is
+        evicted."""
         node = self._find_checkpoint_node(seq, step)
         checkpoint = node.state_checkpoint if node is not None else None
-        return (checkpoint is not None and checkpoint.published and checkpoint.step == step
-                and checkpoint.store_prefix_scheduled)
+        if checkpoint is not None and checkpoint.published and checkpoint.step == step:
+            return checkpoint.store_prefix
+        return StorePrefix()
 
     def share_decode_snapshot(self, seq: SchedulerSequence, step: int):
         """Point at an exact, disposable decode pair.
@@ -584,7 +587,7 @@ class StateCheckpointLifecycle:
         checkpoint.exact_match_data = None
         checkpoint.last_access_time = 0.0
         checkpoint.deferred_start_block = None
-        checkpoint.store_prefix_scheduled = False
+        checkpoint.store_prefix = StorePrefix()
         checkpoint.decode_producer = None
         checkpoint.generation = object()
         return checkpoint.slot

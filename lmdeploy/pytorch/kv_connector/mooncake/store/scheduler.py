@@ -20,6 +20,7 @@ from lmdeploy.pytorch.kv_connector.base import (
 )
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step, store_grid_points
 from lmdeploy.pytorch.paging.state_manager import StateAllocator
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix, StoreWrite
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
 
@@ -80,6 +81,7 @@ class _SaveOperation:
     lease: StateAccess | None = None
     pinned_checkpoint: NodeStateCheckpoint | None = None
     pin_credit: int | None = None
+    write: StoreWrite | None = None
 
 
 class MooncakeStoreScheduler:
@@ -508,7 +510,7 @@ class MooncakeStoreScheduler:
                 if request.prefix_cache.decode_store_save_pending:
                     continue
                 first_block = self._decode_save_start(request)
-            if full_blocks <= first_block:
+            if first_block is None or full_blocks <= first_block:
                 continue
             if self._is_hybrid:
                 if not step_input.is_decode_checkpoint:
@@ -592,16 +594,39 @@ class MooncakeStoreScheduler:
         self._ready_decode_saves.extend(saves)
         return MooncakeStoreConnectorMetadata(save_requests=saves)
 
-    def get_next_save_block(self, request: SchedulerSequence) -> int:
-        return self._next_save_block.get(int(request.seq_id), 0)
+    def get_store_prefix(self, request: SchedulerSequence) -> StorePrefix:
+        """Capture only outstanding FA writes.
 
-    def _decode_save_start(self, seq: SchedulerSequence) -> int:
+        State-only intervals cannot leave FA gaps.
+        """
+        request_id = int(request.seq_id)
+        end = self._next_save_block.get(request_id, 0)
+        if not end:
+            return StorePrefix()
+        writes = []
+        for operation in self._inflight_saves.values():
+            save = operation.save
+            if save.request_id != request_id or not save.block_ids or save.start_block >= end:
+                continue
+            if operation.write is None:
+                operation.write = StoreWrite(save.start_block, False if operation.failed else None)
+            writes.append(operation.write)
+        return StorePrefix(end, tuple(writes))
+
+    def _decode_save_start(self, seq: SchedulerSequence) -> int | None:
         """Only newly computed pages belong to the final decode publication."""
         request_id = int(seq.seq_id)
-        start = self.get_next_save_block(seq)
         if self._cache_config.defer_decode_store_save:
             checkpoint = seq.prefix_cache.decode_checkpoint_node.state_checkpoint
-            return max(start, checkpoint.deferred_start_block)
+            # Own writes stay ordered on the sender. A borrower must not
+            # rely on an unresolved write from a different request.
+            coverage = checkpoint.store_prefix
+            own = self.get_store_prefix(seq).covered_blocks(include_pending=True)
+            start = max(own, coverage.covered_blocks())
+            if start < checkpoint.deferred_start_block or start < coverage.covered_blocks(include_pending=True):
+                return None
+            return start
+        start = self._next_save_block.get(request_id, 0)
         # Immediate saves also cover outstanding writes in case an earlier wave fails.
         for operation in self._inflight_saves.values():
             if operation.save.request_id == request_id and operation.save.block_ids:
@@ -757,6 +782,8 @@ class MooncakeStoreScheduler:
                 if seq.prefix_cache.decode_store_save_pending or owner.get_num_free_store_saves() <= len(sources):
                     continue
                 first_block = self._decode_save_start(seq)
+                if first_block is None:
+                    continue
             final = self._cache_config.defer_decode_store_save and is_decode_save
             allow_state_only = step_input.is_decode_checkpoint and not final
             if full_blocks < first_block or (full_blocks == first_block and not allow_state_only):
@@ -810,6 +837,8 @@ class MooncakeStoreScheduler:
             raise RuntimeError('Compact rollback requires the paging state owner.')
         for request in reversed(metadata.save_requests):
             operation = self._inflight_saves.pop(request.save_id)
+            if operation.write is not None:
+                operation.write.success = False
             self._compact_owner.cancel_unsubmitted_save(operation.lease)
             if operation.decode_request is not None:
                 operation.decode_request.prefix_cache.decode_store_save_pending = False
@@ -888,6 +917,8 @@ class MooncakeStoreScheduler:
             operation = self._inflight_saves.get(save_id)
             if operation is not None:
                 operation.failed = True
+                if operation.write is not None:
+                    operation.write.success = False
         completed_save_ids = frozenset(
             save_id
             for save_id in connector_output.completed_save_ids or ()
@@ -1009,11 +1040,13 @@ class MooncakeStoreScheduler:
             current_turn = request is not None and request.input_end_pos == operation.input_end_pos
             if current_turn:
                 request.prefix_cache.decode_store_save_pending = False
+            success = confirmed and not operation.failed
+            if operation.write is not None:
+                operation.write.success = success
             # Ended requests still own I/O slots, but cannot recreate planning
             # state or advance a later request when their completions arrive.
             if not save.block_ids or save.request_id not in self._next_save_block:
                 continue
-            success = confirmed and not operation.failed
             if not success:
                 self._next_save_block[save.request_id] = min(
                     self._next_save_block[save.request_id], save.start_block)

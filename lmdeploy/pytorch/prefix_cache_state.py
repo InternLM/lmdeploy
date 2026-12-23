@@ -156,6 +156,30 @@ class PrefixRecomputeOverlap:
         self.trie_block_map.clear()
 
 
+@dataclass(slots=True)
+class StoreWrite:
+    """Completion shared by checkpoints without retaining the I/O resources."""
+
+    start_block: int
+    success: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StorePrefix:
+    """A bounded FA prefix, including writes outstanding when it was
+    captured."""
+
+    blocks: int = 0
+    writes: tuple[StoreWrite, ...] = ()
+
+    def covered_blocks(self, *, include_pending: bool = False) -> int:
+        end = self.blocks
+        for write in self.writes:
+            if write.success is False or (not include_pending and write.success is None):
+                end = min(end, write.start_block)
+        return end
+
+
 @dataclass
 class PrefixCacheState:
     """Per-sequence prefix-cache bookkeeping.
@@ -194,8 +218,9 @@ class PrefixCacheState:
 
     _decode_checkpoint_node: Any = field(default=None, init=False, repr=False)
     _decode_checkpoint_generation: object | None = field(default=None, init=False, repr=False)
-    # First verified block for a deferred save. None means an unverified gap.
-    decode_kv_start_block: int | None = 0
+    # Only pages from this block onwards belong to the current computation.
+    decode_kv_start_block: int = 0
+    restored_store_prefix: StorePrefix = StorePrefix()
     # Successful local publication or all-rank Store completion in this input turn.
     last_decode_save_step: int = -1
     # Deepest verified remote state at or before the first internal prefill candidate.
@@ -229,5 +254,6 @@ class PrefixCacheState:
         """Outstanding Store operations retain their own pins and leases."""
         self.decode_checkpoint_node = None
         self.decode_kv_start_block = 0
+        self.restored_store_prefix = StorePrefix()
         self.last_decode_save_step = -1
         self.decode_store_save_pending = False

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity
+from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity, StorePrefix
 
 if TYPE_CHECKING:
     from weakref import ReferenceType
@@ -44,7 +44,7 @@ class NodeStateCheckpoint:
     # through the checkpoint. None means ineligible or already submitted.
     deferred_start_block: int | None = None
     # A local hit alone says nothing about whether its FA prefix was sent.
-    store_prefix_scheduled: bool = False
+    store_prefix: StorePrefix = StorePrefix()
     # Only a copied decode snapshot is disposable on advancement. This is
     # an eviction hint, never an I/O hold or a list of dependent requests.
     decode_producer: ReferenceType[SchedulerSequence] | None = field(default=None, repr=False, compare=False)

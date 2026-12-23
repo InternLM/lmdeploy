@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix
+
 if TYPE_CHECKING:
     import numpy as np
 
@@ -391,9 +393,9 @@ class KVConnectorBase(ABC):
         """Release an unused decode snapshot after its forward completes."""
         raise NotImplementedError
 
-    def get_next_save_block(self, request: 'SchedulerSequence') -> int:
-        """First FA block not already covered by a load or scheduled save."""
-        return 0
+    def get_store_prefix(self, request: 'SchedulerSequence') -> StorePrefix:
+        """Capture FA coverage and any outstanding writes it depends on."""
+        return StorePrefix()
 
     def queue_decode_save(self, step_input: KVConnectorStepInput) -> KVConnectorMetadata | None:
         """Adopt frozen snapshots and queue their saves on the next normal

@@ -12,6 +12,7 @@ import torch
 from lmdeploy.pytorch.kv_connector.base import KVConnectorStepInput
 from lmdeploy.pytorch.long_context import get_decode_save_step
 from lmdeploy.pytorch.messages import SchedulerSequence
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix
 
 from .compact_state import SSMStateManager, StateReference
 
@@ -94,26 +95,29 @@ class DecodeCheckpointCoordinator:
         self._next_id = 0
         self._batches: dict[int, tuple[list[_Snapshot], list[_PrefillCheckpoint]]] = {}
 
-    def _prefill_start_block(self, seq: SchedulerSequence, scheduled: int) -> int | None:
-        """Reuse a covered prefix or resume this turn's own unpublished
-        pages."""
+    def _begin_prefill(self, seq: SchedulerSequence, coverage: StorePrefix) -> None:
+        """Remember where private pages start, independent of later chunk
+        saves."""
         prefix = seq.prefix_cache
         block_size = self.block_trie.block_size
         history = seq.num_history_ids
         restored = (history + block_size - 1) // block_size
-        if restored <= scheduled or self.block_trie.state_checkpoints.has_scheduled_store_prefix(seq, history):
-            return restored
+        prefix.decode_kv_start_block = restored
+        prefix.restored_store_prefix = StorePrefix()
+        if restored <= coverage.covered_blocks():
+            return
+        prefix.restored_store_prefix = self.block_trie.state_checkpoints.restored_store_prefix(seq, history)
+        # Only the original producer may also repair unpublished restored pages.
         node = prefix.decode_checkpoint_node
         if node is None:
-            return None
+            return
         checkpoint = node.state_checkpoint
         start = checkpoint.deferred_start_block
         if (start is not None and checkpoint.step == history and checkpoint.decode_producer is not None
                 and checkpoint.decode_producer() is seq
                 and np.array_equal(checkpoint.exact_match_data.block_ids[start:],
                                    seq.logical_blocks.get_real_blocks()[start:history // block_size])):
-            return start
-        return None
+            prefix.decode_kv_start_block = start
 
     def prepare(
         self,
@@ -141,11 +145,14 @@ class DecodeCheckpointCoordinator:
             pending = seq.prefix_cache.pending_save
             if inputs is not None and not inputs.is_decoding:
                 if self.store_last_only:
-                    scheduled = self.connector.get_next_save_block(seq)
-                    if pending.is_pending and pending.step <= scheduled * self.block_trie.block_size:
-                        pending.node.state_checkpoint.store_prefix_scheduled = True
+                    coverage = self.connector.get_store_prefix(seq)
+                    if pending.is_pending and pending.step <= coverage.blocks * self.block_trie.block_size:
+                        # A prefill can send FA beyond its saved state. A borrower
+                        # shares only the prefix through that state's boundary.
+                        shared = pending.step // self.block_trie.block_size
+                        pending.node.state_checkpoint.store_prefix = StorePrefix(shared, coverage.writes)
                     if not inputs.is_chunk or inputs.is_first_chunk:
-                        seq.prefix_cache.decode_kv_start_block = self._prefill_start_block(seq, scheduled)
+                        self._begin_prefill(seq, coverage)
                     checkpoint = _deferred_prefill_checkpoint(seq)
                     if checkpoint is not None:
                         prefills.append(checkpoint)
@@ -269,14 +276,19 @@ class DecodeCheckpointCoordinator:
         prefix = seq.prefix_cache
         checkpoint = prefix.decode_checkpoint_node.state_checkpoint
         block_size = self.block_trie.block_size
-        # A short prompt may have produced no Store save. Capture the
-        # producer's actual progress so a borrower uses the same range.
-        if prefix.decode_kv_start_block is None:
-            return
-        start = max(prefix.decode_kv_start_block, self.connector.get_next_save_block(seq))
+        # A later prefill chunk can cover a gap left by a local restore.
+        coverage = self.connector.get_store_prefix(seq)
+        if coverage.covered_blocks(include_pending=True) < prefix.decode_kv_start_block:
+            coverage = prefix.restored_store_prefix
+            if coverage.covered_blocks(include_pending=True) < prefix.decode_kv_start_block:
+                return
+        # Include our still-pending pages in the verification. A failure
+        # before save_last() may move the actual send start backwards.
+        start = max(prefix.decode_kv_start_block, coverage.covered_blocks())
         end = step // block_size
         if start < end and np.array_equal(checkpoint.exact_match_data.block_ids[start:end], blocks[start:end]):
             checkpoint.deferred_start_block = start
+            checkpoint.store_prefix = coverage
 
     def save_last(self, seq: SchedulerSequence) -> None:
         """Send at most one accepted local checkpoint and its matching
@@ -302,7 +314,7 @@ class DecodeCheckpointCoordinator:
         blocks = checkpoint.exact_match_data.block_ids
         if self._queue_save(seq, step, checkpoint.slot, reference, blocks):
             checkpoint.deferred_start_block = None
-            checkpoint.store_prefix_scheduled = True
+            checkpoint.store_prefix = self.connector.get_store_prefix(seq)
 
     def _queue_save(self, seq: SchedulerSequence, end: int, slot: int,
                     reference: StateReference | None, blocks: np.ndarray | None = None) -> bool:
