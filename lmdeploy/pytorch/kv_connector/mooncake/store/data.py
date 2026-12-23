@@ -548,9 +548,6 @@ class MooncakeStoreSaveRequest:
     state: MooncakeStoreStateSave | MooncakeStoreCompactStateSave | None = None
     # Assigned before TP fan-out; operation IDs alone repeat across producers.
     publication_id: bytes = field(default_factory=partial(os.urandom, PUBLICATION_ID_BYTES))
-    # A shared checkpoint may come from a different producer than the FA/R3
-    # pages. None keeps the common single-publication path.
-    state_publication_id: bytes | None = None
 
 
 @dataclass(frozen=True)

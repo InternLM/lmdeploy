@@ -16,7 +16,6 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from weakref import ref
 
 import numpy as np
 
@@ -167,7 +166,7 @@ class StateCheckpointLifecycle:
             return False
         if not self._release_replaceable_decode_checkpoint(seq, step):
             return False
-        node.state_checkpoint = NodeStateCheckpoint(slot=slot, step=step, replaceable_decode=True)
+        node.state_checkpoint = NodeStateCheckpoint(slot=slot, step=step)
         try:
             self._publish_checkpoint(node, seq)
         except Exception:
@@ -272,7 +271,6 @@ class StateCheckpointLifecycle:
         meta = seq._seq_meta
         if (meta.prefix_cache_decode_save_first and save_step == seq.input_end_pos
                 and save_step % meta.prefill_save_alignment == 0):
-            node.state_checkpoint.replaceable_decode = True
             prefix_cache.decode_checkpoint_node = node
             prefix_cache.last_decode_save_step = max(prefix_cache.last_decode_save_step, save_step)
         if pin_save:
@@ -451,50 +449,22 @@ class StateCheckpointLifecycle:
             return None
         return node
 
-    @staticmethod
-    def _deferred_owners(node: Node):
-        checkpoint = node.state_checkpoint
-        for owner in checkpoint.deferred_store_owners:
-            seq = owner()
-            if (seq is not None and seq.prefix_cache.decode_checkpoint_node is node
-                    and seq.prefix_cache.last_decode_save_step == checkpoint.step):
-                yield seq
+    def share_decode_snapshot(self, seq: SchedulerSequence, step: int):
+        """Point at an exact, disposable decode pair.
 
-    def track_deferred_decode(self, seq: SchedulerSequence, step: int, *, expected_generation: object | None = None):
-        """Share an exact publication when another row won the same trie node.
-
-        The duplicate producer still owns its unused snapshot and releases it in finish(). Only the verified trie
-        checkpoint is shared.
+        Never adopt a prefill entry.
         """
-        prefix = seq.prefix_cache
-        if step < prefix.last_decode_save_step:
-            return
         node = self._find_checkpoint_node(seq, step)
-        if (node is None or not self._node_has_slot(node) or not node.state_checkpoint.published
-                or node.state_checkpoint.step != step):
+        checkpoint = node.state_checkpoint if node is not None else None
+        if checkpoint is None or checkpoint.decode_producer is None:
             return
-        if expected_generation is not None:
-            # An aligned first step or a replay reuses the exact prefill
-            # reservation that was submitted with this forward.
-            checkpoint = node.state_checkpoint
-            if checkpoint.generation is not expected_generation:
-                return
-            if checkpoint.state_reference is not None and checkpoint.state_reference.phase != 'ready':
-                return
-        if prefix.decode_checkpoint_node is not node or prefix.last_decode_save_step != step:
-            key = self._index.make_request_key(seq, step)
-            if self._index.verify_candidate(seq, node, key).status != StateCheckpointVerifyStatus.HIT:
-                return
-            if prefix.decode_checkpoint_node is not node and not self._release_replaceable_decode_checkpoint(seq, step):
-                return
+        key = self._index.make_request_key(seq, step)
+        if self._index.verify_candidate(seq, node, key).status != StateCheckpointVerifyStatus.HIT:
+            return
+        prefix = seq.prefix_cache
+        if step > prefix.last_decode_save_step and self._release_replaceable_decode_checkpoint(seq, step):
             prefix.decode_checkpoint_node = node
             prefix.last_decode_save_step = step
-        checkpoint = node.state_checkpoint
-        if expected_generation is not None:
-            # The prefill reservation represents an accepted decode boundary.
-            checkpoint.replaceable_decode = True
-        owners = tuple(ref(other) for other in self._deferred_owners(node) if other is not seq)
-        checkpoint.deferred_store_owners = (*owners, ref(seq))
 
     def _release_replaceable_decode_checkpoint(self, seq: SchedulerSequence, new_step: int):
         """Release the previous decode checkpoint when replacement is safe."""
@@ -509,12 +479,6 @@ class StateCheckpointLifecycle:
         if old_checkpoint.step == new_step and old_checkpoint.published:
             return False
 
-        if not old_checkpoint.replaceable_decode or any(
-                other is not seq for other in self._deferred_owners(old_node)):
-            # Ordinary prefill entries stay in the LRU. A shared decode
-            # checkpoint stays until its last dependent advances.
-            prefix_cache.decode_checkpoint_node = None
-            return True
         if old_checkpoint.pin_count > 0:
             return False
         logger.debug('Release previous decode SSM prefix-cache checkpoint: session_id=%s seq_id=%s '
@@ -524,21 +488,21 @@ class StateCheckpointLifecycle:
         prefix_cache.decode_checkpoint_node = None
         return True
 
+    @staticmethod
+    def _pending_decode(node: Node):
+        checkpoint = node.state_checkpoint
+        if checkpoint.deferred_start_block is None or checkpoint.decode_producer is None:
+            return False
+        seq = checkpoint.decode_producer()
+        return (seq is not None and seq.status in (MessageStatus.RUNNING, MessageStatus.READY)
+                and seq.prefix_cache.decode_checkpoint_node is node and seq.seq_id in seq.session.sequences)
+
     def _evict_checkpoints(self, nodes: Iterable[Node], limit: int):
         if not self._state_checkpoints_enabled or limit <= 0:
             return 0
 
-        # Prefer evicting ordinary LRU entries before an active turn's
-        # latest unsaved state. This is a preference, never a hard pin that
-        # could prevent runtime admission or the next checkpoint reservation.
-        candidates = []
-        for node in nodes:
-            if not self._is_evictable_checkpoint(node):
-                continue
-            checkpoint = node.state_checkpoint
-            pending = any(seq.status in (MessageStatus.RUNNING, MessageStatus.READY)
-                          for seq in self._deferred_owners(node))
-            candidates.append((pending, checkpoint.last_access_time, id(node), node))
+        candidates = [(self._pending_decode(node), node.state_checkpoint.last_access_time, id(node), node)
+                      for node in nodes if self._is_evictable_checkpoint(node)]
         heapq.heapify(candidates)
         evicted = 0
         while candidates and evicted < limit:
@@ -612,10 +576,9 @@ class StateCheckpointLifecycle:
         checkpoint.published = False
         checkpoint.exact_match_data = None
         checkpoint.last_access_time = 0.0
-        # The reused slot now holds a distinct prefill publication.
+        checkpoint.deferred_start_block = None
+        checkpoint.decode_producer = None
         checkpoint.generation = object()
-        checkpoint.replaceable_decode = False
-        checkpoint.deferred_store_owners = ()
         return checkpoint.slot
 
     def _publish_checkpoint(self, node: Node, seq: SchedulerSequence):

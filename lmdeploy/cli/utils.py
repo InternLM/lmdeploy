@@ -651,8 +651,8 @@ class ArgumentHelper:
         return parser.add_argument('--prefix-cache-decode-store-last-only',
                                    action='store_true',
                                    help='Keep first and periodic decode checkpoints in the local prefix cache. '
-                                   'On normal completion, save only the latest available state and all completed '
-                                   'decode KV blocks to Mooncake Store. Only used by hybrid PyTorch models.')
+                                   'On normal completion, try to save the latest checkpoint and matching KV '
+                                   'blocks through that boundary to Mooncake Store. Hybrid PyTorch models only.')
 
     @staticmethod
     def prefill_save_alignment(parser):

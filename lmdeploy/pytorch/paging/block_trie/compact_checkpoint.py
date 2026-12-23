@@ -285,8 +285,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             return False
         if not self._release_replaceable_decode_checkpoint(seq, step):
             return False
-        node.state_checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=step, state_reference=reference,
-                                                    replaceable_decode=True)
+        node.state_checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=step, state_reference=reference)
         try:
             self._publish_checkpoint(node, seq)
         except Exception:
@@ -331,7 +330,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
             if node is None or node.state_checkpoint is not None:
                 return  # Existing identical publication wins without being overwritten.
             checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=reference.boundary,
-                                             state_reference=reference, replaceable_decode=True)
+                                             frozen_block_id=-1, state_reference=reference)
             node.state_checkpoint = checkpoint
             try:
                 self._publish_checkpoint(node, seq)
@@ -534,12 +533,6 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         if checkpoint.published:
             return super()._publish_checkpoint(node, seq)
         owner = self._state_manager
-        if owner.checkpoint_publication_id is not None and reference.produced_by(owner.bank_for(seq)):
-            checkpoint.publication_id = owner.checkpoint_publication_id(seq)
-            # Private recompute pages can share a token path with another writer.
-            index = checkpoint.step // self._block_size - 1
-            checkpoint.paired_trie_kv = (checkpoint.step == node.prefix_len and node.block_id >= 0
-                                         and seq.logical_blocks[index] == node.block_id)
         trie_reference = owner.retain(reference, 'trie')
         try:
             super()._publish_checkpoint(node, seq)

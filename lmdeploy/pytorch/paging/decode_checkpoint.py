@@ -4,6 +4,7 @@ publication."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from weakref import ref
 
 import numpy as np
 import torch
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 
     from .block_manager.base_block_manager import BaseBlockManager
     from .block_trie import BlockTrie
+    from .block_trie.node import Node
     from .kv_save_coordinator import KVSaveCoordinator
     from .state_manager import StateManager
 
@@ -44,23 +46,30 @@ class _PrefillCheckpoint:
     input_end_pos: int
     step: int
     source: int
+    node: 'Node'
     generation: object
 
 
 def _deferred_prefill_checkpoint(seq: SchedulerSequence) -> _PrefillCheckpoint | None:
-    """Confirm a first aligned checkpoint or a replay without copying it."""
-    pending = seq.prefix_cache.pending_save
+    """Confirm the final prefill snapshot or a fresh recompute without another
+    copy."""
+    prefix = seq.prefix_cache
+    if seq.num_valid_ids > seq.input_end_pos:
+        # A restore can change the FA pages. Only newly computed blocks
+        # belong to the new producer.
+        prefix.decode_replay_start = seq.num_history_ids
+    pending = prefix.pending_save
     if not pending.is_pending or pending.step < seq.input_end_pos:
         return None
-    step = pending.step
-    if step == seq.input_end_pos and not seq._seq_meta.prefix_cache_decode_save_first:
+    if pending.step == seq.input_end_pos and not seq._seq_meta.prefix_cache_decode_save_first:
         return None
+    step = pending.step
     # Eviction leaves the last accepted step intact. Reconfirming that same
     # boundary does not have to wait for the next decode interval.
     if step != seq.prefix_cache.last_decode_save_step and get_decode_save_step(seq, step, step) != step:
         return None
     return _PrefillCheckpoint(seq, seq.input_end_pos, step, int(seq.logical_state),
-                              pending.node.state_checkpoint.generation)
+                              pending.node, pending.node.state_checkpoint.generation)
 
 
 def _is_accepted(candidate: _Snapshot | _PrefillCheckpoint) -> bool:
@@ -187,12 +196,15 @@ class DecodeCheckpointCoordinator:
         waiting for I/O."""
         snapshots, prefills = self._batches.pop(batch_id)
         mask = copied.tolist() if copied is not None else ()
-        checkpoints = self.block_trie.state_checkpoints
         try:
-            for checkpoint in prefills:
-                if _is_accepted(checkpoint):
-                    checkpoints.track_deferred_decode(checkpoint.seq, checkpoint.step,
-                                                       expected_generation=checkpoint.generation)
+            for candidate in prefills:
+                checkpoint = candidate.node.state_checkpoint
+                if (checkpoint is not None and checkpoint.generation is candidate.generation
+                        and checkpoint.published and _is_accepted(candidate)):
+                    prefix = candidate.seq.prefix_cache
+                    prefix.decode_checkpoint_node = candidate.node
+                    prefix.last_decode_save_step = candidate.step
+                    self._defer_snapshot(candidate.seq, candidate.step, candidate.seq.logical_blocks.get_real_blocks())
             for snapshot in snapshots:
                 if mask and mask[snapshot.copy_index] and _is_accepted(snapshot):
                     self._publish_snapshot(snapshot)
@@ -207,39 +219,83 @@ class DecodeCheckpointCoordinator:
         reference = snapshot.reference
         if snapshot.local_slot >= 0:
             if reference is None:
-                self.block_trie.allocate(seq, token_limit=step)
-                if checkpoints.publish_decode_snapshot(seq, step, snapshot.local_slot):
+                if self.store_last_only:
+                    self.block_trie.attach_decode_checkpoint(seq, step)
+                else:
+                    self.block_trie.allocate(seq, token_limit=step)
+                published = checkpoints.publish_decode_snapshot(seq, step, snapshot.local_slot)
+                if published:
                     snapshot.local_slot = -1
-            elif checkpoints.publish_decode_snapshot(seq, step, reference):
-                # The trie now owns the compact unit. Store takes its own reader.
-                reference = seq.prefix_cache.decode_checkpoint_node.state_checkpoint.state_reference
+            else:
+                published = checkpoints.publish_decode_snapshot(seq, step, reference)
+                if published:
+                    reference = seq.prefix_cache.decode_checkpoint_node.state_checkpoint.state_reference
             if self.store_last_only:
-                checkpoints.track_deferred_decode(seq, step)
+                if published:
+                    self._defer_snapshot(seq, step, snapshot.blocks)
+                    seq.prefix_cache.decode_checkpoint_node.state_checkpoint.decode_producer = ref(seq)
+                else:
+                    checkpoints.share_decode_snapshot(seq, step)
         if snapshot.store_slot >= 0 and self._queue_save(seq, step, snapshot.store_slot, reference):
             snapshot.store_slot = -1
 
-    def save_last(self, seq: SchedulerSequence) -> None:
-        """Queue the completed turn after publishing its last accepted
-        snapshot."""
-        if (not self.store_last_only or self.connector is None or seq.history_embeddings
-                or seq.logprob_start_pos >= 0 or seq.num_history_ids < seq.input_end_pos):
-            return
-        # The first accepted token can complete an MTP FA block even when
-        # save-first is off. The connector decides whether a full block is due.
-        lookahead = seq._seq_meta.prefix_cache_token_lookahead
-        if seq.num_history_ids == seq.input_end_pos and seq.num_valid_ids < seq.input_end_pos + max(1, lookahead):
-            return
-        self._queue_save(seq, seq.num_history_ids)
+    def _defer_snapshot(self, seq: SchedulerSequence, step: int, blocks: np.ndarray) -> None:
+        """Only pair a state with the actual pages that produced it.
 
-    def _queue_save(self, seq: SchedulerSequence, end: int, slot: int | None = None,
-                    reference: StateReference | None = None) -> bool:
-        slots = (slot,) if slot is not None and reference is None else ()
+        A matching trie path may contain another request's KV. Check the entire new suffix once, before the producer can
+        release its pages.
+        """
+        prefix = seq.prefix_cache
+        checkpoint = prefix.decode_checkpoint_node.state_checkpoint
+        block_size = self.block_trie.block_size
+        meta = seq._seq_meta
+        prompt = seq.input_end_pos - meta.prefix_cache_token_lookahead
+        if meta.prefix_cache_decode_save_first and seq.input_end_pos % meta.prefill_save_alignment == 0:
+            prompt = min(prompt, seq.input_end_pos - 1)
+        start = max(prompt // block_size, (prefix.decode_replay_start + block_size - 1) // block_size, 0)
+        end = step // block_size
+        if start < end and np.array_equal(checkpoint.exact_match_data.block_ids[start:end], blocks[start:end]):
+            checkpoint.deferred_start_block = start
+
+    def save_last(self, seq: SchedulerSequence) -> None:
+        """Send at most one accepted local checkpoint and its matching
+        pages."""
+        if not self.store_last_only or self.connector is None or seq.history_embeddings or seq.logprob_start_pos >= 0:
+            return
+        prefix = seq.prefix_cache
+        node = prefix.decode_checkpoint_node  # Invalidated on replacement, even if the slot was reused.
+        if node is None or prefix.decode_store_save_pending:
+            return
+        checkpoint = node.state_checkpoint
+        step = checkpoint.step
+        if (checkpoint.deferred_start_block is None or not checkpoint.published or step != prefix.last_decode_save_step
+                or not seq.input_end_pos <= step <= seq.num_history_ids
+                or step + seq._seq_meta.prefix_cache_token_lookahead > seq.num_valid_ids
+                or not seq.is_prefix_cache_boundary_safe(step)):
+            return
+        reference = checkpoint.state_reference
+        if reference is not None and (not reference.active or reference.phase != 'ready' or reference.boundary != step):
+            return
+        # A duplicate can use the original *pair*, never its private pages
+        # with another producer's state. Neither request owns the trie entry.
+        blocks = checkpoint.exact_match_data.block_ids
+        if self._queue_save(seq, step, checkpoint.slot, reference, blocks):
+            checkpoint.deferred_start_block = None
+
+    def _queue_save(self, seq: SchedulerSequence, end: int, slot: int,
+                    reference: StateReference | None, blocks: np.ndarray | None = None) -> bool:
+        slots = (slot,) if reference is None else ()
+        if blocks is None:
+            blocks = seq.logical_blocks.get_real_blocks()
+            offsets = self.block_manager.get_block_table(seq)
+        else:
+            offsets = self.block_manager.resolve_gpu_block_offsets(blocks)
         metadata = self.connector.queue_decode_save(KVConnectorStepInput(
             running=[seq], connector_token_lens=(end,),
             connector_state_ids=slots, connector_snapshot_ids=slots,
             compact_state_references=(reference,) if reference is not None else (),
-            connector_block_ids=(tuple(int(x) for x in self.block_manager.get_block_table(seq)),),
-            connector_logical_block_ids=(tuple(int(x) for x in seq.logical_blocks.get_real_blocks()),),
+            connector_block_ids=(tuple(map(int, offsets)),),
+            connector_logical_block_ids=(tuple(map(int, blocks)),),
             is_decode_checkpoint=True))
         if metadata is None:
             return False

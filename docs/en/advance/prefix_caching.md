@@ -87,10 +87,6 @@ save boundaries for both the enabled local prefix cache and a writable Mooncake 
 at their defaults (off and 0), decode creates no additional checkpoints. Mooncake manages Store residency
 through native eviction.
 
-With [`--prefix-cache-decode-store-last-only`](./mooncake_store.md#hybrid-attention-checkpoint-policy),
-GPU checkpoints follow the same schedule. At normal completion the Store receives the latest available
-state and all outstanding complete FA blocks.
-
 ## GLM-5.3-Flash
 
 GLM-5.3-Flash can reuse prefix caches with ordinary autoregressive decoding or

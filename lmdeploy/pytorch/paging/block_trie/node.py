@@ -40,17 +40,15 @@ class NodeStateCheckpoint:
     last_access_time: float = 0.0
     # Unified mode owns a physical immutable unit, not a reusable snapshot slot.
     state_reference: StateReference | None = None
+    # A final Store save can use the immutable trie path from this block
+    # through the checkpoint. None means ineligible or already submitted.
+    deferred_start_block: int | None = None
+    # Only a copied decode snapshot is disposable on advancement. This is
+    # an eviction hint, never an I/O hold or a list of dependent requests.
+    decode_producer: ReferenceType[SchedulerSequence] | None = field(default=None, repr=False, compare=False)
     # A trie node and a physical slot may both be recycled. This token
     # identifies one publication without retaining its data after eviction.
     generation: object = field(default_factory=object, init=False, repr=False, compare=False)
-    # Only a decode checkpoint can be retired by its last advancing user.
-    replaceable_decode: bool = False
-    # A borrower inherits the original state tag. Only an exact trie page
-    # produced alongside this state may also inherit the tag for its KV.
-    publication_id: bytes | None = field(default=None, repr=False, compare=False)
-    paired_trie_kv: bool = False
-    # Identical active turns can depend on one publication. Do not keep them alive.
-    deferred_store_owners: tuple[ReferenceType[SchedulerSequence], ...] = ()
 
 
 class Node:

@@ -169,7 +169,9 @@ A 写入的 KV 块和 B 补写的 State 有不同的写入 ID。
 
 两种模式都会检查读取的数据长度。对于带写入 ID 的数据，两种模式还会检查同一 KV 块或
 同一 State 的各个 TP 分片的 ID 是否一致，以及 R3 路由数据（若启用）与对应 KV 块的 ID 是否一致。
-即使 ID 相同，prefill 切块方式不同也可能影响 logits 和生成结果。
+默认配置允许复用其他请求补写的 State。若两次 prefill 的切块方式不同，
+恢复后的 logits、专家路由和生成结果都可能变化。如果业务要求拒绝跨次写入的组合，
+请启用严格校验。即使 ID 相同，改变 prefill 切块方式也可能影响数值结果。
 LMDeploy 会将此变量传给 Ray Worker。切换模式不会改变 Store 的键和数据格式。
 
 **按需续租 State**。Hybrid attention 模型默认开启按需续租
@@ -236,7 +238,7 @@ full-attention 模型的 key 只包含 KV-head rank，因此 TP 变化后 rank 0
 通过 `prefix_cache_decode_save_first` 或 `prefix_cache_decode_state_interval`
 启用后，引擎默认在每次生成 checkpoint 时尝试写入 Store。
 
-若只想在本轮正常结束时写一次，在 Decode 端启用以下选项。Prefill 策略不变。
+若希望每轮最多额外写入一次，在 Decode 端启用以下选项。
 
 ```bash
 --enable-prefix-caching --prefix-cache-decode-save-first \
@@ -246,13 +248,16 @@ full-attention 模型的 key 只包含 KV-head rank，因此 TP 变化后 rank 0
 Decode State checkpoint 目前需要 CUDA 缓存后端。仅在结束时写入 Store 需要启用本地前缀缓存，
 并至少启用一种 Decode checkpoint 策略。单独指定 Last Only 不会开启 Decode 保存。
 
-GPU 仍按首个安全位置和间隔更新 checkpoint。回收 GPU 状态空间时，引擎会
-优先保留运行中请求的最新待写快照。其他候选都用尽时，该快照也可能被淘汰。
-结束时异步提交本轮最新的可用 State 和尚需保存的完整 FA 块，包括该 State 之后的块。
-只写入已接受且完成计算的 token，末尾不足一块的部分不写入。例如块大小为 64，最新 State 位于 2240，
-已计算到 2495 时，FA 可写到 2432。下次命中仍受 State 边界限制，最多恢复到
-2240。若尚未产生快照、快照已被淘汰或替换，或所有 State 写入槽位都在使用中，
-引擎仍会尝试单独保存 FA 块。取消请求不会触发最终保存。
+GPU 仍在首个安全位置和后续指定间隔更新快照。本轮正常结束时，引擎尝试把最新快照
+和**截至该快照位置**的新增完整 FA 块一起写入 Store。例如，块大小为 64，已计算
+2495 个 token，最新快照在 2240 处，则本次只写到 2240，后面的 255 个 token
+不写入。同时开启 Prefill Last Only 和 Decode Save First 时，若输入末尾恰好对齐，
+最后一个 FA 块可能会留到 Decode 结束时随快照一起写入。
+
+这次保存按可用资源尽力执行。请求被取消、没有新增完整块、快照已被淘汰或替换、
+写入槽位已用完时，引擎会跳过保存。前缀完全相同的请求可以共用一份快照，
+只提交一次，并使用该快照原来的 FA 块。若无法确认整段 FA 和 State 来自同一次计算，
+引擎会跳过保存。发生抢占后，重算也不会提前把生成的 token 写入 Store。
 
 `--mooncake-state-save-slots`（默认 8）设置 Hybrid attention 模型可同时写入
 Store 的 State 快照数量上限。槽位全部占用时，引擎会跳过本次 State 写入，

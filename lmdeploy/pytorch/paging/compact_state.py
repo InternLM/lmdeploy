@@ -5,7 +5,6 @@ Private banks belong to requests. Checkpoints remove write permission before pub
 accesses independently delay recycling. The caller reports *actual* forward/I/O completion, not dispatch completion.
 """
 from collections import Counter
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -28,9 +27,6 @@ class _Unit:
     phase: str | None = None  # failed may precede physical producer completion
     producer: 'StateAccess | None' = None
     producer_bank: 'StateBank | None' = None
-    # Survives producer completion without retaining the bank or its accesses.
-    # A unit frozen from a remote load has no local producer.
-    producer_identity: object | None = None
 
 
 @dataclass(eq=False)
@@ -59,8 +55,6 @@ class StateBank:
     # Prefill owns only its current/output units. Decode admission grows this
     # bank before a fixed-width device ring may be submitted.
     phase: Literal['prefill', 'decode'] = 'decode'
-    # Numeric slots and request IDs can both survive a recompute.
-    identity: object = field(default_factory=object, init=False, repr=False)
 
 
 @dataclass(eq=False)
@@ -112,10 +106,6 @@ class StateReference:
         """
         return self._unit is other._unit
 
-    def produced_by(self, bank: StateBank) -> bool:
-        """Check the original writer even after the trie shares this unit."""
-        return self._unit.producer_identity is bank.identity
-
 
 @dataclass(eq=False)
 class StateAccess:
@@ -160,9 +150,6 @@ class SSMStateManager:
         self.allocator = StateAllocator(max(0, capacity.num_units - 1), offset=1)
         self._units: dict[int, _Unit] = {}
         self._banks: dict[int, StateBank] = {}
-        # A split Store publication can outlive its writer. Capture its tag
-        # when the producer publishes a local checkpoint, before any sharing.
-        self.checkpoint_publication_id: Callable[[SchedulerSequence], bytes | None] | None = None
         self._store_refs = 0
         self._next_access_id = 1
         self._accesses: dict[int, StateAccess] = {}
@@ -302,7 +289,6 @@ class SSMStateManager:
         unit.boundary = boundary
         unit.phase = 'reserved'
         unit.producer_bank = bank
-        unit.producer_identity = bank.identity
         reference = self._reference(unit, 'reservation')
         bank.pending_checkpoint = reference
         return reference
@@ -339,7 +325,6 @@ class SSMStateManager:
         unit.phase = 'submitted'
         unit.producer = access
         unit.producer_bank = bank
-        unit.producer_identity = bank.identity
         unit.accesses.add(access)
         unit.writers.add(access)
         access._units += (unit,)

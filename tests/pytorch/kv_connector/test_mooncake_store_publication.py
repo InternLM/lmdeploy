@@ -112,15 +112,14 @@ class CompactWire:
             completion_callback=lambda *args, **kwargs: None)
         return buffers, kwargs
 
-    def save(self, rank, generation, start=0, stop=33, boundary=32, *, state_publication_id=None):
+    def save(self, rank, generation, start=0, stop=33, boundary=32):
         buffers, kwargs = self.buffers(rank, generation)
-        sender = KVCacheStoreSendingThread(**kwargs, publication_buffer=buffers[-1][:2], replicate_config=object())
+        sender = KVCacheStoreSendingThread(**kwargs, publication_buffer=buffers[-1][0], replicate_config=object())
         request = MooncakeStoreSaveRequest(1, 7, start, tuple(range(start, stop)), tuple(range(start, stop)),
                                            self.hashes[start:stop],
                                            state=MooncakeStoreCompactStateSave(1, boundary * 64, stop * 64,
                                                                               self.hashes[boundary - 1]),
-                                           publication_id=bytes([generation]) * 16,
-                                           state_publication_id=state_publication_id)
+                                           publication_id=bytes([generation]) * 16)
         return sender._save(_SaveTask(request, Fence(), time.perf_counter()))
 
     def load(self, rank):
@@ -254,21 +253,6 @@ class RoutedCompactWire(CompactWire):
             kwargs['routed_experts_cache'] = torch.full((34, 64, 1, 1), generation, dtype=torch.uint16)
             buffers = (*buffers[:-1], np.zeros((70, 16), dtype=np.uint8))
         return buffers, kwargs
-
-
-def test_shared_checkpoint_tag_applies_only_to_state_on_all_ranks(monkeypatch):
-    wire = RoutedCompactWire()
-    state_id = bytes([91]) * 16
-    for rank in range(2):
-        assert wire.save(rank, 31, state_publication_id=state_id)
-        assert wire.store.data[wire.key(rank, group=1)][-16:] == state_id
-        assert wire.store.data[wire.key(rank, group=0)][-16:] == bytes([31]) * 16
-    assert wire.store.data[wire.key(0, group=2)][-16:] == bytes([31]) * 16
-    monkeypatch.setattr(envs, 'mooncake_store_strict_state_publication', False)
-    results = [wire.load(rank) for rank in range(2)]
-    assert all(row[0] for row in results) and results[0][1] == results[1][1]
-    monkeypatch.setattr(envs, 'mooncake_store_strict_state_publication', True)
-    assert all(not wire.load(rank)[0] for rank in range(2))
 
 
 def test_compact_publication_output_rank_only_r3_digest():

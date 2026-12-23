@@ -190,9 +190,12 @@ readers using the legacy layout, keep the default value of `0`. Setting it to
 
 Both modes validate read sizes. When the data carries publication IDs, both
 modes also check that TP ranks agree on each object's ID and that R3 routing
-data, if enabled, matches the ID of the corresponding KV block. Different
-prefill chunk sizes can change logits and generated tokens even with matching
-IDs. LMDeploy forwards this setting to Ray workers. Switching modes preserves
+data, if enabled, matches the ID of the corresponding KV block.
+With the default setting, restoring a state produced with a different prefill
+chunk size can change logits, expert routing, and generated tokens. Use
+strict mode if you need to reject such cross-publication restores. Even with
+matching IDs, changing the prefill chunk size can affect numerical results.
+LMDeploy forwards this setting to Ray workers. Switching modes preserves
 the store keys and data format.
 
 **Selective state leases** are enabled by default for hybrid attention models
@@ -273,8 +276,7 @@ default. Once you enable them with `prefix_cache_decode_save_first` or
 `prefix_cache_decode_state_interval`, the engine attempts to write each
 checkpoint to the store by default.
 
-To save only once when the turn finishes normally, use these options on the decode worker.
-The prefill policy is unchanged.
+To request at most one extra write per turn, use these options on the decode worker.
 
 ```bash
 --enable-prefix-caching --prefix-cache-decode-save-first \
@@ -285,16 +287,20 @@ Decode state checkpoints currently require the CUDA cache backend.
 Last-only export requires local prefix caching and at least one decode
 checkpoint policy. The flag alone does not enable decode saves.
 
-The GPU still updates its checkpoint at the first safe boundary and at the
-configured interval. GPU eviction gives active requests’ latest unsaved
-checkpoints priority. They remain evictable if no other candidates are left.
-At the end of the turn the worker queues the latest
-available state and all outstanding complete FA blocks, including those after
-the checkpoint. With 64-token blocks, a checkpoint at 2240 and 2495 accepted,
-computed tokens, FA can extend to 2432. A later lookup can resume at most at
-2240 with that state. If the snapshot is missing, evicted, or replaced,
-or all state save slots are busy, the worker still tries to save the FA
-blocks alone. Cancellation skips the final save.
+The GPU still takes the first safe snapshot and subsequent snapshots at the
+configured interval. At normal completion, the engine tries to send the
+latest snapshot and the new full-attention (FA) blocks **up to that snapshot**.
+For example, with 64-token blocks, a snapshot at 2240 and 2495 computed
+tokens, the last block sent ends at 2240. The remaining 255 tokens stay out
+of this write. With both prefill last-only and decode save-first enabled,
+an aligned prompt's last block can wait for the first decode checkpoint.
+
+This write is best effort. The engine skips it on cancellation, if no new
+block is due, if the snapshot was evicted or replaced, or if all write slots
+are busy. Requests with an identical prefix can submit the same snapshot
+once using its original FA blocks. If the engine cannot verify that the
+blocks and state came from the same computation, it skips the write.
+A recompute after preemption cannot publish generated tokens early.
 
 `--mooncake-state-save-slots` (default 8) limits how many state snapshots a
 hybrid attention model can write to the store concurrently. When all slots

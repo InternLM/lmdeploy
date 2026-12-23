@@ -194,6 +194,8 @@ class PrefixCacheState:
 
     _decode_checkpoint_node: Any = field(default=None, init=False, repr=False)
     _decode_checkpoint_generation: object | None = field(default=None, init=False, repr=False)
+    # Replayed prefill must not republish KV restored from another producer.
+    decode_replay_start: int = 0
     # Successful local publication or all-rank Store completion in this input turn.
     last_decode_save_step: int = -1
     # Deepest verified remote state at or before the first internal prefill candidate.
@@ -226,5 +228,6 @@ class PrefixCacheState:
     def reset_decode_turn(self):
         """Outstanding Store operations retain their own pins and leases."""
         self.decode_checkpoint_node = None
+        self.decode_replay_start = 0
         self.last_decode_save_step = -1
         self.decode_store_save_pending = False
