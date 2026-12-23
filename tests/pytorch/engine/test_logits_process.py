@@ -276,7 +276,21 @@ def test_repetition_penalty_uses_only_generated_ids():
     assert torch.equal(_process_repetition_penalty_(scores.clone(), packed[:, :0], penalties), expected)
 
 
-def test_repetition_ngram_ignores_padding_not_real_token_zero():
+def test_ngram_mixed_sizes_preserve_off_mode(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
+    from lmdeploy.pytorch.engine.logits_process import ngram
+
+    ids = torch.tensor([[5, 6, 7, 8, 9, 5, 6], [2, 3, 4, 1, 2, 3, 4]])
+    for enabled, expected in ((False, [1, 2]), (True, [2, 2])):
+        monkeypatch.setattr(policy, '_BATCH_INVARIANT_POLICY_ENABLED', enabled)
+        matches, found = ngram(ids, torch.tensor([2, 3]), torch.tensor([2, 2]), 3, 7)
+        assert matches.sum(-1).tolist() == expected
+        assert found.tolist() == [count >= 2 for count in expected]
+
+
+def test_repetition_ngram_ignores_padding_not_real_token_zero(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
+    monkeypatch.setattr(policy, '_BATCH_INVARIANT_POLICY_ENABLED', True)
     from lmdeploy.pytorch.engine.logits_process import ngram
 
     # Row 0 cannot match padding; row 1 has two real zeroes. Row 2's n

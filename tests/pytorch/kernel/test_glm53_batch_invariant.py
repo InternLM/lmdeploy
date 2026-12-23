@@ -9,7 +9,8 @@ import pytest
 import torch
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+                    reason='GLM-5.3 BI requires Hopper')
 def test_glm53_batch_invariant_subprocess():
     env = os.environ.copy()
     env.update(CUBLAS_WORKSPACE_CONFIG=':16:8', CUBLASLT_WORKSPACE_SIZE='1')

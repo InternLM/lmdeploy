@@ -40,6 +40,8 @@ def test_ordered_expert_slots(n):
 @pytest.mark.parametrize('magnitude', [0., 1e-7, 1.])
 @pytest.mark.parametrize('n', [0, 1, 17])
 def test_ll_input_quantization(n, magnitude):
+    if n and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip('Triton E4M3 conversion requires SM89 or newer')
     from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import per_token_group_quant_fp8
     torch.manual_seed(815)
     x = (torch.randn((n * 2, 4096), device='cuda') * magnitude).bfloat16()[::2]

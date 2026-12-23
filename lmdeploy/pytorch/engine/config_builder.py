@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 
-from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig, valid_dp_ep_layout
 from lmdeploy.pytorch.backends.selector import apply_backend_policy
 from lmdeploy.pytorch.config import (
     BackendConfig,
@@ -42,10 +42,6 @@ class ConfigBuilder:
             engine_config = copy.deepcopy(engine_config)
 
         if engine_config.enable_batch_invariant:
-            if engine_config.moe_backend != 'default':
-                logger.warning('Batch-invariant inference uses the canonical MoE backend; '
-                               'overriding moe_backend=%s to default.', engine_config.moe_backend)
-                engine_config.moe_backend = 'default'
             unsupported = []
             transfer = engine_config.kv_transfer_config
             if transfer is not None and transfer.kv_connector == 'MooncakeStoreConnector':
@@ -53,14 +49,11 @@ class ConfigBuilder:
                 # Reject both producers and consumers before accessing the Store.
                 unsupported.append('MooncakeStoreConnector (unversioned arithmetic history)')
             if engine_config.ep > 1:
-                ep_supported = (engine_config.dp == engine_config.ep and engine_config.dp in (4, 8)
-                                and engine_config.tp == 1
-                                and engine_config.attn_tp_size in (None, 1)
-                                and engine_config.mlp_tp_size in (None, 1)
-                                and engine_config.moe_tp_size in (None, 1)
-                                and not engine_config.enable_microbatch)
-                if not ep_supported:
-                    unsupported.append('EP outside matching DP4/EP4 or DP8/EP8, attention/dense TP1 without microbatch')
+                if not valid_dp_ep_layout(engine_config.dp, engine_config.ep, engine_config.attn_tp_size,
+                                          engine_config.mlp_tp_size or engine_config.tp):
+                    unsupported.append('EP outside EP4/EP8 with DP > 1, DP * attention TP = EP and compatible dense TP')
+                if engine_config.moe_tp_size not in (None, 1):
+                    unsupported.append('TP-sharded routed experts (requires moe_tp_size=1)')
             if engine_config.enable_microbatch:
                 unsupported.append('microbatch (requires execution without microbatch)')
             if engine_config.dp > 1 and engine_config.ep == 1:

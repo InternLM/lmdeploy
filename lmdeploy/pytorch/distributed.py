@@ -577,6 +577,13 @@ def gather_by_tp_sizes(x: torch.Tensor,
 def reduce_scatter_by_tp_sizes(out: torch.Tensor, rank: int, tp_sizes: list[int], group: dist.ProcessGroup):
     """Reduce scatter."""
     attn_tp = get_dist_manager().current_config().attn_tp
+    # Dense TP can span multiple DP replicas. Reduce their concatenated
+    # rows in fixed rank order before selecting the local attention group's slice.
+    mlp = get_dist_manager().current_context().mlp_tp_group
+    if mlp is not None and mlp.gpu_group is group and getattr(mlp.communicator, 'batch_invariant', False):
+        reduced = out.clone()
+        mlp.communicator.all_reduce_(reduced)
+        return reduced.split(tp_sizes, -2)[rank // attn_tp].contiguous()
     outs = list(out.split(tp_sizes, -2))
     outs = [item for item in outs for _ in range(attn_tp)]
     # Input chunks repeat across attention peers, so the receive buffer must

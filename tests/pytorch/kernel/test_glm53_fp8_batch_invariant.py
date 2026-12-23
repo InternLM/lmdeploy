@@ -2,7 +2,8 @@
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+                                reason='GLM-5.3 BI requires Hopper')
 
 
 def exact(a, b):

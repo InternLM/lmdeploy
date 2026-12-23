@@ -270,33 +270,31 @@ def test_mp_engine_instance_pre_stream_cancel_clears_local_session_state():
 
 @pytest.mark.parametrize('streamed', [False, True])
 @pytest.mark.parametrize(
-    'include_stop,ignore_eos,terminal,resp_type,expected',
+    'include_stop,ignore_eos,terminal,resp_type',
     [
-        (False, False, 9, ResponseType.FINISH, 2),
-        (True, False, 9, ResponseType.FINISH, 3),
-        (False, True, 9, ResponseType.FINISH, 3),
-        (False, False, 11, ResponseType.FINISH, 3),
-        (False, False, 9, ResponseType.CANCEL, 3),
+        (False, False, 9, ResponseType.FINISH),
+        (True, False, 9, ResponseType.FINISH),
+        (False, True, 9, ResponseType.FINISH),
+        (False, False, 11, ResponseType.FINISH),
+        (False, False, 9, ResponseType.CANCEL),
     ],
 )
 @pytest.mark.parametrize('transfer', [False, True])
-def test_r3_reference_payload_excludes_only_hidden_terminal_stop(
-    monkeypatch, streamed, include_stop, ignore_eos, terminal, resp_type, expected, transfer
+def test_r3_instance_preserves_routes_until_async_engine_trims_stop(
+    monkeypatch, streamed, include_stop, ignore_eos, terminal, resp_type, transfer
 ):
     from types import SimpleNamespace
-
-    import ray
 
     import lmdeploy.pytorch.engine.engine_instance as module
 
     routes = np.arange(12, dtype=np.uint16).reshape(3, 2, 2)
     stored = []
 
-    def put(array):
+    async def put(array):
         stored.append(array.copy())
         return 'a' * 56
 
-    monkeypatch.setattr(ray, 'get', lambda ref: ref)
+    monkeypatch.setattr(module.envs, 'r3_direct_transfer', False)
     monkeypatch.setattr(module, '_SHARED_STORE', SimpleNamespace(put=SimpleNamespace(remote=put)))
     responses = []
     if streamed:
@@ -314,7 +312,7 @@ def test_r3_reference_payload_excludes_only_hidden_terminal_stop(
     outputs = asyncio.run(_consume(instance.async_stream_infer(77, [1, 2], gen_config=config)))
     if transfer:
         assert outputs[-1].routed_experts == 'a' * 56 and len(stored) == 1
-        assert np.array_equal(stored[0], routes[:expected])
+        assert np.array_equal(stored[0], routes)
     else:
         # Inline payload remains full: AsyncEngine owns its existing final trimming.
         assert not stored and np.array_equal(outputs[-1].routed_experts, routes)
@@ -330,8 +328,6 @@ def test_r3_hidden_eos_contract_through_instance_and_async_engine(monkeypatch, i
     from pathlib import Path
     from types import SimpleNamespace
 
-    import ray
-
     import lmdeploy.pytorch.engine.engine_instance as module
     from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
 
@@ -342,16 +338,18 @@ def test_r3_hidden_eos_contract_through_instance_and_async_engine(monkeypatch, i
     routes = np.arange(8, dtype=np.uint16).reshape(2, 2, 2)
     stored = {}
 
-    def put(array):
+    async def put(array):
         stored['a' * 56] = array.copy()
         return 'a' * 56
 
-    monkeypatch.setattr(ray, 'get', lambda ref: ref)
+    monkeypatch.setattr(module.envs, 'r3_direct_transfer', False)
     trim_calls = []
+
     async def truncate(key, num_rows):
         trim_calls.append((key, num_rows))
         stored[key] = stored[key][:num_rows].copy()
         return key
+
     monkeypatch.setattr(module, '_SHARED_STORE', SimpleNamespace(
         put=SimpleNamespace(remote=put), truncate=SimpleNamespace(remote=truncate)))
     sender = _FakeReqSender(

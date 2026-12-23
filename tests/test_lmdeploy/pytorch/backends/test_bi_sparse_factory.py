@@ -32,13 +32,10 @@ def invoke(backend, policy):
         'FlashMLASparseImpl': Base,
         'is_batch_invariant_policy_enabled': lambda: policy,
     }
-    module = types.ModuleType('lmdeploy')
-    module.__path__ = []
-    pytorch = types.ModuleType('lmdeploy.pytorch')
-    pytorch.envs = types.SimpleNamespace(sparse_mla_backend=backend)
+    globals_['envs'] = types.SimpleNamespace(sparse_mla_backend=backend)
     derived = types.ModuleType('lmdeploy.pytorch.backends.cuda.attention.flashinfer_sparse')
     derived.FlashInferSparseMLAImpl = Infer
-    with patch.dict(sys.modules, {'lmdeploy': module, 'lmdeploy.pytorch': pytorch, derived.__name__: derived}):
+    with patch.dict(sys.modules, {derived.__name__: derived}):
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(p), 'exec'), globals_)
         marker = object()
         result = globals_['build_sparse_decode_impl'](num_heads=8, head_size=576, scale=0.125, marker=marker)

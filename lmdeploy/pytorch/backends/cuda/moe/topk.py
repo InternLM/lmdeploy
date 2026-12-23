@@ -1,6 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """CUDA softmax top-k implementations."""
 
+from inspect import signature
+
 import torch
 
 from lmdeploy.pytorch.backends.default.moe import DefaultSoftmaxTopKImpl
@@ -14,12 +16,15 @@ def _load_flashinfer():
     except ImportError as exc:
         raise RuntimeError(
             'enable_batch_invariant for CUDA SoftmaxTopK requires flashinfer with stable top_k support. '
-            'Please install flashinfer or disable enable_batch_invariant.') from exc
+            'Install the CUDA runtime dependency flashinfer-python in the worker environment.') from exc
 
-    if not hasattr(flashinfer, 'top_k'):
+    try:
+        signature(flashinfer.top_k).bind(None, 1, sorted=True, deterministic=True, tie_break=1)
+    except (AttributeError, TypeError, ValueError) as exc:
         raise RuntimeError(
             'enable_batch_invariant for CUDA SoftmaxTopK requires flashinfer.top_k, '
-            'but the installed flashinfer package does not provide it.')
+            'with sorted, deterministic and tie_break arguments. '
+            'Install the CUDA runtime dependency flashinfer-python.') from exc
     return flashinfer
 
 

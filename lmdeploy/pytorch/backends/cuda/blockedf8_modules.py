@@ -390,8 +390,9 @@ def _build_linear_blocked_f8(
         if provider != 'auto' or not _supports_deep_gemm(spec.block_size, spec.output_dtype, spec.fp8_dtype):
             raise RuntimeError('Batch-invariant blocked FP8 requires the validated auto provider with DeepGEMM; '
                                'explicit provider overrides and fallback providers are not supported.')
-
-    if provider == 'auto':
+        # Hybrid SwapAB can change the K reduction when the graph batch size changes.
+        impl_cls = DeepGemmLinearBlockedF8Impl
+    elif provider == 'auto':
         if _supports_deep_gemm(spec.block_size, spec.output_dtype, spec.fp8_dtype):
             impl_cls = DeepGemmLinearBlockedF8Impl
             gluon_ok = _supports_gluon(spec.in_features, spec.out_features, spec.block_size,

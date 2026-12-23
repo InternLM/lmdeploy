@@ -15,6 +15,7 @@ import lmdeploy.pytorch.kernels.cuda.fixed_fp32_linear as module
     (524288, 4096, True), (524289, 4096, True), (62080, 2051, True),
 ])
 def test_wide_dispatch_keeps_fallbacks(monkeypatch, m, n, k, contiguous):
+    cuda_initialized = torch.cuda.is_initialized()
     calls = []
     class Kernel:
         def __getitem__(self, grid):
@@ -43,7 +44,7 @@ def test_wide_dispatch_keeps_fallbacks(monkeypatch, m, n, k, contiguous):
     assert module.fixed_fp32_linear(Input(), weight) is output
     if contiguous and k == 4096 and 8192 <= n <= 524288:
         assert len(split_calls) == 1 and not calls
-        assert not torch.cuda.is_initialized()
+        assert torch.cuda.is_initialized() == cuda_initialized
         return
     assert not split_calls
     wide = contiguous and ((k == 4096 and n >= 1024) or (k == 2048 and n >= 24576))
@@ -53,4 +54,4 @@ def test_wide_dispatch_keeps_fallbacks(monkeypatch, m, n, k, contiguous):
     bn = 128 if large or single else 256 if wide else 64
     assert calls == [((module.triton.cdiv(m, bm), module.triton.cdiv(n, bn)), (bn, bm),
                       dict(num_warps=4 if large or not wide else 2, num_stages=4 if large else 2))]
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_initialized

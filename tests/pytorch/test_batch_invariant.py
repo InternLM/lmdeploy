@@ -62,6 +62,7 @@ def test_non_cuda_rejected():
 
 def test_policy_rejects_late_env_change(monkeypatch):
     from lmdeploy.pytorch.backends.cuda import batch_invariant as mod
+    monkeypatch.setattr(mod, '_cuda_engine_mode', None)
     monkeypatch.delenv('CUBLAS_WORKSPACE_CONFIG', raising=False)
     monkeypatch.setattr(mod, '_cuda_initialized', lambda: True)
     with pytest.raises(RuntimeError, match='already initialized'):
@@ -240,6 +241,12 @@ def test_qwen35_online_moe_only_bi_scope(field, value):
     model = SimpleNamespace(hf_config=hf, quant_config=quant, dtype=torch.bfloat16, fp32_lm_head=True)
     if field is None:
         validate_batch_invariant_quantization(model, **topology)
+        # Official block-FP8 checkpoints do not carry online conversion metadata.
+        hf.quantization_config = {}
+        quant.fp8_quant_scope = None
+        model.fp32_lm_head = False
+        for tp in (1, 2, 4, 8):
+            validate_batch_invariant_quantization(model, tp_size=tp)
         return
     if field in topology:
         topology[field] = value
@@ -265,11 +272,24 @@ def test_fp8_provider_guard(monkeypatch, provider, available):
         mod._build_linear_blocked_f8(spec)
 
 
-def test_dp4ep4_config_supported(monkeypatch):
+@pytest.mark.parametrize('backend', ['default', 'deepgemm_mega_moe'])
+@pytest.mark.parametrize('dp,ep,tp,attn', [(4, 4, 1, 1), (2, 4, 2, 2), (4, 4, 2, 1), (4, 8, 2, 2), (2, 8, 4, 4)])
+def test_bi_ep_config_supported(monkeypatch, backend, dp, ep, tp, attn):
     from lmdeploy.pytorch.engine import config_builder as mod
     monkeypatch.setattr(mod, 'apply_backend_policy', lambda *args: None)
-    config = PytorchEngineConfig(enable_batch_invariant=True, dp=4, ep=4, tp=1, max_batch_size=8)
-    assert mod.ConfigBuilder.update_engine_config(config).enable_batch_invariant
+    config = PytorchEngineConfig(enable_batch_invariant=True, dp=dp, ep=ep, tp=tp,
+                                 max_batch_size=8, moe_backend=backend)
+    dist = mod.ConfigBuilder.build_dist_config(mod.ConfigBuilder.update_engine_config(config))
+    assert (dist.attn_tp, dist.mlp_tp, dist.moe_tp) == (attn, tp, 1)
+
+
+@pytest.mark.parametrize('kwargs', [dict(attn_tp_size=1), dict(mlp_tp_size=3), dict(moe_tp_size=2)])
+def test_bi_ep_rejects_incompatible_groups(monkeypatch, kwargs):
+    from lmdeploy.pytorch.engine import config_builder as mod
+    monkeypatch.setattr(mod, 'apply_backend_policy', lambda *args: pytest.fail('unsupported'))
+    config = PytorchEngineConfig(enable_batch_invariant=True, dp=2, ep=4, tp=2, **kwargs)
+    with pytest.raises(ValueError, match='enable_batch_invariant'):
+        mod.ConfigBuilder.update_engine_config(config)
 
 
 def test_dp4ep4_microbatch_outside_scope(monkeypatch):

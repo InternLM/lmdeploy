@@ -10,6 +10,7 @@ import torch
 @pytest.mark.parametrize('deterministic', [False, True])
 @pytest.mark.parametrize('opt_in', [False, True])
 def test_fused_mhc_decode_preserves_off_and_bi_fallback(monkeypatch, bi, deterministic, opt_in):
+    cuda_initialized = torch.cuda.is_initialized()
     from lmdeploy.pytorch.nn import hc_prepost as mod
 
     impl = SimpleNamespace(supports_fused_decode=lambda *args: True)
@@ -27,12 +28,13 @@ def test_fused_mhc_decode_preserves_off_and_bi_fallback(monkeypatch, bi, determi
     assert layer.can_fuse_decode(None, None, True) is expected
     assert not layer.can_fuse_decode(None, None, False)
     assert seen == [dict(enable_deterministic=deterministic)]
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_initialized
 
 
 @pytest.mark.parametrize('bi', [False, True])
 @pytest.mark.parametrize('provider', ['none', 'direct', 'fla'])
 def test_flashkda_opt_in_does_not_bypass_bi_policy(monkeypatch, bi, provider):
+    cuda_initialized = torch.cuda.is_initialized()
     from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
     from lmdeploy.pytorch.backends.cuda import flashkda, kda
 
@@ -59,4 +61,4 @@ def test_flashkda_opt_in_does_not_bypass_bi_policy(monkeypatch, bi, provider):
     assert impl.flashkda_supports_checkpoints is (enabled and provider == 'direct')
     assert configured == ([True] if bi else [])
     assert loaded == ([provider] if enabled else [])
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_initialized

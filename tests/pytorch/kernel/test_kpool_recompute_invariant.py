@@ -7,6 +7,8 @@ from ._kpool_recompute_case import kpool_recompute_case
 @pytest.mark.parametrize('out_dtype', [torch.float8_e4m3fn, torch.bfloat16])
 @pytest.mark.parametrize('round_scale', [False, True])
 def test_mixed_phase_compression_matches_original_modes(round_scale, out_dtype):
+    if out_dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip('Triton E4M3 conversion requires SM89 or newer')
     from lmdeploy.pytorch.kernels.cuda.kpool import compress_kpool
 
     case = kpool_recompute_case()
@@ -29,6 +31,8 @@ def test_mixed_phase_compression_matches_original_modes(round_scale, out_dtype):
 @pytest.mark.parametrize('history', [0, 3])
 @pytest.mark.parametrize('later_prompt', [False, True])
 def test_prefill_generated_pools_keep_decode_arithmetic(history, out_dtype, later_prompt):
+    if out_dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip('Triton E4M3 conversion requires SM89 or newer')
     from lmdeploy.pytorch.backends.cuda.kpool import kpool_prefill_update_cuda
     from lmdeploy.pytorch.kernels.cuda.kpool import compress_kpool
     from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
@@ -75,6 +79,8 @@ def test_prefill_generated_pools_keep_decode_arithmetic(history, out_dtype, late
 
 @pytest.mark.parametrize('prefixes', [(5, 0), (0, 0), (((2, 6),), ((1, 3), (5, 7)))])
 def test_recompute_generated_selection_matches_original_paged_decode(monkeypatch, prefixes):
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip('DeepGEMM paged scoring requires SM90 or newer')
     import lmdeploy.pytorch.backends.cuda.kpool as module
     from lmdeploy.pytorch.nn.kpool import kpool_packed_cache_views
 

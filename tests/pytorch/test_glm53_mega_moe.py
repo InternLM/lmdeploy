@@ -22,11 +22,11 @@ def test_sm90_mega_moe_backend_is_passed_to_the_model_builder(backend, size):
 
 
 @pytest.mark.parametrize('change', [
-    dict(dp=1), dict(dp=4), dict(ep=4), dict(dp=2, ep=2), dict(tp=2), dict(dp=4, ep=4, tp=2), dict(device_type='maca'),
+    dict(dp=1), dict(dp=3), dict(ep=4), dict(dp=2, ep=2), dict(tp=3), dict(attn_tp_size=2), dict(device_type='maca'),
 ])
 def test_sm90_mega_moe_rejects_an_incompatible_topology(change):
     config = dict(dp=8, ep=8, tp=1, moe_backend='deepgemm_mega_moe') | change
-    with pytest.raises(ValueError, match=r'DP4 \+ EP4 \+ TP1 or DP8 \+ EP8 \+ TP1'):
+    with pytest.raises(ValueError, match='DP . attention TP = EP'):
         PytorchEngineConfig(**config)
 
 
@@ -353,7 +353,8 @@ def test_model_builder_rejects_invalid_topology_before_cuda(monkeypatch, size, d
     (4, 8193, [160, 8193]), (4, 64, [160]), (4, 262144, [160, 261120]),
     (8, 8193, [144, 8193]), (8, 64, [144]), (8, 261120, [144, 261120]), (8, 262144, [144, 261120]),
 ])
-def test_model_workspace_build_uses_configured_limits(monkeypatch, size, prefill_limit, capacities):
+@pytest.mark.parametrize('bi', [False, True])
+def test_model_workspace_build_uses_configured_limits(monkeypatch, size, prefill_limit, capacities, bi):
     from lmdeploy.pytorch import model_inputs
     from lmdeploy.pytorch.backends.cuda.moe import mega_moe
 
@@ -367,6 +368,7 @@ def test_model_workspace_build_uses_configured_limits(monkeypatch, size, prefill
     quant = SimpleNamespace(quant_method='fp8', weight_block_size=(128, 128), scale_fmt=None)
     build = model_inputs.BuildModelContext(max_batch_size=33, num_spec_tokens=3, quant_config=quant,
                                           max_prefill_token_num=prefill_limit, moe_backend='deepgemm_mega_moe')
+    build.enable_batch_invariant = bi
     allocated = []
 
     runner_type = Sm90MegaMoE
@@ -381,6 +383,19 @@ def test_model_workspace_build_uses_configured_limits(monkeypatch, size, prefill
 
     monkeypatch.setattr(mega_moe, 'Sm90MegaMoE', allocate)
     runner = mega_moe.build_sm90_mega_moe(model, torch.bfloat16, torch.device('cuda'), build)
+    if bi:
+        assert allocated == [max(capacities)]
+        ctx = SimpleNamespace(global_is_decoding=lambda: False, dp_meta=None,
+                              cache_config=SimpleNamespace(max_prefill_token_num=prefill_limit))
+        limit = min(prefill_limit, runner.capacity)
+        for rows in (1, limit):
+            ctx.dp_meta = DPMeta(dp_token_counts=[0] * (size - 1) + [rows])
+            assert runner.for_step(ctx) is runner
+        for counts in (None, [limit + 1] + [0] * (size - 1)):
+            ctx.dp_meta = DPMeta(dp_token_counts=counts)
+            with pytest.raises(RuntimeError, match='Batch-invariant MegaMoE'):
+                runner.for_step(ctx)
+        return
     assert allocated == capacities
     assert build.max_prefill_token_num == prefill_limit
     if prefill_limit > capacities[-1]:

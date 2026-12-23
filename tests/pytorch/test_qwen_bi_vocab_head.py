@@ -31,6 +31,7 @@ from torch import nn
     ],
 )
 def test_qwen_bi_vocab_head_admission(monkeypatch, overrides, expected):
+    cuda_initialized = torch.cuda.is_initialized()
     from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext
     from lmdeploy.pytorch.models import qwen3_5_moe as mod
     from lmdeploy.pytorch.models.patch import build_model_context
@@ -73,7 +74,7 @@ def test_qwen_bi_vocab_head_admission(monkeypatch, overrides, expected):
         assert args == (setting['hidden'], setting['vocab'])
         assert kwargs == dict(bias=False, dtype=torch.bfloat16, device='cpu')
     assert model.routed_experts_shape == (40, 8) and model.is_spec_decoding and model.enable_return_routed_experts
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_initialized
 
 
 @pytest.mark.parametrize('target_tp,draft_tp,enabled,expected', [(4, 4, True, True), (4, 1, True, False),

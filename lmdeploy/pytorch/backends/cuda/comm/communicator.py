@@ -309,8 +309,8 @@ def build_cuda_communicator(cpu_group: dist.ProcessGroup, device_group: dist.Pro
     """Agree on configuration and topology before optional collective setup."""
     from ..batch_invariant import is_batch_invariant_policy_enabled
     compatible = dist_config.dp == 1 and dist_config.ep == 1 and not dist_config.enable_microbatch
-    if group_name == 'tp' and compatible and is_batch_invariant_policy_enabled():
-        return BatchInvariantCudaCommunicator(device_group, cpu_group)
+    if group_name == 'tp' and (compatible or dist_config.ep > 1) and is_batch_invariant_policy_enabled():
+        return BatchInvariantCudaCommunicator(device_group, cpu_group if compatible else None)
     backend = dist_config.communication_backend
     options = get_cuda_communication_policy(dist_config, group_name)
     if options is None:

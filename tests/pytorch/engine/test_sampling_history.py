@@ -99,6 +99,7 @@ def test_real_rejection_sampler_uses_serial_history(draft, penalty, expected):
 
     spec = object.__new__(SpecModelAgent)
     spec.num_spec_tokens = len(draft)
+    spec.specdecode_config = SimpleNamespace(model_config=None)
     spec.misc_config = SimpleNamespace(logprobs_mode='raw_logits')
     spec.guided_helper = Mock()
     spec.guided_helper.get_processors.return_value = {}
@@ -129,3 +130,23 @@ def test_threshold_selector_matches_stable_reference(dtype):
         assert torch.equal(ids, expected)
         expected_values = scores.gather(1, expected)
         assert torch.equal(vals.contiguous().view(torch.uint8), expected_values.contiguous().view(torch.uint8))
+
+
+def test_callback_lengths_read_back_only_once_and_only_if_needed():
+    from unittest.mock import Mock
+
+    lengths = Mock()
+    lengths.tolist.return_value = [1, 2, 1]
+    ids = torch.tensor([[0, 7], [-17, 8], [0, 9]])
+    scores = torch.zeros(3, 4)
+    _apply_custom_logits_processors([[], [], []], ids, scores, lengths)
+    lengths.tolist.assert_not_called()
+    rows = []
+
+    def collect(row, values):
+        rows.append(row.tolist())
+        return values
+
+    _apply_custom_logits_processors([[], [collect], [collect]], ids, scores, lengths)
+    lengths.tolist.assert_called_once_with()
+    assert rows == [[-17, 8], [9]]

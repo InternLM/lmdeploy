@@ -26,12 +26,13 @@ def test_ordered_collective_preserves_rank_order_and_dtype(monkeypatch, dtype):
     assert not comm.supports_fused_all_reduce_residual_rms_norm()
 
 
-def test_policy_selects_ordered_communicator(monkeypatch):
+@pytest.mark.parametrize('dp,ep', [(1, 1), (2, 4)])
+def test_policy_selects_ordered_communicator(monkeypatch, dp, ep):
     from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
     from lmdeploy.pytorch.backends.cuda.comm import communicator as mod
     monkeypatch.setattr(policy, '_BATCH_INVARIANT_POLICY_ENABLED', True)
     monkeypatch.setattr(mod.dist, 'get_world_size', lambda group: 4)
-    cfg = SimpleNamespace(dp=1, ep=1, enable_microbatch=False, attn_tp=4)
+    cfg = SimpleNamespace(dp=dp, ep=ep, enable_microbatch=False, attn_tp=4 // dp)
     assert isinstance(mod.build_cuda_communicator(None, None, cfg), mod.BatchInvariantCudaCommunicator)
 
 
@@ -335,3 +336,18 @@ def test_ordered_communication_extents_are_runtime(name):
     for constant in ('ranks', 'BLOCK'):
         if constant in params:
             assert params[constant].is_constexpr
+
+
+@pytest.mark.parametrize('rank', range(4))
+def test_ordered_dense_reduce_scatter(monkeypatch, rank):
+    from lmdeploy.pytorch import distributed as mod
+    group = object()
+    comm = SimpleNamespace(batch_invariant=True, all_reduce_=lambda x: x.add_(10))
+    ctx = SimpleNamespace(mlp_tp_group=SimpleNamespace(gpu_group=group, communicator=comm))
+    manager = SimpleNamespace(current_config=lambda: SimpleNamespace(attn_tp=2), current_context=lambda: ctx)
+    monkeypatch.setattr(mod, 'get_dist_manager', lambda: manager)
+    partials = torch.arange(6.0).view(3, 2)
+    before = partials.clone()
+    output = mod.reduce_scatter_by_tp_sizes(partials, rank, [2, 1], group)
+    assert torch.equal(output, (before + 10).split([2, 1])[rank // 2])
+    assert torch.equal(partials, before)

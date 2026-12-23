@@ -129,7 +129,7 @@ curl http://localhost:23333/v1/chat/completions \
   -d '{"model":"replay-demo","messages":[{"role":"user","content":"Name an imaginary pet."}],"temperature":0.8}'
 ```
 
-- AUTO_SEED 仅支持单请求、单输出：省略 `n` 或显式设置 `n=1`。未指定 `seed` 时，非 greedy 请求直接用渲染、分词后完整输入 token ID 派生的 32 位 seed。显式 `seed`（包括 `0`）优先；greedy 不派生 seed。
+- AUTO_SEED 仅支持单请求、单输出：省略 `n` 或显式设置 `n=1`。未指定 `seed` 时，非 greedy 请求直接用渲染、分词后完整输入 token ID 派生的 seed。显式 `seed`（包括 `0`）优先；greedy 不派生 seed。
 - 要重放一次采样，请保存请求并保持输入 token 和采样参数不变。要为同一个 prompt 采样多次，请分别发送单请求，并为每次请求指定、记录不同的 `seed`。
 - **同一 seed 不等于跨批输出相同。** 需要换批重放时，在支持的配置上另外启用 [BI](../advance/batch_invariant.md)（`--enable-batch-invariant`），并保持模型、模板、采样参数与执行配置不变。仅开 BI 不会固定缺省 seed。
 

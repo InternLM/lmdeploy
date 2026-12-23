@@ -35,6 +35,7 @@ def cpu_bf16(monkeypatch):
 @pytest.mark.parametrize('spec', [0, 3])
 @pytest.mark.parametrize('tp', [1, 4])
 def test_qwen_bi_preserves_recurrent_checkpoint_precision(cpu_bf16, monkeypatch, enabled, explicit_fp32, spec, tp):
+    cuda_initialized = torch.cuda.is_initialized()
     monkeypatch.setattr(cpu_bf16._envs, 'fp32_mamba_ssm_dtype', explicit_fp32)
     config = ModelConfig.from_hf_config(
         qwen_config(), dtype='bfloat16', device_type='cuda', dist_config=DistConfig(tp=tp),
@@ -46,10 +47,11 @@ def test_qwen_bi_preserves_recurrent_checkpoint_precision(cpu_bf16, monkeypatch,
     assert [s.name for s in config.state_cache_specs] == ['state_0', 'state_1']
     assert [s.dtype for s in config.state_cache_specs] == [torch.bfloat16, recurrent_dtype]
     assert config.state_cache_specs[1].shape == config.states_shapes[1][0]
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_initialized
 
 
 def test_pretrained_forwards_existing_bi_flag_to_builder(cpu_bf16, monkeypatch):
+    cuda_initialized = torch.cuda.is_initialized()
     import lmdeploy.pytorch.transformers as transformers
     monkeypatch.setattr(transformers, 'config_from_pretrained', lambda *a, **k: qwen_config())
     monkeypatch.setattr(cpu_bf16._envs, 'fp32_mamba_ssm_dtype', False)
@@ -57,11 +59,12 @@ def test_pretrained_forwards_existing_bi_flag_to_builder(cpu_bf16, monkeypatch):
         'unused-cpu-model', device_type='cuda', dtype='bfloat16', dist_config=DistConfig(tp=4),
         enable_batch_invariant=True)
     assert config.states_shapes[1][1] == torch.float32
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_initialized
 
 
 @pytest.mark.parametrize('enabled', [False, True])
 def test_executor_passes_bi_before_model_cache_allocation(cpu_bf16, monkeypatch, enabled):
+    cuda_initialized = torch.cuda.is_initialized()
     from lmdeploy.pytorch.engine.executor import build_executor
     captured = {}
     class StopBeforeAllocation(Exception):
@@ -77,4 +80,4 @@ def test_executor_passes_bi_before_model_cache_allocation(cpu_bf16, monkeypatch,
     with pytest.raises(StopBeforeAllocation):
         build_executor('unused-cpu-model', cache, backend, dist, misc)
     assert captured['enable_batch_invariant'] is enabled
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_initialized

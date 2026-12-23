@@ -9,6 +9,7 @@ from lmdeploy.pytorch.kernels.cuda import kpool as module
 @pytest.mark.parametrize('rows', [0, 1, 6, 64, 384, 2048])
 @pytest.mark.parametrize('width,heads', [(4096, 32), (4096, 16), (2048, 32)])
 def test_pairwise_policy_does_not_change_with_batch(monkeypatch, rows, width, heads):
+    cuda_initialized = torch.cuda.is_initialized()
     calls = []
     class Kernel:
         def __init__(self, name): self.name = name
@@ -32,4 +33,4 @@ def test_pairwise_policy_does_not_change_with_batch(monkeypatch, rows, width, he
     else:
         assert calls == [('legacy', (module.triton.cdiv(rows, 16), module.triton.cdiv(heads, 32)),
                           dict(num_warps=4, num_stages=1))]
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_initialized

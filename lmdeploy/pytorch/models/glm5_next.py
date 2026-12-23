@@ -95,11 +95,6 @@ from .utils.model import build_embedding, vlm_model
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.backends.cuda.moe.mega_moe import Sm90MegaMoE
-# Preserve the original precision-flag snapshot/import boundary.
-# isort: off
-from ._glm53_vision_projector_ln_chengqinxiu import build_vision_projector_norm, vision_projector_norm_input
-# isort: on
-
 Glm5NextVisionRMSNorm = RMSNorm
 
 
@@ -262,7 +257,7 @@ class Glm5NextVisionPatchMerger(nn.Module):
                               bias=False,
                               dtype=dtype,
                               device=device)
-        self.post_projection_norm = build_vision_projector_norm(LayerNorm, dim, dtype=dtype, device=device)
+        self.post_projection_norm = LayerNorm(dim, eps=1e-6, dtype=torch.float32, device=device)
         nn.init.zeros_(self.post_projection_norm.bias)
         self.gate_up_proj = build_merged_colwise_linear(
             in_features=dim,
@@ -286,7 +281,7 @@ class Glm5NextVisionPatchMerger(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.proj(hidden_states)
-        hidden_states = self.post_projection_norm(vision_projector_norm_input(hidden_states)).to(hidden_states.dtype)
+        hidden_states = self.post_projection_norm(hidden_states.float()).to(hidden_states.dtype)
         hidden_states = self.act1(hidden_states)
         hidden_states = self.gate_up_proj(hidden_states)
         hidden_states = _glm_swiglu_impl(hidden_states,
@@ -886,14 +881,8 @@ class Glm5NextLinearAttention(nn.Module):
                 past_key_value: Sequence[torch.Tensor],
                 kda_metadata: GatedDeltaMeta) -> torch.Tensor:
         mixed_qkv = self.qkv_proj(hidden_states)
-        if envs.glm53_kda_fixed_projection:
-            from lmdeploy.pytorch.nn.glm53_alignment import kda_gate_projections
-            raw_beta, raw_gate, norm_gate = kda_gate_projections(
-                hidden_states, self.b_proj, self.fg_a_proj,
-                self.f_b_proj, self.g_b_proj, self.fg_b_proj)
-        else:
-            raw_beta, fg_a = self._project_beta_gates(hidden_states, kda_metadata.is_decoding)
-            raw_gate, norm_gate = self.fg_b_proj(fg_a)
+        raw_beta, fg_a = self._project_beta_gates(hidden_states, kda_metadata.is_decoding)
+        raw_gate, norm_gate = self.fg_b_proj(fg_a)
 
         if isinstance(past_key_value, GatedDeltaReplayState):
             conv_state, recurrent_state = None, past_key_value
@@ -920,9 +909,6 @@ class Glm5NextLinearAttention(nn.Module):
         core_output = self.o_norm(core_output.reshape(-1, self.head_dim),
                                   norm_gate.reshape(-1, self.head_dim))
         core_output = core_output.view(output_shape).flatten(-2, -1)
-        if envs.glm53_kda_fixed_o_proj:
-            from lmdeploy.pytorch.nn.glm53_alignment import kda_output_projection
-            return kda_output_projection(core_output, self.o_proj)
         return self.o_proj(core_output)
 
 
@@ -1183,10 +1169,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             else:
                 query = rotate(query)
                 query_fp8, query_scale = self.indexer.quantize_fp8(query)
-            from lmdeploy.pytorch.nn.glm53_alignment import ALIGN_FORWARD
-
-            # Explicit RL projection settings apply to both BI modes.
-            if self.enable_batch_invariant and hidden_states.is_cuda and not ALIGN_FORWARD:
+            if self.enable_batch_invariant and hidden_states.is_cuda:
                 head_gate = kpool_project_head_gate_cuda(hidden_states, self.indexer.weights_proj.weight)[0]
                 head_gate = head_gate * self.indexer.n_heads**-0.5
             else:
@@ -1775,14 +1758,6 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
     # Padding changes BF16 projection rounding. Preserve the original GEMM
     # row count; partial prefill buckets retain the eager numerical path.
     piecewise_cuda_graph_token_padding = False
-
-    def get_logits(self, hidden_states: torch.Tensor):
-        from lmdeploy.pytorch.nn.glm53_alignment import ALIGN_FORWARD, aligned_linear
-
-        # The original RL projection is local; TP must retain head gathering.
-        if ALIGN_FORWARD and self.lm_head.tp == 1:
-            return aligned_linear(hidden_states, self.lm_head.weight, self.lm_head.bias)
-        return super().get_logits(hidden_states)
 
     packed_modules_mapping = {
         'fg_a_proj': ['f_a_proj', 'g_a_proj'],
