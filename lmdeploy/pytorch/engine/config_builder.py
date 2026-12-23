@@ -4,7 +4,8 @@ import json
 import os
 from pathlib import Path
 
-from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig, valid_dp_ep_layout
+from lmdeploy.pytorch.backends.selector import apply_backend_policy
 from lmdeploy.pytorch.config import (
     BackendConfig,
     CacheConfig,
@@ -19,6 +20,15 @@ from lmdeploy.utils import get_logger, get_max_batch_size, get_model
 
 
 class ConfigBuilder:
+    """Translate the public engine options into backend, scheduler and model
+    configuration."""
+    @staticmethod
+    def prepare_cuda_mode(config, *, claim=True):
+        """Set the process-wide CUDA mode before initialization, optionally
+        without claiming it."""
+        if config.device_type == 'cuda':
+            from lmdeploy.pytorch.backends.cuda.batch_invariant import prepare_cuda_engine_mode
+            prepare_cuda_engine_mode(config.enable_batch_invariant, claim=claim)
 
     @staticmethod
     def update_engine_config(engine_config: PytorchEngineConfig):
@@ -31,6 +41,43 @@ class ConfigBuilder:
         else:
             engine_config = copy.deepcopy(engine_config)
 
+        if engine_config.enable_batch_invariant:
+            unsupported = []
+            transfer = engine_config.kv_transfer_config
+            if transfer is not None and transfer.kv_connector == 'MooncakeStoreConnector':
+                # Remote KV/state keys do not encode BI arithmetic history.
+                # Reject both producers and consumers before accessing the Store.
+                unsupported.append('MooncakeStoreConnector (unversioned arithmetic history)')
+            if engine_config.ep > 1:
+                if not valid_dp_ep_layout(engine_config.dp, engine_config.ep, engine_config.attn_tp_size,
+                                          engine_config.mlp_tp_size or engine_config.tp):
+                    unsupported.append('EP outside EP4/EP8 with DP > 1, DP * attention TP = EP and compatible dense TP')
+                if engine_config.moe_tp_size not in (None, 1):
+                    unsupported.append('TP-sharded routed experts (requires moe_tp_size=1)')
+            if engine_config.enable_microbatch:
+                unsupported.append('microbatch (requires execution without microbatch)')
+            if engine_config.dp > 1 and engine_config.ep == 1:
+                # Normalize layer-specific TP sizes before checking DP-TP collectives.
+                if engine_config.tp > 1 or any(size and size > 1 for size in (
+                        engine_config.attn_tp_size, engine_config.mlp_tp_size, engine_config.moe_tp_size)):
+                    topology = DistConfig.from_engine_config(engine_config)
+                    if max(topology.attn_tp, topology.mlp_tp, topology.moe_tp) > 1:
+                        unsupported.append('combined DP and TP without EP')
+            if engine_config.enable_eplb:
+                unsupported.append('EPLB')
+            if engine_config.dcp > 1:
+                unsupported.append('decode context parallelism (dcp > 1)')
+            if engine_config.quant_policy != 0:
+                unsupported.append('quantized KV cache')
+            if unsupported:
+                unsupported_features = ', '.join(unsupported)
+                raise ValueError(f'enable_batch_invariant currently does not support {unsupported_features}.')
+            backend_config = ConfigBuilder.build_backend_config(engine_config)
+            apply_backend_policy(engine_config.device_type, backend_config)
+        else:
+            # A config-only OFF query does not own a process, but must not
+            # advertise OFF after ON has installed the irreversible policy.
+            ConfigBuilder.prepare_cuda_mode(engine_config, claim=False)
         if engine_config.max_batch_size is None:
             engine_config.max_batch_size = get_max_batch_size(engine_config.device_type)
 
@@ -104,6 +151,7 @@ class ConfigBuilder:
     def build_backend_config(engine_config: PytorchEngineConfig):
         """Build backend config."""
         backend_config = BackendConfig(
+            enable_batch_invariant=engine_config.enable_batch_invariant,
             eager_mode=engine_config.eager_mode,
             device_type=engine_config.device_type,
             piecewise_cudagraph_max_tokens=engine_config.piecewise_cudagraph_max_tokens,

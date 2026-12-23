@@ -429,9 +429,10 @@ class TestFusedMoeBlockedFP8:
         output = fused_moe(hidden_states, w1, w2, topk_weights, topk_idx, topk=top_k, renormalize=renormalize)
         yield output
 
+    @pytest.mark.parametrize('batch_invariant', [False, True])
     @torch.inference_mode()
     def test_fused_moe(self, states_quanted, states_scale, w1_quant, w1_scale, w2_quant, w2_scale, topk_weights,
-                       topk_idx, top_k, renormalize, gt):
+                       topk_idx, top_k, renormalize, gt, batch_invariant):
         from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import fused_moe_blocked_fp8
         output = fused_moe_blocked_fp8(states_quanted,
                                        states_scale,
@@ -442,7 +443,8 @@ class TestFusedMoeBlockedFP8:
                                        topk_weights,
                                        topk_idx,
                                        topk=top_k,
-                                       renormalize=renormalize)
+                                       renormalize=renormalize,
+                                       batch_invariant=batch_invariant)
         out_max = output.abs().max()
         gt_max = gt.abs().max()
         assert (out_max - gt_max).abs() / out_max < 0.05

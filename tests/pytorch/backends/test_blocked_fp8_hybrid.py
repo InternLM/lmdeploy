@@ -117,6 +117,11 @@ def test_hybrid_dispatch_selection(monkeypatch):
     assert type(blockedf8_modules._build_linear_blocked_f8(dense_mlp_spec)) is FakeSmallM
     assert type(blockedf8_modules._build_linear_blocked_f8(dense_mlp_spec, enable_deterministic=True)) is FakeDeepGemm
 
+    from lmdeploy.pytorch.backends.cuda import batch_invariant
+    monkeypatch.setattr(batch_invariant, 'is_batch_invariant_policy_enabled', lambda: True)
+    assert type(blockedf8_modules._build_linear_blocked_f8(spec)) is FakeDeepGemm
+    assert type(blockedf8_modules._build_linear_blocked_f8(dense_mlp_spec)) is FakeDeepGemm
+
 
 @pytest.fixture
 def hybrid_warmup_manager(monkeypatch):

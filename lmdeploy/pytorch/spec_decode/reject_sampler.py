@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import torch
 from torch import LongTensor, Tensor, nn
 from torch.profiler import record_function
 
@@ -40,6 +41,31 @@ class RejectionSampler(nn.Module):
         if expanded_sampling_inputs.max_top_k == 1:
             target_token_ids = target_logits.argmax(dim=-1)
             return self._impl.forward_greedy(target_token_ids, draft_token_ids)
+
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled():
+            from lmdeploy.pytorch.engine.logits_process import _multinomial_sampling
+            probs, indices = FusedLogitsProcessor(expanded_sampling_inputs).get_probs(target_logits.flatten(0, 1))
+            bonus_inputs = expanded_sampling_inputs.select_sampling_rows(slice(num_tokens - 1, None, num_tokens))
+            bonus_rows = slice(num_tokens - 1, None, num_tokens)
+            bonus_ids = _multinomial_sampling(probs[bonus_rows].contiguous(), bonus_inputs.random_seeds,
+                                              bonus_inputs.random_offsets, indices[bonus_rows].contiguous())
+            is_greedy = None
+            if bonus_inputs.has_greedy and bonus_inputs.top_k is not None:
+                is_greedy = bonus_inputs.top_k == 1
+                bonus_ids = torch.where(is_greedy, target_logits[:, -1].argmax(-1), bonus_ids)
+            if probs.is_cuda:
+                from lmdeploy.pytorch.kernels.cuda.rejection_sampling import scatter_draft_probs
+                draft_target_probs = scatter_draft_probs(probs, indices, num_tokens)
+            else:
+                vocab_probs = torch.zeros_like(probs).scatter_(1, indices, probs)
+                draft_target_probs = vocab_probs.view_as(target_logits)[:, :-1].contiguous()
+            return self._impl.forward(
+                target_logits[:, :-1], draft_token_ids, bonus_ids,
+                is_greedy=is_greedy, draft_probs=draft_probs,
+                target_probs=draft_target_probs,
+                random_seeds=expanded_sampling_inputs.random_seeds.view(batch_size, num_tokens)[:, 0].contiguous(),
+                random_offsets=expanded_sampling_inputs.random_offsets.view(batch_size, num_tokens)[:, 0].contiguous())
 
         bonus_sampling_inputs = expanded_sampling_inputs.select_sampling_rows(
             slice(num_tokens - 1, None, num_tokens))

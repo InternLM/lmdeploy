@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Shared planning helpers for prefill chunks and state checkpoints."""
 
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from itertools import chain
@@ -93,13 +94,60 @@ def _iter_multimodal_chunk_spans(sorted_multimodals, input_shift: int):
         yield group_start, group_end
 
 
+@dataclass(frozen=True)
+class _PrefillGrid:
+    """Legal cuts for an outer forward, on the KDA tile grid of its original
+    segment."""
+
+    origin: int
+    resets: tuple[int, ...]
+
+    @classmethod
+    def for_seq(cls, seq):
+        resets = getattr(seq, 'past_prefill_ends', ())
+        recurrent = getattr(seq, 'past_recurrent_spans', ())
+        if recurrent:
+            resets = tuple(sorted((*resets, *(p for span in recurrent for p in span))))
+        return cls(seq.num_history_ids, resets)
+
+    def floor(self, pos):
+        idx = bisect_right(self.resets, pos)
+        origin = self.resets[idx - 1] if idx else self.origin
+        return pos - (pos - origin) % 64
+
+    def ceil(self, pos):
+        lower = self.floor(pos)
+        if lower == pos:
+            return pos
+        idx = bisect_right(self.resets, pos)
+        return min(lower + 64, self.resets[idx]) if idx < len(self.resets) else lower + 64
+
+
+def _iter_aligned_chunk_spans(spans, grid):
+    """Merge media that cannot be separated on the stateful64-token grid."""
+    group_start = group_end = None
+    for start, end in spans:
+        start, end = grid.floor(start), grid.ceil(end)
+        if group_end is None or start >= group_end:
+            if group_end is not None:
+                yield group_start, group_end
+            group_start, group_end = start, end
+        else:
+            group_end = max(group_end, end)
+    if group_end is not None:
+        yield group_start, group_end
+
+
 def get_long_context_chunk_capacity(seq: 'SchedulerSequence', max_prefill_token_num: int) -> int:
     """Return the static token capacity, including indivisible multimodal
     spans."""
     mm_for_chunk_limit = seq.get_chunk_limit_multimodals()
     spans = _iter_multimodal_chunk_spans(_iter_sorted_multimodals(mm_for_chunk_limit), seq.prefill_input_shift)
+    invariant = getattr(seq._seq_meta, 'enable_batch_invariant', False)
+    if invariant:
+        spans = _iter_aligned_chunk_spans(spans, _PrefillGrid.for_seq(seq))
     max_span = max((end - start for start, end in spans), default=0)
-    return max(max_prefill_token_num, max_span)
+    return max(max_prefill_token_num, max_span, 64 if invariant else 0)
 
 
 def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
@@ -207,6 +255,9 @@ def limit_long_context_checkpoint(seq: 'SchedulerSequence', limit: int) -> int:
         # can reuse the preceding aligned state instead of its final state.
         step = ((seq.input_end_pos - 1) // alignment) * alignment
         if seq.num_history_ids < step and seq.is_prefix_cache_boundary_safe(step):
+            if (getattr(seq._seq_meta, 'enable_batch_invariant', False)
+                    and _PrefillGrid.for_seq(seq).floor(step) != step):
+                return limit
             stride = seq._seq_meta.compact_prefill_checkpoint_stride
             if not stride or (step - seq.num_history_ids) % stride:
                 limit = min(limit, step - seq.num_history_ids)
@@ -253,6 +304,16 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
             end = span_start
             break
 
+    invariant = getattr(seq._seq_meta, 'enable_batch_invariant', False)
+    grid = _PrefillGrid.for_seq(seq) if invariant else None
+    if grid is not None and end < start + seq.num_token_ids:
+        # A media-safe cut can split an FLA chunk. Keep the same64-token
+        # arithmetic grid, rewinding farther if alignment enters earlier media.
+        end = grid.floor(end)
+        for span_start, span_end in reversed(chunk_spans):
+            if span_start < end < span_end:
+                end = grid.floor(span_start)
+
     checkpoint_step = 0
     stride = seq._seq_meta.compact_prefill_checkpoint_stride
     save_alignment = seq._seq_meta.prefill_save_alignment
@@ -270,6 +331,9 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
         for span_start, span_end in reversed(chunk_spans):
             if span_start < save_end < span_end:
                 save_end = span_start // save_alignment * save_alignment
+    if grid is not None and save_end is not None and grid.floor(save_end) != save_end:
+        # Optional cache exports must not change the prompt arithmetic grid.
+        save_end = None
     if save_end is not None and start < save_end <= end:
         if stride and (save_end == end or (save_end - start) % stride == 0):
             checkpoint_step = save_end
@@ -292,7 +356,8 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
             elif seq.prefix_cache.allow_store_checkpoint_split:
                 end = checkpoint_step = internal
     if (stride and not checkpoint_step and end > start and not seq._seq_meta.prefill_save_last_only
-            and (not save_alignment or end % save_alignment == 0)):
+            and (not save_alignment or end % save_alignment == 0)
+            and (grid is None or grid.floor(end) == end)):
         checkpoint_step = end
 
     chunk_size = end - start

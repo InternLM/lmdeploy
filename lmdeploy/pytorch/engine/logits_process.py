@@ -62,8 +62,14 @@ def _process_bad_words_(scores: torch.Tensor,
 
 def _process_repetition_penalty_(scores: torch.Tensor, input_ids: torch.Tensor, penalty: torch.Tensor):
     """Process repetition penalty."""
+    if input_ids.size(1) == 0:
+        return scores
+    # Redirect left padding to a real token in the same row: duplicate writes then
+    # agree even when the tokenizer pad ID itself appears in valid history.
+    last = input_ids[:, -1:]
+    input_ids = torch.where(input_ids >= 0, input_ids, last.clamp_min(0))
+    penalty = torch.where(last[:, 0] >= 0, penalty.to(scores.dtype), 1.)
     score = torch.gather(scores, 1, input_ids)
-    penalty = penalty.to(score.dtype)
     score = torch.where(score < 0, score * penalty[:, None], score / penalty[:, None])
     scores.scatter_(1, input_ids, score)
     return scores
@@ -79,11 +85,21 @@ def _filter_topk_sorted_(scores: torch.Tensor, topk: torch.LongTensor, filter_va
     return scores
 
 
-def _filter_topp_sorted_(scores: torch.Tensor, topp: torch.Tensor, filter_value: float = -float('inf')):
+def _filter_topp_sorted_(scores: torch.Tensor, topp: torch.Tensor, filter_value: float = -float('inf'),
+                         max_top_k: int = 0):
     """Filter topp on sorted scores."""
-    softmax_scores = scores.softmax(-1)
-    cum_scores = softmax_scores.cumsum(1) - softmax_scores
-    mask = cum_scores > topp[:, None]
+    from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+    invariant = is_batch_invariant_policy_enabled()
+    if invariant and scores.is_cuda:
+        from lmdeploy.pytorch.kernels.cuda.fixed_cumsum import filter_top_p_sorted_
+        # Top-k has already masked the tail; its unnormalized mass is zero.
+        active = scores[:, :max_top_k] if 0 < max_top_k < scores.size(1) else scores
+        filter_top_p_sorted_(active, topp, filter_value)
+        return scores
+    softmax_scores = scores.softmax(-1, dtype=torch.float32) if invariant else scores.softmax(-1)
+    mask = (softmax_scores.cumsum(1) - softmax_scores) > topp[:, None]
+    if invariant:
+        mask &= topp[:, None] < 1.0
     mask[:, 0] = False  # keep at least one
     scores.masked_fill_(mask, filter_value)
     return scores
@@ -91,8 +107,13 @@ def _filter_topp_sorted_(scores: torch.Tensor, topp: torch.Tensor, filter_value:
 
 def _filter_minp_sorted_(scores: torch.Tensor, minp: torch.Tensor, filter_value: float = -float('inf')):
     """Filter minp on sorted scores."""
-    softmax_scores = scores.softmax(-1)
-    top_probs, _ = softmax_scores.max(dim=-1, keepdim=True)
+    from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+    invariant = is_batch_invariant_policy_enabled()
+    softmax_scores = scores.softmax(-1, dtype=torch.float32) if invariant else scores.softmax(-1)
+    if invariant:
+        top_probs = softmax_scores[:, :1]
+    else:
+        top_probs, _ = softmax_scores.max(dim=-1, keepdim=True)
     scaled_min_p = minp.unsqueeze(dim=1) * top_probs
     mask = softmax_scores < scaled_min_p
     scores.masked_fill_(mask, filter_value)
@@ -104,7 +125,7 @@ def _ngram_one(dtype: torch.dtype, device: torch.device, fill: int = 1):
     return torch.ones(fill, dtype=dtype, device=device)
 
 
-def ngram(
+def _legacy_ngram(
     token_ids: torch.Tensor,
     n: torch.Tensor | None,
     threshold: torch.Tensor,
@@ -147,7 +168,7 @@ def ngram(
     """
 
     batch_size, seq_len = token_ids.size()
-    if seq_len < max_n:
+    if min(seq_len, max_window_size) < max_n:
         # Not enough tokens to form a single n-gram
         matched_mask = torch.zeros((batch_size, 0), dtype=torch.bool, device=token_ids.device)
         found = torch.zeros((batch_size, ), dtype=torch.bool, device=token_ids.device)
@@ -197,6 +218,38 @@ def ngram(
     return matched_mask, found
 
 
+def ngram(
+    token_ids: torch.Tensor,
+    n: torch.Tensor | None,
+    threshold: torch.Tensor,
+    max_n: int,
+    max_window_size: int,
+):
+    """Count exact matches of each row's valid suffix, indexed by window
+    end."""
+    from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+    if not is_batch_invariant_policy_enabled():
+        return _legacy_ngram(token_ids, n, threshold, max_n, max_window_size)
+    ids = token_ids[:, -max_window_size:]
+    width = min(max_n, ids.size(1))
+    if width == 0:
+        matches = ids.new_zeros(ids.shape, dtype=torch.bool)
+        return matches, torch.zeros_like(threshold, dtype=torch.bool)
+    lengths = torch.full_like(threshold, max_n) if n is None else n
+    windows = torch.nn.functional.pad(ids, (width - 1, 0), value=-1).unfold(1, width, 1)
+    suffix = ids[:, None, -width:]
+    matches = ((lengths > 0) & (lengths <= width))[:, None].expand_as(ids).clone()
+    # Bound temporary memory for unusually large n; unfold itself is a view.
+    for start in range(0, width, 32):
+        end = min(start + 32, width)
+        target = suffix[:, :, start:end]
+        offset = torch.arange(start, end, device=ids.device)
+        ignore = offset < (width - lengths[:, None])
+        equal = (target >= 0) & (windows[:, :, start:end] == target)
+        matches &= (equal | ignore[:, None, :]).all(-1)
+    return matches, (threshold > 0) & (matches.sum(-1) >= threshold)
+
+
 def _filter_repetition_ngram_(
     scores: torch.Tensor,
     stop_words: torch.Tensor,
@@ -238,13 +291,19 @@ SeqList = list[SchedulerSequence]
 
 @dataclass
 class SamplingInputsDelta:
+    """Per-step sampling history and counters advanced between model
+    forwards."""
     num_ignore_eos: torch.Tensor = None
     random_offsets: torch.Tensor = None
-    all_ids: None | torch.Tensor = None
+    # Only the last emitted window crosses the async host/worker boundary.
+    history_start: torch.Tensor | None = None
+    emitted: torch.Tensor | None = None
 
 
 @dataclass
 class SamplingInputs:
+    """Batch-aligned sampling parameters and request histories consumed by the
+    logits processor."""
     temperature: torch.Tensor = None
     bad_words: torch.LongTensor = None
     bad_mask: torch.BoolTensor = None
@@ -276,6 +335,8 @@ class SamplingInputs:
     # for repetition_penalty and ngram
     generated_ids: torch.Tensor | None = None
     generated_ids_cpu: np.ndarray | None = None
+    history_lengths: torch.Tensor | None = None  # generated tokens represented by this snapshot
+    all_lengths: torch.Tensor | None = None      # valid prompt + generated tokens for callbacks
 
     # n gram
     repetition_ngram_size: torch.Tensor | None = None
@@ -333,33 +394,59 @@ class SamplingInputs:
 
     def get_delta(self) -> SamplingInputsDelta:
         """Get delta."""
-        delta = SamplingInputsDelta()
-        for f in fields(self):
-            k = f.name
-            v = getattr(self, k)
-            if isinstance(v, torch.Tensor):
-                setattr(delta, k, v)
-        return delta
+        return SamplingInputsDelta(num_ignore_eos=self.num_ignore_eos, random_offsets=self.random_offsets,
+                                   history_start=self.history_lengths)
+
+    def append_history(self, tokens: torch.Tensor, start: torch.Tensor, count: torch.Tensor):
+        """Append tokens[row, start:start+count] to right-aligned request
+        histories."""
+        def append(history):
+            width = history.size(1)
+            col = torch.arange(width + tokens.size(1), device=tokens.device)
+            src = col + count[:, None] - tokens.size(1)
+            src = torch.where(src >= width, src + start[:, None], src)
+            return torch.cat((history, tokens), 1).gather(1, src.clamp_min(0)).masked_fill_(src < 0, -1)
+
+        if self.generated_ids is not None:
+            self.generated_ids = append(self.generated_ids)
+        if self.all_ids is not None:
+            self.all_ids = append(self.all_ids)
+            if self.all_lengths is not None:
+                self.all_lengths = self.all_lengths + count
 
     def update_delta(self, delta: SamplingInputsDelta):
-        """Update from delta."""
-        for f in fields(delta):
-            k = f.name
-            v = getattr(delta, k)
-            if v is not None:
-                setattr(self, k, v)
+        """Reconcile a fresh scheduler snapshot with the previous worker
+        output."""
+        if delta.num_ignore_eos is not None:
+            self.num_ignore_eos = delta.num_ignore_eos
+        if delta.random_offsets is not None:
+            self.random_offsets = delta.random_offsets
+        if self.history_lengths is not None and delta.emitted is not None:
+            # Host can already include the window (e.g. after a prefill interleave).
+            # Accepted tokens are a contiguous prefix; rejected slots are -1.
+            valid = (delta.emitted >= 0).sum(1)
+            start = (self.history_lengths - delta.history_start).clamp_min(0).minimum(valid)
+            missing = valid - start
+            self.append_history(delta.emitted, start, missing)
+            self.history_lengths = self.history_lengths + missing
 
 
-def _apply_custom_logits_processors(batched_logits_processors, all_ids, logits):
-    """Apply custom logits processors."""
+def _apply_custom_logits_processors(batched_logits_processors, all_ids, logits, all_lengths=None):
+    """Expose only this request's actual tokens, including a genuine leading
+    pad ID."""
+    lengths = None
     for seq_id, processors in enumerate(batched_logits_processors):
         if processors:
-            # History tensors retain padding for batching and rejected MTP drafts.
-            # Materialize the committed row only at the custom-processor boundary.
-            history = all_ids[seq_id]
-            history = history[history >= 0]
+            # Python callbacks need exact row lengths. Copy the batch once, only on first use.
+            if lengths is None and all_lengths is not None:
+                lengths = all_lengths.tolist()
+            row = all_ids[seq_id]
+            if lengths is not None:
+                row = row[row.numel() - lengths[seq_id]:]
+            else:
+                row = row[row >= 0]
             for processor in processors:
-                logits[seq_id] = processor(history, logits[seq_id])
+                logits[seq_id] = processor(row, logits[seq_id])
     return logits
 
 
@@ -372,6 +459,61 @@ def _torch_topk(x: torch.Tensor, k: int, dim: int = -1, largest: bool = True, so
             return torch.min(x, dim=dim, keepdim=True)
     else:
         return torch.topk(x, k, dim=dim, largest=largest, sorted=sorted)
+
+
+def _threshold_top_logprobs(scores: torch.Tensor, k: int):
+    """Select the smallest IDs at the cutoff; sort at most 2*k candidates per
+    row."""
+    rows, vocab = scores.shape
+    token_ids = torch.arange(vocab, device=scores.device, dtype=torch.int32)
+    result = scores.new_empty((rows, k))
+    indices = scores.new_empty((rows, k), dtype=torch.long)
+    block_rows = min(32, max(1, (8 << 20) // vocab))
+    for start in range(0, rows, block_rows):
+        block = scores[start:start + block_rows]
+        values, ids = block.topk(k)
+        cutoff = values[:, -1:]
+
+        def tied(x):
+            return (x == cutoff) | (x.isnan() & cutoff.isnan())
+
+        # Strictly higher scores are all present in topk, but the cutoff plateau
+        # can be arbitrarily wide. Pick its k smallest IDs without sorting vocab.
+        boundary = torch.where(tied(block), token_ids, vocab).topk(k, largest=False, sorted=False).values
+        pool = torch.cat((ids.masked_fill(tied(values), vocab), boundary), 1).sort(1).values
+        candidates = block.gather(1, pool.clamp_max(vocab - 1)).masked_fill_(pool == vocab, -float('inf'))
+        # Pool is in ID order; invalid slots sort last even when cutoff is -inf.
+        order = torch.argsort(candidates, dim=1, descending=True, stable=True)[:, :k]
+        best = pool.gather(1, order)
+        indices[start:start + block_rows] = best
+        result[start:start + block_rows] = block.gather(1, best)
+    return result, indices
+
+
+def _top_logprobs(scores: torch.Tensor, k: int):
+    """Rank returned BI candidates by score descending, then token ID
+    ascending."""
+    from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+    if k <= 1 or not is_batch_invariant_policy_enabled():
+        return _torch_topk(scores, k)
+    # Large input-scoring batches benefit; small decode batches keep the cheaper sort.
+    if (scores.is_cuda and scores.dtype == torch.float32 and scores.size(0) >= 16
+            and scores.size(1) >= 131072 and k <= 10):
+        return _threshold_top_logprobs(scores, k)
+    # Input scoring can have thousands of token rows. Bound full-vocabulary
+    # sort temporaries instead of keeping an int64 permutation for every row.
+    rows_per_block = max(1, (1 << 20) // max(1, scores.size(-1)))
+    if scores.size(0) <= rows_per_block:
+        values, indices = torch.sort(scores, dim=-1, descending=True, stable=True)
+        return values.narrow(-1, 0, k), indices.narrow(-1, 0, k)
+    values = scores.new_empty((scores.size(0), k))
+    indices = scores.new_empty(values.shape, dtype=torch.long)
+    for start in range(0, scores.size(0), rows_per_block):
+        block = scores[start:start + rows_per_block]
+        order = torch.argsort(block, dim=-1, descending=True, stable=True).narrow(-1, 0, k)
+        indices[start:start + rows_per_block] = order
+        values[start:start + rows_per_block] = block.gather(-1, order)
+    return values, indices
 
 
 class FusedLogitsProcessor:
@@ -418,6 +560,8 @@ class FusedLogitsProcessor:
             self.guided_decoding_manager.accept_token(processor, int(token))
 
     async def accept_guided_tokens(self, next_token_ids: torch.Tensor):
+        """Advance active guided-decoding processors with the tokens actually
+        selected."""
         if self.guided_decoding_manager and self.guided_processors:
             ready_event = None
             if next_token_ids.is_cuda:
@@ -462,7 +606,8 @@ class FusedLogitsProcessor:
 
         if apply_custom_processors and any(custom_logits_processors):
             await self._wait_stream_once()
-            scores = _apply_custom_logits_processors(custom_logits_processors, all_ids, scores)
+            scores = _apply_custom_logits_processors(custom_logits_processors, all_ids, scores,
+                                                     sampling_inputs.all_lengths)
 
         repetition_penalty = sampling_inputs.repetition_penalty
         if repetition_penalty is not None:
@@ -503,12 +648,20 @@ class FusedLogitsProcessor:
         return scores, logprobs
 
     def _filter_sorted_logits(self, logits: torch.Tensor):
-        """Shared top-k/top-p/min-p policy for sampling and verification."""
+        """Use a request-independent candidate order/width under BI."""
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         sampling_inputs = self.sampling_inputs
         max_topk = sampling_inputs.max_top_k
         top_k = sampling_inputs.top_k
-        # Sorting is only needed when the full vocabulary can be sampled.
-        if max_topk <= 0:
+        if is_batch_invariant_policy_enabled():
+            # Vocabulary order breaks ties; full width keeps every row's reduction tree fixed.
+            scores, indices = logits.sort(dim=1, descending=True, stable=True)
+            if top_k is None and max_topk > 0:
+                scores.masked_fill_(torch.arange(scores.size(1), device=scores.device)[None] >= max_topk,
+                                    -float('inf'))
+            if top_k is not None:
+                top_k = torch.where(top_k <= 0, scores.size(1), top_k)
+        elif max_topk <= 0:
             scores, indices = logits.sort(1, descending=True)
             if top_k is not None:
                 top_k = torch.masked_fill(top_k, top_k <= 0, scores.size(1))
@@ -517,10 +670,24 @@ class FusedLogitsProcessor:
         if top_k is not None:
             scores = _filter_topk_sorted_(scores, top_k)
         if sampling_inputs.top_p is not None:
-            scores = _filter_topp_sorted_(scores, sampling_inputs.top_p)
+            scores = _filter_topp_sorted_(scores, sampling_inputs.top_p, max_top_k=max_topk)
         if sampling_inputs.min_p is not None:
             scores = _filter_minp_sorted_(scores, sampling_inputs.min_p)
         return scores, indices
+
+    @torch.inference_mode()
+    def get_probs(self, logits: torch.Tensor):
+        """The shared AR/spec target distribution, in stable candidate
+        order."""
+        scores, indices = self._filter_sorted_logits(logits)
+        return scores.softmax(1, dtype=torch.float32), indices
+
+    @torch.inference_mode()
+    def filter_probs(self, logits: torch.Tensor):
+        """Return the same normalized distribution in original vocabulary
+        order."""
+        probs, indices = self.get_probs(logits)
+        return torch.zeros_like(logits, dtype=torch.float32).scatter_(1, indices, probs)
 
     @torch.inference_mode()
     def filter_logits(self, logits: torch.Tensor):
@@ -541,6 +708,14 @@ class FusedLogitsProcessor:
         sampling_inputs = self.sampling_inputs
         if sampling_inputs.max_top_k == 1:
             return logits.argmax(-1)
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled():
+            probs, indices = self.get_probs(logits)
+            sampled = _multinomial_sampling(probs, sampling_inputs.random_seeds,
+                                            sampling_inputs.random_offsets, indices)
+            if sampling_inputs.has_greedy and sampling_inputs.top_k is not None:
+                sampled = torch.where(sampling_inputs.top_k == 1, logits.argmax(-1), sampled)
+            return sampled
         scores, indices = self._filter_sorted_logits(logits)
         output = _multinomial_sampling(scores.softmax(1), sampling_inputs.random_seeds,
                                        sampling_inputs.random_offsets, indices)
@@ -560,13 +735,14 @@ class FusedLogitsProcessor:
         logprobs = raw_logprobs.gather(-1, indices)
         num_logprobs = self.sampling_inputs.max_num_logprobs
         if num_logprobs > 0:
-            topk_logprobs, topk_indices = _torch_topk(raw_logprobs, num_logprobs, dim=-1)
+            topk_logprobs, topk_indices = _top_logprobs(raw_logprobs, num_logprobs)
             logprobs = torch.cat([logprobs, topk_logprobs], dim=-1)
             indices = torch.cat([indices, topk_indices], dim=-1)
 
         return logprobs, indices.to(torch.int32)
 
     def cleanup_sessions(self, session_ids: list[int]):
+        """Discard guided-decoding state for sessions that have finished."""
         if self.guided_decoding_manager:
             for session_id in session_ids:
                 self.guided_decoding_manager.remove_processor(session_id)

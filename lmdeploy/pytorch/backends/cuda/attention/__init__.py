@@ -106,6 +106,11 @@ def _build_paged_attention(spec: PagedAttentionBuildSpec) -> TritonAttentionImpl
     )
     enable_fa3 = _enable_fa3(spec.alibi, spec.learnable_sink, spec.block_sparse_size, spec.head_dim)
 
+    from ..batch_invariant import is_batch_invariant_policy_enabled
+    if is_batch_invariant_policy_enabled() and not spec.use_flash_mla and not enable_fa3:
+        raise RuntimeError('enable_batch_invariant requires FA3 for non-MLA attention '
+                           '(no ALiBi/sink/block sparse, head_dim <= 256).')
+
     if spec.use_flash_mla is True:
         if spec.mla_index_topk is not None:
             if _envs.sparse_mla_backend == 'tilelang':

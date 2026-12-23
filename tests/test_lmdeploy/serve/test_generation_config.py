@@ -360,3 +360,18 @@ def test_completion_request_sampling_merge():
     gen_config = build_generation_config(request, {'temperature': 0.9})
     assert gen_config.temperature == 0.9
     assert gen_config.top_k == _DEFAULTS.top_k
+
+
+def test_declared_seed_alias_overrides_server_default():
+    from lmdeploy.serve.anthropic.protocol import MessagesRequest
+    factories = [lambda **kw: GenerateReqInput(input_ids=[1, 2], **kw),
+                 lambda **kw: ChatCompletionRequest(model='test', messages=[], input_ids=[1, 2], **kw),
+                 lambda **kw: MessagesRequest(model='test', max_tokens=8, input_ids=[1, 2], **kw)]
+    for make in factories:
+        for seed in [0, 42, 2**63 + 1]:
+            request = make(seed=seed)
+            assert extract_request_gen_config(request)['random_seed'] == seed
+            assert build_generation_config(request, {'random_seed': 99}).random_seed == seed
+        assert build_generation_config(make(), {'random_seed': 99}).random_seed == 99
+        assert build_generation_config(make(seed=None), {'random_seed': 99}).random_seed == 99
+    assert extract_request_gen_config(_RequestWithExtraAllow(seed=42)) == {}

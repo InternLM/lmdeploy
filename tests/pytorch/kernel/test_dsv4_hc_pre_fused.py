@@ -7,6 +7,73 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA requ
 ROWS = [1, 2, 32, 33, 64, 65]
 
 
+@pytest.mark.parametrize('rows', [127, 128, 129, 255, 256, 257, 384, 2048])
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_grouped_prefetch_matches_fallback_and_replays(rows, dtype, monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_pre_fused as kernels
+
+    if kernels._get_grouped_project_kernel(torch.cuda.current_device()) is None:
+        pytest.skip('grouped prefetch requires supported Gluon on SM90')
+    x = torch.randn(1, rows, 16384, device='cuda', dtype=dtype)
+    weight = torch.randn(16384, 24, device='cuda') * .01
+
+    def reference():
+        with monkeypatch.context() as patch:
+            patch.setattr(kernels, '_get_grouped_project_kernel', lambda _: None)
+            return kernels.hc_project_mixes(x, weight)
+
+    for pattern in ('random', 'cancellation', 'nonfinite'):
+        if pattern == 'cancellation':
+            x[..., ::4], x[..., 1::4], x[..., 2::4], x[..., 3::4] = 65536., 1., -65536., -.5
+        elif pattern == 'nonfinite':
+            x[0, 0, 0], x[0, 0, 1] = float('nan'), float('inf')
+        expected = reference()
+        actual = kernels.hc_project_mixes(x, weight)
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        a = kernels.hc_scale_mixes(actual, x, 1e-5)
+        b = kernels.hc_scale_mixes(expected, x, 1e-5)
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    x.normal_()
+    for _ in range(3):
+        kernels.hc_project_mixes(x, weight)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = kernels.hc_project_mixes(x, weight)
+    for _ in range(3):
+        x.mul_(.5).add_(.125)
+        weight.mul_(-.5).add_(.001)
+        graph.replay()
+        assert torch.equal(captured.view(torch.uint8), reference().view(torch.uint8))
+    graph.reset()
+
+
+@pytest.mark.parametrize('version', ['3.5.0', '3.8.0', 'invalid'])
+def test_grouped_prefetch_version_fallback(version, monkeypatch):
+    import triton
+
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_pre_fused as kernels
+
+    kernels._get_grouped_project_kernel.cache_clear()
+    monkeypatch.setattr(triton, '__version__', version)
+    try:
+        assert kernels._get_grouped_project_kernel(0) is None
+    finally:
+        kernels._get_grouped_project_kernel.cache_clear()
+
+
+def test_grouped_prefetch_architecture_fallback(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_pre_fused as kernels
+
+    kernels._get_grouped_project_kernel.cache_clear()
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda _: (8, 0))
+    try:
+        assert kernels._get_grouped_project_kernel(0) is None
+    finally:
+        kernels._get_grouped_project_kernel.cache_clear()
+
+
 @pytest.fixture(autouse=True)
 def seed_and_disable_tf32():
     torch.manual_seed(5027)
@@ -109,6 +176,7 @@ def test_scale_mixes_boundary_and_graph_updates(rows, eps):
 @pytest.mark.parametrize('cached_fp32', [False, True])
 @torch.inference_mode()
 def test_prepared_projection_reload_preserves_graph(rows, cached_fp32):
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_pre_fused as kernels
     from lmdeploy.pytorch.models.glm5_next import Glm5NextDecoderLayer
     from lmdeploy.pytorch.nn import HcPrePost, rms_scale
 
@@ -149,8 +217,17 @@ def test_prepared_projection_reload_preserves_graph(rows, cached_fp32):
             projected = layer.hc_prepost.impl.try_project_mixes(flat, getattr(layer, f'hc_{kind}_projection'))
             assert (projected is not None) == (rows <= 32)
             if projected is not None:
-                torch.testing.assert_close(projected, mixes, atol=0, rtol=0)
-            mixes = rms_scale(mixes, flat, eps=1e-6)
+                # cuBLAS changes its tree with workspace settings. Use the
+                # canonical ordered tree and fresh source weights for reload.
+                partials = torch.empty((rows, 128, 32), device=flat.device)
+                mixes = torch.empty_like(projected)
+                kernels._hc_project_partial_kernel[(rows, 128)](
+                    flat, fn.t().contiguous(), partials, num_warps=1)
+                kernels._hc_project_reduce_kernel[(rows,)](
+                    partials, mixes, num_warps=1, enable_fp_fusion=False)
+                assert torch.equal(projected.view(torch.uint8), mixes.view(torch.uint8))
+            scaled = layer.hc_prepost.impl.try_scale_mixes(mixes, flat, 1e-6)
+            mixes = scaled if scaled is not None else rms_scale(mixes, flat, eps=1e-6)
             _assert_exact(actual, _unfused_pre(x, mixes, scale, base, weight, 20, 1e-6))
 
     check(run())
@@ -320,3 +397,89 @@ def test_deepseek_v4_shared_mhc_dispatch(monkeypatch):
         return value
 
     torch.testing.assert_close(run(True), run(False), rtol=0.016, atol=2e-5)
+@pytest.mark.parametrize('rows', [1, 32, 33, 64, 65, 128, 384, 2048])
+@pytest.mark.parametrize('cached_fp32', [False, True])
+@torch.inference_mode()
+def test_bi_native_input_preserves_fp32_contract(rows, cached_fp32, monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import batch_invariant
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_pre_fused as kernels
+    from lmdeploy.pytorch.nn import HcPrePost
+
+    monkeypatch.setattr(batch_invariant, '_BATCH_INVARIANT_POLICY_ENABLED', True)
+    layer = HcPrePost(4, avoid_gemv=True)
+    if not layer.impl._gluon:
+        pytest.skip('native projection and scaling require supported Gluon')
+    x = torch.randn(1, rows, 4, 4096, device='cuda', dtype=torch.bfloat16)
+    weight = torch.randn(16384, 24, device='cuda') * .01
+    fn = weight.t().contiguous()
+    scale = torch.full((3,), .2, device='cuda')
+    base = torch.zeros(24, device='cuda')
+    norm = torch.ones(4096, device='cuda', dtype=torch.bfloat16)
+    hint = x.float() if cached_fp32 else None
+    calls = []
+    original = layer.impl.try_project_mixes
+
+    def record(value, projection):
+        calls.append(value.dtype)
+        return original(value, projection)
+
+    monkeypatch.setattr(layer.impl, 'try_project_mixes', record)
+
+    def run():
+        return layer.pre(x, fn, scale, base, 1e-6, norm_weight=norm,
+                         x_fp32=hint, projection_weight=weight)
+
+    def reference():
+        flat = x.flatten(2).float()
+        mixes = kernels.hc_project_mixes(flat, weight)
+        scaled = kernels.hc_scale_mixes(mixes, flat, 1e-6)
+        native = kernels.hc_project_mixes(x.flatten(2), weight)
+        assert torch.equal(mixes.view(torch.uint8), native.view(torch.uint8))
+        assert torch.equal(scaled.view(torch.uint8),
+                           kernels.hc_scale_mixes(native, x.flatten(2), 1e-6).view(torch.uint8))
+        return layer.impl.pre(x, scaled, scale, base, x.dtype, norm_weight=norm)
+
+    for pattern in ['random', 'cancellation']:
+        if pattern == 'cancellation':
+            x[..., ::4] = 256
+            x[..., 1::4] = 1
+            x[..., 2::4] = -256
+            x[..., 3::4] = -.5
+            if hint is not None:
+                hint.copy_(x)
+        calls.clear()
+        actual = run()
+        assert calls == [torch.float32 if cached_fp32 else torch.bfloat16]
+        for value, expected in zip(actual, reference()):
+            assert torch.equal(value.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = run()
+    for _ in range(2):
+        x.normal_()
+        weight.normal_(std=.01)
+        if hint is not None:
+            hint.copy_(x)
+        graph.replay()
+        for value, expected in zip(outputs, reference()):
+            assert torch.equal(value.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+
+def test_native_input_is_bi_and_gluon_only(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import batch_invariant
+    from lmdeploy.pytorch.backends.cuda.hc_prepost import TritonHCPrePostImpl
+
+    x = torch.randn(1, 33, 16384, device='cuda', dtype=torch.bfloat16)
+    w = torch.randn(16384, 24, device='cuda')
+    mixes = torch.randn(1, 33, 24, device='cuda')
+    monkeypatch.setattr(batch_invariant, '_BATCH_INVARIANT_POLICY_ENABLED', False)
+    off = TritonHCPrePostImpl(4, 20, 1e-6)
+    assert off.try_project_mixes(x, w) is None
+    assert off.try_scale_mixes(mixes, x, 1e-6) is None
+    monkeypatch.setattr(batch_invariant, '_BATCH_INVARIANT_POLICY_ENABLED', True)
+    no_gluon = TritonHCPrePostImpl(4, 20, 1e-6)
+    no_gluon._gluon = False
+    assert no_gluon.try_project_mixes(x, w) is None
+    assert no_gluon.try_scale_mixes(mixes, x, 1e-6) is None
+    assert off.try_project_mixes(x[..., ::2], w) is None

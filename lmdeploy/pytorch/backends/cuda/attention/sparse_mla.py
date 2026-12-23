@@ -8,6 +8,7 @@ import torch
 from lmdeploy.pytorch import envs
 from lmdeploy.utils import get_logger
 
+from ..batch_invariant import allow_dense_dsa_prefill, is_batch_invariant_policy_enabled
 from .default import TritonAttentionMetadata
 from .mla import FlashMLAAttentionMetaBuilder, FlashMLAImpl
 
@@ -193,6 +194,10 @@ class FlashMLASparseImpl(FlashMLAImpl):
         indices = self.index_mapper.map_flat_prefill(nsa_indices,
                                                      attn_metadata.q_seqlens,
                                                      attn_metadata.cu_seqlens_k, index_alignment=128)
+        lengths = getattr(attn_metadata, 'sparse_valid_lengths', None)
+        if (lengths is not None and self.dcp_world_size == 1
+                and _supports_topk_length(self._get_flash_mla_sparse_fwd())):
+            return self._flash_mla_sparse_forward(query, flatten_k, indices, topk_length=lengths[:query.size(0)])
         return self._flash_mla_sparse_forward(query, flatten_k, indices)
 
     def _prefill_sparse_partition(
@@ -388,7 +393,8 @@ class FlashMLASparseImpl(FlashMLAImpl):
                          v_scales_zeros: torch.Tensor = None,
                          current_key: torch.Tensor = None) -> torch.Tensor:
         """Forward pass for sparse MLA prefill."""
-        if not envs.mla_disable_dense_prefill and attn_metadata.max_kv_seqlen <= self.mla_index_topk:
+        if (allow_dense_dsa_prefill()
+                and attn_metadata.max_kv_seqlen <= self.mla_index_topk):
             # Top-k contains every valid key, so dense attention is equivalent
             # and avoids sparse index mapping and kernel overhead.
             return super()._forward_prefill(query,
@@ -503,9 +509,9 @@ class TileLangSparseMLAImpl(FlashMLASparseImpl):
 
 def build_sparse_decode_impl(**kwargs):
     """Build a FlashMLA-compatible sparse decode implementation."""
-    from lmdeploy.pytorch import envs
 
-    if envs.sparse_mla_backend == 'flashinfer':
+    # BI retains its verified FlashMLA path; the FlashInfer opt-in has no BI contract.
+    if envs.sparse_mla_backend == 'flashinfer' and not is_batch_invariant_policy_enabled():
         from .flashinfer_sparse import FlashInferSparseMLAImpl
         return FlashInferSparseMLAImpl(**kwargs)
     return FlashMLASparseImpl(**kwargs)

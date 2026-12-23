@@ -786,6 +786,15 @@ class ArgumentHelper:
             'Use checkpoint-engine IPC to load weights, then wake kv_cache explicitly.')
 
     @staticmethod
+    def enable_batch_invariant(parser):
+        """Add argument enable_batch_invariant to parser."""
+
+        return parser.add_argument('--enable-batch-invariant',
+                                   action='store_true',
+                                   default=False,
+                                   help='Enable batch-invariant inference on NVIDIA Hopper GPUs. Default: off.')
+
+    @staticmethod
     def communicator(parser):
         return parser.add_argument('--communicator',
                                    type=str,

@@ -157,6 +157,7 @@ class TestGlm5NextRoutedExperts:
         model.config = SimpleNamespace(num_hidden_layers=45, num_experts_per_tok=2)
         model.enable_return_routed_experts = True
         backbone = model.model = bare(Glm5NextModel)
+        backbone.enable_batch_invariant = False
         backbone.config = SimpleNamespace(hc_mult=4, linear_conv_kernel_dim=4, index_topk=4)
         backbone.layers = nn.ModuleList([ToyBlock() for _ in range(45)])
         for idx, block in enumerate(backbone.layers):

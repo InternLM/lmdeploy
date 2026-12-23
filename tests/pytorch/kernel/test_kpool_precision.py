@@ -112,7 +112,7 @@ def test_model_bf16_selection_matches_cache_precision(
     monkeypatch.setattr(model_module, 'get_dist_manager',
                         lambda: SimpleNamespace(current_context=lambda: context))
     monkeypatch.setattr(model_module, 'kpool_rotate_query', forbidden)
-    attention = SimpleNamespace(indexer=indexer, index_topk=2048, index_kpool=4,
+    attention = SimpleNamespace(indexer=indexer, index_topk=2048, index_kpool=4, enable_batch_invariant=False,
                                 _select_kpool_indices_prefill=select)
     result = model_module.Glm5NextSparseAttention._select_kpool_indices(
         attention, torch.empty(1, 3, 16, dtype=activation_dtype), torch.empty(1, 3, 8, dtype=activation_dtype),

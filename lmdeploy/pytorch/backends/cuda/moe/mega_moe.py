@@ -67,6 +67,8 @@ def _stage_mega_moe(hidden, ids, weights, x, x_sf, route_ids, route_weights, val
 class Sm90MegaMoE:
     """DeepGEMM runner shared by the target model's routed layers."""
 
+    batch_invariant = False
+
     def __init__(self, capacity, group, config, *, adaptive_block_m=False):
         import deep_gemm_mega as provider
 
@@ -153,6 +155,14 @@ class Sm90MegaMoE:
         if context.global_is_decoding():
             return self
         counts = context.dp_meta.dp_token_counts if context.dp_meta is not None else None
+        if self.batch_invariant:
+            # Never let another rank switch a live token to DeepEP arithmetic.
+            if not counts:
+                raise RuntimeError('Batch-invariant MegaMoE requires synchronized EP token counts.')
+            limit = min(self.capacity, context.cache_config.max_prefill_token_num)
+            if max(counts) > limit:
+                raise RuntimeError(f'Batch-invariant MegaMoE got {max(counts)} prefill rows, limit is {limit}.')
+            return self
         if not counts:
             return None
         max_rows = max(counts)
@@ -251,8 +261,14 @@ def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_
     decode_capacity = build_ctx.deep_ep_max_tokens_per_rank
     if decode_capacity > _MAX_WORKSPACE_TOKENS:
         raise ValueError(f'SM90 MegaMoE decode capacity {decode_capacity} exceeds {_MAX_WORKSPACE_TOKENS}.')
-    decode = Sm90MegaMoE(decode_capacity, group, config)
     prefill_capacity = min(build_ctx.max_prefill_token_num, _MAX_WORKSPACE_TOKENS)
+    if build_ctx.enable_batch_invariant:
+        # One workspace and one BLOCK_M hint, even for mixed decode/prefill steps.
+        runner = Sm90MegaMoE(max(decode_capacity, prefill_capacity), group, config)
+        runner.batch_invariant = True
+        logger.info('Batch-invariant SM90 MegaMoE fixed capacity=%d tokens/rank.', runner.capacity)
+        return runner
+    decode = Sm90MegaMoE(decode_capacity, group, config)
     if prefill_capacity > decode.capacity:
         decode.prefill_runner = Sm90MegaMoE(prefill_capacity, group, config, adaptive_block_m=True)
     logger.info('SM90 MegaMoE decode capacity=%d, prefill capacity=%d, configured prefill limit=%d tokens/rank.',

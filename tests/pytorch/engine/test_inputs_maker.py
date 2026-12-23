@@ -1051,7 +1051,7 @@ def test_long_context_inputs_carry_next_prompt_token_for_mtp():
                           mrope_pos_ids=np.arange(27).reshape(9, 3))
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
     maker.compact_state_manager = None
-    maker.config = SimpleNamespace(is_ssm=True, use_mrope=True)
+    maker.config = SimpleNamespace(is_ssm=True, use_mrope=True, enable_batch_invariant=False)
     maker.spec_decoding = True
     maker.scheduler = SimpleNamespace(get_block_tables=lambda seqs: [np.array([2, 3, 4])])
     maker.executor = SimpleNamespace(device_type='cuda')
@@ -2257,3 +2257,69 @@ def test_dp_feedback_across_prefetched_poll_and_idle_peer(peer_did_work):
     asyncio.run(loop._main_loop_try_send_next_inputs())
     assert maker._next_dp_round is None
     assert loop._prefill_stall is None
+
+
+@pytest.mark.parametrize('role,bi,retained,stops,other,expected', [
+    (EngineRole.Prefill, False, True, True, False, ['prefetch', 'output', 'apply']),
+    (EngineRole.Hybrid, True, False, True, False, ['prefetch', 'output', 'apply']),
+    (EngineRole.Decode, True, True, True, False, ['output', 'apply']),
+    (EngineRole.Hybrid, True, True, True, False, ['prefetch', 'output', 'apply']),
+    (EngineRole.Prefill, True, True, True, False, ['output', 'apply']),
+    (EngineRole.Prefill, True, True, False, False, ['output', 'apply', 'prefetch']),
+    (EngineRole.Prefill, True, True, True, True, ['output', 'apply', 'prefetch']),
+])
+def test_only_pd_handoff_waits_for_confirmation(role, bi, retained, stops, other, expected):
+    from lmdeploy.pytorch.messages import MessageStatus
+
+    seq = SimpleNamespace(preserve_cache=retained, _seq_meta=SimpleNamespace(enable_batch_invariant=bi),
+                          status=MessageStatus.RUNNING)
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.config = EngineLoopConfig(role=role)
+    loop.scheduler = SimpleNamespace(num_running=lambda: int(seq.status == MessageStatus.RUNNING) + int(other))
+    loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
+    loop.state_checkpoints = SimpleNamespace(finish_forward_dispatch=lambda *a, **kw: None,
+                                            unpin_saves=lambda *_: None)
+    calls = []
+
+    async def output():
+        calls.append('output')
+
+    async def prefetch():
+        calls.append('prefetch')
+        return None, None
+
+    def apply(*args):
+        calls.append('apply')
+        if stops:
+            seq.status = MessageStatus.TO_BE_MIGRATED
+
+    loop.executor = SimpleNamespace(get_output_async=output)
+    loop._prefetch_next_inputs = prefetch
+    loop._finish_forward_output = apply
+    packet = dict(inputs=SimpleNamespace(ssm_prefill_meta=None), delta=None, cache_inputs=None)
+    asyncio.run(loop._main_loop_get_outputs([seq], packet))
+    assert calls == expected
+
+
+@pytest.mark.parametrize('prior,keep,expected', [(0, (), []), (0, (1,), [1]), (1, (), [0]), (1, (1,), [0, 2])])
+def test_scoring_rows_are_not_retained_in_worker_decode_order(prior, keep, expected):
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
+    from lmdeploy.pytorch.model_inputs import ModelInputs
+    from lmdeploy.pytorch.strategies.ar.model_agent import ARStoppingCriteria
+    from lmdeploy.pytorch.strategies.ar.step_inputs import ARStepInputs
+
+    n = prior + 2
+    ids = torch.arange(n)
+    worker = ARStepInputs(model_inputs=ModelInputs(input_ids=ids[None], seq_length=torch.ones_like(ids),
+                                                   history_lengths=ids, block_offsets=ids[:, None], is_decoding=True,
+                                                   num_ignored_history=ids * 0, max_q_seqlen=1, max_kv_seqlen=n,
+                                                   sum_kv_seqlen=n * (n + 1) // 2),
+                          stopping_criteria=ARStoppingCriteria(num_appendable_ids=ids + 17),
+                          sampling_delta=SamplingInputsDelta(num_ignore_eos=ids + 42))
+    worker.retain_prefill_rows(2, keep)
+    if not expected:
+        assert worker.model_inputs is worker.stopping_criteria is worker.sampling_delta is None
+    else:
+        assert worker.model_inputs.input_ids.tolist() == [expected]
+        assert worker.stopping_criteria.num_appendable_ids.tolist() == [i + 17 for i in expected]
+        assert worker.sampling_delta.num_ignore_eos.tolist() == [i + 42 for i in expected]

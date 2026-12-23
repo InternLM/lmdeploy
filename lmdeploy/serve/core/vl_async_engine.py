@@ -25,6 +25,10 @@ class VLAsyncEngine(AsyncEngine):
         from lmdeploy.vl.engine import ImageEncoder
 
         if backend == 'pytorch':
+            from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
+            if backend_config is None:
+                backend_config = PytorchEngineConfig()
+            ConfigBuilder.prepare_cuda_mode(backend_config)
             try_import_deeplink(backend_config.device_type)
         self.vl_encoder = ImageEncoder(model_path,
                                        backend,

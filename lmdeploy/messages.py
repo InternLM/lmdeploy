@@ -478,11 +478,22 @@ class TurbomindEngineConfig:
             'invalid moe_a2a_backend'
 
 
-def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str | None, *,
-                                    moe_tp_size: int | None) -> None:
+def valid_dp_ep_layout(dp: int, ep: int, attn_tp: int | None, mlp_tp: int) -> bool:
+    """Attention groups partition EP ranks; dense groups may span whole
+    attention groups."""
+    if dp <= 1 or ep not in (4, 8) or ep % dp:
+        return False
+    width = ep // dp
+    return (attn_tp in (None, width) and mlp_tp > 0 and ep % mlp_tp == 0
+            and (mlp_tp == 1 or mlp_tp % width == 0))
+
+
+def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int | None, device_type: str | None, *,
+                                    mlp_tp: int = 1, moe_tp_size: int | None) -> None:
     """Validate the requested or resolved SM90 MegaMoE topology."""
-    if device_type != 'cuda' or (dp, ep, tp) not in ((4, 4, 1), (8, 8, 1)):
-        raise ValueError('SM90 MegaMoE requires CUDA and either DP4 + EP4 + TP1 or DP8 + EP8 + TP1.')
+    if device_type != 'cuda' or not valid_dp_ep_layout(dp, ep, tp, mlp_tp):
+        raise ValueError('SM90 MegaMoE requires CUDA and EP4 or EP8 with DP > 1, DP * attention TP = EP, '
+                         'and compatible dense TP.')
     # EP partitions whole routed experts. Their FP8 scales cannot be TP-sharded.
     if moe_tp_size not in (None, 1):
         raise ValueError('SM90 MegaMoE requires moe_tp_size=1 for unsharded routed experts.')
@@ -562,6 +573,8 @@ class PytorchEngineConfig:
             16, and 32. Default 16.
         device_type: The inference device type, options ['cuda']
         eager_mode: Enable "eager" mode or not
+        enable_batch_invariant: Keep logits independent of batch composition
+            on NVIDIA Hopper GPUs. Defaults to False.
         custom_module_map: nn module map customized by users. Once
             provided, the original nn modules of the model will be
             substituted by the mapping ones
@@ -582,11 +595,8 @@ class PytorchEngineConfig:
         enable_microbatch: enable microbatch for specified model
         enable_eplb: enable eplb for specified model
         moe_backend: Routed MoE backend for GLM-5.3-Flash on SM90.
-            DeepGEMM MegaMoE supports TP1 with DP4 + EP4 or DP8 + EP8 on one node.
-            Keep moe_tp_size unset or set it to 1. All participating GPUs need
-            mutual CUDA peer access. DP4 was tested on four H200 GPUs (141 GB each).
-            It places 72 routed experts per GPU, twice as many as DP8. Size the KV
-            cache for the available memory.
+            DeepGEMM MegaMoE requires mutual GPU peer access on one node
+            and unsharded routed experts (moe_tp_size=1).
         enable_metrics: enable metrics system
         role: role of engin, options: ['Hybrid', 'Prefill',
             'Decode']. Default to `EngineRole.Hybrid`.
@@ -646,6 +656,7 @@ class PytorchEngineConfig:
     replayssm_buffer_len: int = 16
     device_type: str = 'cuda'
     eager_mode: bool = False
+    enable_batch_invariant: bool = False
     custom_module_map: dict[str, str] = None
     download_dir: str = None
     model_loader_extra_config: dict[str, Any] | None = field(default=None, kw_only=True)
@@ -684,8 +695,8 @@ class PytorchEngineConfig:
         if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
             raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
         if self.moe_backend != 'default':
-            validate_sm90_mega_moe_topology(self.dp, self.ep, self.tp, self.device_type,
-                                            moe_tp_size=self.moe_tp_size)
+            validate_sm90_mega_moe_topology(self.dp, self.ep, self.attn_tp_size, self.device_type,
+                                            mlp_tp=self.mlp_tp_size or self.tp, moe_tp_size=self.moe_tp_size)
         if self.kernel_block_size == -1:
             self.kernel_block_size = self.block_size
         assert self.dtype in ['auto', 'float16', 'bfloat16']
@@ -718,6 +729,8 @@ class PytorchEngineConfig:
         except ValueError as e:
             raise ValueError(f'invalid quant_policy: {self.quant_policy}') from e
         assert self.device_type in ['cuda', 'ascend', 'maca', 'camb'], (f'invalid device_type: {self.device_type}')
+        if self.enable_batch_invariant and self.device_type != 'cuda':
+            raise ValueError('enable_batch_invariant is currently supported only for CUDA backend.')
         assert self.kernel_block_size >= 16 and \
                (self.kernel_block_size & (self.kernel_block_size - 1)) == 0, \
                f'kernel_block_size must be >= 16 and a power of 2, but got {self.kernel_block_size}'

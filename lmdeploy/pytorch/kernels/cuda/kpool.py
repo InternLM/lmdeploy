@@ -363,17 +363,21 @@ def rotate_kpool_query(query: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
-def _compress_kpool_kernel(K, S, A, O, Scale, Valid, HAS_VALID: tl.constexpr, WIDTH: tl.constexpr, POOL: tl.constexpr,
+def _compress_kpool_kernel(K, S, A, O, Scale, Valid, DecodeMask, HAS_VALID: tl.constexpr,
+                    HAS_DECODE_MASK: tl.constexpr, WIDTH: tl.constexpr, POOL: tl.constexpr,
                     ONLINE: tl.constexpr, ROUND: tl.constexpr, LEVELS: tl.constexpr, BF16: tl.constexpr = False):
     row = tl.program_id(0)
     if HAS_VALID:
         if not tl.load(Valid + row):
             return
+    online = ONLINE
+    if HAS_DECODE_MASK:
+        online = ONLINE & ~tl.load(DecodeMask + row)
     d = tl.arange(0, WIDTH)
     maximum = tl.full((WIDTH,), -float('inf'), tl.float32)
     denominator = tl.full((WIDTH,), 0, tl.float32)
     accumulator = tl.full((WIDTH,), 0, tl.float32)
-    if not ONLINE:
+    if not online:
         for slot in tl.static_range(POOL):
             score = tl.load(S + (row * POOL + slot) * WIDTH + d).to(tl.float32)
             score += tl.load(A + slot * WIDTH + d).to(tl.float32)
@@ -381,7 +385,7 @@ def _compress_kpool_kernel(K, S, A, O, Scale, Valid, HAS_VALID: tl.constexpr, WI
     for slot in tl.static_range(POOL):
         score = tl.load(S + (row * POOL + slot) * WIDTH + d).to(tl.float32)
         score += tl.load(A + slot * WIDTH + d).to(tl.float32)
-        if ONLINE:
+        if online:
             new_maximum = tl.maximum(maximum, score)
             rescale = libdevice.exp(maximum - new_maximum)
             denominator = denominator * rescale
@@ -408,7 +412,8 @@ def _compress_kpool_kernel(K, S, A, O, Scale, Valid, HAS_VALID: tl.constexpr, WI
 def compress_kpool(keys: torch.Tensor, scores: torch.Tensor, ape: torch.Tensor,
                    *, mode: str, round_scale: bool,
                    valid: torch.Tensor | None = None,
-                   out_dtype: torch.dtype = torch.float8_e4m3fn) -> tuple[torch.Tensor, torch.Tensor]:
+                   out_dtype: torch.dtype = torch.float8_e4m3fn,
+                   decode_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Compress pools to unrotated BF16 or rotated, block-quantized FP8.
 
     The online/two-pass reduction order and both BF16 round trips match the reference KPool operation. Precise libdevice
@@ -422,6 +427,10 @@ def compress_kpool(keys: torch.Tensor, scores: torch.Tensor, ape: torch.Tensor,
     if keys.ndim != 3 or scores.shape != keys.shape or ape.shape != keys.shape[1:]:
         raise ValueError('Expected matching [groups, pool, width] keys/scores and [pool, width] APE.')
     groups, pool, width = keys.shape
+    if decode_mask is not None:
+        if decode_mask.shape != (groups,) or decode_mask.dtype != torch.bool or decode_mask.device != keys.device:
+            raise ValueError('Decode mask must be a boolean per-group tensor on the compute device.')
+        decode_mask = decode_mask.contiguous()
     if valid is not None and (valid.shape != (groups,) or valid.dtype != torch.bool or valid.device != keys.device):
         raise ValueError('Expected a boolean validity mask with one entry per pool on the same device.')
     if valid is not None:
@@ -432,7 +441,8 @@ def compress_kpool(keys: torch.Tensor, scores: torch.Tensor, ape: torch.Tensor,
     scale = torch.empty(groups, 1, device=keys.device, dtype=torch.float32)
     if groups:
         _compress_kpool_kernel[(groups,)](
-            keys.contiguous(), scores.contiguous(), ape.contiguous(), out, scale, valid, valid is not None, width, pool,
+            keys.contiguous(), scores.contiguous(), ape.contiguous(), out, scale, valid,
+            decode_mask, valid is not None, decode_mask is not None, width, pool,
             mode == 'extend', round_scale, width.bit_length() - 1, out_dtype == torch.bfloat16,
             num_warps=4, enable_fp_fusion=False)
     return out, scale
@@ -696,3 +706,61 @@ def prepare_kpool_decode_metadata(q_seqlens, kv_seqlens, block_offsets, rows,
         q_seqlens, kv_seqlens, block_offsets, seq, groups, context, schedule_lengths,
         table, rows // batch, pool_size, pages, page_step, *block_offsets.stride(), 256, num_warps=4)
     return seq, groups, context, schedule_lengths, table
+
+
+@triton.jit(do_not_specialize=['num_tokens'])
+def _project_kpool_head_gate_kernel(
+    Hidden, Weight, Out, num_tokens,
+    HEADS: tl.constexpr, WIDTH: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    heads = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    dims = tl.arange(0, 32)
+    acc = tl.full((BLOCK_M, BLOCK_N), 0, tl.float32)
+    # Output tiling may vary; every output retains the same IEEE K32 dot sequence.
+    for block in range(tl.cdiv(WIDTH, 32)):
+        k = block * 32 + dims
+        x = tl.load(Hidden + rows[:, None] * WIDTH + k[None, :],
+                    (rows[:, None] < num_tokens) & (k[None, :] < WIDTH), 0).to(tl.float32)
+        w = tl.load(Weight + heads[None, :] * WIDTH + k[:, None],
+                    (heads[None, :] < HEADS) & (k[:, None] < WIDTH), 0)
+        acc = tl.dot(x, w, acc, input_precision='ieee')
+    tl.store(Out + rows[:, None] * HEADS + heads[None, :], acc,
+             (rows[:, None] < num_tokens) & (heads[None, :] < HEADS))
+
+
+@triton.jit(do_not_specialize=['num_tokens'],
+            do_not_specialize_on_alignment=['Hidden', 'Weight', 'Out'])
+def _project_kpool_head_gate_pairwise_kernel(
+    Hidden, Weight, Out, num_tokens,
+    WIDTH: tl.constexpr, HEADS: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    dims = tl.arange(0, BLOCK_K)
+    x = tl.load(Hidden + row * WIDTH + dims, dims < WIDTH, 0).to(tl.float32)
+    w = tl.load(Weight + head * WIDTH + dims, dims < WIDTH, 0).to(tl.float32)
+    # Keep one FP32 tree across batches and pointer-alignment specializations.
+    value = tl.sum(x * w, 0)
+    tl.store(Out + row * HEADS + head, value)
+
+
+def project_kpool_head_gate(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Batch-invariant FP32 KPool projection, before the head-count scale.
+
+    The 4096-wide head uses a fixed pairwise tree, not the legacy K32 FMA order.
+    """
+    hidden = hidden.contiguous()
+    weight = weight.contiguous()
+    width = hidden.shape[-1]
+    heads = weight.shape[0]
+    rows = hidden.numel() // width
+    out = torch.empty((*hidden.shape[:-1], heads), device=hidden.device, dtype=torch.float32)
+    if rows:
+        if width == 4096 and heads == 32:
+            _project_kpool_head_gate_pairwise_kernel[(rows, heads)](
+                hidden, weight, out, rows, width, heads, width, num_warps=4, enable_fp_fusion=False)
+        else:
+            _project_kpool_head_gate_kernel[(triton.cdiv(rows, 16), triton.cdiv(heads, 32))](
+                hidden, weight, out, rows, heads, width, 16, 32, num_warps=4, num_stages=1)
+    return out

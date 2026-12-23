@@ -32,6 +32,11 @@ class CudaRouterGemmImpl(RouterGemmImpl):
         """Compute router logits."""
         # Use the cuBLAS output epilogue when BF16 gates require FP32 logits.
         if self.allow_cublas_router_gemm and hidden_states.dtype == weight.dtype == torch.bfloat16:
+            if not torch.compiler.is_compiling():
+                from lmdeploy.pytorch.kernels.cuda.small_m_bf16_linear import try_small_m_bf16_linear
+                output = try_small_m_bf16_linear(hidden_states, weight, out_dtype=torch.float32)
+                if output is not None:
+                    return output
             return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
 
         # Other dtype combinations use the native linear path.

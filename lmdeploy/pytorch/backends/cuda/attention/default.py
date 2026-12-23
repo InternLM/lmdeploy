@@ -62,6 +62,9 @@ class TritonAttentionMetadata(AttentionMetadata):
     dcp_prefix_chunks: tuple[DCPPrefixChunk, ...] = ()
     dcp_prefill_request_ids: torch.Tensor = None
     kernel_metadata: tuple[Any, ...] = ()
+    # Optional exclusive end of each row's valid, ordered prefill indices.
+    # Set by the producer only when every later column is masked.
+    sparse_valid_lengths: torch.Tensor | None = None
 
 
 def build_triton_attention_metadata(attn_meta_cls, step_context,

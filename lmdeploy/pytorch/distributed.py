@@ -504,6 +504,15 @@ def all_reduce(tensor, op=ReduceOp.SUM, group='tp', async_op=False):
     """All reduce."""
     if isinstance(group, str):
         group = get_group(group, 'gpu')
+    # Raw process-group callers (MoE, linear and LoRA) share the TP policy.
+    if tensor.is_floating_point() and op == ReduceOp.SUM and group is not None:
+        ctx = get_dist_manager().current_context()
+        for tp_group in (ctx.attn_tp_group, ctx.mlp_tp_group, ctx.moe_tp_group):
+            if tp_group is not None and tp_group.gpu_group is group:
+                comm = tp_group.communicator
+                if comm is not None and getattr(comm, 'batch_invariant', False):
+                    comm.all_reduce_(tensor)
+                    return comm.completed_work(tensor) if async_op else None
 
     if _try_optimized_all_reduce(tensor, op, group, async_op):
         return None
@@ -568,6 +577,13 @@ def gather_by_tp_sizes(x: torch.Tensor,
 def reduce_scatter_by_tp_sizes(out: torch.Tensor, rank: int, tp_sizes: list[int], group: dist.ProcessGroup):
     """Reduce scatter."""
     attn_tp = get_dist_manager().current_config().attn_tp
+    # Dense TP can span multiple DP replicas. Reduce their concatenated
+    # rows in fixed rank order before selecting the local attention group's slice.
+    mlp = get_dist_manager().current_context().mlp_tp_group
+    if mlp is not None and mlp.gpu_group is group and getattr(mlp.communicator, 'batch_invariant', False):
+        reduced = out.clone()
+        mlp.communicator.all_reduce_(reduced)
+        return reduced.split(tp_sizes, -2)[rank // attn_tp].contiguous()
     outs = list(out.split(tp_sizes, -2))
     outs = [item for item in outs for _ in range(attn_tp)]
     # Input chunks repeat across attention peers, so the receive buffer must
