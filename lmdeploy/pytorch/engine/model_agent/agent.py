@@ -411,6 +411,7 @@ SwapMap = dict[int, int]
 class _WarmupPlan:
     """Ordered inputs for the target and draft warmup loops."""
 
+    skip_warmup: bool
     piecewise: bool
     max_batches: int
     prefill_sizes: list[int]
@@ -624,16 +625,20 @@ class BaseModelAgent:
                                                  max_q_seqlen=max_q_seqlen, meta=self.make_dummy_meta)
         return inputs
 
-    def _build_warmup_plan(self, include_draft: bool) -> _WarmupPlan | None:
-        if _envs.skip_warmup:
-            return None
+    def _build_warmup_plan(self, include_draft: bool) -> _WarmupPlan:
         cache = self.cache_config
         runner = self.patched_model
         prefill = sorted(runner.get_prefill_warmup_token_sizes(), reverse=True)
         decode = [] if cache.role == EngineRole.Prefill else sorted(runner.get_capture_batch_sizes(), reverse=True)
         variants = runner.get_decode_warmup_variants() if decode else ()
         draft = self.spec_agent.get_warmup_plan(cache.max_batches, self.model_config) if include_draft else None
-        return _WarmupPlan(cache.dflash2_piecewise, cache.max_batches, prefill, decode, variants, draft)
+        return _WarmupPlan(skip_warmup=_envs.skip_warmup,
+                           piecewise=cache.dflash2_piecewise,
+                           max_batches=cache.max_batches,
+                           prefill_sizes=prefill,
+                           decode_sizes=decode,
+                           decode_variants=variants,
+                           draft=draft)
 
     def _get_warmup_plan(self) -> _WarmupPlan | None:
         """Agree on all EP steps before any rank can skip or start warmup."""
@@ -642,7 +647,7 @@ class BaseModelAgent:
         cfg = self.dist_config
         if not (cfg.dp == 4 and cfg.world_size == 8 and self.spec_agent.method == 'dflash'
                 and is_dflash2(self.spec_agent.model_config.hf_config)):
-            return self._build_warmup_plan(include_draft=False)
+            return None if _envs.skip_warmup else self._build_warmup_plan(include_draft=False)
 
         # Independent DP frontends can disagree. Even a skipped rank or a
         # rank with invalid local sizes must participate in this collective.
@@ -653,9 +658,12 @@ class BaseModelAgent:
         plans = [None] * cfg.world_size
         dist.all_gather_object(plans, local, group=self.dist_ctx.cpu_group)
         if isinstance(local, str) or any(plan != local for plan in plans):
-            raise RuntimeError('DFlash2 ranks require identical warmup plans (LMDEPLOY_SKIP_WARMUP, piecewise, '
-                               f'prefill, decode variants and draft). Plans by rank: {plans}')
-        if local is not None and local.piecewise and not local.prefill_sizes:
+            raise RuntimeError('DFlash2 ranks require identical warmup plans (LMDEPLOY_SKIP_WARMUP, max_batches, '
+                               f'piecewise, prefill, decode variants and draft). Plans by rank: {plans}')
+        # Lazy decode still uses these batch limits and graph sizes on every EP rank.
+        if local.skip_warmup:
+            return None
+        if local.piecewise and not local.prefill_sizes:
             raise RuntimeError('DFlash2 piecewise warmup requires nonempty prefill plans.')
         return local
 

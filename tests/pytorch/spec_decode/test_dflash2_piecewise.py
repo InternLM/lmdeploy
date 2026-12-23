@@ -419,6 +419,12 @@ def test_bucket_bind_overwrites_only_live_rows_and_clears_tail():
     (True, False, 'invalid_sizes'),
     (True, False, 'skip'),
     (True, True, 'skip'),
+    (True, True, 'max_batches'),
+    (False, True, 'max_batches'),
+    (True, True, 'decode_sizes'),
+    (True, True, 'draft'),
+    (True, True, 'invalid_sizes'),
+    (False, True, None),
     (True, True, None),
     (False, False, None),
     (True, False, None),
@@ -454,15 +460,19 @@ def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, enabled, skip, 
         assert not events
         events.append('agreement')
         peer = local
-        if conflict == 'skip':
-            peer = 'active' if skip else None
-        elif conflict == 'invalid_sizes':
+        if conflict == 'invalid_sizes':
             assert isinstance(local, str)
-        elif not skip:
+        else:
+            assert local.skip_warmup == skip
+            assert local.max_batches == 16
             assert local.decode_sizes == [16, 8, 1]
             assert local.decode_variants == variants
             assert local.draft is draft
-            if conflict == 'piecewise':
+            if conflict == 'skip':
+                peer = replace(local, skip_warmup=not skip)
+            elif conflict == 'max_batches':
+                peer = replace(local, max_batches=8)
+            elif conflict == 'piecewise':
                 peer = replace(local, piecewise=not enabled)
             elif conflict == 'prefill_sizes':
                 peer = replace(local, prefill_sizes=[128])
