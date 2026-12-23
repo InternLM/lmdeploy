@@ -76,6 +76,7 @@ class FakeStore:
         self.setup_calls = []
         self.register_calls = []
         self.lookup_calls = []
+        self.probe_calls = []
         self.get_calls = []
         self.put_calls = []
         self.close_calls = 0
@@ -100,6 +101,13 @@ class FakeStore:
 
     def batch_is_exist(self, keys):
         self.lookup_calls.append(list(keys))
+        return self._lookup(keys)
+
+    def batch_probe_key(self, keys, *, policy, candidate_size):
+        self.probe_calls.append((list(keys), policy, candidate_size))
+        return self._lookup(keys)
+
+    def _lookup(self, keys):
         if self.lookup_error is not None:
             raise self.lookup_error
         if self.existing_keys is not None:
@@ -297,6 +305,91 @@ def make_worker(tmp_path, store=None, *, role='kv_both', **worker_kwargs):
         **worker_kwargs,
     )
     return worker, store
+
+
+@pytest.mark.parametrize('role', ['kv_consumer', 'kv_both', 'kv_producer'])
+def test_strict_publication_requires_tags_only_for_state_readers(tmp_path, monkeypatch, role):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_strict_state_publication', True)
+    store = FakeStore()
+    config = make_cache_config(write_store_config(tmp_path), role=role)
+    hybrid = replace(config, states_shapes=[((2,), torch.float32)])
+    if role != 'kv_producer':
+        with pytest.raises(ValueError, match='requires tagged compact'):
+            MooncakeStoreWorker(hybrid, store_factory=lambda: store)
+        assert not store.setup_calls
+    else:
+        MooncakeStoreWorker(hybrid, store_factory=lambda: store).shutdown()
+    MooncakeStoreWorker(config, store_factory=FakeStore).shutdown()
+
+
+def test_selective_lookup_requires_probe_only_for_hybrid_consumers(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', True)
+    monkeypatch.delattr(FakeStore, 'batch_probe_key')
+    store = FakeStore()
+    path = write_store_config(tmp_path)
+    config = replace(make_cache_config(path), states_shapes=[((2,), torch.float32)])
+    with pytest.raises(RuntimeError, match='batch_probe_key.*LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=0'):
+        MooncakeStoreWorker(config, store_factory=lambda: store)
+    assert not store.setup_calls
+    config.kv_transfer_config.kv_role = 'kv_producer'
+    MooncakeStoreWorker(config, store_factory=lambda: store).shutdown()
+    fa_store = FakeStore(lookup_results=[1])
+    worker, _ = make_worker(tmp_path, store=fa_store)
+    assert worker.lookup(64, build_prefix_block_hashes(range(64), 64)) == 64
+    worker.shutdown()
+
+
+def test_disabled_selective_lease_works_without_probe(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', False)
+    monkeypatch.delattr(FakeStore, 'batch_probe_key')
+    config = replace(make_cache_config(write_store_config(tmp_path)),
+                     states_shapes=[((2,), torch.float32)], prefill_save_alignment=64)
+    store = FakeStore(lookup_results=[1, 1, 1, 1])
+    worker = MooncakeStoreWorker(config, store_factory=lambda: store)
+    hashes = build_prefix_block_hashes(range(128), 64)
+    assert worker.lookup(128, hashes) == 128
+    assert store.lookup_calls == [[build_store_key(worker.key_metadata, 0, h, group_id=group)
+                                   for group in (0, 1) for h in hashes]]
+    worker.shutdown()
+
+
+@pytest.mark.parametrize(('hole', 'recompute', 'expected', 'candidates'), [
+    (None, 0, 384, 3), (None, 1, 256, 2), (4, 0, 256, 2), (2, 1, 0, 0), (0, 0, 0, 0),
+])
+def test_selective_lookup_leases_all_fa_then_reachable_state_groups(
+        tmp_path, monkeypatch, hole, recompute, expected, candidates):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', True)
+    config = replace(make_cache_config(write_store_config(tmp_path)),
+                     states_shapes=[((2,), torch.float32)], prefill_save_alignment=128)
+    store = FakeStore(existing_keys=set())
+    worker = MooncakeStoreWorker(config, tp_size=8, kv_head_replica_num=4, store_factory=lambda: store)
+    hashes = build_prefix_block_hashes(range(384), 64)
+    fa = [build_store_key(worker.key_metadata, rank, h) for h in hashes for rank in range(2)]
+    states = [build_store_key(worker.key_metadata, rank, h, group_id=1) for h in hashes[1::2] for rank in range(8)]
+    store.existing_keys.update(fa + states)
+    if hole is not None:
+        store.existing_keys.remove(fa[hole * 2 + 1])
+    assert worker.lookup(384, hashes, recompute_blocks=recompute, coverage_limit=128) == (expected, min(128, expected))
+    assert store.lookup_calls == [fa[:10 if recompute else 12]]
+    if candidates:
+        assert store.probe_calls == [(states[:8 * candidates], 'LastHitOnly', 8)]
+        store.existing_keys.remove(states[8 * candidates - 1])
+        assert worker.lookup(384, hashes, recompute_blocks=recompute) == expected - 128
+    else:
+        assert not store.probe_calls
+    worker.shutdown()
+
+
+@pytest.mark.parametrize('result', [[], [-1], RuntimeError('probe failed')])
+def test_selective_lookup_fails_closed_on_state_error(tmp_path, monkeypatch, result):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', True)
+    config = replace(make_cache_config(write_store_config(tmp_path)),
+                     states_shapes=[((2,), torch.float32)], prefill_save_alignment=64)
+    store = FakeStore(lookup_results=[1])
+    store.batch_probe_key = Mock(side_effect=[result])
+    worker = MooncakeStoreWorker(config, store_factory=lambda: store)
+    assert worker.lookup(64, build_prefix_block_hashes(range(64), 64), coverage_limit=64) == (0, 0)
+    worker.shutdown()
 
 
 def test_store_config_parses_sizes_and_defaults(tmp_path):
@@ -595,6 +688,7 @@ def test_lookup_requires_all_namespaces_and_a_contiguous_prefix(tmp_path, recomp
     worker.shutdown()
 
 
+@pytest.mark.parametrize('selective', [False, True])
 @pytest.mark.parametrize(('state_boundaries', 'missing_key', 'expected'), [
     pytest.param((128, 256), None, 256, id='full-hit'),
     pytest.param((256,), None, 256, id='only-last-state'),
@@ -605,7 +699,8 @@ def test_lookup_requires_all_namespaces_and_a_contiguous_prefix(tmp_path, recomp
     pytest.param((128, 256), (0, 1, 192), 128, id='fa-interior-hole'),
     pytest.param((128, 256), (0, 1, 64), 0, id='fa-first-interval-hole'),
 ])
-def test_hybrid_lookup_finds_joint_boundary(tmp_path, state_boundaries, missing_key, expected):
+def test_hybrid_lookup_finds_joint_boundary(tmp_path, state_boundaries, missing_key, expected, selective, monkeypatch):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', selective)
     config = replace(make_cache_config(write_store_config(tmp_path)),
                      states_shapes=[((2,), torch.float32)], prefill_save_alignment=128)
     store = FakeStore(existing_keys=set())
@@ -621,12 +716,18 @@ def test_hybrid_lookup_finds_joint_boundary(tmp_path, state_boundaries, missing_
         store.existing_keys.remove(build_store_key(worker.key_metadata, rank, hashes[end // 64 - 1], group_id=group))
 
     assert worker.lookup(320, hashes) == expected
-    # The 320-token tail is outside the last save boundary. FA still checks
-    # every interior block, while GDN probes only 128 and 256 on all TP ranks.
-    assert store.lookup_calls == [fa_keys[:8] + [
-        build_store_key(worker.key_metadata, rank, hashes[index], group_id=1)
-        for index in (1, 3) for rank in range(8)
-    ]]
+    # The 320-token tail is outside the last possible checkpoint at 256.
+    state_keys = [build_store_key(worker.key_metadata, rank, hashes[index], group_id=1)
+                  for index in (1, 3) for rank in range(8)]
+    if selective:
+        assert store.lookup_calls == [fa_keys[:8]]
+        # A missing FA shard cuts off all state candidates at and beyond its block.
+        if missing_key is not None and missing_key[0] == 0:
+            state_keys = state_keys[:(missing_key[2] - 1) // 128 * 8]
+        assert store.probe_calls == ([(state_keys, 'LastHitOnly', 8)] if state_keys else [])
+    else:
+        assert store.lookup_calls == [fa_keys[:8] + state_keys]
+        assert not store.probe_calls
     predecessor = 128 if expected and 128 in state_boundaries else 0
     assert worker.lookup(320, hashes, coverage_limit=192) == (expected, predecessor)
     if predecessor:
@@ -652,6 +753,8 @@ def test_hybrid_lookup_finds_relative_and_retry_boundaries(tmp_path, interval, b
     worker._cache_config = replace(config, prefix_cache_decode_save_first=False, prefill_save_last_only=True)
     assert worker.lookup(boundary + 64, hashes) == boundary
     assert store.lookup_calls[0] == store.lookup_calls[1]
+    if worker_module._envs.mooncake_store_selective_lease:
+        assert store.probe_calls[0] == store.probe_calls[1]
     worker.shutdown()
 
 
@@ -664,9 +767,11 @@ def test_hybrid_lookup_finds_relative_and_retry_boundaries(tmp_path, interval, b
 def test_hybrid_lookup_limits_candidates_by_tokens_and_hashes(tmp_path, token_len, hash_count, expected):
     config = replace(make_cache_config(write_store_config(tmp_path)),
                      states_shapes=[((2,), torch.float32)], prefill_save_alignment=128)
-    store = FakeStore(lookup_results=[1, 1, 1])  # Two FA blocks and one state at 128.
+    store = FakeStore(existing_keys=set())
     worker = MooncakeStoreWorker(config, store_factory=lambda: store)
     hashes = build_prefix_block_hashes(range(320), 64)
+    store.existing_keys.update(build_store_key(worker.key_metadata, 0, h) for h in hashes[:2])
+    store.existing_keys.add(build_store_key(worker.key_metadata, 0, hashes[1], group_id=1))
 
     assert worker.lookup(token_len, hashes[:hash_count]) == expected
     assert len(store.lookup_calls) == int(expected > 0)
@@ -697,7 +802,7 @@ def test_hybrid_lookup_rewinds_fa_before_selecting_an_existing_state(
 
     for recompute_blocks, expected in enumerate(expected_hits):
         assert worker.lookup(384, hashes, recompute_blocks=recompute_blocks) == expected
-    # The FA rewind and sparse state selection use one Store query per lookup.
+    # Each lookup checks all FA blocks in a single batch.
     assert len(store.lookup_calls) == 2
     worker.shutdown()
 
@@ -1004,11 +1109,12 @@ def test_paired_flash_draft_shards_roundtrip_bytes_and_missing_rank(tmp_path, mo
 
 
 @pytest.mark.parametrize('fa_exists', [False, True])
-def test_hybrid_save_keeps_group_zero_format_and_writes_every_state_rank(tmp_path, monkeypatch, fa_exists):
+@pytest.mark.parametrize('boundary', [320, 512])
+def test_hybrid_save_keeps_group_zero_format_and_writes_every_state_rank(tmp_path, monkeypatch, fa_exists, boundary):
     metadata = MooncakeStoreKeyMetadata('model', 'prefix', 8, 64, kv_head_replica_num=4)
     hashes = build_prefix_block_hashes(range(512), 64)
     request = MooncakeStoreSaveRequest(1, 2, 0, tuple(range(8)), tuple(range(8)), hashes,
-                                      state=MooncakeStoreStateSave(1, 3, 512))
+                                      state=MooncakeStoreStateSave(1, 3, boundary))
     written = []
     for rank in range(8):
         store = FakeStore()
@@ -1019,7 +1125,7 @@ def test_hybrid_save_keeps_group_zero_format_and_writes_every_state_rank(tmp_pat
             tp_size=8, completion_callback=lambda save_id, success: completed.append((save_id, success)),
             replicate_config=object(),
             state_registrations=(MooncakeStoreStateRegistration('state', 0x2000, 64, 4, 16),))
-        state_key = f'prefix@model@tp_rank:{rank}@group:1@{hashes[-1].hex()}'
+        state_key = f'prefix@model@tp_rank:{rank}@group:1@{hashes[boundary // 64 - 1].hex()}'
         entries = sender._owned_entries(request)
         # Exercise both orders: a state entry need not follow the FA entries.
         if rank % 2:
@@ -1035,7 +1141,7 @@ def test_hybrid_save_keeps_group_zero_format_and_writes_every_state_rank(tmp_pat
         assert addresses[state_index] == [0x2000 + 3 * 16]
         assert sizes[state_index] == [16]
         written.extend(keys)
-    expected_states = {build_store_key(metadata, rank, hashes[-1], group_id=1) for rank in range(8)}
+    expected_states = {build_store_key(metadata, rank, hashes[boundary // 64 - 1], group_id=1) for rank in range(8)}
     expected_fa = set() if fa_exists else {
         f'prefix@model@tp_rank:{rank}@group:0@{block_hash.hex()}' for rank in range(2) for block_hash in hashes}
     assert len(written) == len(expected_states | expected_fa)
@@ -1045,11 +1151,11 @@ def test_hybrid_save_keeps_group_zero_format_and_writes_every_state_rank(tmp_pat
     existing_keys = set(written) | {
         build_store_key(metadata, rank, h) for h in hashes for rank in range(2)}
     config = replace(make_cache_config(write_store_config(tmp_path)),
-                     states_shapes=[((2,), torch.float32)], prefill_save_alignment=512)
+                     states_shapes=[((2,), torch.float32)], prefill_save_alignment=64)
     config.kv_transfer_config.kv_connector_extra_config.update(model_name='model', cache_prefix='prefix')
     worker = MooncakeStoreWorker(config, tp_size=8, kv_head_replica_num=4,
                                 store_factory=lambda: FakeStore(existing_keys=existing_keys))
-    assert worker.lookup(512, hashes) == 512
+    assert worker.lookup(512, hashes) == boundary
     worker.shutdown()
 
 
@@ -1702,7 +1808,10 @@ def test_non_rl_namespace_keeps_existing_prefix(tmp_path):
 @pytest.mark.parametrize(('missing_group', 'missing_block', 'expected'), [
     (None, 0, 16), (2, 3, 8), (2, 0, 0), (1, 1, 16), (0, 2, 8),
 ])
-def test_r3_lookup_requires_contiguous_routes_and_exact_state(missing_group, missing_block, expected):
+@pytest.mark.parametrize('selective', [False, True])
+def test_r3_lookup_requires_contiguous_routes_and_exact_state(missing_group, missing_block, expected,
+                                                              selective, monkeypatch):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', selective)
     worker = MooncakeStoreWorker.__new__(MooncakeStoreWorker)
     worker.global_rank = worker.tp_rank = 0
     worker.tp_size = 1
@@ -1718,6 +1827,11 @@ def test_r3_lookup_requires_contiguous_routes_and_exact_state(missing_group, mis
     worker.store = FakeStore(existing_keys=keys)
     assert worker.lookup(16, hashes) == expected
     assert len(worker.store.lookup_calls) == 1
+    if selective:
+        assert len(worker.store.lookup_calls[0]) == 8
+        assert len(worker.store.probe_calls) == int(expected > 0)
+        if expected:
+            assert len(worker.store.probe_calls[0][0]) == expected // 8
     assert worker.store.get_calls == []
 
     # The coverage predecessor must also have a complete route/KV prefix and exact state.
@@ -2108,3 +2222,20 @@ def test_replayssm_tp2_r3_lookup_uses_common_kv_state_schema(tmp_path, monkeypat
         assert workers[0].lookup(64, hashes) == 64
         store.existing_keys.remove(build_store_key(workers[1].key_metadata, 1, hashes[0], group_id=1))
         assert workers[0].lookup(64, hashes) == 0
+
+
+def test_legacy_probe_signature_degrades_to_all_leases_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', True)
+    config = replace(make_cache_config(write_store_config(tmp_path)),
+                     states_shapes=[((2,), torch.float32)], prefill_save_alignment=64)
+    store = FakeStore(existing_keys=set())
+    store.batch_probe_key = Mock(side_effect=lambda keys: [1] * len(keys))
+    worker = MooncakeStoreWorker(config, store_factory=lambda: store)
+    hashes = build_prefix_block_hashes(range(64), 64)
+    fa, state = [build_store_key(worker.key_metadata, 0, hashes[0], group_id=i) for i in range(2)]
+    store.existing_keys.update([fa, state])
+    for _ in range(2):
+        assert worker.lookup(64, hashes) == 64
+    assert store.batch_probe_key.call_count == 1
+    assert store.lookup_calls == [[fa], [state], [fa, state]]
+    worker.shutdown()

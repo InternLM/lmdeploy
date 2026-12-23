@@ -6,7 +6,7 @@ import torch
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput, KVConnectorOutputAggregator
 from lmdeploy.pytorch.long_context import get_store_interval_checkpoint, store_grid_points
-from lmdeploy.pytorch.messages import InputEmbeddings
+from lmdeploy.pytorch.messages import InputEmbeddings, UpdateTokenMode
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from tests.pytorch.compact_state_reference import checkpoint_ready
 from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _maker
@@ -368,12 +368,15 @@ def test_remote_coverage_reaches_the_prefill_binder(monkeypatch, predecessor, ex
         _finish_store_maker(maker)
 
 
-@pytest.mark.parametrize('reset', ['recompute', 'new_turn', 'finish', 'reject_load'])
-def test_interval_publication_tracks_producer_lifetime(monkeypatch, reset):
+@pytest.mark.parametrize('defer', [False, True])
+@pytest.mark.parametrize('reset', ['recompute', 'new_turn', 'reuse_session', 'finish', 'reject_load'])
+def test_split_publication_tracks_producer_lifetime(monkeypatch, reset, defer):
     """Recycled slots and request IDs cannot authenticate a new computation."""
-    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
-    maker, store = _interval_maker(width=4, requests=1)
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 0 if defer else 256)
+    maker, store = _interval_maker(width=4, requests=1, prefix=True, checkpoint_budget=4)
     paging = maker.scheduler
+    paging.cache_config.prefix_cache_decode_save_first = defer
+    paging.cache_config.prefix_cache_decode_store_last_only = defer
     owner = maker.compact_state_manager
     try:
         seq = paging.add_session(0).add_sequence(list(range(705)))
@@ -388,6 +391,8 @@ def test_interval_publication_tracks_producer_lifetime(monkeypatch, reset):
             assert owner.bank_for(seq).auxiliary_id == bank.auxiliary_id
         elif reset == 'new_turn':
             store.on_new_request(seq)
+        elif reset == 'reuse_session':
+            seq.update_token_ids([42], mode=UpdateTokenMode.INPUTS)
         elif reset == 'finish':
             store.request_finished(seq)
         else:

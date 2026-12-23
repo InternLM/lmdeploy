@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from lmdeploy.pytorch.config import CacheConfig
     from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.paging.compact_state import SSMStateManager
+    from lmdeploy.pytorch.prefix_cache_state import StorePrefix
 
 
 class MooncakeStoreConnector(KVConnectorBase):
@@ -128,6 +129,9 @@ class MooncakeStoreConnector(KVConnectorBase):
 
     def release_decode_snapshot(self, slot: int) -> None:
         self._require_scheduler().release_decode_snapshot(slot)
+
+    def get_store_prefix(self, request: SchedulerSequence) -> StorePrefix:
+        return self._require_scheduler().get_store_prefix(request)
 
     def queue_decode_save(self, step_input: KVConnectorStepInput) -> MooncakeStoreConnectorMetadata | None:
         return self._require_scheduler().queue_decode_save(step_input)

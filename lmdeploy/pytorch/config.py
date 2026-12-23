@@ -191,6 +191,7 @@ class CacheConfig:
     prefix_cache_state_budget: int = 0
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
+    prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
     prefill_save_alignment: int = 1024
     prefill_save_last_only: bool = False
     mooncake_state_save_slots: int = 8
@@ -271,6 +272,21 @@ class CacheConfig:
             raise ValueError('Store checkpoint interval must align to both the compact stride (64) '
                              'and prefill saves')
         return interval
+
+    def validate_decode_store_layout(self) -> None:
+        """Check the requested policy after the model's state layout is
+        resolved."""
+        if self.prefix_cache_decode_store_last_only and self.compact_state_capacity is None:
+            raise ValueError('--prefix-cache-decode-store-last-only requires the compact state layout. '
+                             'Remove this option for the legacy layout.')
+
+    @property
+    def defer_decode_store_save(self) -> bool:
+        """Only hybrid Store producers with a decode phase can defer
+        publication."""
+        return bool(self.prefix_cache_decode_store_last_only and self.enable_decode_checkpoints
+                    and self.num_store_state_caches
+                    and self.role != EngineRole.Prefill)
 
     @property
     def enable_decode_checkpoints(self) -> bool:

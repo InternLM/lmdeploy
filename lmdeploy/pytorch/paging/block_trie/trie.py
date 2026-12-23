@@ -148,10 +148,12 @@ class BlockTrie:
                  allocator: LogicalAllocator,
                  block_size: int,
                  enabled: bool,
+                 preserve_writable_blocks: bool = False,
                  checkpoint_state_manager: StateManager | SSMStateManager | None = None):
         self.allocator = allocator
         self.block_size = block_size
         self.enabled = enabled
+        self._preserve_writable_blocks = preserve_writable_blocks
         self._use_checkpoints = checkpoint_state_manager is not None
 
         # caches with different adapter should not be shared.
@@ -630,6 +632,7 @@ class BlockTrie:
 
         self._kv_lifecycle.begin_path_extension(node)
         start_block_idx = node.prefix_len // block_size
+        keep_private = self._preserve_writable_blocks or seq._seq_meta.prefix_cache_checkpoint_block_size
         for block_idx in range(start_block_idx, num_complete_blocks):
             start = block_idx * block_size
             end = start + block_size
@@ -642,12 +645,10 @@ class BlockTrie:
             if child is not None and not self._node_matches_block(child, token_ids, extra_identity):
                 break
 
-            if (child is not None and (preserve_blocks
-                    or (seq._seq_meta.prefix_cache_checkpoint_block_size and end > seq.num_history_ids))):
-                # Prefill may still write this private suffix. Decode
-                # publication runs after the next forward was prefetched, so
-                # that forward may already read the old physical block table.
-                # Keep runtime blocks stable and index the canonical trie path.
+            if child is not None and (preserve_blocks or (keep_private and end > seq.num_history_ids)):
+                # An async Store save can still read the trie page. Keep
+                # prefill writes private and leave prefetched decode tables
+                # intact, but index the canonical path for future matches.
                 trie_block_map[block_idx] = child.block_id
                 node = child
                 continue
@@ -703,9 +704,9 @@ class BlockTrie:
         """Attach newly allocated full blocks to the prefix-cache trie.
 
         Allocation starts from ``seq.prefix_cache.trie_cursor`` when that
-        cursor remains attached to this trie. Existing identical children are
-        deduplicated back to the trie-owned block, except for the recompute
-        overlap where the sequence must keep fresh writable KV.
+        cursor remains attached to this trie. Matching children reuse the
+        trie-owned block unless the forward needs a private writable page
+        or a prefetched decode already holds the original block table.
         New nodes take one trie-owned allocator ref. The facade decides the
         identity path; ``KVBlockLifecycle`` commits the resulting batched
         reference changes and leaf bookkeeping.

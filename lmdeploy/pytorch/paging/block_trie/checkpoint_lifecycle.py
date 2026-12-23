@@ -20,10 +20,11 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step
-from lmdeploy.pytorch.messages import SchedulerSequence
+from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix
 from lmdeploy.utils import get_logger
 
-from .checkpoint import StateCheckpointIndex, checkpoint_anchor_step
+from .checkpoint import StateCheckpointIndex, StateCheckpointVerifyStatus, checkpoint_anchor_step
 from .node import Node, NodeStateCheckpoint
 
 if TYPE_CHECKING:
@@ -449,6 +450,32 @@ class StateCheckpointLifecycle:
             return None
         return node
 
+    def restored_store_prefix(self, seq: SchedulerSequence, step: int) -> StorePrefix:
+        """Keep the write outcome with the restore, even if the node is
+        evicted."""
+        node = self._find_checkpoint_node(seq, step)
+        checkpoint = node.state_checkpoint if node is not None else None
+        if checkpoint is not None and checkpoint.published and checkpoint.step == step:
+            return checkpoint.store_prefix
+        return StorePrefix()
+
+    def share_decode_snapshot(self, seq: SchedulerSequence, step: int):
+        """Point at an exact, disposable decode pair.
+
+        Never adopt a prefill entry.
+        """
+        node = self._find_checkpoint_node(seq, step)
+        checkpoint = node.state_checkpoint if node is not None else None
+        if checkpoint is None or checkpoint.decode_producer is None:
+            return
+        key = self._index.make_request_key(seq, step)
+        if self._index.verify_candidate(seq, node, key).status != StateCheckpointVerifyStatus.HIT:
+            return
+        prefix = seq.prefix_cache
+        if step > prefix.last_decode_save_step and self._release_replaceable_decode_checkpoint(seq, step):
+            prefix.decode_checkpoint_node = node
+            prefix.last_decode_save_step = step
+
     def _release_replaceable_decode_checkpoint(self, seq: SchedulerSequence, new_step: int):
         """Release the previous decode checkpoint when replacement is safe."""
         prefix_cache = seq.prefix_cache
@@ -471,16 +498,25 @@ class StateCheckpointLifecycle:
         prefix_cache.decode_checkpoint_node = None
         return True
 
+    @staticmethod
+    def _pending_decode(node: Node):
+        checkpoint = node.state_checkpoint
+        if checkpoint.deferred_start_block is None or checkpoint.decode_producer is None:
+            return False
+        seq = checkpoint.decode_producer()
+        return (seq is not None and seq.status in (MessageStatus.RUNNING, MessageStatus.READY)
+                and seq.prefix_cache.decode_checkpoint_node is node and seq.seq_id in seq.session.sequences)
+
     def _evict_checkpoints(self, nodes: Iterable[Node], limit: int):
         if not self._state_checkpoints_enabled or limit <= 0:
             return 0
 
-        candidates = [(node.state_checkpoint.last_access_time, id(node), node) for node in nodes
-                      if self._is_evictable_checkpoint(node)]
+        candidates = [(self._pending_decode(node), node.state_checkpoint.last_access_time, id(node), node)
+                      for node in nodes if self._is_evictable_checkpoint(node)]
         heapq.heapify(candidates)
         evicted = 0
         while candidates and evicted < limit:
-            _, _, node = heapq.heappop(candidates)
+            _, _, _, node = heapq.heappop(candidates)
             if not self._is_evictable_checkpoint(node):
                 continue
             checkpoint = node.state_checkpoint
@@ -550,6 +586,10 @@ class StateCheckpointLifecycle:
         checkpoint.published = False
         checkpoint.exact_match_data = None
         checkpoint.last_access_time = 0.0
+        checkpoint.deferred_start_block = None
+        checkpoint.store_prefix = StorePrefix()
+        checkpoint.decode_producer = None
+        checkpoint.generation = object()
         return checkpoint.slot
 
     def _publish_checkpoint(self, node: Node, seq: SchedulerSequence):

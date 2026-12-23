@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import torch
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.kv_connector.base import KVCachePool, KVCacheValue, KVConnectorOutput, RequestId
 from lmdeploy.utils import get_logger
 
@@ -98,6 +99,8 @@ def _resolve_device_backend(extra_config: Mapping[str, Any], device_type: str) -
 class MooncakeStoreWorker:
     """Worker-side component of the Mooncake Store connector."""
 
+    _probe_incompatible = False
+
     def __init__(
         self,
         cache_config: CacheConfig,
@@ -118,6 +121,10 @@ class MooncakeStoreWorker:
             raise ValueError(f'tp_rank must be in [0, {tp_size}), got {tp_rank}')
         if cache_config.window_size > 1:
             raise ValueError('Mooncake Store does not support sliding-window KV caches')
+        if (_envs.mooncake_store_strict_state_publication and kv_transfer_config.is_kv_consumer
+                and cache_config.states_shapes and cache_config.compact_state_capacity is None):
+            raise ValueError('LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=1 requires tagged compact '
+                             'state shards. This hybrid reader uses untagged legacy shards.')
 
         self._cache_config = cache_config
         self.kv_role = kv_transfer_config.kv_role
@@ -137,6 +144,7 @@ class MooncakeStoreWorker:
         self._completed_routes: dict[RequestId, np.ndarray] = {}
         self._routed_experts_cache: torch.Tensor | None = None
         self._completed_digests: dict[RequestId, bytes] = {}
+        self._state_publication_mismatches: set[RequestId] = set()
         self._publication_buffer: np.ndarray | None = None
         self._inflight_save_ids: set[int] = set()
         self._completed_saves: dict[int, bool] = {}
@@ -171,6 +179,10 @@ class MooncakeStoreWorker:
         local_hostname = _get_local_hostname()
         factory = store_factory if store_factory is not None else _load_mooncake_store_factory()
         self.store: Any | None = self._create_store(factory)
+        if (_envs.mooncake_store_selective_lease and cache_config.states_shapes and kv_transfer_config.is_kv_consumer
+                and not callable(getattr(self.store, 'batch_probe_key', None))):
+            raise RuntimeError('Selective state leases require MooncakeDistributedStore.batch_probe_key. '
+                               'Upgrade Mooncake or set LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=0.')
         self._setup_store(self.store, local_hostname)
         # Put placement is left to the master (or a caller-supplied policy).
         # Cross-segment transfers are handled natively by fabric-mem mode
@@ -221,10 +233,13 @@ class MooncakeStoreWorker:
         success: bool,
         routed_experts: np.ndarray | None = None,
         publication_digest: bytes | None = None,
+        state_publication_mismatch: bool = False,
     ) -> None:
         with self._completion_lock:
             self._inflight_loads.discard(request_id)
             self._completed_loads[request_id] = success
+            if state_publication_mismatch:
+                self._state_publication_mismatches.add(request_id)
             if routed_experts is not None:
                 self._completed_routes[request_id] = routed_experts
             if success and publication_digest is not None:
@@ -659,6 +674,7 @@ class MooncakeStoreWorker:
             routed_experts = self._completed_routes
             self._completed_routes = {}
             digests, self._completed_digests = self._completed_digests, {}
+            mismatches, self._state_publication_mismatches = self._state_publication_mismatches, set()
             completed_save_ids = set(self._completed_saves)
             failed_save_ids = {save_id for save_id, success in self._completed_saves.items() if not success}
             self._completed_saves.clear()
@@ -667,9 +683,21 @@ class MooncakeStoreWorker:
             finished_receiving=completed_loads or None,
             publication_digests=digests,
             failed_receiving=failed_receiving,
+            state_publication_mismatches=mismatches,
             failed_save_ids=failed_save_ids,
             routed_experts=routed_experts,
         )
+
+    def _probe_state_keys(self, candidates: list[str]) -> list[int]:
+        """Native bindings need not expose an inspectable signature."""
+        try:
+            return self.store.batch_probe_key(candidates, policy='LastHitOnly', candidate_size=self.tp_size)
+        except TypeError:
+            # Lease every candidate now and use a single combined RPC thereafter.
+            self._probe_incompatible = True
+            logger.warning('Mooncake batch_probe_key rejected policy/candidate_size. '
+                           'Falling back to batch_is_exist for this worker.')
+            return self.store.batch_is_exist(candidates)
 
     def lookup(self, token_len: int, block_hashes: Sequence[bytes], *, recompute_blocks: int = 0,
                coverage_limit: int = 0) -> int | tuple[int, int]:
@@ -702,16 +730,20 @@ class MooncakeStoreWorker:
             for block_index in range(full_blocks)
             for rank in range(unique_kv_ranks)
         ]
-        if is_hybrid:
-            # FA remains block-granular: an interval's last key cannot prove
-            # its interior blocks exist. State is sparse and uses every TP rank,
-            # independent of FA's replicated KV-head namespaces.
-            keys.extend(
-                build_store_key(key_metadata, rank, block_hashes[block_index], group_id=1)
-                for block_index in range(
-                    state_interval_blocks - 1, full_blocks - recompute_blocks, state_interval_blocks)
+
+        def state_keys(blocks: int) -> list[str]:
+            # Each candidate has all TP ranks, even if FA KV heads are replicated.
+            return [
+                build_store_key(key_metadata, rank, block_hashes[index], group_id=1)
+                for index in range(state_interval_blocks - 1, blocks, state_interval_blocks)
                 for rank in range(self.tp_size)
-            )
+            ]
+
+        # Lease the entire FA prefix during existence lookup, including any
+        # GPU hits. Only recurrent checkpoints can be skipped during recovery.
+        selective = is_hybrid and _envs.mooncake_store_selective_lease and not self._probe_incompatible
+        if is_hybrid and not selective:
+            keys.extend(state_keys(full_blocks - recompute_blocks))
         route_offset = len(keys)
         if self._store_routes:
             keys.extend(build_store_key(key_metadata, 0, digest, group_id=2)
@@ -726,7 +758,7 @@ class MooncakeStoreWorker:
         )
         start = time.perf_counter()
         try:
-            exists_states = self.store.batch_is_exist(keys)
+            exists_states = store.batch_is_exist(keys)
             if len(exists_states) != len(keys):
                 raise ValueError(
                     f'batch_is_exist returned {len(exists_states)} states for {len(keys)} keys')
@@ -764,9 +796,23 @@ class MooncakeStoreWorker:
                     break
         matched_tokens = matched_blocks * block_size
         predecessor = 0
+        probed_keys = 0
         if is_hybrid:
             matched_tokens = 0
             state_offset = full_blocks * unique_kv_ranks
+            if selective and matched_blocks >= state_interval_blocks:
+                # Probe only reachable boundaries. LastHitOnly rechecks and leases
+                # the deepest complete group, returning coverage for earlier ones.
+                candidates = state_keys(matched_blocks)
+                probed_keys = len(candidates)
+                state_offset = 0
+                try:
+                    exists_states = self._probe_state_keys(candidates)
+                    if len(exists_states) != len(candidates) or any(value not in (0, 1) for value in exists_states):
+                        raise ValueError('Invalid batch_probe_key result')
+                except Exception:
+                    logger.exception('Mooncake Store lookup_batch_probe_key failed for %d state keys', len(candidates))
+                    return (0, 0) if coverage_limit else 0
             # Only the state at the resume boundary is required. Earlier state
             # checkpoints may be absent even when the FA prefix is complete.
             for state_index in range(matched_blocks // state_interval_blocks - 1, -1, -1):
@@ -781,13 +827,15 @@ class MooncakeStoreWorker:
                         predecessor = step
                         break
         logger.info(
-            'Mooncake Store interaction after: operation=lookup_batch_is_exist '
+            'Mooncake Store interaction after: operation=%s '
             'global_rank=%d tp_rank=%d tp_size=%d token_len=%d blocks=%d candidate_keys=%d '
             'status=ok fa_matched_tokens=%d matched_tokens=%d elapsed_ms=%.3f',
+            'lookup_batch_is_exist+batch_probe_key' if probed_keys and not self._probe_incompatible
+            else 'lookup_batch_is_exist',
             *self._rank_fields(),
             token_len,
             full_blocks,
-            len(keys),
+            len(keys) + probed_keys,
             fa_matched_tokens,
             matched_tokens,
             (time.perf_counter() - start) * 1000,

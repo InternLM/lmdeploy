@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput, KVConnectorOutputAggregator
 from lmdeploy.pytorch.kv_connector.mooncake.store.data import (
     MooncakeStoreCompactStateSave,
@@ -35,6 +36,10 @@ class ByteStore:
 
     def batch_is_exist(self, keys):
         return [int(key in self.data) for key in keys]
+
+    def batch_probe_key(self, keys, *, policy, candidate_size):
+        assert policy == 'LastHitOnly' and len(keys) % candidate_size == 0
+        return self.batch_is_exist(keys)
 
     def batch_put_from_multi_buffers(self, keys, addresses, sizes, replicate_config):
         for key, ptrs, lengths in zip(keys, addresses, sizes, strict=True):
@@ -87,10 +92,10 @@ class CompactWire:
     def hit(self):
         return self.lookup.lookup(2112, self.hashes, recompute_blocks=1)
 
-    def buffers(self, rank, generation):
+    def buffers(self, rank, generation, *, state_slots=4):
         kv = np.full((34,), generation + rank, dtype=np.uint8)
         draft = np.full((34,), generation + rank + 3, dtype=np.uint8)
-        state = np.full((4,), generation + rank + 7, dtype=np.uint8)
+        state = np.full((state_slots,), generation + rank + 7, dtype=np.uint8)
         tags = np.zeros((35, 16), dtype=np.uint8)
         buffers = (kv, draft, state, tags)
         register = getattr(self.store, 'register_array', None)
@@ -102,7 +107,8 @@ class CompactWire:
             MooncakeStoreRegistration('draft', draft.ctypes.data, draft.nbytes)),
             row_block_sizes=(1, 1), num_gpu_blocks=34, key_metadata=self.metadata,
             global_rank=rank, tp_rank=rank, tp_size=self.metadata.tp_size,
-            state_registrations=(MooncakeStoreStateRegistration('state', state.ctypes.data, 4, 4, 1),),
+            state_registrations=(MooncakeStoreStateRegistration('state', state.ctypes.data, state.nbytes,
+                                                                state_slots, 1),),
             completion_callback=lambda *args, **kwargs: None)
         return buffers, kwargs
 
@@ -146,7 +152,9 @@ def test_compact_publication_normal_multigeneration_blocks():
 
 @pytest.mark.parametrize('tp', [1, 2])
 @pytest.mark.parametrize('all_ranks', [False, True])
-def test_state_only_refill_rejected_even_when_all_ranks_agree(tp, all_ranks):
+@pytest.mark.parametrize('strict', [False, True])
+def test_state_only_refill_checks_publication_policy_and_tp_consistency(monkeypatch, tp, all_ranks, strict):
+    monkeypatch.setattr(envs, 'mooncake_store_strict_state_publication', strict)
     wire = CompactWire(tp=tp)
     wire.seed()
     ranks = range(tp) if all_ranks else [tp - 1]
@@ -158,9 +166,14 @@ def test_state_only_refill_rejected_even_when_all_ranks_agree(tp, all_ranks):
     assert wire.hit() == 2048  # Lookup is existence-only, the real GET validates publication.
     loaded = [wire.load(rank) for rank in range(tp)]
     for rank in ranks:
-        assert loaded[rank] == (False, None, [30 + rank, 33 + rank, 87 + rank])
+        ok, digest, values = loaded[rank]
+        assert ok == (not strict)
+        assert (digest is None) == strict
+        assert values == [30 + rank, 33 + rank, 87 + rank]
     result = KVConnectorOutputAggregator(tp).aggregate([output(ok, digest) for ok, digest, _ in loaded])
-    assert result.finished_receiving == {17} and result.failed_receiving == {17}
+    assert result.finished_receiving == {17}
+    # Even in relaxed mode, refilling just one TP shard must fail at aggregation.
+    assert result.failed_receiving == ({17} if strict or len(ranks) < tp else set())
 
 
 @pytest.mark.parametrize('block', [0, 17, 31])

@@ -102,6 +102,7 @@ class EngineLoopConfig:
     enable_metrics: bool = False
     enable_transfer_obj_ref: bool = False
     attn_tp: int = 1
+    defer_decode_store_save: bool = False
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -117,6 +118,7 @@ class EngineLoopConfig:
             enable_metrics=engine.engine_config.enable_metrics,
             enable_transfer_obj_ref=engine.engine_config.enable_transfer_obj_ref,
             attn_tp=engine.dist_config.attn_tp,
+            defer_decode_store_save=engine.cache_config.defer_decode_store_save,
         )
 
 
@@ -740,6 +742,13 @@ class EngineLoop:
         if cache_inputs is not None and cache_inputs.decode_save_id is not None:
             self.scheduler.decode_checkpoints.finish(
                 cache_inputs.decode_save_id, out.decode_checkpoint_mask if out is not None else None)
+        if step_outputs and self.config.defer_decode_store_save:
+            # Queue before the response can release the session, even when
+            # this forward produced no new checkpoint.
+            for seq in running:
+                response = step_outputs.get(seq.session_id)
+                if response is not None and response.finish and seq.status == MessageStatus.STOPPED:
+                    self.scheduler.decode_checkpoints.save_last(seq)
         if step_outputs is not None:
             self.resp_queue.put_nowait(step_outputs)
         # out might come from shared memory, need to explicitly delete to release memory in time
