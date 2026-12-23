@@ -41,7 +41,7 @@ from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
 from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
 from lmdeploy.pytorch.spec_decode import build_spec_agent
-from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch, PackedVerification
+from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.strategies import build_strategy_factory
 from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
@@ -166,7 +166,6 @@ class BatchedOutputs:
     dp_schedule_round: int | None = None
     pd_forward_id: int | None = None
     verified_lengths: torch.Tensor | None = None
-    av_capacities: torch.Tensor | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -525,10 +524,6 @@ class BaseModelAgent:
         self.agent_strategy = self.strategy_factory.build_model_agent_strategy()
         self.sampling_strategy = self.strategy_factory.build_sampling_strategy()
 
-        self.packed_verification = None
-        if getattr(specdecode_config, 'enable_adaptive_verification', False):
-            self.packed_verification = PackedVerification(specdecode_config.num_speculative_tokens + 1)
-
         # spec decoding
         self.spec_agent = build_spec_agent(specdecode_config,
                                            backend_config,
@@ -652,7 +647,7 @@ class BaseModelAgent:
     def _decode_warmup_variants(self):
         runner = self.patched_model
         backend = getattr(runner, 'backend_config', None)
-        if (getattr(self, 'packed_verification', None) is not None
+        if (self.spec_agent.packed_verification is not None
                 and backend is not None
                 and backend.device_type == 'cuda' and backend.eager_mode):
             # Eager GLM still has two KPool paths even without graph capture.
@@ -664,7 +659,7 @@ class BaseModelAgent:
     def warmup(self):
         """warmup."""
         from lmdeploy.pytorch.envs import skip_warmup
-        packed = getattr(self, 'packed_verification', None)
+        packed = self.spec_agent.packed_verification
         if skip_warmup:
             if packed is not None:
                 raise ValueError('Adaptive verification needs warmup measurements. Set LMDEPLOY_SKIP_WARMUP=0.')
@@ -965,10 +960,7 @@ class BaseModelAgent:
             device=device,
             group=group,
         )
-        if verification is not None and is_decoding:
-            gathered = await verification.stage_and_collect(gathered_meta)
-        else:
-            gathered = (await gathered_meta.async_wait()).cpu()
+        gathered = (await gathered_meta.async_wait()).cpu()
         gathered_meta = GatheredDPForwardMeta.from_values(
             gathered[:, :len(fields)],
             is_spec_enabled=is_spec_enabled,
@@ -1098,8 +1090,7 @@ class BaseModelAgent:
                                             return_ce_loss: bool = False,
                                             seq_length: torch.Tensor = None,
                                             all_routed_experts: Any = None,
-                                            extra_inputs: ExtraInputs = None,
-                                            verification: PackedBatch | None = None):
+                                            extra_inputs: ExtraInputs = None):
         """Step postprocess with output."""
         rank = self.rank
         logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
@@ -1116,15 +1107,6 @@ class BaseModelAgent:
         with self._broadcast_next_token(next_token_ids, extra_inputs, enable=need_broadcast_next):
             logger.debug(f'<ForwardTask> rank[{rank}]: synchronize token ids')
 
-        # Both rejection and the final prefill bonus finalize output length
-        # before DFlash2 materializes context and drafts the next window.
-        stop = None
-        if (verification is not None and not inputs.is_dummy
-                and (inputs.is_decoding or not inputs.is_chunk or inputs.is_last_chunk)):
-            stop = stopping_criteria.step(next_token_ids, sampling_inputs.stop_words, inputs=inputs,
-                                          extra_inputs=extra_inputs)
-            verification.stage_budget(stop[2])
-
         extra_inputs = await self.spec_agent.async_model_forward(inputs, extra_inputs, sampling_inputs)
 
         if inputs.is_dummy:
@@ -1140,10 +1122,8 @@ class BaseModelAgent:
             logits = None
 
         # stopping criteria
-        if stop is None:
-            stop = stopping_criteria.step(next_token_ids, sampling_inputs.stop_words, inputs=inputs,
-                                          extra_inputs=extra_inputs)
-        stopped, stop_pos, stopping_criteria = stop
+        stopped, stop_pos, stopping_criteria = stopping_criteria.step(
+            next_token_ids, sampling_inputs.stop_words, inputs=inputs, extra_inputs=extra_inputs)
 
         # send output
         logger.debug(f'<ForwardTask> rank[{rank}]: Output')
@@ -1311,16 +1291,9 @@ class BaseModelAgent:
             raise ValueError('Compact model work requires an owner access identity on every dispatch.')
 
         plan = None
-        if getattr(self, 'packed_verification', None) is not None:
-            # Finish the host-side reindex after queuing the device updates.
-            # A prefill can also carry a delta for the retained decode batch.
-            if delta is not None:
-                confidence = getattr(self.step_inputs.extra_inputs, 'draft_confidence', None)
-                if confidence is not None:
-                    await confidence.wait_ready()
-            plan = self.packed_verification.prepare(self, inputs, extra_inputs, stopping_criteria)
-            if dp == 1:
-                inputs = plan.pack(inputs, local=True)
+        if self.spec_agent.packed_verification is not None:
+            plan, inputs = await self.spec_agent.prepare_verification(
+                self, inputs, extra_inputs, stopping_criteria, sampling_inputs, delta)
 
         if dp > 1:
             # Resolve the per-replica budgets in the existing metadata gather.
@@ -1372,7 +1345,7 @@ class BaseModelAgent:
         )
 
         if plan is not None:
-            inputs = plan.restore(inputs)
+            inputs = plan.restore(inputs, output)
 
         if inputs.is_dummy and not self.spec_agent.is_enabled():
             # skip dummy forward output
@@ -1426,9 +1399,7 @@ class BaseModelAgent:
 
         logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
         seq_length = output.get('seq_length', inputs.seq_length)
-        # The packed logits already contain exactly the admitted positions.
-        last_logits = (logits if getattr(extra_inputs, 'verification_layout', None) is not None
-                       else self._slice_outs(logits, seq_length))
+        last_logits = self._slice_outs(logits, seq_length)
         extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
         model_metas = output.get('model_metas')
 
@@ -1456,7 +1427,6 @@ class BaseModelAgent:
                     seq_length=seq_length,
                     all_routed_experts=all_routed_experts,
                     extra_inputs=extra_inputs,
-                    verification=plan,
                 ))
         else:
             batched_output = None
@@ -2105,8 +2075,6 @@ class BaseModelAgent:
         with self.all_context():
             self._prev_chunk_output = None
             self._prev_chunk_last_logit = None
-            if getattr(self, 'packed_verification', None) is not None:
-                self.packed_verification.reset()
             if hasattr(self.patched_model, 'reset'):
                 self.patched_model.reset()
 

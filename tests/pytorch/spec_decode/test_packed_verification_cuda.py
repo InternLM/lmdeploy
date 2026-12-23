@@ -1,13 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Replay a single packed target block with fresh admissions and poisoned
 padding."""
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from lmdeploy.pytorch.compact_state import SSMStateMetadata
-from lmdeploy.pytorch.engine.logits_process import SamplingInputs
+from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.spec_decode.packed_verification import PackedState, VerificationLayout, allocate_prefixes
 from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
 from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
@@ -134,6 +135,9 @@ def test_cuda_packed_random_sampler_matches_dense(mixed):
     request = SamplingInputs(batch_size=8, max_top_k=0, has_greedy=mixed, top_k=top_k,
                              random_seeds=lengths + 71, random_offsets=lengths * 19)
     dense = _expand_sampling_inputs(request, 8)
+    dense.random_offsets = dense.random_offsets.clone()
+    dense.random_offsets[7::8] = request.random_offsets + lengths
+    bonus_policy = replace(request, random_offsets=request.random_offsets + lengths)
     packed = _expand_sampling_inputs(request, 8, layout)
     for iteration in range(8):
         drafts = torch.randint(128, (8, 7), device='cuda')
@@ -141,6 +145,8 @@ def test_cuda_packed_random_sampler_matches_dense(mixed):
         logits = torch.randn(8, 8, 128, device='cuda')
         logits[:, :iteration] = q[:, :iteration].log()
         real = logits.flatten(0, 1).index_select(0, layout.flat_indices)
-        expected = sampler(real[layout.restore], drafts, dense, q, layout)
+        result = sampler(real[layout.restore], drafts, dense, q)
+        bonus = FusedLogitsProcessor(bonus_policy).sampling(logits[torch.arange(8, device='cuda'), lengths])
+        expected = sampler._truncate(result, lengths, bonus)
         actual = sampler.forward_packed(real, drafts, packed, q, layout=layout, request_inputs=request)
         torch.testing.assert_close(actual, expected)

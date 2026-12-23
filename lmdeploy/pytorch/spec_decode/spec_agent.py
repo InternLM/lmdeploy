@@ -27,6 +27,7 @@ from ..strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ..strategies.base.model_agent import ExtraInputs
 from .base import BaseSpecModelAgent
 from .guided_spec_helper import GuidedSpecHelper
+from .packed_verification import PackedVerification
 from .proposers.base import (
     ProposalContext,
     ProposalMethod,
@@ -126,8 +127,8 @@ class SpecModelAgent(BaseSpecModelAgent):
         self.rejection_sampler = RejectionSampler(backend_config.device_type)
         self.proposer = build_specdecode_proposer(specdecode_config, device=device)
         self.proposer.model_loader_extra_config = backend_config.model_loader_extra_config
-        self.adaptive_verification = getattr(specdecode_config, 'enable_adaptive_verification', False)
-        self.proposer.adaptive_verification = self.adaptive_verification
+        if specdecode_config.enable_adaptive_verification:
+            self.packed_verification = PackedVerification(self.num_spec_tokens + 1)
         self.proposer.guided_helper = self.guided_helper
 
         # make dummy meta
@@ -209,7 +210,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                                 draft.candidate_selector, batch, self.num_spec_tokens, self.model_config.hidden_size,
                                 self.model_config.vocab_size, self.model_config.dtype,
                                 target_model.lm_head.weight.dtype,
-                                self.device)
+                                self.device, adaptive=self.specdecode_config.enable_adaptive_verification)
 
     def build_graph_runner(self):
         """Build graph runner."""
@@ -328,6 +329,18 @@ class SpecModelAgent(BaseSpecModelAgent):
         )
         return new_model_inputs, new_extra_inputs
 
+    async def prepare_verification(self, target, inputs, extra, stopping, sampling, delta):
+        """Prepare a target call and retain its request layout through
+        feedback."""
+        if delta is not None:
+            confidence = target.step_inputs.extra_inputs.draft_confidence
+            if confidence is not None:
+                await confidence.wait_ready()
+        plan = self.packed_verification.prepare(target, inputs, extra, stopping, sampling)
+        if target.dist_config.dp == 1:
+            inputs = plan.pack(inputs, local=True)
+        return plan, inputs
+
     async def _rejection_sampling(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs,
                                   sampling_inputs: SamplingInputs):
         """Do rejection sampling."""
@@ -376,16 +389,13 @@ class SpecModelAgent(BaseSpecModelAgent):
         guided_helper.cleanup_sessions(sampling_inputs.session_to_cleanup)
         guided_processors = guided_helper.get_processors(
             sampling_inputs.session_ctx, sampling_inputs.response_formats)
-        layout = getattr(extra_inputs, 'verification_layout', None)
-        # Full admission is already contiguous. Stateful processors still
-        # require one entry per original position for partial admission.
+        layout = extra_inputs.verification_layout
         if layout is not None and layout.full:
             layout = None
-        packed = layout is not None and not guided_processors and not any(sampling_inputs.logits_processors or ())
-        if layout is not None and not packed:
-            target_logits = target_logits.index_select(0, layout.restore.flatten())
-        expanded_sampling_inputs = _expand_sampling_inputs(
-            sampling_inputs, num_expand_sampling, layout if packed else None)
+        packed = layout is not None
+        if packed and (guided_processors or any(sampling_inputs.logits_processors or ())):
+            raise RuntimeError('Stateful processors require full target verification.')
+        expanded_sampling_inputs = _expand_sampling_inputs(sampling_inputs, num_expand_sampling, layout)
 
         if model_inputs.is_decoding:
             if guided_processors:
@@ -408,10 +418,10 @@ class SpecModelAgent(BaseSpecModelAgent):
                 processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
             if layout is not None:
                 sampler_kwargs['layout'] = layout
-                if packed and sampling_inputs.max_top_k != 1:
+                if sampling_inputs.max_top_k != 1:
                     sampler = sampler.forward_packed
                     sampler_kwargs['request_inputs'] = sampling_inputs
-                if packed and raw_logprobs is not None:
+                if raw_logprobs is not None:
                     raw_logprobs = raw_logprobs.index_select(0, layout.restore.flatten())
             if extra_inputs.proposal is not None:
                 extra_inputs.proposal.validate(extra_inputs.output_draft_token_ids,
@@ -455,7 +465,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 output_token_ids = num_rejected_tokens.unsqueeze(-1)
                 raw_logprobs = None
             else:
-                if sampling_inputs.random_seeds is not None and getattr(self, 'adaptive_verification', False):
+                if sampling_inputs.random_seeds is not None and self.specdecode_config.enable_adaptive_verification:
                     # Keep prefill distinct from the decode bonus and DFlash2
                     # selector (0xDFA52). The proposer still needs the base key.
                     expanded_sampling_inputs = replace(
@@ -678,7 +688,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 dist.barrier(group=self.draft_dist_ctx.cpu_group)
 
             capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
-            adaptive = getattr(self, 'adaptive_verification', False)
+            adaptive = self.specdecode_config.enable_adaptive_verification
             if adaptive and not capture_batch_sizes:
                 capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
@@ -781,6 +791,8 @@ class SpecModelAgent(BaseSpecModelAgent):
 
     def reset_graph_runner(self):
         """Reset graph runner."""
+        if self.packed_verification is not None:
+            self.packed_verification.reset()
         with self.draft_context():
             if hasattr(self.proposer, '_draft_model'):
                 for graph in getattr(self.proposer._draft_model(), 'selector_graphs', {}).values():

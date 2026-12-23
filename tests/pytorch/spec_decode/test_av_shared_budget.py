@@ -42,8 +42,8 @@ def test_dp_preserves_the_largest_local_optimum():
         plan = policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=remaining))
         plans.append(plan)
         votes.append(plan.values())
-    assert votes[0][2:4] == [4, 4]
-    assert all(len(v) == 9 for v in votes)
+    assert votes[0][2] == 4
+    assert all(len(v) == 7 for v in votes)
     for plan in plans:
         meta = SimpleNamespace(global_is_decoding=True, is_decoding=torch.ones(8, dtype=torch.bool),
                                is_dummy=torch.zeros(8, dtype=torch.bool), batch_size=counts, num_tokens=counts*3)
@@ -54,7 +54,7 @@ def test_dp_preserves_the_largest_local_optimum():
 
 
 @pytest.mark.parametrize('fit', [False, True])
-@pytest.mark.parametrize('native_votes,physical', [([35, 18], 24), ([19, 18], 24), ([35, 42], 48)])
+@pytest.mark.parametrize('native_votes,physical', [([35, 18], 40), ([19, 18], 24), ([35, 42], 48)])
 def test_shared_graph_prices_only_the_executable_route(fit, native_votes, physical):
     # Five and six requests share a six-row graph. A five-row native
     # vote can reach 40 tokens but native replay requires all 48.
@@ -66,13 +66,10 @@ def test_shared_graph_prices_only_the_executable_route(fit, native_votes, physic
     policy.target[fit, 6] = np.where(np.arange(49) <= 24, 1., 2.)
     policy.native[fit, 6] = 1.3
     counts = torch.tensor([5, 6, 5, 6]).repeat_interleave(2)
-    votes = torch.zeros((8, 9), dtype=torch.long)
+    votes = torch.zeros((8, 7), dtype=torch.long)
     votes[:, 0] = torch.arange(0, 8, 2).repeat_interleave(2)
     votes[::2, 1] = counts[::2] * 7
-    column = 4 if fit else 2
-    votes[::2, column] = torch.tensor([19, 18] * 2)
-    votes[::2, column + 1] = torch.tensor(native_votes * 2)
-    votes[::2, 6 + int(fit)] = 1
+    votes[::2, 2 + int(fit)] = torch.tensor(native_votes * 2)
     for rank, n in enumerate(counts.tolist()):
         policy.timing = DecodeTiming()
         meta = SimpleNamespace(global_is_decoding=True, batch_size=counts, num_tokens=counts * 8,
@@ -80,16 +77,19 @@ def test_shared_graph_prices_only_the_executable_route(fit, native_votes, physic
                                is_dummy=torch.zeros_like(counts), is_decoding=torch.ones_like(counts))
         inputs = make_dummy_inputs(n, 8, True)
         inputs.is_dummy = False
-        plan = PackedBatch(policy, inputs, None, rank, rank // 2 * 2, None,
-                           prefix_ranks=torch.arange(7 * n).reshape(7, n).T)
+        extra = SimpleNamespace(draft_confidence=SimpleNamespace(current=torch.ones(n, 7)))
+        plan = PackedBatch(policy, inputs, extra, rank, rank, None, available=torch.full((n,), 7), limit=n*7)
         result = plan.resolve(inputs, meta, votes)
         assert plan.full_block == (physical == 48)
         assert meta.num_tokens.tolist() == [min(physical, b * 8) for b in counts.tolist()]
         assert torch.equal(meta.draft_num_tokens, counts * 8)
         assert result.input_ids.numel() == n + plan.budget == meta.num_tokens[rank]
         assert plan.layout.verified.sum() == plan.budget
-        assert policy.timing.previous_tokens == (None if plan.full_block else 24)
-        assert policy.timing.previous[1] == pytest.approx(2.3 if plan.full_block else 2.)
+        assert policy.timing.previous_tokens == (None if plan.full_block else physical)
+        cost = 2.3 if plan.full_block else 1. + policy.target[fit, 6][physical]
+        assert policy.timing.previous[1] == pytest.approx(cost)
+        if not plan.full_block:
+            assert result.packed_graph_shape == (6, physical)
 
 
 @pytest.mark.parametrize('tp', [1, 2])
@@ -113,10 +113,10 @@ def test_sync_then_refill_matches_independent_oracle(monkeypatch, tp, fit):
         caps[idle] = 0
         caps[0] = min(caps[0], batch[0]*7-1)
         local = rng.integers(0, caps+1)
-        votes = torch.zeros((4*tp, 9), dtype=torch.long)
+        votes = torch.zeros((4*tp, 7), dtype=torch.long)
         votes[:, 0] = torch.arange(4).repeat_interleave(tp)*tp
         votes[::tp, 1] = torch.from_numpy(caps)
-        votes[::tp, 2+2*int(fit)] = torch.from_numpy(local)
+        votes[::tp, 2+int(fit)] = torch.from_numpy(local)
         bucket = next(n for n in policy.batches if n >= max(batch))
         sizes = ((4, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128)
                  if bucket >= 4 else range(bucket, 8*bucket+1, bucket))
@@ -134,3 +134,31 @@ def test_sync_then_refill_matches_independent_oracle(monkeypatch, tp, fit):
             assert meta.num_tokens.tolist() == [v for v in expected for _ in range(tp)]
             assert plan.budget == expected[rank//tp] - batch[rank//tp]
             assert torch.equal(meta.draft_num_tokens, counts*8)
+
+
+@pytest.mark.parametrize('tp', [1, 2])
+@pytest.mark.parametrize('custom', ['logits_processors', 'response_formats'])
+def test_processor_requires_real_full_target_rows_on_all_ranks(tp, custom):
+    policy = PackedVerification(8)
+    policy.batches = policy.graphs = (1, 2)
+    sampling = SimpleNamespace(logits_processors=None, response_formats=None)
+    setattr(sampling, custom, [None, [object()]])
+    inputs = make_dummy_inputs(2, 8, True)
+    inputs.is_dummy = False
+    extra = SimpleNamespace(draft_confidence=object(), draft_features=object())
+    agent = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(attn_tp=tp, dp=2),
+                            dist_ctx=SimpleNamespace(attn_tp_group=None))
+    forced = policy.prepare(agent, inputs, extra, None, sampling)
+    assert forced.force_full and forced.full_block
+    votes = torch.tensor([forced.values()] * tp + [[tp, 1, 1, 1, 1, 0, 0]] * tp)
+    counts = torch.tensor([2, 1]).repeat_interleave(tp)
+    for rank, n in enumerate(counts.tolist()):
+        meta = SimpleNamespace(is_decoding=torch.ones_like(counts), is_dummy=torch.zeros_like(counts),
+                               batch_size=counts, num_tokens=counts*8)
+        original = make_dummy_inputs(n, 8, True)
+        original.is_dummy = False
+        plan = PackedBatch(policy, original, extra, rank, rank//tp*tp, None)
+        assert plan.resolve(original, meta, votes) is original
+        assert plan.full_block and plan.layout.full
+        assert torch.equal(meta.num_tokens, counts*8)
+        assert plan.restore(original) is original and extra.verification_layout is None

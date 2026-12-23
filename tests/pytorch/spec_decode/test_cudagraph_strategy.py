@@ -42,7 +42,8 @@ def test_cudagraph_step_metadata_plan_owns_single_token_capture_buffers(monkeypa
     from lmdeploy.pytorch.models.utils import cudagraph as cudagraph_mod
     from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 
-    step_context = (SimpleNamespace(model_config=SimpleNamespace(sliding_window=4096), ssm_state_meta=None)
+    step_context = (SimpleNamespace(model_config=SimpleNamespace(sliding_window=4096),
+                                    ssm_state_meta=None, packed_q_lengths=None)
                     if has_context else None)
     monkeypatch.setattr(cudagraph_mod, 'get_step_ctx_manager',
                         lambda: SimpleNamespace(current_context=lambda: step_context))
@@ -117,7 +118,8 @@ def test_standard_replayssm_force_flush_uses_fixed_padded_graph_buffer(monkeypat
     )
 
     monkeypatch.setattr('lmdeploy.pytorch.models.utils.cudagraph.get_step_ctx_manager',
-                        lambda: SimpleNamespace(current_context=lambda: SimpleNamespace(ssm_state_meta=None)))
+                        lambda: SimpleNamespace(current_context=lambda: SimpleNamespace(ssm_state_meta=None,
+                                                                                  packed_q_lengths=None)))
     model = CudaGraphMixin()
     graph_meta = CudaGraphMeta(
         max_batchs=4,
@@ -178,7 +180,7 @@ def test_cuda_graph_key_separates_query_len_without_target_hidden_size(monkeypat
     from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 
     context = SimpleNamespace(
-        global_is_decoding=lambda: True,
+        global_is_decoding=lambda: True, packed_q_lengths=None,
         target_hidden_states=torch.zeros((1, 8, 16)),
     )
     runner = cuda_graph_runner.CUDAGraphRunner.__new__(cuda_graph_runner.CUDAGraphRunner)
@@ -238,7 +240,8 @@ def test_cuda_graph_key_separates_dsa_seed_and_reuse(monkeypatch):
     from lmdeploy.pytorch.models.glm_moe_dsa_mtp import GlmMoeDsaMTPModel
 
     runner = cuda_graph_runner.CUDAGraphRunner.__new__(cuda_graph_runner.CUDAGraphRunner)
-    runner.ctx_mgr = SimpleNamespace(current_context=lambda: SimpleNamespace(global_is_decoding=lambda: True))
+    runner.ctx_mgr = SimpleNamespace(current_context=lambda: SimpleNamespace(
+        global_is_decoding=lambda: True, packed_q_lengths=None))
     runner.model = GlmMoeDsaMTPModel.__new__(GlmMoeDsaMTPModel)
     runner.get_meta = lambda: SimpleNamespace(padding_batch_size=None)
     runner._get_capture_tokens = lambda batch_size: batch_size

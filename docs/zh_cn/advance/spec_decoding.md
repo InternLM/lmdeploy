@@ -318,32 +318,41 @@ if __name__ == '__main__':
 | `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP               | 不支持                                   |
 | `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2 或 DP4/EP4/TP1 | 本地及 Mooncake Store prefill checkpoint |
 
-#### Sage2.1-Flash 与 DFlash2 step 4400
+#### Sage2.1-Flash 与 DFlash2
 
-自适应验证（AV）默认关闭。开启后，DFlash2 每轮仍提议 7 个 token。
-主模型对每条请求验证锚点和 0 到 7 个连续的草稿 token。
-引擎在预热时测量草稿和验证耗时，运行时结合在线估计的接受概率分配验证预算，
-再将各请求选中的前缀打包送入主模型。草稿模型的输入宽度保持不变。
+自适应验证（AV）默认关闭。DFlash2 在每轮解码中为每条请求提议 K 个草稿 token。
+主模型根据估计的接受概率和执行成本，验证当前 token 和前 0 到 K 个草稿 token。
 
 以下示例使用 8 张 GPU，假设 LMDeploy 代理已在 8800 端口运行。
-草稿路径应指向包含 DFlash2 配置和权重的推理目录。
+草稿路径应指向包含 DFlash2 配置和权重的推理目录。块大小为 8 时，K 为 7。
+移除 `--enable-adaptive-verification` 即可使用固定 K。
 
 ```shell
 lmdeploy serve api_server /path/to/Sage2.1-Flash \
   --backend pytorch --dp 4 --tp 2 --ep 8 \
   --distributed-executor-backend ray --proxy-url http://127.0.0.1:8800 \
-  --session-len 131072 --max-batch-size 64 --max-prefill-token-num 8192 \
-  --enable-prefix-caching --prefix-cache-state-budget 16 --prefill-save-alignment 1024 \
-  --speculative-algorithm dflash --speculative-draft-model /path/to/drafts/step4400 \
-  --speculative-num-draft-tokens 7 --enable-adaptive-verification
+  --speculative-algorithm dflash --speculative-draft-model /path/to/DFlash2 \
+  --speculative-dflash-block-size 8 --enable-adaptive-verification
 ```
 
-去掉 `--enable-adaptive-verification` 即为固定 K=7。
-Python 接口可设置 `SpeculativeConfig(..., enable_adaptive_verification=True)`。
-AV 需要 CUDA、预热、使用索引状态缓存的 `glm5_next` 主模型和 `DFlash2DraftModel`。
-请配置 DCP=1，并将稠密 MLP 的张量并行组限制在单个副本内。
-支持本地前缀缓存和 CUDA Graph 回放。
-暂不支持微批次重叠、ReplaySSM、KV 传输及路由专家输出。
+在 Python 中可以使用以下等价的投机解码配置。
+
+```python
+from lmdeploy.messages import SpeculativeConfig
+
+speculative_config = SpeculativeConfig(
+    method='dflash',
+    model='/path/to/DFlash2',
+    dflash_block_size=8,
+    enable_adaptive_verification=True,
+)
+```
+
+AV 需要 CUDA 和预热，主模型须为使用索引式状态缓存的 `glm5_next`，
+草稿模型须为 `DFlash2DraftModel`。请设置 `DCP=1`。
+DP/EP 部署还须满足 `mlp_tp_size == attn_tp_size` 和 `moe_tp_size == 1`。
+AV 支持 CUDA Graph 回放，仅允许通过预填充检查点复用本地前缀。
+暂不支持 KV 传输（包括 Mooncake Store）、微批重叠执行、ReplaySSM 和路由专家输出。
 
 #### GLM-5.3
 

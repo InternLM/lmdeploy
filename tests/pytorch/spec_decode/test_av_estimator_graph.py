@@ -24,8 +24,11 @@ def test_agent_reset_releases_av_graphs_and_cached_device_layouts():
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.all_context = nullcontext
     agent.patched_model = agent.memdecode_agent = None
-    agent.spec_agent = SimpleNamespace(reset_graph_runner=lambda: None)
-    policy = agent.packed_verification = PackedVerification(8)
+    from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
+    agent.spec_agent = SpecModelAgent.__new__(SpecModelAgent)
+    agent.spec_agent.draft_context = nullcontext
+    agent.spec_agent.proposer = SimpleNamespace(model=None)
+    policy = agent.spec_agent.packed_verification = PackedVerification(8)
     policy.estimator = AcceptanceEstimator(7, 'cpu')
     policy.estimator._update_graphs[1] = torch.ones(1)
     policy.estimator._feedback_graphs[1, False] = torch.ones(1)

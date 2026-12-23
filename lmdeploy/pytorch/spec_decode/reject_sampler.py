@@ -47,6 +47,7 @@ class RejectionSampler(nn.Module):
             steps = torch.arange(draft_token_ids.size(1), device=target.device)
             valid_drafts = draft_token_ids.masked_fill(steps >= layout.verified[:, None], -1)
             return self._impl.forward_greedy(target, valid_drafts)
+        assert layout is None, 'Partial sampling must use forward_packed.'
         assert target_logits.ndim == 3
         assert draft_token_ids.ndim == 2
         batch_size, num_tokens = target_logits.shape[:2]
@@ -67,12 +68,6 @@ class RejectionSampler(nn.Module):
         bonus_sampling_inputs = expanded_sampling_inputs.select_sampling_rows(
             slice(num_tokens - 1, None, num_tokens))
         bonus_logits = target_logits[:, -1]
-        if layout is not None:
-            # Use the RNG position and target distribution at V. A suffix
-            # rejected by AV is never a p-q recovery event.
-            bonus_logits = target_logits[torch.arange(batch_size, device=target_logits.device), layout.verified]
-            offsets = expanded_sampling_inputs.random_offsets[::num_tokens]
-            bonus_sampling_inputs.random_offsets = offsets + layout.verified
         bonus_token_ids = FusedLogitsProcessor(
             bonus_sampling_inputs).sampling(bonus_logits)
         # Bonus sampling above consumes the original logits and applies its
@@ -97,7 +92,7 @@ class RejectionSampler(nn.Module):
             target_draft_logits = target_logits[:, :-1].where(
                 is_greedy[:, None, None], target_draft_logits)
 
-        result = self._impl.forward(
+        return self._impl.forward(
             target_draft_logits.contiguous(),
             draft_token_ids,
             bonus_token_ids,
@@ -106,11 +101,7 @@ class RejectionSampler(nn.Module):
             random_offsets=expanded_sampling_inputs.random_offsets[::num_tokens],
             draft_probs=draft_probs,
         )
-        if layout is None:
-            return result
-        return self._truncate(result, layout.verified, bonus_token_ids)
 
-    @record_function('rejection_sample_packed')
     def forward_packed(self, logits, draft_ids, sampling_inputs, draft_probs=None, *, layout, request_inputs):
         """Process only live logits until the rejection backend needs a dense
         buffer."""

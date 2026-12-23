@@ -127,7 +127,7 @@ def test_shared_user_seed_does_not_leak_a_draw_through_another_prefix(monkeypatc
         # anchor-only bonus uses that same offset one round later.
         sampling = _sampling()
         agent = SpecModelAgent.__new__(SpecModelAgent)
-        agent.adaptive_verification = True
+        agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=True)
         agent.guided_helper = GuidedSpecHelper()
         agent.misc_config = SimpleNamespace(logprobs_mode=None)
         inputs = SimpleNamespace(is_dummy=False, is_decoding=False, is_chunk=False, seq_length=torch.tensor([16, 17]))

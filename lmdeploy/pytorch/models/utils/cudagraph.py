@@ -198,7 +198,7 @@ class CudaGraphMixin:
         context = get_step_ctx_manager().current_context()
         compact = None if context is None else context.ssm_state_meta
         state_batches = max_batches
-        if getattr(context, 'packed_q_lengths', None) is not None:
+        if context is not None and context.packed_q_lengths is not None:
             # Attention has one row per query. Recurrent banks and KPool
             # rings remain request-local even as the admission vector changes.
             state_batches = graph_meta.packed_state_batches

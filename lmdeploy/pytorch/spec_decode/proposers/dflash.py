@@ -119,7 +119,7 @@ class DFlash(BaseSpecProposer):
             return None
         query_inputs = self._build_query_inputs(inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_start_positions)
-        if getattr(self, 'adaptive_verification', False):
+        if self.specdecode_config.enable_adaptive_verification:
             # Apply the history to the final query, before DP discards dummy
             # rows. Its width already includes the anchor.
             query_inputs = PackedVerification.profile_kv(query_inputs, cache_engine.cache_config,
@@ -348,7 +348,9 @@ class DFlash(BaseSpecProposer):
             # The projection contains TP collectives even on non-owner ranks.
             masks, logits = self._project_masks(hidden_states, batch, length)
             if owner:
-                self._draft_model().select_proposal(masks, logits, anchors, temperature, greedy, anchors, anchors)
+                self._draft_model().select_proposal(
+                    masks, logits, anchors, temperature, greedy, anchors, anchors,
+                    adaptive=self.specdecode_config.enable_adaptive_verification)
 
         project()
         return median_latency(project)
@@ -394,7 +396,7 @@ class DFlash(BaseSpecProposer):
         if hasattr(draft_model, 'select_proposal'):
             # get_logits above MUST run on all ranks for ParallelLMHead collectives.
             if get_tp_world_rank('attn')[1] != 0:
-                if getattr(self, 'adaptive_verification', False):
+                if self.specdecode_config.enable_adaptive_verification:
                     # Only the owner fits acceptance. Peers only need a
                     # shape-compatible placeholder through merges/reindex.
                     extra_inputs.draft_features = logits.new_zeros((batch_size, length), dtype=torch.float32)
@@ -413,11 +415,11 @@ class DFlash(BaseSpecProposer):
             else:
                 greedy = torch.zeros(batch_size, device=logits.device, dtype=torch.bool)
             with record_function('dflash2_selector'):
-                adaptive = getattr(self, 'adaptive_verification', False)
+                adaptive = self.specdecode_config.enable_adaptive_verification
                 selected = draft_model.select_proposal(
                     mask_hidden_states, logits,
                     extra_inputs.next_token_ids, temperature, greedy,
-                    sampling_inputs.random_seeds, sampling_inputs.random_offsets)
+                    sampling_inputs.random_seeds, sampling_inputs.random_offsets, adaptive=adaptive)
                 draft_token_ids, candidates, probs = selected[:3]
                 if adaptive:
                     # Like vLLM, score each conditional distribution before

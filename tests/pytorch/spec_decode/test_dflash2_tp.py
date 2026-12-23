@@ -51,12 +51,13 @@ def _worker(rank, world, rendezvous):
                 parameter.normal_(std=.1)
             draft = nn.Module()
 
-            def select(*args):
+            def select(*args, **kwargs):
                 assert rank == 0, 'non-owner rank entered candidate selection'
-                return selector.select(*args)
+                return selector.select(*args, **kwargs)
 
             draft.select_proposal = select
             proposer = DFlash(SimpleNamespace(num_speculative_tokens=3, mask_token_id=10,
+                                               enable_adaptive_verification=False,
                                                target_layer_ids=(0,), model_config=None), device='cpu')
             proposer.model = draft
             proposer.target_model = SimpleNamespace(get_logits=head)
@@ -141,10 +142,10 @@ def _dp_worker(rank, rendezvous, tp, width):
             draft = nn.Module()
             calls = []
 
-            def select(*args):
+            def select(*args, **kwargs):
                 assert local_rank == 0
                 calls.append('selector')
-                return selector.select(*args)
+                return selector.select(*args, **kwargs)
 
             draft.select_proposal = select
             draft.backend_config = SimpleNamespace(eager_mode=False)
@@ -152,7 +153,8 @@ def _dp_worker(rank, rendezvous, tp, width):
             draft._get_capture_tokens = lambda n: 4
             draft.update_inputs = lambda inputs: inputs
             proposer = DFlash(SimpleNamespace(num_speculative_tokens=width - 1, mask_token_id=10,
-                target_layer_ids=(0,), model_config=None), device='cpu')
+                enable_adaptive_verification=False,
+                                               target_layer_ids=(0,), model_config=None), device='cpu')
             proposer.model = draft
             proposer.guided_helper = GuidedSpecHelper()
 

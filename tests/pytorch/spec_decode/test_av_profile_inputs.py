@@ -45,7 +45,7 @@ def test_distributed_draft_profile_survives_query_padding(monkeypatch, blocks, p
     inputs = ARSpecModelInputsStrategy(7).make_dummy(3, True, max_q_seqlen=8, target_hidden_size=4)
     inputs.dp_meta = DPMeta(tp_sizes=[24]*8, moe_tp_sizes=[24]*8, dp_batches=[3]*8, dp_is_decoding=True)
     for adaptive in (False, True):
-        proposer.adaptive_verification = adaptive
+        proposer.specdecode_config.enable_adaptive_verification = adaptive
         query = proposer.prepare_warmup_forward(inputs, agent)
         assert inputs.is_dummy and not inputs.history_lengths.any() and not inputs.block_offsets.any()
         assert query.dp_meta.dp_batches == [4] * 8

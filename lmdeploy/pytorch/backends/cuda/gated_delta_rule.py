@@ -131,7 +131,7 @@ class CudaGatedDeltaMetaImpl(GatedDeltaMetaImpl):
         if not self.indexed_state:
             return GatedDeltaMeta(num_tokens, conv_kernel_size, state_ids, attn_metadata)
         context = get_step_ctx_manager().current_context()
-        if getattr(context, 'packed_q_lengths', None) is not None:
+        if context.packed_q_lengths is not None:
             from lmdeploy.pytorch.spec_decode.packed_verification import PackedState
             packed, state = PackedState.build(num_tokens, context.packed_q_lengths, attn_metadata,
                                               context.ssm_state_meta)

@@ -799,6 +799,7 @@ def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch):
 
     agent._forward_impl = forward_impl
 
+    agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=False)
     agent.warmup(max_batches=4, target_model_config=SimpleNamespace())
 
     assert barrier_calls == [cpu_group]
@@ -904,6 +905,7 @@ def test_dflash_diffusion_warmup_materializes_context_and_captures_only_block_qu
     agent._forward_impl = lambda inputs: forward_graph_keys.append(
         (inputs.seq_length.numel(), inputs.max_q_seqlen, inputs.dp_meta)) or {}
 
+    agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=False)
     agent.warmup(max_batches=4, target_model_config=SimpleNamespace(hidden_size=4))
 
     assert inputs_strategy.calls == [(1, False, 8, 8), (4, True, 4, 8), (2, True, 4, 8)]
@@ -935,7 +937,7 @@ def test_proposal_warmup_plan_is_immutable_and_shape_only():
 def _make_dflash_proposer():
     return DFlash(
         SimpleNamespace(
-            mask_token_id=99,
+            enable_adaptive_verification=False, mask_token_id=99,
             target_layer_ids=(1, 5),
             num_speculative_tokens=3,
             model_config=None,
@@ -966,6 +968,7 @@ def test_dflash_proposer_hook_materializes_non_last_chunk_without_drafting(monke
     extra_inputs.target_inputs_embeds = torch.randn(1, 2, 4)
 
     agent = object.__new__(SpecModelAgent)
+    agent.packed_verification = None
     agent.num_spec_tokens = 3
     agent.rank = 0
     agent.guided_helper = GuidedSpecHelper()

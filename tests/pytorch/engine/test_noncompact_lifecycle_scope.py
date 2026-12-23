@@ -24,7 +24,7 @@ def _agent(monkeypatch, *, output=True, compact=True):
     agent.state_cache_engine = object()
     agent._prepare_inputs_prefill = lambda inputs, delta: inputs
     agent._is_prefill_input_logprobs = lambda inputs: False
-    agent.spec_agent = SimpleNamespace(cache_engine=None, is_enabled=lambda: False)
+    agent.spec_agent = SimpleNamespace(packed_verification=None, cache_engine=None, is_enabled=lambda: False)
     agent.agent_strategy = SimpleNamespace(slice_extra_inputs=lambda extra, *_: extra)
     agent._slice_outs = lambda logits, lengths: logits
     agent.tasks = set()

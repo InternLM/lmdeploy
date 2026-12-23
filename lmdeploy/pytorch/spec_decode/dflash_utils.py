@@ -251,16 +251,9 @@ def validate_dflash2_prefix_config(model_config, cache_config, dist_config, spec
     return True
 
 
-def supports_distributed_dflash2_av(dist_config: DistConfig) -> bool:
-    """Require whole attention replicas in one EP group for packed
-    verification."""
-    return (dist_config.dp > 1 and dist_config.dp * dist_config.attn_tp == dist_config.world_size == dist_config.ep
-            and dist_config.mlp_tp == dist_config.attn_tp and dist_config.moe_tp == 1)
-
-
 def validate_packed_dflash2_target(model_config, specdecode_config):
     """Reject unsupported targets before packed-AV graph warmup."""
-    if not getattr(specdecode_config, 'enable_adaptive_verification', False):
+    if specdecode_config is None or not specdecode_config.enable_adaptive_verification:
         return
     if not (is_glm5_dflash2_pair(model_config, specdecode_config.model_config)
             and model_config.is_gated_delta and model_config.state_cache_is_indexed):

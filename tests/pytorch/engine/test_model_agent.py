@@ -240,6 +240,7 @@ def test_scoring_step_keeps_requested_routed_experts(monkeypatch, return_routed_
     inputs = _input_logprob_model_inputs([0, 1, 2], [0, 1])
     routes = torch.arange(6).reshape(3, 1, 2)
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.spec_agent = SimpleNamespace(packed_verification=None)
     agent.rank = 0
     agent.need_output = True
     agent.cache_engine = agent.kv_connector = agent.memdecode_agent = agent.ssm_state_cursor = None
@@ -2216,6 +2217,7 @@ class TestResetGraphRunner:
                 events.append('reset')
 
         agent = SpecModelAgent.__new__(SpecModelAgent)
+        agent.packed_verification = None
         agent.proposer = type('Proposer', (), {'model': _Model()})()
 
         @contextmanager
@@ -2365,6 +2367,7 @@ class TestModelAgentWakeup:
                 return {'fresh': 'step_inputs'}
 
         spec_agent = SpecModelAgent.__new__(SpecModelAgent)
+        spec_agent.packed_verification = None
         spec_agent.proposer = type('Proposer', (), {'model': _SpecGraphRunner()})()
         spec_agent.proposer.model.model.prefer_pageable_cpu_offload = pageable_offload
         spec_agent.cache_engine = object()
@@ -2813,6 +2816,7 @@ class TestMemDecodeModelAgentLifecycle:
         monkeypatch.setattr(agent_module, 'cache_swapping', _cache_swapping)
 
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.spec_agent = SimpleNamespace(packed_verification=None)
         agent.rank = 0
         agent.kv_connector = None
         agent.cache_engine = 'base_cache'

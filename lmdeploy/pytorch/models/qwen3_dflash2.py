@@ -68,14 +68,13 @@ class CandidateSelector(nn.Module):
         super().__init__()
         rank = config.dflash_config['selector_rank']
         self.top_k = config.dflash_config['selector_top_k']
-        self.adaptive_verification = getattr(config, 'adaptive_verification', False)
         self.predecessor_codebook = nn.Parameter(torch.empty(config.vocab_size, rank, dtype=dtype, device=device),
                                                 requires_grad=False)
         self.successor_codebook = nn.Parameter(torch.empty(config.vocab_size, rank, dtype=dtype, device=device),
                                               requires_grad=False)
         self.hidden_projection = nn.Linear(config.hidden_size, rank, bias=False, dtype=dtype, device=device)
 
-    def select(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None):
+    def select(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None, *, adaptive=False):
         """Select a conditional token path and retain its exact proposal
         probabilities.
 
@@ -93,7 +92,7 @@ class CandidateSelector(nn.Module):
         if self.top_k == 1:
             # Conditional scores and RNG cannot change a singleton choice.
             result = candidates.squeeze(-1), candidates, torch.ones_like(unary, dtype=torch.float32)
-            if self.adaptive_verification:
+            if adaptive:
                 return (*result, self._confidence_feature(unary, temperature))
             return result
         projected = self.hidden_projection(hidden)
@@ -104,7 +103,7 @@ class CandidateSelector(nn.Module):
                                 F.embedding(predecessor, self.predecessor_codebook) * projected[:, position],
                                 F.embedding(candidates[:, position], self.successor_codebook))
             scores = unary[:, position] + edge
-            if self.adaptive_verification:
+            if adaptive:
                 conditional.append(scores)
             q = torch.softmax(scores.float() / temperature.clamp_min(1e-6)[:, None], dim=-1)
             greedy_index = scores.argmax(-1)
@@ -124,7 +123,7 @@ class CandidateSelector(nn.Module):
             path.append(predecessor)
             probabilities.append(q)
         result = torch.stack(path, dim=1), candidates, torch.stack(probabilities, dim=1)
-        if self.adaptive_verification:
+        if adaptive:
             return (*result, self._confidence_feature(torch.stack(conditional, dim=1), temperature))
         return result
 
@@ -190,13 +189,15 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.candidate_selector = CandidateSelector(config, dtype=dtype, device=device)
         self.selector_graphs = {}
 
-    def select_proposal(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None):
+    def select_proposal(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None,
+                        *, adaptive=False):
         """Use the smallest captured batch bucket that fits, or select
         eagerly."""
         for batch, graph in sorted(self.selector_graphs.items()):
-            if batch >= hidden.size(0) and graph.graph is not None:
+            if batch >= hidden.size(0) and graph.graph is not None and graph.adaptive == adaptive:
                 return graph.replay(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets)
-        return self.candidate_selector.select(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets)
+        return self.candidate_selector.select(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets,
+                                              adaptive=adaptive)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         """Load one checkpoint shard, checking convolution and selector shapes.
@@ -252,9 +253,10 @@ class DFlash2SelectorGraph:
     """Shape-bucketed selector graph with replay inputs, not captured
     policies."""
 
-    def __init__(self, selector, batch, steps, hidden_size, vocab_size, dtype, logit_dtype, device):
+    def __init__(self, selector, batch, steps, hidden_size, vocab_size, dtype, logit_dtype, device, *, adaptive=False):
         """Allocate fixed-shape input and policy buffers for one selector graph
         bucket."""
+        self.adaptive = adaptive
         self.selector = selector
         self.hidden = torch.zeros(batch, steps, hidden_size, dtype=dtype, device=device)
         self.logits = torch.zeros(batch, steps, vocab_size, dtype=logit_dtype, device=device)
@@ -269,7 +271,7 @@ class DFlash2SelectorGraph:
         """Run selection using the graph-owned input and sampling-policy
         buffers."""
         return self.selector.select(self.hidden, self.logits, self.anchors, self.temperature, self.greedy,
-                                    self.seeds, self.offsets)
+                                    self.seeds, self.offsets, adaptive=self.adaptive)
 
     def capture(self):
         """Warm up selection on a side stream, then capture its CUDA graph."""

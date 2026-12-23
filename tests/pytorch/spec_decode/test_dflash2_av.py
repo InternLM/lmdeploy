@@ -28,8 +28,8 @@ def test_adaptive_verification_is_opt_in():
         SpeculativeConfig(method='dflash', num_speculative_tokens=0, enable_adaptive_verification=True)
 
 
-def _selector(adaptive, device='cpu'):
-    cfg = SimpleNamespace(hidden_size=8, vocab_size=16, adaptive_verification=adaptive,
+def _selector(device='cpu'):
+    cfg = SimpleNamespace(hidden_size=8, vocab_size=16,
                           dflash_config={'selector_rank': 4, 'selector_top_k': 4})
     selector = CandidateSelector(cfg, dtype=torch.float32, device=device)
     for parameter in selector.parameters():
@@ -51,13 +51,13 @@ def test_sampling_proposer_isolates_av_streams_and_retains_features(monkeypatch,
     config = SimpleNamespace(num_speculative_tokens=3, mask_token_id=10,
                              target_layer_ids=(0,), model_config=None)
     proposer = dflash.DFlash(config, device='cpu')
-    proposer.adaptive_verification = adaptive
     features = torch.tensor([[2., -4., 1.], [2., 5., -9.]])
     tokens = torch.zeros(2, 3, dtype=torch.long)
     candidates = torch.zeros(2, 3, 2, dtype=torch.long)
     probs = torch.full((2, 3, 2), .5)
 
-    def select(*args):
+    def select(*args, **kwargs):
+        assert kwargs == dict(adaptive=adaptive)
         seeds, offsets = args[-2:]
         assert (seeds[0] != seeds[1]).item() == adaptive
         assert offsets.tolist() == [7, 7]
@@ -91,7 +91,7 @@ def test_conditional_confidence_temperature_ties_and_invalid():
     scores = torch.tensor([[[1., 1., 1.], [100., 40., 0.], [7., -torch.inf, -torch.inf],
                             [0., 0., 2.], [4., torch.nan, 0.], [4., torch.inf, 0.], [-torch.inf] * 3]])
     temperature = torch.tensor([.5, 0., 2.])
-    feature = _selector(True)._confidence_feature(scores.expand(3, -1, -1), temperature)
+    feature = _selector()._confidence_feature(scores.expand(3, -1, -1), temperature)
     expected = torch.tensor([[0., 40., 40., v] for v in [4., 2., 1.]])
     expected[2, 1] = 30.
     expected[:, [0, 3]] -= torch.tensor(2.).log()
@@ -112,9 +112,10 @@ def test_selector_replay_matches_padded_selection_on_cpu(monkeypatch, adaptive, 
 
     monkeypatch.setattr(sampling, 'multinomial_sampling', sample)
     torch.manual_seed(91)
-    selector = _selector(adaptive)
+    selector = _selector()
     selector.top_k = top_k
-    graph = DFlash2SelectorGraph(selector, 4, steps, 8, 16, torch.float32, torch.bfloat16, 'cpu')
+    graph = DFlash2SelectorGraph(selector, 4, steps, 8, 16, torch.float32, torch.bfloat16, 'cpu',
+                                  adaptive=adaptive)
 
     def replay():
         graph.outputs = graph._run()
@@ -129,8 +130,11 @@ def test_selector_replay_matches_padded_selection_on_cpu(monkeypatch, adaptive, 
         logits[:, :, :2] = 3.  # Also cover ties after FP32 to BF16 conversion.
         args = (torch.randn(n, steps, 8), logits, rows, torch.ones(n), rows % 2 == 0, rows + 13, rows + 9)
         actual = graph.replay(*args)
-        expected = selector.select(args[0], logits.bfloat16(), *args[2:])
-        torch.testing.assert_close(actual, expected)
+        expected = selector.select(args[0], logits.bfloat16(), *args[2:], adaptive=adaptive)
+        assert len(actual) == (4 if adaptive else 3)
+        torch.testing.assert_close(actual[:3], expected[:3], rtol=0, atol=0)
+        if adaptive:
+            torch.testing.assert_close(actual[3], expected[3], rtol=1e-5, atol=1e-6)
         assert address == graph.logits.data_ptr()
         if previous is not None:
             torch.testing.assert_close(*previous, atol=0, rtol=0)
@@ -151,9 +155,9 @@ def test_av_only_adds_confidence_to_fixed_selector(monkeypatch, policy, device):
         monkeypatch.setattr(sampling, 'multinomial_sampling', sample)
 
     torch.manual_seed(51)
-    fixed, adaptive = _selector(False, device), _selector(True, device)
+    fixed, adaptive = _selector(device), _selector(device)
     adaptive.load_state_dict(fixed.state_dict())
-    graphs = [DFlash2SelectorGraph(sel, 4, 7, 8, 16, torch.float32, torch.float32, device)
+    graphs = [DFlash2SelectorGraph(sel, 4, 7, 8, 16, torch.float32, torch.float32, device, adaptive=sel is adaptive)
               for sel in (fixed, adaptive)]
     for graph in graphs:
         if device == 'cuda':
@@ -170,13 +174,13 @@ def test_av_only_adds_confidence_to_fixed_selector(monkeypatch, policy, device):
         reference, actual = (graph.replay(*args) for graph in graphs)
         assert len(reference) == 3 and len(actual) == 4
         torch.testing.assert_close(actual[:3], reference, rtol=0, atol=0)
-        expected_features = adaptive.select(*args)[3]
+        expected_features = adaptive.select(*args, adaptive=True)[3]
         torch.testing.assert_close(actual[3], expected_features, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize('decode,chunk,last', [(True, False, False), (False, False, False),
                                               (False, True, True), (False, True, False)])
-def test_output_owner_stages_remaining_budget_before_drafting(decode, chunk, last):
+def test_output_owner_checks_stopping_after_drafting(decode, chunk, last):
     import asyncio
     from contextlib import nullcontext
     from unittest.mock import AsyncMock
@@ -190,13 +194,10 @@ def test_output_owner_stages_remaining_budget_before_drafting(decode, chunk, las
         ids = torch.tensor([[3], [5]])
     rejected = torch.tensor([2, 0]) if decode else torch.zeros(2, dtype=torch.long)
     extra = ARSpecExtraInputs(output_token_ids=ids, num_rejected_tokens=rejected)
-    staged = []
-    should_stage = decode or not chunk or last
+    stopping = ARSpecStoppingCriteria(num_appendable_ids=torch.tensor([5, 5]))
 
     async def draft(*args):
-        assert len(staged) == int(should_stage)
-        if should_stage:
-            assert staged[0].num_appendable_ids.tolist() == [4, 0]
+        assert stopping.num_appendable_ids.tolist() == [5, 5]
         return extra
 
     agent = BaseModelAgent.__new__(BaseModelAgent)
@@ -211,9 +212,6 @@ def test_output_owner_stages_remaining_budget_before_drafting(decode, chunk, las
         last_logits=None, logits=None,
         inputs=SimpleNamespace(is_decoding=decode, is_dummy=False, is_chunk=chunk, is_last_chunk=last),
         sampling_inputs=SimpleNamespace(stop_words=torch.tensor([[5], [5]])),
-        stopping_criteria=ARSpecStoppingCriteria(num_appendable_ids=torch.tensor([5, 5])),
-        model_metas=None, need_broadcast_next=False, extra_inputs=extra,
-        verification=SimpleNamespace(stage_budget=staged.append)))
-    if should_stage:
-        assert result[2] is staged[0]
+        stopping_criteria=stopping, model_metas=None, need_broadcast_next=False, extra_inputs=extra))
+    assert result[2].num_appendable_ids.tolist() == [4, 0]
     assert result[-1].stop_pos.tolist() == [-1, 1 if decode else 0]

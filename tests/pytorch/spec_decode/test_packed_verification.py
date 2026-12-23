@@ -184,6 +184,7 @@ def test_packed_graph_block_table_reuse_and_refill(monkeypatch, device):
         ctx.ssm_state_meta = inputs.ssm_state_meta
         ctx.packed_q_lengths = torch.tensor(lengths, device=device)
         n = sum(lengths)
+        ctx.packed_graph_shape = packed_graph_shape((1, 2, 4), len(lengths), n, 4)
         ids = torch.zeros((1, n), dtype=torch.long, device=device)
         attn = SimpleNamespace(q_start_loc=torch.arange(n, device=device), q_seqlens=ids[0] + 1,
                                kv_seqlens=ids[0] + 1, block_offsets=ids.T.int() + value)
@@ -265,11 +266,9 @@ def test_first_budget_is_independent_of_first_draft(device):
     policy.estimator = AcceptanceEstimator(7, device)
     plan = PackedBatch(policy, SimpleNamespace(is_dummy=False, is_chunk=False), None, 0, 0, None)
     stop = SimpleNamespace(num_appendable_ids=torch.tensor([1, 5, 80], device=device))
-    plan.stage_budget(stop)
     extra = SimpleNamespace(draft_features=torch.randn(3, 7, device=device))
     plan.complete(extra, None, stop)
     snapshot = extra.draft_confidence
-    assert snapshot.host is plan.staged_budget[0]
     stale, caps = snapshot.budget_inputs(policy.step)
     np.testing.assert_array_equal(stale, np.ones((3, 7)))
     np.testing.assert_array_equal(caps, [0, 4, 7])
@@ -291,12 +290,10 @@ def test_staged_budget_reuses_prior_but_keeps_fresh_limits(device):
                        available=caps, layout=VerificationLayout.build(caps, 8, 24))
     remaining = torch.tensor([3, 0, 23], device=device)
     stop = SimpleNamespace(num_appendable_ids=remaining)
-    plan.stage_budget(stop)
     updated = SimpleNamespace(draft_features=torch.ones_like(prior), num_rejected_tokens=caps - 2)
     output = SimpleNamespace(stopped=remaining == 0, stop_pos=torch.tensor([-1, 1, -1], device=device))
     plan.complete(updated, output, stop)
     confidence = updated.draft_confidence
-    assert confidence.host is plan.staged_budget[0]
     stale, available = confidence.budget_inputs(3)
     np.testing.assert_equal(stale, prior.cpu().numpy())
     np.testing.assert_equal(available, [2, 0, 7])
@@ -366,7 +363,7 @@ def test_single_request_graph_keeps_packed_time_axis(device):
 
 @pytest.mark.parametrize('kv,cap,native_ms,expected', [
     (128, 7, .5, 14),   # All replicas can use the fast native graph.
-    (128, 6, .5, 12),   # A remote truncated request forces packed costs.
+    (128, 6, .5, 14),   # Peer cap changes the layout, not this owner vote.
     (129, 7, .5, 0),    # The longest context selects the normal KPool path.
     (128, 7, 10., 12),  # A slower native graph can lose to a shorter prefix.
 ])
@@ -387,14 +384,14 @@ def test_dp_native_budget_global_admission(kv, cap, native_ms, expected):
     extra = SimpleNamespace(draft_features=features,
                             draft_confidence=DraftConfidence.publish(features, stop.num_appendable_ids, 0))
     plan = policy.prepare(agent, inputs, extra, stop)
-    votes = torch.tensor([plan.values(), [1, cap, 0, 0, 0, 0, 0, 0, 0]])
+    votes = torch.tensor([plan.values(), [1, cap, 0, 0, 0, 0, 0]])
     meta = SimpleNamespace(is_dummy=torch.zeros(2, dtype=torch.bool), max_kv_seqlen=torch.tensor([1, kv]),
                            is_decoding=torch.ones(2), global_is_decoding=True, batch_size=torch.tensor([2, 1]),
                            num_tokens=torch.tensor([16, 8]))
     result = plan.resolve(inputs, meta, votes)
     assert plan.budget == expected
     assert result.input_ids.numel() == 2 + expected
-    assert plan.full_block == (expected == 14)
+    assert plan.full_block == (expected == 14 and cap == 7)
 
 
 @pytest.mark.parametrize('spike', [0, 1, 2])
@@ -481,8 +478,8 @@ def _packed_votes(*owners):
     """One leader per TP pair, with identical costs for both KPool variants."""
     votes = []
     for rank, (budget, limit) in enumerate(owners):
-        votes.extend([[2*rank, limit, budget, budget, budget, budget, 0, 0, budget],
-                      [2*rank, 0, 0, 0, 0, 0, 0, 0, 0]])
+        votes.extend([[2*rank, limit, budget, budget, budget, 0, 0],
+                      [2*rank, 0, 0, 0, 0, 0, 0]])
     return torch.tensor(votes)
 
 
@@ -496,7 +493,7 @@ def test_dp4_tp2_ep8_one_gather_refills_only_full_graphs(mixed, eager):
     inputs.is_dummy = False
     extra = SimpleNamespace(draft_confidence=SimpleNamespace(current=torch.tensor([[.9]*7, [.8]*7, [.5]*7])))
     plan = PackedBatch(policy, inputs, extra, 2, 2, None, available=torch.tensor([7, 5, 3]))
-    assert len(plan.values()) == 9
+    assert len(plan.values()) == 7
     votes = _packed_votes((9, 14), (4, 15), (0, 0), (1, 7))
     meta = SimpleNamespace(is_dummy=torch.zeros(8, dtype=torch.bool),
                            is_decoding=torch.tensor([1]*6 + [int(not mixed)]*2),
@@ -525,8 +522,7 @@ def test_recovery_uses_target_bonus_at_admission_boundary():
 
 @pytest.mark.parametrize('batch,limit,native', [(4, 14, True), (4, 13, False), (3, 14, False)])
 def test_full_block_requires_global_admission_and_same_capacity(batch, limit, native):
-    # The last two replicas are idle. A shorter live prefix or a cheaper
-    # packed graph must keep every rank on the variable-length path.
+    # The last two replicas are idle. A capped live prefix keeps all ranks packed.
     policy = PackedVerification(8)
     policy.batches = (1, 2, 4)
     policy.graphs = capture_sizes(policy.batches, 8)
@@ -553,25 +549,18 @@ def test_full_block_requires_global_admission_and_same_capacity(batch, limit, na
         assert restored.input_ids.shape == (1, n*8)
 
 
-@pytest.mark.parametrize('fast,fit,cap,expected', [
-    (True, False, 84, True),
-    (True, True, 84, True),
-    (False, False, 84, False),
-    (False, True, 84, False),
-    (True, False, 83, False),
-])
-def test_underfilled_native_graph_uses_shared_cost_vote(fast, fit, cap, expected):
+@pytest.mark.parametrize('fit', [True, False])
+@pytest.mark.parametrize('cap,expected', [(84, True), (83, False)])
+def test_underfilled_native_graph_requires_full_admission(fit, cap, expected):
     policy = PackedVerification(8)
     policy.batches = (1, 2, 4, 8, 16)
     policy.graphs = capture_sizes(policy.batches, 8)
     policy.all_fit_limit = 128
     counts = torch.tensor([14, 14, 12, 12, 4, 4, 1, 1])
     votes = _packed_votes((98, 98), (cap, cap), (28, 28), (7, 7))
-    # Opposite preferences for the two KPool modes. All ranks must use the
-    # global context bound when selecting the largest replica's vote.
-    votes[0, 6:8] = torch.tensor([int(fast != fit), int(fast == fit)])
-    # A smaller replica must not override the largest graph's preference.
-    votes[4, 6:8] = 1
+    # Use the actual KPool mode. The other mode would select a smaller graph.
+    votes[0, 2 + int(not fit)] = 0
+    votes[0, 6] = 1 << int(fit)
     for rank in (0, 2, 4, 6):
         n = int(counts[rank])
         inputs = make_dummy_inputs(n, 8, True)
@@ -805,7 +794,13 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
     sampler = RejectionSampler.__new__(RejectionSampler)
     torch.nn.Module.__init__(sampler)
     sampler._impl = SimpleNamespace(forward=verify)
-    expected = sampler(logits[layout.restore], drafts, _expand_sampling_inputs(policy, 4), layout=layout)
+    # A dense reference for the real prefix. The last row contains the
+    # exact bonus logits, with its request's true offset.
+    expanded = _expand_sampling_inputs(policy, 4)
+    expanded.random_offsets = expanded.random_offsets.clone()
+    expanded.random_offsets[3::4] = policy.random_offsets + verified
+    result = sampler(logits[layout.restore], drafts, expanded)
+    expected = sampler._truncate(result, verified, result[-1])
     dense = observed.copy()
     actual = sampler.forward_packed(logits, drafts, _expand_sampling_inputs(policy, 4, layout), layout=layout,
                                     request_inputs=policy)

@@ -34,6 +34,7 @@ def _configs(width=1, family='qwen3_5'):
     cache = CacheConfig(max_batches=2, block_size=16, num_cpu_blocks=0, num_gpu_blocks=32,
                          states_shapes=model.states_shapes, compact_state_capacity=SSMStateCapacity(4, width))
     spec = None if width == 1 else SimpleNamespace(
+        enable_adaptive_verification=False,
         method='deepseek_mtp' if family == 'glm5_next' else 'qwen3_5_mtp', num_speculative_tokens=width - 1,
         model_config=SimpleNamespace(states_shapes=[], num_layers=1, mla_index_topk=None,
                                      hf_config=SimpleNamespace(architectures=[])), cache_config=replace(cache,

@@ -98,7 +98,7 @@ def test_standalone_av_uses_replica_local_sharding(monkeypatch, tmp_path, dp, ep
     result = module.build_specdecode_config('target', spec, engine, cache,
                                            DistConfig(dp=dp, ep=ep, tp=tp, mlp_tp=tp))
     assert result.enable_adaptive_verification
-    assert result.model_config.hf_config.adaptive_verification
+    assert not hasattr(result.model_config.hf_config, 'adaptive_verification')
     assert cache.cudagraph_capture_batch_sizes is None
     assert result.cache_config.cudagraph_capture_batch_sizes == cache.cudagraph_capture_batch_sizes
 
@@ -117,7 +117,7 @@ def test_standalone_av_uses_replica_local_sharding(monkeypatch, tmp_path, dp, ep
     assert cache.cudagraph_capture_batch_sizes is None
 
     crossing = DistConfig(dp=dp, ep=ep, tp=tp, mlp_tp=ep)
-    with pytest.raises(ValueError, match='replica-local dense MLP TP'):
+    with pytest.raises(ValueError, match='dense MLP TP'):
         module.build_specdecode_config('target', spec, engine, cache, crossing)
 
 
@@ -142,3 +142,26 @@ def test_empty_init_dflash2_rejected_before_worker_allocation(monkeypatch, tmp_p
             module.build_specdecode_config(**kwargs)
     else:
         assert module.build_specdecode_config(**kwargs) is draft
+
+
+@pytest.mark.parametrize('kv_config', [None, {}, {'kv_connector': 'test', 'kv_role': 'kv_both'}])
+def test_av_rejects_only_active_kv_transfer(monkeypatch, tmp_path, kv_config):
+    from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+    from lmdeploy.pytorch.backends.cuda import attention
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.spec_decode import config as module
+
+    engine = PytorchEngineConfig(kv_transfer_config=kv_config)
+    cache = CacheConfig(32, 64, 0, 8, kv_transfer_config=engine.kv_transfer_config)
+    spec = SpeculativeConfig(method='dflash', model=str(tmp_path), dflash_block_size=8,
+                             enable_adaptive_verification=True)
+    _, draft = pair()
+    draft.hf_config.head_dim = 128
+    monkeypatch.setattr(module.SpecDecodeConfig, 'from_config', lambda **kwargs: SimpleNamespace(
+        model_config=draft, cache_config=CacheConfig(32, 64, 0, 8)))
+    monkeypatch.setattr(attention, '_enable_fa3', lambda *args: True)
+    if kv_config:
+        with pytest.raises(ValueError, match='KV transfer'):
+            module.build_specdecode_config('target', spec, engine, cache, DistConfig())
+    else:
+        assert module.build_specdecode_config('target', spec, engine, cache, DistConfig()).enable_adaptive_verification

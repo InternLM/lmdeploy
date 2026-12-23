@@ -240,33 +240,42 @@ Choose the matching target/draft pair; the two GLM-5.3 variants are not intercha
 | `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                   | Not supported                                |
 | `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2 or DP4/EP4/TP1 | Local and Mooncake Store prefill checkpoints |
 
-#### Sage2.1-Flash with DFlash2 step 4400
+#### Sage2.1-Flash with DFlash2
 
-Adaptive verification (AV) is opt-in. DFlash2 proposes seven tokens on each
-round. The target verifies the anchor and a separate prefix of zero to seven
-draft tokens per request. Warmup measures draft and target costs. An online
-acceptance estimator and these costs determine how many positions to verify.
-The target packs the selected prefixes while the draft keeps its full width.
+Adaptive verification (AV) is off by default. Each decoding step, DFlash2 proposes K draft
+tokens per request. The target verifies the current token and the first 0 to K draft tokens
+based on estimated acceptance probabilities and execution costs.
 
-This eight-GPU example assumes a running LMDeploy proxy on port 8800. Use
-the inference directory containing the DFlash2 config and checkpoint.
+This eight-GPU example assumes a running LMDeploy proxy on port 8800. Use the inference
+directory containing the DFlash2 config and weights. A block size of 8 gives K=7.
+Omit `--enable-adaptive-verification` to use fixed K.
 
 ```shell
 lmdeploy serve api_server /path/to/Sage2.1-Flash \
   --backend pytorch --dp 4 --tp 2 --ep 8 \
   --distributed-executor-backend ray --proxy-url http://127.0.0.1:8800 \
-  --session-len 131072 --max-batch-size 64 --max-prefill-token-num 8192 \
-  --enable-prefix-caching --prefix-cache-state-budget 16 --prefill-save-alignment 1024 \
-  --speculative-algorithm dflash --speculative-draft-model /path/to/drafts/step4400 \
-  --speculative-num-draft-tokens 7 --enable-adaptive-verification
+  --speculative-algorithm dflash --speculative-draft-model /path/to/DFlash2 \
+  --speculative-dflash-block-size 8 --enable-adaptive-verification
 ```
 
-Omit `--enable-adaptive-verification` for fixed K=7. The Python equivalent
-is `SpeculativeConfig(..., enable_adaptive_verification=True)`. AV requires
-CUDA, warmup, an indexed `glm5_next` target and a `DFlash2DraftModel`.
-Use DCP=1 and replica-local dense MLP tensor parallelism. Local prefix
-caching and CUDA Graph replay are supported. Microbatch overlap, ReplaySSM,
-KV transfer and routed-expert output are unsupported.
+Use the same speculative decoding settings in Python with the following configuration.
+
+```python
+from lmdeploy.messages import SpeculativeConfig
+
+speculative_config = SpeculativeConfig(
+    method='dflash',
+    model='/path/to/DFlash2',
+    dflash_block_size=8,
+    enable_adaptive_verification=True,
+)
+```
+
+AV requires CUDA, warmup, a `glm5_next` target with an indexed state cache and a
+`DFlash2DraftModel`. Use `DCP=1`. Distributed DP/EP also requires
+`mlp_tp_size == attn_tp_size` and `moe_tp_size == 1`. AV supports CUDA Graph replay and
+local prefix reuse for prefill checkpoints only. KV transfer, including Mooncake Store,
+microbatch overlap, ReplaySSM and routed-expert output are unsupported.
 
 #### GLM-5.3
 
