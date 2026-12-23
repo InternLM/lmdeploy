@@ -30,6 +30,43 @@ def _flip_along_middle(x, n_dims, i):
 
 
 @triton.jit
+def _flip_negative(bits):
+    # Reversing the magnitude bits orders negative floats as signed integers.
+    # Applying the same transformation again recovers the original value.
+    magnitude: tl.constexpr = (1 << (bits.dtype.primitive_bitwidth - 1)) - 1
+    return tl.where(bits < 0, bits ^ magnitude, bits).to(bits.dtype)
+
+
+@triton.jit
+def _score_key(x, valid, descending: tl.constexpr):
+    # Handle NaNs once per load, outside the compare-and-swap network.
+    if x.dtype.is_floating():
+        width: tl.constexpr = x.dtype.primitive_bitwidth
+        dtype = get_int_dtype(bitwidth=width, signed=True)
+        bits = x.to(dtype, bitcast=True)
+        # Reserve the highest key for padding. NaNs rank above +inf.
+        nan_key: tl.constexpr = (1 << (width - 1)) - 2
+        key = _flip_negative(tl.where(x != x, nan_key, bits).to(dtype))
+    elif x.dtype == tl.uint64:
+        key = x.to(tl.int64, bitcast=True) ^ (-1 << 63)
+    else:
+        key = x.to(tl.int64)
+    highest: tl.constexpr = (1 << (key.dtype.primitive_bitwidth - 1)) - 1
+    padding: tl.constexpr = -highest - 1 if descending else highest
+    return tl.where(valid, key, padding).to(key.dtype)
+
+
+@triton.jit
+def _score_value(key, dtype: tl.constexpr):
+    if dtype.is_floating():
+        return _flip_negative(key).to(dtype, bitcast=True)
+    elif dtype == tl.uint64:
+        return (key ^ (-1 << 63)).to(dtype, bitcast=True)
+    else:
+        return key.to(dtype)
+
+
+@triton.jit
 def _compare_and_swap(x, ids, flip, i: core.constexpr):
     # compare-and-swap on the ith *innermost* dimension
     n_dims: core.constexpr = _log2(x.numel)
@@ -41,12 +78,12 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr):
     y = _flip_along_middle(x, n_dims, i)
     ids_y = _flip_along_middle(ids, n_dims, i)
 
-    # Compare the same ordered pair on both sides so tied lanes keep their IDs.
+    # Both lanes must make the same swap decision on ties.
     take_max = (flip ^ is_right) != 0
-    lo = core.where(take_max, y, x)
-    hi = core.where(take_max, x, y)
-    # Match torch.topk: NaNs rank above numbers and tie with one another.
-    mask = ~(lo <= hi) & (hi == hi)
+    mask = core.where(take_max, x < y, x > y)
+    if x.dtype == tl.int64:
+        # An int64 score can equal a padding key. Break these ties by index.
+        mask |= (x == y) & core.where(take_max, ids < ids_y, ids > ids_y)
     ret_x = core.where(mask, y, x)
     ret_ids = core.where(mask, ids_y, ids)
     return ret_x, ret_ids
@@ -101,8 +138,8 @@ def _partial_argsort(x, ids, eff_n_dims: tl.constexpr, descending: tl.constexpr)
     """Bitonic sort limited to eff_n_dims stages.
 
     After eff_n_dims stages, the first 2^eff_n_dims elements are sorted in the specified order.  Remaining elements form
-    alternating-sorted groups of size 2^eff_n_dims (their content is irrelevant when they are all threshold padding).
-    Only safe when the consumer (kernel1) does not merge across blocks, i.e. when seqlen <= K.
+    alternating-sorted groups of size 2^eff_n_dims (their content is irrelevant when they are all padding). Only safe
+    when the consumer (kernel1) does not merge across blocks, i.e. when seqlen <= K.
     """
     n_dims: tl.constexpr = _log2(x.shape[-1])
     for i in tl.static_range(1, eff_n_dims + 1):
@@ -144,7 +181,7 @@ def _bitonic_topk_kernel0(score_ptr,
             origin_ids = origin_ids.to(tl.int32)
             mask = origin_ids < seqlen
             score_ptrs = score_ptr + batch_id * stride_m + origin_ids
-            scores = tl.load(score_ptrs, mask=mask, other=-1e6)
+            scores = _score_key(tl.load(score_ptrs, mask=mask, other=0), mask, descending)
             ids = tl.where(mask, origin_ids, fill)
 
             if seqlen > K:
@@ -173,7 +210,8 @@ def _bitonic_topk_kernel0(score_ptr,
                 else:
                     scores, ids = argsort(scores, ids, 0, descending)
 
-            tl.store(out_ptr + batch_id * stride_m + origin_ids, scores, mask=mask)
+            tl.store(out_ptr + batch_id * stride_m + origin_ids, _score_value(scores, score_ptr.dtype.element_ty),
+                     mask=mask)
             tl.store(ids_ptr + batch_id * stride_m + origin_ids, ids, mask=mask)
 
 
@@ -203,6 +241,7 @@ def _bitonic_topk_kernel1(score_ptr,
                           K: tl.constexpr,
                           fill: tl.constexpr,
                           threshold: tl.constexpr,
+                          padding_id: tl.constexpr,
                           descending: tl.constexpr = core.CONSTEXPR_0):
     """kernel1."""
     batch_id = tl.program_id(0).to(tl.int64)
@@ -215,8 +254,8 @@ def _bitonic_topk_kernel1(score_ptr,
     # initialize
     pos = offs_k
     mask = pos < seqlen
-    scores = tl.load(score_ptrs, mask=mask, other=threshold)
-    ids = tl.load(ids_ptrs, mask=mask, other=fill)
+    scores = _score_key(tl.load(score_ptrs, mask=mask, other=0), mask, descending)
+    ids = tl.load(ids_ptrs, mask=mask, other=padding_id)
 
     pos = 2 * K - 1 - offs_k
     score_ptrs = score_ptr + batch_id * stride_m + pos
@@ -225,8 +264,8 @@ def _bitonic_topk_kernel1(score_ptr,
     stage: tl.constexpr = _log2(2 * K)
     for k in tl.range(K, seqlen, K, num_stages=3):
         mask = pos < seqlen
-        new_scores = tl.load(score_ptrs, mask=mask, other=threshold)
-        new_ids = tl.load(ids_ptrs, mask=mask, other=fill)
+        new_scores = _score_key(tl.load(score_ptrs, mask=mask, other=0), mask, descending)
+        new_ids = tl.load(ids_ptrs, mask=mask, other=padding_id)
 
         merged_scores = _concat(scores, new_scores)
         merged_ids = _concat(ids, new_ids)
@@ -240,7 +279,8 @@ def _bitonic_topk_kernel1(score_ptr,
         pos += K
 
     out_ptrs = out_ptr + batch_id * K + offs_k
-    ids = tl.where(scores <= threshold, fill, ids)
+    scores = _score_value(scores, score_ptr.dtype.element_ty)
+    ids = tl.where((ids == padding_id) | (scores <= threshold), fill, ids)
     tl.store(out_ptrs, ids)
 
 
@@ -253,6 +293,9 @@ def bitonic_topk(scores: torch.Tensor,
                  sorted: bool = True,
                  threshold: float = -1e6):
     """Bitnoic topk."""
+    # FP8 has too few spare keys for both NaNs and padding.
+    if scores.element_size() == 1 and scores.is_floating_point():
+        scores = scores.half()
     num_tokens = scores.size(0)
     max_kv_len = scores.size(-1)
     assert max_kv_len < (1 << 31)
@@ -261,6 +304,8 @@ def bitonic_topk(scores: torch.Tensor,
         repeat_kv_seqlens = torch.repeat_interleave(kv_seqlens, q_seqlens, output_size=num_tokens)
     else:
         repeat_kv_seqlens = kv_seqlens
+    # Keep padding outside the valid index range even if fill is a valid ID.
+    padding_id = -1 if descending else (1 << 31) - 1
     tmp_scores = torch.empty_like(scores)
     tmp_ids = torch.empty_like(scores, dtype=torch.int32)
     num_warps = triton.cdiv(k, 4096)
@@ -278,7 +323,7 @@ def bitonic_topk(scores: torch.Tensor,
                                         num_tokens=num_tokens,
                                         num_blocks_per_row=num_blocks_per_row,
                                         K=k,
-                                        fill=fill,
+                                        fill=padding_id,
                                         descending=1 if descending else 0,
                                         sorted=sorted,
                                         num_warps=num_warps)
@@ -294,5 +339,6 @@ def bitonic_topk(scores: torch.Tensor,
                                           fill=fill,
                                           descending=1 if descending else 0,
                                           threshold=threshold,
+                                          padding_id=padding_id,
                                           num_warps=num_warps_k1)
     return out
