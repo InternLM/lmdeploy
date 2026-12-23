@@ -245,8 +245,12 @@ full-attention 模型的 key 只包含 KV-head rank，因此 TP 变化后 rank 0
   --prefix-cache-decode-state-interval 1024 --prefix-cache-decode-store-last-only
 ```
 
-Decode State checkpoint 目前需要 CUDA 缓存后端。仅在结束时写入 Store 需要启用本地前缀缓存，
-并至少启用一种 Decode checkpoint 策略。单独指定 Last Only 不会开启 Decode 保存。
+Decode State checkpoint 目前需要 CUDA 缓存后端。
+只有 **Compact 布局**支持 `--prefix-cache-decode-store-last-only`。
+Legacy 布局指定该选项会在启动时报错。去掉该选项即可按原策略在每个 Decode checkpoint 处尝试写入 Store。
+
+要在生成结束时写入 Store，还需启用本地前缀缓存和至少一种 Decode checkpoint 策略。
+单独指定 Last Only 不会开启 Decode 保存。
 
 GPU 仍在首个安全位置和后续指定间隔更新快照。本轮正常结束时，引擎尝试把最新快照
 和**截至该快照位置**的新增完整 FA 块一起写入 Store。例如，块大小为 64，已计算

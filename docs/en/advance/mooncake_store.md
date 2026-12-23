@@ -284,7 +284,11 @@ To request at most one extra write per turn, use these options on the decode wor
 ```
 
 Decode state checkpoints currently require the CUDA cache backend.
-Last-only export requires local prefix caching and at least one decode
+Only the **compact state layout** supports `--prefix-cache-decode-store-last-only`.
+The legacy layout rejects this flag at startup. Omit the flag to let the
+engine try to save each decode checkpoint to the Store as it becomes available.
+
+Last-only export also requires local prefix caching and at least one decode
 checkpoint policy. The flag alone does not enable decode saves.
 
 The GPU still takes the first safe snapshot and subsequent snapshots at the

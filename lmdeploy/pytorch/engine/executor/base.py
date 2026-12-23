@@ -76,6 +76,7 @@ class ExecutorBase:
             specdecode_config is not None
             and specdecode_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'))
         self._validate_compact_state_config()
+        cache_config.validate_decode_store_layout()
         from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store, validate_dflash2_prefix_config
         if validate_dflash2_prefix_config(model_config, cache_config, dist_config, specdecode_config):
             # The target builder cannot see the external draft architecture.

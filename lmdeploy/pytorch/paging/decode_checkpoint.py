@@ -247,22 +247,16 @@ class DecodeCheckpointCoordinator:
         reference = snapshot.reference
         if snapshot.local_slot >= 0:
             if reference is None:
-                if self.store_last_only:
-                    self.block_trie.attach_decode_checkpoint(seq, step)
-                else:
-                    self.block_trie.allocate(seq, token_limit=step)
-                published = checkpoints.publish_decode_snapshot(seq, step, snapshot.local_slot)
-                if published:
+                self.block_trie.allocate(seq, token_limit=step)
+                if checkpoints.publish_decode_snapshot(seq, step, snapshot.local_slot):
                     snapshot.local_slot = -1
             else:
-                published = checkpoints.publish_decode_snapshot(seq, step, reference)
-                if published:
+                if checkpoints.publish_decode_snapshot(seq, step, reference):
                     reference = seq.prefix_cache.decode_checkpoint_node.state_checkpoint.state_reference
-            if self.store_last_only:
-                if published:
-                    self._defer_snapshot(seq, step, snapshot.blocks)
-                    seq.prefix_cache.decode_checkpoint_node.state_checkpoint.decode_producer = ref(seq)
-                else:
+                    if self.store_last_only:
+                        self._defer_snapshot(seq, step, snapshot.blocks)
+                        seq.prefix_cache.decode_checkpoint_node.state_checkpoint.decode_producer = ref(seq)
+                elif self.store_last_only:
                     checkpoints.share_decode_snapshot(seq, step)
         if snapshot.store_slot >= 0 and self._queue_save(seq, step, snapshot.store_slot, reference):
             snapshot.store_slot = -1
@@ -282,11 +276,18 @@ class DecodeCheckpointCoordinator:
             coverage = prefix.restored_store_prefix
             if coverage.covered_blocks(include_pending=True) < prefix.decode_kv_start_block:
                 return
-        # Include our still-pending pages in the verification. A failure
-        # before save_last() may move the actual send start backwards.
+        # A pending prefill can cover recomputed pages that differ from the
+        # trie. Keep the contiguous private suffix, including any pages we
+        # could safely resend if that prefill fails before save_last().
         start = max(prefix.decode_kv_start_block, coverage.covered_blocks())
         end = step // block_size
-        if start < end and np.array_equal(checkpoint.exact_match_data.block_ids[start:end], blocks[start:end]):
+        trie = checkpoint.exact_match_data.block_ids
+        if start >= end or end > min(len(trie), len(blocks)):
+            return
+        mismatches = np.flatnonzero(trie[start:end] != blocks[start:end])
+        if mismatches.size:
+            start += int(mismatches[-1]) + 1
+        if start < end and start <= coverage.covered_blocks(include_pending=True):
             checkpoint.deferred_start_block = start
             checkpoint.store_prefix = coverage
 
@@ -307,7 +308,7 @@ class DecodeCheckpointCoordinator:
                 or not seq.is_prefix_cache_boundary_safe(step)):
             return
         reference = checkpoint.state_reference
-        if reference is not None and (not reference.active or reference.phase != 'ready' or reference.boundary != step):
+        if reference is None or not reference.active or reference.phase != 'ready' or reference.boundary != step:
             return
         # A duplicate can use the original *pair*, never its private pages
         # with another producer's state. Neither request owns the trie entry.

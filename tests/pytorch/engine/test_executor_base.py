@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
-from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig, StateCacheSpec
+from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig, SSMStateCapacity, StateCacheSpec
 from lmdeploy.pytorch.configurations.deepseek_v4 import update_cache_config as update_deepseek_v4_cache_config
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.engine.cache_engine import StateCacheEngine
@@ -783,6 +783,25 @@ def test_checkpoint_alignment_uses_effective_block_size(option):
         executor.update_configs()
 
 
+@pytest.mark.parametrize('device, stateful, save_first', [
+    ('cuda', True, True),
+    ('ascend', True, False),
+    ('cuda', False, True),
+])
+def test_decode_store_last_only_requires_compact_layout_at_startup(device, stateful, save_first):
+    cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=16, device_type=device,
+                        enable_prefix_caching=True, prefix_cache_decode_save_first=save_first,
+                        prefix_cache_decode_store_last_only=True, migration_backend=MigrationBackend.Mooncake,
+                        kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector',
+                                                           kv_role='kv_producer'))
+    model = SimpleNamespace(sliding_window=None, states_shapes=[((2,), torch.float32)] if stateful else [])
+    if not stateful:
+        # The executor normalizes a stateless model's zero capacity to no layout.
+        cache.compact_state_capacity = SSMStateCapacity(0, 0)
+    with pytest.raises(ValueError, match='--prefix-cache-decode-store-last-only requires the compact state layout'):
+        ExecutorBase('', model, cache, None, DistConfig(), SimpleNamespace(memdecode_config=None), device_type=device)
+
+
 @pytest.mark.parametrize(('device', 'stateful', 'options', 'unsupported'), [
     pytest.param('ascend', True, dict(enable_prefix_caching=True, prefix_cache_decode_save_first=True),
                  True, id='local-save-first'),
@@ -796,10 +815,6 @@ def test_checkpoint_alignment_uses_effective_block_size(option):
                                       prefix_cache_decode_state_interval=64), False, id='prefill-interval'),
     pytest.param('ascend', False, dict(enable_prefix_caching=True, prefix_cache_decode_save_first=True),
                  False, id='stateless'),
-    pytest.param('ascend', True, dict(enable_prefix_caching=True, prefix_cache_decode_store_last_only=True,
-                                      kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector',
-                                                                          kv_role='kv_producer')),
-                 False, id='last-only-without-save-policy'),
     pytest.param('ascend', True, dict(prefix_cache_decode_state_interval=64), False, id='no-cache'),
     pytest.param('cuda', True, dict(enable_prefix_caching=True, prefix_cache_decode_save_first=True),
                  False, id='cuda'),

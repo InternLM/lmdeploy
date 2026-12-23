@@ -222,19 +222,16 @@ def test_compact_mtp_prefetch_saves_first_then_relative_interval(local, store, l
 @pytest.mark.parametrize('store_last_only', [False, True])
 @pytest.mark.parametrize('stopped', [False, True])
 def test_deferred_decode_prefers_evicting_finished_turns_without_blocking_admission(store_last_only, stopped):
-    scheduler = _scheduler(store=True, alignment=64, store_last_only=store_last_only)
+    scheduler = _scheduler(store=True, compact=True, alignment=64, store_last_only=store_last_only)
     nodes = []
     for idx in (0, 1):
         seq = scheduler.add_session(idx).add_sequence([idx] * 190)
-        scheduler.block_manager.allocate(seq, prealloc_size=8)
-        scheduler.state_manager.allocate(seq)
+        nodes.append(_publish_decode_snapshot(scheduler, seq))
         seq.activate()
         scheduler.activate_seqs([seq])
-        seq.update_token_ids([50], draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.PREFILL)
-        batch_id, plan = scheduler.decode_checkpoints.prepare([seq], None, SimpleNamespace(max_q_seqlen=4))
-        seq.update_token_ids([51, 52], draft_token_ids=[53, 54, 55], mode=UpdateTokenMode.DECODE)
-        scheduler.decode_checkpoints.finish(batch_id, torch.ones(plan.size(1), dtype=torch.bool))
-        nodes.append(seq.prefix_cache.decode_checkpoint_node)
+        if not store_last_only:
+            (save,) = scheduler.build_connector_meta([]).save_requests
+            scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
         if idx == 1 or stopped:
             seq.finish()
     assert scheduler.state_checkpoints.evict(1) == 1
@@ -243,29 +240,26 @@ def test_deferred_decode_prefers_evicting_finished_turns_without_blocking_admiss
     scheduler.shutdown()
 
 
-@pytest.mark.parametrize('compact', [False, True])
 @pytest.mark.parametrize('evicted', [False, True])
-def test_decode_store_last_only_ends_at_checkpoint(compact, evicted):
-    scheduler = _scheduler(store=True, compact=compact, alignment=64, interval=1024,
+def test_decode_store_last_only_ends_at_checkpoint(evicted):
+    scheduler = _scheduler(store=True, compact=True, alignment=64, interval=1024,
                            store_last_only=True, num_gpu_blocks=96)
     seq = scheduler.add_session(0).add_sequence(list(range(190)))
     owner = scheduler.state_manager
     owner.allocate(seq)
-    if compact:
-        bank = owner.bank_for(seq)
-        assert owner.promote_to_decode(bank)
+    bank = owner.bank_for(seq)
+    assert owner.promote_to_decode(bank)
     seq.update_token_ids([50], draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.PREFILL)
     coordinator = scheduler.decode_checkpoints
     for step in (192, 1216, 2240):
         seq.update_token_ids([51] * (step - 2 - seq.num_history_ids),
                              draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.DECODE)
         scheduler.block_manager.allocate(seq, prealloc_size=8)
-        access = owner.submit_decode((bank,)) if compact else None
+        access = owner.submit_decode((bank,))
         batch_id, plan = coordinator.prepare([seq], None, SimpleNamespace(max_q_seqlen=4),
-                                              access_id=access.access_id if compact else None)
+                                              access_id=access.access_id)
         assert plan[1].tolist() == [step]
-        if compact:
-            owner.acknowledge(access.access_id)
+        owner.acknowledge(access.access_id)
         seq.update_token_ids([51, 52], draft_token_ids=[53, 54, 55], mode=UpdateTokenMode.DECODE)
         coordinator.finish(batch_id, torch.tensor([True]))
         checkpoint = seq.prefix_cache.decode_checkpoint_node.state_checkpoint
@@ -294,24 +288,16 @@ def test_decode_store_last_only_ends_at_checkpoint(compact, evicted):
     assert save.start_block == 0
     assert metadata.get_state_save_copies() == ()
     assert save.state.boundary_tokens == 2240
-    if compact:
-        assert save.state.unit_id == checkpoint.slot
-        assert save.state.boundary_hash == save.block_hashes[-1]
-        assert owner._store_refs == 1
-    else:
-        assert save.state.snapshot_slot == checkpoint.slot
-        assert checkpoint.pin_count == 1 and scheduler.state_checkpoints.evict(1) == 0
+    assert save.state.unit_id == checkpoint.slot
+    assert save.state.boundary_hash == save.block_hashes[-1]
+    assert owner._store_refs == 1
     scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
     assert not scheduler.kv_save_coordinator.has_pending()
-    if compact:
-        assert owner._store_refs == 0
-    else:
-        assert checkpoint.pin_count == 0 and scheduler.state_checkpoints.evict(1) == 1
+    assert owner._store_refs == 0
 
 
-@pytest.mark.parametrize('compact', [False, True])
-def test_decode_store_last_only_short_output_without_state(compact):
-    scheduler = _scheduler(store=True, compact=compact, alignment=1024, interval=0, store_last_only=True)
+def test_decode_store_last_only_short_output_without_state():
+    scheduler = _scheduler(store=True, compact=True, alignment=1024, interval=0, store_last_only=True)
     seq = scheduler.add_session(0).add_sequence(list(range(190)))
     scheduler.state_manager.allocate(seq)
     seq.update_token_ids([50], draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.PREFILL)
@@ -562,28 +548,17 @@ def test_store_decode_save_waits_for_all_ranks_and_retries_failure(interval):
 
 @pytest.mark.parametrize('status', ['pending', 'confirmed', 'failed'])
 def test_final_decode_save_never_retags_prefill(status):
-    scheduler = _scheduler(store=True, speculative=False, alignment=64, last_only=False, store_last_only=True)
-    seq = scheduler.add_session(0).add_sequence(list(range(128)))
-    scheduler.state_manager.allocate(seq)
-    scheduler.block_manager.allocate(seq)
-    prefill = scheduler.build_connector_meta(
-        [seq], connector_token_lens=(128,), connector_state_ids=(int(seq.logical_state),)).save_requests[0]
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=False, prefill_last_only=True)
+    scheduler = maker.scheduler
+    seq, (prefill,) = _start_decode(maker, 0, 190, ack=status == 'confirmed')
     assert not seq.prefix_cache.decode_store_save_pending
-    if status == 'confirmed':
-        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={prefill.save_id}))
-    seq.update_token_ids([50], mode=UpdateTokenMode.PREFILL)
-    for _ in range(63):
-        seq.update_token_ids([51], mode=UpdateTokenMode.DECODE)
-    scheduler.block_manager.allocate(seq, prealloc_size=8)
-    batch_id, plan = scheduler.decode_checkpoints.prepare([seq], None, SimpleNamespace(max_q_seqlen=1))
-    assert plan[1].tolist() == [192]
-    seq.update_token_ids([52], mode=UpdateTokenMode.DECODE)
-    scheduler.decode_checkpoints.finish(batch_id, torch.tensor([True]))
+    _advance_to_checkpoint(scheduler, seq, 192)
     if status == 'failed':
         scheduler.update_connector_output(KVConnectorOutput(
             completed_save_ids={prefill.save_id}, failed_save_ids={prefill.save_id}))
-    scheduler.decode_checkpoints.save_last(seq)
-    (save,) = scheduler.build_connector_meta([]).save_requests
+    (save,) = _finish_decode(scheduler, seq)
     assert save.start_block == (0 if status == 'failed' else 2)
     assert save.start_block + len(save.block_ids) == 3 and save.state.boundary_tokens == 192
     if status == 'pending':
@@ -592,6 +567,7 @@ def test_final_decode_save_never_retags_prefill(status):
     scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
     assert not scheduler.kv_save_coordinator.has_pending()
     assert not seq.prefix_cache.decode_store_save_pending
+    _finish_store_maker(maker)
 
 
 def test_decode_store_save_covers_unconfirmed_prefill_waves():
@@ -1397,20 +1373,194 @@ def test_covered_prefix_stops_at_the_borrowed_state(speculative):
 
 
 @pytest.mark.parametrize('speculative', [False, True])
-def test_failed_prefill_after_snapshot_repairs_own_pages(monkeypatch, speculative):
+@pytest.mark.parametrize('chunked', [False, True])
+@pytest.mark.parametrize('failed', [False, True])
+def test_late_prefill_result_with_recomputed_pages(speculative, chunked, failed):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, requests=3, prefill_last_only=True, budget=256)
+    scheduler = maker.scheduler
+    if chunked:
+        a, _ = _start_decode(maker, 0, 190)
+        _advance_to_checkpoint(scheduler, a, 192)
+    # The branch leaves a matching trie page but no reusable state there.
+    common, branch_len, prompt, step = (270, 340, 700, 704) if chunked else (145, 210, 190, 192)
+    branch = scheduler.add_session(1).add_sequence(list(range(common)) + [313] * (branch_len - common))
+    _complete_store_prefill(maker, branch, token=314)
+    assert scheduler.state_manager.promote_to_decode(scheduler.state_manager.bank_for(branch))
+    seq = scheduler.add_session(2).add_sequence(list(range(prompt)))
+    if chunked:
+        assert not _complete_store_prefill(maker, seq)
+    (prefill,) = _complete_store_prefill(maker, seq, token=prompt, ack=False)
+    assert scheduler.state_manager.promote_to_decode(scheduler.state_manager.bank_for(seq))
+    _advance_to_checkpoint(scheduler, seq, step)
+    checkpoint = seq.prefix_cache.decode_checkpoint_node.state_checkpoint
+    assert checkpoint.deferred_start_block == common // 64
+    ids = {prefill.save_id}
+    scheduler.update_connector_output(KVConnectorOutput(completed_save_ids=ids,
+                                                        failed_save_ids=ids if failed else set()))
+    saves = _finish_decode(scheduler, seq)
+    if failed:
+        assert not saves  # Repair would require a different producer's page.
+    else:
+        (save,) = saves
+        assert save.start_block == step // 64 - 1 and len(save.block_ids) == 1
+        assert save.publication_id != prefill.publication_id
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('before_snapshot', [False, True])
+def test_failed_prefill_repairs_own_pages(monkeypatch, speculative, before_snapshot):
     from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
 
     maker = _decode_store_maker(speculative=speculative, prefill_last_only=True)
     scheduler = maker.scheduler
     seq, (prefill,) = _start_decode(maker, 0, 190, ack=False)
-    _advance_to_checkpoint(scheduler, seq, 192)
+    if not before_snapshot:
+        _advance_to_checkpoint(scheduler, seq, 192)
     scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={prefill.save_id},
                                                         failed_save_ids={prefill.save_id}))
+    if before_snapshot:
+        _advance_to_checkpoint(scheduler, seq, 192)
     (save,) = _finish_decode(scheduler, seq)
     assert save.start_block == 0 and save.block_ids[:2] == prefill.block_ids
+    assert save.publication_id == prefill.publication_id
     _check_final_readback(monkeypatch, save, pages={save.block_ids[-1]: 11},
                           units={save.state.unit_id: 12}, expected=(11, 12), mixed=False)
     scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('before_snapshot', [False, True])
+def test_prefill_retry_is_reserved_for_the_original_producer(speculative, before_snapshot):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, requests=2, prefill_last_only=True)
+    scheduler = maker.scheduler
+    a, (prefill,) = _start_decode(maker, 0, 190, ack=False)
+    ids = {prefill.save_id}
+    failure = KVConnectorOutput(completed_save_ids=ids, failed_save_ids=ids)
+    if before_snapshot:
+        scheduler.update_connector_output(failure)
+    _advance_to_checkpoint(scheduler, a, 192)
+    b, _ = _start_decode(maker, 1, 190)
+    _advance_to_checkpoint(scheduler, b, 192)
+    assert a.prefix_cache.decode_checkpoint_node is b.prefix_cache.decode_checkpoint_node
+    if not before_snapshot:
+        scheduler.update_connector_output(failure)
+    assert not _finish_decode(scheduler, b)
+    (repair,) = _finish_decode(scheduler, a)
+    assert repair.publication_id == prefill.publication_id and repair.start_block == 0
+    scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={repair.save_id}))
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('changed', ['logical_block_ids', 'block_ids', 'block_hashes'])
+def test_prefill_retry_requires_identical_sources(changed):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(prefill_last_only=True)
+    scheduler = maker.scheduler
+    seq, (prefill,) = _start_decode(maker, 0, 190, ack=False)
+    _advance_to_checkpoint(scheduler, seq, 192)
+    # A retry cannot reuse a tag merely because the request ID still matches.
+    operation = scheduler.kv_connector.connector_scheduler._inflight_saves[prefill.save_id]
+    operation.save = replace(prefill, **{changed: getattr(prefill, changed)[::-1]})
+    ids = {prefill.save_id}
+    scheduler.update_connector_output(KVConnectorOutput(completed_save_ids=ids, failed_save_ids=ids))
+    assert not _finish_decode(scheduler, seq)
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+def test_partial_prefill_tp_repair_loads_across_ranks(monkeypatch, speculative):
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.kv_connector.mooncake.store.data import MooncakeStoreLoadRequest
+    from lmdeploy.pytorch.kv_connector.mooncake.store.worker_threads import (
+        KVCacheStoreRecvingThread,
+        KVCacheStoreSendingThread,
+        _SaveTask,
+    )
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+    from tests.pytorch.kv_connector.test_mooncake_store_publication import CompactWire, Fence, output
+
+    maker = _decode_store_maker(speculative=speculative, prefill_last_only=True)
+    scheduler = maker.scheduler
+    seq, (prefill,) = _start_decode(maker, 0, 190, ack=False)
+    _advance_to_checkpoint(scheduler, seq, 192)
+    ids = {prefill.save_id}
+    aggregate = KVConnectorOutputAggregator(2)
+    scheduler.update_connector_output(aggregate.aggregate([
+        KVConnectorOutput(completed_save_ids=ids, failed_save_ids=ids), KVConnectorOutput(completed_save_ids=ids)
+    ]))
+    (repair,) = _finish_decode(scheduler, seq)
+    wire = CompactWire(tp=2)
+    wire.lookup._cache_config.state_lookup_alignment = 64
+    for rank in range(2):
+        src, kwargs = wire.buffers(rank, 11, state_slots=16)
+        sender = KVCacheStoreSendingThread(**kwargs, publication_buffer=src[-1][0], replicate_config=object())
+        if rank == 1:  # Only rank 1 already has the first two shards.
+            assert sender._save(_SaveTask(prefill, Fence(), time.perf_counter()))
+        assert sender._save(_SaveTask(repair, Fence(), time.perf_counter()))
+    scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={repair.save_id}))
+    assert wire.lookup.lookup(193, repair.block_hashes) == 192
+    load = MooncakeStoreLoadRequest(17, (0, 1, 2), repair.block_hashes, 3, state_unit_id=2)
+    for strict in (False, True):
+        monkeypatch.setattr(envs, 'mooncake_store_strict_state_publication', strict)
+        outputs = []
+        for rank in range(2):
+            dst, kwargs = wire.buffers(rank, 0)
+            reader = KVCacheStoreRecvingThread(**kwargs, publication_buffer=dst[-1])
+            assert reader._load(load)
+            assert dst[0][:3].tolist() == [11 + rank] * 3 and dst[2][2] == 18 + rank
+            outputs.append(output(True, reader.publication_digest))
+        assert not aggregate.aggregate(outputs).failed_receiving
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('repair_failed', [False, True])
+@pytest.mark.parametrize('old_finishes_last', [False, True])
+def test_final_repair_replaces_failed_prefill_dependency(speculative, repair_failed, old_finishes_last):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, requests=2, prefill_last_only=True, store_credits=2)
+    scheduler = maker.scheduler
+    store = scheduler.kv_connector.connector_scheduler
+    a, (prefill,) = _start_decode(maker, 0, 190, ack=False)
+    _advance_to_checkpoint(scheduler, a, 192)
+    checkpoint = a.prefix_cache.decode_checkpoint_node.state_checkpoint
+    # Rank 0 fails early. Rank 1 still owns its prefill I/O hold.
+    scheduler.update_connector_output(KVConnectorOutput(failed_save_ids={prefill.save_id}))
+    (repair,) = _finish_decode(scheduler, a)
+    assert repair.start_block == 0 and len(repair.block_ids) == 3
+    assert scheduler.state_manager.get_num_free_store_saves() == 0
+    assert checkpoint.store_prefix.covered_blocks() == 0
+    order = (repair, prefill) if old_finishes_last else (prefill, repair)
+    for i, save in enumerate(order):
+        ids = {save.save_id}
+        failed = save is repair and repair_failed
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids=ids,
+                                                            failed_save_ids=ids if failed else set()))
+        assert scheduler.state_manager.get_num_free_store_saves() == i + 1
+        repaired = not repair_failed and (save is repair or old_finishes_last)
+        assert checkpoint.store_prefix.covered_blocks() == (3 if repaired else 0)
+    assert store.get_store_prefix(a).covered_blocks() == (0 if repair_failed else 3)
+    scheduler.end_session(a.session_id)
+    maker.running_seqs = []
+    b, saves = _start_decode(maker, 1, 210)
+    assert b.cached_tokens == 192 and not saves
+    _advance_to_checkpoint(scheduler, b, 256)
+    final = _finish_decode(scheduler, b)
+    if repair_failed:
+        assert not final
+    else:
+        (save,) = final
+        assert save.start_block == 3 and len(save.block_ids) == 1
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
     _finish_store_maker(maker)
 
 
@@ -1720,8 +1870,10 @@ def test_advancing_decode_preserves_borrowed_prefill_checkpoint():
 
 
 @pytest.mark.parametrize('compact, previous, replay_end, final_step', [
-    (compact, 256, 320, final_step) for compact in (False, True) for final_step in (None, 320, 384)
-] + [
+    (False, 256, 320, None),
+    (True, 256, 320, None),
+    (True, 256, 320, 320),
+    (True, 256, 320, 384),
     # With ten KV blocks the old 320 checkpoint can be evicted, while
     # last_decode_save_step survives. Recompute exports 320 inside 321.
     (True, 320, 321, 320),
@@ -1758,29 +1910,17 @@ def test_replayed_prefill_cannot_publish_generated_suffix_early(monkeypatch, com
         assert plan is None  # prefill already owns the copy
         scheduler.activate_seqs([seq])
         maker.update_running_seqs([seq], packet['inputs'])
-        if compact:
-            scheduler.state_checkpoints.publish_forward(ticket)
-            owner.acknowledge(ticket)
-            scheduler.state_checkpoints.complete_forward(ticket)
-            assert owner.promote_to_decode(owner.bank_for(seq))
-        else:
-            scheduler.state_checkpoints.finish_forward_dispatch([seq], has_save_plan=True)
-            scheduler.state_checkpoints.unpin_saves([seq])
+        scheduler.state_checkpoints.publish_forward(ticket)
+        owner.acknowledge(ticket)
+        scheduler.state_checkpoints.complete_forward(ticket)
+        assert owner.promote_to_decode(owner.bank_for(seq))
         assert seq.prefix_cache.last_decode_save_step == previous
         seq.update_token_ids([57], mode=UpdateTokenMode.PREFILL)
         coordinator.finish(batch, None)
         assert seq.prefix_cache.decode_checkpoint_node is replay and seq.prefix_cache.last_decode_save_step == 320
         assert not scheduler.kv_save_coordinator.has_pending()
         if final_step == 384:
-            seq.update_token_ids([58] * 63, mode=UpdateTokenMode.DECODE)
-            scheduler.block_manager.allocate(seq, prealloc_size=8)
-            access = owner.submit_decode((owner.bank_for(seq),)) if compact else None
-            batch, plan = coordinator.prepare([seq], None, SimpleNamespace(max_q_seqlen=1),
-                                              access_id=access.access_id if access else None)
-            seq.update_token_ids([59], mode=UpdateTokenMode.DECODE)
-            if access:
-                owner.acknowledge(access.access_id)
-            coordinator.finish(batch, torch.ones(plan.size(1), dtype=torch.bool))
+            _advance_to_checkpoint(scheduler, seq, final_step)
         seq.update_token_ids([60] * (final_step + 16 - seq.num_all_ids), mode=UpdateTokenMode.DECODE)
         scheduler.block_manager.allocate(seq, prealloc_size=8)
         seq.finish()
@@ -1788,7 +1928,7 @@ def test_replayed_prefill_cannot_publish_generated_suffix_early(monkeypatch, com
         (save,) = scheduler.build_connector_meta([]).save_requests
         states.append(save.state.boundary_tokens)
         assert states == [final_step] and save.start_block == 2
-        if compact and final_step == 320:
+        if final_step == 320:
             assert save.state.unit_id == replay.state_checkpoint.slot
             _check_final_readback(monkeypatch, save, prefill=_prompt_pages(scheduler, seq, save),
                                   pages={save.block_ids[-1]: 31},
@@ -1801,33 +1941,38 @@ def test_replayed_prefill_cannot_publish_generated_suffix_early(monkeypatch, com
 
 @pytest.mark.parametrize('case', ['evicted', 'replaced', 'new_turn', 'cancelled', 'off_interval'])
 def test_replay_confirmation_requires_the_original_eligible_checkpoint(case):
-    scheduler = _scheduler(store=True, store_last_only=True, compact=False, speculative=False,
-                           last_only=False, alignment=64, interval=128 if case == 'off_interval' else 64)
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=False)
+    scheduler = maker.scheduler
+    if case == 'off_interval':
+        for config in (scheduler.cache_config, scheduler.seq_meta):
+            config.prefix_cache_decode_state_interval = 128
     seq = scheduler.add_session(0).add_sequence(list(range(190)))
     seq.update_token_ids([55] * 130, mode=UpdateTokenMode.PREFILL)
-    seq.set_step(128)
     seq.prefix_cache.last_decode_save_step = 256
-    scheduler.state_manager.allocate(seq)
-    scheduler.block_manager.allocate(seq)
-    scheduler.block_trie.allocate(seq)
-    checkpoints = scheduler.state_checkpoints
-    assert checkpoints.reserve_save(seq, 320) >= 0
+    _resume_stored_prefix(scheduler, seq, 128)
+    packet = maker._make_forward_inputs(True)
+    ticket = packet['cache_inputs'].ssm_state_access_id
     node = seq.prefix_cache.pending_save.node
-    inputs = SimpleNamespace(is_dummy=False, is_chunk=False, is_decoding=False)
-    candidate = scheduler.decode_checkpoints.prepare([seq], inputs, None)
-    assert checkpoints.publish_save(seq)
+    candidate = scheduler.decode_checkpoints.prepare([seq], packet['inputs'], None, access_id=ticket)
+    scheduler.activate_seqs([seq])
+    maker.update_running_seqs([seq], packet['inputs'])
+    checkpoints = scheduler.state_checkpoints
+    checkpoints.publish_forward(ticket)
+    scheduler.state_manager.acknowledge(ticket)
+    checkpoints.complete_forward(ticket)
     seq.update_token_ids([57], mode=UpdateTokenMode.PREFILL)
     if case == 'off_interval':
         assert candidate is None
     else:
         batch, plan = candidate
         assert plan is None
-        if case in ('replaced', 'evicted'):
+        if case == 'evicted':
             checkpoints.release_checkpoint(node)
-            if case == 'replaced':
-                assert checkpoints.reserve_save(seq, 320) >= 0
-                assert seq.prefix_cache.pending_save.node is node
-                assert checkpoints.publish_save(seq)
+        elif case == 'replaced':
+            # Reuse the same node and unit with a new publication generation.
+            node.state_checkpoint = replace(node.state_checkpoint)
         elif case == 'new_turn':
             seq.update_token_ids([77], mode=UpdateTokenMode.INPUTS)
         else:
@@ -1835,7 +1980,7 @@ def test_replay_confirmation_requires_the_original_eligible_checkpoint(case):
         scheduler.decode_checkpoints.finish(batch, None)
     assert seq.prefix_cache.decode_checkpoint_node is None
     assert not scheduler.kv_save_coordinator.has_pending()
-    scheduler.shutdown()
+    _finish_store_maker(maker)
 
 
 def test_last_only_alone_does_not_enable_decode_publication():
@@ -1850,34 +1995,30 @@ def test_last_only_alone_does_not_enable_decode_publication():
     assert scheduler.build_connector_meta([]) is None
     scheduler.shutdown()
     with pytest.raises(ValueError, match='requires --enable-prefix-caching'):
-        _scheduler(store=True, local=False, store_last_only=True)
+        _scheduler(store=True, local=False, compact=True, store_last_only=True)
 
 
-def _publish_deferred(scheduler, seq):
+def _publish_decode_snapshot(scheduler, seq):
     owner = scheduler.state_manager
-    compact = scheduler.cache_config.compact_state_capacity is not None
     owner.allocate(seq)
-    if compact:
-        assert owner.promote_to_decode(owner.bank_for(seq))
+    assert owner.promote_to_decode(owner.bank_for(seq))
     seq.update_token_ids([50], draft_token_ids=[51, 52, 53], mode=UpdateTokenMode.PREFILL)
     scheduler.block_manager.allocate(seq, prealloc_size=8)
-    access = owner.submit_decode((owner.bank_for(seq),)) if compact else None
+    access = owner.submit_decode((owner.bank_for(seq),))
     batch, plan = scheduler.decode_checkpoints.prepare([seq], None, SimpleNamespace(max_q_seqlen=4),
-                                                       access_id=access.access_id if access else None)
+                                                       access_id=access.access_id)
     seq.update_token_ids([51, 52], draft_token_ids=[53, 54, 55], mode=UpdateTokenMode.DECODE)
-    if access:
-        owner.acknowledge(access.access_id)
+    owner.acknowledge(access.access_id)
     scheduler.decode_checkpoints.finish(batch, torch.ones(plan.size(1), dtype=torch.bool))
     return seq.prefix_cache.decode_checkpoint_node
 
 
-@pytest.mark.parametrize('compact', [False, True])
-def test_final_save_rejects_replacement_on_same_trie_node(compact):
-    scheduler = _scheduler(store=True, compact=compact, alignment=64, store_last_only=True)
+def test_final_save_rejects_replacement_on_same_trie_node():
+    scheduler = _scheduler(store=True, compact=True, alignment=64, store_last_only=True)
     a, b = [scheduler.add_session(i).add_sequence(list(range(190))) for i in range(2)]
-    node = _publish_deferred(scheduler, a)
+    node = _publish_decode_snapshot(scheduler, a)
     assert scheduler.state_checkpoints.evict(1) == 1
-    assert _publish_deferred(scheduler, b) is node
+    assert _publish_decode_snapshot(scheduler, b) is node
     assert a.prefix_cache.decode_checkpoint_node is None
     assert b.prefix_cache.decode_checkpoint_node.state_checkpoint.step == 192
     scheduler.decode_checkpoints.save_last(a)
@@ -1889,28 +2030,9 @@ def test_final_save_rejects_replacement_on_same_trie_node(compact):
     scheduler.shutdown()
 
 
-def test_legacy_deferred_pin_uses_store_credit_and_does_not_block_next_turn():
-    scheduler = _scheduler(store=True, alignment=64, store_last_only=True)
-    seq = scheduler.add_session(0).add_sequence(list(range(190)))
-    first = _publish_deferred(scheduler, seq).state_checkpoint
-    store = scheduler.decode_checkpoints.connector
-    free = store._state_slots.get_num_free()
-    scheduler.decode_checkpoints.save_last(seq)
-    (save,) = scheduler.build_connector_meta([]).save_requests
-    assert first.pin_count == 1 and store._state_slots.get_num_free() == free - 1
-    seq.update_token_ids([3] * 61, mode=UpdateTokenMode.INPUTS)
-    assert seq.prefix_cache.decode_checkpoint_node is None
-    second = _publish_deferred(scheduler, seq).state_checkpoint
-    assert second.step == 256 and first.pin_count == 1
-    # One remaining Store credit is occupied by a normal prefill.
-    slot = store._state_slots.allocate()
-    scheduler.decode_checkpoints.save_last(seq)
-    assert not scheduler.build_connector_meta([]).save_requests and second.pin_count == 0
-    store._state_slots.free(slot)
-    scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
-    assert first.pin_count == 0 and store._state_slots.get_num_free() == free
-    assert seq.prefix_cache.last_decode_save_step == 256
-    scheduler.shutdown()
+def test_legacy_store_rejects_last_only():
+    with pytest.raises(ValueError, match='--prefix-cache-decode-store-last-only requires the compact state layout'):
+        _scheduler(store=True, compact=False, store_last_only=True)
 
 
 def _replay(maker, seq, end, other=()):

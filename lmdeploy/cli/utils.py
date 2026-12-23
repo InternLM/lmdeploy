@@ -652,7 +652,7 @@ class ArgumentHelper:
                                    action='store_true',
                                    help='Keep first and periodic decode checkpoints in the local prefix cache. '
                                    'On normal completion, try to save the latest checkpoint and matching KV '
-                                   'blocks through that boundary to Mooncake Store. Hybrid PyTorch models only.')
+                                   'blocks through that boundary to Mooncake Store. Requires the compact state layout.')
 
     @staticmethod
     def prefill_save_alignment(parser):

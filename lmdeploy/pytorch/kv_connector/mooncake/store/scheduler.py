@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from lmdeploy.messages import EngineEvent, EventType
@@ -42,7 +42,6 @@ _MAX_INFLIGHT_INTERVAL_SAVES = 2
 if TYPE_CHECKING:
     from lmdeploy.pytorch.config import CacheConfig
     from lmdeploy.pytorch.messages import SchedulerSequence
-    from lmdeploy.pytorch.paging.block_trie.node import NodeStateCheckpoint
     from lmdeploy.pytorch.paging.compact_state import SSMStateManager, StateAccess, StateBank
 
 
@@ -70,6 +69,33 @@ class _LookupPlan:
     block_hashes: tuple[bytes, ...]
 
 
+@dataclass(slots=True)
+class _CompactPublication:
+    """Producer identity for one input turn in one runtime bank."""
+
+    bank: StateBank
+    input_end_pos: int
+    publication_id: bytes
+    # Only retain metadata for failed FA writes, never their I/O holds.
+    failed_prefills: dict[int, MooncakeStoreSaveRequest] = field(default_factory=dict)
+
+    def replacements(self, request: MooncakeStoreSaveRequest) -> list[int] | None:
+        """Only a complete retry of the same pages can replace a failed PUT."""
+        replaced = []
+        for old in self.failed_prefills.values():
+            start = old.start_block - request.start_block
+            end = start + len(old.block_ids)
+            if end <= 0 or start >= len(request.block_ids):
+                continue
+            if (start < 0 or end > len(request.block_ids)
+                    or request.logical_block_ids[start:end] != old.logical_block_ids
+                    or request.block_ids[start:end] != old.block_ids
+                    or request.block_hashes[start:end] != old.block_hashes):
+                return None
+            replaced.append(old.save_id)
+        return replaced
+
+
 @dataclass
 class _SaveOperation:
     """A dispatched suffix and the input turn its success may advance."""
@@ -79,9 +105,8 @@ class _SaveOperation:
     input_end_pos: int
     failed: bool = False
     lease: StateAccess | None = None
-    pinned_checkpoint: NodeStateCheckpoint | None = None
-    pin_credit: int | None = None
     write: StoreWrite | None = None
+    superseded: bool = False
 
 
 class MooncakeStoreScheduler:
@@ -102,6 +127,7 @@ class MooncakeStoreScheduler:
         self._cache_config = cache_config
         self._kv_transfer_config = kv_transfer_config
         self._is_hybrid = bool(cache_config.states_shapes)
+        cache_config.validate_decode_store_layout()
         if cache_config.defer_decode_store_save and not cache_config.enable_prefix_caching:
             raise ValueError('--prefix-cache-decode-store-last-only requires --enable-prefix-caching '
                              'to retain local decode checkpoints.')
@@ -138,7 +164,7 @@ class MooncakeStoreScheduler:
         # create several in-flight saves for one request, each with its own ID.
         self._next_save_id = 0
         # FA and state can be published separately by the same bank in one turn.
-        self._compact_publications: dict[RequestId, tuple[StateBank, int, bytes]] = {}
+        self._compact_publications: dict[RequestId, _CompactPublication] = {}
         # Prefill advances this frontier on dispatch to avoid resending each
         # chunk. Failure rewinds it; decode also covers unfinished earlier saves.
         self._next_save_block: dict[RequestId, int] = {}
@@ -488,12 +514,6 @@ class MooncakeStoreScheduler:
                 break
             if len(request.history_embeddings) > 0:
                 continue
-            # Preemption can replay generated tokens through a prefill forward.
-            final = self._cache_config.defer_decode_store_save and step_input.is_decode_checkpoint
-            if (self._cache_config.defer_decode_store_save and not final
-                    and token_len > self._prefill_save_limit(request)):
-                continue
-
             request_id = int(request.seq_id)
             full_blocks = int(token_len) // block_size
             if lookahead:
@@ -503,14 +523,13 @@ class MooncakeStoreScheduler:
                 full_blocks = min(full_blocks, max(0, request.num_valid_ids - lookahead) // block_size)
             first_block = self._next_save_block.get(request_id, 0)
             is_decode_save = step_input.is_decode_checkpoint or (
-                self._is_hybrid and not self._cache_config.defer_decode_store_save
-                and self._cache_config.prefix_cache_decode_save_first
+                self._is_hybrid and self._cache_config.prefix_cache_decode_save_first
                 and token_len == request.input_end_pos)
             if is_decode_save:
                 if request.prefix_cache.decode_store_save_pending:
                     continue
                 first_block = self._decode_save_start(request)
-            if first_block is None or full_blocks <= first_block:
+            if full_blocks <= first_block:
                 continue
             if self._is_hybrid:
                 if not step_input.is_decode_checkpoint:
@@ -525,7 +544,7 @@ class MooncakeStoreScheduler:
                     continue
                 if step_input.connector_state_ids[index] <= 0:
                     raise ValueError('hybrid saves require an allocated runtime state slot')
-                if (final or not step_input.connector_snapshot_ids) and self._state_slots.get_num_free() == 0:
+                if not step_input.connector_snapshot_ids and self._state_slots.get_num_free() == 0:
                     self._num_skipped_state_saves += 1
                     logger.info('Mooncake state save skipped: request_id=%s boundary=%d slots=%d skipped=%d',
                                  request_id, token_len, self._state_slots.num_states, self._num_skipped_state_saves)
@@ -561,15 +580,8 @@ class MooncakeStoreScheduler:
             )
             save_requests.append(save)
             self._next_save_block[request_id] = full_blocks
-            operation = _SaveOperation(
+            self._inflight_saves[save_id] = _SaveOperation(
                 save, request if is_decode_save else None, request.input_end_pos if is_decode_save else 0)
-            if final:
-                # Read the immutable local snapshot directly. Charge one Store
-                # slot until all ranks have released their reader.
-                operation.pinned_checkpoint = request.prefix_cache.decode_checkpoint_node.state_checkpoint
-                operation.pin_credit = int(self._state_slots.allocate())
-                operation.pinned_checkpoint.pin_count += 1
-            self._inflight_saves[save_id] = operation
             if is_decode_save:
                 request.prefix_cache.decode_store_save_pending = True
         return tuple(save_requests)
@@ -595,37 +607,47 @@ class MooncakeStoreScheduler:
         return MooncakeStoreConnectorMetadata(save_requests=saves)
 
     def get_store_prefix(self, request: SchedulerSequence) -> StorePrefix:
-        """Capture only outstanding FA writes.
-
-        State-only intervals cannot leave FA gaps.
-        """
+        """Capture the attempted FA prefix and any gaps in its coverage."""
         request_id = int(request.seq_id)
         end = self._next_save_block.get(request_id, 0)
+        writes = []
+        publication = self._compact_publications.get(request_id)
+        if publication is not None and publication.failed_prefills:
+            # A terminal failure may have rewound the cursor before the
+            # snapshot. Borrowers still need to know which pages were tried.
+            attempted = max(s.start_block + len(s.block_ids) for s in publication.failed_prefills.values())
+            if attempted > end:
+                writes.append(StoreWrite(end, False))
+                end = attempted
         if not end:
             return StorePrefix()
-        writes = []
         for operation in self._inflight_saves.values():
             save = operation.save
-            if save.request_id != request_id or not save.block_ids or save.start_block >= end:
+            if save.request_id != request_id or not save.block_ids or save.start_block >= end or operation.superseded:
                 continue
             if operation.write is None:
                 operation.write = StoreWrite(save.start_block, False if operation.failed else None)
             writes.append(operation.write)
         return StorePrefix(end, tuple(writes))
 
-    def _decode_save_start(self, seq: SchedulerSequence) -> int | None:
+    def _final_save_start(self, seq: SchedulerSequence) -> int | None:
         """Only newly computed pages belong to the final decode publication."""
+        checkpoint = seq.prefix_cache.decode_checkpoint_node.state_checkpoint
+        # Own writes stay ordered on the sender. A borrower must not
+        # rely on an unresolved write from a different request.
+        coverage = checkpoint.store_prefix
+        own = self.get_store_prefix(seq).covered_blocks(include_pending=True)
+        start = max(own, coverage.covered_blocks())
+        # Only the original producer can retry a partially written prefix.
+        producer = checkpoint.decode_producer
+        borrowed = producer is not None and producer() is not seq
+        required = coverage.blocks if borrowed else coverage.covered_blocks(include_pending=True)
+        if start < checkpoint.deferred_start_block or start < required:
+            return None
+        return start
+
+    def _decode_save_start(self, seq: SchedulerSequence) -> int:
         request_id = int(seq.seq_id)
-        if self._cache_config.defer_decode_store_save:
-            checkpoint = seq.prefix_cache.decode_checkpoint_node.state_checkpoint
-            # Own writes stay ordered on the sender. A borrower must not
-            # rely on an unresolved write from a different request.
-            coverage = checkpoint.store_prefix
-            own = self.get_store_prefix(seq).covered_blocks(include_pending=True)
-            start = max(own, coverage.covered_blocks())
-            if start < checkpoint.deferred_start_block or start < coverage.covered_blocks(include_pending=True):
-                return None
-            return start
         start = self._next_save_block.get(request_id, 0)
         # Immediate saves also cover outstanding writes in case an earlier wave fails.
         for operation in self._inflight_saves.values():
@@ -732,10 +754,10 @@ class MooncakeStoreScheduler:
         request_id = int(seq.seq_id)
         bank = self._compact_owner.bank_for(seq)
         previous = self._compact_publications.get(request_id)
-        if previous is None or previous[0] is not bank or previous[1] != seq.input_end_pos:
-            previous = (bank, seq.input_end_pos, os.urandom(PUBLICATION_ID_BYTES))
+        if previous is None or previous.bank is not bank or previous.input_end_pos != seq.input_end_pos:
+            previous = _CompactPublication(bank, seq.input_end_pos, os.urandom(PUBLICATION_ID_BYTES))
             self._compact_publications[request_id] = previous
-        return previous[2]
+        return previous.publication_id
 
     def _build_compact_save_requests(self, step_input):
         """Atomically retain direct producer outputs and build c-keyed
@@ -752,6 +774,7 @@ class MooncakeStoreScheduler:
             raise ValueError('Compact Store saves require distinct request rows.')
         block_size = self._cache_config.block_size
         requests, sources, producers = [], [], []
+        replacements = []
         for seq, end, reference, ids, logical_ids in zip(running, ends, references, blocks, logical):
             if len(self._inflight_saves) + len(requests) >= self._max_pending_saves:
                 break
@@ -778,13 +801,13 @@ class MooncakeStoreScheduler:
                 not self._cache_config.defer_decode_store_save and self._cache_config.prefix_cache_decode_save_first
                 and boundary == seq.input_end_pos)
             state_only = not is_decode_save and self._is_interval_save(seq, boundary)
+            final = self._cache_config.defer_decode_store_save and is_decode_save
             if is_decode_save:
                 if seq.prefix_cache.decode_store_save_pending or owner.get_num_free_store_saves() <= len(sources):
                     continue
-                first_block = self._decode_save_start(seq)
+                first_block = self._final_save_start(seq) if final else self._decode_save_start(seq)
                 if first_block is None:
                     continue
-            final = self._cache_config.defer_decode_store_save and is_decode_save
             allow_state_only = step_input.is_decode_checkpoint and not final
             if full_blocks < first_block or (full_blocks == first_block and not allow_state_only):
                 continue
@@ -796,11 +819,26 @@ class MooncakeStoreScheduler:
             # The normal final checkpoint publishes FA. Intermediate snapshots
             # add just the recurrent state with that prefix's exact key.
             save_end = first_block if state_only else full_blocks
-            requests.append(MooncakeStoreSaveRequest(
+            request = MooncakeStoreSaveRequest(
                 self._next_save_id + len(requests), request_id, first_block,
                 tuple(ids[first_block:save_end]), tuple(logical_ids[first_block:save_end]),
                 hashes[first_block:save_end], state,
-                publication_id=os.urandom(PUBLICATION_ID_BYTES) if final else self._compact_publication_id(seq)))
+                publication_id=os.urandom(PUBLICATION_ID_BYTES) if final else self._compact_publication_id(seq))
+            publication = self._compact_publications.get(request_id)
+            if request.block_ids and publication is not None and publication.failed_prefills:
+                retries = publication.replacements(request)
+                if retries is None:
+                    continue
+                if retries and final:
+                    # Existing TP shards keep their tags. Only the original
+                    # producer can extend that publication with its own pair.
+                    producer = seq.prefix_cache.decode_checkpoint_node.state_checkpoint.decode_producer
+                    if (producer is None or producer() is not seq or publication.input_end_pos != seq.input_end_pos
+                            or publication.bank is not owner.bank_for(seq)):
+                        continue
+                    request = replace(request, publication_id=publication.publication_id)
+                replacements.extend((publication, key) for key in retries)
+            requests.append(request)
             sources.append(reference)
             producers.append(seq if is_decode_save else None)
         leases = []
@@ -820,6 +858,13 @@ class MooncakeStoreScheduler:
             for lease in leases:
                 owner.cancel_unsubmitted_save(lease)
             raise
+        # Commit coverage only once all replacement leases are secured. A late
+        # rank still releases its old I/O hold but cannot rewind the new write.
+        for publication, key in replacements:
+            del publication.failed_prefills[key]
+            old = self._inflight_saves.get(key)
+            if old is not None:
+                old.superseded = True
         for request, lease, seq in zip(requests, leases, producers):
             self._inflight_saves[request.save_id] = _SaveOperation(
                 request, seq, seq.input_end_pos if seq is not None else 0, lease=lease)
@@ -908,6 +953,19 @@ class MooncakeStoreScheduler:
         self._compact_publications.pop(req_id, None)
         self._next_save_block.pop(req_id, None)
 
+    def _fail_save(self, operation: _SaveOperation) -> None:
+        """Record a failure as soon as the first TP rank reports it."""
+        if operation.failed:
+            return
+        operation.failed = True
+        if operation.write is not None:
+            operation.write.success = False
+        save = operation.save
+        if self._cache_config.defer_decode_store_save and save.block_ids and operation.decode_request is None:
+            publication = self._compact_publications.get(save.request_id)
+            if publication is not None and publication.publication_id == save.publication_id:
+                publication.failed_prefills[save.save_id] = save
+
     def update_connector_output(
         self,
         connector_output: KVConnectorOutput,
@@ -916,9 +974,7 @@ class MooncakeStoreScheduler:
         for save_id in connector_output.failed_save_ids:
             operation = self._inflight_saves.get(save_id)
             if operation is not None:
-                operation.failed = True
-                if operation.write is not None:
-                    operation.write.success = False
+                self._fail_save(operation)
         completed_save_ids = frozenset(
             save_id
             for save_id in connector_output.completed_save_ids or ()
@@ -1028,11 +1084,9 @@ class MooncakeStoreScheduler:
             if operation.lease is not None:
                 # Keep the operation if completion validation fails: early rank results cannot release its reader.
                 self._compact_owner.complete(operation.lease, success=confirmed and not operation.failed)
-                operation.failed |= operation.lease.failed
+                if operation.lease.failed:
+                    self._fail_save(operation)
                 self._compact_owner.release_reference(operation.lease._store_reference)
-            elif operation.pinned_checkpoint is not None:
-                operation.pinned_checkpoint.pin_count -= 1
-                self._state_slots.free(operation.pin_credit)
             elif save.state is not None:
                 self._state_slots.free(save.state.snapshot_slot)
             del self._inflight_saves[save_id]
@@ -1045,7 +1099,7 @@ class MooncakeStoreScheduler:
                 operation.write.success = success
             # Ended requests still own I/O slots, but cannot recreate planning
             # state or advance a later request when their completions arrive.
-            if not save.block_ids or save.request_id not in self._next_save_block:
+            if operation.superseded or not save.block_ids or save.request_id not in self._next_save_block:
                 continue
             if not success:
                 self._next_save_block[save.request_id] = min(

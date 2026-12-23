@@ -273,6 +273,13 @@ class CacheConfig:
                              'and prefill saves')
         return interval
 
+    def validate_decode_store_layout(self) -> None:
+        """Check the requested policy after the model's state layout is
+        resolved."""
+        if self.prefix_cache_decode_store_last_only and self.compact_state_capacity is None:
+            raise ValueError('--prefix-cache-decode-store-last-only requires the compact state layout. '
+                             'Remove this option for the legacy layout.')
+
     @property
     def defer_decode_store_save(self) -> bool:
         """Only hybrid Store producers with a decode phase can defer
