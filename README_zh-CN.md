@@ -27,11 +27,31 @@ ______________________________________________________________________
    DISABLE_TURBOMIND=1 python -m pip install .
    ```
 
-2. 安装 NCP 依赖：
+2. 在 H200 等 Hopper GPU 上，建议安装 CuTe DSL 和 NCP FlashMLA。以下命令已在 Linux x86-64、Python 3.12、PyTorch 2.10.0+cu128 环境验证。先安装 CuTe DSL，以便 Self-MUDD 在支持的形状上使用优化算子。
 
    ```bash
+   python -m pip install 'nvidia-cutlass-dsl==4.5.2' 'cuda-python==12.9.4'
+   ```
+
+3. 从当前 LMDeploy 提交安装 **NCP FlashMLA**，启用紧凑 KV 缓存。使用 Git LFS 拉取 wheel 并校验文件。普通的 `flash_mla` 包不包含 NCP 专用算子。
+
+   ```bash
+   set -e
+   wheel=artifacts/wheels/ncp_flash_mla-1.0.0-cp310-abi3-linux_x86_64.whl
+   git lfs pull --include="$wheel" --exclude=""
+   expected=$(git show "HEAD:$wheel" | sed -n 's/^oid sha256://p')
+   printf '%s  %s\n' "$expected" "$wheel" | sha256sum --check
+   python -m pip install --no-index --no-deps --force-reinstall "./$wheel"
+   ```
+
+4. 补装缺失的 FA3，并检查三项依赖能否正常导入。脚本可为 CUDA 12.8 版 PyTorch 自动安装 FA3。其他版本请先自行安装兼容的 FA3。
+
+   ```bash
+   python -m pip install ninja
    python scripts/install_ncp_dependencies.py
    ```
+
+   默认情况下，缺少 CuTe DSL 或 NCP FlashMLA 时脚本会给出警告。缺少 CuTe DSL 时，Self-MUDD 使用内置算子。缺少 NCP FlashMLA 时，引擎使用展开的 KV 缓存，显存占用更高。若要求两项检查都通过，请在脚本命令后加 `--require-hopper-deps`。离线安装和源码构建方法见 [NCP 指南](docs/en/advance/ncp.md#cuda-dependencies)。
 
 ### Python 离线推理
 

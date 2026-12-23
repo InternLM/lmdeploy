@@ -96,6 +96,7 @@ are unsupported.
 Run the dependency installer from the repository root in your LMDeploy CUDA environment.
 
 ```bash
+python -m pip install ninja
 python scripts/install_ncp_dependencies.py
 ```
 
@@ -105,6 +106,12 @@ The installer reuses an existing FA3 installation. In the tested environment
 NCP uses FA3 for cold and chunked prefill. Zero-centered GDN output RMSNorm is
 provided directly by the built-in Triton kernel without requiring Transformer
 Engine. Run inference in a new process.
+
+The script also checks the CuTe DSL Self-MUDD imports and the NCP FlashMLA
+extension. It reports failures separately and leaves these optional packages
+unchanged. After installing both as described below, run
+`python scripts/install_ncp_dependencies.py --require-hopper-deps` to require
+all three import checks to pass. These checks do not run inference.
 
 ### Hopper scaled FlashMLA
 

@@ -27,11 +27,31 @@ On a single CUDA GPU, the PyTorch backend uses BF16 weights and stores the GDN r
    DISABLE_TURBOMIND=1 python -m pip install .
    ```
 
-2. Install the NCP dependencies:
+2. On Hopper GPUs such as H200, we recommend installing both accelerators. The commands below were tested on Linux x86-64 with Python 3.12 and PyTorch 2.10.0+cu128. CuTe DSL enables optimized Self-MUDD kernels for supported shapes.
 
    ```bash
+   python -m pip install 'nvidia-cutlass-dsl==4.5.2' 'cuda-python==12.9.4'
+   ```
+
+3. For compact KV caching on Hopper, install **NCP FlashMLA** from the same commit as LMDeploy. Use Git LFS to fetch the wheel and verify its checksum before installing. The standard `flash_mla` package does not provide the NCP operators.
+
+   ```bash
+   set -e
+   wheel=artifacts/wheels/ncp_flash_mla-1.0.0-cp310-abi3-linux_x86_64.whl
+   git lfs pull --include="$wheel" --exclude=""
+   expected=$(git show "HEAD:$wheel" | sed -n 's/^oid sha256://p')
+   printf '%s  %s\n' "$expected" "$wheel" | sha256sum --check
+   python -m pip install --no-index --no-deps --force-reinstall "./$wheel"
+   ```
+
+4. Install missing FA3 and check all three imports. The script can install FA3 automatically for PyTorch CUDA 12.8 builds. For other builds, install a compatible FA3 first.
+
+   ```bash
+   python -m pip install ninja
    python scripts/install_ncp_dependencies.py
    ```
+
+   By default, missing CuTe DSL or NCP FlashMLA triggers a warning. Without CuTe DSL, Self-MUDD uses the built-in kernels. Without NCP FlashMLA, the expanded KV cache uses more GPU memory. Add `--require-hopper-deps` to the script command to fail if either check fails. See the [NCP guide](docs/en/advance/ncp.md#cuda-dependencies) for offline installation and build instructions.
 
 ### Offline inference with Python
 
