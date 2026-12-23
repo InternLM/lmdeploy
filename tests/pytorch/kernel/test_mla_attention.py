@@ -89,9 +89,25 @@ def test_flash_mla_decode_index_mapping(monkeypatch):
                              [[3200, 3233, 3247], [3232, 3201, 3216]]])
     assert torch.equal(output, expected)
 
-    nsa_indices = torch.tensor([[0, 17], [32, -1]])
-    output = mapper.map_paged_decode(nsa_indices, block_offsets, max_q_seqlen=1, block_size=16)
-    assert torch.equal(output, torch.tensor([[[1600, 1617]], [[3232, -1]]]))
+    nsa_indices = torch.tensor([[0, 17], [32, -1]], dtype=torch.int32)
+    output = mapper.map_paged_decode(nsa_indices, block_offsets.int(), max_q_seqlen=1, block_size=16)
+    torch.testing.assert_close(output, torch.tensor([[[1600, 1617]], [[3232, -1]]], dtype=torch.int32))
+
+
+@pytest.mark.parametrize('dtype', [torch.int32, torch.int64])
+@pytest.mark.parametrize('block_stride', [64 * 576, 64 * 576 + 13])
+def test_flash_mla_decode_large_block_offsets(monkeypatch, dtype, block_stride):
+    _disable_dynamic_compile(monkeypatch)
+    mapper = FlashMLAIndexMapper()
+    block_offsets = torch.tensor([[58254, 58255]], dtype=torch.int32)
+    indices = torch.tensor([[14, 15, 64, -1]], dtype=dtype)
+
+    # With no padding, tokens 14 and 15 straddle 2**31 BF16 elements.
+    output = mapper.map_strided_decode(indices, block_offsets, max_q_seqlen=1, block_size=64,
+                                       block_stride=block_stride, token_stride=576, index_stride=64)
+    # Compute offsets with Python integers and round only after adding the token offset.
+    slots = [(block * block_stride + token * 576) // 64 for block, token in [(58254, 14), (58254, 15), (58255, 0)]]
+    torch.testing.assert_close(output, torch.tensor([[[*slots, -1]]], dtype=dtype))
 
 
 def test_flash_mla_decode_index_mapping_caches_query_modes(monkeypatch):
