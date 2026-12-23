@@ -1148,6 +1148,37 @@ def _advance_to_checkpoint(scheduler, seq, step, *, published=True):
     assert (seq.prefix_cache.last_decode_save_step == step) == published
 
 
+@pytest.mark.parametrize('failed', [False, True])
+def test_state_only_decode_save_counts_as_first_checkpoint(failed):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _maker
+
+    maker = _maker(width=1, requests=1, prefix=False, block_size=64, budget=4096, save_alignment=1024,
+                   store_role='kv_producer', store_credits=2)
+    scheduler = maker.scheduler
+    for config in (scheduler.cache_config, scheduler.seq_meta):
+        config.prefill_save_last_only = True
+        config.prefix_cache_decode_save_first = True
+        config.prefix_cache_decode_state_interval = 0
+
+    # Prefill already published all FA blocks. Only the state at 2048 is missing.
+    seq, (prefill,) = _start_decode(maker, 0, 2048)
+    assert prefill.state.boundary_tokens == 1024 and len(prefill.block_ids) == 32
+    (save,) = scheduler.build_connector_meta([]).save_requests
+    assert not save.block_ids and save.state.boundary_tokens == 2048
+
+    ranks = KVConnectorOutputAggregator(2)
+    result = KVConnectorOutput(completed_save_ids={save.save_id})
+    scheduler.update_connector_output(ranks.aggregate([result, None]))
+    assert seq.prefix_cache.decode_store_save_pending and seq.prefix_cache.last_decode_save_step == -1
+    scheduler.update_connector_output(ranks.aggregate([
+        None, KVConnectorOutput(completed_save_ids={save.save_id}, failed_save_ids={save.save_id} if failed else set())
+    ]))
+    assert not seq.prefix_cache.decode_store_save_pending
+    assert seq.prefix_cache.last_decode_save_step == (-1 if failed else 2048)
+    assert get_decode_save_step(seq, 2049, 3072) == (3072 if failed else None)
+    _finish_store_maker(maker)
+
+
 @pytest.mark.parametrize('speculative, num_new', [(False, 2), (False, 65), (True, 1)])
 @pytest.mark.parametrize('last_only', [False, True])
 @pytest.mark.parametrize('ack', [False, True])

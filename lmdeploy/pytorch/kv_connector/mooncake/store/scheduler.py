@@ -1099,12 +1099,13 @@ class MooncakeStoreScheduler:
                 operation.write.success = success
             # Ended requests still own I/O slots, but cannot recreate planning
             # state or advance a later request when their completions arrive.
-            if operation.superseded or not save.block_ids or save.request_id not in self._next_save_block:
+            if operation.superseded or save.request_id not in self._next_save_block:
                 continue
-            if not success:
+            if not success and save.block_ids:
                 self._next_save_block[save.request_id] = min(
                     self._next_save_block[save.request_id], save.start_block)
-            elif current_turn:
+            # Prefill may already cover all FA blocks of the first decode checkpoint.
+            if success and current_turn and save.state is not None:
                 request.prefix_cache.last_decode_save_step = max(
                     request.prefix_cache.last_decode_save_step, save.state.boundary_tokens)
 
