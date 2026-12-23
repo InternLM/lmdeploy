@@ -446,3 +446,48 @@ class TestGlm47ToolParserComplete:
 
         assert pending == 'tail'
         assert tool_arguments(deltas) == '{"a": "before </tool_call> after"}'
+
+    @pytest.mark.parametrize(
+        ('payload', 'expected_arguments'),
+        [
+            ('typed_tool<arg_key>na', ''),
+            ('typed_tool<arg_key>name</arg_key>', ''),
+            ('typed_tool<arg_key>name</arg_key><arg_value>', ''),
+            ('typed_tool<arg_key>name</arg_key><arg_value>   ', ''),
+            ('typed_tool<arg_key>name</arg_key><arg_value>"Par', ''),
+            ('typed_tool<arg_key>age</arg_key><arg_value>12', ''),
+            ('typed_tool<arg_key>name</arg_key><arg_value>Par', '{"name": "Par'),
+            ('typed_tool<arg_key>name</arg_key><arg_value>Alice</arg_value><arg_k', '{"name": "Alice"'),
+            ('typed_tool<arg_key>name</arg_key><arg_value>Alice</arg_value><arg_key>ag', '{"name": "Alice"'),
+            ('typed_tool<arg_key>name</arg_key><arg_value>Alice</arg_value><arg_key>age</arg_key><arg_value>12',
+             '{"name": "Alice"'),
+            ('typed_tool<arg_key>name</arg_key><arg_value>Alice</arg_value></to', '{"name": "Alice"'),
+        ],
+    )
+    def test_truncated_payload_leaves_arguments_incomplete(self, payload, expected_arguments):
+        parser = Glm47ToolParser()
+        request = ChatCompletionRequest(
+            model=MODEL_ID,
+            messages=[],
+            tools=[{
+                'type': 'function',
+                'function': {
+                    'name': 'typed_tool',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'age': {'type': 'integer'},
+                            'name': {'type': 'string'},
+                        },
+                    },
+                },
+            }],
+            tool_choice='auto',
+        )
+        parser.adjust_request(request)
+
+        tool_call = final_tool_call(parser, payload)
+
+        assert tool_call.function.arguments == expected_arguments
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(tool_call.function.arguments)

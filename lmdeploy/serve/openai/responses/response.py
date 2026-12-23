@@ -88,7 +88,7 @@ def _response_error_from_finish_reason(finish_reason: str | None,
 
 
 def function_call_status(arguments: str, finish_reason: str | None) -> Literal['completed', 'incomplete']:
-    """A function call cut off before its arguments form valid JSON is incomplete."""
+    """Return incomplete when a cut-off call has invalid JSON arguments."""
     if finish_reason in ('length', 'error', 'abort'):
         try:
             json.loads(arguments)

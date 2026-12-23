@@ -237,3 +237,46 @@ Johnson
         assert consumed == len(payload)
         assert parser.block_closed
         assert tool_arguments(deltas) == '{"a": "one"}'
+
+    @pytest.mark.parametrize(
+        ('payload', 'expected_arguments'),
+        [
+            ('<function=typed_tool><parameter=na', ''),
+            ('<function=typed_tool><parameter=name>', ''),
+            ('<function=typed_tool><parameter=name>   ', ''),
+            ('<function=typed_tool><parameter=name>"Par', ''),
+            ('<function=typed_tool><parameter=age>12', ''),
+            ('<function=typed_tool><parameter=name>Par', '{"name": "Par'),
+            ('<function=typed_tool><parameter=name>Alice</parameter><param', '{"name": "Alice"'),
+            ('<function=typed_tool><parameter=name>Alice</parameter><parameter=ag', '{"name": "Alice"'),
+            ('<function=typed_tool><parameter=name>Alice</parameter><parameter=age>12', '{"name": "Alice"'),
+            ('<function=typed_tool><parameter=name>Alice</parameter></func', '{"name": "Alice"'),
+        ],
+    )
+    def test_truncated_payload_leaves_arguments_incomplete(self, payload, expected_arguments):
+        parser = Qwen3CoderToolParser()
+        request = ChatCompletionRequest(
+            model=MODEL_ID,
+            messages=[],
+            tools=[{
+                'type': 'function',
+                'function': {
+                    'name': 'typed_tool',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'age': {'type': 'integer'},
+                            'name': {'type': 'string'},
+                        },
+                    },
+                },
+            }],
+            tool_choice='auto',
+        )
+        parser.adjust_request(request)
+
+        tool_call = final_tool_call(parser, payload)
+
+        assert tool_call.function.arguments == expected_arguments
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(tool_call.function.arguments)
