@@ -738,7 +738,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                     for batch in capture_batch_sizes:
                         # Context KV writes are local and scale with the
                         # verified rows, unlike the padded draft query.
-                        for length in ((1, width) if dist_config.dp > 1 else (width,)):
+                        for length in (1, width):
                             inputs = _make_dummy(batch, True, length, hidden_size)
                             extra = ARSpecExtraInputs(next_token_ids=inputs.input_ids.new_zeros(batch),
                                                       target_hidden_states=inputs.target_hidden_states)

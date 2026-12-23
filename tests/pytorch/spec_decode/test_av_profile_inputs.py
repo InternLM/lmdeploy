@@ -256,7 +256,8 @@ def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
     policy.mixed_target[2] = torch.ones(17).numpy()
     policy.mixed_native = torch.ones(3).numpy()
     policy.finish_warmup(owner)
-    assert policy.draft[2] == 10.
+    assert policy.draft[2] == 7.
+    assert policy.local_costs[2][[0, 6, 14]].tolist() == [1.25, 2., 3.]
     assert policy.mixed_draft[2] == 11.  # padded transformer + head
     assert policy.mixed_target[2][2] == 2.25  # target + local selector + two KV rows
     assert policy.mixed_target[2][8] == 3.  # eight KV rows
@@ -286,3 +287,45 @@ def test_draft_head_separates_padded_projection_and_owner_selection(monkeypatch,
     costs = proposer.profile_head(torch.ones(1, 16, 4), 2, 7)
     assert costs == (2., 3. if rank == 0 else 0.)
     assert ('select' in seen) == (rank == 0)
+
+
+@pytest.mark.parametrize('dp,graphs', [(1, False), (1, True), (4, True), (8, False)])
+def test_decode_prices_only_materialized_kv_rows(dp, graphs):
+    from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence
+
+    policy = PackedVerification(8)
+    if graphs:
+        policy.batches, policy.graphs = (1,), (8,)
+    policy.target[False, 1 if graphs else None] = np.ones(9)
+    policy.native[False, 1] = 1.
+    policy.mixed_target[1] = np.ones(9)
+    policy.mixed_native = np.ones(2)
+    spec = SimpleNamespace(profile_costs={(1, 8): .5}, mixed_profile_costs={(1, 8): .5},
+                           projection_costs={(1, 8): .5}, selector_costs={(1, 8): 0.},
+                           context_costs={(1, 1): 1., (1, 8): 8.})
+    dist = SimpleNamespace(dp=dp, attn_tp=1, ep=dp)
+    owner = SimpleNamespace(spec_agent=spec, cache_config=SimpleNamespace(max_batches=1),
+                            dist_config=dist, need_output=False, rank=0)
+    policy.finish_warmup(owner)
+    owner.need_output = True
+    inputs = make_dummy_inputs(1, 8, True)
+    inputs.is_dummy = False
+    remaining = torch.tensor([8])
+    prior = torch.full((1, 7), .6)
+    confidence = DraftConfidence(prior, *DraftConfidence.stage(prior, remaining, 1))
+    extra = SimpleNamespace(draft_confidence=confidence, draft_features=prior)
+    plan = policy.prepare(owner, inputs, extra, SimpleNamespace(num_appendable_ids=remaining))
+    # Delivered tokens / ms for V = 0,1,2,3: 1/3, 1.6/4, 1.96/5, 2.176/6.
+    # Charging eight context rows at every V would always choose V=7.
+    assert plan.budget == 1
+    if dp > 1:
+        assert plan.mixed_budgets == [1]
+    if dp > 1 and graphs:
+        from lmdeploy.pytorch.spec_decode.packed_verification import DecodeTiming
+        policy.timing = DecodeTiming()
+        meta = SimpleNamespace(is_decoding=torch.ones(dp), is_dummy=torch.zeros(dp),
+                               batch_size=torch.ones(dp, dtype=torch.long), num_tokens=torch.full((dp,), 8))
+        plan.resolve(inputs, meta, torch.tensor([plan.values()] * dp))
+        assert policy.timing.previous[1] == pytest.approx(4.)
+    policy.reset()
+    assert not policy.local_costs

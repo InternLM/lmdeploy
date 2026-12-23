@@ -293,3 +293,59 @@ def test_dp8_native_preference_never_inflates_packed_fallback(fit, capped):
         assert meta.num_tokens.tolist() == [8 if capped else 16] * 8
         if capped and plan.rank == 7:
             assert plan.layout.verified.tolist() == [6, 0]
+
+
+@pytest.mark.parametrize('fit', [False, True])
+@pytest.mark.parametrize('native_ms,capped,use_native', [(1.5, False, True), (2., False, False), (1.5, True, False)])
+def test_native_repriced_after_dp_padding(monkeypatch, fit, native_ms, capped, use_native):
+    channels = {}
+
+    def broadcast(tensor, src, group):
+        if src in channels:
+            tensor.copy_(channels.pop(src))
+        else:
+            channels[src] = tensor.clone()
+
+    monkeypatch.setattr(torch.distributed, 'broadcast', broadcast)
+    policy = PackedVerification(8)
+    policy.batches = (1, 2, 4, 8, 16)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.all_fit_limit = 128
+    policy.draft = policy.mixed_draft = np.ones(17)
+    policy.mixed_native = np.ones(17)
+    policy.timing = DecodeTiming()
+    # The 14-row owner wants a short prefix. The 13-row owner buys 104
+    # queries, so all ranks can use 112 after graph padding.
+    costs = np.where(np.arange(129) <= 32, 1., np.where(np.arange(129) <= 96, 1.7, 1.8))
+    for mode in (True, False):
+        policy.target[mode, 16] = costs
+        policy.native_live[mode, 14] = native_ms if fit == mode else 3.
+        policy.native_live[mode, 13] = 2.
+    counts = torch.tensor([14, 13, 14, 13]).repeat_interleave(2)
+    plans = []
+    for rank, batch in enumerate(counts.tolist()):
+        policy.mixed_target[batch] = costs
+        inputs = make_dummy_inputs(batch, 8, True)
+        inputs.is_dummy = False
+        group = SimpleNamespace(gpu_group=None)
+        agent = SimpleNamespace(rank=rank, need_output=rank % 2 == 0, dist_ctx=SimpleNamespace(attn_tp_group=group),
+                                dist_config=SimpleNamespace(attn_tp=2, dp=4))
+        prior = torch.full((batch, 7), .01 if batch == 14 else 1.)
+        remaining = torch.full((batch,), 8)
+        if capped and rank >= 6:
+            remaining[0] = 7
+        conf = DraftConfidence(prior, *DraftConfidence.stage(prior, remaining, 1))
+        extra = SimpleNamespace(draft_confidence=conf, draft_features=prior)
+        plans.append(policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=remaining)))
+    votes = torch.tensor([plan.values() for plan in plans])
+    assert votes[0, 2 + int(fit)] < 98
+    assert votes[2, 2 + int(fit)] == 91
+    for plan in plans:
+        meta = SimpleNamespace(is_decoding=torch.ones(8), is_dummy=torch.zeros(8), batch_size=counts,
+                               num_tokens=counts * 8, max_kv_seqlen=torch.full((8,), 128 if fit else 129))
+        plan.resolve(plan.original, meta, votes)
+        assert plan.full_block == use_native
+        assert plan.graph_shape == (None if use_native else (16, 112))
+        assert policy.timing.previous[1] == pytest.approx(1. + (native_ms if use_native else 1.8))
+        assert meta.num_tokens.tolist() == [112, 112, 104, 104, 112, 112, 104-int(capped), 104-int(capped)]
+    assert not channels

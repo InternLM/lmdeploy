@@ -356,22 +356,41 @@ def _expected_tokens(stale, available):
     return batch + gain
 
 
-def _budget_pair(expected, batch, draft_ms, verify_ms, native_ms=None, overhead_ms=0., native_overhead_ms=None):
+@lru_cache(maxsize=1024)
+def _refilled_budgets(batch, capacity, width, limit):
+    """Only bucket endpoints and the capped prefix survive DP refill."""
+    sizes = packed_token_sizes(capacity, width)
+    return np.asarray([n - batch for n in sizes if n < batch + limit] + [limit], dtype=np.int64)
+
+
+def _budget_pair(expected, batch, draft_ms, verify_ms, native_ms=None, overhead_ms=0., native_overhead_ms=None,
+                 *, local_ms=None, refill=None):
     """Return the packed optimum and the optimum if native replay is
     possible."""
     common = draft_ms[batch] + overhead_ms
-    throughput = expected / (common + verify_ms[batch:batch + expected.size])
-    packed = int(throughput.argmax())
+    costs = common + verify_ms[batch:batch + expected.size]
+    if local_ms is not None:
+        costs += local_ms[:expected.size]
+    throughput = expected / costs
+    if refill is not None:
+        # DP fills unused slots, but materializing those extra KV rows is
+        # not free. Compare the work that will actually execute.
+        choices = _refilled_budgets(batch, *refill, expected.size - 1)
+        packed = int(choices[throughput[choices].argmax()])
+    else:
+        packed = int(throughput.argmax())
     if native_ms is None:
         return packed, packed
-    # Every budget in the last graph bucket triggers full refill. Compare
-    # the native cost once, with all available drafts and their full gain.
-    # A non-power-of-two batch may only reach part of the last bucket.
-    last = verify_ms.size - 1
-    width = (expected.size - 1) // batch + 1
-    partial = packed_token_sizes(last // width, width)[-2] - batch + 1
-    best = int(throughput[:partial].argmax())
+    best = packed
+    if refill is None:
+        # Local replay reserves the last bucket for the full block.
+        last = verify_ms.size - 1
+        width = (expected.size - 1) // batch + 1
+        partial = packed_token_sizes(last // width, width)[-2] - batch + 1
+        best = int(throughput[:partial].argmax())
     native_common = common if native_overhead_ms is None else draft_ms[batch] + native_overhead_ms
+    if local_ms is not None:
+        native_common += local_ms[-1]
     if expected[-1] / (native_common + native_ms) > throughput[best]:
         best = expected.size - 1
     return packed, best
@@ -693,6 +712,7 @@ class PackedVerification:
         self.target = {}
         self.native = {}
         self.native_live = {}
+        self.local_costs = {}
         self.mixed_target = {}
         self.mixed_native = None
         self.mixed_draft = None
@@ -924,26 +944,27 @@ class PackedVerification:
         spec = agent.spec_agent
         limit = agent.cache_config.max_batches
 
-        samples = {b: cost + spec.projection_costs[b, w] + spec.selector_costs[b, w] + spec.context_costs[b, w]
-                   for (b, w), cost in spec.profile_costs.items() if w == self.width}
-        self.draft = cost_table(samples, limit, limit if self.graphs else 0, minimum=0.)
+        def query_costs(measured, graph_limit):
+            samples = {b: cost + spec.projection_costs[b, w] for (b, w), cost in measured.items() if w == self.width}
+            return cost_table(samples, limit, graph_limit, minimum=0.)
+
+        def local_costs(width):
+            samples = {b: spec.selector_costs[b, self.width] + cost
+                       for (b, w), cost in spec.context_costs.items() if w == width}
+            return cost_table(samples, limit, 0, minimum=0.)
+
+        # Both modes project padded masks, then trim back to real requests.
+        # The selector sees a fixed K, while KV writes cover B + V rows.
+        self.draft = query_costs(spec.profile_costs, limit if self.graphs else 0)
+        anchors = local_costs(1)
+        full = np.maximum(anchors, local_costs(self.width))
+        for batch in range(1, limit + 1):
+            self.local_costs[batch] = np.linspace(anchors[batch], full[batch], batch * (self.width - 1) + 1)
         if agent.dist_config.dp > 1:
-            # prepare_query pads both the transformer and LM head to the
-            # largest batch, then the owner selects only its local rows.
-            padded = {b: cost + spec.projection_costs[b, w]
-                      for (b, w), cost in spec.mixed_profile_costs.items() if w == self.width}
-            self.mixed_draft = cost_table(padded, limit, 0, minimum=0.)
-
-            def local_costs(width):
-                samples = {b: spec.selector_costs[b, self.width] + spec.context_costs[b, width] for b in padded}
-                return cost_table(samples, limit, 0, minimum=0.)
-
-            anchors = local_costs(1)
-            full = np.maximum(anchors, local_costs(self.width))
+            self.mixed_draft = query_costs(spec.mixed_profile_costs, 0)
             self.mixed_native += full
             for batch, curve in self.mixed_target.items():
-                # Interpolate the local KV work by actual query count.
-                curve += np.interp(np.arange(curve.size), [batch, batch * self.width], [anchors[batch], full[batch]])
+                curve[batch:] += self.local_costs[batch]
         self.warmup_native_live(agent, limit)
         if agent.need_output:
             self.estimator = AcceptanceEstimator(self.width - 1, agent.device)
@@ -971,6 +992,9 @@ class PackedVerification:
             expected = _expected_tokens(stale, available)
             can_fill = capacity is not None and plan.limit == batch * (self.width - 1)
 
+            distributed = agent.dist_config.dp > 1
+            refill = (capacity, self.width) if distributed and self.graphs else None
+
             def budgets(all_fit):
                 key = (all_fit, capacity)
                 measured_native = self.native_live.get((all_fit, batch), self.native.get(key))
@@ -979,34 +1003,38 @@ class PackedVerification:
                 target = self.target[key]
                 if self.timing is not None:
                     target = self.timing.packed_costs(key, target, self.width)
-                packed, best = _budget_pair(expected, batch, self.draft, target, native, overhead, native_overhead)
-                # cost_table already maps token counts to captured sizes.
-                full_tokens = batch * self.width
-                faster = (measured_native is not None
-                          and measured_native + native_overhead <= target[full_tokens] + overhead)
-                # A native win means exactly one possible budget (all K).
-                # Keep the packed optimum in case another DP owner is capped.
-                prefer_native = can_fill and best == plan.limit and faster
-                return packed if agent.dist_config.dp > 1 else best, bool(prefer_native)
+                packed, best = _budget_pair(expected, batch, self.draft, target, native, overhead, native_overhead,
+                                            local_ms=self.local_costs.get(batch), refill=refill)
+                # At full admission the local KV and selector costs cancel.
+                # The target table already rounds to the physical graph.
+                cheaper = native is not None and native + native_overhead <= target[batch * self.width] + overhead
+                route = 0
+                if cheaper:
+                    route = PackedBatch.NATIVE_OPTIMAL if best == plan.limit else PackedBatch.NATIVE_AT_FULL
+                return packed if distributed else best, route
 
-            if agent.dist_config.dp > 1:
-                plan.budget, native = budgets(False)
-                plan.native_mask = int(native)
+            if distributed:
+                plan.budget, plan.native_mask = budgets(False)
                 if self.all_fit_limit and inputs.max_kv_seqlen <= self.all_fit_limit:
-                    plan.fit_budget, native = budgets(True)
-                    plan.native_mask |= int(native) << 1
+                    plan.fit_budget, route = budgets(True)
+                    plan.native_mask |= route << 1
                 # The existing gather decides the global mode. Price the
                 # alternative using local decode under global prefill.
                 native = self.mixed_native[batch] if plan.limit == batch * (self.width - 1) else None
                 plan.mixed_budgets = _mixed_budgets(expected, batch, self.mixed_draft, self.mixed_target[batch], native)
             else:
-                plan.budget, plan.full_block = budgets(0 < inputs.max_kv_seqlen <= self.all_fit_limit)
+                plan.budget, route = budgets(0 < inputs.max_kv_seqlen <= self.all_fit_limit)
+                plan.full_block = route == PackedBatch.NATIVE_OPTIMAL
         return plan
 
 
 @dataclass
 class PackedBatch:
     """Resolve one call across TP/DP without ever voting on a common V."""
+
+    # Two bits per decision, one for each KPool variant.
+    NATIVE_OPTIMAL = 1
+    NATIVE_AT_FULL = 4
 
     policy: PackedVerification
     original: object
@@ -1062,30 +1090,33 @@ class PackedBatch:
                 budgets = np.where(active_decode, votes[:, 1], budgets)
         tokens = np.where(decoding, batches + budgets, original_tokens)
         if global_decode and self.policy.graphs:
-            # A native graph is priced for the largest live batch. A smaller
-            # owner cannot select it on behalf of a larger peer. If any live
-            # request is capped, use only the packed optima for graph sizing.
-            prefer_native = (votes[:, 4] & (1 << int(fit))) != 0
-            self.full_block = bool((prefer_native & (batches == largest) & ~idle).any()
-                                   and (((batches + votes[:, 1] == full) | idle) & (original_tokens == full)).all())
+            # Size the packed fallback once, independently of native prices.
+            capacity, physical = packed_graph_shape(self.policy.batches, largest, int(tokens.max()), self.policy.width)
+            budgets = np.minimum(votes[:, 1], physical - batches)
+            tokens = batches + budgets
+            # A smaller peer can push everyone into a full-width bucket.
+            # Only then is the full-width price comparison sufficient. A
+            # capped request always rules out native, regardless of padding.
+            eligible = (((batches + votes[:, 1] == full) | idle) & (original_tokens == full)).all()
+            routes = votes[:, 4] >> int(fit)
+            allowed = self.NATIVE_OPTIMAL
+            if physical >= largest * self.policy.width:
+                allowed |= self.NATIVE_AT_FULL
+            self.full_block = bool(eligible and ((routes & allowed != 0) & (batches == largest) & ~idle).any())
             if self.full_block:
-                capacity = padded_tokens(self.policy.batches, largest)
-                physical = largest * self.policy.width
                 budgets = votes[:, 1]
                 tokens = full
             else:
-                # Refill free slots within the largest packed optimum.
-                self.graph_shape = packed_graph_shape(self.policy.batches, largest, int(tokens.max()),
-                                                      self.policy.width)
-                capacity, physical = self.graph_shape
-                budgets = np.minimum(votes[:, 1], physical - batches)
-                tokens = batches + budgets
+                self.graph_shape = capacity, physical
             if self.policy.timing is not None:
                 key = fit, capacity
                 target = (self.policy.native_live.get((fit, largest), self.policy.native.get(key))
                           if self.full_block else self.policy.target[key][physical])
-                self.policy.timing.update(key, self.policy.draft[capacity] + target, time.perf_counter(),
-                                          native=self.full_block, tokens=physical)
+                device_ms = self.policy.draft[largest] + target
+                local = self.policy.local_costs.get(int(batches[self.rank]))
+                if local is not None and not idle[self.rank]:
+                    device_ms += local[budgets[self.rank]]
+                self.policy.timing.update(key, device_ms, time.perf_counter(), native=self.full_block, tokens=physical)
         elif self.policy.timing is not None:
             self.policy.timing.previous = None
         active = decoding & ~idle

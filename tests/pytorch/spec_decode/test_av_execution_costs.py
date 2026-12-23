@@ -366,3 +366,31 @@ def test_native_live_profiles_existing_graphs_with_real_occupancy(monkeypatch, e
     assert len(policy.native_live) == 8
     assert policy.native_live[False, 3] == 3.5
     assert policy.native_live[True, 4] == policy.native[True, 4]
+
+
+@pytest.mark.parametrize('width', [2, 8])
+def test_refill_prices_only_reachable_prefixes(width):
+    rng = np.random.default_rng(136)
+    for capacity in (1, 4, 6, 16):
+        sizes = packed_token_sizes(capacity, width)
+        for batch in range(1, capacity + 1):
+            full = batch * (width - 1)
+            for cap in (0, full // 2, full - 1, full):
+                # Verify the planner against explicit padding and refill of
+                # every feasible vote, including severely underfilled graphs.
+                expected = batch + np.r_[0., np.cumsum(np.sort(rng.random(cap))[::-1])]
+                target = np.maximum.accumulate(rng.uniform(.5, 4., len(sizes)))
+                curve = target[np.searchsorted(sizes, np.arange(capacity * width + 1))]
+                local = np.linspace(.2, rng.uniform(.3, 5.), full + 1)
+                native = rng.uniform(.1, 3.) if cap == full else None
+                packed, best = _budget_pair(expected, batch, np.ones(capacity + 1), curve, native,
+                                            local_ms=local, refill=(capacity, width))
+                scores = {}
+                for vote in range(cap + 1):
+                    physical = next(n for n in sizes if n >= batch + vote)
+                    actual = min(cap, physical - batch)
+                    scores[actual] = expected[actual] / (1. + curve[physical] + local[actual])
+                assert scores[packed] == max(scores.values())
+                if native is not None:
+                    scores[full] = max(scores[full], expected[full] / (1. + native + local[full]))
+                assert scores[best] == max(scores.values())
