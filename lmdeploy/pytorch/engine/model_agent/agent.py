@@ -1293,7 +1293,7 @@ class BaseModelAgent:
         plan = None
         if self.spec_agent.packed_verification is not None:
             plan, inputs = await self.spec_agent.prepare_verification(
-                self, inputs, extra_inputs, stopping_criteria, sampling_inputs, delta)
+                self, inputs, extra_inputs, stopping_criteria, delta)
 
         if dp > 1:
             # Resolve the per-replica budgets in the existing metadata gather.

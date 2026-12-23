@@ -43,7 +43,7 @@ def test_dp_preserves_the_largest_local_optimum():
         plans.append(plan)
         votes.append(plan.values())
     assert votes[0][2] == 4
-    assert all(len(v) == 7 for v in votes)
+    assert all(len(v) == 6 for v in votes)
     for plan in plans:
         meta = SimpleNamespace(global_is_decoding=True, is_decoding=torch.ones(8, dtype=torch.bool),
                                is_dummy=torch.zeros(8, dtype=torch.bool), batch_size=counts, num_tokens=counts*3)
@@ -66,7 +66,7 @@ def test_shared_graph_prices_only_the_executable_route(fit, native_votes, physic
     policy.target[fit, 6] = np.where(np.arange(49) <= 24, 1., 2.)
     policy.native[fit, 6] = 1.3
     counts = torch.tensor([5, 6, 5, 6]).repeat_interleave(2)
-    votes = torch.zeros((8, 7), dtype=torch.long)
+    votes = torch.zeros((8, 6), dtype=torch.long)
     votes[:, 0] = torch.arange(0, 8, 2).repeat_interleave(2)
     votes[::2, 1] = counts[::2] * 7
     votes[::2, 2 + int(fit)] = torch.tensor(native_votes * 2)
@@ -113,7 +113,7 @@ def test_sync_then_refill_matches_independent_oracle(monkeypatch, tp, fit):
         caps[idle] = 0
         caps[0] = min(caps[0], batch[0]*7-1)
         local = rng.integers(0, caps+1)
-        votes = torch.zeros((4*tp, 7), dtype=torch.long)
+        votes = torch.zeros((4*tp, 6), dtype=torch.long)
         votes[:, 0] = torch.arange(4).repeat_interleave(tp)*tp
         votes[::tp, 1] = torch.from_numpy(caps)
         votes[::tp, 2+int(fit)] = torch.from_numpy(local)
@@ -136,29 +136,59 @@ def test_sync_then_refill_matches_independent_oracle(monkeypatch, tp, fit):
             assert torch.equal(meta.draft_num_tokens, counts*8)
 
 
-@pytest.mark.parametrize('tp', [1, 2])
-@pytest.mark.parametrize('custom', ['logits_processors', 'response_formats'])
-def test_processor_requires_real_full_target_rows_on_all_ranks(tp, custom):
+@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('response_format', [None, {'type': 'text'}])
+def test_plain_text_keeps_adaptive_budget(monkeypatch, mixed, response_format):
+    import asyncio
+
+    from lmdeploy.messages import GenerationConfig
+    from lmdeploy.pytorch.engine.model_agent import agent as model_agent
+    from lmdeploy.pytorch.messages import SamplingParam
+    from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_sampling
+    from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
+
     policy = PackedVerification(8)
-    policy.batches = policy.graphs = (1, 2)
-    sampling = SimpleNamespace(logits_processors=None, response_formats=None)
-    setattr(sampling, custom, [None, [object()]])
-    inputs = make_dummy_inputs(2, 8, True)
-    inputs.is_dummy = False
-    extra = SimpleNamespace(draft_confidence=object(), draft_features=object())
-    agent = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(attn_tp=tp, dp=2),
-                            dist_ctx=SimpleNamespace(attn_tp_group=None))
-    forced = policy.prepare(agent, inputs, extra, None, sampling)
-    assert forced.force_full and forced.full_block
-    votes = torch.tensor([forced.values()] * tp + [[tp, 1, 1, 1, 1, 0, 0]] * tp)
-    counts = torch.tensor([2, 1]).repeat_interleave(tp)
-    for rank, n in enumerate(counts.tolist()):
-        meta = SimpleNamespace(is_decoding=torch.ones_like(counts), is_dummy=torch.zeros_like(counts),
-                               batch_size=counts, num_tokens=counts*8)
-        original = make_dummy_inputs(n, 8, True)
-        original.is_dummy = False
-        plan = PackedBatch(policy, original, extra, rank, rank//tp*tp, None)
-        assert plan.resolve(original, meta, votes) is original
-        assert plan.full_block and plan.layout.full
-        assert torch.equal(meta.num_tokens, counts*8)
-        assert plan.restore(original) is original and extra.verification_layout is None
+    policy.batches = (1,)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.draft = np.ones(2)
+    policy.target[False, 1] = np.arange(9, dtype=float)
+    policy.native[False, 1] = 8.
+    policy.timing = DecodeTiming()
+    spec = SpecModelAgent.__new__(SpecModelAgent)
+    spec.packed_verification = policy
+    config = SimpleNamespace(attn_tp=1, dp=4)
+    ctx = SimpleNamespace(dist_config=config)
+    monkeypatch.setattr(model_agent, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+
+    # Capture the actual vote at the DP gather boundary before any model work.
+    plans = []
+
+    async def capture(inputs, plan):
+        plans.append(plan)
+        return None, False
+
+    remaining = torch.tensor([8])
+    prior = torch.full((1, 7), .01)
+    confidence = DraftConfidence(prior, *DraftConfidence.stage(prior, remaining, 0))
+    extra = SimpleNamespace(draft_confidence=confidence, draft_features=prior)
+    for rank in range(4):
+        fmt = response_format if rank == 0 else None
+        param = SamplingParam.from_gen_config(GenerationConfig(response_format=fmt))
+        validate_dflash2_sampling(param)
+        sampling = SimpleNamespace(response_formats=(param.response_format,), logits_processors=None)
+        decode = not mixed or rank < 3
+        inputs = make_dummy_inputs(1, 8 if decode else 30, decode)
+        inputs.is_dummy = False
+        agent = SimpleNamespace(rank=rank, need_output=True, dist_config=config, spec_agent=spec, kv_connector=None,
+                                _prepare_inputs_prefill=lambda x, delta: x, _prepare_dp_v1=capture)
+        stopping = SimpleNamespace(num_appendable_ids=remaining)
+        asyncio.run(model_agent.BaseModelAgent._async_step(
+            agent, inputs, sampling_inputs=sampling, stopping_criteria=stopping, extra_inputs=extra))
+
+    votes = torch.tensor([plan.values() for plan in plans])
+    for plan in plans:
+        meta = SimpleNamespace(is_decoding=torch.tensor([True, True, True, not mixed]),
+                               is_dummy=torch.zeros(4, dtype=torch.bool), batch_size=torch.ones(4, dtype=torch.long),
+                               num_tokens=torch.tensor([8, 8, 8, 30 if mixed else 8]))
+        plan.resolve(plan.original, meta, votes)
+        assert meta.num_tokens.tolist() == [1, 1, 1, 30 if mixed else 1]

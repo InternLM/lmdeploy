@@ -329,14 +329,14 @@ class SpecModelAgent(BaseSpecModelAgent):
         )
         return new_model_inputs, new_extra_inputs
 
-    async def prepare_verification(self, target, inputs, extra, stopping, sampling, delta):
+    async def prepare_verification(self, target, inputs, extra, stopping, delta):
         """Prepare a target call and retain its request layout through
         feedback."""
         if delta is not None:
             confidence = target.step_inputs.extra_inputs.draft_confidence
             if confidence is not None:
                 await confidence.wait_ready()
-        plan = self.packed_verification.prepare(target, inputs, extra, stopping, sampling)
+        plan = self.packed_verification.prepare(target, inputs, extra, stopping)
         if target.dist_config.dp == 1:
             inputs = plan.pack(inputs, local=True)
         return plan, inputs

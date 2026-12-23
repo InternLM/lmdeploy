@@ -75,4 +75,4 @@ def test_av_metadata_uses_regular_dp_collective(monkeypatch, ambient_device):
         operation = DistGatherScalar(values, 8, device='cpu')
     result = asyncio.run(operation.async_wait())
     assert result[:, :len(base)].tolist() == [base] * 8
-    assert result[:, len(base):].tolist() == [[2, 112, 40, 32, 27, 0, 0]] * 8
+    assert result[:, len(base):].tolist() == [[2, 112, 40, 32, 27, 0]] * 8

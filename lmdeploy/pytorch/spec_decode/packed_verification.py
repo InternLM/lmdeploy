@@ -880,7 +880,7 @@ class PackedVerification:
             if self.graphs and agent.dist_config.dp > 1:
                 self.timing = DecodeTiming()
 
-    def prepare(self, agent, inputs, extra, stopping, sampling=None):
+    def prepare(self, agent, inputs, extra, stopping):
         """Publish owner budgets through the existing CPU DP metadata
         gather."""
         tp = agent.dist_config.attn_tp
@@ -889,13 +889,6 @@ class PackedVerification:
         if inputs.is_decoding and not inputs.is_dummy and agent.need_output:
             if extra.draft_confidence is None or extra.draft_features is None:
                 raise RuntimeError('Missing request-owned DFlash2 predictions.')
-            # A processor may retain state for every target position it
-            # sees. Never feed it copies of the bonus logits as a suffix.
-            if sampling is not None and (any(sampling.logits_processors or ()) or any(sampling.response_formats or ())):
-                plan.force_full = True
-                plan.full_block = True
-                plan.budget = plan.limit = inputs.seq_length.numel() * (self.width - 1)
-                return plan
             stale, available = extra.draft_confidence.budget_inputs(self.step)
             plan.available = (stopping.num_appendable_ids - 1).clamp(0, self.width - 1)
             plan.limit = int(available.sum())
@@ -963,14 +956,12 @@ class PackedBatch:
     full_block: bool = False
     fit_budget: int = 0
     mixed_budget: int = 0
-    force_full: bool = False
     native_mask: int = 0
     graph_shape: tuple[int, int] | None = None
 
     def values(self):
         """One owner vote for each possible global execution mode."""
-        return [self.leader, self.limit, self.budget, self.fit_budget, self.mixed_budget,
-                int(self.force_full), self.native_mask]
+        return [self.leader, self.limit, self.budget, self.fit_budget, self.mixed_budget, self.native_mask]
 
     def resolve(self, inputs, meta, gathered):
         # DP scalar metadata already lives on the host. Use NumPy views for
@@ -986,14 +977,8 @@ class PackedBatch:
         fit = bool(global_decode and self.policy.all_fit_limit and
                    0 < int(meta.max_kv_seqlen.max()) <= self.policy.all_fit_limit)
         budgets = votes[:, 2 + int(fit) if global_decode else 4]
-        force_full = bool(votes[:, 5].any())
         full = batches * self.policy.width
         largest = int(batches.max())
-        if force_full:
-            # Full physical target rows on every decoding replica. Normal
-            # stopping still caps what each request can commit.
-            budgets = full - batches
-            self.full_block = True
         tokens = np.where(decoding, batches + budgets, original_tokens)
         if global_decode and self.policy.graphs:
             # Like vLLM, agree on the graph for the largest local optimum,
@@ -1001,19 +986,18 @@ class PackedBatch:
             # physical graph but not the same logical verification count.
             capacity, physical = packed_graph_shape(self.policy.batches, largest, int(tokens.max()),
                                                     self.policy.width)
-            if not force_full:
-                budgets = np.minimum(votes[:, 1], physical - batches)
-                tokens = batches + budgets
-                # A full prefix in an underfilled graph may still be
-                # cheaper packed. Share route preference, never a second
-                # budget or an extra collective.
-                native = physical == capacity * self.policy.width or bool(
-                    ((votes[:, 6] & (1 << int(fit)) != 0) & (batches == largest) & ~idle).any())
-                self.full_block = native and bool((((tokens == full) | idle) & (original_tokens == full)).all())
-                if self.full_block:
-                    tokens = full
-                else:
-                    self.graph_shape = capacity, physical
+            budgets = np.minimum(votes[:, 1], physical - batches)
+            tokens = batches + budgets
+            # A full prefix in an underfilled graph may still be
+            # cheaper packed. Share route preference, never a second
+            # budget or an extra collective.
+            native = physical == capacity * self.policy.width or bool(
+                ((votes[:, 5] & (1 << int(fit)) != 0) & (batches == largest) & ~idle).any())
+            self.full_block = native and bool((((tokens == full) | idle) & (original_tokens == full)).all())
+            if self.full_block:
+                tokens = full
+            else:
+                self.graph_shape = capacity, physical
             if self.policy.timing is not None:
                 key = fit, capacity
                 target = (self.policy.native_live.get((fit, largest), self.policy.native.get(key))

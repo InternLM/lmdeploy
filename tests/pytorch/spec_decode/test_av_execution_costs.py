@@ -101,7 +101,7 @@ def test_mixed_budget_charges_native_only_at_full_width():
 
 
 def test_mixed_replicas_can_keep_native_and_packed_queries_in_one_round():
-    votes = torch.zeros(8, 7, dtype=torch.long)
+    votes = torch.zeros(8, 6, dtype=torch.long)
     votes[:, 0] = torch.arange(8) // 2 * 2
     votes[0, 1] = votes[0, 4] = 14
     votes[2, 1] = votes[2, 4] = 11
@@ -143,7 +143,7 @@ def test_mixed_vote_and_native_eager_layout_preserve_capped_requests(capped):
     policy.native[False, 4] = 2.
     inputs = make_dummy_inputs(3, 8, True)
     inputs.is_dummy = False
-    votes = torch.zeros(4, 7, dtype=torch.long)
+    votes = torch.zeros(4, 6, dtype=torch.long)
     votes[:, 0] = torch.arange(4)
     votes[0, 1] = votes[0, 4] = 21-int(capped)
     votes[0, 2] = 3  # pure-decode choice is distinct from the mixed choice
@@ -172,7 +172,7 @@ def test_mixed_native_idle_rank_has_physical_ep_token_count():
         meta = SimpleNamespace(global_is_decoding=False, is_decoding=torch.tensor([1, 1, 0]),
                                is_dummy=torch.tensor([0, 1, 0]), batch_size=torch.ones(3, dtype=torch.long),
                                num_tokens=torch.full((3,), 8))
-        votes = torch.zeros(3, 7, dtype=torch.long)
+        votes = torch.zeros(3, 6, dtype=torch.long)
         votes[:, 0] = torch.arange(3)
         votes[0, 1] = votes[0, 4] = 7
         plan = PackedBatch(policy, inputs, SimpleNamespace(), rank, rank, None)
