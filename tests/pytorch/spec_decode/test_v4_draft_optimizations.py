@@ -97,13 +97,19 @@ def test_shuffled_wkv_weights_and_window():
                torch.rand(4, 2, device='cuda') + i + 1) for i in range(3)]
     order = [(2, 1), (0, 0), (1, 1), (2, 0), (0, 1), (1, 0)]
     m.load_weights([(f'mtp.{i}.attn.wkv.{("weight", "scale")[j]}', staged[i][j]) for i, j in order])
+    for i, layer in enumerate(m.layers):
+        torch.testing.assert_close(layer.attn.wkv.weight.view(torch.uint8), staged[i][0].view(torch.uint8))
+        torch.testing.assert_close(m.context_wkv.weight_scale_inv.chunk(3)[i], staged[i][1])
+
+    # The weight loader above only copies bytes; the forward below compiles native E4M3 operations.
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip('native FP8 E4M3 forward requires SM89 or newer')
+
     x = torch.randn(16, 256, device='cuda', dtype=torch.bfloat16)
     slots = torch.arange(16, device='cuda') % 2
     positions = (torch.arange(16, device='cuda') + 130) % 134
     joined = m.context_wkv(x).split(512, dim=-1)
     for i, layer in enumerate(m.layers):
-        torch.testing.assert_close(layer.attn.wkv.weight.view(torch.uint8), staged[i][0].view(torch.uint8))
-        torch.testing.assert_close(m.context_wkv.weight_scale_inv.chunk(3)[i], staged[i][1])
         ref = layer.attn.wkv(x)
         torch.testing.assert_close(joined[i], ref, atol=0, rtol=0)
         buffers = []
