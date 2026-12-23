@@ -100,8 +100,9 @@ class GenerationConfig:
             selective as setting `top_p` in the 0.99-0.8 range (use the
             opposite of normal `top_p` values). Described in
             https://arxiv.org/abs/2407.01082. A re-analysis,
-            https://arxiv.org/abs/2506.13681, found that min-p did not
-            outperform baseline samplers such as top-p in quality or
+            https://openreview.net/forum?id=rCupWGkP6W, found that min-p
+            did not outperform baseline samplers such as top-p in quality,
+            nor in diversity, nor in the tradeoff between quality and
             diversity.
         temperature: Sampling temperature. Defaults to 1.0, which leaves
             the logits unscaled. Set to 0.8 to retain the previous default.
