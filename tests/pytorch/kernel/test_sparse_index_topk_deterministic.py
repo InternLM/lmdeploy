@@ -156,3 +156,39 @@ def test_compact_topk_validates_sample_and_preserves_ties():
     _sparse_index_topk_byte_radix_kernel(k, -1, 1024, True)(scores, lengths, expected)
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
     assert out[5, :3].tolist() == [6000, 6001, 6002]
+
+
+def test_wide_graph_selects_by_live_length_and_falls_back_per_row(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda import sparse_index_candidates
+    from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import sparse_index_topk
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('Hopper candidate path')
+
+    # A full decode graph with 23,468 compact pages has many more columns
+    # than most requests use. Include a winner beyond the candidate grid.
+    width, limit, k = 23468 * 16, 131072, 512
+    scores = torch.zeros(4, width, device='cuda')
+    scores[:, limit] = 1
+    lengths = torch.tensor([0, 65536, limit, limit + 1], dtype=torch.int32, device='cuda')
+    sizes = []
+    original = sparse_index_candidates.compact_candidates
+
+    def track(*args):
+        result = original(*args)
+        sizes.append(result[-1])
+        return result
+
+    monkeypatch.setattr(sparse_index_candidates, 'compact_candidates', track)
+    sparse_index_topk(scores, None, lengths, k, deterministic=True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = sparse_index_topk(scores, None, lengths, k, deterministic=True)
+
+    for live in ([0, 65536, limit, limit + 1], [width, limit + 1, 65536, limit]):
+        lengths.copy_(torch.tensor(live, dtype=torch.int32, device='cuda'))
+        graph.replay()
+        assert sizes[-1].tolist() == [k if 2048 < n <= limit else 0 for n in live]
+        expected = _stable_reference(scores.cpu(), live, k, -1)
+        torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)

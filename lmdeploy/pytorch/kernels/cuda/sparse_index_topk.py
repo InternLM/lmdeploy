@@ -289,7 +289,7 @@ def sparse_index_topk(scores: torch.Tensor,
     out = torch.empty((num_tokens, k), device=scores.device, dtype=torch.int32)
     # Long KPool rows determine the tail of a ragged decode graph. Bound
     # scratch space by the number of rows, regardless of the real lengths.
-    if (deterministic and k == 512 and 0 < num_tokens <= 128 and 16384 <= scores.size(1) <= 131072
+    if (deterministic and k == 512 and 0 < num_tokens <= 128 and scores.size(1) >= 16384
             and torch.cuda.get_device_capability(scores.device) == (9, 0)):
         from .sparse_index_candidates import CAPACITY, compact_candidates
         candidates = compact_candidates(scores, kv_seqlens, k)

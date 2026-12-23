@@ -8,12 +8,21 @@ import triton.language as tl
 CAPACITY = 4096
 _SAMPLE = 2048
 _TILE = 2048
+_MAX_GROUPS = 131072
+
+
+@triton.jit
+def _candidate_length(Lengths, row, width):
+    # Never select from a truncated prefix. A zero candidate count sends
+    # this row to the full selector with its original length.
+    length = tl.load(Lengths + row)
+    return tl.where(length <= width, length, 0)
 
 
 @triton.jit
 def _estimate_pivot(Scores, Lengths, Pivot, width, stride, SAMPLE: tl.constexpr):
     row = tl.program_id(0)
-    length = tl.minimum(tl.load(Lengths + row), width)
+    length = _candidate_length(Lengths, row, width)
     if length <= SAMPLE:
         return
     # A loose lower bound normally leaves about twice K entries. The
@@ -48,7 +57,7 @@ def _classify(Scores, Pivot, row, columns, length, stride):
 def _count_candidates(Scores, Lengths, Pivot, Counts, width, stride,
                       SAMPLE: tl.constexpr, TILE: tl.constexpr, CAP: tl.constexpr):
     row, tile = tl.program_id(0), tl.program_id(1)
-    length = tl.minimum(tl.load(Lengths + row), width)
+    length = _candidate_length(Lengths, row, width)
     dest = Counts + row * tl.num_programs(1) + tile
     if length <= SAMPLE or tile * TILE >= length:
         tl.store(dest, 0)
@@ -68,7 +77,7 @@ def _pack_candidates(Scores, Lengths, Pivot, Counts, Packed, Ids, Sizes, width, 
                      K: tl.constexpr, SAMPLE: tl.constexpr, TILE: tl.constexpr,
                      CAP: tl.constexpr, N_TILES: tl.constexpr):
     row, tile = tl.program_id(0), tl.program_id(1)
-    length = tl.minimum(tl.load(Lengths + row), width)
+    length = _candidate_length(Lengths, row, width)
     if length <= SAMPLE or tile * TILE >= length:
         if tile == 0:
             tl.store(Sizes + row, 0)
@@ -102,7 +111,10 @@ def _pack_candidates(Scores, Lengths, Pivot, Counts, Packed, Ids, Sizes, width, 
 
 def compact_candidates(scores: torch.Tensor, lengths: torch.Tensor, k: int):
     """Return scores, ascending original indices, and checked sizes per row."""
+    # CUDA graphs pad scores to the entire KV pool. Bound the grid by
+    # the scan budget and check eligibility per row on every replay.
     rows, width = scores.shape
+    width = min(width, _MAX_GROUPS)
     stride = scores.stride(0)
     tiles = triton.cdiv(width, _TILE)
     pivot = scores.new_empty(rows)
