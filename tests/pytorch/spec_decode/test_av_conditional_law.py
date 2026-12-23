@@ -70,19 +70,24 @@ def test_conditional_prefix_allocation_preserves_joint_target_law(budget):
     assert enumerate_law(budget) < 1e-14
 
 
-def _sampling(ids=(0, 73), lengths=(16, 17), rank=0, adaptive=True, top_k=0):
+def _strategy(rank=0, adaptive=True):
     spec = SimpleNamespace(num_speculative_tokens=7, enable_adaptive_verification=adaptive,
                            dist_config=SimpleNamespace(dp=4, dp_rank=rank))
-    strategy = ARSpecStrategyFactory(SimpleNamespace(bos_token_id=0), spec).build_sampling_strategy()
+    return ARSpecStrategyFactory(SimpleNamespace(bos_token_id=0), spec).build_sampling_strategy()
+
+
+def _sampling(ids=(0, 73), lengths=(16, 17), rank=0, adaptive=True, top_k=0, strategy=None):
+    strategy = strategy or _strategy(rank, adaptive)
     seqs = [SimpleNamespace(seq_id=i, num_valid_ids=n, num_new_tokens=0, session=SimpleNamespace(session_id=i),
                             sampling_param=SamplingParam(top_k=top_k, random_seed=42)) for i, n in zip(ids, lengths)]
     return strategy.make_sampling_inputs(seqs)
 
 
 def test_av_keys_follow_requests_across_batches_and_replicas():
-    keys = _sampling().random_seeds
-    torch.testing.assert_close(_sampling(ids=(73, 0)).random_seeds, keys.flip(0))
-    torch.testing.assert_close(_sampling(ids=(73,), lengths=(91,)).random_seeds, keys[1:])
+    strategy = _strategy()
+    keys = _sampling(strategy=strategy).random_seeds
+    torch.testing.assert_close(_sampling(ids=(73, 0), strategy=strategy).random_seeds, keys.flip(0))
+    torch.testing.assert_close(_sampling(ids=(73,), lengths=(91,), strategy=strategy).random_seeds, keys[1:])
     assert torch.cat([_sampling(rank=i).random_seeds for i in range(4)]).unique().numel() == 8
     assert (keys & 0xffffffff).tolist() == [42, 42]
     assert _sampling(adaptive=False).random_seeds.tolist() == [42, 42]
@@ -92,6 +97,22 @@ def test_av_keys_follow_requests_across_batches_and_replicas():
     positions = torch.full_like(keys, 17)
     draws = [rejection_uniform(keys, positions, torch.zeros_like(keys), stream) for stream in (1, 2)]
     assert torch.cat(draws).unique().numel() == 4
+
+
+def test_seeded_av_repeats_after_independent_sessions_but_never_recycles_live_keys():
+    strategy = _strategy(rank=2)
+    first = _sampling(ids=(0,), strategy=strategy)
+    peer = _sampling(ids=(1,), strategy=strategy)
+    strategy.on_session_end(0)
+    new = _sampling(ids=(2,), strategy=strategy)
+    assert new.session_to_cleanup == [0]
+    assert torch.cat([first.random_seeds, peer.random_seeds, new.random_seeds]).unique().numel() == 3
+    strategy.on_session_end(1)
+    strategy.on_session_end(2)
+    repeated = _sampling(ids=(999,), strategy=strategy)
+    assert repeated.session_to_cleanup == [1, 2]
+    torch.testing.assert_close(first.random_seeds, repeated.random_seeds)
+    torch.testing.assert_close(first.random_offsets, repeated.random_offsets)
 
 
 @pytest.mark.parametrize('draw', ['proposal', 'bonus'])
