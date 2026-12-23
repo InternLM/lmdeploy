@@ -192,3 +192,28 @@ def test_plain_text_keeps_adaptive_budget(monkeypatch, mixed, response_format):
                                num_tokens=torch.tensor([8, 8, 8, 30 if mixed else 8]))
         plan.resolve(plan.original, meta, votes)
         assert meta.num_tokens.tolist() == [1, 1, 1, 30 if mixed else 1]
+
+
+@pytest.mark.parametrize('enabled,chunk,expected', [(False, 1024, [3, 6]), (True, 23, [3, 6]),
+                                                     (True, 24, [8, 14])])
+def test_mixed_ep_prefill_dominates_only_when_safe(monkeypatch, enabled, chunk, expected):
+    policy = PackedVerification(8)
+    policy.ep_refill = enabled
+    monkeypatch.setattr(PackedBatch, 'pack', lambda self, inputs: inputs)
+    votes = torch.zeros((8, 6), dtype=torch.long)
+    votes[:, 0] = torch.arange(8)
+    votes[:2, 1] = torch.tensor([7, 12])
+    votes[:2, 4] = torch.tensor([2, 4])
+    for rank in range(8):
+        meta = SimpleNamespace(is_decoding=torch.tensor([1, 1, 0, 1, 1, 1, 1, 1]),
+                               is_dummy=torch.tensor([0, 0, 0, 1, 1, 1, 1, 1]),
+                               num_tokens=torch.tensor([8, 16, chunk, 8, 8, 8, 8, 8]),
+                               batch_size=torch.tensor([1, 2, 1, 1, 1, 1, 1, 1]))
+        plan = PackedBatch(policy, None, None, rank, rank, None)
+        plan.resolve(None, meta, votes)
+        assert meta.num_tokens.tolist()[:3] == [*expected, chunk]
+        assert meta.draft_num_tokens.tolist()[:3] == [8, 16, chunk]
+        if rank == 1:
+            assert not plan.full_block  # one active row is capped
+        if rank == 0:
+            assert plan.full_block == (expected[0] == 8)

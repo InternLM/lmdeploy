@@ -696,6 +696,7 @@ class PackedVerification:
         self.draft = None
         self._static_layouts = {}
         self.timing = None
+        self.ep_refill = False
 
     def static_layout(self, seq_length, budget):
         """Reuse immutable indices when all TP ranks can infer every length."""
@@ -879,6 +880,8 @@ class PackedVerification:
                 self.estimator.capture_updates(limit)
             if self.graphs and agent.dist_config.dp > 1:
                 self.timing = DecodeTiming()
+        dist = agent.dist_config
+        self.ep_refill = (dist.dp == 8 and dist.attn_tp == 1 and dist.ep == dist.dp)
 
     def prepare(self, agent, inputs, extra, stopping):
         """Publish owner budgets through the existing CPU DP metadata
@@ -979,6 +982,16 @@ class PackedBatch:
         budgets = votes[:, 2 + int(fit) if global_decode else 4]
         full = batches * self.policy.width
         largest = int(batches.max())
+        if not global_decode and self.policy.ep_refill:
+            # EP already waits for the largest prefill. When even the
+            # combined maximum decode work fits inside one such peer,
+            # reuse the available prefixes instead of paying for a
+            # variable layout on the short side of the same collective.
+            # This is a cost heuristic. Keep EOS and length caps intact.
+            active_decode = decoding & ~idle
+            prefill = original_tokens[~decoding & ~idle]
+            if prefill.size and int(prefill.max()) >= int(full[active_decode].sum()):
+                budgets = np.where(active_decode, votes[:, 1], budgets)
         tokens = np.where(decoding, batches + budgets, original_tokens)
         if global_decode and self.policy.graphs:
             # Like vLLM, agree on the graph for the largest local optimum,

@@ -17,7 +17,7 @@ def pair():
     return target, draft
 
 
-@pytest.mark.parametrize('dp,ep,tp', [(2, 4, 2), (4, 4, 1), (4, 8, 2)])
+@pytest.mark.parametrize('dp,ep,tp', [(2, 4, 2), (4, 4, 1), (4, 8, 2), (8, 8, 1)])
 def test_flash_distributed_admission(dp, ep, tp):
     target, draft = pair()
     dist = DistConfig(dp=dp, ep=ep, tp=tp, mlp_tp=tp)
@@ -67,7 +67,7 @@ def test_flash_distributed_rejects_unqualified_pair(object_name, field, value):
     (DistConfig(dp=2, ep=4, tp=2, mlp_tp=4), 'dense MLP'),
     (DistConfig(dp=4, ep=4, tp=1, mlp_tp=4), 'dense MLP'),
     (DistConfig(dp=4, ep=8, tp=2, mlp_tp=8), 'dense MLP'),
-    (DistConfig(dp=8, ep=8, tp=1), 'currently supports'),
+    (DistConfig(dp=8, ep=8, tp=1, mlp_tp=2), 'dense MLP'),
     (DistConfig(dp=2, ep=2, tp=1), 'currently supports'),
     (DistConfig(dp=1, ep=4, tp=4), 'currently supports'),
 ])
@@ -76,7 +76,7 @@ def test_flash_distributed_rejects_cross_replica_dense_collectives(dist, message
         validate_dflash2_dist_config(*pair(), dist)
 
 
-@pytest.mark.parametrize('dp,ep,tp', [(2, 4, 2), (4, 4, 1), (4, 8, 2)])
+@pytest.mark.parametrize('dp,ep,tp', [(2, 4, 2), (4, 4, 1), (4, 8, 2), (8, 8, 1)])
 def test_standalone_av_uses_replica_local_sharding(monkeypatch, tmp_path, dp, ep, tp):
     from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
     from lmdeploy.pytorch.backends.cuda import attention
