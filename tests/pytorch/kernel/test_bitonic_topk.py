@@ -103,3 +103,13 @@ class TestBitonicTopk:
         kv_seqlens = torch.tensor([len(values)], dtype=torch.int32, device=device)
         ids = bitonic_topk(scores, q_seqlens, kv_seqlens, 4, fill=-7, descending=descending, threshold=threshold)
         torch.testing.assert_close(ids, torch.tensor([expected], dtype=torch.int32, device=device))
+
+    def test_unsorted_multiple_blocks(self, device):
+        from lmdeploy.pytorch.kernels.cuda.bitonic_topk import bitonic_topk
+
+        # Even without ordered output, merging two blocks requires sorted inputs.
+        scores = torch.tensor([[8., 0., 1., 2., 3., 4., 7., 7.]], device=device)
+        q_seqlens = torch.tensor([1], dtype=torch.int32, device=device)
+        kv_seqlens = torch.tensor([8], dtype=torch.int32, device=device)
+        ids = bitonic_topk(scores, q_seqlens, kv_seqlens, 4, sorted=False)
+        assert set(ids[0].tolist()) == {0, 5, 6, 7}

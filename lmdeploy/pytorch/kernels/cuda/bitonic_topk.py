@@ -78,13 +78,13 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr):
     y = _flip_along_middle(x, n_dims, i)
     ids_y = _flip_along_middle(ids, n_dims, i)
 
-    # Both lanes must make the same swap decision on ties.
     take_max = (flip ^ is_right) != 0
-    mask = core.where(take_max, x < y, x > y)
+    ret_x = core.where(take_max, tl.maximum(x, y), tl.minimum(x, y))
+    # Keep this lane's index when the two keys compare equal.
+    mask = ret_x != x
     if x.dtype == tl.int64:
         # An int64 score can equal a padding key. Break these ties by index.
         mask |= (x == y) & core.where(take_max, ids < ids_y, ids > ids_y)
-    ret_x = core.where(mask, y, x)
     ret_ids = core.where(mask, ids_y, ids)
     return ret_x, ret_ids
 
@@ -184,9 +184,7 @@ def _bitonic_topk_kernel0(score_ptr,
             scores = _score_key(tl.load(score_ptrs, mask=mask, other=0), mask, descending)
             ids = tl.where(mask, origin_ids, fill)
 
-            if seqlen > K:
-                scores, ids = argsort(scores, ids, 0, descending)
-            elif sorted:
+            if sorted:
                 if seqlen <= 1:
                     pass
                 elif K >= 2 and seqlen <= 2:
@@ -209,6 +207,8 @@ def _bitonic_topk_kernel0(score_ptr,
                     scores, ids = _partial_argsort(scores, ids, 9, descending)
                 else:
                     scores, ids = argsort(scores, ids, 0, descending)
+            elif seqlen > K:
+                scores, ids = argsort(scores, ids, 0, descending)
 
             tl.store(out_ptr + batch_id * stride_m + origin_ids, _score_value(scores, score_ptr.dtype.element_ty),
                      mask=mask)
