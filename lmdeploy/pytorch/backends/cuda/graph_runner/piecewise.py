@@ -240,7 +240,8 @@ def eager_boundary(
     ``eager_only_output`` keeps a dynamic Python result for later eager steps;
     that result must never be consumed by a captured graph piece.
     ``replay_out_kwarg`` lets an operator write a tensor result directly to its
-    bridge during replay. The operator may decline and return a fresh tensor.
+    bridge during replay when inputs have fixed bindings and disjoint storage.
+    The operator may decline and return a fresh tensor.
     """
 
     if func is None:
@@ -613,9 +614,11 @@ class _CaptureBuilder:
         if out_kwarg is not None:
             if out_kwarg in kwargs or not isinstance(result, torch.Tensor):
                 raise UnsupportedBoundaryError('direct replay requires a free keyword and a tensor bridge')
-            # A reusable slot can still be an input to this boundary. In that
-            # case the ordinary copy must happen after the operator returns.
-            if result.untyped_storage().data_ptr() not in _tensor_storage_pointers((args, kwargs)):
+            # Frame inputs and eager-only results can alias the bridge on a
+            # later replay. Only fixed bindings can be checked at capture.
+            rebound = any(isinstance(value, (_FrameValueRef, _EagerValueSlot))
+                          for value in (*replay_args, *replay_kwargs.values()))
+            if not rebound and result.untyped_storage().data_ptr() not in _tensor_storage_pointers((args, kwargs)):
                 replay_kwargs[out_kwarg] = result
         self._steps.append(EagerStep(declaration, replay_args, replay_kwargs, output_binding))
         if declaration.reuse_bridge_after_next_step:

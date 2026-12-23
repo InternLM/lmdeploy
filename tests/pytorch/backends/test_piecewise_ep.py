@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Exercise the CUDA boundary protocol on CPU without loading DeepEP."""
+"""Exercise the CUDA boundary protocol without loading DeepEP."""
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -10,8 +10,9 @@ from lmdeploy.pytorch.backends.cuda.graph_runner import piecewise as pcg
 from lmdeploy.pytorch.backends.cuda.moe import blocked_fp8, ep_utils
 
 
-def _trace(monkeypatch, forward):
-    builder = pcg._CaptureBuilder(graph_pool=(0, 0), stream=None, bridge_pool=pcg.ReusableBridgePool(), frame_inputs={})
+def _trace(monkeypatch, forward, **frame_inputs):
+    builder = pcg._CaptureBuilder(graph_pool=(0, 0), stream=None, bridge_pool=pcg.ReusableBridgePool(),
+                                  frame_inputs=frame_inputs)
     monkeypatch.setattr(builder, '_begin_piece', lambda: None)
     monkeypatch.setattr(builder, '_finish_piece_and_replay', lambda: None)
     monkeypatch.setattr(pcg, 'PiecewiseGraphPlan', SimpleNamespace)
@@ -80,6 +81,50 @@ def test_reused_input_bridge_cannot_be_a_direct_output(monkeypatch):
             step.run()
         assert seen[0].data_ptr() == plan.output.data_ptr() and seen[1] is None
         torch.testing.assert_close(plan.output, x + 2)
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='CUDA graph replay requires CUDA'))])
+@pytest.mark.parametrize('via_slot', [False, True])
+def test_rebound_input_cannot_be_a_direct_output(monkeypatch, device, via_slot):
+    """A live input may alias the bridge only after capture."""
+    live = torch.arange(8, device=device)
+    seen = []
+
+    @pcg.eager_boundary(eager_only_output=True)
+    def identity(x):
+        return x
+
+    @pcg.eager_boundary(replay_out_kwarg='out')
+    def add(x, out=None):
+        seen.append(out)
+        result = torch.empty_like(x) if out is None else out
+        return result.fill_(7).add_(x)
+
+    def forward(x):
+        bias = x + 0
+        result = add(x=identity(live)) if via_slot else add(live)
+        return result + bias
+
+    zeros = torch.zeros_like(live)
+    if device == 'cuda':
+        plan = pcg.trace_piecewise_cuda_graph(forward, (zeros,), frame_inputs={'live': live})
+    else:
+        plan = _trace(monkeypatch, lambda: forward(zeros), live=live)
+    steps = [step for step in plan.steps if isinstance(step, pcg.EagerStep)]
+    bridge = steps[-1].output.bridge
+    seen.clear()
+    with torch.inference_mode():
+        bridge.copy_(live)
+        frame = {'live': bridge}
+        if device == 'cuda':
+            actual = plan.replay_with_input_binder(lambda _: None, frame)
+        else:
+            for step in steps:
+                step.run(frame)
+            actual = bridge
+        torch.testing.assert_close(actual, live + 7)
+        assert seen == [None]
 
 
 @pytest.mark.parametrize('active', [False, True])
