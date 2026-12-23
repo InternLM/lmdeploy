@@ -13,6 +13,13 @@ from ._utils import BlockTrieTestMixin
 
 class TestBlockTrie(BlockTrieTestMixin):
 
+    def test_hash_block_preserves_token_identity(self, block_trie):
+        token_ids = np.array([1, 42, 151643, 7], dtype=np.int64)
+        strided = np.array([1, 0, 42, 0, 151643, 0, 7, 0], dtype=np.int32)[::2]
+        expected = block_trie._hash_block(token_ids, ())
+        assert block_trie._hash_block(strided, ()) == expected
+        assert block_trie._hash_block(token_ids.astype('>i8'), ()) == expected
+
     def test_allocate(self, block_trie, block_mgr, scheduler):
         allocator = block_trie.allocator
         sess = scheduler.add_session(0)
