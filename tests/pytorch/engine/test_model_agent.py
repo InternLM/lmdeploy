@@ -1192,6 +1192,7 @@ def test_model_forward_cudagraph_checkpoint_publish_restore_and_continue():
                 local_adapter_ids=None,
                 enable_microbatch=False,
                 ssm_state_meta=None,
+                packed_q_lengths=None,
                 dp_meta=None,
             )
             context.attn_metadata = SimpleNamespace(
