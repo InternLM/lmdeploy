@@ -98,7 +98,11 @@ class GenerationConfig:
             probability of the most likely token. It must be a value between
             0 and 1. Typical values are in the 0.01-0.2 range, comparably
             selective as setting `top_p` in the 0.99-0.8 range (use the
-            opposite of normal `top_p` values)
+            opposite of normal `top_p` values). Described in
+            https://arxiv.org/abs/2407.01082. A re-analysis,
+            https://arxiv.org/abs/2506.13681, found that min-p did not
+            outperform baseline samplers such as top-p in quality or
+            diversity.
         temperature: Sampling temperature. Defaults to 1.0, which leaves
             the logits unscaled. Set to 0.8 to retain the previous default.
         repetition_penalty: Penalty to prevent the model from
