@@ -233,8 +233,9 @@ with set_envs():
     # repetition check
     repetition_window_size = env_to_int('LMDEPLOY_REPETITION_WINDOW_SIZE', 1024)
 
-    # qwen3.5 recurrent_state dtype
+    # An explicit override applies to both models. Only NCP defaults to FP32.
     fp32_mamba_ssm_dtype = env_to_bool('LMDEPLOY_FP32_MAMBA_SSM_DTYPE', False)
+    ncp_fp32_gdn_state = env_to_bool('LMDEPLOY_FP32_MAMBA_SSM_DTYPE', True)
     fused_gdn_prefill = env_to_bool('LMDEPLOY_FUSED_GDN_PREFILL', True)
 
     # DSA indexer fusion

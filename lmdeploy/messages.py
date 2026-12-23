@@ -559,9 +559,9 @@ class PytorchEngineConfig:
             16, and 32. Default 16.
         device_type: The inference device type, options ['cuda']
         eager_mode: Enable "eager" mode or not
-        custom_module_map: nn module map customized by users. Once
-            provided, the original nn modules of the model will be
-            substituted by the mapping ones
+        custom_module_map: Path to a trusted Python file defining MODULE_MAP
+            or CUSTOM_MODULE_MAP, or a dictionary mapping architecture names
+            to fully qualified model class names. Applies to this model only.
         download_dir: Directory to download and load the weights,
             default to the default cache directory of huggingface.
         revision: The specific model version to use.
@@ -636,7 +636,7 @@ class PytorchEngineConfig:
     replayssm_buffer_len: int = 16
     device_type: str = 'cuda'
     eager_mode: bool = False
-    custom_module_map: dict[str, str] = None
+    custom_module_map: str | dict[str, str] | None = None
     download_dir: str = None
     revision: str = None
     quant_policy: QuantPolicy = QuantPolicy.NONE

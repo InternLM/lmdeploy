@@ -23,6 +23,8 @@ REMOVED_MODEL_MAP = {
 # NCP
 MODULE_MAP.update({
     'NCPQwen35V3ForCausalLM': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.ncp.NCPForCausalLM',
+    'NCPQwen35V4ForCausalLM': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.ncp.NCPForCausalLM',
+    'SageNCPForCausalLM': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.ncp.NCPForCausalLM',
 })
 
 # llama

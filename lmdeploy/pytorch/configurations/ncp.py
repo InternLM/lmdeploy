@@ -1,40 +1,69 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import math
+from copy import copy
 from functools import partial
+
+from lmdeploy.hf_configs.configuration_ncp import NCP_CONFIG_CLASSES, NCPQwen35V4Config
 
 from .builder import AutoModelConfigBuilder
 from .default import DefaultModelConfigBuilder
 
 
-def validate_ncp_rotary(config):
+def get_ncp_rotary_config(config):
+    """Resolve the rotary settings for the MLA positional sub-head."""
     scaling = getattr(config, 'rope_scaling', None)
     parameters = getattr(config, 'rope_parameters', None)
     if parameters and scaling and parameters != scaling:
         raise ValueError('NCP rope_parameters and rope_scaling disagree.')
-    params = parameters or scaling
-    if not params:
-        raise ValueError('NCP requires the YaRN configuration from the checkpoint.')
-    fixed = dict(rope_type='yarn', original_max_position_embeddings=8192, factor=32.0,
-                 beta_fast=32.0, beta_slow=1.0, truncate=True, mscale=1.0, mscale_all_dim=0.0)
-    if not isinstance(params, dict) or any(params.get(k) != v for k, v in fixed.items()):
-        raise ValueError('Unsupported NCP YaRN scaling parameters.')
+    params = parameters or scaling or {}
+    if not isinstance(params, dict):
+        raise ValueError('NCP rotary parameters must be a dictionary.')
+    rope_type = params.get('rope_type', params.get('type', 'default'))
+    if rope_type == 'yarn':
+        fixed = dict(rope_type='yarn', original_max_position_embeddings=8192, factor=32.0,
+                     beta_fast=32.0, beta_slow=1.0, truncate=True, mscale=1.0, mscale_all_dim=0.0)
+        if (any(params.get(k) != v for k, v in fixed.items()) or config.max_position_embeddings != 262144
+                or not math.isclose(params.get('attention_factor', 0.0), 1.0 + 0.1 * math.log(32), rel_tol=1e-12)):
+            raise ValueError('Unsupported NCP YaRN scaling parameters or position window.')
+        return config
+
+    allowed = {'rope_type', 'type', 'rope_theta', 'partial_rotary_factor'}
+    if rope_type != 'default' or params.get('type', 'default') != 'default' or params.keys() - allowed:
+        raise ValueError('Unsupported NCP RoPE scaling parameters.')
+    if config.model_type == NCPQwen35V4Config.model_type:
+        raise ValueError('NCP V4 requires explicit YaRN scaling parameters.')
+    if config.max_position_embeddings != 8192:
+        raise ValueError('NCP default RoPE requires an 8192-token window. Extended windows require YaRN.')
+
+    # Older configs can omit both HF fields. Express MLA's positional width
+    # relative to the full head without changing the shared checkpoint config.
+    rotary = copy(config)
+    rotary.rope_parameters = dict(params)
+    theta = getattr(config, 'rope_theta', None)
+    rotary.rope_parameters.setdefault('rope_theta', config.rotary_base if theta is None else theta)
+    width = config.qk_pos_emb_head_dim * config.mla_rotary_percent
+    rotary.rope_parameters.setdefault('partial_rotary_factor', width / config.head_dim)
+    return rotary
+
+
+def validate_ncp_rotary(config):
     from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_params, get_rope_theta
+    config = get_ncp_rotary_config(config)
     base = get_rope_theta(config)
     if not isinstance(base, (int, float)) or not math.isfinite(base) or base <= 1:
-        raise ValueError('NCP YaRN rope_theta (rotary_base) must be finite and greater than one.')
+        raise ValueError('NCP rope_theta (rotary_base) must be finite and greater than one.')
     width = config.qk_pos_emb_head_dim * config.mla_rotary_percent
     fraction = build_rotary_params(config).get('partial_rotary_factor', 1.0)
-    if (config.max_position_embeddings != 262144 or base != config.rotary_base
-            or config.head_dim * fraction != width or width != 64
-            or not math.isclose(params.get('attention_factor', 0.0), 1.0 + 0.1 * math.log(32), rel_tol=1e-12)):
-        raise ValueError('Unsupported NCP YaRN rotary width, frequency scale or position window.')
+    if base != config.rotary_base or config.head_dim * fraction != width or width != 64:
+        raise ValueError('Unsupported NCP rotary width or frequency scale.')
 
 
 def validate_ncp_config(config):
     """Validate the supported raw-logit NCP checkpoint architecture."""
-    expected = dict(model_type='ncp_qwen35_v3', concept_merge_mode='raw_logits', chunk_size=4,
-                    shift_tokens=3, tie_word_embeddings=False, branch_output_rmsnorm=True,
-                    attention_output_gate=False)
+    if getattr(config, 'model_type', None) not in NCP_CONFIG_CLASSES:
+        raise ValueError('Unsupported NCP model_type.')
+    expected = dict(concept_merge_mode='raw_logits', chunk_size=4, shift_tokens=3, tie_word_embeddings=False,
+                    branch_output_rmsnorm=True, attention_output_gate=False)
     for name, value in expected.items():
         if getattr(config, name, None) != value:
             raise ValueError(f'NCP requires {name}={value!r}.')
@@ -172,7 +201,7 @@ class NCPModelConfigBuilder(AutoModelConfigBuilder):
 
     @classmethod
     def condition(cls, hf_config):
-        return hf_config.model_type == 'ncp_qwen35_v3'
+        return hf_config.model_type in NCP_CONFIG_CLASSES
 
     @classmethod
     def build(cls, hf_config, model_path=None, tp=1, **kwargs):
@@ -192,8 +221,7 @@ class NCPModelConfigBuilder(AutoModelConfigBuilder):
         cfg.states_shapes = [((len(spec.layer_ids), *spec.shape) if spec.layer_ids is not None else spec.shape,
                               spec.dtype) for spec in cfg.state_cache_specs]
         cfg.state_cache_is_indexed = False
-        if getattr(hf_config, 'rope_parameters', None) or getattr(hf_config, 'rope_scaling', None):
-            cfg.max_supported_session_len = hf_config.max_position_embeddings
+        cfg.max_supported_session_len = hf_config.max_position_embeddings
         from lmdeploy.pytorch.models.ncp.sampling import NCPLogitsProcessor
         cfg.logits_processor_cls = NCPLogitsProcessor
         cfg.decode_phase_period = hf_config.chunk_size

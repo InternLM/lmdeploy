@@ -17,7 +17,9 @@
 
 ______________________________________________________________________
 
-## NCP 9B 推理
+## Sage-NCP 9B 推理
+
+单卡 CUDA 推理使用 PyTorch 后端，模型权重为 BF16，GDN 递归状态默认为 FP32。以下命令适用于 **Base**（8K，标准 RoPE）、**Base-Long** 和 **Base-Agentic**（256K，YaRN）。LMDeploy 从 `config.json` 自动读取模型架构和上下文窗口，直接使用包含权重和 tokenizer 的原始模型目录即可。
 
 1. 在 CUDA 环境中，从本分支的仓库根目录安装 LMDeploy：
 
@@ -33,13 +35,13 @@ ______________________________________________________________________
 
 ### Python 离线推理
 
-将 `model_path` 设为本地模型目录。也可以直接运行[完整的 Python 示例](examples/ncp/generate.py)。
+将 `model_path` 设为本地模型目录。也可以运行 [Python 示例](examples/ncp/generate.py)，将该目录作为第一个参数传入。
 
 ```python
 from lmdeploy import GenerationConfig, PytorchEngineConfig, pipeline
 
 if __name__ == '__main__':
-    model_path = '/path/to/ncp-checkpoint'
+    model_path = '/path/to/Sage-NCP-Preview-9B-Base'
     backend = PytorchEngineConfig(dtype='bfloat16')
     with pipeline(model_path, backend_config=backend) as pipe:
         response = pipe(
@@ -54,10 +56,10 @@ if __name__ == '__main__':
 
 ### 启动兼容 OpenAI API 的服务
 
-将 `MODEL_PATH` 设为本地模型目录。
+将 `MODEL_PATH` 设为同一个模型目录。客户端请求中的 `ncp-9b` 是通过 `--model-name` 指定的服务名。
 
 ```bash
-MODEL_PATH=/path/to/ncp-checkpoint
+MODEL_PATH=/path/to/Sage-NCP-Preview-9B-Base
 lmdeploy serve api_server "$MODEL_PATH" \
   --backend pytorch \
   --dtype bfloat16 \
@@ -75,7 +77,7 @@ curl http://127.0.0.1:23333/v1/completions \
 
 从 `choices[0].text` 读取续写文本。`finish_reason` 为 `"stop"` 表示生成已达到停止条件。
 
-更多用法见 [NCP 使用指南](docs/en/advance/ncp.md)。
+支持的模型、精度设置和长上下文显存要求见 [NCP 使用指南](docs/en/advance/ncp.md)。
 
 ## 最新进展 🎉
 

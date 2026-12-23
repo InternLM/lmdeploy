@@ -600,7 +600,7 @@ class ModelConfig:
     llm_config: Any = None
     dist_config: DistConfig = None
     cogvlm_style: bool = False
-    custom_module_map: dict[str, setattr] = None
+    custom_module_map: str | dict[str, str] | None = None
 
     # flash mla
     use_flash_mla: bool = False
@@ -908,7 +908,7 @@ class DLLMConfig:
 @dataclass
 class MiscConfig:
     prefill_interval: int = 16
-    custom_module_map: str = None
+    custom_module_map: str | dict[str, str] | None = None
     empty_init: bool = False
     model_format: str = None
     hf_overrides: dict[str, Any] = None

@@ -5,6 +5,8 @@ from transformers import AutoConfig
 
 from lmdeploy.utils import get_logger
 
+from .configuration_ncp import NCP_CONFIG_CLASSES
+
 logger = get_logger('lmdeploy')
 
 
@@ -14,9 +16,8 @@ def register_config(model_type: str):
     if model_type == 'glm5_next':
         from .configuration_glm5_next import Glm5NextConfig
         AutoConfig.register(Glm5NextConfig.model_type, Glm5NextConfig)
-    elif model_type == 'ncp_qwen35_v3':
-        from .configuration_ncp import NCPQwen35Config
-        AutoConfig.register(NCPQwen35Config.model_type, NCPQwen35Config)
+    elif model_type in NCP_CONFIG_CLASSES:
+        AutoConfig.register(model_type, NCP_CONFIG_CLASSES[model_type])
     elif model_type == 'kimi_k2':
         # Standalone Kimi EAGLE checkpoints do not provide an auto_map.
         from .configuration_kimi_k2 import KimiK2Config

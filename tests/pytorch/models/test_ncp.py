@@ -11,7 +11,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config
+from lmdeploy.hf_configs import config_from_pretrained
+from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config, NCPQwen35V4Config
 from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
 from lmdeploy.pytorch.model_inputs import BuildModelContext
 from lmdeploy.pytorch.models.ncp import NCPForCausalLM
@@ -132,6 +133,39 @@ def test_registry_structure_and_config():
     assert isinstance(make_model(config, device='meta'), NCPForCausalLM)
 
 
+@pytest.mark.parametrize(('config_cls', 'architecture'), [
+    (NCPQwen35Config, 'SageNCPForCausalLM'),
+    (NCPQwen35V4Config, 'NCPQwen35V4ForCausalLM'),
+    (NCPQwen35V4Config, 'SageNCPForCausalLM'),
+])
+def test_ncp_checkpoint_registration(tmp_path, config_cls, architecture):
+    # Released Sage checkpoints share an architecture name but retain their original model_type.
+    values = make_config().to_dict()
+    if config_cls is NCPQwen35Config:
+        values.update(max_position_embeddings=8192, rope_parameters=None)
+    module = 'sage_ncp' if architecture == 'SageNCPForCausalLM' else 'ncp_qwen35_v4'
+    auto_map = dict(AutoConfig=f'configuration_{module}.{architecture.removesuffix("ForCausalLM")}Config',
+                    AutoModelForCausalLM=f'modeling_{module}.{architecture}')
+    values.update(model_type=config_cls.model_type, architectures=[architecture], auto_map=auto_map)
+    (tmp_path / 'config.json').write_text(json.dumps(values))
+    config = config_from_pretrained(str(tmp_path), trust_remote_code=False)
+    assert type(config) is config_cls
+    assert config.model_type == values['model_type']
+    cfg = AutoModelConfigBuilder.build(config)
+    assert cfg.max_supported_session_len == values['max_position_embeddings']
+    assert cfg.decode_phase_period == 4
+    assert isinstance(make_model(config, device='meta'), NCPForCausalLM)
+    config.auto_map = {}
+    assert isinstance(make_model(config, device='meta'), NCPForCausalLM)
+
+
+def test_v4_requires_explicit_yarn():
+    config = make_config(max_position_embeddings=8192, rope_parameters=None)
+    config.model_type = NCPQwen35V4Config.model_type
+    with pytest.raises(ValueError, match='YaRN'):
+        AutoModelConfigBuilder.build(config)
+
+
 def test_framework_sharded_load_and_reload(tmp_path):
     model = make_model()
     weights = checkpoint_weights(model)
@@ -163,6 +197,46 @@ def test_framework_sharded_load_and_reload(tmp_path):
     assert storage == (model.model.codebooks.data_ptr(), model.model.prediction_heads.weight.data_ptr())
     with pytest.raises(ValueError, match='host sequence metadata'):
         model(input_ids=torch.tensor([[1]]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='FP32 output from BF16 matmul requires CUDA')
+def test_cuda_lm_head_preserves_close_logits():
+    from lmdeploy.pytorch.engine.model_agent.scoring import project_token_scores
+
+    model = make_model()
+    weights = checkpoint_weights(model)
+    # The two scores differ by 1/512, but both round to 1 in BF16.
+    weight = weights['lm_head.weight'].zero_()
+    weight[:2, 0] = 1
+    weight[1, 1] = 1 / 512
+    model.load_weights(weights.items())
+    process_weights_after_loading(model)
+    model.lm_head.cuda()
+    hidden = torch.ones(3, model.config.hidden_size, dtype=torch.bfloat16, device='cuda')
+    logits = model.get_logits(hidden)
+    assert model.lm_head.weight.dtype == torch.bfloat16
+    assert logits.dtype == torch.float32
+    assert logits.shape == (3, model.config.vocab_size)
+    assert logits[0, 0] == 1 and logits[0, 1] == 1 + 1 / 512
+    assert logits.argmax(-1).tolist() == [1, 1, 1]
+
+    targets = torch.tensor([0, 1, 1], device='cuda')
+    scores, _, ranks, _ = project_token_scores(hidden, targets, model.get_logits, return_ranks=True, chunk_size=2)
+    torch.testing.assert_close(scores[:, 0], logits.log_softmax(-1).gather(1, targets[:, None]).flatten())
+    assert ranks[:, 0].tolist() == [2, 1, 1]
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        model.get_logits(hidden[None])
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = model.get_logits(hidden[None])
+        hidden[0, 1] = -1
+        graph.replay()
+        assert captured.shape == (1, 3, model.config.vocab_size)
+        assert captured[0, 0, 1] == 1 - 1 / 512
+        assert captured.argmax(-1).tolist() == [[0, 1, 1]]
 
 
 def test_missing_and_duplicate_weights_across_shards():
@@ -298,7 +372,8 @@ def test_cuda_route_geometry(field, value):
         validate_ncp_geometry(cfg)
 
 
-def test_model_selection_and_reloading():
+@pytest.mark.parametrize('aux_dtype', [torch.bfloat16, torch.float32])
+def test_model_selection_and_reloading(aux_dtype):
     cfg = make_config()
     model = make_model(cfg)
     assert model.rotary.inv_freq.shape == (32,)
@@ -306,7 +381,7 @@ def test_model_selection_and_reloading():
     assert model.model.encoder.layers[0].residual_mlp is not None
     weights = checkpoint_weights(model)
     aux = 'model.concept_vq_pred_norm.weight'
-    weights[aux] = torch.zeros(cfg.hidden_size, dtype=torch.bfloat16)
+    weights[aux] = torch.zeros(cfg.hidden_size, dtype=aux_dtype)
     for name, value in tuple(weights.items()):
         if name.endswith(('.attention.A_log', '.attention.dt_bias', '.attention.conv1d.weight')):
             weights[name] = value.float() + 0.000017
@@ -334,6 +409,15 @@ def test_model_selection_and_reloading():
     model.load_weights([(aux, weights[aux])])
     with pytest.raises(ValueError, match='Invalid auxiliary'):
         model.load_weights([(aux, weights[aux])])
+
+
+def test_invalid_auxiliary_loss_weight():
+    model = make_model()
+    hidden = model.config.hidden_size
+    for weight in (torch.empty(hidden, dtype=torch.float16), torch.empty(hidden, 1),
+                   torch.empty(hidden, device='meta')):
+        with pytest.raises(ValueError, match='Invalid auxiliary'):
+            model.load_weights([('model.concept_vq_pred_norm.weight', weight)])
 
 
 @pytest.mark.parametrize('base', [0.0, 0.5, 1.0, float('inf'), float('nan')])
@@ -398,7 +482,49 @@ def test_training_metadata_is_inert(label):
     assert AutoModelConfigBuilder.build(tagged.config).prefix_caching_unsupported_reason is None
 
 
-def test_missing_yarn_configuration():
+@pytest.mark.parametrize('updates', [
+    {},
+    dict(rope_parameters=dict(rope_type='default')),
+    dict(rope_scaling=dict(rope_type='default'), rotary_base=500000.),
+    dict(rope_theta=10000000., partial_rotary_factor=0.25),
+])
+def test_default_rope_checkpoint(updates):
+    config = make_config(**({'rope_parameters': None, 'max_position_embeddings': 8192} | updates))
+    params = copy.deepcopy(config.rope_parameters)
+    assert AutoModelConfigBuilder.build(config).max_supported_session_len == 8192
+    model = make_model(config)
+    expected = 1.0 / (config.rotary_base**(torch.arange(0, 64, 2).float() / 64))
+    torch.testing.assert_close(model.rotary.inv_freq, expected, rtol=0, atol=0)
+    assert model.rotary.mscale == 1.0
+    assert config.rope_parameters == params
+
+
+def test_default_rope_without_hf_parameters():
+    # Remote checkpoint configs may only expose the original NCP fields.
+    config = make_config(rope_parameters=None, max_position_embeddings=8192)
+    del config.rope_parameters
+    model = make_model(config)
+    expected = 1.0 / (config.rotary_base**(torch.arange(0, 64, 2).float() / 64))
+    torch.testing.assert_close(model.rotary.inv_freq, expected, rtol=0, atol=0)
+    assert model.rotary.mscale == 1.0
+
+
+@pytest.mark.parametrize('updates', [
+    dict(rope_theta=10000.),
+    dict(partial_rotary_factor=1.0),
+    dict(mla_rotary_percent=0.5),
+    dict(rotary_base=1.0),
+    dict(rope_parameters=dict(rope_type='default', factor=32.0)),
+    dict(rope_parameters=dict(rope_type='linear', factor=2.0)),
+])
+def test_invalid_default_rope(updates):
+    with pytest.raises(ValueError):
+        config = make_config(**({'rope_parameters': None, 'max_position_embeddings': 8192} | updates))
+        AutoModelConfigBuilder.build(config)
+
+
+def test_extended_window_requires_yarn():
+    assert AutoModelConfigBuilder.build(make_config()).max_supported_session_len == 262144
     with pytest.raises(ValueError, match='YaRN'):
         AutoModelConfigBuilder.build(make_config(rope_parameters=None))
 

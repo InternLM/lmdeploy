@@ -15,7 +15,7 @@ from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_r
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.memdecode.fusion import MemDecodeFusion
 from lmdeploy.pytorch.model_inputs import ModelInputs, step_ctx_manager
-from lmdeploy.pytorch.models.patch import BuildModelContext, build_patched_model, update_custom_module_map
+from lmdeploy.pytorch.models.patch import BuildModelContext, build_patched_model
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_model_weights
 
 
@@ -111,10 +111,6 @@ class MemDecodeAgent:
     def build_model(self, empty_init: bool = False, build_model_ctx=None):
         """Build memory model."""
         with self.memory_context():
-            custom_module_map = self.model_config.custom_module_map
-            if custom_module_map is not None:
-                update_custom_module_map(custom_module_map)
-
             memory_build_model_ctx = self._build_model_context(build_model_ctx)
             self.model = build_patched_model(
                 self.model_config,

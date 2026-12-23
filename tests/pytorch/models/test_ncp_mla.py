@@ -183,14 +183,17 @@ def test_backend_without_paged_contract_rejects_request(monkeypatch):
     with pytest.raises(NotImplementedError, match='selected attention backend'):
         module.Attention(2, 64, paged_prefill=True, num_splits=1)
 
-@pytest.mark.parametrize('positions', [
-    (0, 8191, 8192, 262143),
-    (0, 2047, 2048, 65535),
+
+@pytest.mark.parametrize(('positions', 'config_kwargs'), [
+    ((0, 8191, 8192, 262143), {}),
+    ((0, 2047, 2048, 65535), {}),
+    ((0, 1, 4096, 8191), dict(rope_parameters=None, max_position_embeddings=8192)),
+    ((0, 1, 1024, 2047), dict(rope_parameters=None, max_position_embeddings=8192)),
 ])
 @torch.inference_mode()
-def test_yarn_long_positions(positions):
-
+def test_mla_rotary_positions(positions, config_kwargs):
     from lmdeploy.pytorch.backends.mla_projection import MLAProjectionWeights
+    from lmdeploy.pytorch.configurations.ncp import get_ncp_rotary_config
     from lmdeploy.pytorch.nn.mla_projection import MLAProjection
     from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding_from_config
 
@@ -206,14 +209,15 @@ def test_yarn_long_positions(positions):
                                    kv_down=weight(576, 4096), kv_norm=weight(512), kv_up=weight(10752, 512),
                                    q_content_norm=scale(192), k_content_norm=scale(192),
                                    q_pos_norm=scale(64), k_pos_norm=scale(64))
-    config = make_config()
+    config = make_config(**config_kwargs)
     with torch.device('cuda'):
-        rotary = build_rotary_embedding_from_config(config, torch.device('cuda'))
+        rotary = build_rotary_embedding_from_config(get_ncp_rotary_config(config), torch.device('cuda'))
+    factor = getattr(rotary, 'mscale', 1.0)
     operator = MLAProjection()
     pos = torch.tensor(positions, device='cuda')
     query, key = (weight(1, 4096).expand(len(pos), -1).contiguous() for _ in range(2))
     unrotated = operator(query, key, torch.zeros_like(pos), rotary.inv_freq, 1.0, weights)
-    rotated = operator(query, key, pos, rotary.inv_freq, rotary.mscale, weights)
+    rotated = operator(query, key, pos, rotary.inv_freq, factor, weights)
 
     angles = (pos.float()[:, None] * rotary.inv_freq).repeat(1, 2)[:, None, :]
     for old, actual in zip(unrotated[:2], rotated[:2]):
@@ -221,7 +225,7 @@ def test_yarn_long_positions(positions):
         assert torch.equal(actual[..., :192], old[..., :192])
         vector = old[..., 192:].float()
         perpendicular = torch.cat((-vector[..., 32:], vector[..., :32]), dim=-1)
-        expected = ((vector * angles.cos() + perpendicular * angles.sin()) * rotary.mscale).bfloat16()
+        expected = ((vector * angles.cos() + perpendicular * angles.sin()) * factor).bfloat16()
         torch.testing.assert_close(actual[..., 192:], expected, rtol=0, atol=0)
     assert torch.equal(rotated[2], unrotated[2])
 

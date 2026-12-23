@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections.abc import Sequence
 from logging import Logger
+from os.path import abspath
 
 import torch
 
@@ -176,6 +177,11 @@ def build_executor(
         cache_config.compact_state_capacity = SSMStateCapacity.from_cache_config(
             cache_config, width, runtime_is_auxiliary=model_config.enable_replayssm)
         logger.info('Enable unified compact state: %s', cache_config.compact_state_capacity)
+
+    # Resolve relative paths on the driver, but import custom classes in the worker building the model.
+    module_map = misc_config.custom_module_map
+    if module_map is not None:
+        model_config.custom_module_map = module_map.copy() if isinstance(module_map, dict) else abspath(module_map)
 
     if distributed_executor_backend is None:
         distributed_executor_backend = get_distributed_executor_backend(world_size, dp, device_type, logger)

@@ -37,7 +37,7 @@ from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, Samplin
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput, KVConnectorRole, build_kv_connector
 from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
-from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
+from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model
 from lmdeploy.pytorch.spec_decode import build_spec_agent
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.strategies import build_strategy_factory
@@ -1693,9 +1693,6 @@ class BaseModelAgent:
             if capability[0] != 9:
                 raise ValueError(f'ReplaySSM requires SM90 on every worker, got SM{capability[0]}{capability[1]}.')
         rank = self.rank
-        custom_module_map = self.model_config.custom_module_map
-        if custom_module_map is not None:
-            update_custom_module_map(custom_module_map)
         logger.debug(msg_with_rank(rank, 'build model.'))
         # for router replay
         transfer = self.cache_config.kv_transfer_config

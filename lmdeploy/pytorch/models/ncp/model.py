@@ -9,7 +9,7 @@ from lmdeploy.pytorch.backends.concept_state import ConceptState
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
 from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 from lmdeploy.pytorch.backends.mudd import CrossMuddBuildSpec
-from lmdeploy.pytorch.configurations.ncp import validate_ncp_config, validate_ncp_geometry
+from lmdeploy.pytorch.configurations.ncp import get_ncp_rotary_config, validate_ncp_config, validate_ncp_geometry
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.model_inputs import StatefulWarmupPlan
 from lmdeploy.pytorch.models.patch import get_build_model_context
@@ -218,13 +218,15 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, NCPGraphMixin):
         if build_context.quant_config.quant_method is not None:
             raise ValueError('NCP quantized weights are not supported.')
         if build_context.fp32_lm_head:
-            raise ValueError('NCP requires a BF16 LM head for the current numerical contract.')
+            raise ValueError('NCP requires BF16 LM head weights.')
         self.config = config
         self.ctx_mgr = ctx_mgr
         with torch.device(device if device is not None else torch.get_default_device()):
-            self.rotary = build_rotary_embedding_from_config(config, device)
+            self.rotary = build_rotary_embedding_from_config(get_ncp_rotary_config(config), device)
+        if getattr(self.rotary, 'mscale', None) is None:
+            self.rotary.mscale = 1.0
         if self.rotary.inv_freq.shape != (32,) or self.rotary.inv_freq.dtype != torch.float32:
-            raise ValueError('NCP YaRN requires exactly 32 FP32 rotary frequencies.')
+            raise ValueError('NCP MLA requires exactly 32 FP32 rotary frequencies.')
         self.model = NCPModel(config, dtype, device)
         self.lm_head = make_linear(config.hidden_size, config.vocab_size, dtype, device)
         self.requires_grad_(False)
@@ -266,7 +268,8 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, NCPGraphMixin):
         for name, weight in weights:
             if name == 'model.concept_vq_pred_norm.weight':
                 # Auxiliary training loss target. Validate once across all shards.
-                if (name in self._loaded_names or weight.is_meta or weight.dtype != torch.bfloat16
+                if (name in self._loaded_names or weight.is_meta
+                        or weight.dtype not in (torch.bfloat16, torch.float32)
                         or tuple(weight.shape) != (self.config.hidden_size,)):
                     raise ValueError(f'Invalid auxiliary NCP loss parameter: {name}')
                 self._loaded_names.add(name)
@@ -353,7 +356,14 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, NCPGraphMixin):
         """Project selected hidden rows without modifying recurrent state."""
         if not self._weights_ready:
             raise RuntimeError('NCP requires a complete weight load before computing logits.')
-        return self.lm_head(hidden_states)
+        if not hidden_states.is_cuda:
+            return self.lm_head(hidden_states)
+
+        # Keep BF16 operands but avoid rounding close vocabulary scores before ranking or normalization.
+        weight = self.lm_head.weight
+        rows = hidden_states.reshape(-1, hidden_states.size(-1))
+        logits = torch.mm(rows, weight.t(), out_dtype=torch.float32)
+        return logits.view(*hidden_states.shape[:-1], weight.size(0))
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None, context=None):
         """Bind packed inputs to engine-owned state slots and KV pages for this

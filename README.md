@@ -11,13 +11,15 @@
 [🛠️Quick Start](https://lmdeploy.readthedocs.io/en/latest/get_started/get_started.html) |
 [🤔Reporting Issues](https://github.com/InternLM/lmdeploy/issues/new/choose)
 
-English | [简体中文](https://github.com/InternLM/lmdeploy/blob/main/README_zh-CN.md) | [日本語](https://github.com/InternLM/lmdeploy/blob/main/README_ja.md)
+English | [简体中文](README_zh-CN.md) | [日本語](https://github.com/InternLM/lmdeploy/blob/main/README_ja.md)
 
 </div>
 
 ______________________________________________________________________
 
-## NCP 9B inference
+## Sage-NCP 9B inference
+
+On a single CUDA GPU, the PyTorch backend uses BF16 weights and stores the GDN recurrent state in FP32 by default. The same commands work with **Base** (8K, standard RoPE), **Base-Long** and **Base-Agentic** (256K, YaRN). LMDeploy reads the architecture and context window from `config.json`. Use the original checkpoint directory with its weights and tokenizer.
 
 1. In your CUDA environment, install LMDeploy from the root of this branch:
 
@@ -33,13 +35,13 @@ ______________________________________________________________________
 
 ### Offline inference with Python
 
-Set `model_path` to the local checkpoint directory. The same example is available as a [Python script](examples/ncp/generate.py).
+Set `model_path` to your local checkpoint directory. You can also run the [Python example](examples/ncp/generate.py) with that directory as its first argument.
 
 ```python
 from lmdeploy import GenerationConfig, PytorchEngineConfig, pipeline
 
 if __name__ == '__main__':
-    model_path = '/path/to/ncp-checkpoint'
+    model_path = '/path/to/Sage-NCP-Preview-9B-Base'
     backend = PytorchEngineConfig(dtype='bfloat16')
     with pipeline(model_path, backend_config=backend) as pipe:
         response = pipe(
@@ -54,10 +56,10 @@ The pipeline loads the model once. Pass a plain text prompt with `do_preprocess=
 
 ### Serve an OpenAI-compatible API
 
-Set `MODEL_PATH` to the directory containing your checkpoint.
+Set `MODEL_PATH` to the same directory. The client uses `ncp-9b` as the service name defined by `--model-name`.
 
 ```bash
-MODEL_PATH=/path/to/ncp-checkpoint
+MODEL_PATH=/path/to/Sage-NCP-Preview-9B-Base
 lmdeploy serve api_server "$MODEL_PATH" \
   --backend pytorch \
   --dtype bfloat16 \
@@ -75,7 +77,7 @@ curl http://127.0.0.1:23333/v1/completions \
 
 Read the generated text from `choices[0].text`. A `finish_reason` of `"stop"` means generation reached a stopping condition.
 
-See the [NCP guide](docs/en/advance/ncp.md) for more options.
+See the [NCP guide](docs/en/advance/ncp.md) for supported checkpoints, precision settings and long-context memory requirements.
 
 ## Latest News 🎉
 

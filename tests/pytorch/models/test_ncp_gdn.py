@@ -200,7 +200,7 @@ def test_full_prefill_matches_chunked_prefill_and_decode(monkeypatch):
     checked_steps = []
 
     from lmdeploy.pytorch import envs as _envs
-    expected_state_dtype = torch.float32 if _envs.fp32_mamba_ssm_dtype else torch.bfloat16
+    expected_state_dtype = torch.float32 if _envs.ncp_fp32_gdn_state else torch.bfloat16
 
     def check_step(q, k, v, g, beta, **kwargs):
         slots = kwargs['state_indices']
@@ -861,7 +861,7 @@ def test_fp32_recurrent_state_prefill_append_decode_and_cold_graph(monkeypatch):
         indexed_chunk_state,
     )
 
-    monkeypatch.setattr(_envs, 'fp32_mamba_ssm_dtype', True)
+    monkeypatch.setattr(_envs, 'ncp_fp32_gdn_state', True)
     model, cfg, cache, full_state = make_gdn_model(rows=384, requests=8)
     incremental = StateCacheEngine(cache, cfg)
     layer = model.model.encoder.layers[0].attention

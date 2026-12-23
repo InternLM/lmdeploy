@@ -1,46 +1,106 @@
-# NCP Qwen3.5 PyTorch model
+# Sage-NCP 9B inference with PyTorch
 
-`NCPForCausalLM` is an LMDeploy model with Encoder, Predictor and Decoder stacks.
-It owns checkpoint parameters and the three-stage execution order. It does not
-construct a Hugging Face model or replace methods on another runtime's model.
+Use one CUDA GPU per model replica with BF16 weights and activations. This guide
+uses a single H200. For installation, Python inference and serving, see the
+[quick start](../../../README.md#sage-ncp-9b-inference).
 
-## Supported execution
+## Supported checkpoints
 
-Run the NCP 9B model on a single H200 with the PyTorch backend and BF16 activations.
-The model uses raw-logit codebooks and pools four text tokens per concept.
-The following example sets the session length for a long-context YaRN checkpoint.
+Point LMDeploy at the original directory containing `config.json`, the tokenizer
+and all weight shards. The checkpoint determines the context window.
 
-```python
-from lmdeploy import PytorchEngineConfig, pipeline
+| Checkpoint                         | `model_type`    | Positional encoding | Maximum session length |
+| ---------------------------------- | --------------- | ------------------- | ---------------------: |
+| `Sage-NCP-Preview-9B-Base`         | `ncp_qwen35_v3` | Standard RoPE       |                  8,192 |
+| `Sage-NCP-Preview-9B-Base-Long`    | `ncp_qwen35_v4` | YaRN, factor 32     |                262,144 |
+| `Sage-NCP-Preview-9B-Base-Agentic` | `ncp_qwen35_v4` | YaRN, factor 32     |                262,144 |
 
-config = PytorchEngineConfig(
-    dtype='bfloat16',
-    session_len=262144,
-    max_batch_size=1,
-    cache_max_entry_count=0.85,
-    max_prefill_token_num=4096,
-    eager_mode=True,
-    enable_prefix_caching=False,
-)
-pipe = pipeline(model_path, backend_config=config)
+LMDeploy recognizes `SageNCPForCausalLM`, `NCPQwen35V3ForCausalLM` and
+`NCPQwen35V4ForCausalLM`. It resolves `auto_map.AutoModelForCausalLM` first
+when present and otherwise reads `architectures`. All three names use the same
+`NCPForCausalLM` implementation. Keep the original `model_type` and architecture
+names. The built-in mappings work without `custom_module_map` or manual registration.
+
+The 8K Base model can omit both `rope_parameters` and `rope_scaling`.
+LMDeploy uses the checkpoint's rotary base for standard RoPE. V4 requires explicit
+YaRN settings with an original window of 8,192 and a factor of 32. Earlier V3
+checkpoints with the same 256K YaRN settings are also supported. If both RoPE
+fields are populated, they must agree. LMDeploy validates the rotary base,
+64 rotary dimensions and 32 FP32 frequencies used by MLA.
+
+## Run a checkpoint
+
+After installation, run the [generation example](../../../examples/ncp/generate.py)
+from the repository root. Replace the path with the local directory for any
+checkpoint above.
+
+```bash
+python examples/ncp/generate.py /path/to/Sage-NCP-Preview-9B-Base "The solar system consists of"
 ```
 
-The configuration reads the frequency scale and amplitude from the checkpoint.
-Encoder and Decoder share the text-position metadata. Predictor applies the
-same YaRN frequencies at its own concept positions. GDN retains checkpoint
-precision for its master parameters and prepares the BF16 convolution weight
-once per completed load. Quantization and LoRA are unsupported.
+The session window includes previous turns, new input and generated tokens.
+Leave `session_len` unset to use the checkpoint limit, subject to available
+cache capacity. You can request a smaller window with `PytorchEngineConfig` or
+`--session-len`. A larger value fails at startup. An append that exceeds the
+session limit returns `INPUT_LENGTH_ERROR` and leaves the session available
+for a shorter retry.
+
+For long prompts on an H200, install the [compact KV kernel](#hopper-scaled-flashmla)
+to reduce memory use. The following example limits concurrency to one request
+and sets a prefill budget of 4,096 tokens per step. The model still accepts
+longer prompts in multiple steps.
+
+```python
+from lmdeploy import GenerationConfig, PytorchEngineConfig, pipeline
+
+if __name__ == '__main__':
+    model_path = '/path/to/Sage-NCP-Preview-9B-Base-Long'
+    config = PytorchEngineConfig(
+        dtype='bfloat16',
+        max_batch_size=1,
+        max_prefill_token_num=4096,
+    )
+    with pipeline(model_path, backend_config=config) as pipe:
+        response = pipe(
+            'The solar system consists of',
+            gen_config=GenerationConfig(max_new_tokens=512, do_sample=False),
+            do_preprocess=False,
+        )
+        print(response.text)
+```
+
+## Precision and weight loading
+
+- The LM head multiplies BF16 hidden states by BF16 weights and writes FP32
+  logits directly. This preserves small score differences for token selection
+  and log probabilities without keeping an FP32 copy of the vocabulary weights.
+- NCP stores GDN recurrent state in FP32 by default. Set
+  `LMDEPLOY_FP32_MAMBA_SSM_DTYPE=0` before starting Python or the API server
+  to use BF16 and save 24 MiB per state slot on this 9B model. An explicit
+  value of `1` keeps FP32. The convolution history stays in BF16 in both modes.
+- The optional training weight `model.concept_vq_pred_norm.weight` may be BF16
+  or FP32 with shape `[4096]`. LMDeploy validates it at load time and skips it
+  during inference. No checkpoint conversion is needed.
+- Each full weight load rebuilds the decoder router projections and the BF16
+  convolution buffers from the loaded parameters. GDN preserves the checkpoint
+  precision of the convolution weights, `A_log` and `dt_bias`.
+
+This model supports ordinary autoregressive generation with TP, EP and DCP set
+to one. Quantized weights, quantized KV caches, LoRA and speculative decoding
+are unsupported.
+
+## CUDA dependencies
 
 ### FA3 on Hopper
 
-With the LMDeploy CUDA environment active, run the following from the checkout:
+Run the dependency installer from the repository root in your LMDeploy CUDA environment.
 
 ```bash
 python scripts/install_ncp_dependencies.py
 ```
 
-This reuses compatible installations. For the tested Linux x86-64, Python 3.12,
-PyTorch 2.10.0+cu128 environment, missing FA3 is installed from the
+The installer reuses an existing FA3 installation. In the tested environment
+(Linux x86-64, Python 3.12, PyTorch 2.10.0+cu128), it installs missing FA3 from the
 [official cu128 wheel index](https://download.pytorch.org/whl/cu128/flash-attn-3/).
 NCP uses FA3 for cold and chunked prefill. Zero-centered GDN output RMSNorm is
 provided directly by the built-in Triton kernel without requiring Transformer
@@ -48,8 +108,8 @@ Engine. Run inference in a new process.
 
 ### Hopper scaled FlashMLA
 
-For the BF16 NCP YaRN geometry, install the optional Hopper kernel from the same
-checkout as the engine. This wheel was built with CUDA 12.8 and PyTorch 2.10.0+cu128.
+The optional Hopper kernel supports both standard RoPE and YaRN. The wheel was
+built with CUDA 12.8 and PyTorch 2.10.0+cu128.
 It uses its own Python and operator namespaces so the ordinary FlashMLA package can coexist.
 
 Use the same LMDeploy checkout and revision selected for the engine. From the
@@ -83,10 +143,12 @@ history tile without a mask, and combines it with causal attention on the new bl
 using FP32 log-sum-exp. Only compact pages persist between chunks.
 Short concept pages contain 16 or 32 actual positions, and the same physical
 page identifiers apply to the latent and the scales. The expanded backend remains
-available without the optional package. See the [kernel build inputs](../../../artifacts/ncp_flash_mla/README.md).
+available without the optional package but requires substantially more KV memory.
 
-For the Hopper BF16 Self-MUDD kernels, install the tested
-CuTe DSL in the engine environment and start a new process:
+### Self-MUDD on Hopper
+
+To enable the Hopper BF16 Self-MUDD kernels, install CuTe DSL in the engine
+environment and start a new process.
 
 ```bash
 python -m pip install 'nvidia-cutlass-dsl==4.5.2' 'cuda-python==12.9.4'
@@ -98,63 +160,52 @@ CuTe DSL use the built-in Self-MUDD implementation.
 
 ## Local prefix caching
 
-For NCP YaRN checkpoints, set `enable_prefix_caching=True` on the
-PyTorch engine. Each engine owns its trie. `prefix_cache_state_budget` budgets
-additional request-state slots. `prefill_save_alignment` sets the ordinary
-prefill cadence. NCP can also freeze a partial prompt block. A repeated prompt
-retains at least one query token for logits. A request without a matching state
-checkpoint runs its prefill normally. To save accepted generation positions,
-set `prefix_cache_decode_state_interval` to a positive multiple of the scheduler
-block size.
+Set `enable_prefix_caching=True` in `PytorchEngineConfig` to reuse prefixes
+within one engine. Both 8K and 256K checkpoints support this option. A match
+needs the KV pages and a state snapshot at the same text position. If the
+snapshot is missing, LMDeploy computes the prefix normally. Even an exact prompt
+match leaves at least one query token to compute logits.
 
-At text position `n`, the checkpoint covers `n` text KV positions and
-`n // 4` concept KV positions. Complete KV blocks are shared. The incomplete
-block is copied into each branch's private storage before forward. When a
-producer has privately recomputed complete pages, its checkpoint holds references
-to those exact pages until eviction. The same
-restore copies every GDN layer's convolution, recurrent boundary and unfinished
-chunk, both encoder pools, the last concept and its predictor sources. The
-receiver keeps its own prompt length and writable state slot. Its pooling
-remainder is `n % 4`. Sleep the engine before replacing weights so the framework
-drains in-flight copies and discards the old trie before inference resumes.
+- `prefix_cache_state_budget` reserves additional request-state slots.
+- `prefill_save_alignment` controls the regular spacing of prefill snapshots.
+  NCP can also save a partial prompt block.
+- Set `prefix_cache_decode_state_interval` to a positive multiple of the
+  scheduler block size to save checkpoints during generation.
 
-Text positions advance in the Encoder and Decoder; concept positions advance
-in the Predictor only when a complete pooling group is available. Both clocks
-use framework cache slots and block-cache declarations. The GDN boundary/tail
-state, convolution state and four cross-stage tensors remain request-owned.
-Their reset, reordering, recomputation and release use the engine lifecycle.
+At text position `n`, a snapshot covers `n` text KV positions and `n // 4`
+concept KV positions. The receiver shares complete blocks and copies partial
+blocks into private storage before the next forward pass. A checkpoint keeps
+references to the producer's actual pages until eviction.
 
-The YaRN model enforces its declared 262144-token window, including generation.
-The explicit session length may be smaller. The framework verifies the effective
-rotary base, the 64 rotary dimensions, and the 32 FP32 frequencies used by MLA.
-Appending input to a PyTorch engine session checks the existing token history
-and the new input against the effective window before updating the session.
-An overlong append returns `INPUT_LENGTH_ERROR`. The session can accept a shorter retry.
-
-The training-only concept loss weight is optional. Each complete checkpoint load
-rebuilds the decoder router projections and the nonpersistent BF16 convolution
-buffers from the newly loaded BF16 or FP32 master weights.
+Each request has its own writable state slot. Restoring a snapshot also restores
+the GDN convolution history and recurrent state, both encoder pools with
+`n % 4` pending text tokens, the most recent concept and its Predictor sources.
+Sleep the engine before replacing weights so it drains in-flight copies and
+discards the old prefix cache.
 
 ## Operator ownership
 
+The Encoder and Decoder track text positions. The Predictor advances once per
+four text tokens. Both clocks use the checkpoint's rotary settings at their own
+positions. The model uses raw concept logits for the codebooks and manages
+request state through the engine's cache lifecycle.
+
 The model calls `nn` wrappers, which construct typed `BuildSpec` operators through
-the selected backend. Self/Cross-MUDD receive explicit tensor weights rather
-than model objects. Concept pooling/alignment receives four named state views
-and explicit row/slot metadata. MLP, MLA, GDN, router and concept-head projections consume the packed rows
-on their respective text or concept clock. The kernels retain their output-channel
+the selected backend. Self-MUDD and Cross-MUDD receive explicit tensor weights.
+Concept pooling and alignment use four named state views and explicit row and
+slot metadata. MLP, MLA, GDN, router and concept-head projections consume the
+packed rows on their respective text or concept clock. The kernels retain their output-channel
 layout and normalization order. GEMM row counts follow the input and can affect
 BF16 rounding when requests are batched differently.
 
-`GatedDeltaChunk` includes projections, convolution, Q/K normalization, chunk
-state calculation and output normalization/gating/projection. It projects new
-rows once and replays the cached incomplete tail from the last 64-token boundary;
-it is not the single-token recurrent operator. See its backend interface for
-input/state ownership and output lifetime.
+GDN uses chunked prefill and updates the recurrent state directly for
+single-token decode. Short appends can also use recurrence. Each GDN layer
+keeps the three most recent convolution inputs and its recurrent state.
 
-The model splits the packed input into bounded phases before constructing the
-GDN and paged-attention metadata that each phase uses. Workspace allocation and
-phase capacity share the same limit (at most 4096 rows); request count and replay
-tail capacity remain separately bounded.
+The model splits packed inputs into bounded phases before building GDN and
+paged-attention metadata. The configured prefill budget and available memory
+determine the chunk size. An isolated long prompt can use larger chunks up to
+16,384 rows when the budget and memory allow.
 
 ## Warmup and batch consumers
 

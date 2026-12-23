@@ -110,6 +110,7 @@ Documentation
    inference/turbomind.md
    inference/pytorch.md
    inference/pytorch_batch_scoring.md
+   advance/ncp.md
    advance/pytorch_new_model.md
    advance/long_context.md
    advance/chat_template.md
