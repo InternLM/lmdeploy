@@ -217,7 +217,7 @@ GLM 草稿的因果滑窗当前需要 CUDA paged FA3：同一提议块的各行�
 
 ### DeepSeek-V4 内置草稿模型
 
-V4 内置草稿仅支持本地 GPU 前缀缓存。即使关闭本地前缀缓存，启用 Mooncake Store 仍会在初始化阶段被拒绝。
+V4 内置 DSpark 草稿在 Hybrid 模式下允许 MooncakeStoreConnector，不要求开启本地前缀缓存。主模型和草稿的 KV head 复制倍数必须一致，不支持 CPU 换页或 PD。跨实例须使用一致的权重版本和 Store 命名空间。Store 路径尚属实验性：准入不证明远端 KV 和窗口状态恢复正确。
 
 DeepSeek-V4-Flash-0731 的 `mtp.*` 包含 DSpark 草稿权重，不需要另指定草稿模型。
 本地对齐前缀缓存支持纯 TP4 和 attention TP=1 的 DP/EP。

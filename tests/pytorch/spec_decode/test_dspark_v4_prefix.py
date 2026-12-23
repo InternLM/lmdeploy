@@ -108,3 +108,23 @@ def test_draft_checkpoint_state_surrounds_materialization_and_query(monkeypatch,
                                  sampling_inputs=SimpleNamespace(get_delta=lambda: None)))
     assert events == (['target', 'materialize', 'query_rollback'] if dummy else
                       ['draft_restore', 'target', 'materialize', 'query_rollback', 'draft_save', 'ready'])
+
+
+@pytest.mark.parametrize('prefix', [False, True])
+@pytest.mark.parametrize('matching_replicas', [False, True])
+def test_v4_mooncake_store_admission(monkeypatch, prefix, matching_replicas):
+    from lmdeploy.pytorch.config import BackendConfig, KVTransferConfig, MiscConfig, SpecDecodeConfig
+    from lmdeploy.pytorch.engine.executor.base import ExecutorBase
+
+    model, cache, _, dist = _v4_prefix_configs(monkeypatch)
+    cache.enable_prefix_caching = prefix
+    cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
+    spec = SpecDecodeConfig.from_config('dspark', 3, '', cache, target_model='target', dist_config=dist)
+    if not matching_replicas:
+        spec.model_config.num_replicate_key_value_heads = model.num_replicate_key_value_heads + 1
+        with pytest.raises(ValueError, match='matching target/draft KV replica counts'):
+            ExecutorBase('', model, cache, BackendConfig(), dist, MiscConfig(), specdecode_config=spec)
+        return
+    ExecutorBase('', model, cache, BackendConfig(), dist, MiscConfig(), specdecode_config=spec)
+    assert spec.cache_config.num_state_caches == (
+        cache.max_batches + 2 + cache.prefix_cache_state_budget + cache.mooncake_state_save_slots)
