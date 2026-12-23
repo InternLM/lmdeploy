@@ -271,6 +271,11 @@ def _state_select(state, state_indices, spec_offsets):
     for s in inner_shape:
         inner_size *= s
 
+    if B == 0 or inner_size == 0:
+        return state.new_empty((B, *inner_shape))
+    if state.numel() == 0:
+        return state.new_zeros((B, *inner_shape))
+
     out = state.new_empty((B, *inner_shape))
 
     BLOCK_SIZE = 1024
@@ -300,16 +305,19 @@ def _state_scatter(state, state_indices, spec_offsets, src):
     Requires inner dims [2:] to be contiguous. Invalid state/slot ids are
     ignored so padded requests cannot overwrite a live cache row.
     """
-    if src.dtype != state.dtype:
-        src = src.to(state.dtype)
-
     inner_size = 1
     for s in state.shape[2:]:
         inner_size *= s
 
+    B = state_indices.shape[0]
+    if B == 0 or inner_size == 0 or state.numel() == 0 or src.numel() == 0:
+        return
+
+    if src.dtype != state.dtype:
+        src = src.to(state.dtype)
+
     BLOCK_SIZE = 1024
     num_blocks = triton.cdiv(inner_size, BLOCK_SIZE)
-    B = state_indices.shape[0]
     grid = (B, num_blocks)
 
     _state_scatter_kernel[grid](
