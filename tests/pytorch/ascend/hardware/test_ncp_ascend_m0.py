@@ -268,12 +268,14 @@ def _padded_graph_scenario(count, capacity):
                                         plan_steps[step_index][0] + live_rows + 1)) + [0] * (capacity - live_rows)
                 return text_kv, text_pos, text_slots
 
+            # Same metadata as the warmup's successor step. NPUGraph capture
+            # does NOT execute device work on Ascend (the wrapped forward's
+            # effects are not applied), so the state is still at this step's
+            # input when the replays run; only replays advance the state.
             kwargs_cap = decode_step_kwargs(*plan_steps[1], 1, 5000, blocks_g, state_g, block_g, advanced)
             padded_cap = model.fill_buffers_cudagraph(graph_meta, **kwargs_cap)
             layouts, routing, gdn, mla = padded_cap['decode_step']
             kv_ref, pos_ref, slot_ref = expected_clock_values(count, 1)
-            for r in range(count):
-                advanced[r] += 1
             assert mla[0].attention.kv_seqlens.tolist() == kv_ref
             assert mla[0].positions.tolist() == pos_ref
             assert gdn[0].slots.tolist() == slot_ref

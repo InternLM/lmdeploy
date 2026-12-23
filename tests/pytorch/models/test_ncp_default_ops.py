@@ -95,18 +95,14 @@ def test_ascend_gating_and_compact_attention_metadata(monkeypatch):
     with pytest.raises(ValueError, match='CUDA or Ascend'):
         validate_cache_config(cache)
 
-    step_context = SimpleNamespace(kv_caches=[], model_config=SimpleNamespace(use_standard_kv_cache=False),
-                                   attn_metadata='stale', is_decoding=True, max_q_seqlen=1,
+    step_context = SimpleNamespace(kv_caches=[], attn_metadata='stale', is_decoding=True, max_q_seqlen=1,
                                    global_is_decoding=lambda: True, input_ids=torch.zeros(2, dtype=torch.long),
                                    q_seqlens=torch.ones(2, dtype=torch.int32), dp_meta=None)
-    from lmdeploy.pytorch.model_inputs import get_step_ctx_manager as _get_ctx
-
     class _FakeCtxMgr:
         build_ctx = SimpleNamespace(num_spec_tokens=0)
 
     monkeypatch.setattr('lmdeploy.pytorch.backends.ascend.op_backend.get_step_ctx_manager',
                         lambda: _FakeCtxMgr())
-    from lmdeploy.pytorch.distributed import get_dist_manager as _get_dist
 
     class _FakeDistConfig:
         dp = tp = ep = 1
@@ -129,6 +125,7 @@ def test_ascend_gating_and_compact_attention_metadata(monkeypatch):
         current_context = staticmethod(lambda: fake_dist_ctx)
 
     monkeypatch.setattr('lmdeploy.pytorch.backends.ascend.op_backend.get_dist_manager', _FakeDistMgr)
+    saved_backend_attrs = (AscendOpsBackend.dist_meta, AscendOpsBackend.enable_graph, AscendOpsBackend.max_batches)
     AscendOpsBackend.dist_meta = None
     AscendOpsBackend.enable_graph = False
     AscendOpsBackend.max_batches = 4
@@ -139,7 +136,8 @@ def test_ascend_gating_and_compact_attention_metadata(monkeypatch):
         assert step_context.moe_metadata is not None
         assert step_context.moe_metadata.x_active_mask is None
     finally:
-        AscendOpsBackend.dist_meta = None
+        (AscendOpsBackend.dist_meta, AscendOpsBackend.enable_graph,
+         AscendOpsBackend.max_batches) = saved_backend_attrs
 
     c = make_config(num_attention_heads=2, num_key_value_heads=2, qk_head_dim=4, qk_pos_emb_head_dim=4,
                     v_head_dim=8, q_lora_rank=8, kv_lora_rank=8)

@@ -9,7 +9,7 @@ from torch import Tensor
 from torch.profiler import record_function
 
 from lmdeploy.pytorch import envs as _envs
-from lmdeploy.pytorch.backends.cuda.graph_runner.decode_cache import DecodeGraphCachePolicy
+from lmdeploy.pytorch.backends.graph_runner import DecodeGraphCachePolicy
 from lmdeploy.pytorch.backends.graph_runner import GraphRunner, is_preparing_prefill
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
