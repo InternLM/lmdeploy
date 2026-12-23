@@ -138,9 +138,13 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         # Local (within-chunk) inclusive cumsum of the log decay.
         G = pad_g.view(NT, BT, H).transpose(1, 2).cumsum(-1)   # [NT, H, BT]
         Gexp = G.exp()
-        Gdiff_e = (G.unsqueeze(-1) - G.unsqueeze(-2)).exp()    # G_i - G_j <= 0
-
         idx = torch.arange(BT, device=dev)
+        lower = idx.view(-1, 1) >= idx.view(1, -1)
+        diff = G.unsqueeze(-1) - G.unsqueeze(-2)
+        # Mask the upper triangle before exp: a fast-decay head can make
+        # G_i - G_j > 0 there and overflow to inf before the later mask.
+        Gdiff_e = torch.where(lower, diff, torch.zeros_like(diff)).exp()
+        Gdiff_e = Gdiff_e.masked_fill(~lower, 0.0)
         strict = idx.view(-1, 1) > idx.view(1, -1)
         A = (k4 @ k4.transpose(-1, -2)) * Gdiff_e * b4.unsqueeze(-1)
         A = A.masked_fill(~strict, 0.0)
@@ -189,7 +193,7 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
 
     def _prefill_chunked(self, raw, beta, decay_g, conv_weight, conv_state,
                          recurrent_state, slot, start, offset, count,
-                         core_rows, out_dtype):
+                         core_rows, out_dtype, internal=None):
         """Batched conv + chunked recurrent for one prefill (count > 1)
         request.
 
@@ -231,11 +235,26 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             count, nv, kd).float()
         value = convolved[:, 2 * key_width:].reshape(count, nv, vd).float()
 
-        core, final = self._chunked_recurrent(
-            query, key, value, beta[offset:offset + count],
-            decay_g[offset:offset + count], s0, spec.key_head_dim ** -0.5,
-            out_dtype)
-        core_rows[offset:offset + count] = core
+        query_scale = spec.key_head_dim ** -0.5
+        beta_req = beta[offset:offset + count]
+        decay_req = decay_g[offset:offset + count]
+        if internal is not None and 0 < internal[1] < count:
+            dest, end = internal
+            core, final = self._chunked_recurrent(
+                query[:end], key[:end], value[:end], beta_req[:end], decay_req[:end],
+                s0, query_scale, out_dtype)
+            core_rows[offset:offset + end] = core
+            if dest > 0:
+                recurrent_state[dest].copy_(final.to(recurrent_state.dtype))
+            core, final = self._chunked_recurrent(
+                query[end:], key[end:], value[end:], beta_req[end:], decay_req[end:],
+                final, query_scale, out_dtype)
+            core_rows[offset + end:offset + count] = core
+        else:
+            core, final = self._chunked_recurrent(
+                query, key, value, beta_req, decay_req, s0, query_scale,
+                out_dtype)
+            core_rows[offset:offset + count] = core
         if slot > 0:
             conv_state[slot].copy_(new_hist)
             recurrent_state[slot].copy_(final.to(recurrent_state.dtype))
@@ -383,14 +402,18 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
 
         for request_index, (slot, start, offset, count) in enumerate(requests):
             internal = internal_targets.get(request_index)
-            if _envs.ncp_gdn_chunk_prefill and count > 1 and internal is None:
+            if _envs.ncp_gdn_chunk_prefill and count > 1:
                 # Chunked (BT=64) prefill: the conv front-end is bit-exact vs
                 # the eager branch; the recurrent part is the chunked delta
                 # rule with reordered fp32 accumulation (declared
-                # non-bit-exact, covered by the accuracy acceptance).
+                # non-bit-exact, covered by the accuracy acceptance). An
+                # internal prefix-cache checkpoint splits the recurrence at
+                # the checkpoint boundary instead of falling back to the
+                # per-token Python loop.
                 self._prefill_chunked(raw, beta, decay_g, conv_weight,
                                       conv_state, recurrent_state, slot,
-                                      start, offset, count, core_rows, q.dtype)
+                                      start, offset, count, core_rows, q.dtype,
+                                      internal=internal)
                 continue
             # The decode branch (count == 1) applies dispatch reductions
             # (conv window cat+silu fusion, clone removal, repeat_interleave

@@ -96,9 +96,50 @@ def test_ascend_gating_and_compact_attention_metadata(monkeypatch):
         validate_cache_config(cache)
 
     step_context = SimpleNamespace(kv_caches=[], model_config=SimpleNamespace(use_standard_kv_cache=False),
-                                   attn_metadata='stale')
-    assert AscendOpsBackend.update_step_context(step_context) is step_context
-    assert step_context.attn_metadata is None
+                                   attn_metadata='stale', is_decoding=True, max_q_seqlen=1,
+                                   global_is_decoding=lambda: True, input_ids=torch.zeros(2, dtype=torch.long),
+                                   q_seqlens=torch.ones(2, dtype=torch.int32), dp_meta=None)
+    from lmdeploy.pytorch.model_inputs import get_step_ctx_manager as _get_ctx
+
+    class _FakeCtxMgr:
+        build_ctx = SimpleNamespace(num_spec_tokens=0)
+
+    monkeypatch.setattr('lmdeploy.pytorch.backends.ascend.op_backend.get_step_ctx_manager',
+                        lambda: _FakeCtxMgr())
+    from lmdeploy.pytorch.distributed import get_dist_manager as _get_dist
+
+    class _FakeDistConfig:
+        dp = tp = ep = 1
+
+        class attn_tp_group:
+            rank = 0
+            gpu_group = None
+
+        ep_rank = 0
+        ep_gpu_group = None
+
+    fake_dist_ctx = SimpleNamespace(
+        dist_config=_FakeDistConfig(),
+        attn_tp_group=SimpleNamespace(rank=0, gpu_group=None),
+        ep_rank=0,
+        ep_gpu_group=None,
+    )
+
+    class _FakeDistMgr:
+        current_context = staticmethod(lambda: fake_dist_ctx)
+
+    monkeypatch.setattr('lmdeploy.pytorch.backends.ascend.op_backend.get_dist_manager', _FakeDistMgr)
+    AscendOpsBackend.dist_meta = None
+    AscendOpsBackend.enable_graph = False
+    AscendOpsBackend.max_batches = 4
+    try:
+        assert AscendOpsBackend.update_step_context(step_context) is step_context
+        assert step_context.attn_metadata is None
+        # MoE/graph metadata is built even without standard KV caches.
+        assert step_context.moe_metadata is not None
+        assert step_context.moe_metadata.x_active_mask is None
+    finally:
+        AscendOpsBackend.dist_meta = None
 
     c = make_config(num_attention_heads=2, num_key_value_heads=2, qk_head_dim=4, qk_pos_emb_head_dim=4,
                     v_head_dim=8, q_lora_rank=8, kv_lora_rank=8)
@@ -114,6 +155,21 @@ def test_ascend_gating_and_compact_attention_metadata(monkeypatch):
     assert metadata.attention.q_seqlens.tolist() == [4]
     assert metadata.attention.is_decoding is False
     assert metadata.positions.tolist() == [0, 1, 2, 3]
+
+    # Padded decode metadata pads the page table with neutral int32 rows and
+    # keeps max_q_seqlen as a real dataclass field for CUDA mixed paths.
+    decode_stage = NCPMetadata.build(make_inputs([4], [1], [1]).sequence_info).text
+    int64_pages = torch.tensor([[1, 2]], dtype=torch.int64)
+    padded = attention.prepare_metadata(decode_stage, int64_pages, 4, rotary, decode_padding=2)
+    attention_meta = padded.attention
+    assert attention_meta.block_offsets.dtype == torch.int32
+    assert attention_meta.block_offsets.tolist() == [[1, 2], [0, 0], [0, 0]]
+    assert attention_meta.kv_seqlens.tolist() == [5, 0, 0]
+    assert attention_meta.q_seqlens.tolist() == [1, 1, 1]
+    assert attention_meta.max_q_seqlen == 1
+    assert padded.positions.tolist() == [4, 0, 0]
+    from dataclasses import replace as replace_meta
+    assert replace_meta(attention_meta, max_q_seqlen=3).max_q_seqlen == 3
 
 
 def test_ncp_norm_cpu_forward_matches_fp32_reference():
@@ -493,8 +549,13 @@ def test_ncp_sampling_default_cpu():
     offsets = torch.full_like(rows, 513)
     processed = sampler.apply_temperature(raw.float(), torch.full((batch,), 0.6))
     filtered = sampler.filter_top_k_top_p(processed.clone(), None, torch.full((batch,), 0.6))
-    assert sampler.sample_gumbel(filtered, seeds, offsets).tolist() == [17, 3, 17, 3, 17, 3, 17, 17]
-    assert sampler.sample_gumbel(filtered.clone(), seeds, offsets).tolist() == [17, 3, 17, 3, 17, 3, 17, 17]
+    assert sampler.sample_gumbel(filtered, seeds, offsets).tolist() == [3, 3, 3, 17, 17, 3, 3, 3]
+    assert sampler.sample_gumbel(filtered.clone(), seeds, offsets).tolist() == [3, 3, 3, 17, 17, 3, 3, 3]
+    # Fixed-seed V2 Murmur3 vectors shared with the CUDA sampler test.
+    seeds = torch.tensor([0, 42, 42 + 2**32, 2**63 - 1, -1, -2**63, 42])
+    offsets = torch.tensor([1, 513, 513, 65536, 65536, 65537, 514])
+    logits = torch.zeros((len(seeds), 4099), dtype=torch.float32)
+    assert sampler.sample_gumbel(logits, seeds, offsets).tolist() == [887, 3712, 80, 797, 699, 1264, 2306]
 
 
 # ---------------------------------------------------------------------------
@@ -656,3 +717,111 @@ def test_mla_decode_index_cache_disabled_by_default_across_concept_steps(monkeyp
     torch.testing.assert_close(default_out, reference_out, rtol=0, atol=0)
     monkeypatch.setattr(_envs, 'ncp_idx_cache_disable', True, raising=False)
     default_mla._IDX_STATE_REGISTRY.clear()
+
+
+def test_mla_graph_padded_decode_masks_cache_writes(monkeypatch):
+    from lmdeploy.pytorch.backends.default import mla_projection as default_mla
+
+    g = torch.Generator().manual_seed(23)
+    heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora = 2, 4, 4, 8, 8, 16, 8
+    w = _mla_weights(g, heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora)
+    op = DefaultMLAProjectionImpl()
+    page_size, npages = 4, 8
+    pages = (torch.randn(npages, page_size, 1, rank + pos_dim, generator=g) * 0.1).bfloat16()
+    scales = torch.rand(npages, page_size, heads, generator=g)
+    sentinel_rec = torch.full((rank + pos_dim,), 3.0, dtype=torch.bfloat16)
+    sentinel_sc = torch.full((heads,), 7.0)
+    pages[0, 0, 0] = sentinel_rec
+    scales[0, 0] = sentinel_sc
+    table = torch.tensor([[0, 1], [2, 3], [4, 5], [0, 0]], dtype=torch.int32)  # last row padding
+    meta = SimpleNamespace(
+        is_decoding=True, block_offsets=table,
+        q_seqlens=torch.ones(4, dtype=torch.int32),
+        kv_seqlens=torch.tensor([3, 2, 1, 0], dtype=torch.int32),
+        q_start_loc=torch.arange(4, dtype=torch.int32),
+        cu_seqlens_q=torch.arange(5, dtype=torch.int32), max_q_seqlen=1)
+    query = (torch.randn(4, hidden, generator=g) * 0.1).bfloat16()
+    key = (torch.randn(4, hidden, generator=g) * 0.1).bfloat16()
+    positions = torch.tensor([2, 1, 0, 0])
+    inv_freq = torch.rand(pos_dim // 2, generator=g)
+    key_weight = w.kv_up.view(heads, qk_dim + v_dim, rank)[:, :qk_dim].contiguous()
+    monkeypatch.setattr(default_mla, 'stream_capturing', lambda query: True)
+    out = op.forward_compact(query, key, positions, inv_freq, 1.346, w, key_weight,
+                             pages, scales, meta, (2, 1, 0), (1, 1, 1))
+    assert out.shape == (4, heads, v_dim)
+    assert torch.isfinite(out.float()).all() and torch.equal(out[3], torch.zeros_like(out[3]))
+    # The padding row (kv_len == 0) must not overwrite block 0 slot 0.
+    assert torch.equal(pages[0, 0, 0], sentinel_rec)
+    assert torch.equal(scales[0, 0], sentinel_sc)
+    assert not torch.equal(pages[0, 2, 0], sentinel_rec)
+
+
+def test_mudd_float_cache_identity_and_inference_mode(monkeypatch):
+    from lmdeploy.pytorch.backends.default.mudd import _cached_float
+
+    with torch.inference_mode():
+        source = torch.randn(3, 4)
+        cache, src = _cached_float(source, None, None)
+        cache2, src2 = _cached_float(source, cache, src)
+        assert cache2 is cache and src2 is source
+    first = torch.zeros(2, 3)
+    cache, src = _cached_float(first, None, None)
+    second = torch.ones(2, 3)
+    refreshed, new_src = _cached_float(second, cache, src)
+    assert refreshed is not cache and new_src is second
+    torch.testing.assert_close(refreshed, second.float())
+
+    impl = DefaultSelfMuddImpl(SelfMuddBuildSpec(2, 4, 1e-6))
+    w1, w2 = torch.randn(8, 4), torch.randn(8, 8)
+    impl.prepare_weights(w1, w2)
+    pointer = impl._router_w1_f32.data_ptr()
+    impl.prepare_weights(w1 * 2, w2 * 2)
+    assert impl._router_w1_f32.data_ptr() == pointer
+    torch.testing.assert_close(impl._router_w1_f32, (w1 * 2).float())
+
+
+def test_ascend_decode_save_mask_and_copy():
+    from lmdeploy.pytorch.backends.ascend.cache import AscendCacheBackend
+
+    history = torch.tensor([62, 62, 62, 62, 64, 60, 0])
+    lengths = torch.tensor([4, 4, 4, 4, 4, 3, 64])
+    tokens = torch.tensor([[1, -1, -1, -1], [1, 2, -1, -1], [1, 2, 3, 4],
+                           [1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4], [1, -1, -1, -1]])
+    stops = torch.tensor([-1, -1, 0, 1, -1, -1, -1])
+    rows = torch.arange(7)
+    plan = torch.stack((rows, torch.full_like(rows, 64), rows, rows + 7))
+    mask = AscendCacheBackend.get_decode_save_mask(
+        plan, history, lengths, tokens, stops, is_decoding=True, lookahead=1)
+    assert mask.tolist() == [False, True, False, True, False, False, False]
+    mask_prefill = AscendCacheBackend.get_decode_save_mask(
+        plan, history, lengths, tokens, stops, is_decoding=False, lookahead=1)
+    assert mask_prefill.tolist() == [False] * 6 + [True]
+    cache = torch.arange(18, dtype=torch.float32).reshape(6, 3)
+    src_dst_plan = torch.tensor([[0, 0, 1], [64, 64, 64], [1, 1, 2], [3, 4, 5]])
+    cache_before = cache.clone()
+    AscendCacheBackend.copy_decode_slots(((cache, 0),), src_dst_plan,
+                                          torch.tensor([True, True, False]))
+    assert torch.equal(cache[3], cache_before[1])
+    assert torch.equal(cache[4], cache_before[1])
+    assert torch.equal(cache[5], cache_before[5])
+
+
+def test_fill_ncp_decode_clock_torch_fallback():
+    from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_ncp_decode_inputs import _fill_ncp_decode_clock_torch
+
+    clock = SimpleNamespace(
+        positions=torch.zeros(4, dtype=torch.long),
+        attention=SimpleNamespace(block_offsets=torch.full((4, 3), 99, dtype=torch.int32),
+                                  kv_seqlens=torch.full((4,), -1, dtype=torch.int32)))
+    source_pages = torch.arange(6, dtype=torch.int32).reshape(2, 3)
+    records = torch.tensor([[0, 7, 3, 5], [1, 4, 2, 0]], dtype=torch.long)
+    slots = torch.full((4,), -1, dtype=torch.long)
+    routing = torch.full((4, 4), 99, dtype=torch.long)
+    row_index = torch.full((4,), 99, dtype=torch.long)
+    _fill_ncp_decode_clock_torch(records, source_pages, clock, slots, routing, row_index, concept=True)
+    assert clock.attention.block_offsets.tolist() == [[0, 1, 2], [3, 4, 5], [0, 0, 0], [0, 0, 0]]
+    assert clock.positions.tolist() == [7, 4, 0, 0]
+    assert clock.attention.kv_seqlens.tolist() == [8, 5, 0, 0]
+    assert slots.tolist() == [3, 2, 0, 0]
+    assert routing.tolist() == [[-1, -2, -3, 5], [-1, -2, -3, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+    assert row_index.tolist() == [0, 1, 0, 0]

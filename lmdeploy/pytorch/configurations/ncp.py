@@ -127,15 +127,24 @@ def validate_ncp_geometry(config):
 
 
 def _has_module_spec(name: str) -> bool:
-    """Return True when ``name`` and its parent packages are importable."""
+    """Return True when ``name`` and its parent packages are importable.
+
+    Installed packages have a module origin; PEP-420 namespace directories do not.
+    """
     from importlib.util import find_spec
     prefix = ''
     for part in name.split('.'):
         prefix = f'{prefix}.{part}' if prefix else part
         try:
-            if find_spec(prefix) is None:
-                return False
+            spec = find_spec(prefix)
         except ModuleNotFoundError:
+            return False
+        if spec is None:
+            return False
+        if prefix == name and getattr(spec, 'origin', '') is None:
+            # PEP-420 namespace directories (``origin is None``) are not
+            # installed packages; in particular a local ``dlinfer/`` directory
+            # must not trigger the Ascend runtime rejection.
             return False
     return True
 

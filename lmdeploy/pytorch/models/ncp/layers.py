@@ -157,6 +157,13 @@ class NCPGatedDeltaNet(nn.Module):
         return self.gdn(q, k, v, weights, state, metadata, workspace)
 
 
+@dataclass
+class NCPCompactAttentionMetadata(AttentionMetadata):
+    """Compact-cache attention metadata with an explicit query-length field."""
+
+    max_q_seqlen: int = 0
+
+
 @dataclass(frozen=True)
 class NCPMLAMetadata:
     """Paged attention and rotary positions for one NCP clock."""
@@ -214,6 +221,13 @@ class NCPMLAttention(nn.Module):
         return self.attention
 
     def _compact_attention_metadata(self, stage, pages, decode_padding):
+        if decode_padding:
+            if decode_padding < 0 or not all(count == 1 for count in stage.query_lengths):
+                raise ValueError('Only single-token decoding can pad independent cache rows.')
+            pages = torch.nn.functional.pad(pages, (0, 0, 0, decode_padding))
+        # Hopper compact MLA and downstream CUDA kernels require int32 page
+        # indices; Ascend accepts the same dtype.
+        pages = pages.to(torch.int32)
         device = pages.device
         q_lengths = list(stage.query_lengths) + [1] * decode_padding
         kv_lengths = [history + count for history, count in zip(stage.history_lengths, stage.query_lengths)]
@@ -223,16 +237,15 @@ class NCPMLAttention(nn.Module):
         cu_seqlens_q = torch.nn.functional.pad(
             torch.cumsum(q_seqlens, dim=0, dtype=torch.int32), (1, 0))
         q_start_loc = cu_seqlens_q[:-1]
-        metadata = AttentionMetadata(
+        return NCPCompactAttentionMetadata(
             is_decoding=all(count == 1 for count in q_lengths),
             block_offsets=pages,
             q_start_loc=q_start_loc,
             q_seqlens=q_seqlens,
             kv_seqlens=kv_seqlens,
             cu_seqlens_q=cu_seqlens_q,
+            max_q_seqlen=max(q_lengths) if q_lengths else 0,
         )
-        metadata.max_q_seqlen = max(q_lengths) if q_lengths else 0
-        return metadata
 
     def prepare_metadata(self, stage, block_offsets, page_size, rotary, *, decode_padding=0):
         """Select this clock's requests without replacing global

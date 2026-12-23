@@ -160,3 +160,160 @@ def test_ncp_default_sampling_is_device_independent():
     npu_scores = npu_sampler.filter_top_k_top_p(npu_scores, None, top_p.to('npu'))
     npu_ids = npu_sampler.sample_gumbel(npu_scores, seeds.to('npu'), offsets.to('npu')).cpu()
     assert torch.equal(npu_ids, cpu_ids)
+
+
+def _padded_graph_scenario(count, capacity):
+    """Padded whole-model decode graph capture and replay invariants on NPU.
+
+    Prefills ``capacity`` requests (4 tokens each), captures one whole-model
+    decode graph with ``count`` live rows padded to ``capacity``, then
+    replays the same graph with a grown batch (all ``capacity`` rows live)
+    and a shrunk batch drawn from the untouched tail rows. Asserts the
+    fill-refreshed graph metadata after every step, the finiteness of every
+    replay, and that physical slot 0 survives every padded replay untouched
+    (the capture branch must write every capacity row, masked by device
+    ``kv_seqlens``).
+    """
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
+    from lmdeploy.pytorch.models.ncp.metadata import NCPMetadata
+
+    # Shrink replay uses the untouched tail rows: count live rows down to
+    # capacity - count, so no request decodes a fourth time (a fourth decode
+    # would cross the four-token pooling boundary and change the concept
+    # bucket the captured graph was allocated with).
+    shrink = capacity - count
+    shrink_offset = count
+    histories_init = tuple(4 for _ in range(capacity))
+
+    with get_device_manager().context(DeviceContext('ascend')):
+        config = _tiny_config()
+        ctx = BuildModelContext(max_batch_size=capacity, max_prefill_token_num=1024)
+        model = build_model_from_hf_config(config, dtype=torch.bfloat16, device='npu', build_model_ctx=ctx)
+        model.load_weights(_weights(model).items())
+        # The tiny random checkpoint can overflow on wide batches; shrink it so
+        # every row stays finite (the test checks graph mechanics, not numerics).
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.mul_(0.1)
+        model.update_weights()
+        model_config = AutoModelConfigBuilder.build(config, device_type='ascend')
+        model_config.dtype = torch.bfloat16
+
+        def make_caches():
+            cache = CacheConfig(capacity, 64, 0, capacity * 2, kernel_block_size=64,
+                                num_state_caches=capacity + 1, states_shapes=model_config.states_shapes,
+                                device_type='ascend')
+            plan = build_block_cache_plan(model_config, cache, 1,
+                                          partial(collect_block_cache_requests, model))
+            return CacheEngine(cache, block_cache_plan=plan), StateCacheEngine(cache, model_config)
+
+        def decode_step_kwargs(offset, live, step_index, token_base, blocks, state, block_caches, advanced):
+            """Decode kwargs for ``live`` requests starting at ``offset``."""
+            rows = range(offset, offset + live)
+            info = SequenceInfo(tuple(histories_init[r] + advanced[r] for r in rows), (1,) * live,
+                                tuple(histories_init[r] + advanced[r] + 1 for r in rows),
+                                tuple(r + 1 for r in rows))
+            metadata = NCPMetadata.build(info)
+            vocab = config.vocab_size
+            ids = torch.tensor([[(token_base + step_index * capacity + (r - offset)) % vocab for r in rows]],
+                               dtype=torch.long, device='npu')
+            return dict(input_ids=ids, ncp_metadata=metadata, sequence_info=info,
+                        state_caches=state.named_state_caches, block_caches=block_caches.block_caches,
+                        block_offsets=blocks, kernel_block_size=64,
+                        is_decoding=True, is_dummy=False, inputs_embeds=None, output_ranges=None)
+
+        def prefill_kwargs(blocks, state, block_caches):
+            info = SequenceInfo((0,) * capacity, (4,) * capacity, (4,) * capacity,
+                                tuple(range(1, capacity + 1)))
+            prompt = (torch.arange(capacity * 4, device='npu').view(capacity, 4).to(torch.long)
+                      % config.vocab_size)
+            return dict(input_ids=prompt, ncp_metadata=NCPMetadata.build(info), sequence_info=info,
+                        state_caches=state.named_state_caches, block_caches=block_caches.block_caches,
+                        block_offsets=blocks, kernel_block_size=64, is_decoding=False, is_dummy=False,
+                        inputs_embeds=None, output_ranges=None)
+
+        # (offset, live) per step: warmup and capture on the head rows, then a
+        # grown replay covering every capacity row, then a shrunk replay on
+        # the untouched tail.
+        plan_steps = ((0, count), (0, count), (0, capacity), (shrink_offset, shrink))
+
+        blocks_g = torch.arange(capacity * 2, device='npu').view(capacity, 2).to(torch.int32)
+        block_g, state_g = make_caches()
+        advanced = [0] * capacity
+        with torch.inference_mode():
+            model(**prefill_kwargs(blocks_g, state_g, block_g))
+
+            graph_meta = SimpleNamespace(max_batchs=capacity, num_blocks=capacity * 2, input_buffers=None)
+            kwargs_warm = decode_step_kwargs(*plan_steps[0], 0, 5000, blocks_g, state_g, block_g, advanced)
+            graph_meta.input_buffers = model.make_buffers_cudagraph(graph_meta, **kwargs_warm)
+            padded_warm = model.fill_buffers_cudagraph(graph_meta, **kwargs_warm)
+            out_warm = model(**padded_warm)
+            warm_hidden = out_warm.float()
+            assert torch.isfinite(warm_hidden[:, :count]).all()
+            for r in range(count):
+                advanced[r] += 1
+
+            latent, scale = model.model.encoder.mla_attention.get_kv_caches(block_g.block_caches)
+            slot0_record = latent[0, 0, 0].clone()
+            slot0_scale = scale[0, 0].clone()
+
+            def expected_clock_values(live_rows, step_index):
+                rows = range(plan_steps[step_index][0], plan_steps[step_index][0] + live_rows)
+                histories = tuple(histories_init[r] + advanced[r] for r in rows)
+                text_kv = [h + 1 for h in histories] + [0] * (capacity - live_rows)
+                text_pos = list(histories) + [0] * (capacity - live_rows)
+                text_slots = list(range(plan_steps[step_index][0] + 1,
+                                        plan_steps[step_index][0] + live_rows + 1)) + [0] * (capacity - live_rows)
+                return text_kv, text_pos, text_slots
+
+            kwargs_cap = decode_step_kwargs(*plan_steps[1], 1, 5000, blocks_g, state_g, block_g, advanced)
+            padded_cap = model.fill_buffers_cudagraph(graph_meta, **kwargs_cap)
+            layouts, routing, gdn, mla = padded_cap['decode_step']
+            kv_ref, pos_ref, slot_ref = expected_clock_values(count, 1)
+            for r in range(count):
+                advanced[r] += 1
+            assert mla[0].attention.kv_seqlens.tolist() == kv_ref
+            assert mla[0].positions.tolist() == pos_ref
+            assert gdn[0].slots.tolist() == slot_ref
+            assert mla[1] is None or mla[1].attention.kv_seqlens.tolist() == [0] * mla[1].attention.kv_seqlens.numel()
+
+            graph = torch.npu.NPUGraph()
+            side = torch.npu.Stream()
+            side.wait_stream(torch.npu.current_stream())
+            with torch.npu.stream(side):
+                with torch.npu.graph(graph, auto_dispatch_capture=True, stream=side):
+                    out_cap = model(**padded_cap)
+            torch.npu.current_stream().wait_stream(side)
+            cap_buffers = model.make_output_buffers(out_cap)
+            cap_hidden = cap_buffers['hidden_states'].float()
+            assert torch.isfinite(cap_hidden[:, :count]).all()
+
+            for step_index, (offset, live) in enumerate(plan_steps[2:], start=2):
+                kwargs = decode_step_kwargs(offset, live, step_index, 5000, blocks_g, state_g, block_g,
+                                            advanced)
+                padded = model.fill_buffers_cudagraph(graph_meta, **kwargs)
+                _, _, gdn_p, mla_p = padded['decode_step']
+                kv_ref, pos_ref, slot_ref = expected_clock_values(live, step_index)
+                assert mla_p[0].attention.kv_seqlens.tolist() == kv_ref
+                assert mla_p[0].positions.tolist() == pos_ref
+                assert gdn_p[0].slots.tolist() == slot_ref
+                graph.replay()
+                hidden = cap_buffers['hidden_states'].float()
+                assert torch.isfinite(hidden[:, :live]).all()
+                for r in range(offset, offset + live):
+                    advanced[r] += 1
+
+            # Padding rows (kv_seqlens == 0) must never overwrite slot 0.
+            latent_after, scale_after = model.model.encoder.mla_attention.get_kv_caches(block_g.block_caches)
+            assert torch.equal(latent_after[0, 0, 0], slot0_record)
+            assert torch.equal(scale_after[0, 0], slot0_scale)
+
+
+@pytest.mark.parametrize(('count', 'capacity'), [(3, 4), (48, 64)])
+def test_ncp_padded_decode_graph_capture_replay_and_block0(count, capacity):
+    """Padded capture must cover every capacity row: growing and shrinking
+    replays refresh the fill metadata correctly and padding writes never
+    touch block 0 slot 0."""
+    _padded_graph_scenario(count, capacity)

@@ -227,7 +227,10 @@ def _decode_idx_state(blocks, positions, page_size, history_lengths, metadata, c
     slots = _idx_state_slots(blocks, page_size, rows)
     min_width = min_window if capturing else _idx_cache_min_window()
     for state in slots:
-        if state.updated_meta is metadata:
+        # During capture the warmup and captured forwards share one metadata
+        # object, so only skip within the same phase. The first captured
+        # layer records the scatter; later layers reuse it.
+        if state.updated_meta is metadata and not (capturing and not state.captured):
             return state.idx
     for state in slots:
         totals = state.last_totals
@@ -256,6 +259,13 @@ def _decode_idx_state(blocks, positions, page_size, history_lengths, metadata, c
         # (pre-size with NCP_IDX_MIN_WINDOW to adopt the cache instead).
         return None
     idx = _cold_record_index(blocks, page_size, rows, width, blocks.device)
+    # Retain at most a few non-captured states per layout key; stale warm
+    # step entries would otherwise leak device buffers forever.
+    if len(slots) >= 4:
+        for pos, old in enumerate(slots):
+            if not old.captured:
+                slots.pop(pos)
+                break
     state = _RecordIndexState(idx, [history + 1 for history in history_lengths], metadata, capturing)
     slots.append(state)
     return idx
@@ -434,33 +444,68 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
         else:
             pages_flat = scales_flat = None
         capturing = stream_capturing(query)
+        decode_like = (len(query) > 0 and len(query_lengths) > 0
+                       and all(count == 1 for count in query_lengths))
+        decode_all = decode_like and (sum(query_lengths) == len(query) or capturing)
         row_cursor = 0
-        for request, (history, count) in enumerate(zip(history_lengths, query_lengths)):
-            if count <= 0:
-                continue
-            if capturing:
-                # Graph replay: history_lengths/query_lengths are baked at
-                # capture time, but the fill kernel refreshes `positions`
-                # every step, so it is the only valid source of the absolute
-                # write positions.
-                positions_abs = positions[row_cursor:row_cursor + count]
-            else:
-                positions_abs = torch.arange(history, history + count, device=device, dtype=torch.long)
-            page_cols = torch.div(positions_abs, page_size, rounding_mode='floor')
-            page_ids = blocks[request, page_cols].long()
-            in_page = positions_abs % page_size
+        if capturing and decode_like:
+            # A captured graph must cover every capacity row: later replays
+            # can have more live rows than the capture warmup (B=3 -> cap=4)
+            # or fewer (padded replay).  Write each row from the device-side
+            # fill-refreshed positions and mask padded rows (kv_seqlens == 0)
+            # with their existing values so a replay never touches block 0
+            # slot 0.
+            if metadata.kv_seqlens is None:
+                raise ValueError('Graph compact decode requires device kv_seqlens for masked cache writes.')
+            # One vectorised masked write over every capacity row (no 0-dim
+            # indexing: scalar advanced indexing host-syncs and cannot be
+            # captured). Padding rows (kv_seqlens == 0) rewrite their own
+            # previous bytes, so a replay never touches block 0 slot 0.
+            live_mask = metadata.kv_seqlens > 0
+            page_cols = torch.div(positions, page_size, rounding_mode='floor')
+            page_ids = blocks.gather(1, page_cols.unsqueeze(1)).long()
+            in_page = (positions % page_size).unsqueeze(1)
+            flat_idx = (page_ids * page_size + in_page).view(-1)
             if pages_flat is not None:
-                flat_idx = page_ids * page_size + in_page
-                pages_flat.index_copy_(0, flat_idx, record_all[row_cursor:row_cursor + count])
-                scales_flat.index_copy_(0, flat_idx, scale_new[row_cursor:row_cursor + count])
+                old_rec = pages_flat.index_select(0, flat_idx)
+                new_rec = torch.where(live_mask.unsqueeze(1), record_all, old_rec)
+                pages_flat.index_copy_(0, flat_idx, new_rec.to(pages_flat.dtype))
+                old_sc = scales_flat.index_select(0, flat_idx)
+                new_sc = torch.where(live_mask.unsqueeze(1), scale_new, old_sc)
+                scales_flat.index_copy_(0, flat_idx, new_sc.to(scales_flat.dtype))
             else:
-                rows = torch.arange(row_cursor, row_cursor + count, device=device)
-                pages[page_ids, in_page, 0] = record_all.index_select(0, rows)
-                scales[page_ids, in_page] = scale_new.index_select(0, rows)
-            row_cursor += count
-
-        decode_all = (len(query) > 0 and all(count == 1 for count in query_lengths)
-                      and sum(query_lengths) == len(query))
+                bcols = torch.div(flat_idx, page_size, rounding_mode='floor')
+                icols = flat_idx % page_size
+                old_rec = pages[bcols, icols, 0]
+                new_rec = torch.where(live_mask.unsqueeze(1), record_all, old_rec)
+                pages[bcols, icols, 0] = new_rec
+                old_sc = scales[bcols, icols]
+                new_sc = torch.where(live_mask.unsqueeze(1), scale_new, old_sc)
+                scales[bcols, icols] = new_sc
+        else:
+            for request, (history, count) in enumerate(zip(history_lengths, query_lengths)):
+                if count <= 0:
+                    continue
+                if capturing:
+                    # Graph replay: history_lengths/query_lengths are baked at
+                    # capture time, but the fill kernel refreshes `positions`
+                    # every step, so it is the only valid source of the absolute
+                    # write positions.
+                    positions_abs = positions[row_cursor:row_cursor + count]
+                else:
+                    positions_abs = torch.arange(history, history + count, device=device, dtype=torch.long)
+                page_cols = torch.div(positions_abs, page_size, rounding_mode='floor')
+                page_ids = blocks[request, page_cols].long()
+                in_page = positions_abs % page_size
+                if pages_flat is not None:
+                    flat_idx = page_ids * page_size + in_page
+                    pages_flat.index_copy_(0, flat_idx, record_all[row_cursor:row_cursor + count])
+                    scales_flat.index_copy_(0, flat_idx, scale_new[row_cursor:row_cursor + count])
+                else:
+                    rows = torch.arange(row_cursor, row_cursor + count, device=device)
+                    pages[page_ids, in_page, 0] = record_all.index_select(0, rows)
+                    scales[page_ids, in_page] = scale_new.index_select(0, rows)
+                row_cursor += count
         if decode_all:
             # Extend the cross-step record-index cache once per step (first
             # layer of this metadata); later layers reuse the buffer.
@@ -576,8 +621,12 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
                 rec = pages[bcols, icols, 0]
                 sc = scales[bcols, icols]
             rec_f = rec.float()
+            # Zero masked lanes before the matmuls so uninitialised NaN/Inf
+            # cache rows cannot turn 0 * value into NaN through softmax.
+            rec_f = torch.where(valid_c.unsqueeze(-1), rec_f, torch.zeros_like(rec_f))
             rec_lat = rec_f[..., :rank]
             sc_t = sc.float().transpose(1, 2)  # [bt, heads, w]
+            sc_t = torch.where(valid_c.unsqueeze(1), sc_t, torch.zeros_like(sc_t))
             scores = torch.matmul(qa_lat[t0:t1], rec_lat.transpose(1, 2)) * sc_t
             scores = scores + torch.matmul(qa_pos[t0:t1], rec_f[..., rank:].transpose(1, 2))
             scores = scores * scale_factor
@@ -712,6 +761,10 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
                 page_ids = blocks[row, page_cols].long()
                 rec = pages[page_ids, in_page, 0].float()
                 sc = scales[page_ids, in_page].float()
+            # Masked lanes may point at uninitialised cache slots; zero them
+            # before the matmuls so 0 * NaN cannot leak through softmax.
+            rec = torch.where(live.unsqueeze(-1), rec, torch.zeros_like(rec))
+            sc = torch.where(live.unsqueeze(-1), sc, torch.zeros_like(sc))
             q_row = q_all[row]
             q_content = q_row[:, :qk_dim]
             q_pos = q_row[:, qk_dim:]

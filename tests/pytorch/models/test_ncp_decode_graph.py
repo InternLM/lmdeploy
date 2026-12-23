@@ -89,6 +89,7 @@ def test_decode_refills_captured_rows_and_pages(compact, active_concepts, reserv
     attention = Attention(24, 256, paged_prefill=True, num_splits=1, device='cuda')
     layer = SimpleNamespace(attention=attention, compact_cache=compact, _get_attention=lambda device: attention)
     layer.prepare_metadata = partial(NCPMLAttention.prepare_metadata, layer)
+    layer._compact_attention_metadata = partial(NCPMLAttention._compact_attention_metadata, layer)
     stack = SimpleNamespace(layers=[SimpleNamespace(attention=layer)] * 4, mla_attention=layer)
     rotary = SimpleNamespace(inv_freq=torch.ones(32, dtype=torch.float32, device='cuda'), mscale=1.0)
     model = SimpleNamespace(model=SimpleNamespace(encoder=stack, decoder=stack, predictor=stack), rotary=rotary)

@@ -15,26 +15,27 @@ _GELU_SCALE = 0.7071067811865476
 _CROSS_ROLES = 4
 
 
-def _tensor_version(tensor):
-    """Return tensor version counter, or ``None`` for inference tensors.
-
-    PyTorch inference-mode tensors (used during golden replay / inference) do not track a version counter and raise on
-    ``tensor._version`` access.
-    """
-    try:
-        return tensor._version
-    except RuntimeError:
-        return None
-
-
-def _cached_float(tensor, cache):
-    """Return a cached fp32 copy of ``tensor`` (aclnn cast dispatch saved); the
-    cache is invalidated whenever shape/dtype/device/version changes."""
+def _refresh_float_cache(tensor, cache):
+    """Refresh an owned fp32 copy, preserving captured pointers when
+    possible."""
     if (cache is not None and cache.shape == tensor.shape and cache.dtype == torch.float32
-            and cache.device == tensor.device
-            and _tensor_version(cache) == _tensor_version(tensor)):
+            and cache.device == tensor.device):
+        cache.copy_(tensor.detach())
         return cache
-    return tensor.detach().float()
+    return tensor.detach().to(dtype=torch.float32, copy=True)
+
+
+def _cached_float(tensor, cache, source):
+    """Return an owned fp32 copy of ``tensor`` and its source identity.
+
+    The source identity replaces version-counter checks: inference-mode tensors
+    do not expose reliable versions, and distinct parameters can both report
+    version zero. ``prepare_weights`` refreshes the cache in place on reload.
+    """
+    if (cache is not None and source is tensor and cache.shape == tensor.shape
+            and cache.dtype == torch.float32 and cache.device == tensor.device):
+        return cache, source
+    return tensor.detach().to(dtype=torch.float32, copy=True), tensor
 
 
 def _inv_rms(values: torch.Tensor, eps: float) -> torch.Tensor:
@@ -59,13 +60,17 @@ class DefaultSelfMuddImpl(SelfMuddImpl):
         self.spec = spec
         self._router_w1_f32 = None
         self._router_w2_f32 = None
+        self._router_w1_src = None
+        self._router_w2_src = None
 
     def supports_input_norm(self, current: torch.Tensor) -> bool:
         return False
 
     def prepare_weights(self, router_w1, router_w2):
-        self._router_w1_f32 = None
-        self._router_w2_f32 = None
+        self._router_w1_f32 = _refresh_float_cache(router_w1, self._router_w1_f32)
+        self._router_w2_f32 = _refresh_float_cache(router_w2, self._router_w2_f32)
+        self._router_w1_src = router_w1
+        self._router_w2_src = router_w2
 
     def forward(self, current: torch.Tensor, history: tuple[torch.Tensor, ...], weights: SelfMuddWeights,
                 decoding: bool = False, input_norm=None) -> MuddStreams:
@@ -87,8 +92,10 @@ class DefaultSelfMuddImpl(SelfMuddImpl):
         post_gain = post_gain.reshape(compute_streams, width).float()
 
         norm = ((x_f * _inv_rms(x_f, eps)) * router_gain).to(dtype)
-        self._router_w1_f32 = _cached_float(weights.router_w1, self._router_w1_f32)
-        self._router_w2_f32 = _cached_float(weights.router_w2, self._router_w2_f32)
+        self._router_w1_f32, self._router_w1_src = _cached_float(
+            weights.router_w1, self._router_w1_f32, self._router_w1_src)
+        self._router_w2_f32, self._router_w2_src = _cached_float(
+            weights.router_w2, self._router_w2_f32, self._router_w2_src)
         hidden = (norm.float() @ self._router_w1_f32.transpose(-1, -2)).to(dtype)
         hidden = _gelu(hidden.float()).to(dtype)
         scores = (hidden.float() @ self._router_w2_f32.transpose(-1, -2)).to(dtype).view(-1, compute_streams,
@@ -135,10 +142,14 @@ class DefaultCrossMuddImpl(CrossMuddImpl):
         self.spec = spec
         self._router_w1_f32 = None
         self._router_w2_f32 = None
+        self._router_w1_src = None
+        self._router_w2_src = None
 
     def prepare_weights(self, router_w1, router_w2):
-        self._router_w1_f32 = None
-        self._router_w2_f32 = None
+        self._router_w1_f32 = _refresh_float_cache(router_w1, self._router_w1_f32)
+        self._router_w2_f32 = _refresh_float_cache(router_w2, self._router_w2_f32)
+        self._router_w1_src = router_w1
+        self._router_w2_src = router_w2
 
     def inverse_rms(self, rows: torch.Tensor) -> torch.Tensor:
         return _inv_rms(rows.float(), self.spec.eps).to(rows.dtype)
@@ -161,8 +172,10 @@ class DefaultCrossMuddImpl(CrossMuddImpl):
         post_gain = _gain(weights.post_gain, weights.post_norm).reshape(_CROSS_ROLES, width).float()
 
         norm = ((x.float() * reciprocal.float()) * router_gain).to(dtype)
-        self._router_w1_f32 = _cached_float(weights.router_w1, self._router_w1_f32)
-        self._router_w2_f32 = _cached_float(weights.router_w2, self._router_w2_f32)
+        self._router_w1_f32, self._router_w1_src = _cached_float(
+            weights.router_w1, self._router_w1_f32, self._router_w1_src)
+        self._router_w2_f32, self._router_w2_src = _cached_float(
+            weights.router_w2, self._router_w2_f32, self._router_w2_src)
         hidden = (norm.float() @ self._router_w1_f32.transpose(-1, -2)).to(dtype)
         hidden = _gelu(hidden.float()).to(dtype)
         scores = (hidden.float() @ self._router_w2_f32.transpose(-1, -2)).to(dtype).view(-1, _CROSS_ROLES, num_sources)
