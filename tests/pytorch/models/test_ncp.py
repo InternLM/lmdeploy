@@ -13,6 +13,7 @@ from safetensors.torch import save_file
 
 from lmdeploy.hf_configs import config_from_pretrained
 from lmdeploy.hf_configs.configuration_ncp import NCPQwen35Config, NCPQwen35V4Config
+from lmdeploy.hf_configs.configuration_sage_ncp import SageNCPConfig
 from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
 from lmdeploy.pytorch.model_inputs import BuildModelContext
 from lmdeploy.pytorch.models.ncp import NCPForCausalLM
@@ -133,30 +134,43 @@ def test_registry_structure_and_config():
     assert isinstance(make_model(config, device='meta'), NCPForCausalLM)
 
 
-@pytest.mark.parametrize(('config_cls', 'architecture'), [
-    (NCPQwen35Config, 'SageNCPForCausalLM'),
-    (NCPQwen35V4Config, 'NCPQwen35V4ForCausalLM'),
-    (NCPQwen35V4Config, 'SageNCPForCausalLM'),
+@pytest.mark.parametrize(('config_cls', 'architecture', 'window'), [
+    (SageNCPConfig, 'SageNCPForCausalLM', 8192),
+    (SageNCPConfig, 'SageNCPForCausalLM', 262144),
+    (NCPQwen35Config, 'NCPQwen35V3ForCausalLM', 8192),
+    (NCPQwen35Config, 'SageNCPForCausalLM', 8192),
+    (NCPQwen35V4Config, 'NCPQwen35V4ForCausalLM', 262144),
+    (NCPQwen35V4Config, 'SageNCPForCausalLM', 262144),
 ])
-def test_ncp_checkpoint_registration(tmp_path, config_cls, architecture):
-    # Released Sage checkpoints share an architecture name but retain their original model_type.
+@pytest.mark.parametrize('with_auto_map', [True, False])
+def test_ncp_checkpoint_registration(tmp_path, config_cls, architecture, window, with_auto_map):
     values = make_config().to_dict()
-    if config_cls is NCPQwen35Config:
-        values.update(max_position_embeddings=8192, rope_parameters=None)
-    module = 'sage_ncp' if architecture == 'SageNCPForCausalLM' else 'ncp_qwen35_v4'
-    auto_map = dict(AutoConfig=f'configuration_{module}.{architecture.removesuffix("ForCausalLM")}Config',
-                    AutoModelForCausalLM=f'modeling_{module}.{architecture}')
-    values.update(model_type=config_cls.model_type, architectures=[architecture], auto_map=auto_map)
+    values.update(model_type=config_cls.model_type, architectures=[architecture], max_position_embeddings=window)
+    if window == 8192:
+        values.pop('rope_parameters')
+    if with_auto_map:
+        module = 'sage_ncp' if architecture == 'SageNCPForCausalLM' else config_cls.model_type
+        values['auto_map'] = dict(AutoConfig=f'configuration_{module}.{architecture.removesuffix("ForCausalLM")}Config',
+                                  AutoModelForCausalLM=f'modeling_{module}.{architecture}')
+    else:
+        values.pop('auto_map')
     (tmp_path / 'config.json').write_text(json.dumps(values))
     config = config_from_pretrained(str(tmp_path), trust_remote_code=False)
     assert type(config) is config_cls
     assert config.model_type == values['model_type']
+    assert config.to_dict()['model_type'] == values['model_type']
     cfg = AutoModelConfigBuilder.build(config)
-    assert cfg.max_supported_session_len == values['max_position_embeddings']
+    assert cfg.max_supported_session_len == window
     assert cfg.decode_phase_period == 4
     assert isinstance(make_model(config, device='meta'), NCPForCausalLM)
-    config.auto_map = {}
-    assert isinstance(make_model(config, device='meta'), NCPForCausalLM)
+
+
+def test_sage_ncp_rotary_parameters():
+    config = SageNCPConfig(rotary_base=500000.)
+    assert config.model_type == 'sage_ncp'
+    assert config.rope_parameters['rope_theta'] == config.rotary_base
+    with pytest.raises(ValueError, match='disagree'):
+        SageNCPConfig(rope_parameters={'rope_type': 'default'}, rope_scaling={'rope_type': 'yarn'})
 
 
 def test_v4_requires_explicit_yarn():

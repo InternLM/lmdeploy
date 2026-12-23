@@ -6,6 +6,9 @@ from transformers import AutoConfig
 from lmdeploy.utils import get_logger
 
 from .configuration_ncp import NCP_CONFIG_CLASSES
+from .configuration_sage_ncp import SageNCPConfig
+
+NCP_CONFIG_CLASSES[SageNCPConfig.model_type] = SageNCPConfig
 
 logger = get_logger('lmdeploy')
 

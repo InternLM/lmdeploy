@@ -6,27 +6,36 @@ uses a single H200. For installation, Python inference and serving, see the
 
 ## Supported checkpoints
 
-Point LMDeploy at the original directory containing `config.json`, the tokenizer
-and all weight shards. The checkpoint determines the context window.
+Use the checkpoint directory containing `config.json`, the tokenizer and all
+weight shards. All three Sage-NCP checkpoints share the following fields in
+`config.json`:
 
-| Checkpoint                         | `model_type`    | Positional encoding | Maximum session length |
-| ---------------------------------- | --------------- | ------------------- | ---------------------: |
-| `Sage-NCP-Preview-9B-Base`         | `ncp_qwen35_v3` | Standard RoPE       |                  8,192 |
-| `Sage-NCP-Preview-9B-Base-Long`    | `ncp_qwen35_v4` | YaRN, factor 32     |                262,144 |
-| `Sage-NCP-Preview-9B-Base-Agentic` | `ncp_qwen35_v4` | YaRN, factor 32     |                262,144 |
+```json
+{
+  "model_type": "sage_ncp",
+  "architectures": ["SageNCPForCausalLM"]
+}
+```
 
-LMDeploy recognizes `SageNCPForCausalLM`, `NCPQwen35V3ForCausalLM` and
-`NCPQwen35V4ForCausalLM`. It resolves `auto_map.AutoModelForCausalLM` first
-when present and otherwise reads `architectures`. All three names use the same
-`NCPForCausalLM` implementation. Keep the original `model_type` and architecture
-names. The built-in mappings work without `custom_module_map` or manual registration.
+LMDeploy reads the context window and position encoding from the checkpoint.
+
+| Checkpoint                         | Positional encoding | Maximum session length |
+| ---------------------------------- | ------------------- | ---------------------: |
+| `Sage-NCP-Preview-9B-Base`         | Standard RoPE       |                  8,192 |
+| `Sage-NCP-Preview-9B-Base-Long`    | YaRN, factor 32     |                262,144 |
+| `Sage-NCP-Preview-9B-Base-Agentic` | YaRN, factor 32     |                262,144 |
+
+If `auto_map.AutoModelForCausalLM` is present, LMDeploy resolves it before
+`architectures`. For Sage-NCP, its value should point to
+`modeling_sage_ncp.SageNCPForCausalLM`. Both paths use the built-in NCP
+implementation. Earlier checkpoints still load with their original identifiers.
+No `custom_module_map` or manual registration is required.
 
 The 8K Base model can omit both `rope_parameters` and `rope_scaling`.
-LMDeploy uses the checkpoint's rotary base for standard RoPE. V4 requires explicit
-YaRN settings with an original window of 8,192 and a factor of 32. Earlier V3
-checkpoints with the same 256K YaRN settings are also supported. If both RoPE
-fields are populated, they must agree. LMDeploy validates the rotary base,
-64 rotary dimensions and 32 FP32 frequencies used by MLA.
+LMDeploy uses the checkpoint's rotary base for standard RoPE. The 256K models
+require explicit YaRN settings (original window 8,192, factor 32). If both
+RoPE fields are populated, they must agree. LMDeploy validates the
+rotary base, 64 rotary dimensions and 32 FP32 frequencies used by MLA.
 
 ## Run a checkpoint
 

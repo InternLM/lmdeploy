@@ -19,7 +19,9 @@ ______________________________________________________________________
 
 ## Sage-NCP 9B 推理
 
-单卡 CUDA 推理使用 PyTorch 后端，模型权重为 BF16，GDN 递归状态默认为 FP32。以下命令适用于 **Base**（8K，标准 RoPE）、**Base-Long** 和 **Base-Agentic**（256K，YaRN）。LMDeploy 从 `config.json` 自动读取模型架构和上下文窗口，直接使用包含权重和 tokenizer 的原始模型目录即可。
+请使用包含权重、tokenizer 和 `config.json` 的模型目录。Sage-NCP 的 `model_type` 为 `sage_ncp`，模型架构为 `SageNCPForCausalLM`。LMDeploy 从配置中读取上下文窗口和 RoPE 参数。以下示例适用于 **Base**（8K，标准 RoPE）、**Base-Long** 和 **Base-Agentic**（256K，YaRN）。旧版模型仍可直接加载，无需修改配置。
+
+单卡 CUDA 推理使用 PyTorch 后端，模型权重为 BF16，GDN 递归状态默认为 FP32。
 
 1. 在 CUDA 环境中，从本分支的仓库根目录安装 LMDeploy：
 

@@ -19,7 +19,9 @@ ______________________________________________________________________
 
 ## Sage-NCP 9B inference
 
-On a single CUDA GPU, the PyTorch backend uses BF16 weights and stores the GDN recurrent state in FP32 by default. The same commands work with **Base** (8K, standard RoPE), **Base-Long** and **Base-Agentic** (256K, YaRN). LMDeploy reads the architecture and context window from `config.json`. Use the original checkpoint directory with its weights and tokenizer.
+Use the checkpoint directory containing the weights, tokenizer and `config.json`. Sage-NCP checkpoints use `model_type` = `sage_ncp` and the `SageNCPForCausalLM` architecture. LMDeploy reads the context window and RoPE settings from the checkpoint. The examples below work with **Base** (8K, standard RoPE), **Base-Long** and **Base-Agentic** (256K, YaRN). Earlier checkpoints remain supported without edits.
+
+On a single CUDA GPU, the PyTorch backend uses BF16 weights and stores the GDN recurrent state in FP32 by default.
 
 1. In your CUDA environment, install LMDeploy from the root of this branch:
 
