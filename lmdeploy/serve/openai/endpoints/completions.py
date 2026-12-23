@@ -147,6 +147,21 @@ def _build_reasoning_counters(reasoning_tags, prepared_requests):
     ]
 
 
+def _is_token_ids(value: object) -> bool:
+    return (isinstance(value, list) and bool(value)
+            and all(isinstance(tok, int) and not isinstance(tok, bool) for tok in value))
+
+
+def _normalize_prompts(prompt) -> tuple[list[str | list[int]], bool]:
+    if isinstance(prompt, str) or _is_token_ids(prompt):
+        return [prompt], True
+    if isinstance(prompt, list) and prompt and (
+            all(isinstance(item, str) for item in prompt)
+            or all(_is_token_ids(item) for item in prompt)):
+        return prompt, False
+    return [], False
+
+
 def check_request(request: CompletionRequest, server_context) -> str:
     engine_config = server_context.engine_config
     session_manager = server_context.session_manager
@@ -160,6 +175,10 @@ def check_request(request: CompletionRequest, server_context) -> str:
             return 'logprobs must be non-negative when logprobs_mode is enabled in engine configuration.'
     except AttributeError:
         pass
+
+    if not _normalize_prompts(request.prompt)[0]:
+        return ('The prompt must be a str, a non-empty list[str], '
+                'a non-empty list[int], or a non-empty list[list[int]].')
 
     if session_manager.has(request.session_id):
         return f'The session_id {request.session_id!r} is occupied.'
@@ -241,6 +260,7 @@ def register(router: APIRouter, server_context) -> None:
                                            check_request)
         if error_check_ret is not None:
             return error_check_ret
+        request.prompt, use_request_session = _normalize_prompts(request.prompt)
         json_request = await raw_request.json()
         try:
             pd_options = parse_pd_request(json_request, server_context.async_engine, allow_legacy=True)
@@ -264,13 +284,8 @@ def register(router: APIRouter, server_context) -> None:
             adapter_name = model_name  # got a adapter name
         request_id = str(request.session_id)
         created_time = int(time.time())
-        sessions = []
-        if isinstance(request.prompt, str):
-            request.prompt = [request.prompt]
-            sessions.append(server_context.create_session(request.session_id))
-        elif isinstance(request.prompt, list):
-            for _ in request.prompt:
-                sessions.append(server_context.create_session())
+        sessions = ([server_context.create_session(request.session_id)] if use_request_session
+                    else [server_context.create_session() for _ in request.prompt])
         if isinstance(request.stop, str):
             request.stop = [request.stop]
 
@@ -282,9 +297,10 @@ def register(router: APIRouter, server_context) -> None:
             **pd_options,
         )
         prepared_requests = await asyncio.gather(*[
-            server_context.async_engine.preprocess(prompt if input_ids is None else None,
+            server_context.async_engine.preprocess(prompt if input_ids is None and isinstance(prompt, str) else None,
                                                    session,
-                                                   input_ids=input_ids,
+                                                   input_ids=(prompt if input_ids is None and isinstance(prompt, list)
+                                                              else input_ids),
                                                    gen_config=gen_config,
                                                    do_preprocess=False,
                                                    adapter_name=adapter_name,
