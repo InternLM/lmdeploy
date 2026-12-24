@@ -14,8 +14,12 @@ class StoreMetrics(EngineMetrics):
         self.pending = {}
         if config.is_kv_consumer:
             self.pending.update(query=0, load=0)
+            for reason in ('io_or_validation', 'invalid_routes'):
+                self.inc('mooncake_store_fallback_total', 0, reason=reason)
         if config.is_kv_producer:
             self.pending['save'] = 0
+            for reason in ('snapshot_slot', 'interval_credit', 'interval_unit', 'credit'):
+                self.inc('mooncake_store_save_skipped_total', 0, reason=reason)
         for action in self.pending:
             self.inc('mooncake_store_submitted_total', 0, action=action)
             self.set('mooncake_store_inflight', 0, action=action)
@@ -83,7 +87,11 @@ class StoreWorkerMetrics(EngineMetrics):
                 self.inc('mooncake_store_operation_total', 0, operation=operation, status=status)
             for kind in ('keys', 'failed_keys'):
                 self.inc(f'mooncake_store_operation_{kind}_total', 0, operation=operation)
-            if not operation.endswith('_exists'):
+            for reason in ('timeout', 'exception', 'invalid_reply', 'mixed', 'key_error'):
+                self.inc('mooncake_store_call_errors_total', 0, operation=operation, reason=reason)
+            if operation.endswith('_exists'):
+                self.inc('mooncake_store_existing_keys_total', 0, operation=operation)
+            else:
                 self.inc('mooncake_store_operation_bytes_total', 0, operation=operation)
             for code in (*_CODES, 'short_read', 'size_mismatch', 'other_negative', 'invalid_reply'):
                 self.inc('mooncake_store_key_errors_total', 0, operation=operation, code=str(code))

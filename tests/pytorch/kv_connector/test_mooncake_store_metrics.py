@@ -19,6 +19,18 @@ def samples(metrics):
     return {(name.removeprefix('mooncake_store_'), *dict(labels).values()): values[0] for name, labels, values in rows}
 
 
+def test_producer_only_seeds_applicable_counters():
+    config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_producer')
+    physical = samples(StoreWorkerMetrics(config))
+    logical = samples(StoreMetrics(config))
+    assert physical['call_errors_total', 'save_put', 'exception'] == 0
+    assert physical['existing_keys_total', 'save_exists'] == 0
+    assert ('operation_total', 'lookup_exists', 'ok') not in physical
+    assert logical['save_skipped_total', 'credit'] == 0
+    assert ('fallback_total', 'invalid_routes') not in logical
+    assert ('submitted_total', 'load') not in logical
+
+
 def test_partial_batch_with_negative_codes_and_short_reads(config):
     metrics = StoreWorkerMetrics(config)
     sizes = [[2, 6]] * 8

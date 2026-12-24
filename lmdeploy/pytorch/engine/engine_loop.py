@@ -1122,6 +1122,7 @@ class EngineLoop:
     async def _transfer_metrics_loop(self):
         """Collect even on idle workers and lookup misses without a subsequent forward."""
         metrics = self.scheduler.metrics
+        metrics.inc('transfer_metrics_poll_failures_total', 0)
         while not self.stop_event.is_set():
             try:
                 results = await asyncio.wait_for(self.executor.get_transfer_metrics(), timeout=5.)

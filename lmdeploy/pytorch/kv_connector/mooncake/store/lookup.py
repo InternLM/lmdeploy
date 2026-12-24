@@ -11,6 +11,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
@@ -266,14 +267,15 @@ class _LookupQuery:
             self.operation.finish('cancel')
         self.future.cancel()
 
-    def completed(self, future):
+    @staticmethod
+    def completed(operation, future):
         if future.cancelled():
             outcome = 'cancel'
         elif isinstance(future.exception(), (TimeoutError, zmq.Again)):
             outcome = 'timeout'
         else:
             outcome = 'error' if future.exception() is not None else 'success'
-        self.operation.finish(outcome)
+        operation.finish(outcome)
 
 
 class LookupKeyClient:
@@ -399,7 +401,8 @@ class LookupKeyClient:
             query = _LookupQuery(future, submitted_at=time.monotonic(), operation=operation)
             self.queries[req_id] = query
             if operation:
-                future.add_done_callback(query.completed)
+                # Avoid a Future -> bound callback -> query -> Future cycle.
+                future.add_done_callback(partial(_LookupQuery.completed, operation))
 
     def lookup(
         self,
