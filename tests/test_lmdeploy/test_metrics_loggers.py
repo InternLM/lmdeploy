@@ -279,7 +279,7 @@ def test_missing_schedule_does_not_poison_latency(pd_import):
     assert _get_sample_value('lmdeploy:request_prompt_tokens_sum', {}) == 8
     invalid = prometheus_client.REGISTRY.get_sample_value('lmdeploy:request_timing_invalid_total', dict(
         model_name='test-model', engine='0', phase='queue', reason='missing'))
-    assert invalid == (None if pd_import else 1)
+    assert invalid == (0 if pd_import else 1)
 
 
 def test_phase_validation_and_short_queue_buckets():
@@ -303,6 +303,12 @@ def test_handle_wait_and_generation_outcomes(monkeypatch):
     monkeypatch.setattr(processor, 'stat_loggers', [logger])
     monkeypatch.setattr(processor, 'enable_metrics', True)
     monkeypatch.setattr(processor, 'scheduler_stats', SchedulerStats())
+    for serving in (True, False):
+        processor.set_serving(serving)
+        assert _get_sample_value('lmdeploy:serving', {}) == int(serving)
+    assert _get_sample_value('lmdeploy:metrics_update_failures_total', {'stage': 'schedule'}) == 0
+    processor.record_failure('schedule')
+    assert _get_sample_value('lmdeploy:metrics_update_failures_total', {'stage': 'schedule'}) == 1
     with processor.handle_wait():
         assert _get_sample_value('lmdeploy:api_handle_waiters', {}) == 1
     with pytest.raises(asyncio.CancelledError), processor.handle_wait():

@@ -30,6 +30,10 @@ class MetricsProcessor:
             from .loggers import PrometheusStatLogger
             return next((log for log in self.stat_loggers if isinstance(log, PrometheusStatLogger)), None)
 
+    def set_serving(self, serving: bool):
+        if log := self._prometheus():
+            log.serving.set(int(serving))
+
     def record_failure(self, stage):
         log = self._prometheus()
         if log:

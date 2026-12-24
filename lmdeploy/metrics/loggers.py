@@ -211,6 +211,10 @@ class PrometheusStatLogger(StatLoggerBase):
             labelnames).labels(*labelvalues)
         self.metrics_failures = prometheus_client.Counter(
             'lmdeploy:metrics_update_failures_total', 'Failed metrics updates.', labelnames + ['stage'])
+        for stage in ('schedule', 'output'):
+            self.metrics_failures.labels(*labelvalues, stage)
+        self.serving = prometheus_client.Gauge(
+            'lmdeploy:serving', 'Worker is neither sleeping nor draining.', labelnames).labels(*labelvalues)
         self.gauge_scheduler_last_update = prometheus_client.Gauge(
             name='lmdeploy:scheduler_last_update_timestamp_seconds',
             documentation='Unix timestamp of the last scheduler metrics update; zero until the first update.',
@@ -489,6 +493,12 @@ class PrometheusStatLogger(StatLoggerBase):
         self.skipped_tpot = prometheus_client.Counter(
             'lmdeploy:request_tpot_skipped_total', 'Completed requests without a measurable native TPOT.',
             labelnames + ['reason'])
+        for phase in ('e2e', 'queue', 'prefill', 'inference', 'decode'):
+            for reason in ('missing', 'reversed', 'nonfinite'):
+                self.invalid_timing.labels(*labelvalues, phase, reason)
+        self.invalid_timing.labels(*labelvalues, 'ttft', 'invalid')
+        for reason in ('too_short', 'invalid_time', 'missing_boundary'):
+            self.skipped_tpot.labels(*labelvalues, reason)
         self.histogram_queue_time_request = \
             prometheus_client.Histogram(
                 name='lmdeploy:request_queue_time_seconds',

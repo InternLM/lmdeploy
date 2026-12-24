@@ -247,6 +247,8 @@ def create_lifespan_handler(backend_config: PytorchEngineConfig
 
                         # periodically update schedule metrics, as they change less frequently than iteration stats
                         try:
+                            serving = not async_engine.is_sleeping and not context.draining.is_set()
+                            metrics_processor.set_serving(serving)
                             schedule_metrics = await async_engine.get_schedule_metrics()
                             await metrics_processor.update_schedule_stats(schedule_metrics)
                             await async_engine.do_log_stats()
