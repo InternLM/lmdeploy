@@ -39,6 +39,7 @@ def test_partial_batch_with_negative_codes_and_short_reads(config):
     data = samples(metrics)
     assert data['operation_total', 'load_get', 'partial_failure'] == 1
     assert data['operation_bytes_total', 'load_get'] == 48
+    assert data['operation_successful_keys_total', 'load_get'] == 6
     assert data['operation_failed_keys_total', 'load_get'] == 2
     assert data['key_errors_total', 'load_get', '-704'] == 1
     assert data['key_errors_total', 'load_get', 'short_read'] == 1
@@ -62,6 +63,8 @@ def test_misses_and_malformed_responses_are_distinct(config):
     for status in ('ok', 'partial_failure', 'error', 'timeout'):
         assert data['operation_total', 'lookup_exists', status] == 1
     assert data['operation_failed_keys_total', 'lookup_exists'] == 1
+    # Neither a batch exception nor a truncated reply establishes any per-key success.
+    assert data['operation_successful_keys_total', 'lookup_exists'] == 3
     assert data['operation_failed_keys_total', 'save_exists'] == 2
     assert data['operation_bytes_total', 'save_put'] == 16
     assert data['key_errors_total', 'save_put', 'other_negative'] == 1

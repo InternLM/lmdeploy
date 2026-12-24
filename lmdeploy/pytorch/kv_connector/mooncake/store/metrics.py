@@ -85,7 +85,7 @@ class StoreWorkerMetrics(EngineMetrics):
         for operation in operations:
             for status in ('ok', 'partial_failure', 'error', 'timeout'):
                 self.inc('mooncake_store_operation_total', 0, operation=operation, status=status)
-            for kind in ('keys', 'failed_keys'):
+            for kind in ('keys', 'failed_keys', 'successful_keys'):
                 self.inc(f'mooncake_store_operation_{kind}_total', 0, operation=operation)
             for reason in ('timeout', 'exception', 'invalid_reply', 'mixed', 'key_error'):
                 self.inc('mooncake_store_call_errors_total', 0, operation=operation, reason=reason)
@@ -136,6 +136,8 @@ class StoreWorkerMetrics(EngineMetrics):
             self.inc('mooncake_store_operation_total', operation=op, status=status)
             self.inc('mooncake_store_operation_keys_total', count, operation=op)
             self.inc('mooncake_store_operation_failed_keys_total', failed, operation=op)
+            if error is None and results is not None and len(results) == count:
+                self.inc('mooncake_store_operation_successful_keys_total', count - failed, operation=op)
             if op.endswith('_exists'):
                 self.inc('mooncake_store_existing_keys_total', exists, operation=op)
             else:
