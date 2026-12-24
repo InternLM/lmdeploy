@@ -73,8 +73,13 @@ def test_failed_dispatch_does_not_claim_completed_prefill(monkeypatch, error):
     maker.executor = NS(forward_async=AsyncMock(side_effect=error('executor unavailable')))
     maker.do_prefill = lambda: True
     maker._make_forward_inputs = lambda *args: dict(running=[seq], inputs=inputs, delta=None, cache_inputs=None)
-    with pytest.raises(error, match='executor unavailable'):
-        asyncio.run(maker.send_next_inputs())
+
+    async def dispatch():
+        # Python 3.10 can discard the cancellation message at the asyncio.run boundary.
+        with pytest.raises(error, match='executor unavailable'):
+            await maker.send_next_inputs()
+
+    asyncio.run(dispatch())
     assert state.summary is None
     assert state.chunks == 0
     assert state.pending == 0
@@ -182,7 +187,8 @@ def test_prefetched_decode_preemption_keeps_accounting_until_output_accepted(mon
 
 @pytest.mark.parametrize('enabled', [False, True])
 @pytest.mark.parametrize('terminal', [False, True])
-def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, terminal):
+@pytest.mark.parametrize('metrics_enabled', [False, True])
+def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, terminal, metrics_enabled):
     monkeypatch.setattr('lmdeploy.pytorch.engine.engine_loop.TRACE_ENABLED', enabled)
     seq = NS(status=MessageStatus.RUNNING, num_token_ids=1, generated_ids=[1], session_id=7,
              input_start_pos=0, input_end_pos=96, cached_tokens=16, remote_prefill_cached_tokens=None,
@@ -200,13 +206,14 @@ def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, term
             seq.status = MessageStatus.STOPPED
 
     loop = EngineLoop.__new__(EngineLoop)
-    loop.config = NS(num_speculative_tokens=None)
+    loop.config = NS(num_speculative_tokens=None, enable_metrics=metrics_enabled)
     loop.seq_strategy = NS(update_running=update_running)
     loop.scheduler = NS(cache_routed_experts=lambda seqs: None)
     native_output = BatchedOutputs(next_token_ids=torch.tensor([1]), stopped=torch.tensor([terminal]),
                                    new_token_timestamp=10)
     output = loop._make_infer_outputs(native_output, [seq], None, None)[7]
     metrics = pickle.loads(pickle.dumps(output.req_metrics))
+    assert metrics.first_token_timestamp == (10 if enabled or metrics_enabled else 0)
     assert metrics.prefill is None
     assert 'prefill' not in vars(metrics)
     if enabled:

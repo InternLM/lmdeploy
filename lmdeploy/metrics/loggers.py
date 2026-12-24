@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # adapted from: https://github.com/vllm-project/vllm/blob/main/vllm/v1/metrics/loggers.py
 
+import math
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime
@@ -300,7 +301,7 @@ class PrometheusStatLogger(StatLoggerBase):
             documentation='Number of accepted speculative decoding tokens per draft position.',
             labelnames=labelnames + ['position'])
         self.counter_spec_decode_num_accepted_tokens_per_pos: dict[int, prometheus_client.Counter] = {}
-        self.spec_decode_labelvalues = labelvalues
+        self.labelvalues = labelvalues
 
         self.gauge_spec_decode_mean_accept_rate = prometheus_client.Gauge(
             name='lmdeploy:spec_decode_mean_accept_rate',
@@ -401,7 +402,7 @@ class PrometheusStatLogger(StatLoggerBase):
         self.histogram_time_per_output_token = \
             prometheus_client.Histogram(
                 name='lmdeploy:time_per_output_token_seconds',
-                documentation='Histogram of time per output token in seconds.',
+                documentation='Seconds per new token per non-first output, weighted equally per output.',
                 buckets=[
                     0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5,
                     0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0
@@ -411,12 +412,29 @@ class PrometheusStatLogger(StatLoggerBase):
         self.histogram_iter_token_latency = \
             prometheus_client.Histogram(
                 name='lmdeploy:iter_token_latency',
-                documentation='Histogram of inter-token latency',
+                documentation='Seconds between consecutive nonempty engine outputs of a request.',
                 buckets=[
                     0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5,
                     0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0
                 ],
                 labelnames=labelnames).labels(*labelvalues)
+
+        self.histogram_request_tpot = prometheus_client.Histogram(
+            name='lmdeploy:request_tpot_seconds',
+            documentation='First-to-last engine output seconds per token after the first, once per completed request.',
+            buckets=[0.001, 0.002, 0.004, 0.006, 0.008, 0.009, 0.010, 0.011, 0.012, 0.013, 0.014, 0.015,
+                     0.016, 0.018, 0.020, 0.025, 0.030, 0.040, 0.050, 0.075, 0.1, 0.2, 0.5, 1., 2., 5., 10., 30., 80.],
+            labelnames=labelnames).labels(*labelvalues)
+        # Count both sides on exactly the same eligible requests. In particular,
+        # scoring-only requests must not subtract a token from the denominator.
+        self.counter_tpot_seconds = prometheus_client.Counter(
+            name='lmdeploy:request_tpot_decode_seconds_total',
+            documentation='Total native first-to-last seconds for requests with measurable TPOT.',
+            labelnames=labelnames).labels(*labelvalues)
+        self.counter_tpot_tokens = prometheus_client.Counter(
+            name='lmdeploy:request_tpot_tokens_total',
+            documentation='Generated tokens after the first for requests with measurable TPOT.',
+            labelnames=labelnames).labels(*labelvalues)
 
         request_latency_buckets = [
             0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 60.0, 120.0, 240.0, 480.0,
@@ -428,11 +446,17 @@ class PrometheusStatLogger(StatLoggerBase):
                 documentation='Histogram of e2e request latency in seconds.',
                 buckets=request_latency_buckets,
                 labelnames=labelnames).labels(*labelvalues)
+        self.invalid_timing = prometheus_client.Counter(
+            'lmdeploy:request_timing_invalid_total', 'Omitted timing samples by phase and reason.',
+            labelnames + ['phase', 'reason'])
+        self.skipped_tpot = prometheus_client.Counter(
+            'lmdeploy:request_tpot_skipped_total', 'Completed requests without a measurable native TPOT.',
+            labelnames + ['reason'])
         self.histogram_queue_time_request = \
             prometheus_client.Histogram(
                 name='lmdeploy:request_queue_time_seconds',
                 documentation='Histogram of time spent in WAITING phase for request.',
-                buckets=request_latency_buckets,
+                buckets=[.001, .002, .005, .01, .02, .05, .1, .2, *request_latency_buckets],
                 labelnames=labelnames).labels(*labelvalues)
         self.histogram_inference_time_request = \
             prometheus_client.Histogram(
@@ -496,22 +520,51 @@ class PrometheusStatLogger(StatLoggerBase):
         self.counter_generation_tokens.inc(stats.new_generation_tokens)
         self.histogram_iteration_tokens.observe(stats.prompt_tokens + stats.new_generation_tokens)
 
-        if stats.ttft:
-            self.histogram_time_to_first_token.observe(stats.ttft)
+        if stats.ttft is not None:
+            if math.isfinite(stats.ttft) and stats.ttft >= 0:
+                self.histogram_time_to_first_token.observe(stats.ttft)
+            else:
+                self.invalid_timing.labels(*self.labelvalues, 'ttft', 'invalid').inc()
 
-        if stats.tpot:
+        if stats.tpot is not None:
             self.histogram_time_per_output_token.observe(stats.tpot)
 
-        if stats.itl:
+        if stats.itl is not None:
             self.histogram_iter_token_latency.observe(stats.itl)
+
+    def _observe_interval(self, histogram, phase, start, end):
+        if not math.isfinite(start) or not math.isfinite(end):
+            reason = 'nonfinite'
+        elif start <= 0 or end <= 0:
+            reason = 'missing'
+        elif end < start:
+            reason = 'reversed'
+        else:
+            histogram.observe(end - start)
+            return
+        self.invalid_timing.labels(*self.labelvalues, phase, reason).inc()
 
     def record_finish(self, stats: RequestStats) -> None:
         self.counter_request_success[stats.finish_reason].inc()
-        self.histogram_e2e_time_request.observe(stats.e2e_latency)
-        self.histogram_queue_time_request.observe(stats.queued_time_interval)
-        self.histogram_prefill_time_request.observe(stats.prefill_time_interval)
-        self.histogram_inference_time_request.observe(stats.inference_time_interval)
-        self.histogram_decode_time_request.observe(stats.decode_time_interval)
+        self._observe_interval(self.histogram_e2e_time_request, 'e2e', stats.arrival_time, stats.finish_time)
+        # An imported prompt bypasses local prefill admission, even if replay later emits SCHEDULED.
+        if not stats.pd_import:
+            self._observe_interval(self.histogram_queue_time_request, 'queue', stats.queued_time, stats.scheduled_time)
+            self._observe_interval(self.histogram_prefill_time_request, 'prefill', stats.scheduled_time,
+                                   stats.first_token_time)
+            self._observe_interval(self.histogram_inference_time_request, 'inference', stats.scheduled_time,
+                                   stats.finish_time)
+        self._observe_interval(self.histogram_decode_time_request, 'decode', stats.first_token_time, stats.finish_time)
+        interval = stats.token_generation_interval
+        if interval is not None:
+            tokens = stats.generation_tokens - 1
+            self.histogram_request_tpot.observe(interval / tokens)
+            self.counter_tpot_seconds.inc(interval)
+            self.counter_tpot_tokens.inc(tokens)
+        else:
+            reason = ('too_short' if stats.generation_tokens < 2 else
+                      'invalid_time' if stats.invalid_token_time else 'missing_boundary')
+            self.skipped_tpot.labels(*self.labelvalues, reason).inc()
         self.histogram_num_prompt_tokens_request.observe(stats.prompt_tokens)
         self.histogram_num_generation_tokens_request.observe(stats.generation_tokens)
         self.histogram_num_cached_tokens_request.observe(stats.cached_tokens)
@@ -544,7 +597,7 @@ class PrometheusStatLogger(StatLoggerBase):
         for pos, num_accepted_tokens in enumerate(stats.num_accepted_tokens_per_pos):
             num_accepted_tokens = float(num_accepted_tokens)
             if pos not in self.counter_spec_decode_num_accepted_tokens_per_pos:
-                labelvalues = self.spec_decode_labelvalues + [str(pos)]
+                labelvalues = self.labelvalues + [str(pos)]
                 counter = self.counter_spec_decode_num_accepted_tokens_per_pos_base.labels(*labelvalues)
                 self.counter_spec_decode_num_accepted_tokens_per_pos[pos] = counter
                 gauge = self.gauge_spec_decode_per_position_accept_rate_base.labels(*labelvalues)
