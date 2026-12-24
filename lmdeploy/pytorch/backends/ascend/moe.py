@@ -243,7 +243,13 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
                     topk_weights[1] = topk_weights[0]
                     sp_valid_tokens = 2
                 active_mask = torch.arange(hidden_states.size(0), device=hidden_states.device) < sp_valid_tokens
-            moe_metadata = replace(moe_metadata, tp_size=1, tp_rank=0, pad_size=0, x_active_mask=active_mask)
+            # SP shards only the local DP replica. All EP ranks must still
+            # choose the same capacity (and hence the same DFC/MEGA path).
+            # moe_prepare masks this padding and moe_finalize removes it.
+            tp = moe_metadata.tp_size
+            capacity = max(2, (moe_metadata.max_tokens_across_dp + tp - 1) // tp)
+            pad = max(0, capacity - hidden_states.size(0)) if mc2_like else 0
+            moe_metadata = replace(moe_metadata, tp_size=1, tp_rank=0, pad_size=pad, x_active_mask=active_mask)
         moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
         if self.use_fused_op and moe_metadata.moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA):
             gate_up_scale, down_scale = self._fused_scales

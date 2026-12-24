@@ -7,7 +7,7 @@ import os
 
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -592,6 +592,24 @@ class _GlmSequenceParallel:
         x = self.pad(x)
         return x[:, self.rank * self.rows:(self.rank + 1) * self.rows].contiguous()
 
+    def with_routing(self, active: torch.Tensor):
+        """Prepare DFC inputs once per forward, keeping the residual shard unchanged.
+
+        Graph replay updates the prefix mask in place. Only expert routing
+        duplicates a singleton. The duplicate never enters attention or KV.
+        """
+        mask = self.shard(active[:self.tokens].unsqueeze(0)).squeeze(0)
+        if self.rows == 1:
+            # A one-row shard cannot hold the extra DFC row. Keep the TP
+            # collectives at their natural width and widen just the router.
+            return replace(self, route_mask=mask.expand(2).contiguous(),
+                           route_rows=torch.zeros(2, dtype=torch.long, device=mask.device))
+        if not self.is_decoding and self.valid_rows != 1:
+            return replace(self, route_mask=mask)
+        rows = torch.arange(self.rows, device=mask.device)
+        duplicate = (rows == 1) & mask[0] & ~mask[1]
+        return replace(self, route_mask=mask | duplicate, route_rows=rows.masked_fill(duplicate, 0))
+
     def gather(self, x):
         output = x.new_empty((self.rows * self.size, *x.shape[2:]))
         all_gather_into_tensor(output, x.squeeze(0).contiguous(), self.group)
@@ -643,6 +661,9 @@ class Glm5NextMLP(DeepseekV2MLP):
         clipped_swiglu = self.prefill_clipped_swiglu and not sp.is_decoding
         if self.down_proj.tp == 1:
             return self(x, clipped_swiglu=clipped_swiglu)
+        if self.down_proj.tp != sp.size:
+            # An MLP spanning several attention groups owns its own reduction.
+            return sp.shard(self(sp.gather(x), clipped_swiglu=clipped_swiglu))
         partial = self(sp.gather(x), local_output=True, clipped_swiglu=clipped_swiglu)
         return sp.scatter_sum(partial, self.down_proj.tp_reduce_dtype)
 
@@ -838,7 +859,8 @@ class Glm5NextMoE(DeepseekV2MoE):
             flat = flat.index_select(0, sp.route_rows)
         weights, ids = self.gate(flat)
         out = self.experts.forward_sequence_parallel(
-            flat, weights, ids, sp.valid_rows, active_mask=sp.route_mask).unsqueeze(0)
+            flat, weights, ids, sp.valid_rows, active_mask=sp.route_mask)
+        out = out[:sp.rows].unsqueeze(0)
         if self.prefill_shared_experts is not None:
             shared = self.prefill_shared_experts
             shared_out = None
@@ -2329,8 +2351,7 @@ class Glm5NextDecoderLayer(nn.Module):
             dist_config = get_dist_manager().current_config()
             if (get_device_manager().current_context().device_type == 'ascend'
                     and os.getenv('LMD_GLM53_PREFILL_SP') == '1'
-                    and dist_config.dp == 1
-                    and dist_config.attn_tp == dist_config.ep == dist_config.mlp_tp == dist_config.world_size
+                    and dist_config.attn_tp == dist_config.mlp_tp > 1
                     and self.mlp.down_proj.tp > 1):
                 self.prefill_dense_mlp = Glm5NextMLP(
                     config, dtype=dtype, device=device, tp_override=False,
@@ -2511,8 +2532,9 @@ class Glm5NextModel(nn.Module):
         cfg = ctx.dist_config
         tp = cfg.attn_tp
         moe_metadata = get_step_ctx_manager().current_context().moe_metadata
-        if (cfg.dp != 1 or tp <= 1 or tp != cfg.ep or tp != cfg.mlp_tp or tp != cfg.world_size
-                or inputs.size(1) < 2 * tp or moe_metadata is None
+        # SP is local to the attention TP group. The expert group may
+        # span multiple replicas with different numbers of real tokens.
+        if (tp <= 1 or moe_metadata is None
                 or moe_metadata.moe_comm_type not in (MoECommType.MC2, MoECommType.MEGA)):
             return None
         if not all(isinstance(layer.mlp.experts.impl, AscendFusedMoEW8A8Impl)
@@ -2521,19 +2543,16 @@ class Glm5NextModel(nn.Module):
         tokens = inputs.size(1)
         rank = ctx.attn_tp_group.rank
         group = ctx.attn_tp_group.gpu_group
-        layout = _GlmSequenceParallel(tokens, tp, rank, group)
-        if decoding:
-            active = moe_metadata.x_active_mask
-            if active is None or active.numel() < tokens:
-                return None
-            mask = layout.shard(active[None, :tokens]).squeeze(0)
-            # Graph replay updates active in place. Keep the singleton
-            # workaround on device and apply it before routing.
-            rows = torch.arange(layout.rows, device=inputs.device)
-            duplicate = (rows == 1) & mask[0] & ~mask[1]
-            layout = _GlmSequenceParallel(tokens, tp, rank, group, mask | duplicate,
-                                          rows.masked_fill(duplicate, 0), is_decoding=True)
-        return layout
+        layout = _GlmSequenceParallel(tokens, tp, rank, group, is_decoding=decoding)
+        if rank == 0 and os.getenv('LMD_AGENTX_DIAG_DIR'):
+            marker = '_sp_reported_decode' if decoding else '_sp_reported_prefill'
+            if not getattr(self, marker, False):
+                from lmdeploy.utils import get_logger
+                get_logger('lmdeploy').info(
+                    'GLM SP enabled dp=%d tp=%d ep=%d decode=%s tokens=%d rows=%d',
+                    cfg.dp, tp, cfg.ep, decoding, tokens, layout.rows)
+                setattr(self, marker, True)
+        return layout.with_routing(moe_metadata.x_active_mask)
 
     def forward(
         self,

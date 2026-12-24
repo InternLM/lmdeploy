@@ -487,6 +487,9 @@ class SpecModelAgent(BaseSpecModelAgent):
             new_dpmeta = DPMeta.build(inputs.input_ids.numel(), dp_meta.dp_batches)
             # The first draft keeps the target's global phase. All ranks have
             # switched to single-token AR decoding before rebuilding this meta.
+            # Subsequent draft passes use one token per sequence. Retain
+            # the shared graph bucket even on a dummy or smaller replica.
+            new_dpmeta.dp_batches = dp_meta.dp_batches
             new_dpmeta.dp_is_decoding = True
             return new_dpmeta, padding_batch_size
 

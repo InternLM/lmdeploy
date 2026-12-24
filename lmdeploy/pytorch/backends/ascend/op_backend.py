@@ -511,7 +511,12 @@ class AscendOpsBackend(DefaultOpsBackend):
             else:
                 actual_tokens_current_rank = step_context.input_ids.numel()
                 padded_tokens_current_rank = actual_tokens_current_rank
-            # get max_tokens_across_dp
+            # _prepare_dp_v1 has already gathered batch counts. For global
+            # graph decode the bucket and query width are identical on all
+            # EP ranks. Do not launch another collective or wait on .item().
+            # Preserve the collective for mixed/eager and legacy callers.
+            if is_graph and dp_meta is not None and dp_meta.dp_batches:
+                return actual_tokens_current_rank, padded_tokens_current_rank, padded_tokens_current_rank
             if dp_size > 1:
                 runtime_tokens_tensor = torch.tensor(
                     [padded_tokens_current_rank], dtype=step_context.q_seqlens.dtype, device=torch.npu.current_device()
@@ -575,8 +580,9 @@ class AscendOpsBackend(DefaultOpsBackend):
             if moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA):
                 padded_size = math.ceil(max_tokens_across_dp / tp_size) * tp_size
                 pad_size = padded_size - padded_tokens_current_rank
-                x_active_mask = torch.ones(
-                    actual_tokens_current_rank, dtype=torch.bool, device=torch.npu.current_device()
+                x_active_mask = torch.full(
+                    (actual_tokens_current_rank,), not step_context.is_dummy,
+                    dtype=torch.bool, device=torch.npu.current_device()
                 )
             elif moe_comm_type == AscendMoECommType.ALLTOALL:
                 pad_size = (-padded_tokens_current_rank) % tp_size
