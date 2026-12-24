@@ -353,6 +353,19 @@ def test_cache_token_partition_is_frozen_and_excludes_pd():
         assert _get_sample_value('lmdeploy:prompt_tokens_by_source_total', {'source': source}) == expected
 
 
+def test_engine_histogram_baseline_does_not_create_samples():
+    from lmdeploy.metrics.engine import EngineMetrics
+
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    counters = EngineMetrics()
+    for count in (0, 1):
+        counters.init_histogram('test_op_seconds', operation='get')
+        logger.engine_collector.update({0: counters.snapshot()})
+        assert _get_sample_value('lmdeploy:test_op_seconds_count', {'operation': 'get'}) == count
+        assert _get_sample_value('lmdeploy:test_op_seconds_bucket', {'operation': 'get', 'le': '+Inf'}) == count
+        counters.observe('test_op_seconds', .01, operation='get')
+
+
 def test_engine_histograms_merge_rank_deltas_and_restart():
     import pickle
 

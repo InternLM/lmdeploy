@@ -107,6 +107,12 @@ class Scheduler:
             self.metrics.inc('preemptions_total', 0)
             # Seed bounded outcomes so rate() sees even the first failure.
             if cache_config.role == EngineRole.Decode:
+                for stage in ('queue', 'receive', 'ready_wait'):
+                    self.metrics.init_histogram('pd_receive_stage_seconds', stage=stage)
+                for metric in ('plan_seconds', 'transfer_seconds', 'transfer_bytes', 'transfer_segments'):
+                    self.metrics.init_histogram('mooncake_pd_' + metric)
+                for source in ('local', 'remote'):
+                    self.metrics.inc('pd_receive_tokens_total', 0, source=source)
                 for outcome in ('success', 'error', 'cancel', 'rejected'):
                     self.metrics.inc('pd_receives_total', 0, outcome=outcome)
                 for status in ('completed', 'failed_drained', 'completion_unknown'):
@@ -115,9 +121,12 @@ class Scheduler:
                                'transfer_timeout', 'lease', 'completion_unknown'):
                     self.metrics.inc('pd_failures_total', 0, reason=reason)
                 for action in ('claim', 'renew'):
+                    self.metrics.init_histogram('pd_control_seconds', action=action)
                     for result in ('ack', 'retry', 'rejected', 'error'):
                         self.metrics.inc('pd_control_total', 0, action=action, result=result)
             elif cache_config.role == EngineRole.Prefill:
+                self.metrics.init_histogram('pd_export_claim_seconds')
+                self.metrics.init_histogram('pd_export_hold_seconds')
                 self.metrics.inc('pd_exports_published_total', 0)
                 for reason in ('unclaimed_revoke', 'unclaimed_timeout', 'receiver_release', 'receiver_lease_expired'):
                     self.metrics.inc('pd_exports_released_total', 0, reason=reason)

@@ -46,6 +46,11 @@ class EngineMetrics:
         with self._lock:
             self._gauges[name, tuple(labels.items())] = value
 
+    def init_histogram(self, name, **labels):
+        """Expose a zero baseline before the first observation of a supported operation."""
+        with self._lock:
+            self._histograms.setdefault((name, tuple(labels.items())), [0] * (len(_bounds(name)) + 1))
+
     def observe(self, name, value, **labels):
         if value < 0 or not math.isfinite(value):
             return

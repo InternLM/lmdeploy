@@ -29,6 +29,10 @@ def test_producer_only_seeds_applicable_counters():
     assert logical['save_skipped_total', 'credit'] == 0
     assert ('fallback_total', 'invalid_routes') not in logical
     assert ('submitted_total', 'load') not in logical
+    assert ('operation_time_seconds', 'load_get') not in physical
+    assert ('query_seconds',) not in logical
+    assert physical['operation_time_seconds', 'save_put'] == 0
+    assert logical['transfer_seconds', 'save'] == 0
 
 
 def test_partial_batch_with_negative_codes_and_short_reads(config):

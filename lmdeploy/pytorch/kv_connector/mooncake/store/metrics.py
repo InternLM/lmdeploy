@@ -21,6 +21,10 @@ class StoreMetrics(EngineMetrics):
             for reason in ('snapshot_slot', 'interval_credit', 'interval_unit', 'credit'):
                 self.inc('mooncake_store_save_skipped_total', 0, reason=reason)
         for action in self.pending:
+            if action == 'query':
+                self.init_histogram('mooncake_store_query_seconds')
+            else:
+                self.init_histogram('mooncake_store_transfer_seconds', direction=action)
             self.inc('mooncake_store_submitted_total', 0, action=action)
             self.set('mooncake_store_inflight', 0, action=action)
             for outcome in ('success', 'error', 'timeout', 'cancel'):
@@ -83,6 +87,11 @@ class StoreWorkerMetrics(EngineMetrics):
         if config.is_kv_producer:
             operations.extend(('save_exists', 'save_put'))
         for operation in operations:
+            self.init_histogram('mooncake_store_operation_time_seconds', operation=operation)
+            if operation in ('load_get', 'save_put'):
+                direction = operation.split('_')[0]
+                for stage in ('queue', 'ready'):
+                    self.init_histogram('mooncake_store_wait_seconds', stage=direction + '_' + stage)
             for status in ('ok', 'partial_failure', 'error', 'timeout'):
                 self.inc('mooncake_store_operation_total', 0, operation=operation, status=status)
             for kind in ('keys', 'failed_keys', 'successful_keys'):
