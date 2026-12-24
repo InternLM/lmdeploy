@@ -539,7 +539,6 @@ class AsyncEngine:
                 logger.exception(f'[safe_run] session {session.session_id} async_cancel failed.')
 
         try:
-            metrics_processor.increase_api_routed_requests()
             yield resumed_generator
         except (asyncio.CancelledError, GeneratorExit) as e:
             logger.info(f'[safe_run] session {session.session_id} cancelled: {type(e).__name__}')
@@ -557,7 +556,6 @@ class AsyncEngine:
         finally:
             await resumed_generator.aclose()
             await generator.aclose()
-            metrics_processor.decrease_api_routed_requests()
 
     @trace_preprocess
     async def preprocess(
@@ -797,13 +795,16 @@ class AsyncEngine:
         migration = gen_config.migration_request
         handle_scope = (session.request_handle(pd_receive=True)
                         if migration is not None and migration.handoff is not None else session.request_handle())
-        terminal = False
+        outcome_recorded = False
+        dispatched = False
 
         def finish(outcome):
-            nonlocal terminal
-            if terminal:
+            nonlocal outcome_recorded
+            if outcome_recorded:
                 return
-            terminal = True
+            outcome_recorded = True
+            if dispatched:
+                metrics_processor.decrease_api_routed_requests()
             if outcome == 'success':
                 metrics_processor.increase_succeeded_requests()
             else:
@@ -880,6 +881,10 @@ class AsyncEngine:
                                      gen_config=gen_config,
                                      adapter_name=adapter_name,
                                      stream_output=stream_response) as gen:
+                # Only generation calls have a corresponding requests_started_total.
+                # Close this gauge at the same boundary as the terminal outcome.
+                metrics_processor.increase_api_routed_requests()
+                dispatched = True
                 # The engine has accepted multimodal data; avoid retaining preprocessed tensors here.
                 prompt_input.pop('multimodal', None)
                 logger.debug(f'[generate] session {session_id} started')
@@ -964,11 +969,9 @@ class AsyncEngine:
                 if not is_error(outputs.status):
                     if outputs.status == ResponseType.CANCEL and text_stop is None:
                         finish_reason = 'abort'
-                        finish('abort')
                     else:
                         native_stop = outputs.token_ids and outputs.token_ids[-1] in stop_ids
                         finish_reason = 'stop' if text_stop or native_stop else 'length'
-                        finish('success')
 
                     # utf-8 char at the end means it's a potential unfinished byte sequence
                     if content_stop is not None or not response.endswith('�'):
@@ -1007,6 +1010,7 @@ class AsyncEngine:
                         stop_sequence = next((word for word in gen_config.stop_words or []
                                               if outputs.token_ids[-1] in
                                               self.tokenizer.indexes_containing_token(word)), None)
+                    finish('abort' if finish_reason == 'abort' else 'success')
                     yield GenOut(response,
                                  input_len,
                                  gen_len,

@@ -228,10 +228,13 @@ def test_min_new_tokens_keeps_prefix_without_replaying_an_earlier_match():
 @pytest.mark.parametrize('use_ref', [False, True])
 @pytest.mark.parametrize('start', [0, 2, 3, 4, 7, 8])
 def test_content_stop_collects_only_accepted_routed_experts(terminal, use_ref, start, monkeypatch):
+    from lmdeploy.metrics.stats import SchedulerStats
     from lmdeploy.serve.core.async_engine import metrics_processor
 
     updates = []
     monkeypatch.setattr(metrics_processor, 'queue_update', lambda item: updates.append(item[0]))
+    stats = SchedulerStats()
+    monkeypatch.setattr(metrics_processor, 'scheduler_stats', stats)
     experts = 'batch-key' if use_ref else list(range(start, 7))
     cancelled = []
     trimmed = []
@@ -284,9 +287,13 @@ def test_content_stop_collects_only_accepted_routed_experts(terminal, use_ref, s
         with pytest.raises(RequestError):
             asyncio.run(runner.collect())
         assert runner._closed
+        assert stats.num_total_reqs == stats.num_errored_reqs == 1
+        assert stats.num_api_routed_reqs == stats.num_api_waiting_reqs == 0
         return
 
     result = asyncio.run(runner.collect())
+    assert stats.num_total_reqs == stats.num_succeeded_reqs == 1
+    assert stats.num_api_routed_reqs == stats.num_api_waiting_reqs == 0
     assert (result.finish_reason, result.stop_sequence, result.text) == ('stop', 'answer 6', None)
     assert result.token_ids == [1, 6]
     assert result.generate_token_len == 2
