@@ -102,6 +102,7 @@ class Scheduler:
         seq_meta = seq_meta or SequenceMeta(self.cache_config.block_size)
         seq_meta.enable_metrics = cache_config.enable_metrics
         self.metrics = EngineMetrics() if cache_config.enable_metrics else None
+        self.worker_metrics = {}
         if self.metrics:
             self.metrics.inc('preemptions_total', 0)
             role = cache_config.role.name.lower()
@@ -823,6 +824,7 @@ class Scheduler:
                 snapshots['store'] = store.metrics.snapshot()
             self.pd_coordinator.record_metrics()
             snapshots['scheduler'] = m.snapshot()
+            snapshots.update(self.worker_metrics)
         return ScheduleMetrics(
             engine_metrics=snapshots,
             oldest_waiting_seconds=oldest,

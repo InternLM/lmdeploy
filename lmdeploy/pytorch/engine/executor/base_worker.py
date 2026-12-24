@@ -128,6 +128,9 @@ class WorkerWrapperBase:
         """Update params."""
         self.model_agent.update_params(request)
 
+    def get_transfer_metrics(self):
+        return self.model_agent.get_transfer_metrics()
+
     def get_checkpoint_engine_status(self):
         """Get local checkpoint-engine readiness."""
         return self.model_agent.get_checkpoint_engine_status()

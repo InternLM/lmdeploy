@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """CPU-only Mooncake Store instrumentation. No SDK or device imports."""
 import time
+from collections import Counter
 
 from lmdeploy.metrics.engine import EngineMetrics
 
@@ -60,3 +61,94 @@ class StoreOperation:
                 m.observe('mooncake_store_transfer_seconds', elapsed, direction=action)
             if fallback:
                 m.inc('mooncake_store_fallback_total', reason=fallback)
+
+
+# Only documented numeric SDK codes go into labels. No exception, key or rank labels.
+_CODES = frozenset({-1, -10, -11, -12, -100, -101, -102, -103, -200, -300, -400, -500, -600, -601,
+                    *range(-715, -699), -800, -801, -900, -901})
+
+
+class StoreWorkerMetrics(EngineMetrics):
+    """Physical batches, before connector fallback or result coercion."""
+
+    def __init__(self, config):
+        super().__init__()
+        operations = []
+        if config.is_kv_consumer:
+            operations.extend(('lookup_exists', 'load_get'))
+        if config.is_kv_producer:
+            operations.extend(('save_exists', 'save_put'))
+        for operation in operations:
+            for status in ('ok', 'partial_failure', 'error', 'timeout'):
+                self.inc('mooncake_store_operation_total', 0, operation=operation, status=status)
+            for kind in ('keys', 'failed_keys'):
+                self.inc(f'mooncake_store_operation_{kind}_total', 0, operation=operation)
+            if not operation.endswith('_exists'):
+                self.inc('mooncake_store_operation_bytes_total', 0, operation=operation)
+            for code in (*_CODES, 'short_read', 'size_mismatch', 'other_negative', 'invalid_reply'):
+                self.inc('mooncake_store_key_errors_total', 0, operation=operation, code=str(code))
+
+    def record(self, op, count, elapsed, results=None, sizes=None, error=None):
+        """Count only attributable key errors and complete payloads."""
+        errors = Counter()
+        reason = None
+        payload = exists = 0
+        if error is not None:
+            reason = 'timeout' if isinstance(error, TimeoutError) else 'exception'
+        elif results is None or len(results) != count:
+            reason = 'invalid_reply'
+        else:
+            for i, result in enumerate(results):
+                if isinstance(result, bool) or not isinstance(result, int):
+                    errors['invalid_reply'] += 1
+                elif result < 0:
+                    errors[str(result) if result in _CODES else 'other_negative'] += 1
+                elif op.endswith('_exists'):
+                    if result > 1:
+                        errors['invalid_reply'] += 1
+                    else:
+                        exists += result
+                else:
+                    expected = sum(sizes[i])
+                    if op == 'load_get' and result != expected:
+                        errors['short_read' if result < expected else 'size_mismatch'] += 1
+                    else:
+                        payload += expected
+            if errors:
+                reason = 'mixed' if len(errors) > 1 else 'key_error'
+        failed = sum(errors.values())
+        if reason == 'timeout':
+            status = 'timeout'
+        elif 0 < failed < count:
+            status = 'partial_failure'
+        else:
+            status = 'error' if reason else 'ok'
+        with self._lock:
+            self.observe('mooncake_store_operation_time_seconds', elapsed, operation=op)
+            self.inc('mooncake_store_operation_total', operation=op, status=status)
+            self.inc('mooncake_store_operation_keys_total', count, operation=op)
+            self.inc('mooncake_store_operation_failed_keys_total', failed, operation=op)
+            if op.endswith('_exists'):
+                self.inc('mooncake_store_existing_keys_total', exists, operation=op)
+            else:
+                self.inc('mooncake_store_operation_bytes_total', payload, operation=op)
+            if reason:
+                self.inc('mooncake_store_call_errors_total', operation=op, reason=reason)
+            for code, n in errors.items():
+                self.inc('mooncake_store_key_errors_total', n, operation=op, code=code)
+
+
+def call_store(metrics, operation, method, keys, *args):
+    """Observe SDK output before existing connector validation and fallback."""
+    if not metrics:
+        return method(keys, *args)
+    started = time.perf_counter()
+    try:
+        results = method(keys, *args)
+        if not isinstance(results, (list, tuple)):
+            results = list(results)
+    except Exception as exc:
+        metrics.record(operation, len(keys), time.perf_counter() - started, error=exc)
+        raise
+    metrics.record(operation, len(keys), time.perf_counter() - started, results, args[1] if args else None)
+    return results

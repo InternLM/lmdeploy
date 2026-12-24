@@ -1119,11 +1119,32 @@ class EngineLoop:
                 except asyncio.TimeoutError:
                     pass
 
+    async def _transfer_metrics_loop(self):
+        """Collect even on idle workers and lookup misses without a subsequent forward."""
+        metrics = self.scheduler.metrics
+        while not self.stop_event.is_set():
+            try:
+                results = await asyncio.wait_for(self.executor.get_transfer_metrics(), timeout=5.)
+                self.scheduler.worker_metrics = {
+                    rank: snapshot for rank, (snapshot, _) in enumerate(results) if snapshot is not None
+                }
+                tickets = [n for _, n in results if n is not None]
+                if tickets:
+                    metrics.set('mooncake_pd_pending_tickets', sum(tickets))
+                metrics.set('transfer_metrics_last_update_timestamp_seconds', time.time())
+            except Exception:
+                metrics.inc('transfer_metrics_poll_failures_total')
+                logger.warning('Worker transfer metrics unavailable, retrying next poll.', exc_info=True)
+            await asyncio.sleep(5.)
+
     def start(self, event_loop: asyncio.AbstractEventLoop):
         """Create async tasks."""
         # start executor
         logger.info('Starting executor.')
         self.executor.start(self.forward_event)
+        if (self.config.enable_metrics and hasattr(self.executor, 'get_transfer_metrics')
+                and (self.scheduler.cache_config.use_mooncake_store or self.config.role == EngineRole.Decode)):
+            self.tasks.add(event_loop.create_task(self._transfer_metrics_loop(), name='TransferMetrics'))
         # start owned loops
         self.tasks.add(event_loop.create_task(self.executor.wait_tasks(), name='MainLoopWaitExecutor'))
         logger.info('Starting async task MainLoopPreprocessMessage.')

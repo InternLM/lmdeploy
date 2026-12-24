@@ -1785,6 +1785,20 @@ class BaseModelAgent:
             self._postprocess_task = None
         self.shutdown_kv_connector()
 
+    def get_transfer_metrics(self):
+        """Snapshot counters and queue sizes without synchronizing any device."""
+        worker = getattr(self.kv_connector, 'connector_worker', None)
+        snapshot = None
+        if worker is not None and worker.metrics:
+            for direction, thread in (('load', worker.kv_recv_thread), ('save', worker.kv_send_thread)):
+                if thread is not None:
+                    worker.metrics.set('mooncake_store_pending', thread.request_queue.qsize(),
+                                       stage=direction + '_queue')
+            snapshot = worker.metrics.snapshot()
+        resources = getattr(getattr(self.pd_runtime, 'backend', None), 'resources', None)
+        tickets = len(resources.pending_tickets) if resources is not None else None
+        return snapshot, tickets
+
     def shutdown_kv_connector(self):
         """Drain and close the local connector without releasing the model."""
         self._drain_queues()

@@ -26,6 +26,7 @@ from .data import (
     MooncakeStoreStateRegistration,
     build_store_key,
 )
+from .metrics import StoreWorkerMetrics, call_store
 
 logger = get_logger('lmdeploy')
 
@@ -149,6 +150,7 @@ class KVCacheStoreSendingThread(threading.Thread):
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
         routed_experts_cache: torch.Tensor | None = None,
         publication_buffer: np.ndarray | None = None,
+        metrics: StoreWorkerMetrics | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreSender', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -164,6 +166,7 @@ class KVCacheStoreSendingThread(threading.Thread):
             raise ValueError('Tagged Store shards require registered publication scratch buffers.')
         self.publication_buffer = publication_buffer
         self.store = store
+        self.metrics = metrics
         self.registrations = registrations
         self.row_block_sizes = row_block_sizes
         self.num_gpu_blocks = num_gpu_blocks
@@ -276,7 +279,7 @@ class KVCacheStoreSendingThread(threading.Thread):
         )
         start = time.perf_counter()
         try:
-            states = list(self.store.batch_is_exist(keys))
+            states = list(call_store(self.metrics, 'save_exists', self.store.batch_is_exist, keys))
             if len(states) != len(keys):
                 raise ValueError(
                     f'batch_is_exist returned {len(states)} states for {len(keys)} keys')
@@ -363,13 +366,8 @@ class KVCacheStoreSendingThread(threading.Thread):
         try:
             if self.replicate_config is None:
                 self.replicate_config = _new_replicate_config()
-            results = list(
-                self.store.batch_put_from_multi_buffers(
-                    missing_keys,
-                    addresses,
-                    sizes,
-                    self.replicate_config,
-                ))
+            results = list(call_store(self.metrics, 'save_put', self.store.batch_put_from_multi_buffers,
+                                      missing_keys, addresses, sizes, self.replicate_config))
             if len(results) != len(missing_keys):
                 raise ValueError(
                     f'batch_put_from_multi_buffers returned {len(results)} results '
@@ -424,7 +422,10 @@ class KVCacheStoreSendingThread(threading.Thread):
         finally:
             # Waiting also on lookup failure keeps completion ordering tied to
             # this model step, which makes lease release deterministic.
+            start = time.perf_counter()
             _wait_for_gpu(task.ready_event)
+            if self.metrics:
+                self.metrics.observe('mooncake_store_wait_seconds', time.perf_counter() - start, stage='save_ready')
 
         # The query does not touch KV memory and can overlap the forward. The
         # direct GPU read must wait until all preceding compute-stream writes
@@ -440,6 +441,9 @@ class KVCacheStoreSendingThread(threading.Thread):
                 if item is self._STOP:
                     return
                 assert isinstance(item, _SaveTask)
+                if self.metrics:
+                    self.metrics.observe('mooncake_store_wait_seconds', time.perf_counter() - item.enqueue_time,
+                                         stage='save_queue')
                 request = item.request
                 logger.info(
                     'Mooncake KV save dequeued: global_rank=%d tp_rank=%d tp_size=%d '
@@ -518,6 +522,7 @@ class KVCacheStoreRecvingThread(threading.Thread):
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
         routed_experts_cache: torch.Tensor | None = None,
         publication_buffer: np.ndarray | None = None,
+        metrics: StoreWorkerMetrics | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreReceiver', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -533,6 +538,7 @@ class KVCacheStoreRecvingThread(threading.Thread):
             raise ValueError('Tagged Store shards require registered publication scratch buffers.')
         self.publication_buffer = publication_buffer
         self.store = store
+        self.metrics = metrics
         self.registrations = registrations
         self.row_block_sizes = row_block_sizes
         self.num_gpu_blocks = num_gpu_blocks
@@ -627,6 +633,8 @@ class KVCacheStoreRecvingThread(threading.Thread):
                 start = time.perf_counter()
                 _wait_for_gpu(ready_event)
                 ready_wait_ms = (time.perf_counter() - start) * 1000
+                if self.metrics:
+                    self.metrics.observe('mooncake_store_wait_seconds', ready_wait_ms / 1000, stage='load_ready')
         total_bytes = sum(sum(block_sizes) for block_sizes in sizes)
         logger.info(
             'Mooncake Store interaction before: operation=load_batch_get_into_multi_buffers '
@@ -643,7 +651,8 @@ class KVCacheStoreRecvingThread(threading.Thread):
         )
         start = time.perf_counter()
         try:
-            results = self.store.batch_get_into_multi_buffers(keys, addresses, sizes)
+            results = call_store(self.metrics, 'load_get', self.store.batch_get_into_multi_buffers,
+                                 keys, addresses, sizes)
             results = list(results)
             if len(results) != len(keys):
                 raise ValueError(
@@ -737,6 +746,9 @@ class KVCacheStoreRecvingThread(threading.Thread):
                 if item is self._STOP:
                     return
                 assert isinstance(item, _LoadTask)
+                if self.metrics:
+                    self.metrics.observe('mooncake_store_wait_seconds', time.perf_counter() - item.enqueue_time,
+                                         stage='load_queue')
                 request = item.request
                 logger.info(
                     'Mooncake KV load dequeued: global_rank=%d tp_rank=%d tp_size=%d '
