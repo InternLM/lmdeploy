@@ -135,6 +135,7 @@ def test_mtp_decode_kpool_route(monkeypatch, decode, multi, skip, width, backend
     from lmdeploy.pytorch.models.glm5_next import Glm5NextMTPDecoderLayer
 
     monkeypatch.setenv('LMD_GLM53_DECODE_KPOOL', backend)
+    monkeypatch.delenv('LMD_GLM53_PREFILL_KPOOL', raising=False)
     metadata = SimpleNamespace(is_decoding=decode, is_multi_token_decoding=multi,
                                q_seqlens=torch.tensor([width, width]),
                                kv_seqlens=torch.tensor([2052, 65]),
@@ -153,3 +154,44 @@ def test_mtp_decode_kpool_route(monkeypatch, decode, multi, skip, width, backend
     if expected:
         assert step.update is None and step.dense_attention is None
         assert step.selection.visible.tolist() == [2049, 2050, 2051, 2052, 62, 63, 64, 65]
+
+
+@pytest.mark.parametrize('backend,skip,query,kv,expected', [
+    ('cann', False, [8192], [131072], True),
+    ('cann', False, [5, 2], [2051, 66], True),
+    ('cann', False, [1], [2049], True),
+    ('cann', False, [2048], [2048], False),
+    ('cann', True, [8192], [131072], False),
+    ('cann', False, [4, 1], [4096, 1], False),
+    ('cann', False, [4, 0], [4096, 0], False),
+    ('', False, [8192], [131072], False),
+])
+def test_mtp_prefill_kpool_route(monkeypatch, backend, skip, query, kv, expected):
+    """Seed prefill shares target selection, preserving the draft cache update."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    pytest.importorskip('torch_npu')
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextMTPDecoderLayer
+
+    monkeypatch.setenv('LMD_GLM53_PREFILL_KPOOL', backend)
+    monkeypatch.delenv('LMD_GLM53_DECODE_KPOOL', raising=False)
+    pages = (max(kv) + 63) // 64
+    metadata = SimpleNamespace(is_decoding=False, max_kv_seq_len=max(kv),
+                               q_seqlens=torch.tensor(query), kv_seqlens=torch.tensor(kv),
+                               block_offsets=torch.arange(len(kv) * pages).view(len(kv), pages))
+    hidden = SimpleNamespace(device=SimpleNamespace(type='npu'), size=lambda dim: sum(query))
+    attention = Mock(index_kpool=4, index_topk=2048, return_value=hidden)
+    layer = SimpleNamespace(self_attn=attention, input_layernorm=lambda x: x,
+                            post_attention_layernorm=lambda x, residual: (x, residual), mlp=lambda x: x)
+    buffer = object()
+    Glm5NextMTPDecoderLayer.forward(layer, hidden, None, None, metadata, buffer, skip)
+    kwargs = attention.call_args.kwargs
+    assert kwargs['topk_indices_buffer'] is buffer and kwargs['skip_topk'] is skip
+    step = kwargs['kpool_metadata']
+    assert (step is not None) == expected
+    if expected:
+        assert step.update is None and step.dense_attention is None
+        assert step.selection.visible.tolist() == [i for q, k in zip(query, kv) for i in range(k - q + 1, k + 1)]
+        assert step.selection.pool_counts.tolist() == [k // 4 for k in kv]
+        assert step.selection.tails.tolist() == [k % 4 for k in kv]

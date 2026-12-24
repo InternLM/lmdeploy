@@ -548,6 +548,16 @@ class _AscendKPoolStep:
     update: Any
     dense_attention: Any
 
+    @staticmethod
+    def prefill_selection(attn_metadata, token_count, pool_size, topk):
+        """Share the paged BF16 selector between target and seed draft."""
+        if (os.getenv('LMD_GLM53_PREFILL_KPOOL') != 'cann'
+                or int(attn_metadata.max_kv_seq_len) <= topk):
+            return None
+        from lmdeploy.pytorch.kernels.ascend.kpool_prefill import KPoolPrefill
+
+        return KPoolPrefill.build(attn_metadata, pool_size, token_count)
+
     @classmethod
     def for_decode(cls, attn_metadata, token_count, pool_size):
         # Verify and the first MTP draft both see the full 1+3 token window.
@@ -2587,12 +2597,10 @@ class Glm5NextModel(nn.Module):
         if hidden_states.device.type == 'npu' and is_decode:
             kpool_metadata = _AscendKPoolStep.for_decode(attn_metadata, token_count, self.config.index_kpool)
         elif hidden_states.device.type == 'npu' and not is_decode:
-            selection = update = dense_attention = None
+            update = dense_attention = None
             max_kv = int(attn_metadata.max_kv_seq_len)
-            if os.getenv('LMD_GLM53_PREFILL_KPOOL') == 'cann' and max_kv > self.config.index_topk:
-                from lmdeploy.pytorch.kernels.ascend.kpool_prefill import KPoolPrefill
-
-                selection = KPoolPrefill.build(attn_metadata, self.config.index_kpool, token_count)
+            selection = _AscendKPoolStep.prefill_selection(
+                attn_metadata, token_count, self.config.index_kpool, self.config.index_topk)
             if os.getenv('LMD_GLM53_PREFILL_KPOOL_UPDATE') == '1':
                 from lmdeploy.pytorch.kernels.ascend.kpool_update import PrefillKPoolUpdate
 
@@ -3332,10 +3340,16 @@ class Glm5NextMTPDecoderLayer(nn.Module):
         # Only the seed draft selects pools. Later drafts update the raw
         # token cache and reuse the saved indices, including after rejection.
         kpool_metadata = None
-        if (not skip_topk and hidden_states.device.type == 'npu' and attn_metadata is not None
-                and (attn_metadata.is_decoding or getattr(attn_metadata, 'is_multi_token_decoding', False))):
-            kpool_metadata = _AscendKPoolStep.for_decode(
-                attn_metadata, hidden_states.size(1), self.self_attn.index_kpool)
+        if not skip_topk and hidden_states.device.type == 'npu' and attn_metadata is not None:
+            if attn_metadata.is_decoding or getattr(attn_metadata, 'is_multi_token_decoding', False):
+                kpool_metadata = _AscendKPoolStep.for_decode(
+                    attn_metadata, hidden_states.size(1), self.self_attn.index_kpool)
+            else:
+                # Share only selection. MTP updates its own raw token cache for rollback.
+                selection = _AscendKPoolStep.prefill_selection(
+                    attn_metadata, hidden_states.size(1), self.self_attn.index_kpool, self.self_attn.index_topk)
+                if selection is not None:
+                    kpool_metadata = _AscendKPoolStep(selection, None, None)
         hidden_states = self.self_attn(
             hidden_states, past_key_value, attn_metadata,
             topk_indices_buffer=topk_indices_buffer, skip_topk=skip_topk,
