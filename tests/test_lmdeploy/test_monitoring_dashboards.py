@@ -170,3 +170,43 @@ def test_store_capabilities_and_diagnostics():
     assert 'action="load"' in board[46]['targets'][0]['expr']
     for pid in (33, 53, 54, 55):
         assert [t['legendFormat'] for t in board[pid]['targets']] == ['Avg', 'P50', 'P90', 'P95', 'P99']
+
+
+def test_recorded_dashboard(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(GRAFANA))
+    data, groups = importlib.import_module('generate_recorded').generate()
+    window = next(v for v in data['templating']['list'] if v['name'] == 'window')
+    assert window['query'] == '5m'
+    board = {p['id']: p for p in panels(data)}
+    rules = groups['groups'][0]['rules']
+    for rule in rules:
+        assert rule['record'] in str(data)
+        assert 'pd_group,pd_role,model_name' in rule['expr']
+        assert '[5m]' in rule['expr']
+    for pid in (33, 61, 30, 34, 106, 44, 45):
+        for target in board[pid]['targets']:
+            assert ':rate5m{' in target['expr']
+            assert 'rate(' not in target['expr']
+    for pid in (11, 109, 110, 115, 168):
+        assert ':rate5m' not in str(board[pid])
+    if PROMTOOL:
+        path = tmp_path / 'recorded.yml'
+        path.write_text(yaml.safe_dump(groups))
+        subprocess.run([PROMTOOL, 'check', 'rules', path], check=True)
+        samples = []
+        for i in range(2):
+            tags = f'pd_group="split",pd_role="prefill",model_name="model",instance="p{i}"'
+            for suffix, extra, step in [('sum', '', 30), ('count', '', 60),
+                                        ('bucket', ',le="1"', 60), ('bucket', ',le="+Inf"', 60)]:
+                series = f'lmdeploy:time_to_first_token_seconds_{suffix}{{{tags}{extra}}}'
+                samples.append(dict(series=series, values=f'0+{step}x5'))
+
+        raw = next(p for p in panels(read_board('lmdeploy-dashboard.json')) if p['id'] == 33)
+        checks = []
+        for target, recorded in zip(raw['targets'], board[33]['targets'], strict=True):
+            expr = render(target['expr']) + ' - ' + render(recorded['expr'])
+            checks.append(dict(expr=expr, eval_time='5m', exp_samples=[dict(labels='{}', value=0)]))
+        replay = tmp_path / 'compare.yml'
+        inputs = dict(interval='1m', input_series=samples, promql_expr_test=checks)
+        replay.write_text(yaml.safe_dump(dict(rule_files=[str(path)], evaluation_interval='15s', tests=[inputs])))
+        subprocess.run([PROMTOOL, 'test', 'rules', replay], check=True)
