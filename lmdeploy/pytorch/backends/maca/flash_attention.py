@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Native MACA non-paged FlashAttention implementation (used by vision encoders)."""
+"""Native MACA non-paged FlashAttention implementation (used by vision
+encoders)."""
 
 import torch
 import torch.nn.functional as F

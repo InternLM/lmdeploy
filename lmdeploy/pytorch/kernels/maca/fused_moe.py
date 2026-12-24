@@ -97,7 +97,8 @@ def _moe_align_block_size_pytorch(
     block_size: int,
     num_experts: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pure-PyTorch fallback for moe_align_block_size when mcoplib is absent."""
+    """Pure-PyTorch fallback for moe_align_block_size when mcoplib is
+    absent."""
     device = topk_ids.device
     flat_ids = topk_ids.reshape(-1).to(torch.int64)
     num_tokens = flat_ids.numel()

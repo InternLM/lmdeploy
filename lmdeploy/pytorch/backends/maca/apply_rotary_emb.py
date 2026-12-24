@@ -8,7 +8,8 @@ from ..apply_rotary_emb import ApplyRotaryEmbImpl
 
 
 class MacaApplyRotaryEmbImpl(ApplyRotaryEmbImpl):
-    """Apply rotary embedding supporting full, partial, and interleaved RoPE."""
+    """Apply rotary embedding supporting full, partial, and interleaved
+    RoPE."""
 
     def __init__(self, enable_fp32_compute: bool = False):
         self.enable_fp32_compute = enable_fp32_compute

@@ -105,8 +105,8 @@ def rms_norm(
 ):
     """Apply RMSNorm (and optional fused residual add) on MACA.
 
-    Supports both matching activation/weight dtypes (BF16/FP16) and mixed-dtype
-    FP32 weights (used by Qwen3.5 and Intern-Decision zero-centered norms).
+    Supports both matching activation/weight dtypes (BF16/FP16) and mixed-dtype FP32 weights (used by Qwen3.5 and
+    Intern-Decision zero-centered norms).
     """
     assert hidden_states.dim() <= 3
     if weight.stride(-1) != 1:

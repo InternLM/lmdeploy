@@ -48,7 +48,8 @@ def flash_attention_fwd(
     softcap: float | None = None,
     alibi_slopes: Tensor | None = None,
 ) -> Tensor:
-    """Varlen FlashAttention forward on MACA (supports causal and noncausal)."""
+    """Varlen FlashAttention forward on MACA (supports causal and
+    noncausal)."""
     from flash_attn import flash_attn_varlen_func
 
     if softmax_scale is None:

@@ -26,7 +26,8 @@ def _context(device: str):
 
 
 def test_native_selection_and_cuda_import_are_isolated():
-    """Importing the native MACA backend must not import dlinfer or GPU compilers."""
+    """Importing the native MACA backend must not import dlinfer or GPU
+    compilers."""
     code = """
 import importlib.abc, sys, torch
 import lmdeploy
@@ -49,7 +50,8 @@ assert torch.compile is compile_before
 
 
 def test_no_dlinfer_import_in_native_packages():
-    """Native MACA backend and kernel packages must have zero dlinfer imports."""
+    """Native MACA backend and kernel packages must have zero dlinfer
+    imports."""
     for relative in ('lmdeploy/pytorch/backends/maca', 'lmdeploy/pytorch/kernels/maca'):
         for path in (ROOT / relative).rglob('*.py'):
             tree = ast.parse(path.read_text(encoding='utf-8'))

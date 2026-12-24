@@ -16,7 +16,8 @@ from ..gated_delta_rule import (
 
 
 class MacaGatedDeltaMeta(GatedDeltaMeta):
-    """Lightweight CUDAGraph-safe metadata for MACA GDN and CausalConv1d kernels."""
+    """Lightweight CUDAGraph-safe metadata for MACA GDN and CausalConv1d
+    kernels."""
 
     def __init__(
         self,
@@ -71,7 +72,8 @@ class MacaGatedDeltaMetaImpl(GatedDeltaMetaImpl):
 
 
 class MacaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
-    """Native MACA Gated Delta Rule using FLA prefill + Triton CUDAGraph decode."""
+    """Native MACA Gated Delta Rule using FLA prefill + Triton CUDAGraph
+    decode."""
 
     @staticmethod
     def _prepare_g_beta(

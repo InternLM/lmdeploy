@@ -5,4 +5,5 @@ from ..default.linear import DefaultLinearImpl
 
 
 class MacaLinearImpl(DefaultLinearImpl):
-    """Native MACA linear layer delegating to mcBLAS via torch.nn.functional.linear."""
+    """Native MACA linear layer delegating to mcBLAS via
+    torch.nn.functional.linear."""

@@ -123,7 +123,8 @@ def fill_kv_cache(
     quant_policy: int = 0,
     **kwargs,
 ) -> None:
-    """Fill paged KV cache `[num_blocks, block_size, num_kv_heads, head_dim]`."""
+    """Fill paged KV cache `[num_blocks, block_size, num_kv_heads,
+    head_dim]`."""
     if quant_policy != 0:
         raise NotImplementedError(f'MACA fill_kv_cache does not support quant_policy={quant_policy} yet.')
 
@@ -276,7 +277,8 @@ def flatten_kv_cache(
     out_size: int,
     out_dtype: torch.dtype | None = None,
 ) -> tuple[Tensor, Tensor | None]:
-    """Gather paged KV cache into contiguous `[out_size, num_kv_heads, head_dim]` (`shd`)."""
+    """Gather paged KV cache into contiguous `[out_size, num_kv_heads,
+    head_dim]` (`shd`)."""
     if out_dtype is None:
         out_dtype = k_caches.dtype
     block_size = k_caches.size(1)

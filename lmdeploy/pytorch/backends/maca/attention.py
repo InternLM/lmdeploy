@@ -41,7 +41,8 @@ class MacaAttentionMetadata(AttentionMetadata):
 
 
 class MacaAttentionImpl(AttentionImpl[MacaAttentionMetadata]):
-    """Native MACA paged attention backed by Triton KV fill + MetaX flash_attn."""
+    """Native MACA paged attention backed by Triton KV fill + MetaX
+    flash_attn."""
 
     def __init__(
         self,

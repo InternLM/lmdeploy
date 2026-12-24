@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Hardware precision tests for MACA PagedAttention & FlashAttention (causal and noncausal)."""
+"""Hardware precision tests for MACA PagedAttention & FlashAttention (causal
+and noncausal)."""
 
 import math
 

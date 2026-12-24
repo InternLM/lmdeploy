@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang (FLA MIT License)
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Native MACA Gated Delta Rule prefill (FLA) and CUDAGraph-safe decode kernels.
+"""Native MACA Gated Delta Rule prefill (FLA) and CUDAGraph-safe decode
+kernels.
 
 Uses:
 - `fla.ops.gated_delta_rule.chunk_gated_delta_rule` for prefill (GVA-native,
@@ -80,7 +81,8 @@ def _fused_sigmoid_gating_delta_rule_update_kernel(
     IS_VARLEN: tl.constexpr,
     USE_A_LOG_EXP: tl.constexpr,
 ):
-    """CUDAGraph-safe decode kernel fusing sigmoid gating + delta rule update."""
+    """CUDAGraph-safe decode kernel fusing sigmoid gating + delta rule
+    update."""
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)

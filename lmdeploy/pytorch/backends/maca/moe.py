@@ -10,7 +10,8 @@ from ..moe import FusedMoEBuildSpec, FusedMoEImpl
 
 
 class MacaSoftmaxTopKImpl(DefaultSoftmaxTopKImpl):
-    """MACA softmax top-k router using mcoplib fast path for single-group routing."""
+    """MACA softmax top-k router using mcoplib fast path for single-group
+    routing."""
 
     def forward(self, x: torch.Tensor):
         if self.n_groups > 0 or self.dim not in (-1, x.dim() - 1) or not x.is_cuda:

@@ -172,7 +172,8 @@ def _causal_conv1d_decode_update_kernel(
     PAD_SLOT: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    """CUDAGraph-safe causal_conv1d decode update supporting `pad_slot_id=-1`."""
+    """CUDAGraph-safe causal_conv1d decode update supporting
+    `pad_slot_id=-1`."""
     batch_id = tl.program_id(0)
     d_block = tl.program_id(1)
 

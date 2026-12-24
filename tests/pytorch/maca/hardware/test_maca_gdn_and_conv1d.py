@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Hardware precision tests for MACA CausalConv1d and GatedDeltaRule (prefill + decode + pad_slot=-1)."""
+"""Hardware precision tests for MACA CausalConv1d and GatedDeltaRule (prefill +
+decode + pad_slot=-1)."""
 
 from types import SimpleNamespace
 
@@ -97,7 +98,8 @@ def test_causal_conv1d_varlen_short_prefill_and_padded_decode():
 
 
 def test_causal_conv1d_ring_wraparound_and_width1():
-    """Verify ring modulo wraparound at small cache_seqlens=1 and width=1 safety."""
+    """Verify ring modulo wraparound at small cache_seqlens=1 and width=1
+    safety."""
     from lmdeploy.pytorch.kernels.maca.causal_conv1d import causal_conv1d_fn, causal_conv1d_update
 
     dim, state_len = 64, 5
@@ -130,7 +132,8 @@ def test_causal_conv1d_ring_wraparound_and_width1():
 
 
 def _ref_gdn_step_fp32(q, k, v, a, b, dt_bias, a_log_exp, state):
-    """Exact FP32 sequential Gated Delta Rule step for one sequence [T, H, K], [T, HV, V]."""
+    """Exact FP32 sequential Gated Delta Rule step for one sequence [T, H, K],
+    [T, HV, V]."""
     seq_t, h_k, k_dim = q.shape
     h_v = v.shape[1]
     kv_ratio = h_v // h_k

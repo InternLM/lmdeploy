@@ -13,7 +13,8 @@ from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import
 
 
 def test_fill_graph_common_inputs_on_maca():
-    """Verify LMDeploy's Triton graph buffer filler works on MetaX warp_size=64."""
+    """Verify LMDeploy's Triton graph buffer filler works on MetaX
+    warp_size=64."""
     max_batches, max_tokens, max_blocks = 8, 8, 16
     input_ids = torch.tensor([[11, 22, 33]], device='cuda', dtype=torch.int64)
     position_ids = torch.tensor([[5, 9, 12]], device='cuda', dtype=torch.int64)
@@ -53,7 +54,8 @@ def test_fill_graph_common_inputs_on_maca():
 
 
 def test_cudagraph_hybrid_gdn_and_attention_no_double_update():
-    """Capture & replay a hybrid norm+conv1d+GDN+attention decode step via torch.cuda.CUDAGraph.
+    """Capture & replay a hybrid norm+conv1d+GDN+attention decode step via
+    torch.cuda.CUDAGraph.
 
     Verifies:
     1. Stream capture records without executing (no double state mutation between warmup & capture).

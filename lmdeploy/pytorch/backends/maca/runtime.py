@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Explicit MACA runtime initialization without LMDeploy/Transformers monkey-patching."""
+"""Explicit MACA runtime initialization without LMDeploy/Transformers monkey-
+patching."""
 
 from functools import lru_cache
 

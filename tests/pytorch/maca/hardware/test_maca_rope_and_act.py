@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Hardware precision tests for MACA RoPE (full, partial, interleaved) and SiLU-and-Mul."""
+"""Hardware precision tests for MACA RoPE (full, partial, interleaved) and
+SiLU-and-Mul."""
 
 import pytest
 import torch

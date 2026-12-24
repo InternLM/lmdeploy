@@ -1,8 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Triton rotary positional embedding kernel for MACA.
 
-Supports full RoPE, partial RoPE (e.g., Qwen3.5 partial_rotary_factor=0.25 with
-head_dim=256 and rope_dim=64), interleaved/complex mode, GQA, and FP32 compute.
+Supports full RoPE, partial RoPE (e.g., Qwen3.5 partial_rotary_factor=0.25 with head_dim=256 and rope_dim=64),
+interleaved/complex mode, GQA, and FP32 compute.
 """
 
 import torch

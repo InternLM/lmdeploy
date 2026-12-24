@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Hardware precision tests for MACA FusedMoE and SoftmaxTopK (Qwen3.5-35B-A3B geometry + EP)."""
+"""Hardware precision tests for MACA FusedMoE and SoftmaxTopK (Qwen3.5-35B-A3B
+geometry + EP)."""
 
 import pytest
 import torch

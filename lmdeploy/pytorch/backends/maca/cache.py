@@ -35,7 +35,8 @@ class MacaBlockCacheCopy(BlockCacheCopy):
 
 
 class MacaCacheBackend(DefaultCacheBackend):
-    """MACA contiguous cache layouts with native Triton block-copy primitives."""
+    """MACA contiguous cache layouts with native Triton block-copy
+    primitives."""
 
     supports_decode_snapshots = True
 
