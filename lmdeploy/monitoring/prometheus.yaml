@@ -8,3 +8,9 @@ scrape_configs:
     static_configs:
       - targets:
           - '127.0.0.1:23333'
+        # One group per deployment. In a split deployment use one target
+        # per DP and set pd_role to prefill or decode within the same group.
+        labels:
+          pd_group: local
+          pd_role: hybrid
+          pd_instance: dp0

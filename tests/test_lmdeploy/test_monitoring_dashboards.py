@@ -1,0 +1,146 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Dashboard contract tests. Install promtool on PATH for PromQL replay."""
+import importlib
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+GRAFANA = Path(__file__).resolve().parents[2] / 'lmdeploy/monitoring/grafana'
+PROMTOOL = shutil.which('promtool')
+DASHBOARDS = [('generate_overview', 'lmdeploy-dashboard.json', 'lmdeploy-dashboard')]
+
+
+def panels(data):
+    for panel in data['panels']:
+        yield panel
+        yield from panels(panel) if panel['type'] == 'row' else ()
+
+
+def read_board(filename):
+    return json.loads((GRAFANA / 'dashboards/json' / filename).read_text(encoding='utf-8'))
+
+
+def render(expr, **overrides):
+    values = dict(pd_group='split', model_name='model', window='5m', __range='1h', pool='decode',
+                  instance='localhost:23333', load='0', store_role='prefill', operation='load_get')
+    values.update(overrides)
+    for key, value in values.items():
+        expr = expr.replace('$' + key, value)
+    assert '$' not in expr
+    return expr
+
+
+@pytest.mark.parametrize('module,filename,uid', DASHBOARDS)
+def test_provisioned_dashboard(monkeypatch, module, filename, uid):
+    monkeypatch.syspath_prepend(str(GRAFANA))
+    data = read_board(filename)
+    assert importlib.import_module(module).build().data == data
+    assert data['uid'] == uid
+    url = data['links'][0]['url']
+    assert '${__from}' in url and '${__to}' in url
+    for var in ('DS_PROMETHEUS', 'pd_group', 'model_name', 'window'):
+        assert '${' + var + ':queryparam}' in url
+
+    used, ids = set(), set()
+    for p in panels(data):
+        assert p['id'] not in ids
+        ids.add(p['id'])
+        box = p['gridPos']
+        assert 0 < box['w'] <= 24 - box['x']
+        cells = {(box['x'] + x, box['y'] + y) for x in range(box['w']) for y in range(box['h'])}
+        assert not (used & cells)
+        used.update(cells)
+        if p['type'] == 'row':
+            assert p['collapsed'] == bool(p['panels'])
+            continue
+        assert p['targets']
+        for t in p['targets']:
+            assert t['instant'] == (p['type'] in ('stat', 'bargauge'))
+            assert t['range'] != t['instant']
+            assert 'pd_group="$pd_group"' in t['expr']
+            if 'lmdeploy:' in t['expr']:
+                assert 'model_name="$model_name"' in t['expr']
+            render(t['expr'])
+
+
+def test_role_separation_and_trends():
+    data = read_board('lmdeploy-dashboard.json')
+    board = {p['id']: p for p in panels(data)}
+    for pid in (10, 56, 42, 112, 43, 29, 114, 30, 34, 106, 44, 45, 18, 19, 20):
+        assert board[pid]['type'] == 'timeseries'
+    for pid, role in [(33, 'prefill'), (30, 'prefill'), (42, 'prefill'), (61, 'decode'), (34, 'decode'),
+                      (112, 'decode'), (2, 'decode'), (18, 'decode')]:
+        for t in board[pid]['targets']:
+            assert f'pd_role=~"{role}|hybrid"' in t['expr']
+            assert '$pool' not in t['expr']
+    for pid in (33, 61, 30, 34, 106, 44, 45):
+        assert [t['legendFormat'] for t in board[pid]['targets']] == ['Avg', 'P50', 'P90', 'P95', 'P99']
+    for pid, op in ((11, 'topk'), (111, 'bottomk'), (115, 'topk'), (116, 'bottomk')):
+        target, = board[pid]['targets']
+        assert target['instant'] and target['expr'].startswith(op + '(5,')
+        assert 'scheduler_last_update_timestamp_seconds' in target['expr'] and 'up{' in target['expr']
+    assert board[130]['collapsed']
+    assert all('hybrid' not in t['expr'] for p in board[130]['panels'] for t in p['targets'])
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+def test_promql_syntax(tmp_path):
+    rules = []
+    for _, filename, _ in DASHBOARDS:
+        for p in panels(read_board(filename)):
+            for t in p.get('targets', []):
+                rules.append(dict(record=f'panel_{len(rules)}', expr=render(t['expr'])))
+    path = tmp_path / 'rules.yml'
+    path.write_text(yaml.safe_dump(dict(groups=[dict(name='dashboards', rules=rules)])))
+    subprocess.run([PROMTOOL, 'check', 'rules', path], check=True)
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+@pytest.mark.parametrize('size', [1, 4, 64, 128])
+def test_promql_replay(tmp_path, size):
+    board = {p['id']: p for p in panels(read_board('lmdeploy-dashboard.json'))}
+    inputs, checks = [], []
+
+    def add(metric, labels, value):
+        inputs.append(dict(series=metric + '{' + labels + '}', values=str(value)))
+
+    def check(expr, expected):
+        checks.append(dict(expr=expr, eval_time='5m', exp_samples=[dict(labels='{}', value=expected)]))
+
+    # Keep the same model name across pools/deployments. One extra replica
+    # is unreachable, one has a stale snapshot. Neither can enter the ranking.
+    for i in range(size + 2):
+        target = f'pd_group="split",pd_role="decode",job="worker",instance="host:{i}"'
+        tags = target + ',model_name="model",engine="pytorch"'
+        add('up', target, ('0' if i == size else '1') + 'x5')
+        add('lmdeploy:scheduler_last_update_timestamp_seconds', tags, '0x5' if i > size else '0+60x5')
+        add('lmdeploy:gpu_cache_usage_perc', tags, f'{i / size}x5')
+        add('lmdeploy:kv_cache_blocks', tags + ',kind="active"', '10x5')
+        add('lmdeploy:kv_cache_blocks', tags + ',kind="allocated"', '90x5')
+        add('lmdeploy:kv_cache_blocks', tags + ',kind="capacity"', '100x5')
+        add('lmdeploy:num_requests_waiting', tags, '3x5')
+        add('lmdeploy:num_requests_running', tags, '4x5')
+        add('lmdeploy:requests_finished_total', tags + ',outcome="success"', '0+60x5' if i < size else '0x5')
+    for role, group in [('prefill', 'split'), ('hybrid', 'single')]:
+        tags = f'pd_group="{group}",pd_role="{role}",job="worker",instance="other",model_name="model"'
+        add('lmdeploy:requests_finished_total', tags + ',outcome="success"', '0+600x5')
+
+    for pid in (11, 111, 115, 116):
+        for load in ('0', '1', '2') if pid >= 115 else ('0',):
+            expr = render(board[pid]['targets'][0]['expr'], load=load)
+            check(f'count({expr})', min(size, 5))
+    peak = render(board[11]['targets'][0]['expr'])
+    check(f'max({peak})', (size - 1) / size)
+    occupancy = render(board[10]['targets'][0]['expr'])
+    check(f'count({occupancy})', 1)
+    check(f'sum({occupancy})', .1)
+    completed = board[2]['targets'][0]['expr']
+    check(render(completed), size)
+    check(render(completed, pd_group='single'), 10)
+    path = tmp_path / 'replay.yml'
+    path.write_text(yaml.safe_dump(dict(tests=[dict(interval='1m', input_series=inputs, promql_expr_test=checks)])))
+    subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)
