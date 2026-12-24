@@ -126,7 +126,6 @@ with set_envs():
 
     # ascend
     ascend_set_rt_visable_devices_by_ray = env_to_bool('ASCEND_SET_RT_VISIBLE_DEVICES_BY_RAY', False)
-    ascend_defer_cpu_seqlens = env_to_bool('LMDEPLOY_ASCEND_DEFER_CPU_SEQLENS', True)
 
     # dp
     dp_master_addr = os.getenv('LMDEPLOY_DP_MASTER_ADDR', None)

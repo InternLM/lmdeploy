@@ -67,7 +67,6 @@ def paged_context(monkeypatch):
     monkeypatch.setattr(backend, 'total_slots', None)
     monkeypatch.setattr(backend, 'fia_causal_masks', {})
     monkeypatch.setattr(backend, 'enable_graph', True)
-    monkeypatch.setattr(op_backend._envs, 'ascend_defer_cpu_seqlens', True)
     ctx = SimpleNamespace(
         kv_caches=[[torch.empty(8, 4)]],
         model_config=SimpleNamespace(is_gated_delta=False),
@@ -152,10 +151,8 @@ def test_glm_kpool_decode_keeps_lengths_on_device(monkeypatch, paged_context, wi
         assert meta.kv_start_indices.tolist() == expected_slots + [-1] * (2 * width)
 
 
-@pytest.mark.parametrize('decoding', [True, False])
-def test_glm_prefill_and_opt_out_keep_host_lengths(monkeypatch, paged_context, decoding):
-    monkeypatch.setattr(op_backend._envs, 'ascend_defer_cpu_seqlens', not decoding)
-    ctx = paged_context(4, model_type='glm5_next', decoding=decoding)
+def test_glm_prefill_keeps_host_lengths(paged_context):
+    ctx = paged_context(4, global_decode=False, model_type='glm5_next', decoding=False)
     meta = ctx.attn_metadata
     assert meta.requires_cpu_seqlens
     assert meta.kv_seqlens_cpu.tolist() == [5, 7]
@@ -170,10 +167,9 @@ def test_paged_verification_ragged_slots():
     assert slots.tolist() == [4, 23, 28, 29, 30]
 
 
-@pytest.mark.parametrize('mode', ['eager', 'mixed_dp', 'disabled'])
+@pytest.mark.parametrize('mode', ['eager', 'mixed_dp'])
 def test_paged_verification_preserves_host_path(monkeypatch, paged_context, mode):
     monkeypatch.setattr(op_backend.AscendOpsBackend, 'enable_graph', mode != 'eager')
-    monkeypatch.setattr(op_backend._envs, 'ascend_defer_cpu_seqlens', mode != 'disabled')
     ctx = paged_context(4, global_decode=mode != 'mixed_dp')
     meta = ctx.attn_metadata
     assert meta.cu_seqlens_q_cpu.tolist() == [0, 4, 8]
