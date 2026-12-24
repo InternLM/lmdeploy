@@ -165,14 +165,18 @@ def begin_prefill(running, inputs):
     return records or None
 
 
-def complete_prefill(batch):
+def complete_prefill(batch, metrics=None):
     """Called only after the existing executor output wait has completed."""
     if batch is None:
         return
     now = time.monotonic()
     for state, start, end, input_start, input_end in batch:
         try:
+            before = state.recomputed
             state.complete(start, end, input_start, input_end, now)
+            if metrics is not None and not state.invalid:
+                metrics.inc('prefill_computed_tokens_total', end - start)
+                metrics.inc('prefill_recomputed_tokens_total', state.recomputed - before)
         except Exception as exc:
             state.invalidate('complete', type(exc).__name__)
 

@@ -921,6 +921,9 @@ class ScheduleMetrics:
     pd_queued_seqs: int = 0
     pd_receiving_seqs: int = 0
     pd_ready_seqs: int = 0
+    # Cumulative CPU aggregates, keyed by scheduler or rank-local source.
+    engine_metrics: dict = field(default_factory=dict)
+    oldest_waiting_seconds: float | None = None
 
 
 @dataclass

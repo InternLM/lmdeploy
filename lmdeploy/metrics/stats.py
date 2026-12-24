@@ -3,7 +3,7 @@
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -60,6 +60,8 @@ class SchedulerStats:
     num_api_routed_reqs: int = 0
 
     # engine core
+    engine_metrics: dict = field(default_factory=dict)
+    oldest_waiting_seconds: float | None = None
     scheduler_tick: int = 0
     num_running_reqs: int = 0
     num_waiting_reqs: int = 0
@@ -121,6 +123,8 @@ class SchedulerStats:
                 ')')
 
     def update_from_schedule_metrics(self, scheduled_metrics: ScheduleMetrics):
+        self.engine_metrics = scheduled_metrics.engine_metrics
+        self.oldest_waiting_seconds = scheduled_metrics.oldest_waiting_seconds
         self.scheduler_tick = scheduled_metrics.scheduler_tick
         self.num_running_reqs = scheduled_metrics.active_seqs
         self.num_waiting_reqs = scheduled_metrics.waiting_seqs
@@ -171,6 +175,7 @@ class RequestStats:
         self.generation_tokens: int = 0
         self.cached_tokens: int = 0
         self.pd_import = False
+        self.prefill = None
         self.invalid_token_time = False
         self.queued_time: float = 0.0
         self.scheduled_time: float = 0.0
@@ -295,6 +300,8 @@ class IterationStats:
             # when users visit "/abort_request" endpoint, `req_metrics` might be None
             return
 
+        if outputs.req_metrics.prefill is not None:
+            req_stats.prefill = outputs.req_metrics.prefill
         new_generation_tokens = len(outputs.token_ids)
         if outputs.status != ResponseType.SUCCESS:
             req_stats.finish_reason = outputs.status

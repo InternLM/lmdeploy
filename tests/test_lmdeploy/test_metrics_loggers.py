@@ -330,3 +330,52 @@ def test_snapshot_counter_resets_are_independent():
     assert _get_sample_value('lmdeploy:evicted_blocks_total', {}) == 12
     assert _get_sample_value('lmdeploy:external_prefix_cache_queries_total', {}) == 23
     assert _get_sample_value('lmdeploy:external_prefix_cache_save_failures_total', {}) == 4
+
+
+def test_cache_token_partition_is_frozen_and_excludes_pd():
+    from types import SimpleNamespace
+
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    for imported, length in [(False, 100), (True, 100), (False, 10)]:
+        req = RequestStats(arrival_time=1, prompt_tokens=length)
+        req.pd_import = imported
+        metrics = RequestMetrics(token_timestamp=2)
+        metrics.prefill = SimpleNamespace(local_cached_tokens=60, external_cached_tokens=20)
+        IterationStats().update_from_output(EngineOutput(ResponseType.SUCCESS, [1], req_metrics=metrics), req)
+        _record_output(logger, req, 3, 1, 4, finish=True)
+    for source, expected in [('local', 60), ('store', 20), ('uncached', 20)]:
+        assert _get_sample_value('lmdeploy:prompt_tokens_by_source_total', {'source': source}) == expected
+
+
+def test_engine_histograms_merge_rank_deltas_and_restart():
+    import pickle
+
+    from lmdeploy.metrics.engine import EngineMetrics
+
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    first, second = EngineMetrics(), EngineMetrics()
+
+    def poll():
+        data = SchedulerStats(engine_metrics={0: first.snapshot(), 1: second.snapshot()})
+        logger.record_schedule(pickle.loads(pickle.dumps(data)))
+
+    first.observe('test_seconds', .001)
+    first.inc('test_keys_total', 3)
+    first.set('test_depth', 2)
+    second.observe('test_seconds', .003)
+    second.inc('test_keys_total', 5)
+    second.set('test_depth', 4)
+    poll()
+    poll()
+    assert _get_sample_value('lmdeploy:test_depth', {}) == 6
+    assert _get_sample_value('lmdeploy:test_seconds_bucket', {'le': '0.002'}) == 1
+    assert _get_sample_value('lmdeploy:test_seconds_bucket', {'le': '+Inf'}) == 2
+    first = EngineMetrics()
+    first.inc('test_keys_total', 4)
+    first.observe('test_seconds', .004)
+    poll()
+    assert _get_sample_value('lmdeploy:test_depth', {}) == 4
+    assert _get_sample_value('lmdeploy:test_seconds_count', {}) == 3
+    assert _get_sample_value('lmdeploy:test_seconds_sum', {}) == pytest.approx(.008)
+    assert _get_sample_value('lmdeploy:test_keys_total', {}) == 12
+    assert '# TYPE lmdeploy:test_seconds histogram' in prometheus_client.generate_latest().decode()

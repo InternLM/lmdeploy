@@ -109,6 +109,23 @@ class TestScheduler:
 
         assert scheduler.has_unfinished()
 
+    def test_cache_capacity_and_wait_age(self, cache_config, scheduler_config, seq_meta, monkeypatch):
+        monkeypatch.setattr('lmdeploy.pytorch.paging.scheduler._envs.enable_request_cache_usage_metric', True)
+        cache_config.enable_metrics = True
+        scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
+        seq = scheduler.add_session(7).add_sequence([1, 2, 3])
+        assert seq.prefill_trace is not None
+        seq.waiting_since -= 2
+        stats = scheduler.schedule_metrics
+        assert stats.oldest_waiting_seconds >= 2
+        _, _, gauges = stats.engine_metrics['scheduler']
+        blocks = {dict(labels)['kind']: value for name, labels, value in gauges if name == 'kv_cache_blocks'}
+        assert blocks['capacity'] == cache_config.num_gpu_blocks
+        assert blocks['active'] == 0
+        assert blocks['allocated'] == 0
+        scheduler.end_session(7)
+        assert scheduler.schedule_metrics.oldest_waiting_seconds == 0
+
     def test_schedule_metrics_without_gpu_blocks(self, cache_config, scheduler_config, seq_meta):
         cache_config.num_gpu_blocks = 0
         scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)

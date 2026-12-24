@@ -481,7 +481,7 @@ class EngineLoop:
             # The service may complete a content stop before native FINISH.
             # Retain the summary on the response until its first API read, so
             # coalesced SUCCESS outputs cannot discard it.
-            prefill_trace = msg.prefill_trace if TRACE_ENABLED else None
+            prefill_trace = msg.prefill_trace if TRACE_ENABLED or self.config.enable_metrics else None
             if prefill_trace is not None:
                 if model_inputs is not None and not model_inputs.is_decoding:
                     prefill_trace.accept()
@@ -693,7 +693,7 @@ class EngineLoop:
                 discard_prefill(trace_batch, 'output', 'MissingOutput')
             else:
                 # An executor completion envelope need not carry generated tokens.
-                complete_prefill(trace_batch)
+                complete_prefill(trace_batch, getattr(getattr(self, 'scheduler', None), 'metrics', None))
         observed_round = getattr(out, 'dp_schedule_round', None)
         if observed_round is not None:
             # One forward can already be prefetched behind this result.

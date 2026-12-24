@@ -195,8 +195,8 @@ def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, term
              resp=NS(_input_logprobs=None, data=None, first_token_timestamp=0, prefill_summary=None),
              resp_cache=False, sampling_param=NS(num_logprobs=0), engine_events=[],
              routed_experts=None, return_ce_loss=False, return_logits=False,
-             prefill_trace=PrefillTrace() if enabled else None)
-    if enabled:
+             prefill_trace=PrefillTrace() if enabled or metrics_enabled else None)
+    if enabled or metrics_enabled:
         record = seq.prefill_trace.dispatch(seq, 16, 80, 1)
         seq.prefill_trace.complete(*record[1:], now=2)
         seq.prefill_trace.accept()
@@ -216,7 +216,7 @@ def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, term
     assert metrics.first_token_timestamp == (10 if enabled or metrics_enabled else 0)
     assert metrics.prefill is None
     assert 'prefill' not in vars(metrics)
-    if enabled:
+    if enabled or metrics_enabled:
         assert seq.resp.prefill_summary == seq.prefill_trace.summary
         assert seq.resp.prefill_summary.computed_input_tokens == 80
     else:

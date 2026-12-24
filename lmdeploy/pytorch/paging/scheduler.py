@@ -2,6 +2,7 @@
 # modify from: https://github.com/vllm-project/vllm
 """Public paging scheduler and sequence-lifecycle facade."""
 
+import time
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ import numpy as np
 from torch.profiler import record_function
 
 from lmdeploy.messages import ScheduleMetrics
+from lmdeploy.metrics.engine import EngineMetrics
 from lmdeploy.pytorch import envs as _envs
 
 from ..config import CacheConfig, SchedulerConfig, SSMStateCapacity
@@ -98,6 +100,15 @@ class Scheduler:
         self.kv_connector = kv_connector
         self.is_ssm = bool(cache_config.states_shapes)
         seq_meta = seq_meta or SequenceMeta(self.cache_config.block_size)
+        seq_meta.enable_metrics = cache_config.enable_metrics
+        self.metrics = EngineMetrics() if cache_config.enable_metrics else None
+        if self.metrics:
+            self.metrics.inc('preemptions_total', 0)
+            role = cache_config.role.name.lower()
+            transfer = cache_config.kv_transfer_config
+            self.metrics.set('engine_info', 1, role=role,
+                             store=transfer.kv_role if cache_config.use_mooncake_store else 'disabled',
+                             cache='active' if _envs.enable_request_cache_usage_metric else 'allocated')
         seq_meta.enable_prefix_caching = self.cache_config.enable_prefix_caching
         seq_meta.enable_mooncake_store = cache_config.use_mooncake_store
         seq_meta.prefill_save_alignment = (
@@ -677,6 +688,8 @@ class Scheduler:
                 seq.prefix_cache.suppress_match_stats = True
             self.kv_load_coordinator.release_tracking(seq)
             seq.state.evict()
+            if self.metrics:
+                self.metrics.inc('preemptions_total')
 
     @contextmanager
     def seqs_migration_activation(self, running: SeqList):
@@ -782,7 +795,26 @@ class Scheduler:
         waiting = (self.num_waiting() + self.num_ready() + self.num_remote_loading()
                    + num_sequences(MessageStatus.WAITING_FOR_MULTIMODALS)
                    + pd_queued + pd_receiving + pd_ready)
+        snapshots = {}
+        oldest = None
+        if self.metrics:
+            m = self.metrics
+            m.set('kv_cache_blocks', total_blocks, kind='capacity')
+            m.set('kv_cache_blocks', total_blocks - free_blocks, kind='allocated')
+            if _envs.enable_request_cache_usage_metric:
+                m.set('kv_cache_blocks', round(cache_usage * total_blocks), kind='active')
+            if self.block_trie.enabled:
+                m.counter('prefix_cache_queries_total', self.block_trie.stats.num_query_tokens)
+                m.counter('prefix_cache_hits_total', self.block_trie.stats.num_hit_tokens)
+            if self.kv_load_coordinator.lookup_enabled:
+                m.counter('mooncake_store_query_tokens_total', external_stats.num_query_tokens)
+                m.counter('mooncake_store_matched_tokens_total', external_stats.num_hit_tokens)
+            now = time.monotonic()
+            oldest = max((now - seq.waiting_since for seq in self.waiting if seq.waiting_since), default=0.)
+            snapshots['scheduler'] = m.snapshot()
         return ScheduleMetrics(
+            engine_metrics=snapshots,
+            oldest_waiting_seconds=oldest,
             active_seqs=self.num_running(),
             waiting_seqs=waiting,
             pd_queued_seqs=pd_queued,

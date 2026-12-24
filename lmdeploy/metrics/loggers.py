@@ -8,6 +8,7 @@ from datetime import datetime
 
 import numpy as np
 
+from lmdeploy.metrics.engine import EngineCollector
 from lmdeploy.metrics.stats import IterationStats, RequestStats, SchedulerStats, SpeculativeDecodingStats
 from lmdeploy.utils import get_logger
 
@@ -174,6 +175,13 @@ class PrometheusStatLogger(StatLoggerBase):
         #
         # Scheduler stats
         #
+        sources = prometheus_client.Counter(
+            'lmdeploy:prompt_tokens_by_source_total', 'Accepted input tokens by mutually exclusive source.',
+            labelnames + ['source'])
+        self.prompt_sources = {source: sources.labels(*labelvalues, source)
+                               for source in ('local', 'store', 'uncached')}
+        self.engine_collector = EngineCollector(labelvalues)
+        prometheus_client.REGISTRY.register(self.engine_collector)
         self._last_tick = None
         self.last_progress = prometheus_client.Gauge(
             'lmdeploy:scheduler_last_progress_timestamp_seconds', 'Last observed change of scheduler tick.',
@@ -508,6 +516,9 @@ class PrometheusStatLogger(StatLoggerBase):
 
     def record_schedule(self, stats: SchedulerStats) -> None:
         """Report schedule metrics to prometheus."""
+        self.engine_collector.update(stats.engine_metrics)
+        if stats.oldest_waiting_seconds is not None:
+            self.oldest_handle.labels(*self.labelvalues, 'engine_queue').set(stats.oldest_waiting_seconds)
         if self._last_tick != stats.scheduler_tick:
             self.last_progress.set(time.time())
             self._last_tick = stats.scheduler_tick
@@ -605,6 +616,14 @@ class PrometheusStatLogger(StatLoggerBase):
         if stats.prompt_tokens > 0:
             self.histogram_cache_hit_ratio_request.observe(stats.cached_tokens / stats.prompt_tokens)
         self.counter_cached_tokens_total.inc(stats.cached_tokens)
+        if not stats.pd_import and stats.prefill is not None:
+            local = stats.prefill.local_cached_tokens
+            store = stats.prefill.external_cached_tokens
+            uncached = stats.prompt_tokens - local - store
+            if min(local, store, uncached) >= 0:
+                self.prompt_sources['local'].inc(local)
+                self.prompt_sources['store'].inc(store)
+                self.prompt_sources['uncached'].inc(uncached)
 
     @staticmethod
     def _get_counter_value(counter) -> float:

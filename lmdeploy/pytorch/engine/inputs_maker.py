@@ -1733,7 +1733,8 @@ class InputsMakerAsync:
             if snapshot is not None:
                 batch_id, plan = snapshot
                 forward_inputs['cache_inputs'] = replace(carrier, decode_save_plan=plan, decode_save_id=batch_id)
-        trace_batch = begin_prefill(next_running, inputs) if TRACE_ENABLED else None
+        observe = TRACE_ENABLED or getattr(self.scheduler, 'metrics', None) is not None
+        trace_batch = begin_prefill(next_running, inputs) if observe else None
         try:
             await self.executor.forward_async(forward_inputs)
         except BaseException as exc:
