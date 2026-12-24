@@ -56,6 +56,9 @@ class MacaAttentionImpl(AttentionImpl[MacaAttentionMetadata]):
         logit_softcapping: float = 0.0,
         causal: bool = True,
         use_flash_mla: bool = False,
+        mla_index_topk: int | None = None,
+        learnable_sink: bool = False,
+        block_sparse_size: int = 1,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -71,6 +74,27 @@ class MacaAttentionImpl(AttentionImpl[MacaAttentionMetadata]):
             use_flash_mla=use_flash_mla,
             **kwargs,
         )
+        self.mla_index_topk = mla_index_topk
+        self.learnable_sink = learnable_sink
+        self.block_sparse_size = block_sparse_size
+        if block_sparse_size != 1:
+            raise NotImplementedError(
+                f'MACA attention does not support block-sparse attention '
+                f'(block_sparse_size={block_sparse_size}); only block_sparse_size=1 is supported.'
+            )
+        if use_flash_mla or mla_index_topk is not None:
+            raise NotImplementedError('MACA attention does not support FlashMLA / absorbed MLA yet.')
+        if learnable_sink:
+            raise NotImplementedError('MACA attention does not support learnable attention sinks yet.')
+        if self.head_size > 256 and self.head_size != 512:
+            raise NotImplementedError(
+                f'MACA FlashAttention does not support head_size={self.head_size} (supported: <= 256 or 512).'
+            )
+        if self.v_head_size > self.head_size:
+            raise NotImplementedError(
+                f'MACA FlashAttention requires v_head_size <= head_size, '
+                f'got {self.v_head_size} > {self.head_size}.'
+            )
 
     def _get_max_q_seqlen(self, query: torch.Tensor, attn_metadata: MacaAttentionMetadata) -> int:
         if attn_metadata.is_decoding:

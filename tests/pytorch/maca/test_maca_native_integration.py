@@ -430,3 +430,149 @@ def test_maca_engine_checker_uses_spawn_subprocess(monkeypatch):
     checker.handle()
     assert len(submitted) == 1
     assert called == [True]
+
+
+def test_paged_and_flash_attention_reject_unsupported_specs():
+    from lmdeploy.pytorch.backends.attention import PagedAttentionBuildSpec
+    from lmdeploy.pytorch.backends.flash_attention import FlashAttentionBuildSpec
+
+    backend = get_backend('maca')
+    base_paged = dict(
+        num_heads=16,
+        head_dim=128,
+        scale=None,
+        num_kv_heads=4,
+        v_head_dim=128,
+        alibi=False,
+        sliding_window=None,
+        logit_softcapping=0.0,
+        causal=True,
+        use_flash_mla=False,
+        mla_index_topk=None,
+        learnable_sink=False,
+        block_sparse_size=1,
+    )
+
+    with pytest.raises(NotImplementedError, match='block_sparse_size=4'):
+        backend.build_op(PagedAttentionBuildSpec(**{**base_paged, 'block_sparse_size': 4}))
+
+    with pytest.raises(NotImplementedError, match='FlashMLA'):
+        backend.build_op(PagedAttentionBuildSpec(**{**base_paged, 'use_flash_mla': True}))
+
+    with pytest.raises(NotImplementedError, match='FlashMLA'):
+        backend.build_op(PagedAttentionBuildSpec(**{**base_paged, 'mla_index_topk': 64}))
+
+    with pytest.raises(NotImplementedError, match='learnable attention sinks'):
+        backend.build_op(PagedAttentionBuildSpec(**{**base_paged, 'learnable_sink': True}))
+
+    with pytest.raises(NotImplementedError, match='head_size=576'):
+        backend.build_op(PagedAttentionBuildSpec(**{**base_paged, 'head_dim': 576, 'v_head_dim': 512}))
+
+    with pytest.raises(NotImplementedError, match='v_head_size <= head_size'):
+        backend.build_op(PagedAttentionBuildSpec(**{**base_paged, 'head_dim': 128, 'v_head_dim': 192}))
+
+    with pytest.raises(NotImplementedError, match='head_dim=576'):
+        backend.build_op(
+            FlashAttentionBuildSpec(
+                num_heads=16,
+                head_dim=576,
+                scale=None,
+                num_kv_heads=1,
+                v_head_dim=512,
+                causal=True,
+                sliding_window=None,
+                logit_softcapping=0.0,
+            )
+        )
+
+
+def test_attention_prefix_view_helper():
+    from lmdeploy.pytorch.kernels.maca.attention import _is_prefix_view
+
+    k_cache = torch.zeros((8, 16, 1, 192), dtype=torch.bfloat16)
+    v_prefix = k_cache[..., :128]
+    v_offset = k_cache[..., 64:192]
+    v_separate = torch.zeros((8, 16, 1, 128), dtype=torch.bfloat16)
+
+    assert _is_prefix_view(v_prefix, k_cache) is True
+    assert _is_prefix_view(v_offset, k_cache) is False
+    assert _is_prefix_view(v_separate, k_cache) is False
+    assert _is_prefix_view(k_cache, k_cache) is False
+
+
+def test_moe_align_block_size_pytorch_device_only():
+    pytest.importorskip('triton')
+    from lmdeploy.pytorch.kernels.maca.fused_moe import _moe_align_block_size_pytorch
+
+    topk_ids = torch.tensor([[0, 1], [2, 3], [4, 5], [6, 7]], dtype=torch.int32)
+    s_ids, e_ids, n_pad = _moe_align_block_size_pytorch(topk_ids, block_size=16, num_experts=8)
+    assert int(n_pad.item()) == 128
+    assert e_ids[:8].tolist() == list(range(8))
+
+    # Skewed multi-block + empty experts + EP sentinel (-1 and >= num_experts).
+    skewed = torch.tensor([[7, 7], [0, 7], [7, 7], [-1, 8]], dtype=torch.int32)
+    s2, e2, n2 = _moe_align_block_size_pytorch(skewed, block_size=4, num_experts=8)
+    assert int(n2.item()) == 12
+    assert e2[:4].tolist() == [0, 7, 7, -1]
+    assert set(s2[:4].tolist()) == {2, 8}
+    assert set(s2[4:12].tolist()) == {0, 1, 3, 4, 5, 8}
+
+    # All-invalid routing (e.g. EP rank receives no local tokens).
+    all_invalid = torch.full((4, 2), -1, dtype=torch.int32)
+    s3, e3, n3 = _moe_align_block_size_pytorch(all_invalid, block_size=4, num_experts=4)
+    assert int(n3.item()) == 0
+    assert (e3 == -1).all()
+    assert (s3 == 8).all()
+
+    if torch.cuda.is_available():
+        inp = topk_ids.cuda()
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            _ = _moe_align_block_size_pytorch(inp, block_size=4, num_experts=8)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            cap_s, cap_e, cap_n = _moe_align_block_size_pytorch(inp, block_size=4, num_experts=8)
+
+        inp.copy_(skewed.cuda())
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(cap_s.cpu(), s2)
+        assert torch.equal(cap_e.cpu(), e2)
+        assert torch.equal(cap_n.cpu(), n2)
+
+
+def test_runtime_init_and_hardware_gate_require_metax(monkeypatch):
+    import importlib.util
+
+    from lmdeploy.pytorch.backends.maca import runtime
+
+    runtime.initialize.cache_clear()
+    try:
+        monkeypatch.setattr(torch, '__version__', '2.14.1+cu130')
+        monkeypatch.setattr(torch.version, 'maca', None, raising=False)
+        with pytest.raises(RuntimeError, match='Expected a MetaX MACA PyTorch build'):
+            runtime.initialize()
+    finally:
+        runtime.initialize.cache_clear()
+
+    conftest_path = ROOT / 'tests/pytorch/maca/hardware/conftest.py'
+    spec = importlib.util.spec_from_file_location('_maca_hw_conftest_test', conftest_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv('LMDEPLOY_RUN_MACA_HARDWARE_TESTS', '1')
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+
+    # NVIDIA CUDA build + NVIDIA GPU must remain disabled even with opt-in env var.
+    monkeypatch.setattr(torch, '__version__', '2.14.1+cu130')
+    monkeypatch.setattr(torch.version, 'maca', None, raising=False)
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda dev=0: 'NVIDIA H200')
+    assert mod._is_maca_hardware_enabled() is False
+
+    # MetaX MACA build + MetaX GPU enables hardware tests.
+    monkeypatch.setattr(torch, '__version__', '2.13.0+metax3.10.3.3')
+    monkeypatch.setattr(torch.version, 'maca', '3.10.3.3', raising=False)
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda dev=0: 'MetaX C550-PL')
+    assert mod._is_maca_hardware_enabled() is True

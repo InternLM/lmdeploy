@@ -13,7 +13,7 @@ def initialize():
     from .version import ensure_maca_runtime
 
     logger = get_logger('lmdeploy')
-    parsed_torch, maca_version = ensure_maca_runtime()
+    parsed_torch, maca_version = ensure_maca_runtime(require_metax_build=True)
 
     try:
         import mcoplib._C  # noqa: F401

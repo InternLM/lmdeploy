@@ -97,42 +97,48 @@ def _moe_align_block_size_pytorch(
     block_size: int,
     num_experts: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pure-PyTorch fallback for moe_align_block_size when mcoplib is
-    absent."""
+    """Device-only PyTorch fallback for moe_align_block_size when mcoplib is
+    absent (CUDAGraph-safe)."""
     device = topk_ids.device
     flat_ids = topk_ids.reshape(-1).to(torch.int64)
     num_tokens = flat_ids.numel()
     max_num_tokens_padded = num_tokens + num_experts * (block_size - 1)
     max_num_m_blocks = triton.cdiv(max_num_tokens_padded, block_size)
+    if num_tokens == 0 or num_experts <= 0:
+        return (
+            torch.full((max_num_tokens_padded, ), num_tokens, dtype=torch.int32, device=device),
+            torch.full((max_num_m_blocks, ), -1, dtype=torch.int32, device=device),
+            torch.zeros((1, ), dtype=torch.int32, device=device),
+        )
 
-    sorted_ids = torch.full((max_num_tokens_padded, ), num_tokens, dtype=torch.int32, device=device)
-    expert_ids = torch.full((max_num_m_blocks, ), -1, dtype=torch.int32, device=device)
+    valid = (flat_ids >= 0) & (flat_ids < num_experts)
+    safe_ids = torch.where(valid, flat_ids, torch.full_like(flat_ids, num_experts))
+    counts_all = torch.zeros((num_experts + 1, ), dtype=torch.int32, device=device)
+    counts_all.scatter_add_(0, safe_ids, torch.ones_like(safe_ids, dtype=torch.int32))
+    counts = counts_all[:num_experts]
 
-    order = torch.argsort(flat_ids, stable=True)
-    sorted_e = flat_ids[order]
-    counts = torch.bincount(sorted_e.clamp(0, num_experts - 1), minlength=num_experts)
-    # Zero out any sentinel/out-of-range counts if present.
-    valid_mask = (sorted_e >= 0) & (sorted_e < num_experts)
-    if not bool(valid_mask.all()):
-        order = order[valid_mask]
-        sorted_e = sorted_e[valid_mask]
-        counts = torch.bincount(sorted_e, minlength=num_experts)
+    blocks_per_expert = (counts + (block_size - 1)) // block_size
+    padded_per_expert = blocks_per_expert * block_size
+    cum_tokens = torch.cumsum(counts, dim=0, dtype=torch.int64) - counts.to(torch.int64)
+    cum_padded = torch.cumsum(padded_per_expert, dim=0, dtype=torch.int64) - padded_per_expert.to(torch.int64)
 
-    counts_list = counts.tolist()
-    tok_cursor = 0
-    pad_cursor = 0
-    blk_cursor = 0
-    for e_idx, cnt in enumerate(counts_list):
-        if cnt == 0:
-            continue
-        sorted_ids[pad_cursor:pad_cursor + cnt] = order[tok_cursor:tok_cursor + cnt].to(torch.int32)
-        n_blocks = (cnt + block_size - 1) // block_size
-        expert_ids[blk_cursor:blk_cursor + n_blocks] = e_idx
-        tok_cursor += cnt
-        pad_cursor += n_blocks * block_size
-        blk_cursor += n_blocks
+    order = torch.argsort(safe_ids, stable=True)
+    sorted_e = safe_ids[order]
+    clamped_e = sorted_e.clamp_max(num_experts - 1)
+    k_idx = torch.arange(num_tokens, device=device, dtype=torch.int64)
+    dst_pos = cum_padded[clamped_e] + (k_idx - cum_tokens[clamped_e])
+    dst_pos = torch.where(sorted_e < num_experts, dst_pos, torch.full_like(dst_pos, max_num_tokens_padded))
 
-    num_tokens_post_pad = torch.tensor([pad_cursor], dtype=torch.int32, device=device)
+    sorted_buf = torch.full((max_num_tokens_padded + 1, ), num_tokens, dtype=torch.int32, device=device)
+    sorted_buf.scatter_(0, dst_pos, order.to(torch.int32))
+    sorted_ids = sorted_buf[:max_num_tokens_padded]
+
+    cum_blocks_end = torch.cumsum(blocks_per_expert, dim=0, dtype=torch.int64)
+    total_blocks = cum_blocks_end[-1]
+    b_idx = torch.arange(max_num_m_blocks, device=device, dtype=torch.int64)
+    e_for_blk = torch.searchsorted(cum_blocks_end, b_idx, right=True).to(torch.int32)
+    expert_ids = torch.where(b_idx < total_blocks, e_for_blk, torch.full_like(e_for_blk, -1))
+    num_tokens_post_pad = padded_per_expert.sum(dtype=torch.int64).reshape(1).to(torch.int32)
     return sorted_ids, expert_ids, num_tokens_post_pad
 
 

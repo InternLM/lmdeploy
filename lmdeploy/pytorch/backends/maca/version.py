@@ -11,6 +11,7 @@ MIN_MACA_VERSION = (3, 10, 0)
 RECOMMENDED_MACA_VERSION = 'mc3.10.3.1'
 
 _METAX_LOCAL_RE = re.compile(r'metax(\d+(?:\.\d+)*)', re.IGNORECASE)
+_DOTTED_VERSION_RE = re.compile(r'^(\d+(?:\.\d+)*)')
 
 
 def parse_maca_version(raw_torch_version: str) -> tuple[int, ...] | None:
@@ -19,6 +20,26 @@ def parse_maca_version(raw_torch_version: str) -> tuple[int, ...] | None:
     if match is None:
         return None
     return tuple(int(part) for part in match.group(1).split('.'))
+
+
+def detect_maca_version(torch_version: str | None = None) -> tuple[int, ...] | None:
+    """Detect MetaX MACA version from a torch version string or
+    ``torch.version.maca``."""
+    raw_version = torch.__version__ if torch_version is None else torch_version
+    parsed = parse_maca_version(raw_version)
+    if parsed is not None or torch_version is not None:
+        return parsed
+    maca_attr = getattr(getattr(torch, 'version', None), 'maca', None)
+    if isinstance(maca_attr, str):
+        match = _DOTTED_VERSION_RE.match(maca_attr.strip())
+        if match is not None:
+            return tuple(int(part) for part in match.group(1).split('.'))
+    return None
+
+
+def is_maca_pytorch_build() -> bool:
+    """Return True when the active PyTorch package is a MetaX MACA build."""
+    return detect_maca_version() is not None
 
 
 def ensure_maca_runtime(
@@ -43,7 +64,7 @@ def ensure_maca_runtime(
             f'torch>={MIN_TORCH_VERSION} (recommended {RECOMMENDED_MACA_VERSION}).'
         )
 
-    maca_version = parse_maca_version(raw_version)
+    maca_version = detect_maca_version(torch_version)
     if require_metax_build and maca_version is None:
         raise RuntimeError(
             f'Expected a MetaX MACA PyTorch build (+metax...), got torch {raw_version!r}.'

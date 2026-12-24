@@ -87,6 +87,9 @@ class MacaOpsBackend(DefaultOpsBackend):
                     logit_softcapping=spec.logit_softcapping,
                     causal=spec.causal,
                     use_flash_mla=spec.use_flash_mla,
+                    mla_index_topk=spec.mla_index_topk,
+                    learnable_sink=spec.learnable_sink,
+                    block_sparse_size=spec.block_sparse_size,
                 ),
             )
         if isinstance(spec, FlashAttentionBuildSpec):

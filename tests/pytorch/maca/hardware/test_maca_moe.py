@@ -118,3 +118,45 @@ def test_fused_moe_ep_slice_precision():
         act_func=_custom_silu_mul,
     )
     torch.testing.assert_close(out_act, out, atol=1e-2, rtol=1e-2)
+
+
+def test_fused_moe_fallback_cudagraph_dynamic_replay(monkeypatch):
+    """Verify the pure-PyTorch moe_align_block_size fallback captures in
+    CUDAGraph and replays accurately with changed routing when mcoplib is
+    unavailable."""
+    import importlib
+
+    fused_moe_mod = importlib.import_module('lmdeploy.pytorch.kernels.maca.fused_moe')
+    monkeypatch.setattr(fused_moe_mod, 'has_mcoplib', lambda: False)
+
+    torch.manual_seed(91)
+    num_tokens, num_experts, top_k, hidden, inter = 4, 8, 2, 128, 64
+    x = torch.randn((num_tokens, hidden), device='cuda', dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, 2 * inter, hidden), device='cuda', dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), device='cuda', dtype=torch.bfloat16) * 0.05
+    topk_ids = torch.tensor([[0, 1], [2, 3], [4, 5], [6, 7]], device='cuda', dtype=torch.int32)
+    topk_weights = torch.full((num_tokens, top_k), 0.5, device='cuda', dtype=torch.float32)
+
+    impl = MacaFusedMoEImpl(top_k=top_k, num_experts=num_experts, renormalize=False, fp32_acc=True)
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        _ = impl.forward(x, topk_weights, topk_ids, w1, w2)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        out_buf = impl.forward(x, topk_weights, topk_ids, w1, w2)
+
+    # Mutate routing in-place (skewed experts + different weights) and replay
+    new_ids = torch.tensor([[7, 0], [7, 7], [3, 7], [0, 3]], device='cuda', dtype=torch.int32)
+    new_weights = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.8, 0.2], [0.5, 0.5]], device='cuda', dtype=torch.float32)
+    topk_ids.copy_(new_ids)
+    topk_weights.copy_(new_weights)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    ref = _ref_fused_moe(x, w1, w2, new_weights, new_ids, renormalize=False)
+    cos_sim = F.cosine_similarity(out_buf.float().flatten(), ref.float().flatten(), dim=0).item()
+    max_diff = (out_buf.float() - ref.float()).abs().max().item()
+    assert cos_sim > 0.999 and max_diff < 2e-2, f'fallback CG replay cos={cos_sim}, max_diff={max_diff}'

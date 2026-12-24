@@ -37,6 +37,15 @@ class MacaFlashAttentionImpl(FlashAttentionImpl):
         self.causal = causal
         self.sliding_window = sliding_window
         self.logit_softcapping = logit_softcapping
+        if self.head_dim > 256 and self.head_dim != 512:
+            raise NotImplementedError(
+                f'MACA FlashAttention does not support head_dim={self.head_dim} (supported: <= 256 or 512).'
+            )
+        if self.v_head_dim > self.head_dim:
+            raise NotImplementedError(
+                f'MACA FlashAttention requires v_head_dim <= head_dim, '
+                f'got {self.v_head_dim} > {self.head_dim}.'
+            )
 
     def forward(
         self,

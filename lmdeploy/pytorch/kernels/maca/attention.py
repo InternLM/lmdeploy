@@ -25,11 +25,45 @@ def _normalize_softcap(softcap: float | None) -> float:
     return float(softcap)
 
 
+def _validate_maca_head_dims(head_dim_k: int, head_dim_v: int) -> None:
+    if head_dim_k > 256 and head_dim_k != 512:
+        raise NotImplementedError(
+            f'MACA FlashAttention does not support head_dim={head_dim_k} (supported: <= 256 or 512).'
+        )
+    if head_dim_v > head_dim_k:
+        raise NotImplementedError(
+            f'MACA FlashAttention requires v_head_dim <= k_head_dim, got {head_dim_v} > {head_dim_k}.'
+        )
+
+
+def _is_prefix_view(prefix: Tensor, full: Tensor) -> bool:
+    """Return True when ``prefix`` is a zero-copy leading slice of ``full``."""
+    if (
+        prefix.dim() != full.dim()
+        or prefix.shape[:-1] != full.shape[:-1]
+        or not (0 < prefix.size(-1) < full.size(-1))
+        or prefix.dtype != full.dtype
+        or prefix.device != full.device
+        or prefix.data_ptr() != full.data_ptr()
+    ):
+        return False
+    if prefix.stride(-1) != 1 or full.stride(-1) != 1:
+        return False
+    return all(
+        ps == fs or sz == 1
+        for ps, fs, sz in zip(prefix.stride()[:-1], full.stride()[:-1], prefix.shape[:-1])
+    )
+
+
 def _pad_v_if_mla(q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, int]:
+    del q
     head_dim_k = k.size(-1)
     head_dim_v = v.size(-1)
+    _validate_maca_head_dims(head_dim_k, head_dim_v)
     if head_dim_k == head_dim_v:
         return v, head_dim_v
+    if _is_prefix_view(v, k):
+        return k, head_dim_v
     v_padded = torch.nn.functional.pad(v, (0, head_dim_k - head_dim_v), value=0.0)
     return v_padded, head_dim_v
 
@@ -56,8 +90,14 @@ def flash_attention_fwd(
         softmax_scale = 1.0 / math.sqrt(query.size(-1))
 
     q_in = query.contiguous()
-    k_in = key.contiguous()
-    v_in, v_head_dim = _pad_v_if_mla(q_in, k_in, value.contiguous())
+    v_head_dim = value.size(-1)
+    _validate_maca_head_dims(key.size(-1), v_head_dim)
+    if key.size(-1) != v_head_dim and _is_prefix_view(value, key):
+        k_in = key.contiguous()
+        v_in = k_in
+    else:
+        k_in = key.contiguous()
+        v_in, v_head_dim = _pad_v_if_mla(q_in, k_in, value.contiguous())
     cu_q = cu_seqlens_q.to(torch.int32).contiguous()
     cu_k = cu_seqlens_k.to(torch.int32).contiguous()
 
@@ -121,10 +161,15 @@ def paged_attention_fwd(
         batch_size = kv_seqlens.size(0)
         q_len = query.size(0) // batch_size
         q_4d = query.contiguous().view(batch_size, q_len, query.size(-2), query.size(-1))
+        k_head_dim = k_cache.size(-1)
         v_head_dim = v_cache.size(-1)
-        if k_cache.size(-1) != v_head_dim:
-            # MLA layout where v_head_dim < k_head_dim
-            v_cache_in = torch.nn.functional.pad(v_cache, (0, k_cache.size(-1) - v_head_dim), value=0.0)
+        _validate_maca_head_dims(k_head_dim, v_head_dim)
+        if k_head_dim != v_head_dim:
+            if _is_prefix_view(v_cache, k_cache):
+                # Reuse k_cache directly with zero allocation; output is sliced to [:v_head_dim].
+                v_cache_in = k_cache
+            else:
+                v_cache_in = torch.nn.functional.pad(v_cache, (0, k_head_dim - v_head_dim), value=0.0)
         else:
             v_cache_in = v_cache
 
