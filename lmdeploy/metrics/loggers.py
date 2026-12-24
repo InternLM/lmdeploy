@@ -174,6 +174,35 @@ class PrometheusStatLogger(StatLoggerBase):
         #
         # Scheduler stats
         #
+        self._last_tick = None
+        self.last_progress = prometheus_client.Gauge(
+            'lmdeploy:scheduler_last_progress_timestamp_seconds', 'Last observed change of scheduler tick.',
+            labelnames).labels(*labelvalues)
+        self.requests_started = prometheus_client.Counter(
+            'lmdeploy:requests_started_total', 'Generation attempts including preprocessing failures.',
+            labelnames).labels(*labelvalues)
+        finished = prometheus_client.Counter(
+            'lmdeploy:requests_finished_total', 'Generation attempts by terminal outcome.',
+            labelnames + ['outcome'])
+        self.requests_finished = {key: finished.labels(*labelvalues, key)
+                                  for key in ('success', 'cancel', 'abort', 'error')}
+        self.handle_waiters = prometheus_client.Gauge(
+            'lmdeploy:api_handle_waiters', 'Pending ordinary API handle acquisitions.',
+            labelnames).labels(*labelvalues)
+        self.oldest_handle = prometheus_client.Gauge(
+            'lmdeploy:oldest_waiting_seconds', 'Age of the oldest waiting request.', labelnames + ['stage'])
+        self.handle_time = prometheus_client.Histogram(
+            'lmdeploy:api_handle_wait_seconds', 'Successful ordinary API handle acquisition time.',
+            labelnames, buckets=(.0001, .0005, .001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 30,
+                                 60, 120, 300, 600, 1800)).labels(*labelvalues)
+        self.pd_handle_rejections = prometheus_client.Counter(
+            'lmdeploy:pd_handle_rejections_total', 'PD requests rejected before admission due to handle limit.',
+            labelnames).labels(*labelvalues)
+        self.metrics_queue_depth = prometheus_client.Gauge(
+            'lmdeploy:metrics_queue_depth', 'Pending output batches for telemetry.',
+            labelnames).labels(*labelvalues)
+        self.metrics_failures = prometheus_client.Counter(
+            'lmdeploy:metrics_update_failures_total', 'Failed metrics updates.', labelnames + ['stage'])
         self.gauge_scheduler_last_update = prometheus_client.Gauge(
             name='lmdeploy:scheduler_last_update_timestamp_seconds',
             documentation='Unix timestamp of the last scheduler metrics update; zero until the first update.',
@@ -479,6 +508,9 @@ class PrometheusStatLogger(StatLoggerBase):
 
     def record_schedule(self, stats: SchedulerStats) -> None:
         """Report schedule metrics to prometheus."""
+        if self._last_tick != stats.scheduler_tick:
+            self.last_progress.set(time.time())
+            self._last_tick = stats.scheduler_tick
         self.gauge_scheduler_succeeded.set(stats.num_succeeded_reqs)
         self.gauge_scheduler_failed.set(stats.num_failed_reqs)
         self.gauge_scheduler_api_routed.set(stats.num_api_routed_reqs)
@@ -503,14 +535,16 @@ class PrometheusStatLogger(StatLoggerBase):
             # Schedule metrics are cumulative snapshots, also read by health
             # probes. Repeated polls must not increment these counters again.
             # If the engine restarts, its new totals begin another counter epoch.
-            if any(count < last for count, last in zip(counts, last_counts, strict=True)):
+            # A drop in the lifetime query count starts a new engine epoch.
+            # Failure counters can also reset in isolation during worker drain.
+            if counts[0] < last_counts[0]:
                 last_counts = (0,) * len(counts)
             for counter, count, last in zip(self._external_prefix_cache_counters, counts, last_counts, strict=True):
-                counter.inc(count - last)
+                counter.inc(count - last if count >= last else count)
             self._last_external_prefix_cache_counts = counts
         self.gauge_scheduler_last_update.set(time.time())
         delta = stats.num_evicted_blocks - self._last_num_evicted_blocks
-        self.counter_evicted_blocks_total.inc(delta)
+        self.counter_evicted_blocks_total.inc(delta if delta >= 0 else stats.num_evicted_blocks)
         self._last_num_evicted_blocks = stats.num_evicted_blocks
 
     def record_iteration(self, stats: IterationStats) -> None:

@@ -292,3 +292,41 @@ def test_phase_validation_and_short_queue_buckets():
     assert _get_sample_value('lmdeploy:request_queue_time_seconds_bucket', {'le': '0.005'}) == 1
     assert _get_sample_value('lmdeploy:request_tpot_skipped_total', {'reason': 'too_short'}) == 3
     assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_count', {}) == 3
+
+
+def test_handle_wait_and_generation_outcomes(monkeypatch):
+    import asyncio
+
+    from lmdeploy.metrics.metrics_processor import metrics_processor as processor
+
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    monkeypatch.setattr(processor, 'stat_loggers', [logger])
+    monkeypatch.setattr(processor, 'enable_metrics', True)
+    monkeypatch.setattr(processor, 'scheduler_stats', SchedulerStats())
+    with processor.handle_wait():
+        assert _get_sample_value('lmdeploy:api_handle_waiters', {}) == 1
+    with pytest.raises(asyncio.CancelledError), processor.handle_wait():
+        raise asyncio.CancelledError
+    assert _get_sample_value('lmdeploy:api_handle_waiters', {}) == 0
+    assert _get_sample_value('lmdeploy:api_handle_wait_seconds_count', {}) == 1
+    processor.reject_pd_handle()
+    assert _get_sample_value('lmdeploy:pd_handle_rejections_total', {}) == 1
+    for outcome in ('success', 'error', 'cancel', 'abort'):
+        processor.increase_total_requests()
+        if outcome == 'success':
+            processor.increase_succeeded_requests()
+        else:
+            processor.increase_failed_requests(outcome)
+        assert _get_sample_value('lmdeploy:requests_finished_total', {'outcome': outcome}) == 1
+    assert _get_sample_value('lmdeploy:requests_started_total', {}) == 4
+
+
+def test_snapshot_counter_resets_are_independent():
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    for evicted, queries, saves in ((10, 22, 3), (2, 23, 1), (2, 23, 1)):
+        logger.record_schedule(SchedulerStats(num_evicted_blocks=evicted, external_prefix_cache_hit_rate=0.,
+                                              external_prefix_cache_queries=queries,
+                                              external_prefix_cache_save_failures=saves))
+    assert _get_sample_value('lmdeploy:evicted_blocks_total', {}) == 12
+    assert _get_sample_value('lmdeploy:external_prefix_cache_queries_total', {}) == 23
+    assert _get_sample_value('lmdeploy:external_prefix_cache_save_failures_total', {}) == 4

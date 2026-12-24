@@ -60,6 +60,7 @@ class SchedulerStats:
     num_api_routed_reqs: int = 0
 
     # engine core
+    scheduler_tick: int = 0
     num_running_reqs: int = 0
     num_waiting_reqs: int = 0
     num_pd_queued_reqs: int = 0
@@ -120,6 +121,7 @@ class SchedulerStats:
                 ')')
 
     def update_from_schedule_metrics(self, scheduled_metrics: ScheduleMetrics):
+        self.scheduler_tick = scheduled_metrics.scheduler_tick
         self.num_running_reqs = scheduled_metrics.active_seqs
         self.num_waiting_reqs = scheduled_metrics.waiting_seqs
         self.num_pd_queued_reqs = scheduled_metrics.pd_queued_seqs

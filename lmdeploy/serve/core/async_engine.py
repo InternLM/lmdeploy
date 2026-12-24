@@ -543,7 +543,6 @@ class AsyncEngine:
             yield resumed_generator
         except (asyncio.CancelledError, GeneratorExit) as e:
             logger.info(f'[safe_run] session {session.session_id} cancelled: {type(e).__name__}')
-            metrics_processor.increase_failed_requests('cancel')
             await cleanup_after_exception()
             # Wrap as SafeRunException so that the outer `request_handle` context
             # manager in `session_manager.py` can distinguish a handled cancellation (caught by
@@ -553,7 +552,6 @@ class AsyncEngine:
             raise SafeRunException(f'Safe run exception for session {session.session_id}') from e
         except Exception as e:
             logger.exception(f'[safe_run] session {session.session_id} exception caught: {e}')
-            metrics_processor.increase_failed_requests('error')
             await cleanup_after_exception()
             raise RequestError(ErrorCode.INTERNAL_ERROR) from e
         finally:
@@ -799,13 +797,43 @@ class AsyncEngine:
         migration = gen_config.migration_request
         handle_scope = (session.request_handle(pd_receive=True)
                         if migration is not None and migration.handoff is not None else session.request_handle())
-        async with handle_scope as handle:
+        terminal = False
+
+        def finish(outcome):
+            nonlocal terminal
+            if terminal:
+                return
+            terminal = True
+            if outcome == 'success':
+                metrics_processor.increase_succeeded_requests()
+            else:
+                metrics_processor.increase_failed_requests(outcome)
+
+        @asynccontextmanager
+        async def measured_handle():
+            # Acquisition may fail before safe_run. Closing the generator after its
+            # terminal yield must not count an already completed request again.
+            try:
+                async with handle_scope as handle:
+                    try:
+                        yield handle
+                    except (asyncio.CancelledError, GeneratorExit, SafeRunException):
+                        finish('cancel')
+                        raise
+            except (asyncio.CancelledError, GeneratorExit):
+                finish('cancel')
+                raise
+            except Exception:
+                finish('error')
+                raise
+
+        async with measured_handle() as handle:
             if request.trace is not None:
                 request.trace.handle_ready = time.monotonic()
             if session.epoch is not None and session.epoch != self.epoch:
                 logger.info(f'[generate] session {session_id} got aborted before starting inference, '
                                f'session.epoch={session.epoch}, async_engine.epoch={self.epoch}')
-                metrics_processor.increase_failed_requests('abort')
+                finish('abort')
                 remove_session_once()
                 yield GenOut(response='',
                              input_token_len=input_len,
@@ -936,11 +964,11 @@ class AsyncEngine:
                 if not is_error(outputs.status):
                     if outputs.status == ResponseType.CANCEL and text_stop is None:
                         finish_reason = 'abort'
-                        metrics_processor.increase_failed_requests('abort')
+                        finish('abort')
                     else:
                         native_stop = outputs.token_ids and outputs.token_ids[-1] in stop_ids
                         finish_reason = 'stop' if text_stop or native_stop else 'length'
-                        metrics_processor.increase_succeeded_requests()
+                        finish('success')
 
                     # utf-8 char at the end means it's a potential unfinished byte sequence
                     if content_stop is not None or not response.endswith('�'):
@@ -996,7 +1024,7 @@ class AsyncEngine:
                 else:
                     logger.error('session %s finished with status %s: %s', session_id, outputs.status,
                                  outputs.error_msg or 'engine returned no error detail')
-                    metrics_processor.increase_failed_requests('error')
+                    finish('error')
                     runtime_error = self._request_error_from_status(outputs.status)
         remove_session_once()
         if runtime_error is not None:
