@@ -107,12 +107,12 @@ class Scheduler:
             self.metrics.inc('preemptions_total', 0)
             # Seed bounded outcomes so rate() sees even the first failure.
             if cache_config.role == EngineRole.Decode:
-                for outcome in ('success', 'error', 'cancel'):
+                for outcome in ('success', 'error', 'cancel', 'rejected'):
                     self.metrics.inc('pd_receives_total', 0, outcome=outcome)
                 for status in ('completed', 'failed_drained', 'completion_unknown'):
                     self.metrics.inc('mooncake_pd_transfers_total', 0, status=status)
-                for reason in ('admission', 'transfer', 'control', 'queue_timeout', 'transfer_timeout',
-                               'lease', 'completion_unknown'):
+                for reason in ('contract', 'admission', 'transfer', 'control', 'queue_timeout',
+                               'transfer_timeout', 'lease', 'completion_unknown'):
                     self.metrics.inc('pd_failures_total', 0, reason=reason)
                 for action in ('claim', 'renew'):
                     for result in ('ack', 'retry', 'rejected', 'error'):

@@ -603,17 +603,19 @@ class Engine(EngineBase):
                     msg.prepare_pd_prefill()
                 if migration_request:
                     if migration_request.handoff is not None:
+                        rejection = 'contract'
                         try:
                             scheduler.pd_coordinator.validate_receive(
                                 msg, self.engine_conn.cache_schema, attn_tp=self.dist_config.attn_tp)
                             num_drafts = self.engine_strategy.get_num_decode_tokens() - 1
                             if len(migration_request.handoff.draft_token_ids) != num_drafts:
                                 raise ValueError('PD draft count does not match the decode strategy.')
+                            rejection = 'admission'
                             self._engine_loop.start_pd_receive(msg)
                         except (ValueError, RuntimeError) as error:
                             if scheduler.metrics:
                                 scheduler.metrics.inc('pd_receives_total', outcome='rejected')
-                                scheduler.metrics.inc('pd_failures_total', reason='admission')
+                                scheduler.metrics.inc('pd_failures_total', reason=rejection)
                             scheduler.end_session(session_id)
                             self._response(req.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=str(error))
                             continue
