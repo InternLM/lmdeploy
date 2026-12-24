@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from lmdeploy import turbomind
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
 if not turbomind.is_available():
     pytest.skip('TurboMind is not built', allow_module_level=True)
@@ -143,6 +144,7 @@ def grouped_full_setup():
     torch.cuda.empty_cache()
 
 
+@skip_on_hopper
 @pytest.mark.parametrize('num_tokens', [1, 8, 32])
 @torch.inference_mode()
 def test_grouped_matches_elementwise_reference(num_tokens, grouped_full_setup):
@@ -168,13 +170,14 @@ def test_grouped_matches_elementwise_reference(num_tokens, grouped_full_setup):
     assert agreement >= ARGMAX_THRESHOLD, f'argmax agreement {agreement:.3f} below threshold'
 
 
+@skip_on_hopper
 @torch.inference_mode()
 def test_route_anchors_match_triton_fused_moe():
     """Same weights, same routing: TM grouped vs the two triton anchors.
 
     The fp16 anchor isolates the quantization granularity (TM reads the g128 codes of the same source weights the triton
     kernel sees unquantized); the packed anchor runs the same comparison at g32. The fused branch joins when the device
-    offers a gated-silu family (SM90), and the case notes the capability skip otherwise.
+    offers a gated-silu family.
     """
     num_experts, top_k, hidden, ffn, group = 8, 4, 512, 256, 128
     device = torch.device('cuda')
@@ -275,6 +278,7 @@ def test_route_anchors_match_triton_fused_moe():
         torch.cuda.empty_cache()
 
 
+@skip_on_hopper
 @torch.inference_mode()
 def test_fused_silu_branch_when_family_supported():
     """Exercise the fused gate/up branch only where a family represents it.
@@ -303,7 +307,7 @@ def test_fused_silu_branch_when_family_supported():
     impl.update_weights(fused_gate[0], fused_gate[1], fused_gate[2], down.qweight, down.scales, down.qzeros)
     try:
         if not impl._fused_silu:
-            pytest.skip('device offers no gated-silu grouped family (SM86); H200 acceptance covers the branch')
+            pytest.skip('device offers no gated-silu grouped family')
 
         torch.manual_seed(31)
         topk_ids = torch.randint(0, num_experts, (4, top_k))
@@ -376,6 +380,7 @@ def test_forward_requires_update_weights():
         impl.forward(x, torch.rand(2, 2), torch.zeros(2, 2, dtype=torch.long))
 
 
+@skip_on_hopper
 def test_auto_route_falls_back_on_bf16(monkeypatch):
     """Auto reports the probe reason instead of raising.
 
@@ -387,14 +392,13 @@ def test_auto_route_falls_back_on_bf16(monkeypatch):
     from lmdeploy.pytorch.backends.cuda.tm_moe_modules import tm_moe_route
 
     monkeypatch.setattr(envs, '_w4a16_gemm_backend_legacy', 'auto')
-    if torch.cuda.get_device_capability(0)[0] >= 9:
-        pytest.skip('SM90+ may carry a bf16 grouped family; the fallback is SM86-specific')
     reason = tm_moe_route(group_size=128, w_bit=4, dtype=torch.bfloat16, hidden_dim=4096, ffn_dim=2048)
-    assert reason is not None, 'SM86 has no bf16 u4 family, the route must decline'
+    assert reason is not None, 'the fp16 u4 family must decline bf16 activations'
     reason = tm_moe_route(group_size=128, w_bit=4, dtype=torch.float16, hidden_dim=4096, ffn_dim=2048)
     assert reason is None, f'fp16 GLM geometry should route to turbomind, got: {reason}'
 
 
+@skip_on_hopper
 @torch.inference_mode()
 def test_sleep_release_frees_handles_and_repack_restores():
     """sleep_release closes the packed expert handles; re-pack reproduces the
@@ -505,6 +509,7 @@ def test_layer_sleep_hooks_delegate_and_repack_from_cpu():
                for weights in (gate_up, down) for param in weights.parameters())
 
 
+@skip_on_hopper
 @torch.inference_mode()
 def test_grouped_route_consumes_gptq_repacked_experts():
     """Plan acceptance 1: GPTQ-MoE rides the TM grouped route via repack.
@@ -713,6 +718,7 @@ def test_ep_loader_filters_foreign_experts_and_maps_local_slots():
             TmMoeWeights(3, 16, 32, 8, 'gate_up', device)
 
 
+@skip_on_hopper
 @pytest.mark.parametrize('num_tokens', [1, 64])
 @torch.inference_mode()
 def test_ep2_rank_modules_match_tp_monolith(num_tokens):
@@ -772,6 +778,7 @@ def test_ep2_rank_modules_match_tp_monolith(num_tokens):
         torch.cuda.empty_cache()
 
 
+@skip_on_hopper
 @torch.inference_mode()
 def test_ep2_serves_top_k_above_local_experts():
     """EP=2 over 16 experts with top_k=12 > num_local=8: surplus foreign routes

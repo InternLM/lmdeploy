@@ -208,6 +208,9 @@ def build_fused_moe(
                     group_size=quant_config.group_size,
                     layer_idx=layer_idx,
                 )
+            # The packed Triton path below only accepts group 32.
+            raise RuntimeError(
+                f'Compressed-tensors group-128 W4A16 routed experts require TurboMind grouped GEMM: {reason}.')
         from .compressed_tensors import FusedMoEW4A16
         return FusedMoEW4A16(
             hidden_dim=hidden_dim,

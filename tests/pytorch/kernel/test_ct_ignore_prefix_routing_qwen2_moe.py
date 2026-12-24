@@ -20,6 +20,7 @@ from lmdeploy.pytorch.models.patch import build_model_context
 from lmdeploy.pytorch.models.qwen2_moe import Qwen2MoeDecoderLayer, Qwen2MoeMLP, Qwen2MoeSparseMoeBlock
 from lmdeploy.pytorch.nn.linear import BaseLinear, MergedBaseLinear
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
 cuda_required = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 
@@ -75,6 +76,7 @@ def _build_layer(ignore: list[str]) -> Qwen2MoeDecoderLayer:
                                     device=device)
 
 
+@skip_on_hopper
 @cuda_required
 def test_whole_layer_construction_with_ignore_rule():
     """Normal model entry point: whole decoder layer builds under ignore rules."""
@@ -93,6 +95,7 @@ def test_attention_prefix_routes_quant_method():
         'qkv_proj', 'o_proj'), module_kind='linear') == 'awq'
 
 
+@skip_on_hopper
 @cuda_required
 def test_gptq_ignore_outside_block_allows_construction():
     """ignore=['lm_head'] must not block MoE block construction."""
@@ -102,6 +105,7 @@ def test_gptq_ignore_outside_block_allows_construction():
     assert not isinstance(block.shared_expert.down_proj, BaseLinear)
 
 
+@skip_on_hopper
 @cuda_required
 @pytest.mark.parametrize('rule', [
     'model.layers.0.mlp.experts.gate_up_proj',
@@ -157,6 +161,8 @@ def test_shared_expert_mixed_sources_raise():
             Qwen2MoeMLP(config, dtype=torch.float16, device=torch.device('cuda'),
                         prefix='model.layers.0.mlp.shared_expert')
 
+
+@skip_on_hopper
 @cuda_required
 def test_excluded_attention_and_shared_expert_load_dense_full_rank():
     """Non-Llama dense-fallback loading (D7-8): a Qwen2-MoE model with the

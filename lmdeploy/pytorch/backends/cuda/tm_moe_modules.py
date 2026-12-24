@@ -11,7 +11,7 @@ Differences from ``TritonFusedMoEW4A16Impl``:
   route table (see ``blocked_route``).
 - SM86 has no gated-silu grouped family. Gate and up run as two indexed
   GEMMs and SiLU applies in python, matching the TurboMind C++ separate
-  w1/w3 production path. Families that represent the fusion (SM90) pack one
+  w1/w3 production path. Families that represent the fusion pack one
   interleaved gate/up handle instead. The probe is a real ``fuse_weight``
   call, not a plan query, because some families expose a silu plan without
   a fusion block.
@@ -34,6 +34,7 @@ from ..tm_moe_modules import (
     FusedMoETmW4A16BuildSpec,
     FusedMoETmW4A16Impl,
 )
+from .tm_probe import hopper_unsupported_reason, turbomind_import_error
 
 logger = get_logger('lmdeploy')
 
@@ -386,9 +387,7 @@ def turbomind_moe_support_reason(in_features: int, out_features: int, w_bit: int
     """Return why the TurboMind grouped MoE route cannot serve this expert
     shape, or None when it can.
 
-    Mirrors ``tm_probe.turbomind_support_reason`` with ``grouped=True``. The
-    kernel registry is the ground truth. This probe only translates its
-    verdict into a readable reason.
+    Mirrors ``tm_probe.turbomind_support_reason`` with ``grouped=True``.
     """
     if w_bit != 4:
         return f'w_bit must be 4, but got {w_bit}'
@@ -396,6 +395,8 @@ def turbomind_moe_support_reason(in_features: int, out_features: int, w_bit: int
         return f'group_size must be positive, but got {group_size}'
     if not torch.cuda.is_available():
         return 'CUDA is unavailable'
+    if reason := hopper_unsupported_reason('grouped W4A16 MoE'):
+        return reason
 
     from lmdeploy import turbomind
     if not turbomind.is_available():
@@ -450,29 +451,25 @@ def tm_moe_route(group_size: int,
     ``LMDEPLOY_TM_KERNELS`` decides through the ``moe_grouped`` class;
     with the big env silent for that class, the legacy
     ``LMDEPLOY_W4A16_GEMM_BACKEND`` keeps its three states.
-    ``auto`` probes and reports the fallback reason. ``on`` raises on an
-    unsupported layer. ``off`` routes straight to the triton fused_moe
-    path. Returns None when the TurboMind grouped route serves this
-    layer, else the reason string.
+    ``auto`` returns the rejection reason to the module builder. ``on``
+    raises on an unsupported layer. ``off`` declines without probing.
+    Returns None when the TurboMind grouped route serves this layer.
     """
     state = _envs.tm_kernel_state('moe_grouped')
     label = prefix or 'w4a16_moe'
     shapes = f'{hidden_dim}x{ffn_dim}'
     if state == 'off':
-        logger.info(f'W4A16 MoE GEMM routing: {label} [{shapes}] -> fused_moe triton (backend={state}).')
+        logger.info(f'W4A16 MoE GEMM routing: {label} [{shapes}] TurboMind disabled (backend={state}).')
         return f'W4A16 GEMM backend={state}'
     reason = turbomind_moe_support_reason(hidden_dim, ffn_dim, w_bit, group_size, dtype)
     if reason is None:
         logger.info(f'W4A16 MoE GEMM routing: {label} [{shapes}] -> turbomind (backend={state}).')
         return None
     if state == 'on':
-        from lmdeploy import turbomind
-
-        cause = turbomind._import_error
         raise RuntimeError(
             f'TurboMind grouped MoE GEMM was requested but is unavailable or incompatible: {reason}.'
-        ) from cause
-    logger.info(f'W4A16 MoE GEMM routing: {label} [{shapes}] -> fused_moe triton (fallback: {reason}).')
+        ) from turbomind_import_error()
+    logger.info(f'W4A16 MoE GEMM routing: {label} [{shapes}] rejected by TurboMind: {reason}.')
     return reason
 
 
@@ -963,12 +960,11 @@ def _mxfp4_registry_constraints(probe_dtype: torch.dtype):
 
 def turbomind_mxfp4_support_reason(in_features: int, out_features: int, dtype: torch.dtype | None = None) -> str | None:
     """Return why the TurboMind grouped MXFP4 route cannot serve this expert
-    shape, or None when it can.
-
-    The kernel registry is the ground truth. This probe only translates its verdict into a readable reason.
-    """
+    shape, or None when it can."""
     if not torch.cuda.is_available():
         return 'CUDA is unavailable'
+    if reason := hopper_unsupported_reason('grouped MXFP4 MoE'):
+        return reason
 
     from lmdeploy import turbomind
     if not turbomind.is_available():
@@ -1019,13 +1015,10 @@ def tm_mxfp4_route(dtype: torch.dtype | None,
     if reason is None:
         logger.info(f'MXFP4 MoE GEMM routing: {label} [{shapes}] -> turbomind (backend={state}).')
         return None
-    from lmdeploy import turbomind
-
-    cause = turbomind._import_error
     raise RuntimeError(
         f'TurboMind grouped MXFP4 MoE GEMM is unavailable or incompatible: {reason}. '
         'There is no fallback lane for mxfp4 MoE on this device — dequantize the checkpoint offline instead.'
-    ) from cause
+    ) from turbomind_import_error()
 
 
 def _build_fused_moe_tm_mxfp4(spec: FusedMoETmMXFP4BuildSpec) -> FusedMoETmMXFP4Impl:
