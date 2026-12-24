@@ -471,7 +471,10 @@ class PDCoordinator:
             return
         now = monotonic()
         snapshot = self.snapshot()
-        for key in ('exports', 'grants', 'receives', 'quarantined', 'oldest_quarantine_seconds'):
+        # Counter families strip _total in OpenMetrics. Keep the gauge distinct
+        # from the pd_receives_total counter even when both are present.
+        m.set('pd_receives_inflight', snapshot['receives'])
+        for key in ('exports', 'grants', 'quarantined', 'oldest_quarantine_seconds'):
             m.set('pd_' + key, snapshot[key])
         m.set('pd_pinned_block_refs', snapshot['pinned_blocks'])
         m.counter('pd_forced_releases_total', self.forced_releases)

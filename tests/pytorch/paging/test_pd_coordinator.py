@@ -213,6 +213,9 @@ def test_external_cache_metrics_count_only_received_nonlocal_tokens(prompt_token
         assert pairs[0][0] == migration.handoff.block_ids[-1]
     metrics = scheduler.schedule_metrics
     assert metrics.external_prefix_cache_queries == queries
+    _, initial, gauges = metrics.engine_metrics['scheduler']
+    assert ('pd_receives_inflight', (), 1) in gauges
+    assert ('pd_receives_total', (('outcome', 'error'),), (0,)) in initial
     assert metrics.external_prefix_cache_hits == 0
     assert metrics.prefix_cache_hit_rate == local_tokens / prompt_tokens
     result = PDTransferResult(transfer_id='metrics', status=status)
