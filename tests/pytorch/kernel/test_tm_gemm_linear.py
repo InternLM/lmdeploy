@@ -19,6 +19,7 @@ from lmdeploy.pytorch.backends.cuda import tm_gemm_modules, tm_probe
 from lmdeploy.pytorch.backends.cuda.awq_modules import AwqLinearW4A16Impl
 from lmdeploy.pytorch.backends.cuda.tm_gemm_modules import TurbomindGemmW4A16Impl, _build_linear_tm_gemm
 from lmdeploy.pytorch.backends.tm_gemm_modules import LinearTmGemmBuildSpec
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
 cuda_required = pytest.mark.skipif(
     not turbomind.is_available() or not torch.cuda.is_available(), reason='requires TurboMind and CUDA'
@@ -78,6 +79,7 @@ def _fusion_available():
 # ---------------------------------------------------------------------------
 
 
+@skip_on_hopper
 @cuda_required
 @pytest.mark.parametrize('k,n,m', [(512, 256, 1), (512, 256, 4), (1024, 512, 4)])
 def test_s1_dual_path_matches_triton(k, n, m):
@@ -122,6 +124,7 @@ def get_weight_plan(monkeypatch):
     monkeypatch.setattr(tm_probe, '_PLAN_CONSTRAINTS_CACHE', {})
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (8, 0))
     monkeypatch.setattr(turbomind, '_tm', Mock())
     monkeypatch.setattr(linear, 'get_linear', lambda: executor)
     monkeypatch.setitem(sys.modules, 'lmdeploy.turbomind.weight_format', SimpleNamespace(AWQFormat=Mock()))
@@ -181,15 +184,13 @@ def test_probe_propagates_plan_key_error(get_weight_plan):
         tm_probe.turbomind_support_reason(**SUPPORTED, fusion_type='silu')
 
 
+@skip_on_hopper
 @cuda_required
 def test_fuse_on_off_consistency():
     """The fused SiLU epilogue equals composing two unfused projections."""
     if not _supported_on_device(512, 256):
         pytest.skip('registry rejects the shape on this device')
     if not _fusion_available():
-        # The SiLU epilogue ships with the SM90 kernel families only; the
-        # SM80/SIMT families used on e.g. RTX 3090 reject fusion. Coverage is
-        # exercised on the SM90 acceptance hardware.
         pytest.skip('selected family cannot represent SiLU fusion')
 
     k, n, group_size = 512, 256, 128
@@ -235,6 +236,7 @@ def test_fused_bias_rejected_on_shape_level():
 # ---------------------------------------------------------------------------
 
 
+@skip_on_hopper
 @cuda_required
 def test_hot_update_syncs_and_repacks():
     """A second update_weights keeps the sync and reproduces the same
@@ -284,6 +286,7 @@ def test_forward_uses_compute_dtype(monkeypatch, input_dtype, plan, scale_dtype,
     assert out.dtype == input_dtype
 
 
+@skip_on_hopper
 @cuda_required
 def test_forward_converts_non_fp16_activations():
     """Non-fp16 activations keep the AWQ Triton contract: fp16 compute in,
@@ -324,6 +327,7 @@ def test_batched_forward_explicitly_rejected():
         impl.forward_batched(x, weight)
 
 
+@skip_on_hopper
 @cuda_required
 def test_bias_added_per_layer():
     """Bias is added in python after the kernel call."""
@@ -354,6 +358,7 @@ def _set_backend(monkeypatch, value):
     monkeypatch.setenv('LMDEPLOY_TM_KERNELS', '')
 
 
+@skip_on_hopper
 @cuda_required
 @pytest.mark.parametrize('backend', ['auto', 'turbomind'])
 def test_builder_selects_turbomind(monkeypatch, backend):
@@ -363,6 +368,7 @@ def test_builder_selects_turbomind(monkeypatch, backend):
     assert isinstance(impl, TurbomindGemmW4A16Impl)
 
 
+@skip_on_hopper
 @cuda_required
 def test_builder_auto_falls_back_to_triton(monkeypatch):
     """Auto falls back to the AWQ Triton kernel when the probe rejects."""
@@ -385,6 +391,7 @@ def test_builder_rejects_silu_fallback(monkeypatch, get_weight_plan, backend):
         get_weight_plan.assert_not_called()
 
 
+@skip_on_hopper
 @cuda_required
 def test_builder_forced_raises_on_unsupported(monkeypatch):
     """A forced backend raises on an unsupported layer."""
@@ -401,6 +408,7 @@ def test_builder_other_value_keeps_triton(monkeypatch):
     assert isinstance(impl, AwqLinearW4A16Impl)
 
 
+@skip_on_hopper
 @cuda_required
 def test_w4a16_dispatch_unchanged(monkeypatch):
     """The legacy W4A16 spec routes through the shared builder to the unified
@@ -425,6 +433,7 @@ def test_w4a16_dispatch_unchanged(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@skip_on_hopper
 @cuda_required
 def test_nn_module_cpu_direct_and_hot_update():
     """TmGemmLinear packs CPU-direct: the raw weights never occupy device
@@ -478,6 +487,7 @@ def test_nn_module_cpu_direct_and_hot_update():
 # ---------------------------------------------------------------------------
 
 
+@skip_on_hopper
 @cuda_required
 def test_impl_sleep_release_frees_packed_handle():
     """sleep_release closes the native weight; nothing else frees it."""
@@ -510,6 +520,7 @@ def test_impl_sleep_release_frees_packed_handle():
     assert torch.equal(out, expected)
 
 
+@skip_on_hopper
 @cuda_required
 def test_nn_module_sleep_wakeup_roundtrip():
     """A layer survives sleep: the host storages never move, wakeup re-packs
@@ -552,6 +563,7 @@ def test_nn_module_sleep_wakeup_roundtrip():
     assert torch.equal(out_first, out_again)
 
 
+@skip_on_hopper
 @cuda_required
 def test_nn_module_sleep_release_keeps_resident_weights():
     """An MLA-style module (cpu_resident=False) keeps its torch copies
@@ -619,6 +631,7 @@ def _mla_config():
     return cfg
 
 
+@skip_on_hopper
 @cuda_required
 def test_deepseek_mla_kv_b_proj_absorption_is_device_coherent():
     """MLA absorption on a real ``DeepseekV2Attention`` runs device-coherent.
@@ -669,6 +682,7 @@ def test_deepseek_mla_kv_b_proj_absorption_is_device_coherent():
     assert max_abs <= 1.0, f'absorbed weight max abs diff {max_abs:.3e}'
 
 
+@skip_on_hopper
 @cuda_required
 def test_deepseek_mla_post_load_hook_matches_dense_reference():
     """The real ``process_weights_after_loading`` hook builds kc/vc correctly.

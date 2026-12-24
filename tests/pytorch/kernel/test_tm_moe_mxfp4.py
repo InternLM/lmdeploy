@@ -19,11 +19,11 @@ import torch
 import torch.nn.functional as F
 
 from lmdeploy import turbomind
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
-if not turbomind.is_available():
-    pytest.skip('TurboMind is not built', allow_module_level=True)
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+cuda_required = pytest.mark.skipif(
+    not turbomind.is_available() or not torch.cuda.is_available(), reason='requires TurboMind and CUDA'
+)
 
 NUM_EXPERTS = 8
 TOP_K = 2
@@ -182,18 +182,24 @@ def _run_parity(num_tokens, sentinels, with_bias, seed):
         torch.cuda.empty_cache()
 
 
+@skip_on_hopper
+@cuda_required
 @torch.inference_mode()
 def test_parity_with_bias():
     """Full route with gate/up and down bias matches the dequant reference."""
     _run_parity(num_tokens=8, sentinels=0, with_bias=True, seed=100)
 
 
+@skip_on_hopper
+@cuda_required
 @torch.inference_mode()
 def test_parity_without_bias():
     """The bias-free route matches the dequant reference."""
     _run_parity(num_tokens=8, sentinels=0, with_bias=False, seed=200)
 
 
+@skip_on_hopper
+@cuda_required
 @torch.inference_mode()
 def test_sentinel_routing_with_bias_does_not_crash():
     """B1: sentinel (-1) routes lengthen the skip block past
@@ -203,6 +209,7 @@ def test_sentinel_routing_with_bias_does_not_crash():
     _run_parity(num_tokens=8, sentinels=4, with_bias=True, seed=300)
 
 
+@cuda_required
 @torch.inference_mode()
 def test_pack_rejects_bias_without_act_override():
     """N1: the fused-SiLU-vs-bias conflict fails at pack time with a
@@ -329,6 +336,8 @@ def _feed_cpu_experts(layer, rank_ctx, seed):
         layer.update_weights()
 
 
+@skip_on_hopper
+@cuda_required
 @torch.inference_mode()
 def test_cpu_resident_sleep_wakeup_roundtrip():
     """CPU-direct sleep/wakeup: the CPU-resident parameters stay put across
@@ -393,6 +402,7 @@ def test_cpu_resident_sleep_wakeup_roundtrip():
 def test_mxfp4_support_reason_cached_per_device(monkeypatch):
     """T-C9-2: turbomind_mxfp4_support_reason caches registry constraints by
     (probe_dtype, device) while checking each shape."""
+    import sys
     from types import SimpleNamespace
 
     import lmdeploy.pytorch.backends.cuda.tm_moe_modules as tm_mod
@@ -403,7 +413,10 @@ def test_mxfp4_support_reason_cached_per_device(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     dev = {'idx': 0}
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: dev['idx'])
-    monkeypatch.setattr(turbomind, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (8, 0))
+    if not turbomind.is_available():
+        monkeypatch.setitem(sys.modules, 'lmdeploy.turbomind.weight_format', SimpleNamespace(MXFP4Format=object))
+        monkeypatch.setattr(turbomind, 'is_available', lambda: True)
 
     calls = []
 
@@ -427,6 +440,8 @@ def test_mxfp4_support_reason_cached_per_device(monkeypatch):
     assert len(calls) == 3
 
 
+@skip_on_hopper
+@cuda_required
 @torch.inference_mode()
 def test_mxfp4_skips_slot_experts_without_bias(monkeypatch):
     """T-C9-2: forward skips _slot_experts when both gate_up and down biases

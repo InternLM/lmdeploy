@@ -7,7 +7,7 @@ from lmdeploy.pytorch import envs as _envs
 from lmdeploy.utils import get_logger
 
 from ..awq_modules import LinearW4A16BuildSpec, LinearW4A16Impl
-from .tm_probe import turbomind_support_reason
+from .tm_probe import turbomind_import_error, turbomind_support_reason
 
 logger = get_logger('lmdeploy')
 
@@ -85,11 +85,9 @@ def _build_linear_w4a16(spec: LinearW4A16BuildSpec) -> LinearW4A16Impl:
             logger.debug('Build LinearW4A16 with TurbomindGemmW4A16Impl.')
             return TurbomindGemmW4A16Impl(spec.in_features, spec.out_features, spec.group_size)
         elif state == 'on':
-            from lmdeploy import turbomind
-
             raise RuntimeError(
                 f'TurboMind W4A16 linear was requested but is unavailable or incompatible: {reason}.'
-            ) from turbomind._import_error
+            ) from turbomind_import_error()
 
     logger.debug('Build LinearW4A16 with AwqLinearW4A16Impl.')
     return AwqLinearW4A16Impl(spec.in_features, spec.out_features, spec.w_bit, spec.group_size)
