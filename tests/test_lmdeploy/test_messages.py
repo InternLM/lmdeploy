@@ -31,6 +31,21 @@ def test_zero_temperature_remains_greedy_with_top_k_disabled():
     assert sampling.temperature == 1.0
 
 
+def test_ignore_eos_does_not_modify_configured_bad_token_ids():
+    config = GenerationConfig(ignore_eos=True, bad_token_ids=[5], stop_token_ids=[2])
+
+    for _ in range(2):
+        sampling = SamplingParam.from_gen_config(config)
+        assert sampling.bad_words == [5, 2]
+        assert sampling.stop_words == []
+        assert config.bad_token_ids == [5]
+
+    config.ignore_eos = False
+    sampling = SamplingParam.from_gen_config(config)
+    assert sampling.bad_words == [5]
+    assert sampling.stop_words == [2]
+
+
 @pytest.mark.parametrize('top_k', [-2, -10])
 def test_generation_config_rejects_top_k_below_minus_one(top_k):
     with pytest.raises(AssertionError, match='top_k'):
