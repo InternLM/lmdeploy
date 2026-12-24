@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import math
+import os
 from typing import Any, NamedTuple
 
 from lmdeploy.pytorch import envs as _envs
@@ -16,6 +17,8 @@ from lmdeploy.pytorch.config import (
     SSMStateCapacity,
 )
 from lmdeploy.pytorch.consts import (
+    GLM5_KDA_CONV_STATE,
+    GLM5_KDA_RECURRENT_STATE,
     GDN_REPLAY_BETA_CACHE_NAME,
     GDN_REPLAY_G_CACHE_NAME,
     GDN_REPLAY_RAW_K_CACHE_NAME,
@@ -609,6 +612,15 @@ class ExecutorBase:
         self._sync_spec_cache_block_size()
         self._validate_memdecode_configs()
         self.cache_config.states_shapes = self.model_config.states_shapes
+        cache = self.cache_config
+        if (os.getenv('LMD_GLM53_PREFILL_IC') == '1' and cache.device_type == 'ascend'
+                and cache.enable_prefix_caching and not cache.enable_replayssm
+                and cache.prefill_save_alignment % 64 == 0 and cache.compact_state_capacity is None):
+            # Only GLM5Next KDA owns the two token-first checkpoint tensors.
+            names = {s.name for s in self.model_config.state_cache_specs if s.prefix_checkpoint}
+            cache.ascend_prefill_ic = names == {GLM5_KDA_CONV_STATE, GLM5_KDA_RECURRENT_STATE}
+            if cache.ascend_prefill_ic:
+                logger.info('Ascend GLM KDA internal prefill checkpoints enabled (stride=64).')
         self._validate_compact_state_config()
         if (self.cache_config.states_shapes and self.cache_config.needs_prefix_cache_identity
                 and self.cache_config.prefill_save_alignment % self.cache_config.block_size != 0):

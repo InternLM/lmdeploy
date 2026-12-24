@@ -416,6 +416,12 @@ class _ForwardInputsTask:
         if (connector_enabled and result.inputs is not None
                 and not result.inputs.is_decoding and not result.inputs.is_dummy):
             connector_token_lens = self._get_connector_token_lens(result.inputs)
+            if connector_token_lens and result.cache_inputs is not None and getattr(result.cache_inputs, "ascend_ic", None):
+                # Hash only the prefix represented by the internal snapshot.
+                boundaries = list(connector_token_lens)
+                for row, _, step, _ in result.cache_inputs.ascend_ic:
+                    boundaries[row] = step
+                connector_token_lens = tuple(boundaries)
             if connector_token_lens and maker.config.is_ssm:
                 connector_state_ids = tuple(result.inputs.state_offsets.tolist())
         if connector_enabled and maker.compact_state_manager is not None:
@@ -1278,13 +1284,29 @@ class InputsMakerAsync:
             # still fail. The final binder owns the checkpoint transaction.
             return CacheCheckpointInputs(ssm_checkpoint_steps=steps)
 
+        internal = []
+        if (messages and getattr(getattr(messages[0], '_seq_meta', None), 'compact_prefill_checkpoint_stride', 0)
+                and not (self.spec_decoding and any(seq.logprob_start_pos >= 0 for seq in messages))):
+            ends = save_steps if save_steps is not None else tuple(seq.num_valid_ids for seq in messages)
+            planned = list(ends)
+            for row, (seq, end) in enumerate(zip(messages, ends)):
+                start = seq.num_history_ids
+                plan = plan_long_context_chunk(seq, end - start, include_multimodals=False)
+                if plan.chunk_end != end:
+                    raise ValueError('Ascend checkpoint planning disagrees with scheduled end.')
+                if start < plan.checkpoint_step < end:
+                    step = plan.checkpoint_step
+                    planned[row] = step
+                    internal.append((row, int(seq.logical_state), step, step - start))
+            save_steps = tuple(planned)
         kv_restore_plan, state_restore_plan = self._prepare_prefill_cache_restore(messages)
         kv_save_plan, state_save_plan = self._prepare_prefill_cache_save(messages, save_steps)
 
         if (kv_restore_plan is None and kv_save_plan is None and state_restore_plan is None
-                and state_save_plan is None):
+                and state_save_plan is None and not internal):
             return None
-        return CacheCheckpointInputs(kv_restore_plan=kv_restore_plan,
+        return CacheCheckpointInputs(ascend_ic=tuple(internal),
+                                     kv_restore_plan=kv_restore_plan,
                                      kv_save_plan=kv_save_plan,
                                      state_restore_plan=state_restore_plan,
                                      state_save_plan=state_save_plan)

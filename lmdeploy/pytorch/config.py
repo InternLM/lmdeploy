@@ -198,6 +198,7 @@ class CacheConfig:
     enable_replayssm: bool = False
     replayssm_buffer_len: int = 16
     states_shapes: list[tuple] = field(default_factory=list)
+    ascend_prefill_ic: bool = False
 
     # reserved blocks for dummy inputs, init to 0 for unit test.
     num_reserved_gpu_blocks: int = 0

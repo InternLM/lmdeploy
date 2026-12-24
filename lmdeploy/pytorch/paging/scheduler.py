@@ -112,6 +112,9 @@ class Scheduler:
         seq_meta.compact_prefill_checkpoint_stride = (
             64 if compact_capacity is not None and (cache_config.enable_prefix_caching
                                                    or cache_config.num_store_state_caches) else 0)
+        if getattr(cache_config, 'ascend_prefill_ic', False) is True and seq_meta.prefill_save_alignment:
+            # Share the planner's internal-offset contract, not the CUDA state allocator.
+            seq_meta.compact_prefill_checkpoint_stride = 64
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)
 

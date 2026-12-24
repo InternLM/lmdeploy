@@ -237,6 +237,8 @@ class AscendKdaImpl(KdaImpl):
                 num_heads, head_dim, lower_bound)
             if result is not None:
                 return result
+        jobs = getattr(metadata, 'ascend_ic', None)
+        raw_qkv = mixed_qkv if jobs else None
         mixed_qkv = self.conv.forward(
             mixed_qkv, conv_weight, conv_bias, conv_state, metadata, activation="silu")
         q, k, v = mixed_qkv.split(num_heads * head_dim, dim=-1)
@@ -363,16 +365,27 @@ class AscendKdaImpl(KdaImpl):
         # chunk_indices is optional in the public fla_npu API; omitting it
         # selects the same internal 64-token chunk construction.
         cu_host = cu.to(device="cpu", dtype=torch.int32).tolist()
-        output, final_state, *_ = self.chunk_kda_fwd(
-            q.contiguous(), k.contiguous(), v.contiguous(), gate.contiguous(),
-            beta.float().sigmoid().contiguous(), head_dim ** -0.5,
-            chunk_size=64, layout="BSND", initial_state=initial.float().contiguous(),
-            output_final_state=True, cu_seqlens=cu_host, chunk_indices=None,
-            safe_gate=lower_bound is not None,
-            lower_bound=lower_bound if lower_bound is not None else -5.0,
-            use_gate_in_kernel=True, A_log=a_log.reshape(-1).contiguous(),
-            dt_bias=dt_bias.contiguous(), state_v_first=True,
-            use_qk_l2norm_in_kernel=True)
+
+        def run_chunk(tensors, carry, lengths):
+            out, last, *_ = self.chunk_kda_fwd(
+                *tensors, head_dim ** -0.5,
+                chunk_size=64, layout="BSND", initial_state=carry.float().contiguous(),
+                output_final_state=True, cu_seqlens=lengths, chunk_indices=None,
+                safe_gate=lower_bound is not None,
+                lower_bound=lower_bound if lower_bound is not None else -5.0,
+                use_gate_in_kernel=True, A_log=a_log.reshape(-1).contiguous(),
+                dt_bias=dt_bias.contiguous(), state_v_first=True,
+                use_qk_l2norm_in_kernel=True)
+            return out, last
+
+        tensors = (q.contiguous(), k.contiguous(), v.contiguous(), gate.contiguous(),
+                   beta.float().sigmoid().contiguous())
+        if jobs:
+            from .kda_checkpoint import checkpoint_prefill
+            output, final_state = checkpoint_prefill(
+                run_chunk, tensors, initial, cu_host, jobs, raw_qkv, conv_state, recurrent_state)
+        else:
+            output, final_state = run_chunk(tensors, initial, cu_host)
         self._write_state(recurrent_state, state_ids, final_state, metadata,
                           ring, read_slots, prefill=True)
         return output

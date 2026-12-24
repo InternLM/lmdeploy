@@ -38,6 +38,9 @@ class CacheCheckpointInputs:
     # Host owner's access identity, echoed only after actual GPU completion.
     # Fresh on each dispatch, including delta-only decode; never persistent IDs.
     ssm_state_access_id: int | None = None
+    # (batch row, runtime slot, absolute checkpoint, offset in this forward).
+    # Destinations come from the merged local and Store state_save_plan.
+    ascend_ic: tuple[tuple[int, int, int, int], ...] = ()
 
     def __post_init__(self):
         if self.ssm_checkpoint_steps is not None:
@@ -75,6 +78,7 @@ class CacheCheckpointInputs:
             kv_save_plan=kv_save_plan,
             state_restore_plan=self.state_restore_plan,
             state_save_plan=self.state_save_plan,
+            ascend_ic=self.ascend_ic,
             replayssm_force_flush=replayssm_force_flush,
             decode_save_plan=decode_save_plan,
             decode_save_id=self.decode_save_id,

@@ -2588,6 +2588,8 @@ class Glm5NextModel(nn.Module):
         kda_metadata = self.gated_delta_meta_builder(token_count,
                                       self.config.linear_conv_kernel_dim,
                                       state_ids, attn_metadata)
+        if hidden_states.device.type == 'npu' and not kda_metadata.is_decoding:
+            kda_metadata.ascend_ic = getattr(get_step_ctx_manager().current_context(), 'ascend_ic', None)
         if len(past_key_values) != len(self.layers):
             raise RuntimeError(
                 f'GLM-5.3 expects {len(self.layers)} layer caches, got {len(past_key_values)}.'
