@@ -58,3 +58,18 @@ def test_complete_payload_preserves_multiple_call_order():
 
     assert [call.function.name for call in calls] == ['f', 'g']
     assert [call.function.arguments for call in calls] == ['{}', '{}']
+
+
+def test_whitespace_only_arguments_default_to_empty_object_across_chunks():
+    parser = KimiK2ToolParser()
+    header = f'{parser.call_begin}functions.clock:0{parser.argument_begin}'
+    whitespace = ' \n\t'
+    payload = header + whitespace + parser.call_end
+
+    calls = final_tool_calls(parser, payload)
+    assert json.loads(calls[0].function.arguments) == {}
+
+    for chunks in ([payload], [header, whitespace, parser.call_end]):
+        pending, deltas, _ = feed_tool_chunks(parser, [*chunks, parser.section_end])
+        assert pending == ''
+        assert json.loads(tool_arguments(deltas)) == {}
