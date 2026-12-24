@@ -5,13 +5,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lmdeploy.pytorch import envs
-
 torch_npu = pytest.importorskip('torch_npu')
 
 
 @pytest.mark.parametrize('n', [1, 4, 33])
-def test_glm_mhc(n, monkeypatch):
+def test_glm_mhc(n):
     from lmdeploy.pytorch.backends.ascend.hc_prepost import AscendHCPrePostImpl
 
     torch.manual_seed(42)
@@ -20,15 +18,21 @@ def test_glm_mhc(n, monkeypatch):
     mixes = torch.randn(1, n, 24, device='npu')
     scale = torch.tensor([0.7, 0.3, 0.13], device='npu')
     base = torch.randn(24, device='npu')
-    monkeypatch.setattr(envs, 'ascend_fused_mhc', False)
-    expected = op.pre(x, mixes, scale, base, x.dtype)
-    monkeypatch.setattr(envs, 'ascend_fused_mhc', True)
+    pre, post, comb = mixes.split([4, 4, 16], dim=-1)
+    pre = torch.sigmoid(pre * scale[0] + base[:4]) + op.eps
+    post = 2 * torch.sigmoid(post * scale[1] + base[4:8])
+    comb = torch.softmax((comb * scale[2] + base[8:]).unflatten(-1, (4, 4)), dim=-1) + op.eps
+    comb = comb / (comb.sum(-2, keepdim=True) + op.eps)
+    for _ in range(op.sinkhorn_iters - 1):
+        comb = comb / (comb.sum(-1, keepdim=True) + op.eps)
+        comb = comb / (comb.sum(-2, keepdim=True) + op.eps)
+    expected = (x.float() * pre.unsqueeze(-1)).sum(-2).to(x.dtype), post, comb
     actual = op.pre(x, mixes, scale, base, x.dtype)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('width', [2, 4])
-def test_glm_kda_window(width, monkeypatch):
+def test_glm_kda_window(width):
     pytest.importorskip('fla_npu.ops.ascendc')
     from lmdeploy.pytorch.backends.ascend.kda import AscendKdaImpl, _flat_state
     from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
@@ -57,19 +61,18 @@ def test_glm_kda_window(width, monkeypatch):
     args = (inputs(3 * 1024), inputs(1024), inputs(8), None, None, torch.zeros(8, device='npu'),
             torch.zeros(1024, device='npu'), None)
 
-    def run(enabled):
-        monkeypatch.setattr(envs, 'ascend_kda_window', enabled)
-        pool = initial.clone()
-        out = impl.forward(*args, pool[:, 1], meta, 8, 128, -5.0)
-        return out, pool
-
-    expected = run(False)
-    actual = run(True)
+    # Interleaved layers cannot be flattened into a table of state rows.
+    # This exercises the stepwise fallback on the same NPU and state values.
+    reference = initial.transpose(1, 2).contiguous().transpose(1, 2)
+    assert _flat_state(reference[:, 1])[0] is None
+    expected = impl.forward(*args, reference[:, 1], meta, 8, 128, -5.0)
+    actual = impl.forward(*args, initial[:, 1], meta, 8, 128, -5.0)
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(initial, reference, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize('width', [1, 2, 4])
-def test_glm_kpool_decode_updates(width, monkeypatch):
+def test_glm_kpool_decode_updates(width):
     from lmdeploy.pytorch.backends.ascend.kpool import update_cache
     from lmdeploy.pytorch.kernels.ascend.triton_ops.kpool import update_pools
 
@@ -91,8 +94,10 @@ def test_glm_kpool_decode_updates(width, monkeypatch):
     shape = (3, 2, width, 4, 128) if width > 1 else (3, 2, 4, 128)
     tails = (rand(*shape), rand(*shape))
     reference = tuple(t.clone() for t in tails)
-    monkeypatch.setattr(envs, 'ascend_kpool_update', False)
-    update_cache(indexer, (key, score), tuple(t[:, 1] for t in reference), ids, meta)
+    # A non-contiguous key selects the Torch fallback without changing its values.
+    strided_key = key.t().contiguous().t()
+    assert not strided_key.is_contiguous()
+    update_cache(indexer, (strided_key, score), tuple(t[:, 1] for t in reference), ids, meta)
     assert update_pools(key, score, tails[0][:, 1], tails[1][:, 1], ids, history, cache, table, ape, width)
     torch.testing.assert_close(cache, expected)
     torch.testing.assert_close(tails, reference, rtol=0, atol=0)
@@ -114,7 +119,7 @@ def test_glm_kpool_expand():
 
 
 @pytest.mark.parametrize('drafts', [0, 3])
-def test_glm_kda_packed_prefill_conv(monkeypatch, drafts):
+def test_glm_kda_packed_prefill_conv(drafts):
     from lmdeploy.pytorch.backends.ascend.causal_conv1d import AscendCausalConv1dImpl
 
     torch.manual_seed(17)
@@ -135,41 +140,45 @@ def test_glm_kda_packed_prefill_conv(monkeypatch, drafts):
                            has_initial_state=history > 0, spec_conv_offsets=offsets)
     conv = AscendCausalConv1dImpl(use_kda=True)
 
-    def run(enabled):
-        monkeypatch.setattr(envs, 'ascend_kda_prefill_conv', enabled)
-        pool = state.clone()
-        return conv.forward(x, weight, None, pool[:, 1], meta, 'silu'), pool
-
-    expected, states = run(False)
-    actual, updated = run(True)
+    states = state.clone()
+    read_offsets, write_offsets = offsets if offsets is not None else (None, None)
+    expected = conv.causal_conv1d_fn(
+        x.squeeze(0).t(), weight[:, 0], None, activation='silu', conv_states=states[:, 1].transpose(1, 2),
+        use_unfold=True, has_initial_state=meta.has_initial_state, cache_indices=meta.conv_state_indices,
+        query_start_loc=cu, read_conv_offsets=read_offsets, write_conv_offsets=write_offsets)
+    actual = conv.forward(x, weight, None, state[:, 1], meta, 'silu')
+    expected = expected.t().unsqueeze(0)
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-3)
-    torch.testing.assert_close(updated, states, rtol=0, atol=0)
+    torch.testing.assert_close(state, states, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('rows', [257, 1024])
-def test_glm_kda_tiled_norm(monkeypatch, rows):
+def test_glm_kda_tiled_norm(rows):
     from lmdeploy.pytorch.kernels.ascend.triton_ops.rms_norm_gated import rmsnorm_fn
 
     torch.manual_seed(19)
     x, gate = torch.randn(rows, 256, device='npu', dtype=torch.bfloat16).chunk(2, dim=1)
     weight = torch.randn(128, device='npu', dtype=torch.bfloat16)
-    monkeypatch.setattr(envs, 'ascend_kda_tiled_norm', False)
-    reference = rmsnorm_fn(x, weight, None, z=gate, activation='sigmoid')
-    monkeypatch.setattr(envs, 'ascend_kda_tiled_norm', True)
+    # Batches below 256 rows use the single-row reduction.
+    reference = torch.cat([
+        rmsnorm_fn(x_part, weight, None, z=gate_part, activation='sigmoid')
+        for x_part, gate_part in zip(x.split(128), gate.split(128))
+    ])
     tiled = rmsnorm_fn(x, weight, None, z=gate, activation='sigmoid')
     torch.testing.assert_close(tiled, reference, rtol=1e-2, atol=1e-3)
 
 
-def test_glm_pool_key_indexer(monkeypatch):
+def test_glm_pool_key_indexer():
     from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import _get_indexer, build_pool_key_metadata, select_pool_keys
     from lmdeploy.pytorch.kernels.ascend.utils import SocVersion
 
     if not SocVersion.is_A3() or _get_indexer() is None:
         pytest.skip('Requires A3 and CANN PoolKeyIndexer')
-    monkeypatch.setattr(envs, 'ascend_kpool_indexer', True)
     table = torch.arange(1, 34, dtype=torch.int32, device='npu').expand(2, -1).contiguous()
     meta = SimpleNamespace(block_size=64, is_decoding=True, is_multi_token_decoding=True,
                            kv_seqlens=torch.tensor([2063, 0], device='npu'), block_offsets=table)
+    # Ordinary one-token decode still uses the fallback selector.
+    assert build_pool_key_metadata(meta, 2, 4, 2048) is None
     selection = build_pool_key_metadata(meta, 8, 4, 2048)
     assert selection is not None
     cache = torch.full((34, 16, 1, 128), -1., device='npu', dtype=torch.bfloat16)

@@ -3,7 +3,6 @@ from typing import Any
 
 import torch
 
-from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.kda import KdaImpl
 
 
@@ -65,7 +64,7 @@ class AscendKdaImpl(KdaImpl):
                 read_slots = history.to(torch.int64).remainder(ring)
             else:
                 read_slots = torch.zeros_like(state_ids)
-            if envs.ascend_kda_window and recurrent_state.device.type == 'npu':
+            if recurrent_state.device.type == 'npu':
                 flat, stride = _flat_state(recurrent_state)
                 if flat is not None:
                     from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
@@ -102,7 +101,7 @@ class AscendKdaImpl(KdaImpl):
         else:
             write_slots = read_slots if read_slots is not None else torch.zeros_like(state_ids)
         write_slots = write_slots.remainder(ring)
-        if envs.ascend_kda_window and recurrent_state.device.type == 'npu' and final_state.is_contiguous():
+        if recurrent_state.device.type == 'npu' and final_state.is_contiguous():
             flat, stride = _flat_state(recurrent_state)
             if flat is not None:
                 from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
@@ -140,7 +139,7 @@ class AscendKdaImpl(KdaImpl):
         pool = None
         if metadata.is_decoding and recurrent_state.dim() == 4:
             pool, indices = recurrent_state, metadata.conv_state_indices
-        elif decode and recurrent_state.dim() == 5 and envs.ascend_kda_window and recurrent_state.device.type == 'npu':
+        elif decode and recurrent_state.dim() == 5 and recurrent_state.device.type == 'npu':
             # The AscendC recurrent op supports a table of output slots, one
             # column per draft position. Stage the history one slot ahead to
             # preserve the accepted prefix through speculative verification.

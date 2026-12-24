@@ -4,7 +4,6 @@
 import torch
 from torch import Tensor
 
-from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.nn.kpool import (
     _finish_compressed_pool,
     _validate_compress_inputs,
@@ -89,7 +88,7 @@ def update_cache(indexer, projections, tail_state, state_ids, attn_metadata):
         if not batch_size or key.size(0) % batch_size:
             raise RuntimeError('KPool decode rows must be divisible by request count.')
         steps = key.size(0) // batch_size
-        if envs.ascend_kpool_update and key.device.type == 'npu' and pool_size == 4:
+        if key.device.type == 'npu' and pool_size == 4:
             from lmdeploy.pytorch.kernels.ascend.triton_ops.kpool import update_pools
 
             if update_pools(key, score, tail_k_state, tail_score_state, state_ids, history_lengths,
@@ -206,7 +205,7 @@ def _select(query, gates, cache, table, lengths, pool_size, topk, num_groups, sc
             logits = kpool_score_bf16(query, gates, keys, scale)
             scores.append(logits.masked_fill(ids[None] >= group_lengths[:, None], -torch.inf))
         best = torch.cat(scores, dim=-1).topk(budget, dim=-1, sorted=False).indices
-    if envs.ascend_kpool_expand and query.device.type == 'npu' and rows and pool_size == 4 and topk == 2048:
+    if query.device.type == 'npu' and rows and pool_size == 4 and topk == 2048:
         from lmdeploy.pytorch.kernels.ascend.triton_ops.kpool import expand_indices
 
         return expand_indices(best, lengths, topk, pool_size)

@@ -6,8 +6,6 @@ from functools import lru_cache
 
 import torch
 
-from lmdeploy.pytorch import envs
-
 from .utils import SocVersion
 
 
@@ -60,7 +58,7 @@ class PoolKeyMetadata:
 
 def build_pool_key_metadata(meta, tokens, pool_size, topk):
     """Use native selection for long prefills and four-token MTP windows."""
-    if (not envs.ascend_kpool_indexer or pool_size != 4 or topk != 2048 or meta is None
+    if (pool_size != 4 or topk != 2048 or meta is None
             or getattr(meta, 'block_size', None) != 64 or not tokens or not SocVersion.is_A3()
             or _get_indexer() is None):
         return None

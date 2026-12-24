@@ -3,8 +3,6 @@
 
 import torch
 
-from lmdeploy.pytorch import envs
-
 from ..causal_conv1d import CausalConv1dImpl
 from ..gated_delta_rule import GatedDeltaMeta
 
@@ -65,7 +63,7 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         if gated_delta_meta.spec_conv_offsets is not None:
             read_conv_offsets, write_conv_offsets = gated_delta_meta.spec_conv_offsets
 
-        if (self.use_kda and envs.ascend_kda_prefill_conv and x.device.type == 'npu'
+        if (self.use_kda and x.device.type == 'npu'
                 and x.dtype == torch.bfloat16 and x.numel() and x.stride(-1) == 1
                 and weight.shape == (x.size(1), 4) and weight.dtype == torch.float32
                 and bias is None and activation in ('silu', 'swish')

@@ -11,8 +11,6 @@ import torch
 import triton
 import triton.language as tl
 
-from lmdeploy.pytorch import envs
-
 MAX_CORES = 65535
 
 
@@ -135,9 +133,8 @@ def rmsnorm_fn(x, weight, bias, z=None, eps=1e-6, group_size=None, norm_before_g
     ngroups = N // group_size
 
     out = torch.empty_like(x)
-    # GLM KDA normalizes one 128-channel head per row. A tiled reduction can
-    # round differently from the single-row kernel, so keep an explicit opt-out.
-    if (envs.ascend_kda_tiled_norm and M >= 256 and N == group_size == 128
+    # GLM KDA normalizes one 128-channel head per row.
+    if (M >= 256 and N == group_size == 128
             and x.dtype == torch.bfloat16 and activation == 'sigmoid' and norm_before_gate
             and z is not None and weight is not None and bias is None):
         rows = 16
