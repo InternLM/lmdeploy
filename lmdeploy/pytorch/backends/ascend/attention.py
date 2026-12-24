@@ -25,6 +25,8 @@ class AscendAttentionMetadata(AttentionMetadata):
     spec_conv_offsets: Sequence[Tensor] | None = None
     spec_state_offsets: Sequence[Tensor] | None = None
     cache_seqlens: Tensor | None = None
+    # Paged graphs still need a host update when the step defers both copies.
+    requires_cpu_seqlens: bool = True
 
 
 class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):

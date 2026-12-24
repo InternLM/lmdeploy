@@ -82,7 +82,9 @@ def paged_context(monkeypatch):
     monkeypatch.setattr(op_backend, 'get_step_ctx_manager', lambda: manager)
     monkeypatch.setattr(ascend_cudagraph, 'get_step_ctx_manager', lambda: manager)
 
-    def build(width, global_decode=True):
+    def build(width, global_decode=True, model_type=None, decoding=True):
+        ctx.model_config.hf_config = SimpleNamespace(model_type=model_type)
+        ctx.is_decoding = decoding
         ctx.global_is_decoding = lambda: global_decode
         ctx.max_q_seqlen = width
         ctx.q_seqlens = torch.full((2,), width, dtype=torch.int32)
@@ -105,13 +107,60 @@ def test_paged_decode_graph_defers_host_lengths(monkeypatch, paged_context, widt
     assert bool(meta.attention_mask) == (width > 1)
 
     graph = _graph_meta(query_len=width, sparse=False)
-    graph.input_buffers = ascend_cudagraph.make_buffers_cudagraph(None, graph)
+    assert meta.requires_cpu_seqlens
+    graph.input_buffers = ascend_cudagraph.make_buffers_cudagraph(None, graph, attn_metadata=meta)
     host = graph.input_buffers['kv_seqlens_cpu']
     host.fill_(99)
     ascend_cudagraph.fill_buffers_cudagraph(None, graph, ctx.input_ids, ctx.input_ids, [], meta, None)
     assert meta.kv_seqlens_cpu is host
     assert host.tolist() == meta.kv_seqlens.tolist() == [5, 7, 0, 0]
     assert meta.cu_seqlens_q_cpu.tolist() == [width * i for i in range(5)]
+
+
+@pytest.mark.parametrize('width,slots', [(1, [4, 30]), (4, [13, 14, 15, 4, 23, 28, 29, 30])])
+@pytest.mark.parametrize('mode', ['graph', 'eager', 'mixed_dp'])
+def test_glm_kpool_decode_keeps_lengths_on_device(monkeypatch, paged_context, width, slots, mode):
+    def unexpected_copy(*args):
+        pytest.fail('GLM decode copied sequence lengths to the host')
+
+    monkeypatch.setattr(op_backend, '_get_cpu_attention_metadata', unexpected_copy)
+    monkeypatch.setattr(ascend_cudagraph, '_fill_kv_seqlens_cpu', unexpected_copy)
+    monkeypatch.setattr(op_backend.AscendOpsBackend, 'enable_graph', mode != 'eager')
+    ctx = paged_context(width, global_decode=mode != 'mixed_dp', model_type='glm5_next')
+    meta = ctx.attn_metadata
+    assert not meta.requires_cpu_seqlens
+    assert meta.cu_seqlens_q_cpu is None and meta.kv_seqlens_cpu is None
+    assert meta.kv_start_indices.tolist() == slots
+    assert not meta.attention_mask
+    if mode != 'graph':
+        return
+
+    graph = _graph_meta(query_len=width, sparse=False)
+    buffers = graph.input_buffers = ascend_cudagraph.make_buffers_cudagraph(
+        None, graph, ctx.input_ids, ctx.input_ids, [], meta)
+    assert 'kv_seqlens_cpu' not in buffers and 'cu_seqlens_q_cpu' not in buffers
+    assert 'attention_mask' not in buffers
+    for lengths in ([5, 7], [6, 8]):
+        ctx.kv_seqlens = torch.tensor(lengths, dtype=torch.int32)
+        ctx.sum_kv_seqlen, ctx.max_kv_seqlen = sum(lengths), max(lengths)
+        meta = paged_context(width, model_type='glm5_next').attn_metadata
+        expected_slots = meta.kv_start_indices.tolist()
+        ascend_cudagraph.fill_buffers_cudagraph(None, graph, ctx.input_ids, ctx.input_ids, [], meta, None)
+        assert meta.kv_seqlens is buffers['kv_seqlens']
+        assert meta.kv_seqlens.tolist() == [*lengths, 0, 0]
+        assert meta.cu_seqlens_q_cpu is None and meta.kv_seqlens_cpu is None
+        assert meta.kv_start_indices.tolist() == expected_slots + [-1] * (2 * width)
+
+
+@pytest.mark.parametrize('decoding', [True, False])
+def test_glm_prefill_and_opt_out_keep_host_lengths(monkeypatch, paged_context, decoding):
+    monkeypatch.setattr(op_backend._envs, 'ascend_defer_cpu_seqlens', not decoding)
+    ctx = paged_context(4, model_type='glm5_next', decoding=decoding)
+    meta = ctx.attn_metadata
+    assert meta.requires_cpu_seqlens
+    assert meta.kv_seqlens_cpu.tolist() == [5, 7]
+    assert meta.cu_seqlens_q_cpu.tolist() == [0, 4, 8]
+    assert meta.attention_mask
 
 
 def test_paged_verification_ragged_slots():
@@ -183,7 +232,8 @@ def test_fill_glm_dsa_graph_buffers_pads_and_rebinds_metadata(monkeypatch):
     assert inputs['attn_metadata'] is metadata
 
 
-def test_sparse_graph_replay_skips_cpu_metadata_update():
+@pytest.mark.parametrize('topk', [2048, None], ids=['nsa', 'glm_kpool'])
+def test_sparse_graph_replay_skips_cpu_metadata_update(topk):
     class _Graph:
         replayed = False
 
@@ -198,7 +248,7 @@ def test_sparse_graph_replay_skips_cpu_metadata_update():
     runner = object.__new__(ascend_cudagraph.AscendSingleGraphRunner)
     runner._graph = graph
     runner.meta = SimpleNamespace(
-        mla_index_topk=2048,
+        mla_index_topk=topk,
         input_buffers={},
         output_buffers=output,
     )

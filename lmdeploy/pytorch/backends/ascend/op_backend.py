@@ -376,7 +376,13 @@ class AscendOpsBackend(DefaultOpsBackend):
         is_sparse_attention = _is_sparse_attention(step_context.model_config)
         is_graph = cls.enable_graph and global_is_decoding and step_context.is_decoding
         defer_cpu_seqlens = is_graph and _envs.ascend_defer_cpu_seqlens
-        if is_sparse_attention or defer_cpu_seqlens:
+        # GLM-5.3 owns KPool selection, so mla_index_topk stays unset. Its
+        # KDA and sparse decode kernels both read lengths on the device.
+        hf_config = getattr(step_context.model_config, 'hf_config', None)
+        glm_decode = (step_context.is_decoding and _envs.ascend_defer_cpu_seqlens
+                      and getattr(hf_config, 'model_type', None) == 'glm5_next')
+        requires_cpu_seqlens = not (is_sparse_attention or glm_decode)
+        if not requires_cpu_seqlens or defer_cpu_seqlens:
             cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
         else:
             cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
@@ -564,7 +570,7 @@ class AscendOpsBackend(DefaultOpsBackend):
 
         max_q_seqlen = step_context.max_q_seqlen
         max_kv_seq_len = step_context.max_kv_seqlen
-        if is_sparse_attention or (defer_cpu_seqlens and is_multi_token_decoding):
+        if is_sparse_attention or (is_multi_token_decoding and (glm_decode or defer_cpu_seqlens)):
             # Build all verification slots on device without reading per-request lengths.
             kv_start_indices = _get_device_kv_start_indices(
                 step_context.q_seqlens,
@@ -575,7 +581,7 @@ class AscendOpsBackend(DefaultOpsBackend):
                 step_context.input_ids.numel(),
                 max_q_seqlen=None if is_sparse_attention else max_q_seqlen,
             )
-            attention_mask = [] if is_sparse_attention else [get_fia_causal_mask()]
+            attention_mask = [get_fia_causal_mask()] if requires_cpu_seqlens else []
         else:
             q_seqlens_list, kv_seqlens_list = get_list_seqlens(
                 is_decoding, is_prefill_no_cache, cu_seqlens_q_cpu, kv_seqlens_cpu
@@ -655,6 +661,7 @@ class AscendOpsBackend(DefaultOpsBackend):
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_q_cpu=cu_seqlens_q_cpu,
             kv_seqlens_cpu=kv_seqlens_cpu,
+            requires_cpu_seqlens=requires_cpu_seqlens,
             kv_start_indices=kv_start_indices,
             block_size=block_size,
             attention_mask=attention_mask,
