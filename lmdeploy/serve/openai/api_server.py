@@ -512,7 +512,7 @@ def serve(model_path: str,
 
     def is_engine_sleeping() -> bool:
         eng = server_context.async_engine
-        return eng is not None and eng.is_sleeping
+        return eng is not None and eng.is_sleeping and getattr(eng, '_sleep_mode', None) != 'suspend'
 
     app.add_middleware(EngineSleepingMiddleware,
                        is_sleeping=is_engine_sleeping)

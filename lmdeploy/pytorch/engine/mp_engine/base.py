@@ -72,15 +72,22 @@ class MPEngine(EngineBase):
         """Ask the engine workers whether the Store version can be reused."""
         return await self._collective_rpc_async('can_reuse_weight_version', weight_version)
 
-    async def sleep(self, level: int, weight_version: str | None = None):
+    async def sleep(self, level: int, weight_version: str | None = None, mode: str = 'cancel'):
         """sleep."""
-        if weight_version is None:
-            return await self._collective_rpc_async('sleep', level)
-        return await self._collective_rpc_async('sleep', level, weight_version=weight_version)
+        kwargs = {}
+        if weight_version is not None:
+            kwargs['weight_version'] = weight_version
+        if mode != 'cancel':
+            kwargs['mode'] = mode
+        return await self._collective_rpc_async('sleep', level, **kwargs)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
         return self._collective_rpc('wakeup', tags)
+
+    async def discard_routed_experts_keys(self, keys: list[str]):
+        """Release undelivered routed-expert registrations."""
+        return await self._collective_rpc_async('discard_routed_experts_keys', list(keys))
 
     def update_params(self, request: Any):
         """Update params."""

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import inspect
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -203,7 +204,8 @@ def discard_routed_experts(key: str, store=None):
     directory."""
     store = _SHARED_STORE if store is None else store
     if store is not None and hasattr(store, 'discard'):
-        store.discard.remote(key)
+        return store.discard.remote(key)
+    return None
 
 
 async def _register_routes(store, registration):
@@ -276,11 +278,23 @@ class EngineInstance(EngineInstanceBase):
         with _shared_store() as store:
             return await store.truncate.remote(key, num_rows)
 
+    @staticmethod
+    async def discard_routed_experts_keys(keys: list[str]) -> None:
+        """Release routed-expert registrations that were never delivered."""
+        if not keys or _SHARED_STORE is None:
+            return
+        with _shared_store() as store:
+            for key in keys:
+                result = discard_routed_experts(key, store)
+                if inspect.isawaitable(result):
+                    await result
+
     async def _get_extra_outputs(self, resp: Response, num_all_ids: int, routed_experts_start_len: int = 0):
         """Get extra outputs."""
         outputs = dict(routed_experts=None)
         routed_experts = resp.data.get('routed_experts', None) if resp.data else None
-        if routed_experts is not None and resp.type in [ResponseType.FINISH, ResponseType.CANCEL]:
+        if routed_experts is not None and resp.type in (
+                ResponseType.FINISH, ResponseType.CANCEL, ResponseType.SUSPENDED):
             if self._enable_transfer_obj_ref:
                 # validate experts
                 num_expected_experts = num_all_ids - 1
@@ -356,6 +370,8 @@ class EngineInstance(EngineInstanceBase):
                 raise ValueError(f'logprob_extra_token_ids must be in [0, {vocab_size})')
         if gen_config.routed_experts_start_len > len(input_ids):
             raise ValueError('routed_experts_start_len must not exceed the prompt length')
+        if gen_config.internal_output_prefix_len > len(input_ids):
+            raise ValueError('internal_output_prefix_len must not exceed the prompt length')
         sampling_param = SamplingParam.from_gen_config(gen_config=gen_config)
         session_added = False
         try:
@@ -406,7 +422,7 @@ class EngineInstance(EngineInstanceBase):
                                        req_metrics=req_metrics,
                                        logprobs=logprobs)
                     output_offset = len(token_ids)
-                elif resp.type in (ResponseType.FINISH, ResponseType.CANCEL):
+                elif resp.type in (ResponseType.FINISH, ResponseType.CANCEL, ResponseType.SUSPENDED):
                     resp_data = resp.data
                     token_ids = []
                     logits = None
@@ -417,11 +433,13 @@ class EngineInstance(EngineInstanceBase):
                         ce_loss = resp_data.get('ce_loss', None)
                         gen_token_ids = resp_data.get('token_ids', None)
                         if gen_token_ids is not None:
-                            token_ids = gen_token_ids[output_offset:].tolist()
+                            if hasattr(gen_token_ids, 'tolist'):
+                                gen_token_ids = gen_token_ids.tolist()
+                            token_ids = list(gen_token_ids)[output_offset:]
 
                     num_ids = len(token_ids)
                     num_all_ids = prompt_ids_len + output_offset + num_ids
-                    # Sleep cleanup can mark the shared response CANCEL while registration is pending.
+                    # Sleep cleanup can mark the shared response CANCEL or SUSPENDED while registration is pending.
                     terminal_type = resp.type
                     extra_outputs = await self._get_extra_outputs(
                         resp, num_all_ids, gen_config.routed_experts_start_len)

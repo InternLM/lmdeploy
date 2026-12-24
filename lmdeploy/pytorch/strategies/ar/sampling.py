@@ -30,17 +30,22 @@ def _gather_all_ids(seqs: SeqList, sampling_inputs: SamplingInputs):
 
 
 def _gather_generated_ids(pad_id: int, seqs: SeqList, sampling_inputs: SamplingInputs) -> np.ndarray | None:
-    """Gather history."""
+    """Gather generated history, including replayed output prefix tokens."""
     if sampling_inputs.repetition_penalty is None and sampling_inputs.max_repetition_ngram_size == 0:
         return None
     batch = len(seqs)
-    max_len = max(seq.num_new_tokens for seq in seqs)
+    spans = []
+    for seq in seqs:
+        prefix_len = min(seq.sampling_param.internal_output_prefix_len, seq.input_end_pos)
+        spans.append((seq.input_end_pos - prefix_len, prefix_len + seq.num_new_tokens))
+    max_len = max((h_len for _, h_len in spans), default=0)
+    if max_len == 0:
+        return np.empty((batch, 0), dtype=np.int64)
     output = np.full((batch, max_len), pad_id, dtype=np.int64)
-    for idx, seq in enumerate(seqs):
-        h_len = seq.num_new_tokens
+    for idx, (seq, (start, h_len)) in enumerate(zip(seqs, spans)):
         if h_len == 0:
             continue
-        h_ids = seq.generated_ids
+        h_ids = np.asarray(seq.valid_ids[start:start + h_len])
         output[idx, -h_len:] = h_ids
     return output
 
@@ -190,9 +195,15 @@ class ARSamplingStrategy(SamplingStrategy):
             'seq_id': seq.seq_id,
         } for seq in seqs]
         for ctx, seq in zip(session_ctx, seqs):
-            if seq.sampling_param.response_format is not None and seq.num_new_tokens:
-                # PD has accepted y1 before the local grammar matcher exists; receive metadata is already released.
-                ctx['initial_token_id'] = int(seq.generated_ids[0])
+            if seq.sampling_param.response_format is None:
+                continue
+            prefix_len = min(seq.sampling_param.internal_output_prefix_len, seq.input_end_pos)
+            if prefix_len > 0 or seq.num_new_tokens:
+                start = seq.input_end_pos - prefix_len
+                end = start + prefix_len + (1 if seq.num_new_tokens else 0)
+                ids = np.asarray(seq.valid_ids[start:end])
+                if len(ids):
+                    ctx['initial_token_ids'] = tuple(int(t) for t in ids)
 
         # repetition ngram
         max_repetition_ngram_size = max(repetition_ngram_sizes)

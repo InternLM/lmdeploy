@@ -54,18 +54,25 @@ class GuidedDecodingManager:
             if isinstance(_format, dict) and _format.get('type', 'text') != 'text':
                 session_id = session_ctx[i]['session_id']
                 seq_id = session_ctx[i]['seq_id']
-                processors[i] = self.get_or_create_processor(
-                    session_id, seq_id, _format, initial_token_id=session_ctx[i].get('initial_token_id'))
+                extra = {}
+                initial_ids = session_ctx[i].get('initial_token_ids')
+                if initial_ids:
+                    extra['initial_token_ids'] = tuple(initial_ids)
+                elif session_ctx[i].get('initial_token_id') is not None:
+                    extra['initial_token_id'] = session_ctx[i]['initial_token_id']
+                processors[i] = self.get_or_create_processor(session_id, seq_id, _format, **extra)
 
         return processors
 
     def get_or_create_processor(self, session_id: int, seq_id: int,
                                 response_format: dict[str, Any], *,
-                                initial_token_id: int | None = None) -> xgr.GrammarMatcher:
+                                initial_token_id: int | None = None,
+                                initial_token_ids: tuple[int, ...] = ()) -> xgr.GrammarMatcher:
         """Return an existing matcher or create one with its initial output.
 
-        ``initial_token_id`` is accepted only on creation, before caching the matcher. Existing matchers ignore it and
-        retain their accepted output state across preemptions. Rejected initial tokens raise without caching a matcher.
+        ``initial_token_ids`` are accepted only on creation, before caching the matcher. Existing matchers ignore
+        them and retain their accepted output state across preemptions. Rejected initial tokens raise without
+        caching a matcher.
         """
         if session_id in self.processors:
             session_dict = self.processors[session_id]
@@ -77,11 +84,15 @@ class GuidedDecodingManager:
             self.compiler, response_format, tokenizer_info=self.tokenizer_info, tokenizer=self.tokenizer)
 
         processor = xgr.GrammarMatcher(compiled)
-        # An imported request may start with local recomputation, before its first decode forward.
-        # Seed the new matcher once; later preemptions keep its already accepted output state.
+        # An imported or resumed request may start with already accepted output
+        # tokens; fast-forward the new matcher over them once. Later preemptions
+        # keep its already accepted output state.
+        tokens = tuple(initial_token_ids)
         if initial_token_id is not None:
-            if not processor.accept_token(initial_token_id, debug_print=False):
-                raise ValueError(f'Initial output token {initial_token_id} does not match the grammar.')
+            tokens = (*tokens, initial_token_id)
+        for token_id in tokens:
+            if not processor.accept_token(int(token_id), debug_print=False):
+                raise ValueError(f'Initial output token {token_id} does not match the grammar.')
         self.processors.setdefault(session_id, {})[seq_id] = processor
         logger.info(f'create guided processor for session_id={session_id}, seq_id={seq_id}, and '
                     f'total_processors={len(self.processors)}')

@@ -257,17 +257,19 @@ def register(router: APIRouter, server_context) -> None:
                 HTTPStatus.BAD_REQUEST,
                 'The "level" query parameter must be 1 or 2.')
         async_engine = server_context.async_engine
+        mode = raw_request.query_params.get('mode', 'cancel')
         weight_version = raw_request.query_params.get('weight_version')
+        kwargs = {}
         if weight_version is not None:
-            try:
-                await async_engine.sleep(level, weight_version=weight_version)
-            except RequestError as exc:
+            kwargs['weight_version'] = weight_version
+        if mode != 'cancel':
+            kwargs['mode'] = mode
+        try:
+            await async_engine.sleep(level, **kwargs)
+        except RequestError as exc:
+            if weight_version is not None:
                 return create_request_error_response(exc, param='weight_version')
-        else:
-            try:
-                await async_engine.sleep(level)
-            except RequestError as exc:
-                return create_error_response(exc.status_code, exc.message)
+            return create_error_response(exc.status_code, exc.message)
         return Response(status_code=200)
 
     @router.post('/wakeup', dependencies=[Depends(validate_json_request)])
@@ -275,7 +277,20 @@ def register(router: APIRouter, server_context) -> None:
     async def wakeup(raw_request: Request = None):
         tags = raw_request.query_params.getlist('tags')
         tags = tags or None
-        server_context.async_engine.wakeup(tags)
+        raw_policy_version = raw_request.query_params.get('policy_version')
+        policy_version = None
+        if raw_policy_version is not None:
+            try:
+                policy_version = int(raw_policy_version)
+            except (TypeError, ValueError):
+                return create_error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    'The "policy_version" query parameter must be an integer.')
+        kwargs = {'policy_version': policy_version} if policy_version is not None else {}
+        try:
+            server_context.async_engine.wakeup(tags, **kwargs)
+        except RequestError as exc:
+            return create_request_error_response(exc, param='policy_version')
         return Response(status_code=200)
 
     @router.get('/is_sleeping')

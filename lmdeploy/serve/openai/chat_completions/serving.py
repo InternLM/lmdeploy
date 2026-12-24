@@ -281,7 +281,7 @@ def register(router: APIRouter, server_context) -> None:
                 final_usage = None
                 prompt_text_sent = False
                 prompt_token_ids_sent = False
-                async for chunk in chat_runner.stream():
+                async for chunk in chat_runner.stream(raw_request=raw_request):
                     logprobs = None
                     output_token_logprobs = None
                     if request.logprobs and chunk.logprobs:
@@ -381,6 +381,7 @@ def register(router: APIRouter, server_context) -> None:
             output_ids=res.token_ids if request.return_token_ids else None,
             routed_experts=res.routed_experts
             if request.return_routed_experts else None,
+            weight_version_spans=res.weight_version_spans if request.return_token_ids else None,
         )
         choice_data = maybe_filter_parallel_tool_calls(choice_data, request)
         choices.append(choice_data)
@@ -403,6 +404,9 @@ def register(router: APIRouter, server_context) -> None:
             prompt_token_ids=chat_runner.prompt_token_ids,
             usage=usage,
         ).model_dump(exclude={'prompt_token_ids'} if not request.return_token_ids else None)
+        for choice in response.get('choices', []):
+            if choice.get('weight_version_spans') is None:
+                choice.pop('weight_version_spans', None)
 
         if request.return_prompt_text:
             response['prompt_text'] = chat_runner.prompt_text

@@ -28,6 +28,12 @@ class Session:
         self.epoch: int | None = None
         # event to wait for the session to be active
         self._active: asyncio.Event | None = None
+        # Set when abort is requested while no engine handle is attached
+        # (e.g. a request suspended in AsyncEngine.generate across wakeup).
+        self.abort_event = asyncio.Event()
+        # Callback slot bound by ChatRunner to check client disconnection while
+        # a request frame is suspended in generate().
+        self._is_disconnected = None
         self._handle = None  # inference instance
         self._session_mgr: SessionManager = weakref.ref(session_mgr)
         self._remove_on_request_exit = False
@@ -68,6 +74,8 @@ class Session:
         self.gen_config = None
         self.epoch = None
         self._active = None
+        self.abort_event = asyncio.Event()
+        self._is_disconnected = None
         self._handle = None
         self._session_mgr = None
         self._remove_on_request_exit = False
@@ -112,6 +120,7 @@ class Session:
     async def async_abort(self):
         """Abort the session."""
         logger.debug(f'[session] Aborting session {self.session_id}, epoch={self.epoch}')
+        self.abort_event.set()
         if self._handle is not None:
             await self._handle.async_cancel(self.session_id)
 
@@ -121,6 +130,8 @@ class Session:
         if self._handle is not None:
             await self.async_abort()
             await self._active.wait()
+        else:
+            self.abort_event.set()
         session_mgr_ref = self._session_mgr
         session_mgr = session_mgr_ref() if session_mgr_ref is not None else None
         if session_mgr is not None:
