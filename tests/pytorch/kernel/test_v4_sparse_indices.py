@@ -765,6 +765,20 @@ def test_rectangular_executor_compressed_paths_match_position_loop(
     )
     assert calls == 1
     torch.testing.assert_close(actual, reference, atol=4e-3, rtol=5e-3)
+    if compress_ratio == 128:
+        # A short eager page table and a >16K graph bucket share the KV page
+        # size but not the padded index width. Revisit the short bucket too.
+        short = ratio_meta.decode.indices
+        short_schedule, = executor._graph_sched_meta.values()
+        assert short.size(-1) == 128
+        for width in (256, 128):
+            ratio_meta.decode.indices = torch.nn.functional.pad(short, (0, width - short.size(-1)), value=-1)
+            result = executor.forward(query, candidate_kv.unsqueeze(0), sink, meta, window_cache,
+                                      {impl.compressed_kv_cache_name: compressed_cache}, slots)
+            torch.testing.assert_close(result, reference, atol=4e-3, rtol=5e-3)
+        assert len(executor._graph_sched_meta) == 2
+        assert short_schedule.config.topk == 128
+
     if batch_size == 32:
         sched_meta = next(iter(executor._graph_sched_meta.values()))
         assert sched_meta.tile_scheduler_metadata.size(0) < batch_size

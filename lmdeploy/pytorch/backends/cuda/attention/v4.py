@@ -733,12 +733,12 @@ class _V4RectangularDecodeExecutor(_V4AttentionExecutorBase):
                               rectangular.write_slot,
                               rectangular.write_pos)
 
-    def _get_sched_meta(self, attn_metadata, padded_heads, primary_width):
+    def _get_sched_meta(self, attn_metadata, padded_heads, page_size, topk, extra_topk):
         rectangular = attn_metadata.rectangular_decode
         query_len = attn_metadata.max_q_seqlen
         batch_size = rectangular.write_slot.numel() // query_len
         key = (self.compress_ratio, batch_size, query_len, padded_heads,
-               primary_width,
+               page_size, topk, extra_topk,
                self.window_size, self.ring_storage_capacity)
         sched_meta = self._graph_sched_meta.get(key)
         if sched_meta is None:
@@ -813,7 +813,7 @@ class _V4RectangularDecodeExecutor(_V4AttentionExecutorBase):
             batch_size, query_len).amax(dim=1)
 
         sched_meta = self._get_sched_meta(
-            attn_metadata, packed_query.size(2), k_cache.size(1))
+            attn_metadata, packed_query.size(2), k_cache.size(1), indices.size(-1), extra_indices.size(-1))
         # The first warmup invocation lets FlashMLA allocate its architecture-
         # specific scheduler buffers. Every later invocation, including graph
         # capture/replay, overwrites them with a reduction tree that mirrors
