@@ -53,6 +53,15 @@ def test_bytelevel_pd_context_preserves_utf8_at_both_boundaries(tokenizer, skip,
     assert decode(tokenizer, tail, chunks, skip, emitted) == decode(tokenizer, prompt, chunks, skip, emitted)
 
 
+@pytest.mark.parametrize('visible_bytes', [3, 4])
+def test_pd_context_byte_threshold(tokenizer, visible_bytes):
+    # Skipping EOS leaves either three or four single-byte symbols in the same 16-ID window.
+    prompt = [65] * 32 + [66] * visible_bytes + [256] * (16 - visible_bytes)
+    expected = prompt if visible_bytes == 3 else prompt[-16:]
+    assert tokenizer.detokenize_context(prompt, skip_special_tokens=True) == expected
+    assert tokenizer.detokenize_context(prompt, skip_special_tokens=False) == prompt[-16:]
+
+
 def test_pd_context_fallback(tokenizer):
     for prompt in ([65] * 11, [65] * 17 + [256] * 13, [65] * 17 + [9999] * 16):
         result = tokenizer.detokenize_context(prompt, True)
