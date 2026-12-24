@@ -815,6 +815,12 @@ class Scheduler:
                 m.counter('mooncake_store_matched_tokens_total', external_stats.num_hit_tokens)
             now = time.monotonic()
             oldest = max((now - seq.waiting_since for seq in self.waiting if seq.waiting_since), default=0.)
+            store = getattr(self.kv_connector, 'connector_scheduler', None)
+            if store is not None and store.metrics:
+                if self.cache_config.kv_transfer_config.is_kv_producer:
+                    m.set('mooncake_store_pinned_block_refs', self.kv_save_coordinator.pinned_block_refs)
+                    m.set('mooncake_store_pending_saves', len(store._inflight_saves))
+                snapshots['store'] = store.metrics.snapshot()
             self.pd_coordinator.record_metrics()
             snapshots['scheduler'] = m.snapshot()
         return ScheduleMetrics(

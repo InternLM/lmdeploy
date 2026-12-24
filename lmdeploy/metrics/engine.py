@@ -8,7 +8,7 @@ import math
 from bisect import bisect_left
 from collections import defaultdict
 from itertools import accumulate
-from threading import Lock
+from threading import RLock
 from uuid import uuid4
 
 _SECONDS = (.0001, .00025, .0005, .001, .002, .005, .01, .02, .05, .1, .2, .5, 1., 2., 5., 10., 30., 60.,
@@ -27,7 +27,7 @@ class EngineMetrics:
     """One writer group per scheduler or worker. Labels must be bounded enums."""
 
     def __init__(self):
-        self._lock = Lock()
+        self._lock = RLock()
         self._epoch = uuid4().hex
         self._counters = defaultdict(int)
         self._gauges = {}

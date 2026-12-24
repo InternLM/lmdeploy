@@ -33,6 +33,7 @@ from .data import (
     build_prefix_block_hashes,
 )
 from .lookup import LookupKeyClient
+from .metrics import StoreMetrics, StoreOperation
 
 logger = get_logger('lmdeploy')
 
@@ -77,6 +78,7 @@ class _SaveOperation:
     input_end_pos: int
     failed: bool = False
     lease: StateAccess | None = None
+    measurement: StoreOperation | None = None
 
 
 class MooncakeStoreScheduler:
@@ -110,7 +112,10 @@ class MooncakeStoreScheduler:
                 raise ValueError('Mooncake snapshot slots must be included in num_state_caches')
             self._state_slots = StateAllocator(num_snapshots, offset=num_states - num_snapshots)
         self._num_skipped_state_saves = 0
+        self.metrics = StoreMetrics(kv_transfer_config) if cache_config.enable_metrics else None
         self.client = LookupKeyClient(cache_config) if kv_transfer_config.is_kv_consumer else None
+        if self.client is not None:
+            self.client.metrics = self.metrics
         self._request_hash_trackers: dict[int, _RequestHashTracker] = {}
         # Positive lookup snapshots keyed by request ID. A snapshot can survive
         # several schedule attempts while paging waits for allocation capacity.
@@ -502,6 +507,8 @@ class MooncakeStoreScheduler:
                     raise ValueError('hybrid saves require an allocated runtime state slot')
                 if not step_input.connector_snapshot_ids and self._state_slots.get_num_free() == 0:
                     self._num_skipped_state_saves += 1
+                    if self.metrics:
+                        self.metrics.inc('mooncake_store_save_skipped_total', reason='snapshot_slot')
                     logger.info('Mooncake state save skipped: request_id=%s boundary=%d slots=%d skipped=%d',
                                  request_id, token_len, self._state_slots.num_states, self._num_skipped_state_saves)
                     continue
@@ -537,7 +544,8 @@ class MooncakeStoreScheduler:
             save_requests.append(save)
             self._next_save_block[request_id] = full_blocks
             self._inflight_saves[save_id] = _SaveOperation(
-                save, request if is_decode_save else None, request.input_end_pos if is_decode_save else 0)
+                save, request if is_decode_save else None, request.input_end_pos if is_decode_save else 0,
+                measurement=self.metrics.begin('save') if self.metrics else None)
             if is_decode_save:
                 request.prefix_cache.decode_store_save_pending = True
         return tuple(save_requests)
@@ -648,6 +656,8 @@ class MooncakeStoreScheduler:
         """Count only committed preparation, never rolled-back CPU attempts."""
         for request_id, boundary, reason in skipped:
             self._num_skipped_state_saves += 1
+            if self.metrics:
+                self.metrics.inc('mooncake_store_save_skipped_total', reason=reason)
             logger.info('Mooncake state save skipped: request_id=%s boundary=%d reason=%s skipped=%d',
                         request_id, boundary, reason, self._num_skipped_state_saves)
 
@@ -746,7 +756,8 @@ class MooncakeStoreScheduler:
             raise
         for request, lease, seq in zip(requests, leases, producers):
             self._inflight_saves[request.save_id] = _SaveOperation(
-                request, seq, seq.input_end_pos if seq is not None else 0, lease=lease)
+                request, seq, seq.input_end_pos if seq is not None else 0, lease=lease,
+                measurement=self.metrics.begin('save') if self.metrics else None)
             if request.block_ids:
                 self._next_save_block[request.request_id] = request.start_block + len(request.block_ids)
             if seq is not None:
@@ -761,6 +772,8 @@ class MooncakeStoreScheduler:
             raise RuntimeError('Compact rollback requires the paging state owner.')
         for request in reversed(metadata.save_requests):
             operation = self._inflight_saves.pop(request.save_id)
+            if operation.measurement:
+                operation.measurement.finish('cancel')
             self._compact_owner.cancel_unsubmitted_save(operation.lease)
             if operation.decode_request is not None:
                 operation.decode_request.prefix_cache.decode_store_save_pending = False
@@ -930,6 +943,8 @@ class MooncakeStoreScheduler:
             elif save.state is not None:
                 self._state_slots.free(save.state.snapshot_slot)
             del self._inflight_saves[save_id]
+            if operation.measurement:
+                operation.measurement.finish('cancel' if not confirmed else 'error' if operation.failed else 'success')
             request = operation.decode_request
             current_turn = request is not None and request.input_end_pos == operation.input_end_pos
             if current_turn:

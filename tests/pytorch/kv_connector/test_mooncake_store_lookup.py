@@ -139,10 +139,13 @@ def test_sync_lookup_hit_and_miss_over_real_zmq(lookup_pair_factory, store_resul
 
 
 def test_async_lookup_is_pending_and_submitted_only_once(lookup_pair_factory):
+    from lmdeploy.pytorch.kv_connector.mooncake.store.metrics import StoreMetrics
+
     gate = threading.Event()
     store_worker = _FakeStoreWorker([23])
     store_worker.lookup_gate = gate
-    client, _, _ = lookup_pair_factory(store_worker)
+    client, _, endpoint = lookup_pair_factory(store_worker)
+    client.metrics = StoreMetrics(_make_cache_config(endpoint).kv_transfer_config)
     hashes = [b'a' * 16]
 
     try:
@@ -155,6 +158,11 @@ def test_async_lookup_is_pending_and_submitted_only_once(lookup_pair_factory):
         gate.set()
         assert _poll_lookup(client, 2, 64, hashes) == 23
         assert not client.is_pending(2)
+        client.executor.submit(lambda: None).result(timeout=2)  # also wait for the completion callback
+        assert client.metrics.pending['query'] == 0
+        _, rows, _ = client.metrics.snapshot()
+        assert ('mooncake_store_submitted_total', (('action', 'query'),), (1,)) in rows
+        assert ('mooncake_store_queries_total', (('outcome', 'success'),), (1,)) in rows
     finally:
         gate.set()
 
