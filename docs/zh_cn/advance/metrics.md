@@ -92,6 +92,8 @@ relabel_configs:
     replacement: '$2'
 ```
 
+模板沿用 `lmdeploy:` 指标前缀。部分 Python 客户端在 OpenMetrics 没有协商 UTF-8 时将冒号替换为下划线。示例抓取任务固定 `scrape_protocols: [PrometheusText0.0.4]`。若旧版 Prometheus 无法识别此选项，先核对实际入库的指标名以及客户端的协议支持。
+
 ### 读图口径
 
 - **PD 与 Hybrid**。PD 输入量、TTFT、引擎排队和缓存复用取 Prefill。输出量、完成速率、请求 TPOT 和 Worker E2E 取 Decode。Hybrid 在同一池完成两阶段，PD 交接行保持折叠。入口重试、网络和路由耗时需从 Router 或客户端观测，不能相加 P、D 的分位数。
@@ -245,6 +247,7 @@ rule_files: [lmdeploy.rules.yml]
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
       - targets: ['$host_ip:$api_server_port1']
         labels: {pd_group: chat, pd_role: hybrid, pd_instance: dp0}
@@ -273,6 +276,7 @@ rule_files: [lmdeploy.rules.yml]
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
       - targets:
           - '127.0.0.1:23333' # <= 修改此处的 LMDeploy 服务端口 23333，需与实际运行端口一致

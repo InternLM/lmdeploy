@@ -8,6 +8,8 @@ rule_files:
 
 scrape_configs:
   - job_name: lmdeploy
+    # Preserve the lmdeploy: prefix with clients that escape it in OpenMetrics.
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
       - targets:
           - '127.0.0.1:23333'

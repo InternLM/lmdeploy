@@ -12,7 +12,11 @@ pytestmark = pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
 
 
 def test_config():
-    subprocess.run([PROMTOOL, 'check', 'config', MONITORING / 'prometheus.yaml'], check=True)
+    config = MONITORING / 'prometheus.yaml'
+    subprocess.run([PROMTOOL, 'check', 'config', config], check=True)
+    scrape = yaml.safe_load(config.read_text())['scrape_configs'][0]
+    assert scrape['scrape_protocols'] == ['PrometheusText0.0.4']
+    assert scrape['static_configs'][0]['labels']['pd_role'] == 'hybrid'
 
 
 def test_alerts(tmp_path):

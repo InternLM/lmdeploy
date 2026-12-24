@@ -97,6 +97,8 @@ relabel_configs:
     replacement: '$2'
 ```
 
+Dashboard queries use the `lmdeploy:` prefix. Some Python clients replace the colon with an underscore when OpenMetrics negotiation omits UTF-8 support. The sample scrape job sets `scrape_protocols: [PrometheusText0.0.4]` to preserve the prefix. If an older Prometheus rejects this setting, check the ingested metric names and the protocols supported by the client.
+
 ### Reading the panels
 
 - **PD and Hybrid**. Prefill supplies input throughput, TTFT, engine queue time and reuse. Decode supplies output throughput, completion rate, request TPOT and worker E2E. Hybrid uses one pool for both stages. The PD handoff row stays collapsed. Measure retries, routing and network latency at the router or client. Adding percentiles across workers gives a misleading result.
@@ -257,6 +259,7 @@ rule_files: [lmdeploy.rules.yml]
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
       - targets: ['$host_ip:$api_server_port1']
         labels: {pd_group: chat, pd_role: hybrid, pd_instance: dp0}
@@ -285,6 +288,7 @@ rule_files: [lmdeploy.rules.yml]
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
       - targets:
           - '127.0.0.1:23333' # <= Modify this LMDeploy server port 23333, need to match the running server port
