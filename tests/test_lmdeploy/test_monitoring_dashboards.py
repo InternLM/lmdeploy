@@ -11,7 +11,10 @@ import yaml
 
 GRAFANA = Path(__file__).resolve().parents[2] / 'lmdeploy/monitoring/grafana'
 PROMTOOL = shutil.which('promtool')
-DASHBOARDS = [('generate_overview', 'lmdeploy-dashboard.json', 'lmdeploy-dashboard')]
+DASHBOARDS = [
+    ('generate_overview', 'lmdeploy-dashboard.json', 'lmdeploy-dashboard'),
+    ('generate_store', 'mooncake_store.json', 'lmdeploy-mooncake-store'),
+]
 
 
 def panels(data):
@@ -144,3 +147,26 @@ def test_promql_replay(tmp_path, size):
     path = tmp_path / 'replay.yml'
     path.write_text(yaml.safe_dump(dict(tests=[dict(interval='1m', input_series=inputs, promql_expr_test=checks)])))
     subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)
+
+
+def test_store_capabilities_and_diagnostics():
+    overview, store = (read_board(filename) for _, filename, _ in DASHBOARDS)
+    assert store['uid'] in overview['links'][0]['url']
+    assert overview['uid'] in store['links'][0]['url']
+    variables = {v['name']: v for v in store['templating']['list']}
+    assert 'mooncake_store_submitted_total' in variables['store_role']['definition']
+    assert '$store_role' in variables['operation']['definition']
+    board = {p['id']: p for p in panels(store)}
+    for pid, panel in board.items():
+        for t in panel.get('targets', []):
+            assert '$store_role' in t['expr']
+            assert ('$operation' in t['expr']) == (33 <= pid <= 40)
+            assert 'pd_role=~"$store_role"' in t['expr']
+    assert 'operation_bytes_total' in board[25]['targets'][0]['expr']
+    assert board[34]['type'] == 'heatmap'
+    assert board[34]['targets'][0]['format'] == 'heatmap'
+    assert 'key_errors_total' in board[37]['targets'][0]['expr']
+    assert 'call_errors_total' in board[39]['targets'][0]['expr']
+    assert 'action="load"' in board[46]['targets'][0]['expr']
+    for pid in (33, 53, 54, 55):
+        assert [t['legendFormat'] for t in board[pid]['targets']] == ['Avg', 'P50', 'P90', 'P95', 'P99']
