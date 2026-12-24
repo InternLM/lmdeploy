@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
-from lmdeploy.pytorch.messages import SequenceMeta
+from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta, UpdateTokenMode
 from lmdeploy.pytorch.paging.block_manager.base_block_manager import LogicalAllocator
 from lmdeploy.pytorch.paging.scheduler import Scheduler
 
@@ -390,3 +390,276 @@ class TestWindowBlockManager:
         assert len(block_mgr.get_block_table(msg)) == 3
         assert block_mgr.get_num_free_gpu_blocks() == num_gpu_blocks - 3
         assert msg.num_ignored_history == block_size
+
+    @staticmethod
+    def _build_window_scheduler(
+        *,
+        num_gpu_blocks: int,
+        window_size: int,
+        block_size: int = 16,
+        max_prefill_token_num: int = 128,
+        max_session_len: int = 256,
+    ):
+        """Build a real Scheduler configured with WindowBlockManager."""
+        from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+        cache_config = CacheConfig(
+            max_batches=4,
+            block_size=block_size,
+            num_cpu_blocks=4,
+            num_gpu_blocks=num_gpu_blocks,
+            window_size=window_size,
+            max_prefill_token_num=max_prefill_token_num,
+        )
+        scheduler_config = SchedulerConfig(
+            max_batches=4,
+            max_session_len=max_session_len,
+            max_request_output_len=64,
+            eviction_type='recompute',
+        )
+        seq_meta = SequenceMeta(block_size, strategy=ARSequenceStrategy())
+        return Scheduler(
+            scheduler_config=scheduler_config,
+            cache_config=cache_config,
+            seq_meta=seq_meta,
+        )
+
+    @pytest.mark.parametrize(
+        ('num_gpu_blocks', 'prompt_blocks', 'next_blocks', 'expected_drop'),
+        [
+            (5, 5, 2, 3),  # D=3, R=2, free=0 (0 < R < D < 2R)
+            (6, 6, 3, 4),  # D=4, R=3, free=0 (0 < R < D < 2R)
+            (5, 5, 1, 3),  # D=3, R=1, free=0 (D >= 2R > 0)
+        ],
+    )
+    def test_win_alloc_reuses_dropped_blocks_when_drop_exceeds_required(
+        self,
+        num_gpu_blocks,
+        prompt_blocks,
+        next_blocks,
+        expected_drop,
+    ):
+        """Reuse dropped blocks without OOM or leaks when 0 < R < D < 2R."""
+        block_size = 16
+        window_size = 32
+        scheduler = self._build_window_scheduler(
+            num_gpu_blocks=num_gpu_blocks,
+            window_size=window_size,
+            block_size=block_size,
+        )
+        block_mgr = scheduler.block_manager
+        sess = scheduler.add_session(0)
+
+        msg = sess.add_sequence(torch.ones((prompt_blocks * block_size, ), dtype=torch.int64))
+        block_mgr.allocate(msg)
+        assert block_mgr.get_num_free_gpu_blocks() == 0
+        old_blocks = block_mgr.get_block_table(msg).copy()
+
+        msg.update_token_ids(
+            torch.ones((next_blocks * block_size, ), dtype=torch.int64),
+            mode=UpdateTokenMode.PREFILL,
+        )
+        assert block_mgr.num_required_blocks(msg) == next_blocks
+        assert block_mgr.can_allocate(msg)
+        block_mgr.allocate(msg)
+
+        new_blocks = block_mgr.get_block_table(msg)
+        retained_blocks = prompt_blocks - expected_drop
+        assert msg.num_ignored_history == expected_drop * block_size
+        assert len(new_blocks) == retained_blocks + next_blocks
+        assert np.array_equal(new_blocks[:retained_blocks], old_blocks[expected_drop:])
+        assert np.array_equal(new_blocks[retained_blocks:], old_blocks[:next_blocks])
+        assert block_mgr.get_num_free_gpu_blocks() == expected_drop - next_blocks
+
+        block_mgr.free(msg)
+        assert block_mgr.get_num_free_gpu_blocks() == num_gpu_blocks
+
+    def test_win_alloc_preserves_window_blocks_with_prealloc(self):
+        """Trailing preallocated blocks must not evict live window blocks."""
+        block_size = 16
+        window_size = 32
+        prealloc_size = 16
+        scheduler = self._build_window_scheduler(
+            num_gpu_blocks=6,
+            window_size=window_size,
+            block_size=block_size,
+        )
+        block_mgr = scheduler.block_manager
+        sess = scheduler.add_session(0)
+
+        # Prompt of 34 tokens with prealloc_size=16 allocates 4 blocks
+        # (blocks 0..2 for history plus trailing prealloc block 3).
+        msg = sess.add_sequence(torch.ones((34, ), dtype=torch.int64))
+        block_mgr.allocate(msg, prealloc_size=prealloc_size)
+        initial_blocks = block_mgr.get_block_table(msg).copy()
+        assert len(initial_blocks) == 4
+        assert msg.num_ignored_history == 0
+
+        # history_len=34 keeps [2, 34) in window -> block 0 is still live.
+        msg.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.PREFILL)
+        block_mgr.allocate(msg, prealloc_size=prealloc_size)
+        assert msg.num_ignored_history == 0
+        assert np.array_equal(block_mgr.get_block_table(msg), initial_blocks)
+        assert block_mgr.get_num_free_gpu_blocks() == 2
+
+        # Advance history_len to 48 -> window [16, 48) drops only block 0.
+        msg.update_token_ids(torch.ones((13, ), dtype=torch.int64), mode=UpdateTokenMode.DECODE)
+        msg.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.DECODE)
+        assert msg.num_history_ids == 48
+        block_mgr.allocate(msg, prealloc_size=prealloc_size)
+        updated_blocks = block_mgr.get_block_table(msg)
+        assert msg.num_ignored_history == block_size
+        assert len(updated_blocks) == 4
+        assert np.array_equal(updated_blocks[:3], initial_blocks[1:])
+        assert updated_blocks[3] == initial_blocks[0]
+        assert block_mgr.get_num_free_gpu_blocks() == 2
+
+        # Non-block-aligned window_size=20 with prealloc_size=16:
+        # history_len=35 keeps token 15 in block 0; history_len=36 drops block 0.
+        scheduler_unaligned = self._build_window_scheduler(
+            num_gpu_blocks=6,
+            window_size=20,
+            block_size=block_size,
+        )
+        mgr_unaligned = scheduler_unaligned.block_manager
+        sess_unaligned = scheduler_unaligned.add_session(0)
+        msg_u = sess_unaligned.add_sequence(torch.ones((35, ), dtype=torch.int64))
+        mgr_unaligned.allocate(msg_u, prealloc_size=prealloc_size)
+        blocks_u = mgr_unaligned.get_block_table(msg_u).copy()
+        msg_u.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.PREFILL)
+        mgr_unaligned.allocate(msg_u, prealloc_size=prealloc_size)
+        assert msg_u.num_ignored_history == 0
+        assert np.array_equal(mgr_unaligned.get_block_table(msg_u), blocks_u)
+
+        msg_u.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.DECODE)
+        assert msg_u.num_history_ids == 36
+        mgr_unaligned.allocate(msg_u, prealloc_size=prealloc_size)
+        assert msg_u.num_ignored_history == block_size
+        assert len(mgr_unaligned.get_block_table(msg_u)) == 3
+        assert np.array_equal(mgr_unaligned.get_block_table(msg_u), blocks_u[1:])
+        assert mgr_unaligned.get_num_free_gpu_blocks() == 3
+
+    def test_win_alloc_oom_does_not_mutate_or_leak(self):
+        """OOM in WindowBlockManager.allocate must leave state untouched."""
+        block_size = 16
+        scheduler = self._build_window_scheduler(
+            num_gpu_blocks=4,
+            window_size=32,
+            block_size=block_size,
+        )
+        block_mgr = scheduler.block_manager
+        sess = scheduler.add_session(0)
+
+        msg = sess.add_sequence(torch.ones((48, ), dtype=torch.int64))
+        block_mgr.allocate(msg)
+        assert block_mgr.get_num_free_gpu_blocks() == 1
+        before_blocks = block_mgr.get_block_table(msg).copy()
+
+        # history_len=48 -> D=1, num_all_ids=96 -> R=3, net needed=2 > free(1).
+        msg.update_token_ids(torch.ones((48, ), dtype=torch.int64), mode=UpdateTokenMode.PREFILL)
+        assert not block_mgr.can_allocate(msg)
+        with pytest.raises(MemoryError):
+            block_mgr.allocate(msg)
+
+        assert msg.num_ignored_history == 0
+        assert np.array_equal(block_mgr.get_block_table(msg), before_blocks)
+        assert block_mgr.get_num_free_gpu_blocks() == 1
+
+        block_mgr.free(msg)
+        assert block_mgr.get_num_free_gpu_blocks() == 4
+
+    def test_win_schedule_running_and_long_context_reuse_dropped_blocks(self):
+        """RecomputeEvictionHelper accounts for recyclable dropped blocks."""
+        block_size = 16
+        window_size = 32
+
+        # 1. schedule_running keeps a running sequence when free_gpu_blocks == 0
+        #    and a dropped window block covers the newly required block.
+        scheduler = self._build_window_scheduler(
+            num_gpu_blocks=3,
+            window_size=window_size,
+            block_size=block_size,
+        )
+        block_mgr = scheduler.block_manager
+        sess = scheduler.add_session(0)
+        seq = sess.add_sequence(torch.ones((48, ), dtype=torch.int64))
+        output = scheduler.schedule(is_prefill=True, prealloc_size=0)
+        assert output.running == [seq]
+        scheduler.activate_seqs(output.running)
+        assert block_mgr.get_num_free_gpu_blocks() == 0
+
+        seq.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.PREFILL)
+        valid_mask = scheduler.schedule_running([seq], num_required_tokens=1, prealloc_size=1)
+        assert valid_mask == [True]
+        assert seq.status == MessageStatus.RUNNING
+        assert seq.num_ignored_history == block_size
+        assert len(block_mgr.get_block_table(seq)) == 3
+        assert block_mgr.get_num_free_gpu_blocks() == 0
+
+        # 2. Stopped sequences are not evicted when dropped blocks cover growth,
+        #    but ARE evicted when net extra blocks are genuinely required.
+        scheduler_evict = self._build_window_scheduler(
+            num_gpu_blocks=4,
+            window_size=window_size,
+            block_size=block_size,
+        )
+        mgr_evict = scheduler_evict.block_manager
+        sess_keep = scheduler_evict.add_session(0)
+        seq_stopped = sess_keep.add_sequence(torch.ones((16, ), dtype=torch.int64))
+        out_stopped = scheduler_evict.schedule(is_prefill=True, prealloc_size=0)
+        scheduler_evict.activate_seqs(out_stopped.running)
+        seq_stopped.finish()
+        assert seq_stopped.status == MessageStatus.STOPPED
+        assert seq_stopped.num_blocks == 1
+
+        sess_run = scheduler_evict.add_session(1)
+        seq_run = sess_run.add_sequence(torch.ones((48, ), dtype=torch.int64))
+        out_run = scheduler_evict.schedule(is_prefill=True, prealloc_size=0)
+        scheduler_evict.activate_seqs(out_run.running)
+        assert mgr_evict.get_num_free_gpu_blocks() == 0
+
+        # prealloc_size=1: R=1, D=1 -> net needed=0 -> seq_stopped stays intact.
+        seq_run.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.PREFILL)
+        valid_mask = scheduler_evict.schedule_running([seq_run], num_required_tokens=1, prealloc_size=1)
+        assert valid_mask == [True]
+        assert seq_stopped.num_blocks == 1
+        assert seq_run.num_ignored_history == block_size
+
+        # Advance to history_len=64, prealloc_size=16 -> R=2, D=1 -> net needed=1
+        # -> seq_stopped is evicted to satisfy the 1 net GPU block needed.
+        seq_run.update_token_ids(torch.ones((15, ), dtype=torch.int64), mode=UpdateTokenMode.DECODE)
+        seq_run.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.DECODE)
+        assert seq_run.num_history_ids == 64
+        valid_mask = scheduler_evict.schedule_running([seq_run], num_required_tokens=1, prealloc_size=16)
+        assert valid_mask == [True]
+        assert seq_stopped.num_blocks == 0
+        assert seq_run.num_ignored_history == block_size * 2
+        assert len(mgr_evict.get_block_table(seq_run)) == 4
+        assert mgr_evict.get_num_free_gpu_blocks() == 0
+
+        # 3. reserve_long_context_chunk succeeds when free_gpu_blocks == 0 and
+        #    a dropped window block covers the next chunk.
+        scheduler_lc = self._build_window_scheduler(
+            num_gpu_blocks=3,
+            window_size=window_size,
+            block_size=block_size,
+            max_prefill_token_num=32,
+        )
+        mgr_lc = scheduler_lc.block_manager
+        sess_lc = scheduler_lc.add_session(0)
+        seq_lc = sess_lc.add_sequence(torch.ones((96, ), dtype=torch.int64))
+        out_lc = scheduler_lc.schedule(is_prefill=True, prealloc_size=0)
+        assert out_lc.running == [seq_lc]
+        scheduler_lc.activate_seqs(out_lc.running)
+        assert seq_lc.kv_token_limit == 32
+        assert mgr_lc.get_num_free_gpu_blocks() == 1
+
+        seq_lc.set_step(32)
+        assert scheduler_lc.reserve_long_context_chunk(seq_lc, chunk_size=16)
+        assert mgr_lc.get_num_free_gpu_blocks() == 0
+
+        seq_lc.set_step(48)
+        assert scheduler_lc.reserve_long_context_chunk(seq_lc, chunk_size=16)
+        assert seq_lc.num_ignored_history == block_size
+        assert len(mgr_lc.get_block_table(seq_lc)) == 3
+        assert mgr_lc.get_num_free_gpu_blocks() == 0

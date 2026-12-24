@@ -219,6 +219,10 @@ class BaseBlockManager:
         """Get num required blocks."""
         raise NotImplementedError('Not implemented.')
 
+    def num_free_blocks_needed(self, msg: SchedulerSequence, prealloc_size: int = 0) -> int:
+        """Return free GPU blocks needed to allocate for given message."""
+        return self.num_required_blocks(msg, prealloc_size)
+
     def can_allocate(self, msg: SchedulerSequence, prealloc_size: int = 0):
         """Return if physical block can be allocated for given message."""
         raise NotImplementedError('Not implemented.')

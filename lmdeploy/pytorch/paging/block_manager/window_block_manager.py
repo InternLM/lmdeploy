@@ -11,14 +11,12 @@ BlockTable = np.ndarray
 def _num_blocks_to_drop(seq: SchedulerSequence, window_size: int):
     """Num blocks to free."""
     history_len = seq.num_history_ids
-    if seq.num_history_ids <= window_size:
+    if history_len <= window_size:
         return 0
     block_size = seq.block_size
-    num_blocks = len(seq.logical_blocks)
     win_start_block_id = (history_len - window_size) // block_size
-    win_end_block_id = (history_len - 1) // block_size
-    num_win_blocks = win_end_block_id - win_start_block_id + 1
-    return max(0, num_blocks - num_win_blocks)
+    ignored_blocks = seq.num_ignored_history // block_size
+    return max(0, min(len(seq.logical_blocks), win_start_block_id - ignored_blocks))
 
 
 class WindowBlockManager(DefaultBlockManager):
@@ -50,12 +48,16 @@ class WindowBlockManager(DefaultBlockManager):
         num_required_blocks -= obj.num_ignored_history // obj.block_size
         return max(0, num_required_blocks)
 
-    def can_allocate(self, msg: SchedulerSequence, prealloc_size: int = 0):
-        """Return if physical block can be allocated for given message."""
+    def num_free_blocks_needed(self, msg: SchedulerSequence, prealloc_size: int = 0) -> int:
+        """Return free GPU blocks needed after reusing dropped window
+        blocks."""
         num_drop_blocks = _num_blocks_to_drop(msg, self.window_size)
         num_required_blocks = self.num_required_blocks(msg, prealloc_size)
-        num_free_phy = self.get_num_free_gpu_blocks()
-        return num_required_blocks <= num_free_phy + num_drop_blocks
+        return max(0, num_required_blocks - num_drop_blocks)
+
+    def can_allocate(self, msg: SchedulerSequence, prealloc_size: int = 0):
+        """Return if physical block can be allocated for given message."""
+        return self.num_free_blocks_needed(msg, prealloc_size) <= self.get_num_free_gpu_blocks()
 
     def allocate_msg(self, msg: SchedulerSequence, prealloc_size: int = 0):
         """Allocate physical blocks for given message according to logical
@@ -75,25 +77,25 @@ class WindowBlockManager(DefaultBlockManager):
 
         def __reuse_droped_blocks(num_required_blocks, num_drop_blocks, droped_blocks):
             """Reuse dropped blocks."""
-            num_used_blocks = min(num_drop_blocks - num_required_blocks, num_required_blocks)
-            if num_used_blocks > 0:
-                reused_blocks = droped_blocks[:num_used_blocks]
-            else:
-                reused_blocks = droped_blocks
+            num_used_blocks = min(num_drop_blocks, num_required_blocks)
+            reused_blocks = droped_blocks[:num_used_blocks]
             logical_blocks.append(reused_blocks)
 
-            if num_used_blocks > 0:
+            if num_used_blocks < num_drop_blocks:
                 droped_blocks = droped_blocks[num_used_blocks:]
             else:
-                num_used_blocks = num_drop_blocks
                 droped_blocks = None
-            num_required_blocks = num_required_blocks - num_used_blocks
+            num_required_blocks -= num_used_blocks
             return num_required_blocks, droped_blocks
 
         num_drop_blocks = _num_blocks_to_drop(msg, self.window_size)
         num_required_blocks = self.num_required_blocks(msg, prealloc_size)
-        msg.num_ignored_history += num_drop_blocks * msg.block_size
+        num_alloc_blocks = max(0, num_required_blocks - num_drop_blocks)
+        if (num_alloc_blocks > self.get_num_free_gpu_blocks()
+                or num_alloc_blocks > self.allocator.get_num_free_blocks()):
+            raise MemoryError('No enough free memory blocks.')
 
+        msg.num_ignored_history += num_drop_blocks * msg.block_size
         droped_blocks = __get_droped_blocks(num_drop_blocks)
 
         if num_required_blocks > 0:

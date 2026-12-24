@@ -46,7 +46,7 @@ class RecomputeEvictionHelper:
             )
 
         block_manager = self.block_manager
-        num_required_blocks = block_manager.num_required_blocks(
+        num_required_blocks = self._num_blocks_needed(
             seq,
             prealloc_size,
         )
@@ -71,7 +71,7 @@ class RecomputeEvictionHelper:
         block_manager = self.block_manager
         state_manager = self.state_manager
         state_checkpoints = self.block_trie.state_checkpoints
-        num_required_blocks = block_manager.num_required_blocks(
+        num_required_blocks = self._num_blocks_needed(
             seq,
             prealloc_size,
         )
@@ -118,6 +118,20 @@ class RecomputeEvictionHelper:
         if seq.prefill_trace is not None:
             seq.prefill_trace.preempt()
         return True
+
+    def _num_blocks_needed(
+        self,
+        seq: SchedulerSequence,
+        prealloc_size: int,
+    ) -> int:
+        """Return free GPU blocks needed after recyclable drops."""
+        block_manager = self.block_manager
+        get_needed = getattr(
+            block_manager,
+            'num_free_blocks_needed',
+            block_manager.num_required_blocks,
+        )
+        return get_needed(seq, prealloc_size)
 
     def _try_make_block_capacity(self, num_required_blocks: int) -> bool:
         """Evict cached trie blocks until the required capacity is free."""
