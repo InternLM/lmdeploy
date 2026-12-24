@@ -185,7 +185,7 @@ def test_handoff_preserves_prefill_cache_hits_separately_from_imported_history(c
 @pytest.mark.parametrize('status', ['completed', 'failed_drained'])
 def test_external_cache_metrics_count_only_received_nonlocal_tokens(prompt_tokens, stored_tokens, local_tokens, status):
     cache = CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=16, num_cpu_blocks=0,
-                        enable_prefix_caching=True)
+                        enable_prefix_caching=True, enable_metrics=True, role=EngineRole.Decode)
     scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=32), cache,
                           SequenceMeta(4, strategy=ARSequenceStrategy()))
     if stored_tokens:
@@ -219,6 +219,15 @@ def test_external_cache_metrics_count_only_received_nonlocal_tokens(prompt_token
     owner = scheduler.pd_coordinator
     assert owner.finish_receive(seq, result) == ('ready' if status == 'completed' else 'error')
     assert owner.finish_receive(seq, result) == 'stale'
+    _, counters, _ = scheduler.schedule_metrics.engine_metrics['scheduler']
+    observed = {(name, tags): values for name, tags, values in counters}
+    outcome = 'success' if status == 'completed' else 'error'
+    assert observed['pd_receives_total', (('outcome', outcome),)] == (1,)
+    if status == 'completed':
+        assert observed['pd_receive_tokens_total', (('source', 'local'),)] == (local_tokens,)
+        assert observed['pd_receive_tokens_total', (('source', 'remote'),)] == (queries,)
+        for stage in ('queue', 'receive'):
+            assert sum(observed['pd_receive_stage_seconds', (('stage', stage),)][:-1]) == 1
     hits = queries if status == 'completed' else 0
     metrics = scheduler.schedule_metrics
     assert metrics.external_prefix_cache_queries == queries

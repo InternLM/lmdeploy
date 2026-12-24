@@ -25,6 +25,9 @@ class PDTransferResult(BaseModel):
     transfer_id: str
     status: Literal['completed', 'failed_drained', 'completion_unknown']
     error: str = ''
+    plan_seconds: float = 0.
+    transfer_bytes: int = 0
+    transfer_segments: int = 0
 
 
 class MigrationExecutionBatch(BaseModel):

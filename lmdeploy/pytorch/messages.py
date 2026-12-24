@@ -717,6 +717,7 @@ class SchedulerSequence:
     remote_prefill_cached_tokens: int | None = None
     prefill_trace: 'PrefillTrace | None' = None
     waiting_since: float = 0.
+    pd_ready_at: float | None = None
 
     def reset_prefill_trace(self):
         """Start an independent summary for each input turn."""

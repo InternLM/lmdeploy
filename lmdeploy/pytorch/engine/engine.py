@@ -611,6 +611,9 @@ class Engine(EngineBase):
                                 raise ValueError('PD draft count does not match the decode strategy.')
                             self._engine_loop.start_pd_receive(msg)
                         except (ValueError, RuntimeError) as error:
+                            if scheduler.metrics:
+                                scheduler.metrics.inc('pd_receives_total', outcome='rejected')
+                                scheduler.metrics.inc('pd_failures_total', reason='admission')
                             scheduler.end_session(session_id)
                             self._response(req.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=str(error))
                             continue

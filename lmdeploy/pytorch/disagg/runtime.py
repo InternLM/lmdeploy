@@ -102,8 +102,11 @@ class PDWorkerRuntime:
             result = await self.backend.p2p_migrate(MigrationAssignment(
                 protocol=batch.protocol, remote_engine_id=receive.remote_engine_id, batch=plan,
                 transfer_id=handoff.transfer_id, deadline=receive.deadline))
+            result.plan_seconds = prepared - begin
+            result.transfer_segments = len(plan)
+            result.transfer_bytes = sum(t.length for t in plan)
             logger.info('PD %s: %d segments, %d bytes, plan %.3f ms, transfer %.3f ms, %s',
-                         handoff.transfer_id, len(plan), sum(t.length for t in plan),
+                         handoff.transfer_id, len(plan), result.transfer_bytes,
                          (prepared - begin) * 1000, (perf_counter() - prepared) * 1000, result.status)
             results.append(result)
         if batch.requests:
@@ -147,5 +150,12 @@ def aggregate_transfer_results(rank_results, transfer_ids):
             status = 'completed'
         errors = [str(rank) for rank in rank_results if isinstance(rank, BaseException)]
         errors.extend(r.error for r in results if r.error)
-        merged.append(PDTransferResult(transfer_id=transfer_id, status=status, error='; '.join(errors)))
+        # Only all-rank success establishes transferred bytes. Plan time is the
+        # slowest rank, while bytes and descriptors are disjoint physical I/O.
+        result = PDTransferResult(transfer_id=transfer_id, status=status, error='; '.join(errors))
+        if status == 'completed':
+            result.plan_seconds = max(r.plan_seconds for r in results)
+            result.transfer_bytes = sum(r.transfer_bytes for r in results)
+            result.transfer_segments = sum(r.transfer_segments for r in results)
+        merged.append(result)
     return merged

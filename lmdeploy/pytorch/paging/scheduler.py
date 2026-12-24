@@ -199,7 +199,8 @@ class Scheduler:
             block_manager=self.block_manager, block_trie=self.block_trie, state_manager=self.state_manager,
             connector=kv_connector, save_coordinator=self.kv_save_coordinator)
 
-        self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager)
+        self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager,
+                                            self.metrics if cache_config.role != EngineRole.Hybrid else None)
         self.scheduler_tick = 0
 
     def tick(self):
@@ -721,6 +722,9 @@ class Scheduler:
                          key=lambda seq: seq.arrive_time)
         running = pending[:available]
         for seq in running:
+            if self.metrics and seq.pd_ready_at is not None:
+                self.metrics.observe('pd_receive_stage_seconds', time.monotonic() - seq.pd_ready_at, stage='ready_wait')
+                seq.pd_ready_at = None
             seq.state.activate()
             seq.state.activate()
             if isinstance(self.state_manager, SSMStateManager):
@@ -811,6 +815,7 @@ class Scheduler:
                 m.counter('mooncake_store_matched_tokens_total', external_stats.num_hit_tokens)
             now = time.monotonic()
             oldest = max((now - seq.waiting_since for seq in self.waiting if seq.waiting_since), default=0.)
+            self.pd_coordinator.record_metrics()
             snapshots['scheduler'] = m.snapshot()
         return ScheduleMetrics(
             engine_metrics=snapshots,
