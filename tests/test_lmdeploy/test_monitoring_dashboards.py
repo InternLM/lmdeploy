@@ -153,6 +153,11 @@ def test_store_capabilities_and_diagnostics():
     overview, store = (read_board(filename) for _, filename, _ in DASHBOARDS)
     assert store['uid'] in overview['links'][0]['url']
     assert overview['uid'] in store['links'][0]['url']
+    for p in panels(overview):
+        if p['id'] in (126, 127, 128):
+            url = p['fieldConfig']['defaults']['links'][0]['url']
+            assert 'var-store_role=${__field.labels.pd_role}' in url
+            assert 'var-operation=${__field.labels.operation}' in url
     variables = {v['name']: v for v in store['templating']['list']}
     assert 'mooncake_store_submitted_total' in variables['store_role']['definition']
     assert '$store_role' in variables['operation']['definition']

@@ -279,6 +279,10 @@ def store_summary(d):
         [("{{reason}}", rate("mooncake_store_fallback_total", INPUT, by="reason", count=True))],
         links=[STORE_LINK],
     )
+    operation_url = dashboard_url(STORE_UID) + (
+        "&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}"
+    )
+    operation_links = [dict(title="查看该池与操作的错误和时延", url=operation_url, targetBlank=True)]
     bandwidth = rate("mooncake_store_operation_bytes_total", by="pd_role,operation")
     d.panel(
         126,
@@ -286,6 +290,7 @@ def store_summary(d):
         [("{{pd_role}} · {{operation}}", bandwidth + " / 1048576")],
         "suffix:MiB/s",
         links=[STORE_LINK],
+        data_links=operation_links,
     )
     d.panel(
         127,
@@ -297,6 +302,7 @@ def store_summary(d):
             )
         ],
         links=[STORE_LINK],
+        data_links=operation_links,
     )
     d.panel(
         128,
@@ -309,6 +315,7 @@ def store_summary(d):
         ],
         S,
         links=[STORE_LINK],
+        data_links=operation_links,
     )
     d.panel(129, "待完成保存", [(PER_POOL, grouped("mooncake_store_pending_saves"))], links=[STORE_LINK])
 

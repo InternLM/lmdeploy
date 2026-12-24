@@ -3919,8 +3919,8 @@
         {
           "id": 42,
           "type": "timeseries",
-          "title": "队列与 GPU ready 等待 P95",
-          "description": "",
+          "title": "客户端、队列与 GPU ready 等待 P95",
+          "description": "lookup_client 从提交至查询完成，已包含后台调用耗时。队列和 GPU 等待只统计已有等待点。",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -3928,6 +3928,19 @@
           "targets": [
             {
               "refId": "A",
+              "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+              "legendFormat": "lookup_client",
+              "editorMode": "code",
+              "instant": false,
+              "range": true,
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "format": "time_series"
+            },
+            {
+              "refId": "B",
               "expr": "histogram_quantile(0.95, sum by (le,stage)(rate(lmdeploy:mooncake_store_wait_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
               "legendFormat": "{{stage}}",
               "editorMode": "code",
@@ -3994,7 +4007,7 @@
         {
           "id": 43,
           "type": "timeseries",
-          "title": "Worker 排队任务",
+          "title": "在途查询与 Worker 排队任务",
           "description": "",
           "datasource": {
             "type": "prometheus",
@@ -4003,6 +4016,19 @@
           "targets": [
             {
               "refId": "A",
+              "expr": "sum(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"query\"})",
+              "legendFormat": "lookup_client",
+              "editorMode": "code",
+              "instant": false,
+              "range": true,
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "format": "time_series"
+            },
+            {
+              "refId": "B",
               "expr": "sum by (stage)(lmdeploy:mooncake_store_pending{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
               "legendFormat": "{{stage}}",
               "editorMode": "code",

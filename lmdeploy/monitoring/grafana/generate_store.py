@@ -194,11 +194,22 @@ def queues(d):
     d.row(41, "05   等待、回退与保存压力   /   所有操作", True)
     d.panel(
         42,
-        "队列与 GPU ready 等待 P95",
-        [("{{stage}}", quantile("mooncake_store_wait_seconds", STORE, 95, by="stage"))],
+        "客户端、队列与 GPU ready 等待 P95",
+        [
+            ("lookup_client", quantile("mooncake_store_query_seconds", STORE, 95)),
+            ("{{stage}}", quantile("mooncake_store_wait_seconds", STORE, 95, by="stage")),
+        ],
         "s",
+        desc="lookup_client 从提交至查询完成，已包含后台调用耗时。队列和 GPU 等待只统计已有等待点。",
     )
-    d.panel(43, "Worker 排队任务", [("{{stage}}", aggregate(selector("mooncake_store_pending", STORE), "stage"))])
+    d.panel(
+        43,
+        "在途查询与 Worker 排队任务",
+        [
+            ("lookup_client", aggregate(selector("mooncake_store_inflight", STORE, 'action="query"'))),
+            ("{{stage}}", aggregate(selector("mooncake_store_pending", STORE), "stage")),
+        ],
+    )
     d.panel(
         44,
         "加载回退 / $window",

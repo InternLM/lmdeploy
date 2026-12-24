@@ -5978,6 +5978,13 @@
                   }
                 ]
               },
+              "links": [
+                {
+                  "title": "查看该池与操作的错误和时延",
+                  "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
+                  "targetBlank": true
+                }
+              ],
               "custom": {
                 "lineWidth": 2,
                 "fillOpacity": 4,
@@ -6061,6 +6068,13 @@
                   }
                 ]
               },
+              "links": [
+                {
+                  "title": "查看该池与操作的错误和时延",
+                  "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
+                  "targetBlank": true
+                }
+              ],
               "custom": {
                 "lineWidth": 2,
                 "fillOpacity": 4,
@@ -6144,6 +6158,13 @@
                   }
                 ]
               },
+              "links": [
+                {
+                  "title": "查看该池与操作的错误和时延",
+                  "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
+                  "targetBlank": true
+                }
+              ],
               "custom": {
                 "lineWidth": 2,
                 "fillOpacity": 4,
