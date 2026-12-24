@@ -46,15 +46,7 @@ class DLLMSamplingStrategy(ARSamplingStrategy):
             attr = getattr(out, name, None)
             if attr is None:
                 continue
-            if attr.dim() == 1:
-                repeats = (dllm_block_length, 1)
-                attr = attr[None].repeat(*repeats).flatten(0, 1)
-            elif attr.dim() == 2:
-                repeats = (1, dllm_block_length, 1)
-                attr = attr[:, None].repeat(*repeats).flatten(0, 1)
-            else:
-                repeats = (dllm_block_length, ) + (1, ) * (attr.dim())
-                attr = attr[None].repeat(*repeats).flatten(0, 1)
+            attr = attr.repeat_interleave(dllm_block_length, dim=0)
             setattr(out, name, attr)
 
         # update generated_ids_cpu
@@ -72,6 +64,12 @@ class DLLMSamplingStrategy(ARSamplingStrategy):
             for resp in out.response_formats:
                 new_resp_formats += [resp] * dllm_block_length
             out.response_formats = tuple(new_resp_formats)
+
+        if out.logits_processors is not None:
+            new_logits_processors = []
+            for processors in out.logits_processors:
+                new_logits_processors += [processors] * dllm_block_length
+            out.logits_processors = new_logits_processors
 
         out.batch_size *= dllm_block_length
 

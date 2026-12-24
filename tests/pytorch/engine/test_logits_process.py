@@ -250,3 +250,249 @@ def test_filter_ngram():
     stop_words = torch.randint(0, vocab_size, (batch_size, 3), dtype=torch.int64)
     _filter_repetition_ngram_(scores, stop_words, generated_ids, n, threshold, max_n, max_window_size)
     assert scores[0].isinf().sum().item() == vocab_size - 1
+
+
+def _make_dllm_seqs(block_length: int, specs):
+    """Build real DLLM scheduler sequences for sampling strategy tests."""
+    from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
+    from lmdeploy.pytorch.messages import SequenceMeta
+    from lmdeploy.pytorch.paging.scheduler import Scheduler
+    from lmdeploy.pytorch.strategies.dllm.sequence import DLLMSequenceStrategy
+
+    cache_config = CacheConfig(
+        max_batches=max(4, len(specs)),
+        block_size=16,
+        num_cpu_blocks=4,
+        num_gpu_blocks=16,
+    )
+    scheduler_config = SchedulerConfig(
+        max_batches=max(4, len(specs)),
+        max_session_len=128,
+        max_request_output_len=64,
+        eviction_type='recompute',
+    )
+    seq_meta = SequenceMeta(
+        block_size=16,
+        strategy=DLLMSequenceStrategy(block_size=block_length, dllm_mask_token=99),
+    )
+    scheduler = Scheduler(
+        scheduler_config=scheduler_config,
+        cache_config=cache_config,
+        seq_meta=seq_meta,
+    )
+    seqs = []
+    for idx, (tokens, param) in enumerate(specs):
+        sess = scheduler.add_session(idx)
+        seqs.append(sess.add_sequence(torch.tensor(tokens, dtype=torch.int64), sampling_param=param))
+    return seqs
+
+
+def test_dllm_make_sampling_inputs_repeats_per_sequence_contiguously():
+    """DLLMSamplingStrategy repeats all per-sequence tensors contiguously."""
+    from lmdeploy.pytorch import consts
+    from lmdeploy.pytorch.messages import SamplingParam
+    from lmdeploy.pytorch.model_inputs import ModelInputsDelta
+    from lmdeploy.pytorch.strategies.dllm.model_agent import DLLMExtraInputs
+    from lmdeploy.pytorch.strategies.dllm.sampling import DLLMSamplingStrategy
+    from lmdeploy.pytorch.strategies.dllm.step_inputs import (
+        _reindex_sampling_delta_dllm,
+        _step_sampling_delta_dllm,
+    )
+
+    block_length = 4
+    param0 = SamplingParam(
+        temperature=0.2,
+        repetition_penalty=1.2,
+        top_k=10,
+        top_p=0.5,
+        min_p=0.1,
+        random_seed=111,
+        min_new_tokens=8,
+        bad_words=[2],
+        stop_words=[50],
+        repetition_ngram_size=3,
+        repetition_ngram_threshold=2,
+        response_format={'type': 'text'},
+    )
+    param1 = SamplingParam(
+        temperature=0.9,
+        repetition_penalty=1.8,
+        top_k=50,
+        top_p=0.9,
+        min_p=0.3,
+        random_seed=222,
+        min_new_tokens=0,
+        bad_words=[7, 8],
+        stop_words=[60, 61],
+        repetition_ngram_size=5,
+        repetition_ngram_threshold=4,
+        response_format=None,
+    )
+    seqs = _make_dllm_seqs(
+        block_length,
+        [
+            ([10, 11, 12, 13, 14, 15], param0),
+            ([20, 21], param1),
+        ],
+    )
+
+    strategy = DLLMSamplingStrategy(pad_token_id=0, dllm_block_length=block_length)
+    out = strategy.make_sampling_inputs(seqs)
+
+    assert out.batch_size == 2 * block_length
+    torch.testing.assert_close(out.temperature, torch.tensor([0.2] * 4 + [0.9] * 4))
+    torch.testing.assert_close(out.repetition_penalty, torch.tensor([1.2] * 4 + [1.8] * 4))
+    torch.testing.assert_close(out.top_k, torch.tensor([10] * 4 + [50] * 4))
+    torch.testing.assert_close(out.top_p, torch.tensor([0.5] * 4 + [0.9] * 4))
+    torch.testing.assert_close(out.min_p, torch.tensor([0.1] * 4 + [0.3] * 4))
+    torch.testing.assert_close(out.random_seeds, torch.tensor([111] * 4 + [222] * 4))
+    torch.testing.assert_close(out.random_offsets, torch.tensor([6] * 4 + [2] * 4))
+    torch.testing.assert_close(out.num_ignore_eos, torch.tensor([8] * 4 + [0] * 4))
+    torch.testing.assert_close(out.repetition_ngram_size, torch.tensor([3] * 4 + [5] * 4))
+    torch.testing.assert_close(out.repetition_ngram_threshold, torch.tensor([2] * 4 + [4] * 4))
+    torch.testing.assert_close(
+        out.bad_words,
+        torch.tensor([[2, -1]] * 4 + [[7, 8]] * 4, dtype=torch.int64),
+    )
+    torch.testing.assert_close(
+        out.bad_mask,
+        torch.tensor([[True, False]] * 4 + [[True, True]] * 4),
+    )
+    torch.testing.assert_close(
+        out.stop_words,
+        torch.tensor([[50, -1]] * 4 + [[60, 61]] * 4, dtype=torch.int64),
+    )
+    torch.testing.assert_close(
+        out.stop_mask,
+        torch.tensor([[True, False]] * 4 + [[True, True]] * 4),
+    )
+    assert out.generated_ids_cpu is not None
+    assert out.generated_ids_cpu.shape == (2 * block_length, 0)
+    assert out.response_formats == ({'type': 'text'}, ) * 4 + (None, ) * 4
+
+    # Downstream DLLM step & reindex reshape 1D deltas as (-1, dllm_block_length).
+    delta = out.get_delta()
+    extra_inputs = DLLMExtraInputs(
+        dllm_mask=torch.tensor(
+            [consts.DLLM_UNMASKED] * block_length + [consts.DLLM_MASKED] * block_length,
+            dtype=torch.uint8,
+        ),
+    )
+    stepped = _step_sampling_delta_dllm(delta, extra_inputs, block_length)
+    torch.testing.assert_close(stepped.num_ignore_eos, torch.tensor([4] * 4 + [0] * 4))
+    torch.testing.assert_close(stepped.random_offsets, torch.tensor([7] * 4 + [3] * 4))
+
+    reindexed = _reindex_sampling_delta_dllm(
+        stepped,
+        ModelInputsDelta(
+            indices=torch.tensor([1], dtype=torch.int64),
+            block_offsets=None,
+            indice_cpu=None,
+            max_q_seqlen=block_length,
+            max_kv_seqlen=block_length,
+            sum_kv_seqlen=block_length,
+        ),
+        block_length,
+    )
+    torch.testing.assert_close(reindexed.num_ignore_eos, torch.tensor([0] * 4))
+    torch.testing.assert_close(reindexed.random_offsets, torch.tensor([3] * 4))
+
+
+def test_dllm_make_sampling_inputs_expands_logits_processors_per_sequence():
+    """Custom logits processors align with each sequence's DLLM block."""
+    from lmdeploy.pytorch.engine.logits_process import _apply_custom_logits_processors
+    from lmdeploy.pytorch.messages import SamplingParam
+    from lmdeploy.pytorch.strategies.dllm.sampling import DLLMSamplingStrategy
+
+    block_length = 4
+    seen_histories: list[tuple[str, list[int]]] = []
+
+    def _make_proc(tag: str, bias: float):
+        def _proc(token_ids: torch.Tensor, logits: torch.Tensor):
+            seen_histories.append((tag, token_ids.tolist()))
+            return logits + bias
+        return _proc
+
+    proc0 = _make_proc('seq0', 10.0)
+    proc1 = _make_proc('seq1', -10.0)
+    seqs = _make_dllm_seqs(
+        block_length,
+        [
+            ([10, 11, 12], SamplingParam(logits_processors=[proc0])),
+            ([20, 21, 22, 23, 24], SamplingParam(logits_processors=[proc1])),
+        ],
+    )
+
+    strategy = DLLMSamplingStrategy(pad_token_id=0, dllm_block_length=block_length)
+    out = strategy.make_sampling_inputs(seqs)
+
+    assert len(out.logits_processors) == 2 * block_length
+    assert out.logits_processors[:block_length] == [[proc0]] * block_length
+    assert out.logits_processors[block_length:] == [[proc1]] * block_length
+
+    scores = torch.zeros((out.batch_size, 16), dtype=torch.float32)
+    out_scores = _apply_custom_logits_processors(out.logits_processors, out.all_ids, scores)
+    torch.testing.assert_close(out_scores[:block_length], torch.full((block_length, 16), 10.0))
+    torch.testing.assert_close(out_scores[block_length:], torch.full((block_length, 16), -10.0))
+    assert seen_histories == (
+        [('seq0', [10, 11, 12])] * block_length
+        + [('seq1', [20, 21, 22, 23, 24])] * block_length
+    )
+
+    # Mixed [None, [proc1]] leaves seq0 untouched and processes only seq1 slots.
+    seen_histories.clear()
+    mixed_seqs = _make_dllm_seqs(
+        block_length,
+        [
+            ([10, 11], SamplingParam(logits_processors=None)),
+            ([20, 21, 22], SamplingParam(logits_processors=[proc1])),
+        ],
+    )
+    mixed_out = strategy.make_sampling_inputs(mixed_seqs)
+    assert mixed_out.logits_processors == [None] * block_length + [[proc1]] * block_length
+    mixed_scores = _apply_custom_logits_processors(
+        mixed_out.logits_processors,
+        mixed_out.all_ids,
+        torch.zeros((mixed_out.batch_size, 16), dtype=torch.float32),
+    )
+    torch.testing.assert_close(mixed_scores[:block_length], torch.zeros((block_length, 16)))
+    torch.testing.assert_close(mixed_scores[block_length:], torch.full((block_length, 16), -10.0))
+    assert seen_histories == [('seq1', [20, 21, 22])] * block_length
+
+    # No custom processors preserves fast path (all_ids is None, any(...) is False).
+    empty_seqs = _make_dllm_seqs(
+        block_length,
+        [
+            ([10], SamplingParam(logits_processors=None)),
+            ([20], SamplingParam(logits_processors=None)),
+        ],
+    )
+    empty_out = strategy.make_sampling_inputs(empty_seqs)
+    assert empty_out.logits_processors == [None] * (2 * block_length)
+    assert not any(empty_out.logits_processors)
+    assert empty_out.all_ids is None
+
+
+def test_dllm_make_sampling_inputs_non_square_batch_and_block():
+    """Verify contiguous repetition when batch_size != dllm_block_length."""
+    from lmdeploy.pytorch.messages import SamplingParam
+    from lmdeploy.pytorch.strategies.dllm.sampling import DLLMSamplingStrategy
+
+    block_length = 2
+    seqs = _make_dllm_seqs(
+        block_length,
+        [
+            ([1], SamplingParam(temperature=0.3, top_k=5, min_new_tokens=2)),
+            ([2, 3], SamplingParam(temperature=0.6, top_k=15, min_new_tokens=4)),
+            ([4, 5, 6], SamplingParam(temperature=0.9, top_k=25, min_new_tokens=6)),
+        ],
+    )
+
+    strategy = DLLMSamplingStrategy(pad_token_id=0, dllm_block_length=block_length)
+    out = strategy.make_sampling_inputs(seqs)
+
+    assert out.batch_size == 6
+    torch.testing.assert_close(out.temperature, torch.tensor([0.3, 0.3, 0.6, 0.6, 0.9, 0.9]))
+    torch.testing.assert_close(out.top_k, torch.tensor([5, 5, 15, 15, 25, 25]))
+    torch.testing.assert_close(out.num_ignore_eos, torch.tensor([2, 2, 4, 4, 6, 6]))
+    torch.testing.assert_close(out.random_offsets, torch.tensor([1, 1, 2, 2, 3, 3]))
