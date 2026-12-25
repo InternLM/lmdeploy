@@ -406,3 +406,64 @@ def test_schedule_prefill_reapplies_chunk_limit_after_ssm_state_rollback(
     assert long_seq.status == MessageStatus.READY
     assert long_seq.kv_token_limit == block_size * 2
     assert long_seq.num_blocks == 2
+
+
+def test_ssm_eviction_continues_when_blocks_fit_but_state_unavailable():
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.paging.eviction_helper.recompute_eviction_helper import RecomputeEvictionHelper
+
+    def _run_case(state_refs_list):
+        state = {'free_blocks': 64, 'free_slots': 0, 'reclaimed': []}
+
+        def _make_candidate(sid, blocks, state_refs):
+            seq = SimpleNamespace(
+                seq_id=sid,
+                num_blocks=blocks,
+                logical_state=sid if state_refs else -1,
+                prefix_cache=SimpleNamespace(suppress_match_stats=False),
+                prefill_trace=None,
+            )
+
+            def _release():
+                state['reclaimed'].append(sid)
+                state['free_blocks'] += seq.num_blocks
+                seq.num_blocks = 0
+                if seq.logical_state >= 0:
+                    seq.logical_state = -1
+                    if state_refs == 1:
+                        state['free_slots'] += 1
+
+            seq.state = SimpleNamespace(release_paging_resources=_release)
+            return seq
+
+        waiting = _make_candidate(9, 0, 0)
+        candidates = [_make_candidate(i, 16, refs) for i, refs in enumerate(state_refs_list, start=1)]
+        helper = RecomputeEvictionHelper(
+            block_manager=SimpleNamespace(
+                num_required_blocks=lambda s, p: 16,
+                get_num_free_gpu_blocks=lambda: state['free_blocks'],
+            ),
+            block_trie=SimpleNamespace(
+                enabled=False,
+                evict=lambda n: None,
+                state_checkpoints=SimpleNamespace(make_runtime_state_available=lambda: state['free_slots'] > 0),
+            ),
+            state_manager=SimpleNamespace(is_allocated=lambda s: s.logical_state >= 0),
+            load_coordinator=SimpleNamespace(
+                is_remote_ready=lambda s: False,
+                connector=None,
+                release_tracking=lambda s: None,
+            ),
+            is_ssm=True,
+        )
+        ok = helper.try_make_capacity_for(waiting, candidates, 0)
+        return ok, state['reclaimed']
+
+    ok, reclaimed = _run_case([2, 1])
+    assert ok is True
+    assert reclaimed == [1, 2]
+
+    ok, reclaimed = _run_case([2, 2, 2])
+    assert ok is False
+    assert reclaimed == [1, 2, 3]

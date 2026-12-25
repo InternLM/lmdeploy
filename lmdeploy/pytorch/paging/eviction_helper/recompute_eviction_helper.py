@@ -94,8 +94,9 @@ class RecomputeEvictionHelper:
                 has_runtime_state
                 or state_checkpoints.make_runtime_state_available()
             )
-            if self._try_make_block_capacity(num_required_blocks):
-                return has_free_state
+            if (has_free_state
+                    and self._try_make_block_capacity(num_required_blocks)):
+                return True
 
         if not has_free_state:
             return False
