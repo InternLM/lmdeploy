@@ -30,27 +30,74 @@ def validate_replayssm_config(buffer_len: int, num_spec_tokens: int) -> None:
                          f'L={buffer_len}, Tmax={tmax}.')
 
 
+def _resolve_ct_fp8_layout(weights: Mapping[str, Any]) -> tuple[int, int | None, bool, str]:
+    """Resolve a compressed-tensors float-quantized FP8 weight layout.
+
+    Returns ``(bits, group_size_or_None, blocked, ct_format)``. Two layouts
+    are served: per-channel (``strategy == 'channel'`` with no group) and
+    the canonical llm-compressor blocked output (``strategy == 'block'``
+    with ``block_structure == [128, 128]`` and a null ``group_size``; the
+    ground truth is e.g. RedHatAI/Qwen3-0.6B-FP8-BLOCK, whose
+    ``.weight_scale`` is bf16 ``[ceil(N/128), ceil(K/128)]`` N-first and
+    ``.weight`` is e4m3 ``[N, K]``). Groupwise scales use
+    ``[N, ceil(K/128)]`` and are rejected because this lane has no matching
+    weight-format geometry. Shared by both engines so they cannot drift.
+    """
+    ct_format = 'float-quantized'
+    if weights.get('num_bits') != 8:
+        raise ValueError(f'Unsupported float-quantized `num_bits`: expected 8, got {weights.get("num_bits")!r}.')
+    strategy = weights.get('strategy')
+    group_size = weights.get('group_size')
+    if strategy == 'channel':
+        if group_size is not None:
+            raise ValueError(f'Unsupported float-quantized layout: strategy `channel` requires no '
+                             f'group_size, got {group_size!r}.')
+        return 8, None, False, ct_format
+    if strategy == 'block':
+        block_structure = weights.get('block_structure')
+        if block_structure != [128, 128]:
+            raise ValueError(f'Unsupported compressed-tensors FP8 block structure: {block_structure!r}. '
+                             'Only [128, 128] is supported.')
+        return 8, None, True, ct_format
+    if strategy in ('tensor_group', 'group') and group_size == 128:
+        raise ValueError('Unsupported groupwise float-quantized layout: scales shaped '
+                         '[N, ceil(K/128)] are not 128-by-128 block scales.')
+    raise ValueError(f'Unsupported float-quantized weights layout: strategy={strategy!r}, '
+                     f'group_size={group_size!r}. Supported: channel (no group) or block [128, 128].')
+
+
 def _parse_compressed_tensors_config(quant_config: Mapping[str, Any]):
     """Parse the compressed-tensors metadata needed by the inference backend.
 
     Returns ``(bits, group_size, ignored_layers, ct_format)``. The
     ``pack-quantized`` branch keeps its historical W4A16 validation; the
-    ``nvfp4-pack-quantized`` branch validates the weight-only float layout
-    served through the TurboMind channel.
+    ``nvfp4-pack-quantized`` and ``float-quantized`` branches validate the
+    weight-only float layouts served through the TurboMind channel.
     """
-    ct_format = quant_config.get('format')
-    if ct_format not in ('pack-quantized', 'nvfp4-pack-quantized'):
-        raise ValueError(f'Unsupported compressed-tensors `format`: {ct_format!r}. '
-                         'Supported formats: pack-quantized, nvfp4-pack-quantized.')
     if quant_config.get('quantization_status') != 'compressed':
         raise ValueError('Compressed-tensors checkpoint must have `compressed` status.')
 
     config_groups = quant_config.get('config_groups')
-    if not isinstance(config_groups, Mapping) or set(config_groups) != {'group_0'}:
-        raise ValueError('Compressed-tensors config must contain exactly `config_groups.group_0`.')
-    group = config_groups['group_0']
+    if not isinstance(config_groups, Mapping) or len(config_groups) != 1:
+        raise ValueError('Compressed-tensors config must contain exactly one `config_groups` entry.')
+    # Group names vary across tools ('group_0' or e.g. Ornith's 'config_group_0').
+    group = next(iter(config_groups.values()))
     if not isinstance(group, Mapping) or group.get('targets') != ['Linear']:
         raise ValueError('Compressed-tensors `group_0` must target `Linear`.')
+
+    top_format = quant_config.get('format')
+    group_format = group.get('format')
+    supported_formats = ('pack-quantized', 'nvfp4-pack-quantized', 'float-quantized')
+    for fmt in (top_format, group_format):
+        if fmt is not None and fmt not in supported_formats:
+            raise ValueError(f'Unsupported compressed-tensors `format`: {fmt!r}. '
+                             f'Supported formats: {", ".join(supported_formats)}.')
+    if group_format is not None and top_format is not None and group_format != top_format:
+        raise ValueError(
+            f'Conflicting compressed-tensors `format`: top-level {top_format!r} vs group {group_format!r}.')
+    ct_format = group_format or top_format
+    if ct_format is None:
+        raise ValueError('Unsupported compressed-tensors `format`: missing at both the top level and group level.')
 
     ignored_layers = quant_config.get('ignore', [])
     if not isinstance(ignored_layers, list) or not all(isinstance(rule, str) for rule in ignored_layers):
@@ -64,14 +111,28 @@ def _parse_compressed_tensors_config(quant_config: Mapping[str, Any]):
         _validate_pack_quantized_group(group, weights)
         return weights['num_bits'], weights['group_size'], ignored_layers, ct_format
 
-    # The nvfp4 lane is weight-only: activation quantization metadata may
-    # describe dynamic input quantization (applied inside the kernel), but a
-    # static input scheme or any output scheme has no serving path.
     input_activations = group.get('input_activations')
-    if input_activations is not None:
-        if input_activations.get('dynamic') is not True:
-            raise ValueError('Compressed-tensors float formats support only dynamic input '
-                             'activation quantization; static scales are not supported.')
+    if ct_format == 'nvfp4-pack-quantized' and input_activations is not None:
+        raise ValueError('The NVFP4 lane is weight-only (W4A16). Input activation quantization is unsupported.')
+    if ct_format == 'float-quantized' and input_activations is not None:
+        if not isinstance(input_activations, Mapping):
+            raise ValueError('Compressed-tensors `input_activations` must be an object.')
+        # Compressed-tensors reserves 'local' for the tensor_group strategy.
+        dynamic = input_activations.get('dynamic')
+        if dynamic is not True:
+            raise ValueError(f'FP8 `input_activations` require dynamic=True, got {dynamic!r}. '
+                             'The `local` mode and static per-tensor W8A8 input scales are unsupported.')
+        act_type = input_activations.get('type')
+        act_bits = input_activations.get('num_bits')
+        act_strategy = input_activations.get('strategy')
+        if act_type != 'float' or act_bits != 8:
+            raise ValueError(
+                'Unsupported compressed-tensors `input_activations`: expected 8-bit float, '
+                f'got type={act_type!r}, num_bits={act_bits!r}.')
+        if act_strategy not in ('token', 'group'):
+            raise ValueError(
+                'Unsupported compressed-tensors `input_activations` strategy: '
+                f'expected token or group, got {act_strategy!r}.')
     if group.get('output_activations') is not None:
         raise ValueError('Compressed-tensors output activation quantization is not supported.')
 
@@ -97,8 +158,9 @@ def _parse_compressed_tensors_config(quant_config: Mapping[str, Any]):
                                  f'got {weights.get(key)!r}.')
         return 4, 16, ignored_layers, ct_format
 
-    raise ValueError(f'Unsupported compressed-tensors float format: {ct_format!r}. '
-                     'Supported: nvfp4-pack-quantized.')
+    # Float-quantized FP8 weights are per-channel or 128x128 blocked.
+    bits, group_size, _blocked, _ct = _resolve_ct_fp8_layout(weights)
+    return bits, group_size, ignored_layers, ct_format
 
 
 def _validate_pack_quantized_group(group: Mapping[str, Any], weights: Mapping[str, Any]):
@@ -195,11 +257,17 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
         # gets its clean ValueError, so a truthy non-Mapping must not turn
         # into an AttributeError here.
         config_groups = quantization_config.get('config_groups')
-        ct_weights = config_groups.get('group_0', {}).get('weights') if isinstance(config_groups, Mapping) else None
-        if isinstance(ct_weights, Mapping) and ct_weights.get('group_size') == 128:
-            # Group-128 dense linears normalize into the fp16 AWQ family at
-            # load time. Group-32 checkpoints keep their dtype: the packed
-            # ct MoE path supports bf16 activations (DeepEP requires them).
+        group = None
+        if isinstance(config_groups, Mapping) and len(config_groups) == 1:
+            group = next(iter(config_groups.values()))
+        ct_weights = group.get('weights') if isinstance(group, Mapping) else None
+        ct_format = quantization_config.get('format')
+        if ct_format is None and isinstance(group, Mapping):
+            ct_format = group.get('format')
+        if (ct_format in (None, 'pack-quantized')
+                and isinstance(ct_weights, Mapping) and ct_weights.get('group_size') == 128):
+            # Only packed INT4 group-128 linears normalize to the fp16 AWQ
+            # family. FP8 and packed group-32 MoE support bf16.
             logger.debug('set torch_dtype to float16 for compressed-tensors group-128.')
             config.hf_config.torch_dtype = 'float16'
             config.dtype = torch.float16
@@ -1380,6 +1448,16 @@ class QuantizationConfig:
                 raise TypeError(f'Unsupported fp8 fmt: {fmt}')
         elif quant_method == 'compressed-tensors':
             bits, group_size, ignored_layers, ct_format = _parse_compressed_tensors_config(quant_config)
+            if ct_format == 'float-quantized':
+                _ct_group = next(iter(quant_config['config_groups'].values()))
+                _, _, ct_fp8_blocked, _ = _resolve_ct_fp8_layout(_ct_group['weights'])
+                # The canonical blocked checkpoints carry a null group_size;
+                # surface blocked-ness through weight_block_size so the PT
+                # dispatch does not misroute them to the per-channel lane.
+                if ct_fp8_blocked and weight_block_size is None:
+                    weight_block_size = (128, 128)
+                if _ct_group.get('input_activations') is not None:
+                    activation_scheme = 'dynamic'
         elif quant_method == 'gptq':
             # GPTQ dense linears load through the AWQ family: the load-time
             # repack absorbs pack axis, nibble order, and zero point offset
@@ -1468,13 +1546,15 @@ class QuantizationConfig:
                 # skipped. Checkpoints with ignore rules must pass prefixes.
                 if self.ct_format == 'nvfp4-pack-quantized':
                     return 'nvfp4'
+                if self.ct_format == 'float-quantized':
+                    return 'ct_fp8'
                 if self.group_size == 128:
                     return 'awq'
                 return self.quant_method
-            if module_kind == 'moe' and self.ct_format == 'nvfp4-pack-quantized':
-                # Grouped expert routes consume the nvfp4 format through
-                # the TurboMind grouped channel.
-                return 'nvfp4'
+            if module_kind == 'moe' and self.ct_format in ('nvfp4-pack-quantized', 'float-quantized'):
+                # Grouped expert routes consume the same float formats
+                # through the TurboMind grouped channel.
+                return 'nvfp4' if self.ct_format == 'nvfp4-pack-quantized' else 'ct_fp8'
             return self.quant_method
         if self.quant_method == 'fp8' and self.fp8_quant_scope == 'moe_only' and module_kind != 'moe':
             quant_method = None
