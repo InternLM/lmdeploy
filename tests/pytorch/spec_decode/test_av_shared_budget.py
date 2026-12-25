@@ -231,7 +231,7 @@ def test_mixed_ep_prefill_dominates_only_when_safe(monkeypatch, enabled, chunk, 
 def test_mixed_draft_uses_padded_batch_on_all_tp_peers(tp, bound, expected):
     policy = PackedVerification(8)
     policy.draft = np.ones(9)
-    policy.target[False, None] = np.arange(9, dtype=float)
+    policy.target[False, 1] = np.arange(9, dtype=float)
     policy.mixed_draft = np.arange(9, dtype=float)
     policy.mixed_native = np.full(9, 8.)
     policy.mixed_target[1] = np.arange(9, dtype=float)
@@ -413,3 +413,93 @@ def test_smaller_owner_uses_shared_graph_prices(monkeypatch, fit, tp):
         assert plan.graph_shape == (4, 4)
         assert plan.budget == 4 - counts[plan.rank]
         assert meta.num_tokens.tolist() == [4] * len(plans)
+
+
+def _decode_plans(policy, rows, fit=False, tp=1):
+    plans = []
+    counts = torch.tensor([row[0] for row in rows]).repeat_interleave(tp)
+    for rank, batch in enumerate(counts.tolist()):
+        _, prob, remaining = rows[rank // tp]
+        agent = SimpleNamespace(rank=rank, need_output=rank % tp == 0,
+                                dist_config=SimpleNamespace(attn_tp=tp, dp=len(rows)),
+                                dist_ctx=SimpleNamespace(attn_tp_group=None))
+        inputs = make_dummy_inputs(batch, policy.width, True)
+        inputs.is_dummy = False
+        prior = torch.full((batch, policy.width - 1), prob)
+        stop = torch.full((batch,), remaining)
+        conf = DraftConfidence(prior, *DraftConfidence.stage(prior, stop, 1))
+        extra = SimpleNamespace(draft_confidence=conf, draft_features=prior)
+        plans.append(policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=stop)))
+    votes = torch.tensor([plan.values() for plan in plans])
+    for plan in plans:
+        meta = SimpleNamespace(is_decoding=torch.ones_like(counts), is_dummy=torch.zeros_like(counts),
+                               batch_size=counts, num_tokens=counts * policy.width,
+                               max_kv_seqlen=torch.full_like(counts, 128 if fit else 129))
+        plan.resolve(plan.original, meta, votes)
+    return plans
+
+
+@pytest.mark.parametrize('fit', [False, True])
+@pytest.mark.parametrize('cap,kv,prefer_native', [(8, 0., True), (7, 0., False), (8, 3., False)])
+def test_dp_native_competes_with_intermediate_refill(fit, cap, kv, prefer_native):
+    policy = PackedVerification(8)
+    policy.batches = (1, 2, 4)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.all_fit_limit = 128
+    policy.draft = policy.mixed_draft = policy.mixed_native = np.ones(5)
+    policy.local_costs[4] = np.linspace(0., kv, 29)
+    for mode in (False, True):
+        policy.target[mode, 4] = np.where(np.arange(33) <= 8, 1., 1.8)
+        policy.native_live[mode, 4] = 1.5 if mode == fit else 5.
+    policy.mixed_target = {b: np.ones(8 * b + 1) for b in (3, 4)}
+    # The larger owner prefers <=8 queries. Its peer forces the 24-query
+    # graph, slower than native unless the extra KV writes outweigh the gain.
+    plans = _decode_plans(policy, [(4, .01, cap), (3, 1., 8)], fit)
+    for plan in plans:
+        assert plan.full_block == prefer_native
+        assert plan.graph_shape == (None if prefer_native else (4, 24))
+
+
+@pytest.mark.parametrize('tp', [1, 2])
+@pytest.mark.parametrize('bound,expected', [(1, 1), (8, 3)])
+def test_eager_decode_uses_padded_draft_batch(tp, bound, expected):
+    policy = PackedVerification(8)
+    policy.draft = policy.mixed_draft = np.arange(9, dtype=float)
+    policy.mixed_native = np.full(9, 8.)
+    for b in {1, bound}:
+        policy.mixed_target[b] = policy.target[False, b] = np.arange(b * 8 + 1, dtype=float)
+    plans = _decode_plans(policy, [(1, .6, 8), (bound, .1, 8)], tp=tp)
+    for plan in plans[:tp]:
+        assert plan.budget == expected
+        assert not plan.full_block
+
+
+@pytest.mark.parametrize('fit', [True, False])
+def test_native_preference_survives_wide_custom_grid(fit):
+    policy = PackedVerification(32)
+    policy.batches = (1, 32)
+    policy.graphs = capture_sizes(policy.batches, 32)
+    policy.all_fit_limit = 128
+    policy.draft = policy.mixed_draft = policy.mixed_native = np.ones(33)
+    for mode in (False, True):
+        policy.target[mode, 32] = np.where(np.arange(1025) <= 64, 1., 2.)
+        policy.native_live[mode, 32] = 1.5 if fit == mode else 5.
+    policy.mixed_target = {b: np.ones(32 * b + 1) for b in (31, 32)}
+    # The 31st graph's preference is in the second metadata word.
+    plans = _decode_plans(policy, [(32, .01, 32), (31, 1., 32)], fit)
+    assert all(plan.full_block for plan in plans)
+
+
+@pytest.mark.parametrize('fit', [False, True])
+def test_eager_full_and_partial_replicas_use_their_own_layout(fit):
+    policy = PackedVerification(8)
+    policy.draft = policy.mixed_draft = policy.mixed_native = np.ones(5)
+    policy.all_fit_limit = 128
+    for batch in (1, 4):
+        policy.mixed_target[batch] = np.ones(batch * 8 + 1)
+        for mode in (False, True):
+            curve = policy.target[mode, batch] = np.ones(batch * 8 + 1)
+            curve[-1] = .5 if mode == fit else 100.
+    plans = _decode_plans(policy, [(1, .6, 8), (4, .6, 2)], fit, tp=2)
+    assert [plan.full_block for plan in plans] == [True, True, False, False]
+    assert [plan.budget for plan in plans] == [7, 7, 4, 4]

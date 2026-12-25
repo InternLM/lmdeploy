@@ -88,7 +88,6 @@ class AcceptanceEstimator:
         self.stats = self.slope.new_zeros(6, width)
         self.positions = torch.arange(width, device=device)
         self.steps = 0
-        self._update_graphs = {}
         self._feedback_graphs = {}
 
     def predict(self, features):
@@ -102,14 +101,7 @@ class AcceptanceEstimator:
         No labels on prefill or on stopped, padded, and anchor-only rows.
         """
         if features is not None:
-            graph = self._update_graphs.get(features.size(0))
-            if graph is None:
-                self._accumulate(features, predicted, verified, accepted)
-            else:
-                buffers, replay = graph
-                for dest, source in zip(buffers, (features, predicted, verified, accepted)):
-                    dest.copy_(source)
-                replay.replay()
+            self._accumulate(features, predicted, verified, accepted)
         self.steps += 1
         if self.steps == self.REFIT_INTERVAL:
             self._refit()
@@ -133,21 +125,8 @@ class AcceptanceEstimator:
         if not self.stats.is_cuda:
             return
         stream = torch.cuda.Stream(device=self.stats.device)
-        stream.wait_stream(torch.cuda.current_stream())
-        for batch in range(1, max_batch + 1):
-            features = self.stats.new_zeros(batch, self.positions.numel())
-            predicted = torch.zeros_like(features)
-            verified = torch.zeros(batch, dtype=torch.long, device=self.stats.device)
-            buffers = features, predicted, verified, verified.clone()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                for _ in range(3):
-                    self._accumulate(*buffers)
-            torch.cuda.current_stream().wait_stream(stream)
-            replay = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(replay):
-                self._accumulate(*buffers)
-            self._update_graphs[batch] = buffers, replay
+        # Decode combines observation and next-proposal prediction.
+        # Prefill only advances the cadence and has no rows to accumulate.
         self._capture_feedback(max_batch, stream)
 
     def feedback(self, features, predicted, verified, rejected, stopped, stop_pos, next_features=None):
@@ -384,18 +363,35 @@ def choose_budget(stale, available, draft_ms, verify_ms):
     return _budget_pair(_expected_tokens(stale, available), len(stale), draft_ms, verify_ms)[0]
 
 
-def _mixed_budgets(expected, batch, draft_ms, verify_ms, native_ms):
-    """Quote a mixed budget for each possible DP draft batch bound.
+def _unpadded_budgets(expected, batch, draft_ms, verify_ms, native_ms=None, *, local_ms=None):
+    """Price local eager or mixed verification for each DP draft batch bound.
 
-    Only the query and projection are padded. The local curve includes the target, KV materialization and selector. The
-    existing DP gather tells all ranks which column to use, including TP peers without predictions.
+    Only the query and projection are padded. Mixed target and native prices already include the local selector and KV
+    writes. Pure eager decode adds them here. All ranks select a column from the existing DP gather.
     """
     local = verify_ms[batch:batch + expected.size]
-    costs = draft_ms[batch:, None] + local
+    if local_ms is not None:
+        local = local + local_ms[:expected.size]
+    local = local.copy()
     if native_ms is not None:
-        costs[:, -1] = draft_ms[batch:] + native_ms
-    np.divide(expected, costs, out=costs)
-    return [0] * (batch - 1) + costs.argmax(axis=1).tolist()
+        local[-1] = native_ms
+    drafts = draft_ms[batch:]
+    lower, upper = 0, expected.size
+    if drafts.size * expected.size > 32768 and np.isfinite(local).all() and np.isfinite(drafts).all():
+        minimum, maximum = drafts.min(), drafts.max()
+        if minimum + local.min() > 0 and np.isfinite(expected).all() and (np.diff(expected) >= 0).all():
+            # The smallest maximizing prefix cannot decrease with draft cost.
+            # Retain near-ties at both ends so float rounding cannot clip a winner.
+            ends = expected[None, :] / (np.array([minimum, maximum])[:, None] + local)
+            peaks = ends.max(axis=1)
+            tolerance = 128 * np.finfo(ends.dtype).eps * np.maximum(np.abs(peaks), np.finfo(ends.dtype).tiny)
+            lower = int(np.flatnonzero(ends[0] >= peaks[0] - tolerance[0])[0])
+            upper = int(np.flatnonzero(ends[1] >= peaks[1] - tolerance[1])[-1]) + 1
+    if upper - lower == 1:
+        return [0] * (batch - 1) + [lower] * drafts.size
+    costs = drafts[:, None] + local[lower:upper]
+    np.divide(expected[lower:upper], costs, out=costs)
+    return [0] * (batch - 1) + (costs.argmax(axis=1) + lower).tolist()
 
 
 def _prefix_ranks(current, available):
@@ -688,6 +684,11 @@ class _ReplayPrices:
         grids = [packed_token_sizes(c, policy.width) for c in self.batches]
         size = max(map(len, grids))
         self.tokens = np.array([g + (g[-1],) * (size - len(g)) for g in grids])
+        # Interleave both KPool modes in one owner vote. Use Python integers
+        # only when a custom grid exceeds the signed metadata word.
+        dtype = np.int64 if size < PackedBatch.ROUTE_BITS // 2 else object
+        self.native_bits = np.array([4 << (2 * i) for i in range(size)], dtype=dtype)
+        self.native_shapes = {}
         self.packed = np.full(self.tokens.shape, np.inf)
         self.rows = np.arange(len(grids))
         self.native_base = np.zeros(len(grids))
@@ -711,20 +712,35 @@ class _ReplayPrices:
         # The graph refills every free slot up to the owner's cap. Only
         # the selector and KV materialization pay local rather than DP costs.
         limit = expected.size - 1
-        slots = np.clip(self.tokens - batch, 0, limit)
+        if native is None:
+            slots = np.clip(self.tokens - batch, 0, limit)
+        else:
+            # Native is eligible only for an uncapped block. The refill
+            # grid then depends on occupancy alone, even when prices change.
+            shape = self.native_shapes.get(batch)
+            if shape is None:
+                shape = (np.clip(self.tokens - batch, 0, limit), self.tokens[index].searchsorted(batch + limit))
+                self.native_shapes[batch] = shape
+            slots, full = shape
         costs = self.packed if local is None else self.packed + local[slots]
         rates = expected[slots] / costs
         best = rates.argmax(axis=1)
         votes = slots[self.rows, best].tolist()
         route = 0
         if native is not None:
-            full = self.tokens[index].searchsorted(batch + limit)
             native_ms = self.native_base[index] + native
             if native_ms <= self.packed[index, full]:
                 if local is not None:
                     native_ms += local[limit]
-                optimal = expected[limit] / native_ms >= rates[index, best[index]]
-                route = PackedBatch.NATIVE_OPTIMAL if optimal else PackedBatch.NATIVE_AT_FULL
+                native_rate = expected[limit] / native_ms
+                if native_rate >= rates[index, best[index]]:
+                    route = PackedBatch.NATIVE_OPTIMAL
+                else:
+                    # A peer can force an intermediate graph. Compare its
+                    # refilled prefix (including local KV writes) to native
+                    # now, while the owner still has its expected gains.
+                    wins = native_rate >= rates[index, :full + 1]
+                    route = int(wins @ self.native_bits[:full + 1])
         return votes, route
 
 
@@ -859,26 +875,40 @@ class PackedVerification:
         """Measure token costs at the request capacity of each replay."""
         self._initialize_profile_states(agent)
         if agent.patched_model.backend_config.eager_mode:
-            shapes = [(t, (t + self.width - 1) // self.width) for t in capture_sizes(batches, self.width)]
+            for overrides in agent._decode_warmup_variants():
+                fit = bool(overrides.get('kpool_all_fit'))
+                curves, native = self._profile_unpadded_target(agent, batches, overrides, global_decode=True)
+                for batch, curve in curves.items():
+                    # Full eager blocks bypass packing. Native is a different
+                    # path, so do not smooth its price with partial widths.
+                    curve[-1] = native[batch]
+                    self.target[fit, batch] = curve
         else:
-            custom = agent.cache_config.cudagraph_capture_batch_sizes is not None
-            self.batches = packed_request_sizes(tuple(sorted(batches)), self.width, custom)
-            shapes = [(t, b) for b in self.batches for t in packed_token_sizes(b, self.width)]
-            self.graphs = sorted({tokens for tokens, _ in shapes})
+            self._warmup_graph_target(agent, batches)
+        if any(all_fit for all_fit, _ in self.target):
+            from lmdeploy.pytorch.configurations.glm5_next import kpool_all_fit_limit
+            self.all_fit_limit = kpool_all_fit_limit(agent.patched_model.get_model().config)
+        else:
+            self.all_fit_limit = 0
+
+        if agent.dist_config.dp > 1:
+            self._warmup_mixed_target(agent, batches)
+
+    def _warmup_graph_target(self, agent, batches):
+        custom = agent.cache_config.cudagraph_capture_batch_sizes is not None
+        self.batches = packed_request_sizes(tuple(sorted(batches)), self.width, custom)
+        shapes = [(t, b) for b in self.batches for t in packed_token_sizes(b, self.width)]
+        self.graphs = sorted({tokens for tokens, _ in shapes})
         costs = {}
         for tokens, batch in sorted(shapes, reverse=True):
             inputs = agent.inputs_strategy.make_dummy(batch, is_decoding=True, device=agent.device,
                                                        vocab_size=agent.model_config.vocab_size,
                                                        meta=agent.make_dummy_meta)
-            verified = inputs.seq_length.new_full((batch,), self.width - 1)
-            if self.graphs:
-                # Midpoint graphs can contain unequal query lengths.
-                q, extra = divmod(tokens, batch)
-                verified.fill_(q - 1)
-                if extra:
-                    verified[:extra].add_(1)
-            else:
-                verified[-1] = (tokens - 1) % self.width
+            # Midpoint graphs can contain unequal query lengths.
+            q, extra = divmod(tokens, batch)
+            verified = inputs.seq_length.new_full((batch,), q - 1)
+            if extra:
+                verified[:extra].add_(1)
             for overrides in agent._decode_warmup_variants():
                 profile = self.profile_inputs(agent, inputs, overrides)
                 packed = VerificationLayout.build(verified, self.width, tokens).pack(profile)
@@ -888,36 +918,30 @@ class PackedVerification:
                     packed.dp_meta.dp_batches = [batch] * agent.dist_config.world_size
                     packed.dp_meta.dp_is_decoding = True
                     agent.patched_model.get_meta().padding_batch_size = tokens
-                table = costs.setdefault((bool(overrides.get('kpool_all_fit')), batch if self.graphs else None), {})
+                table = costs.setdefault((bool(overrides.get('kpool_all_fit')), batch), {})
                 table[tokens] = self._measure_target(agent, packed, overrides)
         if agent.dist_config.dp > 1:
             agent.patched_model.get_meta().padding_batch_size = None
-        self.target = {key: cost_table(curve, max(curve), max(curve) if self.graphs else 0)
-                       for key, curve in costs.items()}
-        if any(all_fit for all_fit, _ in costs):
-            from lmdeploy.pytorch.configurations.glm5_next import kpool_all_fit_limit
-            self.all_fit_limit = kpool_all_fit_limit(agent.patched_model.get_model().config)
-        else:
-            self.all_fit_limit = 0
-
-        if agent.dist_config.dp > 1:
-            self._warmup_mixed_target(agent, batches)
+        self.target = {key: cost_table(curve, max(curve), max(curve)) for key, curve in costs.items()}
 
     def _warmup_mixed_target(self, agent, batches):
-        """Profile local decode with the global prefill dispatch on every rank.
+        self.mixed_target, self.mixed_native = self._profile_unpadded_target(agent, batches, {}, global_decode=False)
 
-        Use equal synthetic work across ranks to avoid pricing a peer's prefill stall. Interpolate between real
-        occupancies and token counts, without rounding either to a decode graph bucket.
+    def _profile_unpadded_target(self, agent, batches, overrides, *, global_decode):
+        """Measure eager decode or the local decode side of a mixed step.
+
+        Keep equal synthetic work across ranks and price both request occupancy and token count. A global prefill
+        dispatch uses a separate, sparser set of samples.
         """
         limit = agent.cache_config.max_batches
-        widths = sorted({1, self.width // 2, self.width - 1})
+        widths = range(1, self.width) if global_decode else sorted({1, self.width // 2, self.width - 1})
         samples = {width: {} for width in [*widths, self.width]}
         partial = {}
         for batch in batches:
             inputs = agent.inputs_strategy.make_dummy(batch, is_decoding=True, device=agent.device,
                                                        vocab_size=agent.model_config.vocab_size,
                                                        meta=agent.make_dummy_meta)
-            profile = self.profile_inputs(agent, inputs)
+            profile = self.profile_inputs(agent, inputs, overrides)
 
             def measure(tokens):
                 query = profile
@@ -927,10 +951,11 @@ class PackedVerification:
                     if extra:
                         verified[:extra].add_(1)
                     query = VerificationLayout.build(verified, self.width, tokens).pack(profile)
-                query.build_dp_meta([tokens] * agent.dist_config.world_size)
-                query.dp_meta.dp_batches = [batch] * agent.dist_config.world_size
-                query.dp_meta.dp_is_decoding = False
-                return self._measure_target(agent, query, {})
+                if agent.dist_config.dp > 1:
+                    query.build_dp_meta([tokens] * agent.dist_config.world_size)
+                    query.dp_meta.dp_batches = [batch] * agent.dist_config.world_size
+                    query.dp_meta.dp_is_decoding = global_decode
+                return self._measure_target(agent, query, overrides)
 
             for width, curve in samples.items():
                 curve[batch] = measure(batch * width)
@@ -938,16 +963,18 @@ class PackedVerification:
                 # K=1 has no uniform partial width between anchors and native.
                 partial[batch] = measure(2 * batch - 1)
 
-        self.mixed_native = cost_table(samples.pop(self.width), limit, 0)
+        native = cost_table(samples.pop(self.width), limit, 0)
         curves = {width: cost_table(curve, limit, 0) for width, curve in samples.items()}
         if partial and 1 in samples[1]:
             partial[1] = samples[1][1]  # 2B - 1 is the anchor at B=1.
         partial_curve = cost_table(partial, limit, 0) if partial else None
+        target = {}
         for batch in range(1, limit + 1):
             prices = {width * batch: curve[batch] for width, curve in curves.items()}
             if partial_curve is not None and batch > 1:
                 prices[2 * batch - 1] = partial_curve[batch]
-            self.mixed_target[batch] = cost_table(prices, batch * self.width, 0)
+            target[batch] = cost_table(prices, batch * self.width, 0)
+        return target, native
 
     def warmup_native_live(self, agent, limit):
         """Measure existing full graphs with each real request occupancy.
@@ -982,6 +1009,12 @@ class PackedVerification:
         limit = agent.cache_config.max_batches
 
         def query_costs(measured, graph_limit):
+            if graph_limit and agent.dist_config.dp == 1:
+                # DP1 trims the graph output before projecting the masks.
+                query = {b: cost for (b, w), cost in measured.items() if w == self.width}
+                head = {b: spec.projection_costs[b, self.width] for b in query}
+                return (cost_table(query, limit, graph_limit, minimum=0.)
+                        + cost_table(head, limit, 0, minimum=0.))
             samples = {b: cost + spec.projection_costs[b, w] for (b, w), cost in measured.items() if w == self.width}
             return cost_table(samples, limit, graph_limit, minimum=0.)
 
@@ -1029,8 +1062,10 @@ class PackedVerification:
         group = agent.dist_ctx.attn_tp_group if tp > 1 else None
         plan = PackedBatch(self, inputs, extra, agent.rank, agent.rank // tp * tp, group)
         distributed = agent.dist_config.dp > 1
-        if distributed and self.graphs:
-            plan.shared_budgets = [0] * ((len(self.batches) - 1) * (1 + bool(self.all_fit_limit)))
+        if distributed:
+            # Eager draft queries pad to the largest peer, without graph rounding.
+            bounds = len(self.batches) if self.graphs else len(self.draft) - 1
+            plan.shared_budgets = [0] * ((bounds - 1) * (1 + bool(self.all_fit_limit)))
         if inputs.is_decoding and not inputs.is_dummy and agent.need_output:
             if extra.draft_confidence is None or extra.draft_features is None:
                 raise RuntimeError('Missing request-owned DFlash2 predictions.')
@@ -1038,18 +1073,26 @@ class PackedVerification:
             plan.available = (stopping.num_appendable_ids - 1).clamp(0, self.width - 1)
             plan.limit = int(available.sum())
             batch = len(available)
-            capacity = padded_tokens(self.batches, batch) if self.batches else None
+            capacity = padded_tokens(self.batches, batch) if self.graphs else batch
             expected = _expected_tokens(stale, available)
-            can_fill = capacity is not None and plan.limit == batch * (self.width - 1)
+            can_fill = plan.limit == batch * (self.width - 1)
 
             def budgets(all_fit):
                 key = all_fit, capacity
-                native = self.native_live.get((all_fit, batch), self.native.get(key)) if can_fill else None
-                if distributed and self.graphs:
-                    votes, route = self._graph_budgets(all_fit, expected, batch, capacity, native)
-                    start = int(all_fit) * (len(self.batches) - 1)
-                    plan.shared_budgets[start:start + len(votes) - 1] = votes[1:]
-                    return votes[self.batches.index(capacity)], route
+                native = None
+                if self.graphs and can_fill:
+                    native = self.native_live.get((all_fit, batch), self.native.get(key))
+                if distributed:
+                    if self.graphs:
+                        votes, route = self._graph_budgets(all_fit, expected, batch, capacity, native)
+                        index = self.batches.index(capacity)
+                    else:
+                        votes = _unpadded_budgets(expected, batch, self.draft, self.target[key],
+                                                  local_ms=self.local_costs.get(batch))
+                        index, route = batch - 1, 0
+                    start = int(all_fit) * (bounds - 1)
+                    plan.shared_budgets[start:start + bounds - 1] = votes[1:]
+                    return votes[index], route
 
                 # Local replay and eager execution never refill.
                 target = self.target[key]
@@ -1065,8 +1108,9 @@ class PackedVerification:
                     plan.native_mask |= route << 1
                 # The existing gather decides the global mode. Price the
                 # alternative using local decode under global prefill.
-                native = self.mixed_native[batch] if plan.limit == batch * (self.width - 1) else None
-                plan.mixed_budgets = _mixed_budgets(expected, batch, self.mixed_draft, self.mixed_target[batch], native)
+                native = self.mixed_native[batch] if can_fill else None
+                plan.mixed_budgets = _unpadded_budgets(expected, batch, self.mixed_draft,
+                                                       self.mixed_target[batch], native)
             else:
                 plan.budget, route = budgets(0 < inputs.max_kv_seqlen <= self.all_fit_limit)
                 plan.full_block = route == PackedBatch.NATIVE_OPTIMAL
@@ -1079,7 +1123,9 @@ class PackedBatch:
 
     # Two bits per decision, one for each KPool variant.
     NATIVE_OPTIMAL = 1
-    NATIVE_AT_FULL = 4
+    # Bit pair zero is the unconditional preference. Subsequent pairs
+    # correspond to packed graph columns, with 31 pairs per signed int64.
+    ROUTE_BITS = 62
 
     policy: PackedVerification
     original: object
@@ -1105,6 +1151,13 @@ class PackedBatch:
             # Prefill, dummy and non-owner ranks use the same packet size.
             mixed = [0] * (len(self.policy.mixed_draft) - 1)
         fields = [self.leader, self.limit, self.budget, self.fit_budget, self.native_mask]
+        if self.shared_budgets is not None and self.policy.graphs and self.policy.width >= self.ROUTE_BITS // 2:
+            # Only wide custom grids need extra words. Keep the usual
+            # request packet and all existing collective calls unchanged.
+            mask = (1 << self.ROUTE_BITS) - 1
+            fields[4] &= mask
+            mixed = [*mixed, *((self.native_mask >> i) & mask
+                               for i in range(self.ROUTE_BITS, 2 * (self.policy.width + 1), self.ROUTE_BITS))]
         return [*fields, *mixed, *(self.shared_budgets or ())]
 
     def resolve(self, inputs, meta, gathered):
@@ -1125,13 +1178,18 @@ class PackedBatch:
         if global_decode:
             budgets = votes[:, 2 + int(fit)]
             if self.shared_budgets:
-                sizes = self.policy.batches
-                index = sizes.index(padded_tokens(sizes, largest))
+                if self.policy.graphs:
+                    sizes = self.policy.batches
+                    index = sizes.index(padded_tokens(sizes, largest))
+                    bounds = len(sizes)
+                else:
+                    index = largest - 1
+                    bounds = len(self.policy.draft) - 1
                 if index:
                     # The smallest bucket always uses the local vote. The
                     # remaining votes follow the mixed budgets, by KPool mode.
                     shared = votes[:, -len(self.shared_budgets):]
-                    budgets = shared[:, int(fit) * (len(sizes) - 1) + index - 1]
+                    budgets = shared[:, int(fit) * (bounds - 1) + index - 1]
         else:
             budgets = votes[:, 5 + largest - 1]
         if not global_decode and self.policy.ep_refill:
@@ -1150,15 +1208,19 @@ class PackedBatch:
             capacity, physical = packed_graph_shape(self.policy.batches, largest, int(tokens.max()), self.policy.width)
             budgets = np.minimum(votes[:, 1], physical - batches)
             tokens = batches + budgets
-            # A smaller peer can push everyone into a full-width bucket.
-            # Only then is the full-width price comparison sufficient. A
-            # capped request always rules out native, regardless of padding.
+            # Only an uncapped owner of the largest batch can switch all
+            # replicas to native. Use the actual shared physical graph.
             eligible = (((batches + votes[:, 1] == full) | idle) & (original_tokens == full)).all()
-            routes = votes[:, 4] >> int(fit)
-            allowed = self.NATIVE_OPTIMAL
-            if physical >= largest * self.policy.width:
-                allowed |= self.NATIVE_AT_FULL
-            self.full_block = bool(eligible and ((routes & allowed != 0) & (batches == largest) & ~idle).any())
+            column = packed_token_sizes(capacity, self.policy.width).index(physical)
+            bit = 2 * (column + 1) + int(fit)
+            match = self.NATIVE_OPTIMAL << int(fit)
+            if bit < self.ROUTE_BITS:
+                preferred = votes[:, 4] & (match | (1 << bit))
+            else:
+                word, offset = divmod(bit, self.ROUTE_BITS)
+                extra = 4 + len(self.policy.mixed_draft) + word - 1
+                preferred = (votes[:, 4] & match) | (votes[:, extra] & (1 << offset))
+            self.full_block = bool(eligible and ((preferred != 0) & (batches == largest) & ~idle).any())
             if self.full_block:
                 budgets = votes[:, 1]
                 tokens = full
@@ -1184,8 +1246,8 @@ class PackedBatch:
             self.full_block = bool(active.any() and ((tokens == full) | ~active).all())
             if self.full_block:
                 tokens = np.where(decoding, full, tokens)
-        if not global_decode and active[self.rank]:
-            # In eager mixed execution each TP group owns its query layout.
+        if (not global_decode or not self.policy.graphs) and active[self.rank]:
+            # Without graph replay each TP group owns its query layout.
             # Preserve the agreed EP counts even if a peer has a shorter
             # prefix. A local full block already has the right token order.
             self.full_block = bool(tokens[self.rank] == full[self.rank] == original_tokens[self.rank])

@@ -11,7 +11,7 @@ from lmdeploy.pytorch.spec_decode.packed_verification import (
     PackedBatch,
     PackedVerification,
     _budget_pair,
-    _mixed_budgets,
+    _unpadded_budgets,
     capture_sizes,
     packed_graph_shape,
     packed_request_sizes,
@@ -101,9 +101,9 @@ def test_mixed_budget_charges_native_only_at_full_width():
     expected = np.array([1., 1.6, 1.8, 1.85])
     draft = np.ones(2)
     target = np.array([0., 1., 2., 3., 4.])
-    assert _mixed_budgets(expected, 1, draft, target, None) == [1]
-    assert _mixed_budgets(expected, 1, draft, target, 2.) == [3]
-    assert _mixed_budgets(expected, 1, draft, target, 90.) == [1]
+    assert _unpadded_budgets(expected, 1, draft, target, None) == [1]
+    assert _unpadded_budgets(expected, 1, draft, target, 2.) == [3]
+    assert _unpadded_budgets(expected, 1, draft, target, 90.) == [1]
     assert target.tolist() == [0., 1., 2., 3., 4.]
 
 
@@ -431,7 +431,8 @@ def test_every_shared_vote_matches_exhaustive_refill(width, buckets):
     assert not policy.shared_prices
 
 
-def test_refresh_shared_prices_after_observing_a_different_capacity(monkeypatch):
+@pytest.mark.parametrize('native', [None, 1.5])
+def test_refresh_shared_prices_after_observing_a_different_capacity(monkeypatch, native):
     policy = PackedVerification(8)
     policy.batches, policy.graphs = (1, 2, 4), (8, 16, 32)
     policy.draft = np.ones(5)
@@ -439,7 +440,7 @@ def test_refresh_shared_prices_after_observing_a_different_capacity(monkeypatch)
     for b in policy.batches:
         policy.target[False, b] = np.ones(8 * b + 1)
     expected = np.arange(2, 17)
-    votes, _ = policy._graph_budgets(False, expected, 2, 2, None)
+    votes, _ = policy._graph_budgets(False, expected, 2, 2, native)
     assert votes[1:] == [14, 14]
     # Observed overhead makes graphs larger than eight tokens expensive
     # only at shared capacity four.
@@ -450,5 +451,5 @@ def test_refresh_shared_prices_after_observing_a_different_capacity(monkeypatch)
     meta = SimpleNamespace(is_decoding=torch.ones_like(counts), is_dummy=torch.zeros_like(counts),
                            batch_size=counts, num_tokens=counts * 8)
     plan.resolve(None, meta, torch.tensor([[0, 14, 14, 0, 0], [1, 28, 12, 0, 0]]))
-    votes, _ = policy._graph_budgets(False, expected, 2, 2, None)
+    votes, _ = policy._graph_budgets(False, expected, 2, 2, native)
     assert votes[1:] == [14, 6]

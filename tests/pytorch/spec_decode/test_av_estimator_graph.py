@@ -9,8 +9,28 @@ from lmdeploy.pytorch.spec_decode.packed_verification import AcceptanceEstimator
 def test_cpu_estimator_capture_is_a_noop():
     fit = AcceptanceEstimator(7, 'cpu')
     fit.capture_updates(16)
-    assert not fit._update_graphs and fit.steps == 0 and not fit.stats.any()
+    assert fit.steps == 0 and not fit.stats.any()
     assert not fit._feedback_graphs
+
+
+def test_av_captures_only_two_feedback_variants_per_batch(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    estimator = AcceptanceEstimator(7, 'cpu')
+    # Count capture attempts without requiring a device. The CUDA test
+    # below checks actual replay and prediction ownership.
+    capture = Mock()
+    monkeypatch.setattr(torch.Tensor, 'is_cuda', True)
+    monkeypatch.setattr(torch.cuda, 'Stream', Mock())
+    monkeypatch.setattr(torch.cuda, 'current_stream', Mock())
+    monkeypatch.setattr(torch.cuda, 'stream', nullcontext)
+    monkeypatch.setattr(torch.cuda, 'graph', nullcontext)
+    monkeypatch.setattr(torch.cuda, 'CUDAGraph', capture)
+    estimator.capture_updates(3)
+    assert capture.call_count == 6
+    assert set(estimator._feedback_graphs) == {(b, refit) for b in range(1, 4) for refit in (False, True)}
+    assert not estimator.stats.any()
 
 
 def test_agent_reset_releases_av_graphs_and_cached_device_layouts():
@@ -30,11 +50,9 @@ def test_agent_reset_releases_av_graphs_and_cached_device_layouts():
     agent.spec_agent.proposer = SimpleNamespace(model=None)
     policy = agent.spec_agent.packed_verification = PackedVerification(8)
     policy.estimator = AcceptanceEstimator(7, 'cpu')
-    policy.estimator._update_graphs[1] = torch.ones(1)
     policy.estimator._feedback_graphs[1, False] = torch.ones(1)
     policy.step = 42
-    refs = [weakref.ref(policy.estimator._update_graphs[1]),
-            weakref.ref(policy.estimator._feedback_graphs[1, False]),
+    refs = [weakref.ref(policy.estimator._feedback_graphs[1, False]),
             weakref.ref(policy.static_layout(torch.tensor([8]), 7).verified)]
     assert all(ref() is not None for ref in refs)
     agent.reset_graph_runner()
@@ -67,11 +85,11 @@ def test_feedback_preserves_stopping_censorship_and_refit_cadence():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA graphs require a GPU')
 @torch.inference_mode()
-def test_av_estimator_graph_matches_eager_reordering_and_refits():
+def test_av_feedback_without_next_prediction_uses_eager_statistics():
     torch.manual_seed(2931)
     eager, graph = (AcceptanceEstimator(7, 'cuda') for _ in range(2))
     graph.capture_updates(16)
-    assert set(graph._update_graphs) == set(range(1, 17))
+    assert not hasattr(graph, '_update_graphs')
     torch.testing.assert_close(graph.stats, eager.stats, rtol=0, atol=0)
     for step in range(211):
         batch = (1, 3, 7, 16, 5)[step % 5]
@@ -83,7 +101,8 @@ def test_av_estimator_graph_matches_eager_reordering_and_refits():
         # previously fitted probability, with the same semantic observations.
         a, b = eager.predict(features), graph.predict(features)
         eager.step(features, a, verified, accepted)
-        graph.step(features, b, verified, accepted)
+        stopped = torch.zeros_like(verified, dtype=torch.bool)
+        assert graph.feedback(features, b, verified, 7 - accepted, stopped, verified) is None
         assert eager.steps == graph.steps
         for field in ('stats', 'slope', 'bias'):
             torch.testing.assert_close(getattr(graph, field), getattr(eager, field), rtol=0, atol=0)

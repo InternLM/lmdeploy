@@ -6,7 +6,12 @@ Speculative decoding is an optimization technique that introcude a lightweight d
 This is an experimental feature in lmdeploy.
 :::
 
-On the PyTorch CUDA backend, `GenerationConfig.random_seed` (or `seed` in the OpenAI API) controls draft acceptance, rejected-token recovery, and bonus-token sampling. Random numbers are tied to each request's seed and token position, independently of other requests. Repeating the same seed reproduces sampling when logits and draft tokens are identical; changes in batching, hardware, or model computation can still change the output. Enabling speculative decoding does not guarantee the same token sequence as ordinary autoregressive decoding with the same seed.
+On the PyTorch CUDA backend, `GenerationConfig.random_seed` (or `seed` in the OpenAI API)
+controls draft acceptance, rejected-token recovery, and bonus-token sampling. With the same
+seed, request stream, token positions, logits, draft tokens and verification lengths, sampling
+is reproducible. Changes in batching, hardware or model computation may affect the output.
+Speculative decoding can produce a different sequence from ordinary autoregressive decoding
+with the same seed.
 
 For input scoring (`logprob_start_len >= 0`), run without speculative decoding.
 
@@ -256,9 +261,12 @@ global prefill execution mode. Target timings include the output projection.
 On DP8 × TP1 + EP8, decoding replicas can verify all eligible prefixes when one
 prefill is at least as large as their combined full blocks.
 
-AV assigns independent random streams to overlapping sampled requests. For
-reproducible sampling, use the same seed and replica and end previous sessions
-before repeating the request. Concurrent scheduling can change the stream assignment.
+AV assigns independent random streams to concurrent sampling requests.
+Reproducing a sample also requires the same stream assignment, token offsets
+and verified prefix lengths. The online estimator and timing measurements can
+change those lengths even after previous sessions end. At a prefix boundary,
+the target draws a fresh bonus token where a longer prefix would test a draft
+token. Both follow the target distribution but can produce different tokens.
 
 ```shell
 lmdeploy serve api_server /path/to/Sage2.1-Flash \

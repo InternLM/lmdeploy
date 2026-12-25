@@ -740,6 +740,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                         # verified rows, unlike the padded draft query.
                         for length in (1, width):
                             inputs = _make_dummy(batch, True, length, hidden_size)
+                            # Dummy page tables alias page zero on every row.
+                            inputs = PackedVerification.profile_kv(inputs, cache_engine.cache_config,
+                                                                   self.specdecode_config.model_config)
                             extra = ARSpecExtraInputs(next_token_ids=inputs.input_ids.new_zeros(batch),
                                                       target_hidden_states=inputs.target_hidden_states)
                             fn = partial(self.proposer.materialize_context, inputs, extra, cache_engine)

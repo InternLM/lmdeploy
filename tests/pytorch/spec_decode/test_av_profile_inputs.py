@@ -192,13 +192,13 @@ def test_mixed_target_uses_global_prefill_and_local_decode_without_graph_padding
     assert (4, 4) in seen and (4, 4 * width) in seen
     # Neither dimension may round up to the next capture bucket.
     if width == 2:
-        from lmdeploy.pytorch.spec_decode.packed_verification import _mixed_budgets
+        from lmdeploy.pytorch.spec_decode.packed_verification import _unpadded_budgets
         assert (4, 7) in seen
         assert policy.mixed_target[4][4:8].tolist() == [4., 5., 6., 7.]
         assert policy.mixed_target[3][3:6].tolist() == [3., 4., 5.]
         # A flat packed curve would verify three near-useless drafts.
         expected = 4 + .01 * np.arange(5)
-        assert _mixed_budgets(expected, 4, np.ones(5), policy.mixed_target[4], policy.mixed_native[4])[-1] == 0
+        assert _unpadded_budgets(expected, 4, np.ones(5), policy.mixed_target[4], policy.mixed_native[4])[-1] == 0
     else:
         assert policy.mixed_target[3][11] == pytest.approx(11.)
     assert policy.mixed_native[3] == pytest.approx(15.)
@@ -221,7 +221,10 @@ def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
     agent.num_spec_tokens = 7
     agent.draft_context = nullcontext
     agent.draft_dist_ctx = SimpleNamespace(dist_config=SimpleNamespace(dp=4), cpu_group=None)
-    agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=True)
+    cache = _agent(blocks=9)
+    cache.cache_config.kernel_block_size = 32
+    agent.cache_engine = cache
+    agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=True, model_config=cache.model_config)
     agent.model_config = SimpleNamespace(vocab_size=4, dtype=torch.float32)
     agent.make_dummy_meta = None
 
@@ -229,10 +232,20 @@ def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
         return query if kwargs['max_q_seqlen'] == 8 else make_dummy_inputs(batch, 1, True)
 
     agent.inputs_strategy = SimpleNamespace(make_dummy=make_dummy)
+    def materialize(inputs, *args):
+        # Record actual write addresses for both anchor-only and full KV writes.
+        width = inputs.max_q_seqlen
+        positions = inputs.history_lengths[:, None] + torch.arange(width)
+        pages = inputs.block_offsets.gather(1, positions // 32)
+        addresses = pages * 32 + positions % 32
+        assert addresses.unique().numel() == 2 * width
+        assert pages.min() >= 2 and pages.max() < 18
+        return width / 4
+
     agent.proposer = SimpleNamespace(
         model=SimpleNamespace(get_capture_batch_sizes=lambda: [2]),
         get_warmup_plan=lambda *a: SimpleNamespace(cases=[case]),
-        get_target_hidden_size=lambda _: 4, materialize_context=lambda inputs, *a: inputs.max_q_seqlen / 4,
+        get_target_hidden_size=lambda _: 4, materialize_context=materialize,
         prepare_warmup_forward=lambda *a: query, profile_head=lambda *a: (2., 1.))
     agent._build_warmup_dp_meta = lambda _: None
 
@@ -296,7 +309,7 @@ def test_decode_prices_only_materialized_kv_rows(dp, graphs):
     policy = PackedVerification(8)
     if graphs:
         policy.batches, policy.graphs = (1,), (8,)
-    policy.target[False, 1 if graphs else None] = np.ones(9)
+    policy.target[False, 1] = np.ones(9)
     policy.native[False, 1] = 1.
     policy.mixed_target[1] = np.ones(9)
     policy.mixed_native = np.ones(2)
@@ -351,3 +364,70 @@ def test_selector_and_context_follow_different_execution_grids(monkeypatch, grap
     np.testing.assert_allclose(policy.local_costs[3], selector + np.arange(3, 25))
     np.testing.assert_allclose(policy.mixed_target[3][3:], 1. + selector + np.arange(3, 25))
     assert policy.mixed_native[3] == 1. + selector + 24
+
+
+@pytest.mark.parametrize('dp,expected', [(1, 43.), (4, 44.)])
+def test_draft_projection_charges_only_projected_rows(monkeypatch, dp, expected):
+    policy = PackedVerification(8)
+    policy.batches, policy.graphs = (2, 4), (16, 32)
+    policy.mixed_native = np.ones(5)
+    monkeypatch.setattr(policy, 'warmup_native_live', lambda *a: None)
+    costs = {(2, 8): 20., (4, 8): 40.}
+    spec = SimpleNamespace(profile_costs=costs, mixed_profile_costs=costs,
+                           projection_costs={(2, 8): 2., (4, 8): 4.}, selector_costs={(2, 8): 0.},
+                           context_costs={(2, 1): 0., (2, 8): 0.})
+    owner = SimpleNamespace(spec_agent=spec, cache_config=SimpleNamespace(max_batches=4),
+                            dist_config=SimpleNamespace(dp=dp, attn_tp=1, ep=dp), need_output=False)
+    policy.finish_warmup(owner)
+    assert policy.draft[3] == expected
+
+
+@pytest.fixture
+def eager_profile(monkeypatch):
+    agent = _agent()
+    agent.cache_config.max_batches = 4
+    agent.dist_config = SimpleNamespace(dp=1, world_size=1)
+    agent.device = 'cpu'
+    agent.make_dummy_meta = None
+    agent.model_config.vocab_size = 128
+    agent.inputs_strategy = SimpleNamespace(make_dummy=lambda batch, **kw: make_dummy_inputs(batch, 8, True))
+    agent.patched_model.backend_config = SimpleNamespace(eager_mode=True)
+    agent.state_cache_engine = SimpleNamespace(allocation=SimpleNamespace(pools=[]))
+    agent._decode_warmup_variants = lambda: ({},)
+    policy = PackedVerification(8)
+    seen = set()
+
+    def measure(agent, query, overrides):
+        lengths = query.packed_q_lengths
+        batch = (query.seq_length if lengths is None else lengths).numel()
+        tokens = query.input_ids.numel()
+        seen.add((batch, tokens, lengths is None))
+        return 100. if lengths is None else float(batch + tokens)
+
+    monkeypatch.setattr(policy, '_measure_target', measure)
+    policy.warmup_target(agent, [4, 2, 1])
+    return policy, seen
+
+
+def test_eager_prices_same_tokens_at_different_occupancies(eager_profile):
+    policy, seen = eager_profile
+    assert {(2, 8, False), (4, 8, False)} <= seen
+    assert policy.target[False, 2][8] == 10.
+    assert policy.target[False, 4][8] == 12.
+
+
+def test_eager_full_block_charges_native_not_packed(eager_profile):
+    policy, seen = eager_profile
+    assert (1, 8, True) in seen
+    assert policy.target[False, 1][8] == 100.
+    policy.draft = np.ones(5)
+    inputs = make_dummy_inputs(1, 8, True)
+    inputs.is_dummy = False
+    prior = torch.ones(1, 7)
+    conf = SimpleNamespace(budget_inputs=lambda _: (prior.numpy(), np.array([7])), current=prior)
+    extra = SimpleNamespace(draft_confidence=conf, draft_features=prior)
+    agent = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(attn_tp=1, dp=1))
+    plan = policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=torch.tensor([8])))
+    assert plan.budget == 6
+    plan.pack(inputs, local=True)
+    assert not plan.full_block

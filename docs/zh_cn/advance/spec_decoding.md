@@ -6,7 +6,11 @@
 请注意，这是lmdeploy中的实验性功能。
 :::
 
-在 PyTorch CUDA 后端，`GenerationConfig.random_seed`（或 OpenAI API 的 `seed`）控制 draft 接受判定、拒绝后的重采样和 bonus token 采样。随机数由每个请求的 seed 和 token 位置确定，不受其他请求影响。logits 和 draft tokens 相同时，同 seed 可复现采样结果；batch、硬件或模型计算变化仍可能改变输出。开启投机解码不保证与相同 seed 的普通自回归解码逐 token 一致。
+在 PyTorch CUDA 后端，`GenerationConfig.random_seed`（或 OpenAI API 的 `seed`）控制
+草稿接受判定、拒绝后的重采样和 bonus token 采样。保持随机种子、请求随机流、
+token 位置、logits、草稿 token 和验证长度一致时，可复现采样结果。
+批处理、硬件或模型计算的变化仍可能影响输出。相同 seed 下，投机解码与普通
+自回归解码可能生成不同的序列。
 
 如需对输入打分（`logprob_start_len >= 0`），请关闭投机解码。
 
@@ -332,8 +336,10 @@ if __name__ == '__main__':
 主模型计时包含输出投影。在 DP8 × TP1 + EP8 下，若单个 Prefill 副本的 token 数
 达到所有活跃解码副本的完整块 token 总数，解码副本可送验全部可用前缀。
 
-AV 为并发采样请求分配独立的随机数流。复现采样时，请使用同一随机种子和副本，
-并在重复请求前结束之前的会话。并发调度可能改变随机数流的分配。
+AV 为并发采样请求分配独立的随机数流。复现结果还需保持随机流分配、token 偏移和
+每轮验证的前缀长度一致。即使结束之前的会话，在线估计器和计时数据仍可能改变前缀
+长度。前缀变短后，原本要验证草稿的位置可能改为从目标分布直接采样 bonus token。
+两种路径都遵循目标分布，但单次采样结果可能不同。
 
 ```shell
 lmdeploy serve api_server /path/to/Sage2.1-Flash \
