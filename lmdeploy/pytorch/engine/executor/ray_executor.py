@@ -825,9 +825,9 @@ class RayExecutor(ExecutorBase):
             if device_str == 'GPU':
                 runtime_env = dict()
                 runtime_env = _update_runtime_envs(runtime_env, include_runai=include_runai)
-                if self._needs_symm_mem_device_setup:
-                    # Symmetric-memory IPC needs peer GPUs to stay visible.
-                    # Keep the inherited visibility and bind each actor below.
+                if self._needs_symm_mem_device_setup or worker_kwargs.get('device_type') == 'maca':
+                    # Symmetric-memory IPC and MetaX MACA keep peer GPUs visible
+                    # and bind each actor to its Ray-assigned GPU below.
                     runtime_env['env_vars']['RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES'] = '1'
                 if self._cuda_peer_devices is not None:
                     runtime_env['env_vars'][WORKER_CUDA_PEERS] = self._cuda_peer_devices
@@ -874,7 +874,20 @@ class RayExecutor(ExecutorBase):
 
         elif device_str == 'ascend':
             self._init_ascend_distributed_environment(driver_ip)
-        elif device_str in ['camb', 'maca']:
+        elif device_str == 'maca':
+            self.workers = self._sort_workers(driver_ip, self.workers)
+            bindings = ray.get([
+                worker.set_assigned_cuda_device.remote()
+                for worker in self.workers
+            ])
+            device_keys = {
+                (binding['node_ip'], binding['current_device'])
+                for binding in bindings
+            }
+            if len(device_keys) != len(bindings):
+                raise RuntimeError('Ray MACA workers must bind unique GPU '
+                                   f'devices on each node, got: {bindings}')
+        elif device_str == 'camb':
             self.workers = self._sort_workers(driver_ip, self.workers)
             ray.get([worker.set_device.remote(idx) for idx, worker in enumerate(self.workers)])
         else:
