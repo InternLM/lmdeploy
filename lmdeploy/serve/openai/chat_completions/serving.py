@@ -105,7 +105,8 @@ def register(router: APIRouter, server_context) -> None:
           tool, while `required` constrains generation to at least one valid
           call. Specifying a particular tool via
           ``{"type": "function", "function": {"name": "my_function"}}``
-          forces the model to call that tool.
+          forces the model to call that tool. The default is ``auto`` when tools
+          are present and ``none`` otherwise.
 
         Additional arguments supported by LMDeploy:
 
