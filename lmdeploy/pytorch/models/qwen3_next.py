@@ -25,6 +25,7 @@ from lmdeploy.pytorch.nn.moe import SoftmaxTopK, build_fused_moe, ep_routed_redu
 from lmdeploy.pytorch.nn.norm import RMSNormGated
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
 
@@ -35,6 +36,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
     def __init__(self,
                  config: PretrainedConfig,
                  layer_idx: int,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
                  device: torch.device = None):
         super().__init__()
@@ -73,13 +75,15 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                                                  bias=False,
                                                  dtype=dtype,
                                                  device=device,
-                                                 is_tp=True)
+                                                 is_tp=True,
+                                                 prefix=add_prefix('in_proj_qkvz', prefix))
         self.in_proj_ba = build_colwise_linear(self.hidden_size,
                                                projection_size_ba,
                                                bias=False,
                                                dtype=dtype,
                                                device=device,
-                                               is_tp=True)
+                                               is_tp=True,
+                                               prefix=add_prefix('in_proj_ba', prefix))
 
         # time step projection (discretization)
         # instantiate once and copy inv_dt in init_weights of PretrainedModel
@@ -96,7 +100,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                                      bias=False,
                                      dtype=dtype,
                                      device=device,
-                                     is_tp=True)
+                                     is_tp=True,
+                                     prefix=add_prefix('out_proj', prefix))
 
         self.gated_delta = GatedDelta()
 
@@ -209,7 +214,11 @@ class Qwen3NextGatedDeltaNet(nn.Module):
 class Qwen3NextAttention(nn.Module):
     """Rewrite module of Qwen3MoeAttention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 prefix: str = '',
+                 dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -231,6 +240,7 @@ class Qwen3NextAttention(nn.Module):
             num_replicate_kv_heads=num_replicate_kv_heads,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         # rotary embedding
@@ -251,7 +261,8 @@ class Qwen3NextAttention(nn.Module):
                                    quant_config=quantization_config,
                                    dtype=dtype,
                                    device=device,
-                                   is_tp=True)
+                                   is_tp=True,
+                                   prefix=add_prefix('o_proj', prefix))
 
         # q, k norm
         self.q_norm = RMSNorm(head_dim,
@@ -323,6 +334,7 @@ class Qwen3NextMLP(nn.Module):
     def __init__(self,
                  config: PretrainedConfig,
                  intermediate_size: int = None,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
                  device: torch.device = None,
                  is_tp: bool = True,
@@ -340,6 +352,8 @@ class Qwen3NextMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=is_tp,
+            prefix=add_prefix('gate_up_proj', prefix),
+            source_suffixes=['gate_proj', 'up_proj'],
         )
 
         # silu and mul
@@ -353,7 +367,8 @@ class Qwen3NextMLP(nn.Module):
                                               dtype=dtype,
                                               device=device,
                                               is_tp=is_tp,
-                                              all_reduce=all_reduce)
+                                              all_reduce=all_reduce,
+                                              prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -368,6 +383,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
     def __init__(self,
                  config: PretrainedConfig,
                  layer_idx: int,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
                  device: torch.device = None):
         super().__init__()
@@ -387,6 +403,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             dtype=dtype,
             device=device,
             is_tp=False,
+            prefix=add_prefix('gate', prefix),
         )
 
         self.softmax_topk = SoftmaxTopK(
@@ -394,6 +411,12 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             n_groups=getattr(config, 'router_n_groups', -1),
         )
 
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('gate_proj', 'up_proj', 'down_proj')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -405,11 +428,14 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             quant_config=quantization_config,
             all_reduce=ep_routed_reduce_required(),
             layer_idx=layer_idx,
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
 
         self.shared_expert = Qwen3NextMLP(
             config=config,
             intermediate_size=config.shared_expert_intermediate_size,
+            prefix=add_prefix('shared_expert', prefix),
             dtype=dtype,
             device=device,
             is_tp=True,
@@ -470,6 +496,7 @@ class Qwen3NextDecoderLayer(nn.Module):
     def __init__(self,
                  config: PretrainedConfig,
                  layer_idx: int,
+                 prefix: str = '',
                  dtype: torch.dtype = None,
                  device: torch.device = None):
         super().__init__()
@@ -479,16 +506,31 @@ class Qwen3NextDecoderLayer(nn.Module):
         # build attention layer
         self.layer_type = config.layer_types[layer_idx]
         if self.layer_type == 'linear_attention':
-            self.linear_attn = Qwen3NextGatedDeltaNet(config, layer_idx, dtype=dtype, device=device)
+            self.linear_attn = Qwen3NextGatedDeltaNet(config,
+                                                      layer_idx,
+                                                      prefix=add_prefix('linear_attn', prefix),
+                                                      dtype=dtype,
+                                                      device=device)
         elif self.layer_type == 'full_attention':
-            self.self_attn = Qwen3NextAttention(config, dtype=dtype, device=device)
+            self.self_attn = Qwen3NextAttention(config,
+                                                prefix=add_prefix('self_attn', prefix),
+                                                dtype=dtype,
+                                                device=device)
 
         # build MLP
         if (layer_idx not in config.mlp_only_layers) and (config.num_experts
                                                           > 0) and ((layer_idx + 1) % config.decoder_sparse_step == 0):
-            self.mlp = Qwen3NextSparseMoeBlock(config, layer_idx=layer_idx, dtype=dtype, device=device)
+            self.mlp = Qwen3NextSparseMoeBlock(config,
+                                               layer_idx=layer_idx,
+                                               prefix=add_prefix('mlp', prefix),
+                                               dtype=dtype,
+                                               device=device)
         else:
-            self.mlp = Qwen3NextMLP(config, intermediate_size=config.intermediate_size, dtype=dtype, device=device)
+            self.mlp = Qwen3NextMLP(config,
+                                    intermediate_size=config.intermediate_size,
+                                    prefix=add_prefix('mlp', prefix),
+                                    dtype=dtype,
+                                    device=device)
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -544,7 +586,11 @@ class Qwen3NextDecoderLayer(nn.Module):
 class Qwen3NextModel(nn.Module):
     """Qwen3 next model."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 prefix: str = '',
+                 dtype: torch.dtype = None,
+                 device: torch.device = None):
         super().__init__()
         self.config = config
         self.padding_idx = config.pad_token_id
@@ -560,7 +606,11 @@ class Qwen3NextModel(nn.Module):
         # build all decode layers
         # TODO: use full config.num_hidden_layers
         self.layers = nn.ModuleList([
-            Qwen3NextDecoderLayer(config, layer_idx, dtype=dtype, device=device)
+            Qwen3NextDecoderLayer(config,
+                                  layer_idx,
+                                  prefix=add_prefix(f'layers.{layer_idx}', prefix),
+                                  dtype=dtype,
+                                  device=device)
             for layer_idx in range(self.config.num_hidden_layers)
         ])
 
@@ -641,9 +691,14 @@ class Qwen3NextForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self.config = config
         self.ctx_mgr = ctx_mgr
         # build model
-        self.model = Qwen3NextModel(config, dtype=dtype, device=device)
+        self.model = Qwen3NextModel(config, prefix='model', dtype=dtype, device=device)
         # build lm_head
-        self.lm_head = self.build_lm_head(config.hidden_size, config.vocab_size, bias=False, dtype=dtype, device=device)
+        self.lm_head = self.build_lm_head(config.hidden_size,
+                                          config.vocab_size,
+                                          bias=False,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,

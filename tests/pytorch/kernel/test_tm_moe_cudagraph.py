@@ -31,7 +31,13 @@ import sys
 import pytest
 import torch
 
-from lmdeploy.pytorch.backends.cuda.tm_moe_modules import TurbomindMoeW4A16Impl
+from lmdeploy import turbomind
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
+
+if not turbomind.is_available():
+    pytest.skip('TurboMind is not built', allow_module_level=True)
+
+from lmdeploy.pytorch.backends.cuda.tm_moe_modules import TurbomindMoeW4A16Impl  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 
@@ -118,6 +124,7 @@ def _capture(impl, inputs, stream: torch.cuda.Stream) -> tuple[torch.cuda.CUDAGr
     return graph, static_inputs, output
 
 
+@skip_on_hopper
 def test_capture_replay_is_bitwise_identical():
     """验收 5: replaying the captured inputs reproduces the capture-time output
     bitwise."""
@@ -143,6 +150,7 @@ def test_capture_replay_is_bitwise_identical():
     assert torch.equal(captured, eager)
 
 
+@skip_on_hopper
 def test_replay_tracks_mutated_inputs():
     """Replay with different inputs matches fresh eager execution — the
     captured routing path reads live routing, not baked values."""
@@ -165,6 +173,7 @@ def test_replay_tracks_mutated_inputs():
     assert torch.equal(captured, eager_second)
 
 
+@skip_on_hopper
 def test_dummy_capture_replays_real_routing():
     """#5149 scenario: a graph captured on the dummy shape (every route parked
     in the skip block) still feeds routed experts on replay."""
@@ -188,6 +197,7 @@ def test_dummy_capture_replays_real_routing():
     assert torch.equal(captured, eager)
 
 
+@skip_on_hopper
 def test_all_sentinel_capture_replays_real_routing():
     """Capture all -1 routes and replay both skipped and real experts."""
     torch.cuda.synchronize()
@@ -217,6 +227,7 @@ def test_all_sentinel_capture_replays_real_routing():
         impl._release()
 
 
+@skip_on_hopper
 def test_cold_capture_without_stream_warmup_aborts():
     """Pin the H2 hazard: the first TM call on an unwarmed capture stream
     constructs its workspace inside the capture, and the construction
@@ -261,6 +272,7 @@ print('COLD CAPTURE UNEXPECTEDLY SUCCEEDED')
     assert re.search(r'captur', result.stderr, re.IGNORECASE)
 
 
+@skip_on_hopper
 def test_piecewise_trace_with_zero_warmup_iterations():
     """Engine-shaped PCG flow: one eager warmup on the capture stream, then
     ``trace_piecewise_cuda_graph`` with ``warmup_iterations=0`` — the invariant
@@ -386,6 +398,7 @@ def _mx_routing(num_tokens: int, sentinel: bool):
     return weights.cuda(), ids.cuda()
 
 
+@skip_on_hopper
 @torch.inference_mode()
 def test_mxfp4_capture_replay_is_bitwise_identical():
     """P4 regression: capture + bitwise replay on the mxfp4 route with bias

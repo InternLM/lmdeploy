@@ -38,6 +38,43 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
+# Keep the nibble table inline so importing this module never pulls in
+# lmdeploy.turbomind (and its native _turbomind extension). Matches
+# lmdeploy.turbomind.ct_repack.AWQ_NIBBLE_ORDER.
+_AWQ_NIBBLE_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
+_AWQ_NIBBLE_INVERSE = tuple(_AWQ_NIBBLE_ORDER.index(index) for index in range(8))
+
+
+def _permute_mla_rotary_weight(name: str, weight: torch.Tensor, head_dim: int,
+                               pe_dim_offset: int, device: torch.device,
+                               scale_block_out: int = 1) -> torch.Tensor:
+    """Permute MLA rotary output channels across dense and packed layouts."""
+    if (name.endswith(('.weight_scale_inv', '.weight_global_scale', '.weight_shape', '.input_scale'))
+            or name.endswith('.weight_scale') and scale_block_out != 1):
+        return weight
+
+    weight = weight.to(device)
+
+    def output_indices(output_dim: int):
+        if output_dim % head_dim:
+            raise ValueError(f'MLA rotary output size {output_dim} is not divisible by head_dim {head_dim}')
+        indices = torch.arange(output_dim, device=device).unflatten(0, (-1, head_dim))
+        pe = indices[:, pe_dim_offset:].unflatten(1, (-1, 2)).transpose(1, 2).flatten(1, 2)
+        indices[:, pe_dim_offset:] = pe
+        return indices.flatten()
+
+    if name.endswith(('.qweight', '.qzeros')) and not weight.is_floating_point():
+        shifts = torch.arange(8, dtype=torch.int64, device=device) * 4
+        physical = (weight.to(torch.int64).unsqueeze(-1) >> shifts) & 0xF
+        values = physical[..., _AWQ_NIBBLE_ORDER].flatten(-2)
+        values = values.index_select(-1, output_indices(values.shape[-1]))
+        logical = values.reshape(*values.shape[:-1], -1, 8)
+        physical = logical[..., _AWQ_NIBBLE_INVERSE]
+        return ((physical << shifts).sum(-1)).to(weight.dtype)
+    if name.endswith(('.scales', '.qzeros')):
+        return weight.index_select(-1, output_indices(weight.shape[-1]))
+    return weight.index_select(0, output_indices(weight.shape[0]))
+
 
 # microbatch
 class ExecType(Enum):
@@ -390,7 +427,7 @@ class DeepseekV2BMM(nn.Module):
 class DeepseekV2Attention(nn.Module):
     """Deepseekv2 attention."""
 
-    def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None, prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         self.q_lora_rank = config.q_lora_rank
@@ -414,6 +451,7 @@ class DeepseekV2Attention(nn.Module):
                 device=device,
                 is_tp=True,
                 quant_config=quantization_config,
+                prefix=add_prefix('q_proj', prefix),
             )
         else:
             self.q_a_proj = build_colwise_linear(
@@ -424,6 +462,7 @@ class DeepseekV2Attention(nn.Module):
                 device=device,
                 is_tp=False,
                 quant_config=quantization_config,
+                prefix=add_prefix('q_a_proj', prefix),
             )
             self.q_a_layernorm = RMSNorm(config.q_lora_rank,
                                          1e-6,
@@ -438,6 +477,7 @@ class DeepseekV2Attention(nn.Module):
                 device=device,
                 is_tp=True,
                 quant_config=quantization_config,
+                prefix=add_prefix('q_b_proj', prefix),
             )
 
         self.kv_a_proj_with_mqa = build_colwise_linear(
@@ -448,6 +488,7 @@ class DeepseekV2Attention(nn.Module):
             device=device,
             is_tp=False,
             quant_config=quantization_config,
+            prefix=add_prefix('kv_a_proj_with_mqa', prefix),
         )
         self.kv_a_layernorm = RMSNorm(config.kv_lora_rank,
                                       1e-6,
@@ -464,6 +505,7 @@ class DeepseekV2Attention(nn.Module):
             quant_config=quantization_config,
             # MLA absorption reads the weight device-side; keep torch copies.
             cpu_resident=False,
+            prefix=add_prefix('kv_b_proj', prefix),
         )
         self.kc = DeepseekV2BMM(self.num_heads,
                                 config.qk_nope_head_dim,
@@ -500,6 +542,7 @@ class DeepseekV2Attention(nn.Module):
             device=device,
             is_tp=True,
             quant_config=quantization_config,
+            prefix=add_prefix('o_proj', prefix),
         )
 
     def process_weights_after_loading(self):
@@ -771,6 +814,12 @@ class DeepseekV2MoE(nn.Module):
                 info=None,
                 routed_scaling_factor=type(self).router_routed_scaling_factor,
             )
+        experts_prefix = add_prefix('experts', prefix)
+        source_prefixes = [
+            add_prefix(f'{expert_id}.{projection}', experts_prefix)
+            for expert_id in range(self.num_experts)
+            for projection in ('gate_proj', 'up_proj', 'down_proj')
+        ]
         self.experts = build_fused_moe(
             self.hidden_dim,
             self.ffn_dim,
@@ -785,7 +834,8 @@ class DeepseekV2MoE(nn.Module):
             act_func=type(self).fused_moe_act_func,
             output_scale=type(self).fused_moe_output_scale,
             fp32_acc=type(self).fused_moe_fp32_acc,
-            prefix=add_prefix('experts', prefix),
+            prefix=experts_prefix,
+            source_prefixes=source_prefixes,
         )
         self.shared_experts = None
         if config.n_shared_experts is not None:
@@ -895,23 +945,37 @@ class DeepseekV2MLP(nn.Module):
 class DeepseekV2DecoderLayer(nn.Module):
     """Deepseekv2 decoder layer."""
 
-    def __init__(self, config: Any, layer_idx: int, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: Any,
+                 layer_idx: int,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = None
+        layer_prefix = prefix or f'model.layers.{layer_idx}'
 
         # build attention layer
         if getattr(config, 'use_mla', True):
-            self.self_attn = DeepseekV2Attention(config, dtype=dtype, device=device)
+            self.self_attn = DeepseekV2Attention(config,
+                                                 dtype=dtype,
+                                                 device=device,
+                                                 prefix=add_prefix('self_attn', layer_prefix))
         else:
             # deepseek-vl2-tiny uses MHA LlamaAttention structure
             from lmdeploy.pytorch.models.llama import LlamaAttention
-            self.self_attn = LlamaAttention(config, dtype=dtype, device=device)
+            self.self_attn = LlamaAttention(config,
+                                            dtype=dtype,
+                                            device=device,
+                                            prefix=add_prefix('self_attn', layer_prefix))
 
         # mlp
-        self.mlp = (DeepseekV2MoE(config, layer_idx, dtype=dtype, device=device) if
-                    (config.n_routed_experts is not None and layer_idx >= config.first_k_dense_replace
-                     and layer_idx % config.moe_layer_freq == 0) else DeepseekV2MLP(config, dtype=dtype, device=device))
+        mlp_prefix = add_prefix('mlp', layer_prefix)
+        self.mlp = (DeepseekV2MoE(config, layer_idx, dtype=dtype, device=device, prefix=mlp_prefix)
+                    if (config.n_routed_experts is not None and layer_idx >= config.first_k_dense_replace
+                        and layer_idx % config.moe_layer_freq == 0) else
+                    DeepseekV2MLP(config, dtype=dtype, device=device, prefix=mlp_prefix))
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -1026,10 +1090,10 @@ class DeepseekV2DecoderLayer(nn.Module):
         yield
         out_hidden_states = out_state['hidden_states'].view(hidden_shape)
         if shared_states is not None:
-            out_hidden_states += shared_states
+            out_hidden_states += shared_states.reshape(out_hidden_states.shape)
         elif self.mlp.shared_experts is not None:
             shared_states = self.mlp.shared_experts(hidden_states)
-            out_hidden_states += shared_states
+            out_hidden_states += shared_states.reshape(out_hidden_states.shape)
         else:
             pass
         out_hidden_states = out_hidden_states.reshape(batch_size, sequence_length, -1)
@@ -1300,28 +1364,13 @@ class DeepseekV2ForCausalLM(nn.Module, CudaGraphMixin):
             return
         device = next(iter(params_dict.values())).device
 
-        def __update_pe(weight, head_dim: int, pe_dim_offset: int):
-            # (num_heads, q_head_dim, input_dim)
-            weight = weight.unflatten(0, (-1, head_dim))
-            # (num_heads, nope_head_dim, input_dim)
-            w_pe = weight[:, pe_dim_offset:]
-            # (num_heads, nope_head_dim//2, 2, input_dim)
-            new_w_pe = w_pe.unflatten(1, (-1, 2))
-            # (num_heads, nope_head_dim, input_dim)
-            new_w_pe = new_w_pe.transpose(1, 2).flatten(1, 2)
-            weight[:, pe_dim_offset:] = new_w_pe
-            weight = weight.flatten(0, 1)
-            return weight
-
         for (mod_name, head_dim, pe_dim_offset) in update_pe_mapping:
             if mod_name not in name:
                 continue
-            if name.endswith('.weight_scale_inv'):
-                weight = loaded_weight
-            else:
-                loaded_weight = loaded_weight.to(device)
-                weight = __update_pe(loaded_weight, head_dim, pe_dim_offset)
             param = params_dict[name]
+            scale_block_out = getattr(param, '_tm_scale_block_out', 1)
+            weight = _permute_mla_rotary_weight(name, loaded_weight, head_dim, pe_dim_offset, device,
+                                                scale_block_out)
             load_weight(param, weight)
             break
         else:

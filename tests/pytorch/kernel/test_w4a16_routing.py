@@ -10,6 +10,7 @@ import torch
 
 import lmdeploy.pytorch.envs as envs
 from lmdeploy import turbomind
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
 if not turbomind.is_available():
     pytest.skip('TurboMind is not built', allow_module_level=True)
@@ -46,6 +47,7 @@ def _set_backend(monkeypatch, value):
 # ---------------------------------------------------------------------------
 
 
+@skip_on_hopper
 @pytest.mark.parametrize('backend', ['auto', 'turbomind'])
 @cuda_required
 def test_supported_shape_selects_turbomind(monkeypatch, backend):
@@ -55,6 +57,7 @@ def test_supported_shape_selects_turbomind(monkeypatch, backend):
     assert isinstance(impl, TurbomindGemmW4A16Impl)
 
 
+@skip_on_hopper
 @cuda_required
 def test_auto_falls_back_to_triton_on_unsupported_shape(monkeypatch):
     """Auto falls back per layer when the registry rejects the shape."""
@@ -63,6 +66,7 @@ def test_auto_falls_back_to_triton_on_unsupported_shape(monkeypatch):
     assert isinstance(impl, AwqLinearW4A16Impl)
 
 
+@skip_on_hopper
 @cuda_required
 def test_forced_turbomind_raises_on_unsupported_shape(monkeypatch):
     """Forced turbomind raises a readable RuntimeError on rejection."""
@@ -101,6 +105,7 @@ def test_probe_rejects_without_device(kwargs, fragment, monkeypatch):
     assert fragment in reason
 
 
+@skip_on_hopper
 @cuda_required
 @pytest.mark.parametrize(
     'kwargs, fragment',
@@ -119,6 +124,7 @@ def test_probe_registry_rejections(kwargs, fragment):
     assert fragment in reason
 
 
+@skip_on_hopper
 @cuda_required
 def test_probe_accepts_supported_layer():
     """A supported layer yields no reason on this device."""

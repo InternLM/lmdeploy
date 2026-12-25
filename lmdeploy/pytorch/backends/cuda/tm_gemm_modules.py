@@ -25,7 +25,7 @@ from lmdeploy.utils import get_logger
 from ..awq_modules import LinearW4A16Impl
 from ..tm_gemm_modules import LinearTmGemmBuildSpec
 from .awq_modules import AwqLinearW4A16Impl
-from .tm_probe import turbomind_support_reason
+from .tm_probe import turbomind_import_error, turbomind_support_reason
 
 logger = get_logger('lmdeploy')
 
@@ -281,11 +281,9 @@ def _build_linear_tm_gemm(spec: LinearTmGemmBuildSpec) -> LinearW4A16Impl:
                     fusion_type=spec.fusion_type,
                 )
         if provider == 'turbomind':
-            from lmdeploy import turbomind
-
             raise RuntimeError(
-                f"TurboMind GEMM linear was requested but is unavailable or incompatible: {reason}."
-            ) from turbomind._import_error
+                f'TurboMind GEMM linear was requested but is unavailable or incompatible: {reason}.'
+            ) from turbomind_import_error()
         detail = f'fallback: {reason}'
     else:
         # Any value other than auto/turbomind keeps the historical Triton path.
